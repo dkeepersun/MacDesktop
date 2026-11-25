@@ -37,6 +37,7 @@ type session struct {
 	id         string
 	host       *peer
 	controller *peer
+	startedAt  time.Time
 }
 
 func (s *session) other(p *peer) *peer {
@@ -50,12 +51,20 @@ type signaling struct {
 	mu             sync.Mutex
 	devices        map[deviceID]*registeredDevice
 	offlineDevices []deviceID // oldest disconnect first
+	revision       string
+	changed        chan struct{}
 }
 
 func newSignalingHandler() http.Handler {
-	s := &signaling{devices: make(map[deviceID]*registeredDevice)}
+	s := &signaling{
+		devices:  make(map[deviceID]*registeredDevice),
+		revision: rand.Text(),
+		changed:  make(chan struct{}),
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /ws", s.connect)
+	mux.HandleFunc("GET /{$}", s.serveAdmin)
+	mux.HandleFunc("GET /events", s.serveAdminEvents)
 	return mux
 }
 
@@ -144,6 +153,7 @@ func (s *signaling) handle(p *peer, message any) bool {
 		if current := p.sessions[message.SessionID]; current != nil {
 			message.Authorization = nil
 			current.end(p, *message)
+			s.notifyAdmin()
 		}
 	default:
 		return false
@@ -171,6 +181,7 @@ func (s *signaling) register(p *peer, message *registration) bool {
 	p.id = id
 	s.devices[id] = &registeredDevice{name: message.Name, peer: p}
 	s.broadcastDevices()
+	s.notifyAdmin()
 	return true
 }
 
@@ -189,7 +200,7 @@ func (s *signaling) startSession(controller *peer, hostInstallationID string) {
 		return
 	}
 
-	current := &session{id: rand.Text(), host: host, controller: controller}
+	current := &session{id: rand.Text(), host: host, controller: controller, startedAt: time.Now()}
 	host.sessions[current.id] = current
 	controller.sessions[current.id] = current
 	started := sessionStarted{
@@ -199,6 +210,7 @@ func (s *signaling) startSession(controller *peer, hostInstallationID string) {
 	}
 	host.send(started)
 	controller.send(started)
+	s.notifyAdmin()
 }
 
 func (p *peer) relay(sessionID string, message any) {
@@ -238,33 +250,40 @@ func (s *signaling) disconnect(p *peer) {
 		})
 	}
 	s.broadcastDevices()
+	s.notifyAdmin()
 }
 
 func (s *signaling) broadcastDevices() {
 	list := deviceList{
 		envelope: envelope{Type: typeDeviceList},
-		Devices:  make([]device, 0, len(s.devices)),
+		Devices:  s.deviceList(),
 	}
 	for id, entry := range s.devices {
-		list.Devices = append(list.Devices, device{
+		if id.role == roleController && entry.peer != nil {
+			entry.peer.send(list)
+		}
+	}
+}
+
+// deviceList returns a sorted snapshot. The caller holds s.mu.
+func (s *signaling) deviceList() []device {
+	devices := make([]device, 0, len(s.devices))
+	for id, entry := range s.devices {
+		devices = append(devices, device{
 			Role:           id.role,
 			Name:           entry.name,
 			InstallationID: id.installationID,
 			Online:         entry.peer != nil,
 		})
 	}
-	sort.Slice(list.Devices, func(i, j int) bool {
-		left, right := list.Devices[i], list.Devices[j]
+	sort.Slice(devices, func(i, j int) bool {
+		left, right := devices[i], devices[j]
 		if left.Role != right.Role {
 			return left.Role < right.Role
 		}
 		return left.InstallationID < right.InstallationID
 	})
-	for id, entry := range s.devices {
-		if id.role == roleController && entry.peer != nil {
-			entry.peer.send(list)
-		}
-	}
+	return devices
 }
 
 func (p *peer) send(message any) {
