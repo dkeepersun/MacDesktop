@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>管理台 · Mac Desktop</title>
+  <style>
+    :root {
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+      color: #172942;
+      background: #edf2f7;
+      line-height: 1.5;
+    }
+    body { margin: 0; }
+    header, main { padding-inline: 1.25rem; }
+    header { background: #142d4c; color: white; }
+    .content, main { max-width: 64rem; margin-inline: auto; }
+    .content { padding-block: 2rem; }
+    h1, h2, p { margin: 0; }
+    h1 { font-size: 2rem; }
+    main { padding-block: 2rem; }
+    section + section { margin-top: 2rem; }
+    h2 { font-size: 1.2rem; margin-bottom: 0.75rem; }
+    table { width: 100%; border-collapse: collapse; background: white; }
+    th, td {
+      padding: 0.7rem clamp(0.5rem, 3vw, 1rem);
+      text-align: start;
+      border-bottom: 1px solid #cfdae6;
+      overflow-wrap: anywhere;
+    }
+    th { background: #e1ebf5; font-weight: 600; }
+    .status { white-space: nowrap; }
+    .online { color: #096845; }
+    .offline, .empty { color: #485b71; }
+    .empty { padding: 0.85rem 1rem; background: white; }
+    time { font-variant-numeric: tabular-nums; }
+  </style>
+</head>
+<body data-revision="{{.Revision}}">
+  <header><div class="content"><h1>管理台</h1></div></header>
+  <main>
+    <section aria-labelledby="devices">
+      <h2 id="devices">设备</h2>
+      {{if .Devices}}
+      <table aria-labelledby="devices">
+        <thead><tr><th scope="col">名称</th><th scope="col">类型</th><th scope="col">状态</th></tr></thead>
+        <tbody>
+          {{range .Devices}}
+          <tr>
+            <td>{{.Name}}</td>
+            <td>{{if eq .Role "host"}}主机{{else}}控制端{{end}}</td>
+            {{if .Online}}<td class="status online">在线</td>{{else}}<td class="status offline">离线</td>{{end}}
+          </tr>
+          {{end}}
+        </tbody>
+      </table>
+      {{else}}<p class="empty">尚无已登记设备。</p>{{end}}
+    </section>
+    <section aria-labelledby="sessions">
+      <h2 id="sessions">当前会话</h2>
+      {{if .Sessions}}
+      <table aria-labelledby="sessions">
+        <thead><tr><th scope="col">控制端</th><th scope="col">主机</th><th scope="col">已持续</th></tr></thead>
+        <tbody>
+          {{range .Sessions}}
+          <tr>
+            <td>{{.ControllerName}}</td>
+            <td>{{.HostName}}</td>
+            <td><time datetime="PT{{.ElapsedSeconds}}S" data-elapsed="{{.ElapsedSeconds}}">{{.ElapsedSeconds}} 秒</time></td>
+          </tr>
+          {{end}}
+        </tbody>
+      </table>
+      {{else}}<p class="empty">当前没有会话。</p>{{end}}
+    </section>
+  </main>
+  <script>
+    const updates = new EventSource("/events");
+    updates.onmessage = event => {
+      if (event.data !== document.body.dataset.revision) {
+        updates.close();
+        location.reload();
+      }
+    };
+
+    const clocks = Array.from(document.querySelectorAll("time[data-elapsed]"), clock => ({
+      element: clock,
+      seconds: Number(clock.dataset.elapsed),
+    }));
+    if (clocks.length) {
+      const loadedAt = performance.now();
+      setInterval(() => {
+        const elapsed = Math.floor((performance.now() - loadedAt) / 1000);
+        for (const clock of clocks) {
+          const seconds = clock.seconds + elapsed;
+          clock.element.textContent = seconds + " 秒";
+          clock.element.dateTime = "PT" + seconds + "S";
+        }
+      }, 1000);
+    }
+  </script>
+</body>
+</html>

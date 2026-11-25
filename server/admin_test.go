@@ -1,0 +1,217 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"regexp"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/coder/websocket"
+)
+
+func readAdminPage(t *testing.T, server *httptest.Server) string {
+	t.Helper()
+	client := *server.Client()
+	client.Timeout = 5 * time.Second
+	response, err := client.Get(server.URL + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("GET / returned %s; want 200 OK", response.Status)
+	}
+	body, err := io.ReadAll(response.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(body)
+}
+
+func expectAdminRow(t *testing.T, page string, cells ...string) {
+	t.Helper()
+	var pattern strings.Builder
+	pattern.WriteString(`<tr>\s*`)
+	for _, cell := range cells {
+		pattern.WriteString(`<td\b[^>]*>\s*` + regexp.QuoteMeta(cell) + `\s*</td>\s*`)
+	}
+	pattern.WriteString(`</tr>`)
+	if !regexp.MustCompile(pattern.String()).MatchString(page) {
+		t.Errorf("admin page is missing row %q", cells)
+	}
+}
+
+func newAdminTestDevices(t *testing.T) (*httptest.Server, *websocket.Conn, *websocket.Conn) {
+	t.Helper()
+	server := httptest.NewServer(newSignalingHandler())
+	t.Cleanup(server.Close)
+	host := dialPeer(t, server)
+	controller := dialPeer(t, server)
+
+	registerPeer(t, controller, typeRegisterController, "controller-1", "MacBook")
+	controllerDevice := device{Role: roleController, InstallationID: "controller-1", Name: "MacBook", Online: true}
+	expectDeviceList(t, controller, controllerDevice)
+	registerPeer(t, host, typeRegisterHost, "host-1", "Mac mini")
+	hostDevice := device{Role: roleHost, InstallationID: "host-1", Name: "Mac mini", Online: true}
+	expectDeviceList(t, controller, controllerDevice, hostDevice)
+	return server, host, controller
+}
+
+func TestAdminListsRegisteredDevices(t *testing.T) {
+	server, host, controller := newAdminTestDevices(t)
+	page := readAdminPage(t, server)
+	expectAdminRow(t, page, "Mac mini", "主机", "在线")
+	expectAdminRow(t, page, "MacBook", "控制端", "在线")
+
+	if err := host.CloseNow(); err != nil {
+		t.Fatal(err)
+	}
+	expectDeviceList(t, controller,
+		device{Role: roleController, InstallationID: "controller-1", Name: "MacBook", Online: true},
+		device{Role: roleHost, InstallationID: "host-1", Name: "Mac mini", Online: false},
+	)
+	page = readAdminPage(t, server)
+	expectAdminRow(t, page, "Mac mini", "主机", "离线")
+	expectAdminRow(t, page, "MacBook", "控制端", "在线")
+}
+
+func TestAdminListsCurrentSessions(t *testing.T) {
+	server, host, controller := newAdminTestDevices(t)
+	id := startSession(t, host, controller)
+	time.Sleep(time.Second)
+
+	sessionRow := regexp.MustCompile(`<tr>\s*<td>MacBook</td>\s*<td>Mac mini</td>\s*<td>\s*<time\b[^>]*>(\d+) 秒</time>\s*</td>\s*</tr>`)
+	rows := sessionRow.FindAllStringSubmatch(readAdminPage(t, server), -1)
+	if len(rows) != 1 {
+		t.Fatalf("admin page has %d matching session rows; want 1", len(rows))
+	}
+	if seconds, err := strconv.Atoi(rows[0][1]); err != nil || seconds < 1 {
+		t.Errorf("displayed elapsed time = %q seconds; want at least 1", rows[0][1])
+	}
+
+	ended := sessionEnded{envelope: envelope{Type: typeSessionEnded}, SessionID: id, Reason: reasonPeerEnded}
+	send(t, controller, ended)
+	expect(t, host, ended)
+	page := readAdminPage(t, server)
+	if sessionRow.MatchString(page) || !strings.Contains(page, "当前没有会话。") {
+		t.Error("admin page still displays a session after it ended")
+	}
+}
+
+func openAdminUpdates(t *testing.T, server *httptest.Server) *bufio.Reader {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	t.Cleanup(cancel)
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, server.URL+"/events", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response, err := server.Client().Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { response.Body.Close() })
+	if response.StatusCode != http.StatusOK || response.Header.Get("Content-Type") != "text/event-stream" {
+		t.Fatalf("GET /events returned %s (%s); want an SSE stream", response.Status, response.Header.Get("Content-Type"))
+	}
+	return bufio.NewReader(response.Body)
+}
+
+func readAdminRevision(t *testing.T, stream *bufio.Reader) string {
+	t.Helper()
+	line, err := stream.ReadString('\n')
+	if err != nil {
+		t.Fatalf("read SSE update: %v", err)
+	}
+	data, ok := strings.CutPrefix(strings.TrimSpace(line), "data: ")
+	end, err := stream.ReadString('\n')
+	if !ok || data == "" || err != nil || end != "\n" {
+		t.Fatalf("invalid SSE update: %q %q (%v)", line, end, err)
+	}
+	return data
+}
+
+func expectAdminUpdate(t *testing.T, server *httptest.Server, stream *bufio.Reader, revision string) (string, string) {
+	t.Helper()
+	next := readAdminRevision(t, stream)
+	if next == revision {
+		t.Fatalf("expected a new SSE revision after %q", revision)
+	}
+	page := readAdminPage(t, server)
+	return next, page
+}
+
+func TestAdminUpdatesOnDeviceAndSessionChanges(t *testing.T) {
+	server := httptest.NewServer(newSignalingHandler())
+	t.Cleanup(server.Close)
+	host := dialPeer(t, server)
+	controller := dialPeer(t, server)
+	stream := openAdminUpdates(t, server)
+	revision := readAdminRevision(t, stream)
+
+	registerPeer(t, controller, typeRegisterController, "controller-1", "MacBook")
+	revision, page := expectAdminUpdate(t, server, stream, revision)
+	expectAdminRow(t, page, "MacBook", "控制端", "在线")
+	controllerDevice := device{Role: roleController, InstallationID: "controller-1", Name: "MacBook", Online: true}
+	expectDeviceList(t, controller, controllerDevice)
+
+	registerPeer(t, host, typeRegisterHost, "host-1", "Mac mini")
+	revision, page = expectAdminUpdate(t, server, stream, revision)
+	expectAdminRow(t, page, "Mac mini", "主机", "在线")
+	hostDevice := device{Role: roleHost, InstallationID: "host-1", Name: "Mac mini", Online: true}
+	expectDeviceList(t, controller, controllerDevice, hostDevice)
+
+	id := startSession(t, host, controller)
+	revision, page = expectAdminUpdate(t, server, stream, revision)
+	if strings.Contains(page, "当前没有会话。") || !strings.Contains(page, "<time ") {
+		t.Error("session start update did not show an active session")
+	}
+
+	ended := sessionEnded{envelope: envelope{Type: typeSessionEnded}, SessionID: id, Reason: reasonPeerEnded}
+	send(t, controller, ended)
+	expect(t, host, ended)
+	revision, page = expectAdminUpdate(t, server, stream, revision)
+	if !strings.Contains(page, "当前没有会话。") {
+		t.Error("session end update did not remove the session")
+	}
+
+	startSession(t, host, controller)
+	revision, _ = expectAdminUpdate(t, server, stream, revision)
+	if err := host.CloseNow(); err != nil {
+		t.Fatal(err)
+	}
+	revision, page = expectAdminUpdate(t, server, stream, revision)
+	expectAdminRow(t, page, "Mac mini", "主机", "离线")
+	if !strings.Contains(page, "当前没有会话。") {
+		t.Error("host disconnect update did not remove its session")
+	}
+
+	if err := controller.CloseNow(); err != nil {
+		t.Fatal(err)
+	}
+	_, page = expectAdminUpdate(t, server, stream, revision)
+	expectAdminRow(t, page, "MacBook", "控制端", "离线")
+}
+
+func TestAdminUpdateAfterServiceRestart(t *testing.T) {
+	oldService := httptest.NewServer(newSignalingHandler())
+	t.Cleanup(oldService.Close)
+	oldPage := readAdminPage(t, oldService)
+
+	newService := httptest.NewServer(newSignalingHandler())
+	t.Cleanup(newService.Close)
+	newRevision := readAdminRevision(t, openAdminUpdates(t, newService))
+	// A page and its initial SSE event share a revision unless the state changed.
+	if !strings.Contains(readAdminPage(t, newService), `data-revision="`+newRevision+`"`) {
+		t.Fatal("the page and the SSE stream of the same service disagree")
+	}
+	if strings.Contains(oldPage, `data-revision="`+newRevision+`"`) {
+		t.Fatal("a browser reconnecting to a restarted service would keep its old page")
+	}
+}

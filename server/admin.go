@@ -1,0 +1,89 @@
+package main
+
+import (
+	"crypto/rand"
+	"embed"
+	"fmt"
+	"html/template"
+	"log"
+	"net/http"
+	"time"
+)
+
+//go:embed admin.html
+var adminFiles embed.FS
+
+var adminTemplate = template.Must(template.ParseFS(adminFiles, "admin.html"))
+
+type adminPage struct {
+	Devices  []device
+	Sessions []adminSession
+	Revision string
+}
+
+type adminSession struct {
+	ControllerName string
+	HostName       string
+	ElapsedSeconds int64
+}
+
+func (s *signaling) serveAdmin(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	if err := adminTemplate.Execute(w, s.adminSnapshot()); err != nil {
+		log.Printf("render admin console: %v", err)
+	}
+}
+
+func (s *signaling) adminSnapshot() adminPage {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	page := adminPage{Devices: s.deviceList(), Revision: s.revision}
+	now := time.Now()
+	for _, host := range page.Devices {
+		if host.Role != roleHost || !host.Online {
+			continue
+		}
+		hostID := deviceID{role: host.Role, installationID: host.InstallationID}
+		for _, current := range s.devices[hostID].peer.sessions {
+			page.Sessions = append(page.Sessions, adminSession{
+				ControllerName: s.devices[current.controller.id].name,
+				HostName:       host.Name,
+				ElapsedSeconds: int64(now.Sub(current.startedAt) / time.Second),
+			})
+		}
+	}
+	return page
+}
+
+// notifyAdmin wakes waiting streams after a state change. The caller holds s.mu.
+func (s *signaling) notifyAdmin() {
+	s.revision = rand.Text()
+	close(s.changed)
+	s.changed = make(chan struct{})
+}
+
+func (s *signaling) serveAdminEvents(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-store")
+	response := http.NewResponseController(w)
+	for {
+		s.mu.Lock()
+		revision, changed := s.revision, s.changed
+		s.mu.Unlock()
+
+		if _, err := fmt.Fprintf(w, "data: %s\n\n", revision); err != nil {
+			return
+		}
+		if err := response.Flush(); err != nil {
+			return
+		}
+
+		select {
+		case <-r.Context().Done():
+			return
+		case <-changed:
+		}
+	}
+}
