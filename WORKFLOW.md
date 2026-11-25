@@ -77,30 +77,7 @@ Work only in the provided repository copy. Do not touch any other path.
 
 ## Project context: mac_desktop
 
-This repo is a remote desktop for controlling a Mac mini from a MacBook: a Swift macOS **host** app, a native Swift macOS **controller** app, and a Go service (signaling plus a read-only admin console). Tickets are written in Chinese.
-
-- Before planning, read `AGENTS.md`, `docs/ARCHITECTURE.md`, `GLOSSARY.md` and every ADR under `docs/adr/`. Use the glossary's terms (主机, 控制端, 设备, 管理台, 会话, 共享显示器) in code names, tests, commits and PRs. If your change contradicts an ADR, say so explicitly in the workpad and PR instead of silently overriding it.
-- Each ticket is a sub-issue of the parent spec `DKS-95`. Read the parent's description for the overall design, but never modify the parent issue.
-- Write the workpad comment, PR title and PR body in Chinese.
-- Tests drive the outermost seam of each component (see the parent spec's "Testing Decisions"): the `HostCore` and `ControllerCore` session engines with fake adapters, the Go service's WebSocket protocol boundary started in-process, and the shared JSON protocol fixtures read by both Swift and Go tests. Test external behavior, not private helpers.
-
-### Sandbox-safe build commands
-
-The Codex sandbox can only write inside this workspace. Keep every build cache inside it and make sure these paths are git-ignored:
-
-- Go: run with `GOCACHE="$PWD/.cache/go-build" GOMODCACHE="$PWD/.cache/go-mod"`.
-- Xcode: always pass `-derivedDataPath .build/DerivedData` to `xcodebuild`, and `-clonedSourcePackagesDirPath .build/SourcePackages` when resolving packages.
-- SwiftPM: use the default `.build` scratch directory inside the package; if the global SwiftPM cache is not writable, pass `--cache-path .cache/swiftpm`.
-
-If a build step still fails only because of the sandbox (for example, code signing cannot reach the keychain), record the exact command and error in the workpad, run the unsigned variant (`CODE_SIGNING_ALLOWED=NO`) to prove the code compiles, and list the signed build under the manual checks below. That is not a reason to stop early.
-
-### Manual checks (「人工验证」)
-
-Acceptance criteria marked 「（人工验证）」 need two physical Macs and macOS privacy permissions (screen recording, accessibility) that this unattended session cannot grant. Do not attempt them and do not treat them as blockers. Instead:
-
-- Copy them into the workpad under a `### Manual QA for reviewer` heading, unchecked.
-- Put the same list in the PR body under a `## 人工验证清单` heading, with concrete steps the reviewer can follow.
-- Never launch the host or controller apps in a way that triggers a macOS permission prompt.
+Before anything else, read `docs/agents/symphony.md` in this repository and follow it. It holds this project's context, the sandbox-safe build commands, and how to handle the manual-verification acceptance criteria. Its rules are part of this prompt; they live in that file only because this WORKFLOW.md must stay ASCII-only.
 
 Everything in the ticket's `## Validation` section is mandatory and must pass before `Human Review`.
 
@@ -247,7 +224,7 @@ Use this only when completion is blocked by missing required tools or missing au
     - You may make temporary local proof edits to validate assumptions (for example: tweak a local build input for `make`, or hardcode a UI account / response path) when this increases confidence.
     - Revert every temporary proof edit before commit/push.
     - Document these temporary proof steps and outcomes in the workpad `Validation`/`Notes` sections so reviewers can follow the evidence.
-    - If app-touching, run the app-specific automated checks (unit tests plus `xcodebuild` builds) and list the 「人工验证」 items as described in **Manual checks** above.
+    - If app-touching, run the app-specific automated checks (unit tests plus `xcodebuild` builds) and list the manual-verification items as described in `docs/agents/symphony.md`.
 6.  Re-check all acceptance criteria and close any gaps.
 7.  Before every `git push` attempt, run the required validation for your scope and confirm it passes; if it fails, address issues and rerun until green, then commit and push changes.
 8.  Attach PR URL to the issue (prefer attachment; use the workpad comment only if attachment is unavailable).
@@ -302,7 +279,7 @@ Use this only when completion is blocked by missing required tools or missing au
 - PR feedback sweep is complete and no actionable comments remain.
 - PR checks are green, branch is pushed, and PR is linked on the issue.
 - Required PR metadata is present (`symphony` label).
-- If app-touching, every 「人工验证」 item is listed in the workpad's `Manual QA for reviewer` section and in the PR body's `人工验证清单`.
+- If app-touching, every manual-verification item is listed in the workpad's `Manual QA for reviewer` section and in the PR body, as `docs/agents/symphony.md` describes.
 
 ## Guardrails
 
