@@ -1,0 +1,13 @@
+# Build caches kept inside the workspace (see WORKFLOW.md "Sandbox-safe build commands")
+.cache/
+.build/
+DerivedData/
+
+# Xcode user state
+xcuserdata/
+
+# macOS
+.DS_Store
+
+# Python bytecode from .codex/skills/land/land_watch.py
+__pycache__/
