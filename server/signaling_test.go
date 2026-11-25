@@ -2,8 +2,10 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -92,34 +94,47 @@ func TestSignalingSession(t *testing.T) {
 	expectDeviceList(t, controller, controllerDevice, hostDevice)
 
 	id := startSession(t, host, controller)
-	offer := sessionDescription{envelope: envelope{Type: typeOffer}, SessionID: id, SDP: "host offer\r\n"}
+	hostAuthorization := "host authorization"
+	controllerAuthorization := "controller authorization"
+	offer := sessionDescription{
+		envelope: envelope{Type: typeOffer, Authorization: &hostAuthorization}, SessionID: id, SDP: "host offer\r\n",
+	}
 	send(t, host, offer)
+	offer.Authorization = nil
 	expect(t, controller, offer)
 
-	answer := sessionDescription{envelope: envelope{Type: typeAnswer}, SessionID: id, SDP: "controller answer\r\n"}
+	answer := sessionDescription{
+		envelope: envelope{Type: typeAnswer, Authorization: &controllerAuthorization}, SessionID: id, SDP: "controller answer\r\n",
+	}
 	send(t, controller, answer)
+	answer.Authorization = nil
 	expect(t, host, answer)
 
 	index := 0
 	mid := "video"
 	fromHost := iceCandidate{
-		envelope:  envelope{Type: typeICECandidate},
+		envelope:  envelope{Type: typeICECandidate, Authorization: &hostAuthorization},
 		SessionID: id,
 		Candidate: candidate{Candidate: "host candidate", SDPMid: &mid, SDPMLineIndex: &index},
 	}
 	send(t, host, fromHost)
+	fromHost.Authorization = nil
 	expect(t, controller, fromHost)
 
 	fromController := iceCandidate{
-		envelope:  envelope{Type: typeICECandidate},
+		envelope:  envelope{Type: typeICECandidate, Authorization: &controllerAuthorization},
 		SessionID: id,
 		Candidate: candidate{Candidate: "controller candidate"},
 	}
 	send(t, controller, fromController)
+	fromController.Authorization = nil
 	expect(t, host, fromController)
 
-	ended := sessionEnded{envelope: envelope{Type: typeSessionEnded}, SessionID: id, Reason: reasonSharedDisplayChanged}
+	ended := sessionEnded{
+		envelope: envelope{Type: typeSessionEnded, Authorization: &hostAuthorization}, SessionID: id, Reason: reasonSharedDisplayChanged,
+	}
 	send(t, host, ended)
+	ended.Authorization = nil
 	expect(t, controller, ended)
 
 	newID := startSession(t, host, controller)
@@ -137,6 +152,57 @@ func TestSignalingSession(t *testing.T) {
 	expect(t, host, sessionEnded{
 		envelope: envelope{Type: typeSessionEnded}, SessionID: newID, Reason: reasonControllerDisconnected,
 	})
+}
+
+func TestSignalingRejectsDisallowedSessionEndReasons(t *testing.T) {
+	cases := []struct {
+		role   deviceRole
+		reason disconnectReason
+	}{
+		{roleController, reasonSharedDisplayChanged},
+		{roleController, reasonHostBusy},
+		{roleController, reasonHostDisconnected},
+		{roleController, reasonControllerDisconnected},
+		{roleController, reasonNetworkInterrupted},
+		{roleController, "unknownReason"},
+		{roleController, ""},
+		{roleHost, reasonHostBusy},
+		{roleHost, reasonHostDisconnected},
+		{roleHost, reasonControllerDisconnected},
+		{roleHost, reasonNetworkInterrupted},
+	}
+	for _, tc := range cases {
+		t.Run(string(tc.role)+"/"+string(tc.reason), func(t *testing.T) {
+			server := httptest.NewServer(newSignalingHandler())
+			t.Cleanup(server.Close)
+			host := dialPeer(t, server)
+			controller := dialPeer(t, server)
+			registerPeer(t, controller, typeRegisterController, "controller-1", "MacBook")
+			receive[deviceList](t, controller)
+			registerPeer(t, host, typeRegisterHost, "host-1", "Mac mini")
+			receive[deviceList](t, controller)
+			id := startSession(t, host, controller)
+
+			sender, other := controller, host
+			disconnected := reasonControllerDisconnected
+			if tc.role == roleHost {
+				sender, other = host, controller
+				disconnected = reasonHostDisconnected
+			}
+			send(t, sender, sessionEnded{
+				envelope: envelope{Type: typeSessionEnded}, SessionID: id, Reason: tc.reason,
+			})
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			_, _, err := sender.Read(ctx)
+			if status := websocket.CloseStatus(err); status != websocket.StatusPolicyViolation {
+				t.Fatalf("sender close status = %v with error %v, want policy violation", status, err)
+			}
+			expect(t, other, sessionEnded{
+				envelope: envelope{Type: typeSessionEnded}, SessionID: id, Reason: disconnected,
+			})
+		})
+	}
 }
 
 func TestBusyHostAndDeviceUpdates(t *testing.T) {
@@ -197,4 +263,67 @@ func TestBusyHostAndDeviceUpdates(t *testing.T) {
 	hostDevice.Online = true
 	expectDeviceList(t, first, firstDevice, secondDevice, hostDevice)
 	startSession(t, host, first)
+}
+
+func TestSignalingKeepsNewestOfflineDevices(t *testing.T) {
+	const offlineLimit = 64
+	server := httptest.NewServer(newSignalingHandler())
+	t.Cleanup(server.Close)
+	controller := dialPeer(t, server)
+	onlineController := device{Role: roleController, InstallationID: "controller-1", Name: "MacBook", Online: true}
+	registerPeer(t, controller, typeRegisterController, onlineController.InstallationID, onlineController.Name)
+	expectDeviceList(t, controller, onlineController)
+
+	host := dialPeer(t, server)
+	onlineHost := device{Role: roleHost, InstallationID: "online-host", Name: "Online Mac mini", Online: true}
+	registerPeer(t, host, typeRegisterHost, onlineHost.InstallationID, onlineHost.Name)
+	expectDeviceList(t, controller, onlineController, onlineHost)
+
+	hosts := make([]*websocket.Conn, offlineLimit+2)
+	devices := []device{onlineController}
+	for i := range hosts {
+		hosts[i] = dialPeer(t, server)
+		id := fmt.Sprintf("host-%02d", i)
+		registerPeer(t, hosts[i], typeRegisterHost, id, id)
+		devices = append(devices, device{Role: roleHost, InstallationID: id, Name: id, Online: true})
+		expectDeviceList(t, controller, append(devices, onlineHost)...)
+	}
+
+	// Disconnect in reverse registration order to distinguish the two orders.
+	for i := len(hosts) - 1; i >= 0; i-- {
+		if err := hosts[i].Close(websocket.StatusNormalClosure, ""); err != nil {
+			t.Fatal(err)
+		}
+		devices[i+1].Online = false
+		if len(hosts)-i > offlineLimit {
+			devices = devices[:len(devices)-1]
+		}
+		expectDeviceList(t, controller, append(devices, onlineHost)...)
+	}
+
+	// Reconnect the oldest remaining offline device and fill the freed slot.
+	oldestIndex := len(devices) - 1
+	reconnected := dialPeer(t, server)
+	returning := devices[oldestIndex]
+	registerPeer(t, reconnected, typeRegisterHost, returning.InstallationID, returning.Name)
+	devices[oldestIndex].Online = true
+	expectDeviceList(t, controller, append(devices, onlineHost)...)
+
+	newHost := dialPeer(t, server)
+	newDevice := device{Role: roleHost, InstallationID: "new-host", Name: "New Mac mini", Online: true}
+	registerPeer(t, newHost, typeRegisterHost, newDevice.InstallationID, newDevice.Name)
+	expectDeviceList(t, controller, append(devices, newDevice, onlineHost)...)
+	if err := newHost.Close(websocket.StatusNormalClosure, ""); err != nil {
+		t.Fatal(err)
+	}
+	newDevice.Online = false
+	expectDeviceList(t, controller, append(devices, newDevice, onlineHost)...)
+
+	// Its next disconnect makes it newest, so evict the next-oldest device.
+	if err := reconnected.Close(websocket.StatusNormalClosure, ""); err != nil {
+		t.Fatal(err)
+	}
+	devices[oldestIndex].Online = false
+	devices = slices.Delete(devices, oldestIndex-1, oldestIndex)
+	expectDeviceList(t, controller, append(devices, newDevice, onlineHost)...)
 }
