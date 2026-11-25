@@ -8,3 +8,8 @@ Changes made for mac_desktop:
 - `land/SKILL.md`: merges with `--delete-branch`, because this repo does not auto-delete head branches. Documents that the repo has no CI yet.
 - `land/land_watch.py`: when no CI checks appear within 120 seconds, treats the PR as green and relies on local validation, instead of exiting with code 3.
 - `commit`, `pull`, `linear`: unchanged.
+
+The `tdd` (with `tests.md`, `mocking.md`) and `code-review` skills are copied from [mattpocock/skills](https://github.com/mattpocock/skills) at commit `6f7f7831a625f040a8e06a0e7954826b87ce775a`, licensed under MIT. Changes made for unattended Symphony runs:
+
+- `tdd/SKILL.md`: seams are taken from the parent spec `DKS-95` and the ticket instead of being confirmed with a human; a genuinely new seam is proposed in the workpad and PR.
+- `code-review/SKILL.md`: the fixed point defaults to `origin/main`; the spec source is the Linear ticket plus `DKS-95`; a missing spec skips the Spec axis instead of asking a human; if sub-agents are unavailable, the two axes run as two isolated passes.

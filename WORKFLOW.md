@@ -77,7 +77,7 @@ Work only in the provided repository copy. Do not touch any other path.
 
 ## Project context: mac_desktop
 
-Before anything else, read `docs/agents/symphony.md` in this repository and follow it. It holds this project's context, the sandbox-safe build commands, and how to handle the manual-verification acceptance criteria. Its rules are part of this prompt; they live in that file only because this WORKFLOW.md must stay ASCII-only.
+Before anything else, read `docs/agents/symphony.md` in this repository and follow it. It holds this project's context, the eight implementation quality gates every ticket must clear, the sandbox-safe build commands, and how to handle the manual-verification acceptance criteria. Its rules are part of this prompt; they live in that file only because this WORKFLOW.md must stay ASCII-only.
 
 Everything in the ticket's `## Validation` section is mandatory and must pass before `Human Review`.
 
@@ -218,7 +218,7 @@ Use this only when completion is blocked by missing required tools or missing au
     - Update the workpad immediately after each meaningful milestone (for example: reproduction complete, code change landed, validation run, review feedback addressed).
     - Never leave completed work unchecked in the plan.
     - For tickets that started as `Todo` with an attached PR, run the full PR feedback sweep protocol immediately after kickoff and before new feature work.
-5.  Run validation/tests required for the scope.
+5.  Run validation/tests required for the scope, clearing the implementation quality gates in `docs/agents/symphony.md`. Gates 1-3 (seams and blast radius, red-green slices, root-cause fixes) govern the implementation in step 4; gates 4-8 (the single verification command, two-axis self-review, break-it pass, cleanup, evidence in the PR) happen here, in order.
     - Mandatory gate: execute all ticket-provided `Validation`/`Test Plan`/ `Testing` requirements when present; treat unmet items as incomplete work.
     - Prefer a targeted proof that directly demonstrates the behavior you changed.
     - You may make temporary local proof edits to validate assumptions (for example: tweak a local build input for `make`, or hardcode a UI account / response path) when this increases confidence.
@@ -276,6 +276,7 @@ Use this only when completion is blocked by missing required tools or missing au
 - Step 1/2 checklist is fully complete and accurately reflected in the single workpad comment.
 - Acceptance criteria and required ticket-provided validation items are complete.
 - Validation/tests are green for the latest commit.
+- All eight quality gates in `docs/agents/symphony.md` are recorded in the workpad, and the PR body carries their evidence. An inconclusive gate is reported as inconclusive, never as passed.
 - PR feedback sweep is complete and no actionable comments remain.
 - PR checks are green, branch is pushed, and PR is linked on the issue.
 - Required PR metadata is present (`symphony` label).
