@@ -1,0 +1,5 @@
+{
+  "type": "sessionEnded",
+  "sessionId": "session-1",
+  "reason": "sharedDisplayChanged"
+}

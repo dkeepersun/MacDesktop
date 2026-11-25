@@ -1,0 +1,17 @@
+{
+  "type": "deviceList",
+  "devices": [
+    {
+      "role": "host",
+      "name": "Mac mini",
+      "installationId": "host-1",
+      "online": true
+    },
+    {
+      "role": "controller",
+      "name": "MacBook",
+      "installationId": "controller-1",
+      "online": false
+    }
+  ]
+}
