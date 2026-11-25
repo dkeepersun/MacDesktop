@@ -1,0 +1,6 @@
+{
+  "type": "registerController",
+  "name": "MacBook",
+  "installationId": "controller-1",
+  "authorization": "reserved-for-phase-3"
+}

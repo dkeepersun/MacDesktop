@@ -1,0 +1,5 @@
+{
+  "type": "offer",
+  "sessionId": "session-1",
+  "sdp": "v=0\r\na=sendonly\r\n"
+}

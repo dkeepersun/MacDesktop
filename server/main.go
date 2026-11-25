@@ -1,0 +1,25 @@
+package main
+
+import (
+	"flag"
+	"log"
+	"net"
+	"net/http"
+	"time"
+)
+
+func main() {
+	address := flag.String("listen", ":8080", "HTTP listen address")
+	flag.Parse()
+
+	listener, err := net.Listen("tcp", *address)
+	if err != nil {
+		log.Fatal(err)
+	}
+	server := &http.Server{
+		Handler:           newSignalingHandler(),
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+	log.Printf("signaling listening on %s", listener.Addr())
+	log.Fatal(server.Serve(listener))
+}

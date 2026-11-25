@@ -1,0 +1,156 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+)
+
+type messageType string
+
+const (
+	typeRegisterHost       messageType = "registerHost"
+	typeRegisterController messageType = "registerController"
+	typeDeviceList         messageType = "deviceList"
+	typeSessionRequest     messageType = "sessionRequest"
+	typeSessionStarted     messageType = "sessionStarted"
+	typeSessionRejected    messageType = "sessionRejected"
+	typeOffer              messageType = "offer"
+	typeAnswer             messageType = "answer"
+	typeICECandidate       messageType = "iceCandidate"
+	typeSessionEnded       messageType = "sessionEnded"
+)
+
+type disconnectReason string
+
+const (
+	reasonPeerEnded              disconnectReason = "peerEnded"
+	reasonHostDisconnected       disconnectReason = "hostDisconnected"
+	reasonControllerDisconnected disconnectReason = "controllerDisconnected"
+	reasonNetworkInterrupted     disconnectReason = "networkInterrupted"
+	reasonSharedDisplayChanged   disconnectReason = "sharedDisplayChanged"
+	reasonHostBusy               disconnectReason = "hostBusy"
+)
+
+func (reason *disconnectReason) UnmarshalJSON(data []byte) error {
+	var value string
+	if err := json.Unmarshal(data, &value); err != nil {
+		return err
+	}
+	switch candidate := disconnectReason(value); candidate {
+	case reasonPeerEnded, reasonHostDisconnected, reasonControllerDisconnected,
+		reasonNetworkInterrupted, reasonSharedDisplayChanged, reasonHostBusy:
+		*reason = candidate
+		return nil
+	default:
+		return fmt.Errorf("unknown disconnect reason %q", value)
+	}
+}
+
+type deviceRole string
+
+const (
+	roleHost       deviceRole = "host"
+	roleController deviceRole = "controller"
+)
+
+type envelope struct {
+	Type          messageType `json:"type"`
+	Authorization *string     `json:"authorization,omitempty"`
+}
+
+type registration struct {
+	envelope
+	Name           string `json:"name"`
+	InstallationID string `json:"installationId"`
+}
+
+type device struct {
+	Role           deviceRole `json:"role"`
+	Name           string     `json:"name"`
+	InstallationID string     `json:"installationId"`
+	Online         bool       `json:"online"`
+}
+
+type deviceList struct {
+	envelope
+	Devices []device `json:"devices"`
+}
+
+type sessionRequest struct {
+	envelope
+	HostInstallationID string `json:"hostInstallationId"`
+}
+
+type iceServer struct {
+	URLs       []string `json:"urls"`
+	Username   *string  `json:"username,omitempty"`
+	Credential *string  `json:"credential,omitempty"`
+}
+
+type sessionStarted struct {
+	envelope
+	SessionID  string      `json:"sessionId"`
+	ICEServers []iceServer `json:"iceServers"`
+}
+
+type sessionRejected struct {
+	envelope
+	Reason disconnectReason `json:"reason"`
+}
+
+type sessionDescription struct {
+	envelope
+	SessionID string `json:"sessionId"`
+	SDP       string `json:"sdp"`
+}
+
+type candidate struct {
+	Candidate     string  `json:"candidate"`
+	SDPMid        *string `json:"sdpMid,omitempty"`
+	SDPMLineIndex *int    `json:"sdpMLineIndex,omitempty"`
+}
+
+type iceCandidate struct {
+	envelope
+	SessionID string    `json:"sessionId"`
+	Candidate candidate `json:"candidate"`
+}
+
+type sessionEnded struct {
+	envelope
+	SessionID string           `json:"sessionId"`
+	Reason    disconnectReason `json:"reason"`
+}
+
+func decodeMessage(data []byte) (any, error) {
+	var header envelope
+	if err := json.Unmarshal(data, &header); err != nil {
+		return nil, err
+	}
+
+	var message any
+	switch header.Type {
+	case typeRegisterHost, typeRegisterController:
+		message = new(registration)
+	case typeDeviceList:
+		message = new(deviceList)
+	case typeSessionRequest:
+		message = new(sessionRequest)
+	case typeSessionStarted:
+		message = new(sessionStarted)
+	case typeSessionRejected:
+		message = new(sessionRejected)
+	case typeOffer, typeAnswer:
+		message = new(sessionDescription)
+	case typeICECandidate:
+		message = new(iceCandidate)
+	case typeSessionEnded:
+		message = new(sessionEnded)
+	default:
+		return nil, fmt.Errorf("unknown message type %q", header.Type)
+	}
+	if err := json.Unmarshal(data, message); err != nil {
+		return nil, err
+	}
+	return message, nil
+}

@@ -1,0 +1,9 @@
+{
+  "type": "iceCandidate",
+  "sessionId": "session-1",
+  "candidate": {
+    "candidate": "candidate:1 1 UDP 2122260223 192.0.2.1 55000 typ host",
+    "sdpMid": "video",
+    "sdpMLineIndex": 0
+  }
+}
