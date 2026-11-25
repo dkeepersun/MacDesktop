@@ -32,9 +32,11 @@ Adapted from Matt Pocock's `implement` / `tdd` / `code-review` skills and the re
 5. **Two-axis self-review.** Follow `.codex/skills/code-review/SKILL.md` against `origin/main`: a **Standards** pass and a **Spec** pass (the Linear ticket plus `DKS-95`), each in a fresh context if your harness allows it, otherwise as two separate passes after re-reading only the diff. Record every finding with its disposition: fixed (commit), or not fixed with a reason.
 6. **Try to break it.** Spend one pass attacking your own change: boundary inputs, disconnects, concurrency, malformed protocol messages. Keep only findings you reproduced with a real run or test; turn each into a test and fix it, or note why it is out of scope. Unreproduced suspicions go under Notes, not into code.
 7. **Clean up before handoff.** Remove debug output, commented-out code, dead code and comments that restate the code.
-8. **Evidence in the PR.** The PR body must contain: the verification output summary from gate 4, the self-review findings and dispositions from gates 5 and 6, the blast-radius note from gate 1, and the 人工验证清单 (see below). If any gate is inconclusive, say so plainly in the PR and the workpad; do not move to `Human Review` claiming it passed.
+8. **Evidence in the PR.** The PR body must contain: the verification output summary from gate 4, the self-review findings and dispositions from gates 5 and 6, the blast-radius note from gate 1, and the 人工验证清单 (see below). If any gate is inconclusive, say so plainly in the PR and the workpad; do not move to `AI Review` claiming it passed.
 
 Never merge a PR yourself unless the ticket is in `Merging`, which only a human sets.
+
+**Hand off to the human visibly.** Whenever you move an issue to `Human Review` (a blocker brief), assign it to the human owner (Linear user `dk`) and mention `@dk` in the workpad's blocker brief, so it reaches the human's Linear notifications. When you file a follow-up issue in `Backlog`, mention `@dk` in its description so the human can triage it.
 
 **Never report checks yourself.** Do not create or update GitHub commit statuses or check runs (no `gh api .../statuses/...`, no `.../check-runs`), and do not add CI steps that fake or skip work. The only checks on a PR come from the `Verification` GitHub Actions workflow running `scripts/verify.sh`. If that check is failing, pending or missing, say so in the workpad and the PR; do not paper over it.
 
@@ -46,4 +48,6 @@ Acceptance criteria marked 「（人工验证）」 need two physical Macs and m
 - Put the same list in the PR body under a `## 人工验证清单` heading, with concrete steps the reviewer can follow.
 - Never launch the host or controller apps in a way that triggers a macOS permission prompt.
 
-Everything in the ticket's `## Validation` section is mandatory and must pass before `Human Review`.
+Manual checks do not block merging. After approving a PR, the AI reviewer appends its 人工验证清单 to the phase acceptance ticket (DKS-109 for phase 1), and the human runs them all on two Macs at the end of the phase. Any problem found there becomes a new ticket.
+
+Everything in the ticket's `## Validation` section is mandatory and must pass before `AI Review`.

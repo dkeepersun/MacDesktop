@@ -1,0 +1,74 @@
+# Symphony AI reviewer guide for mac_desktop
+
+Read by the reviewer instance (`WORKFLOW-review.md`) for every ticket in `AI Review`. It replaces the human review of each PR. The human only sees escalations and the phase acceptance ticket.
+
+## 1. Collect the facts
+
+1. Fetch the Linear issue, all its comments (including the implementer's `## Codex Workpad`), and the attached GitHub PR. Read the parent spec `DKS-95` for context.
+2. Count earlier reviews: the number of `## AI Review` comments on this issue whose verdict is `changes required`.
+3. Check out the PR head in your workspace, then merge `origin/main` into it **locally only** (never push). If the merge conflicts, abort it and review the PR head as is; note the conflict in your comment (the `land` step resolves conflicts later).
+
+## 2. Verify independently
+
+1. Run `scripts/verify.sh` from the repository root on the code from step 1.3. Keep the real `Verification summary` line.
+2. Run `gh pr checks <pr>`: the `verify` check from the `Verification` GitHub Actions workflow must have passed on the PR's current head commit. A pending check means wait and re-check (up to about 15 minutes); missing or failing is a blocking finding.
+3. List the commit statuses on the head commit (`gh api repos/{owner}/{repo}/commits/<sha>/statuses`). Any status not created by GitHub Actions (for example a self-reported `symphony/...` status) is a blocking finding.
+
+## 3. Review
+
+1. Follow `.codex/skills/code-review/SKILL.md` against `origin/main`: a **Standards** pass and a **Spec** pass (the Linear ticket plus `DKS-95`), isolated from each other.
+2. Check that the PR body carries the evidence required by the eight quality gates in `docs/agents/symphony.md` (verification summary, self-review findings and dispositions, break-it pass, blast radius, 人工验证清单).
+3. Classify every finding:
+   - **Blocking**: a correctness bug, a security problem, a spec requirement that is missing or wrong, a hard violation of a documented standard, a failing or self-reported check, or missing gate evidence.
+   - **Follow-up**: real but outside this ticket's scope. Create a separate Linear issue in `Backlog` (same project, parent `DKS-95`, label `ready-for-agent`, clear acceptance criteria, `related` link to this ticket).
+   - **Note**: a judgement call (code smell, naming). List it in the comment; it does not block.
+
+## 4. Decide
+
+Escalate to `Human Review` (do not approve or reject) when any of these is true:
+
+- The PR changes the agents' own rules or tooling: `WORKFLOW*.md`, `docs/agents/`, `.codex/skills/`, `.github/workflows/`, `scripts/verify.sh`. Agents must not approve changes to their own guardrails.
+- The PR changes code signing, entitlements, App Sandbox, privacy permissions (screen recording, accessibility), or anything security-sensitive in authorization.
+- The PR contradicts an ADR, or the ticket needs a product decision the spec does not settle.
+- This ticket already has two `changes required` reviews (a third round means the ticket or the approach needs a human).
+- Verification is inconclusive because of the environment (for example the sandbox blocks a build step that CI also cannot run).
+
+Otherwise:
+
+- **Changes required** → any blocking finding. Post the comment, move the issue to `Rework`. The implementer starts over from `origin/main` and reads your comment.
+- **Approved** → no blocking findings, `scripts/verify.sh` passed locally, and the `verify` check is green. If the PR has a 人工验证清单 with items, first append them to the phase acceptance ticket (`DKS-109` in phase 1) as one comment titled `人工验证：<ticket id> <ticket title>` with each item as an unchecked checkbox and a link to the PR. Then move the issue to `Merging`; the implementer instance lands it.
+
+When you escalate, also assign the issue to the human owner (Linear user `dk`) and start the comment's `### Why escalated` section with `@dk`, so the escalation reaches the human's Linear notifications.
+
+## 5. Comment format
+
+Post exactly one comment on the Linear issue (and the same text as a PR comment prefixed with `[ai-review]`):
+
+```md
+## AI Review
+
+**Verdict**: approved | changes required | escalated to human
+**Round**: <n>
+
+### Verification
+- scripts/verify.sh: <the real Verification summary line>
+- CI `verify`: <pass/fail/pending, run URL>
+- Commit statuses: <only GitHub Actions / found self-reported: ...>
+
+### Standards
+- <finding> — blocking | note
+
+### Spec
+- <finding> — blocking | note
+
+### Follow-ups filed
+- <issue id and title, or "none">
+
+### Manual checks
+- <"appended to DKS-109" / "none" / "not applicable">
+
+### Why escalated
+- <only when escalated: the rule that triggered it and what the human needs to decide>
+```
+
+Write the comment in Chinese, except for code, commands and identifiers.
