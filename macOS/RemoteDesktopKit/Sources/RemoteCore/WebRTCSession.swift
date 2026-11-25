@@ -1,0 +1,159 @@
+import CoreVideo
+import Foundation
+@preconcurrency import WebRTC
+
+@MainActor public final class WebRTCSessionFactory {
+    private let factory = RTCPeerConnectionFactory(
+        encoderFactory: RTCVideoEncoderFactoryH264(),
+        decoderFactory: RTCVideoDecoderFactoryH264()
+    )
+    private let video: WebRTCVideo?
+
+    public init(video: WebRTCVideo? = nil) {
+        self.video = video
+    }
+
+    public func makePeer(iceServers: [ICEServer], codec: VideoCodec) throws -> any SessionPeer {
+        switch codec {
+        case .h264:
+            try WebRTCPeer(factory: factory, iceServers: iceServers, video: video)
+        }
+    }
+}
+
+private enum WebRTCError: Error {
+    case peerCreationFailed
+    case trackCreationFailed
+    case channelCreationFailed
+    case invalidCandidate
+}
+
+@MainActor private final class WebRTCPeer: NSObject, SessionPeer, RTCPeerConnectionDelegate {
+    let localCandidates: AsyncStream<ICECandidate>
+    private let candidateOutput: AsyncStream<ICECandidate>.Continuation
+    private let factory: RTCPeerConnectionFactory
+    private let connection: RTCPeerConnection
+    private let video: WebRTCVideo?
+    private var inputChannel: RTCDataChannel?
+    private var closed = false
+
+    init(factory: RTCPeerConnectionFactory, iceServers: [ICEServer], video: WebRTCVideo?) throws {
+        let configuration = RTCConfiguration()
+        configuration.sdpSemantics = .unifiedPlan
+        configuration.iceServers = iceServers.map {
+            RTCIceServer(urlStrings: $0.urls, username: $0.username, credential: $0.credential)
+        }
+
+        let constraints = RTCMediaConstraints(mandatoryConstraints: nil, optionalConstraints: nil)
+        guard let connection = factory.peerConnection(with: configuration, constraints: constraints, delegate: nil)
+        else { throw WebRTCError.peerCreationFailed }
+
+        self.connection = connection
+        self.factory = factory
+        self.video = video
+        (localCandidates, candidateOutput) = AsyncStream.makeStream()
+        super.init()
+        connection.delegate = self
+    }
+
+    func addScreenTrack() throws -> any ScreenVideoSink {
+        let source = factory.videoSource(forScreenCast: true)
+        let track = factory.videoTrack(with: source, trackId: "shared-display")
+        guard let sender = connection.add(track, streamIds: ["shared-display"])
+        else { throw WebRTCError.trackCreationFailed }
+
+        let parameters = sender.parameters
+        parameters.degradationPreference = NSNumber(value: RTCDegradationPreference.maintainResolution.rawValue)
+        sender.parameters = parameters
+        return WebRTCScreenTrack(source: source)
+    }
+
+    func createDataChannel(label: String) throws {
+        let configuration = RTCDataChannelConfiguration()
+        configuration.isOrdered = true
+        guard let channel = connection.dataChannel(forLabel: label, configuration: configuration)
+        else { throw WebRTCError.channelCreationFailed }
+        inputChannel = channel
+    }
+
+    func makeOffer() async throws -> String {
+        let constraints = RTCMediaConstraints(mandatoryConstraints: nil, optionalConstraints: nil)
+        let offer = try await connection.offer(for: constraints)
+        try await connection.setLocalDescription(offer)
+        return offer.sdp
+    }
+
+    func makeAnswer() async throws -> String {
+        let constraints = RTCMediaConstraints(mandatoryConstraints: nil, optionalConstraints: nil)
+        let answer = try await connection.answer(for: constraints)
+        try await connection.setLocalDescription(answer)
+        return answer.sdp
+    }
+
+    func setRemoteDescription(_ sdp: String, type: SessionDescriptionType) async throws {
+        try await connection.setRemoteDescription(RTCSessionDescription(type: type == .offer ? .offer : .answer, sdp: sdp))
+        if let video {
+            let track = connection.receivers.lazy.compactMap { $0.track as? RTCVideoTrack }.first
+            video.setTrack(track)
+        }
+    }
+
+    func addRemoteCandidate(_ candidate: ICECandidate) async throws {
+        guard let index = Int32(exactly: candidate.sdpMLineIndex ?? -1) else {
+            throw WebRTCError.invalidCandidate
+        }
+        let rtcCandidate = RTCIceCandidate(sdp: candidate.candidate, sdpMLineIndex: index, sdpMid: candidate.sdpMid)
+        try await connection.add(rtcCandidate)
+    }
+
+    func close() {
+        closed = true
+        video?.setTrack(nil)
+        candidateOutput.finish()
+        inputChannel?.close()
+        inputChannel = nil
+        connection.close()
+    }
+
+    nonisolated func peerConnection(_ connection: RTCPeerConnection, didGenerate candidate: RTCIceCandidate) {
+        candidateOutput.yield(ICECandidate(
+            candidate: candidate.sdp, sdpMid: candidate.sdpMid, sdpMLineIndex: Int(candidate.sdpMLineIndex)
+        ))
+    }
+
+    nonisolated func peerConnection(_ connection: RTCPeerConnection, didOpen dataChannel: RTCDataChannel) {
+        guard dataChannel.label == "input" else { return }
+        // WebRTC delivers this object on its signaling thread. Retain it on the main actor for the session.
+        nonisolated(unsafe) let channel = dataChannel
+        Task { @MainActor in
+            guard !closed else { return }
+            inputChannel = channel
+        }
+    }
+
+    nonisolated func peerConnection(_ connection: RTCPeerConnection, didChange state: RTCSignalingState) {}
+    nonisolated func peerConnection(_ connection: RTCPeerConnection, didAdd stream: RTCMediaStream) {}
+    nonisolated func peerConnection(_ connection: RTCPeerConnection, didRemove stream: RTCMediaStream) {}
+    nonisolated func peerConnectionShouldNegotiate(_ connection: RTCPeerConnection) {}
+    nonisolated func peerConnection(_ connection: RTCPeerConnection, didChange state: RTCIceConnectionState) {}
+    nonisolated func peerConnection(_ connection: RTCPeerConnection, didChange state: RTCIceGatheringState) {}
+    nonisolated func peerConnection(_ connection: RTCPeerConnection, didRemove candidates: [RTCIceCandidate]) {}
+}
+
+// The source and capturer stay immutable and receive frames on a single capture queue.
+private final class WebRTCScreenTrack: ScreenVideoSink, @unchecked Sendable {
+    private let source: RTCVideoSource
+    private let capturer: RTCVideoCapturer
+
+    init(source: RTCVideoSource) {
+        self.source = source
+        capturer = RTCVideoCapturer(delegate: source)
+    }
+
+    func capture(_ buffer: CVPixelBuffer, timestampNanoseconds: Int64) {
+        let frame = RTCVideoFrame(
+            buffer: RTCCVPixelBuffer(pixelBuffer: buffer), rotation: ._0, timeStampNs: timestampNanoseconds
+        )
+        source.capturer(capturer, didCapture: frame)
+    }
+}

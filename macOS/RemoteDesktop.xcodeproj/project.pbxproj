@@ -141,6 +141,7 @@
 			buildSettings = {
 				INFOPLIST_KEY_CFBundleDisplayName = "主机";
 				INFOPLIST_KEY_LSUIElement = YES;
+				INFOPLIST_FILE = Host/Info.plist;
 				PRODUCT_BUNDLE_IDENTIFIER = com.dkeepersun.macdesktop.host;
 			};
 			name = Debug;
@@ -150,6 +151,7 @@
 			buildSettings = {
 				INFOPLIST_KEY_CFBundleDisplayName = "主机";
 				INFOPLIST_KEY_LSUIElement = YES;
+				INFOPLIST_FILE = Host/Info.plist;
 				PRODUCT_BUNDLE_IDENTIFIER = com.dkeepersun.macdesktop.host;
 			};
 			name = Release;
@@ -174,9 +176,13 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ALWAYS_SEARCH_USER_PATHS = NO;
+				CODE_SIGN_IDENTITY = "Apple Development";
+				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = Z55NXGS5PM;
 				ENABLE_APP_SANDBOX = NO;
 				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = LocalNetworking.plist;
 				MACOSX_DEPLOYMENT_TARGET = 15.0;
 				MARKETING_VERSION = 0.1.0;
 				ONLY_ACTIVE_ARCH = YES;
@@ -192,9 +198,13 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ALWAYS_SEARCH_USER_PATHS = NO;
+				CODE_SIGN_IDENTITY = "Apple Development";
+				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = Z55NXGS5PM;
 				ENABLE_APP_SANDBOX = NO;
 				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = LocalNetworking.plist;
 				MACOSX_DEPLOYMENT_TARGET = 15.0;
 				MARKETING_VERSION = 0.1.0;
 				PRODUCT_NAME = "$(TARGET_NAME)";
