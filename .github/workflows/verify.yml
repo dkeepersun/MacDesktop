@@ -8,6 +8,12 @@ on:
 permissions:
   contents: read
 
+# macOS minutes are expensive: a newer push to the same PR cancels the older run.
+# Pushes to main are never cancelled, so every main commit keeps its own result.
+concurrency:
+  group: verify-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   verify:
     runs-on: xcode-27

@@ -26,11 +26,9 @@ description:
 ## Steps
 
 1. Identify current branch and confirm remote state.
-2. Run local validation before pushing: every command in the ticket's
-   `## Validation` section, using the sandbox-safe build flags from
-   `WORKFLOW.md` (Go caches and `xcodebuild -derivedDataPath` inside the
-   workspace). At minimum: `go test ./...` for the Go service, `swift test`
-   for the Swift Package, and `xcodebuild build` for both app schemes.
+2. Run local validation before pushing: `scripts/verify.sh` from the
+   repository root (Go tests, Swift Package tests, both unsigned app builds),
+   plus anything extra the ticket's `## Validation` section asks for.
 3. Push branch to `origin` with upstream tracking if needed, using whatever
    remote URL is already configured.
 4. If push is not clean/rejected:
@@ -68,8 +66,8 @@ description:
 # Identify branch
 branch=$(git branch --show-current)
 
-# Minimal validation gate: run every command in the ticket's `## Validation`
-# section (see WORKFLOW.md for sandbox-safe cache and DerivedData paths).
+# Minimal validation gate: the single verification entry point.
+scripts/verify.sh
 
 # Initial push: respect the current origin remote.
 git push -u origin HEAD

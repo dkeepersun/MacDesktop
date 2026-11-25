@@ -15,11 +15,9 @@ This repo is a remote desktop for controlling a Mac mini from a MacBook: a Swift
 
 ## Sandbox-safe build commands
 
-The Codex sandbox can only write inside the workspace. Keep every build cache inside it; these paths are already in `.gitignore`:
+Run `scripts/verify.sh` from the repository root. It runs the Go tests, the Swift Package tests and both unsigned app builds in order, keeps every cache under the git-ignored `.cache/` and `.build/`, and adds the extra flags the Codex sandbox needs by itself when `CODEX_SANDBOX=seatbelt`. Do not hand-roll `go test`, `swift test` or `xcodebuild` invocations with your own cache paths or sandbox flags; if the script cannot do something a ticket needs, change the script in that ticket's PR so CI and the reviewer run the same thing.
 
-- Go: run with `GOCACHE="$PWD/.cache/go-build" GOMODCACHE="$PWD/.cache/go-mod"`.
-- Xcode: always pass `-derivedDataPath .build/DerivedData` to `xcodebuild`, and `-clonedSourcePackagesDirPath .build/SourcePackages` when resolving packages.
-- SwiftPM: use the default `.build` scratch directory inside the package; if the global SwiftPM cache is not writable, pass `--cache-path .cache/swiftpm`.
+To iterate faster on one component you may run its single command (for example `go test ./...` inside `server/` with `GOCACHE="$PWD/../.cache/go-build" GOMODCACHE="$PWD/../.cache/go-mod"`), but the evidence for gate 4 must come from a full `scripts/verify.sh` run.
 
 If a build step still fails only because of the sandbox (for example, code signing cannot reach the keychain), record the exact command and error in the workpad, run the unsigned variant (`CODE_SIGNING_ALLOWED=NO`) to prove the code compiles, and list the signed build under the manual checks below. That is not a reason to stop early.
 
@@ -30,13 +28,15 @@ Adapted from Matt Pocock's `implement` / `tdd` / `code-review` skills and the re
 1. **Plan the seams and blast radius (before any code).** In the workpad, list (a) the seams this ticket tests, taken from the ticket and the parent spec's "Testing Decisions" (they are pre-agreed; do not invent new seams or ask a human), and (b) the blast radius: which modules, protocol fixtures and other tickets' code the change can affect.
 2. **Red → green, one slice at a time.** Follow `.codex/skills/tdd/SKILL.md`: one failing test at a seam, then only enough code to pass it, then the next slice. No abstraction, parameter or hook the ticket does not ask for. Prefer deleting over adding.
 3. **Fix root causes.** When something fails, find why before changing code. For a bug, first write a test that fails because of it.
-4. **One verification command.** If `scripts/verify.sh` exists, run it; it is the single source of truth that CI and the reviewer also run. Until it exists, run every command in the ticket's `## Validation` section. Paste the real tail of the output (pass/fail counts) into the workpad; never summarize a run you did not do.
+4. **One verification command.** Run `scripts/verify.sh`; it is the single source of truth that CI and the reviewer also run. Also run anything extra the ticket's `## Validation` section asks for. Paste the real tail of the output, including its `Verification summary` line, into the workpad; never summarize a run you did not do.
 5. **Two-axis self-review.** Follow `.codex/skills/code-review/SKILL.md` against `origin/main`: a **Standards** pass and a **Spec** pass (the Linear ticket plus `DKS-95`), each in a fresh context if your harness allows it, otherwise as two separate passes after re-reading only the diff. Record every finding with its disposition: fixed (commit), or not fixed with a reason.
 6. **Try to break it.** Spend one pass attacking your own change: boundary inputs, disconnects, concurrency, malformed protocol messages. Keep only findings you reproduced with a real run or test; turn each into a test and fix it, or note why it is out of scope. Unreproduced suspicions go under Notes, not into code.
 7. **Clean up before handoff.** Remove debug output, commented-out code, dead code and comments that restate the code.
 8. **Evidence in the PR.** The PR body must contain: the verification output summary from gate 4, the self-review findings and dispositions from gates 5 and 6, the blast-radius note from gate 1, and the 人工验证清单 (see below). If any gate is inconclusive, say so plainly in the PR and the workpad; do not move to `Human Review` claiming it passed.
 
 Never merge a PR yourself unless the ticket is in `Merging`, which only a human sets.
+
+**Never report checks yourself.** Do not create or update GitHub commit statuses or check runs (no `gh api .../statuses/...`, no `.../check-runs`), and do not add CI steps that fake or skip work. The only checks on a PR come from the `Verification` GitHub Actions workflow running `scripts/verify.sh`. If that check is failing, pending or missing, say so in the workpad and the PR; do not paper over it.
 
 ## Manual checks (人工验证)
 

@@ -4,9 +4,9 @@ The `commit`, `push`, `pull`, `land` and `linear` skills are copied from [openai
 
 Changes made for mac_desktop:
 
-- `push/SKILL.md`: validation runs the ticket's `## Validation` commands (Go, SwiftPM, `xcodebuild`) instead of `make -C elixir all`. The PR body follows a fixed Chinese structure (关联工单 / 改动 / 验证 / 人工验证清单) instead of Symphony's PR template and `mix pr_body.check`.
-- `land/SKILL.md`: merges with `--delete-branch`, because this repo does not auto-delete head branches. Documents that the repo has no CI yet.
-- `land/land_watch.py`: when no CI checks appear within 120 seconds, treats the PR as green and relies on local validation, instead of exiting with code 3.
+- `push/SKILL.md`: validation runs `scripts/verify.sh` (Go, SwiftPM, `xcodebuild`) instead of `make -C elixir all`. The PR body follows a fixed Chinese structure (关联工单 / 改动 / 验证 / 人工验证清单) instead of Symphony's PR template and `mix pr_body.check`.
+- `land/SKILL.md`: merges with `--delete-branch`, because this repo does not auto-delete head branches. Requires the `verify` check from the `Verification` workflow and forbids agents from creating commit statuses or check runs themselves.
+- `land/land_watch.py`: unchanged in behaviour from upstream except for the message printed when no checks appear (it still exits with code 3). An earlier local change that treated "no checks" as green was reverted once CI existed.
 - `commit`, `pull`, `linear`: unchanged.
 
 The `tdd` (with `tests.md`, `mocking.md`) and `code-review` skills are copied from [mattpocock/skills](https://github.com/mattpocock/skills) at commit `6f7f7831a625f040a8e06a0e7954826b87ce775a`, licensed under MIT. Changes made for unattended Symphony runs:

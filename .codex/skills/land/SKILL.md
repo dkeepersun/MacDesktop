@@ -17,9 +17,11 @@ description:
   unless blocked.
 - Delete the head branch on merge (`gh pr merge --delete-branch`); this repo
   does not auto-delete head branches.
-- This repo has no CI checks yet. When no checks appear, the watcher treats
-  the PR as green, so the local `## Validation` run from the ticket is the
-  gate: rerun it on the merged result before merging.
+- The `verify` check from the `Verification` GitHub Actions workflow (running
+  `scripts/verify.sh`) must be green on the latest head before merging. Also
+  rerun `scripts/verify.sh` locally on the merged result. Never create commit
+  statuses or check runs yourself; missing checks are a CI problem to report,
+  not something to work around.
 
 ## Preconditions
 

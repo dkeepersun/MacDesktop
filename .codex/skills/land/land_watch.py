@@ -552,14 +552,11 @@ async def wait_for_checks(head_sha: str, checks_done: asyncio.Event) -> None:
         if not check_runs:
             empty_seconds += POLL_SECONDS
             if empty_seconds >= CHECKS_APPEAR_TIMEOUT_SECONDS:
-                # mac_desktop has no CI yet: no checks means rely on the
-                # ticket's local Validation run instead of failing.
                 print(
-                    "No checks detected after 120s; no CI configured, "
-                    "relying on local validation",
+                    "No checks detected after 120s; the Verification workflow "
+                    "should run on every PR, check CI configuration",
                 )
-                checks_done.set()
-                return
+                raise SystemExit(3)
             await asyncio.sleep(POLL_SECONDS)
             continue
         empty_seconds = 0
