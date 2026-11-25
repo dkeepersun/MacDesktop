@@ -11,3 +11,7 @@ xcuserdata/
 
 # Python bytecode from .codex/skills/land/land_watch.py
 __pycache__/
+
+# Symphony runtime output (logs and Erlang crash dumps)
+log/
+erl_crash.dump
