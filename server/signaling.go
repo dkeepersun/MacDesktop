@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -12,6 +13,8 @@ import (
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
 )
+
+const maxOfflineDevices = 64
 
 type deviceID struct {
 	role           deviceRole
@@ -45,10 +48,11 @@ func (s *session) other(p *peer) *peer {
 }
 
 type signaling struct {
-	mu       sync.Mutex
-	devices  map[deviceID]*registeredDevice
-	revision string
-	changed  chan struct{}
+	mu             sync.Mutex
+	devices        map[deviceID]*registeredDevice
+	offlineDevices []deviceID // oldest disconnect first
+	revision       string
+	changed        chan struct{}
 }
 
 func newSignalingHandler() http.Handler {
@@ -136,14 +140,18 @@ func (s *signaling) handle(p *peer, message any) bool {
 			(message.Type == typeAnswer && p.id.role != roleController) {
 			return false
 		}
+		message.Authorization = nil
 		p.relay(message.SessionID, message)
 	case *iceCandidate:
+		message.Authorization = nil
 		p.relay(message.SessionID, message)
 	case *sessionEnded:
-		if message.Reason == "" {
+		if message.Reason != reasonPeerEnded &&
+			(p.id.role != roleHost || message.Reason != reasonSharedDisplayChanged) {
 			return false
 		}
 		if current := p.sessions[message.SessionID]; current != nil {
+			message.Authorization = nil
 			current.end(p, *message)
 			s.notifyAdmin()
 		}
@@ -162,8 +170,13 @@ func (s *signaling) register(p *peer, message *registration) bool {
 		role = roleController
 	}
 	id := deviceID{role: role, installationID: message.InstallationID}
-	if previous := s.devices[id]; previous != nil && previous.peer != nil {
-		return false
+	if previous := s.devices[id]; previous != nil {
+		if previous.peer != nil {
+			return false
+		}
+		s.offlineDevices = slices.DeleteFunc(s.offlineDevices, func(offlineID deviceID) bool {
+			return offlineID == id
+		})
 	}
 	p.id = id
 	s.devices[id] = &registeredDevice{name: message.Name, peer: p}
@@ -220,6 +233,11 @@ func (s *signaling) disconnect(p *peer) {
 		return
 	}
 	s.devices[p.id].peer = nil
+	s.offlineDevices = append(s.offlineDevices, p.id)
+	if len(s.offlineDevices) > maxOfflineDevices {
+		delete(s.devices, s.offlineDevices[0])
+		s.offlineDevices = slices.Delete(s.offlineDevices, 0, 1)
+	}
 	reason := reasonHostDisconnected
 	if p.id.role == roleController {
 		reason = reasonControllerDisconnected
