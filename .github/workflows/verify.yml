@@ -1,0 +1,55 @@
+name: Verification
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: xcode-27
+    env:
+      # Match the toolchains used in local development on the Mac mini.
+      GO_VERSION: '1.27.4'
+      XCODE_VERSION: '27.2'
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
+
+      - name: Select Xcode
+        run: |
+          export DEVELOPER_DIR="/Applications/Xcode_${XCODE_VERSION}.app/Contents/Developer"
+          xcodebuild -version
+          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
+
+      - name: Cache Go modules
+        uses: actions/cache@v6
+        with:
+          path: .cache/go-mod
+          key: go-mod-${{ runner.os }}-${{ runner.arch }}-${{ env.GO_VERSION }}-${{ hashFiles('server/go.mod', 'server/go.sum') }}
+
+      - name: Cache SwiftPM dependencies
+        uses: actions/cache@v6
+        with:
+          path: |
+            .cache/swiftpm/manifests
+            .cache/swiftpm/repositories
+            .cache/xcode-home/Library/Caches/org.swift.swiftpm/manifests
+            .cache/xcode-packages
+            macOS/RemoteDesktopKit/.build/artifacts
+            .build/SourcePackages/repositories
+            .build/SourcePackages/artifacts
+          key: swiftpm-${{ runner.os }}-${{ runner.arch }}-${{ env.XCODE_VERSION }}-${{ hashFiles('macOS/**/Package.swift', 'macOS/**/Package.resolved', 'macOS/**/*.pbxproj') }}
+
+      - name: Verify
+        run: scripts/verify.sh

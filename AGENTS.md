@@ -1,5 +1,7 @@
 # AGENTS.md
 
+Run `scripts/verify.sh` from the repository root as the single verification entry point.
+
 ## Agent skills
 
 ### Issue tracker
