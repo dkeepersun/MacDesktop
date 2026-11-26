@@ -5,19 +5,28 @@ repo_root="$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 started_at=$SECONDS
 exit_status=0
 summary="Verification summary"
+verify_remaining_steps=no
+
+if [[ $# -gt 1 || (${1:-} != "" && ${1:-} != --signed) ]]; then
+    printf 'Usage: %s [--signed]\n' "$0" >&2
+    exit 2
+fi
 
 run_step() {
     local name="$1"
     local result="SKIP"
     shift
-    if (( exit_status == 0 )); then
+    if (( exit_status == 0 )) || [[ "$verify_remaining_steps" == yes ]]; then
         printf '\n==> %s\n' "$name"
         if "$@"; then
             result="PASS"
         else
-            exit_status=$?
+            local failure=$?
+            if (( exit_status == 0 )); then
+                exit_status=$failure
+            fi
             result="FAIL"
-            printf 'Failed: %s (exit %s)\n' "$name" "$exit_status" >&2
+            printf 'Failed: %s (exit %s)\n' "$name" "$failure" >&2
         fi
     fi
     summary+=" | $name=$result"
@@ -39,7 +48,7 @@ test_swift() (
     fi
 
     cd "$repo_root/macOS/RemoteDesktopKit" &&
-        swift test "${args[@]}"
+        SWIFTPM_MODULECACHE_OVERRIDE="$repo_root/.cache/swiftpm-module-cache" swift test "${args[@]}"
 )
 
 build_app() (
@@ -50,20 +59,31 @@ build_app() (
           -clonedSourcePackagesDirPath "$repo_root/.build/SourcePackages"
           -packageCachePath "$repo_root/.cache/xcode-packages")
     if [[ "${CODEX_SANDBOX:-}" == seatbelt ]]; then
-        args+=(-IDEPackageSupportDisableManifestSandbox=1)
+        # The outer sandbox also rejects the Swift compiler plugin sandbox.
+        args+=(-IDEPackageSupportDisableManifestSandbox=1
+              'OTHER_SWIFT_FLAGS=$(inherited) -disable-sandbox')
     fi
 
     # Xcode's manifest loader uses the Core Foundation home directory for its cache.
     xcode_home="$repo_root/.cache/xcode-home"
     mkdir -p "$xcode_home" &&
         cd "$repo_root/macOS" &&
-        CFFIXED_USER_HOME="$xcode_home" xcodebuild "${args[@]}" CODE_SIGNING_ALLOWED=NO build
+        CFFIXED_USER_HOME="$xcode_home" SWIFTPM_MODULECACHE_OVERRIDE="$repo_root/.cache/xcode-swiftpm-module-cache" \
+        xcodebuild "${args[@]}" "CODE_SIGNING_ALLOWED=$2" build
 )
 
 run_step "Go tests" test_go
 run_step "Swift Package tests" test_swift
-run_step "Host build" build_app Host
-run_step "Controller build" build_app Controller
+run_step "Host build" build_app Host NO
+run_step "Controller build" build_app Controller NO
+
+if [[ "${1:-}" == --signed ]]; then
+    if (( exit_status == 0 )); then
+        verify_remaining_steps=yes
+    fi
+    run_step "Host signed build" build_app Host YES
+    run_step "Controller signed build" build_app Controller YES
+fi
 
 printf '%s | total=%ss\n' "$summary" "$((SECONDS - started_at))"
 exit "$exit_status"

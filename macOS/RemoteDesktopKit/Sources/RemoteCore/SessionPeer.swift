@@ -1,0 +1,83 @@
+import CoreVideo
+
+package let inputChannelLabel = "input"
+
+public enum VideoCodec: Sendable {
+    case h264
+}
+
+public enum SessionDescriptionType: Sendable {
+    case offer
+    case answer
+}
+
+public protocol SharedDisplayVideoSink: AnyObject, Sendable {
+    func capture(_ buffer: CVPixelBuffer, timestampNanoseconds: Int64)
+}
+
+@MainActor public protocol SessionPeer: AnyObject {
+    var localCandidates: AsyncStream<ICECandidate> { get }
+    func addSharedDisplayTrack() throws -> any SharedDisplayVideoSink
+    func createDataChannel(label: String) throws
+    func makeOffer() async throws -> String
+    func setRemoteDescription(_ sdp: String, type: SessionDescriptionType) async throws
+    func makeAnswer() async throws -> String
+    func addRemoteCandidate(_ candidate: ICECandidate) async throws
+    func close()
+}
+
+public typealias MakeSessionPeer = @MainActor ([ICEServer], VideoCodec) throws -> any SessionPeer
+public typealias SendSignalingMessage = @MainActor (SignalingMessage) async throws -> Void
+
+@MainActor package final class SignalingSession {
+    package let id: String
+    package let peer: any SessionPeer
+    private var pendingCandidates: [ICECandidate]? = []
+    private var candidateSender: Task<Void, Error>?
+
+    package init(id: String, peer: any SessionPeer) {
+        self.id = id
+        self.peer = peer
+    }
+
+    package func announce(_ sdp: String, type: SessionDescriptionType, send: @escaping SendSignalingMessage) async throws {
+        let payload: SignalingMessage.Payload = switch type {
+        case .offer: .offer(sessionID: id, sdp: sdp)
+        case .answer: .answer(sessionID: id, sdp: sdp)
+        }
+        try await send(SignalingMessage(payload))
+
+        // The peer buffers local candidates while its SDP is in flight.
+        candidateSender = Task { [id, candidates = peer.localCandidates] in
+            for await candidate in candidates {
+                try Task.checkCancellation()
+                try await send(SignalingMessage(.iceCandidate(sessionID: id, candidate: candidate)))
+            }
+        }
+    }
+
+    @discardableResult
+    package func setRemoteDescription(_ sdp: String, type: SessionDescriptionType) async throws -> Bool {
+        guard pendingCandidates != nil else { return false }
+        try await peer.setRemoteDescription(sdp, type: type)
+        let candidates = pendingCandidates ?? []
+        pendingCandidates = nil
+        for candidate in candidates {
+            try await peer.addRemoteCandidate(candidate)
+        }
+        return true
+    }
+
+    package func addRemoteCandidate(_ candidate: ICECandidate) async throws {
+        if pendingCandidates != nil {
+            pendingCandidates?.append(candidate)
+        } else {
+            try await peer.addRemoteCandidate(candidate)
+        }
+    }
+
+    package func close() {
+        candidateSender?.cancel()
+        peer.close()
+    }
+}
