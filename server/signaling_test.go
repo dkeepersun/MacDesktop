@@ -11,8 +11,11 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"reflect"
 	"regexp"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -179,6 +182,17 @@ func TestSignalingSession(t *testing.T) {
 	send(t, controller, answer)
 	answer.Authorization = nil
 	expect(t, host, answer)
+
+	extendedAnswer, err := os.ReadFile("../protocol/signaling/with-extensions/answer.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	send(t, controller, json.RawMessage(withSessionID(t, extendedAnswer, id)))
+	expect(t, host, map[string]any{
+		"type":      string(typeAnswer),
+		"sessionId": id,
+		"sdp":       "v=0\r\na=x-extension:{\"candidate\":\"ice\"}\\path\r\n",
+	})
 
 	index := 0
 	mid := "video"
@@ -381,7 +395,6 @@ func TestSignalingRejectsMissingOrNullNegotiationFields(t *testing.T) {
 		{name: "offer/miscased SDP", kind: typeOffer, fields: `,"SDP":"offer"`},
 		{name: "answer/miscased SDP after null", kind: typeAnswer, fields: `,"sdp":null,"SDP":"answer"`},
 		{name: "offer/wrong SDP type", kind: typeOffer, fields: `,"sdp":42`},
-		{name: "answer/duplicate SDP ending in null", kind: typeAnswer, fields: `,"sdp":"answer","sdp":null`},
 		{name: "ICE/missing candidate object", kind: typeICECandidate},
 		{name: "ICE/null candidate object", kind: typeICECandidate, fields: `,"candidate":null`},
 		{name: "ICE/missing candidate string", kind: typeICECandidate, fields: `,"candidate":{}`},
@@ -393,41 +406,151 @@ func TestSignalingRejectsMissingOrNullNegotiationFields(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			server := httptest.NewServer(newSignalingHandler(""))
-			t.Cleanup(server.Close)
-			host := dialPeer(t, server)
-			controller := dialPeer(t, server)
-			registerPeer(t, controller, typeRegisterController, "controller-1", "MacBook")
-			receive[deviceList](t, controller)
-			registerPeer(t, host, typeRegisterHost, "host-1", "Mac mini")
-			receive[deviceList](t, controller)
-			id := startSession(t, host, controller)
-
-			sender, other := host, controller
-			disconnected := reasonHostDisconnected
-			if tc.kind == typeAnswer {
-				sender, other = controller, host
-				disconnected = reasonControllerDisconnected
-			}
-			message := json.RawMessage(fmt.Sprintf(`{"type":%q,"sessionId":%q%s}`, tc.kind, id, tc.fields))
-			send(t, sender, message)
-
-			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-			defer cancel()
-			closeResult := make(chan error, 1)
-			go func() {
-				_, _, err := sender.Read(ctx)
-				closeResult <- err
-			}()
-			// Complete the close handshake while checking the next message for an unexpected relay.
-			expect(t, other, sessionEnded{
-				envelope: envelope{Type: typeSessionEnded}, SessionID: id, Reason: disconnected,
-			})
-			if err := <-closeResult; websocket.CloseStatus(err) != websocket.StatusPolicyViolation {
-				t.Fatalf("sender close status = %v with error %v, want policy violation", websocket.CloseStatus(err), err)
-			}
+			message := fmt.Appendf(nil, `{"type":%q,"sessionId":"session-1"%s}`, tc.kind, tc.fields)
+			assertInvalidNegotiationMessage(t, tc.kind, message)
 		})
 	}
+}
+
+func TestSignalingRejectsDuplicateKeys(t *testing.T) {
+	assertInvalidSignalingFixtures(t, "../protocol/signaling/duplicate-keys/*.json", "")
+}
+
+func TestSignalingRejectsInvalidJSON(t *testing.T) {
+	assertInvalidSignalingFixtures(t, "../protocol/signaling/invalid-json/answer-*.json", typeAnswer)
+}
+
+const maxJSONDepth = 10_000
+
+func startSignalingTestSession(t *testing.T) (*websocket.Conn, *websocket.Conn, string) {
+	t.Helper()
+	server := httptest.NewServer(newSignalingHandler(""))
+	t.Cleanup(server.Close)
+	host, controller := dialPeer(t, server), dialPeer(t, server)
+	registerPeer(t, controller, typeRegisterController, "controller-1", "MacBook")
+	receive[deviceList](t, controller)
+	registerPeer(t, host, typeRegisterHost, "host-1", "Mac mini")
+	receive[deviceList](t, controller)
+	return host, controller, startSession(t, host, controller)
+}
+
+func TestSignalingEnforcesJSONNestingLimit(t *testing.T) {
+	host, controller, id := startSignalingTestSession(t)
+
+	answer := func(depth int) []byte {
+		// The envelope and the innermost object each count toward JSON depth.
+		arrays := depth - 2
+		return fmt.Appendf(nil, `{"type":"answer","sessionId":%q,"sdp":"v=0","extension":%s{"nested":true}%s}`,
+			id, strings.Repeat("[", arrays), strings.Repeat("]", arrays))
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if err := controller.Write(ctx, websocket.MessageText, answer(maxJSONDepth)); err != nil {
+		t.Fatal(err)
+	}
+	expect(t, host, sessionDescription{envelope: envelope{Type: typeAnswer}, SessionID: id, SDP: "v=0"})
+
+	expectInvalidSignalingClose(t, controller, host, id, reasonControllerDisconnected, answer(maxJSONDepth+1))
+}
+
+func TestSignalingBoundsExtraAllocationsForOverDepthObjects(t *testing.T) {
+	// The arrays and objects cross the depth limit at the same byte offset.
+	// Padding keeps transport costs comparable while only objects have keys.
+	const objectOpen = `{"next":`
+	arrayOpen := "[" + strings.Repeat(" ", len(objectOpen)-1)
+
+	allocatedOnRejection := func(open, close string) uint64 {
+		host, controller, id := startSignalingTestSession(t)
+		answer := fmt.Appendf(nil, `{"type":"answer","sessionId":%q,"sdp":"v=0","extension":%snull%s}`,
+			id, strings.Repeat(open, maxJSONDepth), strings.Repeat(close, maxJSONDepth))
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		expectInvalidSignalingClose(t, controller, host, id, reasonControllerDisconnected, answer)
+		runtime.ReadMemStats(&after)
+		return after.TotalAlloc - before.TotalAlloc
+	}
+	withArrays := allocatedOnRejection(arrayOpen, "]")
+	withObjects := allocatedOnRejection(objectOpen, "}")
+	// Allow for standard-library scanner overhead and process-wide allocation noise.
+	const allocationSlack = 1 << 20
+	if withObjects > withArrays+allocationSlack {
+		t.Fatalf("nested objects allocated %d extra bytes before rejection, want at most %d", withObjects-withArrays, allocationSlack)
+	}
+}
+
+func assertInvalidSignalingFixtures(t *testing.T, pattern string, defaultKind messageType) {
+	t.Helper()
+	fixtures, err := filepath.Glob(pattern)
+	if err != nil || len(fixtures) == 0 {
+		t.Fatalf("signaling fixtures matching %q: %v (%d files)", pattern, err, len(fixtures))
+	}
+	for _, fixture := range fixtures {
+		t.Run(filepath.Base(fixture), func(t *testing.T) {
+			message, err := os.ReadFile(fixture)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fixtureKind := defaultKind
+			// Duplicate-key fixtures still have a decodable message type.
+			if fixtureKind == "" {
+				var header envelope
+				if err := json.Unmarshal(message, &header); err != nil {
+					t.Fatal(err)
+				}
+				fixtureKind = header.Type
+			}
+			assertInvalidNegotiationMessage(t, fixtureKind, message)
+		})
+	}
+}
+
+func assertInvalidNegotiationMessage(t *testing.T, kind messageType, message []byte) {
+	t.Helper()
+	host, controller, id := startSignalingTestSession(t)
+
+	offer := sessionDescription{envelope: envelope{Type: typeOffer}, SessionID: id, SDP: "v=0\r\n"}
+	send(t, host, offer)
+	expect(t, controller, offer)
+
+	sender, other := host, controller
+	disconnected := reasonHostDisconnected
+	if kind == typeAnswer {
+		sender, other = controller, host
+		disconnected = reasonControllerDisconnected
+	}
+	expectInvalidSignalingClose(t, sender, other, id, disconnected, withSessionID(t, message, id))
+}
+
+func expectInvalidSignalingClose(t *testing.T, sender, other *websocket.Conn, id string, disconnected disconnectReason, message []byte) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if err := sender.Write(ctx, websocket.MessageText, message); err != nil {
+		t.Fatal(err)
+	}
+	closeResult := make(chan error, 1)
+	go func() {
+		_, _, err := sender.Read(ctx)
+		closeResult <- err
+	}()
+	// Complete the close handshake while checking the next message for an unexpected relay.
+	expect(t, other, sessionEnded{
+		envelope: envelope{Type: typeSessionEnded}, SessionID: id, Reason: disconnected,
+	})
+	if err := <-closeResult; websocket.CloseStatus(err) != websocket.StatusPolicyViolation {
+		t.Fatalf("sender close status = %v with error %v, want policy violation", websocket.CloseStatus(err), err)
+	}
+}
+
+func withSessionID(t *testing.T, message []byte, id string) []byte {
+	t.Helper()
+	placeholder := []byte(`"session-1"`)
+	if bytes.Count(message, placeholder) != 1 {
+		t.Fatal("expected exactly one session ID placeholder")
+	}
+	// Preserve the rest of the raw JSON, including duplicate keys.
+	return bytes.Replace(message, placeholder, []byte(strconv.Quote(id)), 1)
 }
 
 func TestSignalingRejectsDisallowedSessionEndReasons(t *testing.T) {

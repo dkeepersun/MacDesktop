@@ -32,7 +32,7 @@ private func canonicalJSON(_ data: Data) throws -> Data {
 
 @Test(arguments: [
     "mouseMove", "mouseDown", "mouseUp", "keyDown", "keyDown-repeat", "keyDown-macOSAuxiliary",
-    "keyUp", "keyUp-macOSVirtual", "releaseAll", "inputEcho",
+    "keyUp", "keyUp-macOSVirtual", "releaseAll", "inputEcho", "inputNotExecuted",
     "scroll-trackpad", "scroll-momentum", "scroll-wheel",
 ])
 func sharedInputFixtureRoundTrips(kind: String) throws {
@@ -42,11 +42,24 @@ func sharedInputFixtureRoundTrips(kind: String) throws {
     #expect(try canonicalJSON(JSONEncoder().encode(message)) == canonicalJSON(data))
 }
 
+@Test(arguments: [("inputEcho", 4, InputMessage.Action.echo), ("inputNotExecuted", 5, .notExecuted)])
+func sharedInputResultIsRecognizedByTheInputChannel(kind: String, eventID: UInt64, action: InputMessage.Action) throws {
+    let data = try Data(contentsOf: fixtureRoot.appending(path: "input/\(kind).json"))
+    var receiver = InputChannelReceiver()
+    guard case .input(let message)? = receiver.receive(data) else {
+        Issue.record("Expected an input result for \(kind)")
+        return
+    }
+    #expect(message == InputMessage(eventID, action))
+}
+
 @Test(arguments: [
     #"{"type":"mouseMove","eventID":1,"x":0,"y":1.01}"#,
     #"{"type":"mouseDown","eventID":2,"button":"middle","clickCount":1,"x":0,"y":0}"#,
     #"{"type":"mouseUp","eventID":3,"button":"left","clickCount":0,"x":0,"y":0}"#,
     #"{"type":"inputEcho","eventID":-1}"#,
+    #"{"type":"inputNotExecuted","eventID":-1}"#,
+    #"{"type":"inputNotExecuted"}"#,
     #"{"type":"scroll","eventID":1,"deltaX":0}"#,
     #"{"type":"scroll","eventID":1,"deltaX":0,"deltaY":1,"momentumPhase":-1}"#,
     #"{"type":"scroll","eventID":1,"deltaX":0,"deltaY":1,"x":0.5}"#,

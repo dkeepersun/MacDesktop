@@ -390,8 +390,15 @@ public enum ControllerMouseEvent {
                         startKeyboardTap()
                     case .closed:
                         clearInput()
-                    case .message(let message) where inputChannelState == .open && message.action == .echo:
-                        inputEchoes.receive(message.eventID, at: now())
+                    case .message(let message) where inputChannelState == .open:
+                        switch message.action {
+                        case .echo:
+                            inputEchoes.receive(message.eventID, at: now())
+                        case .notExecuted:
+                            inputEchoes.discardUnexecuted(message.eventID)
+                        default:
+                            break
+                        }
                     default:
                         break
                     }

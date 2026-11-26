@@ -16,12 +16,16 @@ struct InputEchoTracker {
         let rtt: Duration
     }
 
+    private enum SynchronousResult {
+        case echo(ContinuousClock.Instant)
+        case notExecuted
+    }
+
     private static let window = Duration.seconds(InputEchoRTT.windowSeconds)
     private static let pendingLifetime = Duration.seconds(10)
-    private var sending: (input: PendingSend, echoedAt: ContinuousClock.Instant?)?
-    private var pending = Array<PendingSend?>(repeating: nil, count: 1_024)
-    private var pendingHead = 0
-    private var pendingCount = 0
+    private static let pendingLimit = 1_024
+    private var sending: (input: PendingSend, result: SynchronousResult?)?
+    private var pending: ArraySlice<PendingSend> = []
     private var samples: ArraySlice<Sample> = []
 
     mutating func beginSend(_ id: UInt64, at now: ContinuousClock.Instant) {
@@ -33,11 +37,23 @@ struct InputEchoTracker {
         guard let sending else { return }
         self.sending = nil
         guard accepted else { return }
-        if pendingCount == pending.count { removeOldestPending() }
-        pending[(pendingHead + pendingCount) % pending.count] = sending.input
-        pendingCount += 1
-        if let echoedAt = sending.echoedAt {
+        if case .notExecuted = sending.result { return }
+        if pending.count == Self.pendingLimit { pending.removeFirst() }
+        if pending.startIndex >= Self.pendingLimit { pending = Array(pending)[...] }
+        pending.append(sending.input)
+        if case .echo(let echoedAt) = sending.result {
             receive(sending.input.id, at: echoedAt)
+        }
+    }
+
+    mutating func discardUnexecuted(_ id: UInt64) {
+        if sending?.input.id == id {
+            if sending?.result == nil { sending?.result = .notExecuted }
+            return
+        }
+        // A failure can arrive while an earlier release is still being retried.
+        if let index = pending.lastIndex(where: { $0.id == id }) {
+            pending.remove(at: index)
         }
     }
 
@@ -45,19 +61,14 @@ struct InputEchoTracker {
         discardExpiredSends(at: now)
         if sending?.input.id == id {
             // Apply synchronous echoes only after the adapter accepts the send.
-            if sending?.echoedAt == nil { sending?.echoedAt = now }
+            if sending?.result == nil { sending?.result = .echo(now) }
             return
         }
-        // An echo for an unsent ID must not retire pending input.
-        guard pendingCount > 0,
-              let newest = pending[(pendingHead + pendingCount - 1) % pending.count],
-              id <= newest.id else { return }
-        // The ordered channel only echoes executed input. A later ID retires any gaps.
-        while let oldest = pending[pendingHead], oldest.id < id {
-            removeOldestPending()
-        }
-        guard let sent = pending[pendingHead], sent.id == id else { return }
-        removeOldestPending()
+        guard let newest = pending.last, id <= newest.id,
+              let index = pending.firstIndex(where: { $0.id >= id }), pending[index].id == id else { return }
+        let sent = pending[index]
+        // A successful echo retains the legacy behavior of retiring skipped IDs.
+        pending.removeFirst(index - pending.startIndex + 1)
         let rtt = sent.sentAt.duration(to: now)
         guard rtt >= .zero else { return }
         while let oldest = samples.first, oldest.receivedAt.duration(to: now) > Self.window {
@@ -69,15 +80,9 @@ struct InputEchoTracker {
     }
 
     private mutating func discardExpiredSends(at now: ContinuousClock.Instant) {
-        while let oldest = pending[pendingHead], oldest.sentAt.duration(to: now) > Self.pendingLifetime {
-            removeOldestPending()
+        while let oldest = pending.first, oldest.sentAt.duration(to: now) > Self.pendingLifetime {
+            pending.removeFirst()
         }
-    }
-
-    private mutating func removeOldestPending() {
-        pending[pendingHead] = nil
-        pendingHead = (pendingHead + 1) % pending.count
-        pendingCount -= 1
     }
 
     func summary(at now: ContinuousClock.Instant) -> InputEchoRTT? {
