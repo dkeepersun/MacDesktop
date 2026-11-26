@@ -558,6 +558,31 @@ import Testing
 }
 
 @Test(.timeLimit(.minutes(1)), arguments: [false, true])
+@MainActor func focusLossCancelsQueuedKeysWithoutLosingTheirDragPosition(queuesMouseUp: Bool) async throws {
+    let keyboard = FakeKeyboardTap()
+    let fixture = try await ControllerFixture(keyboard: keyboard)
+    defer { fixture.connection.finish() }
+    try await fixture.startFocusedSession()
+
+    let picture = CGRect(x: 0, y: 0, width: 1, height: 1)
+    let start = CGPoint(x: 0.25, y: 0.25)
+    let end = CGPoint(x: 0.75, y: 0.75)
+    fixture.controller.mouse(.down(.left, 1), at: start, in: picture)
+    fixture.peer.acceptInput = false
+    fixture.controller.mouse(.move, at: end, in: picture)
+    #expect(keyboard.key("Escape"))
+    var expected: [InputMessage.Action] = [.down(.left, 1, start), .move(end)]
+    if queuesMouseUp {
+        fixture.controller.mouse(.up(.left, 1), at: end, in: picture)
+        expected.append(.up(.left, 1, end))
+    }
+    fixture.peer.acceptInput = true
+    fixture.controller.setSessionWindowFocused(false)
+
+    #expect(fixture.peer.inputSent.map(\.action) == expected + [.releaseAll])
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: [false, true])
 @MainActor func focusLossPreservesQueuedMouseTransitions(capturesKeyboard: Bool) async throws {
     let keyboard = FakeKeyboardTap()
     let fixture = try await ControllerFixture(keyboard: keyboard)

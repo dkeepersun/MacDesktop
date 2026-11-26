@@ -137,19 +137,19 @@ public enum ControllerMouseEvent {
 
     private func keepMouseInputForRelease() {
         var skippedModifiers: Set<PhysicalKey> = []
-        var heldButtons = sentButtons
-        var queuedButtons = sentButtons
-        var move: InputMessage.Action?
+        var originalButtons = sentButtons
+        var retainedButtons = sentButtons
+        var retainedMove: CGPoint?
         var retained: ArraySlice<InputMessage.Action> = []
         for action in orderedInput {
-            if case .move = action {
-                // A position depends on the buttons and modifiers held when it was recorded.
-                move = skippedModifiers.isEmpty && heldButtons == queuedButtons ? action : nil
-                continue
-            }
-            defer { move = nil }
             switch action {
-            case .keyDown(_, true), .move, .echo:
+            case .move(let point):
+                // A position depends on the buttons and modifiers held when it was recorded.
+                if skippedModifiers.isEmpty, originalButtons == retainedButtons {
+                    retainedMove = point
+                }
+                continue
+            case .keyDown(_, true), .echo:
                 continue
             case .keyDown, .keyUp:
                 if let modifier = action.changedModifier {
@@ -157,20 +157,25 @@ public enum ControllerMouseEvent {
                 }
                 continue
             case let .down(button, _, _):
-                queuedButtons.insert(button)
-                guard skippedModifiers.isEmpty, heldButtons.insert(button).inserted else { continue }
+                originalButtons.insert(button)
+                guard skippedModifiers.isEmpty, retainedButtons.insert(button).inserted else { continue }
             case let .up(button, _, _):
-                queuedButtons.remove(button)
-                guard heldButtons.remove(button) != nil else { continue }
+                originalButtons.remove(button)
+                guard retainedButtons.remove(button) != nil else { continue }
             case .releaseAll:
                 skippedModifiers.removeAll()
-                heldButtons.removeAll()
-                queuedButtons.removeAll()
+                originalButtons.removeAll()
+                retainedButtons.removeAll()
             }
-            if let move { retained.append(move) }
+            if let point = retainedMove {
+                retained.append(.move(point))
+                retainedMove = nil
+            }
             retained.append(action)
         }
-        if !skippedModifiers.isEmpty || heldButtons != queuedButtons { pendingMove = nil }
+        if pendingMove == nil || !skippedModifiers.isEmpty || originalButtons != retainedButtons {
+            pendingMove = retainedMove
+        }
         orderedInput = retained
     }
 
