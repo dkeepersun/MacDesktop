@@ -30,7 +30,7 @@ private func canonicalJSON(_ data: Data) throws -> Data {
     return try JSONSerialization.data(withJSONObject: value, options: .sortedKeys)
 }
 
-@Test(arguments: ["mouseMove", "mouseDown", "mouseUp", "releaseAll", "inputEcho"])
+@Test(arguments: ["mouseMove", "mouseDown", "mouseUp", "keyDown", "keyDown-repeat", "keyUp", "releaseAll", "inputEcho"])
 func sharedInputFixtureRoundTrips(kind: String) throws {
     let file = fixtureRoot.appending(path: "input/\(kind).json")
     let data = try Data(contentsOf: file)
@@ -43,6 +43,9 @@ func sharedInputFixtureRoundTrips(kind: String) throws {
     #"{"type":"mouseDown","eventID":2,"button":"middle","clickCount":1,"x":0,"y":0}"#,
     #"{"type":"mouseUp","eventID":3,"button":"left","clickCount":0,"x":0,"y":0}"#,
     #"{"type":"inputEcho","eventID":-1}"#,
+    #"{"type":"keyDown","eventID":1}"#,
+    #"{"type":"keyUp","eventID":1,"code":""}"#,
+    #"{"type":"keyDown","eventID":1,"code":"KeyA","repeat":"yes"}"#,
 ])
 func rejectsMalformedInput(json: String) {
     #expect(throws: DecodingError.self) {

@@ -120,10 +120,15 @@ private enum WebRTCError: Error {
     }
 
     nonisolated func dataChannelDidChangeState(_ channel: RTCDataChannel) {
-        guard channel.readyState == .closed else { return }
+        let event: InputChannelEvent
+        switch channel.readyState {
+        case .open: event = .opened
+        case .closed: event = .closed
+        default: return
+        }
         DispatchQueue.main.async { [weak self] in
             guard let self, !closed, inputChannel === channel else { return }
-            onInput?(.closed)
+            onInput?(event)
         }
     }
 
@@ -179,7 +184,7 @@ private enum WebRTCError: Error {
         DispatchQueue.main.async { [weak self] in
             guard let self, !closed, inputChannel == nil else { return }
             inputChannel = dataChannel
-            if dataChannel.readyState == .closed { onInput?(.closed) }
+            dataChannelDidChangeState(dataChannel)
         }
         dataChannel.delegate = self
     }

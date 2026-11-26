@@ -25,8 +25,83 @@ public enum ControllerMouseEvent {
     private var pendingMove: CGPoint?
     private var orderedInput: ArraySlice<InputMessage.Action> = []
     private var inputRetry: Task<Void, Never>?
+    private var keyboardSendBlockedAt: ContinuousClock.Instant?
     private var pressed: Set<MouseButton> = []
     private var nextInputID: UInt64 = 1
+    private let keyboard: any KeyboardEventTap
+    private var keyboardChannelOpen = false
+    private var windowFocused = false
+    private var captureRequested = false
+    private enum CapturedKey { case forwarded, released }
+    private var capturedKeys: [String: CapturedKey] = [:]
+    public private(set) var keyboardCaptureAvailable = false
+    public var keyboardCaptureActive: Bool { keyboardCaptureAvailable && captureRequested }
+
+    public func setSessionWindowFocused(_ focused: Bool) {
+        guard windowFocused != focused else { return }
+        windowFocused = focused
+        if focused {
+            startKeyboardTap()
+        } else {
+            stopKeyboardTap()
+            releaseInput()
+        }
+    }
+
+    public func setKeyboardCapture(_ enabled: Bool) {
+        guard enabled != captureRequested, !enabled || keyboardCaptureAvailable else { return }
+        captureRequested = enabled
+        if !enabled { releaseInput() }
+    }
+
+    private func startKeyboardTap() {
+        guard windowFocused, keyboardChannelOpen, !keyboardCaptureAvailable else { return }
+        keyboardCaptureAvailable = keyboard.start(
+            receiving: { [weak self] event in self?.receiveKey(event) ?? false },
+            interrupted: { [weak self] in
+                guard let self else { return }
+                setKeyboardCapture(false)
+                stopKeyboardTap()
+            }
+        )
+    }
+
+    private func stopKeyboardTap() {
+        keyboardCaptureAvailable = false
+        capturedKeys.removeAll()
+        keyboard.stop()
+    }
+
+    private func receiveKey(_ event: ControllerKeyEvent) -> Bool {
+        guard keyboardCaptureAvailable else { return false }
+        guard let code = event.code else { return keyboardCaptureActive }
+        if !event.isDown {
+            guard let key = capturedKeys.removeValue(forKey: code) else { return false }
+            if key == .forwarded { enqueueOrderedInput(.keyUp(code)) }
+            return true
+        }
+        let shortcut: CGEventFlags = [.maskControl, .maskAlternate, .maskCommand]
+        if code == "Escape", event.flags.intersection(shortcut.union([.maskShift, .maskSecondaryFn])) == shortcut {
+            if !event.isRepeat, capturedKeys[code] == nil {
+                capturedKeys[code] = .released
+                setKeyboardCapture(!captureRequested)
+            }
+            return true
+        }
+        if let key = capturedKeys[code] {
+            if key == .forwarded, event.isRepeat, orderedInput.isEmpty {
+                _ = sendInput(.keyDown(code, repeatKey: true))
+            }
+            return true
+        }
+
+        guard keyboardCaptureActive else { return false }
+        if !event.isRepeat {
+            capturedKeys[code] = .forwarded
+            enqueueOrderedInput(.keyDown(code))
+        }
+        return true
+    }
 
     public func mouse(_ event: ControllerMouseEvent, at position: CGPoint, in picture: CGRect) {
         guard !inputClosed, position.x.isFinite, position.y.isFinite,
@@ -62,6 +137,11 @@ public enum ControllerMouseEvent {
         guard !inputClosed else { return }
         pendingMove = nil
         pressed.removeAll()
+        // Match local key-ups with their captured key-downs after capture is toggled off.
+        capturedKeys = capturedKeys.mapValues { _ in .released }
+        // Cancel unsent clicks and their modifiers together.
+        orderedInput = []
+        keyboardSendBlockedAt = nil
         enqueueOrderedInput(.releaseAll)
     }
 
@@ -85,10 +165,21 @@ public enum ControllerMouseEvent {
 
     private func flushOrderedInput() {
         guard !orderedInput.isEmpty else { return }
+        if let blockedAt = keyboardSendBlockedAt,
+           blockedAt.duration(to: ContinuousClock.now) >= .milliseconds(250) {
+            // Release capture instead of replaying keystrokes after a stalled channel.
+            setKeyboardCapture(false)
+            return
+        }
         while let action = orderedInput.first, sendInput(action), !inputClosed {
             orderedInput.removeFirst()
         }
         if orderedInput.isEmpty { orderedInput = [] }
+        if orderedInput.contains(where: \.isKeyTransition) {
+            if keyboardSendBlockedAt == nil { keyboardSendBlockedAt = ContinuousClock.now }
+        } else {
+            keyboardSendBlockedAt = nil
+        }
     }
 
     public func displayFrame() {
@@ -100,6 +191,8 @@ public enum ControllerMouseEvent {
 
     private func sendInput(_ action: InputMessage.Action) -> Bool {
         guard let peer = session?.peer else { return false }
+        // Apply the channel backlog limit before accepting another keyboard event.
+        guard !action.isKeyTransition || peer.canSendMouseMove else { return false }
         guard peer.sendInput(InputMessage(nextInputID, action)) else { return false }
         nextInputID += 1
         return true
@@ -107,8 +200,12 @@ public enum ControllerMouseEvent {
 
     private func clearInput() {
         inputClosed = true
+        keyboardChannelOpen = false
+        captureRequested = false
+        stopKeyboardTap()
         inputRetry?.cancel()
         inputRetry = nil
+        keyboardSendBlockedAt = nil
         pendingMove = nil
         orderedInput = []
         pressed.removeAll()
@@ -116,12 +213,14 @@ public enum ControllerMouseEvent {
 
     public init(
         name: String, installationID: String, makePeer: @escaping MakeSessionPeer,
-        makeConnection: @escaping (String) -> (any SignalingConnection)? = SignalingSocket.init(serverAddress:)
+        makeConnection: @escaping (String) -> (any SignalingConnection)? = SignalingSocket.init(serverAddress:),
+        keyboard: any KeyboardEventTap = QuartzKeyboardEventTap()
     ) {
         self.name = name
         self.installationID = installationID
         self.makePeer = makePeer
         self.makeConnection = makeConnection
+        self.keyboard = keyboard
     }
 
     public func connect(to address: String) {
@@ -181,7 +280,15 @@ public enum ControllerMouseEvent {
             inputClosed = false
             session.peer.onInput = { [weak self, weak session] event in
                 guard let self, let session, self.session === session else { return }
-                if case .closed = event { clearInput() }
+                switch event {
+                case .opened where !inputClosed:
+                    keyboardChannelOpen = true
+                    startKeyboardTap()
+                case .closed:
+                    clearInput()
+                default:
+                    break
+                }
             }
         case .sessionRejected where session == nil:
             selectedHostID = nil
@@ -204,5 +311,14 @@ public enum ControllerMouseEvent {
         session?.close()
         session = nil
         selectedHostID = nil
+    }
+}
+
+private extension InputMessage.Action {
+    var isKeyTransition: Bool {
+        switch self {
+        case .keyDown, .keyUp: true
+        default: false
+        }
     }
 }

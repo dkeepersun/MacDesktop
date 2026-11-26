@@ -48,6 +48,19 @@ struct ControllerApp: App {
                         .aspectRatio(video.aspectRatio, contentMode: .fit)
                 }
                 .frame(minWidth: 320, minHeight: 180)
+                .toolbar {
+                    ToolbarItem {
+                        Button {
+                            controller.setKeyboardCapture(!controller.keyboardCaptureActive)
+                        } label: {
+                            Label(controller.keyboardCaptureActive ? "键盘捕获已开启" : "键盘捕获已关闭",
+                                  systemImage: controller.keyboardCaptureActive ? "keyboard.fill" : "keyboard")
+                                .labelStyle(.titleAndIcon)
+                        }
+                        .disabled(!controller.keyboardCaptureAvailable)
+                        .help("使用 Control + Option + Command + Esc 切换键盘捕获")
+                    }
+                }
         }
         .defaultSize(width: 960, height: 540)
         .defaultLaunchBehavior(.suppressed)
@@ -99,20 +112,29 @@ private final class MouseSurface: NSView {
         let link = displayLink(target: self, selector: #selector(displayFrame))
         link.add(to: .main, forMode: .common)
         frameLink = link
-        NotificationCenter.default.addObserver(self, selector: #selector(lostFocus),
+        NotificationCenter.default.addObserver(self, selector: #selector(updateFocus),
+                                               name: NSWindow.didBecomeKeyNotification, object: window)
+        NotificationCenter.default.addObserver(self, selector: #selector(updateFocus),
                                                name: NSWindow.didResignKeyNotification, object: window)
+        NotificationCenter.default.addObserver(self, selector: #selector(updateFocus),
+                                               name: NSApplication.didBecomeActiveNotification, object: NSApp)
+        NotificationCenter.default.addObserver(self, selector: #selector(updateFocus),
+                                               name: NSApplication.didResignActiveNotification, object: NSApp)
+        updateFocus()
     }
 
     func stop() {
         guard let frameLink else { return }
-        controller.releaseInput()
+        controller.setSessionWindowFocused(false)
         frameLink.invalidate()
         self.frameLink = nil
-        NotificationCenter.default.removeObserver(self, name: NSWindow.didResignKeyNotification, object: window)
+        NotificationCenter.default.removeObserver(self)
     }
 
     @objc private func displayFrame(_ link: CADisplayLink) { controller.displayFrame() }
-    @objc private func lostFocus(_ notification: Notification) { controller.releaseInput() }
+    @objc private func updateFocus(_: Notification? = nil) {
+        controller.setSessionWindowFocused(window?.isKeyWindow == true && NSApp.isActive)
+    }
 
     private func forward(_ action: ControllerMouseEvent, _ event: NSEvent) {
         guard hasPicture, window?.isKeyWindow == true else { return }

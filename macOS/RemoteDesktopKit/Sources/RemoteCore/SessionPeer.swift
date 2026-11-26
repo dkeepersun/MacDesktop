@@ -3,6 +3,7 @@ import CoreVideo
 package let inputChannelLabel = "input"
 
 public enum InputChannelEvent: Sendable {
+    case opened
     case message(InputMessage)
     case closed
 }

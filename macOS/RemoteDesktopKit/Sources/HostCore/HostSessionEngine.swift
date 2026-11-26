@@ -14,6 +14,7 @@ import RemoteCore
     private let makePeer: MakeSessionPeer
     private let send: SendSignalingMessage
     private let inject: @MainActor (PostedMouseEvent) -> Bool
+    private let injectKey: @MainActor (PostedKeyEvent) -> Bool
     private var session: SignalingSession?
     private var inputTask: Task<Void, Never>?
     private var inputOpen = false
@@ -23,17 +24,22 @@ import RemoteCore
     private var echoRetry: Task<Void, Never>?
     private var closeTask: Task<Void, Never>?
     private var pressed: [(button: MouseButton, clickCount: Int)] = []
+    private var pressedKeys: [String] = []
+    private var inputReleasePending = false
     private var lastPoint = CGPoint.zero
 
     public init(
         capture: any DisplayCapture,
-        inject: @escaping @MainActor (PostedMouseEvent) -> Bool = QuartzMouseInjector().post,
+        inject: (@MainActor (PostedMouseEvent) -> Bool)? = nil,
+        injectKey: (@MainActor (PostedKeyEvent) -> Bool)? = nil,
         makePeer: @escaping MakeSessionPeer, send: @escaping SendSignalingMessage
     ) {
+        let quartz = QuartzInputInjector()
         self.capture = capture
         self.makePeer = makePeer
         self.send = send
-        self.inject = inject
+        self.inject = inject ?? quartz.post
+        self.injectKey = injectKey ?? quartz.post
     }
 
     public func receive(_ message: SignalingMessage) async throws {
@@ -87,6 +93,8 @@ import RemoteCore
         session.peer.onInput = { [weak self, weak session] event in
             guard let self, let session, self.session === session else { return }
             switch event {
+            case .opened:
+                break
             case .closed:
                 stopReceivingInput(on: session)
             case .message(let message):
@@ -154,16 +162,36 @@ import RemoteCore
     }
 
     private func finishInput() async {
-        _ = await retryRelease { releaseButtons() }
-        pressed.removeAll()
+        _ = await releaseHeldInput()
+    }
+
+    private func releaseHeldInput() async -> Bool {
+        let released = await retryRelease { releaseAll() }
+        inputReleasePending = !released
+        return released
     }
 
     private func apply(_ action: InputMessage.Action) async -> Bool {
+        if inputReleasePending, action != .releaseAll {
+            // An injection failure must not carry held modifiers into new input.
+            guard releaseAll(), inputOpen else { return false }
+            inputReleasePending = false
+        }
         switch action {
         case .echo:
             return false
         case .releaseAll:
-            return await retryRelease { releaseButtons() }
+            return await releaseHeldInput()
+        case let .keyDown(code, repeatKey):
+            let held = pressedKeys.contains(code)
+            guard held == (repeatKey == true),
+                  postKey(code, isDown: true, isRepeat: held) else { return false }
+            if !held { pressedKeys.append(code) }
+        case .keyUp(let code):
+            guard pressedKeys.contains(code) else { return false }
+            let released = await retryRelease { releaseKey(code) }
+            if !released { inputReleasePending = true }
+            return released
         case .move(let point):
             if let held = pressed.last {
                 return post(.drag(held.button), at: point, clickCount: held.clickCount)
@@ -186,28 +214,58 @@ import RemoteCore
         guard let bounds = capture.displayBounds, bounds.width >= 1, bounds.height >= 1 else { return false }
         let location = CGPoint(x: bounds.minX + min(point.x * bounds.width, bounds.width - 1),
                                y: bounds.minY + min(point.y * bounds.height, bounds.height - 1))
-        guard inject(PostedMouseEvent(kind: kind, point: location, clickCount: clickCount)) else { return false }
+        guard inject(PostedMouseEvent(kind: kind, point: location, clickCount: clickCount,
+                                      flags: modifierFlags())) else { return false }
         lastPoint = location
         return true
     }
 
-    private func releaseButtons() -> Bool {
+    private func modifierFlags(releasing code: String? = nil) -> CGEventFlags {
+        pressedKeys.reduce(into: []) { flags, held in
+            if held != code, let key = KeyboardCode.virtualKey(for: held), let modifier = KeyboardModifier.matching(key) {
+                flags.formUnion(modifier.flags)
+            }
+        }
+    }
+
+    private func postKey(_ code: String, isDown: Bool, isRepeat: Bool = false) -> Bool {
+        let key = KeyboardCode.virtualKey(for: code)
+        guard key != nil || KeyboardMediaEvent.supports(code) else { return false }
+        var flags = modifierFlags(releasing: isDown ? nil : code)
+        if isDown, let key, let modifier = KeyboardModifier.matching(key) {
+            flags.formUnion(modifier.flags)
+        }
+        return injectKey(PostedKeyEvent(code: code, virtualKey: key, isDown: isDown, isRepeat: isRepeat, flags: flags))
+    }
+
+    private func releaseKey(_ code: String) -> Bool {
+        guard postKey(code, isDown: false) else { return false }
+        pressedKeys.removeAll { $0 == code }
+        return true
+    }
+
+    private func releaseAll() -> Bool {
+        let flags = modifierFlags()
         for held in pressed.reversed() {
-            if inject(PostedMouseEvent(kind: .up(held.button), point: lastPoint, clickCount: held.clickCount)) {
+            if inject(PostedMouseEvent(kind: .up(held.button), point: lastPoint,
+                                       clickCount: held.clickCount, flags: flags)) {
                 pressed.removeAll { $0.button == held.button }
             }
         }
-        return pressed.isEmpty
+        for code in pressedKeys.reversed() {
+            _ = releaseKey(code)
+        }
+        return pressed.isEmpty && pressedKeys.isEmpty
     }
 
     private func retryRelease(_ release: () -> Bool) async -> Bool {
         if release() { return true }
-        logger.warning("鼠标按钮松开失败，正在重试")
+        logger.warning("输入松开失败，正在重试")
         for delay in [20, 40, 80] {
             do { try await Task.sleep(for: .milliseconds(delay)) } catch { return false }
             if release() { return true }
         }
-        logger.error("重试后仍无法松开鼠标按钮")
+        logger.error("重试后仍无法松开输入")
         return false
     }
 }

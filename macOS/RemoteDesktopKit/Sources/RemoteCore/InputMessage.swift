@@ -7,6 +7,8 @@ public struct InputMessage: Codable, Equatable, Sendable {
         case move(CGPoint)
         case down(MouseButton, Int, CGPoint)
         case up(MouseButton, Int, CGPoint)
+        case keyDown(String, repeatKey: Bool? = nil)
+        case keyUp(String)
         case releaseAll
         case echo
     }
@@ -19,8 +21,8 @@ public struct InputMessage: Codable, Equatable, Sendable {
         self.action = action
     }
 
-    private enum Field: String, CodingKey { case eventID, type, button, clickCount, x, y }
-    private enum Kind: String, Codable { case mouseDown, mouseMove, mouseUp, inputEcho, releaseAll }
+    private enum Field: String, CodingKey { case eventID, type, button, clickCount, x, y, code, `repeat` }
+    private enum Kind: String, Codable { case mouseDown, mouseMove, mouseUp, keyDown, keyUp, inputEcho, releaseAll }
 
     public init(from decoder: any Decoder) throws {
         let fields = try decoder.container(keyedBy: Field.self)
@@ -36,6 +38,14 @@ public struct InputMessage: Codable, Equatable, Sendable {
         switch kind {
         case .inputEcho: action = .echo
         case .releaseAll: action = .releaseAll
+        case .keyDown, .keyUp:
+            let code = try fields.decode(String.self, forKey: .code)
+            guard !code.isEmpty else {
+                throw DecodingError.dataCorruptedError(forKey: .code, in: fields, debugDescription: "Expected a physical key code")
+            }
+            action = kind == .keyDown
+                ? .keyDown(code, repeatKey: try fields.decodeIfPresent(Bool.self, forKey: .repeat))
+                : .keyUp(code)
         case .mouseDown, .mouseUp, .mouseMove:
             let point = try CGPoint(x: coordinate(.x), y: coordinate(.y))
             if kind == .mouseMove {
@@ -70,6 +80,13 @@ public struct InputMessage: Codable, Equatable, Sendable {
             try fields.encode(count, forKey: .clickCount)
         case .echo: kind = .inputEcho
         case .releaseAll: kind = .releaseAll
+        case let .keyDown(code, repeatKey):
+            kind = .keyDown
+            try fields.encode(code, forKey: .code)
+            try fields.encodeIfPresent(repeatKey, forKey: .repeat)
+        case .keyUp(let code):
+            kind = .keyUp
+            try fields.encode(code, forKey: .code)
         }
         try fields.encode(kind, forKey: .type)
     }

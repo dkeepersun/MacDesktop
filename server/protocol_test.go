@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -65,10 +66,13 @@ func TestInputFixturesRoundTrip(t *testing.T) {
 		Y      *float64 `json:"y,omitempty"`
 		Button string   `json:"button,omitempty"`
 		Clicks int      `json:"clickCount,omitempty"`
+		Code   string   `json:"code,omitempty"`
+		Repeat *bool    `json:"repeat,omitempty"`
 	}
-	for _, kind := range []string{"mouseMove", "mouseDown", "mouseUp", "releaseAll", "inputEcho"} {
-		t.Run(kind, func(t *testing.T) {
-			data, err := os.ReadFile(filepath.Join("../protocol/input", kind+".json"))
+	fixtures := []string{"mouseMove", "mouseDown", "mouseUp", "keyDown", "keyDown-repeat", "keyUp", "releaseAll", "inputEcho"}
+	for _, fixture := range fixtures {
+		t.Run(fixture, func(t *testing.T) {
+			data, err := os.ReadFile(filepath.Join("../protocol/input", fixture+".json"))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -76,7 +80,7 @@ func TestInputFixturesRoundTrip(t *testing.T) {
 			if err := json.Unmarshal(data, &message); err != nil {
 				t.Fatal(err)
 			}
-			if message.Type != kind || message.ID == 0 {
+			if message.Type != strings.TrimSuffix(fixture, "-repeat") || message.ID == 0 {
 				t.Fatalf("invalid input envelope: %s", data)
 			}
 			encoded, err := json.Marshal(message)
