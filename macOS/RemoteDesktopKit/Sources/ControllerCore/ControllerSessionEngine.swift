@@ -395,6 +395,7 @@ public enum ControllerMouseEvent {
                     guard let self, let current, self.session === current else { return }
                     switch path {
                     case .direct: self.state = .direct
+                    case .relay: self.state = .relay
                     case .connecting: self.state = .connecting
                     case .failed: await self.end(.networkInterrupted)
                     }

@@ -286,8 +286,7 @@ private enum WebRTCError: Error {
             guard fields.count > 7, fields[6] == "typ" else { return nil }
             return ICECandidateType(rawValue: String(fields[7]))
         }
-        let connectionPath = ICEConnectionPath(local: candidateType(local), remote: candidateType(remote))
-        let path: PeerPath = connectionPath == .direct ? .direct : .connecting
+        let path = PeerPath(localCandidateType: candidateType(local), remoteCandidateType: candidateType(remote))
         Task { @MainActor in await onPathChange?(path) }
     }
     nonisolated func peerConnection(_ connection: RTCPeerConnection, didChange state: RTCIceGatheringState) {}

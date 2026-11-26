@@ -94,6 +94,32 @@ import Testing
     #expect(peer.steps.last == "close")
 }
 
+@Test @MainActor func hostReportsTheSelectedICEPathAndPreservesTheDisconnectReason() async throws {
+    let peer = OfferPeer()
+    let host = HostSessionEngine(capture: Capture(), access: grantedHostPermissions(),
+                                 makePeer: { _, _ in peer }, send: { _ in })
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "s", iceServers: [])))
+    let reportPath = try #require(peer.onPathChange)
+
+    #expect(host.state.label == "连接中")
+    await reportPath(PeerPath(localCandidateType: .host, remoteCandidateType: .host))
+    #expect(host.state.label == "直连")
+    await reportPath(PeerPath(localCandidateType: .relay, remoteCandidateType: .host))
+    #expect(host.state.label == "中继")
+    #expect(host.state.active)
+    await reportPath(PeerPath(localCandidateType: .host, remoteCandidateType: .serverReflexive))
+    #expect(host.state.label == "直连")
+    await reportPath(PeerPath(localCandidateType: .host, remoteCandidateType: .relay))
+    #expect(host.state.label == "中继")
+
+    try await host.receive(SignalingMessage(.sessionEnded(sessionID: "s", reason: .controllerDisconnected)))
+    await reportPath(PeerPath(localCandidateType: .host, remoteCandidateType: .host))
+    await reportPath(.failed)
+    #expect(host.state.label == "已断开（控制端断开）")
+    #expect(peer.closed)
+    await host.close()
+}
+
 @Test(arguments: [
     SharedDisplayConfiguration(
         id: 1, logicalSize: CGSize(width: 800, height: 450), pixelSize: CGSize(width: 1600, height: 900)

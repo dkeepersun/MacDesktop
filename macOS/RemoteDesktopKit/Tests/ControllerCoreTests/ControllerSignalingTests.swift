@@ -1911,6 +1911,41 @@ private final class InputTestVideoSink: SharedDisplayVideoSink {
     try #require(await fixture.controller.requestSession(with: fixture.host))
 }
 
+@Test(.timeLimit(.minutes(1))) @MainActor func controllerReportsTheSelectedICEPathAndCanDisconnectFromRelay() async throws {
+    let fixture = try await ControllerFixture()
+    defer { fixture.connection.finish() }
+    try await fixture.startSession()
+    let reportPath = try #require(fixture.peer.onPathChange)
+
+    func selectPair(_ local: ICECandidateType, _ remote: ICECandidateType) async {
+        fixture.peer.report = PeerStatistics(selectedCandidatePair: .init(
+            localType: local, remoteType: remote, roundTripTimeSeconds: nil
+        ))
+        await reportPath(PeerPath(localCandidateType: local, remoteCandidateType: remote))
+    }
+
+    #expect(fixture.controller.state.label == "连接中")
+    await selectPair(.host, .host)
+    #expect(fixture.controller.state.label == "直连")
+    #expect(await fixture.controller.sampleStatistics()?.path == .direct)
+    await selectPair(.host, .relay)
+    #expect(fixture.controller.state.label == "中继")
+    #expect(await fixture.controller.sampleStatistics()?.path == .relay)
+    await selectPair(.serverReflexive, .host)
+    #expect(fixture.controller.state.label == "直连")
+    await selectPair(.relay, .host)
+    #expect(fixture.controller.state.label == "中继")
+    #expect(fixture.controller.state.active)
+
+    await fixture.controller.disconnect()
+    await reportPath(.failed)
+    #expect(fixture.controller.state.label == "已断开（会话已结束）")
+    #expect(fixture.peer.closed)
+    #expect(fixture.connection.sent.filter { $0.kind == .sessionEnded } == [
+        SignalingMessage(.sessionEnded(sessionID: "session-1", reason: .peerEnded)),
+    ])
+}
+
 @Test(.timeLimit(.minutes(1))) @MainActor func duplicateWebRTCFailuresEndControllerSessionOnce() async throws {
     let fixture = try await ControllerFixture()
     defer { fixture.connection.finish() }
