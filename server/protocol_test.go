@@ -71,7 +71,7 @@ func TestInputFixturesRoundTrip(t *testing.T) {
 	}
 	fixtures := []string{
 		"mouseMove", "mouseDown", "mouseUp", "keyDown", "keyDown-repeat", "keyDown-macOSAuxiliary",
-		"keyUp", "keyUp-macOSVirtual", "releaseAll", "inputEcho",
+		"keyUp", "keyUp-macOSVirtual", "releaseAll", "inputEcho", "inputNotExecuted",
 		"scroll-trackpad", "scroll-momentum", "scroll-wheel",
 	}
 	for _, fixture := range fixtures {

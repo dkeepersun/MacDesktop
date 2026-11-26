@@ -354,6 +354,48 @@ private func echo(for input: InputMessage) -> InputMessage {
     #expect(fixture.controller.inputEchoRTT?.maximum == .milliseconds(4_096))
 }
 
+@Test(.timeLimit(.minutes(1)), arguments: [false, true])
+@MainActor func unexecutedInputDoesNotUsePendingCapacityOrContributeRTT(synchronous: Bool) async throws {
+    var now = ContinuousClock.now
+    let fixture = try await ControllerFixture(now: { now })
+    defer { fixture.connection.finish() }
+    try await fixture.startSession(openInput: true)
+    let receive = try #require(fixture.peer.onInput)
+    let picture = CGRect(x: 0, y: 0, width: 100, height: 100)
+    let position = CGPoint(x: 20, y: 30)
+    fixture.controller.mouse(.down(.left, 1), at: position, in: picture)
+    let pendingSuccess = try #require(fixture.peer.inputSent.last)
+
+    if synchronous {
+        fixture.peer.forwardInput = { receive(.message(InputMessage($0.eventID, .notExecuted))) }
+    }
+    for _ in 0..<1_025 {
+        fixture.controller.mouse(.move, at: position, in: picture)
+        fixture.controller.displayFrame()
+        if !synchronous {
+            let failed = try #require(fixture.peer.inputSent.last)
+            receive(.message(InputMessage(failed.eventID, .notExecuted)))
+        }
+    }
+    try #require(fixture.peer.inputSent.count == 1_026)
+    let failed = try #require(fixture.peer.inputSent.last)
+    #expect(fixture.controller.inputEchoRTT == nil)
+
+    fixture.peer.forwardInput = nil
+    fixture.controller.mouse(.up(.left, 1), at: position, in: picture)
+    let nextSuccess = try #require(fixture.peer.inputSent.last)
+    now = now.advanced(by: .milliseconds(20))
+    receive(.message(InputMessage(failed.eventID, .notExecuted)))
+    receive(.message(echo(for: failed)))
+    #expect(fixture.controller.inputEchoRTT == nil)
+    receive(.message(echo(for: pendingSuccess)))
+    #expect(fixture.controller.inputEchoRTT?.average == .milliseconds(20))
+    now = now.advanced(by: .milliseconds(20))
+    receive(.message(echo(for: nextSuccess)))
+    #expect(fixture.controller.inputEchoRTT?.average == .milliseconds(30))
+    #expect(fixture.controller.inputEchoRTT?.maximum == .milliseconds(40))
+}
+
 @Test(.timeLimit(.minutes(1))) @MainActor func inputEchoRTTIgnoresRejectedAndCancelledInput() async throws {
     var now = ContinuousClock.now
     let fixture = try await ControllerFixture(now: { now })
