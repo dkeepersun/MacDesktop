@@ -6,7 +6,7 @@ Changes made for mac_desktop:
 
 - `push/SKILL.md`: validation runs `scripts/verify.sh` (Go, SwiftPM, `xcodebuild`) instead of `make -C elixir all`. The PR body follows a fixed Chinese structure (关联工单 / 改动 / 验证 / 人工验证清单) instead of Symphony's PR template and `mix pr_body.check`.
 - `land/SKILL.md`: merges with `--delete-branch`, because this repo does not auto-delete head branches. Requires the `verify` check from the `Verification` workflow and forbids agents from creating commit statuses or check runs themselves.
-- `land/land_watch.py`: uses the latest top-level Symphony AI Review verdict and skips the Codex connector's automatic environment setup notice. When no checks appear, it prints a project-specific message and exits with code 3. An earlier local change that treated "no checks" as green was reverted once CI existed.
+- `land/land_watch.py`: uses the latest top-level Symphony AI Review verdict from the repository owner or a known Codex bot. It skips the Codex connector's automatic environment setup notice. When no checks appear, it prints a project-specific message and exits with code 3. An earlier local change that treated "no checks" as green was reverted once CI existed.
 - `commit`, `pull`, `linear`: unchanged.
 
 The `tdd` (with `tests.md`, `mocking.md`) and `code-review` skills are copied from [mattpocock/skills](https://github.com/mattpocock/skills) at commit `6f7f7831a625f040a8e06a0e7954826b87ce775a`, licensed under MIT. Changes made for unattended Symphony runs:

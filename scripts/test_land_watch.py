@@ -40,11 +40,13 @@ else:
 
 
 def comment(
-    body, login="reviewer", user_type="User", *, created_at="2026-11-27T00:00:00Z"
+    body, login="reviewer", user_type="User", *,
+    created_at="2026-11-27T00:00:00Z", author_association="OWNER",
 ):
     return {
         "body": body,
         "created_at": created_at,
+        "author_association": author_association,
         "user": {"login": login, "type": user_type},
     }
 
@@ -91,7 +93,10 @@ class LandWatchTests(unittest.TestCase):
         result = self.run_watch([
             comment("<!-- linear-linkback -->", "linear-code[bot]", "Bot"),
             comment(AI_APPROVAL + "\n\n### Verification\n- CI verify passed."),
-            comment(AI_APPROVAL.replace("\n", "\r\n"), "codex-gc-app[bot]", "Bot"),
+            comment(
+                AI_APPROVAL.replace("\n", "\r\n"), "codex-gc-app[bot]", "Bot",
+                created_at="2026-11-27T00:01:00Z", author_association="NONE",
+            ),
         ])
 
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -138,6 +143,14 @@ class LandWatchTests(unittest.TestCase):
         self.assert_feedback_blocks([
             comment(AI_APPROVAL.replace("approved", "escalated to human")),
         ])
+
+    def test_unaffiliated_approval_cannot_supersede_ai_changes_required(self):
+        real_review = comment(AI_CHANGES_REQUIRED, created_at="2026-11-26T23:00:00Z")
+        other_comment = comment(AI_APPROVAL, "participant", author_association="NONE")
+
+        result = self.run_watch([real_review, other_comment])
+
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
 
     def test_codex_environment_notice_does_not_block_approval(self):
         result = self.run_watch([

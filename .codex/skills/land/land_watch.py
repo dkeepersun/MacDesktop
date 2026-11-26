@@ -294,6 +294,13 @@ def is_ai_review_body(body: str) -> bool:
     return body.partition("\n")[0].rstrip() == "[ai-review]"
 
 
+def is_symphony_review(comment: dict[str, Any], body: str) -> bool:
+    return is_ai_review_body(body) and (
+        comment.get("author_association") == "OWNER"
+        or is_codex_bot_user(comment.get("user", {}))
+    )
+
+
 def is_issue_review_body(body: str) -> bool:
     return body.startswith("## Codex Review") or is_ai_review_body(body)
 
@@ -308,9 +315,9 @@ def is_ai_review_approval(body: str) -> bool:
     ) is not None
 
 
-def current_issue_comments(comments: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def filter_top_level_comments(comments: list[dict[str, Any]]) -> list[dict[str, Any]]:
     ai_reviews: list[dict[str, Any]] = []
-    current: list[dict[str, Any]] = []
+    filtered: list[dict[str, Any]] = []
     for comment in comments:
         body = (comment.get("body") or "").strip()
         if (
@@ -318,10 +325,10 @@ def current_issue_comments(comments: list[dict[str, Any]]) -> list[dict[str, Any
             and comment.get("user", {}).get("login") == CODEX_CONNECTOR_LOGIN
         ):
             continue
-        if is_ai_review_body(body):
+        if is_symphony_review(comment, body):
             ai_reviews.append(comment)
         else:
-            current.append(comment)
+            filtered.append(comment)
 
     # GitHub's creation timestamps have second precision. Comment IDs break ties.
     latest_review = max(
@@ -332,8 +339,8 @@ def current_issue_comments(comments: list[dict[str, Any]]) -> list[dict[str, Any
     if latest_review is not None:
         body = (latest_review.get("body") or "").strip()
         if not is_ai_review_approval(body):
-            current.append(latest_review)
-    return current
+            filtered.append(latest_review)
+    return filtered
 
 
 def latest_codex_issue_reply_time(
@@ -390,7 +397,7 @@ def filter_issue_review_comments(
             latest_ack is not None
             and created_time is not None
             and created_time <= latest_ack
-            and not is_ai_review_body(body)
+            and not is_symphony_review(comment, body)
         ):
             continue
         filtered.append(comment)
@@ -528,7 +535,7 @@ async def fetch_review_context(
     list[dict[str, Any]],
     datetime | None,
 ]:
-    issue_comments = current_issue_comments(await get_issue_comments(pr_number))
+    issue_comments = filter_top_level_comments(await get_issue_comments(pr_number))
     review_request_at = latest_review_request_at(issue_comments)
     review_comments = await get_review_comments(pr_number)
     reviews = await get_reviews(pr_number)

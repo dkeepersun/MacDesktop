@@ -8,7 +8,8 @@
       "user": {
         "login": "linear-code[bot]",
         "type": "Bot"
-      }
+      },
+      "author_association": "NONE"
     },
     {
       "id": 7191268157,
@@ -18,7 +19,8 @@
       "user": {
         "login": "dkeepersun",
         "type": "User"
-      }
+      },
+      "author_association": "OWNER"
     },
     {
       "id": 7191772759,
@@ -28,7 +30,8 @@
       "user": {
         "login": "dkeepersun",
         "type": "User"
-      }
+      },
+      "author_association": "OWNER"
     },
     {
       "id": 7192140553,
@@ -38,7 +41,8 @@
       "user": {
         "login": "dkeepersun",
         "type": "User"
-      }
+      },
+      "author_association": "OWNER"
     }
   ],
   "check_runs": {
