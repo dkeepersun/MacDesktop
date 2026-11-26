@@ -95,9 +95,22 @@ ScreenCaptureKit、`CGEvent`、`CGEventTap` 和 WebRTC 都包在适配器接口�
 
 Go 服务启动时从 `TURN_URLS` 读取逗号分隔的 URI，例如 `turn:relay.example.test:3478?transport=udp,turn:relay.example.test:3478?transport=tcp,turns:relay.example.test:5349?transport=tcp`。`TURN_SHARED_SECRET` 使用 coturn 的 `static-auth-secret`，coturn 须开启 `use-auth-secret`。两个环境变量均为空时，Go 服务下发空的 ICE 服务器列表。只配置其中一个时，Go 服务会报告配置错误并退出。
 
-Go 服务同时设置 `TLS_CERT_FILE`（PEM 完整证书链）和 `TLS_KEY_FILE`（对应的 PEM 私钥）时，在 `-listen` 指定的地址（例如 `:9443`）提供 HTTPS 和 WSS `/ws`。两个变量均为空时，继续提供明文 HTTP。只配置其中一个或启动时无法加载证书对时，Go 服务会报告原因并退出。续期工具替换文件后，新的 TLS 握手会读取证书对，已建立的 WebSocket 连接继续运行。加载失败时记录原因并继续使用最近一次成功加载的证书对。
-
 Tailscale + 系统屏幕共享可以保留为个人远程访问的备用方式。自研公网模式通过 WebRTC 和 TURN 建连。Mac mini 上第三方 VPN 的全局隧道、网络过滤、UDP 限制以及 VPN 启停可能影响两种建连路径，将实际在用的 VPN 纳入验收。
+
+### Go 服务的 TLS 证书链
+
+设置 `TLS_CERT_FILE`（PEM 证书链）和 `TLS_KEY_FILE`（叶证书对应的 PEM 私钥）后，Go 服务在 `-listen` 指定的地址（例如 `:9443`）提供 HTTPS 和 WSS `/ws`。三个 TLS 变量均为空时提供明文 HTTP。配置 TLS 时必须同时提供证书和私钥。
+
+证书文件的第一张必须是叶证书，其后按签发顺序放置中间证书。链尾可省略根证书。Go 服务检查每张证书的格式、相邻证书的签发关系、叶证书的有效期及其与私钥是否匹配。
+
+| 场景 | 证书文件与信任配置 |
+| --- | --- |
+| 本地开发，由 HTTPS 客户端直接信任叶证书 | `TLS_CERT_FILE` 可只包含叶证书（例如自签证书），`TLS_TRUST_ROOTS_FILE` 留空。Go 服务检查已提供证书的签发关系，最终信任由客户端判断。 |
+| 公共 CA 部署，由 HTTPS 客户端信任根 CA | `TLS_CERT_FILE` 指向 ACME 工具生成的 `fullchain.pem`，同时设置 `TLS_TRUST_ROOTS_FILE`，指向独立的受信任根 CA PEM 文件。Go 服务使用证书文件中的中间证书验证叶证书能否链至指定信任根。若配置的根 CA 直接签发叶证书，证书文件可只包含叶证书。 |
+
+Go 服务在启动时读取 `TLS_TRUST_ROOTS_FILE`。这个文件应包含客户端信任的根 CA 证书，并由部署配置管理。切换信任根时更新该文件并重启 Go 服务。HTTPS 客户端仍按自身的信任设置验证证书和域名。
+
+启动时证书加载或链验证失败，Go 服务会报告文件和原因并退出。续期工具替换文件后，新的 TLS 握手会校验候选证书链，失败时记录原因并继续提供最近一次成功加载的证书链。文件恢复有效后，下一次 TLS 握手使用更新后的链。已建立的 WebSocket 连接继续运行。
 
 ## 开发顺序与验收
 
