@@ -19,11 +19,11 @@ public struct HostPermissions: Equatable {
     }
 
     var unavailablePermissionReason: DisconnectReason? {
-        switch (screenRecording == .available, accessibility) {
-        case (false, false): .hostPermissionsMissing
-        case (false, true): .hostScreenRecordingMissing
-        case (true, false): .hostAccessibilityMissing
-        case (true, true): nil
+        switch (screenRecording, accessibility) {
+        case (.missing, false), (.needsRestart, false): .hostPermissionsMissing
+        case (.missing, true), (.needsRestart, true): .hostScreenRecordingMissing
+        case (.available, false), (.checking, false): .hostAccessibilityMissing
+        case (.available, true), (.checking, true): nil
         }
     }
 }

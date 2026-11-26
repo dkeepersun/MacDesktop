@@ -1,5 +1,6 @@
 import AppKit
 import HostCore
+import Observation
 import OSLog
 import RemoteCore
 import SwiftUI
@@ -47,15 +48,8 @@ private struct HostPermissionRows: View {
     }
 
     private func restartHost() {
-        // Wait for the old host to exit before registering the same installation ID again.
-        let relaunch = Process()
-        relaunch.executableURL = URL(fileURLWithPath: "/bin/sh")
-        relaunch.arguments = [
-            "-c", #"while kill -0 "$1" 2>/dev/null; do sleep 0.2; done; exec /usr/bin/open "$2""#,
-            "relaunch-host", String(ProcessInfo.processInfo.processIdentifier), Bundle.main.bundlePath,
-        ]
         do {
-            try relaunch.run()
+            try HostRelaunch.openAfterExit()
             NSApp.terminate(nil)
         } catch {
             NSApp.presentError(error)
@@ -104,14 +98,7 @@ private final class HostStartup: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let engine = engine
-        if engine.permissions.requiresGuidance {
-            showGuide()
-        } else if engine.permissions.screenRecording == .checking {
-            Task {
-                await engine.refreshPermissions()
-                if engine.permissions.requiresGuidance { showGuide() }
-            }
-        }
+        showGuideWhenPermissionStatusIsKnown()
         let identity = InstallationIdentity(name: UserDefaults.standard.string(forKey: "hostName"))
         guard let socket else { return }
 
@@ -125,6 +112,20 @@ private final class HostStartup: NSObject, NSApplicationDelegate {
                     .error("主机信令已结束：\(error.localizedDescription)")
             }
             await engine.close()
+        }
+    }
+
+    private func showGuideWhenPermissionStatusIsKnown() {
+        let permissions = engine.permissions
+        if permissions.requiresGuidance {
+            showGuide()
+            return
+        }
+        guard permissions.screenRecording == .checking else { return }
+        withObservationTracking {
+            _ = engine.permissions
+        } onChange: { [weak self] in
+            Task { @MainActor in self?.showGuideWhenPermissionStatusIsKnown() }
         }
     }
 }

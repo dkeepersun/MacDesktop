@@ -22,6 +22,7 @@ public enum DisplayCaptureError: Error {
     @ObservationIgnored private var permissionMonitor: Task<Void, Never>?
     @ObservationIgnored private var screenCheck: Task<Void, Never>?
     @ObservationIgnored private var screenCheckGeneration: UInt64 = 0
+    @ObservationIgnored private var captureCheckGeneration: UInt64?
 
     public init(
         capture: any DisplayCapture, access: any HostPermissionAccess,
@@ -79,21 +80,26 @@ public enum DisplayCaptureError: Error {
             self.session = session
             let sink = try peer.addSharedDisplayTrack()
             try peer.createDataChannel(label: inputChannelLabel)
+            if permissions.screenRecording == .checking {
+                invalidateScreenCheck()
+                captureCheckGeneration = screenCheckGeneration
+            }
             let generation = screenCheckGeneration
+            defer {
+                if captureCheckGeneration == generation { captureCheckGeneration = nil }
+            }
             do {
                 try await capture.start(sendingTo: sink)
             } catch DisplayCaptureError.screenRecordingDenied {
-                if generation == screenCheckGeneration {
-                    if access.screenRecordingGranted {
-                        publishPermissions(screenRecording: .needsRestart)
-                    } else {
-                        schedulePermissionCheck()
-                    }
-                }
+                recordCaptureResult(.needsRestart, generation: generation)
                 await close()
-                let reason = permissions.unavailablePermissionReason ?? .hostScreenRecordingMissing
+                let reason: DisconnectReason = permissions.accessibility
+                    ? .hostScreenRecordingMissing : .hostPermissionsMissing
                 try await send(SignalingMessage(.sessionEnded(sessionID: id, reason: reason)))
                 return
+            }
+            if permissions.screenRecording == .checking {
+                recordCaptureResult(.available, generation: generation)
             }
             let offer = try await peer.makeOffer()
             try await session.announce(offer, type: .offer, send: send)
@@ -121,18 +127,14 @@ public enum DisplayCaptureError: Error {
 
     private func schedulePermissionCheck() {
         guard access.screenRecordingGranted else {
-            if permissions.screenRecording != .missing {
-                screenCheckGeneration &+= 1
-                screenCheck?.cancel()
-                screenCheck = nil
-            }
+            if permissions.screenRecording != .missing { invalidateScreenCheck() }
             publishPermissions(screenRecording: .missing)
             return
         }
 
         let screen = permissions.screenRecording == .missing ? .checking : permissions.screenRecording
         publishPermissions(screenRecording: screen)
-        guard screen == .checking, screenCheck == nil else { return }
+        guard screen == .checking, screenCheck == nil, captureCheckGeneration != screenCheckGeneration else { return }
 
         screenCheckGeneration &+= 1
         let generation = screenCheckGeneration
@@ -156,6 +158,21 @@ public enum DisplayCaptureError: Error {
         guard generation == screenCheckGeneration else { return }
         screenCheck = nil
         publishPermissions(screenRecording: access.screenRecordingGranted ? outcome : .missing)
+    }
+
+    private func invalidateScreenCheck() {
+        screenCheckGeneration &+= 1
+        screenCheck?.cancel()
+        screenCheck = nil
+    }
+
+    private func recordCaptureResult(_ outcome: HostPermissions.ScreenRecording, generation: UInt64) {
+        guard generation == screenCheckGeneration else { return }
+        if access.screenRecordingGranted {
+            publishPermissions(screenRecording: outcome)
+        } else {
+            schedulePermissionCheck()
+        }
     }
 
     private func publishPermissions(screenRecording: HostPermissions.ScreenRecording) {
