@@ -39,7 +39,7 @@ public enum DisplayCaptureError: Error {
         case releaseAll
     }
 
-    private static let pendingEchoLimit = 256
+    private static let inputEchoQueueLimit = 256
 
     public private(set) var state = SessionState.idle
     public private(set) var controllerName: String?
@@ -501,10 +501,10 @@ public enum DisplayCaptureError: Error {
         if pendingEchoes.isEmpty, session.peer.sendInput(InputMessage(eventID, .echo)) { return }
         guard inputOpen else { return }
         pendingEchoes.append(eventID)
-        if pendingEchoes.count == Self.pendingEchoLimit {
+        if pendingEchoes.count == Self.inputEchoQueueLimit {
             // The channel may have recovered since the last retry.
             flushPendingEchoes(on: session.peer)
-            if pendingEchoes.count == Self.pendingEchoLimit {
+            if pendingEchoes.count == Self.inputEchoQueueLimit {
                 _ = finish(.networkInterrupted, notify: true)
             }
             return
@@ -540,6 +540,13 @@ public enum DisplayCaptureError: Error {
 
     private func deferReleaseEcho(_ eventID: UInt64, until completion: ReleaseEchoCompletion) {
         guard inputOpen else { return }
+        // The controller only tracks recent unacknowledged input for RTT.
+        if deferredReleaseEchoes.count == Self.inputEchoQueueLimit {
+            deferredReleaseEchoes.removeFirst()
+        }
+        if deferredReleaseEchoes.startIndex >= Self.inputEchoQueueLimit {
+            deferredReleaseEchoes = Array(deferredReleaseEchoes)[...]
+        }
         deferredReleaseEchoes.append((eventID, completion))
     }
 
