@@ -1,7 +1,6 @@
 import AppKit
 import HostCore
 import Observation
-import OSLog
 import RemoteCore
 import SwiftUI
 
@@ -12,6 +11,13 @@ struct HostApp: App {
     var body: some Scene {
         MenuBarExtra("主机", systemImage: "display") {
             VStack(alignment: .leading, spacing: 12) {
+                Text(startup.engine.state.label)
+                if let name = startup.engine.controllerName {
+                    Text("控制端：\(name)")
+                }
+                Button("断开会话") { Task { await startup.engine.disconnect() } }
+                    .disabled(!startup.engine.state.active)
+                Divider()
                 HostPermissionRows(engine: startup.engine)
                 Divider()
                 Button("退出主机") { NSApp.terminate(nil) }
@@ -68,18 +74,13 @@ private struct HostPermissionRows: View {
 
 @MainActor
 private final class HostStartup: NSObject, NSApplicationDelegate {
-    private lazy var socket = SignalingSocket(
-        serverAddress: UserDefaults.standard.string(forKey: "serverAddress") ?? SignalingSocket.defaultAddress
-    )
+    private let signaling = HostSignaling()
     lazy var engine = HostSessionEngine(
-        capture: ScreenCaptureKitDisplay(), access: SystemHostPermissionAccess(),
-        makePeer: WebRTCSessionFactory().makePeer, send: { [socket] message in
-            guard let socket else { throw URLError(.badURL) }
-            try await socket.send(message)
-        }
+        makeCapture: { ScreenCaptureKitDisplay() }, permissionProbe: ScreenCaptureKitDisplay(),
+        access: SystemHostPermissionAccess(), cursorSource: SystemCursorSource(),
+        makePeer: WebRTCSessionFactory().makePeer, send: signaling.send
     )
     private var guide: NSWindow?
-    private var signaling: Task<Void, Never>?
 
     private func showGuide() {
         let content = VStack(alignment: .leading, spacing: 16) {
@@ -98,20 +99,14 @@ private final class HostStartup: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        let engine = engine
         showGuideWhenPermissionStatusIsKnown()
-        let identity = InstallationIdentity(name: UserDefaults.standard.string(forKey: "hostName"))
-        guard let socket else { return }
-
-        signaling = Task {
-            do {
-                try await engine.runSignaling(on: socket, name: identity.name, installationID: identity.id)
-            } catch {
-                if !Task.isCancelled {
-                    Logger(subsystem: "com.dkeepersun.macdesktop.host", category: "Signaling")
-                        .error("主机信令已结束：\(error.localizedDescription)")
-                }
-            }
+        let configuration = UserDefaults.standard
+        let identity = InstallationIdentity(name: configuration.string(forKey: "hostName"))
+        let address = configuration.string(forKey: "serverAddress") ?? SignalingSocket.defaultAddress
+        Task {
+            await signaling.run(engine: engine, registration: HostSignaling.registration(
+                name: identity.name, installationID: identity.id
+            ), makeConnection: { SignalingSocket(serverAddress: address) })
         }
     }
 
@@ -130,10 +125,8 @@ private final class HostStartup: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        let signaling = signaling
-        signaling?.cancel()
         Task {
-            await signaling?.value
+            await signaling.shutdown(engine: engine)
             sender.reply(toApplicationShouldTerminate: true)
         }
         return .terminateLater

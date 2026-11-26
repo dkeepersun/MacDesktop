@@ -26,7 +26,10 @@ type registeredDevice struct {
 	peer *peer
 }
 
+const replacedInstallation websocket.StatusCode = 4001
+
 type peer struct {
+	conn     *websocket.Conn
 	id       deviceID
 	sessions map[string]*session
 	outbox   chan any
@@ -48,18 +51,26 @@ func (s *session) other(p *peer) *peer {
 }
 
 type signaling struct {
-	mu             sync.Mutex
-	devices        map[deviceID]*registeredDevice
-	offlineDevices []deviceID // oldest disconnect first
-	revision       string
-	changed        chan struct{}
+	heartbeatInterval time.Duration
+	pongTimeout       time.Duration
+	mu                sync.Mutex
+	devices           map[deviceID]*registeredDevice
+	offlineDevices    []deviceID // oldest disconnect first
+	revision          string
+	changed           chan struct{}
 }
 
 func newSignalingHandler() http.Handler {
+	return newSignalingHandlerWithHeartbeat(15*time.Second, 10*time.Second)
+}
+
+func newSignalingHandlerWithHeartbeat(interval, timeout time.Duration) http.Handler {
 	s := &signaling{
-		devices:  make(map[deviceID]*registeredDevice),
-		revision: rand.Text(),
-		changed:  make(chan struct{}),
+		heartbeatInterval: interval,
+		pongTimeout:       timeout,
+		devices:           make(map[deviceID]*registeredDevice),
+		revision:          rand.Text(),
+		changed:           make(chan struct{}),
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /ws", s.connect)
@@ -79,6 +90,7 @@ func (s *signaling) connect(w http.ResponseWriter, r *http.Request) {
 	// The HTTP request has been hijacked. The reader and writer own this connection.
 	ctx, cancel := context.WithCancel(context.Background())
 	p := &peer{
+		conn:     conn,
 		sessions: make(map[string]*session),
 		outbox:   make(chan any, 32),
 		cancel:   cancel,
@@ -87,10 +99,19 @@ func (s *signaling) connect(w http.ResponseWriter, r *http.Request) {
 	go func() {
 		defer close(writerDone)
 		defer cancel()
+		ticker := time.NewTicker(s.heartbeatInterval)
+		defer ticker.Stop()
 		for {
 			select {
 			case <-ctx.Done():
 				return
+			case <-ticker.C:
+				pingCtx, stop := context.WithTimeout(ctx, s.pongTimeout)
+				err := conn.Ping(pingCtx)
+				stop()
+				if err != nil {
+					return
+				}
 			case message := <-p.outbox:
 				writeCtx, stop := context.WithTimeout(ctx, 5*time.Second)
 				err := wsjson.Write(writeCtx, conn, message)
@@ -101,19 +122,28 @@ func (s *signaling) connect(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}()
+	networkInterrupted := false
 	defer func() {
 		cancel()
-		s.disconnect(p)
+		s.disconnect(p, networkInterrupted)
 		<-writerDone
 	}()
 
 	for {
 		frameType, data, err := conn.Read(ctx)
 		if err != nil {
+			switch websocket.CloseStatus(err) {
+			case websocket.StatusNormalClosure, websocket.StatusGoingAway, websocket.StatusNoStatusRcvd:
+			default:
+				networkInterrupted = true
+			}
 			return
 		}
-		message, err := decodeMessage(data)
-		if frameType != websocket.MessageText || err != nil || !s.handle(p, message) {
+		var message any
+		if frameType == websocket.MessageText {
+			message, _ = decodeMessage(data)
+		}
+		if !s.handle(p, message) {
 			conn.Close(websocket.StatusPolicyViolation, "invalid signaling message")
 			return
 		}
@@ -129,6 +159,10 @@ func (s *signaling) handle(p *peer, message any) bool {
 		return ok && s.register(p, registration)
 	}
 
+	if current := s.devices[p.id]; current == nil || current.peer != p {
+		// The replacement owns the registration. Only its close handshake should retire this socket.
+		return true
+	}
 	switch message := message.(type) {
 	case *sessionRequest:
 		if p.id.role != roleController || message.HostInstallationID == "" {
@@ -147,8 +181,8 @@ func (s *signaling) handle(p *peer, message any) bool {
 		p.relay(message.SessionID, message)
 	case *sessionEnded:
 		switch message.Reason {
-		case reasonPeerEnded:
-		case reasonSharedDisplayChanged, reasonHostScreenRecordingMissing, reasonHostAccessibilityMissing, reasonHostPermissionsMissing:
+		case reasonPeerEnded, reasonNetworkInterrupted:
+		case reasonSharedDisplayChanged, reasonHostDisconnected, reasonHostScreenRecordingMissing, reasonHostAccessibilityMissing, reasonHostPermissionsMissing:
 			if p.id.role != roleHost {
 				return false
 			}
@@ -176,8 +210,11 @@ func (s *signaling) register(p *peer, message *registration) bool {
 	}
 	id := deviceID{role: role, installationID: message.InstallationID}
 	if previous := s.devices[id]; previous != nil {
-		if previous.peer != nil {
-			return false
+		if old := previous.peer; old != nil {
+			for _, current := range old.sessions {
+				current.end(old, sessionEnded{envelope: envelope{Type: typeSessionEnded}, SessionID: current.id, Reason: reasonNetworkInterrupted})
+			}
+			go old.conn.Close(replacedInstallation, "installation reconnected")
 		}
 		s.offlineDevices = slices.DeleteFunc(s.offlineDevices, func(offlineID deviceID) bool {
 			return offlineID == id
@@ -209,9 +246,10 @@ func (s *signaling) startSession(controller *peer, hostInstallationID string) {
 	host.sessions[current.id] = current
 	controller.sessions[current.id] = current
 	started := sessionStarted{
-		envelope:   envelope{Type: typeSessionStarted},
-		SessionID:  current.id,
-		ICEServers: []iceServer{},
+		ControllerName: s.devices[controller.id].name,
+		envelope:       envelope{Type: typeSessionStarted},
+		SessionID:      current.id,
+		ICEServers:     []iceServer{},
 	}
 	host.send(started)
 	controller.send(started)
@@ -230,11 +268,11 @@ func (s *session) end(sender *peer, message sessionEnded) {
 	s.other(sender).send(message)
 }
 
-func (s *signaling) disconnect(p *peer) {
+func (s *signaling) disconnect(p *peer, interrupted bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if p.id.role == "" {
+	if p.id.role == "" || s.devices[p.id] == nil || s.devices[p.id].peer != p {
 		return
 	}
 	s.devices[p.id].peer = nil
@@ -246,6 +284,9 @@ func (s *signaling) disconnect(p *peer) {
 	reason := reasonHostDisconnected
 	if p.id.role == roleController {
 		reason = reasonControllerDisconnected
+	}
+	if interrupted {
+		reason = reasonNetworkInterrupted
 	}
 	for _, current := range p.sessions {
 		current.end(p, sessionEnded{

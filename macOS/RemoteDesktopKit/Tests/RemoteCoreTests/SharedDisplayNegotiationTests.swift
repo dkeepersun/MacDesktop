@@ -33,3 +33,44 @@ import Testing
         #expect(profiles == ["640c2a", "42e02a"], "\(description) profiles in payload preference order")
     }
 }
+
+@Test(.timeLimit(.minutes(1)), arguments: [false, true])
+@MainActor func loopbackReportsDirectPathAndDTLSFailure(invalidFingerprint: Bool) async throws {
+    enum Event: Hashable { case hostDirect, controllerDirect, hostFailed }
+    let factory = WebRTCSessionFactory()
+    let host = try factory.makePeer(iceServers: [], codec: .h264)
+    let controller = try factory.makePeer(iceServers: [], codec: .h264)
+    defer { host.close(); controller.close() }
+    let events = AsyncStream.makeStream(of: Event.self)
+    host.onPathChange = {
+        if case .direct = $0 { events.continuation.yield(.hostDirect) }
+        if case .failed = $0 { events.continuation.yield(.hostFailed) }
+    }
+    controller.onPathChange = { if case .direct = $0 { events.continuation.yield(.controllerDirect) } }
+    try host.createDataChannel(label: "input")
+    try await controller.setRemoteDescription(host.makeOffer(), type: .offer)
+    var answer = try await controller.makeAnswer()
+    if invalidFingerprint {
+        // Change a certificate digest byte while leaving the ICE credentials intact.
+        let byte = try #require(answer.range(of: "(?<=a=fingerprint:sha-256 )[0-9A-Fa-f]{2}(?=:)",
+                                             options: .regularExpression))
+        answer.replaceSubrange(byte, with: answer[byte] == "00" ? "FF" : "00")
+    }
+    try await host.setRemoteDescription(answer, type: .answer)
+    let hostICE = Task { for await candidate in host.localCandidates { try await controller.addRemoteCandidate(candidate) } }
+    let controllerICE = Task { for await candidate in controller.localCandidates { try await host.addRemoteCandidate(candidate) } }
+    defer { hostICE.cancel(); controllerICE.cancel() }
+    let deadline = Task {
+        try await Task.sleep(for: .seconds(8))
+        events.continuation.finish()
+    }
+    defer { deadline.cancel() }
+    var expected: Set<Event> = [.hostDirect, .controllerDirect]
+    if invalidFingerprint { expected.insert(.hostFailed) }
+    var observed: Set<Event> = []
+    for await event in events.stream {
+        observed.insert(event)
+        if observed == expected { break }
+    }
+    #expect(observed == expected)
+}

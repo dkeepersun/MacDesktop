@@ -13,7 +13,7 @@ struct ControllerApp: App {
     init() {
         let video = WebRTCVideo()
         self.video = video
-        let identity = InstallationIdentity()
+        let identity = InstallationIdentity(name: UserDefaults.standard.string(forKey: "controllerName"))
         _controller = State(initialValue: ControllerSessionEngine(
             name: identity.name, installationID: identity.id, makePeer: WebRTCSessionFactory(video: video).makePeer
         ))
@@ -49,6 +49,11 @@ struct ControllerApp: App {
                     .padding()
                 }
             }
+            .safeAreaInset(edge: .bottom) {
+                if case .disconnected = controller.state {
+                    Text(controller.state.label).padding(8)
+                }
+            }
             .frame(minWidth: 360, minHeight: 300)
             .onChange(of: serverAddress, initial: true) {
                 controller.connect(to: serverAddress)
@@ -56,14 +61,25 @@ struct ControllerApp: App {
         }
 
         Window("会话", id: "session") {
-            Group {
+            VStack {
+                HStack {
+                    Text(controller.state.label)
+                    Spacer()
+                    Button("断开会话") { Task { await controller.disconnect() } }
+                        .disabled(!controller.state.active)
+                }
+                .padding(8)
                 if let error = controller.hostPermissionError {
                     ContentUnavailableView("无法开始会话", systemImage: "lock", description: Text(error))
                 } else {
                     WebRTCVideoView(video: video)
                         .overlay {
-                            SessionMouseView(controller: controller, hasPicture: video.frameAspectRatio != nil)
-                                .aspectRatio(video.aspectRatio, contentMode: .fit)
+                            if video.frameAspectRatio != nil {
+                                SessionMouseView(controller: controller, cursor: controller.videoCursor)
+                                    .aspectRatio(video.aspectRatio, contentMode: .fit)
+                                    .onHover(perform: controller.setPointerOverVideo)
+                                    .onDisappear { controller.setPointerOverVideo(false) }
+                            }
                         }
                         .safeAreaInset(edge: .bottom) {
                             TimelineView(.periodic(from: .now, by: 2)) { _ in
@@ -75,12 +91,15 @@ struct ControllerApp: App {
                 }
             }
             .frame(minWidth: 320, minHeight: 180)
+            .onDisappear { Task { await controller.disconnect() } }
         }
         .defaultSize(width: 960, height: 540)
         .defaultLaunchBehavior(.suppressed)
 
         Settings {
-            ControllerSettings(serverAddress: serverAddress) { address in
+            ControllerSettings(serverAddress: serverAddress, name: controller.name) { address, name in
+                UserDefaults.standard.set(name, forKey: "controllerName")
+                controller.name = name
                 serverAddress = address
                 controller.connect(to: address)
             }
@@ -90,17 +109,21 @@ struct ControllerApp: App {
 
 private struct SessionMouseView: NSViewRepresentable {
     let controller: ControllerSessionEngine
-    let hasPicture: Bool
+    let cursor: NSCursor?
 
     func makeNSView(context: Context) -> MouseSurface { MouseSurface(controller: controller) }
-    func updateNSView(_ view: MouseSurface, context: Context) { view.hasPicture = hasPicture }
+    func updateNSView(_ view: MouseSurface, context: Context) {
+        guard view.cursor !== cursor else { return }
+        view.cursor = cursor
+        view.window?.invalidateCursorRects(for: view)
+    }
     static func dismantleNSView(_ view: MouseSurface, coordinator: ()) { view.stop() }
 }
 
 private final class MouseSurface: NSView {
     private let controller: ControllerSessionEngine
     private var frameLink: CADisplayLink?
-    var hasPicture = false
+    var cursor: NSCursor?
     override var isFlipped: Bool { true }
 
     init(controller: ControllerSessionEngine) {
@@ -112,7 +135,10 @@ private final class MouseSurface: NSView {
 
     required init?(coder: NSCoder) { nil }
 
-    override func hitTest(_ point: NSPoint) -> NSView? { hasPicture ? super.hitTest(point) : nil }
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        if let cursor { addCursorRect(visibleRect, cursor: cursor) }
+    }
 
     override func viewWillMove(toWindow newWindow: NSWindow?) {
         stop()
@@ -142,7 +168,7 @@ private final class MouseSurface: NSView {
     @objc private func lostFocus(_ notification: Notification) { controller.releaseInput() }
 
     private func forward(_ action: ControllerMouseEvent, _ event: NSEvent) {
-        guard hasPicture, window?.isKeyWindow == true else { return }
+        guard window?.isKeyWindow == true else { return }
         controller.mouse(action, at: convert(event.locationInWindow, from: nil), in: bounds)
     }
 
@@ -157,13 +183,16 @@ private final class MouseSurface: NSView {
 
 private struct ControllerSettings: View {
     @State var serverAddress: String
-    let save: (String) -> Void
+    @State var name: String
+    let save: (String, String) -> Void
 
     var body: some View {
         Form {
+            TextField("控制端名称", text: $name)
             TextField("Go 服务地址", text: $serverAddress, prompt: Text("http://mac-mini.local:8080"))
-            Button("保存") { save(serverAddress) }
-                .disabled(serverAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            Button("保存") { save(serverAddress, name.trimmingCharacters(in: .whitespacesAndNewlines)) }
+                .disabled(serverAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+                          name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
         .padding()
         .frame(width: 440)
