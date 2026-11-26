@@ -19,6 +19,23 @@ Run `scripts/verify.sh` from the repository root. It runs the Go tests, the Swif
 
 To iterate faster on one component you may run its single command (for example `go test ./...` inside `server/` with `GOCACHE="$PWD/../.cache/go-build" GOMODCACHE="$PWD/../.cache/go-mod"`), but the evidence for gate 4 must come from a full `scripts/verify.sh` run.
 
+### Git inside the sandbox
+
+The Codex sandbox makes the workspace's `.git` read-only, so `git switch -c`, `git fetch` and `git commit` against it fail with `Operation not permitted`. This is expected and is **never a reason to stop or to move to `Human Review`**. Keep the Git metadata in the git-ignored `.cache/ticket.git` instead, with the workspace as its work tree. Set it up once per workspace (skip this if `.cache/ticket.git` already exists, for example on a rework or a resumed run):
+
+```bash
+export GIT_DIR="$PWD/.cache/ticket.git"
+mkdir -p .cache
+git init -q --bare "$GIT_DIR"
+git config core.bare false
+git config core.worktree "$PWD"
+git remote add origin "$(git --git-dir=.git remote get-url origin)"
+git fetch origin
+git reset -q origin/main   # index now matches origin/main; files are untouched
+```
+
+`export` does not carry over between commands, so start every later `git` and `gh` command with `GIT_DIR="$PWD/.cache/ticket.git"` (or pass `--git-dir=.cache/ticket.git` to `git`), including the commands the `pull`, `commit`, `push` and `land` skills run. Then work as usual: `git switch -c <branch>` or `git switch <existing PR branch>`, merge `origin/main`, commit, `git push -u origin HEAD`, and pass `--head <branch>` to `gh pr create`. `git status` must show a clean tree before you start; `.cache/` is ignored, so the metadata never shows up in a commit.
+
 **Never run a signed build inside the sandbox.** The Codex sandbox cannot reach the login keychain, so `codesign` with the Personal Team identity hangs instead of failing (seen on DKS-98: both schemes and a single-file probe stalled; the same signature takes under a second outside the sandbox). Do not run `scripts/verify.sh --signed`, a signed `xcodebuild`, or `codesign` with a real identity, and do not retry them with timeouts. This overrides any ticket line, in `## Acceptance criteria` or `## Validation`, that asks for a signed build:
 
 - Prove the code compiles with the unsigned builds in `scripts/verify.sh`, and check that the signing settings the ticket asks for (team, identity, entitlements, Info.plist keys) are present in the project or generated files.
