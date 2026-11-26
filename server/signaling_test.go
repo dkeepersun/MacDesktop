@@ -2,11 +2,15 @@ package main
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha1"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http/httptest"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -173,6 +177,67 @@ func TestSignalingSession(t *testing.T) {
 	expect(t, host, sessionEnded{
 		envelope: envelope{Type: typeSessionEnded}, SessionID: newID, Reason: reasonNetworkInterrupted,
 	})
+}
+
+func TestSignalingSessionIssuesTURNCredentials(t *testing.T) {
+	urls := []string{
+		"turn:relay.example.test:3478?transport=udp",
+		"turn:relay.example.test:3478?transport=tcp",
+		"turns:relay.example.test:5349?transport=tcp",
+	}
+	const sharedSecret = "test TURN shared secret"
+	t.Setenv("TURN_URLS", strings.Join(urls, ", "))
+	t.Setenv("TURN_SHARED_SECRET", sharedSecret)
+
+	turn, err := loadTURNConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(newSignalingHandlerWithTURN(turn))
+	t.Cleanup(server.Close)
+	host := dialPeer(t, server)
+	controller := dialPeer(t, server)
+	controllerDevice := device{Role: roleController, InstallationID: "controller-1", Name: "MacBook", Online: true}
+	hostDevice := device{Role: roleHost, InstallationID: "host-1", Name: "Mac mini", Online: true}
+	registerPeer(t, controller, typeRegisterController, controllerDevice.InstallationID, controllerDevice.Name)
+	expectDeviceList(t, controller, controllerDevice)
+	registerPeer(t, host, typeRegisterHost, hostDevice.InstallationID, hostDevice.Name)
+	expectDeviceList(t, controller, controllerDevice, hostDevice)
+
+	const lifetime = 12 * time.Hour
+	earliestExpiry := time.Now().Add(lifetime).Unix()
+	requestSession(t, controller)
+	hostStart := receive[sessionStarted](t, host)
+	controllerStart := receive[sessionStarted](t, controller)
+	latestExpiry := time.Now().Add(lifetime).Unix()
+	if hostStart.SessionID == "" || hostStart.SessionID != controllerStart.SessionID {
+		t.Fatal("host and controller did not receive the same session ID")
+	}
+
+	for _, recipient := range []struct {
+		device  device
+		started sessionStarted
+	}{{hostDevice, hostStart}, {controllerDevice, controllerStart}} {
+		started := recipient.started
+		if started.Type != typeSessionStarted || started.ControllerName != controllerDevice.Name || len(started.ICEServers) != 1 {
+			t.Fatalf("invalid %s session start: %#v", recipient.device.Role, started)
+		}
+		turn := started.ICEServers[0]
+		if !slices.Equal(turn.URLs, urls) || turn.Username == nil || turn.Credential == nil {
+			t.Fatalf("incomplete %s TURN configuration: %#v", recipient.device.Role, turn)
+		}
+		timestamp, installationID, _ := strings.Cut(*turn.Username, ":")
+		expires, err := strconv.ParseInt(timestamp, 10, 64)
+		if err != nil || expires < earliestExpiry || expires > latestExpiry || installationID != recipient.device.InstallationID {
+			t.Fatalf("invalid %s TURN username: %q, expected expiry between %d and %d followed by %q", recipient.device.Role, *turn.Username, earliestExpiry, latestExpiry, recipient.device.InstallationID)
+		}
+		password, err := base64.StdEncoding.DecodeString(*turn.Credential)
+		mac := hmac.New(sha1.New, []byte(sharedSecret))
+		mac.Write([]byte(*turn.Username))
+		if err != nil || !hmac.Equal(password, mac.Sum(nil)) {
+			t.Fatalf("%s TURN credential does not match coturn REST authentication", recipient.device.Role)
+		}
+	}
 }
 
 func TestHostReportsMissingPermissionsAndRemainsAvailable(t *testing.T) {

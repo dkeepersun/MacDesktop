@@ -51,6 +51,7 @@ func (s *session) other(p *peer) *peer {
 }
 
 type signaling struct {
+	turn              turnConfig
 	heartbeatInterval time.Duration
 	pongTimeout       time.Duration
 	mu                sync.Mutex
@@ -61,11 +62,20 @@ type signaling struct {
 }
 
 func newSignalingHandler() http.Handler {
-	return newSignalingHandlerWithHeartbeat(15*time.Second, 10*time.Second)
+	return newSignalingHandlerWithTURN(turnConfig{})
 }
 
 func newSignalingHandlerWithHeartbeat(interval, timeout time.Duration) http.Handler {
+	return makeSignalingHandler(turnConfig{}, interval, timeout)
+}
+
+func newSignalingHandlerWithTURN(turn turnConfig) http.Handler {
+	return makeSignalingHandler(turn, 15*time.Second, 10*time.Second)
+}
+
+func makeSignalingHandler(turn turnConfig, interval, timeout time.Duration) http.Handler {
 	s := &signaling{
+		turn:              turn,
 		heartbeatInterval: interval,
 		pongTimeout:       timeout,
 		devices:           make(map[deviceID]*registeredDevice),
@@ -249,9 +259,10 @@ func (s *signaling) startSession(controller *peer, hostInstallationID string) {
 		ControllerName: s.devices[controller.id].name,
 		envelope:       envelope{Type: typeSessionStarted},
 		SessionID:      current.id,
-		ICEServers:     []iceServer{},
 	}
+	started.ICEServers = s.turn.iceServers(host.id.installationID, current.startedAt)
 	host.send(started)
+	started.ICEServers = s.turn.iceServers(controller.id.installationID, current.startedAt)
 	controller.send(started)
 	s.notifyAdmin()
 }
