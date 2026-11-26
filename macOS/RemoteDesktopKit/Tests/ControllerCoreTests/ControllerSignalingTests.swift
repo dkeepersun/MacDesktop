@@ -1,4 +1,5 @@
 import ControllerCore
+import Foundation
 import RemoteCore
 import Testing
 
@@ -179,11 +180,141 @@ import Testing
     #expect(try await !fixture.controller.requestSession(with: fixture.host))
 }
 
+@Test(.timeLimit(.minutes(1))) @MainActor func mouseFramePreservesButtonOrderAndCoalescesEachMoveSegment() async throws {
+    let fixture = try await ControllerFixture()
+    defer { fixture.connection.finish() }
+    try await fixture.startSession()
+    let picture = CGRect(x: 0, y: 50, width: 200, height: 100)
+    let controller = fixture.controller
+
+    controller.mouse(.down(.right, 1), at: CGPoint(x: 100, y: 10), in: picture)
+    controller.mouse(.move, at: CGPoint(x: 20, y: 80), in: picture)
+    controller.mouse(.move, at: CGPoint(x: 50, y: 75), in: picture)
+    controller.mouse(.down(.left, 2), at: CGPoint(x: 60, y: 90), in: picture)
+    controller.mouse(.move, at: CGPoint(x: 70, y: 100), in: picture)
+    controller.mouse(.move, at: CGPoint(x: 150, y: 125), in: picture)
+    controller.mouse(.move, at: CGPoint(x: 150, y: 180), in: picture)
+    controller.displayFrame()
+    controller.mouse(.up(.left, 2), at: CGPoint(x: 150, y: 125), in: picture)
+    controller.displayFrame()
+
+    #expect(fixture.peer.inputSent == [
+        InputMessage(1, .move(CGPoint(x: 0.25, y: 0.25))),
+        InputMessage(2, .down(.left, 2, CGPoint(x: 0.3, y: 0.4))),
+        InputMessage(3, .move(CGPoint(x: 0.75, y: 0.75))),
+        InputMessage(4, .up(.left, 2, CGPoint(x: 0.75, y: 0.75))),
+    ])
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func retriesOnlyTheRejectedBlackBarReleaseWithoutAFrame() async throws {
+    let fixture = try await ControllerFixture()
+    defer { fixture.connection.finish() }
+    try await fixture.startSession()
+    let picture = CGRect(x: 40, y: 0, width: 120, height: 120)
+    let position = CGPoint(x: 100, y: 60)
+    let rightUp: InputMessage.Action = .up(.right, 1, CGPoint(x: 1, y: 0.5))
+    fixture.controller.mouse(.down(.left, 1), at: position, in: picture)
+    fixture.controller.mouse(.down(.right, 1), at: position, in: picture)
+    fixture.peer.rejectOnce = rightUp
+    fixture.controller.mouse(.up(.right, 1), at: CGPoint(x: 181, y: 60), in: picture)
+
+    #expect(await fixture.peer.waitForInput(rightUp) == InputMessage(3, rightUp))
+
+    fixture.controller.mouse(.up(.left, 1), at: CGPoint(x: 181, y: 60), in: picture)
+    #expect(fixture.peer.inputSent.map(\.action) == [
+        .down(.left, 1, CGPoint(x: 0.5, y: 0.5)),
+        .down(.right, 1, CGPoint(x: 0.5, y: 0.5)),
+        rightUp,
+        .up(.left, 1, CGPoint(x: 1, y: 0.5)),
+    ])
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func focusLossRetriesReleaseAllAndChannelCloseDiscardsPendingInput() async throws {
+    let fixture = try await ControllerFixture()
+    defer { fixture.connection.finish() }
+    try await fixture.startSession()
+    let picture = CGRect(x: 0, y: 0, width: 100, height: 100)
+    let position = CGPoint(x: 50, y: 50)
+    fixture.controller.mouse(.down(.left, 1), at: position, in: picture)
+    fixture.peer.rejectOnce = .releaseAll
+    fixture.controller.releaseInput()
+    #expect(await fixture.peer.waitForInput(.releaseAll) == InputMessage(2, .releaseAll))
+
+    fixture.controller.mouse(.up(.left, 1), at: position, in: picture)
+    fixture.controller.mouse(.move, at: position, in: picture)
+    fixture.peer.onInput?(.closed)
+    fixture.controller.displayFrame()
+    fixture.controller.mouse(.down(.right, 1), at: position, in: picture)
+    fixture.controller.releaseInput()
+    #expect(fixture.peer.inputSent.map(\.action) == [.down(.left, 1, CGPoint(x: 0.5, y: 0.5)), .releaseAll])
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: [false, true])
+@MainActor func blackBarReleasePreservesTheLatestInPictureMove(rejectMove: Bool) async throws {
+    let fixture = try await ControllerFixture()
+    defer { fixture.connection.finish() }
+    try await fixture.startSession()
+    let picture = CGRect(x: 40, y: 0, width: 120, height: 120)
+    let down = InputMessage(1, .down(.left, 1, CGPoint(x: 0.5, y: 0.5)))
+    let lastMove: InputMessage.Action = .move(CGPoint(x: 0.75, y: 0.25))
+
+    fixture.controller.mouse(.down(.left, 1), at: CGPoint(x: 100, y: 60), in: picture)
+    fixture.peer.canSendMouseMove = false
+    fixture.controller.mouse(.move, at: CGPoint(x: 110, y: 40), in: picture)
+    fixture.controller.displayFrame()
+    fixture.controller.mouse(.move, at: CGPoint(x: 130, y: 30), in: picture)
+    fixture.controller.mouse(.move, at: CGPoint(x: 185, y: 20), in: picture)
+    if rejectMove {
+        fixture.peer.canSendMouseMove = true
+        fixture.peer.rejectOnce = lastMove
+    }
+    fixture.controller.mouse(.up(.left, 1), at: CGPoint(x: 185, y: 30), in: picture)
+    if rejectMove {
+        #expect(fixture.peer.inputSent == [down])
+        fixture.controller.displayFrame()
+    }
+    #expect(fixture.peer.inputSent == [
+        down, InputMessage(2, lastMove),
+        InputMessage(3, .up(.left, 1, CGPoint(x: 1, y: 0.25))),
+    ])
+}
+
 @MainActor private final class AnswerPeer: SessionPeer {
     var steps: [String] = []
     let closure = AsyncStream.makeStream(of: Void.self)
     private(set) var closed = false
     let localCandidates = AsyncStream<ICECandidate> { $0.finish() }
+    var onInput: ((InputChannelEvent) -> Void)?
+    var canSendMouseMove = true
+    var rejectOnce: InputMessage.Action?
+    private let inputMessages = AsyncStream.makeStream(of: InputMessage.self)
+    private(set) var inputSent: [InputMessage] = []
+
+    func sendInput(_ message: InputMessage) -> Bool {
+        if rejectOnce == message.action {
+            rejectOnce = nil
+            return false
+        }
+        inputSent.append(message)
+        inputMessages.continuation.yield(message)
+        return true
+    }
+
+    func waitForInput(_ action: InputMessage.Action) async -> InputMessage? {
+        let sent = inputMessages.stream
+        return await withTaskGroup(of: InputMessage?.self) { group in
+            group.addTask {
+                for await message in sent where message.action == action { return message }
+                return nil
+            }
+            group.addTask {
+                try? await Task.sleep(for: .seconds(2))
+                return nil
+            }
+            defer { group.cancelAll() }
+            return await group.next() ?? nil
+        }
+    }
 
     func addSharedDisplayTrack() throws -> any SharedDisplayVideoSink { throw UnexpectedCall.addSharedDisplayTrack }
     func createDataChannel(label: String) throws { throw UnexpectedCall.createDataChannel }

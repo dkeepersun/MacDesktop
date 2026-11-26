@@ -2,6 +2,11 @@ import CoreVideo
 
 package let inputChannelLabel = "input"
 
+public enum InputChannelEvent: Sendable {
+    case message(InputMessage)
+    case closed
+}
+
 public enum VideoCodec: Sendable {
     case h264
 }
@@ -17,6 +22,9 @@ public protocol SharedDisplayVideoSink: AnyObject, Sendable {
 
 @MainActor public protocol SessionPeer: AnyObject {
     var localCandidates: AsyncStream<ICECandidate> { get }
+    var onInput: ((InputChannelEvent) -> Void)? { get set }
+    var canSendMouseMove: Bool { get }
+    func sendInput(_ message: InputMessage) -> Bool
     func addSharedDisplayTrack() throws -> any SharedDisplayVideoSink
     func createDataChannel(label: String) throws
     func makeOffer() async throws -> String

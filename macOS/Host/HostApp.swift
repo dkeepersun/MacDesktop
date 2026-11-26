@@ -128,4 +128,13 @@ private final class HostStartup: NSObject, NSApplicationDelegate {
             Task { @MainActor in self?.showGuideWhenPermissionStatusIsKnown() }
         }
     }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        let engine = engine
+        Task {
+            await engine.close()
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
+    }
 }

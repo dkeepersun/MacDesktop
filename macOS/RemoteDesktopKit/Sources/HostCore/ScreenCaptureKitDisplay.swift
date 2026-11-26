@@ -7,13 +7,14 @@ import RemoteCore
 import ScreenCaptureKit
 
 @MainActor public final class ScreenCaptureKitDisplay: DisplayCapture {
-    private var capture: (stream: SCStream, output: DisplayStreamOutput)?
+    private var capture: (stream: SCStream, output: DisplayStreamOutput, bounds: CGRect)?
+    public var displayBounds: CGRect? { capture?.bounds }
 
     public init() {}
 
     public func start(sendingTo sink: any SharedDisplayVideoSink) async throws {
         let output = DisplayStreamOutput(sink: sink)
-        let stream = try await startStream(output: output) { filter in
+        let (stream, bounds) = try await startStream(output: output) { filter in
             let width = filter.contentRect.width * CGFloat(filter.pointPixelScale)
             let height = filter.contentRect.height * CGFloat(filter.pointPixelScale)
             guard width >= 2, height >= 2 else { throw CaptureError.mainDisplayUnavailable }
@@ -28,12 +29,12 @@ import ScreenCaptureKit
             configuration.showsCursor = false
             return configuration
         }
-        capture = (stream, output)
+        capture = (stream, output, bounds)
     }
 
     public func checkScreenRecording() async throws {
         let output = DisplayStreamOutput(sink: nil)
-        let stream = try await startStream(output: output) { _ in
+        let (stream, _) = try await startStream(output: output) { _ in
             let configuration = SCStreamConfiguration()
             configuration.width = 64
             configuration.height = 64
@@ -45,7 +46,7 @@ import ScreenCaptureKit
 
     private func startStream(
         output: DisplayStreamOutput, configure: (SCContentFilter) throws -> SCStreamConfiguration
-    ) async throws -> SCStream {
+    ) async throws -> (SCStream, CGRect) {
         guard CGPreflightScreenCaptureAccess() else { throw DisplayCaptureError.screenRecordingDenied }
         do {
             let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
@@ -54,10 +55,11 @@ import ScreenCaptureKit
             else { throw CaptureError.mainDisplayUnavailable }
 
             let filter = SCContentFilter(display: display, excludingWindows: [])
+            let bounds = CGDisplayBounds(display.displayID)
             let stream = SCStream(filter: filter, configuration: try configure(filter), delegate: nil)
             try stream.addStreamOutput(output, type: .screen, sampleHandlerQueue: output.queue)
             try await stream.startCapture()
-            return stream
+            return (stream, bounds)
         } catch let error as SCStreamError where error.code == .userDeclined {
             throw DisplayCaptureError.screenRecordingDenied
         }
