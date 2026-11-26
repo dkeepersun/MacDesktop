@@ -768,6 +768,155 @@ private enum ReleaseTrigger: CaseIterable {
     }
 }
 
+// The initial attempt and three short retries precede background release.
+private let firstBackgroundReleaseAttempt = 5
+
+@Test(.timeLimit(.minutes(1))) @MainActor func hostEchoesAKeyUpAfterBackgroundInjection() async throws {
+    @MainActor final class ReleaseGate {
+        var isBlocked = true
+    }
+    let peer = OfferPeer()
+    let releaseGate = ReleaseGate()
+    var releasedKeys: [String] = []
+    var observedEchoes: [UInt64] = []
+    peer.acceptsEcho = {
+        if $0.eventID == 3 { #expect(releasedKeys.contains("KeyA")) }
+        observedEchoes.append($0.eventID)
+        return true
+    }
+    let host = HostSessionEngine(capture: Capture(), access: grantedHostPermissions(), injectKey: { event in
+        if !event.isDown {
+            if event.code == "KeyA", releaseGate.isBlocked { return false }
+            releasedKeys.append(event.code)
+        }
+        return true
+    }, makePeer: { _, _ in peer }, send: { _ in })
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
+    let deliver = try #require(peer.onInput)
+    deliver(.message(InputMessage(1, .keyDown("KeyA"))))
+    deliver(.message(InputMessage(2, .keyDown("KeyB"))))
+    #expect(await echoIDs(through: 2, from: peer.echoes.stream) == [1, 2])
+
+    let release = InputMessage(3, .keyUp("KeyA"))
+    deliver(.message(release))
+    // Only the background cleanup can release the other held key.
+    try await waitFor { releasedKeys.contains("KeyB") }
+    try #require(releasedKeys == ["KeyB"])
+    #expect(observedEchoes == [1, 2])
+    releaseGate.isBlocked = false
+    try await waitFor { releasedKeys.contains("KeyA") }
+    #expect(releasedKeys == ["KeyB", "KeyA"])
+    try #require(observedEchoes == [1, 2, 3])
+
+    deliver(.message(release))
+    deliver(.message(InputMessage(4, .keyDown("KeyA"))))
+    #expect(await echoIDs(through: 4, from: peer.echoes.stream) == [3, 4])
+    #expect(observedEchoes == [1, 2, 3, 4])
+    await host.close()
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func hostEchoesDelayedReleaseAllInOrderAfterEveryInjection() async throws {
+    let peer = OfferPeer()
+    let keyboard = RecordingKeyboardInjector()
+    let mouse = RecordingMouseInjector(blockedReleases: [.left])
+    var rejectedReleases = 0
+    var echoAttempts: [UInt64] = []
+    peer.acceptsEcho = {
+        if $0.eventID == 3 || $0.eventID == 4 {
+            #expect(keyboard.posted.map(\.isDown) == [true, false])
+            #expect(mouse.posted.contains { $0.kind == .up(.left) })
+        }
+        echoAttempts.append($0.eventID)
+        return true
+    }
+    peer.rejectEchoOnce = 3
+    let host = HostSessionEngine(capture: Capture(), access: grantedHostPermissions(), inject: { event in
+        let posted = mouse.post(event)
+        if !posted { rejectedReleases += 1 }
+        return posted
+    }, injectKey: keyboard.post, makePeer: { _, _ in peer }, send: { _ in })
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
+    let deliver = try #require(peer.onInput)
+    deliver(.message(InputMessage(1, .keyDown("ShiftLeft"))))
+    deliver(.message(InputMessage(2, .down(.left, 1, .zero))))
+    #expect(await echoIDs(through: 2, from: peer.echoes.stream) == [1, 2])
+
+    deliver(.message(InputMessage(3, .releaseAll)))
+    // Keep rejecting the button-up through the first background attempt.
+    try await waitFor { rejectedReleases >= firstBackgroundReleaseAttempt }
+    try #require(rejectedReleases >= firstBackgroundReleaseAttempt)
+    #expect(echoAttempts == [1, 2])
+    #expect(keyboard.posted.map(\.isDown) == [true, false])
+
+    let firstReleaseRejections = rejectedReleases
+    deliver(.message(InputMessage(4, .releaseAll)))
+    let nextBackgroundAttempt = firstReleaseRejections + firstBackgroundReleaseAttempt
+    try await waitFor { rejectedReleases >= nextBackgroundAttempt }
+    try #require(rejectedReleases >= nextBackgroundAttempt)
+    #expect(!peer.closed)
+    #expect(echoAttempts == [1, 2])
+    mouse.blockedReleases.removeAll()
+    try await waitFor { mouse.posted.count == 2 }
+    try #require(mouse.posted.map(\.kind) == [.down(.left), .up(.left)])
+
+    deliver(.message(InputMessage(5, .move(.zero))))
+    #expect(await echoIDs(through: 5, from: peer.echoes.stream) == [3, 4, 5])
+    #expect(echoAttempts == [1, 2, 3, 3, 4, 5])
+    await host.close()
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: [false, true], [false, true])
+@MainActor func hostDiscardsReleaseEchoesOnChannelClose(releaseAll: Bool, closesDuringShortRetry: Bool) async throws {
+    let peer = OfferPeer()
+    let nextPeer = OfferPeer()
+    let keyboard = RecordingKeyboardInjector()
+    var rejectedReleases = 0
+    var oldEchoes: [UInt64] = []
+    var newEchoes: [UInt64] = []
+    peer.acceptsEcho = {
+        oldEchoes.append($0.eventID)
+        return true
+    }
+    nextPeer.acceptsEcho = {
+        newEchoes.append($0.eventID)
+        return true
+    }
+    var peers = [peer, nextPeer]
+    let host = HostSessionEngine(capture: Capture(), access: grantedHostPermissions(), injectKey: { event in
+        let posted = keyboard.post(event)
+        if !posted && !event.isDown { rejectedReleases += 1 }
+        return posted
+    }, makePeer: { _, _ in peers.removeFirst() }, send: { _ in })
+
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "first", iceServers: [])))
+    let deliver = try #require(peer.onInput)
+    deliver(.message(InputMessage(1, .keyDown("ShiftLeft"))))
+    #expect(await echoIDs(through: 1, from: peer.echoes.stream) == [1])
+    keyboard.permitted = false
+    deliver(.message(InputMessage(2, releaseAll ? .releaseAll : .keyUp("ShiftLeft"))))
+    let failedAttempts = closesDuringShortRetry ? 1 : firstBackgroundReleaseAttempt
+    try await waitFor { rejectedReleases >= failedAttempts }
+    try #require(rejectedReleases >= failedAttempts)
+    deliver(.closed)
+    try await host.receive(SignalingMessage(.sessionEnded(sessionID: "first", reason: .controllerDisconnected)))
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "second", iceServers: [])))
+    let deliverNext = try #require(nextPeer.onInput)
+    #expect(keyboard.posted.map(\.isDown) == [true])
+
+    keyboard.permitted = true
+    try await waitFor { keyboard.posted.count >= 2 }
+    try #require(keyboard.posted.map(\.code) == ["ShiftLeft", "ShiftLeft"])
+    #expect(keyboard.posted.map(\.isDown) == [true, false])
+    #expect(oldEchoes == [1])
+    #expect(newEchoes.isEmpty)
+
+    deliverNext(.message(InputMessage(1, .keyDown("KeyA"))))
+    #expect(await echoIDs(through: 1, from: nextPeer.echoes.stream) == [1])
+    #expect(newEchoes == [1])
+    #expect(keyboard.posted.last?.flags.contains(.maskShift) == false)
+    await host.close()
+}
+
 @Test(.timeLimit(.minutes(1)), arguments: [MouseButton.left, .right])
 @MainActor func hostRecoversARejectedMouseUpWithoutMoreInput(button: MouseButton) async throws {
     let peer = OfferPeer()
