@@ -75,6 +75,13 @@ import Testing
 }
 
 @MainActor private final class OfferPeer: SessionPeer {
+    var onInput: ((InputChannelEvent) -> Void)?
+    var sentInput: [InputMessage] = []
+    func sendInput(_ message: InputMessage) -> Bool {
+        sentInput.append(message)
+        return true
+    }
+
     let video = VideoSink()
     var channelLabels: [String] = []
     var steps: [String] = []
@@ -115,6 +122,7 @@ private final class VideoSink: SharedDisplayVideoSink {
 }
 
 @MainActor private final class Capture: DisplayCapture {
+    var displayBounds: CGRect? = CGRect(x: -400, y: 100, width: 200, height: 100)
     var sink: (any SharedDisplayVideoSink)?
 
     func start(sendingTo sink: any SharedDisplayVideoSink) async throws {
@@ -123,5 +131,32 @@ private final class VideoSink: SharedDisplayVideoSink {
 
     func stop() async {
         sink = nil
+    }
+}
+
+@Test @MainActor func hostDragsEchoesAndReleasesOnEveryExit() async throws {
+    for ending in ["releaseAll", "channelClosed", "sessionEnded"] {
+        let peer = OfferPeer()
+        var posted: [PostedMouseEvent] = []
+        let host = HostSessionEngine(capture: Capture(), inject: { posted.append($0); return true },
+                                     makePeer: { _, _ in peer }, send: { _ in })
+        try await host.receive(SignalingMessage(.sessionStarted(sessionID: "s", iceServers: [])))
+        let center = CGPoint(x: 0.5, y: 0.5)
+        let point = CGPoint(x: -300, y: 150)
+        peer.onInput?(.message(InputMessage(1, .down(.left, 2, center))))
+        peer.onInput?(.message(InputMessage(2, .move(center))))
+        switch ending {
+        case "releaseAll": peer.onInput?(.message(InputMessage(3, .releaseAll)))
+        case "channelClosed": peer.onInput?(.closed)
+        default: try await host.receive(SignalingMessage(.sessionEnded(sessionID: "s", reason: .controllerDisconnected)))
+        }
+        #expect(posted == [
+            PostedMouseEvent(type: .leftMouseDown, point: point, button: .left, clickCount: 2),
+            PostedMouseEvent(type: .leftMouseDragged, point: point, button: .left, clickCount: 2),
+            PostedMouseEvent(type: .leftMouseUp, point: point, button: .left, clickCount: 2)
+        ])
+        let ids: [UInt64] = ending == "releaseAll" ? [1, 2, 3] : [1, 2]
+        #expect(peer.sentInput == ids.map { InputMessage($0, .echo) })
+        await host.close()
     }
 }

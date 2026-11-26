@@ -1,6 +1,13 @@
+import Foundation
 import Observation
 import OSLog
 import RemoteCore
+
+public enum ControllerMouseEvent {
+    case move
+    case down(MouseButton, Int)
+    case up(MouseButton, Int)
+}
 
 @MainActor @Observable public final class ControllerSessionEngine {
     public private(set) var hosts: [Device] = []
@@ -14,6 +21,47 @@ import RemoteCore
     private var socket: (any SignalingConnection)?
     private var selectedHostID: String?
     private var session: SignalingSession?
+
+    private var pendingMove: CGPoint?
+    private var pressed: Set<MouseButton> = []
+    private var nextID: UInt64 = 1
+
+    public func mouse(_ event: ControllerMouseEvent, at position: CGPoint, in picture: CGRect) {
+        guard session != nil else { return }
+        guard picture.contains(position), picture.width > 0, picture.height > 0 else {
+            if case .up(let button, _) = event, pressed.contains(button) { releaseInput() }
+            return
+        }
+        let point = CGPoint(x: (position.x - picture.minX) / picture.width,
+                            y: (position.y - picture.minY) / picture.height)
+        switch event {
+        case .move: pendingMove = point
+        case .down(let button, let count):
+            pendingMove = nil
+            if send(.down(button, count, point)) { pressed.insert(button) }
+        case .up(let button, let count):
+            pendingMove = nil
+            guard pressed.contains(button) else { return }
+            if send(.up(button, count, point)) { pressed.remove(button) }
+        }
+    }
+
+    public func displayFrame() {
+        guard let pendingMove else { return }
+        self.pendingMove = nil
+        send(.move(pendingMove))
+    }
+
+    public func releaseInput() {
+        pendingMove = nil
+        if send(.releaseAll) { pressed.removeAll() }
+    }
+
+    @discardableResult private func send(_ action: InputMessage.Action) -> Bool {
+        guard let session, session.peer.sendInput(InputMessage(nextID, action)) else { return false }
+        nextID += 1
+        return true
+    }
 
     public init(
         name: String, installationID: String, makePeer: @escaping MakeSessionPeer,
@@ -94,6 +142,8 @@ import RemoteCore
     }
 
     private func clearSession() {
+        pendingMove = nil
+        pressed.removeAll()
         session?.close()
         session = nil
         selectedHostID = nil

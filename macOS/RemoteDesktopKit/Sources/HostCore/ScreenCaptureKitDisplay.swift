@@ -9,6 +9,8 @@ import ScreenCaptureKit
 @MainActor public final class ScreenCaptureKitDisplay: DisplayCapture {
     private var capture: (stream: SCStream, output: DisplayStreamOutput)?
 
+    public private(set) var displayBounds: CGRect?
+
     public init() {}
 
     public func start(sendingTo sink: any SharedDisplayVideoSink) async throws {
@@ -37,12 +39,14 @@ import ScreenCaptureKit
         let stream = SCStream(filter: filter, configuration: configuration, delegate: nil)
         try stream.addStreamOutput(output, type: .screen, sampleHandlerQueue: output.queue)
         try await stream.startCapture()
+        displayBounds = CGDisplayBounds(display.displayID)
         capture = (stream, output)
     }
 
     public func stop() async {
         guard let capture else { return }
         try? await capture.stream.stopCapture()
+        displayBounds = nil
         self.capture = nil
     }
 

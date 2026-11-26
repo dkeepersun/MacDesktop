@@ -1,3 +1,4 @@
+import Foundation
 import ControllerCore
 import RemoteCore
 import Testing
@@ -180,6 +181,13 @@ import Testing
 }
 
 @MainActor private final class AnswerPeer: SessionPeer {
+    var onInput: ((InputChannelEvent) -> Void)?
+    var sentInput: [InputMessage] = []
+    func sendInput(_ message: InputMessage) -> Bool {
+        sentInput.append(message)
+        return true
+    }
+
     var steps: [String] = []
     let closure = AsyncStream.makeStream(of: Void.self)
     private(set) var closed = false
@@ -207,4 +215,25 @@ import Testing
     private enum UnexpectedCall: Error {
         case addSharedDisplayTrack, createDataChannel, makeOffer
     }
+}
+
+@Test @MainActor func controllerSendsMouseWithinVideoOncePerFrame() async throws {
+    let fixture = try await ControllerFixture()
+    defer { fixture.connection.finish() }
+    try await fixture.startSession()
+    let controller = fixture.controller
+    let picture = CGRect(x: 0, y: 25, width: 100, height: 50)
+    controller.mouse(.move, at: .init(x: 10, y: 30), in: picture)
+    controller.mouse(.move, at: .init(x: 25, y: 50), in: picture)
+    controller.displayFrame()
+    controller.displayFrame()
+    controller.mouse(.down(.left, 1), at: .zero, in: picture)
+    for event in [ControllerMouseEvent.down(.right, 2), .up(.right, 2)] {
+        controller.mouse(event, at: .init(x: 50, y: 25), in: picture)
+    }
+    #expect(fixture.peer.sentInput == [
+        InputMessage(1, .move(.init(x: 0.25, y: 0.5))),
+        InputMessage(2, .down(.right, 2, .init(x: 0.5, y: 0))),
+        InputMessage(3, .up(.right, 2, .init(x: 0.5, y: 0)))
+    ])
 }

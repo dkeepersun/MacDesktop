@@ -47,13 +47,14 @@ private enum WebRTCError: Error {
     case invalidCandidate
 }
 
-@MainActor private final class WebRTCPeer: NSObject, SessionPeer, RTCPeerConnectionDelegate {
+@MainActor private final class WebRTCPeer: NSObject, SessionPeer, RTCPeerConnectionDelegate, RTCDataChannelDelegate {
     let localCandidates: AsyncStream<ICECandidate>
     private let candidateOutput: AsyncStream<ICECandidate>.Continuation
     private let factory: RTCPeerConnectionFactory
     private let connection: RTCPeerConnection
     private let video: WebRTCVideo?
     private var inputChannel: RTCDataChannel?
+    var onInput: ((InputChannelEvent) -> Void)?
     private var closed = false
 
     init(factory: RTCPeerConnectionFactory, iceServers: [ICEServer], video: WebRTCVideo?) throws {
@@ -93,6 +94,29 @@ private enum WebRTCError: Error {
         guard let channel = connection.dataChannel(forLabel: label, configuration: configuration)
         else { throw WebRTCError.channelCreationFailed }
         inputChannel = channel
+        channel.delegate = self
+    }
+
+    func sendInput(_ message: InputMessage) -> Bool {
+        guard let inputChannel, inputChannel.readyState == .open,
+              let data = try? JSONEncoder().encode(message) else { return false }
+        return inputChannel.sendData(RTCDataBuffer(data: data, isBinary: false))
+    }
+
+    nonisolated func dataChannel(_ channel: RTCDataChannel, didReceiveMessageWith buffer: RTCDataBuffer) {
+        guard !buffer.isBinary, let message = try? JSONDecoder().decode(InputMessage.self, from: buffer.data) else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, !closed, inputChannel === channel else { return }
+            onInput?(.message(message))
+        }
+    }
+
+    nonisolated func dataChannelDidChangeState(_ channel: RTCDataChannel) {
+        guard channel.readyState == .closed else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, inputChannel === channel else { return }
+            onInput?(.closed)
+        }
     }
 
     func makeOffer() async throws -> String {
@@ -145,8 +169,9 @@ private enum WebRTCError: Error {
         // WebRTC delivers this object on its signaling thread. Retain it on the main actor for the session.
         nonisolated(unsafe) let channel = dataChannel
         Task { @MainActor in
-            guard !closed else { return }
+            guard !closed, inputChannel == nil else { return }
             inputChannel = channel
+            channel.delegate = self
         }
     }
 

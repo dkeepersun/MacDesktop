@@ -25,3 +25,12 @@ private func canonicalJSON(_ data: Data) throws -> Data {
     let value = try JSONSerialization.jsonObject(with: data)
     return try JSONSerialization.data(withJSONObject: value, options: .sortedKeys)
 }
+
+@Test func sharedInputFixturesRoundTrip() throws {
+    let root = (0..<5).reduce(URL(fileURLWithPath: #filePath)) { path, _ in path.deletingLastPathComponent() }
+    for kind in ["mouseMove", "mouseDown", "mouseUp", "releaseAll", "inputEcho"] {
+        let data = try Data(contentsOf: root.appending(path: "protocol/input/\(kind).json"))
+        let message = try JSONDecoder().decode(InputMessage.self, from: data)
+        #expect(try canonicalJSON(JSONEncoder().encode(message)) == canonicalJSON(data))
+    }
+}

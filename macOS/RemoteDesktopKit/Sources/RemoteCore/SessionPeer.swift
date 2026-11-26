@@ -15,8 +15,15 @@ public protocol SharedDisplayVideoSink: AnyObject, Sendable {
     func capture(_ buffer: CVPixelBuffer, timestampNanoseconds: Int64)
 }
 
+public enum InputChannelEvent: Sendable {
+    case message(InputMessage)
+    case closed
+}
+
 @MainActor public protocol SessionPeer: AnyObject {
     var localCandidates: AsyncStream<ICECandidate> { get }
+    var onInput: ((InputChannelEvent) -> Void)? { get set }
+    @discardableResult func sendInput(_ message: InputMessage) -> Bool
     func addSharedDisplayTrack() throws -> any SharedDisplayVideoSink
     func createDataChannel(label: String) throws
     func makeOffer() async throws -> String

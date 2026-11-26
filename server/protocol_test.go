@@ -56,3 +56,42 @@ func TestSignalingFixturesRoundTrip(t *testing.T) {
 		}
 	}
 }
+
+func TestInputFixturesRoundTrip(t *testing.T) {
+	for _, kind := range []string{"mouseMove", "mouseDown", "mouseUp", "releaseAll", "inputEcho"} {
+		t.Run(kind, func(t *testing.T) {
+			data, err := os.ReadFile("../protocol/input/" + kind + ".json")
+			if err != nil {
+				t.Fatal(err)
+			}
+			var message struct {
+				Type       string   `json:"type"`
+				EventID    uint64   `json:"eventID"`
+				X          *float64 `json:"x,omitempty"`
+				Y          *float64 `json:"y,omitempty"`
+				Button     *string  `json:"button,omitempty"`
+				ClickCount *int     `json:"clickCount,omitempty"`
+			}
+			if err := json.Unmarshal(data, &message); err != nil {
+				t.Fatal(err)
+			}
+			if message.Type != kind || message.EventID == 0 {
+				t.Fatal(message)
+			}
+			output, err := json.Marshal(message)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got, want any
+			if err := json.Unmarshal(output, &got); err != nil {
+				t.Fatal(err)
+			}
+			if err := json.Unmarshal(data, &want); err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("changed fixture: %s", output)
+			}
+		})
+	}
+}
