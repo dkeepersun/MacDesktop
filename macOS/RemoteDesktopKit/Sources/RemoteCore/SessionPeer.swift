@@ -49,6 +49,7 @@ public protocol SharedDisplayVideoSink: AnyObject, Sendable {
     func setRemoteDescription(_ sdp: String, type: SessionDescriptionType) async throws
     func makeAnswer() async throws -> String
     func addRemoteCandidate(_ candidate: ICECandidate) async throws
+    func readStatistics() async -> PeerStatistics
     func close()
 }
 
@@ -61,7 +62,6 @@ public protocol SharedDisplayVideoSink: AnyObject, Sendable {
 
 @MainActor public protocol ControllerSessionPeer: SessionPeer {
     var onCursor: ((CursorShape) -> Void)? { get set }
-    func readStatistics() async -> PeerStatistics
 }
 
 public typealias MakeHostPeer = @MainActor ([ICEServer], VideoCodec) throws -> any HostSessionPeer
@@ -75,10 +75,20 @@ public typealias SendSignalingMessage = @MainActor (SignalingMessage) async thro
     private var closed = false
     private var candidateSender: Task<Void, Error>?
     private var negotiation: Task<Void, Never>?
+    private var pathRefresh: Task<Void, Never>?
+    private var pathRevision: UInt64 = 0
 
     package init(id: String, peer: any SessionPeer) {
         self.id = id
         self.peer = peer
+    }
+
+    package func observePath(_ handler: @escaping PeerPathHandler) {
+        peer.onPathChange = { [weak self] path in
+            guard let self, !closed else { return }
+            pathRevision &+= 1
+            await handler(path)
+        }
     }
 
     package func announce(_ sdp: String, type: SessionDescriptionType, send: @escaping SendSignalingMessage) async throws {
@@ -117,6 +127,9 @@ public typealias SendSignalingMessage = @MainActor (SignalingMessage) async thro
                 for await candidate in remoteCandidates.stream {
                     try Task.checkCancellation()
                     try await peer.addRemoteCandidate(candidate)
+                    if !closed, ICECandidateType(sdp: candidate.candidate) == .relay {
+                        refreshPathAfterRemoteRelayCandidate()
+                    }
                 }
             } catch {
                 guard !closed else { return }
@@ -131,12 +144,31 @@ public typealias SendSignalingMessage = @MainActor (SignalingMessage) async thro
         remoteCandidates.continuation.yield(candidate)
     }
 
+    private func refreshPathAfterRemoteRelayCandidate() {
+        pathRefresh?.cancel()
+        pathRefresh = Task { [weak self, peer] in
+            // WebRTC can replace a selected peer-reflexive candidate without emitting a path change.
+            // Drain any in-flight report before waiting out WebRTC's 50 ms report cache.
+            guard !Task.isCancelled else { return }
+            _ = await peer.readStatistics()
+            do { try await Task.sleep(for: .milliseconds(50)) }
+            catch { return }
+            guard let revision = self?.pathRevision else { return }
+            let pair = await peer.readStatistics().selectedCandidatePair
+            guard let self, !closed, !Task.isCancelled, pathRevision == revision,
+                  pair?.remoteType == .relay else { return }
+            await peer.onPathChange?(.relay)
+        }
+    }
+
     package func close() {
         guard !closed else { return }
         closed = true
         negotiation?.cancel()
         negotiation = nil
         remoteCandidates.continuation.finish()
+        pathRefresh?.cancel()
+        pathRefresh = nil
         peer.onPathChange = nil
         candidateSender?.cancel()
         candidateSender = nil

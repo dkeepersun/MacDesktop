@@ -281,12 +281,8 @@ private enum WebRTCError: Error {
         _ connection: RTCPeerConnection, didChangeLocalCandidate local: RTCIceCandidate,
         remoteCandidate remote: RTCIceCandidate, lastReceivedMs: Int32, changeReason: String
     ) {
-        func candidateType(_ candidate: RTCIceCandidate) -> ICECandidateType? {
-            let fields = candidate.sdp.split(separator: " ")
-            guard fields.count > 7, fields[6] == "typ" else { return nil }
-            return ICECandidateType(rawValue: String(fields[7]))
-        }
-        let path = PeerPath(localCandidateType: candidateType(local), remoteCandidateType: candidateType(remote))
+        let path = PeerPath(localCandidateType: ICECandidateType(sdp: local.sdp),
+                            remoteCandidateType: ICECandidateType(sdp: remote.sdp))
         Task { @MainActor in await onPathChange?(path) }
     }
     nonisolated func peerConnection(_ connection: RTCPeerConnection, didChange state: RTCIceGatheringState) {}

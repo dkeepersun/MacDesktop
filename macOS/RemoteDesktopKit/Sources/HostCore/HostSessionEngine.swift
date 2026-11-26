@@ -187,7 +187,7 @@ public enum DisplayCaptureError: Error {
         let current = SignalingSession(id: id, peer: peer)
         session = current
         let capture = makeCapture()
-        peer.onPathChange = { [weak self, weak current] path in
+        current.observePath { [weak self, weak current] path in
             guard let self, let current, self.session === current else { return }
             switch path {
             case .direct: self.state = .direct

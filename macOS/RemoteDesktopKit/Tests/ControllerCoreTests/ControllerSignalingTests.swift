@@ -1801,6 +1801,7 @@ private func largeCursorImage() throws -> Data {
     func makeAnswer() async throws -> String { "local-answer" }
     func setRemoteDescription(_ sdp: String, type: SessionDescriptionType) async throws {}
     func addRemoteCandidate(_ candidate: ICECandidate) async throws {}
+    func readStatistics() async -> PeerStatistics { PeerStatistics() }
     func close() {}
 }
 
