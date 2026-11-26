@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"net/http"
 	"net/http/httptest"
 	"reflect"
 	"regexp"
@@ -24,10 +25,15 @@ import (
 
 func dialPeer(t *testing.T, server *httptest.Server) *websocket.Conn {
 	t.Helper()
+	return dialWebSocketPeer(t, server.URL, nil)
+}
+
+func dialWebSocketPeer(t *testing.T, serverURL string, client *http.Client) *websocket.Conn {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	address := "ws" + strings.TrimPrefix(server.URL, "http") + "/ws"
-	connection, _, err := websocket.Dial(ctx, address, nil)
+	address := "ws" + strings.TrimPrefix(serverURL, "http") + "/ws"
+	connection, _, err := websocket.Dial(ctx, address, &websocket.DialOptions{HTTPClient: client})
 	if err != nil {
 		t.Fatal(err)
 	}
