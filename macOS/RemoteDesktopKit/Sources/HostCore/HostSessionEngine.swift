@@ -574,15 +574,15 @@ public enum DisplayCaptureError: Error {
     }
 
     private func releaseAll() -> Bool {
-        let flags = modifierFlags()
-        for held in pressed.reversed() {
-            if inject(PostedMouseEvent(kind: .up(held.button), point: lastPoint,
-                                       clickCount: held.clickCount, flags: flags)) {
-                pressed.removeAll { $0.button == held.button }
-            }
-        }
         for key in pressedKeys.reversed() {
             _ = releaseKey(key)
+        }
+        // Releasing a button with a held modifier can commit a different drag action.
+        guard modifierFlags().isEmpty else { return false }
+        for held in pressed.reversed() {
+            if inject(PostedMouseEvent(kind: .up(held.button), point: lastPoint, clickCount: held.clickCount)) {
+                pressed.removeAll { $0.button == held.button }
+            }
         }
         return pressed.isEmpty && pressedKeys.isEmpty
     }

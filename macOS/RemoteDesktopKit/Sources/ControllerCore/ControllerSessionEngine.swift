@@ -49,8 +49,8 @@ public enum ControllerMouseEvent {
     private var orderedInput: ArraySlice<InputMessage.Action> = []
     private var inputRetry: Task<Void, Never>?
     private var inputSendBlockedAt: ContinuousClock.Instant?
+    private var releaseRetryDelay: Duration = .milliseconds(50)
     private var localButtons: Set<MouseButton> = []
-    private var sentButtons: Set<MouseButton> = []
     private var nextInputID: UInt64 = 1
     private let keyboard: any KeyboardEventTap
     private var keyboardChannelOpen = false
@@ -150,56 +150,15 @@ public enum ControllerMouseEvent {
 
     public func releaseInput() {
         guard !inputClosed else { return }
-        localButtons.removeAll()
-        // Match local key-ups with their captured key-downs after capture is toggled off.
-        capturedKeys = capturedKeys.mapValues { _ in .suppressUntilKeyUp }
-        keepMouseInputForRelease()
-        inputSendBlockedAt = nil
-        enqueueOrderedInput(.releaseAll)
+        cancelPendingInput()
+        flushOrderedInput()
     }
 
-    private func keepMouseInputForRelease() {
-        var skippedModifiers: Set<PhysicalKey> = []
-        var originalButtons = sentButtons
-        var retainedButtons = sentButtons
-        var retainedMove: CGPoint?
-        var retained: ArraySlice<InputMessage.Action> = []
-        for action in orderedInput {
-            switch action {
-            case .move(let point):
-                // A position depends on the buttons and modifiers held when it was recorded.
-                if skippedModifiers.isEmpty, originalButtons == retainedButtons {
-                    retainedMove = point
-                }
-                continue
-            case .keyDown(_, true), .echo:
-                continue
-            case .keyDown, .keyUp:
-                if let modifier = action.changedModifier {
-                    skippedModifiers.formSymmetricDifference([modifier])
-                }
-                continue
-            case let .down(button, _, _):
-                originalButtons.insert(button)
-                guard skippedModifiers.isEmpty, retainedButtons.insert(button).inserted else { continue }
-            case let .up(button, _, _):
-                originalButtons.remove(button)
-                guard retainedButtons.remove(button) != nil else { continue }
-            case .releaseAll:
-                skippedModifiers.removeAll()
-                originalButtons.removeAll()
-                retainedButtons.removeAll()
-            }
-            if let point = retainedMove {
-                retained.append(.move(point))
-                retainedMove = nil
-            }
-            retained.append(action)
-        }
-        if pendingMove == nil || !skippedModifiers.isEmpty || originalButtons != retainedButtons {
-            pendingMove = retainedMove
-        }
-        orderedInput = retained
+    private func cancelPendingInput() {
+        clearInputQueue()
+        // Match local key-ups with their captured key-downs after capture is toggled off.
+        capturedKeys = capturedKeys.mapValues { _ in .suppressUntilKeyUp }
+        orderedInput = [.releaseAll]
     }
 
     private func enqueueOrderedInput(_ action: InputMessage.Action) {
@@ -209,48 +168,49 @@ public enum ControllerMouseEvent {
         }
         orderedInput.append(action)
         flushOrderedInput()
-        guard !orderedInput.isEmpty, inputRetry == nil else { return }
-        // Losing focus can pause the display link while a release is still pending.
-        inputRetry = Task { [weak self] in
-            while !Task.isCancelled {
-                do { try await Task.sleep(for: .milliseconds(50)) } catch { return }
-                guard let self else { return }
-                flushOrderedInput()
-                if orderedInput.isEmpty {
-                    inputRetry = nil
-                    return
-                }
-            }
-        }
     }
 
     private func flushOrderedInput() {
         while let action = orderedInput.first {
+            // Display frames and newly queued input must respect the release backoff.
+            if action == .releaseAll, inputRetry != nil { return }
             let sent = sendInput(action)
             guard !inputClosed else { return }
-            guard sent else {
-                guard keyboardCaptureActive else { return }
-                let now = ContinuousClock.now
-                let blockedAt = inputSendBlockedAt ?? now
-                inputSendBlockedAt = blockedAt
-                if blockedAt.duration(to: now) >= .milliseconds(250) {
-                    // Cancel the unsent suffix and release the keys and buttons already sent.
-                    orderedInput = []
-                    pendingMove = nil
-                    setKeyboardCapture(false)
-                }
+            if sent {
+                inputSendBlockedAt = nil
+                orderedInput.removeFirst()
+                continue
+            }
+            if action == .releaseAll {
+                scheduleInputRetry(after: releaseRetryDelay)
+                releaseRetryDelay = min(releaseRetryDelay * 2, .milliseconds(250))
                 return
             }
-            inputSendBlockedAt = nil
-            switch action {
-            case .down(let button, _, _): sentButtons.insert(button)
-            case .up(let button, _, _): sentButtons.remove(button)
-            case .releaseAll: sentButtons.removeAll()
-            default: break
+
+            let now = ContinuousClock.now
+            let blockedAt = inputSendBlockedAt ?? now
+            inputSendBlockedAt = blockedAt
+            if blockedAt.duration(to: now) >= .milliseconds(250) {
+                captureRequested = false
+                cancelPendingInput()
+                continue
             }
-            orderedInput.removeFirst()
+            scheduleInputRetry(after: .milliseconds(50))
+            return
         }
         orderedInput = []
+        inputRetry?.cancel()
+        inputRetry = nil
+    }
+
+    private func scheduleInputRetry(after delay: Duration) {
+        guard inputRetry == nil else { return }
+        inputRetry = Task { [weak self] in
+            do { try await Task.sleep(for: delay) } catch { return }
+            guard !Task.isCancelled, let self else { return }
+            inputRetry = nil
+            flushOrderedInput()
+        }
     }
 
     public func displayFrame() {
@@ -271,13 +231,17 @@ public enum ControllerMouseEvent {
         keyboardChannelOpen = false
         captureRequested = false
         stopKeyboardTap()
+        clearInputQueue()
+    }
+
+    private func clearInputQueue() {
         inputRetry?.cancel()
         inputRetry = nil
         inputSendBlockedAt = nil
+        releaseRetryDelay = .milliseconds(50)
         pendingMove = nil
         orderedInput = []
         localButtons.removeAll()
-        sentButtons.removeAll()
     }
 
     public init(
@@ -429,19 +393,6 @@ public enum ControllerMouseEvent {
         session?.close()
         session = nil
         selectedHostID = nil
-    }
-}
-
-private extension InputMessage.Action {
-    var changedModifier: PhysicalKey? {
-        switch self {
-        case .keyDown(_, true):
-            nil
-        case let .keyDown(key, _), let .keyUp(key):
-            KeyboardModifier.matching(key) == nil ? nil : key
-        default:
-            nil
-        }
     }
 }
 

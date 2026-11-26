@@ -74,8 +74,9 @@ struct ControllerApp: App {
                 } else {
                     WebRTCVideoView(video: video)
                         .overlay {
+                            let hasPicture = video.frameAspectRatio != nil
                             SessionMouseView(
-                                controller: controller, cursor: controller.videoCursor, hasPicture: video.frameAspectRatio != nil
+                                controller: controller, cursor: hasPicture ? controller.videoCursor : nil, hasPicture: hasPicture
                             )
                             .aspectRatio(video.aspectRatio, contentMode: .fit)
                             .onHover(perform: controller.setPointerOverVideo)
