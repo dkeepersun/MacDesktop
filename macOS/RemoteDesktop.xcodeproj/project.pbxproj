@@ -10,6 +10,7 @@
 		BA0000000000000000000002 /* ControllerApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = BA0000000000000000000006 /* ControllerApp.swift */; };
 		BA0000000000000000000003 /* HostCore in Frameworks */ = {isa = PBXBuildFile; productRef = BA000000000000000000001F /* HostCore */; };
 		BA0000000000000000000004 /* ControllerCore in Frameworks */ = {isa = PBXBuildFile; productRef = BA0000000000000000000020 /* ControllerCore */; };
+		BA0000000000000000000021 /* HostWindowLayout.swift in Sources */ = {isa = PBXBuildFile; fileRef = BA0000000000000000000022 /* HostWindowLayout.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -17,6 +18,7 @@
 		BA0000000000000000000006 /* ControllerApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ControllerApp.swift; sourceTree = "<group>"; };
 		BA0000000000000000000007 /* Host.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; path = Host.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		BA0000000000000000000008 /* Controller.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; path = Controller.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		BA0000000000000000000022 /* HostWindowLayout.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HostWindowLayout.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -46,7 +48,10 @@
 		};
 		BA000000000000000000000C /* Host */ = {
 			isa = PBXGroup;
-			children = (BA0000000000000000000005 /* HostApp.swift */,);
+			children = (
+				BA0000000000000000000005 /* HostApp.swift */,
+				BA0000000000000000000022 /* HostWindowLayout.swift */,
+			);
 			path = Host;
 			sourceTree = "<group>";
 		};
@@ -124,7 +129,10 @@
 		BA0000000000000000000012 /* Sources */ = {
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
-			files = (BA0000000000000000000001 /* HostApp.swift in Sources */,);
+			files = (
+				BA0000000000000000000001 /* HostApp.swift in Sources */,
+				BA0000000000000000000021 /* HostWindowLayout.swift in Sources */,
+			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 		BA0000000000000000000013 /* Sources */ = {

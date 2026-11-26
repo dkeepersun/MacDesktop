@@ -10,19 +10,20 @@ struct HostApp: App {
 
     var body: some Scene {
         MenuBarExtra("主机", systemImage: "display") {
-            VStack(alignment: .leading, spacing: 12) {
-                Text(startup.engine.state.label)
-                if let name = startup.engine.controllerName {
-                    Text("控制端：\(name)")
+            HostWindowLayout.menuPanel(
+                VStack(alignment: .leading, spacing: 12) {
+                    Text(startup.engine.state.label)
+                    if let name = startup.engine.controllerName {
+                        Text("控制端：\(name)")
+                    }
+                    Button("断开会话") { Task { await startup.engine.disconnect() } }
+                        .disabled(!startup.engine.state.active)
+                    Divider()
+                    HostPermissionRows(engine: startup.engine)
+                    Divider()
+                    Button("退出主机") { NSApp.terminate(nil) }
                 }
-                Button("断开会话") { Task { await startup.engine.disconnect() } }
-                    .disabled(!startup.engine.state.active)
-                Divider()
-                HostPermissionRows(engine: startup.engine)
-                Divider()
-                Button("退出主机") { NSApp.terminate(nil) }
-            }
-            .padding()
+            )
         }
         .menuBarExtraStyle(.window)
     }
@@ -83,11 +84,12 @@ private final class HostStartup: NSObject, NSApplicationDelegate {
     private var guide: NSWindow?
 
     private func showGuide() {
-        let content = VStack(alignment: .leading, spacing: 16) {
-            Text("授权后，局域网内的控制端可查看共享显示器并操作主机键鼠。")
-            HostPermissionRows(engine: engine)
-        }
-        .padding(20)
+        let content = HostWindowLayout.permissionGuide(
+            VStack(alignment: .leading, spacing: 16) {
+                Text("授权后，局域网内的控制端可查看共享显示器并操作主机键鼠。")
+                HostPermissionRows(engine: engine)
+            }
+        )
         let window = NSWindow(contentViewController: NSHostingController(rootView: content))
         window.title = "主机权限设置"
         window.styleMask = [.titled, .closable]
