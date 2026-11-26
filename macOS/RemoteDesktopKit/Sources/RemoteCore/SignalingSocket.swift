@@ -23,6 +23,7 @@ public enum SignalingFailure: Error { case registrationReplaced }
 
 public final class SignalingSocket: SignalingConnection, Sendable {
     public static let defaultAddress = "http://localhost:8080"
+    private static let registrationReplacedCode = 4001
     private let socket: URLSessionWebSocketTask
 
     private let heartbeatInterval: Duration
@@ -81,7 +82,7 @@ public final class SignalingSocket: SignalingConnection, Sendable {
                     try await receive(JSONDecoder().decode(SignalingMessage.self, from: data))
                 }
             } catch {
-                if socket.closeCode.rawValue == 4001 { throw SignalingFailure.registrationReplaced }
+                if socket.closeCode.rawValue == Self.registrationReplacedCode { throw SignalingFailure.registrationReplaced }
                 throw error
             }
         } onCancel: {

@@ -210,7 +210,10 @@ private final class VideoSink: SharedDisplayVideoSink {
             let engine = HostSessionEngine(capture: Capture(), makePeer: { _, _ in peer }, send: connection.send)
             engines.append(engine)
             return engine
-        }, sleep: { delay in delays.append(delay); try await Task.sleep(for: .milliseconds(50)) })
+        }, sleep: { delay in
+            delays.append(delay)
+            if delays.count > 2 { throw CancellationError() }
+        })
     }
     defer { worker.cancel() }
     var sockets = clients.stream.makeAsyncIterator()
@@ -236,10 +239,14 @@ private final class VideoSink: SharedDisplayVideoSink {
             try await eventually { engines.first?.state == .connecting }
             peer.onConnectionChange?(.direct)
             #expect(engines.first?.state == .direct)
+        } else if attempt == 2 {
+            let close = NWProtocolWebSocket.Metadata(opcode: .close)
+            close.closeCode = .privateCode(4001)
+            let context = NWConnection.ContentContext(identifier: "replaced", metadata: [close])
+            client.send(content: Data(), contentContext: context, isComplete: true, completion: .contentProcessed { _ in })
         }
     }
     #expect(engines.first?.state == .disconnected(.networkInterrupted))
-    #expect(delays == [.seconds(1), .seconds(2)])
-    worker.cancel()
     await worker.value
+    #expect(delays == [.seconds(1), .seconds(2)])
 }

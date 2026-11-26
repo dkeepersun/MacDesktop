@@ -44,7 +44,9 @@ import RemoteCore
             guard !Task.isCancelled, let connection = makeConnection(address) else { return }
             socket = connection
             defer {
-                if state.active { state = .disconnected(.networkInterrupted) }
+                if state.active {
+                    state = .disconnected(Task.isCancelled ? .controllerDisconnected : .networkInterrupted)
+                }
                 clearSession()
                 hosts = []
                 socket = nil

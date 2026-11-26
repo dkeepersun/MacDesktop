@@ -38,6 +38,7 @@ import Testing
     #expect(controller.hosts.isEmpty)
     try await second.waitForRegistration()
     #expect(first.ended)
+    #expect(controller.state == .disconnected(.controllerDisconnected))
     #expect(peer.closed)
     #expect(second.sent == [SignalingMessage(.registerController(name: "Renamed MacBook", installationID: "install-1"))])
 }

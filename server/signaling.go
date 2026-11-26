@@ -15,6 +15,7 @@ import (
 )
 
 const maxOfflineDevices = 64
+const registrationReplacedCode websocket.StatusCode = 4001
 
 type deviceID struct {
 	role           deviceRole
@@ -205,7 +206,7 @@ func (s *signaling) register(p *peer, message *registration) bool {
 	if previous := s.devices[id]; previous != nil {
 		if old := previous.peer; old != nil {
 			old.endSessions(reasonNetworkInterrupted)
-			go old.conn.Close(4001, "registration replaced")
+			go old.conn.Close(registrationReplacedCode, "registration replaced")
 		}
 		s.offlineDevices = slices.DeleteFunc(s.offlineDevices, func(offlineID deviceID) bool {
 			return offlineID == id
