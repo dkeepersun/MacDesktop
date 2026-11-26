@@ -10,8 +10,11 @@ let package = Package(
         .library(name: "HostCore", targets: ["HostCore"]),
         .library(name: "ControllerCore", targets: ["ControllerCore"]),
     ],
+    dependencies: [
+        .package(url: "https://github.com/stasel/WebRTC.git", exact: "158.0.0"),
+    ],
     targets: [
-        .target(name: "RemoteCore"),
+        .target(name: "RemoteCore", dependencies: [.product(name: "WebRTC", package: "WebRTC")]),
         .target(name: "HostCore", dependencies: ["RemoteCore"]),
         .target(name: "ControllerCore", dependencies: ["RemoteCore"]),
         .testTarget(name: "RemoteCoreTests", dependencies: ["RemoteCore"]),
