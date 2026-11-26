@@ -343,3 +343,14 @@ import Testing
     #expect(fixture.peer.sentInput.count == 4)
     #expect(fixture.peer.sentInput.last == InputMessage(4, .move(.init(x: 0.5, y: 0.5))))
 }
+
+@Test @MainActor func rejectedMoveDoesNotSuppressButton() async throws {
+    let fixture = try await ControllerFixture()
+    defer { fixture.connection.finish() }
+    try await fixture.startSession()
+    let picture = CGRect(x: 0, y: 0, width: 2, height: 2)
+    fixture.controller.mouse(.move, at: .zero, in: picture)
+    fixture.peer.rejectNextInput = true
+    fixture.controller.mouse(.down(.left, 1), at: .zero, in: picture)
+    #expect(fixture.peer.sentInput == [InputMessage(1, .down(.left, 1, .zero))])
+}

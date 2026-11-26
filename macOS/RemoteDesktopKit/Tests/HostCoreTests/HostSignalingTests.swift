@@ -76,9 +76,11 @@ import Testing
 
 @MainActor private final class OfferPeer: SessionPeer {
     var onInput: ((InputChannelEvent) -> Void)?
+    var acceptsInput = true
     let canSendMouseMove = true
     var sentInput: [InputMessage] = []
     func sendInput(_ message: InputMessage) -> Bool {
+        guard acceptsInput else { return false }
         sentInput.append(message)
         return true
     }
@@ -204,5 +206,44 @@ private final class VideoSink: SharedDisplayVideoSink {
                                   .leftMouseDragged, .leftMouseUp])
     #expect(posted.allSatisfy { $0.point == CGPoint(x: -201, y: 199) })
     #expect(peer.sentInput == (1...6).map { InputMessage(UInt64($0), .echo) })
+    await host.close()
+}
+
+@Test @MainActor func rejectedMouseUpRetriesAtEdgeWithoutReleasingOtherButton() async throws {
+    let peer = OfferPeer()
+    var posted: [PostedMouseEvent] = []
+    var reject = true
+    let host = HostSessionEngine(capture: Capture(), inject: { event in
+        if event.type == .rightMouseUp && reject {
+            reject = false
+            return false
+        }
+        posted.append(event)
+        return true
+    }, makePeer: { _, _ in peer }, send: { _ in })
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "s", iceServers: [])))
+    peer.onInput?(.message(InputMessage(1, .down(.left, 1, .zero))))
+    peer.onInput?(.message(InputMessage(2, .down(.right, 1, .zero))))
+    peer.onInput?(.message(InputMessage(3, .up(.right, 1, CGPoint(x: 1, y: 1)))))
+    peer.onInput?(.message(InputMessage(4, .move(.zero))))
+    #expect(posted.map(\.type) == [.leftMouseDown, .rightMouseDown, .rightMouseUp, .leftMouseDragged])
+    #expect(posted.first(where: { $0.type == .rightMouseUp })?.point == CGPoint(x: -201, y: 199))
+    #expect(peer.sentInput == (1...4).map { InputMessage(UInt64($0), .echo) })
+    await host.close()
+}
+
+@Test @MainActor func hostRetriesUnsentEchoesInOrderWithoutReinjecting() async throws {
+    let peer = OfferPeer()
+    var posted: [PostedMouseEvent] = []
+    let host = HostSessionEngine(capture: Capture(), inject: { posted.append($0); return true },
+                                 makePeer: { _, _ in peer }, send: { _ in })
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "s", iceServers: [])))
+    peer.acceptsInput = false
+    peer.onInput?(.message(InputMessage(1, .move(.zero))))
+    peer.onInput?(.message(InputMessage(2, .move(.zero))))
+    peer.acceptsInput = true
+    try await Task.sleep(for: .milliseconds(250))
+    #expect(peer.sentInput == [InputMessage(1, .echo), InputMessage(2, .echo)])
+    #expect(posted.count == 2)
     await host.close()
 }

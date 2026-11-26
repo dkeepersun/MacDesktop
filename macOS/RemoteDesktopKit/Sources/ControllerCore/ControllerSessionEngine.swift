@@ -50,19 +50,14 @@ public enum ControllerMouseEvent {
 
     private func sendButton(_ action: InputMessage.Action) {
         // A button carries its own position. Never replay an older congested move after it.
-        if session?.peer.canSendMouseMove != true { pendingMove = nil }
-        if !flushMove() || !send(action) { recoverRelease() }
-    }
-
-    private func flushMove() -> Bool {
-        guard let point = pendingMove else { return true }
+        displayFrame()
         pendingMove = nil
-        return send(.move(point))
+        if !send(action) { recoverRelease() }
     }
 
     public func displayFrame() {
-        guard pendingMove != nil, session?.peer.canSendMouseMove == true else { return }
-        if !flushMove() { recoverRelease() }
+        guard let point = pendingMove, session?.peer.canSendMouseMove == true else { return }
+        if send(.move(point)) { pendingMove = nil }
     }
 
     public func releaseInput() {

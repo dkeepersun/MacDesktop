@@ -19,6 +19,8 @@ import RemoteCore
     private var pressed: [(button: MouseButton, count: Int)] = []
     private var lastPoint = CGPoint.zero
 
+    private var pendingEchoes: ArraySlice<UInt64> = []
+    private var echoRetry: Task<Void, Never>?
     private var releasePending = false
 
     public init(
@@ -44,7 +46,7 @@ import RemoteCore
                     session.peer.onInput = nil
                     finishInput()
                 case .message(let message):
-                    if apply(message.action) { session.peer.sendInput(InputMessage(message.eventID, .echo)) }
+                    if apply(message.action) { echo(message.eventID, on: session.peer) }
                 }
             }
             let sink = try peer.addSharedDisplayTrack()
@@ -99,16 +101,39 @@ import RemoteCore
             pressed.append((button, count))
         case let .up(button, count, point):
             guard pressed.contains(where: { $0.button == button }) else { return false }
-            guard post(button == .left ? .leftMouseUp : .rightMouseUp, point, button, count) else {
-                releasePending = true
-                return false
+            if !post(button.upEventType, point, button, count) {
+                logger.error("鼠标按钮松开失败，正在重试")
+                guard post(button.upEventType, point, button, count) else { return false }
             }
             pressed.removeAll { $0.button == button }
         }
         return true
     }
 
+    private func echo(_ id: UInt64, on peer: any SessionPeer) {
+        if pendingEchoes.isEmpty, peer.sendInput(InputMessage(id, .echo)) { return }
+        pendingEchoes.append(id)
+        guard echoRetry == nil else { return }
+        echoRetry = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .milliseconds(50)) } catch { return }
+                guard let self, !Task.isCancelled else { return }
+                while let first = pendingEchoes.first, peer.sendInput(InputMessage(first, .echo)) {
+                    pendingEchoes.removeFirst()
+                }
+                if pendingEchoes.isEmpty {
+                    pendingEchoes = []
+                    echoRetry = nil
+                    return
+                }
+            }
+        }
+    }
+
     private func finishInput() {
+        echoRetry?.cancel()
+        echoRetry = nil
+        pendingEchoes = []
         guard !releaseButtons() else { return }
         logger.error("断开时未能松开鼠标按钮，正在重试")
         if !releaseButtons() {
@@ -120,7 +145,7 @@ import RemoteCore
 
     private func releaseButtons() -> Bool {
         for held in pressed.reversed() {
-            if inject(PostedMouseEvent(type: held.button == .left ? .leftMouseUp : .rightMouseUp,
+            if inject(PostedMouseEvent(type: held.button.upEventType,
                                        point: lastPoint, button: held.button, clickCount: held.count)) {
                 pressed.removeAll { $0.button == held.button }
             }
@@ -128,4 +153,8 @@ import RemoteCore
         releasePending = !pressed.isEmpty
         return !releasePending
     }
+}
+
+private extension MouseButton {
+    var upEventType: CGEventType { self == .left ? .leftMouseUp : .rightMouseUp }
 }
