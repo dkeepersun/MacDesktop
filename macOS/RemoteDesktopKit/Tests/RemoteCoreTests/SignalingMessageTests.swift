@@ -33,6 +33,7 @@ private func canonicalJSON(_ data: Data) throws -> Data {
 @Test(arguments: [
     "mouseMove", "mouseDown", "mouseUp", "keyDown", "keyDown-repeat", "keyDown-macOSAuxiliary",
     "keyUp", "keyUp-macOSVirtual", "releaseAll", "inputEcho",
+    "scroll-trackpad", "scroll-momentum", "scroll-wheel",
 ])
 func sharedInputFixtureRoundTrips(kind: String) throws {
     let file = fixtureRoot.appending(path: "input/\(kind).json")
@@ -46,6 +47,10 @@ func sharedInputFixtureRoundTrips(kind: String) throws {
     #"{"type":"mouseDown","eventID":2,"button":"middle","clickCount":1,"x":0,"y":0}"#,
     #"{"type":"mouseUp","eventID":3,"button":"left","clickCount":0,"x":0,"y":0}"#,
     #"{"type":"inputEcho","eventID":-1}"#,
+    #"{"type":"scroll","eventID":1,"deltaX":0}"#,
+    #"{"type":"scroll","eventID":1,"deltaX":0,"deltaY":1,"momentumPhase":-1}"#,
+    #"{"type":"scroll","eventID":1,"deltaX":0,"deltaY":1,"x":0.5}"#,
+    #"{"type":"scroll","eventID":1,"deltaX":0,"deltaY":1,"x":0,"y":1.01}"#,
     #"{"type":"keyDown","eventID":1}"#,
     #"{"type":"keyUp","eventID":1,"code":""}"#,
     #"{"type":"keyDown","eventID":1,"code":"KeyA","repeat":"yes"}"#,

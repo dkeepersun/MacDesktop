@@ -211,6 +211,10 @@ private final class MouseSurface: NSView {
     override func mouseUp(with event: NSEvent) { forward(.up(.left, event.clickCount), event) }
     override func rightMouseDown(with event: NSEvent) { forward(.down(.right, event.clickCount), event) }
     override func rightMouseUp(with event: NSEvent) { forward(.up(.right, event.clickCount), event) }
+
+    override func scrollWheel(with event: NSEvent) {
+        if let scroll = ControllerMouseEvent(scrollWheel: event) { forward(scroll, event) }
+    }
 }
 
 private struct ControllerSettings: View {

@@ -23,6 +23,16 @@ public struct PostedMouseEvent: Equatable {
     }
 }
 
+public struct PostedScrollEvent {
+    public let unit = CGScrollEventUnit.pixel
+    public let deltaX: Int32
+    public let deltaY: Int32
+    public let scrollPhase: UInt32?
+    public let momentumPhase: UInt32?
+    public let location: CGPoint?
+    public let flags: CGEventFlags
+}
+
 public struct PostedKeyEvent {
     public let code: String
     public let virtualKey: CGKeyCode?
@@ -62,6 +72,18 @@ public typealias QuartzMouseInjector = QuartzInputInjector
                                   mouseCursorPosition: input.point, mouseButton: button) else { return false }
         event.flags = event.flags.subtracting(KeyboardModifier.allFlags).union(input.flags)
         event.setIntegerValueField(.mouseEventClickState, value: Int64(input.clickCount))
+        event.post(tap: .cghidEventTap)
+        return true
+    }
+
+    func post(_ input: PostedScrollEvent) -> Bool {
+        guard canPost(),
+              let event = CGEvent(scrollWheelEvent2Source: nil, units: input.unit, wheelCount: 2,
+                                  wheel1: input.deltaY, wheel2: input.deltaX, wheel3: 0) else { return false }
+        if let location = input.location { event.location = location }
+        event.flags = event.flags.subtracting(KeyboardModifier.allFlags).union(input.flags)
+        event.setIntegerValueField(.scrollWheelEventScrollPhase, value: Int64(input.scrollPhase ?? 0))
+        event.setIntegerValueField(.scrollWheelEventMomentumPhase, value: Int64(input.momentumPhase ?? 0))
         event.post(tap: .cghidEventTap)
         return true
     }

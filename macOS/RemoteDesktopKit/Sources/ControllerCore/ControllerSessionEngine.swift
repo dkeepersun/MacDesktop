@@ -8,6 +8,7 @@ public enum ControllerMouseEvent {
     case move
     case down(MouseButton, Int)
     case up(MouseButton, Int)
+    case scroll(ScrollInput)
 }
 
 @MainActor @Observable public final class ControllerSessionEngine {
@@ -145,6 +146,9 @@ public enum ControllerMouseEvent {
         case .up(let button, let count):
             guard localButtons.remove(button) != nil else { return }
             enqueueOrderedInput(.up(button, max(1, count), point))
+        case .scroll(let scroll):
+            guard scroll.deltaX.isFinite, scroll.deltaY.isFinite else { return }
+            enqueueOrderedInput(.scroll(scroll, at: point))
         }
     }
 
