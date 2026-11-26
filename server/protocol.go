@@ -89,8 +89,9 @@ type iceServer struct {
 
 type sessionStarted struct {
 	envelope
-	SessionID  string      `json:"sessionId"`
-	ICEServers []iceServer `json:"iceServers"`
+	SessionID      string      `json:"sessionId"`
+	ICEServers     []iceServer `json:"iceServers"`
+	ControllerName string      `json:"controllerName,omitempty"`
 }
 
 type sessionRejected struct {

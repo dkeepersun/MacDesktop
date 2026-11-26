@@ -3,6 +3,7 @@ import ControllerCore
 import CoreVideo
 import Foundation
 import HostCore
+import Network
 import RemoteCore
 import Testing
 
@@ -36,13 +37,15 @@ import Testing
     try #require(await controller.requestSession(with: host))
     try await first.deliver(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
 
+    controller.name = "改名后的控制端"
     controller.connect(to: "superseded")
     controller.connect(to: "second")
     #expect(controller.hosts.isEmpty)
     try await second.waitForRegistration()
     #expect(first.ended)
+    #expect(controller.state == .disconnected(.controllerDisconnected))
     #expect(peer.closed)
-    #expect(second.sent == [SignalingMessage(.registerController(name: "MacBook", installationID: "install-1"))])
+    #expect(second.sent == [SignalingMessage(.registerController(name: "改名后的控制端", installationID: "install-1"))])
 }
 
 @MainActor private final class FakeSignalingConnection: SignalingConnection {
@@ -55,6 +58,7 @@ import Testing
     private let registered = AsyncStream.makeStream(of: Void.self)
     private(set) var sent: [SignalingMessage] = []
     private(set) var ended = false
+    let answers = AsyncStream.makeStream(of: SignalingMessage.self)
 
     private let onRun: @MainActor () -> Void
 
@@ -63,8 +67,12 @@ import Testing
     }
 
     func send(_ message: SignalingMessage) async throws {
+        try Task.checkCancellation()
         sent.append(message)
+        if message.kind == .answer { answers.continuation.yield(message) }
     }
+
+    func close(with code: NWProtocolWebSocket.CloseCode.Defined) async { finish() }
 
     func run(
         registering register: @MainActor () async throws -> Void,
@@ -164,6 +172,8 @@ import Testing
     try await fixture.connection.deliver(offer)
     try await fixture.connection.deliver(offer)
 
+    var replies = fixture.connection.answers.stream.makeAsyncIterator()
+    try #require(await replies.next() != nil)
     #expect(fixture.peer.steps == ["remote-offer", "answer"])
     let answers = fixture.connection.sent.filter {
         if case .answer = $0.payload { return true }
@@ -179,6 +189,7 @@ import Testing
     fixture.connection.finish()
     var closure = fixture.peer.closure.stream.makeAsyncIterator()
     _ = await closure.next()
+    #expect(fixture.controller.state == .disconnected(.networkInterrupted))
     #expect(fixture.controller.hosts.isEmpty)
     #expect(try await !fixture.controller.requestSession(with: fixture.host))
 }
@@ -287,6 +298,8 @@ import Testing
     var steps: [String] = []
     let closure = AsyncStream.makeStream(of: Void.self)
     private(set) var closed = false
+    var beforeAnswer: (() async throws -> Void)?
+    var onPathChange: PeerPathHandler?
     let localCandidates = AsyncStream<ICECandidate> { $0.finish() }
     var onInput: ((InputChannelEvent) -> Void)?
     var canSendMouseMove = true
@@ -329,6 +342,7 @@ import Testing
 
     func makeAnswer() async throws -> String {
         steps.append("answer")
+        try await beforeAnswer?()
         return "local-answer"
     }
 
@@ -496,7 +510,64 @@ private func largeCursorImage() throws -> Data {
     return try #require(bitmap.tiffRepresentation(using: .none, factor: 1))
 }
 
+@Test(.timeLimit(.minutes(1))) @MainActor func networkFailureEndsCursorSyncAndNextSessionSendsImageAgain() async throws {
+    let fixture = try await ControllerFixture()
+    defer { fixture.connection.finish() }
+    fixture.controller.setPointerOverVideo(true)
+    let capture = InputTestCapture()
+    var received: [CursorShape] = []
+    func makeHostPeer() -> BufferedHostPeer {
+        var receiver = InputChannelReceiver()
+        let peer = BufferedHostPeer { frame in
+            guard case let .cursor(shape) = receiver.receive(frame) else { return }
+            received.append(shape)
+            fixture.peer.onCursor?(shape)
+        }
+        peer.drain()
+        return peer
+    }
+    let first = makeHostPeer()
+    let second = makeHostPeer()
+    var peers = [first, second]
+    let host = HostSessionEngine(capture: capture, cursorSource: capture, makePeer: { _, _ in peers.removeFirst() }) {
+        if $0.kind == .sessionEnded { try await fixture.connection.deliver($0) }
+    }
+    let image = try #require(smallCursorPNG)
+    let arrow = CursorShape(hash: "arrow", hotSpotX: 0, hotSpotY: 1, image: image)
+
+    try await fixture.startSession()
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
+    let reportPath = try #require(first.onPathChange)
+    await reportPath(.direct)
+    await fixture.peer.onPathChange?(.direct)
+    let sample = try #require(capture.sample)
+    await sample(arrow)
+    #expect(host.state == .direct)
+    #expect(fixture.controller.state == .direct)
+    #expect(fixture.controller.videoCursor?.hotSpot == NSPoint(x: 0, y: 1))
+
+    await reportPath(.failed)
+    #expect(host.state == .disconnected(.networkInterrupted))
+    #expect(fixture.controller.state == .disconnected(.networkInterrupted))
+    #expect(fixture.controller.videoCursor == nil)
+    #expect(capture.sample == nil)
+
+    try #require(await fixture.controller.requestSession(with: fixture.host))
+    let next = SignalingMessage(.sessionStarted(sessionID: "session-2", iceServers: []))
+    try await fixture.connection.deliver(next)
+    try await host.receive(next)
+    await sample(CursorShape(hash: "arrow", hotSpotX: 1, hotSpotY: 0, image: image))
+    #expect(fixture.controller.videoCursor == nil)
+
+    let newSample = try #require(capture.sample)
+    await newSample(arrow)
+    #expect(received == [arrow, arrow])
+    #expect(fixture.controller.videoCursor?.hotSpot == NSPoint(x: 0, y: 1))
+    await host.close()
+}
+
 @MainActor private final class BufferedHostPeer: HostSessionPeer {
+    var onPathChange: PeerPathHandler?
     let localCandidates = AsyncStream<ICECandidate> { $0.finish() }
     var onInput: ((InputChannelEvent) -> Void)?
     let canSendMouseMove = true
@@ -554,4 +625,103 @@ private func largeCursorImage() throws -> Data {
 
 private final class InputTestVideoSink: SharedDisplayVideoSink {
     func capture(_ buffer: CVPixelBuffer, timestampNanoseconds: Int64) {}
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func failedControllerAnswerNotifiesHost() async throws {
+    struct BadAnswer: Error {}
+    let fixture = try await ControllerFixture()
+    defer { fixture.connection.finish() }
+    fixture.peer.beforeAnswer = { throw BadAnswer() }
+    try await fixture.startSession()
+    try await fixture.connection.deliver(SignalingMessage(.offer(sessionID: "session-1", sdp: "invalid")))
+    var closure = fixture.peer.closure.stream.makeAsyncIterator()
+    _ = await closure.next()
+    #expect(fixture.controller.state == .disconnected(.networkInterrupted))
+    #expect(fixture.connection.sent.last == SignalingMessage(.sessionEnded(sessionID: "session-1", reason: .networkInterrupted)))
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func remoteEndClosesControllerWhileAnswerIsPending() async throws {
+    let fixture = try await ControllerFixture()
+    let answering = AsyncStream.makeStream(of: Void.self)
+    let release = AsyncStream.makeStream(of: Void.self)
+    defer {
+        release.continuation.finish()
+        fixture.connection.finish()
+    }
+    fixture.peer.beforeAnswer = {
+        answering.continuation.yield()
+        for await _ in release.stream { break }
+    }
+    try await fixture.startSession()
+    let offer = Task {
+        try await fixture.connection.deliver(SignalingMessage(.offer(sessionID: "session-1", sdp: "remote-offer")))
+    }
+    var pending = answering.stream.makeAsyncIterator()
+    _ = await pending.next()
+    // Release the fake eventually so a blocked signaling reader fails the test without hanging it.
+    let deadline = Task {
+        try await Task.sleep(for: .seconds(2))
+        release.continuation.finish()
+    }
+    defer { deadline.cancel() }
+    try await fixture.connection.deliver(SignalingMessage(.sessionEnded(sessionID: "session-1", reason: .hostDisconnected)))
+    #expect(fixture.controller.state == .disconnected(.hostDisconnected))
+    #expect(fixture.peer.closed)
+    #expect(!fixture.connection.sent.contains { $0.kind == .answer })
+    release.continuation.finish()
+    try await offer.value
+    try #require(await fixture.controller.requestSession(with: fixture.host))
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func controllerReportsPathsAndDisconnectReasons() async throws {
+    let fixture = try await ControllerFixture()
+    defer { fixture.connection.finish() }
+    for reason in [DisconnectReason.networkInterrupted, .peerEnded, .hostDisconnected] {
+        try await fixture.startSession()
+        #expect(fixture.controller.state == .connecting)
+        await fixture.peer.onPathChange?(.direct)
+        #expect(fixture.controller.state == .direct)
+        switch reason {
+        case .networkInterrupted: await fixture.peer.onPathChange?(.failed)
+        case .peerEnded: await fixture.controller.disconnect()
+        default:
+            try await fixture.connection.deliver(SignalingMessage(.sessionEnded(sessionID: "session-1", reason: reason)))
+        }
+        #expect(fixture.controller.state == .disconnected(reason))
+        if reason != .hostDisconnected {
+            #expect(fixture.connection.sent.last == SignalingMessage(.sessionEnded(sessionID: "session-1", reason: reason)))
+        }
+    }
+    try #require(await fixture.controller.requestSession(with: fixture.host))
+    try await fixture.connection.deliver(SignalingMessage(.sessionRejected(reason: .hostBusy)))
+    #expect(fixture.controller.state == .disconnected(.hostBusy))
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func duplicateWebRTCFailuresEndControllerSessionOnce() async throws {
+    let fixture = try await ControllerFixture()
+    defer { fixture.connection.finish() }
+    try await fixture.startSession()
+    let reportPath = try #require(fixture.peer.onPathChange)
+    await reportPath(.direct)
+    #expect(fixture.controller.state == .direct)
+
+    let overallFailure = Task { await reportPath(.failed) }
+    await reportPath(.failed)
+    await overallFailure.value
+    #expect(fixture.controller.state == .disconnected(.networkInterrupted))
+    #expect(fixture.peer.closed)
+    #expect(fixture.connection.sent.filter { $0.kind == .sessionEnded } == [
+        SignalingMessage(.sessionEnded(sessionID: "session-1", reason: .networkInterrupted)),
+    ])
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func closingWindowBeforeSessionStartEndsLateSession() async throws {
+    let fixture = try await ControllerFixture()
+    defer { fixture.connection.finish() }
+    try #require(await fixture.controller.requestSession(with: fixture.host))
+    await fixture.controller.disconnect()
+    try await fixture.connection.deliver(SignalingMessage(.sessionStarted(sessionID: "late", iceServers: [])))
+    #expect(fixture.controller.state == .disconnected(.peerEnded))
+    #expect(fixture.connection.sent.last == SignalingMessage(.sessionEnded(sessionID: "late", reason: .peerEnded)))
+    try #require(await fixture.controller.requestSession(with: fixture.host))
 }

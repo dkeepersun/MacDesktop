@@ -2,6 +2,7 @@ import AppKit
 import CoreVideo
 import Foundation
 @testable import HostCore
+import Network
 import RemoteCore
 import Testing
 
@@ -10,26 +11,27 @@ import Testing
     #expect(message.payload == .registerHost(name: "Mac mini", installationID: "host-1"))
 }
 
-@Test @MainActor func hostStartsSharingDisplayAndSendsOffer() async throws {
+@Test(.timeLimit(.minutes(1))) @MainActor func hostStartsSharingDisplayAndSendsOffer() async throws {
     let peer = OfferPeer()
     let capture = Capture()
     var configuredServers: [ICEServer]?
     var configuredCodec: VideoCodec?
-    var sent: [SignalingMessage] = []
+    let messages = AsyncStream.makeStream(of: SignalingMessage.self)
     let host = HostSessionEngine(capture: capture, makePeer: { servers, codec in
         configuredServers = servers
         configuredCodec = codec
         return peer
-    }, send: { sent.append($0) })
+    }, send: { messages.continuation.yield($0) })
 
     let servers = [ICEServer(urls: ["stun:example.test"])]
     try await host.receive(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: servers)))
 
+    var sent = messages.stream.makeAsyncIterator()
+    #expect(await sent.next() == SignalingMessage(.offer(sessionID: "session-1", sdp: "local-offer")))
     #expect(configuredServers == servers)
     #expect(configuredCodec == .h264)
     #expect(capture.sink === peer.video)
     #expect(peer.channelLabels == ["input"])
-    #expect(sent == [SignalingMessage(.offer(sessionID: "session-1", sdp: "local-offer"))])
 }
 
 @Test @MainActor func hostQueuesEarlyICEUntilAnswerAndIgnoresOtherSessions() async throws {
@@ -45,7 +47,10 @@ import Testing
     #expect(peer.steps.isEmpty)
 
     try await host.receive(SignalingMessage(.answer(sessionID: "session-1", sdp: "remote-answer")))
+    var applied = peer.appliedCandidates.stream.makeAsyncIterator()
+    #expect(await applied.next() == candidate)
     #expect(peer.steps == ["remote-answer", "valid-candidate"])
+    await host.close()
 }
 
 @Test @MainActor func hostStopsCaptureAndClosesPeerWhenSessionEnds() async throws {
@@ -287,6 +292,9 @@ private func echoIDs(through end: UInt64, from stream: AsyncStream<InputMessage>
     let video = VideoSink()
     var channelLabels: [String] = []
     var steps: [String] = []
+    var beforeAnswer: (() async -> Void)?
+    let appliedCandidates = AsyncStream.makeStream(of: ICECandidate.self)
+    var onPathChange: PeerPathHandler?
     let localCandidates: AsyncStream<ICECandidate>
     var onInput: ((InputChannelEvent) -> Void)?
     let canSendMouseMove = true
@@ -321,10 +329,14 @@ private func echoIDs(through end: UInt64, from stream: AsyncStream<InputMessage>
     func setRemoteDescription(_ sdp: String, type: SessionDescriptionType) async throws {
         #expect(type == .answer)
         steps.append(sdp)
+        await beforeAnswer?()
     }
 
     func makeAnswer() async throws -> String { throw UnexpectedCall.makeAnswer }
-    func addRemoteCandidate(_ candidate: ICECandidate) async throws { steps.append(candidate.candidate) }
+    func addRemoteCandidate(_ candidate: ICECandidate) async throws {
+        steps.append(candidate.candidate)
+        appliedCandidates.continuation.yield(candidate)
+    }
     func close() { steps.append("close") }
 
     private enum UnexpectedCall: Error {
@@ -338,11 +350,11 @@ private final class VideoSink: SharedDisplayVideoSink {
 
 @MainActor private final class Capture: DisplayCapture {
     var sink: (any SharedDisplayVideoSink)?
+    var beforeStop: (() async -> Void)?
     let displayBounds: CGRect? = CGRect(x: -400, y: 50, width: 800, height: 450)
-    private let beforeStopping: @MainActor () async -> Void
 
     init(beforeStopping: @escaping @MainActor () async -> Void = {}) {
-        self.beforeStopping = beforeStopping
+        beforeStop = beforeStopping
     }
 
     func start(sendingTo sink: any SharedDisplayVideoSink) async throws {
@@ -350,8 +362,341 @@ private final class VideoSink: SharedDisplayVideoSink {
     }
 
     func stop() async {
-        await beforeStopping()
+        await beforeStop?()
         sink = nil
+    }
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func hostShowsSelectedPathAndStopsCaptureBeforeEndNotificationCompletes() async throws {
+    let capture = Capture()
+    let peer = OfferPeer()
+    let gate = AsyncStream.makeStream(of: Void.self)
+    let offered = AsyncStream.makeStream(of: Void.self)
+    let notifying = AsyncStream.makeStream(of: Void.self)
+    defer { gate.continuation.finish() }
+    let host = HostSessionEngine(capture: capture, makePeer: { _, _ in peer }) { message in
+        if message.kind == .offer { offered.continuation.yield() }
+        if case .sessionEnded(_, let reason) = message.payload {
+            #expect(reason == .peerEnded)
+            notifying.continuation.yield()
+            for await _ in gate.stream { break }
+        }
+    }
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "s", iceServers: [], controllerName: "工作电脑")))
+    #expect(host.state == .connecting)
+    var offers = offered.stream.makeAsyncIterator()
+    _ = await offers.next()
+    #expect(capture.sink != nil)
+    #expect(host.controllerName == "工作电脑")
+    await peer.onPathChange?(.direct)
+    #expect(host.state == .direct)
+    let end = Task { await host.disconnect() }
+    var notifications = notifying.stream.makeAsyncIterator()
+    _ = await notifications.next()
+    #expect(capture.sink == nil)
+    gate.continuation.finish()
+    await end.value
+    #expect(host.state == .disconnected(.peerEnded))
+}
+
+@Test @MainActor func hostRetriesWithBackoffAndRegistersOnRecovery() async throws {
+    let socket = RetrySocket()
+    let signaling = HostSignaling()
+    var delays = [Duration]()
+    let engine = HostSessionEngine(capture: Capture(), makePeer: { _, _ in OfferPeer() }, send: signaling.send)
+    await signaling.run(engine: engine, registration: HostSignaling.registration(name: "mini", installationID: "h"),
+                        makeConnection: { socket }, sleep: { delay in
+        delays.append(delay)
+        if delays.count == 4 { throw CancellationError() }
+    })
+    #expect(delays == [.seconds(1), .seconds(2), .seconds(4), .seconds(1)])
+    let registration = SignalingMessage(.registerHost(name: "mini", installationID: "h"))
+    #expect(socket.sent == [registration, registration, registration])
+    #expect(engine.state == .disconnected(.networkInterrupted))
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func hostNotifiesControllerWhileCaptureIsStopping() async throws {
+    let capture = Capture()
+    let release = AsyncStream.makeStream(of: Void.self)
+    let messages = AsyncStream.makeStream(of: SignalingMessage.self)
+    defer { release.continuation.finish() }
+    capture.beforeStop = {
+        for await _ in release.stream { break }
+    }
+    let host = HostSessionEngine(capture: capture, makePeer: { _, _ in OfferPeer() }) {
+        messages.continuation.yield($0)
+    }
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "s", iceServers: [])))
+    var sent = messages.stream.makeAsyncIterator()
+    #expect(await sent.next()?.kind == .offer)
+    let deadline = Task {
+        try await Task.sleep(for: .seconds(2))
+        release.continuation.finish()
+    }
+    defer { deadline.cancel() }
+    let end = Task { await host.disconnect() }
+    #expect(await sent.next() == SignalingMessage(.sessionEnded(sessionID: "s", reason: .peerEnded)))
+    #expect(capture.sink != nil)
+    release.continuation.finish()
+    await end.value
+    #expect(capture.sink == nil)
+}
+
+@Test @MainActor func failedHostPeerCreationClearsIdentityAndNotifiesController() async throws {
+    var sent: [SignalingMessage] = []
+    let host = HostSessionEngine(capture: Capture(), makePeer: { _, _ in throw CancellationError() }) { sent.append($0) }
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "s", iceServers: [], controllerName: "工作电脑")))
+    #expect(host.state == .disconnected(.networkInterrupted))
+    #expect(host.controllerName == nil)
+    #expect(sent == [SignalingMessage(.sessionEnded(sessionID: "s", reason: .networkInterrupted))])
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func remoteEndAllowsNextHostSessionWhileCaptureIsStopping() async throws {
+    let first = Capture()
+    var captures = [first, Capture()]
+    let release = AsyncStream.makeStream(of: Void.self)
+    let messages = AsyncStream.makeStream(of: SignalingMessage.self)
+    defer { release.continuation.finish() }
+    first.beforeStop = {
+        for await _ in release.stream { break }
+    }
+    let host = HostSessionEngine(makeCapture: { captures.removeFirst() }, makePeer: { _, _ in OfferPeer() }) {
+        messages.continuation.yield($0)
+    }
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "first", iceServers: [])))
+    var sent = messages.stream.makeAsyncIterator()
+    try #require(await sent.next()?.kind == .offer)
+
+    let deadline = Task {
+        try await Task.sleep(for: .seconds(2))
+        release.continuation.finish()
+    }
+    defer { deadline.cancel() }
+    try await host.receive(SignalingMessage(.sessionEnded(sessionID: "first", reason: .controllerDisconnected)))
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "second", iceServers: [])))
+    #expect(await sent.next() == SignalingMessage(.offer(sessionID: "second", sdp: "local-offer")))
+    #expect(first.sink != nil)
+    release.continuation.finish()
+    await host.close()
+}
+
+@MainActor private final class RetrySocket: SignalingConnection {
+    var attempts = 0
+    var sent = [SignalingMessage]()
+    func send(_ message: SignalingMessage) async throws { sent.append(message) }
+    func close(with code: NWProtocolWebSocket.CloseCode.Defined) async {}
+    func run(registering register: @MainActor () async throws -> Void,
+             receiving receive: @MainActor (SignalingMessage) async throws -> Void) async throws {
+        attempts += 1
+        if attempts != 2 { try await register() }
+        if attempts == 4 {
+            try await receive(SignalingMessage(.sessionStarted(sessionID: "after-reconnect", iceServers: [])))
+        }
+        throw CancellationError()
+    }
+}
+
+private enum StalledShutdownStep: CaseIterable {
+    case none, sending, closing
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: StalledShutdownStep.allCases)
+@MainActor private func hostShutdownEndsSessionBeforeClosingSignaling(stall: StalledShutdownStep) async throws {
+    let socket = ShutdownSocket(stall: stall)
+    let signaling = HostSignaling()
+    let capture = Capture()
+    let peer = OfferPeer()
+    var posted: [PostedMouseEvent.Kind] = []
+    let host = HostSessionEngine(capture: capture, inject: {
+        posted.append($0.kind)
+        return true
+    }, makePeer: { _, _ in peer }, send: signaling.send)
+    let run = Task {
+        await signaling.run(engine: host, registration: HostSignaling.registration(name: "mini", installationID: "h"),
+                            makeConnection: { socket }, sleep: { _ in
+            Issue.record("Host must not reconnect after shutdown")
+            throw CancellationError()
+        })
+    }
+    let watchdog = Task {
+        try await Task.sleep(for: .seconds(4))
+        socket.finish()
+    }
+    defer {
+        watchdog.cancel()
+        socket.finish()
+        run.cancel()
+    }
+    var offers = socket.offers.stream.makeAsyncIterator()
+    let offer: Void? = await offers.next()
+    try #require(offer != nil)
+    let deliver = try #require(peer.onInput)
+    var echoes = peer.echoes.stream.makeAsyncIterator()
+    deliver(.message(InputMessage(1, .down(.left, 1, .zero))))
+    #expect(await echoes.next() == InputMessage(1, .echo))
+
+    await signaling.shutdown(engine: host)
+    await signaling.shutdown(engine: host)
+    #expect(host.state == .disconnected(.hostDisconnected))
+    #expect(capture.sink == nil)
+    #expect(posted == [.down(.left), .up(.left)])
+    #expect(socket.events == [
+        .end(SignalingMessage(.sessionEnded(sessionID: "s", reason: .hostDisconnected))),
+        .close(.goingAway),
+    ])
+    // The held operation ignores cancellation and remains held until the test releases it.
+    if stall != .none { #expect(socket.isStalled) }
+    socket.finish()
+    await run.value
+}
+
+@MainActor private final class ShutdownSocket: SignalingConnection {
+    enum Event: Equatable {
+        case end(SignalingMessage)
+        case close(NWProtocolWebSocket.CloseCode.Defined)
+    }
+
+    let offers = AsyncStream.makeStream(of: Void.self)
+    private let closed = AsyncStream.makeStream(of: Void.self)
+    private let stall: StalledShutdownStep
+    private var resume: CheckedContinuation<Void, Never>?
+    private(set) var events: [Event] = []
+    var isStalled: Bool { resume != nil }
+
+    init(stall: StalledShutdownStep) { self.stall = stall }
+
+    func send(_ message: SignalingMessage) async throws {
+        if message.kind == .offer { offers.continuation.yield() }
+        if message.kind == .sessionEnded {
+            events.append(.end(message))
+            if stall == .sending { await withCheckedContinuation { resume = $0 } }
+        }
+    }
+
+    func close(with code: NWProtocolWebSocket.CloseCode.Defined) async {
+        events.append(.close(code))
+        if stall == .closing { await withCheckedContinuation { resume = $0 } }
+        closed.continuation.finish()
+    }
+
+    func run(registering register: @MainActor () async throws -> Void,
+             receiving receive: @MainActor (SignalingMessage) async throws -> Void) async throws {
+        try await register()
+        try await receive(SignalingMessage(.sessionStarted(sessionID: "s", iceServers: [])))
+        for await _ in closed.stream {}
+    }
+
+    func finish() {
+        resume?.resume()
+        resume = nil
+        offers.continuation.finish()
+        closed.continuation.finish()
+    }
+}
+
+@Test @MainActor func hostEndsFailedPeerAndPreservesRemoteReason() async throws {
+    let peer = OfferPeer()
+    var sent: [SignalingMessage] = []
+    let host = HostSessionEngine(capture: Capture(), makePeer: { _, _ in peer }, send: { sent.append($0) })
+    for reason in [DisconnectReason.networkInterrupted, .controllerDisconnected] {
+        try await host.receive(SignalingMessage(.sessionStarted(sessionID: "s", iceServers: [])))
+        await peer.onPathChange?(.direct)
+        if reason == .networkInterrupted {
+            await peer.onPathChange?(.failed)
+            #expect(sent.last == SignalingMessage(.sessionEnded(sessionID: "s", reason: reason)))
+        } else {
+            try await host.receive(SignalingMessage(.sessionEnded(sessionID: "s", reason: reason)))
+        }
+        #expect(host.state == .disconnected(reason))
+        #expect(peer.steps.last == "close")
+    }
+}
+
+@Test @MainActor func duplicateWebRTCFailuresEndHostSessionOnce() async throws {
+    let peer = OfferPeer()
+    var sent: [SignalingMessage] = []
+    let host = HostSessionEngine(capture: Capture(), makePeer: { _, _ in peer }, send: { sent.append($0) })
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "s", iceServers: [], controllerName: "工作电脑")))
+    let reportPath = try #require(peer.onPathChange)
+    await reportPath(.direct)
+    #expect(host.state == .direct)
+
+    // Both the overall connection and ICE can report failure for the same peer.
+    let overallFailure = Task { await reportPath(.failed) }
+    await reportPath(.failed)
+    await overallFailure.value
+    #expect(host.state == .disconnected(.networkInterrupted))
+    #expect(host.controllerName == nil)
+    #expect(peer.steps.filter { $0 == "close" }.count == 1)
+    #expect(sent.filter { $0.kind == .sessionEnded } == [
+        SignalingMessage(.sessionEnded(sessionID: "s", reason: .networkInterrupted)),
+    ])
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func endingSessionWhileCaptureStartsDiscardsLateOffer() async throws {
+    let capture = SuspendedCapture()
+    var sent: [SignalingMessage] = []
+    let host = HostSessionEngine(capture: capture, makePeer: { _, _ in OfferPeer() }, send: { sent.append($0) })
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "s", iceServers: [])))
+    var starts = capture.starting.stream.makeAsyncIterator()
+    _ = await starts.next()
+    try await host.receive(SignalingMessage(.sessionEnded(sessionID: "s", reason: .controllerDisconnected)))
+    #expect(host.state == .disconnected(.controllerDisconnected))
+    capture.resume?.resume()
+    var stops = capture.stoppedAfterStart.stream.makeAsyncIterator()
+    _ = await stops.next()
+    #expect(sent.isEmpty)
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func hostProcessesRemoteEndWhileApplyingAnswer() async throws {
+    let peer = OfferPeer()
+    let capture = Capture()
+    let applying = AsyncStream.makeStream(of: Void.self)
+    let release = AsyncStream.makeStream(of: Void.self)
+    defer { release.continuation.finish() }
+    var answerReturned = false
+    peer.beforeAnswer = {
+        applying.continuation.yield()
+        for await _ in release.stream { break }
+        answerReturned = !Task.isCancelled
+    }
+    let host = HostSessionEngine(capture: capture, makePeer: { _, _ in peer }, send: { _ in })
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "s", iceServers: [])))
+    let pump = Task {
+        try await host.receive(SignalingMessage(.answer(sessionID: "s", sdp: "remote-answer")))
+        var answers = applying.stream.makeAsyncIterator()
+        _ = await answers.next()
+        try await host.receive(SignalingMessage(.sessionEnded(sessionID: "s", reason: .controllerDisconnected)))
+    }
+    // A serial reader that awaits the fake must finish with the answer already returned.
+    let deadline = Task {
+        try await Task.sleep(for: .seconds(2))
+        release.continuation.finish()
+    }
+    defer { deadline.cancel() }
+    try await pump.value
+    #expect(host.state == .disconnected(.controllerDisconnected))
+    #expect(peer.steps.last == "close")
+    #expect(!answerReturned)
+}
+
+@MainActor private final class SuspendedCapture: DisplayCapture {
+    let displayBounds: CGRect? = nil
+    let starting = AsyncStream.makeStream(of: Void.self)
+    let stoppedAfterStart = AsyncStream.makeStream(of: Void.self)
+    var resume: CheckedContinuation<Void, Never>?
+    var started = false
+
+    func start(sendingTo sink: any SharedDisplayVideoSink) async throws {
+        await withCheckedContinuation {
+            resume = $0
+            starting.continuation.yield()
+        }
+        started = true
+    }
+
+    func stop() async {
+        if started { stoppedAfterStart.continuation.yield() }
     }
 }
 
