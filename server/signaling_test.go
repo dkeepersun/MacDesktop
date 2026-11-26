@@ -172,7 +172,6 @@ func TestSignalingRejectsDisallowedSessionEndReasons(t *testing.T) {
 		{roleController, "unknownReason"},
 		{roleController, ""},
 		{roleHost, reasonHostBusy},
-		{roleHost, reasonHostDisconnected},
 		{roleHost, reasonControllerDisconnected},
 	}
 	for _, tc := range cases {
@@ -378,6 +377,29 @@ func TestReconnectReplacesLiveInstallation(t *testing.T) {
 		t.Fatalf("superseded socket must close with 4001: %v", err)
 	}
 	startSession(t, replacement, controller)
+}
+
+func TestHostSendsSessionEndBeforeGoingAway(t *testing.T) {
+	server := httptest.NewServer(newSignalingHandler())
+	t.Cleanup(server.Close)
+	host, controller := dialPeer(t, server), dialPeer(t, server)
+	registerPeer(t, controller, typeRegisterController, "c", "MacBook")
+	receive[deviceList](t, controller)
+	registerPeer(t, host, typeRegisterHost, "host-1", "Mini")
+	receive[deviceList](t, controller)
+	id := startSession(t, host, controller)
+
+	ended := sessionEnded{
+		envelope: envelope{Type: typeSessionEnded}, SessionID: id, Reason: reasonHostDisconnected,
+	}
+	send(t, host, ended)
+	expect(t, controller, ended)
+	if err := host.Close(websocket.StatusGoingAway, ""); err != nil {
+		t.Fatal(err)
+	}
+	// Closing the socket after sessionEnded must only publish the offline state.
+	expectDeviceList(t, controller, device{Role: roleController, InstallationID: "c", Name: "MacBook", Online: true},
+		device{Role: roleHost, InstallationID: "host-1", Name: "Mini"})
 }
 
 func TestEmptyCloseFramePreservesRoleReason(t *testing.T) {

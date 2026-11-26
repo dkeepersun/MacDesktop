@@ -1,5 +1,6 @@
 import ControllerCore
 import Foundation
+import Network
 import RemoteCore
 import Testing
 
@@ -67,6 +68,8 @@ import Testing
         sent.append(message)
         if message.kind == .answer { answers.continuation.yield(message) }
     }
+
+    func close(with code: NWProtocolWebSocket.CloseCode.Defined) async { finish() }
 
     func run(
         registering register: @MainActor () async throws -> Void,

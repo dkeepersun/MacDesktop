@@ -1,6 +1,7 @@
 import CoreVideo
 import Foundation
 import HostCore
+import Network
 import RemoteCore
 import Testing
 
@@ -474,6 +475,7 @@ private final class VideoSink: SharedDisplayVideoSink {
     var attempts = 0
     var sent = [SignalingMessage]()
     func send(_ message: SignalingMessage) async throws { sent.append(message) }
+    func close(with code: NWProtocolWebSocket.CloseCode.Defined) async {}
     func run(registering register: @MainActor () async throws -> Void,
              receiving receive: @MainActor (SignalingMessage) async throws -> Void) async throws {
         attempts += 1
@@ -482,6 +484,104 @@ private final class VideoSink: SharedDisplayVideoSink {
             try await receive(SignalingMessage(.sessionStarted(sessionID: "after-reconnect", iceServers: [])))
         }
         throw CancellationError()
+    }
+}
+
+private enum StalledShutdownStep: CaseIterable {
+    case none, sending, closing
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: StalledShutdownStep.allCases)
+@MainActor private func hostShutdownEndsSessionBeforeClosingSignaling(stall: StalledShutdownStep) async throws {
+    let socket = ShutdownSocket(stall: stall)
+    let signaling = HostSignaling()
+    let capture = Capture()
+    let peer = OfferPeer()
+    var posted: [PostedMouseEvent.Kind] = []
+    let host = HostSessionEngine(capture: capture, inject: {
+        posted.append($0.kind)
+        return true
+    }, makePeer: { _, _ in peer }, send: signaling.send)
+    let run = Task {
+        await signaling.run(engine: host, registration: HostSignaling.registration(name: "mini", installationID: "h"),
+                            makeConnection: { socket }, sleep: { _ in
+            Issue.record("Host must not reconnect after shutdown")
+            throw CancellationError()
+        })
+    }
+    let watchdog = Task {
+        try await Task.sleep(for: .seconds(4))
+        socket.finish()
+    }
+    defer {
+        watchdog.cancel()
+        socket.finish()
+        run.cancel()
+    }
+    var offers = socket.offers.stream.makeAsyncIterator()
+    let offer: Void? = await offers.next()
+    try #require(offer != nil)
+    let deliver = try #require(peer.onInput)
+    var echoes = peer.echoes.stream.makeAsyncIterator()
+    deliver(.message(InputMessage(1, .down(.left, 1, .zero))))
+    #expect(await echoes.next() == InputMessage(1, .echo))
+
+    await signaling.shutdown(engine: host)
+    await signaling.shutdown(engine: host)
+    #expect(host.state == .disconnected(.hostDisconnected))
+    #expect(capture.sink == nil)
+    #expect(posted == [.down(.left), .up(.left)])
+    #expect(socket.events == [
+        .end(SignalingMessage(.sessionEnded(sessionID: "s", reason: .hostDisconnected))),
+        .close(.goingAway),
+    ])
+    // The held operation ignores cancellation and remains held until the test releases it.
+    if stall != .none { #expect(socket.isStalled) }
+    socket.finish()
+    await run.value
+}
+
+@MainActor private final class ShutdownSocket: SignalingConnection {
+    enum Event: Equatable {
+        case end(SignalingMessage)
+        case close(NWProtocolWebSocket.CloseCode.Defined)
+    }
+
+    let offers = AsyncStream.makeStream(of: Void.self)
+    private let closed = AsyncStream.makeStream(of: Void.self)
+    private let stall: StalledShutdownStep
+    private var resume: CheckedContinuation<Void, Never>?
+    private(set) var events: [Event] = []
+    var isStalled: Bool { resume != nil }
+
+    init(stall: StalledShutdownStep) { self.stall = stall }
+
+    func send(_ message: SignalingMessage) async throws {
+        if message.kind == .offer { offers.continuation.yield() }
+        if message.kind == .sessionEnded {
+            events.append(.end(message))
+            if stall == .sending { await withCheckedContinuation { resume = $0 } }
+        }
+    }
+
+    func close(with code: NWProtocolWebSocket.CloseCode.Defined) async {
+        events.append(.close(code))
+        if stall == .closing { await withCheckedContinuation { resume = $0 } }
+        closed.continuation.finish()
+    }
+
+    func run(registering register: @MainActor () async throws -> Void,
+             receiving receive: @MainActor (SignalingMessage) async throws -> Void) async throws {
+        try await register()
+        try await receive(SignalingMessage(.sessionStarted(sessionID: "s", iceServers: [])))
+        for await _ in closed.stream {}
+    }
+
+    func finish() {
+        resume?.resume()
+        resume = nil
+        offers.continuation.finish()
+        closed.continuation.finish()
     }
 }
 

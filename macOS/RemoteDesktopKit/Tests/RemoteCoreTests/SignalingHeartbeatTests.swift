@@ -3,8 +3,12 @@ import Network
 import RemoteCore
 import Testing
 
-@Test(.timeLimit(.minutes(1)), arguments: [false, true])
-@MainActor func signalingExitsWhenServerStallsOrReplacesInstallation(replaced: Bool) async throws {
+private enum SignalingSocketScenario: CaseIterable {
+    case stalled, replaced, goingAway, cancelled
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: SignalingSocketScenario.allCases)
+@MainActor private func signalingSocketHandlesHeartbeatAndClose(scenario: SignalingSocketScenario) async throws {
     let parameters = NWParameters.tcp
     let ws = NWProtocolWebSocket.Options()
     ws.autoReplyPing = false
@@ -29,7 +33,7 @@ import Testing
     var ready = ports.stream.makeAsyncIterator()
     let port = try #require(await ready.next())
     let socket = try #require(SignalingSocket(serverAddress: "127.0.0.1:\(port)",
-                                              heartbeatInterval: replaced ? .seconds(15) : .milliseconds(200),
+                                              heartbeatInterval: scenario == .replaced ? .seconds(15) : .milliseconds(200),
                                               pongTimeout: .milliseconds(200)))
     let run = Task {
         try await socket.run(registering: {
@@ -40,19 +44,51 @@ import Testing
     var accepted = connections.stream.makeAsyncIterator()
     let server = try #require(await accepted.next())
     defer { server.cancel() }
-    // Receiving a WebSocket message proves the handshake and registration succeeded.
-    let received = await withCheckedContinuation { continuation in
-        server.receiveMessage { data, _, _, _ in continuation.resume(returning: data) }
+    let watchdog = Task {
+        try await Task.sleep(for: .seconds(4))
+        server.cancel()
     }
+    defer { watchdog.cancel() }
+    // Receiving a WebSocket message proves the handshake and registration succeeded.
+    let (received, _) = await readFrame(from: server)
     let registration = try JSONDecoder().decode(SignalingMessage.self, from: #require(received))
     #expect(registration.kind == .registerHost)
-    if replaced {
+    switch scenario {
+    case .stalled:
+        await #expect(throws: (any Error).self) { try await run.value }
+    case .replaced:
         let close = NWProtocolWebSocket.Metadata(opcode: .close)
         close.closeCode = .privateCode(4001)
         let context = NWConnection.ContentContext(identifier: "replacement", metadata: [close])
         server.send(content: Data(), contentContext: context, isComplete: true, completion: .idempotent)
         await #expect(throws: SignalingExit.self) { try await run.value }
-    } else {
-        await #expect(throws: (any Error).self) { try await run.value }
+    case .goingAway, .cancelled:
+        // A second ping demonstrates that the first pong kept the connection alive.
+        for _ in 0..<2 {
+            let (payload, ping) = await readFrame(from: server)
+            try #require(ping?.opcode == .ping)
+            let pong = NWProtocolWebSocket.Metadata(opcode: .pong)
+            let context = NWConnection.ContentContext(identifier: "pong", metadata: [pong])
+            server.send(content: payload, contentContext: context, isComplete: true, completion: .idempotent)
+        }
+        let closing = Task {
+            if scenario == .cancelled { run.cancel() }
+            else { await socket.close(with: .goingAway) }
+        }
+        let (_, close) = await readFrame(from: server)
+        #expect(close?.opcode == .close)
+        #expect(close?.closeCode == .protocolCode(.goingAway))
+        await closing.value
+        _ = await run.result
+    }
+}
+
+private func readFrame(from server: NWConnection) async -> (Data?, NWProtocolWebSocket.Metadata?) {
+    await withCheckedContinuation { continuation in
+        server.receiveMessage { data, context, _, _ in
+            let metadata = context?.protocolMetadata(definition: NWProtocolWebSocket.definition)
+                as? NWProtocolWebSocket.Metadata
+            continuation.resume(returning: (data, metadata))
+        }
     }
 }

@@ -38,7 +38,7 @@ struct HostApp: App {
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         Task {
-            await engine.close()
+            await signaling.shutdown(engine: engine)
             sender.reply(toApplicationShouldTerminate: true)
         }
         return .terminateLater

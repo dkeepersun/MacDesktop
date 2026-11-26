@@ -117,6 +117,11 @@ import RemoteCore
         await cleanupTask?.value
     }
 
+    func endForShutdown() -> Task<Void, Never>? {
+        _ = finish(.hostDisconnected, notify: true)
+        return cleanupTask
+    }
+
     func signalingDisconnected() { _ = finish(.networkInterrupted, notify: false) }
 
     private func finish(_ reason: DisconnectReason, notify: Bool) -> Task<Void, Never>? {
