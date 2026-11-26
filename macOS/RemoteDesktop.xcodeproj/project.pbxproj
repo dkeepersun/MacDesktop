@@ -142,6 +142,7 @@
 				INFOPLIST_KEY_CFBundleDisplayName = "主机";
 				INFOPLIST_KEY_LSUIElement = YES;
 				INFOPLIST_FILE = Host/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/../Frameworks";
 				PRODUCT_BUNDLE_IDENTIFIER = com.dkeepersun.macdesktop.host;
 			};
 			name = Debug;
@@ -152,6 +153,7 @@
 				INFOPLIST_KEY_CFBundleDisplayName = "主机";
 				INFOPLIST_KEY_LSUIElement = YES;
 				INFOPLIST_FILE = Host/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/../Frameworks";
 				PRODUCT_BUNDLE_IDENTIFIER = com.dkeepersun.macdesktop.host;
 			};
 			name = Release;
@@ -160,6 +162,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				INFOPLIST_KEY_CFBundleDisplayName = "控制端";
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/../Frameworks";
 				PRODUCT_BUNDLE_IDENTIFIER = com.dkeepersun.macdesktop.controller;
 			};
 			name = Debug;
@@ -168,6 +171,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				INFOPLIST_KEY_CFBundleDisplayName = "控制端";
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/../Frameworks";
 				PRODUCT_BUNDLE_IDENTIFIER = com.dkeepersun.macdesktop.controller;
 			};
 			name = Release;

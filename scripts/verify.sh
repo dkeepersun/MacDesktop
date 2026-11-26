@@ -52,10 +52,14 @@ test_swift() (
 )
 
 build_app() (
+    set -o pipefail
+    configuration=Debug
+    derived_data="$repo_root/.build/DerivedData"
     args=(-project RemoteDesktop.xcodeproj
           -scheme "$1"
+          -configuration "$configuration"
           -destination "platform=macOS,arch=$(uname -m)"
-          -derivedDataPath "$repo_root/.build/DerivedData"
+          -derivedDataPath "$derived_data"
           -clonedSourcePackagesDirPath "$repo_root/.build/SourcePackages"
           -packageCachePath "$repo_root/.cache/xcode-packages")
     if [[ "${CODEX_SANDBOX:-}" == seatbelt ]]; then
@@ -69,7 +73,27 @@ build_app() (
     mkdir -p "$xcode_home" &&
         cd "$repo_root/macOS" &&
         CFFIXED_USER_HOME="$xcode_home" SWIFTPM_MODULECACHE_OVERRIDE="$repo_root/.cache/xcode-swiftpm-module-cache" \
-        xcodebuild "${args[@]}" "CODE_SIGNING_ALLOWED=$2" build
+        xcodebuild "${args[@]}" "CODE_SIGNING_ALLOWED=$2" build || exit $?
+
+    app="$derived_data/Build/Products/$configuration/$1.app"
+    framework="$app/Contents/Frameworks/WebRTC.framework"
+    if [[ ! -d "$framework" ]]; then
+        printf 'Missing embedded framework: %s\n' "$framework" >&2
+        exit 1
+    fi
+
+    executable="$app/Contents/MacOS/$1"
+    framework_rpath="@executable_path/../Frameworks"
+    if ! otool -l "$executable" | awk -v rpath="$framework_rpath" '
+        $1 == "cmd" { load_command = $2 }
+        load_command == "LC_RPATH" && $1 == "path" && $2 == rpath && $3 == "(offset" && NF == 4 {
+            found = 1
+        }
+        END { exit !found }
+    '; then
+        printf 'Missing LC_RPATH %s in %s\n' "$framework_rpath" "$executable" >&2
+        exit 1
+    fi
 )
 
 run_step "Go tests" test_go
