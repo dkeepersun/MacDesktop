@@ -2,6 +2,7 @@ import CoreVideo
 import HostCore
 import RemoteCore
 import Testing
+import Foundation
 
 @Test func hostRegistrationUsesHostRole() {
     let message = HostSignaling.registration(name: "Mac mini", installationID: "host-1")
@@ -75,6 +76,14 @@ import Testing
 }
 
 @MainActor private final class OfferPeer: SessionPeer {
+    var onCursorShape: ((CursorShape) -> Void)?
+    var canSend = true
+    var sent: [CursorShape] = []
+    func sendCursorShape(_ shape: CursorShape) -> Bool {
+        if canSend { sent.append(shape) }
+        return canSend
+    }
+
     let video = VideoSink()
     var channelLabels: [String] = []
     var steps: [String] = []
@@ -124,4 +133,32 @@ private final class VideoSink: SharedDisplayVideoSink {
     func stop() async {
         sink = nil
     }
+}
+
+@Test @MainActor func hostSendsEachImageOncePerSessionAfterSuccessfulDelivery() async throws {
+    let peer = OfferPeer()
+    let source = FakeCursorSource()
+    let host = HostSessionEngine(capture: Capture(), cursorSource: source, makePeer: { _, _ in peer }, send: { _ in })
+    let image = Data([1, 2])
+    let first = CursorShape(image: image, hotSpotX: 0, hotSpotY: 1)
+    let moved = CursorShape(image: image, hotSpotX: 1, hotSpotY: 0)
+    for id in ["first", "second"] {
+        try await host.receive(SignalingMessage(.sessionStarted(sessionID: id, iceServers: [])))
+        peer.canSend = false
+        source.sample?(first)
+        peer.canSend = true
+        source.sample?(first)
+        source.sample?(first)
+        source.sample?(moved)
+        #expect(peer.sent == [first, moved.reference])
+        peer.sent.removeAll()
+        await host.close()
+        #expect(source.sample == nil)
+    }
+}
+
+@MainActor private final class FakeCursorSource: CursorSource {
+    var sample: ((CursorShape) -> Void)?
+    func start(_ sample: @escaping (CursorShape) -> Void) { self.sample = sample }
+    func stop() { sample = nil }
 }

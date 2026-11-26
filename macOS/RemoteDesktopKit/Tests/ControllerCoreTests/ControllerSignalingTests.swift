@@ -1,6 +1,7 @@
 import ControllerCore
 import RemoteCore
 import Testing
+import Foundation
 
 @Test(.timeLimit(.minutes(1))) @MainActor func replacingSignalingWaitsForOldConnectionAndClosesItsSession() async throws {
     let first = FakeSignalingConnection()
@@ -180,6 +181,9 @@ import Testing
 }
 
 @MainActor private final class AnswerPeer: SessionPeer {
+    var onCursorShape: ((CursorShape) -> Void)?
+    func sendCursorShape(_ shape: CursorShape) -> Bool { false }
+
     var steps: [String] = []
     let closure = AsyncStream.makeStream(of: Void.self)
     private(set) var closed = false
@@ -207,4 +211,35 @@ import Testing
     private enum UnexpectedCall: Error {
         case addSharedDisplayTrack, createDataChannel, makeOffer
     }
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func controllerResolvesCursorReferencesOnlyWithinSessionVideo() async throws {
+    let fixture = try await ControllerFixture()
+    defer { fixture.connection.finish() }
+    try await fixture.startSession()
+    let repository = (0..<5).reduce(URL(fileURLWithPath: #filePath)) { path, _ in path.deletingLastPathComponent() }
+    let payload = try Data(contentsOf: repository.appending(path: "protocol/input/cursor-image.json"))
+    let shape = try JSONDecoder().decode(CursorShape.self, from: payload)
+    let controller = fixture.controller
+    let deliver = try #require(fixture.peer.onCursorShape)
+    controller.setPointerInsideVideo(true)
+    deliver(shape.reference)
+    #expect(controller.videoCursor == nil)
+    deliver(shape)
+    let image = try #require(controller.videoCursor?.image)
+    #expect(controller.videoCursor?.hotSpot.y == 1)
+    let moved = CursorShape(image: try #require(shape.image), hotSpotX: 1, hotSpotY: 0)
+    deliver(moved.reference)
+    #expect(controller.videoCursor?.image === image)
+    #expect(controller.videoCursor?.hotSpot.x == 1)
+    controller.setPointerInsideVideo(false)
+    #expect(controller.videoCursor == nil)
+    controller.setPointerInsideVideo(true)
+    #expect(controller.videoCursor?.image === image)
+    try await fixture.connection.deliver(SignalingMessage(.sessionEnded(sessionID: "session-1", reason: .hostDisconnected)))
+    #expect(controller.videoCursor == nil)
+    try await fixture.startSession()
+    deliver(shape)
+    fixture.peer.onCursorShape?(shape.reference)
+    #expect(controller.videoCursor == nil)
 }

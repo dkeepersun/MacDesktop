@@ -50,33 +50,54 @@ import SwiftUI
 public struct WebRTCVideoView: View {
     private let video: WebRTCVideo
 
-    public init(video: WebRTCVideo) {
+    private let cursor: NSCursor?
+    private let pointerInside: (Bool) -> Void
+
+    public init(video: WebRTCVideo, cursor: NSCursor? = nil, pointerInside: @escaping (Bool) -> Void = { _ in }) {
+        self.cursor = cursor
+        self.pointerInside = pointerInside
         self.video = video
     }
 
     public var body: some View {
         ZStack {
             Color.black
-            Renderer(video: video)
+            Renderer(video: video, cursor: cursor)
                 .aspectRatio(video.aspectRatio, contentMode: .fit)
+                .onHover(perform: pointerInside)
+                .onDisappear { pointerInside(false) }
         }
     }
 
     private struct Renderer: NSViewRepresentable {
         let video: WebRTCVideo
+        let cursor: NSCursor?
 
         func makeCoordinator() -> WebRTCVideo { video }
 
-        func makeNSView(context: Context) -> RTCMTLNSVideoView {
-            let renderer = RTCMTLNSVideoView(frame: .zero)
+        func makeNSView(context: Context) -> CursorRenderer {
+            let renderer = CursorRenderer(frame: .zero)
             video.attach(renderer)
             return renderer
         }
 
-        func updateNSView(_ nsView: RTCMTLNSVideoView, context: Context) {}
+        func updateNSView(_ nsView: CursorRenderer, context: Context) {
+            guard nsView.videoCursor !== cursor else { return }
+            nsView.videoCursor = cursor
+            nsView.window?.invalidateCursorRects(for: nsView)
+        }
 
-        static func dismantleNSView(_ nsView: RTCMTLNSVideoView, coordinator: WebRTCVideo) {
+        static func dismantleNSView(_ nsView: CursorRenderer, coordinator: WebRTCVideo) {
             coordinator.detach(nsView)
         }
+    }
+}
+
+private final class CursorRenderer: RTCMTLNSVideoView {
+    var videoCursor: NSCursor?
+
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        if let videoCursor { addCursorRect(visibleRect, cursor: videoCursor) }
     }
 }

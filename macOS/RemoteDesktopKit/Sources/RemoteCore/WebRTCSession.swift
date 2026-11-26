@@ -47,13 +47,14 @@ private enum WebRTCError: Error {
     case invalidCandidate
 }
 
-@MainActor private final class WebRTCPeer: NSObject, SessionPeer, RTCPeerConnectionDelegate {
+@MainActor private final class WebRTCPeer: NSObject, SessionPeer, RTCPeerConnectionDelegate, RTCDataChannelDelegate {
     let localCandidates: AsyncStream<ICECandidate>
     private let candidateOutput: AsyncStream<ICECandidate>.Continuation
     private let factory: RTCPeerConnectionFactory
     private let connection: RTCPeerConnection
     private let video: WebRTCVideo?
     private var inputChannel: RTCDataChannel?
+    var onCursorShape: ((CursorShape) -> Void)?
     private var closed = false
 
     init(factory: RTCPeerConnectionFactory, iceServers: [ICEServer], video: WebRTCVideo?) throws {
@@ -95,6 +96,19 @@ private enum WebRTCError: Error {
         inputChannel = channel
     }
 
+    func sendCursorShape(_ shape: CursorShape) -> Bool {
+        guard let inputChannel, inputChannel.readyState == .open,
+              let data = try? JSONEncoder().encode(shape) else { return false }
+        return inputChannel.sendData(RTCDataBuffer(data: data, isBinary: false))
+    }
+
+    nonisolated func dataChannelDidChangeState(_ dataChannel: RTCDataChannel) {}
+
+    nonisolated func dataChannel(_ dataChannel: RTCDataChannel, didReceiveMessageWith buffer: RTCDataBuffer) {
+        guard !buffer.isBinary, let shape = try? JSONDecoder().decode(CursorShape.self, from: buffer.data) else { return }
+        DispatchQueue.main.async { [weak self] in self?.onCursorShape?(shape) }
+    }
+
     func makeOffer() async throws -> String {
         let constraints = RTCMediaConstraints(mandatoryConstraints: nil, optionalConstraints: nil)
         let offer = try await connection.offer(for: constraints)
@@ -127,6 +141,7 @@ private enum WebRTCError: Error {
 
     func close() {
         closed = true
+        onCursorShape = nil
         video?.setTrack(nil)
         candidateOutput.finish()
         inputChannel?.close()
@@ -143,6 +158,7 @@ private enum WebRTCError: Error {
     nonisolated func peerConnection(_ connection: RTCPeerConnection, didOpen dataChannel: RTCDataChannel) {
         guard dataChannel.label == inputChannelLabel else { return }
         // WebRTC delivers this object on its signaling thread. Retain it on the main actor for the session.
+        dataChannel.delegate = self
         nonisolated(unsafe) let channel = dataChannel
         Task { @MainActor in
             guard !closed else { return }

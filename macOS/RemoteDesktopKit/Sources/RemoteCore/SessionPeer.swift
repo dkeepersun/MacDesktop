@@ -18,6 +18,8 @@ public protocol SharedDisplayVideoSink: AnyObject, Sendable {
 @MainActor public protocol SessionPeer: AnyObject {
     var localCandidates: AsyncStream<ICECandidate> { get }
     func addSharedDisplayTrack() throws -> any SharedDisplayVideoSink
+    var onCursorShape: ((CursorShape) -> Void)? { get set }
+    func sendCursorShape(_ shape: CursorShape) -> Bool
     func createDataChannel(label: String) throws
     func makeOffer() async throws -> String
     func setRemoteDescription(_ sdp: String, type: SessionDescriptionType) async throws

@@ -1,9 +1,36 @@
+import AppKit
 import Observation
 import OSLog
 import RemoteCore
 
 @MainActor @Observable public final class ControllerSessionEngine {
     public private(set) var hosts: [Device] = []
+    private var pointerInsideVideo = false
+    private var currentCursor: NSCursor?
+    @ObservationIgnored private var cursorImages: [String: NSImage] = [:]
+
+    public var videoCursor: NSCursor? { pointerInsideVideo ? currentCursor : nil }
+
+    public func setPointerInsideVideo(_ inside: Bool) {
+        pointerInsideVideo = inside
+    }
+
+    private func apply(_ shape: CursorShape) {
+        let image: NSImage
+        if let cached = cursorImages[shape.hash] {
+            image = cached
+        } else {
+            guard let data = shape.image, CursorShape.imageHash(data) == shape.hash,
+                  let decoded = NSImage(data: data), decoded.isValid else {
+                currentCursor = nil
+                return
+            }
+            cursorImages[shape.hash] = decoded
+            image = decoded
+        }
+        currentCursor = NSCursor(image: image, hotSpot: NSPoint(x: shape.hotSpotX, y: shape.hotSpotY))
+    }
+
     private let logger = Logger(subsystem: "com.dkeepersun.macdesktop.controller", category: "Signaling")
     private let name: String
     private let installationID: String
@@ -77,7 +104,12 @@ import RemoteCore
         case let .deviceList(devices):
             hosts = devices.filter { $0.role == .host && $0.online }
         case let .sessionStarted(id, iceServers) where selectedHostID != nil && session == nil:
-            session = SignalingSession(id: id, peer: try makePeer(iceServers, .h264))
+            let session = SignalingSession(id: id, peer: try makePeer(iceServers, .h264))
+            self.session = session
+            session.peer.onCursorShape = { [weak self, weak session] shape in
+                guard let self, let session, self.session === session else { return }
+                self.apply(shape)
+            }
         case .sessionRejected where session == nil:
             selectedHostID = nil
         case let .offer(id, sdp) where session?.id == id:
@@ -94,6 +126,9 @@ import RemoteCore
     }
 
     private func clearSession() {
+        session?.peer.onCursorShape = nil
+        cursorImages.removeAll()
+        currentCursor = nil
         session?.close()
         session = nil
         selectedHostID = nil

@@ -41,7 +41,7 @@ struct ControllerApp: App {
         }
 
         Window("会话", id: "session") {
-            WebRTCVideoView(video: video)
+            WebRTCVideoView(video: video, cursor: controller.videoCursor, pointerInside: controller.setPointerInsideVideo)
                 .frame(minWidth: 320, minHeight: 180)
         }
         .defaultSize(width: 960, height: 540)

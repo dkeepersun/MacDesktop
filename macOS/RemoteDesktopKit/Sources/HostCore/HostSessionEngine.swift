@@ -6,12 +6,14 @@ import RemoteCore
 }
 
 @MainActor public final class HostSessionEngine {
+    private let cursorSource: (any CursorSource)?
     private let capture: any DisplayCapture
     private let makePeer: MakeSessionPeer
     private let send: SendSignalingMessage
     private var session: SignalingSession?
 
-    public init(capture: any DisplayCapture, makePeer: @escaping MakeSessionPeer, send: @escaping SendSignalingMessage) {
+    public init(capture: any DisplayCapture, cursorSource: (any CursorSource)? = nil, makePeer: @escaping MakeSessionPeer, send: @escaping SendSignalingMessage) {
+        self.cursorSource = cursorSource
         self.capture = capture
         self.makePeer = makePeer
         self.send = send
@@ -25,6 +27,16 @@ import RemoteCore
             self.session = session
             let sink = try peer.addSharedDisplayTrack()
             try peer.createDataChannel(label: inputChannelLabel)
+            var sentImages = Set<String>()
+            var previous: CursorShape?
+            cursorSource?.start { shape in
+                let reference = shape.reference
+                guard reference != previous else { return }
+                if peer.sendCursorShape(sentImages.contains(shape.hash) ? reference : shape) {
+                    sentImages.insert(shape.hash)
+                    previous = reference
+                }
+            }
             try await capture.start(sendingTo: sink)
             let offer = try await peer.makeOffer()
             try await session.announce(offer, type: .offer, send: send)
@@ -45,6 +57,7 @@ import RemoteCore
 
     public func close() async {
         guard let session else { return }
+        cursorSource?.stop()
         await capture.stop()
         session.close()
         self.session = nil

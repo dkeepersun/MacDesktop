@@ -25,3 +25,13 @@ private func canonicalJSON(_ data: Data) throws -> Data {
     let value = try JSONSerialization.jsonObject(with: data)
     return try JSONSerialization.data(withJSONObject: value, options: .sortedKeys)
 }
+
+@Test func sharedCursorFixturesRoundTrip() throws {
+    let repository = (0..<5).reduce(URL(fileURLWithPath: #filePath)) { path, _ in path.deletingLastPathComponent() }
+    for name in ["cursor-image", "cursor-reference"] {
+        let input = try Data(contentsOf: repository.appending(path: "protocol/input/\(name).json"))
+        let shape = try JSONDecoder().decode(CursorShape.self, from: input)
+        #expect((shape.image != nil) == (name == "cursor-image"))
+        #expect(try canonicalJSON(input) == canonicalJSON(JSONEncoder().encode(shape)))
+    }
+}
