@@ -11,7 +11,7 @@ import Testing
         host.close()
         controller.close()
     }
-    _ = try host.addSharedDisplayTrack()
+    _ = try host.addSharedDisplayTrack(configuration: .lan)
     let offer = try await host.makeOffer()
     try await controller.setRemoteDescription(offer, type: .offer)
     let answer = try await controller.makeAnswer()

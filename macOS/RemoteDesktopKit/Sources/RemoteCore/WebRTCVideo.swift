@@ -59,11 +59,7 @@ public struct WebRTCVideoView: View {
     }
 
     public var body: some View {
-        ZStack {
-            Color.black
-            Renderer(video: video)
-                .aspectRatio(video.aspectRatio, contentMode: .fit)
-        }
+        Renderer(video: video)
     }
 
     private struct Renderer: NSViewRepresentable {

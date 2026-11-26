@@ -133,6 +133,15 @@ public enum ControllerMouseEvent {
         return true
     }
 
+    public static func pictureRect(in viewport: CGSize, aspectRatio: CGFloat) -> CGRect {
+        guard viewport.width.isFinite, viewport.height.isFinite,
+              viewport.width > 0, viewport.height > 0, aspectRatio.isFinite, aspectRatio > 0 else { return .zero }
+
+        let width = min(viewport.width, viewport.height * aspectRatio)
+        let height = min(viewport.height, viewport.width / aspectRatio)
+        return CGRect(x: (viewport.width - width) / 2, y: (viewport.height - height) / 2, width: width, height: height)
+    }
+
     public func mouse(_ event: ControllerMouseEvent, at position: CGPoint, in picture: CGRect) {
         guard inputChannelState != .closed, position.x.isFinite, position.y.isFinite,
               picture.width.isFinite, picture.height.isFinite, picture.width > 0, picture.height > 0,

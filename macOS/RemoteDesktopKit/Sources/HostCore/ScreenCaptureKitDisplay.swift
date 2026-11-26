@@ -39,19 +39,21 @@ import ScreenCaptureKit
         onDisplayConfigurationChange?()
     }
 
-    public func start(displayID: CGDirectDisplayID, sendingTo sink: any SharedDisplayVideoSink) async throws {
+    public func start(
+        displayID: CGDirectDisplayID, configuration video: SharedDisplayVideoConfiguration,
+        sendingTo sink: any SharedDisplayVideoSink
+    ) async throws {
         let output = DisplayStreamOutput(sink: sink)
         let (stream, bounds) = try await startStream(displayID: displayID, output: output) { filter in
             let width = filter.contentRect.width * CGFloat(filter.pointPixelScale)
             let height = filter.contentRect.height * CGFloat(filter.pointPixelScale)
-            guard width >= 2, height >= 2 else { throw DisplayCaptureError.mainDisplayUnavailable }
+            guard let size = video.captureSize(for: CGSize(width: width, height: height))
+            else { throw DisplayCaptureError.mainDisplayUnavailable }
 
-            let scale = min(1, 1920 / width, 1080 / height)
             let configuration = SCStreamConfiguration()
-            // NV12 uses 2×2 chroma blocks. Round each dimension down to the nearest even pixel.
-            configuration.width = max(2, Int(width * scale / 2) * 2)
-            configuration.height = max(2, Int(height * scale / 2) * 2)
-            configuration.minimumFrameInterval = CMTime(value: 1, timescale: 60)
+            configuration.width = Int(size.width)
+            configuration.height = Int(size.height)
+            configuration.minimumFrameInterval = CMTime(value: 1, timescale: video.framesPerSecond)
             configuration.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
             configuration.showsCursor = false
             return configuration

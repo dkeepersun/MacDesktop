@@ -81,14 +81,20 @@ private enum WebRTCError: Error {
         connection.delegate = self
     }
 
-    func addSharedDisplayTrack() throws -> any SharedDisplayVideoSink {
+    func addSharedDisplayTrack(configuration: SharedDisplayVideoConfiguration) throws -> any SharedDisplayVideoSink {
         let source = factory.videoSource(forScreenCast: true)
         let track = factory.videoTrack(with: source, trackId: "shared-display")
         guard let sender = connection.add(track, streamIds: ["shared-display"])
         else { throw WebRTCError.trackCreationFailed }
 
         let parameters = sender.parameters
-        parameters.degradationPreference = NSNumber(value: RTCDegradationPreference.maintainResolution.rawValue)
+        guard let encoding = parameters.encodings.first else { throw WebRTCError.trackCreationFailed }
+        encoding.maxFramerate = NSNumber(value: configuration.framesPerSecond)
+        encoding.maxBitrateBps = NSNumber(value: configuration.maximumBitrateBitsPerSecond)
+        switch configuration.degradationPreference {
+        case .maintainResolution:
+            parameters.degradationPreference = NSNumber(value: RTCDegradationPreference.maintainResolution.rawValue)
+        }
         sender.parameters = parameters
         return WebRTCSharedDisplayTrack(source: source)
     }

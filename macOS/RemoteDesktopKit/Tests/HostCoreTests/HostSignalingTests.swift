@@ -33,6 +33,36 @@ import Testing
     #expect(peer.channelLabels == ["input"])
 }
 
+@Test(arguments: [
+    (CGSize(width: 1920, height: 1080), CGSize(width: 1920, height: 1080)),
+    (CGSize(width: 3840, height: 2160), CGSize(width: 1920, height: 1080)),
+    (CGSize(width: 3840, height: 1600), CGSize(width: 1920, height: 800)),
+    (CGSize(width: 1080, height: 1920), CGSize(width: 606, height: 1080)),
+])
+@MainActor func hostConfiguresLANVideo(displayPixels: CGSize, expectedPixels: CGSize) async throws {
+    let peer = OfferPeer()
+    let capture = Capture()
+    capture.mainDisplay = SharedDisplayConfiguration(
+        id: 1, logicalSize: CGSize(width: 960, height: 540), pixelSize: displayPixels
+    )
+    var codec: VideoCodec?
+    let host = HostSessionEngine(capture: capture, access: grantedHostPermissions(), makePeer: { _, requestedCodec in
+        codec = requestedCodec
+        return peer
+    }, send: { _ in })
+
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "session", iceServers: [])))
+
+    #expect(codec == .h264)
+    #expect(capture.outputSize == expectedPixels)
+    #expect(capture.videoConfiguration?.maximumWidth == 1920)
+    #expect(capture.videoConfiguration?.maximumHeight == 1080)
+    #expect(capture.videoConfiguration?.framesPerSecond == 60)
+    #expect(peer.videoConfiguration?.framesPerSecond == 60)
+    #expect(peer.videoConfiguration?.maximumBitrateBitsPerSecond == 15_000_000)
+    #expect(peer.videoConfiguration?.degradationPreference == .maintainResolution)
+}
+
 @Test @MainActor func hostQueuesEarlyICEUntilAnswerAndIgnoresOtherSessions() async throws {
     let peer = OfferPeer()
     let capture = Capture()
@@ -1023,6 +1053,7 @@ private func echoIDs(through end: UInt64, from stream: AsyncStream<InputMessage>
     let echoes = AsyncStream.makeStream(of: InputMessage.self)
     var rejectEchoOnce: UInt64?
     var beforeOffer: @MainActor () async throws -> Void = {}
+    private(set) var videoConfiguration: SharedDisplayVideoConfiguration?
 
     func sendInput(_ message: InputMessage) -> Bool {
         if message.eventID == rejectEchoOnce {
@@ -1037,7 +1068,8 @@ private func echoIDs(through end: UInt64, from stream: AsyncStream<InputMessage>
         self.localCandidates = localCandidates
     }
 
-    func addSharedDisplayTrack() throws -> any SharedDisplayVideoSink {
+    func addSharedDisplayTrack(configuration: SharedDisplayVideoConfiguration) throws -> any SharedDisplayVideoSink {
+        videoConfiguration = configuration
         return video
     }
 
@@ -1086,6 +1118,8 @@ private final class VideoSink: SharedDisplayVideoSink {
     var begin: @MainActor () async throws -> Void = {}
     var startError: Error?
     var sink: (any SharedDisplayVideoSink)?
+    private(set) var outputSize: CGSize?
+    private(set) var videoConfiguration: SharedDisplayVideoConfiguration?
     private(set) var startedDisplayIDs: [CGDirectDisplayID] = []
     var startCount: Int { startedDisplayIDs.count }
     var beforeStop: (() async -> Void)?
@@ -1097,8 +1131,13 @@ private final class VideoSink: SharedDisplayVideoSink {
 
     func checkScreenRecording() async throws { try await check() }
 
-    func start(displayID: CGDirectDisplayID, sendingTo sink: any SharedDisplayVideoSink) async throws {
+    func start(
+        displayID: CGDirectDisplayID, configuration: SharedDisplayVideoConfiguration,
+        sendingTo sink: any SharedDisplayVideoSink
+    ) async throws {
         startedDisplayIDs.append(displayID)
+        videoConfiguration = configuration
+        outputSize = mainDisplay.flatMap { configuration.captureSize(for: $0.pixelSize) }
         if let startError { throw startError }
         try await begin()
         self.sink = sink
@@ -2262,7 +2301,10 @@ private enum StalledShutdownStep: CaseIterable {
     var resume: CheckedContinuation<Void, Never>?
     var started = false
 
-    func start(displayID: CGDirectDisplayID, sendingTo sink: any SharedDisplayVideoSink) async throws {
+    func start(
+        displayID: CGDirectDisplayID, configuration: SharedDisplayVideoConfiguration,
+        sendingTo sink: any SharedDisplayVideoSink
+    ) async throws {
         await withCheckedContinuation {
             resume = $0
             starting.continuation.yield()
