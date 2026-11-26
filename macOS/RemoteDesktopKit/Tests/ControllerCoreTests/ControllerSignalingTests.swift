@@ -11,6 +11,7 @@ import Testing
         name: "MacBook", installationID: "install-1", makePeer: { _, _ in peer },
         makeConnection: { address in
             if address == "first" { return first }
+            #expect(address == "second")
             #expect(first.ended)
             #expect(peer.closed)
             return second
@@ -27,6 +28,7 @@ import Testing
     try #require(await controller.requestSession(with: host))
     try await first.deliver(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
 
+    controller.connect(to: "superseded")
     controller.connect(to: "second")
     #expect(controller.hosts.isEmpty)
     try await second.waitForRegistration()

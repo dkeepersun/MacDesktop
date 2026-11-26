@@ -44,7 +44,13 @@ import Testing
 
     try await host.receive(SignalingMessage(.answer(sessionID: "session-1", sdp: "remote-answer")))
     #expect(peer.steps == ["remote-answer", "valid-candidate"])
+}
 
+@Test @MainActor func hostStopsCaptureAndClosesPeerWhenSessionEnds() async throws {
+    let peer = OfferPeer()
+    let capture = Capture()
+    let host = HostSessionEngine(capture: capture, makePeer: { _, _ in peer }, send: { _ in })
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
     try await host.receive(SignalingMessage(.sessionEnded(sessionID: "session-1", reason: .controllerDisconnected)))
     #expect(capture.sink == nil)
     #expect(peer.steps.last == "close")
