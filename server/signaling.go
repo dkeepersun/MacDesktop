@@ -3,6 +3,9 @@ package main
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"log"
 	"net/http"
 	"slices"
 	"sort"
@@ -26,7 +29,10 @@ type registeredDevice struct {
 	peer *peer
 }
 
-const replacedInstallation websocket.StatusCode = 4001
+const (
+	replacedInstallation websocket.StatusCode = 4001
+	accessDenied         websocket.StatusCode = 4003
+)
 
 type peer struct {
 	conn     *websocket.Conn
@@ -54,6 +60,7 @@ type signaling struct {
 	turn              turnConfig
 	heartbeatInterval time.Duration
 	pongTimeout       time.Duration
+	accessKeyDigest   *[sha256.Size]byte
 	mu                sync.Mutex
 	devices           map[deviceID]*registeredDevice
 	offlineDevices    []deviceID // oldest disconnect first
@@ -61,19 +68,19 @@ type signaling struct {
 	changed           chan struct{}
 }
 
-func newSignalingHandler() http.Handler {
-	return newSignalingHandlerWithTURN(turnConfig{})
+func newSignalingHandler(accessKey string) http.Handler {
+	return newSignalingHandlerWithTURN(turnConfig{}, accessKey)
 }
 
 func newSignalingHandlerWithHeartbeat(interval, timeout time.Duration) http.Handler {
-	return makeSignalingHandler(turnConfig{}, interval, timeout)
+	return makeSignalingHandler(turnConfig{}, "", interval, timeout)
 }
 
-func newSignalingHandlerWithTURN(turn turnConfig) http.Handler {
-	return makeSignalingHandler(turn, 15*time.Second, 10*time.Second)
+func newSignalingHandlerWithTURN(turn turnConfig, accessKey string) http.Handler {
+	return makeSignalingHandler(turn, accessKey, 15*time.Second, 10*time.Second)
 }
 
-func makeSignalingHandler(turn turnConfig, interval, timeout time.Duration) http.Handler {
+func makeSignalingHandler(turn turnConfig, accessKey string, interval, timeout time.Duration) http.Handler {
 	s := &signaling{
 		turn:              turn,
 		heartbeatInterval: interval,
@@ -81,6 +88,10 @@ func makeSignalingHandler(turn turnConfig, interval, timeout time.Duration) http
 		devices:           make(map[deviceID]*registeredDevice),
 		revision:          rand.Text(),
 		changed:           make(chan struct{}),
+	}
+	if accessKey != "" {
+		digest := sha256.Sum256([]byte(accessKey))
+		s.accessKeyDigest = &digest
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /ws", s.connect)
@@ -152,6 +163,14 @@ func (s *signaling) connect(w http.ResponseWriter, r *http.Request) {
 		var message any
 		if frameType == websocket.MessageText {
 			message, _ = decodeMessage(data)
+		}
+		if registration, ok := message.(*registration); ok && s.accessKeyDigest != nil {
+			digest := sha256.Sum256([]byte(registration.AccessKey))
+			if subtle.ConstantTimeCompare(digest[:], s.accessKeyDigest[:]) != 1 {
+				log.Printf("signaling registration denied from %s", r.RemoteAddr)
+				conn.Close(accessDenied, "access denied")
+				return
+			}
 		}
 		if !s.handle(p, message) {
 			conn.Close(websocket.StatusPolicyViolation, "invalid signaling message")

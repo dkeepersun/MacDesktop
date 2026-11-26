@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -22,14 +23,27 @@ import (
 )
 
 func TestSignalingServesHTTPSAndWSS(t *testing.T) {
+	const accessKey = "configured-test-key"
+	t.Setenv("MAC_DESKTOP_ACCESS_KEY", accessKey)
 	cert, key := selfSignedKeyPair(t, 1)
 	configureTLSFiles(t, cert, key)
 	address := startGoService(t)
 	client := trustedHTTPClient(t, cert)
 
 	assertAdminOK(t, client, "https://"+address)
+	rejected := dialSecurePeer(t, address, client)
+	registerPeer(t, rejected, typeRegisterController, "rejected", "Unknown")
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	_, _, err := rejected.Read(ctx)
+	if got := websocket.CloseStatus(err); got != 4003 {
+		t.Fatalf("registration without an access key over WSS: close status = %d; want 4003 (%v)", got, err)
+	}
+
 	controller := dialSecurePeer(t, address, client)
-	registerPeer(t, controller, typeRegisterController, "controller-1", "MacBook")
+	send(t, controller, registration{
+		envelope: envelope{Type: typeRegisterController}, InstallationID: "controller-1", Name: "MacBook", AccessKey: accessKey,
+	})
 	expectDeviceList(t, controller, device{Role: roleController, InstallationID: "controller-1", Name: "MacBook", Online: true})
 }
 
@@ -44,6 +58,7 @@ func TestSignalingWithoutTLSFilesServesHTTP(t *testing.T) {
 }
 
 func TestSignalingReloadsTLSCertificateWithoutDisconnectingWebSockets(t *testing.T) {
+	t.Setenv("MAC_DESKTOP_ACCESS_KEY", "")
 	firstCert, firstKey := selfSignedKeyPair(t, 1)
 	secondCert, secondKey := selfSignedKeyPair(t, 2)
 	certPath, keyPath := configureTLSFiles(t, firstCert, firstKey)

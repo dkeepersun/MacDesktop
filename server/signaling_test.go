@@ -1,14 +1,17 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/sha1"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/http/httptest"
 	"reflect"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -85,8 +88,61 @@ func startSession(t *testing.T, host, controller *websocket.Conn) string {
 	return started.SessionID
 }
 
+func TestRegistrationRequiresConfiguredAccessKey(t *testing.T) {
+	const key = "configured-test-key"
+	const wrongKey = "configured-test-keY"
+
+	var logs bytes.Buffer
+	previousOutput := log.Writer()
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(previousOutput) })
+
+	server := httptest.NewServer(newSignalingHandler(key))
+	t.Cleanup(server.Close)
+	controller := dialPeer(t, server)
+	controllerDevice := device{Role: roleController, InstallationID: "controller-1", Name: "MacBook", Online: true}
+	send(t, controller, map[string]any{
+		"type": "registerController", "installationId": controllerDevice.InstallationID,
+		"name": controllerDevice.Name, "accessKey": key,
+	})
+	expectDeviceList(t, controller, controllerDevice)
+
+	for _, kind := range []messageType{typeRegisterController, typeRegisterHost} {
+		for _, accessKey := range []string{"", wrongKey} {
+			t.Run(fmt.Sprintf("%s/hasKey=%t", kind, accessKey != ""), func(t *testing.T) {
+				rejected := dialPeer(t, server)
+				message := map[string]any{"type": kind, "installationId": "unknown", "name": "Unknown"}
+				if accessKey != "" {
+					message["accessKey"] = accessKey
+				}
+				send(t, rejected, message)
+				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+				defer cancel()
+				_, _, err := rejected.Read(ctx)
+				if got := websocket.CloseStatus(err); got != 4003 {
+					t.Fatalf("registration close status = %d; want 4003 (%v)", got, err)
+				}
+			})
+		}
+	}
+
+	host := dialPeer(t, server)
+	hostDevice := device{Role: roleHost, InstallationID: "host-1", Name: "Mac mini", Online: true}
+	send(t, host, map[string]any{
+		"type": "registerHost", "installationId": hostDevice.InstallationID,
+		"name": hostDevice.Name, "accessKey": key,
+	})
+	expectDeviceList(t, controller, controllerDevice, hostDevice)
+
+	log.SetOutput(previousOutput)
+	entries := regexp.MustCompile(`(?m)^\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2} .*127\.0\.0\.1:\d+`).FindAllString(logs.String(), -1)
+	if len(entries) != 4 || strings.Contains(logs.String(), key) || strings.Contains(logs.String(), wrongKey) {
+		t.Fatalf("expected four timestamped rejection logs with source addresses and no keys; found %d matching entries", len(entries))
+	}
+}
+
 func TestSignalingSession(t *testing.T) {
-	server := httptest.NewServer(newSignalingHandler())
+	server := httptest.NewServer(newSignalingHandler(""))
 	t.Cleanup(server.Close)
 	host := dialPeer(t, server)
 	controller := dialPeer(t, server)
@@ -193,7 +249,7 @@ func TestSignalingSessionIssuesTURNCredentials(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	server := httptest.NewServer(newSignalingHandlerWithTURN(turn))
+	server := httptest.NewServer(newSignalingHandlerWithTURN(turn, ""))
 	t.Cleanup(server.Close)
 	host := dialPeer(t, server)
 	controller := dialPeer(t, server)
@@ -240,8 +296,53 @@ func TestSignalingSessionIssuesTURNCredentials(t *testing.T) {
 	}
 }
 
+func TestSignalingSessionRequiresAccessKeyWithTURN(t *testing.T) {
+	const key = "registration-test-key"
+	const relayURL = "turn:relay.example.test:3478"
+	turn := turnConfig{urls: []string{relayURL}, sharedSecret: "test TURN shared secret"}
+	server := httptest.NewServer(newSignalingHandlerWithTURN(turn, key))
+	t.Cleanup(server.Close)
+
+	rejected := dialPeer(t, server)
+	registerPeer(t, rejected, typeRegisterController, "controller-1", "MacBook")
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if _, _, err := rejected.Read(ctx); websocket.CloseStatus(err) != 4003 {
+		t.Fatalf("controller without access key was not closed with 4003: %v", err)
+	}
+
+	host, controller := dialPeer(t, server), dialPeer(t, server)
+	send(t, controller, registration{
+		envelope: envelope{Type: typeRegisterController}, InstallationID: "controller-1", Name: "MacBook", AccessKey: key,
+	})
+	expectDeviceList(t, controller, device{Role: roleController, InstallationID: "controller-1", Name: "MacBook", Online: true})
+	send(t, host, registration{
+		envelope: envelope{Type: typeRegisterHost}, InstallationID: "host-1", Name: "Mac mini", AccessKey: key,
+	})
+	expectDeviceList(t, controller,
+		device{Role: roleController, InstallationID: "controller-1", Name: "MacBook", Online: true},
+		device{Role: roleHost, InstallationID: "host-1", Name: "Mac mini", Online: true},
+	)
+
+	requestSession(t, controller)
+	hostStart := receive[sessionStarted](t, host)
+	controllerStart := receive[sessionStarted](t, controller)
+	if hostStart.SessionID == "" || hostStart.SessionID != controllerStart.SessionID {
+		t.Fatal("host and controller did not receive the same session ID")
+	}
+	for _, started := range []sessionStarted{hostStart, controllerStart} {
+		if started.Type != typeSessionStarted || len(started.ICEServers) != 1 {
+			t.Fatal("registered peer did not receive a session with a TURN server")
+		}
+		relay := started.ICEServers[0]
+		if !slices.Equal(relay.URLs, []string{relayURL}) || relay.Credential == nil || *relay.Credential == "" {
+			t.Fatal("registered peer did not receive credentials for the configured relay")
+		}
+	}
+}
+
 func TestHostReportsMissingPermissionsAndRemainsAvailable(t *testing.T) {
-	server := httptest.NewServer(newSignalingHandler())
+	server := httptest.NewServer(newSignalingHandler(""))
 	t.Cleanup(server.Close)
 	host, controller := dialPeer(t, server), dialPeer(t, server)
 	registerPeer(t, controller, typeRegisterController, "controller-1", "MacBook")
@@ -286,7 +387,7 @@ func TestSignalingRejectsMissingOrNullNegotiationFields(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			server := httptest.NewServer(newSignalingHandler())
+			server := httptest.NewServer(newSignalingHandler(""))
 			t.Cleanup(server.Close)
 			host := dialPeer(t, server)
 			controller := dialPeer(t, server)
@@ -342,7 +443,7 @@ func TestSignalingRejectsDisallowedSessionEndReasons(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(string(tc.role)+"/"+string(tc.reason), func(t *testing.T) {
-			server := httptest.NewServer(newSignalingHandler())
+			server := httptest.NewServer(newSignalingHandler(""))
 			t.Cleanup(server.Close)
 			host := dialPeer(t, server)
 			controller := dialPeer(t, server)
@@ -375,7 +476,7 @@ func TestSignalingRejectsDisallowedSessionEndReasons(t *testing.T) {
 }
 
 func TestBusyHostAndDeviceUpdates(t *testing.T) {
-	server := httptest.NewServer(newSignalingHandler())
+	server := httptest.NewServer(newSignalingHandler(""))
 	t.Cleanup(server.Close)
 	host := dialPeer(t, server)
 	first := dialPeer(t, server)
@@ -442,7 +543,7 @@ func TestBusyHostAndDeviceUpdates(t *testing.T) {
 
 func TestSignalingKeepsNewestOfflineDevices(t *testing.T) {
 	const offlineLimit = 64
-	server := httptest.NewServer(newSignalingHandler())
+	server := httptest.NewServer(newSignalingHandler(""))
 	t.Cleanup(server.Close)
 	controller := dialPeer(t, server)
 	onlineController := device{Role: roleController, InstallationID: "controller-1", Name: "MacBook", Online: true}
@@ -519,7 +620,7 @@ func TestHeartbeatTimeoutEndsSessionAndMarksHostOffline(t *testing.T) {
 }
 
 func TestReconnectReplacesLiveInstallation(t *testing.T) {
-	server := httptest.NewServer(newSignalingHandler())
+	server := httptest.NewServer(newSignalingHandler(""))
 	t.Cleanup(server.Close)
 	host := dialPeer(t, server)
 	controller := dialPeer(t, server)
@@ -546,7 +647,7 @@ func TestReconnectReplacesLiveInstallation(t *testing.T) {
 }
 
 func TestHostSendsSessionEndBeforeGoingAway(t *testing.T) {
-	server := httptest.NewServer(newSignalingHandler())
+	server := httptest.NewServer(newSignalingHandler(""))
 	t.Cleanup(server.Close)
 	host, controller := dialPeer(t, server), dialPeer(t, server)
 	registerPeer(t, controller, typeRegisterController, "c", "MacBook")
@@ -571,7 +672,7 @@ func TestHostSendsSessionEndBeforeGoingAway(t *testing.T) {
 func TestEmptyCloseFramePreservesRoleReason(t *testing.T) {
 	for _, role := range []deviceRole{roleHost, roleController} {
 		t.Run(string(role), func(t *testing.T) {
-			server := httptest.NewServer(newSignalingHandler())
+			server := httptest.NewServer(newSignalingHandler(""))
 			t.Cleanup(server.Close)
 			host, controller := dialPeer(t, server), dialPeer(t, server)
 			registerPeer(t, controller, typeRegisterController, "c", "MacBook")

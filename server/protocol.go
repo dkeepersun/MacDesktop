@@ -66,6 +66,7 @@ type registration struct {
 	envelope
 	Name           string `json:"name"`
 	InstallationID string `json:"installationId"`
+	AccessKey      string `json:"accessKey,omitempty"`
 }
 
 type device struct {

@@ -49,7 +49,7 @@ func expectAdminRow(t *testing.T, page string, cells ...string) {
 
 func newAdminTestDevices(t *testing.T) (*httptest.Server, *websocket.Conn, *websocket.Conn) {
 	t.Helper()
-	server := httptest.NewServer(newSignalingHandler())
+	server := httptest.NewServer(newSignalingHandler(""))
 	t.Cleanup(server.Close)
 	host := dialPeer(t, server)
 	controller := dialPeer(t, server)
@@ -148,7 +148,7 @@ func expectAdminUpdate(t *testing.T, server *httptest.Server, stream *bufio.Read
 }
 
 func TestAdminUpdatesOnDeviceAndSessionChanges(t *testing.T) {
-	server := httptest.NewServer(newSignalingHandler())
+	server := httptest.NewServer(newSignalingHandler(""))
 	t.Cleanup(server.Close)
 	host := dialPeer(t, server)
 	controller := dialPeer(t, server)
@@ -200,11 +200,11 @@ func TestAdminUpdatesOnDeviceAndSessionChanges(t *testing.T) {
 }
 
 func TestAdminUpdateAfterServiceRestart(t *testing.T) {
-	oldService := httptest.NewServer(newSignalingHandler())
+	oldService := httptest.NewServer(newSignalingHandler(""))
 	t.Cleanup(oldService.Close)
 	oldPage := readAdminPage(t, oldService)
 
-	newService := httptest.NewServer(newSignalingHandler())
+	newService := httptest.NewServer(newSignalingHandler(""))
 	t.Cleanup(newService.Close)
 	newRevision := readAdminRevision(t, openAdminUpdates(t, newService))
 	// A page and its initial SSE event share a revision unless the state changed.
