@@ -2,5 +2,6 @@
   "type": "registerController",
   "name": "MacBook",
   "installationId": "controller-1",
+  "accessKey": "example-access-key",
   "authorization": "reserved-for-phase-3"
 }

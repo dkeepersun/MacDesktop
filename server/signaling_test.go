@@ -1,11 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/http/httptest"
 	"reflect"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -79,6 +82,60 @@ func startSession(t *testing.T, host, controller *websocket.Conn) string {
 	}
 	expect(t, host, started)
 	return started.SessionID
+}
+
+func TestRegistrationRequiresConfiguredAccessKey(t *testing.T) {
+	const key = "configured-test-key"
+	const wrongKey = "incorrect-test-key"
+	t.Setenv("MAC_DESKTOP_ACCESS_KEY", key)
+
+	var logs bytes.Buffer
+	previousOutput := log.Writer()
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(previousOutput) })
+
+	server := httptest.NewServer(newSignalingHandler())
+	t.Cleanup(server.Close)
+	controller := dialPeer(t, server)
+	controllerDevice := device{Role: roleController, InstallationID: "controller-1", Name: "MacBook", Online: true}
+	send(t, controller, map[string]any{
+		"type": "registerController", "installationId": controllerDevice.InstallationID,
+		"name": controllerDevice.Name, "accessKey": key,
+	})
+	expectDeviceList(t, controller, controllerDevice)
+
+	for _, kind := range []messageType{typeRegisterController, typeRegisterHost} {
+		for _, accessKey := range []string{"", wrongKey} {
+			t.Run(fmt.Sprintf("%s/hasKey=%t", kind, accessKey != ""), func(t *testing.T) {
+				rejected := dialPeer(t, server)
+				message := map[string]any{"type": kind, "installationId": "unknown", "name": "Unknown"}
+				if accessKey != "" {
+					message["accessKey"] = accessKey
+				}
+				send(t, rejected, message)
+				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+				defer cancel()
+				_, _, err := rejected.Read(ctx)
+				if got := websocket.CloseStatus(err); got != 4003 {
+					t.Fatalf("registration close status = %d; want 4003 (%v)", got, err)
+				}
+			})
+		}
+	}
+
+	host := dialPeer(t, server)
+	hostDevice := device{Role: roleHost, InstallationID: "host-1", Name: "Mac mini", Online: true}
+	send(t, host, map[string]any{
+		"type": "registerHost", "installationId": hostDevice.InstallationID,
+		"name": hostDevice.Name, "accessKey": key,
+	})
+	expectDeviceList(t, controller, controllerDevice, hostDevice)
+
+	log.SetOutput(previousOutput)
+	entries := regexp.MustCompile(`(?m)^\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2} .*127\.0\.0\.1:\d+`).FindAllString(logs.String(), -1)
+	if len(entries) != 4 || strings.Contains(logs.String(), key) || strings.Contains(logs.String(), wrongKey) {
+		t.Fatalf("expected four timestamped rejection logs with source addresses and no keys; found %d matching entries", len(entries))
+	}
 }
 
 func TestSignalingSession(t *testing.T) {
@@ -439,7 +496,7 @@ func TestSignalingKeepsNewestOfflineDevices(t *testing.T) {
 }
 
 func TestHeartbeatTimeoutEndsSessionAndMarksHostOffline(t *testing.T) {
-	server := httptest.NewServer(newSignalingHandlerWithHeartbeat(150*time.Millisecond, 100*time.Millisecond))
+	server := httptest.NewServer(newSignalingHandlerWithHeartbeat(150*time.Millisecond, 100*time.Millisecond, ""))
 	t.Cleanup(server.Close)
 	host := dialPeer(t, server)
 	controller := dialPeer(t, server)

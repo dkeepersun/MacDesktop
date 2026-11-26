@@ -3,7 +3,11 @@ package main
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"log"
 	"net/http"
+	"os"
 	"slices"
 	"sort"
 	"strings"
@@ -26,7 +30,10 @@ type registeredDevice struct {
 	peer *peer
 }
 
-const replacedInstallation websocket.StatusCode = 4001
+const (
+	replacedInstallation websocket.StatusCode = 4001
+	accessDenied         websocket.StatusCode = 4003
+)
 
 type peer struct {
 	conn     *websocket.Conn
@@ -53,6 +60,7 @@ func (s *session) other(p *peer) *peer {
 type signaling struct {
 	heartbeatInterval time.Duration
 	pongTimeout       time.Duration
+	accessKeyDigest   *[sha256.Size]byte
 	mu                sync.Mutex
 	devices           map[deviceID]*registeredDevice
 	offlineDevices    []deviceID // oldest disconnect first
@@ -61,16 +69,20 @@ type signaling struct {
 }
 
 func newSignalingHandler() http.Handler {
-	return newSignalingHandlerWithHeartbeat(15*time.Second, 10*time.Second)
+	return newSignalingHandlerWithHeartbeat(15*time.Second, 10*time.Second, os.Getenv("MAC_DESKTOP_ACCESS_KEY"))
 }
 
-func newSignalingHandlerWithHeartbeat(interval, timeout time.Duration) http.Handler {
+func newSignalingHandlerWithHeartbeat(interval, timeout time.Duration, accessKey string) http.Handler {
 	s := &signaling{
 		heartbeatInterval: interval,
 		pongTimeout:       timeout,
 		devices:           make(map[deviceID]*registeredDevice),
 		revision:          rand.Text(),
 		changed:           make(chan struct{}),
+	}
+	if accessKey != "" {
+		digest := sha256.Sum256([]byte(accessKey))
+		s.accessKeyDigest = &digest
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /ws", s.connect)
@@ -142,6 +154,14 @@ func (s *signaling) connect(w http.ResponseWriter, r *http.Request) {
 		var message any
 		if frameType == websocket.MessageText {
 			message, _ = decodeMessage(data)
+		}
+		if registration, ok := message.(*registration); ok && s.accessKeyDigest != nil {
+			digest := sha256.Sum256([]byte(registration.AccessKey))
+			if subtle.ConstantTimeCompare(digest[:], s.accessKeyDigest[:]) != 1 {
+				log.Printf("signaling registration denied from %s", r.RemoteAddr)
+				conn.Close(accessDenied, "access denied")
+				return
+			}
 		}
 		if !s.handle(p, message) {
 			conn.Close(websocket.StatusPolicyViolation, "invalid signaling message")

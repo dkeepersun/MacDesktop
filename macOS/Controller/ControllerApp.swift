@@ -1,6 +1,7 @@
 import AppKit
 import ControllerCore
 import RemoteCore
+import Security
 import SwiftUI
 
 @main
@@ -8,6 +9,7 @@ struct ControllerApp: App {
     @AppStorage("serverAddress") private var serverAddress = SignalingSocket.defaultAddress
     @Environment(\.openWindow) private var openWindow
     @State private var controller: ControllerSessionEngine
+    @State private var accessKey = ControllerAccessKey.load()
     @State private var showsStatistics = false
     private let video: WebRTCVideo
 
@@ -57,13 +59,16 @@ struct ControllerApp: App {
                 }
             }
             .safeAreaInset(edge: .bottom) {
-                if case .disconnected = controller.state {
+                switch controller.state {
+                case .disconnected, .accessKeyInvalid:
                     Text(controller.state.label).padding(8)
+                default:
+                    EmptyView()
                 }
             }
             .frame(minWidth: 360, minHeight: 300)
             .onChange(of: serverAddress, initial: true) {
-                controller.connect(to: serverAddress)
+                controller.connect(to: serverAddress, accessKey: accessKey)
             }
         }
 
@@ -131,11 +136,17 @@ struct ControllerApp: App {
         .defaultLaunchBehavior(.suppressed)
 
         Settings {
-            ControllerSettings(serverAddress: serverAddress, name: controller.name) { address, name in
+            ControllerSettings(serverAddress: serverAddress, name: controller.name, accessKey: accessKey) {
+                address, name, newAccessKey in
+                if !accessKey.utf8.elementsEqual(newAccessKey.utf8) {
+                    guard ControllerAccessKey.save(newAccessKey) else { return false }
+                    accessKey = newAccessKey
+                }
                 UserDefaults.standard.set(name, forKey: "controllerName")
                 controller.name = name
                 serverAddress = address
-                controller.connect(to: address)
+                controller.connect(to: address, accessKey: newAccessKey)
+                return true
             }
         }
     }
@@ -311,17 +322,65 @@ private final class MouseSurface: NSView {
 private struct ControllerSettings: View {
     @State var serverAddress: String
     @State var name: String
-    let save: (String, String) -> Void
+    @State var accessKey: String
+    @State private var saveFailed = false
+    let save: (String, String, String) -> Bool
 
     var body: some View {
         Form {
             TextField("控制端名称", text: $name)
             TextField("Go 服务地址", text: $serverAddress, prompt: Text("http://mac-mini.local:8080"))
-            Button("保存") { save(serverAddress, name.trimmingCharacters(in: .whitespacesAndNewlines)) }
-                .disabled(serverAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
-                          name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            SecureField("访问密钥", text: $accessKey)
+            if saveFailed {
+                Text("无法保存访问密钥。").foregroundStyle(.red)
+            }
+            Button("保存") {
+                saveFailed = !save(serverAddress, name.trimmingCharacters(in: .whitespacesAndNewlines), accessKey)
+            }
+            .disabled(serverAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+                      name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
         .padding()
         .frame(width: 440)
+    }
+}
+
+private enum ControllerAccessKey {
+    private static var query: [String: Any] {
+        [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: "com.dkeepersun.macdesktop.controller",
+            kSecAttrAccount as String: "accessKey",
+        ]
+    }
+
+    static func load() -> String {
+        var attributes = query
+        attributes[kSecReturnData as String] = true
+        var result: CFTypeRef?
+        guard SecItemCopyMatching(attributes as CFDictionary, &result) == errSecSuccess,
+              let data = result as? Data else { return "" }
+        return String(data: data, encoding: .utf8) ?? ""
+    }
+
+    static func save(_ key: String) -> Bool {
+        let attributes = query
+        if key.isEmpty {
+            let status = SecItemDelete(attributes as CFDictionary)
+            return status == errSecSuccess || status == errSecItemNotFound
+        }
+
+        let data = Data(key.utf8)
+        let values = [kSecValueData as String: data]
+        let status = SecItemUpdate(attributes as CFDictionary, values as CFDictionary)
+        guard status == errSecItemNotFound else { return status == errSecSuccess }
+
+        var item = attributes
+        item[kSecValueData as String] = data
+        let added = SecItemAdd(item as CFDictionary, nil)
+        if added == errSecDuplicateItem {
+            return SecItemUpdate(attributes as CFDictionary, values as CFDictionary) == errSecSuccess
+        }
+        return added == errSecSuccess
     }
 }

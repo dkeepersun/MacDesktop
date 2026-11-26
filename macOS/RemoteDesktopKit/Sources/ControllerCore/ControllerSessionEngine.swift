@@ -41,6 +41,7 @@ public enum ControllerMouseEvent {
     private let makePeer: MakeControllerPeer
     private let makeConnection: (String) -> (any SignalingConnection)?
     private var address: String?
+    private var accessKey = ""
     private var connectionTask: Task<Void, Never>?
     private var socket: (any SignalingConnection)?
     private var selectedHostID: String?
@@ -301,12 +302,14 @@ public enum ControllerMouseEvent {
         self.now = now
     }
 
-    public func connect(to address: String) {
-        guard self.address != address else { return }
+    public func connect(to address: String, accessKey: String = "") {
+        guard self.address != address || !self.accessKey.utf8.elementsEqual(accessKey.utf8) else { return }
         self.address = address
+        self.accessKey = accessKey
         hosts = []
         socket = nil
         if state.active { state = .disconnected(.controllerDisconnected) }
+        if state == .accessKeyInvalid { state = .idle }
         clearSession()
         let previous = connectionTask
         previous?.cancel()
@@ -318,17 +321,21 @@ public enum ControllerMouseEvent {
                 clearSession()
                 hosts = []
                 socket = nil
-                // A replacement already stored its own address before cancelling this task.
-                if !Task.isCancelled { self.address = nil }
+                // Retain rejected settings until they change. A cancelled task no longer owns them.
+                if !Task.isCancelled, state != .accessKeyInvalid { self.address = nil }
             }
             guard let connection = makeConnection(address) else { return }
             socket = connection
             do {
                 try await connection.run(registering: {
-                    try await connection.send(ControllerSignaling.registration(name: self.name, installationID: self.installationID))
+                    try await connection.send(ControllerSignaling.registration(
+                        name: self.name, installationID: self.installationID, accessKey: accessKey.isEmpty ? nil : accessKey
+                    ))
                 }, receiving: { message in
                     try await self.receive(message, from: connection)
                 })
+            } catch SignalingExit.accessDenied {
+                if !Task.isCancelled { state = .accessKeyInvalid }
             } catch {
                 if !Task.isCancelled {
                     logger.error("控制端信令失败：\(error.localizedDescription)")

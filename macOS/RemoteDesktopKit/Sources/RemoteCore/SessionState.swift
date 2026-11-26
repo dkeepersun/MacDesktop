@@ -2,6 +2,7 @@ public enum SessionState: Equatable, Sendable {
     case idle
     case connecting
     case direct
+    case accessKeyInvalid
     case disconnected(DisconnectReason)
 
     public var active: Bool { self == .connecting || self == .direct }
@@ -11,6 +12,7 @@ public enum SessionState: Equatable, Sendable {
         case .idle: "无会话"
         case .connecting: "连接中"
         case .direct: "直连"
+        case .accessKeyInvalid: "访问密钥无效"
         case .disconnected(let reason):
             switch reason {
             case .peerEnded: "已断开（会话已结束）"
