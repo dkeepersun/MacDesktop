@@ -810,19 +810,24 @@ private enum ProbeFailure: Error {
     let access = grantedHostPermissions()
     let capture = Capture()
     let peer = OfferPeer()
-    if duringCapture {
-        var suspendFirstStart = true
-        capture.begin = {
-            if suspendFirstStart {
-                suspendFirstStart = false
-                try await preparing.start()
-            }
+    var regranted = false
+    var currentGrantVerified = false
+    capture.begin = {
+        if regranted {
+            currentGrantVerified = true
+        } else if duringCapture {
+            try await preparing.start()
         }
-    } else {
-        peer.beforeOffer = preparing.start
     }
+    if !duringCapture { peer.beforeOffer = preparing.start }
     let connection = HostSignalingConnection()
-    let host = HostSessionEngine(capture: capture, access: access, makePeer: { _, _ in peer }, send: connection.send)
+    let offer = SignalingMessage(.offer(sessionID: "regranted", sdp: "local-offer"))
+    var verifiedAtOffer = false
+    connection.beforeReturningFromSend = { message in
+        if message == offer { verifiedAtOffer = currentGrantVerified }
+    }
+    let host = HostSessionEngine(capture: capture, access: access, inject: { _ in true },
+                                 makePeer: { _, _ in peer }, send: connection.send)
     let signaling = Task {
         try await host.runSignaling(on: connection, name: "Mac mini", installationID: "host")
     }
@@ -839,23 +844,44 @@ private enum ProbeFailure: Error {
     access.screenRecordingGranted = false
     try await waitForPermissions(HostPermissions(screenRecording: .missing, accessibility: true), on: host)
     capture.check = checking.start
-    access.onRequest = { [weak access] _ in access?.screenRecordingGranted = true }
+    access.onRequest = { [weak access] _ in
+        access?.screenRecordingGranted = true
+        regranted = true
+    }
     host.requestPermission(.screenRecording)
     let newProbe = try #require(await probes.next())
-    capture.check = { throw ProbeFailure.transient }
+    #expect(host.permissions.screenRecording == .checking)
+    // Let the transient error outlast a probe already racing with session preparation.
+    var failNextProbe = true
+    capture.check = {
+        if failNextProbe {
+            failNextProbe = false
+            throw ProbeFailure.transient
+        }
+        currentGrantVerified = true
+    }
     checking.finish(newProbe, error: ProbeFailure.transient)
     preparing.finish(preparation)
 
     try await waitFor { connection.sent.count >= 2 }
-    #expect(connection.sent.map(\.payload) == [
-        .registerHost(name: "Mac mini", installationID: "host"),
-        .offer(sessionID: "regranted", sdp: "local-offer"),
-    ])
+    try #require(connection.sent.dropFirst().first == offer)
+    #expect(verifiedAtOffer)
     #expect(host.permissions.screenRecording == .available)
-    #expect(capture.startCount == 2)
     #expect(capture.sink === peer.video)
+
+    let answer = SignalingMessage(.answer(sessionID: "regranted", sdp: "remote-answer"))
+    connection.incoming.continuation.yield(answer)
+    try await waitFor { connection.delivered.contains(answer) }
+    #expect(peer.steps == ["remote-answer"])
+    peer.onInput?(.message(InputMessage(1, .move(.zero))))
+    #expect(await echoIDs(through: 1, from: peer.echoes.stream) == [1])
+
     connection.incoming.continuation.finish()
     try await signaling.value
+    #expect(connection.sent.map(\.payload) == [
+        .registerHost(name: "Mac mini", installationID: "host"),
+        offer.payload,
+    ])
 }
 
 @Test(.timeLimit(.minutes(1))) @MainActor func signalingDeliversSessionEndWhilePermissionCheckIsPending() async throws {
@@ -978,25 +1004,30 @@ private enum ProbeFailure: Error {
 
 @Test(.timeLimit(.minutes(1))) @MainActor func signalingStopsSendingICEWhileCaptureIsClosing() async throws {
     let stopping = SuspendedAdapterCalls()
-    let capture = Capture { try? await stopping.start() }
+    var pauseFirstStop = true
+    let capture = Capture {
+        guard pauseFirstStop else { return }
+        pauseFirstStop = false
+        try? await stopping.start()
+    }
     let candidates = AsyncStream.makeStream(of: ICECandidate.self)
     let peer = OfferPeer(localCandidates: candidates.stream)
     let first = ICECandidate(candidate: "first", sdpMid: "0", sdpMLineIndex: 0)
     let late = ICECandidate(candidate: "late", sdpMid: "0", sdpMLineIndex: 0)
+    let next = ICECandidate(candidate: "next", sdpMid: "0", sdpMLineIndex: 0)
+    let nextPeer = OfferPeer(localCandidates: AsyncStream { output in
+        output.yield(next)
+        output.finish()
+    })
+    var peers = [peer, nextPeer].makeIterator()
     let firstICE = SignalingMessage(.iceCandidate(sessionID: "closing", candidate: first))
     let lateICE = SignalingMessage(.iceCandidate(sessionID: "closing", candidate: late))
-    let sentFirst = AsyncStream.makeStream(of: Void.self)
-    let stoppedBeforeSendingLate = AsyncStream.makeStream(of: Bool.self)
-    candidates.continuation.onTermination = { termination in
-        if case .cancelled = termination { stoppedBeforeSendingLate.continuation.yield(true) }
-    }
+    let nextICE = SignalingMessage(.iceCandidate(sessionID: "next", candidate: next))
     let connection = HostSignalingConnection()
-    connection.beforeReturningFromSend = { message in
-        if message == firstICE { sentFirst.continuation.yield() }
-        if message == lateICE { stoppedBeforeSendingLate.continuation.yield(false) }
-    }
-    let host = HostSessionEngine(capture: capture, access: grantedHostPermissions(), makePeer: { _, _ in peer },
-                                 send: connection.send)
+    let host = HostSessionEngine(capture: capture, access: grantedHostPermissions(), makePeer: { _, _ in
+        let peer = peers.next()
+        return try #require(peer)
+    }, send: connection.send)
     let signaling = Task {
         try await host.runSignaling(on: connection, name: "Mac mini", installationID: "host")
     }
@@ -1006,22 +1037,34 @@ private enum ProbeFailure: Error {
         candidates.continuation.finish()
         stopping.finishPending()
     }
-    var sends = sentFirst.stream.makeAsyncIterator()
     var stops = stopping.started.stream.makeAsyncIterator()
-    var outcomes = stoppedBeforeSendingLate.stream.makeAsyncIterator()
     candidates.continuation.yield(first)
     connection.incoming.continuation.yield(SignalingMessage(.sessionStarted(sessionID: "closing", iceServers: [])))
-    _ = try #require(await sends.next())
+    try await waitFor { connection.sent.contains(firstICE) }
+    try #require(connection.sent.contains(firstICE))
     connection.incoming.continuation.yield(SignalingMessage(.sessionEnded(sessionID: "closing", reason: .controllerDisconnected)))
 
     let stop = try #require(await stops.next())
     candidates.continuation.yield(late)
-    #expect(await outcomes.next() == true)
+    // Give a late candidate time to reach signaling while capture cleanup is still held open.
+    try await waitFor { connection.sent.contains(lateICE) }
     stopping.finish(stop)
+
+    try await waitFor { peer.closed }
+    try #require(peer.closed)
+    candidates.continuation.yield(late)
+    candidates.continuation.finish()
+    connection.incoming.continuation.yield(SignalingMessage(.sessionStarted(sessionID: "next", iceServers: [])))
+    try await waitFor { connection.sent.contains(nextICE) }
     connection.incoming.continuation.finish()
     try await signaling.value
-    #expect(!connection.sent.contains(lateICE))
-    #expect(peer.closed)
+    #expect(connection.sent.map(\.payload) == [
+        .registerHost(name: "Mac mini", installationID: "host"),
+        .offer(sessionID: "closing", sdp: "local-offer"),
+        firstICE.payload,
+        .offer(sessionID: "next", sdp: "local-offer"),
+        nextICE.payload,
+    ])
 }
 
 @Test(.timeLimit(.minutes(1))) @MainActor func signalingSkipsPermissionRejectionWhenTheSessionEndsDuringCleanup() async throws {
