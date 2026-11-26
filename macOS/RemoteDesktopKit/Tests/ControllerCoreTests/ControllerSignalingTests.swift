@@ -1055,6 +1055,76 @@ private enum InputCancellation: CaseIterable {
     ])
 }
 
+@Test(.timeLimit(.minutes(1))) @MainActor func scrollPreservesDeltasAndPhasesInsideThePicture() async throws {
+    let fixture = try await ControllerFixture()
+    defer { fixture.connection.finish() }
+    try await fixture.startSession(openInput: true)
+    let picture = CGRect(x: 40, y: 0, width: 120, height: 120)
+    let position = CGPoint(x: 100, y: 60)
+    let scrolls: [ScrollInput] = [
+        ScrollInput(deltaX: 0, deltaY: 0, scrollPhase: 1),
+        ScrollInput(deltaX: 0.375, deltaY: -6.25, scrollPhase: 2),
+        ScrollInput(deltaX: 0, deltaY: 0, scrollPhase: 4),
+        ScrollInput(deltaX: -0.125, deltaY: -3.125, momentumPhase: 1),
+        ScrollInput(deltaX: 0, deltaY: -2, momentumPhase: 2),
+        ScrollInput(deltaX: 0, deltaY: 0, momentumPhase: 3),
+        ScrollInput(deltaX: -20, deltaY: 10),
+    ]
+
+    fixture.controller.mouse(.move, at: position, in: picture)
+    fixture.peer.hasInputBufferCapacity = false
+    for scroll in scrolls {
+        fixture.controller.mouse(.scroll(scroll), at: CGPoint(x: 25, y: 60), in: picture)
+    }
+    #expect(fixture.peer.inputSent.isEmpty)
+    for scroll in scrolls {
+        fixture.controller.mouse(.scroll(scroll), at: position, in: picture)
+    }
+
+    let point = CGPoint(x: 0.5, y: 0.5)
+    let expected = [InputMessage(1, .move(point))] + scrolls.enumerated().map {
+        InputMessage(UInt64($0.offset + 2), .scroll($0.element, at: point))
+    }
+    #expect(fixture.peer.inputSent == expected)
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func scrollSendsTheLatestDragFirstEvenWhenTheMoveBufferIsFull() async throws {
+    let fixture = try await ControllerFixture()
+    defer { fixture.connection.finish() }
+    try await fixture.startSession(openInput: true)
+    let picture = CGRect(x: 40, y: 0, width: 120, height: 120)
+    let scroll = ScrollInput(deltaX: 0, deltaY: 10)
+    let controller = fixture.controller
+    let start = CGPoint(x: 40, y: 30)
+    let scrollPosition = CGPoint(x: 100, y: 90)
+
+    controller.mouse(.scroll(scroll), at: start, in: picture)
+    controller.mouse(.down(.left, 1), at: start, in: picture)
+    fixture.peer.hasInputBufferCapacity = false
+    controller.mouse(.move, at: CGPoint(x: 55, y: 30), in: picture)
+    controller.mouse(.move, at: CGPoint(x: 70, y: 60), in: picture)
+    controller.displayFrame()
+    #expect(fixture.peer.inputSent.count == 2)
+
+    controller.mouse(.scroll(scroll), at: scrollPosition, in: picture)
+    #expect(fixture.peer.inputSent == [
+        InputMessage(1, .scroll(scroll, at: CGPoint(x: 0, y: 0.25))),
+        InputMessage(2, .down(.left, 1, CGPoint(x: 0, y: 0.25))),
+        InputMessage(3, .move(CGPoint(x: 0.25, y: 0.5))),
+        InputMessage(4, .scroll(scroll, at: CGPoint(x: 0.5, y: 0.75))),
+    ])
+    fixture.peer.hasInputBufferCapacity = true
+    controller.displayFrame()
+    #expect(fixture.peer.inputSent.count == 4)
+
+    fixture.peer.acceptInput = false
+    controller.mouse(.scroll(scroll), at: start, in: picture)
+    fixture.peer.onInput?(.closed)
+    fixture.peer.acceptInput = true
+    controller.displayFrame()
+    #expect(fixture.peer.inputSent.count == 4)
+}
+
 @Test(.timeLimit(.minutes(1))) @MainActor func retriesOnlyTheRejectedBlackBarReleaseWithoutAFrame() async throws {
     let fixture = try await ControllerFixture()
     defer { fixture.connection.finish() }

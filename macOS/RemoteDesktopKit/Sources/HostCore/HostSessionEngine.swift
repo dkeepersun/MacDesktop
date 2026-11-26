@@ -44,6 +44,7 @@ public enum DisplayCaptureError: Error {
     private let send: SendSignalingMessage
     private let inject: @MainActor (PostedMouseEvent) -> Bool
     private let injectKey: @MainActor (PostedKeyEvent) -> Bool
+    private let injectScroll: @MainActor (PostedScrollEvent) -> Bool
     private var capture: (any DisplayCapture)?
     private var session: SignalingSession?
     private var admission: (id: String, task: Task<Void, Error>)?
@@ -61,6 +62,7 @@ public enum DisplayCaptureError: Error {
     private var inputReleaseRetry: (mode: ReleaseRetryMode, task: Task<Void, Never>)?
     private var lastPoint = CGPoint.zero
     private var lastPostedMouseEventID: UInt64?
+    private var scrollRemainder = SIMD2<Double>.zero
     @ObservationIgnored private var permissionMonitor: Task<Void, Never>?
     @ObservationIgnored private var screenCheck: Task<Void, Never>?
     @ObservationIgnored private var screenCheckGeneration: UInt64 = 0
@@ -75,6 +77,7 @@ public enum DisplayCaptureError: Error {
         access: any HostPermissionAccess,
         inject: (@MainActor (PostedMouseEvent) -> Bool)? = nil,
         injectKey: (@MainActor (PostedKeyEvent) -> Bool)? = nil,
+        injectScroll: (@MainActor (PostedScrollEvent) -> Bool)? = nil,
         cursorSource: (any CursorSource)? = nil,
         makePeer: @escaping MakeHostPeer, send: @escaping SendSignalingMessage
     ) {
@@ -87,6 +90,7 @@ public enum DisplayCaptureError: Error {
         let quartz = QuartzInputInjector()
         self.inject = inject ?? quartz.post
         self.injectKey = injectKey ?? quartz.post
+        self.injectScroll = injectScroll ?? quartz.post
         permissions = HostPermissions(
             screenRecording: access.screenRecordingGranted ? .checking : .missing,
             accessibility: access.accessibilityGranted
@@ -117,11 +121,13 @@ public enum DisplayCaptureError: Error {
         capture: any DisplayCapture, access: any HostPermissionAccess,
         inject: (@MainActor (PostedMouseEvent) -> Bool)? = nil,
         injectKey: (@MainActor (PostedKeyEvent) -> Bool)? = nil,
+        injectScroll: (@MainActor (PostedScrollEvent) -> Bool)? = nil,
         cursorSource: (any CursorSource)? = nil,
         makePeer: @escaping MakeHostPeer, send: @escaping SendSignalingMessage
     ) {
         self.init(makeCapture: { capture }, permissionProbe: capture, access: access,
-                  inject: inject, injectKey: injectKey, cursorSource: cursorSource, makePeer: makePeer, send: send)
+                  inject: inject, injectKey: injectKey, injectScroll: injectScroll,
+                  cursorSource: cursorSource, makePeer: makePeer, send: send)
     }
 
     public func receive(_ message: SignalingMessage) async throws {
@@ -426,6 +432,7 @@ public enum DisplayCaptureError: Error {
         inputOpen = true
         lastInputID = nil
         lastPostedMouseEventID = nil
+        scrollRemainder = .zero
         session.peer.onInput = { [weak self, weak session] event in
             guard let self, let session, self.session === session else { return }
             switch event {
@@ -542,6 +549,7 @@ public enum DisplayCaptureError: Error {
         case .echo:
             return false
         case .releaseAll:
+            scrollRemainder = .zero
             return await releaseHeldInput()
         case let .keyDown(key, repeatKey):
             let held = pressedKeys.contains(key)
@@ -563,6 +571,10 @@ public enum DisplayCaptureError: Error {
             }
             guard pendingMouseReleases.isEmpty else { return false }
             return post(.move, at: point, eventID: eventID, capture: capture)
+        case let .scroll(scroll, point):
+            let location = point.flatMap { displayLocation(for: $0, capture: capture) }
+            guard point == nil || location != nil else { return false }
+            return postScroll(scroll, at: location)
         case let .down(button, count, point):
             guard !pressed.contains(where: { $0.button == button }),
                   post(.down(button), at: point, eventID: eventID,
@@ -589,15 +601,42 @@ public enum DisplayCaptureError: Error {
         _ kind: PostedMouseEvent.Kind, at point: CGPoint, eventID: UInt64, clickCount: Int = 0,
         flags: CGEventFlags? = nil, capture: (any DisplayCapture)?
     ) -> Bool {
-        guard let bounds = capture?.displayBounds, bounds.width >= 1, bounds.height >= 1 else { return false }
-        let location = CGPoint(x: bounds.minX + min(point.x * bounds.width, bounds.width - 1),
-                               y: bounds.minY + min(point.y * bounds.height, bounds.height - 1))
+        guard let location = displayLocation(for: point, capture: capture) else { return false }
         guard inject(PostedMouseEvent(kind: kind, point: location, clickCount: clickCount,
                                       flags: flags ?? modifierFlags())) else { return false }
         // A delayed mouse-up can post after a newer drag.
         if lastPostedMouseEventID.map({ $0 < eventID }) ?? true {
             lastPostedMouseEventID = eventID
             lastPoint = location
+        }
+        return true
+    }
+
+    private func displayLocation(for point: CGPoint, capture: (any DisplayCapture)?) -> CGPoint? {
+        guard let bounds = capture?.displayBounds, bounds.width >= 1, bounds.height >= 1 else { return nil }
+        return CGPoint(x: bounds.minX + min(point.x * bounds.width, bounds.width - 1),
+                       y: bounds.minY + min(point.y * bounds.height, bounds.height - 1))
+    }
+
+    private func postScroll(_ scroll: ScrollInput, at location: CGPoint?) -> Bool {
+        let hasGesturePhase = (scroll.scrollPhase ?? 0) != 0 || (scroll.momentumPhase ?? 0) != 0
+        let startsGesture = scroll.scrollPhase == CGScrollPhase.mayBegin.rawValue
+            || scroll.scrollPhase == CGScrollPhase.began.rawValue
+        let endsGesture = scroll.scrollPhase == CGScrollPhase.cancelled.rawValue
+            || scroll.momentumPhase == CGMomentumScrollPhase.end.rawValue
+        if startsGesture { scrollRemainder = .zero }
+
+        // Quartz takes whole pixels. Keep the fraction through the gesture and its momentum.
+        let pendingFraction = hasGesturePhase ? scrollRemainder : .zero
+        let total = SIMD2(scroll.deltaX, scroll.deltaY) + pendingFraction
+        if endsGesture { scrollRemainder = .zero }
+        guard let x = Int32(exactly: total.x.rounded(.toNearestOrEven)),
+              let y = Int32(exactly: total.y.rounded(.toNearestOrEven)),
+              injectScroll(PostedScrollEvent(deltaX: x, deltaY: y,
+                                             scrollPhase: scroll.scrollPhase, momentumPhase: scroll.momentumPhase,
+                                             location: location, flags: modifierFlags())) else { return false }
+        if hasGesturePhase, !endsGesture {
+            scrollRemainder = total - SIMD2(Double(x), Double(y))
         }
         return true
     }

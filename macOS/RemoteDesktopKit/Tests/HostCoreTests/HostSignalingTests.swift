@@ -238,6 +238,138 @@ import Testing
     await host.close()
 }
 
+@Test(.timeLimit(.minutes(1))) @MainActor func hostPostsPixelScrollEventsWithTheirPhases() async throws {
+    let peer = OfferPeer()
+    var posted: [PostedScrollEvent] = []
+    let host = HostSessionEngine(
+        capture: Capture(), access: grantedHostPermissions(),
+        injectScroll: { event in
+            posted.append(event)
+            return true
+        }, makePeer: { _, _ in peer }, send: { _ in }
+    )
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
+    let deliver = try #require(peer.onInput)
+    let scrolls = [
+        ScrollInput(deltaX: 0.375, deltaY: -6.25, scrollPhase: 2),
+        ScrollInput(deltaX: 0, deltaY: -3.125, momentumPhase: 2),
+        ScrollInput(deltaX: 0, deltaY: 0, momentumPhase: 3),
+        ScrollInput(deltaX: -20, deltaY: 24),
+    ]
+
+    for (index, scroll) in scrolls.enumerated() {
+        let point = index == scrolls.count - 1 ? CGPoint(x: 1, y: 1) : CGPoint(x: 0.5, y: 0.5)
+        deliver(.message(InputMessage(UInt64(index + 1), .scroll(scroll, at: point))))
+    }
+    #expect(await echoIDs(through: 4, from: peer.echoes.stream) == [1, 2, 3, 4])
+    #expect(posted.map(\.unit) == [.pixel, .pixel, .pixel, .pixel])
+    #expect(posted.map(\.deltaX) == [0, 0, 0, -20])
+    #expect(posted.map(\.deltaY) == [-6, -3, 0, 24])
+    #expect(posted.map(\.scrollPhase) == [2, nil, nil, nil])
+    #expect(posted.map(\.momentumPhase) == [nil, 2, 3, nil])
+    let center = CGPoint(x: 0, y: 275)
+    #expect(posted.map(\.location) == [center, center, center, CGPoint(x: 399, y: 499)])
+    await host.close()
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func hostScrollCarriesFractionalPixelsAcrossEvents() async throws {
+    let peer = OfferPeer()
+    var posted: [PostedScrollEvent] = []
+    let host = HostSessionEngine(
+        capture: Capture(), access: grantedHostPermissions(),
+        injectScroll: { event in
+            if event.momentumPhase == 2 { return false }
+            posted.append(event)
+            return true
+        }, makePeer: { _, _ in peer }, send: { _ in }
+    )
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
+    let deliver = try #require(peer.onInput)
+    let changed = ScrollInput(deltaX: 0.375, deltaY: -0.375, scrollPhase: 2)
+
+    deliver(.message(InputMessage(1, .scroll(changed))))
+    deliver(.message(InputMessage(2, .scroll(ScrollInput(deltaX: 0.375, deltaY: -0.375, momentumPhase: 2)))))
+    deliver(.message(InputMessage(3, .scroll(changed))))
+    deliver(.message(InputMessage(3, .scroll(changed))))
+    deliver(.message(InputMessage(4, .scroll(changed))))
+    deliver(.message(InputMessage(5, .scroll(ScrollInput(deltaX: 0, deltaY: 0, scrollPhase: 4)))))
+
+    #expect(await echoIDs(through: 5, from: peer.echoes.stream) == [1, 3, 4, 5])
+    deliver(.message(InputMessage(6, .scroll(changed))))
+    deliver(.closed)
+    deliver(.message(InputMessage(7, .scroll(changed))))
+    await host.close()
+    #expect(posted.map(\.deltaX) == [0, 1, 0, 0])
+    #expect(posted.map(\.deltaY) == [0, -1, 0, 0])
+    #expect(posted.map(\.scrollPhase) == [2, 2, 2, 4])
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func hostKeepsFractionalPixelsWithinTheirGesture() async throws {
+    let peer = OfferPeer()
+    var posted: [PostedScrollEvent] = []
+    let host = HostSessionEngine(
+        capture: Capture(), access: grantedHostPermissions(),
+        injectScroll: { event in
+            posted.append(event)
+            return true
+        }, makePeer: { _, _ in peer }, send: { _ in }
+    )
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
+    let deliver = try #require(peer.onInput)
+    let scrolls = [
+        ScrollInput(deltaX: 0.5, deltaY: 0, scrollPhase: 2),
+        ScrollInput(deltaX: 0, deltaY: 0, scrollPhase: 4),
+        ScrollInput(deltaX: 3, deltaY: 0),
+        ScrollInput(deltaX: 0.25, deltaY: 0, momentumPhase: 1),
+        ScrollInput(deltaX: 0, deltaY: 0, momentumPhase: 3),
+        ScrollInput(deltaX: 0.75, deltaY: 0, momentumPhase: 1),
+        ScrollInput(deltaX: 0.5, deltaY: 0, scrollPhase: 1),
+        ScrollInput(deltaX: 0, deltaY: 0, scrollPhase: 8),
+        ScrollInput(deltaX: 0.25, deltaY: 0, scrollPhase: 2),
+        ScrollInput(deltaX: 0.5, deltaY: 0, scrollPhase: 1),
+        ScrollInput(deltaX: 0, deltaY: 0, scrollPhase: 4),
+        ScrollInput(deltaX: 0.25, deltaY: 0, scrollPhase: 1),
+    ]
+    for (index, scroll) in scrolls.enumerated() {
+        deliver(.message(InputMessage(UInt64(index + 1), .scroll(scroll))))
+    }
+    #expect(await echoIDs(through: 12, from: peer.echoes.stream) == Array(1...12))
+    #expect(posted.map(\.deltaX) == [0, 0, 3, 1, 0, 1, 0, 0, 0, 0, 0, 0])
+    await host.close()
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func hostRetainsTheOldDragLocationUntilReleaseRecovers() async throws {
+    let first = OfferPeer()
+    let second = OfferPeer()
+    var peers = [first, second]
+    @MainActor final class ReleasePermission {
+        var granted = false
+    }
+    let releasePermission = ReleasePermission()
+    var released: [CGPoint] = []
+    let host = HostSessionEngine(
+        capture: Capture(), access: grantedHostPermissions(),
+        inject: { event in
+            guard case .up = event.kind else { return true }
+            guard releasePermission.granted else { return false }
+            released.append(event.point)
+            return true
+        }, makePeer: { _, _ in peers.removeFirst() }, send: { _ in }
+    )
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "first", iceServers: [])))
+    let deliver = try #require(first.onInput)
+    deliver(.message(InputMessage(1, .down(.left, 1, CGPoint(x: 0.75, y: 0.5)))))
+    #expect(await echoIDs(through: 1, from: first.echoes.stream) == [1])
+    try await host.receive(SignalingMessage(.sessionEnded(sessionID: "first", reason: .controllerDisconnected)))
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "second", iceServers: [])))
+
+    releasePermission.granted = true
+    second.onInput?(.message(InputMessage(1, .releaseAll)))
+    #expect(await echoIDs(through: 1, from: second.echoes.stream) == [1])
+    #expect(released == [CGPoint(x: 200, y: 275)])
+    await host.close()
+}
+
 private enum ReleaseTrigger: CaseIterable {
     case releaseAll
     case channelClose
