@@ -79,6 +79,7 @@ private final class HostStartup: NSObject, NSApplicationDelegate {
         }
     )
     private var guide: NSWindow?
+    private var signaling: Task<Void, Never>?
 
     private func showGuide() {
         let content = VStack(alignment: .leading, spacing: 16) {
@@ -102,16 +103,15 @@ private final class HostStartup: NSObject, NSApplicationDelegate {
         let identity = InstallationIdentity(name: UserDefaults.standard.string(forKey: "hostName"))
         guard let socket else { return }
 
-        Task {
+        signaling = Task {
             do {
-                try await socket.run(registering: {
-                    try await engine.register(name: identity.name, installationID: identity.id)
-                }, receiving: engine.receive)
+                try await engine.runSignaling(on: socket, name: identity.name, installationID: identity.id)
             } catch {
-                Logger(subsystem: "com.dkeepersun.macdesktop.host", category: "Signaling")
-                    .error("主机信令已结束：\(error.localizedDescription)")
+                if !Task.isCancelled {
+                    Logger(subsystem: "com.dkeepersun.macdesktop.host", category: "Signaling")
+                        .error("主机信令已结束：\(error.localizedDescription)")
+                }
             }
-            await engine.close()
         }
     }
 
@@ -130,9 +130,10 @@ private final class HostStartup: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        let engine = engine
+        let signaling = signaling
+        signaling?.cancel()
         Task {
-            await engine.close()
+            await signaling?.value
             sender.reply(toApplicationShouldTerminate: true)
         }
         return .terminateLater

@@ -18,8 +18,8 @@ public struct HostPermissions: Equatable {
         unavailablePermissionReason() != nil
     }
 
-    func unavailablePermissionReason(screenCaptureDenied: Bool = false) -> DisconnectReason? {
-        let screenUnavailable = screenCaptureDenied || screenRecording == .missing || screenRecording == .needsRestart
+    func unavailablePermissionReason(screenCaptureUnavailable: Bool = false) -> DisconnectReason? {
+        let screenUnavailable = screenCaptureUnavailable || screenRecording == .missing || screenRecording == .needsRestart
         return switch (screenUnavailable, accessibility) {
         case (true, false): .hostPermissionsMissing
         case (true, true): .hostScreenRecordingMissing

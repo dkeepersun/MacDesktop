@@ -38,6 +38,7 @@ public enum DisplayCaptureError: Error {
     @ObservationIgnored private var screenCheckGeneration: UInt64 = 0
     @ObservationIgnored private var captureCheckGeneration: UInt64?
     @ObservationIgnored private var captureStartup: Task<Void, Error>?
+    @ObservationIgnored private var rejectingSessionID: String?
     @ObservationIgnored private var permissionWait: (
         sessionID: String, updates: AsyncStream<Void>.Continuation, cancelled: Bool
     )?
@@ -110,24 +111,33 @@ public enum DisplayCaptureError: Error {
             let result = await startup.result
             guard self.session === session, closeTask == nil, !Task.isCancelled else { return }
             captureStartup = nil
-            do {
-                try result.get()
-            } catch DisplayCaptureError.screenRecordingDenied {
+            let screenCaptureDenied: Bool
+            let captureSucceeded: Bool
+            switch result {
+            case .success:
+                screenCaptureDenied = false
+                captureSucceeded = true
+                if permissions.screenRecording == .checking {
+                    recordCaptureResult(.available, generation: generation)
+                }
+            case .failure(let error):
+                screenCaptureDenied = (error as? DisplayCaptureError) == .screenRecordingDenied
+                captureSucceeded = false
+            }
+            if screenCaptureDenied {
                 recordCaptureResult(.needsRestart, generation: generation)
                 schedulePermissionCheck()
-                _ = try await rejectIfMissingPermissions(sessionID: id, screenCaptureDenied: true)
+                _ = try await rejectIfMissingPermissions(sessionID: id, screenCaptureUnavailable: true)
                 return
             }
-            if permissions.screenRecording == .checking {
-                recordCaptureResult(.available, generation: generation)
-            }
-            schedulePermissionCheck()
-            if try await rejectIfMissingPermissions(sessionID: id) { return }
-            let offer = try await peer.makeOffer()
-            guard self.session === session, closeTask == nil, !Task.isCancelled else { return }
-            schedulePermissionCheck()
-            if try await rejectIfMissingPermissions(sessionID: id) { return }
-            try await session.announce(offer, type: .offer, send: send)
+            guard try await canContinueStarting(session, requiresVerifiedScreen: captureSucceeded) else { return }
+            try result.get()
+
+            let offer: Result<String, any Error>
+            do { offer = .success(try await peer.makeOffer()) }
+            catch { offer = .failure(error) }
+            guard try await canContinueStarting(session) else { return }
+            try await session.announce(offer.get(), type: .offer, send: send)
         case let .answer(id, sdp) where session?.id == id:
             try await session?.setRemoteDescription(sdp, type: .answer)
         case let .iceCandidate(id, candidate) where session?.id == id:
@@ -139,16 +149,88 @@ public enum DisplayCaptureError: Error {
         }
     }
 
-    private func rejectIfMissingPermissions(sessionID: String, screenCaptureDenied: Bool = false) async throws -> Bool {
-        guard let reason = permissions.unavailablePermissionReason(screenCaptureDenied: screenCaptureDenied)
+    private func canContinueStarting(
+        _ session: SignalingSession, requiresVerifiedScreen: Bool = true
+    ) async throws -> Bool {
+        guard self.session === session, closeTask == nil, !Task.isCancelled else { return false }
+        schedulePermissionCheck()
+        if permissions.accessibility && screenCheck != nil {
+            guard await waitForScreenCheck(sessionID: session.id) else { return false }
+        }
+        guard self.session === session, closeTask == nil, !Task.isCancelled else { return false }
+        let unverifiedScreen = requiresVerifiedScreen && permissions.accessibility && permissions.screenRecording == .checking
+        return try await !rejectIfMissingPermissions(sessionID: session.id, screenCaptureUnavailable: unverifiedScreen)
+    }
+
+    private func rejectIfMissingPermissions(sessionID: String, screenCaptureUnavailable: Bool = false) async throws -> Bool {
+        guard let reason = permissions.unavailablePermissionReason(screenCaptureUnavailable: screenCaptureUnavailable)
         else { return false }
         if session?.id == sessionID { await close() }
+        rejectingSessionID = sessionID
+        defer {
+            if rejectingSessionID == sessionID { rejectingSessionID = nil }
+        }
         try await send(SignalingMessage(.sessionEnded(sessionID: sessionID, reason: reason)))
         return true
     }
 
     public func register(name: String, installationID: String) async throws {
         try await send(HostSignaling.registration(name: name, installationID: installationID))
+    }
+
+    public func runSignaling(on connection: any SignalingConnection, name: String, installationID: String) async throws {
+        var admission: (sessionID: String, task: Task<Void, Never>)?
+        var admissionGeneration: UInt64 = 0
+        var admissionError: (any Error)?
+        var signaling: Task<Void, Error>?
+        let reader = Task {
+            try await connection.run(registering: {
+                try await self.register(name: name, installationID: installationID)
+            }, receiving: { message in
+                switch message.payload {
+                case let .sessionStarted(id, _):
+                    guard self.session == nil, admission?.sessionID != id else { return }
+                    // Go can release the rejected session before the local send returns.
+                    if let admission, admission.sessionID != self.rejectingSessionID { return }
+                    admissionGeneration &+= 1
+                    let generation = admissionGeneration
+                    // Keep reading session-end messages while macOS and WebRTC prepare the offer.
+                    let task = Task {
+                        defer {
+                            if admissionGeneration == generation { admission = nil }
+                        }
+                        do { try await self.receive(message) }
+                        catch {
+                            guard !Task.isCancelled else { return }
+                            admissionError = error
+                            signaling?.cancel()
+                        }
+                    }
+                    admission = (id, task)
+                case let .sessionEnded(id, _) where admission?.sessionID == id:
+                    let task = admission?.task
+                    let waitingForPermission = self.permissionWait?.sessionID == id
+                    task?.cancel()
+                    try await self.receive(message)
+                    if waitingForPermission { await task?.value }
+                    admission = nil
+                default:
+                    try await self.receive(message)
+                }
+            })
+        }
+        signaling = reader
+        let result = await withTaskCancellationHandler {
+            await reader.result
+        } onCancel: {
+            reader.cancel()
+        }
+        admission?.task.cancel()
+        let waitingForPermission = permissionWait != nil
+        await close()
+        if waitingForPermission { await admission?.task.value }
+        if let admissionError { throw admissionError }
+        try result.get()
     }
 
     public func close() async {
