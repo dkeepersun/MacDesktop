@@ -187,9 +187,10 @@ func TestSignalingSession(t *testing.T) {
 		t.Fatal(err)
 	}
 	send(t, controller, json.RawMessage(withSessionID(t, extendedAnswer, id)))
-	expect(t, host, sessionDescription{
-		envelope: envelope{Type: typeAnswer}, SessionID: id,
-		SDP: "v=0\r\na=x-extension:{\"candidate\":\"ice\"}\\path\r\n",
+	expect(t, host, map[string]any{
+		"type":      string(typeAnswer),
+		"sessionId": id,
+		"sdp":       "v=0\r\na=x-extension:{\"candidate\":\"ice\"}\\path\r\n",
 	})
 
 	index := 0

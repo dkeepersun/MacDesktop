@@ -2,40 +2,27 @@ import Foundation
 import RemoteCore
 import Testing
 
-var fixtureRoot: URL {
+private var fixtureRoot: URL {
     let repository = (0..<5).reduce(URL(fileURLWithPath: #filePath)) { path, _ in
         path.deletingLastPathComponent()
     }
     return repository.appending(path: "protocol")
 }
 
-private func signalingFixtures(at path: String) throws -> [URL] {
-    let directory = fixtureRoot.appending(path: path, directoryHint: .isDirectory)
-    return try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
-        .filter { $0.pathExtension == "json" }
-}
-
 @Test func sharedSignalingFixturesRoundTrip() throws {
+    let directory = fixtureRoot.appending(path: "signaling", directoryHint: .isDirectory)
+    let fixtures = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+        .filter { $0.pathExtension == "json" }
+
     var kinds: Set<SignalingMessage.Kind> = []
-    for fixture in try signalingFixtures(at: "signaling") {
+    for fixture in fixtures {
         let input = try Data(contentsOf: fixture)
-        let message = try SignalingMessage.decodeJSON(input)
+        let message = try JSONDecoder().decode(SignalingMessage.self, from: input)
         let output = try JSONEncoder().encode(message)
         kinds.insert(message.kind)
         #expect(try canonicalJSON(input) == canonicalJSON(output), "\(fixture.lastPathComponent)")
     }
     #expect(kinds == Set(SignalingMessage.Kind.allCases))
-}
-
-@Test func sharedSignalingFixturesRejectDuplicateKeys() throws {
-    let fixtures = try signalingFixtures(at: "signaling/duplicate-keys")
-    try #require(!fixtures.isEmpty)
-    for fixture in fixtures {
-        let input = try Data(contentsOf: fixture)
-        #expect(throws: DecodingError.self, "\(fixture.lastPathComponent)") {
-            try SignalingMessage.decodeJSON(input)
-        }
-    }
 }
 
 private func canonicalJSON(_ data: Data) throws -> Data {

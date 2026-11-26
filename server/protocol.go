@@ -4,9 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"strconv"
-	"strings"
-	"unicode/utf8"
+	"io"
 )
 
 type messageType string
@@ -149,13 +147,11 @@ type sessionEnded struct {
 }
 
 func decodeMessage(data []byte) (any, error) {
-	var header envelope
-	if err := json.Unmarshal(data, &header); err != nil {
+	if err := validateUniqueJSONKeys(data); err != nil {
 		return nil, err
 	}
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	decoder.UseNumber()
-	if err := validateJSONStringsAndKeys(decoder, data); err != nil {
+	var header envelope
+	if err := json.Unmarshal(data, &header); err != nil {
 		return nil, err
 	}
 
@@ -219,82 +215,60 @@ func unmarshalRequiredField(data []byte, name string, destination any) error {
 	return json.Unmarshal(*field, destination)
 }
 
-// The header decode has checked the JSON syntax and nesting depth. Read the
-// original tokens to detect duplicate keys and unpaired surrogate escapes.
-func validateJSONStringsAndKeys(decoder *json.Decoder, data []byte) error {
-	token, err := readSignalingJSONToken(decoder, data)
-	if err != nil {
-		return err
-	}
-	switch token {
-	case json.Delim('{'):
-		keys := make(map[string]struct{})
-		for decoder.More() {
-			key, err := readSignalingJSONToken(decoder, data)
-			if err != nil {
-				return err
+func validateUniqueJSONKeys(data []byte) error {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	// The decoder handles JSON syntax. Each open object has its own key set
+	// and each open array has a nil entry.
+	var containers []map[string]struct{}
+	for {
+		if len(containers) > 0 {
+			if !decoder.More() {
+				if _, err := decoder.Token(); err != nil {
+					return err
+				}
+				containers = containers[:len(containers)-1]
+				if len(containers) == 0 {
+					break
+				}
+				continue
 			}
-			name := key.(string)
-			if _, exists := keys[name]; exists {
-				return fmt.Errorf("duplicate JSON object key %q", name)
-			}
-			keys[name] = struct{}{}
-			if err := validateJSONStringsAndKeys(decoder, data); err != nil {
-				return err
+			if keys := containers[len(containers)-1]; keys != nil {
+				token, err := decoder.Token()
+				if err != nil {
+					return err
+				}
+				name, ok := token.(string)
+				if !ok {
+					return fmt.Errorf("expected JSON object key")
+				}
+				if _, exists := keys[name]; exists {
+					return fmt.Errorf("duplicate JSON object key %q", name)
+				}
+				keys[name] = struct{}{}
 			}
 		}
-	case json.Delim('['):
-		for decoder.More() {
-			if err := validateJSONStringsAndKeys(decoder, data); err != nil {
-				return err
-			}
-		}
-	default:
-		return nil
-	}
-	_, err = decoder.Token()
-	return err
-}
 
-func readSignalingJSONToken(decoder *json.Decoder, data []byte) (json.Token, error) {
-	start := decoder.InputOffset()
-	token, err := decoder.Token()
-	if err != nil {
-		return nil, err
-	}
-	// encoding/json substitutes U+FFFD for an unpaired surrogate, so inspect
-	// the raw spelling before treating a replacement character as literal.
-	if value, ok := token.(string); ok && strings.ContainsRune(value, utf8.RuneError) {
-		if hasUnpairedJSONSurrogate(data[start:decoder.InputOffset()]) {
-			return nil, fmt.Errorf("unpaired JSON surrogate escape")
+		value, err := decoder.Token()
+		if err != nil {
+			return err
+		}
+		switch value {
+		case json.Delim('{'):
+			containers = append(containers, make(map[string]struct{}))
+		case json.Delim('['):
+			containers = append(containers, nil)
+		}
+		if len(containers) == 0 {
+			break
 		}
 	}
-	return token, nil
-}
 
-func hasUnpairedJSONSurrogate(raw []byte) bool {
-	// Token has validated the escape lengths and hexadecimal digits.
-	for i := 0; i < len(raw); i++ {
-		if raw[i] != '\\' {
-			continue
+	if _, err := decoder.Token(); err != io.EOF {
+		if err != nil {
+			return err
 		}
-		i++
-		if raw[i] != 'u' {
-			continue
-		}
-		code, _ := strconv.ParseUint(string(raw[i+1:i+5]), 16, 16)
-		i += 4
-		if code < 0xd800 || code > 0xdfff {
-			continue
-		}
-		if code >= 0xdc00 || len(raw)-i < 7 || string(raw[i+1:i+3]) != "\\u" {
-			return true
-		}
-		low, _ := strconv.ParseUint(string(raw[i+3:i+7]), 16, 16)
-		if low < 0xdc00 || low > 0xdfff {
-			return true
-		}
-		i += 6
+		return fmt.Errorf("expected a single JSON value")
 	}
-	return false
+	return nil
 }
