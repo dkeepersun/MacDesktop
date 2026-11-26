@@ -148,9 +148,7 @@ public enum ControllerMouseEvent {
             enqueueOrderedInput(.up(button, max(1, count), point))
         case .scroll(let scroll):
             guard scroll.deltaX.isFinite, scroll.deltaY.isFinite else { return }
-            // Each scroll carries its target. Ordinary moves can stay frame-coalesced.
-            if pendingMove != nil { pendingMove = point }
-            enqueueOrderedInput(.scroll(scroll, at: point), includingPendingMove: false)
+            enqueueOrderedInput(.scroll(scroll, at: point))
         }
     }
 
@@ -166,8 +164,8 @@ public enum ControllerMouseEvent {
         capturedKeys = capturedKeys.mapValues { _ in .suppressUntilKeyUp }
     }
 
-    private func enqueueOrderedInput(_ action: InputMessage.Action, includingPendingMove: Bool = true) {
-        if includingPendingMove, let pendingMove {
+    private func enqueueOrderedInput(_ action: InputMessage.Action) {
+        if let pendingMove {
             orderedInput.append(.move(pendingMove))
             self.pendingMove = nil
         }

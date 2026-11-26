@@ -1081,44 +1081,47 @@ private enum InputCancellation: CaseIterable {
         fixture.controller.mouse(.scroll(scroll), at: position, in: picture)
     }
 
-    let expected = scrolls.enumerated().map {
-        InputMessage(UInt64($0.offset + 1), .scroll($0.element, at: CGPoint(x: 0.5, y: 0.5)))
+    let point = CGPoint(x: 0.5, y: 0.5)
+    let expected = [InputMessage(1, .move(point))] + scrolls.enumerated().map {
+        InputMessage(UInt64($0.offset + 2), .scroll($0.element, at: point))
     }
     #expect(fixture.peer.inputSent == expected)
 }
 
-@Test(.timeLimit(.minutes(1))) @MainActor func scrollTargetsThePointerWithoutFlushingMovesBeforeAFrame() async throws {
+@Test(.timeLimit(.minutes(1))) @MainActor func scrollSendsTheLatestDragFirstEvenWhenTheMoveBufferIsFull() async throws {
     let fixture = try await ControllerFixture()
     defer { fixture.connection.finish() }
     try await fixture.startSession(openInput: true)
     let picture = CGRect(x: 40, y: 0, width: 120, height: 120)
     let scroll = ScrollInput(deltaX: 0, deltaY: 10)
-    let positions = [CGPoint(x: 40, y: 30), CGPoint(x: 70, y: 30), CGPoint(x: 100, y: 90)]
+    let controller = fixture.controller
+    let start = CGPoint(x: 40, y: 30)
+    let scrollPosition = CGPoint(x: 100, y: 90)
+
+    controller.mouse(.scroll(scroll), at: start, in: picture)
+    controller.mouse(.down(.left, 1), at: start, in: picture)
     fixture.peer.hasInputBufferCapacity = false
+    controller.mouse(.move, at: CGPoint(x: 55, y: 30), in: picture)
+    controller.mouse(.move, at: CGPoint(x: 70, y: 60), in: picture)
+    controller.displayFrame()
+    #expect(fixture.peer.inputSent.count == 2)
 
-    fixture.controller.mouse(.scroll(scroll), at: positions[0], in: picture)
-    for position in positions.dropFirst() {
-        fixture.controller.mouse(.move, at: position, in: picture)
-        fixture.controller.mouse(.scroll(scroll), at: position, in: picture)
-    }
-    fixture.controller.displayFrame()
-
+    controller.mouse(.scroll(scroll), at: scrollPosition, in: picture)
     #expect(fixture.peer.inputSent == [
         InputMessage(1, .scroll(scroll, at: CGPoint(x: 0, y: 0.25))),
-        InputMessage(2, .scroll(scroll, at: CGPoint(x: 0.25, y: 0.25))),
-        InputMessage(3, .scroll(scroll, at: CGPoint(x: 0.5, y: 0.75))),
+        InputMessage(2, .down(.left, 1, CGPoint(x: 0, y: 0.25))),
+        InputMessage(3, .move(CGPoint(x: 0.25, y: 0.5))),
+        InputMessage(4, .scroll(scroll, at: CGPoint(x: 0.5, y: 0.75))),
     ])
     fixture.peer.hasInputBufferCapacity = true
-    fixture.controller.displayFrame()
-    fixture.controller.displayFrame()
+    controller.displayFrame()
     #expect(fixture.peer.inputSent.count == 4)
-    #expect(fixture.peer.inputSent.last == InputMessage(4, .move(CGPoint(x: 0.5, y: 0.75))))
 
     fixture.peer.acceptInput = false
-    fixture.controller.mouse(.scroll(scroll), at: positions[0], in: picture)
+    controller.mouse(.scroll(scroll), at: start, in: picture)
     fixture.peer.onInput?(.closed)
     fixture.peer.acceptInput = true
-    fixture.controller.displayFrame()
+    controller.displayFrame()
     #expect(fixture.peer.inputSent.count == 4)
 }
 
