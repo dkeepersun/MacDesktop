@@ -69,8 +69,10 @@ package struct CursorShapeReceiver {
         let decoder = JSONDecoder()
         guard frame.count <= CursorShapePart.maxFrame else { return nil }
         guard let part = try? decoder.decode(CursorShapePart.self, from: frame) else {
+            // Other messages on the shared input channel can arrive between cursor fragments.
+            guard let shape = try? decoder.decode(CursorShape.self, from: frame) else { return nil }
             self = Self()
-            return try? decoder.decode(CursorShape.self, from: frame)
+            return shape
         }
         if part.offset == 0 {
             buffer = Data()

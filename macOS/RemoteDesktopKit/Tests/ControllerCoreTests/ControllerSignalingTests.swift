@@ -256,6 +256,7 @@ private let smallCursorPNG = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAIAAA
     var channelOpen = true
     var receiver = CursorShapeReceiver()
     var received: [CursorShape] = []
+    let inputEcho = Data(#"{"type":"inputEcho","eventID":4}"#.utf8)
     func transmit(_ frame: Data) -> Bool {
         guard channelOpen else { return false }
         guard frame.count <= 262_144, queued + UInt64(frame.count) <= 262_144 else {
@@ -264,6 +265,7 @@ private let smallCursorPNG = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAIAAA
         }
         queued += UInt64(frame.count)
         Task { @MainActor in
+            if drains == 0 { #expect(receiver.receive(inputEcho) == nil) }
             queued = 0
             drains += 1
         }
