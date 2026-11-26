@@ -46,6 +46,10 @@ import Testing
     #expect(controller.state == .disconnected(.controllerDisconnected))
     #expect(peer.closed)
     #expect(second.sent == [SignalingMessage(.registerController(name: "改名后的控制端", installationID: "install-1"))])
+
+    try await second.deliver(SignalingMessage(.deviceList([host])))
+    controller.connect(to: "second")
+    #expect(controller.hosts == [host])
 }
 
 @MainActor private final class FakeSignalingConnection: SignalingConnection {
@@ -182,16 +186,74 @@ import Testing
     #expect(answers == [SignalingMessage(.answer(sessionID: "session-1", sdp: "local-answer"))])
 }
 
-@Test(.timeLimit(.minutes(1))) @MainActor func signalingEndClearsHostsAndClosesSession() async throws {
+@Test(.timeLimit(.minutes(1))) @MainActor func signalingEndAllowsRegistrationAndNewSessionAtSameAddress() async throws {
+    let first = FakeSignalingConnection()
+    let restored = FakeSignalingConnection()
+    var connections = [first, restored]
+    let firstPeer = AnswerPeer()
+    let newPeer = AnswerPeer()
+    var peers = [firstPeer, newPeer]
+    let host = Device(role: .host, name: "Mac mini", installationID: "mini-1", online: true)
+    let controller = ControllerSessionEngine(
+        name: "MacBook", installationID: "install-1",
+        makePeer: { _, _ in peers.removeFirst() },
+        makeConnection: { address in
+            #expect(address == "server")
+            return connections.isEmpty ? nil : connections.removeFirst()
+        }
+    )
+    defer {
+        first.finish()
+        restored.finish()
+    }
+
+    controller.connect(to: "server")
+    try await first.waitForRegistration()
+    try await first.deliver(SignalingMessage(.deviceList([host])))
+    try #require(await controller.requestSession(with: host))
+    try await first.deliver(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
+    first.finish()
+    var closure = firstPeer.closure.stream.makeAsyncIterator()
+    _ = await closure.next()
+    #expect(controller.state == .disconnected(.networkInterrupted))
+    #expect(controller.hosts.isEmpty)
+    #expect(try await !controller.requestSession(with: host))
+
+    controller.name = "改名后的控制端"
+    controller.connect(to: "server")
+    try await restored.waitForRegistration()
+    #expect(restored.sent == [SignalingMessage(.registerController(name: "改名后的控制端", installationID: "install-1"))])
+    try await restored.deliver(SignalingMessage(.deviceList([host])))
+    #expect(controller.hosts == [host])
+
+    try #require(await controller.requestSession(with: host))
+    #expect(restored.sent.last == SignalingMessage(.sessionRequest(hostInstallationID: "mini-1")))
+    try await restored.deliver(SignalingMessage(.sessionStarted(sessionID: "session-2", iceServers: [])))
+    let reportPath = try #require(newPeer.onPathChange)
+    await reportPath(.direct)
+    #expect(controller.state == .direct)
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func savingSameAddressWhileConnectedKeepsTheRegistrationAndSession() async throws {
     let fixture = try await ControllerFixture()
+    defer { fixture.connection.finish() }
     try await fixture.connection.deliver(SignalingMessage(.deviceList([fixture.host])))
     try await fixture.startSession()
-    fixture.connection.finish()
-    var closure = fixture.peer.closure.stream.makeAsyncIterator()
-    _ = await closure.next()
-    #expect(fixture.controller.state == .disconnected(.networkInterrupted))
-    #expect(fixture.controller.hosts.isEmpty)
-    #expect(try await !fixture.controller.requestSession(with: fixture.host))
+    let reportPath = try #require(fixture.peer.onPathChange)
+    await reportPath(.direct)
+
+    fixture.controller.name = "设置中的新名称"
+    fixture.controller.connect(to: "server")
+    fixture.controller.connect(to: "server")
+
+    #expect(fixture.controller.state == .direct)
+    #expect(fixture.controller.hosts == [fixture.host])
+    #expect(!fixture.peer.closed)
+    #expect(try await fixture.controller.requestSession(with: fixture.host))
+    #expect(fixture.connection.sent == [
+        SignalingMessage(.registerController(name: "MacBook", installationID: "install-1")),
+        SignalingMessage(.sessionRequest(hostInstallationID: "mini-1")),
+    ])
 }
 
 @Test(.timeLimit(.minutes(1))) @MainActor func mouseFramePreservesButtonOrderAndCoalescesEachMoveSegment() async throws {
