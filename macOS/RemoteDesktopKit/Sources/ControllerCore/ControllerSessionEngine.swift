@@ -155,10 +155,9 @@ public enum ControllerMouseEvent {
     }
 
     private func cancelPendingInput() {
-        clearInputQueue()
+        clearInputQueue(enqueueRelease: true)
         // Match local key-ups with their captured key-downs after capture is toggled off.
         capturedKeys = capturedKeys.mapValues { _ in .suppressUntilKeyUp }
-        orderedInput = [.releaseAll]
     }
 
     private func enqueueOrderedInput(_ action: InputMessage.Action) {
@@ -234,13 +233,16 @@ public enum ControllerMouseEvent {
         clearInputQueue()
     }
 
-    private func clearInputQueue() {
-        inputRetry?.cancel()
-        inputRetry = nil
-        inputSendBlockedAt = nil
-        releaseRetryDelay = .milliseconds(50)
+    private func clearInputQueue(enqueueRelease: Bool = false) {
+        // A pending release already covers the inputs this cancellation discards.
+        if !enqueueRelease || orderedInput.first != .releaseAll {
+            inputRetry?.cancel()
+            inputRetry = nil
+            inputSendBlockedAt = nil
+            releaseRetryDelay = .milliseconds(50)
+        }
         pendingMove = nil
-        orderedInput = []
+        orderedInput = enqueueRelease ? [.releaseAll] : []
         localButtons.removeAll()
     }
 

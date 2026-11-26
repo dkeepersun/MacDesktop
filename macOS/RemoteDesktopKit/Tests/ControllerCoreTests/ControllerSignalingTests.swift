@@ -441,6 +441,25 @@ import Testing
     }
 }
 
+@Test(.timeLimit(.minutes(1))) @MainActor func aSecondCancellationKeepsTheReleaseBackoff() async throws {
+    let fixture = try await ControllerFixture()
+    defer { fixture.connection.finish() }
+    try await fixture.startFocusedSession()
+
+    let controller = fixture.controller
+    let picture = CGRect(x: 0, y: 0, width: 1, height: 1)
+    fixture.peer.rejectedAction = .releaseAll
+    controller.setKeyboardCapture(false)
+    controller.mouse(.down(.left, 1), at: .zero, in: picture)
+    controller.mouse(.up(.left, 1), at: .zero, in: picture)
+    controller.setSessionWindowFocused(false)
+    #expect(fixture.peer.inputAttempts.map(\.action) == [.releaseAll])
+
+    fixture.peer.rejectedAction = nil
+    #expect(await fixture.peer.waitForInput(.releaseAll) == InputMessage(1, .releaseAll))
+    #expect(fixture.peer.inputSent == [InputMessage(1, .releaseAll)])
+}
+
 @Test(.timeLimit(.minutes(1))) @MainActor func aLateRetryThatSucceedsKeepsCaptureActive() async throws {
     let keyboard = FakeKeyboardTap()
     let fixture = try await ControllerFixture(keyboard: keyboard)
@@ -520,6 +539,7 @@ private enum InputCancellation: CaseIterable {
     var injectedKeys: [PostedKeyEvent] = []
     var injectedMouse: [PostedMouseEvent] = []
     var releasedWithoutModifier = false
+    var rejectKeyUpOnce = trigger == .focusLossDuringDrag
     let echoes = AsyncStream.makeStream(of: InputMessage.self)
     let hostPeer = BufferedHostPeer { frame in
         if let echo = try? JSONDecoder().decode(InputMessage.self, from: frame) {
@@ -532,6 +552,10 @@ private enum InputCancellation: CaseIterable {
         if event.kind == .up(.left) { releasedWithoutModifier = injectedKeys.last?.isDown == false }
         return true
     }, injectKey: { event in
+        if !event.isDown, rejectKeyUpOnce {
+            rejectKeyUpOnce = false
+            return false
+        }
         injectedKeys.append(event)
         return true
     }, makePeer: { _, _ in hostPeer }, send: { _ in })
