@@ -2,16 +2,20 @@ import SwiftUI
 @preconcurrency import WebRTC
 
 @MainActor @Observable public final class WebRTCVideo {
-    fileprivate var aspectRatio: CGFloat = 16.0 / 9.0
+    public private(set) var frameAspectRatio: CGFloat?
+    public var aspectRatio: CGFloat { frameAspectRatio ?? 16.0 / 9.0 }
     @ObservationIgnored private var track: RTCVideoTrack?
     @ObservationIgnored private weak var renderer: RTCMTLNSVideoView?
     @ObservationIgnored private lazy var sizeObserver = VideoSizeObserver { [weak self] size in
-        self?.aspectRatio = size.width / size.height
+        guard let self, track != nil else { return }
+        frameAspectRatio = size.width / size.height
     }
 
     public init() {}
 
     func setTrack(_ track: RTCVideoTrack?) {
+        guard self.track !== track else { return }
+        frameAspectRatio = nil
         if let renderer {
             self.track?.remove(renderer)
             track?.add(renderer)
@@ -50,54 +54,33 @@ import SwiftUI
 public struct WebRTCVideoView: View {
     private let video: WebRTCVideo
 
-    private let cursor: NSCursor?
-    private let pointerOverVideo: (Bool) -> Void
-
-    public init(video: WebRTCVideo, cursor: NSCursor?, pointerOverVideo: @escaping (Bool) -> Void) {
-        self.cursor = cursor
-        self.pointerOverVideo = pointerOverVideo
+    public init(video: WebRTCVideo) {
         self.video = video
     }
 
     public var body: some View {
         ZStack {
             Color.black
-            Renderer(video: video, cursor: cursor)
+            Renderer(video: video)
                 .aspectRatio(video.aspectRatio, contentMode: .fit)
-                .onHover(perform: pointerOverVideo)
-                .onDisappear { pointerOverVideo(false) }
         }
     }
 
     private struct Renderer: NSViewRepresentable {
         let video: WebRTCVideo
-        let cursor: NSCursor?
 
         func makeCoordinator() -> WebRTCVideo { video }
 
-        func makeNSView(context: Context) -> CursorVideoView {
-            let renderer = CursorVideoView(frame: .zero)
+        func makeNSView(context: Context) -> RTCMTLNSVideoView {
+            let renderer = RTCMTLNSVideoView(frame: .zero)
             video.attach(renderer)
             return renderer
         }
 
-        func updateNSView(_ nsView: CursorVideoView, context: Context) {
-            guard nsView.cursor !== cursor else { return }
-            nsView.cursor = cursor
-            nsView.window?.invalidateCursorRects(for: nsView)
-        }
+        func updateNSView(_ nsView: RTCMTLNSVideoView, context: Context) {}
 
-        static func dismantleNSView(_ nsView: CursorVideoView, coordinator: WebRTCVideo) {
+        static func dismantleNSView(_ nsView: RTCMTLNSVideoView, coordinator: WebRTCVideo) {
             coordinator.detach(nsView)
         }
-    }
-}
-
-private final class CursorVideoView: RTCMTLNSVideoView {
-    var cursor: NSCursor?
-
-    override func resetCursorRects() {
-        super.resetCursorRects()
-        if let cursor { addCursorRect(visibleRect, cursor: cursor) }
     }
 }

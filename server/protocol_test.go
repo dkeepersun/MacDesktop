@@ -48,6 +48,46 @@ func TestSignalingFixturesRoundTrip(t *testing.T) {
 	}
 }
 
+func TestInputFixturesRoundTrip(t *testing.T) {
+	type input struct {
+		Type   string   `json:"type"`
+		ID     uint64   `json:"eventID"`
+		X      *float64 `json:"x,omitempty"`
+		Y      *float64 `json:"y,omitempty"`
+		Button string   `json:"button,omitempty"`
+		Clicks int      `json:"clickCount,omitempty"`
+	}
+	for _, kind := range []string{"mouseMove", "mouseDown", "mouseUp", "releaseAll", "inputEcho"} {
+		t.Run(kind, func(t *testing.T) {
+			data, err := os.ReadFile(filepath.Join("../protocol/input", kind+".json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var message input
+			if err := json.Unmarshal(data, &message); err != nil {
+				t.Fatal(err)
+			}
+			if message.Type != kind || message.ID == 0 {
+				t.Fatalf("invalid input envelope: %s", data)
+			}
+			encoded, err := json.Marshal(message)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var want, got map[string]any
+			if err := json.Unmarshal(data, &want); err != nil {
+				t.Fatal(err)
+			}
+			if err := json.Unmarshal(encoded, &got); err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(want, got) {
+				t.Fatalf("round trip changed %s to %s", data, encoded)
+			}
+		})
+	}
+}
+
 func TestCursorFixtures(t *testing.T) {
 	for _, name := range []string{"cursor-image", "cursor-reference", "cursor-part"} {
 		t.Run(name, func(t *testing.T) {

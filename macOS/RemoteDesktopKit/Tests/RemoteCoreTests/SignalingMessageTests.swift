@@ -2,12 +2,15 @@ import Foundation
 import RemoteCore
 import Testing
 
-private let repository = (0..<5).reduce(URL(fileURLWithPath: #filePath)) { path, _ in
-    path.deletingLastPathComponent()
+private var fixtureRoot: URL {
+    let repository = (0..<5).reduce(URL(fileURLWithPath: #filePath)) { path, _ in
+        path.deletingLastPathComponent()
+    }
+    return repository.appending(path: "protocol")
 }
 
 @Test func sharedSignalingFixturesRoundTrip() throws {
-    let directory = repository.appending(path: "protocol/signaling", directoryHint: .isDirectory)
+    let directory = fixtureRoot.appending(path: "signaling", directoryHint: .isDirectory)
     let fixtures = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
         .filter { $0.pathExtension == "json" }
 
@@ -27,8 +30,28 @@ private func canonicalJSON(_ data: Data) throws -> Data {
     return try JSONSerialization.data(withJSONObject: value, options: .sortedKeys)
 }
 
+@Test(arguments: ["mouseMove", "mouseDown", "mouseUp", "releaseAll", "inputEcho"])
+func sharedInputFixtureRoundTrips(kind: String) throws {
+    let file = fixtureRoot.appending(path: "input/\(kind).json")
+    let data = try Data(contentsOf: file)
+    let message = try JSONDecoder().decode(InputMessage.self, from: data)
+    #expect(try canonicalJSON(JSONEncoder().encode(message)) == canonicalJSON(data))
+}
+
+@Test(arguments: [
+    #"{"type":"mouseMove","eventID":1,"x":0,"y":1.01}"#,
+    #"{"type":"mouseDown","eventID":2,"button":"middle","clickCount":1,"x":0,"y":0}"#,
+    #"{"type":"mouseUp","eventID":3,"button":"left","clickCount":0,"x":0,"y":0}"#,
+    #"{"type":"inputEcho","eventID":-1}"#,
+])
+func rejectsMalformedInput(json: String) {
+    #expect(throws: DecodingError.self) {
+        try JSONDecoder().decode(InputMessage.self, from: Data(json.utf8))
+    }
+}
+
 @Test func cursorFixturesRoundTrip() throws {
-    let directory = repository.appending(path: "protocol/input")
+    let directory = fixtureRoot.appending(path: "input")
     for name in ["cursor-image", "cursor-reference", "cursor-part"] {
         let input = try Data(contentsOf: directory.appending(path: name + ".json"))
         let output: Data

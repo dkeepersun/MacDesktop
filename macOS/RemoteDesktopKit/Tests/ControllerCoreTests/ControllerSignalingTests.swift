@@ -1,5 +1,8 @@
 import AppKit
 import ControllerCore
+import CoreVideo
+import Foundation
+import HostCore
 import RemoteCore
 import Testing
 
@@ -180,12 +183,144 @@ import Testing
     #expect(try await !fixture.controller.requestSession(with: fixture.host))
 }
 
+@Test(.timeLimit(.minutes(1))) @MainActor func mouseFramePreservesButtonOrderAndCoalescesEachMoveSegment() async throws {
+    let fixture = try await ControllerFixture()
+    defer { fixture.connection.finish() }
+    try await fixture.startSession()
+    let picture = CGRect(x: 0, y: 50, width: 200, height: 100)
+    let controller = fixture.controller
+
+    controller.mouse(.down(.right, 1), at: CGPoint(x: 100, y: 10), in: picture)
+    controller.mouse(.move, at: CGPoint(x: 20, y: 80), in: picture)
+    controller.mouse(.move, at: CGPoint(x: 50, y: 75), in: picture)
+    controller.mouse(.down(.left, 2), at: CGPoint(x: 60, y: 90), in: picture)
+    controller.mouse(.move, at: CGPoint(x: 70, y: 100), in: picture)
+    controller.mouse(.move, at: CGPoint(x: 150, y: 125), in: picture)
+    controller.mouse(.move, at: CGPoint(x: 150, y: 180), in: picture)
+    controller.displayFrame()
+    controller.mouse(.up(.left, 2), at: CGPoint(x: 150, y: 125), in: picture)
+    controller.displayFrame()
+
+    #expect(fixture.peer.inputSent == [
+        InputMessage(1, .move(CGPoint(x: 0.25, y: 0.25))),
+        InputMessage(2, .down(.left, 2, CGPoint(x: 0.3, y: 0.4))),
+        InputMessage(3, .move(CGPoint(x: 0.75, y: 0.75))),
+        InputMessage(4, .up(.left, 2, CGPoint(x: 0.75, y: 0.75))),
+    ])
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func retriesOnlyTheRejectedBlackBarReleaseWithoutAFrame() async throws {
+    let fixture = try await ControllerFixture()
+    defer { fixture.connection.finish() }
+    try await fixture.startSession()
+    let picture = CGRect(x: 40, y: 0, width: 120, height: 120)
+    let position = CGPoint(x: 100, y: 60)
+    let rightUp: InputMessage.Action = .up(.right, 1, CGPoint(x: 1, y: 0.5))
+    fixture.controller.mouse(.down(.left, 1), at: position, in: picture)
+    fixture.controller.mouse(.down(.right, 1), at: position, in: picture)
+    fixture.peer.rejectOnce = rightUp
+    fixture.controller.mouse(.up(.right, 1), at: CGPoint(x: 181, y: 60), in: picture)
+
+    #expect(await fixture.peer.waitForInput(rightUp) == InputMessage(3, rightUp))
+
+    fixture.controller.mouse(.up(.left, 1), at: CGPoint(x: 181, y: 60), in: picture)
+    #expect(fixture.peer.inputSent.map(\.action) == [
+        .down(.left, 1, CGPoint(x: 0.5, y: 0.5)),
+        .down(.right, 1, CGPoint(x: 0.5, y: 0.5)),
+        rightUp,
+        .up(.left, 1, CGPoint(x: 1, y: 0.5)),
+    ])
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func focusLossRetriesReleaseAllAndChannelCloseDiscardsPendingInput() async throws {
+    let fixture = try await ControllerFixture()
+    defer { fixture.connection.finish() }
+    try await fixture.startSession()
+    let picture = CGRect(x: 0, y: 0, width: 100, height: 100)
+    let position = CGPoint(x: 50, y: 50)
+    fixture.controller.mouse(.down(.left, 1), at: position, in: picture)
+    fixture.peer.rejectOnce = .releaseAll
+    fixture.controller.releaseInput()
+    #expect(await fixture.peer.waitForInput(.releaseAll) == InputMessage(2, .releaseAll))
+
+    fixture.controller.mouse(.up(.left, 1), at: position, in: picture)
+    fixture.controller.mouse(.move, at: position, in: picture)
+    fixture.peer.onInput?(.closed)
+    fixture.controller.displayFrame()
+    fixture.controller.mouse(.down(.right, 1), at: position, in: picture)
+    fixture.controller.releaseInput()
+    #expect(fixture.peer.inputSent.map(\.action) == [.down(.left, 1, CGPoint(x: 0.5, y: 0.5)), .releaseAll])
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: [false, true])
+@MainActor func blackBarReleasePreservesTheLatestInPictureMove(rejectMove: Bool) async throws {
+    let fixture = try await ControllerFixture()
+    defer { fixture.connection.finish() }
+    try await fixture.startSession()
+    let picture = CGRect(x: 40, y: 0, width: 120, height: 120)
+    let down = InputMessage(1, .down(.left, 1, CGPoint(x: 0.5, y: 0.5)))
+    let lastMove: InputMessage.Action = .move(CGPoint(x: 0.75, y: 0.25))
+
+    fixture.controller.mouse(.down(.left, 1), at: CGPoint(x: 100, y: 60), in: picture)
+    fixture.peer.canSendMouseMove = false
+    fixture.controller.mouse(.move, at: CGPoint(x: 110, y: 40), in: picture)
+    fixture.controller.displayFrame()
+    fixture.controller.mouse(.move, at: CGPoint(x: 130, y: 30), in: picture)
+    fixture.controller.mouse(.move, at: CGPoint(x: 185, y: 20), in: picture)
+    if rejectMove {
+        fixture.peer.canSendMouseMove = true
+        fixture.peer.rejectOnce = lastMove
+    }
+    fixture.controller.mouse(.up(.left, 1), at: CGPoint(x: 185, y: 30), in: picture)
+    if rejectMove {
+        #expect(fixture.peer.inputSent == [down])
+        fixture.controller.displayFrame()
+    }
+    #expect(fixture.peer.inputSent == [
+        down, InputMessage(2, lastMove),
+        InputMessage(3, .up(.left, 1, CGPoint(x: 1, y: 0.25))),
+    ])
+}
+
 @MainActor private final class AnswerPeer: ControllerSessionPeer {
     var onCursor: ((CursorShape) -> Void)?
     var steps: [String] = []
     let closure = AsyncStream.makeStream(of: Void.self)
     private(set) var closed = false
     let localCandidates = AsyncStream<ICECandidate> { $0.finish() }
+    var onInput: ((InputChannelEvent) -> Void)?
+    var canSendMouseMove = true
+    var rejectOnce: InputMessage.Action?
+    var forwardInput: ((InputMessage) -> Void)?
+    private let inputMessages = AsyncStream.makeStream(of: InputMessage.self)
+    private(set) var inputSent: [InputMessage] = []
+
+    func sendInput(_ message: InputMessage) -> Bool {
+        if rejectOnce == message.action {
+            rejectOnce = nil
+            return false
+        }
+        inputSent.append(message)
+        inputMessages.continuation.yield(message)
+        forwardInput?(message)
+        return true
+    }
+
+    func waitForInput(_ action: InputMessage.Action) async -> InputMessage? {
+        let sent = inputMessages.stream
+        return await withTaskGroup(of: InputMessage?.self) { group in
+            group.addTask {
+                for await message in sent where message.action == action { return message }
+                return nil
+            }
+            group.addTask {
+                try? await Task.sleep(for: .seconds(2))
+                return nil
+            }
+            defer { group.cancelAll() }
+            return await group.next() ?? nil
+        }
+    }
 
     func setRemoteDescription(_ sdp: String, type: SessionDescriptionType) async throws {
         #expect(type == .offer)
@@ -239,14 +374,7 @@ private let smallCursorPNG = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAIAAA
     try await fixture.startSession()
     fixture.controller.setPointerOverVideo(true)
     let deliver = try #require(fixture.peer.onCursor)
-    let bitmap = try #require(NSBitmapImageRep(
-        bitmapDataPlanes: nil, pixelsWide: 256, pixelsHigh: 256, bitsPerSample: 8,
-        samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
-        bytesPerRow: 1024, bitsPerPixel: 32
-    ))
-    let pixels = try #require(bitmap.bitmapData)
-    pixels.update(repeating: 255, count: bitmap.bytesPerRow * bitmap.pixelsHigh)
-    let largeImage = try #require(bitmap.tiffRepresentation(using: .none, factor: 1))
+    let largeImage = try largeCursorImage()
     let arrowImage = try #require(smallCursorPNG)
     let arrow = CursorShape(hash: "arrow", hotSpotX: 0, hotSpotY: 1, image: arrowImage)
     let large = CursorShape(hash: "large", hotSpotX: 12, hotSpotY: 30, image: largeImage)
@@ -296,4 +424,134 @@ private let smallCursorPNG = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAIAAA
     #expect(second.hotSpot == NSPoint(x: 0, y: 1))
     #expect(received == [large, arrow])
     #expect(channelOpen)
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func mouseReleasesAndEchoesWhileLargeCursorIsBackpressured() async throws {
+    let fixture = try await ControllerFixture()
+    defer { fixture.connection.finish() }
+    try await fixture.startSession()
+    let controller = fixture.controller
+    controller.setPointerOverVideo(true)
+
+    var receiver = InputChannelReceiver()
+    let echoes = AsyncStream.makeStream(of: InputMessage.self)
+    var receivedCursor: CursorShape?
+    let hostPeer = BufferedHostPeer { frame in
+        switch receiver.receive(frame) {
+        case .input(let message):
+            fixture.peer.onInput?(.message(message))
+            echoes.continuation.yield(message)
+        case .cursor(let shape):
+            receivedCursor = shape
+            fixture.peer.onCursor?(shape)
+        case nil: break
+        }
+    }
+    fixture.peer.forwardInput = { [weak hostPeer] message in hostPeer?.onInput?(.message(message)) }
+    let capture = InputTestCapture()
+    var posted: [PostedMouseEvent.Kind] = []
+    let host = HostSessionEngine(capture: capture, inject: { event in
+        posted.append(event.kind)
+        return true
+    }, cursorSource: capture, makePeer: { _, _ in hostPeer }, send: { _ in })
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
+    let sample = try #require(capture.sample)
+    let shape = CursorShape(hash: "large", hotSpotX: 12, hotSpotY: 30, image: try largeCursorImage())
+    let sending = Task { await sample(shape) }
+    defer { sending.cancel() }
+    var backpressure = hostPeer.backpressure.stream.makeAsyncIterator()
+    try #require(await backpressure.next() != nil)
+
+    let picture = CGRect(x: 0, y: 0, width: 200, height: 100)
+    let point = CGPoint(x: 100, y: 50)
+    controller.mouse(.down(.left, 1), at: point, in: picture)
+    fixture.peer.rejectOnce = .up(.left, 1, CGPoint(x: 0.5, y: 0.5))
+    controller.mouse(.up(.left, 1), at: point, in: picture)
+    controller.mouse(.down(.right, 1), at: point, in: picture)
+    controller.releaseInput()
+    var returned = echoes.stream.makeAsyncIterator()
+    for id: UInt64 in 1...4 {
+        #expect(await returned.next() == InputMessage(id, .echo))
+    }
+    #expect(posted == [.down(.left), .up(.left), .down(.right), .up(.right)])
+    #expect(controller.videoCursor == nil)
+
+    hostPeer.drain()
+    await sending.value
+    #expect(receivedCursor == shape)
+    let cursor = try #require(controller.videoCursor)
+    #expect(cursor.image.size == NSSize(width: 256, height: 256))
+    #expect(cursor.hotSpot == NSPoint(x: 12, y: 30))
+    await host.close()
+}
+
+private func largeCursorImage() throws -> Data {
+    let bitmap = try #require(NSBitmapImageRep(
+        bitmapDataPlanes: nil, pixelsWide: 256, pixelsHigh: 256, bitsPerSample: 8,
+        samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+        bytesPerRow: 1024, bitsPerPixel: 32
+    ))
+    let pixels = try #require(bitmap.bitmapData)
+    pixels.update(repeating: 255, count: bitmap.bytesPerRow * bitmap.pixelsHigh)
+    return try #require(bitmap.tiffRepresentation(using: .none, factor: 1))
+}
+
+@MainActor private final class BufferedHostPeer: HostSessionPeer {
+    let localCandidates = AsyncStream<ICECandidate> { $0.finish() }
+    var onInput: ((InputChannelEvent) -> Void)?
+    let canSendMouseMove = true
+    let backpressure = AsyncStream.makeStream(of: Void.self, bufferingPolicy: .bufferingNewest(1))
+    private let receive: (Data) -> Void
+    private let limit: UInt64 = 256 * 1024
+    private var buffered: UInt64 = 192 * 1024
+    private var holdsWrites = true
+
+    init(receive: @escaping (Data) -> Void) { self.receive = receive }
+
+    func sendInput(_ message: InputMessage) -> Bool {
+        guard let frame = try? JSONEncoder().encode(message) else { return false }
+        return write(frame)
+    }
+
+    func sendCursor(_ shape: CursorShape) async -> Bool {
+        await shape.send(bufferedAmount: {
+            if buffered > 224 * 1024 { backpressure.continuation.yield() }
+            return buffered
+        }, write: write)
+    }
+
+    private func write(_ frame: Data) -> Bool {
+        let size = UInt64(frame.count)
+        guard buffered + size <= limit else { return false }
+        if holdsWrites { buffered += size }
+        receive(frame)
+        return true
+    }
+
+    func drain() {
+        holdsWrites = false
+        buffered = 0
+    }
+
+    func addSharedDisplayTrack() throws -> any SharedDisplayVideoSink { InputTestVideoSink() }
+    func createDataChannel(label: String) throws {}
+    func makeOffer() async throws -> String { "local-offer" }
+    func makeAnswer() async throws -> String { "local-answer" }
+    func setRemoteDescription(_ sdp: String, type: SessionDescriptionType) async throws {}
+    func addRemoteCandidate(_ candidate: ICECandidate) async throws {}
+    func close() {}
+}
+
+@MainActor private final class InputTestCapture: DisplayCapture, CursorSource {
+    let displayBounds: CGRect? = CGRect(x: 0, y: 0, width: 800, height: 450)
+    private(set) var sample: ((CursorShape) async -> Void)?
+
+    func start(sendingTo sink: any SharedDisplayVideoSink) async throws {}
+    func stop() async {}
+    func start(_ sample: @escaping (CursorShape) async -> Void) { self.sample = sample }
+    func stop() { sample = nil }
+}
+
+private final class InputTestVideoSink: SharedDisplayVideoSink {
+    func capture(_ buffer: CVPixelBuffer, timestampNanoseconds: Int64) {}
 }

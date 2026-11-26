@@ -37,6 +37,11 @@ description:
 4. Check mergeability and conflicts against main.
 5. If conflicts exist, use the `pull` skill to fetch/merge `origin/main` and
    resolve conflicts, then use the `push` skill to publish the updated branch.
+   If any conflicted file is not Markdown (`*.md`), stop landing after the
+   push: follow "Review and merge handling" in `WORKFLOW.md` (keep both sides'
+   behaviour, add a test where they interact, run `scripts/verify.sh`, document
+   the resolution under `## Merge with main` in the PR body) and move the issue
+   back to `AI Review` instead of merging.
 6. Ensure Codex review comments (if present) are acknowledged and any required
    fixes are handled before merging.
 7. Watch checks until complete.

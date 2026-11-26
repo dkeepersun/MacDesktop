@@ -124,7 +124,7 @@ The agent should be able to talk to Linear, either via a configured Linear MCP s
 - `In Progress` -> implementation actively underway.
 - `AI Review` -> PR is attached and validated; a separate reviewer instance (WORKFLOW-review.md) is checking it and will move it to `Merging`, `Rework` or `Human Review`. Do not act on it.
 - `Human Review` -> waiting on a human: either a blocker brief from you, or the reviewer escalated. Do not act on it.
-- `Merging` -> approved by human; execute the `land` skill flow (do not call `gh pr merge` directly).
+- `Merging` -> approved; execute the `land` skill flow (do not call `gh pr merge` directly). If merging `origin/main` conflicts outside Markdown files, resolve, verify and return to `AI Review` instead of merging (Step 3).
 - `Rework` -> reviewer requested changes; fix them on the existing PR (Step 4).
 - `Done` -> terminal state; no further action required.
 
@@ -262,7 +262,14 @@ Use this only when completion is blocked by missing required tools or missing au
 3. A human may also move an issue to `Rework` or `Merging` at any time.
 4. You never move your own work to `Merging`.
 5. When the issue is in `Merging`, open and follow `.codex/skills/land/SKILL.md`, then run the `land` skill in a loop until the PR is merged. Do not call `gh pr merge` directly.
-6. After merge is complete, move the issue to `Done`.
+6. Conflicts found while landing are a re-review trigger, not something to merge unseen. The approval covered the PR head the reviewer saw; a conflict resolution is new code nobody reviewed. So when you merge `origin/main` into the PR branch (with the `pull` skill) and Git reports a conflict in any file that is not Markdown (`*.md`):
+   - Resolve it so that both sides keep their behaviour: the PR's change and whatever `origin/main` added. Read the other side's tests to know what it promises; never drop or weaken one of its tests to make the merge pass.
+   - Where the two sides now interact (for example two features sharing the same DataChannel, queue or session engine), add a test at the seam that exercises both together.
+   - Run `scripts/verify.sh`, commit the merge, push, and wait for the `verify` check.
+   - Add a `## Merge with main` section to the PR body and the workpad: the `origin/main` commit merged, each conflicted file, how it was resolved, and the tests added.
+   - Move the issue to `AI Review`. Do not squash-merge in this run.
+   A clean merge (no conflicts, or conflicts only in Markdown files) lands as usual once `verify` is green.
+7. After merge is complete, move the issue to `Done`.
 
 ## Step 4: Rework handling
 

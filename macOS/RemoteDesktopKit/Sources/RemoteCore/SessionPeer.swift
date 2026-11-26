@@ -1,6 +1,30 @@
 import CoreVideo
+import Foundation
 
 package let inputChannelLabel = "input"
+
+public enum InputChannelEvent: Sendable {
+    case message(InputMessage)
+    case closed
+}
+
+package enum InputChannelMessage {
+    case input(InputMessage)
+    case cursor(CursorShape)
+}
+
+package struct InputChannelReceiver {
+    private var cursorReceiver = CursorShapeReceiver()
+
+    package init() {}
+
+    package mutating func receive(_ data: Data) -> InputChannelMessage? {
+        if let message = try? JSONDecoder().decode(InputMessage.self, from: data) {
+            return .input(message)
+        }
+        return cursorReceiver.receive(data).map(InputChannelMessage.cursor)
+    }
+}
 
 public enum VideoCodec: Sendable {
     case h264
@@ -17,6 +41,9 @@ public protocol SharedDisplayVideoSink: AnyObject, Sendable {
 
 @MainActor public protocol SessionPeer: AnyObject {
     var localCandidates: AsyncStream<ICECandidate> { get }
+    var onInput: ((InputChannelEvent) -> Void)? { get set }
+    var canSendMouseMove: Bool { get }
+    func sendInput(_ message: InputMessage) -> Bool
     func setRemoteDescription(_ sdp: String, type: SessionDescriptionType) async throws
     func makeAnswer() async throws -> String
     func addRemoteCandidate(_ candidate: ICECandidate) async throws

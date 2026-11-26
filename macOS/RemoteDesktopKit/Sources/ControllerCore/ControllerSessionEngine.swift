@@ -3,6 +3,12 @@ import Observation
 import OSLog
 import RemoteCore
 
+public enum ControllerMouseEvent {
+    case move
+    case down(MouseButton, Int)
+    case up(MouseButton, Int)
+}
+
 @MainActor @Observable public final class ControllerSessionEngine {
     public private(set) var hosts: [Device] = []
     private var pointerOverVideo = false
@@ -23,6 +29,98 @@ import RemoteCore
     private var socket: (any SignalingConnection)?
     private var selectedHostID: String?
     private var session: SignalingSession?
+    private var inputClosed = true
+    private var pendingMove: CGPoint?
+    private var orderedInput: ArraySlice<InputMessage.Action> = []
+    private var inputRetry: Task<Void, Never>?
+    private var pressed: Set<MouseButton> = []
+    private var nextInputID: UInt64 = 1
+
+    public func mouse(_ event: ControllerMouseEvent, at position: CGPoint, in picture: CGRect) {
+        guard !inputClosed, position.x.isFinite, position.y.isFinite,
+              picture.width.isFinite, picture.height.isFinite, picture.width > 0, picture.height > 0,
+              picture.minX.isFinite, picture.minY.isFinite else { return }
+        if !picture.contains(position) {
+            guard case .up(let button, _) = event, pressed.contains(button) else { return }
+        }
+        let point = CGPoint(x: min(1, max(0, (position.x - picture.minX) / picture.width)),
+                            y: min(1, max(0, (position.y - picture.minY) / picture.height)))
+        switch event {
+        case .move:
+            pendingMove = point
+        case .down(let button, let count):
+            guard count > 0, pressed.insert(button).inserted else { return }
+            sendButton(.down(button, count, point))
+        case .up(let button, let count):
+            guard pressed.remove(button) != nil else { return }
+            sendButton(.up(button, max(1, count), point))
+        }
+    }
+
+    private func sendButton(_ action: InputMessage.Action) {
+        if let pendingMove {
+            // Preserve the last position before the button transition.
+            orderedInput.append(.move(pendingMove))
+            self.pendingMove = nil
+        }
+        enqueueOrderedInput(action)
+    }
+
+    public func releaseInput() {
+        guard !inputClosed else { return }
+        pendingMove = nil
+        pressed.removeAll()
+        enqueueOrderedInput(.releaseAll)
+    }
+
+    private func enqueueOrderedInput(_ action: InputMessage.Action) {
+        orderedInput.append(action)
+        flushOrderedInput()
+        guard !orderedInput.isEmpty, inputRetry == nil else { return }
+        // Losing focus can pause the display link while a release is still pending.
+        inputRetry = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .milliseconds(50)) } catch { return }
+                guard let self else { return }
+                flushOrderedInput()
+                if orderedInput.isEmpty {
+                    inputRetry = nil
+                    return
+                }
+            }
+        }
+    }
+
+    private func flushOrderedInput() {
+        guard !orderedInput.isEmpty else { return }
+        while let action = orderedInput.first, sendInput(action), !inputClosed {
+            orderedInput.removeFirst()
+        }
+        if orderedInput.isEmpty { orderedInput = [] }
+    }
+
+    public func displayFrame() {
+        flushOrderedInput()
+        guard orderedInput.isEmpty, let point = pendingMove,
+              session?.peer.canSendMouseMove == true, sendInput(.move(point)) else { return }
+        pendingMove = nil
+    }
+
+    private func sendInput(_ action: InputMessage.Action) -> Bool {
+        guard let peer = session?.peer else { return false }
+        guard peer.sendInput(InputMessage(nextInputID, action)) else { return false }
+        nextInputID += 1
+        return true
+    }
+
+    private func clearInput() {
+        inputClosed = true
+        inputRetry?.cancel()
+        inputRetry = nil
+        pendingMove = nil
+        orderedInput = []
+        pressed.removeAll()
+    }
 
     public init(
         name: String, installationID: String, makePeer: @escaping MakeControllerPeer,
@@ -89,6 +187,11 @@ import RemoteCore
             let peer = try makePeer(iceServers, .h264)
             let active = SignalingSession(id: id, peer: peer)
             session = active
+            inputClosed = false
+            peer.onInput = { [weak self, weak active] event in
+                guard let self, let active, session === active else { return }
+                if case .closed = event { clearInput() }
+            }
             peer.onCursor = { [weak self, weak active] shape in
                 guard let self, let active, session === active else { return }
                 if let cursor = cursorImages.cursor(for: shape) { currentCursor = cursor }
@@ -111,6 +214,8 @@ import RemoteCore
     private func clearSession() {
         currentCursor = nil
         cursorImages = CursorImages()
+        clearInput()
+        session?.peer.onInput = nil
         session?.close()
         session = nil
         selectedHostID = nil

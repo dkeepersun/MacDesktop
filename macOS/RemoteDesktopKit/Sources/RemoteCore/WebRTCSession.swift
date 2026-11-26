@@ -48,15 +48,17 @@ private enum WebRTCError: Error {
 }
 
 @MainActor private final class WebRTCPeer: NSObject, HostSessionPeer, ControllerSessionPeer, RTCPeerConnectionDelegate, RTCDataChannelDelegate {
+    private static let mouseMoveBufferLimit: UInt64 = 1024
+
     let localCandidates: AsyncStream<ICECandidate>
     private let candidateOutput: AsyncStream<ICECandidate>.Continuation
     private let factory: RTCPeerConnectionFactory
     private let connection: RTCPeerConnection
     private let video: WebRTCVideo?
     private var inputChannel: RTCDataChannel?
-    private let incoming = AsyncStream.makeStream(of: Data.self)
-    private var cursorReader: Task<Void, Never>?
+    private var receiver = InputChannelReceiver()
     var onCursor: ((CursorShape) -> Void)?
+    var onInput: ((InputChannelEvent) -> Void)?
     private var closed = false
 
     init(factory: RTCPeerConnectionFactory, iceServers: [ICEServer], video: WebRTCVideo?) throws {
@@ -76,13 +78,6 @@ private enum WebRTCError: Error {
         (localCandidates, candidateOutput) = AsyncStream.makeStream()
         super.init()
         connection.delegate = self
-        cursorReader = Task { [weak self, stream = incoming.stream] in
-            var receiver = CursorShapeReceiver()
-            for await frame in stream {
-                guard let self, !closed else { return }
-                if let shape = receiver.receive(frame) { onCursor?(shape) }
-            }
-        }
     }
 
     func addSharedDisplayTrack() throws -> any SharedDisplayVideoSink {
@@ -103,6 +98,40 @@ private enum WebRTCError: Error {
         guard let channel = connection.dataChannel(forLabel: label, configuration: configuration)
         else { throw WebRTCError.channelCreationFailed }
         inputChannel = channel
+        channel.delegate = self
+    }
+
+    var canSendMouseMove: Bool {
+        guard let inputChannel, inputChannel.readyState == .open else { return false }
+        return inputChannel.bufferedAmount <= Self.mouseMoveBufferLimit
+    }
+
+    func sendInput(_ message: InputMessage) -> Bool {
+        guard let inputChannel, inputChannel.readyState == .open,
+              let data = try? JSONEncoder().encode(message) else { return false }
+        return inputChannel.sendData(RTCDataBuffer(data: data, isBinary: false))
+    }
+
+    nonisolated func dataChannel(_ channel: RTCDataChannel, didReceiveMessageWith buffer: RTCDataBuffer) {
+        guard !buffer.isBinary else { return }
+        let data = buffer.data
+        DispatchQueue.main.async { [weak self] in
+            guard let self, !closed, inputChannel === channel else { return }
+            switch receiver.receive(data) {
+            case .input(let message): onInput?(.message(message))
+            case .cursor(let shape): onCursor?(shape)
+            case nil: break
+            }
+        }
+    }
+
+    nonisolated func dataChannelDidChangeState(_ channel: RTCDataChannel) {
+        guard channel.readyState == .closed else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, !closed, inputChannel === channel else { return }
+            receiver = InputChannelReceiver()
+            onInput?(.closed)
+        }
     }
 
     func sendCursor(_ shape: CursorShape) async -> Bool {
@@ -110,12 +139,6 @@ private enum WebRTCError: Error {
         return await shape.send(bufferedAmount: { channel.readyState == .open ? channel.bufferedAmount : nil }) {
             channel.sendData(RTCDataBuffer(data: $0, isBinary: false))
         }
-    }
-
-    nonisolated func dataChannelDidChangeState(_ dataChannel: RTCDataChannel) {}
-
-    nonisolated func dataChannel(_ dataChannel: RTCDataChannel, didReceiveMessageWith buffer: RTCDataBuffer) {
-        incoming.continuation.yield(buffer.data)
     }
 
     func makeOffer() async throws -> String {
@@ -150,11 +173,12 @@ private enum WebRTCError: Error {
 
     func close() {
         closed = true
-        incoming.continuation.finish()
-        cursorReader?.cancel()
+        receiver = InputChannelReceiver()
         onCursor = nil
+        onInput = nil
         video?.setTrack(nil)
         candidateOutput.finish()
+        inputChannel?.delegate = nil
         inputChannel?.close()
         inputChannel = nil
         connection.close()
@@ -168,13 +192,13 @@ private enum WebRTCError: Error {
 
     nonisolated func peerConnection(_ connection: RTCPeerConnection, didOpen dataChannel: RTCDataChannel) {
         guard dataChannel.label == inputChannelLabel else { return }
-        dataChannel.delegate = self
-        // WebRTC delivers this object on its signaling thread. Retain it on the main actor for the session.
-        nonisolated(unsafe) let channel = dataChannel
-        Task { @MainActor in
-            guard !closed else { return }
-            inputChannel = channel
+        // Enqueue adoption before any receive or close callback from the delegate.
+        DispatchQueue.main.async { [weak self] in
+            guard let self, !closed, inputChannel == nil else { return }
+            inputChannel = dataChannel
+            if dataChannel.readyState == .closed { onInput?(.closed) }
         }
+        dataChannel.delegate = self
     }
 
     nonisolated func peerConnection(_ connection: RTCPeerConnection, didChange state: RTCSignalingState) {}
