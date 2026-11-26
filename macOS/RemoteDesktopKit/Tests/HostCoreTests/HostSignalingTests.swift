@@ -654,6 +654,229 @@ private enum ReleaseTrigger: CaseIterable {
     }
 }
 
+@Test(.timeLimit(.minutes(1)), arguments: [MouseButton.left, .right])
+@MainActor func hostRecoversARejectedMouseUpWithoutMoreInput(button: MouseButton) async throws {
+    let peer = OfferPeer()
+    let mouse = RecordingMouseInjector(blockedReleases: [button])
+    let keyboard = RecordingKeyboardInjector()
+    let host = HostSessionEngine(capture: Capture(), access: grantedHostPermissions(), inject: mouse.post,
+                                 injectKey: keyboard.post, makePeer: { _, _ in peer }, send: { _ in })
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
+    let deliver = try #require(peer.onInput)
+    let edge = CGPoint(x: 1, y: 1)
+    deliver(.message(InputMessage(1, .down(button, 2, edge))))
+    #expect(await echoIDs(through: 1, from: peer.echoes.stream) == [1])
+
+    deliver(.message(InputMessage(2, .up(button, 2, edge))))
+    deliver(.message(InputMessage(3, .keyDown("KeyA"))))
+    // The later echo confirms the short retry finished while injection was still failing.
+    try #require(await echoIDs(through: 3, from: peer.echoes.stream) == [3])
+    try #require(mouse.posted.map(\.kind) == [.down(button)])
+    mouse.blockedReleases.removeAll()
+    try await waitFor { mouse.posted.contains { $0.kind == .up(button) } }
+    #expect(mouse.posted == [
+        PostedMouseEvent(kind: .down(button), point: CGPoint(x: 399, y: 499), clickCount: 2),
+        PostedMouseEvent(kind: .up(button), point: CGPoint(x: 399, y: 499), clickCount: 2),
+    ])
+
+    deliver(.message(InputMessage(4, .move(.zero))))
+    #expect(await echoIDs(through: 4, from: peer.echoes.stream).last == 4)
+    #expect(mouse.posted.last == PostedMouseEvent(kind: .move, point: CGPoint(x: -400, y: 50)))
+    await host.close()
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func delayedMouseUpPreservesItsTargetAndOtherHeldInput() async throws {
+    let peer = OfferPeer()
+    let keyboard = RecordingKeyboardInjector()
+    let mouse = RecordingMouseInjector(blockedReleases: [.left])
+    var postedScrolls: [PostedScrollEvent] = []
+    let host = HostSessionEngine(capture: Capture(), access: grantedHostPermissions(), inject: mouse.post,
+                                 injectKey: keyboard.post, injectScroll: { event in
+                                     postedScrolls.append(event)
+                                     return true
+                                 }, makePeer: { _, _ in peer }, send: { _ in })
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "first", iceServers: [])))
+    let deliver = try #require(peer.onInput)
+    deliver(.message(InputMessage(1, .keyDown("ShiftLeft"))))
+    deliver(.message(InputMessage(2, .down(.right, 1, .zero))))
+    deliver(.message(InputMessage(3, .down(.left, 1, .zero))))
+    #expect(await echoIDs(through: 3, from: peer.echoes.stream) == [1, 2, 3])
+
+    deliver(.message(InputMessage(4, .up(.left, 2, CGPoint(x: 1, y: 1)))))
+    deliver(.message(InputMessage(5, .move(CGPoint(x: 0.5, y: 0.5)))))
+    let scroll = ScrollInput(deltaX: -4, deltaY: 8, scrollPhase: CGScrollPhase.changed.rawValue)
+    deliver(.message(InputMessage(6, .scroll(scroll, at: CGPoint(x: 0.25, y: 0.5)))))
+    deliver(.message(InputMessage(7, .keyDown("KeyA"))))
+    #expect(await echoIDs(through: 7, from: peer.echoes.stream) == [5, 6, 7])
+    #expect(mouse.posted.map(\.kind) == [.down(.right), .down(.left), .drag(.right)])
+    #expect(mouse.posted.last?.point == CGPoint(x: 0, y: 275))
+    #expect(mouse.posted.last?.flags.contains(.maskShift) == true)
+    let postedScroll = try #require(postedScrolls.first)
+    #expect(postedScrolls.count == 1)
+    #expect(postedScroll.unit == .pixel)
+    #expect(postedScroll.deltaX == -4)
+    #expect(postedScroll.deltaY == 8)
+    #expect(postedScroll.scrollPhase == CGScrollPhase.changed.rawValue)
+    #expect(postedScroll.location == CGPoint(x: -200, y: 275))
+    #expect(postedScroll.flags.contains(.maskShift))
+
+    mouse.blockedReleases.removeAll()
+    try await waitFor { mouse.posted.contains { $0.kind == .up(.left) } }
+    #expect(mouse.posted.map(\.kind) == [.down(.right), .down(.left), .drag(.right), .up(.left)])
+    #expect(mouse.posted.last?.point == CGPoint(x: 399, y: 499))
+    #expect(mouse.posted.last?.clickCount == 2)
+    #expect(mouse.posted.last?.flags.contains(.maskShift) == true)
+    #expect(keyboard.posted.map(\.isDown) == [true, true])
+
+    deliver(.message(InputMessage(8, .releaseAll)))
+    #expect(await echoIDs(through: 8, from: peer.echoes.stream) == [8])
+    #expect(mouse.posted.last == PostedMouseEvent(
+        kind: .up(.right), point: CGPoint(x: 0, y: 275), clickCount: 1
+    ))
+    #expect(keyboard.posted.map(\.isDown) == [true, true, false, false])
+    await host.close()
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: [false, true])
+@MainActor func rightClickCompletesWhileLeftReleaseIsBlocked(rightReleaseAlsoFails: Bool) async throws {
+    let peer = OfferPeer()
+    let mouse = RecordingMouseInjector(blockedReleases: rightReleaseAlsoFails ? [.left, .right] : [.left])
+    let keyboard = RecordingKeyboardInjector()
+    let host = HostSessionEngine(capture: Capture(), access: grantedHostPermissions(), inject: mouse.post,
+                                 injectKey: keyboard.post, makePeer: { _, _ in peer }, send: { _ in })
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "first", iceServers: [])))
+    let deliver = try #require(peer.onInput)
+    deliver(.message(InputMessage(1, .keyDown("KeyA"))))
+    deliver(.message(InputMessage(2, .down(.left, 1, .zero))))
+    #expect(await echoIDs(through: 2, from: peer.echoes.stream) == [1, 2])
+
+    deliver(.message(InputMessage(3, .up(.left, 1, CGPoint(x: 1, y: 1)))))
+    deliver(.message(InputMessage(4, .up(.left, 1, .zero))))
+    deliver(.message(InputMessage(5, .down(.right, 1, .zero))))
+    deliver(.message(InputMessage(6, .up(.right, 1, .zero))))
+    deliver(.message(InputMessage(7, .keyUp("KeyA"))))
+    // The key release confirms both mouse-up messages finished foreground processing.
+    let echoes = await echoIDs(through: 7, from: peer.echoes.stream)
+    #expect(echoes == (rightReleaseAlsoFails ? [5, 7] : [5, 6, 7]))
+    mouse.blockedReleases.remove(.right)
+    try await waitFor { mouse.posted.contains { $0.kind == .up(.right) } }
+    #expect(mouse.posted.map(\.kind) == [.down(.left), .down(.right), .up(.right)])
+
+    mouse.blockedReleases.removeAll()
+    try await waitFor { mouse.posted.count >= 4 }
+    #expect(Array(mouse.posted.dropFirst(2)) == [
+        PostedMouseEvent(kind: .up(.right), point: CGPoint(x: -400, y: 50), clickCount: 1),
+        PostedMouseEvent(kind: .up(.left), point: CGPoint(x: 399, y: 499), clickCount: 1),
+    ])
+    await host.close()
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: [false, true])
+@MainActor func hostFinishesRejectedMouseReleaseAcrossInputClosure(closesChannel: Bool) async throws {
+    let peer = OfferPeer()
+    let nextPeer = OfferPeer()
+    let keyboard = RecordingKeyboardInjector()
+    let mouse = RecordingMouseInjector(blockedReleases: [.left])
+    let first = SignalingMessage(.sessionStarted(sessionID: "first", iceServers: []))
+    let end = SignalingMessage(.sessionEnded(sessionID: "first", reason: .controllerDisconnected))
+    let next = SignalingMessage(.sessionStarted(sessionID: "next", iceServers: []))
+    var peers = [peer, nextPeer]
+    let host = HostSessionEngine(capture: Capture(), access: grantedHostPermissions(), inject: mouse.post,
+                                 injectKey: keyboard.post, makePeer: { _, _ in peers.removeFirst() }, send: { _ in })
+    try await host.receive(first)
+    let deliver = try #require(peer.onInput)
+    deliver(.message(InputMessage(1, .keyDown("ShiftLeft"))))
+    deliver(.message(InputMessage(2, .down(.left, 1, .zero))))
+    #expect(await echoIDs(through: 2, from: peer.echoes.stream) == [1, 2])
+    deliver(.message(InputMessage(3, .up(.left, 1, CGPoint(x: 0.5, y: 0.5)))))
+
+    // Close the channel during a short retry, or end the session during background retry.
+    if closesChannel {
+        var rejected = mouse.rejectedRelease.stream.makeAsyncIterator()
+        _ = await rejected.next()
+        deliver(.closed)
+    } else {
+        deliver(.message(InputMessage(4, .keyDown("KeyA"))))
+        try #require(await echoIDs(through: 4, from: peer.echoes.stream) == [4])
+        try await host.receive(end)
+        try await host.receive(next)
+        #expect(mouse.posted.map(\.kind) == [.down(.left)])
+    }
+    mouse.blockedReleases.removeAll()
+    try await waitFor { mouse.posted.count >= 2 }
+    let firstPoint = CGPoint(x: -400, y: 50)
+    #expect(mouse.posted.map(\.kind) == [.down(.left), .up(.left)])
+    #expect(mouse.posted.first?.flags.contains(.maskShift) == true)
+    #expect(mouse.posted.last == PostedMouseEvent(kind: .up(.left), point: firstPoint, clickCount: 1))
+    #expect(keyboard.posted.filter { $0.code == "ShiftLeft" }.map(\.isDown) == [true, false])
+    if closesChannel {
+        try await host.receive(end)
+        try await host.receive(next)
+    }
+
+    let deliverNext = try #require(nextPeer.onInput)
+    let edge = CGPoint(x: 1, y: 1)
+    deliverNext(.message(InputMessage(1, .down(.left, 2, edge))))
+    deliver(.message(InputMessage(5, .releaseAll)))
+    deliverNext(.message(InputMessage(2, .move(CGPoint(x: 0.5, y: 0.5)))))
+    deliverNext(.message(InputMessage(3, .releaseAll)))
+    #expect(await echoIDs(through: 3, from: nextPeer.echoes.stream) == [1, 2, 3])
+    await host.close()
+    let nextPoint = CGPoint(x: 0, y: 275)
+    #expect(Array(mouse.posted.dropFirst(2)) == [
+        PostedMouseEvent(kind: .down(.left), point: CGPoint(x: 399, y: 499), clickCount: 2),
+        PostedMouseEvent(kind: .drag(.left), point: nextPoint, clickCount: 2),
+        PostedMouseEvent(kind: .up(.left), point: nextPoint, clickCount: 2),
+    ])
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func channelCloseDuringMouseReleaseClearsShiftBeforeRemainingButton() async throws {
+    enum Release: Equatable {
+        case mouse(MouseButton)
+        case shift
+    }
+
+    let peer = OfferPeer()
+    let mouse = RecordingMouseInjector(blockedReleases: [.left, .right])
+    var releases: [Release] = []
+    let host = HostSessionEngine(
+        capture: Capture(), access: grantedHostPermissions(),
+        inject: { event in
+            guard mouse.post(event) else { return false }
+            if case .up(let button) = event.kind {
+                releases.append(.mouse(button))
+                if releases.count == 1 { peer.onInput?(.closed) }
+            }
+            return true
+        }, injectKey: { event in
+            if event.code == "ShiftLeft", !event.isDown { releases.append(.shift) }
+            return true
+        }, makePeer: { _, _ in peer }, send: { _ in }
+    )
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "first", iceServers: [])))
+    let deliver = try #require(peer.onInput)
+    let edge = CGPoint(x: 1, y: 1)
+    deliver(.message(InputMessage(1, .keyDown("ShiftLeft"))))
+    deliver(.message(InputMessage(2, .down(.left, 1, .zero))))
+    deliver(.message(InputMessage(3, .down(.right, 1, .zero))))
+    deliver(.message(InputMessage(4, .up(.left, 1, edge))))
+    deliver(.message(InputMessage(5, .up(.right, 1, .zero))))
+    deliver(.message(InputMessage(6, .keyDown("KeyA"))))
+    try #require(await echoIDs(through: 6, from: peer.echoes.stream) == [1, 2, 3, 6])
+    try #require(releases.isEmpty)
+
+    mouse.blockedReleases.removeAll()
+    try await waitFor { mouse.posted.count == 4 && releases.contains(.shift) }
+    #expect(releases == [.mouse(.left), .shift, .mouse(.right)])
+    let firstRelease = try #require(mouse.posted.dropFirst(2).first)
+    #expect(firstRelease.point == CGPoint(x: 399, y: 499))
+    #expect(firstRelease.flags.contains(.maskShift))
+    #expect(mouse.posted.last == PostedMouseEvent(
+        kind: .up(.right), point: CGPoint(x: 399, y: 499), clickCount: 1
+    ))
+    await host.close()
+}
+
 @Test(.timeLimit(.minutes(1))) @MainActor func hostRetriesRejectedEchoWithoutReorderingLaterEchoes() async throws {
     let peer = OfferPeer()
     peer.rejectEchoOnce = 2
@@ -756,6 +979,25 @@ private func echoIDs(through end: UInt64, from stream: AsyncStream<InputMessage>
         guard permitted else { return false }
         posted.append(event)
         if !event.isDown { released.continuation.yield() }
+        return true
+    }
+}
+
+@MainActor private final class RecordingMouseInjector {
+    var blockedReleases: Set<MouseButton>
+    private(set) var posted: [PostedMouseEvent] = []
+    let rejectedRelease = AsyncStream.makeStream(of: Void.self, bufferingPolicy: .bufferingNewest(1))
+
+    init(blockedReleases: Set<MouseButton>) {
+        self.blockedReleases = blockedReleases
+    }
+
+    func post(_ event: PostedMouseEvent) -> Bool {
+        if case .up(let button) = event.kind, blockedReleases.contains(button) {
+            rejectedRelease.continuation.yield()
+            return false
+        }
+        posted.append(event)
         return true
     }
 }
