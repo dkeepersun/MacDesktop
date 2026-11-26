@@ -15,15 +15,16 @@ public struct HostPermissions: Equatable {
     }
 
     public var requiresGuidance: Bool {
-        !accessibility || screenRecording == .missing || screenRecording == .needsRestart
+        unavailablePermissionReason() != nil
     }
 
-    var unavailablePermissionReason: DisconnectReason? {
-        switch (screenRecording, accessibility) {
-        case (.missing, false), (.needsRestart, false): .hostPermissionsMissing
-        case (.missing, true), (.needsRestart, true): .hostScreenRecordingMissing
-        case (.available, false), (.checking, false): .hostAccessibilityMissing
-        case (.available, true), (.checking, true): nil
+    func unavailablePermissionReason(screenCaptureDenied: Bool = false) -> DisconnectReason? {
+        let screenUnavailable = screenCaptureDenied || screenRecording == .missing || screenRecording == .needsRestart
+        return switch (screenUnavailable, accessibility) {
+        case (true, false): .hostPermissionsMissing
+        case (true, true): .hostScreenRecordingMissing
+        case (false, false): .hostAccessibilityMissing
+        case (false, true): nil
         }
     }
 }

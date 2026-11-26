@@ -37,6 +37,10 @@ public enum DisplayCaptureError: Error {
     @ObservationIgnored private var screenCheck: Task<Void, Never>?
     @ObservationIgnored private var screenCheckGeneration: UInt64 = 0
     @ObservationIgnored private var captureCheckGeneration: UInt64?
+    @ObservationIgnored private var captureStartup: Task<Void, Error>?
+    @ObservationIgnored private var permissionWait: (
+        sessionID: String, updates: AsyncStream<Void>.Continuation, cancelled: Bool
+    )?
 
     public init(
         capture: any DisplayCapture,
@@ -75,23 +79,15 @@ public enum DisplayCaptureError: Error {
         schedulePermissionCheck()
     }
 
-    public func refreshPermissions() async {
-        schedulePermissionCheck()
-        await screenCheck?.value
-    }
-
     public func receive(_ message: SignalingMessage) async throws {
         switch message.payload {
-        case let .sessionStarted(id, iceServers) where session == nil:
+        case let .sessionStarted(id, iceServers) where session == nil && permissionWait == nil:
             schedulePermissionCheck()
-            if permissions.accessibility && permissions.screenRecording == .checking {
-                await screenCheck?.value
-                guard session == nil else { return }
+            if permissions.accessibility && screenCheck != nil {
+                guard await waitForScreenCheck(sessionID: id) else { return }
             }
-            if let reason = permissions.unavailablePermissionReason {
-                try await send(SignalingMessage(.sessionEnded(sessionID: id, reason: reason)))
-                return
-            }
+            guard !Task.isCancelled else { return }
+            if try await rejectIfMissingPermissions(sessionID: id) { return }
             let peer = try makePeer(iceServers, .h264)
             let session = SignalingSession(id: id, peer: peer)
             self.session = session
@@ -106,30 +102,49 @@ public enum DisplayCaptureError: Error {
             defer {
                 if captureCheckGeneration == generation { captureCheckGeneration = nil }
             }
-            do {
+            let startup = Task { [capture] in
+                try Task.checkCancellation()
                 try await capture.start(sendingTo: sink)
+            }
+            captureStartup = startup
+            let result = await startup.result
+            guard self.session === session, closeTask == nil, !Task.isCancelled else { return }
+            captureStartup = nil
+            do {
+                try result.get()
             } catch DisplayCaptureError.screenRecordingDenied {
                 recordCaptureResult(.needsRestart, generation: generation)
-                await close()
-                let reason: DisconnectReason = permissions.accessibility
-                    ? .hostScreenRecordingMissing : .hostPermissionsMissing
-                try await send(SignalingMessage(.sessionEnded(sessionID: id, reason: reason)))
+                schedulePermissionCheck()
+                _ = try await rejectIfMissingPermissions(sessionID: id, screenCaptureDenied: true)
                 return
             }
             if permissions.screenRecording == .checking {
                 recordCaptureResult(.available, generation: generation)
             }
+            schedulePermissionCheck()
+            if try await rejectIfMissingPermissions(sessionID: id) { return }
             let offer = try await peer.makeOffer()
+            guard self.session === session, closeTask == nil, !Task.isCancelled else { return }
+            schedulePermissionCheck()
+            if try await rejectIfMissingPermissions(sessionID: id) { return }
             try await session.announce(offer, type: .offer, send: send)
         case let .answer(id, sdp) where session?.id == id:
             try await session?.setRemoteDescription(sdp, type: .answer)
         case let .iceCandidate(id, candidate) where session?.id == id:
             try await session?.addRemoteCandidate(candidate)
-        case let .sessionEnded(id, _) where session?.id == id:
+        case let .sessionEnded(id, _) where session?.id == id || permissionWait?.sessionID == id:
             await close()
         default:
             break
         }
+    }
+
+    private func rejectIfMissingPermissions(sessionID: String, screenCaptureDenied: Bool = false) async throws -> Bool {
+        guard let reason = permissions.unavailablePermissionReason(screenCaptureDenied: screenCaptureDenied)
+        else { return false }
+        if session?.id == sessionID { await close() }
+        try await send(SignalingMessage(.sessionEnded(sessionID: sessionID, reason: reason)))
+        return true
     }
 
     public func register(name: String, installationID: String) async throws {
@@ -137,17 +152,24 @@ public enum DisplayCaptureError: Error {
     }
 
     public func close() async {
+        permissionWait?.cancelled = true
+        permissionWait?.updates.finish()
         if let closeTask {
             await closeTask.value
             return
         }
         guard let session else { return }
         stopReceivingInput(on: session)
+        let startup = captureStartup
+        startup?.cancel()
         let task = Task {
             await inputTask?.value
+            // A capture adapter can complete its start after cancellation.
+            _ = await startup?.result
             await capture.stop()
             session.close()
             self.session = nil
+            captureStartup = nil
             closeTask = nil
         }
         closeTask = task
@@ -284,6 +306,17 @@ public enum DisplayCaptureError: Error {
         return false
     }
 
+    private func waitForScreenCheck(sessionID: String) async -> Bool {
+        let (stream, updates) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        permissionWait = (sessionID, updates, false)
+        defer { permissionWait = nil }
+        var iterator = stream.makeAsyncIterator()
+        while permissions.accessibility && screenCheck != nil {
+            guard await iterator.next() != nil, permissionWait?.cancelled == false else { return false }
+        }
+        return !Task.isCancelled
+    }
+
     private func schedulePermissionCheck() {
         guard access.screenRecordingGranted else {
             if permissions.screenRecording != .missing { invalidateScreenCheck() }
@@ -317,6 +350,7 @@ public enum DisplayCaptureError: Error {
         guard generation == screenCheckGeneration else { return }
         screenCheck = nil
         publishPermissions(screenRecording: access.screenRecordingGranted ? outcome : .missing)
+        permissionWait?.updates.yield()
     }
 
     private func invalidateScreenCheck() {
@@ -336,6 +370,8 @@ public enum DisplayCaptureError: Error {
 
     private func publishPermissions(screenRecording: HostPermissions.ScreenRecording) {
         let current = HostPermissions(screenRecording: screenRecording, accessibility: access.accessibilityGranted)
-        if current != permissions { permissions = current }
+        guard current != permissions else { return }
+        permissions = current
+        permissionWait?.updates.yield()
     }
 }
