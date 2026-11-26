@@ -12,7 +12,7 @@ struct HostApp: App {
         MenuBarExtra("主机", systemImage: "display") {
             HostWindowLayout.menuPanel(
                 VStack(alignment: .leading, spacing: 12) {
-                    Text(startup.engine.state.label)
+                    Text(startup.signaling.accessKeyError ?? startup.engine.state.label)
                     if let name = startup.engine.controllerName {
                         Text("控制端：\(name)")
                     }
@@ -21,11 +21,36 @@ struct HostApp: App {
                     Divider()
                     HostPermissionRows(engine: startup.engine)
                     Divider()
+                    Button("设置…") { startup.showSettings() }
                     Button("退出主机") { NSApp.terminate(nil) }
                 }
             )
         }
         .menuBarExtraStyle(.window)
+    }
+}
+
+private struct HostSettings: View {
+    let signaling: HostSignaling
+    @State var accessKey: String
+    @State private var saveFailed = false
+    let reconnect: () -> Void
+
+    var body: some View {
+        Form {
+            SecureField("访问密钥", text: $accessKey)
+            if let error = signaling.accessKeyError {
+                Text(error).foregroundStyle(.red)
+            }
+            if saveFailed {
+                Text("无法保存访问密钥。").foregroundStyle(.red)
+            }
+            Button("保存") {
+                saveFailed = !signaling.saveAccessKey(accessKey, reconnect: reconnect)
+            }
+        }
+        .padding()
+        .frame(width: 440)
     }
 }
 
@@ -75,13 +100,26 @@ private struct HostPermissionRows: View {
 
 @MainActor
 private final class HostStartup: NSObject, NSApplicationDelegate {
-    private let signaling = HostSignaling()
+    let signaling = HostSignaling()
+    private lazy var identity = InstallationIdentity(name: UserDefaults.standard.string(forKey: "hostName"))
+    private lazy var serverAddress = ServerAddress.resolve()
     lazy var engine = HostSessionEngine(
         makeCapture: { ScreenCaptureKitDisplay() }, permissionProbe: ScreenCaptureKitDisplay(),
         access: SystemHostPermissionAccess(), cursorSource: SystemCursorSource(),
         makePeer: WebRTCSessionFactory().makePeer, send: signaling.send
     )
     private var guide: NSWindow?
+    private var settings: NSWindow?
+
+    func showSettings() {
+        if settings == nil {
+            settings = makeWindow(title: "主机设置", content: HostSettings(
+                signaling: signaling, accessKey: signaling.accessKey, reconnect: { [weak self] in self?.connect() }
+            ))
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        settings?.makeKeyAndOrderFront(nil)
+    }
 
     private func showGuide() {
         let content = HostWindowLayout.permissionGuide(
@@ -90,25 +128,30 @@ private final class HostStartup: NSObject, NSApplicationDelegate {
                 HostPermissionRows(engine: engine)
             }
         )
-        let window = NSWindow(contentViewController: NSHostingController(rootView: content))
-        window.title = "主机权限设置"
-        window.styleMask = [.titled, .closable]
-        window.isReleasedWhenClosed = false
-        window.center()
+        let window = makeWindow(title: "主机权限设置", content: content)
         guide = window
         NSApp.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)
     }
 
+    private func makeWindow(title: String, content: some View) -> NSWindow {
+        let window = NSWindow(contentViewController: NSHostingController(rootView: content))
+        window.title = title
+        window.styleMask = [.titled, .closable]
+        window.isReleasedWhenClosed = false
+        window.center()
+        return window
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         showGuideWhenPermissionStatusIsKnown()
-        let configuration = UserDefaults.standard
-        let identity = InstallationIdentity(name: configuration.string(forKey: "hostName"))
-        let address = ServerAddress.resolve()
-        Task {
-            await signaling.run(engine: engine, registration: HostSignaling.registration(
-                name: identity.name, installationID: identity.id
-            ), makeConnection: { SignalingSocket(serverAddress: address) })
+        connect()
+    }
+
+    private func connect() {
+        let address = serverAddress
+        signaling.connect(engine: engine, name: identity.name, installationID: identity.id) {
+            SignalingSocket(serverAddress: address)
         }
     }
 
