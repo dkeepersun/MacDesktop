@@ -9,10 +9,14 @@ import (
 )
 
 func main() {
-	address := flag.String("listen", ":8080", "HTTP listen address")
+	address := flag.String("listen", ":8080", "HTTP or HTTPS listen address")
 	flag.Parse()
 
 	turn, err := loadTURNConfig()
+	if err != nil {
+		log.Fatal(err)
+	}
+	server, err := newSignalingServer(turn)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -20,10 +24,26 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	server := &http.Server{
+	log.Fatal(serveSignaling(server, listener))
+}
+
+func newSignalingServer(turn turnConfig) (*http.Server, error) {
+	tlsConfig, err := loadTLSConfig()
+	if err != nil {
+		return nil, err
+	}
+	return &http.Server{
 		Handler:           newSignalingHandlerWithTURN(turn),
 		ReadHeaderTimeout: 5 * time.Second,
+		TLSConfig:         tlsConfig,
+	}, nil
+}
+
+func serveSignaling(server *http.Server, listener net.Listener) error {
+	if server.TLSConfig != nil {
+		log.Printf("signaling listening on https://%s", listener.Addr())
+		return server.ServeTLS(listener, "", "")
 	}
-	log.Printf("signaling listening on %s", listener.Addr())
-	log.Fatal(server.Serve(listener))
+	log.Printf("signaling listening on http://%s", listener.Addr())
+	return server.Serve(listener)
 }

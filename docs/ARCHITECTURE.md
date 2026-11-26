@@ -93,6 +93,8 @@ ScreenCaptureKit、`CGEvent`、`CGEventTap` 和 WebRTC 都包在适配器接口�
 
 Go 服务启动时从 `TURN_URLS` 读取逗号分隔的 URI，例如 `turn:relay.example.test:3478?transport=udp,turn:relay.example.test:3478?transport=tcp,turns:relay.example.test:5349?transport=tcp`。`TURN_SHARED_SECRET` 使用 coturn 的 `static-auth-secret`，coturn 须开启 `use-auth-secret`。两个环境变量均为空时，Go 服务下发空的 ICE 服务器列表。只配置其中一个时，Go 服务会报告配置错误并退出。
 
+Go 服务同时设置 `TLS_CERT_FILE`（PEM 完整证书链）和 `TLS_KEY_FILE`（对应的 PEM 私钥）时，在 `-listen` 指定的地址（例如 `:9443`）提供 HTTPS 和 WSS `/ws`。两个变量均为空时，继续提供明文 HTTP。只配置其中一个或启动时无法加载证书对时，Go 服务会报告原因并退出。续期工具替换文件后，新的 TLS 握手会读取证书对，已建立的 WebSocket 连接继续运行。加载失败时记录原因并继续使用最近一次成功加载的证书对。
+
 Tailscale + 系统屏幕共享可以保留为个人远程访问的备用方式。自研公网模式通过 WebRTC 和 TURN 建连。Mac mini 上第三方 VPN 的全局隧道、网络过滤、UDP 限制以及 VPN 启停可能影响两种建连路径，将实际在用的 VPN 纳入验收。
 
 ## 开发顺序与验收
