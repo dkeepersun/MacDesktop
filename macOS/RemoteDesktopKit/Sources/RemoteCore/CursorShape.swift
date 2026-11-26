@@ -59,8 +59,7 @@ package struct CursorShapeReceiver {
         let decoder = JSONDecoder()
         guard frame.count <= CursorShapePart.maxFrame else { return nil }
         guard let part = try? decoder.decode(CursorShapePart.self, from: frame) else {
-            buffer = Data()
-            total = 0
+            self = Self()
             return try? decoder.decode(CursorShape.self, from: frame)
         }
         if part.offset == 0 {
@@ -69,13 +68,12 @@ package struct CursorShapeReceiver {
         }
         guard part.total == total, total <= CursorShapePart.maxTotal, part.offset == buffer.count,
               !part.payload.isEmpty, total >= buffer.count + part.payload.count else {
-            buffer = Data()
-            total = 0
+            self = Self()
             return nil
         }
         buffer.append(part.payload)
         guard buffer.count == total else { return nil }
-        defer { buffer = Data(); total = 0 }
+        defer { self = Self() }
         return try? decoder.decode(CursorShape.self, from: buffer)
     }
 }

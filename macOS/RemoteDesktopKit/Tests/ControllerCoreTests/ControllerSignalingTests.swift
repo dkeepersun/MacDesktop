@@ -233,3 +233,52 @@ import Testing
     send(CursorShape(hash: "arrow", hotSpotX: 0, hotSpotY: 0, image: bitmap))
     #expect(fixture.controller.videoCursor == nil)
 }
+
+@Test(.timeLimit(.minutes(1))) @MainActor func largeCursorThenArrowApplyOnTheSameChannel() async throws {
+    let fixture = try await ControllerFixture()
+    defer { fixture.connection.finish() }
+    try await fixture.startSession()
+    fixture.controller.setPointerOverVideo(true)
+    let deliver = try #require(fixture.peer.onCursor)
+    let bitmap = try #require(NSBitmapImageRep(
+        bitmapDataPlanes: nil, pixelsWide: 256, pixelsHigh: 256, bitsPerSample: 8,
+        samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+        bytesPerRow: 1024, bitsPerPixel: 32
+    ))
+    let pixels = try #require(bitmap.bitmapData)
+    pixels.update(repeating: 255, count: bitmap.bytesPerRow * bitmap.pixelsHigh)
+    let largeImage = try #require(bitmap.tiffRepresentation(using: .none, factor: 1))
+    let repository = (0..<5).reduce(URL(fileURLWithPath: #filePath)) { path, _ in path.deletingLastPathComponent() }
+    let arrow = try JSONDecoder().decode(CursorShape.self, from: Data(contentsOf: repository.appending(path: "protocol/input/cursor-image.json")))
+    let large = CursorShape(hash: "large", hotSpotX: 12, hotSpotY: 30, image: largeImage)
+    #expect(try JSONEncoder().encode(large).count > 262_144)
+    var receiver = CursorShapeReceiver()
+    var received: [CursorShape] = []
+    func transmit(_ frame: Data) -> Bool {
+        guard frame.count <= 262_144 else { return false }
+        if let shape = receiver.receive(frame) {
+            received.append(shape)
+            deliver(shape)
+        }
+        return true
+    }
+
+    // A write rejected mid-image leaves an incomplete transfer. A retry starts at offset zero.
+    var writes = 0
+    let interrupted = large.send { frame in
+        writes += 1
+        return writes == 1 && transmit(frame)
+    }
+    #expect(!interrupted)
+    #expect(fixture.controller.videoCursor == nil)
+
+    #expect(large.send(transmit))
+    let first = try #require(fixture.controller.videoCursor)
+    #expect(first.image.size == NSSize(width: 256, height: 256))
+    #expect(first.hotSpot == NSPoint(x: 12, y: 30))
+    #expect(arrow.send(transmit))
+    let second = try #require(fixture.controller.videoCursor)
+    #expect(second.image.size == NSSize(width: 16, height: 16))
+    #expect(second.hotSpot == NSPoint(x: 0, y: 1))
+    #expect(received == [large, arrow])
+}

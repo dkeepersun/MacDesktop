@@ -34,19 +34,10 @@ func TestSignalingFixturesRoundTrip(t *testing.T) {
 			}
 
 			var header envelope
-			var want, got any
 			if err := json.Unmarshal(original, &header); err != nil {
 				t.Fatal(err)
 			}
-			if err := json.Unmarshal(original, &want); err != nil {
-				t.Fatal(err)
-			}
-			if err := json.Unmarshal(output, &got); err != nil {
-				t.Fatal(err)
-			}
-			if !reflect.DeepEqual(got, want) {
-				t.Fatalf("round trip changed JSON:\nwant %s\ngot  %s", original, output)
-			}
+			assertSameJSON(t, original, output)
 			expectedTypes[header.Type] = true
 		})
 	}
@@ -88,16 +79,21 @@ func TestCursorFixtures(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			var want, got any
-			if err := json.Unmarshal(input, &want); err != nil {
-				t.Fatal(err)
-			}
-			if err := json.Unmarshal(output, &got); err != nil {
-				t.Fatal(err)
-			}
-			if !reflect.DeepEqual(want, got) {
-				t.Fatalf("round trip changed %s", input)
-			}
+			assertSameJSON(t, input, output)
 		})
+	}
+}
+
+func assertSameJSON(t *testing.T, original, output []byte) {
+	t.Helper()
+	var want, got any
+	if err := json.Unmarshal(original, &want); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(output, &got); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("round trip changed JSON:\nwant %s\ngot  %s", original, output)
 	}
 }
