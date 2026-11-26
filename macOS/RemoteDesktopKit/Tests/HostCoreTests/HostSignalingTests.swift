@@ -1,4 +1,5 @@
 import CoreVideo
+import Foundation
 import HostCore
 import RemoteCore
 import ScreenCaptureKit
@@ -54,7 +55,7 @@ import Testing
     try await host.receive(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
     try await host.receive(SignalingMessage(.sessionEnded(sessionID: "session-1", reason: .controllerDisconnected)))
     #expect(capture.sink == nil)
-    #expect(peer.steps.last == "close")
+    #expect(peer.closed)
 }
 
 @Test(.timeLimit(.minutes(1))) @MainActor func hostSendsOfferBeforeBufferedLocalCandidate() async throws {
@@ -104,7 +105,8 @@ import Testing
 
     func makeAnswer() async throws -> String { throw UnexpectedCall.makeAnswer }
     func addRemoteCandidate(_ candidate: ICECandidate) async throws { steps.append(candidate.candidate) }
-    func close() { steps.append("close") }
+    private(set) var closed = false
+    func close() { closed = true }
 
     private enum UnexpectedCall: Error {
         case makeAnswer
@@ -157,24 +159,31 @@ private final class VideoSink: SharedDisplayVideoSink {
 }
 
 @Test @MainActor func hostGuidesOwnerToRequestEachMissingPermission() {
-    var requested: [PrivacySettings] = []
+    var requested: PrivacySettings?
+    var destinations: [URL] = []
     let access = HostPermissionAccess(screenGranted: { false }, accessibilityGranted: { false },
-                                      requestAndOpen: { requested.append($0) })
+                                      requestAuthorization: { requested = $0 }, openSettings: { url in
+        #expect(requested?.url == url)
+        destinations.append(url)
+    })
     let host = HostSessionEngine(capture: Capture(), access: access, makePeer: { _, _ in OfferPeer() }, send: { _ in })
     #expect(host.permissions.requiresGuidance)
     access.request(.screenRecording)
     access.request(.accessibility)
-    #expect(requested == [.screenRecording, .accessibility])
+    #expect(destinations == [PrivacySettings.screenRecording.url, PrivacySettings.accessibility.url])
+    #expect(access.requestedScreenRecording)
 }
 
 @Test @MainActor func newlyGrantedScreenRecordingNeedsRestartBeforeSession() async throws {
     var granted = false
-    let access = HostPermissionAccess(screenGranted: { granted }, accessibilityGranted: { true })
+    let access = HostPermissionAccess(screenGranted: { granted }, accessibilityGranted: { true },
+                                      checkCaptureAccess: { throw SCStreamError(.userDeclined) })
     var sent: [SignalingMessage] = []
     let host = HostSessionEngine(capture: Capture(), access: access, makePeer: { _, _ in OfferPeer() },
                                  send: { sent.append($0) })
     #expect(host.permissions.screenRecording == .missing)
     granted = true
+    await access.checkNewScreenGrant()
     #expect(host.permissions.screenRecording == .needsRestart)
     try await host.receive(SignalingMessage(.sessionStarted(sessionID: "pending", iceServers: [])))
     #expect(sent.last?.payload == .sessionEnded(sessionID: "pending", reason: .hostScreenRecordingMissing))
@@ -192,5 +201,19 @@ private final class VideoSink: SharedDisplayVideoSink {
         #expect(sent.last?.payload == .sessionEnded(sessionID: id, reason: .hostScreenRecordingMissing))
     }
     #expect(host.permissions.screenRecording == .needsRestart)
-    #expect(peer.steps == ["close"])
+    #expect(peer.closed)
+}
+
+@Test @MainActor func usableNewScreenGrantCanStartSessionWithoutRestart() async throws {
+    var granted = false
+    let access = HostPermissionAccess(screenGranted: { granted }, accessibilityGranted: { true },
+                                      checkCaptureAccess: {})
+    var sent: [SignalingMessage] = []
+    let host = HostSessionEngine(capture: Capture(), access: access, makePeer: { _, _ in OfferPeer() },
+                                 send: { sent.append($0) })
+    #expect(host.permissions.screenRecording == .missing)
+    granted = true
+    await access.checkNewScreenGrant()
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "ready", iceServers: [])))
+    #expect(sent.last?.payload == .offer(sessionID: "ready", sdp: "local-offer"))
 }

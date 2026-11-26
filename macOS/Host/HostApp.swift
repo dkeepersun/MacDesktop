@@ -34,8 +34,13 @@ private struct HostPermissionRows: View {
                 } else {
                     permissionRow("屏幕录制", granted: permissions.screenRecording == .available, settings: .screenRecording)
                 }
+                if permissions.screenRecording == .missing && access.requestedScreenRecording {
+                    Text("若已在系统设置中授权，重启主机后生效。")
+                    Button("重启主机") { restartHost() }
+                }
                 permissionRow("辅助功能", granted: permissions.accessibility, settings: .accessibility)
             }
+            .task(id: permissions.screenRecording) { await access.checkNewScreenGrant() }
         }
     }
 

@@ -98,8 +98,8 @@ import RemoteCore
             try await session?.addRemoteCandidate(candidate)
         case let .sessionEnded(id, reason) where session?.id == id:
             hostPermissionError = switch reason {
-            case .hostPermissionsMissing: "主机缺少屏幕录制和辅助功能权限。"
-            case .hostScreenRecordingMissing: "主机缺少屏幕录制权限。"
+            case .hostPermissionsMissing: "主机屏幕录制和辅助功能不可用。请检查两项授权，若屏幕录制已授权，请重启主机。"
+            case .hostScreenRecordingMissing: "主机屏幕录制不可用。请检查屏幕录制授权，若已授权，请重启主机。"
             case .hostAccessibilityMissing: "主机缺少辅助功能权限。"
             default: nil
             }
