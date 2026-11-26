@@ -8,15 +8,19 @@ on:
 permissions:
   contents: read
 
-# macOS minutes are expensive: a newer push to the same PR cancels the older run.
-# Pushes to main are never cancelled, so every main commit keeps its own result.
+# The single self-hosted runner runs one job at a time: a newer push to the same
+# PR cancels the older run. Pushes to main are never cancelled, so every main
+# commit keeps its own result.
 concurrency:
   group: verify-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   verify:
-    runs-on: xcode-27
+    # Self-hosted runner on the Mac mini (service actions.runner.dkeepersun-mac_desktop.mac-mini,
+    # installed under ~/actions-runner/mac_desktop). GitHub-hosted macOS minutes for this
+    # private repo ran out, which left every job unstarted.
+    runs-on: [self-hosted, macOS, ARM64, mac-mini]
     env:
       # Match the toolchains used in local development on the Mac mini.
       GO_VERSION: '1.27.4'
@@ -35,6 +39,12 @@ jobs:
       - name: Select Xcode
         run: |
           export DEVELOPER_DIR="/Applications/Xcode_${XCODE_VERSION}.app/Contents/Developer"
+          [[ -d "$DEVELOPER_DIR" ]] || DEVELOPER_DIR="/Applications/Xcode.app/Contents/Developer"
+          actual="$(xcodebuild -version | awk 'NR == 1 { print $2 }')"
+          if [[ "$actual" != "$XCODE_VERSION" ]]; then
+            echo "::error::Expected Xcode $XCODE_VERSION at $DEVELOPER_DIR, found $actual"
+            exit 1
+          fi
           xcodebuild -version
           echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
 
