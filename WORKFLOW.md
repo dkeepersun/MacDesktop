@@ -29,11 +29,14 @@ hooks:
     git clone git@github.com:dkeepersun/mac_desktop.git .
 agent:
   # Each workspace runs its own xcodebuild; keep concurrency low on a single Mac mini.
+  # Tickets that edit the same files are serialized with Linear blocked-by relations,
+  # so the tickets that run in parallel stay independent.
   max_concurrent_agents: 3
   max_turns: 20
 codex:
-  # GPT-6.2-Astra at medium reasoning, fast service tier (2x speed, more usage).
-  command: codex --config shell_environment_policy.inherit=all --config model=gpt-6.2-astra --config model_reasoning_effort=medium --config service_tier=fast app-server
+  # Same model and effort as the reviewer, so the first version already covers the edge
+  # cases the reviewer checks; the fast service tier makes up for the xhigh latency.
+  command: codex --config shell_environment_policy.inherit=all --config model=gpt-6.2-sol --config model_reasoning_effort=xhigh --config service_tier=fast app-server
   approval_policy: never
   thread_sandbox: workspace-write
   turn_sandbox_policy:
