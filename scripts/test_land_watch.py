@@ -15,6 +15,7 @@ CODEX_ENVIRONMENT_NOTICE = (
     "To use Codex here, [create an environment for this repo]"
     "(https://chatgpt.com/codex/cloud/settings/environments)."
 )
+PR_21_FIXTURE = Path(__file__).with_name("fixtures") / "land-watch-pr-21.json"
 
 FAKE_GH = """#!/usr/bin/env python3
 import json
@@ -49,6 +50,15 @@ def comment(
         "author_association": author_association,
         "user": {"login": login, "type": user_type},
     }
+
+
+CODEX_ENVIRONMENT_COMMENT = comment(
+    CODEX_ENVIRONMENT_NOTICE,
+    "chatgpt-codex-connector[bot]",
+    "Bot",
+    created_at="2026-11-26T18:16:03Z",
+    author_association="NONE",
+)
 
 
 class LandWatchTests(unittest.TestCase):
@@ -113,11 +123,30 @@ class LandWatchTests(unittest.TestCase):
 
     def test_latest_ai_approval_supersedes_real_review_history(self):
         # GitHub issue comments and verify check from PR #21, head 6c2c644.
-        fixture = Path(__file__).with_name("fixtures") / "land-watch-pr-21.json"
-        result = self.run_watch(**json.loads(fixture.read_text(encoding="utf-8")))
+        result = self.run_watch(**json.loads(PR_21_FIXTURE.read_text(encoding="utf-8")))
 
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("Checks passed", result.stdout)
+
+    def test_unstructured_ai_review_feedback_survives_later_real_approval(self):
+        replay = json.loads(PR_21_FIXTURE.read_text(encoding="utf-8"))
+        for login, user_type, association in (
+            ("dkeepersun", "User", "OWNER"),
+            ("chatgpt-codex-connector[bot]", "Bot", "NONE"),
+        ):
+            with self.subTest(login=login):
+                feedback = comment(
+                    "[ai-review]\n\nPlease fix the failing layout.",
+                    login,
+                    user_type,
+                    created_at="2026-11-26T12:25:00Z",
+                    author_association=association,
+                )
+                result = self.run_watch(
+                    [*replay["issue_comments"], feedback], check_runs=replay["check_runs"]
+                )
+
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
 
     def assert_feedback_blocks(self, issue_comments=(), **feedback):
         result = self.run_watch(
@@ -155,12 +184,7 @@ class LandWatchTests(unittest.TestCase):
     def test_codex_environment_notice_does_not_block_approval(self):
         result = self.run_watch([
             comment("<!-- linear-linkback -->", "linear-code[bot]", "Bot"),
-            comment(
-                CODEX_ENVIRONMENT_NOTICE,
-                "chatgpt-codex-connector[bot]",
-                "Bot",
-                created_at="2026-11-26T18:16:03Z",
-            ),
+            CODEX_ENVIRONMENT_COMMENT,
             comment(AI_APPROVAL),
         ])
 
@@ -170,13 +194,8 @@ class LandWatchTests(unittest.TestCase):
     def test_same_connector_with_actionable_feedback_blocks_approval(self):
         body = CODEX_ENVIRONMENT_NOTICE + "\n\nPlease fix the failing layout."
         result = self.run_watch([
-            comment(
-                CODEX_ENVIRONMENT_NOTICE,
-                "chatgpt-codex-connector[bot]",
-                "Bot",
-                created_at="2026-11-26T18:16:03Z",
-            ),
-            comment(body, "chatgpt-codex-connector[bot]", "Bot"),
+            CODEX_ENVIRONMENT_COMMENT,
+            comment(body, "chatgpt-codex-connector[bot]", "Bot", author_association="NONE"),
             comment(AI_APPROVAL, created_at="2026-11-27T00:01:00Z"),
         ])
 

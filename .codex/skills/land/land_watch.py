@@ -295,24 +295,26 @@ def is_ai_review_body(body: str) -> bool:
 
 
 def is_symphony_review(comment: dict[str, Any], body: str) -> bool:
-    return is_ai_review_body(body) and (
+    return (
         comment.get("author_association") == "OWNER"
         or is_codex_bot_user(comment.get("user", {}))
-    )
+    ) and ai_review_verdict(body) is not None
 
 
 def is_issue_review_body(body: str) -> bool:
     return body.startswith("## Codex Review") or is_ai_review_body(body)
 
 
-def is_ai_review_approval(body: str) -> bool:
-    header, _, _ = body.partition("\n### ")
+def ai_review_verdict(body: str) -> str | None:
+    header, _, _ = body.replace("\r\n", "\n").partition("\n### ")
     metadata = "\n".join(line.rstrip() for line in header.splitlines() if line.strip())
-    return re.fullmatch(
-        r"\[ai-review\]\n## AI Review\n\*\*Verdict\*\*:[ \t]*approved"
+    match = re.fullmatch(
+        r"\[ai-review\]\n## AI Review\n\*\*Verdict\*\*:[ \t]*"
+        r"(approved|changes required|escalated to human)"
         r"(?:\n\*\*Round\*\*:[ \t]*[0-9]+)?",
         metadata,
-    ) is not None
+    )
+    return match[1] if match else None
 
 
 def filter_top_level_comments(comments: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -338,7 +340,7 @@ def filter_top_level_comments(comments: list[dict[str, Any]]) -> list[dict[str, 
     )
     if latest_review is not None:
         body = (latest_review.get("body") or "").strip()
-        if not is_ai_review_approval(body):
+        if ai_review_verdict(body) != "approved":
             filtered.append(latest_review)
     return filtered
 
