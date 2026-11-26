@@ -95,43 +95,7 @@ public enum DisplayCaptureError: Error {
             startInput(for: session)
             let sink = try peer.addSharedDisplayTrack()
             try peer.createDataChannel(label: inputChannelLabel)
-            if permissions.screenRecording == .checking {
-                invalidateScreenCheck()
-                captureCheckGeneration = screenCheckGeneration
-            }
-            let generation = screenCheckGeneration
-            defer {
-                if captureCheckGeneration == generation { captureCheckGeneration = nil }
-            }
-            let startup = Task { [capture] in
-                try Task.checkCancellation()
-                try await capture.start(sendingTo: sink)
-            }
-            captureStartup = startup
-            let result = await startup.result
-            guard self.session === session, closeTask == nil, !Task.isCancelled else { return }
-            captureStartup = nil
-            let screenCaptureDenied: Bool
-            let captureSucceeded: Bool
-            switch result {
-            case .success:
-                screenCaptureDenied = false
-                captureSucceeded = true
-                if permissions.screenRecording == .checking {
-                    recordCaptureResult(.available, generation: generation)
-                }
-            case .failure(let error):
-                screenCaptureDenied = (error as? DisplayCaptureError) == .screenRecordingDenied
-                captureSucceeded = false
-            }
-            if screenCaptureDenied {
-                recordCaptureResult(.needsRestart, generation: generation)
-                schedulePermissionCheck()
-                _ = try await rejectIfMissingPermissions(sessionID: id, screenCaptureUnavailable: true)
-                return
-            }
-            guard try await canContinueStarting(session, requiresVerifiedScreen: captureSucceeded) else { return }
-            try result.get()
+            guard try await startCapture(for: session, sendingTo: sink) else { return }
 
             let offer: Result<String, any Error>
             do { offer = .success(try await peer.makeOffer()) }
@@ -146,6 +110,47 @@ public enum DisplayCaptureError: Error {
             await close()
         default:
             break
+        }
+    }
+
+    private func startCapture(for session: SignalingSession, sendingTo sink: any SharedDisplayVideoSink) async throws -> Bool {
+        while true {
+            if permissions.screenRecording == .checking {
+                invalidateScreenCheck()
+                captureCheckGeneration = screenCheckGeneration
+            }
+            let generation = screenCheckGeneration
+            defer {
+                if captureCheckGeneration == generation { captureCheckGeneration = nil }
+            }
+            let startup = Task { [capture] in
+                try Task.checkCancellation()
+                try await capture.start(sendingTo: sink)
+            }
+            captureStartup = startup
+            let result = await startup.result
+            guard self.session === session, closeTask == nil, !Task.isCancelled else { return false }
+            captureStartup = nil
+            switch result {
+            case .success:
+                if permissions.screenRecording == .checking {
+                    recordCaptureResult(.available, generation: generation)
+                }
+                return try await canContinueStarting(session)
+            case .failure(let error as DisplayCaptureError) where error == .screenRecordingDenied:
+                if generation != screenCheckGeneration {
+                    // Recheck the current grant before retrying a capture denied under an older grant.
+                    guard try await canContinueStarting(session, requiresVerifiedScreen: false) else { return false }
+                    continue
+                }
+                recordCaptureResult(.needsRestart, generation: generation)
+                schedulePermissionCheck()
+                _ = try await rejectIfMissingPermissions(sessionID: session.id, screenCaptureUnavailable: true)
+                return false
+            case .failure(let error):
+                guard try await canContinueStarting(session, requiresVerifiedScreen: false) else { return false }
+                throw error
+            }
         }
     }
 

@@ -756,6 +756,61 @@ private enum ProbeFailure: Error {
     #expect(capture.sink == nil)
 }
 
+@Test(.timeLimit(.minutes(1))) @MainActor func signalingRetriesCaptureAfterAnObsoleteScreenDenial() async throws {
+    let starting = SuspendedScreenChecks()
+    let access = grantedHostPermissions()
+    let capture = Capture()
+    var suspendFirstStart = true
+    capture.begin = {
+        if suspendFirstStart {
+            suspendFirstStart = false
+            try await starting.start()
+        }
+    }
+    let connection = HostSignalingConnection()
+    let host = HostSessionEngine(capture: capture, access: access, makePeer: { _, _ in OfferPeer() },
+                                 send: connection.send)
+    let signaling = Task {
+        try await host.runSignaling(on: connection, name: "Mac mini", installationID: "host")
+    }
+    defer {
+        signaling.cancel()
+        connection.incoming.continuation.finish()
+        starting.finishPending()
+    }
+    var starts = starting.started.stream.makeAsyncIterator()
+    connection.incoming.continuation.yield(SignalingMessage(.sessionStarted(sessionID: "regranted", iceServers: [])))
+    let oldStart = try #require(await starts.next())
+
+    access.screenRecordingGranted = false
+    try await waitForPermissions(HostPermissions(screenRecording: .missing, accessibility: true), on: host)
+    access.onRequest = { [weak access] _ in access?.screenRecordingGranted = true }
+    host.requestPermission(.screenRecording)
+    let verified = HostPermissions(screenRecording: .available, accessibility: true)
+    try await waitForPermissions(verified, on: host)
+    starting.finish(oldStart, error: DisplayCaptureError.screenRecordingDenied)
+
+    let deadline = ContinuousClock.now + .seconds(5)
+    while connection.sent.count < 2 && ContinuousClock.now < deadline {
+        try await Task.sleep(for: .milliseconds(25))
+    }
+    #expect(connection.sent.map(\.payload) == [
+        .registerHost(name: "Mac mini", installationID: "host"),
+        .offer(sessionID: "regranted", sdp: "local-offer"),
+    ])
+    #expect(host.permissions == verified)
+    #expect(capture.sink != nil)
+
+    connection.incoming.continuation.yield(SignalingMessage(.sessionEnded(sessionID: "regranted", reason: .controllerDisconnected)))
+    connection.incoming.continuation.yield(SignalingMessage(.sessionStarted(sessionID: "next", iceServers: [])))
+    while connection.sent.count < 3 && ContinuousClock.now < deadline {
+        try await Task.sleep(for: .milliseconds(25))
+    }
+    #expect(connection.sent.last?.payload == .offer(sessionID: "next", sdp: "local-offer"))
+    connection.incoming.continuation.finish()
+    try await signaling.value
+}
+
 @Test(.timeLimit(.minutes(1))) @MainActor func signalingDeliversSessionEndWhilePermissionCheckIsPending() async throws {
     let checks = SuspendedScreenChecks()
     let access = PermissionAccess(screenRecording: false, accessibility: true)
@@ -828,6 +883,61 @@ private enum ProbeFailure: Error {
         .sessionEnded(sessionID: "second", reason: .hostScreenRecordingMissing),
     ])
     sending.finish(first)
+    connection.incoming.continuation.finish()
+    try await signaling.value
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func signalingDoesNotSendBufferedICEAfterSessionEndsDuringOfferSend() async throws {
+    let sending = SuspendedScreenChecks()
+    let connection = HostSignalingConnection()
+    connection.beforeReturningFromSend = { message in
+        if case .offer(sessionID: "first", sdp: _) = message.payload { try await sending.start() }
+    }
+    let candidate = ICECandidate(candidate: "local", sdpMid: "0", sdpMLineIndex: 0)
+    let makePeer = {
+        OfferPeer(localCandidates: AsyncStream { output in
+            output.yield(candidate)
+            output.finish()
+        })
+    }
+    let firstPeer = makePeer()
+    let secondPeer = makePeer()
+    var peers = [firstPeer, secondPeer].makeIterator()
+    let host = HostSessionEngine(capture: Capture(), access: grantedHostPermissions(), makePeer: { _, _ in
+        let peer = peers.next()
+        return try #require(peer)
+    }, send: connection.send)
+    let signaling = Task {
+        try await host.runSignaling(on: connection, name: "Mac mini", installationID: "host")
+    }
+    defer {
+        signaling.cancel()
+        connection.incoming.continuation.finish()
+        sending.finishPending()
+    }
+    var sends = sending.started.stream.makeAsyncIterator()
+    connection.incoming.continuation.yield(SignalingMessage(.sessionStarted(sessionID: "first", iceServers: [])))
+    let offerWrite = try #require(await sends.next())
+    connection.incoming.continuation.yield(SignalingMessage(.sessionEnded(sessionID: "first", reason: .controllerDisconnected)))
+
+    let deadline = ContinuousClock.now + .seconds(5)
+    while !firstPeer.closed && ContinuousClock.now < deadline {
+        try await Task.sleep(for: .milliseconds(25))
+    }
+    try #require(firstPeer.closed)
+    sending.finish(offerWrite)
+    connection.incoming.continuation.yield(SignalingMessage(.sessionStarted(sessionID: "second", iceServers: [])))
+
+    let nextCandidate = SignalingMessage(.iceCandidate(sessionID: "second", candidate: candidate))
+    while !connection.sent.contains(nextCandidate) && ContinuousClock.now < deadline {
+        try await Task.sleep(for: .milliseconds(25))
+    }
+    #expect(connection.sent.map(\.payload) == [
+        .registerHost(name: "Mac mini", installationID: "host"),
+        .offer(sessionID: "first", sdp: "local-offer"),
+        .offer(sessionID: "second", sdp: "local-offer"),
+        nextCandidate.payload,
+    ])
     connection.incoming.continuation.finish()
     try await signaling.value
 }
