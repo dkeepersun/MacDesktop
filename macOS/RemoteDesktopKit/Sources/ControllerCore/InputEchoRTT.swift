@@ -1,7 +1,3 @@
-import CryptoKit
-import Foundation
-import RemoteCore
-
 public struct InputEchoRTT {
     public static let windowSeconds = 5
 
@@ -10,9 +6,9 @@ public struct InputEchoRTT {
 }
 
 struct InputEchoTracker {
-    private struct Send {
+    private struct PendingSend {
         let id: UInt64
-        let offset: UInt64
+        let sentAt: ContinuousClock.Instant
     }
 
     private struct Sample {
@@ -21,55 +17,49 @@ struct InputEchoTracker {
     }
 
     private static let window = Duration.seconds(InputEchoRTT.windowSeconds)
-    private var origin: ContinuousClock.Instant?
-    private var timingKey: SymmetricKey?
-    private var sending: (id: UInt64, timing: InputMessage.EchoTiming, echoedAt: ContinuousClock.Instant?)?
-    private var lastSent: Send?
-    private var lastEchoed = Send(id: 0, offset: 0)
+    private static let pendingLifetime = Duration.seconds(10)
+    private var sending: (input: PendingSend, echoedAt: ContinuousClock.Instant?)?
+    private var pending = Array<PendingSend?>(repeating: nil, count: 1_024)
+    private var pendingHead = 0
+    private var pendingCount = 0
     private var samples: ArraySlice<Sample> = []
 
-    mutating func beginSend(_ id: UInt64, at now: ContinuousClock.Instant) -> InputMessage.EchoTiming {
-        if origin == nil {
-            origin = now
-            lastEchoed = Send(id: id - 1, offset: 0)
-        }
-        let elapsed = (origin ?? now).duration(to: now).components
-        let offset = UInt64(elapsed.seconds) * 1_000_000_000 + UInt64(elapsed.attoseconds / 1_000_000_000)
-        let key = timingKey ?? SymmetricKey(size: .bits256)
-        timingKey = key
-        let code = HMAC<SHA256>.authenticationCode(for: Self.timingPayload(id, offset), using: key)
-        let timing = InputMessage.EchoTiming(sentAtNanoseconds: offset, authenticationCode: Data(code))
-        sending = (id, timing, nil)
-        return timing
+    mutating func beginSend(_ id: UInt64, at now: ContinuousClock.Instant) {
+        discardExpiredSends(at: now)
+        sending = (PendingSend(id: id, sentAt: now), nil)
     }
 
     mutating func finishSend(accepted: Bool) {
         guard let sending else { return }
         self.sending = nil
         guard accepted else { return }
-        lastSent = Send(id: sending.id, offset: sending.timing.sentAtNanoseconds)
+        if pendingCount == pending.count { removeOldestPending() }
+        pending[(pendingHead + pendingCount) % pending.count] = sending.input
+        pendingCount += 1
         if let echoedAt = sending.echoedAt {
-            receive(sending.id, timing: sending.timing, at: echoedAt)
+            receive(sending.input.id, at: echoedAt)
         }
     }
 
-    mutating func receive(_ id: UInt64, timing: InputMessage.EchoTiming, at now: ContinuousClock.Instant) {
-        let offset = timing.sentAtNanoseconds
-        // IDs of successful sends are consecutive, and the ordered channel retires earlier IDs.
-        guard id > lastEchoed.id, offset >= lastEchoed.offset else { return }
-        if sending?.id == id {
-            // An adapter can echo synchronously. Commit the sample only if the send succeeds.
-            if sending?.timing == timing, sending?.echoedAt == nil { sending?.echoedAt = now }
+    mutating func receive(_ id: UInt64, at now: ContinuousClock.Instant) {
+        discardExpiredSends(at: now)
+        if sending?.input.id == id {
+            // Apply synchronous echoes only after the adapter accepts the send.
+            if sending?.echoedAt == nil { sending?.echoedAt = now }
             return
         }
-        guard let origin, let timingKey, let lastSent, id <= lastSent.id, offset <= lastSent.offset,
-              id != lastSent.id || offset == lastSent.offset,
-              HMAC<SHA256>.isValidAuthenticationCode(
-                timing.authenticationCode, authenticating: Self.timingPayload(id, offset), using: timingKey
-              ) else { return }
-        let rtt = origin.duration(to: now) - .nanoseconds(offset)
+        // An echo for an unsent ID must not retire pending input.
+        guard pendingCount > 0,
+              let newest = pending[(pendingHead + pendingCount - 1) % pending.count],
+              id <= newest.id else { return }
+        // The ordered channel only echoes executed input. A later ID retires any gaps.
+        while let oldest = pending[pendingHead], oldest.id < id {
+            removeOldestPending()
+        }
+        guard let sent = pending[pendingHead], sent.id == id else { return }
+        removeOldestPending()
+        let rtt = sent.sentAt.duration(to: now)
         guard rtt >= .zero else { return }
-        lastEchoed = Send(id: id, offset: offset)
         while let oldest = samples.first, oldest.receivedAt.duration(to: now) > Self.window {
             samples.removeFirst()
         }
@@ -78,8 +68,16 @@ struct InputEchoTracker {
         samples.append(Sample(receivedAt: now, rtt: rtt))
     }
 
-    private static func timingPayload(_ id: UInt64, _ offset: UInt64) -> Data {
-        [id.bigEndian, offset.bigEndian].withUnsafeBytes { Data($0) }
+    private mutating func discardExpiredSends(at now: ContinuousClock.Instant) {
+        while let oldest = pending[pendingHead], oldest.sentAt.duration(to: now) > Self.pendingLifetime {
+            removeOldestPending()
+        }
+    }
+
+    private mutating func removeOldestPending() {
+        pending[pendingHead] = nil
+        pendingHead = (pendingHead + 1) % pending.count
+        pendingCount -= 1
     }
 
     func summary(at now: ContinuousClock.Instant) -> InputEchoRTT? {
