@@ -96,6 +96,7 @@ build_app() (
     fi
 )
 
+run_step "Land watcher tests" python3 "$repo_root/scripts/test_land_watch.py"
 run_step "Go tests" test_go
 run_step "Swift Package tests" test_swift
 run_step "Host build" build_app Host NO

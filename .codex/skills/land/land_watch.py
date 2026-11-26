@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+from __future__ import annotations
+
 import asyncio
 import json
 import random
@@ -224,7 +226,7 @@ def latest_review_request_at(comments: list[dict[str, Any]]) -> datetime | None:
         if is_codex_bot_user(comment.get("user", {})):
             continue
         body = comment.get("body") or ""
-        if "@codex review" not in body:
+        if "@codex review" not in body or is_ai_review_body(body.strip()):
             continue
         timestamp = comment_time(comment)
         if timestamp is None:
@@ -283,8 +285,22 @@ def is_codex_reply_body(body: str) -> bool:
     return body.startswith("[codex]")
 
 
-def is_codex_review_body(body: str) -> bool:
-    return body.startswith("## Codex Review")
+def is_ai_review_body(body: str) -> bool:
+    return body.partition("\n")[0].rstrip() == "[ai-review]"
+
+
+def is_issue_review_body(body: str) -> bool:
+    return body.startswith("## Codex Review") or is_ai_review_body(body)
+
+
+def is_ai_review_approval(body: str) -> bool:
+    header, _, _ = body.partition("\n### ")
+    metadata = "\n".join(line.rstrip() for line in header.splitlines() if line.strip())
+    return re.fullmatch(
+        r"\[ai-review\]\n## AI Review\n\*\*Verdict\*\*:[ \t]*approved"
+        r"(?:\n\*\*Round\*\*:[ \t]*[0-9]+)?",
+        metadata,
+    ) is not None
 
 
 def latest_codex_issue_reply_time(
@@ -312,7 +328,7 @@ def filter_human_issue_comments(comments: list[dict[str, Any]]) -> list[dict[str
         body = (comment.get("body") or "").strip()
         if is_codex_reply_body(body):
             continue
-        if is_codex_review_body(body):
+        if is_issue_review_body(body):
             continue
         if "@codex review" in body:
             continue
@@ -327,14 +343,14 @@ def filter_human_issue_comments(comments: list[dict[str, Any]]) -> list[dict[str
     return filtered
 
 
-def filter_codex_review_issue_comments(
+def filter_issue_review_comments(
     comments: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
     latest_ack = latest_codex_issue_reply_time(comments)
     filtered: list[dict[str, Any]] = []
     for comment in comments:
         body = (comment.get("body") or "").strip()
-        if not is_codex_review_body(body):
+        if not is_issue_review_body(body):
             continue
         created_time = comment_time(comment)
         if (
@@ -478,7 +494,11 @@ async def fetch_review_context(
     list[dict[str, Any]],
     datetime | None,
 ]:
-    issue_comments = await get_issue_comments(pr_number)
+    issue_comments = [
+        comment
+        for comment in await get_issue_comments(pr_number)
+        if not is_ai_review_approval(comment.get("body") or "")
+    ]
     review_request_at = latest_review_request_at(issue_comments)
     review_comments = await get_review_comments(pr_number)
     reviews = await get_reviews(pr_number)
@@ -492,9 +512,9 @@ def raise_on_human_feedback(
     review_request_at: datetime | None,
 ) -> None:
     human_issue_comments = filter_human_issue_comments(issue_comments)
-    codex_review_comments = filter_codex_review_issue_comments(issue_comments)
+    issue_review_comments = filter_issue_review_comments(issue_comments)
     human_review_comments = filter_human_review_comments(review_comments)
-    if human_issue_comments or human_review_comments or codex_review_comments:
+    if human_issue_comments or human_review_comments or issue_review_comments:
         print("Review comments detected. Address before merge.")
         print(
             "Reminder: decide whether feedback stays in scope; defer if needed "
