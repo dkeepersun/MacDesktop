@@ -411,29 +411,18 @@ func TestSignalingRejectsMissingOrNullNegotiationFields(t *testing.T) {
 }
 
 func TestSignalingRejectsDuplicateKeys(t *testing.T) {
-	fixtures, err := filepath.Glob("../protocol/signaling/duplicate-keys/*.json")
-	if err != nil || len(fixtures) == 0 {
-		t.Fatalf("duplicate-key fixtures: %v (%d files)", err, len(fixtures))
-	}
-	for _, fixture := range fixtures {
-		t.Run(filepath.Base(fixture), func(t *testing.T) {
-			message, err := os.ReadFile(fixture)
-			if err != nil {
-				t.Fatal(err)
-			}
-			var header envelope
-			if err := json.Unmarshal(message, &header); err != nil {
-				t.Fatal(err)
-			}
-			assertInvalidNegotiationMessage(t, header.Type, message)
-		})
-	}
+	assertInvalidSignalingFixtures(t, "../protocol/signaling/duplicate-keys/*.json", "")
 }
 
 func TestSignalingRejectsInvalidJSON(t *testing.T) {
-	fixtures, err := filepath.Glob("../protocol/signaling/invalid-json/answer-*.json")
+	assertInvalidSignalingFixtures(t, "../protocol/signaling/invalid-json/answer-*.json", typeAnswer)
+}
+
+func assertInvalidSignalingFixtures(t *testing.T, pattern string, kind messageType) {
+	t.Helper()
+	fixtures, err := filepath.Glob(pattern)
 	if err != nil || len(fixtures) == 0 {
-		t.Fatalf("invalid JSON fixtures: %v (%d files)", err, len(fixtures))
+		t.Fatalf("signaling fixtures matching %q: %v (%d files)", pattern, err, len(fixtures))
 	}
 	for _, fixture := range fixtures {
 		t.Run(filepath.Base(fixture), func(t *testing.T) {
@@ -441,7 +430,16 @@ func TestSignalingRejectsInvalidJSON(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			assertInvalidNegotiationMessage(t, typeAnswer, message)
+			fixtureKind := kind
+			// Duplicate-key fixtures still have a decodable message type.
+			if fixtureKind == "" {
+				var header envelope
+				if err := json.Unmarshal(message, &header); err != nil {
+					t.Fatal(err)
+				}
+				fixtureKind = header.Type
+			}
+			assertInvalidNegotiationMessage(t, fixtureKind, message)
 		})
 	}
 }

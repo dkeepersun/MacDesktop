@@ -49,6 +49,8 @@ private enum SignalingSocketScenario: CaseIterable {
     "duplicate-keys/answer-null-last.json",
     "invalid-json/answer-invalid-escape.json",
     "invalid-json/answer-mismatched-container.json",
+    "invalid-json/answer-trailing-array-comma.json",
+    "invalid-json/answer-trailing-object-comma.json",
     "invalid-json/answer-unpaired-surrogate-key.json",
     "invalid-json/answer-unpaired-surrogate-value.json",
 ])

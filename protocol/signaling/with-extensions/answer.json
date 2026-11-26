@@ -4,6 +4,7 @@
   "sdp": "v=0\r\na=x-extension:{\"candidate\":\"ice\"}\\path\r\n",
   "extension": [
     {"é": 1, "e\u0301": 2},
-    {"é": 3, "\ud83d\ude00": "\ud83d\ude00", "\ufffd\\uD800": "\ufffd"}
+    {"é": 3, "\ud83d\ude00": "\ud83d\ude00", "\ufffd\\uD800": "\ufffd"},
+    ",} ,]"
   ]
 }

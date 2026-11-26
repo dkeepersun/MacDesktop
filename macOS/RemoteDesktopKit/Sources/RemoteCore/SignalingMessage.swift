@@ -130,8 +130,8 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
     }
 
     private static func validateJSONStringsAndKeys(in data: Data, using decoder: JSONDecoder) throws {
-        // Foundation collapses duplicate keys and can skip validating unused
-        // string values. Check the original tokens to cover both cases.
+        // Foundation collapses duplicate keys, allows trailing commas, and can
+        // skip validating unused string values. Check the original tokens.
         let bytes = Array(data)
         let whitespace: Set<UInt8> = [0x20, 0x09, 0x0A, 0x0D]
         let objectEnd = UInt8(ascii: "}")
@@ -150,6 +150,13 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
             case objectEnd, arrayEnd:
                 guard containers.popLast()?.closingByte == byte else {
                     throw invalidJSON("Mismatched JSON container")
+                }
+            case UInt8(ascii: ","):
+                while index < bytes.count, whitespace.contains(bytes[index]) {
+                    index += 1
+                }
+                if index < bytes.count, bytes[index] == objectEnd || bytes[index] == arrayEnd {
+                    throw invalidJSON("Trailing comma in JSON container")
                 }
             case UInt8(ascii: "\""):
                 let start = index - 1
