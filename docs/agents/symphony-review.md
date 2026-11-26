@@ -35,7 +35,7 @@ Escalate to `Human Review` (do not approve or reject) when any of these is true:
 
 Otherwise:
 
-- **Changes required** → any blocking finding. Post the comment, move the issue to `Rework`. The implementer starts over from `origin/main` and reads your comment.
+- **Changes required** → any blocking finding. Post the comment, move the issue to `Rework`. The implementer fixes your findings on the same PR and branch, then returns the issue to `AI Review`. Make each blocking finding concrete enough to fix without guessing (file, behaviour, expected result). Only when the approach itself is wrong and patching it would not get it right, add a `### Approach reset required` section explaining why; that is the one case where the implementer closes the PR and starts over from `origin/main`.
 - **Approved** → no blocking findings, `scripts/verify.sh` passed locally, and the `verify` check is green. If the PR has a 人工验证清单 with items, first append them to the phase acceptance ticket (`DKS-109` in phase 1) as one comment titled `人工验证：<ticket id> <ticket title>` with each item as an unchecked checkbox and a link to the PR. Then move the issue to `Merging`; the implementer instance lands it.
 
 When you escalate, also assign the issue to the human owner (Linear user `dk`) and start the comment's `### Why escalated` section with `@dk`, so the escalation reaches the human's Linear notifications.
@@ -69,6 +69,9 @@ Post exactly one comment on the Linear issue (and the same text as a PR comment 
 
 ### Why escalated
 - <only when escalated: the rule that triggered it and what the human needs to decide>
+
+### Approach reset required
+- <only when the approach itself must be redone: why patching the PR would not work>
 ```
 
 Write the comment in Chinese, except for code, commands and identifiers.

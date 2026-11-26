@@ -122,7 +122,7 @@ The agent should be able to talk to Linear, either via a configured Linear MCP s
 - `AI Review` -> PR is attached and validated; a separate reviewer instance (WORKFLOW-review.md) is checking it and will move it to `Merging`, `Rework` or `Human Review`. Do not act on it.
 - `Human Review` -> waiting on a human: either a blocker brief from you, or the reviewer escalated. Do not act on it.
 - `Merging` -> approved by human; execute the `land` skill flow (do not call `gh pr merge` directly).
-- `Rework` -> reviewer requested changes; planning + implementation required.
+- `Rework` -> reviewer requested changes; fix them on the existing PR (Step 4).
 - `Done` -> terminal state; no further action required.
 
 ## Step 0: Determine current ticket state and route
@@ -263,15 +263,20 @@ Use this only when completion is blocked by missing required tools or missing au
 
 ## Step 4: Rework handling
 
-1. Treat `Rework` as a full approach reset, not incremental patching.
-2. Re-read the full issue body and all human comments; explicitly identify what will be done differently this attempt.
-3. Close the existing PR tied to the issue.
-4. Remove the existing `## Codex Workpad` comment from the issue.
-5. Create a fresh branch from `origin/main`.
-6. Start over from the normal kickoff flow:
-   - If current issue state is `Todo`, move it to `In Progress`; otherwise keep the current state.
-   - Create a new bootstrap `## Codex Workpad` comment.
-   - Build a fresh plan/checklist and execute end-to-end.
+By default `Rework` is an incremental fix on the existing PR, not a restart.
+
+1. Move the issue to `In Progress`.
+2. Re-read the full issue body, all human comments and the latest `## AI Review` comment. In the workpad, list every blocking finding as a checklist item, plus each note you decide to address or push back on.
+3. Keep the existing PR, its branch and the existing `## Codex Workpad` comment. Check out the PR branch in the workspace (see "Git inside the sandbox" in `docs/agents/symphony.md`) and merge the latest `origin/main` with the `pull` skill.
+4. Fix each blocking finding test-first, the same way as gate 2: a failing test at the seam, then the fix. If you disagree with a finding, do not change the code for it; reply on the PR and in the workpad with the evidence.
+5. Re-run gates 4 to 8 for the new head: `scripts/verify.sh`, both review axes, the break-it pass, cleanup and updated PR evidence. Add a section to the PR body that maps each review finding to its fix commit or pushback.
+6. Push, wait for the CI `verify` check on the new head to pass, then move the issue to `AI Review`.
+
+Restart from scratch only when the latest `## AI Review` comment or a human comment explicitly says the approach must be reset (for example a heading `### Approach reset required`), or when the PR is `CLOSED` or `MERGED`. In that case:
+
+1. Close the existing PR if it is still open, and say why in a PR comment.
+2. Keep the existing workpad comment, add a note that a reset started and why, and rebuild its plan.
+3. Create a fresh branch from `origin/main` and run the normal execution flow end-to-end.
 
 ## Completion bar before AI Review
 
