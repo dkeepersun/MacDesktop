@@ -704,11 +704,15 @@ private func largeCursorImage() throws -> Data {
 }
 
 @MainActor private final class InputTestCapture: DisplayCapture, CursorSource {
+    var mainDisplay: SharedDisplayConfiguration? = SharedDisplayConfiguration(
+        id: 1, logicalSize: CGSize(width: 800, height: 450), pixelSize: CGSize(width: 800, height: 450)
+    )
+    var onDisplayConfigurationChange: (@MainActor () -> Void)?
     func checkScreenRecording() async throws {}
     let displayBounds: CGRect? = CGRect(x: 0, y: 0, width: 800, height: 450)
     private(set) var sample: ((CursorShape) async -> Void)?
 
-    func start(sendingTo sink: any SharedDisplayVideoSink) async throws {}
+    func start(displayID: CGDirectDisplayID, sendingTo sink: any SharedDisplayVideoSink) async throws {}
     func stop() async {}
     func start(_ sample: @escaping (CursorShape) async -> Void) { self.sample = sample }
     func stop() { sample = nil }
@@ -786,6 +790,21 @@ private final class InputTestVideoSink: SharedDisplayVideoSink {
     try #require(await fixture.controller.requestSession(with: fixture.host))
     try await fixture.connection.deliver(SignalingMessage(.sessionRejected(reason: .hostBusy)))
     #expect(fixture.controller.state == .disconnected(.hostBusy))
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func controllerDisplaysSharedDisplayChangeAndCanRequestAnotherSession() async throws {
+    let fixture = try await ControllerFixture()
+    defer { fixture.connection.finish() }
+    try await fixture.startSession()
+    await fixture.peer.onPathChange?(.direct)
+    let sent = fixture.connection.sent
+
+    try await fixture.connection.deliver(SignalingMessage(.sessionEnded(sessionID: "session-1", reason: .sharedDisplayChanged)))
+
+    #expect(fixture.controller.state.label == "已断开（共享显示器已变化）")
+    #expect(fixture.peer.closed)
+    #expect(fixture.connection.sent == sent)
+    try #require(await fixture.controller.requestSession(with: fixture.host))
 }
 
 @Test(.timeLimit(.minutes(1))) @MainActor func duplicateWebRTCFailuresEndControllerSessionOnce() async throws {
