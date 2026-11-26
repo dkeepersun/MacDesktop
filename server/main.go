@@ -12,12 +12,16 @@ func main() {
 	address := flag.String("listen", ":8080", "HTTP listen address")
 	flag.Parse()
 
+	turn, err := loadTURNConfig()
+	if err != nil {
+		log.Fatal(err)
+	}
 	listener, err := net.Listen("tcp", *address)
 	if err != nil {
 		log.Fatal(err)
 	}
 	server := &http.Server{
-		Handler:           newSignalingHandler(),
+		Handler:           newSignalingHandlerWithTURN(turn),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 	log.Printf("signaling listening on %s", listener.Addr())

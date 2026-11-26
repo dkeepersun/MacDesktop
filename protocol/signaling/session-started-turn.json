@@ -1,0 +1,16 @@
+{
+  "type": "sessionStarted",
+  "sessionId": "session-2",
+  "iceServers": [
+    {
+      "urls": [
+        "turn:relay.example.test:3478?transport=udp",
+        "turn:relay.example.test:3478?transport=tcp",
+        "turns:relay.example.test:5349?transport=tcp"
+      ],
+      "username": "1800000000:host-1",
+      "credential": "anZx6/UmWX1HxUafmLoYRHamc5k="
+    }
+  ],
+  "controllerName": "MacBook"
+}
