@@ -1,4 +1,5 @@
-import CoreGraphics
+import AppKit
+import ApplicationServices
 import Observation
 import OSLog
 import RemoteCore
@@ -11,10 +12,32 @@ public enum ControllerMouseEvent {
 
 @MainActor @Observable public final class ControllerSessionEngine {
     public private(set) var hosts: [Device] = []
+    public var hostPermissionError: String? {
+        guard case let .disconnected(reason) = state else { return nil }
+        return switch reason {
+        case .hostPermissionsMissing: "主机屏幕录制和辅助功能不可用。请检查两项授权，若屏幕录制已授权，请重启主机。"
+        case .hostScreenRecordingMissing: "主机屏幕录制不可用。请检查屏幕录制授权，若已授权，请重启主机。"
+        case .hostAccessibilityMissing: "主机缺少辅助功能权限。"
+        default: nil
+        }
+    }
+    private let accessibilityGranted: () -> Bool
+    public var keyboardCaptureUnavailableReason: String? {
+        accessibilityGranted() ? nil : "未授予辅助功能权限，键盘捕获不可用。"
+    }
+    private var pointerOverVideo = false
+    private var currentCursor: NSCursor?
+    @ObservationIgnored private var cursorImages = CursorImages()
+
+    public var videoCursor: NSCursor? { pointerOverVideo ? currentCursor : nil }
+
+    public func setPointerOverVideo(_ inside: Bool) { pointerOverVideo = inside }
+
     private let logger = Logger(subsystem: "com.dkeepersun.macdesktop.controller", category: "Signaling")
-    private let name: String
+    public private(set) var state = SessionState.idle
+    public var name: String
     private let installationID: String
-    private let makePeer: MakeSessionPeer
+    private let makePeer: MakeControllerPeer
     private let makeConnection: (String) -> (any SignalingConnection)?
     private var address: String?
     private var connectionTask: Task<Void, Never>?
@@ -56,7 +79,7 @@ public enum ControllerMouseEvent {
     }
 
     private func startKeyboardTap() {
-        guard windowFocused, keyboardChannelOpen, !keyboardCaptureAvailable else { return }
+        guard windowFocused, keyboardChannelOpen, !keyboardCaptureAvailable, accessibilityGranted() else { return }
         keyboardCaptureAvailable = keyboard.start(
             receiving: { [weak self] event in self?.receiveKey(event) ?? false },
             interrupted: { [weak self] in
@@ -258,10 +281,12 @@ public enum ControllerMouseEvent {
     }
 
     public init(
-        name: String, installationID: String, makePeer: @escaping MakeSessionPeer,
+        name: String, installationID: String, makePeer: @escaping MakeControllerPeer,
+        accessibilityGranted: @escaping () -> Bool = { AXIsProcessTrusted() },
         makeConnection: @escaping (String) -> (any SignalingConnection)? = SignalingSocket.init(serverAddress:),
         keyboard: any KeyboardEventTap = QuartzKeyboardEventTap()
     ) {
+        self.accessibilityGranted = accessibilityGranted
         self.name = name
         self.installationID = installationID
         self.makePeer = makePeer
@@ -274,17 +299,23 @@ public enum ControllerMouseEvent {
         self.address = address
         hosts = []
         socket = nil
+        if state.active { state = .disconnected(.controllerDisconnected) }
+        clearSession()
         let previous = connectionTask
         previous?.cancel()
         connectionTask = Task {
             await previous?.value
-            guard !Task.isCancelled, let connection = makeConnection(address) else { return }
-            socket = connection
+            guard !Task.isCancelled else { return }
             defer {
+                if state.active { state = .disconnected(.networkInterrupted) }
                 clearSession()
                 hosts = []
                 socket = nil
+                // A replacement already stored its own address before cancelling this task.
+                if !Task.isCancelled { self.address = nil }
             }
+            guard let connection = makeConnection(address) else { return }
+            socket = connection
             do {
                 try await connection.run(registering: {
                     try await connection.send(ControllerSignaling.registration(name: self.name, installationID: self.installationID))
@@ -301,13 +332,15 @@ public enum ControllerMouseEvent {
 
     public func requestSession(with host: Device) async throws -> Bool {
         guard let socket, host.role == .host, host.online else { return false }
-        if let selectedHostID { return selectedHostID == host.installationID }
+        if let selectedHostID { return state.active && selectedHostID == host.installationID }
+        state = .connecting
         selectedHostID = host.installationID
         do {
             try await socket.send(SignalingMessage(.sessionRequest(hostInstallationID: host.installationID)))
             return self.socket === socket
         } catch {
             if self.socket === socket {
+                state = .disconnected(.networkInterrupted)
                 selectedHostID = nil
                 logger.error("控制端会话请求失败：\(error.localizedDescription)")
             }
@@ -320,38 +353,77 @@ public enum ControllerMouseEvent {
         switch message.payload {
         case let .deviceList(devices):
             hosts = devices.filter { $0.role == .host && $0.online }
-        case let .sessionStarted(id, iceServers) where selectedHostID != nil && session == nil:
-            let session = SignalingSession(id: id, peer: try makePeer(iceServers, .h264))
-            self.session = session
-            inputClosed = false
-            session.peer.onInput = { [weak self, weak session] event in
-                guard let self, let session, self.session === session else { return }
-                switch event {
-                case .opened where !inputClosed:
-                    keyboardChannelOpen = true
-                    startKeyboardTap()
-                case .closed:
-                    clearInput()
-                default:
-                    break
-                }
+        case let .sessionStarted(id, iceServers, _) where selectedHostID != nil && session == nil:
+            guard state.active else {
+                clearSession()
+                try await connection.send(SignalingMessage(.sessionEnded(sessionID: id, reason: .peerEnded)))
+                return
             }
-        case .sessionRejected where session == nil:
-            selectedHostID = nil
+            do {
+                let peer = try makePeer(iceServers, .h264)
+                let current = SignalingSession(id: id, peer: peer)
+                session = current
+                inputClosed = false
+                peer.onInput = { [weak self, weak current] event in
+                    guard let self, let current, self.session === current else { return }
+                    switch event {
+                    case .opened where !inputClosed:
+                        keyboardChannelOpen = true
+                        startKeyboardTap()
+                    case .closed:
+                        clearInput()
+                    default:
+                        break
+                    }
+                }
+                peer.onCursor = { [weak self, weak current] shape in
+                    guard let self, let current, self.session === current else { return }
+                    if let cursor = cursorImages.cursor(for: shape) { currentCursor = cursor }
+                }
+                peer.onPathChange = { [weak self, weak current] path in
+                    guard let self, let current, self.session === current else { return }
+                    switch path {
+                    case .direct: self.state = .direct
+                    case .connecting: self.state = .connecting
+                    case .failed: await self.end(.networkInterrupted)
+                    }
+                }
+            } catch {
+                clearSession()
+                state = .disconnected(.networkInterrupted)
+                try await connection.send(SignalingMessage(.sessionEnded(sessionID: id, reason: .networkInterrupted)))
+            }
+        case let .sessionRejected(reason) where session == nil && selectedHostID != nil:
+            if state.active { state = .disconnected(reason) }
+            clearSession()
         case let .offer(id, sdp) where session?.id == id:
-            guard let session, try await session.setRemoteDescription(sdp, type: .offer) else { return }
-            let answer = try await session.peer.makeAnswer()
-            try await session.announce(answer, type: .answer, send: connection.send)
+            session?.receiveDescription(sdp, type: .offer, send: connection.send) { [weak self] in
+                await self?.end(.networkInterrupted)
+            }
         case let .iceCandidate(id, candidate) where session?.id == id:
-            try await session?.addRemoteCandidate(candidate)
-        case let .sessionEnded(id, _) where session?.id == id:
+            session?.addRemoteCandidate(candidate)
+        case let .sessionEnded(id, reason) where session?.id == id:
+            state = .disconnected(reason)
             clearSession()
         default:
             break
         }
     }
 
+    public func disconnect() async { await end(.peerEnded) }
+
+    private func end(_ reason: DisconnectReason) async {
+        guard state.active else { return }
+        state = .disconnected(reason)
+        // While a request is pending, its reply supplies the session ID to end.
+        guard let id = session?.id else { return }
+        clearSession()
+        try? await socket?.send(SignalingMessage(.sessionEnded(sessionID: id, reason: reason)))
+    }
+
     private func clearSession() {
+        currentCursor = nil
+        cursorImages = CursorImages()
         clearInput()
         session?.peer.onInput = nil
         session?.close()
@@ -370,5 +442,17 @@ private extension InputMessage.Action {
         default:
             nil
         }
+    }
+}
+
+@MainActor private struct CursorImages {
+    private var images: [String: NSImage] = [:]
+
+    mutating func cursor(for shape: CursorShape) -> NSCursor? {
+        if images[shape.hash] == nil, let bytes = shape.image {
+            images[shape.hash] = NSImage(data: bytes)
+        }
+        guard let image = images[shape.hash] else { return nil }
+        return NSCursor(image: image, hotSpot: NSPoint(x: shape.hotSpotX, y: shape.hotSpotY))
     }
 }

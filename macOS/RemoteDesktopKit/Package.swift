@@ -19,6 +19,6 @@ let package = Package(
         .target(name: "ControllerCore", dependencies: ["RemoteCore"]),
         .testTarget(name: "RemoteCoreTests", dependencies: ["RemoteCore"]),
         .testTarget(name: "HostCoreTests", dependencies: ["HostCore", "RemoteCore"]),
-        .testTarget(name: "ControllerCoreTests", dependencies: ["ControllerCore", "RemoteCore"]),
+        .testTarget(name: "ControllerCoreTests", dependencies: ["ControllerCore", "HostCore", "RemoteCore"]),
     ]
 )

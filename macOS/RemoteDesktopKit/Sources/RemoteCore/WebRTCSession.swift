@@ -13,7 +13,7 @@ import Foundation
         self.video = video
     }
 
-    public func makePeer(iceServers: [ICEServer], codec: VideoCodec) throws -> any SessionPeer {
+    public func makePeer(iceServers: [ICEServer], codec: VideoCodec) throws -> any HostSessionPeer & ControllerSessionPeer {
         switch codec {
         case .h264:
             try WebRTCPeer(factory: factory, iceServers: iceServers, video: video)
@@ -47,15 +47,18 @@ private enum WebRTCError: Error {
     case invalidCandidate
 }
 
-@MainActor private final class WebRTCPeer: NSObject, SessionPeer, RTCPeerConnectionDelegate, RTCDataChannelDelegate {
+@MainActor private final class WebRTCPeer: NSObject, HostSessionPeer, ControllerSessionPeer, RTCPeerConnectionDelegate, RTCDataChannelDelegate {
     private static let inputBufferLimit: UInt64 = 1024
 
+    var onPathChange: PeerPathHandler?
     let localCandidates: AsyncStream<ICECandidate>
     private let candidateOutput: AsyncStream<ICECandidate>.Continuation
     private let factory: RTCPeerConnectionFactory
     private let connection: RTCPeerConnection
     private let video: WebRTCVideo?
     private var inputChannel: RTCDataChannel?
+    private var receiver = InputChannelReceiver()
+    var onCursor: ((CursorShape) -> Void)?
     var onInput: ((InputChannelEvent) -> Void)?
     private var closed = false
 
@@ -111,11 +114,15 @@ private enum WebRTCError: Error {
     }
 
     nonisolated func dataChannel(_ channel: RTCDataChannel, didReceiveMessageWith buffer: RTCDataBuffer) {
-        guard !buffer.isBinary, let message = try? JSONDecoder().decode(InputMessage.self, from: buffer.data)
-        else { return }
+        guard !buffer.isBinary else { return }
+        let data = buffer.data
         DispatchQueue.main.async { [weak self] in
             guard let self, !closed, inputChannel === channel else { return }
-            onInput?(.message(message))
+            switch receiver.receive(data) {
+            case .input(let message): onInput?(.message(message))
+            case .cursor(let shape): onCursor?(shape)
+            case nil: break
+            }
         }
     }
 
@@ -128,7 +135,15 @@ private enum WebRTCError: Error {
         }
         DispatchQueue.main.async { [weak self] in
             guard let self, !closed, inputChannel === channel else { return }
+            if case .closed = event { receiver = InputChannelReceiver() }
             onInput?(event)
+        }
+    }
+
+    func sendCursor(_ shape: CursorShape) async -> Bool {
+        guard let channel = inputChannel, channel.readyState == .open else { return false }
+        return await shape.send(bufferedAmount: { channel.readyState == .open ? channel.bufferedAmount : nil }) {
+            channel.sendData(RTCDataBuffer(data: $0, isBinary: false))
         }
     }
 
@@ -148,7 +163,7 @@ private enum WebRTCError: Error {
 
     func setRemoteDescription(_ sdp: String, type: SessionDescriptionType) async throws {
         try await connection.setRemoteDescription(RTCSessionDescription(type: type == .offer ? .offer : .answer, sdp: sdp))
-        if let video {
+        if !closed, let video {
             let track = connection.receivers.lazy.compactMap { $0.track as? RTCVideoTrack }.first
             video.setTrack(track)
         }
@@ -164,6 +179,9 @@ private enum WebRTCError: Error {
 
     func close() {
         closed = true
+        receiver = InputChannelReceiver()
+        onCursor = nil
+        onInput = nil
         video?.setTrack(nil)
         candidateOutput.finish()
         inputChannel?.delegate = nil
@@ -193,7 +211,33 @@ private enum WebRTCError: Error {
     nonisolated func peerConnection(_ connection: RTCPeerConnection, didAdd stream: RTCMediaStream) {}
     nonisolated func peerConnection(_ connection: RTCPeerConnection, didRemove stream: RTCMediaStream) {}
     nonisolated func peerConnectionShouldNegotiate(_ connection: RTCPeerConnection) {}
-    nonisolated func peerConnection(_ connection: RTCPeerConnection, didChange state: RTCIceConnectionState) {}
+    nonisolated func peerConnection(_ connection: RTCPeerConnection, didChange state: RTCIceConnectionState) {
+        if state == .failed { reportFailure() }
+    }
+
+    nonisolated func peerConnection(_ connection: RTCPeerConnection, didChange state: RTCPeerConnectionState) {
+        if state == .failed { reportFailure() }
+    }
+
+    private nonisolated func reportFailure() {
+        Task { @MainActor in
+            guard !closed else { return }
+            await onPathChange?(.failed)
+        }
+    }
+
+    nonisolated func peerConnection(
+        _ connection: RTCPeerConnection, didChangeLocalCandidate local: RTCIceCandidate,
+        remoteCandidate remote: RTCIceCandidate, lastReceivedMs: Int32, changeReason: String
+    ) {
+        func isDirect(_ candidate: RTCIceCandidate) -> Bool {
+            let fields = candidate.sdp.split(separator: " ")
+            guard fields.count > 7, fields[6] == "typ" else { return false }
+            return ["host", "srflx", "prflx"].contains(fields[7])
+        }
+        let path: PeerPath = isDirect(local) && isDirect(remote) ? .direct : .connecting
+        Task { @MainActor in await onPathChange?(path) }
+    }
     nonisolated func peerConnection(_ connection: RTCPeerConnection, didChange state: RTCIceGatheringState) {}
     nonisolated func peerConnection(_ connection: RTCPeerConnection, didRemove candidates: [RTCIceCandidate]) {}
 }

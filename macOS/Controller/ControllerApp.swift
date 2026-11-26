@@ -13,7 +13,7 @@ struct ControllerApp: App {
     init() {
         let video = WebRTCVideo()
         self.video = video
-        let identity = InstallationIdentity()
+        let identity = InstallationIdentity(name: UserDefaults.standard.string(forKey: "controllerName"))
         _controller = State(initialValue: ControllerSessionEngine(
             name: identity.name, installationID: identity.id, makePeer: WebRTCSessionFactory(video: video).makePeer
         ))
@@ -35,38 +35,84 @@ struct ControllerApp: App {
                     ContentUnavailableView("暂无在线主机", systemImage: "display")
                 }
             }
-            .frame(minWidth: 360, minHeight: 240)
+            .safeAreaInset(edge: .top, alignment: .leading) {
+                TimelineView(.periodic(from: .now, by: 2)) { _ in
+                    let reason = controller.keyboardCaptureUnavailableReason
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("辅助功能：\(reason == nil ? "已授权" : "未授权")")
+                        Text("控制端需要辅助功能权限来截获键盘，将系统快捷键也转发给主机。")
+                        if let reason {
+                            Text("\(reason)仍可开始会话。")
+                        }
+                        Link("打开辅助功能设置", destination: PrivacySettings.accessibility.url)
+                    }
+                    .padding()
+                }
+            }
+            .safeAreaInset(edge: .bottom) {
+                if case .disconnected = controller.state {
+                    Text(controller.state.label).padding(8)
+                }
+            }
+            .frame(minWidth: 360, minHeight: 300)
             .onChange(of: serverAddress, initial: true) {
                 controller.connect(to: serverAddress)
             }
         }
 
         Window("会话", id: "session") {
-            WebRTCVideoView(video: video)
-                .overlay {
-                    SessionMouseView(controller: controller, hasPicture: video.frameAspectRatio != nil)
-                        .aspectRatio(video.aspectRatio, contentMode: .fit)
+            VStack {
+                HStack {
+                    Text(controller.state.label)
+                    Spacer()
+                    Button("断开会话") { Task { await controller.disconnect() } }
+                        .disabled(!controller.state.active)
                 }
-                .frame(minWidth: 320, minHeight: 180)
-                .toolbar {
-                    ToolbarItem {
-                        Button {
-                            controller.setKeyboardCapture(!controller.keyboardCaptureActive)
-                        } label: {
-                            Label(controller.keyboardCaptureActive ? "键盘捕获已开启" : "键盘捕获已关闭",
-                                  systemImage: controller.keyboardCaptureActive ? "keyboard.fill" : "keyboard")
-                                .labelStyle(.titleAndIcon)
+                .padding(8)
+                if let error = controller.hostPermissionError {
+                    ContentUnavailableView("无法开始会话", systemImage: "lock", description: Text(error))
+                } else {
+                    WebRTCVideoView(video: video)
+                        .overlay {
+                            SessionMouseView(
+                                controller: controller, cursor: controller.videoCursor, hasPicture: video.frameAspectRatio != nil
+                            )
+                            .aspectRatio(video.aspectRatio, contentMode: .fit)
+                            .onHover(perform: controller.setPointerOverVideo)
+                            .onDisappear { controller.setPointerOverVideo(false) }
                         }
-                        .disabled(!controller.keyboardCaptureAvailable)
-                        .help("使用 Control + Option + Command + Esc 切换键盘捕获")
-                    }
+                        .safeAreaInset(edge: .bottom) {
+                            TimelineView(.periodic(from: .now, by: 2)) { _ in
+                                if let reason = controller.keyboardCaptureUnavailableReason {
+                                    Text(reason).padding(6)
+                                }
+                            }
+                        }
                 }
+            }
+            .frame(minWidth: 320, minHeight: 180)
+            .onDisappear { Task { await controller.disconnect() } }
+            .toolbar {
+                ToolbarItem {
+                    Button {
+                        controller.setKeyboardCapture(!controller.keyboardCaptureActive)
+                    } label: {
+                        Label(controller.keyboardCaptureActive ? "键盘捕获已开启" : "键盘捕获已关闭",
+                              systemImage: controller.keyboardCaptureActive ? "keyboard.fill" : "keyboard")
+                            .labelStyle(.titleAndIcon)
+                    }
+                    .disabled(!controller.keyboardCaptureAvailable)
+                    .help("使用 Control + Option + Command + Esc 切换键盘捕获")
+                }
+            }
         }
         .defaultSize(width: 960, height: 540)
         .defaultLaunchBehavior(.suppressed)
 
         Settings {
-            ControllerSettings(serverAddress: serverAddress) { address in
+            ControllerSettings(serverAddress: serverAddress, name: controller.name) { address, name in
+                UserDefaults.standard.set(name, forKey: "controllerName")
+                controller.name = name
                 serverAddress = address
                 controller.connect(to: address)
             }
@@ -76,16 +122,23 @@ struct ControllerApp: App {
 
 private struct SessionMouseView: NSViewRepresentable {
     let controller: ControllerSessionEngine
+    let cursor: NSCursor?
     let hasPicture: Bool
 
     func makeNSView(context: Context) -> MouseSurface { MouseSurface(controller: controller) }
-    func updateNSView(_ view: MouseSurface, context: Context) { view.hasPicture = hasPicture }
+    func updateNSView(_ view: MouseSurface, context: Context) {
+        view.hasPicture = hasPicture
+        guard view.cursor !== cursor else { return }
+        view.cursor = cursor
+        view.window?.invalidateCursorRects(for: view)
+    }
     static func dismantleNSView(_ view: MouseSurface, coordinator: ()) { view.stop() }
 }
 
 private final class MouseSurface: NSView {
     private let controller: ControllerSessionEngine
     private var frameLink: CADisplayLink?
+    var cursor: NSCursor?
     var hasPicture = false
     override var isFlipped: Bool { true }
 
@@ -98,7 +151,10 @@ private final class MouseSurface: NSView {
 
     required init?(coder: NSCoder) { nil }
 
-    override func hitTest(_ point: NSPoint) -> NSView? { hasPicture ? super.hitTest(point) : nil }
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        if let cursor { addCursorRect(visibleRect, cursor: cursor) }
+    }
 
     override func viewWillMove(toWindow newWindow: NSWindow?) {
         stop()
@@ -137,7 +193,7 @@ private final class MouseSurface: NSView {
     }
 
     private func forward(_ action: ControllerMouseEvent, _ event: NSEvent) {
-        guard hasPicture, window?.isKeyWindow == true else { return }
+        guard hasPicture, window?.isKeyWindow == true, NSApp.isActive else { return }
         controller.mouse(action, at: convert(event.locationInWindow, from: nil), in: bounds)
     }
 
@@ -152,13 +208,16 @@ private final class MouseSurface: NSView {
 
 private struct ControllerSettings: View {
     @State var serverAddress: String
-    let save: (String) -> Void
+    @State var name: String
+    let save: (String, String) -> Void
 
     var body: some View {
         Form {
+            TextField("控制端名称", text: $name)
             TextField("Go 服务地址", text: $serverAddress, prompt: Text("http://mac-mini.local:8080"))
-            Button("保存") { save(serverAddress) }
-                .disabled(serverAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            Button("保存") { save(serverAddress, name.trimmingCharacters(in: .whitespacesAndNewlines)) }
+                .disabled(serverAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+                          name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
         .padding()
         .frame(width: 440)
