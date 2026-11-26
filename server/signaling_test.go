@@ -374,8 +374,8 @@ func TestReconnectReplacesLiveInstallation(t *testing.T) {
 	_ = wsjson.Write(ctx, host, sessionEnded{
 		envelope: envelope{Type: typeSessionEnded}, SessionID: id, Reason: reasonPeerEnded,
 	})
-	if _, _, err := host.Read(ctx); websocket.CloseStatus(err) != replacedInstallation {
-		t.Fatalf("superseded socket: %v", err)
+	if _, _, err := host.Read(ctx); websocket.CloseStatus(err) != 4001 {
+		t.Fatalf("superseded socket must close with 4001: %v", err)
 	}
 	startSession(t, replacement, controller)
 }
