@@ -23,7 +23,7 @@ public enum ControllerMouseEvent {
     private var session: SignalingSession?
     private var inputClosed = true
     private var pendingMove: CGPoint?
-    private var buttonActions: ArraySlice<InputMessage.Action> = []
+    private var orderedInput: ArraySlice<InputMessage.Action> = []
     private var inputRetry: Task<Void, Never>?
     private var pressed: Set<MouseButton> = []
     private var nextInputID: UInt64 = 1
@@ -51,30 +51,31 @@ public enum ControllerMouseEvent {
 
     private func sendButton(_ action: InputMessage.Action) {
         if let pendingMove {
-            buttonActions.append(.move(pendingMove))
+            // Preserve the last position before the button transition.
+            orderedInput.append(.move(pendingMove))
             self.pendingMove = nil
         }
-        enqueueButtonAction(action)
+        enqueueOrderedInput(action)
     }
 
     public func releaseInput() {
         guard !inputClosed else { return }
         pendingMove = nil
         pressed.removeAll()
-        enqueueButtonAction(.releaseAll)
+        enqueueOrderedInput(.releaseAll)
     }
 
-    private func enqueueButtonAction(_ action: InputMessage.Action) {
-        buttonActions.append(action)
-        flushButtonActions()
-        guard !buttonActions.isEmpty, inputRetry == nil else { return }
+    private func enqueueOrderedInput(_ action: InputMessage.Action) {
+        orderedInput.append(action)
+        flushOrderedInput()
+        guard !orderedInput.isEmpty, inputRetry == nil else { return }
         // Losing focus can pause the display link while a release is still pending.
         inputRetry = Task { [weak self] in
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .milliseconds(50)) } catch { return }
                 guard let self else { return }
-                flushButtonActions()
-                if buttonActions.isEmpty {
+                flushOrderedInput()
+                if orderedInput.isEmpty {
                     inputRetry = nil
                     return
                 }
@@ -82,22 +83,23 @@ public enum ControllerMouseEvent {
         }
     }
 
-    private func flushButtonActions() {
-        while let action = buttonActions.first, sendInput(action) {
-            buttonActions.removeFirst()
+    private func flushOrderedInput() {
+        guard !orderedInput.isEmpty else { return }
+        while let action = orderedInput.first, sendInput(action), !inputClosed {
+            orderedInput.removeFirst()
         }
-        if buttonActions.isEmpty { buttonActions = [] }
+        if orderedInput.isEmpty { orderedInput = [] }
     }
 
     public func displayFrame() {
-        flushButtonActions()
-        guard buttonActions.isEmpty, let point = pendingMove, sendInput(.move(point)) else { return }
+        flushOrderedInput()
+        guard orderedInput.isEmpty, let point = pendingMove,
+              session?.peer.canSendMouseMove == true, sendInput(.move(point)) else { return }
         pendingMove = nil
     }
 
     private func sendInput(_ action: InputMessage.Action) -> Bool {
         guard let peer = session?.peer else { return false }
-        if case .move = action, !peer.canSendMouseMove { return false }
         guard peer.sendInput(InputMessage(nextInputID, action)) else { return false }
         nextInputID += 1
         return true
@@ -108,7 +110,7 @@ public enum ControllerMouseEvent {
         inputRetry?.cancel()
         inputRetry = nil
         pendingMove = nil
-        buttonActions = []
+        orderedInput = []
         pressed.removeAll()
     }
 

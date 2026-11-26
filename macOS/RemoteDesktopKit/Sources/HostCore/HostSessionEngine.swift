@@ -16,8 +16,12 @@ import RemoteCore
     private let inject: @MainActor (PostedMouseEvent) -> Bool
     private var session: SignalingSession?
     private var inputTask: Task<Void, Never>?
-    private var inputOutput: AsyncStream<InputMessage>.Continuation?
-    private var closing = false
+    private var inputOpen = false
+    private var queuedInput: ArraySlice<InputMessage> = []
+    private var lastInputID: UInt64?
+    private var pendingEchoes: ArraySlice<UInt64> = []
+    private var echoRetry: Task<Void, Never>?
+    private var closeTask: Task<Void, Never>?
     private var pressed: [(button: MouseButton, clickCount: Int)] = []
     private var lastPoint = CGPoint.zero
 
@@ -60,44 +64,93 @@ import RemoteCore
     }
 
     public func close() async {
-        guard let session, !closing else { return }
-        closing = true
+        if let closeTask {
+            await closeTask.value
+            return
+        }
+        guard let session else { return }
         stopReceivingInput(on: session)
-        await inputTask?.value
-        inputTask = nil
-        await capture.stop()
-        session.close()
-        self.session = nil
-        closing = false
+        let task = Task {
+            await inputTask?.value
+            await capture.stop()
+            session.close()
+            self.session = nil
+            closeTask = nil
+        }
+        closeTask = task
+        await task.value
     }
 
     private func startInput(for session: SignalingSession) {
-        let (messages, output) = AsyncStream.makeStream(of: InputMessage.self)
-        inputOutput = output
+        inputOpen = true
+        lastInputID = nil
         session.peer.onInput = { [weak self, weak session] event in
             guard let self, let session, self.session === session else { return }
             switch event {
             case .closed:
                 stopReceivingInput(on: session)
             case .message(let message):
-                inputOutput?.yield(message)
+                enqueueInput(message, on: session)
             }
         }
+    }
+
+    private func enqueueInput(_ message: InputMessage, on session: SignalingSession) {
+        guard inputOpen, message.action != .echo, lastInputID.map({ message.eventID > $0 }) ?? true else { return }
+        lastInputID = message.eventID
+        // During an injection retry the last move still positions the next button transition.
+        if case .move = message.action, case .move? = queuedInput.last?.action {
+            queuedInput.removeLast()
+        }
+        queuedInput.append(message)
+        drainInput(on: session)
+    }
+
+    private func drainInput(on session: SignalingSession) {
+        guard inputTask == nil else { return }
         inputTask = Task { [weak self, weak session] in
-            for await message in messages {
-                guard let self, let session, inputOutput != nil else { break }
-                if await apply(message.action), inputOutput != nil {
-                    _ = session.peer.sendInput(InputMessage(message.eventID, .echo))
+            guard let self, let session else { return }
+            while inputOpen, let message = queuedInput.popFirst() {
+                if await apply(message.action), inputOpen {
+                    echo(message.eventID, on: session.peer)
                 }
             }
-            await self?.finishInput()
+            queuedInput = []
+            if !inputOpen { await finishInput() }
+            inputTask = nil
         }
     }
 
     private func stopReceivingInput(on session: SignalingSession) {
+        guard inputOpen else { return }
+        inputOpen = false
         session.peer.onInput = nil
-        inputOutput?.finish()
-        inputOutput = nil
+        queuedInput = []
+        echoRetry?.cancel()
+        echoRetry = nil
+        pendingEchoes = []
+        drainInput(on: session)
+    }
+
+    private func echo(_ eventID: UInt64, on peer: any SessionPeer) {
+        if pendingEchoes.isEmpty, peer.sendInput(InputMessage(eventID, .echo)) { return }
+        guard inputOpen else { return }
+        pendingEchoes.append(eventID)
+        guard echoRetry == nil else { return }
+        echoRetry = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .milliseconds(50)) } catch { return }
+                guard let self else { return }
+                while let first = pendingEchoes.first, peer.sendInput(InputMessage(first, .echo)), inputOpen {
+                    pendingEchoes.removeFirst()
+                }
+                if pendingEchoes.isEmpty {
+                    pendingEchoes = []
+                    echoRetry = nil
+                    return
+                }
+            }
+        }
     }
 
     private func finishInput() async {

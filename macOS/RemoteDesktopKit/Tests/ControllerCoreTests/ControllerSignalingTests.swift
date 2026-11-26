@@ -218,20 +218,7 @@ import Testing
     fixture.peer.rejectOnce = rightUp
     fixture.controller.mouse(.up(.right, 1), at: CGPoint(x: 181, y: 60), in: picture)
 
-    let sent = fixture.peer.inputMessages.stream
-    let release = try await withThrowingTaskGroup(of: InputMessage?.self) { group in
-        group.addTask {
-            for await message in sent where message.action == rightUp { return message }
-            return nil
-        }
-        group.addTask {
-            try await Task.sleep(for: .seconds(2))
-            return nil
-        }
-        defer { group.cancelAll() }
-        return try await group.next() ?? nil
-    }
-    #expect(release == InputMessage(3, rightUp))
+    #expect(await fixture.peer.waitForInput(rightUp) == InputMessage(3, rightUp))
 
     fixture.controller.mouse(.up(.left, 1), at: CGPoint(x: 181, y: 60), in: picture)
     #expect(fixture.peer.inputSent.map(\.action) == [
@@ -242,8 +229,28 @@ import Testing
     ])
 }
 
+@Test(.timeLimit(.minutes(1))) @MainActor func focusLossRetriesReleaseAllAndChannelCloseDiscardsPendingInput() async throws {
+    let fixture = try await ControllerFixture()
+    defer { fixture.connection.finish() }
+    try await fixture.startSession()
+    let picture = CGRect(x: 0, y: 0, width: 100, height: 100)
+    let position = CGPoint(x: 50, y: 50)
+    fixture.controller.mouse(.down(.left, 1), at: position, in: picture)
+    fixture.peer.rejectOnce = .releaseAll
+    fixture.controller.releaseInput()
+    #expect(await fixture.peer.waitForInput(.releaseAll) == InputMessage(2, .releaseAll))
+
+    fixture.controller.mouse(.up(.left, 1), at: position, in: picture)
+    fixture.controller.mouse(.move, at: position, in: picture)
+    fixture.peer.onInput?(.closed)
+    fixture.controller.displayFrame()
+    fixture.controller.mouse(.down(.right, 1), at: position, in: picture)
+    fixture.controller.releaseInput()
+    #expect(fixture.peer.inputSent.map(\.action) == [.down(.left, 1, CGPoint(x: 0.5, y: 0.5)), .releaseAll])
+}
+
 @Test(.timeLimit(.minutes(1)), arguments: [false, true])
-@MainActor func blackBarReleaseWaitsForTheLatestInPictureMove(rejectMove: Bool) async throws {
+@MainActor func blackBarReleasePreservesTheLatestInPictureMove(rejectMove: Bool) async throws {
     let fixture = try await ControllerFixture()
     defer { fixture.connection.finish() }
     try await fixture.startSession()
@@ -262,10 +269,10 @@ import Testing
         fixture.peer.rejectOnce = lastMove
     }
     fixture.controller.mouse(.up(.left, 1), at: CGPoint(x: 185, y: 30), in: picture)
-    #expect(fixture.peer.inputSent == [down])
-
-    fixture.peer.canSendMouseMove = true
-    fixture.controller.displayFrame()
+    if rejectMove {
+        #expect(fixture.peer.inputSent == [down])
+        fixture.controller.displayFrame()
+    }
     #expect(fixture.peer.inputSent == [
         down, InputMessage(2, lastMove),
         InputMessage(3, .up(.left, 1, CGPoint(x: 1, y: 0.25))),
@@ -280,7 +287,7 @@ import Testing
     var onInput: ((InputChannelEvent) -> Void)?
     var canSendMouseMove = true
     var rejectOnce: InputMessage.Action?
-    let inputMessages = AsyncStream.makeStream(of: InputMessage.self)
+    private let inputMessages = AsyncStream.makeStream(of: InputMessage.self)
     private(set) var inputSent: [InputMessage] = []
 
     func sendInput(_ message: InputMessage) -> Bool {
@@ -291,6 +298,22 @@ import Testing
         inputSent.append(message)
         inputMessages.continuation.yield(message)
         return true
+    }
+
+    func waitForInput(_ action: InputMessage.Action) async -> InputMessage? {
+        let sent = inputMessages.stream
+        return await withTaskGroup(of: InputMessage?.self) { group in
+            group.addTask {
+                for await message in sent where message.action == action { return message }
+                return nil
+            }
+            group.addTask {
+                try? await Task.sleep(for: .seconds(2))
+                return nil
+            }
+            defer { group.cancelAll() }
+            return await group.next() ?? nil
+        }
     }
 
     func addSharedDisplayTrack() throws -> any SharedDisplayVideoSink { throw UnexpectedCall.addSharedDisplayTrack }
