@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http/httptest"
 	"reflect"
@@ -103,6 +104,9 @@ func TestSignalingSession(t *testing.T) {
 	offer.Authorization = nil
 	expect(t, controller, offer)
 
+	send(t, host, map[string]any{"type": typeOffer, "sessionId": id, "sdp": "", "SDP": "other casing"})
+	expect(t, controller, map[string]any{"type": string(typeOffer), "sessionId": id, "sdp": ""})
+
 	answer := sessionDescription{
 		envelope: envelope{Type: typeAnswer, Authorization: &controllerAuthorization}, SessionID: id, SDP: "controller answer\r\n",
 	}
@@ -129,6 +133,17 @@ func TestSignalingSession(t *testing.T) {
 	send(t, controller, fromController)
 	fromController.Authorization = nil
 	expect(t, host, fromController)
+
+	send(t, controller, map[string]any{
+		"type":      typeICECandidate,
+		"sessionId": id,
+		"candidate": map[string]any{"candidate": "", "sdpMid": nil, "sdpMLineIndex": nil},
+	})
+	expect(t, host, map[string]any{
+		"type":      string(typeICECandidate),
+		"sessionId": id,
+		"candidate": map[string]any{"candidate": ""},
+	})
 
 	ended := sessionEnded{
 		envelope: envelope{Type: typeSessionEnded, Authorization: &hostAuthorization}, SessionID: id, Reason: reasonSharedDisplayChanged,
@@ -173,6 +188,73 @@ func TestHostReportsMissingPermissionsAndRemainsAvailable(t *testing.T) {
 		ended := sessionEnded{envelope: envelope{Type: typeSessionEnded}, SessionID: id, Reason: reason}
 		send(t, host, ended)
 		expect(t, controller, ended)
+	}
+
+	id := startSession(t, host, controller)
+	offer := sessionDescription{envelope: envelope{Type: typeOffer}, SessionID: id, SDP: "host offer\r\n"}
+	send(t, host, offer)
+	expect(t, controller, offer)
+}
+
+func TestSignalingRejectsMissingOrNullNegotiationFields(t *testing.T) {
+	cases := []struct {
+		name   string
+		kind   messageType
+		fields string
+	}{
+		{name: "offer/missing SDP", kind: typeOffer},
+		{name: "offer/null SDP", kind: typeOffer, fields: `,"sdp":null`},
+		{name: "answer/missing SDP", kind: typeAnswer},
+		{name: "answer/null SDP", kind: typeAnswer, fields: `,"sdp":null`},
+		{name: "offer/miscased SDP", kind: typeOffer, fields: `,"SDP":"offer"`},
+		{name: "answer/miscased SDP after null", kind: typeAnswer, fields: `,"sdp":null,"SDP":"answer"`},
+		{name: "offer/wrong SDP type", kind: typeOffer, fields: `,"sdp":42`},
+		{name: "answer/duplicate SDP ending in null", kind: typeAnswer, fields: `,"sdp":"answer","sdp":null`},
+		{name: "ICE/missing candidate object", kind: typeICECandidate},
+		{name: "ICE/null candidate object", kind: typeICECandidate, fields: `,"candidate":null`},
+		{name: "ICE/missing candidate string", kind: typeICECandidate, fields: `,"candidate":{}`},
+		{name: "ICE/null candidate string", kind: typeICECandidate, fields: `,"candidate":{"candidate":null}`},
+		{name: "ICE/miscased candidate object", kind: typeICECandidate, fields: `,"Candidate":{"candidate":"ice"}`},
+		{name: "ICE/miscased candidate string after null", kind: typeICECandidate, fields: `,"candidate":{"candidate":null,"Candidate":"ice"}`},
+		{name: "ICE/wrong candidate type", kind: typeICECandidate, fields: `,"candidate":{"candidate":true}`},
+		{name: "ICE/duplicate candidate object ending incomplete", kind: typeICECandidate, fields: `,"candidate":{"candidate":"ice"},"candidate":{}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(newSignalingHandler())
+			t.Cleanup(server.Close)
+			host := dialPeer(t, server)
+			controller := dialPeer(t, server)
+			registerPeer(t, controller, typeRegisterController, "controller-1", "MacBook")
+			receive[deviceList](t, controller)
+			registerPeer(t, host, typeRegisterHost, "host-1", "Mac mini")
+			receive[deviceList](t, controller)
+			id := startSession(t, host, controller)
+
+			sender, other := host, controller
+			disconnected := reasonHostDisconnected
+			if tc.kind == typeAnswer {
+				sender, other = controller, host
+				disconnected = reasonControllerDisconnected
+			}
+			message := json.RawMessage(fmt.Sprintf(`{"type":%q,"sessionId":%q%s}`, tc.kind, id, tc.fields))
+			send(t, sender, message)
+
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			closeResult := make(chan error, 1)
+			go func() {
+				_, _, err := sender.Read(ctx)
+				closeResult <- err
+			}()
+			// Complete the close handshake while checking the next message for an unexpected relay.
+			expect(t, other, sessionEnded{
+				envelope: envelope{Type: typeSessionEnded}, SessionID: id, Reason: disconnected,
+			})
+			if err := <-closeResult; websocket.CloseStatus(err) != websocket.StatusPolicyViolation {
+				t.Fatalf("sender close status = %v with error %v, want policy violation", websocket.CloseStatus(err), err)
+			}
+		})
 	}
 }
 

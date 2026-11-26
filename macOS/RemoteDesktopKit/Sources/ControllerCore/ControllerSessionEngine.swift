@@ -160,14 +160,17 @@ public enum ControllerMouseEvent {
         previous?.cancel()
         connectionTask = Task {
             await previous?.value
-            guard !Task.isCancelled, let connection = makeConnection(address) else { return }
-            socket = connection
+            guard !Task.isCancelled else { return }
             defer {
                 if state.active { state = .disconnected(.networkInterrupted) }
                 clearSession()
                 hosts = []
                 socket = nil
+                // A replacement already stored its own address before cancelling this task.
+                if !Task.isCancelled { self.address = nil }
             }
+            guard let connection = makeConnection(address) else { return }
+            socket = connection
             do {
                 try await connection.run(registering: {
                     try await connection.send(ControllerSignaling.registration(name: self.name, installationID: self.installationID))
