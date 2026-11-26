@@ -8,6 +8,7 @@ public enum ControllerMouseEvent {
     case move
     case down(MouseButton, Int)
     case up(MouseButton, Int)
+    case scroll(ScrollInput)
 }
 
 @MainActor @Observable public final class ControllerSessionEngine {
@@ -145,6 +146,11 @@ public enum ControllerMouseEvent {
         case .up(let button, let count):
             guard localButtons.remove(button) != nil else { return }
             enqueueOrderedInput(.up(button, max(1, count), point))
+        case .scroll(let scroll):
+            guard scroll.deltaX.isFinite, scroll.deltaY.isFinite else { return }
+            // Each scroll carries its target. Ordinary moves can stay frame-coalesced.
+            if pendingMove != nil { pendingMove = point }
+            enqueueOrderedInput(.scroll(scroll, at: point), includingPendingMove: false)
         }
     }
 
@@ -160,8 +166,8 @@ public enum ControllerMouseEvent {
         capturedKeys = capturedKeys.mapValues { _ in .suppressUntilKeyUp }
     }
 
-    private func enqueueOrderedInput(_ action: InputMessage.Action) {
-        if let pendingMove {
+    private func enqueueOrderedInput(_ action: InputMessage.Action, includingPendingMove: Bool = true) {
+        if includingPendingMove, let pendingMove {
             orderedInput.append(.move(pendingMove))
             self.pendingMove = nil
         }

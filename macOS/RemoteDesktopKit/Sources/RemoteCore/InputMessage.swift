@@ -2,6 +2,22 @@ import Foundation
 
 public enum MouseButton: String, Codable, Sendable { case left, right }
 
+public struct ScrollInput: Equatable, Sendable {
+    // Pixel deltas in the direction reported by the controller's OS.
+    public let deltaX: Double
+    public let deltaY: Double
+    // Raw Quartz CGScrollPhase and CGMomentumScrollPhase values, respectively.
+    public let scrollPhase: UInt32?
+    public let momentumPhase: UInt32?
+
+    public init(deltaX: Double, deltaY: Double, scrollPhase: UInt32? = nil, momentumPhase: UInt32? = nil) {
+        self.deltaX = deltaX
+        self.deltaY = deltaY
+        self.scrollPhase = scrollPhase
+        self.momentumPhase = momentumPhase
+    }
+}
+
 public struct PhysicalKey: Hashable, Sendable, ExpressibleByStringLiteral {
     public let code: String
     package let macOSKey: MacOSKey?
@@ -35,6 +51,7 @@ public struct InputMessage: Codable, Equatable, Sendable {
         case move(CGPoint)
         case down(MouseButton, Int, CGPoint)
         case up(MouseButton, Int, CGPoint)
+        case scroll(ScrollInput, at: CGPoint? = nil)
         case keyDown(PhysicalKey, repeatKey: Bool? = nil)
         case keyUp(PhysicalKey)
         case releaseAll
@@ -49,8 +66,11 @@ public struct InputMessage: Codable, Equatable, Sendable {
         self.action = action
     }
 
-    private enum Field: String, CodingKey { case eventID, type, button, clickCount, x, y, code, `repeat`, macOSKey }
-    private enum Kind: String, Codable { case mouseDown, mouseMove, mouseUp, keyDown, keyUp, inputEcho, releaseAll }
+    private enum Field: String, CodingKey {
+        case eventID, type, button, clickCount, x, y, code, `repeat`, macOSKey
+        case deltaX, deltaY, scrollPhase, momentumPhase
+    }
+    private enum Kind: String, Codable { case mouseDown, mouseMove, mouseUp, scroll, keyDown, keyUp, inputEcho, releaseAll }
 
     public init(from decoder: any Decoder) throws {
         let fields = try decoder.container(keyedBy: Field.self)
@@ -66,6 +86,19 @@ public struct InputMessage: Codable, Equatable, Sendable {
         switch kind {
         case .inputEcho: action = .echo
         case .releaseAll: action = .releaseAll
+        case .scroll:
+            let scroll = try ScrollInput(
+                deltaX: fields.decode(Double.self, forKey: .deltaX),
+                deltaY: fields.decode(Double.self, forKey: .deltaY),
+                scrollPhase: fields.decodeIfPresent(UInt32.self, forKey: .scrollPhase),
+                momentumPhase: fields.decodeIfPresent(UInt32.self, forKey: .momentumPhase)
+            )
+            let point: CGPoint? = if fields.contains(.x) || fields.contains(.y) {
+                try CGPoint(x: coordinate(.x), y: coordinate(.y))
+            } else {
+                nil
+            }
+            action = .scroll(scroll, at: point)
         case .keyDown, .keyUp:
             let code = try fields.decode(String.self, forKey: .code)
             guard !code.isEmpty else {
@@ -112,6 +145,13 @@ public struct InputMessage: Codable, Equatable, Sendable {
             try position(point)
             try fields.encode(button, forKey: .button)
             try fields.encode(count, forKey: .clickCount)
+        case let .scroll(scroll, point):
+            kind = .scroll
+            try fields.encode(scroll.deltaX, forKey: .deltaX)
+            try fields.encode(scroll.deltaY, forKey: .deltaY)
+            try fields.encodeIfPresent(scroll.scrollPhase, forKey: .scrollPhase)
+            try fields.encodeIfPresent(scroll.momentumPhase, forKey: .momentumPhase)
+            if let point { try position(point) }
         case .echo: kind = .inputEcho
         case .releaseAll: kind = .releaseAll
         case let .keyDown(key, repeatKey):
