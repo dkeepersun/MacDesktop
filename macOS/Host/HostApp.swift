@@ -29,7 +29,7 @@ private final class HostStartup: NSObject, NSApplicationDelegate {
 
         let factory = WebRTCSessionFactory()
         let engine = HostSessionEngine(
-            capture: ScreenCaptureKitDisplay(), makePeer: factory.makePeer, send: socket.send
+            capture: ScreenCaptureKitDisplay(), cursorSource: SystemCursorSource(), makePeer: factory.makePeer, send: socket.send
         )
         self.engine = engine
 

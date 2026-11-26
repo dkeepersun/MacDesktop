@@ -13,7 +13,7 @@ import Foundation
         self.video = video
     }
 
-    public func makePeer(iceServers: [ICEServer], codec: VideoCodec) throws -> any SessionPeer {
+    public func makePeer(iceServers: [ICEServer], codec: VideoCodec) throws -> any HostSessionPeer & ControllerSessionPeer {
         switch codec {
         case .h264:
             try WebRTCPeer(factory: factory, iceServers: iceServers, video: video)
@@ -47,7 +47,7 @@ private enum WebRTCError: Error {
     case invalidCandidate
 }
 
-@MainActor private final class WebRTCPeer: NSObject, SessionPeer, RTCPeerConnectionDelegate, RTCDataChannelDelegate {
+@MainActor private final class WebRTCPeer: NSObject, HostSessionPeer, ControllerSessionPeer, RTCPeerConnectionDelegate, RTCDataChannelDelegate {
     private static let mouseMoveBufferLimit: UInt64 = 1024
 
     let localCandidates: AsyncStream<ICECandidate>
@@ -56,6 +56,8 @@ private enum WebRTCError: Error {
     private let connection: RTCPeerConnection
     private let video: WebRTCVideo?
     private var inputChannel: RTCDataChannel?
+    private var receiver = InputChannelReceiver()
+    var onCursor: ((CursorShape) -> Void)?
     var onInput: ((InputChannelEvent) -> Void)?
     private var closed = false
 
@@ -111,11 +113,15 @@ private enum WebRTCError: Error {
     }
 
     nonisolated func dataChannel(_ channel: RTCDataChannel, didReceiveMessageWith buffer: RTCDataBuffer) {
-        guard !buffer.isBinary, let message = try? JSONDecoder().decode(InputMessage.self, from: buffer.data)
-        else { return }
+        guard !buffer.isBinary else { return }
+        let data = buffer.data
         DispatchQueue.main.async { [weak self] in
             guard let self, !closed, inputChannel === channel else { return }
-            onInput?(.message(message))
+            switch receiver.receive(data) {
+            case .input(let message): onInput?(.message(message))
+            case .cursor(let shape): onCursor?(shape)
+            case nil: break
+            }
         }
     }
 
@@ -123,7 +129,15 @@ private enum WebRTCError: Error {
         guard channel.readyState == .closed else { return }
         DispatchQueue.main.async { [weak self] in
             guard let self, !closed, inputChannel === channel else { return }
+            receiver = InputChannelReceiver()
             onInput?(.closed)
+        }
+    }
+
+    func sendCursor(_ shape: CursorShape) async -> Bool {
+        guard let channel = inputChannel, channel.readyState == .open else { return false }
+        return await shape.send(bufferedAmount: { channel.readyState == .open ? channel.bufferedAmount : nil }) {
+            channel.sendData(RTCDataBuffer(data: $0, isBinary: false))
         }
     }
 
@@ -159,6 +173,9 @@ private enum WebRTCError: Error {
 
     func close() {
         closed = true
+        receiver = InputChannelReceiver()
+        onCursor = nil
+        onInput = nil
         video?.setTrack(nil)
         candidateOutput.finish()
         inputChannel?.delegate = nil

@@ -11,7 +11,8 @@ import RemoteCore
 @MainActor public final class HostSessionEngine {
     private let logger = Logger(subsystem: "com.dkeepersun.macdesktop.host", category: "Input")
     private let capture: any DisplayCapture
-    private let makePeer: MakeSessionPeer
+    private let cursorSource: (any CursorSource)?
+    private let makePeer: MakeHostPeer
     private let send: SendSignalingMessage
     private let inject: @MainActor (PostedMouseEvent) -> Bool
     private var session: SignalingSession?
@@ -28,8 +29,10 @@ import RemoteCore
     public init(
         capture: any DisplayCapture,
         inject: @escaping @MainActor (PostedMouseEvent) -> Bool = QuartzMouseInjector().post,
-        makePeer: @escaping MakeSessionPeer, send: @escaping SendSignalingMessage
+        cursorSource: (any CursorSource)? = nil,
+        makePeer: @escaping MakeHostPeer, send: @escaping SendSignalingMessage
     ) {
+        self.cursorSource = cursorSource
         self.capture = capture
         self.makePeer = makePeer
         self.send = send
@@ -45,6 +48,17 @@ import RemoteCore
             startInput(for: session)
             let sink = try peer.addSharedDisplayTrack()
             try peer.createDataChannel(label: inputChannelLabel)
+            var sentHashes = Set<String>()
+            var lastSent: CursorShape?
+            cursorSource?.start { [weak peer] sample in
+                let reference = CursorShape(hash: sample.hash, hotSpotX: sample.hotSpotX, hotSpotY: sample.hotSpotY)
+                guard reference != lastSent else { return }
+                let shape = sentHashes.contains(sample.hash) ? reference : sample
+                if await peer?.sendCursor(shape) == true {
+                    sentHashes.insert(sample.hash)
+                    lastSent = reference
+                }
+            }
             try await capture.start(sendingTo: sink)
             let offer = try await peer.makeOffer()
             try await session.announce(offer, type: .offer, send: send)
@@ -69,6 +83,7 @@ import RemoteCore
             return
         }
         guard let session else { return }
+        cursorSource?.stop()
         stopReceivingInput(on: session)
         let task = Task {
             await inputTask?.value
