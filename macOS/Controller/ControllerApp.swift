@@ -36,6 +36,11 @@ struct ControllerApp: App {
                     ContentUnavailableView("暂无在线主机", systemImage: "display")
                 }
             }
+            .safeAreaInset(edge: .bottom, alignment: .leading) {
+                if case .disconnected = controller.state {
+                    Text(controller.state.description).padding(.horizontal)
+                }
+            }
             .frame(minWidth: 360, minHeight: 240)
             .onChange(of: serverAddress, initial: true) {
                 lifecycle.controller = controller
