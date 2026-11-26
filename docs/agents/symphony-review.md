@@ -10,7 +10,7 @@ Read by the reviewer instance (`WORKFLOW-review.md`) for every ticket in `AI Rev
 
 ## 2. Verify independently
 
-1. Run `scripts/verify.sh` from the repository root on the code from step 1.3. Keep the real `Verification summary` line.
+1. Run `scripts/verify.sh` from the repository root on the code from step 1.3. Keep the real `Verification summary` line. Never run a signed build (`scripts/verify.sh --signed`, a signed `xcodebuild`, or `codesign` with a real identity): it hangs in the sandbox (see "Sandbox-safe build commands" in `docs/agents/symphony.md`).
 2. Run `gh pr checks <pr>`: the `verify` check from the `Verification` GitHub Actions workflow must have passed on the PR's current head commit. A pending check means wait and re-check (up to about 15 minutes); missing or failing is a blocking finding.
 3. List the commit statuses on the head commit (`gh api repos/{owner}/{repo}/commits/<sha>/statuses`). Any status not created by GitHub Actions (for example a self-reported `symphony/...` status) is a blocking finding.
 
@@ -31,7 +31,7 @@ Escalate to `Human Review` (do not approve or reject) when any of these is true:
 - The PR changes code signing, entitlements, App Sandbox, privacy permissions (screen recording, accessibility), or anything security-sensitive in authorization.
 - The PR contradicts an ADR, or the ticket needs a product decision the spec does not settle.
 - This ticket already has two `changes required` reviews (a third round means the ticket or the approach needs a human).
-- Verification is inconclusive because of the environment (for example the sandbox blocks a build step that CI also cannot run).
+- Verification is inconclusive because of the environment (for example the sandbox blocks a build step that CI also cannot run). A signed build is the exception: it is always a manual check. Its absence is neither a blocking finding nor a reason to escalate, as long as the PR's 人工验证清单 includes it and the signing settings the ticket asks for are present in the diff.
 
 Otherwise:
 

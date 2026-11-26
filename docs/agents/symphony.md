@@ -19,7 +19,13 @@ Run `scripts/verify.sh` from the repository root. It runs the Go tests, the Swif
 
 To iterate faster on one component you may run its single command (for example `go test ./...` inside `server/` with `GOCACHE="$PWD/../.cache/go-build" GOMODCACHE="$PWD/../.cache/go-mod"`), but the evidence for gate 4 must come from a full `scripts/verify.sh` run.
 
-If a build step still fails only because of the sandbox (for example, code signing cannot reach the keychain), record the exact command and error in the workpad, run the unsigned variant (`CODE_SIGNING_ALLOWED=NO`) to prove the code compiles, and list the signed build under the manual checks below. That is not a reason to stop early.
+**Never run a signed build inside the sandbox.** The Codex sandbox cannot reach the login keychain, so `codesign` with the Personal Team identity hangs instead of failing (seen on DKS-98: both schemes and a single-file probe stalled; the same signature takes under a second outside the sandbox). Do not run `scripts/verify.sh --signed`, a signed `xcodebuild`, or `codesign` with a real identity, and do not retry them with timeouts. This overrides any ticket line, in `## Acceptance criteria` or `## Validation`, that asks for a signed build:
+
+- Prove the code compiles with the unsigned builds in `scripts/verify.sh`, and check that the signing settings the ticket asks for (team, identity, entitlements, Info.plist keys) are present in the project or generated files.
+- Add the signed build to the manual checks below, with the exact command, for example 「在沙盒外对 PR 最终 head 运行 `scripts/verify.sh --signed`，确认主机和控制端都用 Team `Z55NXGS5PM` 签名」.
+- Treat the ticket's signed-build item as satisfied for handoff. It is not a blocker and not a reason to move to `Human Review`.
+
+If any other build step fails only because of the sandbox, record the exact command and error in the workpad, run the closest variant the sandbox allows to prove the code compiles, and list the original step under the manual checks below. That is not a reason to stop early.
 
 ## Implementation quality gates
 
@@ -28,7 +34,7 @@ Adapted from Matt Pocock's `implement` / `tdd` / `code-review` skills and the re
 1. **Plan the seams and blast radius (before any code).** In the workpad, list (a) the seams this ticket tests, taken from the ticket and the parent spec's "Testing Decisions" (they are pre-agreed; do not invent new seams or ask a human), and (b) the blast radius: which modules, protocol fixtures and other tickets' code the change can affect.
 2. **Red → green, one slice at a time.** Follow `.codex/skills/tdd/SKILL.md`: one failing test at a seam, then only enough code to pass it, then the next slice. No abstraction, parameter or hook the ticket does not ask for. Prefer deleting over adding.
 3. **Fix root causes.** When something fails, find why before changing code. For a bug, first write a test that fails because of it.
-4. **One verification command.** Run `scripts/verify.sh`; it is the single source of truth that CI and the reviewer also run. Also run anything extra the ticket's `## Validation` section asks for. Paste the real tail of the output, including its `Verification summary` line, into the workpad; never summarize a run you did not do.
+4. **One verification command.** Run `scripts/verify.sh`; it is the single source of truth that CI and the reviewer also run. Also run anything extra the ticket's `## Validation` section asks for, except a signed build (see "Sandbox-safe build commands"). Paste the real tail of the output, including its `Verification summary` line, into the workpad; never summarize a run you did not do.
 5. **Two-axis self-review.** Follow `.codex/skills/code-review/SKILL.md` against `origin/main`: a **Standards** pass and a **Spec** pass (the Linear ticket plus `DKS-95`), each in a fresh context if your harness allows it, otherwise as two separate passes after re-reading only the diff. Record every finding with its disposition: fixed (commit), or not fixed with a reason.
 6. **Try to break it.** Spend one pass attacking your own change: boundary inputs, disconnects, concurrency, malformed protocol messages. Keep only findings you reproduced with a real run or test; turn each into a test and fix it, or note why it is out of scope. Unreproduced suspicions go under Notes, not into code.
 7. **Clean up before handoff.** Remove debug output, commented-out code, dead code and comments that restate the code.
@@ -50,4 +56,4 @@ Acceptance criteria marked 「（人工验证）」 need two physical Macs and m
 
 Manual checks do not block merging. After approving a PR, the AI reviewer appends its 人工验证清单 to the phase acceptance ticket (DKS-109 for phase 1), and the human runs them all on two Macs at the end of the phase. Any problem found there becomes a new ticket.
 
-Everything in the ticket's `## Validation` section is mandatory and must pass before `AI Review`.
+Everything else in the ticket's `## Validation` section is mandatory and must pass before `AI Review`. The one exception is a signed build, which always becomes a manual check (see "Sandbox-safe build commands").
