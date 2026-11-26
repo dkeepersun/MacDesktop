@@ -34,6 +34,8 @@ public enum DisplayCaptureError: Error {
         case allInput
     }
 
+    private static let pendingEchoLimit = 256
+
     public private(set) var state = SessionState.idle
     public private(set) var controllerName: String?
     public private(set) var permissions: HostPermissions
@@ -56,7 +58,7 @@ public enum DisplayCaptureError: Error {
     private var inputOpen = false
     private var queuedInput: ArraySlice<InputMessage> = []
     private var lastInputID: UInt64?
-    private var pendingEchoes: ArraySlice<UInt64> = []
+    private var pendingEchoes: [UInt64] = []
     private var echoRetry: Task<Void, Never>?
     private var cleanupTask: Task<Void, Never>?
     private var captureCleanup: [ObjectIdentifier: Task<Void, Never>] = [:]
@@ -468,7 +470,7 @@ public enum DisplayCaptureError: Error {
             guard let self else { return }
             while inputOpen, let message = queuedInput.popFirst() {
                 if await apply(message, capture: capture), inputOpen {
-                    echo(message.eventID, on: session.peer)
+                    echo(message.eventID, on: session)
                 }
             }
             queuedInput = []
@@ -488,25 +490,41 @@ public enum DisplayCaptureError: Error {
         drainInput(on: session)
     }
 
-    private func echo(_ eventID: UInt64, on peer: any SessionPeer) {
-        if pendingEchoes.isEmpty, peer.sendInput(InputMessage(eventID, .echo)) { return }
+    private func echo(_ eventID: UInt64, on session: SignalingSession) {
+        if pendingEchoes.isEmpty, session.peer.sendInput(InputMessage(eventID, .echo)) { return }
         guard inputOpen else { return }
         pendingEchoes.append(eventID)
+        if pendingEchoes.count == Self.pendingEchoLimit {
+            // The channel may have recovered since the last retry.
+            flushPendingEchoes(on: session.peer)
+            if pendingEchoes.count == Self.pendingEchoLimit {
+                _ = finish(.networkInterrupted, notify: true)
+            }
+            return
+        }
         guard echoRetry == nil else { return }
-        echoRetry = Task { [weak self] in
+        echoRetry = Task { [weak self, weak session] in
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .milliseconds(50)) } catch { return }
-                guard let self else { return }
-                while let first = pendingEchoes.first, peer.sendInput(InputMessage(first, .echo)), inputOpen {
-                    pendingEchoes.removeFirst()
-                }
+                guard let self, let session, self.session === session, inputOpen else { return }
+                flushPendingEchoes(on: session.peer)
                 if pendingEchoes.isEmpty {
-                    pendingEchoes = []
                     echoRetry = nil
                     return
                 }
             }
         }
+    }
+
+    private func flushPendingEchoes(on peer: any SessionPeer) {
+        var sentCount = 0
+        for eventID in pendingEchoes {
+            let sent = peer.sendInput(InputMessage(eventID, .echo))
+            guard inputOpen else { return }
+            if !sent { break }
+            sentCount += 1
+        }
+        if sentCount > 0 { pendingEchoes.removeFirst(sentCount) }
     }
 
     private func finishInput() async {
