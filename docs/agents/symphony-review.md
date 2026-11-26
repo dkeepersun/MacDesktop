@@ -5,8 +5,9 @@ Read by the reviewer instance (`WORKFLOW-review.md`) for every ticket in `AI Rev
 ## 1. Collect the facts
 
 1. Fetch the Linear issue, all its comments (including the implementer's `## Codex Workpad`), and the attached GitHub PR. Read the parent spec `DKS-95` for context.
-2. Count earlier reviews: the number of `## AI Review` comments on this issue whose verdict is `changes required`.
+2. Count earlier reviews: the number of `## AI Review` comments on this issue whose verdict is `changes required`, posted after the latest human comment titled `## 人工裁定` (if there is none, count them all). A ruling that tells the implementer to continue restarts the count.
 3. Check out the PR head in your workspace, then merge `origin/main` into it **locally only** (never push). If the merge conflicts, abort it and review the PR head as is; note the conflict in your comment (the `land` step resolves conflicts later).
+4. If the PR body has a `## Merge with main` section newer than the last `approved` review, this is a **merge re-review**: the PR was approved, then hit conflicts with `origin/main` while landing. Review the merge commit's conflict resolution and the tests added for it (both sides must keep their behaviour and their tests), not the whole PR again. Findings about code that the earlier approval already covered are notes, not blocking. A merge re-review never escalates because of the round count.
 
 ## 2. Verify independently
 
