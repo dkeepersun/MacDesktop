@@ -8,6 +8,7 @@ struct ControllerApp: App {
     @AppStorage("serverAddress") private var serverAddress = SignalingSocket.defaultAddress
     @Environment(\.openWindow) private var openWindow
     @State private var controller: ControllerSessionEngine
+    @State private var showsStatistics = false
     private let video: WebRTCVideo
 
     init() {
@@ -71,6 +72,10 @@ struct ControllerApp: App {
                 HStack {
                     Text(controller.state.label)
                     Spacer()
+                    Toggle(isOn: $showsStatistics) { Label("统计", systemImage: "chart.bar") }
+                        .toggleStyle(.button)
+                        .disabled(!controller.state.active)
+                        .help("输入回显 RTT 显示最近 \(InputEchoRTT.windowSeconds) 秒的平均和最大值")
                     Button("断开会话") { Task { await controller.disconnect() } }
                         .disabled(!controller.state.active)
                 }
@@ -78,27 +83,39 @@ struct ControllerApp: App {
                 if let error = controller.hostPermissionError {
                     ContentUnavailableView("无法开始会话", systemImage: "lock", description: Text(error))
                 } else {
-                    WebRTCVideoView(video: video)
-                        .overlay {
-                            let hasPicture = video.frameAspectRatio != nil
-                            SessionMouseView(
-                                controller: controller, cursor: hasPicture ? controller.videoCursor : nil, hasPicture: hasPicture
-                            )
-                            .aspectRatio(video.aspectRatio, contentMode: .fit)
-                            .onHover(perform: controller.setPointerOverVideo)
-                            .onDisappear { controller.setPointerOverVideo(false) }
-                        }
-                        .safeAreaInset(edge: .bottom) {
-                            TimelineView(.periodic(from: .now, by: 2)) { _ in
-                                if let reason = controller.keyboardCaptureUnavailableReason {
-                                    Text(reason).padding(6)
+                    GeometryReader { geometry in
+                        let showsPanel = showsStatistics && controller.state.active
+                        let compact = geometry.size.width < 520 || geometry.size.height < 280
+                        let panelWidth: CGFloat = 164
+
+                        sessionVideo
+                            .padding(.trailing, showsPanel && compact ? panelWidth : 0)
+                            .overlay(alignment: .topTrailing) {
+                                if showsPanel {
+                                    SessionStatisticsOverlay(controller: controller)
+                                        .padding(8)
+                                        .frame(width: compact ? panelWidth : nil, alignment: .trailing)
+                                        .allowsHitTesting(false)
                                 }
                             }
+                    }
+                    .safeAreaInset(edge: .bottom) {
+                        TimelineView(.periodic(from: .now, by: 2)) { _ in
+                            if let reason = controller.keyboardCaptureUnavailableReason {
+                                Text(reason).padding(6)
+                            }
                         }
+                    }
                 }
             }
-            .frame(minWidth: 320, minHeight: 180)
-            .onDisappear { Task { await controller.disconnect() } }
+            .frame(minWidth: 320, minHeight: showsStatistics ? 224 : 180)
+            .onChange(of: controller.state.active) {
+                if !controller.state.active { showsStatistics = false }
+            }
+            .onDisappear {
+                showsStatistics = false
+                Task { await controller.disconnect() }
+            }
             .toolbar {
                 ToolbarItem {
                     Button {
@@ -114,6 +131,7 @@ struct ControllerApp: App {
             }
         }
         .defaultSize(width: 960, height: 540)
+        .windowResizability(.contentMinSize)
         .defaultLaunchBehavior(.suppressed)
 
         Settings {
@@ -124,6 +142,78 @@ struct ControllerApp: App {
                 controller.connect(to: address)
             }
         }
+    }
+
+    private var sessionVideo: some View {
+        WebRTCVideoView(video: video)
+            .overlay {
+                let hasPicture = video.frameAspectRatio != nil
+                SessionMouseView(
+                    controller: controller, cursor: hasPicture ? controller.videoCursor : nil, hasPicture: hasPicture
+                )
+                .aspectRatio(video.aspectRatio, contentMode: .fit)
+                .onHover(perform: controller.setPointerOverVideo)
+                .onDisappear { controller.setPointerOverVideo(false) }
+            }
+    }
+}
+
+private struct SessionStatisticsOverlay: View {
+    let controller: ControllerSessionEngine
+    @State private var statistics: ControllerSessionStatistics?
+    @State private var inputEchoRTT: InputEchoRTT?
+
+    var body: some View {
+        Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 2) {
+            metric("帧率", value(statistics?.framesPerSecond, unit: "fps"))
+            metric("码率", value(statistics?.bitrateBitsPerSecond.map { $0 / 1_000_000 }, unit: "Mb/s"))
+            metric("丢包", statistics?.packetLoss?.formatted(.percent.precision(.fractionLength(1))) ?? "—")
+            metric("WebRTC RTT", value(statistics?.roundTripTimeMilliseconds, unit: "ms"))
+            metric("连接路径", pathLabel)
+            metric("输入回显平均", milliseconds(inputEchoRTT?.average))
+            metric("输入回显最大", milliseconds(inputEchoRTT?.maximum))
+        }
+        .font(.caption.monospacedDigit())
+        .lineLimit(1)
+        .minimumScaleFactor(0.8)
+        .padding(6)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
+        .task {
+            controller.beginStatisticsSampling()
+            while !Task.isCancelled {
+                let updated = await controller.readStatistics()
+                guard !Task.isCancelled else { return }
+                statistics = updated
+                inputEchoRTT = controller.inputEchoRTT
+                try? await Task.sleep(for: .seconds(1))
+            }
+        }
+    }
+
+    private var pathLabel: String {
+        switch statistics?.path {
+        case .direct: "直连"
+        case .relay: "中继"
+        case nil: "—"
+        }
+    }
+
+    private func metric(_ label: String, _ value: String) -> some View {
+        GridRow {
+            Text(label).foregroundStyle(.secondary)
+            Text(value).gridColumnAlignment(.trailing)
+        }
+    }
+
+    private func value(_ number: Double?, unit: String) -> String {
+        guard let number else { return "—" }
+        return "\(number.formatted(.number.precision(.fractionLength(1)))) \(unit)"
+    }
+
+    private func milliseconds(_ duration: Duration?) -> String {
+        guard let duration else { return "—" }
+        let (seconds, attoseconds) = duration.components
+        return value(Double(seconds) * 1_000 + Double(attoseconds) / 1e15, unit: "ms")
     }
 }
 

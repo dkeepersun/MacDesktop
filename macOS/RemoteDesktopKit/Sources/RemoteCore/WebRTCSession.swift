@@ -113,6 +113,51 @@ private enum WebRTCError: Error {
         return inputChannel.sendData(RTCDataBuffer(data: data, isBinary: false))
     }
 
+    func readStatistics() async -> PeerStatistics {
+        await withCheckedContinuation { continuation in
+            connection.statistics { @Sendable report in
+                continuation.resume(returning: Self.statistics(from: report))
+            }
+        }
+    }
+
+    private nonisolated static func statistics(from report: RTCStatisticsReport) -> PeerStatistics {
+        let records = report.statistics
+        let inbound = records.values.first {
+            $0.type == "inbound-rtp" && $0.values["kind"] as? String == "video"
+        }
+        let video = inbound.map { video in
+            PeerStatistics.InboundVideo(
+                id: video.id, timestampSeconds: video.timestamp_us / 1_000_000,
+                framesPerSecond: video.number("framesPerSecond"), framesDecoded: video.number("framesDecoded"),
+                bytesReceived: video.number("bytesReceived"), packetsReceived: video.number("packetsReceived"),
+                packetsLost: video.number("packetsLost")
+            )
+        }
+
+        let pairID: String?
+        if let transportID = inbound?.values["transportId"] as? String {
+            pairID = records[transportID]?.values["selectedCandidatePairId"] as? String
+        } else {
+            let selected = records.values.compactMap { record in
+                record.type == "transport" ? record.values["selectedCandidatePairId"] as? String : nil
+            }
+            pairID = selected.count == 1 ? selected.first : nil
+        }
+        let pair = pairID.flatMap { records[$0] }.map { pair in
+            func candidateType(_ key: String) -> ICECandidateType? {
+                guard let id = pair.values[key] as? String,
+                      let type = records[id]?.values["candidateType"] as? String else { return nil }
+                return ICECandidateType(rawValue: type)
+            }
+            return PeerStatistics.CandidatePair(
+                localType: candidateType("localCandidateId"), remoteType: candidateType("remoteCandidateId"),
+                roundTripTimeSeconds: pair.number("currentRoundTripTime")
+            )
+        }
+        return PeerStatistics(inboundVideo: video, selectedCandidatePair: pair)
+    }
+
     nonisolated func dataChannel(_ channel: RTCDataChannel, didReceiveMessageWith buffer: RTCDataBuffer) {
         guard !buffer.isBinary else { return }
         let data = buffer.data
@@ -232,14 +277,19 @@ private enum WebRTCError: Error {
     ) {
         func isDirect(_ candidate: RTCIceCandidate) -> Bool {
             let fields = candidate.sdp.split(separator: " ")
-            guard fields.count > 7, fields[6] == "typ" else { return false }
-            return ["host", "srflx", "prflx"].contains(fields[7])
+            guard fields.count > 7, fields[6] == "typ",
+                  let type = ICECandidateType(rawValue: String(fields[7])) else { return false }
+            return type != .relay
         }
         let path: PeerPath = isDirect(local) && isDirect(remote) ? .direct : .connecting
         Task { @MainActor in await onPathChange?(path) }
     }
     nonisolated func peerConnection(_ connection: RTCPeerConnection, didChange state: RTCIceGatheringState) {}
     nonisolated func peerConnection(_ connection: RTCPeerConnection, didRemove candidates: [RTCIceCandidate]) {}
+}
+
+private extension RTCStatistics {
+    func number(_ key: String) -> Double? { (values[key] as? NSNumber)?.doubleValue }
 }
 
 // The source and capturer stay immutable and receive frames on a single capture queue.

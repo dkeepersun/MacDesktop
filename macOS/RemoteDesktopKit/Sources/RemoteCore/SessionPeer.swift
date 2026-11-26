@@ -61,6 +61,7 @@ public protocol SharedDisplayVideoSink: AnyObject, Sendable {
 
 @MainActor public protocol ControllerSessionPeer: SessionPeer {
     var onCursor: ((CursorShape) -> Void)? { get set }
+    func readStatistics() async -> PeerStatistics
 }
 
 public typealias MakeHostPeer = @MainActor ([ICEServer], VideoCodec) throws -> any HostSessionPeer

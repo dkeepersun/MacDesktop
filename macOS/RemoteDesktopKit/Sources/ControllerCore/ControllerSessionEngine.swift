@@ -45,6 +45,8 @@ public enum ControllerMouseEvent {
     private var socket: (any SignalingConnection)?
     private var selectedHostID: String?
     private var session: SignalingSession?
+    @ObservationIgnored private var previousVideoStatistics: PeerStatistics.InboundVideo?
+    @ObservationIgnored private var statisticsSamplingGeneration: UInt64 = 0
     private enum InputChannelState { case connecting, open, closed }
     private var inputChannelState = InputChannelState.closed
     private var pendingMove: CGPoint?
@@ -54,6 +56,9 @@ public enum ControllerMouseEvent {
     private var releaseRetryDelay: Duration = .milliseconds(50)
     private var localButtons: Set<MouseButton> = []
     private var nextInputID: UInt64 = 1
+    private let now: () -> ContinuousClock.Instant
+    @ObservationIgnored private var inputEchoes = InputEchoTracker()
+    public var inputEchoRTT: InputEchoRTT? { inputEchoes.summary(at: now()) }
     private let keyboard: any KeyboardEventTap
     private var windowFocused = false
     private var captureRequested = false
@@ -224,15 +229,36 @@ public enum ControllerMouseEvent {
         if sendInput(.move(pendingMove)) { self.pendingMove = nil }
     }
 
+    public func beginStatisticsSampling() {
+        previousVideoStatistics = nil
+        statisticsSamplingGeneration &+= 1
+    }
+
+    public func readStatistics() async -> ControllerSessionStatistics? {
+        guard let session, let peer = session.peer as? any ControllerSessionPeer else { return nil }
+        let generation = statisticsSamplingGeneration
+        let report = await peer.readStatistics()
+        guard !Task.isCancelled, self.session === session, statisticsSamplingGeneration == generation else { return nil }
+        let statistics = ControllerSessionStatistics(report: report, previousVideo: previousVideoStatistics)
+        previousVideoStatistics = report.inboundVideo
+        return statistics
+    }
+
     private func sendInput(_ action: InputMessage.Action) -> Bool {
         guard let peer = session?.peer else { return false }
-        guard peer.sendInput(InputMessage(nextInputID, action)) else { return false }
+        let id = nextInputID
+        inputEchoes.beginSend(id, at: now())
+        guard peer.sendInput(InputMessage(id, action)) else {
+            inputEchoes.rejectSend(id)
+            return false
+        }
         nextInputID += 1
         return true
     }
 
     private func clearInput() {
         inputChannelState = .closed
+        inputEchoes = InputEchoTracker()
         captureRequested = false
         stopKeyboardTap()
         clearInputQueue()
@@ -255,7 +281,8 @@ public enum ControllerMouseEvent {
         name: String, installationID: String, makePeer: @escaping MakeControllerPeer,
         accessibilityGranted: @escaping () -> Bool = { AXIsProcessTrusted() },
         makeConnection: @escaping (String) -> (any SignalingConnection)? = SignalingSocket.init(serverAddress:),
-        keyboard: any KeyboardEventTap = QuartzKeyboardEventTap()
+        keyboard: any KeyboardEventTap = QuartzKeyboardEventTap(),
+        now: @escaping () -> ContinuousClock.Instant = { .now }
     ) {
         self.accessibilityGranted = accessibilityGranted
         self.name = name
@@ -263,6 +290,7 @@ public enum ControllerMouseEvent {
         self.makePeer = makePeer
         self.makeConnection = makeConnection
         self.keyboard = keyboard
+        self.now = now
     }
 
     public func connect(to address: String) {
@@ -345,6 +373,8 @@ public enum ControllerMouseEvent {
                         startKeyboardTap()
                     case .closed:
                         clearInput()
+                    case .message(let message) where inputChannelState == .open && message.action == .echo:
+                        inputEchoes.receive(message.eventID, at: now())
                     default:
                         break
                     }
@@ -395,6 +425,7 @@ public enum ControllerMouseEvent {
     }
 
     private func clearSession() {
+        previousVideoStatistics = nil
         currentCursor = nil
         cursorImages = CursorImages()
         clearInput()

@@ -127,11 +127,14 @@ import Testing
     let controller: ControllerSessionEngine
     let host = Device(role: .host, name: "Mac mini", installationID: "mini-1", online: true)
 
-    init(keyboard: (any KeyboardEventTap)? = nil, accessibilityGranted: @escaping () -> Bool = { true }) async throws {
+    init(
+        keyboard: (any KeyboardEventTap)? = nil, accessibilityGranted: @escaping () -> Bool = { true },
+        now: @escaping () -> ContinuousClock.Instant = { .now }
+    ) async throws {
         controller = ControllerSessionEngine(
             name: "MacBook", installationID: "install-1", makePeer: { [peer] _, _ in peer },
             accessibilityGranted: accessibilityGranted,
-            makeConnection: { [connection] _ in connection }, keyboard: keyboard ?? FakeKeyboardTap()
+            makeConnection: { [connection] _ in connection }, keyboard: keyboard ?? FakeKeyboardTap(), now: now
         )
         controller.connect(to: "server")
         try await connection.waitForRegistration()
@@ -150,6 +153,130 @@ import Testing
         peer.onInput?(.opened)
         controller.setKeyboardCapture(capturingKeyboard)
     }
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func inputEchoRTTUsesSuccessfulSendsAndExpiresOldSamples() async throws {
+    var now = ContinuousClock.now
+    let fixture = try await ControllerFixture(now: { now })
+    defer { fixture.connection.finish() }
+    try await fixture.startSession()
+    let picture = CGRect(x: 0, y: 0, width: 100, height: 100)
+    let position = CGPoint(x: 20, y: 30)
+
+    fixture.controller.mouse(.down(.left, 1), at: position, in: picture)
+    now = now.advanced(by: .seconds(1))
+    fixture.peer.onInput?(.opened)
+    let down = try #require(fixture.peer.inputSent.last)
+    #expect(fixture.controller.inputEchoRTT == nil)
+    now = now.advanced(by: .milliseconds(20))
+    fixture.peer.onInput?(.message(InputMessage(down.eventID, .echo)))
+    #expect(fixture.controller.inputEchoRTT?.average == .milliseconds(20))
+
+    now = now.advanced(by: .seconds(1))
+    fixture.controller.mouse(.up(.left, 1), at: position, in: picture)
+    let up = try #require(fixture.peer.inputSent.last)
+    fixture.controller.mouse(.move, at: position, in: picture)
+    fixture.controller.displayFrame()
+    now = now.advanced(by: .milliseconds(40))
+    fixture.peer.onInput?(.message(InputMessage(down.eventID, .echo)))
+    fixture.peer.onInput?(.message(InputMessage(up.eventID, .echo)))
+    #expect(fixture.controller.inputEchoRTT?.average == .milliseconds(30))
+    #expect(fixture.controller.inputEchoRTT?.maximum == .milliseconds(40))
+
+    now = now.advanced(by: .milliseconds(4_001))
+    #expect(fixture.controller.inputEchoRTT?.average == .milliseconds(40))
+    #expect(fixture.controller.inputEchoRTT?.maximum == .milliseconds(40))
+    now = now.advanced(by: .seconds(1))
+    #expect(fixture.controller.inputEchoRTT == nil)
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func inputEchoRTTIncludesDelayedAcknowledgementWhileChannelIsOpen() async throws {
+    var now = ContinuousClock.now
+    let fixture = try await ControllerFixture(now: { now })
+    defer { fixture.connection.finish() }
+    try await fixture.startSession(openInput: true)
+    let picture = CGRect(x: 0, y: 0, width: 100, height: 100)
+    let position = CGPoint(x: 20, y: 30)
+    fixture.controller.mouse(.down(.left, 1), at: position, in: picture)
+    let down = try #require(fixture.peer.inputSent.last)
+
+    now = now.advanced(by: .seconds(45))
+    fixture.controller.mouse(.up(.left, 1), at: position, in: picture)
+    fixture.peer.onInput?(.message(InputMessage(down.eventID, .echo)))
+    #expect(fixture.controller.inputEchoRTT?.average == .seconds(45))
+    #expect(fixture.controller.inputEchoRTT?.maximum == .seconds(45))
+
+    fixture.peer.onInput?(.closed)
+    #expect(fixture.controller.inputEchoRTT == nil)
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func controllerReportsInboundVideoAndSelectedICEPairStatistics() async throws {
+    let fixture = try await ControllerFixture()
+    defer { fixture.connection.finish() }
+    try await fixture.startSession()
+
+    fixture.peer.report = PeerStatistics(
+        inboundVideo: .init(id: "video", timestampSeconds: 10, framesPerSecond: 42, framesDecoded: 80,
+                            bytesReceived: 1_000, packetsReceived: 200, packetsLost: 10),
+        selectedCandidatePair: .init(localType: .host, remoteType: .serverReflexive, roundTripTimeSeconds: 0.025)
+    )
+    let first = try #require(await fixture.controller.readStatistics())
+    #expect(first.framesPerSecond == 42)
+    #expect(first.bitrateBitsPerSecond == nil)
+    #expect(first.packetLoss == nil)
+    #expect(first.roundTripTimeMilliseconds == 25)
+    #expect(first.path == .direct)
+
+    fixture.peer.report = PeerStatistics(
+        inboundVideo: .init(id: "video", timestampSeconds: 12, framesPerSecond: nil, framesDecoded: 200,
+                            bytesReceived: 501_000, packetsReceived: 295, packetsLost: 15),
+        selectedCandidatePair: .init(localType: .host, remoteType: .relay, roundTripTimeSeconds: 0.125)
+    )
+    let second = try #require(await fixture.controller.readStatistics())
+    #expect(second.framesPerSecond == 60)
+    #expect(second.bitrateBitsPerSecond == 2_000_000)
+    #expect(second.packetLoss == 0.05)
+    #expect(second.roundTripTimeMilliseconds == 125)
+    #expect(second.path == .relay)
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func reopeningStatisticsStartsFreshAndDiscardsTheOldRead() async throws {
+    let fixture = try await ControllerFixture()
+    defer { fixture.connection.finish() }
+    try await fixture.startSession()
+
+    func report(at timestamp: Double, bytes: Double) -> PeerStatistics {
+        PeerStatistics(inboundVideo: .init(
+            id: "video", timestampSeconds: timestamp, framesPerSecond: nil, framesDecoded: nil,
+            bytesReceived: bytes, packetsReceived: nil, packetsLost: nil
+        ))
+    }
+
+    fixture.peer.report = report(at: 10, bytes: 100)
+    _ = await fixture.controller.readStatistics()
+    let started = AsyncStream.makeStream(of: Void.self)
+    let response = AsyncStream.makeStream(of: PeerStatistics.self)
+    defer { response.continuation.finish() }
+    fixture.peer.onReadStatistics = {
+        started.continuation.finish()
+        var reports = response.stream.makeAsyncIterator()
+        return await reports.next() ?? PeerStatistics()
+    }
+    let oldRead = Task { await fixture.controller.readStatistics() }
+    var requests = started.stream.makeAsyncIterator()
+    _ = await requests.next()
+
+    fixture.peer.onReadStatistics = nil
+    fixture.controller.beginStatisticsSampling()
+    fixture.peer.report = report(at: 60, bytes: 500_000)
+    let reopened = try #require(await fixture.controller.readStatistics())
+    #expect(reopened.bitrateBitsPerSecond == nil)
+
+    response.continuation.yield(report(at: 11, bytes: 200))
+    #expect(await oldRead.value == nil)
+    fixture.peer.report = report(at: 61, bytes: 650_000)
+    let next = try #require(await fixture.controller.readStatistics())
+    #expect(next.bitrateBitsPerSecond == 1_200_000)
 }
 
 @MainActor private final class FakeKeyboardTap: KeyboardEventTap {
@@ -1211,6 +1338,8 @@ private enum InputCancellation: CaseIterable {
     let localCandidates = AsyncStream<ICECandidate> { $0.finish() }
     var onInput: ((InputChannelEvent) -> Void)?
     var hasInputBufferCapacity = true
+    var report = PeerStatistics()
+    var onReadStatistics: (() async -> PeerStatistics)?
     var acceptInput = true
     var rejectedAction: InputMessage.Action?
     var rejectOnce: InputMessage.Action?
@@ -1218,6 +1347,11 @@ private enum InputCancellation: CaseIterable {
     private let inputMessages = AsyncStream.makeStream(of: InputMessage.self)
     private(set) var inputSent: [InputMessage] = []
     private(set) var inputAttempts: [InputMessage] = []
+
+    func readStatistics() async -> PeerStatistics {
+        if let onReadStatistics { return await onReadStatistics() }
+        return report
+    }
 
     func sendInput(_ message: InputMessage) -> Bool {
         inputAttempts.append(message)
