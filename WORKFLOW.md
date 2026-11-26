@@ -32,8 +32,8 @@ agent:
   max_concurrent_agents: 3
   max_turns: 20
 codex:
-  # Uses the Codex CLI's default model.
-  command: codex --config shell_environment_policy.inherit=all --config model_reasoning_effort=xhigh app-server
+  # GPT-6.2-Astra at medium reasoning, fast service tier (2x speed, more usage).
+  command: codex --config shell_environment_policy.inherit=all --config model=gpt-6.2-astra --config model_reasoning_effort=medium --config service_tier=fast app-server
   approval_policy: never
   thread_sandbox: workspace-write
   turn_sandbox_policy:
