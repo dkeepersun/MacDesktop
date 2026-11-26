@@ -990,8 +990,9 @@ private enum ReleaseTrigger: CaseIterable {
 
     deliver(.message(InputMessage(2, .up(button, 2, edge))))
     deliver(.message(InputMessage(3, .keyDown("KeyA"))))
-    // The later echo confirms the short retry finished while injection was still failing.
-    try #require(await echoIDs(through: 3, from: peer.echoes.stream) == [3])
+    // An unrelated key can complete while the original mouse-up is still pending.
+    var replies = peer.echoes.stream.makeAsyncIterator()
+    try #require(await replies.next() == InputMessage(3, .echo))
     try #require(mouse.posted.map(\.kind) == [.down(button)])
     mouse.blockedReleases.removeAll()
     try await waitFor { mouse.posted.contains { $0.kind == .up(button) } }
@@ -1003,6 +1004,33 @@ private enum ReleaseTrigger: CaseIterable {
     deliver(.message(InputMessage(4, .move(.zero))))
     #expect(await echoIDs(through: 4, from: peer.echoes.stream).last == 4)
     #expect(mouse.posted.last == PostedMouseEvent(kind: .move, point: CGPoint(x: -400, y: 50)))
+    await host.close()
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func hostReportsMouseUpAbandonedByReleaseAll() async throws {
+    let peer = OfferPeer()
+    let mouse = RecordingMouseInjector(blockedReleases: [.left])
+    let heldPoint = CGPoint(x: -400, y: 50)
+    let host = HostSessionEngine(capture: Capture(), access: grantedHostPermissions(), inject: { event in
+        if event.kind == .up(.left), event.point == heldPoint { mouse.blockedReleases.removeAll() }
+        return mouse.post(event)
+    }, injectKey: { _ in true }, makePeer: { _, _ in peer }, send: { _ in })
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
+    let deliver = try #require(peer.onInput)
+    var replies = peer.echoes.stream.makeAsyncIterator()
+    deliver(.message(InputMessage(1, .down(.left, 1, .zero))))
+    try #require(await replies.next() == InputMessage(1, .echo))
+
+    deliver(.message(InputMessage(2, .up(.left, 2, CGPoint(x: 1, y: 1)))))
+    deliver(.message(InputMessage(3, .keyDown("KeyA"))))
+    try #require(await replies.next() == InputMessage(3, .echo))
+    try #require(mouse.posted.map(\.kind) == [.down(.left)])
+
+    // Release-all uses the last applied position and supersedes the explicit mouse-up.
+    deliver(.message(InputMessage(4, .releaseAll)))
+    try #require(await replies.next() == InputMessage(2, .notExecuted))
+    #expect(await replies.next() == InputMessage(4, .echo))
+    #expect(mouse.posted.last == PostedMouseEvent(kind: .up(.left), point: heldPoint, clickCount: 1))
     await host.close()
 }
 
@@ -1198,6 +1226,35 @@ private enum ReleaseTrigger: CaseIterable {
     await host.close()
 }
 
+@Test(.timeLimit(.minutes(1))) @MainActor func hostReportsUnexecutedInputsBeforeTheNextSuccessfulEcho() async throws {
+    let peer = OfferPeer()
+    peer.rejectEchoOnce = 1
+    let host = HostSessionEngine(
+        capture: Capture(), access: grantedHostPermissions(),
+        inject: { _ in false }, injectKey: { $0.code == "KeyB" }, makePeer: { _, _ in peer }, send: { _ in }
+    )
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
+    let deliver = try #require(peer.onInput)
+    deliver(.message(InputMessage(1, .keyDown("KeyA"))))
+    deliver(.message(InputMessage(2, .down(.left, 1, CGPoint(x: 1, y: 1)))))
+    deliver(.message(InputMessage(3, .keyDown("KeyB"))))
+
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = .sortedKeys
+    var wireMessages: [String] = []
+    for await reply in peer.echoes.stream {
+        wireMessages.append(String(decoding: try encoder.encode(reply), as: UTF8.self))
+        if reply.eventID == 3 { break }
+    }
+    #expect(wireMessages == [
+        #"{"eventID":1,"type":"inputNotExecuted"}"#,
+        #"{"eventID":2,"type":"inputNotExecuted"}"#,
+        #"{"eventID":3,"type":"inputEcho"}"#,
+    ])
+    #expect(!peer.closed)
+    await host.close()
+}
+
 @Test(.timeLimit(.minutes(1))) @MainActor func hostRetriesRejectedEchoWithoutReorderingLaterEchoes() async throws {
     let peer = OfferPeer()
     peer.rejectEchoOnce = 2
@@ -1258,6 +1315,7 @@ private enum ReleaseTrigger: CaseIterable {
     #expect(rejectedEchoes.allSatisfy { $0 == InputMessage(1, .echo) })
 
     deliver(.message(InputMessage(255, .up(.left, 1, .zero))))
+    // The unpaired key-up supplies the 256th result even though nothing was injected.
     deliver(.message(InputMessage(256, .keyUp("KeyA"))))
     deliver(.message(InputMessage(257, .echo)))
     deliver(.message(InputMessage(258, .move(corner))))
@@ -1277,7 +1335,7 @@ private enum ReleaseTrigger: CaseIterable {
     #expect(mouse.posted.last?.kind == .up(.left))
     #expect(mouse.posted.last?.flags == [])
     #expect(mouse.posted.last?.point == mouse.posted.dropLast().last?.point)
-    #expect(keyboard.posted.count + mouse.posted.count == 258)
+    #expect(keyboard.posted.count + mouse.posted.count == 257)
 
     let attemptsAfterClose = rejectedEchoes.count
     deliver(.message(InputMessage(260, .keyDown("KeyB"))))
@@ -1316,9 +1374,16 @@ private enum ReleaseTrigger: CaseIterable {
     deliver(.message(InputMessage(4, .down(.left, 1, .zero))))
     deliver(.message(InputMessage(5, .down(.right, 1, .zero))))
     deliver(.message(InputMessage(6, .move(CGPoint(x: 0.3, y: 0.3)))))
+    deliver(.message(InputMessage(99, .notExecuted)))
     deliver(.message(InputMessage(7, .move(CGPoint(x: 0.4, y: 0.4)))))
 
-    #expect(await echoIDs(through: 7, from: peer.echoes.stream) == [2, 4, 5, 7])
+    var results: [InputMessage] = []
+    for await result in peer.echoes.stream {
+        results.append(result)
+        if result.eventID == 7 { break }
+    }
+    #expect(results.filter { $0.action == .notExecuted }.map(\.eventID) == [3, 6])
+    #expect(results.filter { $0.action == .echo }.map(\.eventID) == [2, 4, 5, 7])
     await host.close()
 }
 
@@ -1355,7 +1420,7 @@ private func echoIDs(through end: UInt64, from stream: AsyncStream<InputMessage>
     await withTaskGroup(of: [UInt64].self) { group in
         group.addTask {
             var received: [UInt64] = []
-            for await message in stream {
+            for await message in stream where message.action == .echo {
                 received.append(message.eventID)
                 if message.eventID == end { break }
             }

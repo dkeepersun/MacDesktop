@@ -39,7 +39,7 @@ public enum DisplayCaptureError: Error {
         case releaseAll
     }
 
-    private static let inputEchoQueueLimit = 256
+    private static let inputResultQueueLimit = 256
 
     public private(set) var state = SessionState.idle
     public private(set) var controllerName: String?
@@ -63,8 +63,8 @@ public enum DisplayCaptureError: Error {
     private var inputOpen = false
     private var queuedInput: ArraySlice<InputMessage> = []
     private var lastInputID: UInt64?
-    private var pendingEchoes: [UInt64] = []
-    private var echoRetry: Task<Void, Never>?
+    private var pendingInputResults: [InputMessage] = []
+    private var inputResultRetry: Task<Void, Never>?
     private var cleanupTask: Task<Void, Never>?
     private var captureCleanup: [ObjectIdentifier: Task<Void, Never>] = [:]
     private var pressed: [(button: MouseButton, clickCount: Int)] = []
@@ -460,13 +460,19 @@ public enum DisplayCaptureError: Error {
     }
 
     private func enqueueInput(_ message: InputMessage, on session: SignalingSession) {
-        guard inputOpen, message.action != .echo, lastInputID.map({ message.eventID > $0 }) ?? true else { return }
+        guard inputOpen, message.action != .echo, message.action != .notExecuted,
+              lastInputID.map({ message.eventID > $0 }) ?? true else { return }
         lastInputID = message.eventID
         // During an injection retry the last move still positions the next button transition.
-        if case .move = message.action, case .move? = queuedInput.last?.action {
+        let supersededMove: InputMessage? = if case .move = message.action, case .move? = queuedInput.last?.action {
             queuedInput.removeLast()
+        } else {
+            nil
         }
         queuedInput.append(message)
+        if let supersededMove {
+            sendInputResult(InputMessage(supersededMove.eventID, .notExecuted), on: session)
+        }
         drainInput(on: session)
     }
 
@@ -475,8 +481,8 @@ public enum DisplayCaptureError: Error {
         inputTask = Task { [weak self, capture] in
             guard let self else { return }
             while inputOpen, let message = queuedInput.popFirst() {
-                if await apply(message, capture: capture), inputOpen {
-                    echo(message.eventID, on: session)
+                if let executed = await apply(message, capture: capture), inputOpen {
+                    sendInputResult(InputMessage(message.eventID, executed ? .echo : .notExecuted), on: session)
                 }
             }
             queuedInput = []
@@ -490,48 +496,48 @@ public enum DisplayCaptureError: Error {
         inputOpen = false
         session.peer.onInput = nil
         queuedInput = []
-        echoRetry?.cancel()
-        echoRetry = nil
-        pendingEchoes = []
+        inputResultRetry?.cancel()
+        inputResultRetry = nil
+        pendingInputResults = []
         deferredReleaseEchoes = []
         drainInput(on: session)
     }
 
-    private func echo(_ eventID: UInt64, on session: SignalingSession) {
-        if pendingEchoes.isEmpty, session.peer.sendInput(InputMessage(eventID, .echo)) { return }
+    private func sendInputResult(_ result: InputMessage, on session: SignalingSession) {
+        if pendingInputResults.isEmpty, session.peer.sendInput(result) { return }
         guard inputOpen else { return }
-        pendingEchoes.append(eventID)
-        if pendingEchoes.count == Self.inputEchoQueueLimit {
+        pendingInputResults.append(result)
+        if pendingInputResults.count == Self.inputResultQueueLimit {
             // The channel may have recovered since the last retry.
-            flushPendingEchoes(on: session.peer)
-            if pendingEchoes.count == Self.inputEchoQueueLimit {
+            flushPendingInputResults(on: session.peer)
+            if pendingInputResults.count == Self.inputResultQueueLimit {
                 _ = finish(.networkInterrupted, notify: true)
             }
             return
         }
-        guard echoRetry == nil else { return }
-        echoRetry = Task { [weak self, weak session] in
+        guard inputResultRetry == nil else { return }
+        inputResultRetry = Task { [weak self, weak session] in
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .milliseconds(50)) } catch { return }
                 guard let self, let session, self.session === session, inputOpen else { return }
-                flushPendingEchoes(on: session.peer)
-                if pendingEchoes.isEmpty {
-                    echoRetry = nil
+                flushPendingInputResults(on: session.peer)
+                if pendingInputResults.isEmpty {
+                    inputResultRetry = nil
                     return
                 }
             }
         }
     }
 
-    private func flushPendingEchoes(on peer: any SessionPeer) {
+    private func flushPendingInputResults(on peer: any SessionPeer) {
         var sentCount = 0
-        for eventID in pendingEchoes {
-            let sent = peer.sendInput(InputMessage(eventID, .echo))
+        for result in pendingInputResults {
+            let sent = peer.sendInput(result)
             guard inputOpen else { return }
             if !sent { break }
             sentCount += 1
         }
-        if sentCount > 0 { pendingEchoes.removeFirst(sentCount) }
+        if sentCount > 0 { pendingInputResults.removeFirst(sentCount) }
     }
 
     private func finishInput() async {
@@ -541,10 +547,10 @@ public enum DisplayCaptureError: Error {
     private func deferReleaseEcho(_ eventID: UInt64, until completion: ReleaseEchoCompletion) {
         guard inputOpen else { return }
         // The controller only tracks recent unacknowledged input for RTT.
-        if deferredReleaseEchoes.count == Self.inputEchoQueueLimit {
+        if deferredReleaseEchoes.count == Self.inputResultQueueLimit {
             deferredReleaseEchoes.removeFirst()
         }
-        if deferredReleaseEchoes.startIndex >= Self.inputEchoQueueLimit {
+        if deferredReleaseEchoes.startIndex >= Self.inputResultQueueLimit {
             deferredReleaseEchoes = Array(deferredReleaseEchoes)[...]
         }
         deferredReleaseEchoes.append((eventID, completion))
@@ -561,14 +567,14 @@ public enum DisplayCaptureError: Error {
                 guard allReleased else { return }
             }
             deferredReleaseEchoes.removeFirst()
-            echo(deferred.eventID, on: session)
+            sendInputResult(InputMessage(deferred.eventID, .echo), on: session)
         }
         deferredReleaseEchoes = []
     }
 
     private func releaseHeldInput(eventID: UInt64? = nil) async -> Bool {
         updateReleaseRetry(nil)
-        pendingMouseReleases.removeAll()
+        abandonPendingMouseReleases()
         let released = await retryRelease { releaseAll() }
         if !released {
             if let eventID { deferReleaseEcho(eventID, until: .releaseAll) }
@@ -598,7 +604,8 @@ public enum DisplayCaptureError: Error {
         inputReleaseRetry = (mode, task)
     }
 
-    private func apply(_ message: InputMessage, capture: (any DisplayCapture)?) async -> Bool {
+    // A deferred release is still pending after the short retry.
+    private func apply(_ message: InputMessage, capture: (any DisplayCapture)?) async -> Bool? {
         let action = message.action
         let eventID = message.eventID
         if let mode = inputReleaseRetry?.mode, action != .releaseAll {
@@ -607,11 +614,11 @@ public enum DisplayCaptureError: Error {
             if released { updateReleaseRetry(nil) }
         }
         switch action {
-        case .echo:
-            return false
+        case .echo, .notExecuted:
+            return nil
         case .releaseAll:
             scrollRemainder = .zero
-            return await releaseHeldInput(eventID: eventID)
+            return await releaseHeldInput(eventID: eventID) ? true : nil
         case let .keyDown(key, repeatKey):
             let held = pressedKeys.contains(key)
             guard held == (repeatKey == true),
@@ -620,12 +627,11 @@ public enum DisplayCaptureError: Error {
         case .keyUp(let key):
             guard pressedKeys.contains(key) else { return false }
             let released = await retryRelease { releaseKey(key) }
-            if !released {
-                deferReleaseEcho(eventID, until: .keyUp(key))
-                pendingMouseReleases.removeAll()
-                updateReleaseRetry(.allInput)
-            }
-            return released
+            if released { return true }
+            deferReleaseEcho(eventID, until: .keyUp(key))
+            abandonPendingMouseReleases()
+            updateReleaseRetry(.allInput)
+            return nil
         case .move(let point):
             if let held = pressed.last(where: { !isMouseReleasePending($0.button) }) {
                 return post(.drag(held.button), at: point, eventID: eventID,
@@ -654,7 +660,7 @@ public enum DisplayCaptureError: Error {
                 pendingMouseReleases.append(release)
                 updateReleaseRetry(.mouseReleases)
             }
-            return false
+            return nil
         }
         return true
     }
@@ -743,6 +749,16 @@ public enum DisplayCaptureError: Error {
 
     private func isMouseReleasePending(_ button: MouseButton) -> Bool {
         pendingMouseReleases.contains { $0.button == button }
+    }
+
+    private func abandonPendingMouseReleases() {
+        let abandoned = pendingMouseReleases
+        pendingMouseReleases = []
+        guard let session else { return }
+        for release in abandoned {
+            guard inputOpen else { break }
+            sendInputResult(InputMessage(release.eventID, .notExecuted), on: session)
+        }
     }
 
     private func retryInputRelease(_ mode: ReleaseRetryMode) -> Bool {

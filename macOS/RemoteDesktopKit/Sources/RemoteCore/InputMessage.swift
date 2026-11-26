@@ -56,6 +56,7 @@ public struct InputMessage: Codable, Equatable, Sendable {
         case keyUp(PhysicalKey)
         case releaseAll
         case echo
+        case notExecuted
     }
 
     public let eventID: UInt64
@@ -70,7 +71,9 @@ public struct InputMessage: Codable, Equatable, Sendable {
         case eventID, type, button, clickCount, x, y, code, `repeat`, macOSKey
         case deltaX, deltaY, scrollPhase, momentumPhase
     }
-    private enum Kind: String, Codable { case mouseDown, mouseMove, mouseUp, scroll, keyDown, keyUp, inputEcho, releaseAll }
+    private enum Kind: String, Codable {
+        case mouseDown, mouseMove, mouseUp, scroll, keyDown, keyUp, releaseAll, inputEcho, inputNotExecuted
+    }
 
     public init(from decoder: any Decoder) throws {
         let fields = try decoder.container(keyedBy: Field.self)
@@ -85,6 +88,7 @@ public struct InputMessage: Codable, Equatable, Sendable {
         }
         switch kind {
         case .inputEcho: action = .echo
+        case .inputNotExecuted: action = .notExecuted
         case .releaseAll: action = .releaseAll
         case .scroll:
             let scroll = try ScrollInput(
@@ -153,6 +157,7 @@ public struct InputMessage: Codable, Equatable, Sendable {
             try fields.encodeIfPresent(scroll.momentumPhase, forKey: .momentumPhase)
             if let point { try position(point) }
         case .echo: kind = .inputEcho
+        case .notExecuted: kind = .inputNotExecuted
         case .releaseAll: kind = .releaseAll
         case let .keyDown(key, repeatKey):
             kind = .keyDown
