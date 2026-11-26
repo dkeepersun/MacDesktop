@@ -10,8 +10,29 @@ struct HostApp: App {
 
     var body: some Scene {
         MenuBarExtra("主机", systemImage: "display") {
-            Button("退出主机") {
-                NSApplication.shared.terminate(nil)
+            VStack(alignment: .leading, spacing: 12) {
+                TimelineView(.periodic(from: .now, by: 2)) { _ in
+                    let permissions = HostPermissions.current()
+                    VStack(alignment: .leading, spacing: 12) {
+                        permissionRow("屏幕录制", granted: permissions.screenRecording, settings: .screenRecording)
+                        permissionRow("辅助功能", granted: permissions.accessibility, settings: .accessibility)
+                    }
+                }
+                Divider()
+                Button("退出主机") {
+                    NSApplication.shared.terminate(nil)
+                }
+            }
+            .padding()
+        }
+        .menuBarExtraStyle(.window)
+    }
+
+    private func permissionRow(_ name: String, granted: Bool, settings: PrivacySettings) -> some View {
+        VStack(alignment: .leading) {
+            Text("\(name)：\(granted ? "已授权" : "未授权")")
+            if !granted {
+                Link("打开\(name)设置", destination: settings.url)
             }
         }
     }

@@ -5,6 +5,9 @@ public enum DisconnectReason: String, Codable, Sendable {
     case networkInterrupted
     case sharedDisplayChanged
     case hostBusy
+    case hostPermissionsMissing
+    case hostAccessibilityMissing
+    case hostScreenRecordingMissing
 }
 
 public struct Device: Codable, Equatable, Sendable {

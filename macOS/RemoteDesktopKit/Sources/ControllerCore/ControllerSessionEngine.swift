@@ -1,9 +1,16 @@
+import ApplicationServices
 import Observation
 import OSLog
 import RemoteCore
 
 @MainActor @Observable public final class ControllerSessionEngine {
     public private(set) var hosts: [Device] = []
+    public private(set) var hostPermissionError: String?
+    private let accessibilityGranted: () -> Bool
+    public var keyboardCaptureUnavailableReason: String? {
+        accessibilityGranted() ? nil : "未授予辅助功能权限，键盘捕获不可用。"
+    }
+
     private let logger = Logger(subsystem: "com.dkeepersun.macdesktop.controller", category: "Signaling")
     private let name: String
     private let installationID: String
@@ -17,8 +24,10 @@ import RemoteCore
 
     public init(
         name: String, installationID: String, makePeer: @escaping MakeSessionPeer,
+        accessibilityGranted: @escaping () -> Bool = { AXIsProcessTrusted() },
         makeConnection: @escaping (String) -> (any SignalingConnection)? = SignalingSocket.init(serverAddress:)
     ) {
+        self.accessibilityGranted = accessibilityGranted
         self.name = name
         self.installationID = installationID
         self.makePeer = makePeer
@@ -58,6 +67,7 @@ import RemoteCore
     public func requestSession(with host: Device) async throws -> Bool {
         guard let socket, host.role == .host, host.online else { return false }
         if let selectedHostID { return selectedHostID == host.installationID }
+        hostPermissionError = nil
         selectedHostID = host.installationID
         do {
             try await socket.send(SignalingMessage(.sessionRequest(hostInstallationID: host.installationID)))
@@ -86,7 +96,13 @@ import RemoteCore
             try await session.announce(answer, type: .answer, send: connection.send)
         case let .iceCandidate(id, candidate) where session?.id == id:
             try await session?.addRemoteCandidate(candidate)
-        case let .sessionEnded(id, _) where session?.id == id:
+        case let .sessionEnded(id, reason) where session?.id == id:
+            hostPermissionError = switch reason {
+            case .hostPermissionsMissing: "主机缺少屏幕录制和辅助功能权限。"
+            case .hostScreenRecordingMissing: "主机缺少屏幕录制权限。"
+            case .hostAccessibilityMissing: "主机缺少辅助功能权限。"
+            default: nil
+            }
             clearSession()
         default:
             break

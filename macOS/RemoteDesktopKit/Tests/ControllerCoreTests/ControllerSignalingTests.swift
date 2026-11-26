@@ -110,10 +110,10 @@ import Testing
     let controller: ControllerSessionEngine
     let host = Device(role: .host, name: "Mac mini", installationID: "mini-1", online: true)
 
-    init() async throws {
+    init(accessibilityGranted: @escaping () -> Bool = { true }) async throws {
         controller = ControllerSessionEngine(
             name: "MacBook", installationID: "install-1", makePeer: { [peer] _, _ in peer },
-            makeConnection: { [connection] _ in connection }
+            accessibilityGranted: accessibilityGranted, makeConnection: { [connection] _ in connection }
         )
         controller.connect(to: "server")
         try await connection.waitForRegistration()
@@ -207,4 +207,18 @@ import Testing
     private enum UnexpectedCall: Error {
         case addSharedDisplayTrack, createDataChannel, makeOffer
     }
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func missingAccessibilityOnlyDisablesKeyboardCapture() async throws {
+    var granted = false
+    let fixture = try await ControllerFixture(accessibilityGranted: { granted })
+    defer { fixture.connection.finish() }
+    #expect(fixture.controller.keyboardCaptureUnavailableReason == "未授予辅助功能权限，键盘捕获不可用。")
+    try await fixture.startSession()
+    try await fixture.connection.deliver(SignalingMessage(.sessionEnded(sessionID: "session-1", reason: .hostAccessibilityMissing)))
+    #expect(fixture.controller.hostPermissionError == "主机缺少辅助功能权限。")
+    granted = true
+    #expect(fixture.controller.keyboardCaptureUnavailableReason == nil)
+    try await fixture.startSession()
+    #expect(fixture.controller.hostPermissionError == nil)
 }

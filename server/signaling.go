@@ -146,8 +146,13 @@ func (s *signaling) handle(p *peer, message any) bool {
 		message.Authorization = nil
 		p.relay(message.SessionID, message)
 	case *sessionEnded:
-		if message.Reason != reasonPeerEnded &&
-			(p.id.role != roleHost || message.Reason != reasonSharedDisplayChanged) {
+		switch message.Reason {
+		case reasonPeerEnded:
+		case reasonSharedDisplayChanged, reasonHostScreenRecordingMissing, reasonHostAccessibilityMissing, reasonHostPermissionsMissing:
+			if p.id.role != roleHost {
+				return false
+			}
+		default:
 			return false
 		}
 		if current := p.sessions[message.SessionID]; current != nil {

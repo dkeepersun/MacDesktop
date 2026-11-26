@@ -154,6 +154,22 @@ func TestSignalingSession(t *testing.T) {
 	})
 }
 
+func TestHostReportsMissingPermissionsAndRemainsAvailable(t *testing.T) {
+	server := httptest.NewServer(newSignalingHandler())
+	t.Cleanup(server.Close)
+	host, controller := dialPeer(t, server), dialPeer(t, server)
+	registerPeer(t, controller, typeRegisterController, "controller-1", "MacBook")
+	receive[deviceList](t, controller)
+	registerPeer(t, host, typeRegisterHost, "host-1", "Mac mini")
+	receive[deviceList](t, controller)
+	for _, reason := range []disconnectReason{"hostScreenRecordingMissing", "hostAccessibilityMissing", "hostPermissionsMissing"} {
+		id := startSession(t, host, controller)
+		ended := sessionEnded{envelope: envelope{Type: typeSessionEnded}, SessionID: id, Reason: reason}
+		send(t, host, ended)
+		expect(t, controller, ended)
+	}
+}
+
 func TestSignalingRejectsDisallowedSessionEndReasons(t *testing.T) {
 	cases := []struct {
 		role   deviceRole
@@ -161,6 +177,9 @@ func TestSignalingRejectsDisallowedSessionEndReasons(t *testing.T) {
 	}{
 		{roleController, reasonSharedDisplayChanged},
 		{roleController, reasonHostBusy},
+		{roleController, "hostScreenRecordingMissing"},
+		{roleController, "hostAccessibilityMissing"},
+		{roleController, "hostPermissionsMissing"},
 		{roleController, reasonHostDisconnected},
 		{roleController, reasonControllerDisconnected},
 		{roleController, reasonNetworkInterrupted},
