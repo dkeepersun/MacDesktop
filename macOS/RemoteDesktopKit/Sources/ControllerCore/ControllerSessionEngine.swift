@@ -5,7 +5,8 @@ import RemoteCore
 @MainActor @Observable public final class ControllerSessionEngine {
     public private(set) var hosts: [Device] = []
     private let logger = Logger(subsystem: "com.dkeepersun.macdesktop.controller", category: "Signaling")
-    private let name: String
+    public private(set) var state = SessionState.idle
+    public var name: String
     private let installationID: String
     private let makePeer: MakeSessionPeer
     private let makeConnection: (String) -> (any SignalingConnection)?
@@ -30,6 +31,8 @@ import RemoteCore
         self.address = address
         hosts = []
         socket = nil
+        if state.active { state = .disconnected(.controllerDisconnected) }
+        clearSession()
         let previous = connectionTask
         previous?.cancel()
         connectionTask = Task {
@@ -37,6 +40,7 @@ import RemoteCore
             guard !Task.isCancelled, let connection = makeConnection(address) else { return }
             socket = connection
             defer {
+                if state.active { state = .disconnected(.networkInterrupted) }
                 clearSession()
                 hosts = []
                 socket = nil
@@ -57,13 +61,15 @@ import RemoteCore
 
     public func requestSession(with host: Device) async throws -> Bool {
         guard let socket, host.role == .host, host.online else { return false }
-        if let selectedHostID { return selectedHostID == host.installationID }
+        if let selectedHostID { return state.active && selectedHostID == host.installationID }
+        state = .connecting
         selectedHostID = host.installationID
         do {
             try await socket.send(SignalingMessage(.sessionRequest(hostInstallationID: host.installationID)))
             return self.socket === socket
         } catch {
             if self.socket === socket {
+                state = .disconnected(.networkInterrupted)
                 selectedHostID = nil
                 logger.error("控制端会话请求失败：\(error.localizedDescription)")
             }
@@ -76,21 +82,55 @@ import RemoteCore
         switch message.payload {
         case let .deviceList(devices):
             hosts = devices.filter { $0.role == .host && $0.online }
-        case let .sessionStarted(id, iceServers) where selectedHostID != nil && session == nil:
-            session = SignalingSession(id: id, peer: try makePeer(iceServers, .h264))
-        case .sessionRejected where session == nil:
-            selectedHostID = nil
+        case let .sessionStarted(id, iceServers, _) where selectedHostID != nil && session == nil:
+            guard state.active else {
+                clearSession()
+                try await connection.send(SignalingMessage(.sessionEnded(sessionID: id, reason: .peerEnded)))
+                return
+            }
+            do {
+                let peer = try makePeer(iceServers, .h264)
+                let current = SignalingSession(id: id, peer: peer)
+                session = current
+                peer.onPathChange = { [weak self, weak current] path in
+                    guard let self, let current, self.session === current else { return }
+                    switch path {
+                    case .direct: self.state = .direct
+                    case .connecting: self.state = .connecting
+                    case .failed: await self.end(.networkInterrupted)
+                    }
+                }
+            } catch {
+                clearSession()
+                state = .disconnected(.networkInterrupted)
+                try await connection.send(SignalingMessage(.sessionEnded(sessionID: id, reason: .networkInterrupted)))
+            }
+        case let .sessionRejected(reason) where session == nil && selectedHostID != nil:
+            if state.active { state = .disconnected(reason) }
+            clearSession()
         case let .offer(id, sdp) where session?.id == id:
-            guard let session, try await session.setRemoteDescription(sdp, type: .offer) else { return }
-            let answer = try await session.peer.makeAnswer()
-            try await session.announce(answer, type: .answer, send: connection.send)
+            session?.receiveDescription(sdp, type: .offer, send: connection.send) { [weak self] in
+                await self?.end(.networkInterrupted)
+            }
         case let .iceCandidate(id, candidate) where session?.id == id:
-            try await session?.addRemoteCandidate(candidate)
-        case let .sessionEnded(id, _) where session?.id == id:
+            session?.addRemoteCandidate(candidate)
+        case let .sessionEnded(id, reason) where session?.id == id:
+            state = .disconnected(reason)
             clearSession()
         default:
             break
         }
+    }
+
+    public func disconnect() async { await end(.peerEnded) }
+
+    private func end(_ reason: DisconnectReason) async {
+        guard state.active else { return }
+        state = .disconnected(reason)
+        // While a request is pending, its reply supplies the session ID to end.
+        guard let id = session?.id else { return }
+        clearSession()
+        try? await socket?.send(SignalingMessage(.sessionEnded(sessionID: id, reason: reason)))
     }
 
     private func clearSession() {

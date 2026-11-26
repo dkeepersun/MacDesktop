@@ -48,6 +48,7 @@ private enum WebRTCError: Error {
 }
 
 @MainActor private final class WebRTCPeer: NSObject, SessionPeer, RTCPeerConnectionDelegate {
+    var onPathChange: PeerPathHandler?
     let localCandidates: AsyncStream<ICECandidate>
     private let candidateOutput: AsyncStream<ICECandidate>.Continuation
     private let factory: RTCPeerConnectionFactory
@@ -111,7 +112,7 @@ private enum WebRTCError: Error {
 
     func setRemoteDescription(_ sdp: String, type: SessionDescriptionType) async throws {
         try await connection.setRemoteDescription(RTCSessionDescription(type: type == .offer ? .offer : .answer, sdp: sdp))
-        if let video {
+        if !closed, let video {
             let track = connection.receivers.lazy.compactMap { $0.track as? RTCVideoTrack }.first
             video.setTrack(track)
         }
@@ -154,7 +155,24 @@ private enum WebRTCError: Error {
     nonisolated func peerConnection(_ connection: RTCPeerConnection, didAdd stream: RTCMediaStream) {}
     nonisolated func peerConnection(_ connection: RTCPeerConnection, didRemove stream: RTCMediaStream) {}
     nonisolated func peerConnectionShouldNegotiate(_ connection: RTCPeerConnection) {}
-    nonisolated func peerConnection(_ connection: RTCPeerConnection, didChange state: RTCIceConnectionState) {}
+    nonisolated func peerConnection(_ connection: RTCPeerConnection, didChange state: RTCIceConnectionState) {
+        if state == .failed {
+            Task { @MainActor in await onPathChange?(.failed) }
+        }
+    }
+
+    nonisolated func peerConnection(
+        _ connection: RTCPeerConnection, didChangeLocalCandidate local: RTCIceCandidate,
+        remoteCandidate remote: RTCIceCandidate, lastReceivedMs: Int32, changeReason: String
+    ) {
+        func isDirect(_ candidate: RTCIceCandidate) -> Bool {
+            let fields = candidate.sdp.split(separator: " ")
+            guard fields.count > 7, fields[6] == "typ" else { return false }
+            return ["host", "srflx", "prflx"].contains(fields[7])
+        }
+        let path: PeerPath = isDirect(local) && isDirect(remote) ? .direct : .connecting
+        Task { @MainActor in await onPathChange?(path) }
+    }
     nonisolated func peerConnection(_ connection: RTCPeerConnection, didChange state: RTCIceGatheringState) {}
     nonisolated func peerConnection(_ connection: RTCPeerConnection, didRemove candidates: [RTCIceCandidate]) {}
 }

@@ -16,6 +16,7 @@ public protocol SharedDisplayVideoSink: AnyObject, Sendable {
 }
 
 @MainActor public protocol SessionPeer: AnyObject {
+    var onPathChange: PeerPathHandler? { get set }
     var localCandidates: AsyncStream<ICECandidate> { get }
     func addSharedDisplayTrack() throws -> any SharedDisplayVideoSink
     func createDataChannel(label: String) throws
@@ -32,8 +33,10 @@ public typealias SendSignalingMessage = @MainActor (SignalingMessage) async thro
 @MainActor package final class SignalingSession {
     package let id: String
     package let peer: any SessionPeer
-    private var pendingCandidates: [ICECandidate]? = []
+    private let remoteCandidates = AsyncStream.makeStream(of: ICECandidate.self)
+    private var closed = false
     private var candidateSender: Task<Void, Error>?
+    private var negotiation: Task<Void, Never>?
 
     package init(id: String, peer: any SessionPeer) {
         self.id = id
@@ -47,6 +50,7 @@ public typealias SendSignalingMessage = @MainActor (SignalingMessage) async thro
         }
         try await send(SignalingMessage(payload))
 
+        guard !closed else { return }
         // The peer buffers local candidates while its SDP is in flight.
         candidateSender = Task { [id, candidates = peer.localCandidates] in
             for await candidate in candidates {
@@ -56,27 +60,44 @@ public typealias SendSignalingMessage = @MainActor (SignalingMessage) async thro
         }
     }
 
-    @discardableResult
-    package func setRemoteDescription(_ sdp: String, type: SessionDescriptionType) async throws -> Bool {
-        guard pendingCandidates != nil else { return false }
-        try await peer.setRemoteDescription(sdp, type: type)
-        let candidates = pendingCandidates ?? []
-        pendingCandidates = nil
-        for candidate in candidates {
-            try await peer.addRemoteCandidate(candidate)
+    package func receiveDescription(
+        _ sdp: String, type: SessionDescriptionType, send: @escaping SendSignalingMessage,
+        onFailure: @escaping @MainActor () async -> Void
+    ) {
+        guard negotiation == nil else { return }
+        negotiation = Task {
+            do {
+                try Task.checkCancellation()
+                try await peer.setRemoteDescription(sdp, type: type)
+                if type == .offer {
+                    try Task.checkCancellation()
+                    let answer = try await peer.makeAnswer()
+                    try Task.checkCancellation()
+                    try await announce(answer, type: .answer, send: send)
+                }
+                for await candidate in remoteCandidates.stream {
+                    try Task.checkCancellation()
+                    try await peer.addRemoteCandidate(candidate)
+                }
+            } catch {
+                guard !closed else { return }
+                // Teardown must not cancel the task sending the failure to the other peer.
+                negotiation = nil
+                await onFailure()
+            }
         }
-        return true
     }
 
-    package func addRemoteCandidate(_ candidate: ICECandidate) async throws {
-        if pendingCandidates != nil {
-            pendingCandidates?.append(candidate)
-        } else {
-            try await peer.addRemoteCandidate(candidate)
-        }
+    package func addRemoteCandidate(_ candidate: ICECandidate) {
+        remoteCandidates.continuation.yield(candidate)
     }
 
     package func close() {
+        closed = true
+        negotiation?.cancel()
+        negotiation = nil
+        remoteCandidates.continuation.finish()
+        peer.onPathChange = nil
         candidateSender?.cancel()
         peer.close()
     }

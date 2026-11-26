@@ -141,6 +141,12 @@ func TestSignalingSession(t *testing.T) {
 	if newID == id {
 		t.Fatal("a new session reused an ended session's ID")
 	}
+	ended.SessionID = newID
+	ended.Reason = reasonPeerEnded
+	send(t, host, ended)
+	expect(t, controller, ended)
+
+	newID = startSession(t, host, controller)
 	send(t, host, offer) // A stale offer must not reach the new session.
 	offer.SessionID = newID
 	send(t, host, offer)
@@ -150,7 +156,7 @@ func TestSignalingSession(t *testing.T) {
 		t.Fatal(err)
 	}
 	expect(t, host, sessionEnded{
-		envelope: envelope{Type: typeSessionEnded}, SessionID: newID, Reason: reasonControllerDisconnected,
+		envelope: envelope{Type: typeSessionEnded}, SessionID: newID, Reason: reasonNetworkInterrupted,
 	})
 }
 
@@ -163,13 +169,11 @@ func TestSignalingRejectsDisallowedSessionEndReasons(t *testing.T) {
 		{roleController, reasonHostBusy},
 		{roleController, reasonHostDisconnected},
 		{roleController, reasonControllerDisconnected},
-		{roleController, reasonNetworkInterrupted},
 		{roleController, "unknownReason"},
 		{roleController, ""},
 		{roleHost, reasonHostBusy},
 		{roleHost, reasonHostDisconnected},
 		{roleHost, reasonControllerDisconnected},
-		{roleHost, reasonNetworkInterrupted},
 	}
 	for _, tc := range cases {
 		t.Run(string(tc.role)+"/"+string(tc.reason), func(t *testing.T) {
@@ -225,7 +229,13 @@ func TestBusyHostAndDeviceUpdates(t *testing.T) {
 	expectDeviceList(t, first, firstDevice, secondDevice, hostDevice)
 	expectDeviceList(t, second, firstDevice, secondDevice, hostDevice)
 
-	id := startSession(t, host, first)
+	requestSession(t, first)
+	started := receive[sessionStarted](t, host)
+	if started.ControllerName != firstDevice.Name {
+		t.Fatalf("host received controller name %q, want %q", started.ControllerName, firstDevice.Name)
+	}
+	expect(t, first, started)
+	id := started.SessionID
 	requestSession(t, second)
 	expect(t, second, sessionRejected{envelope: envelope{Type: typeSessionRejected}, Reason: reasonHostBusy})
 
@@ -326,4 +336,69 @@ func TestSignalingKeepsNewestOfflineDevices(t *testing.T) {
 	devices[oldestIndex].Online = false
 	devices = slices.Delete(devices, oldestIndex-1, oldestIndex)
 	expectDeviceList(t, controller, append(devices, newDevice, onlineHost)...)
+}
+
+func TestHeartbeatTimeoutEndsSessionAndMarksHostOffline(t *testing.T) {
+	server := httptest.NewServer(newSignalingHandlerWithHeartbeat(150*time.Millisecond, 100*time.Millisecond))
+	t.Cleanup(server.Close)
+	host := dialPeer(t, server)
+	controller := dialPeer(t, server)
+	registerPeer(t, controller, typeRegisterController, "c", "Controller")
+	receive[deviceList](t, controller)
+	registerPeer(t, host, typeRegisterHost, "host-1", "Host")
+	receive[deviceList](t, controller)
+	id := startSession(t, host, controller)
+	// Only the controller continues reading and responding to WebSocket pings.
+	expect(t, controller, sessionEnded{envelope: envelope{Type: typeSessionEnded}, SessionID: id, Reason: reasonNetworkInterrupted})
+	expectDeviceList(t, controller, device{Role: roleController, InstallationID: "c", Name: "Controller", Online: true}, device{Role: roleHost, InstallationID: "host-1", Name: "Host"})
+}
+
+func TestReconnectReplacesLiveInstallation(t *testing.T) {
+	server := httptest.NewServer(newSignalingHandler())
+	t.Cleanup(server.Close)
+	host := dialPeer(t, server)
+	controller := dialPeer(t, server)
+	registerPeer(t, controller, typeRegisterController, "c", "Controller")
+	receive[deviceList](t, controller)
+	reg := map[string]string{"type": "registerHost", "installationId": "host-1", "name": "Host"}
+	send(t, host, reg)
+	receive[deviceList](t, controller)
+	id := startSession(t, host, controller)
+	replacement := dialPeer(t, server)
+	send(t, replacement, reg)
+	expect(t, controller, sessionEnded{envelope: envelope{Type: typeSessionEnded}, SessionID: id, Reason: reasonNetworkInterrupted})
+	expectDeviceList(t, controller, device{Role: roleController, InstallationID: "c", Name: "Controller", Online: true}, device{Role: roleHost, InstallationID: "host-1", Name: "Host", Online: true})
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	// An old frame racing with the replacement must not turn its close into a policy violation.
+	_ = wsjson.Write(ctx, host, sessionEnded{
+		envelope: envelope{Type: typeSessionEnded}, SessionID: id, Reason: reasonPeerEnded,
+	})
+	if _, _, err := host.Read(ctx); websocket.CloseStatus(err) != replacedInstallation {
+		t.Fatalf("superseded socket: %v", err)
+	}
+	startSession(t, replacement, controller)
+}
+
+func TestEmptyCloseFramePreservesRoleReason(t *testing.T) {
+	for _, role := range []deviceRole{roleHost, roleController} {
+		t.Run(string(role), func(t *testing.T) {
+			server := httptest.NewServer(newSignalingHandler())
+			t.Cleanup(server.Close)
+			host, controller := dialPeer(t, server), dialPeer(t, server)
+			registerPeer(t, controller, typeRegisterController, "c", "MacBook")
+			receive[deviceList](t, controller)
+			registerPeer(t, host, typeRegisterHost, "host-1", "Mini")
+			receive[deviceList](t, controller)
+			id := startSession(t, host, controller)
+			closing, other, reason := host, controller, reasonHostDisconnected
+			if role == roleController {
+				closing, other, reason = controller, host, reasonControllerDisconnected
+			}
+			if err := closing.Close(websocket.StatusNoStatusRcvd, ""); err != nil {
+				t.Fatal(err)
+			}
+			expect(t, other, sessionEnded{envelope: envelope{Type: typeSessionEnded}, SessionID: id, Reason: reason})
+		})
+	}
 }

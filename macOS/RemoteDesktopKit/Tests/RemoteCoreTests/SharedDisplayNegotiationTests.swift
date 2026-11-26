@@ -33,3 +33,30 @@ import Testing
         #expect(profiles == ["640c2a", "42e02a"], "\(description) profiles in payload preference order")
     }
 }
+
+@Test(.timeLimit(.minutes(1))) @MainActor func selectedLoopbackCandidatePairReportsDirectOnBothPeers() async throws {
+    let factory = WebRTCSessionFactory()
+    let host = try factory.makePeer(iceServers: [], codec: .h264)
+    let controller = try factory.makePeer(iceServers: [], codec: .h264)
+    defer { host.close(); controller.close() }
+    let selected = AsyncStream.makeStream(of: String.self)
+    host.onPathChange = { if case .direct = $0 { selected.continuation.yield("host") } }
+    controller.onPathChange = { if case .direct = $0 { selected.continuation.yield("controller") } }
+    try host.createDataChannel(label: "input")
+    try await controller.setRemoteDescription(host.makeOffer(), type: .offer)
+    try await host.setRemoteDescription(controller.makeAnswer(), type: .answer)
+    let hostICE = Task { for await candidate in host.localCandidates { try await controller.addRemoteCandidate(candidate) } }
+    let controllerICE = Task { for await candidate in controller.localCandidates { try await host.addRemoteCandidate(candidate) } }
+    defer { hostICE.cancel(); controllerICE.cancel() }
+    let deadline = Task {
+        try await Task.sleep(for: .seconds(8))
+        selected.continuation.finish()
+    }
+    defer { deadline.cancel() }
+    var peers: Set<String> = []
+    for await peer in selected.stream {
+        peers.insert(peer)
+        if peers.count == 2 { break }
+    }
+    #expect(peers == ["host", "controller"])
+}

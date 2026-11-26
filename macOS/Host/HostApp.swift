@@ -1,6 +1,4 @@
-import AppKit
 import HostCore
-import OSLog
 import RemoteCore
 import SwiftUI
 
@@ -10,36 +8,31 @@ struct HostApp: App {
 
     var body: some Scene {
         MenuBarExtra("主机", systemImage: "display") {
-            Button("退出主机") {
-                NSApplication.shared.terminate(nil)
+            Text(startup.engine.state.label)
+            if let name = startup.engine.controllerName {
+                Text("控制端：\(name)")
             }
+            Button("断开会话") { Task { await startup.engine.disconnect() } }
+                .disabled(!startup.engine.state.active)
+            Divider()
+            Button("退出主机") { NSApplication.shared.terminate(nil) }
         }
     }
 }
 
-@MainActor
-private final class HostStartup: NSObject, NSApplicationDelegate {
+@MainActor private final class HostStartup: NSObject, NSApplicationDelegate {
+    let signaling = HostSignaling()
+    lazy var engine = HostSessionEngine(makeCapture: { ScreenCaptureKitDisplay() },
+                                        makePeer: WebRTCSessionFactory().makePeer, send: signaling.send)
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         let configuration = UserDefaults.standard
         let identity = InstallationIdentity(name: configuration.string(forKey: "hostName"))
         let address = configuration.string(forKey: "serverAddress") ?? SignalingSocket.defaultAddress
-        guard let socket = SignalingSocket(serverAddress: address) else { return }
-
-        let factory = WebRTCSessionFactory()
-        let engine = HostSessionEngine(
-            capture: ScreenCaptureKitDisplay(), makePeer: factory.makePeer, send: socket.send
-        )
-
         Task {
-            do {
-                try await socket.run(registering: {
-                    try await engine.register(name: identity.name, installationID: identity.id)
-                }, receiving: engine.receive)
-            } catch {
-                Logger(subsystem: "com.dkeepersun.macdesktop.host", category: "Signaling")
-                    .error("主机信令已结束：\(error.localizedDescription)")
-            }
-            await engine.close()
+            await signaling.run(engine: engine, registration: HostSignaling.registration(
+                name: identity.name, installationID: identity.id
+            ), makeConnection: { SignalingSocket(serverAddress: address) })
         }
     }
 }
