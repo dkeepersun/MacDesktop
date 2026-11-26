@@ -46,6 +46,7 @@ private enum SignalingSocketScenario: CaseIterable {
     defer { server.cancel() }
     let watchdog = Task {
         try await Task.sleep(for: .seconds(4))
+        Issue.record("Signaling did not finish the \(scenario) exchange before the test deadline")
         server.cancel()
     }
     defer { watchdog.cancel() }
@@ -55,6 +56,8 @@ private enum SignalingSocketScenario: CaseIterable {
     #expect(registration.kind == .registerHost)
     switch scenario {
     case .stalled:
+        let (_, ping) = await readFrame(from: server)
+        try #require(ping?.opcode == .ping)
         await #expect(throws: (any Error).self) { try await run.value }
     case .replaced:
         let close = NWProtocolWebSocket.Metadata(opcode: .close)
