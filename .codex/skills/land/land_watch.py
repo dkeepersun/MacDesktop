@@ -294,11 +294,11 @@ def is_ai_review_body(body: str) -> bool:
     return body.partition("\n")[0].rstrip() == "[ai-review]"
 
 
-def is_symphony_review(comment: dict[str, Any], body: str) -> bool:
-    return (
+def has_trusted_ai_review_marker(comment: dict[str, Any], body: str) -> bool:
+    return is_ai_review_body(body) and (
         comment.get("author_association") == "OWNER"
         or is_codex_bot_user(comment.get("user", {}))
-    ) and ai_review_verdict(body) is not None
+    )
 
 
 def is_issue_review_body(body: str) -> bool:
@@ -327,7 +327,10 @@ def filter_top_level_comments(comments: list[dict[str, Any]]) -> list[dict[str, 
             and comment.get("user", {}).get("login") == CODEX_CONNECTOR_LOGIN
         ):
             continue
-        if is_symphony_review(comment, body):
+        if (
+            has_trusted_ai_review_marker(comment, body)
+            and ai_review_verdict(body) is not None
+        ):
             ai_reviews.append(comment)
         else:
             filtered.append(comment)
@@ -399,7 +402,7 @@ def filter_issue_review_comments(
             latest_ack is not None
             and created_time is not None
             and created_time <= latest_ack
-            and not is_symphony_review(comment, body)
+            and not has_trusted_ai_review_marker(comment, body)
         ):
             continue
         filtered.append(comment)

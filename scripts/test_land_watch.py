@@ -148,6 +148,15 @@ class LandWatchTests(unittest.TestCase):
 
                 self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
 
+    def test_unstructured_ai_review_feedback_survives_unrelated_acknowledgment(self):
+        self.assert_feedback_blocks([
+            comment("[ai-review]\n\nPlease fix the failing layout."),
+            comment(
+                "[codex] Addressed the earlier documentation feedback.",
+                created_at="2026-11-27T00:01:00Z",
+            ),
+        ])
+
     def assert_feedback_blocks(self, issue_comments=(), **feedback):
         result = self.run_watch(
             [comment(AI_APPROVAL, created_at="2026-11-26T23:00:00Z"), *issue_comments],
