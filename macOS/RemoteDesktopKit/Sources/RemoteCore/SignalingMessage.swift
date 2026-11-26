@@ -73,8 +73,8 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
     }
 
     public enum Payload: Equatable, Sendable {
-        case registerHost(name: String, installationID: String)
-        case registerController(name: String, installationID: String)
+        case registerHost(name: String, installationID: String, accessKey: String? = nil)
+        case registerController(name: String, installationID: String, accessKey: String? = nil)
         case deviceList([Device])
         case sessionRequest(hostInstallationID: String)
         case sessionStarted(sessionID: String, iceServers: [ICEServer], controllerName: String? = nil)
@@ -111,7 +111,7 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case type, authorization, name, devices, iceServers, reason, sdp, candidate
-        case controllerName
+        case controllerName, accessKey
         case installationID = "installationId"
         case hostInstallationID = "hostInstallationId"
         case sessionID = "sessionId"
@@ -124,12 +124,14 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
         case .registerHost:
             payload = .registerHost(
                 name: try fields.decode(String.self, forKey: .name),
-                installationID: try fields.decode(String.self, forKey: .installationID)
+                installationID: try fields.decode(String.self, forKey: .installationID),
+                accessKey: try fields.decodeIfPresent(String.self, forKey: .accessKey)
             )
         case .registerController:
             payload = .registerController(
                 name: try fields.decode(String.self, forKey: .name),
-                installationID: try fields.decode(String.self, forKey: .installationID)
+                installationID: try fields.decode(String.self, forKey: .installationID),
+                accessKey: try fields.decodeIfPresent(String.self, forKey: .accessKey)
             )
         case .deviceList:
             payload = .deviceList(try fields.decode([Device].self, forKey: .devices))
@@ -171,9 +173,10 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
         try fields.encode(kind, forKey: .type)
         try fields.encodeIfPresent(authorization, forKey: .authorization)
         switch payload {
-        case let .registerHost(name, installationID), let .registerController(name, installationID):
+        case let .registerHost(name, installationID, accessKey), let .registerController(name, installationID, accessKey):
             try fields.encode(name, forKey: .name)
             try fields.encode(installationID, forKey: .installationID)
+            try fields.encodeIfPresent(accessKey, forKey: .accessKey)
         case let .deviceList(devices):
             try fields.encode(devices, forKey: .devices)
         case let .sessionRequest(hostInstallationID):

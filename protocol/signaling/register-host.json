@@ -1,5 +1,6 @@
 {
   "type": "registerHost",
   "name": "Mac mini",
-  "installationId": "host-1"
+  "installationId": "host-1",
+  "accessKey": "example-access-key"
 }

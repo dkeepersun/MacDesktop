@@ -4,7 +4,7 @@ import RemoteCore
 import Testing
 
 private enum SignalingSocketScenario: CaseIterable {
-    case stalled, replaced, goingAway, cancelled
+    case stalled, replaced, accessDenied, goingAway, cancelled
 }
 
 @Test(.timeLimit(.minutes(1)), arguments: SignalingSocketScenario.allCases)
@@ -32,8 +32,9 @@ private enum SignalingSocketScenario: CaseIterable {
     defer { listener.cancel() }
     var ready = ports.stream.makeAsyncIterator()
     let port = try #require(await ready.next())
+    let serverCloses = scenario == .replaced || scenario == .accessDenied
     let socket = try #require(SignalingSocket(serverAddress: "127.0.0.1:\(port)",
-                                              heartbeatInterval: scenario == .replaced ? .seconds(15) : .milliseconds(200),
+                                              heartbeatInterval: serverCloses ? .seconds(15) : .milliseconds(200),
                                               pongTimeout: .milliseconds(200)))
     let run = Task {
         try await socket.run(registering: {
@@ -59,12 +60,13 @@ private enum SignalingSocketScenario: CaseIterable {
         let (_, ping) = await readFrame(from: server)
         try #require(ping?.opcode == .ping)
         await #expect(throws: (any Error).self) { try await run.value }
-    case .replaced:
+    case .replaced, .accessDenied:
         let close = NWProtocolWebSocket.Metadata(opcode: .close)
-        close.closeCode = .privateCode(4001)
-        let context = NWConnection.ContentContext(identifier: "replacement", metadata: [close])
+        close.closeCode = .privateCode(scenario == .replaced ? 4001 : 4003)
+        let context = NWConnection.ContentContext(identifier: "server-close", metadata: [close])
         server.send(content: Data(), contentContext: context, isComplete: true, completion: .idempotent)
-        await #expect(throws: SignalingExit.self) { try await run.value }
+        let expected: SignalingExit = scenario == .replaced ? .replaced : .accessDenied
+        await #expect(throws: expected) { try await run.value }
     case .goingAway, .cancelled:
         // A second ping demonstrates that the first pong kept the connection alive.
         for _ in 0..<2 {

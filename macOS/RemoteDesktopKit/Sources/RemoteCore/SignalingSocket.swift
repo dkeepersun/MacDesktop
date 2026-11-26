@@ -21,10 +21,11 @@ public protocol SignalingConnection: AnyObject {
     ) async throws
 }
 
-public enum SignalingExit: Error { case replaced }
+public enum SignalingExit: Error, Equatable { case replaced, accessDenied }
 
 public final class SignalingSocket: SignalingConnection, Sendable {
     private static let replacedInstallationCode = NWProtocolWebSocket.CloseCode.privateCode(4001)
+    private static let accessDeniedCode = NWProtocolWebSocket.CloseCode.privateCode(4003)
     private let socket: NWConnection
     private let queue = DispatchQueue(label: "com.dkeepersun.macdesktop.signaling")
     private let heartbeatInterval: Duration
@@ -111,6 +112,8 @@ public final class SignalingSocket: SignalingConnection, Sendable {
                 if metadata?.opcode == .close {
                     if metadata?.closeCode == Self.replacedInstallationCode {
                         continuation.resume(throwing: SignalingExit.replaced)
+                    } else if metadata?.closeCode == Self.accessDeniedCode {
+                        continuation.resume(throwing: SignalingExit.accessDenied)
                     } else {
                         continuation.resume(throwing: CancellationError())
                     }

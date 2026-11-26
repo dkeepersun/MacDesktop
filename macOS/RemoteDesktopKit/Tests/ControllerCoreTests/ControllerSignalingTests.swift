@@ -53,6 +53,57 @@ import Testing
     #expect(controller.hosts == [host])
 }
 
+@Test(.timeLimit(.minutes(1)), arguments: [false, true], [false, true])
+@MainActor func accessDeniedWaitsForNewSettingsOrAnExplicitRetry(retrySameKey: Bool, usesOverride: Bool) async throws {
+    let suiteName = UUID().uuidString
+    let defaults = try #require(UserDefaults(suiteName: suiteName))
+    defer { defaults.removePersistentDomain(forName: suiteName) }
+    let builtInAddress = "https://remote.example:9443"
+    let developmentAddress = "http://127.0.0.1:8080"
+    if usesOverride { defaults.set(developmentAddress, forKey: "serverAddress") }
+    let address = ServerAddress.resolve(defaults: defaults, builtInAddress: builtInAddress)
+    let expectedAddress = usesOverride ? developmentAddress : builtInAddress
+
+    let rejected = FakeSignalingConnection()
+    let restored = FakeSignalingConnection()
+    var attempts = 0
+    let controller = ControllerSessionEngine(
+        name: "MacBook", installationID: "install-1", makePeer: { _, _ in AnswerPeer() },
+        makeConnection: { address in
+            #expect(address == expectedAddress)
+            attempts += 1
+            return attempts == 1 ? rejected : restored
+        }
+    )
+    defer {
+        rejected.finish()
+        restored.finish()
+    }
+
+    controller.connect(to: address, accessKey: "incorrect-test-key")
+    try await rejected.waitForRegistration()
+    #expect(rejected.sent == [SignalingMessage(.registerController(
+        name: "MacBook", installationID: "install-1", accessKey: "incorrect-test-key"
+    ))])
+    rejected.finish(throwing: .accessDenied)
+    while !rejected.ended { try await Task.sleep(for: .milliseconds(1)) }
+
+    #expect(controller.accessKeyError == "访问密钥无效")
+    #expect(controller.hosts.isEmpty)
+    controller.connect(to: address, accessKey: "incorrect-test-key")
+    try await Task.sleep(for: .milliseconds(50))
+    try #require(attempts == 1)
+
+    let nextKey = retrySameKey ? "incorrect-test-key" : "correct-test-key"
+    controller.connect(to: address, accessKey: nextKey, retryRejectedAccessKey: retrySameKey)
+    try await restored.waitForRegistration()
+    #expect(controller.accessKeyError == nil)
+    #expect(attempts == 2)
+    #expect(restored.sent == [SignalingMessage(.registerController(
+        name: "MacBook", installationID: "install-1", accessKey: nextKey
+    ))])
+}
+
 @MainActor private final class FakeSignalingConnection: SignalingConnection {
     private struct Delivery {
         let message: SignalingMessage
@@ -61,6 +112,7 @@ import Testing
 
     private let incoming = AsyncStream.makeStream(of: Delivery.self)
     private let registered = AsyncStream.makeStream(of: Void.self)
+    private var exit: SignalingExit?
     private(set) var sent: [SignalingMessage] = []
     private(set) var ended = false
     let answers = AsyncStream.makeStream(of: SignalingMessage.self)
@@ -99,6 +151,7 @@ import Testing
                 throw error
             }
         }
+        if let exit { throw exit }
     }
 
     func waitForRegistration() async throws {
@@ -116,7 +169,8 @@ import Testing
         }
     }
 
-    func finish() {
+    func finish(throwing exit: SignalingExit? = nil) {
+        self.exit = exit
         incoming.continuation.finish()
     }
 }
