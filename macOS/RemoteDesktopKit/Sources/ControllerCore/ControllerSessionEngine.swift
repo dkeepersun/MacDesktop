@@ -400,10 +400,11 @@ public enum ControllerMouseEvent {
                     guard let self, let current, self.session === current else { return }
                     if let cursor = cursorImages.cursor(for: shape) { currentCursor = cursor }
                 }
-                peer.onPathChange = { [weak self, weak current] path in
+                current.observePath { [weak self, weak current] path in
                     guard let self, let current, self.session === current else { return }
                     switch path {
                     case .direct: self.state = .direct
+                    case .relay: self.state = .relay
                     case .connecting: self.state = .connecting
                     case .failed: await self.end(.networkInterrupted)
                     }
