@@ -4,6 +4,12 @@
 
 视频只协商 H.264，用 VideoToolbox 硬件编码，配置为 Constrained High，不行时回退 Constrained Baseline。视频源用 `videoSourceForScreenCast:` 创建，降级偏好设为优先保持分辨率。控制端是原生 App，但阶段 3 的访客观看页面要在浏览器里解码，而 Safari 和 Chrome 都确定能解码的格式只有 H.264：Safari 对 VP9 的支持各方资料说法不一，AV1 又取决于芯片。远程桌面上文字清晰比帧率重要，所以网络变差时先降帧率，不降分辨率。
 
+### Constrained profile 的实际含义（2026-11-26，DKS-98）
+
+「Constrained High，回退 Constrained Baseline」指的是 SDP 协商：offer 和 answer 依次通告 `profile-level-id` 为 `640c2a`（Constrained High）和 `42e02a`（Constrained Baseline），级别都是 4.2。stasel/WebRTC 默认只通告 Level 3.1，容纳不了 1080p，所以 `RemoteCore` 的适配器把级别改成了 4.2。
+
+编码器不强制使用 VideoToolbox 的 Constrained 配置值。stasel/WebRTC 自带的编码器把这两个 profile 映射成 `kVTProfileLevel_H264_High_4_2` 和 `kVTProfileLevel_H264_Baseline_4_2`，这是上游 libwebrtc 在 macOS 上的标准行为。上游编码器关闭了帧重排，不产生 B 帧，所以码流在实际效果上符合 Constrained 的约束，差别最多在 SPS 的约束标志位。控制端的 VideoToolbox 和浏览器里的 High/Baseline 解码器都能解这种码流。自己写一个强制 Constrained 的编码器工厂，就得绕开 stasel 的实现，不值得。两台 Mac 实测时会核对实际码流的 profile、约束标志和有没有 B 帧（记录在 DKS-109）。如果发现兼容问题，再在适配器里改。
+
 ## Consequences
 
 - stasel/WebRTC 有一个 2022 年的未关闭问题报告（#38），说 macOS 版开始发送画面几秒后会崩溃。阶段 1 的第一张工单要用它跑通端到端推流来验证。如果问题复现，就换成 LiveKit 的版本，并把这份 ADR 标记为已被取代。
