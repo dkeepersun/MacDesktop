@@ -1,8 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"log"
@@ -20,20 +22,7 @@ func loadTLSConfig() (*tls.Config, error) {
 		return nil, errors.New("TLS_CERT_FILE and TLS_KEY_FILE must be configured together")
 	}
 
-	loadCertificate := func() (*tls.Certificate, error) {
-		certificate, err := tls.LoadX509KeyPair(certPath, keyPath)
-		if err != nil {
-			return nil, fmt.Errorf("load TLS certificate %q and private key %q: %w", certPath, keyPath, err)
-		}
-		// LoadX509KeyPair verifies the leaf. Clients also parse the rest of the chain.
-		for index, der := range certificate.Certificate[1:] {
-			if _, err := x509.ParseCertificate(der); err != nil {
-				return nil, fmt.Errorf("load TLS certificate %q: chain certificate %d: %w", certPath, index+2, err)
-			}
-		}
-		return &certificate, nil
-	}
-	certificate, err := loadCertificate()
+	certificate, err := loadTLSCertificate(certPath, keyPath)
 	if err != nil {
 		return nil, err
 	}
@@ -49,7 +38,7 @@ func loadTLSConfig() (*tls.Config, error) {
 
 			// A renewal can replace the files separately. Keep serving the last
 			// matching pair until both new files are readable and match.
-			renewed, err := loadCertificate()
+			renewed, err := loadTLSCertificate(certPath, keyPath)
 			if err == nil {
 				certificate = renewed
 				lastError = ""
@@ -60,4 +49,48 @@ func loadTLSConfig() (*tls.Config, error) {
 			return certificate, nil
 		},
 	}, nil
+}
+
+func loadTLSCertificate(certPath, keyPath string) (*tls.Certificate, error) {
+	certPEM, err := os.ReadFile(certPath)
+	if err != nil {
+		return nil, fmt.Errorf("load TLS certificate %q: %w", certPath, err)
+	}
+	keyPEM, err := os.ReadFile(keyPath)
+	if err != nil {
+		return nil, fmt.Errorf("load TLS private key %q: %w", keyPath, err)
+	}
+
+	var leafPEM []byte
+	var chain [][]byte
+	remaining := bytes.TrimSpace(certPEM)
+	for index := 1; ; index++ {
+		block, rest := pem.Decode(remaining)
+		encoded := remaining[:len(remaining)-len(rest)]
+		// pem.Decode can skip a malformed block and return a later one.
+		if block == nil || block.Type != "CERTIFICATE" ||
+			!bytes.HasPrefix(encoded, []byte("-----BEGIN CERTIFICATE-----")) ||
+			bytes.Contains(encoded, []byte("\n-----BEGIN ")) {
+			return nil, fmt.Errorf("load TLS certificate %q: chain certificate %d: malformed PEM block", certPath, index)
+		}
+		if index == 1 {
+			leafPEM = encoded
+		} else {
+			if _, err := x509.ParseCertificate(block.Bytes); err != nil {
+				return nil, fmt.Errorf("load TLS certificate %q: chain certificate %d: %w", certPath, index, err)
+			}
+			chain = append(chain, block.Bytes)
+		}
+		remaining = bytes.TrimSpace(rest)
+		if len(remaining) == 0 {
+			break
+		}
+	}
+
+	certificate, err := tls.X509KeyPair(leafPEM, keyPEM)
+	if err != nil {
+		return nil, fmt.Errorf("load TLS certificate %q and private key %q: %w", certPath, keyPath, err)
+	}
+	certificate.Certificate = append(certificate.Certificate, chain...)
+	return &certificate, nil
 }

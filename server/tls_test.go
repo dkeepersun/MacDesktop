@@ -1,12 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/pem"
 	"errors"
 	"log"
@@ -14,7 +16,9 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -28,10 +32,10 @@ func TestSignalingServesHTTPSAndWSS(t *testing.T) {
 	cert, key := selfSignedKeyPair(t, 1)
 	configureTLSFiles(t, cert, key)
 	address := startGoService(t)
-	client := trustedHTTPClient(t, cert)
+	client := trustedHTTPClient(t, nil, cert)
 
 	assertAdminOK(t, client, "https://"+address)
-	rejected := dialSecurePeer(t, address, client)
+	rejected := dialWebSocketPeer(t, "https://"+address, client)
 	registerPeer(t, rejected, typeRegisterController, "rejected", "Unknown")
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
@@ -40,7 +44,7 @@ func TestSignalingServesHTTPSAndWSS(t *testing.T) {
 		t.Fatalf("registration without an access key over WSS: close status = %d; want 4003 (%v)", got, err)
 	}
 
-	controller := dialSecurePeer(t, address, client)
+	controller := dialWebSocketPeer(t, "https://"+address, client)
 	send(t, controller, registration{
 		envelope: envelope{Type: typeRegisterController}, InstallationID: "controller-1", Name: "MacBook", AccessKey: accessKey,
 	})
@@ -63,12 +67,11 @@ func TestSignalingReloadsTLSCertificateWithoutDisconnectingWebSockets(t *testing
 	secondCert, secondKey := selfSignedKeyPair(t, 2)
 	certPath, keyPath := configureTLSFiles(t, firstCert, firstKey)
 	address := startGoService(t)
-	client := trustedHTTPClient(t, firstCert, secondCert)
-	client.Transport.(*http.Transport).TLSClientConfig.ClientSessionCache = tls.NewLRUClientSessionCache(1)
+	client := trustedHTTPClient(t, tls.NewLRUClientSessionCache(1), firstCert, secondCert)
 	assertServedCert(t, client, address, 1)
 
-	controller := dialSecurePeer(t, address, client)
-	host := dialSecurePeer(t, address, client)
+	controller := dialWebSocketPeer(t, "https://"+address, client)
+	host := dialWebSocketPeer(t, "https://"+address, client)
 	controllerDevice := device{Role: roleController, InstallationID: "controller-1", Name: "MacBook", Online: true}
 	hostDevice := device{Role: roleHost, InstallationID: "host-1", Name: "Mac mini", Online: true}
 	registerPeer(t, controller, typeRegisterController, controllerDevice.InstallationID, controllerDevice.Name)
@@ -92,6 +95,20 @@ func TestSignalingLogsFailedTLSRenewalAndKeepsLastCertificate(t *testing.T) {
 	firstCert, firstKey := selfSignedKeyPair(t, 1)
 	secondCert, secondKey := selfSignedKeyPair(t, 2)
 	certPath, keyPath := configureTLSFiles(t, firstCert, firstKey)
+	logFile := captureServiceLogs(t)
+	address := startGoService(t)
+	client := trustedHTTPClient(t, nil, firstCert, secondCert)
+
+	replaceTLSFile(t, certPath, secondCert)
+	assertServedCert(t, client, address, 1)
+	assertServiceLog(t, logFile, "TLS certificate reload failed", "private key does not match public key")
+
+	replaceTLSFile(t, keyPath, secondKey)
+	assertServedCert(t, client, address, 2)
+}
+
+func captureServiceLogs(t *testing.T) *os.File {
+	t.Helper()
 	logFile, err := os.Create(filepath.Join(t.TempDir(), "service.log"))
 	if err != nil {
 		t.Fatal(err)
@@ -102,74 +119,115 @@ func TestSignalingLogsFailedTLSRenewalAndKeepsLastCertificate(t *testing.T) {
 		log.SetOutput(previousOutput)
 		logFile.Close()
 	})
-	address := startGoService(t)
-	client := trustedHTTPClient(t, firstCert, secondCert)
+	return logFile
+}
 
-	replaceTLSFile(t, certPath, secondCert)
-	assertServedCert(t, client, address, 1)
+func assertServiceLog(t *testing.T, logFile *os.File, diagnostics ...string) {
+	t.Helper()
 	logs, err := os.ReadFile(logFile.Name())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(logs), "TLS certificate reload failed") ||
-		!strings.Contains(string(logs), "private key does not match public key") {
-		t.Errorf("expected renewal failure and its cause in service logs, got %q", logs)
+	for _, diagnostic := range diagnostics {
+		if !strings.Contains(string(logs), diagnostic) {
+			t.Errorf("service logs %q do not contain %q", logs, diagnostic)
+		}
 	}
-
-	replaceTLSFile(t, keyPath, secondKey)
-	assertServedCert(t, client, address, 2)
 }
 
 func TestSignalingRejectsInvalidTLSFilesAtStartup(t *testing.T) {
 	cert, key := selfSignedKeyPair(t, 1)
+	binary := filepath.Join(t.TempDir(), "signaling")
+	build := exec.CommandContext(t.Context(), "go", "build", "-o", binary, ".")
+	if output, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build Go service: %v\n%s", err, output)
+	}
+	t.Setenv("TURN_URLS", "")
+	t.Setenv("TURN_SHARED_SECRET", "")
+
 	t.Run("missing path", func(t *testing.T) {
 		configureTLSFiles(t, cert, key)
 		t.Setenv("TLS_KEY_FILE", "")
-		_, err := newSignalingServer(turnConfig{})
-		if err == nil || !strings.Contains(err.Error(), "TLS_CERT_FILE and TLS_KEY_FILE") {
-			t.Fatalf("startup error = %v; want guidance to configure both paths", err)
-		}
+		assertStartupFailure(t, binary, "TLS_CERT_FILE and TLS_KEY_FILE must be configured together")
 	})
-	t.Run("missing file", func(t *testing.T) {
-		_, keyPath := configureTLSFiles(t, cert, key)
-		if err := os.Remove(keyPath); err != nil {
-			t.Fatal(err)
-		}
-		_, err := newSignalingServer(turnConfig{})
-		if !errors.Is(err, os.ErrNotExist) || !strings.Contains(err.Error(), keyPath) {
-			t.Fatalf("startup error = %v; want missing private key at %s", err, keyPath)
-		}
-	})
+	for _, setting := range []string{"TLS_CERT_FILE", "TLS_KEY_FILE"} {
+		t.Run("missing file/"+setting, func(t *testing.T) {
+			configureTLSFiles(t, cert, key)
+			path := os.Getenv(setting)
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+			assertStartupFailure(t, binary, path, "no such file or directory")
+		})
+	}
 	t.Run("malformed certificate", func(t *testing.T) {
 		certPath, _ := configureTLSFiles(t, []byte("not a certificate"), key)
-		_, err := newSignalingServer(turnConfig{})
-		if err == nil || !strings.Contains(err.Error(), certPath) || !strings.Contains(err.Error(), "PEM") {
-			t.Fatalf("startup error = %v; want invalid PEM at %s", err, certPath)
-		}
+		assertStartupFailure(t, binary, certPath, "PEM")
+	})
+	t.Run("malformed intermediate DER", func(t *testing.T) {
+		badIntermediate := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: []byte{1, 2, 3}})
+		certPath, _ := configureTLSFiles(t, slices.Concat(cert, badIntermediate), key)
+		assertStartupFailure(t, binary, certPath, "chain certificate 2")
+	})
+	t.Run("truncated intermediate PEM", func(t *testing.T) {
+		certPath, _ := configureTLSFiles(t, append(cert, "-----BEGIN CERTIFICATE-----\nMIIC\n"...), key)
+		assertStartupFailure(t, binary, certPath, "chain certificate 2", "PEM")
 	})
 }
 
-func TestSignalingRejectsCorruptTLSChain(t *testing.T) {
-	firstCert, firstKey := selfSignedKeyPair(t, 1)
-	secondCert, secondKey := selfSignedKeyPair(t, 2)
-	badIntermediate := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: []byte{1, 2, 3}})
-	corruptChain := append(secondCert, badIntermediate...)
-
-	t.Run("startup", func(t *testing.T) {
-		certPath, _ := configureTLSFiles(t, corruptChain, secondKey)
-		_, err := newSignalingServer(turnConfig{})
-		if err == nil || !strings.Contains(err.Error(), certPath) || !strings.Contains(err.Error(), "chain certificate 2") {
-			t.Fatalf("startup error = %v; want invalid second certificate at %s", err, certPath)
+func assertStartupFailure(t *testing.T, binary string, diagnostics ...string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	command := exec.CommandContext(ctx, binary, "-listen", "127.0.0.1:0")
+	output, err := command.CombinedOutput()
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
+		t.Fatalf("startup error = %v; want exit status 1\n%s", err, output)
+	}
+	for _, diagnostic := range diagnostics {
+		if !strings.Contains(string(output), diagnostic) {
+			t.Errorf("startup output %q does not contain %q", output, diagnostic)
 		}
-	})
-	t.Run("renewal", func(t *testing.T) {
-		certPath, keyPath := configureTLSFiles(t, firstCert, firstKey)
-		address := startGoService(t)
-		client := trustedHTTPClient(t, firstCert, secondCert)
-		replaceTLSFile(t, certPath, corruptChain)
-		replaceTLSFile(t, keyPath, secondKey)
-		assertServedCert(t, client, address, 1)
-	})
+	}
+}
+
+func TestSignalingRejectsCorruptTLSChain(t *testing.T) {
+	root := issueTestCertificate(t, 10, true, nil)
+	intermediate := issueTestCertificate(t, 20, true, &root)
+	first := issueTestCertificate(t, 1, false, &intermediate)
+	second := issueTestCertificate(t, 2, false, &intermediate)
+	firstChain := slices.Concat(first.pem, intermediate.pem)
+	secondChain := bytes.ReplaceAll(slices.Concat(second.pem, []byte("\n \t\n"), intermediate.pem), []byte("\n"), []byte("\r\n"))
+	truncated, _, _ := bytes.Cut(intermediate.pem, []byte("-----END CERTIFICATE-----"))
+	badDER := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: []byte{1, 2, 3}})
+
+	cases := []struct {
+		name        string
+		replacement []byte
+		diagnostic  string
+	}{
+		{"truncated PEM", slices.Concat(second.pem, truncated), "malformed PEM block"},
+		{"truncated PEM before valid PEM", slices.Concat(second.pem, truncated, intermediate.pem), "malformed PEM block"},
+		{"malformed DER", slices.Concat(second.pem, badDER), "x509:"},
+	}
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			certPath, keyPath := configureTLSFiles(t, firstChain, first.keyPEM(t))
+			logFile := captureServiceLogs(t)
+			address := startGoService(t)
+			client := trustedHTTPClient(t, nil, root.pem)
+			assertServedCert(t, client, address, 1)
+
+			replaceTLSFile(t, certPath, test.replacement)
+			replaceTLSFile(t, keyPath, second.keyPEM(t))
+			assertServedCert(t, client, address, 1)
+			assertServiceLog(t, logFile, "TLS certificate reload failed", certPath, "chain certificate 2", test.diagnostic)
+
+			replaceTLSFile(t, certPath, secondChain)
+			assertServedCert(t, client, address, 2)
+		})
+	}
 }
 
 func assertServedCert(t *testing.T, client *http.Client, address string, serial int64) {
@@ -234,17 +292,7 @@ func assertAdminOK(t *testing.T, client *http.Client, address string) *tls.Conne
 	return response.TLS
 }
 
-func dialSecurePeer(t *testing.T, address string, client *http.Client) *websocket.Conn {
-	t.Helper()
-	connection, _, err := websocket.Dial(t.Context(), "wss://"+address+"/ws", &websocket.DialOptions{HTTPClient: client})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { connection.CloseNow() })
-	return connection
-}
-
-func trustedHTTPClient(t *testing.T, certificates ...[]byte) *http.Client {
+func trustedHTTPClient(t *testing.T, cache tls.ClientSessionCache, certificates ...[]byte) *http.Client {
 	t.Helper()
 	roots := x509.NewCertPool()
 	for _, cert := range certificates {
@@ -252,7 +300,10 @@ func trustedHTTPClient(t *testing.T, certificates ...[]byte) *http.Client {
 			t.Fatal("could not trust test certificate")
 		}
 	}
-	transport := &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots}, DisableKeepAlives: true}
+	transport := &http.Transport{
+		TLSClientConfig:   &tls.Config{RootCAs: roots, ClientSessionCache: cache},
+		DisableKeepAlives: true,
+	}
 	t.Cleanup(transport.CloseIdleConnections)
 	return &http.Client{Transport: transport, Timeout: 5 * time.Second}
 }
@@ -274,25 +325,55 @@ func configureTLSFiles(t *testing.T, cert, key []byte) (certPath, keyPath string
 
 func selfSignedKeyPair(t *testing.T, serial int64) (cert, key []byte) {
 	t.Helper()
+	leaf := issueTestCertificate(t, serial, false, nil)
+	return leaf.pem, leaf.keyPEM(t)
+}
+
+type testCertificate struct {
+	template   *x509.Certificate
+	privateKey *ecdsa.PrivateKey
+	pem        []byte
+}
+
+func issueTestCertificate(t *testing.T, serial int64, isCA bool, issuer *testCertificate) testCertificate {
+	t.Helper()
 	privateKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
 	now := time.Now()
+	serialNumber := big.NewInt(serial)
 	template := &x509.Certificate{
-		SerialNumber: big.NewInt(serial),
-		NotBefore:    now.Add(-time.Hour),
-		NotAfter:     now.Add(time.Hour),
-		IPAddresses:  []net.IP{net.IPv4(127, 0, 0, 1)},
+		SerialNumber:          serialNumber,
+		Subject:               pkix.Name{CommonName: serialNumber.String()},
+		NotBefore:             now.Add(-time.Hour),
+		NotAfter:              now.Add(time.Hour),
+		BasicConstraintsValid: true,
+		IsCA:                  isCA,
 	}
-	der, err := x509.CreateCertificate(rand.Reader, template, template, &privateKey.PublicKey, privateKey)
+	if isCA {
+		template.KeyUsage = x509.KeyUsageCertSign
+	} else {
+		template.IPAddresses = []net.IP{net.IPv4(127, 0, 0, 1)}
+	}
+	if issuer == nil {
+		issuer = &testCertificate{template: template, privateKey: privateKey}
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, issuer.template, &privateKey.PublicKey, issuer.privateKey)
 	if err != nil {
 		t.Fatal(err)
 	}
-	privateDER, err := x509.MarshalECPrivateKey(privateKey)
+	return testCertificate{
+		template: template, privateKey: privateKey,
+		pem: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}),
+	}
+}
+
+func (cert testCertificate) keyPEM(t *testing.T) []byte {
+	t.Helper()
+	privateDER, err := x509.MarshalECPrivateKey(cert.privateKey)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}),
-		pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: privateDER})
+	return pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: privateDER})
 }
