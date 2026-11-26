@@ -99,24 +99,23 @@ import Testing
     let host = HostSessionEngine(capture: Capture(), access: grantedHostPermissions(),
                                  makePeer: { _, _ in peer }, send: { _ in })
     try await host.receive(SignalingMessage(.sessionStarted(sessionID: "s", iceServers: [])))
-    let reportPath = peer.pathMonitor.report
+    let reportPath = try #require(peer.onPathChange)
 
     #expect(host.state.label == "连接中")
-    await reportPath(PeerPath(localCandidateType: .host, remoteCandidateType: .host))
+    await peer.selectICEPair(.host, .host)
     #expect(host.state.label == "直连")
-    await reportPath(PeerPath(localCandidateType: .relay, remoteCandidateType: .host))
+    await peer.selectICEPair(.relay, .host)
     #expect(host.state.label == "中继")
     #expect(host.state.active)
-    await peer.pathMonitor.refreshAfterDisconnection {
-        .init(localType: .relay, remoteType: .host, roundTripTimeSeconds: nil)
-    }
+    await peer.simulateICEInterruption()
     #expect(host.state.label == "中继")
-    await peer.pathMonitor.refreshAfterDisconnection { nil }
+    peer.selectedPair = nil
+    await peer.simulateICEInterruption()
     #expect(host.state.label == "连接中")
     #expect(host.state.active)
-    await reportPath(PeerPath(localCandidateType: .host, remoteCandidateType: .serverReflexive))
+    await peer.selectICEPair(.host, .serverReflexive)
     #expect(host.state.label == "直连")
-    await reportPath(PeerPath(localCandidateType: .host, remoteCandidateType: .relay))
+    await peer.selectICEPair(.host, .relay)
     #expect(host.state.label == "中继")
 
     try await host.receive(SignalingMessage(.sessionEnded(sessionID: "s", reason: .controllerDisconnected)))
@@ -135,14 +134,12 @@ import Testing
     try await host.receive(SignalingMessage(.sessionStarted(sessionID: "s", iceServers: servers)))
     try await host.receive(SignalingMessage(.answer(sessionID: "s", sdp: "remote-answer")))
 
-    await peer.pathMonitor.report(PeerPath(localCandidateType: .host, remoteCandidateType: .peerReflexive))
+    await peer.selectICEPair(.host, .peerReflexive)
     #expect(host.state.label == "直连")
 
-    peer.afterApplyingRemoteCandidate = { monitor in
-        await monitor.refreshAfterRemoteRelayCandidate {
-            .init(localType: .host, remoteType: .relay, roundTripTimeSeconds: nil)
-        }
-    }
+    peer.selectedPairAfterRemoteCandidate = .init(
+        localType: .host, remoteType: .relay, roundTripTimeSeconds: nil
+    )
     let relay = ICECandidate(candidate: "candidate:1 1 udp 123 192.0.2.1 50000 typ relay", sdpMid: "0", sdpMLineIndex: 0)
     try await host.receive(SignalingMessage(.iceCandidate(sessionID: "s", candidate: relay)))
     try await waitFor { peer.appliedCandidates == [relay] }
@@ -159,22 +156,18 @@ import Testing
     let servers = [ICEServer(urls: ["turn:example.test"])]
     try await host.receive(SignalingMessage(.sessionStarted(sessionID: "s", iceServers: servers)))
     try await host.receive(SignalingMessage(.answer(sessionID: "s", sdp: "remote-answer")))
-    await peer.pathMonitor.report(.relay)
-
-    peer.afterApplyingRemoteCandidate = { monitor in
-        var oldPair: PeerStatistics.CandidatePair? = .init(
-            localType: .host, remoteType: .relay, roundTripTimeSeconds: nil
-        )
-        await monitor.refreshAfterRemoteRelayCandidate {
-            if let snapshot = oldPair {
-                oldPair = nil
-                await monitor.report(.direct)
-                return snapshot
-            }
-            return .init(
-                localType: .host, remoteType: relaySelected ? .relay : .host, roundTripTimeSeconds: nil
-            )
-        }
+    await peer.selectICEPair(.host, .relay)
+    let oldPair = peer.selectedPair
+    let currentPair = PeerStatistics.CandidatePair(
+        localType: .host, remoteType: relaySelected ? .relay : .host, roundTripTimeSeconds: nil
+    )
+    peer.selectedPairAfterRemoteCandidate = currentPair
+    peer.onReadSelectedPair = { [weak peer] in
+        guard let peer else { return nil }
+        peer.onReadSelectedPair = nil
+        await peer.selectICEPair(.host, .host)
+        peer.selectedPair = currentPair
+        return oldPair
     }
     let relay = ICECandidate(candidate: "candidate:1 1 udp 123 192.0.2.1 50000 typ relay", sdpMid: "0", sdpMLineIndex: 0)
     try await host.receive(SignalingMessage(.iceCandidate(sessionID: "s", candidate: relay)))
@@ -1137,8 +1130,10 @@ private func echoIDs(through end: UInt64, from stream: AsyncStream<InputMessage>
     var steps: [String] = []
     var beforeAnswer: (() async -> Void)?
     private(set) var appliedCandidates: [ICECandidate] = []
-    var afterApplyingRemoteCandidate: ((ICEPathMonitor) async -> Void)?
-    let pathMonitor = ICEPathMonitor()
+    var selectedPair: PeerStatistics.CandidatePair?
+    var selectedPairAfterRemoteCandidate: PeerStatistics.CandidatePair?
+    var onReadSelectedPair: (() async -> PeerStatistics.CandidatePair?)?
+    private let pathMonitor = ICEPathMonitor()
     var onPathChange: PeerPathHandler? {
         get { pathMonitor.onPathChange }
         set { pathMonitor.onPathChange = newValue }
@@ -1187,9 +1182,27 @@ private func echoIDs(through end: UInt64, from stream: AsyncStream<InputMessage>
     func makeAnswer() async throws -> String { throw UnexpectedCall.makeAnswer }
     func addRemoteCandidate(_ candidate: ICECandidate) async throws {
         steps.append(candidate.candidate)
-        await afterApplyingRemoteCandidate?(pathMonitor)
+        if let selectedPairAfterRemoteCandidate {
+            selectedPair = selectedPairAfterRemoteCandidate
+            await pathMonitor.refreshAfterRemoteRelayCandidate(readSelectedPair: readSelectedPair)
+        }
         appliedCandidates.append(candidate)
     }
+
+    func selectICEPair(_ local: ICECandidateType, _ remote: ICECandidateType) async {
+        selectedPair = .init(localType: local, remoteType: remote, roundTripTimeSeconds: nil)
+        await pathMonitor.report(PeerPath(localCandidateType: local, remoteCandidateType: remote))
+    }
+
+    func simulateICEInterruption() async {
+        await pathMonitor.refreshAfterDisconnection(readSelectedPair: readSelectedPair)
+    }
+
+    private func readSelectedPair() async -> PeerStatistics.CandidatePair? {
+        if let onReadSelectedPair { return await onReadSelectedPair() }
+        return selectedPair
+    }
+
     private(set) var closed = false
     func close() {
         pathMonitor.close()
