@@ -80,13 +80,14 @@ public typealias SendSignalingMessage = @MainActor (SignalingMessage) async thro
     }
 
     package func announce(_ sdp: String, type: SessionDescriptionType, send: @escaping SendSignalingMessage) async throws {
+        guard !closed, !Task.isCancelled else { return }
         let payload: SignalingMessage.Payload = switch type {
         case .offer: .offer(sessionID: id, sdp: sdp)
         case .answer: .answer(sessionID: id, sdp: sdp)
         }
         try await send(SignalingMessage(payload))
+        guard !closed, !Task.isCancelled else { return }
 
-        guard !closed else { return }
         // The peer buffers local candidates while its SDP is in flight.
         candidateSender = Task { [id, candidates = peer.localCandidates] in
             for await candidate in candidates {
@@ -129,12 +130,14 @@ public typealias SendSignalingMessage = @MainActor (SignalingMessage) async thro
     }
 
     package func close() {
+        guard !closed else { return }
         closed = true
         negotiation?.cancel()
         negotiation = nil
         remoteCandidates.continuation.finish()
         peer.onPathChange = nil
         candidateSender?.cancel()
+        candidateSender = nil
         peer.close()
     }
 }

@@ -126,10 +126,10 @@ import Testing
     let controller: ControllerSessionEngine
     let host = Device(role: .host, name: "Mac mini", installationID: "mini-1", online: true)
 
-    init() async throws {
+    init(accessibilityGranted: @escaping () -> Bool = { true }) async throws {
         controller = ControllerSessionEngine(
             name: "MacBook", installationID: "install-1", makePeer: { [peer] _, _ in peer },
-            makeConnection: { [connection] _ in connection }
+            accessibilityGranted: accessibilityGranted, makeConnection: { [connection] _ in connection }
         )
         controller.connect(to: "server")
         try await connection.waitForRegistration()
@@ -526,7 +526,7 @@ private let smallCursorPNG = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAIAAA
     fixture.peer.forwardInput = { [weak hostPeer] message in hostPeer?.onInput?(.message(message)) }
     let capture = InputTestCapture()
     var posted: [PostedMouseEvent.Kind] = []
-    let host = HostSessionEngine(capture: capture, inject: { event in
+    let host = HostSessionEngine(capture: capture, access: GrantedHostPermissionAccess(), inject: { event in
         posted.append(event.kind)
         return true
     }, cursorSource: capture, makePeer: { _, _ in hostPeer }, send: { _ in })
@@ -591,7 +591,7 @@ private func largeCursorImage() throws -> Data {
     let first = makeHostPeer()
     let second = makeHostPeer()
     var peers = [first, second]
-    let host = HostSessionEngine(capture: capture, cursorSource: capture, makePeer: { _, _ in peers.removeFirst() }) {
+    let host = HostSessionEngine(capture: capture, access: GrantedHostPermissionAccess(), cursorSource: capture, makePeer: { _, _ in peers.removeFirst() }) {
         if $0.kind == .sessionEnded { try await fixture.connection.deliver($0) }
     }
     let image = try #require(smallCursorPNG)
@@ -676,6 +676,7 @@ private func largeCursorImage() throws -> Data {
 }
 
 @MainActor private final class InputTestCapture: DisplayCapture, CursorSource {
+    func checkScreenRecording() async throws {}
     let displayBounds: CGRect? = CGRect(x: 0, y: 0, width: 800, height: 450)
     private(set) var sample: ((CursorShape) async -> Void)?
 
@@ -786,4 +787,74 @@ private final class InputTestVideoSink: SharedDisplayVideoSink {
     #expect(fixture.controller.state == .disconnected(.peerEnded))
     #expect(fixture.connection.sent.last == SignalingMessage(.sessionEnded(sessionID: "late", reason: .peerEnded)))
     try #require(await fixture.controller.requestSession(with: fixture.host))
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func missingAccessibilityOnlyDisablesKeyboardCapture() async throws {
+    var granted = false
+    let fixture = try await ControllerFixture(accessibilityGranted: { granted })
+    defer { fixture.connection.finish() }
+    #expect(fixture.controller.keyboardCaptureUnavailableReason == "未授予辅助功能权限，键盘捕获不可用。")
+    granted = true
+    #expect(fixture.controller.keyboardCaptureUnavailableReason == nil)
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func missingAccessibilityAllowsSessionRequest() async throws {
+    let fixture = try await ControllerFixture(accessibilityGranted: { false })
+    defer { fixture.connection.finish() }
+    #expect(try await fixture.controller.requestSession(with: fixture.host))
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func hostPermissionDenialExplainsSessionEnd() async throws {
+    let fixture = try await ControllerFixture()
+    defer { fixture.connection.finish() }
+    try await fixture.startSession()
+    try await fixture.connection.deliver(SignalingMessage(.sessionEnded(sessionID: "session-1", reason: .hostAccessibilityMissing)))
+    #expect(fixture.controller.hostPermissionError == "主机缺少辅助功能权限。")
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func retryClearsPreviousHostPermissionError() async throws {
+    let fixture = try await ControllerFixture()
+    defer { fixture.connection.finish() }
+    try await fixture.startSession()
+    try await fixture.connection.deliver(SignalingMessage(.sessionEnded(sessionID: "session-1", reason: .hostAccessibilityMissing)))
+    try #require(fixture.controller.hostPermissionError != nil)
+    try await fixture.startSession()
+    #expect(fixture.controller.hostPermissionError == nil)
+}
+
+@MainActor private final class GrantedHostPermissionAccess: HostPermissionAccess {
+    let screenRecordingGranted = true
+    var accessibilityGranted = true
+    func requestAuthorization(_ permission: PrivacySettings) {}
+    func openSettings(_ url: URL) {}
+}
+
+@Test(.timeLimit(.minutes(1)))
+@MainActor func controllerShowsHostPermissionRejectionAndThenTheNextSessionEnd() async throws {
+    let fixture = try await ControllerFixture()
+    defer { fixture.connection.finish() }
+    let access = GrantedHostPermissionAccess()
+    access.accessibilityGranted = false
+    let host = HostSessionEngine(
+        capture: InputTestCapture(), access: access, makePeer: { _, _ in BufferedHostPeer { _ in } }
+    ) { message in
+        if message.kind == .sessionEnded { try await fixture.connection.deliver(message) }
+    }
+
+    try await fixture.startSession()
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
+    #expect(fixture.controller.state == .disconnected(.hostAccessibilityMissing))
+    #expect(fixture.controller.state.label == "已断开（主机缺少辅助功能权限）")
+    #expect(fixture.controller.hostPermissionError == "主机缺少辅助功能权限。")
+
+    access.accessibilityGranted = true
+    try #require(await fixture.controller.requestSession(with: fixture.host))
+    let next = SignalingMessage(.sessionStarted(sessionID: "session-2", iceServers: []))
+    try await fixture.connection.deliver(next)
+    try await host.receive(next)
+    #expect(fixture.controller.hostPermissionError == nil)
+    await host.disconnect()
+    #expect(fixture.controller.state == .disconnected(.peerEnded))
+    #expect(fixture.controller.state.label == "已断开（会话已结束）")
+    #expect(fixture.controller.hostPermissionError == nil)
 }

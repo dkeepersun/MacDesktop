@@ -3,8 +3,13 @@ import Observation
 import OSLog
 import RemoteCore
 
+public enum DisplayCaptureError: Error {
+    case screenRecordingDenied
+}
+
 @MainActor public protocol DisplayCapture: AnyObject {
     var displayBounds: CGRect? { get }
+    func checkScreenRecording() async throws
     func start(sendingTo sink: any SharedDisplayVideoSink) async throws
     func stop() async
 }
@@ -12,16 +17,19 @@ import RemoteCore
 @MainActor @Observable public final class HostSessionEngine {
     public private(set) var state = SessionState.idle
     public private(set) var controllerName: String?
+    public private(set) var permissions: HostPermissions
+    public private(set) var requestedScreenRecording = false
+    private let access: any HostPermissionAccess
     private let logger = Logger(subsystem: "com.dkeepersun.macdesktop.host", category: "Input")
     private let makeCapture: () -> any DisplayCapture
+    private let permissionProbe: any DisplayCapture
     private let cursorSource: (any CursorSource)?
     private let makePeer: MakeHostPeer
     private let send: SendSignalingMessage
     private let inject: @MainActor (PostedMouseEvent) -> Bool
     private var capture: (any DisplayCapture)?
     private var session: SignalingSession?
-    private var offerTask: Task<Void, Never>?
-
+    private var admission: (id: String, task: Task<Void, Error>)?
     private var inputTask: Task<Void, Never>?
     private var inputOpen = false
     private var queuedInput: ArraySlice<InputMessage> = []
@@ -29,105 +37,282 @@ import RemoteCore
     private var pendingEchoes: ArraySlice<UInt64> = []
     private var echoRetry: Task<Void, Never>?
     private var cleanupTask: Task<Void, Never>?
+    private var captureCleanup: [ObjectIdentifier: Task<Void, Never>] = [:]
     private var pressed: [(button: MouseButton, clickCount: Int)] = []
     private var lastPoint = CGPoint.zero
+    @ObservationIgnored private var permissionMonitor: Task<Void, Never>?
+    @ObservationIgnored private var screenCheck: Task<Void, Never>?
+    @ObservationIgnored private var screenCheckGeneration: UInt64 = 0
+    @ObservationIgnored private var captureCheckGeneration: UInt64?
+    @ObservationIgnored private var captureStartup: Task<Void, Error>?
+    @ObservationIgnored private var permissionWait: (
+        sessionID: String, updates: AsyncStream<Void>.Continuation
+    )?
 
     public init(
-        makeCapture: @escaping () -> any DisplayCapture,
+        makeCapture: @escaping () -> any DisplayCapture, permissionProbe: any DisplayCapture,
+        access: any HostPermissionAccess,
         inject: @escaping @MainActor (PostedMouseEvent) -> Bool = QuartzMouseInjector().post,
         cursorSource: (any CursorSource)? = nil,
         makePeer: @escaping MakeHostPeer, send: @escaping SendSignalingMessage
     ) {
+        self.access = access
         self.makeCapture = makeCapture
+        self.permissionProbe = permissionProbe
         self.cursorSource = cursorSource
         self.makePeer = makePeer
         self.send = send
         self.inject = inject
+        permissions = HostPermissions(
+            screenRecording: access.screenRecordingGranted ? .checking : .missing,
+            accessibility: access.accessibilityGranted
+        )
+        schedulePermissionCheck()
+        permissionMonitor = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(2)) }
+                catch { return }
+                self?.schedulePermissionCheck()
+            }
+        }
+    }
+
+    deinit {
+        permissionMonitor?.cancel()
+        screenCheck?.cancel()
+    }
+
+    public func requestPermission(_ permission: PrivacySettings) {
+        if permission == .screenRecording { requestedScreenRecording = true }
+        access.requestAuthorization(permission)
+        access.openSettings(permission.url)
+        schedulePermissionCheck()
     }
 
     public convenience init(
-        capture: any DisplayCapture,
+        capture: any DisplayCapture, access: any HostPermissionAccess,
         inject: @escaping @MainActor (PostedMouseEvent) -> Bool = QuartzMouseInjector().post,
         cursorSource: (any CursorSource)? = nil,
         makePeer: @escaping MakeHostPeer, send: @escaping SendSignalingMessage
     ) {
-        self.init(makeCapture: { capture }, inject: inject, cursorSource: cursorSource, makePeer: makePeer, send: send)
+        self.init(makeCapture: { capture }, permissionProbe: capture, access: access,
+                  inject: inject, cursorSource: cursorSource, makePeer: makePeer, send: send)
     }
 
     public func receive(_ message: SignalingMessage) async throws {
+        try await handle(message)?.value
+    }
+
+    private func handle(_ message: SignalingMessage) -> Task<Void, Error>? {
         switch message.payload {
-        case let .sessionStarted(id, iceServers, name) where session == nil:
+        case let .sessionStarted(id, iceServers, name) where session == nil && admission == nil:
             state = .connecting
-            do {
-                let peer = try makePeer(iceServers, .h264)
-                let current = SignalingSession(id: id, peer: peer)
-                session = current
-                controllerName = name
-                let capture = makeCapture()
-                self.capture = capture
-                peer.onPathChange = { [weak self, weak current] path in
-                    guard let self, let current, self.session === current else { return }
-                    switch path {
-                    case .direct: self.state = .direct
-                    case .connecting: self.state = .connecting
-                    case .failed: await self.finish(.networkInterrupted, notify: true)?.value
+            controllerName = name
+            let task = Task {
+                do {
+                    try await startSession(id: id, iceServers: iceServers)
+                } catch {
+                    guard admission?.id == id, !Task.isCancelled else { throw error }
+                    if session != nil {
+                        await finish(.networkInterrupted, notify: true)?.value
+                    } else {
+                        try await reportEnd(id: id, reason: .networkInterrupted, after: nil)
                     }
                 }
-                let sink = try peer.addSharedDisplayTrack()
-                try peer.createDataChannel(label: inputChannelLabel)
-                var sentHashes = Set<String>()
-                var lastSent: CursorShape?
-                cursorSource?.start { [weak self, weak current, weak peer] sample in
-                    guard let current, self?.session === current else { return }
-                    let reference = CursorShape(hash: sample.hash, hotSpotX: sample.hotSpotX, hotSpotY: sample.hotSpotY)
-                    guard reference != lastSent else { return }
-                    let shape = sentHashes.contains(sample.hash) ? reference : sample
-                    if await peer?.sendCursor(shape) == true {
-                        sentHashes.insert(sample.hash)
-                        lastSent = reference
-                    }
-                }
-                let previousInput = inputTask
-                if previousInput == nil { startInput(for: current) }
-                offerTask = Task {
-                    do {
-                        if let previousInput {
-                            await previousInput.value
-                            guard session === current else { return }
-                            startInput(for: current)
-                        }
-                        try Task.checkCancellation()
-                        try await capture.start(sendingTo: sink)
-                        guard session === current else { await capture.stop(); return }
-                        let offer = try await peer.makeOffer()
-                        guard session === current else { return }
-                        try await current.announce(offer, type: .offer, send: send)
-                    } catch {
-                        if session === current { await finish(.networkInterrupted, notify: true)?.value }
-                    }
-                }
-            } catch {
-                if session != nil {
-                    _ = finish(.networkInterrupted, notify: true)
-                } else {
-                    state = .disconnected(.networkInterrupted)
-                    try await send(SignalingMessage(.sessionEnded(sessionID: id, reason: .networkInterrupted)))
-                }
+                if admission?.id == id, !Task.isCancelled { admission = nil }
             }
-        case let .sessionEnded(id, reason) where session?.id == id:
+            admission = (id, task)
+            return task
+        case let .sessionEnded(id, reason) where session?.id == id || admission?.id == id:
             _ = finish(reason, notify: false)
         case let .answer(id, sdp) where session?.id == id:
-            session?.receiveDescription(sdp, type: .answer, send: send) { [weak self] in
-                await self?.finish(.networkInterrupted, notify: true)?.value
+            let current = session
+            current?.receiveDescription(sdp, type: .answer, send: send) { [weak self, weak current] in
+                guard let self, let current, self.session === current else { return }
+                await self.finish(.networkInterrupted, notify: true)?.value
             }
         case let .iceCandidate(id, candidate) where session?.id == id:
             session?.addRemoteCandidate(candidate)
         default:
             break
         }
+        return nil
+    }
+
+    private func startSession(id: String, iceServers: [ICEServer]) async throws {
+        try Task.checkCancellation()
+        schedulePermissionCheck()
+        if shouldWaitForScreenCheck {
+            guard await waitForScreenCheck(sessionID: id) else { return }
+        }
+        guard !Task.isCancelled else { return }
+        if try await rejectIfMissingPermissions(sessionID: id) { return }
+
+        let peer = try makePeer(iceServers, .h264)
+        let current = SignalingSession(id: id, peer: peer)
+        session = current
+        let capture = makeCapture()
+        peer.onPathChange = { [weak self, weak current] path in
+            guard let self, let current, self.session === current else { return }
+            switch path {
+            case .direct: self.state = .direct
+            case .connecting: self.state = .connecting
+            case .failed: await self.finish(.networkInterrupted, notify: true)?.value
+            }
+        }
+        let sink = try peer.addSharedDisplayTrack()
+        try peer.createDataChannel(label: inputChannelLabel)
+        let previousInput = inputTask
+        let previousStop = captureCleanup[ObjectIdentifier(capture)]
+        await previousInput?.value
+        await previousStop?.value
+        guard session === current, !Task.isCancelled else { return }
+        if previousInput != nil || previousStop != nil {
+            guard try await canContinueStarting(current) else { return }
+        }
+        self.capture = capture
+        startCursorSync(for: current, peer: peer)
+        startInput(for: current)
+        guard try await startCapture(capture, for: current, sendingTo: sink) else { return }
+
+        let offer: Result<String, any Error>
+        do { offer = .success(try await peer.makeOffer()) }
+        catch { offer = .failure(error) }
+        guard try await canContinueStarting(current) else { return }
+        let sdp = try offer.get()
+        if permissions.screenRecording == .checking {
+            guard try await startCapture(capture, for: current, sendingTo: sink, replacingCapture: true) else { return }
+        }
+        try await current.announce(sdp, type: .offer, send: send)
+    }
+
+    private func startCursorSync(for current: SignalingSession, peer: any HostSessionPeer) {
+        var sentHashes = Set<String>()
+        var lastSent: CursorShape?
+        cursorSource?.start { [weak self, weak current, weak peer] sample in
+            guard let current, self?.session === current else { return }
+            let reference = CursorShape(hash: sample.hash, hotSpotX: sample.hotSpotX, hotSpotY: sample.hotSpotY)
+            guard reference != lastSent else { return }
+            let shape = sentHashes.contains(sample.hash) ? reference : sample
+            if await peer?.sendCursor(shape) == true {
+                sentHashes.insert(sample.hash)
+                lastSent = reference
+            }
+        }
+    }
+
+    private func startCapture(
+        _ capture: any DisplayCapture, for session: SignalingSession, sendingTo sink: any SharedDisplayVideoSink, replacingCapture: Bool = false
+    ) async throws -> Bool {
+        var hasCapture = replacingCapture
+        while true {
+            if permissions.screenRecording == .checking {
+                invalidateScreenCheck()
+                captureCheckGeneration = screenCheckGeneration
+            }
+            let generation = screenCheckGeneration
+            defer {
+                if captureCheckGeneration == generation { captureCheckGeneration = nil }
+            }
+            let startup = Task { [capture, hasCapture] in
+                try Task.checkCancellation()
+                if hasCapture {
+                    await capture.stop()
+                    try Task.checkCancellation()
+                }
+                try await capture.start(sendingTo: sink)
+            }
+            captureStartup = startup
+            let result = await startup.result
+            guard self.session === session, !Task.isCancelled else { return false }
+            captureStartup = nil
+            switch result {
+            case .success:
+                if permissions.screenRecording == .checking {
+                    recordCaptureResult(.available, generation: generation)
+                }
+                guard try await canContinueStarting(session) else { return false }
+                if permissions.screenRecording != .checking { return true }
+                // A successful start under an older grant cannot verify the current one.
+                hasCapture = true
+            case .failure(let error as DisplayCaptureError) where error == .screenRecordingDenied:
+                recordCaptureResult(.needsRestart, generation: generation)
+                guard try await canContinueStarting(session) else { return false }
+                hasCapture = false
+            case .failure(let error):
+                guard try await canContinueStarting(session) else { return false }
+                throw error
+            }
+        }
+    }
+
+    private func canContinueStarting(_ session: SignalingSession) async throws -> Bool {
+        guard self.session === session, !Task.isCancelled else { return false }
+        schedulePermissionCheck()
+        if shouldWaitForScreenCheck {
+            guard await waitForScreenCheck(sessionID: session.id) else { return false }
+        }
+        guard self.session === session, !Task.isCancelled else { return false }
+        return try await !rejectIfMissingPermissions(sessionID: session.id)
+    }
+
+    private func rejectIfMissingPermissions(sessionID: String) async throws -> Bool {
+        guard let reason = permissions.unavailablePermissionReason() else { return false }
+        try await reportEnd(id: sessionID, reason: reason, after: stopSession())
+        return true
+    }
+
+    private func reportEnd(id: String, reason: DisconnectReason, after cleanup: Task<Void, Never>?) async throws {
+        state = .disconnected(reason)
+        controllerName = nil
+        await cleanup?.value
+        guard !Task.isCancelled else { return }
+        // The service can accept the next session before this write returns.
+        admission = nil
+        try await send(SignalingMessage(.sessionEnded(sessionID: id, reason: reason)))
+    }
+
+    public func runSignaling(on connection: any SignalingConnection, name: String, installationID: String) async throws {
+        try await runSignaling(on: connection, registration: HostSignaling.registration(name: name, installationID: installationID))
+    }
+
+    func runSignaling(
+        on connection: any SignalingConnection, registration: SignalingMessage,
+        didRegister: @escaping @MainActor () -> Void = {},
+        shouldReceive: @escaping @MainActor () -> Bool = { true }
+    ) async throws {
+        var sendError: (any Error)?
+        var reader: Task<Void, Error>?
+        let task = Task {
+            try await connection.run(registering: {
+                try await connection.send(registration)
+                didRegister()
+            }, receiving: { message in
+                guard !Task.isCancelled, shouldReceive(), let admission = self.handle(message) else { return }
+                Task {
+                    do { try await admission.value }
+                    catch {
+                        guard !admission.isCancelled else { return }
+                        sendError = error
+                        reader?.cancel()
+                    }
+                }
+            })
+        }
+        reader = task
+        let result = await withTaskCancellationHandler {
+            await task.result
+        } onCancel: {
+            task.cancel()
+        }
+        reader = nil
+        _ = finish(.networkInterrupted, notify: false)
+        if let sendError { throw sendError }
+        try result.get()
     }
 
     public func disconnect() async { await finish(.peerEnded, notify: true)?.value }
+
     public func close() async {
         _ = finish(.networkInterrupted, notify: false)
         await cleanupTask?.value
@@ -138,32 +323,61 @@ import RemoteCore
         return cleanupTask
     }
 
-    func signalingDisconnected() { _ = finish(.networkInterrupted, notify: false) }
-
     private func finish(_ reason: DisconnectReason, notify: Bool) -> Task<Void, Never>? {
+        guard let id = session?.id ?? admission?.id else { return nil }
+        admission?.task.cancel()
+        admission = nil
+        permissionWait?.updates.finish()
+        permissionWait = nil
+        state = .disconnected(reason)
+        controllerName = nil
+        let previousCleanup = cleanupTask
+        let captureStop = stopSession()
+        if notify {
+            let task = Task { [send] in
+                let notification = Task {
+                    try? await send(SignalingMessage(.sessionEnded(sessionID: id, reason: reason)))
+                }
+                await captureStop?.value
+                await previousCleanup?.value
+                await notification.value
+            }
+            cleanupTask = task
+            return task
+        }
+        return captureStop
+    }
+
+    private func stopSession() -> Task<Void, Never>? {
         guard let current = session else { return nil }
-        let id = current.id
         cursorSource?.stop()
         stopReceivingInput(on: current)
         let previousInput = inputTask
-        let previousCapture = capture
-        capture = nil
+        let capture = self.capture
+        let startup = captureStartup
+        startup?.cancel()
+        captureStartup = nil
+        captureCheckGeneration = nil
         session = nil
-        offerTask?.cancel()
-        offerTask = nil
+        self.capture = nil
         current.close()
-        state = .disconnected(reason)
-        controllerName = nil
-        let cleanup = Task { [send] in
-            let notification = notify ? Task {
-                try? await send(SignalingMessage(.sessionEnded(sessionID: id, reason: reason)))
-            } : nil
+
+        guard let capture else { return nil }
+        let key = ObjectIdentifier(capture)
+        let stop = Task {
             await previousInput?.value
-            await previousCapture?.stop()
-            _ = await notification?.value
+            // The adapter can complete startup after cancellation.
+            _ = await startup?.result
+            await capture.stop()
+            captureCleanup[key] = nil
         }
-        cleanupTask = cleanup
-        return cleanup
+        captureCleanup[key] = stop
+        let previousCleanup = cleanupTask
+        cleanupTask = Task {
+            await stop.value
+            await previousCleanup?.value
+        }
+        return stop
     }
 
     private func startInput(for session: SignalingSession) {
@@ -296,5 +510,79 @@ import RemoteCore
         }
         logger.error("重试后仍无法松开鼠标按钮")
         return false
+    }
+    private var shouldWaitForScreenCheck: Bool {
+        permissions.accessibility && screenCheck != nil
+    }
+
+    private func waitForScreenCheck(sessionID: String) async -> Bool {
+        let (stream, updates) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        permissionWait = (sessionID, updates)
+        defer {
+            if permissionWait?.sessionID == sessionID, !Task.isCancelled { permissionWait = nil }
+        }
+        var iterator = stream.makeAsyncIterator()
+        while shouldWaitForScreenCheck {
+            guard await iterator.next() != nil, !Task.isCancelled else { return false }
+        }
+        return !Task.isCancelled
+    }
+
+    private func schedulePermissionCheck() {
+        guard access.screenRecordingGranted else {
+            if permissions.screenRecording != .missing { invalidateScreenCheck() }
+            publishPermissions(screenRecording: .missing)
+            return
+        }
+
+        let screen = permissions.screenRecording == .missing ? .checking : permissions.screenRecording
+        publishPermissions(screenRecording: screen)
+        guard screen == .checking, screenCheck == nil, captureCheckGeneration != screenCheckGeneration else { return }
+
+        screenCheckGeneration &+= 1
+        let generation = screenCheckGeneration
+        screenCheck = Task { [weak self, permissionProbe] in
+            let outcome: HostPermissions.ScreenRecording
+            do {
+                try await permissionProbe.checkScreenRecording()
+                outcome = .available
+            } catch DisplayCaptureError.screenRecordingDenied {
+                outcome = .needsRestart
+            } catch {
+                // Retry a transient capture failure on the next permission check.
+                outcome = .checking
+            }
+            guard !Task.isCancelled else { return }
+            self?.finishScreenCheck(outcome, generation: generation)
+        }
+    }
+
+    private func finishScreenCheck(_ outcome: HostPermissions.ScreenRecording, generation: UInt64) {
+        guard generation == screenCheckGeneration else { return }
+        screenCheck = nil
+        publishPermissions(screenRecording: access.screenRecordingGranted ? outcome : .missing)
+        permissionWait?.updates.yield()
+    }
+
+    private func invalidateScreenCheck() {
+        screenCheckGeneration &+= 1
+        screenCheck?.cancel()
+        screenCheck = nil
+    }
+
+    private func recordCaptureResult(_ outcome: HostPermissions.ScreenRecording, generation: UInt64) {
+        guard generation == screenCheckGeneration else { return }
+        if access.screenRecordingGranted {
+            publishPermissions(screenRecording: outcome)
+        } else {
+            schedulePermissionCheck()
+        }
+    }
+
+    private func publishPermissions(screenRecording: HostPermissions.ScreenRecording) {
+        let current = HostPermissions(screenRecording: screenRecording, accessibility: access.accessibilityGranted)
+        guard current != permissions else { return }
+        permissions = current
+        permissionWait?.updates.yield()
     }
 }

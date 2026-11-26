@@ -35,12 +35,26 @@ struct ControllerApp: App {
                     ContentUnavailableView("暂无在线主机", systemImage: "display")
                 }
             }
+            .safeAreaInset(edge: .top, alignment: .leading) {
+                TimelineView(.periodic(from: .now, by: 2)) { _ in
+                    let reason = controller.keyboardCaptureUnavailableReason
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("辅助功能：\(reason == nil ? "已授权" : "未授权")")
+                        Text("控制端需要辅助功能权限来截获键盘，将系统快捷键也转发给主机。")
+                        if let reason {
+                            Text("\(reason)仍可开始会话。")
+                        }
+                        Link("打开辅助功能设置", destination: PrivacySettings.accessibility.url)
+                    }
+                    .padding()
+                }
+            }
             .safeAreaInset(edge: .bottom) {
                 if case .disconnected = controller.state {
                     Text(controller.state.label).padding(8)
                 }
             }
-            .frame(minWidth: 360, minHeight: 240)
+            .frame(minWidth: 360, minHeight: 300)
             .onChange(of: serverAddress, initial: true) {
                 controller.connect(to: serverAddress)
             }
@@ -55,15 +69,26 @@ struct ControllerApp: App {
                         .disabled(!controller.state.active)
                 }
                 .padding(8)
-                WebRTCVideoView(video: video)
-                    .overlay {
-                        if video.frameAspectRatio != nil {
-                            SessionMouseView(controller: controller, cursor: controller.videoCursor)
-                                .aspectRatio(video.aspectRatio, contentMode: .fit)
-                                .onHover(perform: controller.setPointerOverVideo)
-                                .onDisappear { controller.setPointerOverVideo(false) }
+                if let error = controller.hostPermissionError {
+                    ContentUnavailableView("无法开始会话", systemImage: "lock", description: Text(error))
+                } else {
+                    WebRTCVideoView(video: video)
+                        .overlay {
+                            if video.frameAspectRatio != nil {
+                                SessionMouseView(controller: controller, cursor: controller.videoCursor)
+                                    .aspectRatio(video.aspectRatio, contentMode: .fit)
+                                    .onHover(perform: controller.setPointerOverVideo)
+                                    .onDisappear { controller.setPointerOverVideo(false) }
+                            }
                         }
-                    }
+                        .safeAreaInset(edge: .bottom) {
+                            TimelineView(.periodic(from: .now, by: 2)) { _ in
+                                if let reason = controller.keyboardCaptureUnavailableReason {
+                                    Text(reason).padding(6)
+                                }
+                            }
+                        }
+                }
             }
             .frame(minWidth: 320, minHeight: 180)
             .onDisappear { Task { await controller.disconnect() } }

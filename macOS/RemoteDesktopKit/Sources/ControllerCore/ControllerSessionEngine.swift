@@ -1,4 +1,5 @@
 import AppKit
+import ApplicationServices
 import Observation
 import OSLog
 import RemoteCore
@@ -11,6 +12,19 @@ public enum ControllerMouseEvent {
 
 @MainActor @Observable public final class ControllerSessionEngine {
     public private(set) var hosts: [Device] = []
+    public var hostPermissionError: String? {
+        guard case let .disconnected(reason) = state else { return nil }
+        return switch reason {
+        case .hostPermissionsMissing: "主机屏幕录制和辅助功能不可用。请检查两项授权，若屏幕录制已授权，请重启主机。"
+        case .hostScreenRecordingMissing: "主机屏幕录制不可用。请检查屏幕录制授权，若已授权，请重启主机。"
+        case .hostAccessibilityMissing: "主机缺少辅助功能权限。"
+        default: nil
+        }
+    }
+    private let accessibilityGranted: () -> Bool
+    public var keyboardCaptureUnavailableReason: String? {
+        accessibilityGranted() ? nil : "未授予辅助功能权限，键盘捕获不可用。"
+    }
     private var pointerOverVideo = false
     private var currentCursor: NSCursor?
     @ObservationIgnored private var cursorImages = CursorImages()
@@ -125,8 +139,10 @@ public enum ControllerMouseEvent {
 
     public init(
         name: String, installationID: String, makePeer: @escaping MakeControllerPeer,
+        accessibilityGranted: @escaping () -> Bool = { AXIsProcessTrusted() },
         makeConnection: @escaping (String) -> (any SignalingConnection)? = SignalingSocket.init(serverAddress:)
     ) {
+        self.accessibilityGranted = accessibilityGranted
         self.name = name
         self.installationID = installationID
         self.makePeer = makePeer

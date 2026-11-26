@@ -182,7 +182,7 @@ func (s *signaling) handle(p *peer, message any) bool {
 	case *sessionEnded:
 		switch message.Reason {
 		case reasonPeerEnded, reasonNetworkInterrupted:
-		case reasonSharedDisplayChanged, reasonHostDisconnected:
+		case reasonSharedDisplayChanged, reasonHostDisconnected, reasonHostScreenRecordingMissing, reasonHostAccessibilityMissing, reasonHostPermissionsMissing:
 			if p.id.role != roleHost {
 				return false
 			}

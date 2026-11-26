@@ -23,12 +23,15 @@ const (
 type disconnectReason string
 
 const (
-	reasonPeerEnded              disconnectReason = "peerEnded"
-	reasonHostDisconnected       disconnectReason = "hostDisconnected"
-	reasonControllerDisconnected disconnectReason = "controllerDisconnected"
-	reasonNetworkInterrupted     disconnectReason = "networkInterrupted"
-	reasonSharedDisplayChanged   disconnectReason = "sharedDisplayChanged"
-	reasonHostBusy               disconnectReason = "hostBusy"
+	reasonPeerEnded                  disconnectReason = "peerEnded"
+	reasonHostDisconnected           disconnectReason = "hostDisconnected"
+	reasonControllerDisconnected     disconnectReason = "controllerDisconnected"
+	reasonNetworkInterrupted         disconnectReason = "networkInterrupted"
+	reasonSharedDisplayChanged       disconnectReason = "sharedDisplayChanged"
+	reasonHostBusy                   disconnectReason = "hostBusy"
+	reasonHostScreenRecordingMissing disconnectReason = "hostScreenRecordingMissing"
+	reasonHostAccessibilityMissing   disconnectReason = "hostAccessibilityMissing"
+	reasonHostPermissionsMissing     disconnectReason = "hostPermissionsMissing"
 )
 
 func (reason *disconnectReason) UnmarshalJSON(data []byte) error {
@@ -38,7 +41,8 @@ func (reason *disconnectReason) UnmarshalJSON(data []byte) error {
 	}
 	switch candidate := disconnectReason(value); candidate {
 	case reasonPeerEnded, reasonHostDisconnected, reasonControllerDisconnected,
-		reasonNetworkInterrupted, reasonSharedDisplayChanged, reasonHostBusy:
+		reasonNetworkInterrupted, reasonSharedDisplayChanged, reasonHostBusy,
+		reasonHostPermissionsMissing, reasonHostScreenRecordingMissing, reasonHostAccessibilityMissing:
 		*reason = candidate
 		return nil
 	default:

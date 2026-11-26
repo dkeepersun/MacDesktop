@@ -19,6 +19,9 @@ public enum SessionState: Equatable, Sendable {
             case .networkInterrupted: "已断开（网络中断）"
             case .sharedDisplayChanged: "已断开（共享显示器已变化）"
             case .hostBusy: "已断开（主机已有会话）"
+            case .hostPermissionsMissing: "已断开（主机屏幕录制和辅助功能不可用）"
+            case .hostAccessibilityMissing: "已断开（主机缺少辅助功能权限）"
+            case .hostScreenRecordingMissing: "已断开（主机屏幕录制不可用）"
             }
         }
     }

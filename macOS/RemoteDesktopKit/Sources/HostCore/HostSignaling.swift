@@ -55,17 +55,15 @@ import RemoteCore
             connection = socket
             var registeredAt: ContinuousClock.Instant?
             do {
-                try await socket.run(registering: {
-                    try await socket.send(registration)
+                try await engine.runSignaling(on: socket, registration: registration, didRegister: {
                     registeredAt = clock.now
-                }, receiving: { message in
-                    guard shutdownTask == nil else { return }
+                }, shouldReceive: {
+                    guard self.shutdownTask == nil else { return false }
                     delay = 1
-                    try await engine.receive(message)
+                    return true
                 })
             } catch SignalingExit.replaced {
                 connection = nil
-                engine.signalingDisconnected()
                 return
             } catch {
                 // A failed attempt or a lost connection enters the same backoff.
@@ -74,7 +72,6 @@ import RemoteCore
             guard shutdownTask == nil else { return }
             // A registration write alone can precede an immediate server disconnect.
             if let registeredAt, registeredAt.duration(to: clock.now) >= .seconds(30) { delay = 1 }
-            engine.signalingDisconnected()
             guard !Task.isCancelled else { return }
             do { try await sleep(.seconds(delay)) } catch { return }
             delay = min(delay * 2, 30)

@@ -16,18 +16,17 @@ import Testing
     let capture = Capture()
     var configuredServers: [ICEServer]?
     var configuredCodec: VideoCodec?
-    let messages = AsyncStream.makeStream(of: SignalingMessage.self)
-    let host = HostSessionEngine(capture: capture, makePeer: { servers, codec in
+    var sent: [SignalingMessage] = []
+    let host = HostSessionEngine(capture: capture, access: grantedHostPermissions(), makePeer: { servers, codec in
         configuredServers = servers
         configuredCodec = codec
         return peer
-    }, send: { messages.continuation.yield($0) })
+    }, send: { sent.append($0) })
 
     let servers = [ICEServer(urls: ["stun:example.test"])]
     try await host.receive(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: servers)))
 
-    var sent = messages.stream.makeAsyncIterator()
-    #expect(await sent.next() == SignalingMessage(.offer(sessionID: "session-1", sdp: "local-offer")))
+    #expect(sent == [SignalingMessage(.offer(sessionID: "session-1", sdp: "local-offer"))])
     #expect(configuredServers == servers)
     #expect(configuredCodec == .h264)
     #expect(capture.sink === peer.video)
@@ -37,7 +36,7 @@ import Testing
 @Test @MainActor func hostQueuesEarlyICEUntilAnswerAndIgnoresOtherSessions() async throws {
     let peer = OfferPeer()
     let capture = Capture()
-    let host = HostSessionEngine(capture: capture, makePeer: { _, _ in peer }, send: { _ in })
+    let host = HostSessionEngine(capture: capture, access: grantedHostPermissions(), makePeer: { _, _ in peer }, send: { _ in })
     let candidate = ICECandidate(candidate: "valid-candidate", sdpMid: "0", sdpMLineIndex: 0)
     let other = ICECandidate(candidate: "other-candidate", sdpMid: "0", sdpMLineIndex: 0)
     try await host.receive(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
@@ -47,8 +46,8 @@ import Testing
     #expect(peer.steps.isEmpty)
 
     try await host.receive(SignalingMessage(.answer(sessionID: "session-1", sdp: "remote-answer")))
-    var applied = peer.appliedCandidates.stream.makeAsyncIterator()
-    #expect(await applied.next() == candidate)
+    try await waitFor { !peer.appliedCandidates.isEmpty }
+    #expect(peer.appliedCandidates == [candidate])
     #expect(peer.steps == ["remote-answer", "valid-candidate"])
     await host.close()
 }
@@ -56,10 +55,12 @@ import Testing
 @Test @MainActor func hostStopsCaptureAndClosesPeerWhenSessionEnds() async throws {
     let peer = OfferPeer()
     let capture = Capture()
-    let host = HostSessionEngine(capture: capture, makePeer: { _, _ in peer }, send: { _ in })
+    let host = HostSessionEngine(capture: capture, access: grantedHostPermissions(), makePeer: { _, _ in peer }, send: { _ in })
     try await host.receive(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
     try await host.receive(SignalingMessage(.sessionEnded(sessionID: "session-1", reason: .controllerDisconnected)))
+    try await waitFor { capture.sink == nil && peer.closed }
     #expect(capture.sink == nil)
+    #expect(peer.closed)
     #expect(peer.steps.last == "close")
 }
 
@@ -70,7 +71,7 @@ import Testing
         output.finish()
     })
     let messages = AsyncStream.makeStream(of: SignalingMessage.self)
-    let host = HostSessionEngine(capture: Capture(), makePeer: { _, _ in peer }, send: { message in
+    let host = HostSessionEngine(capture: Capture(), access: grantedHostPermissions(), makePeer: { _, _ in peer }, send: { message in
         messages.continuation.yield(message)
     })
     try await host.receive(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
@@ -84,7 +85,7 @@ import Testing
 @Test(.timeLimit(.minutes(1))) @MainActor func hostPostsSharedDisplayMouseEventsAndEchoesTheirIDs() async throws {
     let peer = OfferPeer()
     var posted: [PostedMouseEvent] = []
-    let host = HostSessionEngine(capture: Capture(), inject: { event in
+    let host = HostSessionEngine(capture: Capture(), access: grantedHostPermissions(), inject: { event in
         posted.append(event)
         return true
     }, makePeer: { _, _ in peer }, send: { _ in })
@@ -129,7 +130,7 @@ private enum ReleaseTrigger: CaseIterable {
     let recovered = AsyncStream.makeStream(of: Void.self)
     var attempted: [PostedMouseEvent.Kind] = []
     var rejectRightUp = true
-    let host = HostSessionEngine(capture: Capture(), inject: { event in
+    let host = HostSessionEngine(capture: Capture(), access: grantedHostPermissions(), inject: { event in
         attempted.append(event.kind)
         if event.kind == .up(.right) {
             if rejectRightUp {
@@ -190,7 +191,7 @@ private enum ReleaseTrigger: CaseIterable {
 @Test(.timeLimit(.minutes(1))) @MainActor func hostRetriesRejectedEchoWithoutReorderingLaterEchoes() async throws {
     let peer = OfferPeer()
     peer.rejectEchoOnce = 2
-    let host = HostSessionEngine(capture: Capture(), inject: { _ in true }, makePeer: { _, _ in peer }, send: { _ in })
+    let host = HostSessionEngine(capture: Capture(), access: grantedHostPermissions(), inject: { _ in true }, makePeer: { _, _ in peer }, send: { _ in })
     try await host.receive(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
     let deliver = try #require(peer.onInput)
     deliver(.message(InputMessage(1, .down(.left, 1, .zero))))
@@ -205,7 +206,7 @@ private enum ReleaseTrigger: CaseIterable {
     let peer = OfferPeer()
     let firstReleaseAttempt = AsyncStream.makeStream(of: Void.self)
     var rejectLeftUp = true
-    let host = HostSessionEngine(capture: Capture(), inject: { event in
+    let host = HostSessionEngine(capture: Capture(), access: grantedHostPermissions(), inject: { event in
         if event.kind == .up(.left), rejectLeftUp {
             rejectLeftUp = false
             firstReleaseAttempt.continuation.yield()
@@ -241,7 +242,7 @@ private enum ReleaseTrigger: CaseIterable {
         var resume = continueStop.stream.makeAsyncIterator()
         _ = await resume.next()
     })
-    let host = HostSessionEngine(capture: capture, makePeer: { _, _ in peer }, send: { _ in })
+    let host = HostSessionEngine(capture: capture, access: grantedHostPermissions(), makePeer: { _, _ in peer }, send: { _ in })
     try await host.receive(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
     let first = Task { await host.close() }
     var stops = stopping.stream.makeAsyncIterator()
@@ -251,7 +252,7 @@ private enum ReleaseTrigger: CaseIterable {
     let second = Task {
         requested.continuation.yield()
         await host.close()
-        return peer.steps.last == "close"
+        return peer.closed && capture.sink == nil
     }
     var requests = requested.stream.makeAsyncIterator()
     _ = await requests.next()
@@ -293,13 +294,14 @@ private func echoIDs(through end: UInt64, from stream: AsyncStream<InputMessage>
     var channelLabels: [String] = []
     var steps: [String] = []
     var beforeAnswer: (() async -> Void)?
-    let appliedCandidates = AsyncStream.makeStream(of: ICECandidate.self)
+    private(set) var appliedCandidates: [ICECandidate] = []
     var onPathChange: PeerPathHandler?
     let localCandidates: AsyncStream<ICECandidate>
     var onInput: ((InputChannelEvent) -> Void)?
     let canSendMouseMove = true
     let echoes = AsyncStream.makeStream(of: InputMessage.self)
     var rejectEchoOnce: UInt64?
+    var beforeOffer: @MainActor () async throws -> Void = {}
 
     func sendInput(_ message: InputMessage) -> Bool {
         if message.eventID == rejectEchoOnce {
@@ -323,6 +325,7 @@ private func echoIDs(through end: UInt64, from stream: AsyncStream<InputMessage>
     }
 
     func makeOffer() async throws -> String {
+        try await beforeOffer()
         return "local-offer"
     }
 
@@ -335,9 +338,13 @@ private func echoIDs(through end: UInt64, from stream: AsyncStream<InputMessage>
     func makeAnswer() async throws -> String { throw UnexpectedCall.makeAnswer }
     func addRemoteCandidate(_ candidate: ICECandidate) async throws {
         steps.append(candidate.candidate)
-        appliedCandidates.continuation.yield(candidate)
+        appliedCandidates.append(candidate)
     }
-    func close() { steps.append("close") }
+    private(set) var closed = false
+    func close() {
+        steps.append("close")
+        closed = true
+    }
 
     private enum UnexpectedCall: Error {
         case makeAnswer
@@ -349,7 +356,11 @@ private final class VideoSink: SharedDisplayVideoSink {
 }
 
 @MainActor private final class Capture: DisplayCapture {
+    var check: @MainActor () async throws -> Void = {}
+    var begin: @MainActor () async throws -> Void = {}
+    var startError: Error?
     var sink: (any SharedDisplayVideoSink)?
+    private(set) var startCount = 0
     var beforeStop: (() async -> Void)?
     let displayBounds: CGRect? = CGRect(x: -400, y: 50, width: 800, height: 450)
 
@@ -357,13 +368,844 @@ private final class VideoSink: SharedDisplayVideoSink {
         beforeStop = beforeStopping
     }
 
+    func checkScreenRecording() async throws { try await check() }
+
     func start(sendingTo sink: any SharedDisplayVideoSink) async throws {
+        startCount += 1
+        if let startError { throw startError }
+        try await begin()
         self.sink = sink
     }
 
     func stop() async {
         await beforeStop?()
         sink = nil
+    }
+}
+
+@Test @MainActor func hostReportsCurrentPermissionsAndRejectsBeforeCapture() async throws {
+    let cases: [(Bool, Bool, DisconnectReason?)] = [
+        (false, false, .hostPermissionsMissing), (true, false, .hostAccessibilityMissing),
+        (false, true, .hostScreenRecordingMissing), (true, true, nil),
+    ]
+    for (screen, accessibility, reason) in cases {
+        let capture = Capture()
+        var sent: [SignalingMessage] = []
+        let access = PermissionAccess(screenRecording: screen, accessibility: accessibility)
+        let host = HostSessionEngine(capture: capture, access: access, makePeer: { _, _ in OfferPeer() },
+                                     send: { sent.append($0) })
+        try await waitForPermissions(
+            HostPermissions(screenRecording: screen ? .available : .missing, accessibility: accessibility),
+            on: host
+        )
+        try await host.receive(SignalingMessage(.sessionStarted(sessionID: "session", iceServers: [])))
+        if let reason {
+            #expect(sent.last?.payload == .sessionEnded(sessionID: "session", reason: reason))
+            #expect(capture.startCount == 0)
+        } else {
+            #expect(sent.last?.payload == .offer(sessionID: "session", sdp: "local-offer"))
+        }
+    }
+}
+
+@MainActor private func grantedHostPermissions() -> PermissionAccess {
+    PermissionAccess(screenRecording: true, accessibility: true)
+}
+
+@MainActor private final class PermissionAccess: HostPermissionAccess {
+    var screenRecordingGranted: Bool
+    var accessibilityGranted: Bool {
+        get {
+            onAccessibilityCheck()
+            return accessibility
+        }
+        set { accessibility = newValue }
+    }
+    private var accessibility: Bool
+    var onAccessibilityCheck: () -> Void = {}
+    var onRequest: (PrivacySettings) -> Void = { _ in }
+    private(set) var requested: [PrivacySettings] = []
+    private(set) var destinations: [String] = []
+
+    init(screenRecording: Bool, accessibility: Bool) {
+        screenRecordingGranted = screenRecording
+        self.accessibility = accessibility
+    }
+
+    func requestAuthorization(_ permission: PrivacySettings) {
+        requested.append(permission)
+        onRequest(permission)
+    }
+
+    func openSettings(_ url: URL) {
+        destinations.append(url.absoluteString)
+    }
+}
+
+@Test @MainActor func hostChecksNewScreenGrantWithoutAnOpenView() async throws {
+    let access = PermissionAccess(screenRecording: false, accessibility: true)
+    let capture = Capture()
+    capture.check = { throw DisplayCaptureError.screenRecordingDenied }
+    let host = HostSessionEngine(capture: capture, access: access, makePeer: { _, _ in OfferPeer() }, send: { _ in })
+    #expect(host.permissions.screenRecording == .missing)
+
+    access.screenRecordingGranted = true
+    try await waitForPermissions(HostPermissions(screenRecording: .needsRestart, accessibility: true), on: host)
+    #expect(host.permissions.requiresGuidance)
+}
+
+@Test @MainActor func hostRequestsMissingPermissionsAndRefreshesAfterRequest() {
+    let access = PermissionAccess(screenRecording: false, accessibility: false)
+    access.onRequest = { [weak access] permission in
+        if permission == .accessibility { access?.accessibilityGranted = true }
+    }
+    let host = HostSessionEngine(capture: Capture(), access: access, makePeer: { _, _ in OfferPeer() }, send: { _ in })
+    #expect(host.permissions.requiresGuidance)
+
+    host.requestPermission(.screenRecording)
+    host.requestPermission(.accessibility)
+
+    #expect(access.requested == [.screenRecording, .accessibility])
+    #expect(host.permissions.accessibility)
+    #expect(host.requestedScreenRecording)
+}
+
+@Test @MainActor func hostOpensTheRequestedPrivacySettingsPage() {
+    let access = PermissionAccess(screenRecording: false, accessibility: false)
+    let host = HostSessionEngine(capture: Capture(), access: access, makePeer: { _, _ in OfferPeer() }, send: { _ in })
+
+    host.requestPermission(.screenRecording)
+    host.requestPermission(.accessibility)
+
+    #expect(access.destinations == [
+        "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
+        "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
+    ])
+}
+
+@Test @MainActor func newlyGrantedScreenRecordingNeedsRestartBeforeSession() async throws {
+    let access = PermissionAccess(screenRecording: false, accessibility: true)
+    let capture = Capture()
+    capture.check = { throw DisplayCaptureError.screenRecordingDenied }
+    var sent: [SignalingMessage] = []
+    let host = HostSessionEngine(capture: capture, access: access, makePeer: { _, _ in OfferPeer() },
+                                 send: { sent.append($0) })
+    #expect(host.permissions.screenRecording == .missing)
+    access.screenRecordingGranted = true
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "pending", iceServers: [])))
+    #expect(host.permissions.screenRecording == .needsRestart)
+    #expect(sent.last?.payload == .sessionEnded(sessionID: "pending", reason: .hostScreenRecordingMissing))
+}
+
+@Test @MainActor func capturePermissionDenialEndsOnlyTheSession() async throws {
+    let capture = Capture()
+    capture.startError = DisplayCaptureError.screenRecordingDenied
+    let peer = OfferPeer()
+    var sent: [SignalingMessage] = []
+    let host = HostSessionEngine(capture: capture, access: grantedHostPermissions(), makePeer: { _, _ in peer },
+                                 send: { sent.append($0) })
+    for id in ["first", "second"] {
+        try await host.receive(SignalingMessage(.sessionStarted(sessionID: id, iceServers: [])))
+        #expect(sent.last?.payload == .sessionEnded(sessionID: id, reason: .hostScreenRecordingMissing))
+    }
+    #expect(host.permissions.screenRecording == .needsRestart)
+    #expect(peer.closed)
+}
+
+@Test @MainActor func usableNewScreenGrantCanStartSessionWithoutRestart() async throws {
+    let access = PermissionAccess(screenRecording: false, accessibility: true)
+    var sent: [SignalingMessage] = []
+    let host = HostSessionEngine(capture: Capture(), access: access, makePeer: { _, _ in OfferPeer() },
+                                 send: { sent.append($0) })
+    #expect(host.permissions.screenRecording == .missing)
+    access.screenRecordingGranted = true
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "ready", iceServers: [])))
+    #expect(sent.last?.payload == .offer(sessionID: "ready", sdp: "local-offer"))
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func newScreenGrantStaysUnavailableUntilCaptureIsVerified() async throws {
+    let checks = SuspendedAdapterCalls()
+    let access = PermissionAccess(screenRecording: false, accessibility: true)
+    let capture = Capture()
+    capture.check = checks.start
+    let host = HostSessionEngine(capture: capture, access: access, makePeer: { _, _ in OfferPeer() }, send: { _ in })
+    var started = checks.started.stream.makeAsyncIterator()
+    defer { checks.finishPending() }
+
+    access.onRequest = { [weak access] permission in
+        if permission == .screenRecording { access?.screenRecordingGranted = true }
+    }
+    host.requestPermission(.screenRecording)
+    #expect(host.permissions.screenRecording == .checking)
+    let check = try #require(await started.next())
+    #expect(host.permissions.screenRecording == .checking)
+
+    checks.finish(check)
+    try await waitForPermissions(HostPermissions(screenRecording: .available, accessibility: true), on: host)
+}
+
+@Test @MainActor func pendingScreenCheckDoesNotReportAMissingScreenGrant() async throws {
+    let access = PermissionAccess(screenRecording: true, accessibility: false)
+    var sent: [SignalingMessage] = []
+    let host = HostSessionEngine(capture: Capture(), access: access, makePeer: { _, _ in OfferPeer() },
+                                 send: { sent.append($0) })
+    try #require(host.permissions.screenRecording == .checking)
+
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "missing-ax", iceServers: [])))
+
+    #expect(sent.last?.payload == .sessionEnded(sessionID: "missing-ax", reason: .hostAccessibilityMissing))
+}
+
+@Test @MainActor func successfulSessionCaptureCanVerifyAGrantAfterATransientCheckFailure() async throws {
+    let capture = Capture()
+    capture.check = { throw ProbeFailure.transient }
+    var sent: [SignalingMessage] = []
+    let host = HostSessionEngine(capture: capture, access: grantedHostPermissions(), makePeer: { _, _ in OfferPeer() },
+                                 send: { sent.append($0) })
+
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "retry-capture", iceServers: [])))
+
+    #expect(sent.last?.payload == .offer(sessionID: "retry-capture", sdp: "local-offer"))
+    #expect(host.permissions.screenRecording == .available)
+}
+
+private enum ProbeFailure: Error {
+    case transient
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func pollingDuringSessionCaptureDoesNotOverrideItsVerification() async throws {
+    let starting = SuspendedAdapterCalls()
+    let capture = Capture()
+    let access = grantedHostPermissions()
+    var startingCapture = false
+    capture.check = {
+        if startingCapture { throw DisplayCaptureError.screenRecordingDenied }
+        throw ProbeFailure.transient
+    }
+    capture.begin = {
+        startingCapture = true
+        try await starting.start()
+    }
+    let host = HostSessionEngine(capture: capture, access: access,
+                                 makePeer: { _, _ in OfferPeer() }, send: { _ in })
+    var starts = starting.started.stream.makeAsyncIterator()
+    defer { starting.finishPending() }
+
+    let request = Task {
+        try await host.receive(SignalingMessage(.sessionStarted(sessionID: "starting", iceServers: [])))
+    }
+    let start = try #require(await starts.next())
+    access.accessibilityGranted = false
+    try await waitForPermissions(HostPermissions(screenRecording: .checking, accessibility: false), on: host)
+    access.accessibilityGranted = true
+    starting.finish(start)
+    try await request.value
+
+    #expect(host.permissions.screenRecording == .available)
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func staleScreenDenialCannotUndoAVerifiedGrant() async throws {
+    let checks = SuspendedAdapterCalls()
+    let access = PermissionAccess(screenRecording: false, accessibility: true)
+    let capture = Capture()
+    let failedChecks = AsyncStream.makeStream(of: Void.self, bufferingPolicy: .bufferingNewest(1))
+    capture.check = {
+        do { try await checks.start() }
+        catch {
+            failedChecks.continuation.yield()
+            throw error
+        }
+    }
+    var sent: [SignalingMessage] = []
+    let host = HostSessionEngine(capture: capture, access: access, makePeer: { _, _ in OfferPeer() },
+                                 send: { sent.append($0) })
+    var started = checks.started.stream.makeAsyncIterator()
+    defer { checks.finishPending() }
+
+    access.onRequest = { [weak access] permission in
+        if permission == .screenRecording { access?.screenRecordingGranted = true }
+    }
+    host.requestPermission(.screenRecording)
+    let oldCheck = try #require(await started.next())
+    access.screenRecordingGranted = false
+    try await waitForPermissions(HostPermissions(screenRecording: .missing, accessibility: true), on: host)
+
+    host.requestPermission(.screenRecording)
+    let newCheck = try #require(await started.next())
+    checks.finish(newCheck)
+    try await waitForPermissions(HostPermissions(screenRecording: .available, accessibility: true), on: host)
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "regranted", iceServers: [])))
+    #expect(sent.last?.payload == .offer(sessionID: "regranted", sdp: "local-offer"))
+
+    var failures = failedChecks.stream.makeAsyncIterator()
+    checks.finish(oldCheck, error: DisplayCaptureError.screenRecordingDenied)
+    _ = try #require(await failures.next())
+    #expect(host.permissions.screenRecording == .available)
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func screenRevocationRejectsSessionWhileItsCheckIsSuspended() async throws {
+    let checks = SuspendedAdapterCalls()
+    let access = PermissionAccess(screenRecording: false, accessibility: true)
+    let capture = Capture()
+    capture.check = checks.start
+    var sent: [SignalingMessage] = []
+    let host = HostSessionEngine(capture: capture, access: access, makePeer: { _, _ in OfferPeer() },
+                                 send: { sent.append($0) })
+    var starts = checks.started.stream.makeAsyncIterator()
+    access.screenRecordingGranted = true
+    let request = Task {
+        try await host.receive(SignalingMessage(.sessionStarted(sessionID: "revoked", iceServers: [])))
+    }
+    defer { checks.finishPending() }
+    _ = try #require(await starts.next())
+
+    access.screenRecordingGranted = false
+    let rejection = SignalingMessage(.sessionEnded(sessionID: "revoked", reason: .hostScreenRecordingMissing))
+    try await waitFor { !sent.isEmpty }
+    #expect(host.permissions.screenRecording == .missing)
+    #expect(sent == [rejection])
+
+    checks.finishPending()
+    try await request.value
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: [false, true])
+@MainActor func accessibilityRevokedDuringCaptureRejectsTheSession(captureFails: Bool) async throws {
+    let starting = SuspendedAdapterCalls()
+    let access = grantedHostPermissions()
+    let capture = Capture()
+    capture.begin = starting.start
+    let peer = OfferPeer()
+    var sent: [SignalingMessage] = []
+    let host = HostSessionEngine(capture: capture, access: access, makePeer: { _, _ in peer },
+                                 send: { sent.append($0) })
+    var starts = starting.started.stream.makeAsyncIterator()
+    defer { starting.finishPending() }
+    let request = Task {
+        try await host.receive(SignalingMessage(.sessionStarted(sessionID: "revoked", iceServers: [])))
+    }
+    let start = try #require(await starts.next())
+
+    access.accessibilityGranted = false
+    starting.finish(start, error: captureFails ? ProbeFailure.transient : nil)
+    try await request.value
+
+    #expect(sent.map(\.payload) == [.sessionEnded(sessionID: "revoked", reason: .hostAccessibilityMissing)])
+    #expect(host.permissions.accessibility == false)
+    #expect(capture.sink == nil)
+    #expect(peer.closed)
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: [false, true])
+@MainActor func screenRevokedWhilePreparingOfferRejectsTheSession(offerFails: Bool) async throws {
+    let offering = SuspendedAdapterCalls()
+    let access = grantedHostPermissions()
+    let capture = Capture()
+    let peer = OfferPeer()
+    peer.beforeOffer = offering.start
+    var sent: [SignalingMessage] = []
+    let host = HostSessionEngine(capture: capture, access: access, makePeer: { _, _ in peer },
+                                 send: { sent.append($0) })
+    var offers = offering.started.stream.makeAsyncIterator()
+    defer { offering.finishPending() }
+    let request = Task {
+        try await host.receive(SignalingMessage(.sessionStarted(sessionID: "revoked", iceServers: [])))
+    }
+    let offer = try #require(await offers.next())
+    access.screenRecordingGranted = false
+    offering.finish(offer, error: offerFails ? ProbeFailure.transient : nil)
+    try await request.value
+
+    #expect(sent.map(\.payload) == [.sessionEnded(sessionID: "revoked", reason: .hostScreenRecordingMissing)])
+    #expect(capture.sink == nil)
+    #expect(peer.closed)
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func sessionEndDuringCaptureStartupStopsCaptureWithoutAnOffer() async throws {
+    let starting = SuspendedAdapterCalls()
+    let ending = AsyncStream.makeStream(of: Void.self)
+    let capture = Capture()
+    capture.begin = starting.start
+    let peer = OfferPeer()
+    var sent: [SignalingMessage] = []
+    let host = HostSessionEngine(capture: capture, access: grantedHostPermissions(), makePeer: { _, _ in peer },
+                                 send: { sent.append($0) })
+    var starts = starting.started.stream.makeAsyncIterator()
+    defer { starting.finishPending() }
+    let request = Task {
+        try await host.receive(SignalingMessage(.sessionStarted(sessionID: "starting", iceServers: [])))
+    }
+    let start = try #require(await starts.next())
+    let end = Task {
+        ending.continuation.yield()
+        try await host.receive(SignalingMessage(.sessionEnded(sessionID: "starting", reason: .controllerDisconnected)))
+    }
+    var ends = ending.stream.makeAsyncIterator()
+    _ = try #require(await ends.next())
+    starting.finish(start)
+    try await end.value
+    try await request.value
+    try await waitFor { capture.sink == nil && peer.closed }
+
+    #expect(host.state == .disconnected(.controllerDisconnected))
+    #expect(sent.isEmpty)
+    #expect(capture.sink == nil)
+    #expect(peer.closed)
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func regrantDuringOfferWaitsForCurrentVerification() async throws {
+    let offer = SuspendedAdapterCalls()
+    let checks = SuspendedAdapterCalls()
+    let access = grantedHostPermissions()
+    let capture = Capture()
+    let peer = OfferPeer()
+    peer.beforeOffer = offer.start
+    var sent: [SignalingMessage] = []
+    let host = HostSessionEngine(capture: capture, access: access, makePeer: { _, _ in peer },
+                                 send: { sent.append($0) })
+    var offers = offer.started.stream.makeAsyncIterator()
+    var probes = checks.started.stream.makeAsyncIterator()
+    defer {
+        offer.finishPending()
+        checks.finishPending()
+    }
+    let request = Task {
+        try await host.receive(SignalingMessage(.sessionStarted(sessionID: "regranted", iceServers: [])))
+    }
+    let preparation = try #require(await offers.next())
+    access.screenRecordingGranted = false
+    try await waitForPermissions(HostPermissions(screenRecording: .missing, accessibility: true), on: host)
+    access.onRequest = { [weak access] _ in access?.screenRecordingGranted = true }
+    capture.check = checks.start
+    host.requestPermission(.screenRecording)
+    let newProbe = try #require(await probes.next())
+    offer.finish(preparation)
+    checks.finish(newProbe, error: DisplayCaptureError.screenRecordingDenied)
+    try await request.value
+
+    #expect(sent.map(\.payload) == [.sessionEnded(sessionID: "regranted", reason: .hostScreenRecordingMissing)])
+    #expect(host.permissions.screenRecording == .needsRestart)
+    #expect(capture.sink == nil)
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func signalingRetriesCaptureAfterAnObsoleteScreenDenial() async throws {
+    let starting = SuspendedAdapterCalls()
+    let access = grantedHostPermissions()
+    let capture = Capture()
+    var suspendFirstStart = true
+    capture.begin = {
+        if suspendFirstStart {
+            suspendFirstStart = false
+            try await starting.start()
+        }
+    }
+    let connection = HostSignalingConnection()
+    let host = HostSessionEngine(capture: capture, access: access, makePeer: { _, _ in OfferPeer() },
+                                 send: connection.send)
+    let signaling = Task {
+        try await host.runSignaling(on: connection, name: "Mac mini", installationID: "host")
+    }
+    defer {
+        signaling.cancel()
+        connection.incoming.continuation.finish()
+        starting.finishPending()
+    }
+    var starts = starting.started.stream.makeAsyncIterator()
+    connection.incoming.continuation.yield(SignalingMessage(.sessionStarted(sessionID: "regranted", iceServers: [])))
+    let oldStart = try #require(await starts.next())
+
+    access.screenRecordingGranted = false
+    try await waitForPermissions(HostPermissions(screenRecording: .missing, accessibility: true), on: host)
+    access.onRequest = { [weak access] _ in access?.screenRecordingGranted = true }
+    host.requestPermission(.screenRecording)
+    let verified = HostPermissions(screenRecording: .available, accessibility: true)
+    try await waitForPermissions(verified, on: host)
+    starting.finish(oldStart, error: DisplayCaptureError.screenRecordingDenied)
+
+    try await waitFor { connection.sent.count >= 2 }
+    #expect(connection.sent.map(\.payload) == [
+        .registerHost(name: "Mac mini", installationID: "host"),
+        .offer(sessionID: "regranted", sdp: "local-offer"),
+    ])
+    #expect(host.permissions == verified)
+    #expect(capture.sink != nil)
+
+    connection.incoming.continuation.yield(SignalingMessage(.sessionEnded(sessionID: "regranted", reason: .controllerDisconnected)))
+    connection.incoming.continuation.yield(SignalingMessage(.sessionStarted(sessionID: "next", iceServers: [])))
+    try await waitFor { connection.sent.count >= 3 }
+    #expect(connection.sent.last?.payload == .offer(sessionID: "next", sdp: "local-offer"))
+    connection.incoming.continuation.finish()
+    try await signaling.value
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: [false, true])
+@MainActor func signalingVerifiesTheCurrentGrantAfterATransientProbeFailure(duringCapture: Bool) async throws {
+    let preparing = SuspendedAdapterCalls()
+    let checking = SuspendedAdapterCalls()
+    let access = grantedHostPermissions()
+    let capture = Capture()
+    let peer = OfferPeer()
+    var regranted = false
+    var currentGrantVerified = false
+    capture.begin = {
+        if regranted {
+            currentGrantVerified = true
+        } else if duringCapture {
+            try await preparing.start()
+        }
+    }
+    if !duringCapture { peer.beforeOffer = preparing.start }
+    let connection = HostSignalingConnection()
+    let offer = SignalingMessage(.offer(sessionID: "regranted", sdp: "local-offer"))
+    var verifiedAtOffer = false
+    connection.beforeReturningFromSend = { message in
+        if message == offer { verifiedAtOffer = currentGrantVerified }
+    }
+    let host = HostSessionEngine(capture: capture, access: access, inject: { _ in true },
+                                 makePeer: { _, _ in peer }, send: connection.send)
+    let signaling = Task {
+        try await host.runSignaling(on: connection, name: "Mac mini", installationID: "host")
+    }
+    defer {
+        signaling.cancel()
+        connection.incoming.continuation.finish()
+        preparing.finishPending()
+        checking.finishPending()
+    }
+    var preparations = preparing.started.stream.makeAsyncIterator()
+    var probes = checking.started.stream.makeAsyncIterator()
+    connection.incoming.continuation.yield(SignalingMessage(.sessionStarted(sessionID: "regranted", iceServers: [])))
+    let preparation = try #require(await preparations.next())
+    access.screenRecordingGranted = false
+    try await waitForPermissions(HostPermissions(screenRecording: .missing, accessibility: true), on: host)
+    capture.check = checking.start
+    access.onRequest = { [weak access] _ in
+        access?.screenRecordingGranted = true
+        regranted = true
+    }
+    host.requestPermission(.screenRecording)
+    let newProbe = try #require(await probes.next())
+    #expect(host.permissions.screenRecording == .checking)
+    // Let the transient error outlast a probe already racing with session preparation.
+    var failNextProbe = true
+    capture.check = {
+        if failNextProbe {
+            failNextProbe = false
+            throw ProbeFailure.transient
+        }
+        currentGrantVerified = true
+    }
+    checking.finish(newProbe, error: ProbeFailure.transient)
+    preparing.finish(preparation)
+
+    try await waitFor { connection.sent.count >= 2 }
+    try #require(connection.sent.dropFirst().first == offer)
+    #expect(verifiedAtOffer)
+    #expect(host.permissions.screenRecording == .available)
+    #expect(capture.sink === peer.video)
+
+    let answer = SignalingMessage(.answer(sessionID: "regranted", sdp: "remote-answer"))
+    connection.incoming.continuation.yield(answer)
+    try await waitFor { peer.steps.contains("remote-answer") }
+    #expect(peer.steps == ["remote-answer"])
+    peer.onInput?(.message(InputMessage(1, .move(.zero))))
+    #expect(await echoIDs(through: 1, from: peer.echoes.stream) == [1])
+
+    connection.incoming.continuation.finish()
+    try await signaling.value
+    #expect(connection.sent.map(\.payload) == [
+        .registerHost(name: "Mac mini", installationID: "host"),
+        offer.payload,
+    ])
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func signalingDeliversSessionEndWhilePermissionCheckIsPending() async throws {
+    let checks = SuspendedAdapterCalls()
+    let access = PermissionAccess(screenRecording: false, accessibility: true)
+    let capture = Capture()
+    capture.check = checks.start
+    let connection = HostSignalingConnection()
+    let host = HostSessionEngine(capture: capture, access: access, makePeer: { _, _ in OfferPeer() },
+                                 send: connection.send)
+    let signaling = Task {
+        try await host.runSignaling(on: connection, name: "Mac mini", installationID: "host")
+    }
+    defer {
+        signaling.cancel()
+        connection.incoming.continuation.finish()
+        checks.finishPending()
+    }
+    var starts = checks.started.stream.makeAsyncIterator()
+    access.screenRecordingGranted = true
+    connection.incoming.continuation.yield(SignalingMessage(.sessionStarted(sessionID: "first", iceServers: [])))
+    _ = try #require(await starts.next())
+    connection.incoming.continuation.yield(SignalingMessage(.sessionEnded(sessionID: "first", reason: .controllerDisconnected)))
+
+    try await waitFor { connection.delivered.count >= 2 }
+    try #require(connection.delivered.count == 2)
+    access.accessibilityGranted = false
+    connection.incoming.continuation.yield(SignalingMessage(.sessionStarted(sessionID: "second", iceServers: [])))
+    try await waitFor { connection.sent.count >= 2 }
+    #expect(connection.sent.map(\.payload) == [
+        .registerHost(name: "Mac mini", installationID: "host"),
+        .sessionEnded(sessionID: "second", reason: .hostAccessibilityMissing),
+    ])
+    #expect(capture.startCount == 0)
+    connection.incoming.continuation.finish()
+    try await signaling.value
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func signalingAcceptsNextRequestWhileRejectionSendCompletes() async throws {
+    let sending = SuspendedAdapterCalls()
+    let connection = HostSignalingConnection()
+    connection.beforeReturningFromSend = { message in
+        if case .sessionEnded(sessionID: "first", reason: _) = message.payload { try await sending.start() }
+    }
+    let access = PermissionAccess(screenRecording: false, accessibility: true)
+    let host = HostSessionEngine(capture: Capture(), access: access, makePeer: { _, _ in OfferPeer() },
+                                 send: connection.send)
+    let signaling = Task {
+        try await host.runSignaling(on: connection, name: "Mac mini", installationID: "host")
+    }
+    defer {
+        signaling.cancel()
+        connection.incoming.continuation.finish()
+        sending.finishPending()
+    }
+    var sends = sending.started.stream.makeAsyncIterator()
+    connection.incoming.continuation.yield(SignalingMessage(.sessionStarted(sessionID: "first", iceServers: [])))
+    let first = try #require(await sends.next())
+    connection.incoming.continuation.yield(SignalingMessage(.sessionStarted(sessionID: "second", iceServers: [])))
+    try await waitFor { connection.sent.count >= 3 }
+    #expect(connection.sent.map(\.payload) == [
+        .registerHost(name: "Mac mini", installationID: "host"),
+        .sessionEnded(sessionID: "first", reason: .hostScreenRecordingMissing),
+        .sessionEnded(sessionID: "second", reason: .hostScreenRecordingMissing),
+    ])
+    sending.finish(first)
+    connection.incoming.continuation.finish()
+    try await signaling.value
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func signalingDoesNotSendBufferedICEAfterSessionEndsDuringOfferSend() async throws {
+    let sending = SuspendedAdapterCalls()
+    let connection = HostSignalingConnection()
+    connection.beforeReturningFromSend = { message in
+        if case .offer(sessionID: "first", sdp: _) = message.payload { try await sending.start() }
+    }
+    let candidate = ICECandidate(candidate: "local", sdpMid: "0", sdpMLineIndex: 0)
+    let makePeer = {
+        OfferPeer(localCandidates: AsyncStream { output in
+            output.yield(candidate)
+            output.finish()
+        })
+    }
+    let firstPeer = makePeer()
+    let secondPeer = makePeer()
+    var peers = [firstPeer, secondPeer].makeIterator()
+    let host = HostSessionEngine(capture: Capture(), access: grantedHostPermissions(), makePeer: { _, _ in
+        let peer = peers.next()
+        return try #require(peer)
+    }, send: connection.send)
+    let signaling = Task {
+        try await host.runSignaling(on: connection, name: "Mac mini", installationID: "host")
+    }
+    defer {
+        signaling.cancel()
+        connection.incoming.continuation.finish()
+        sending.finishPending()
+    }
+    var sends = sending.started.stream.makeAsyncIterator()
+    connection.incoming.continuation.yield(SignalingMessage(.sessionStarted(sessionID: "first", iceServers: [])))
+    let offerWrite = try #require(await sends.next())
+    connection.incoming.continuation.yield(SignalingMessage(.sessionEnded(sessionID: "first", reason: .controllerDisconnected)))
+
+    try await waitFor { firstPeer.closed }
+    try #require(firstPeer.closed)
+    sending.finish(offerWrite)
+    connection.incoming.continuation.yield(SignalingMessage(.sessionStarted(sessionID: "second", iceServers: [])))
+
+    let nextCandidate = SignalingMessage(.iceCandidate(sessionID: "second", candidate: candidate))
+    try await waitFor { connection.sent.contains(nextCandidate) }
+    #expect(connection.sent.map(\.payload) == [
+        .registerHost(name: "Mac mini", installationID: "host"),
+        .offer(sessionID: "first", sdp: "local-offer"),
+        .offer(sessionID: "second", sdp: "local-offer"),
+        nextCandidate.payload,
+    ])
+    connection.incoming.continuation.finish()
+    try await signaling.value
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func signalingStopsSendingICEWhileCaptureIsClosing() async throws {
+    let stopping = SuspendedAdapterCalls()
+    var pauseFirstStop = true
+    let capture = Capture {
+        guard pauseFirstStop else { return }
+        pauseFirstStop = false
+        try? await stopping.start()
+    }
+    let candidates = AsyncStream.makeStream(of: ICECandidate.self)
+    let peer = OfferPeer(localCandidates: candidates.stream)
+    let first = ICECandidate(candidate: "first", sdpMid: "0", sdpMLineIndex: 0)
+    let late = ICECandidate(candidate: "late", sdpMid: "0", sdpMLineIndex: 0)
+    let next = ICECandidate(candidate: "next", sdpMid: "0", sdpMLineIndex: 0)
+    let nextPeer = OfferPeer(localCandidates: AsyncStream { output in
+        output.yield(next)
+        output.finish()
+    })
+    var peers = [peer, nextPeer].makeIterator()
+    let firstICE = SignalingMessage(.iceCandidate(sessionID: "closing", candidate: first))
+    let lateICE = SignalingMessage(.iceCandidate(sessionID: "closing", candidate: late))
+    let nextICE = SignalingMessage(.iceCandidate(sessionID: "next", candidate: next))
+    let connection = HostSignalingConnection()
+    let host = HostSessionEngine(capture: capture, access: grantedHostPermissions(), makePeer: { _, _ in
+        let peer = peers.next()
+        return try #require(peer)
+    }, send: connection.send)
+    let signaling = Task {
+        try await host.runSignaling(on: connection, name: "Mac mini", installationID: "host")
+    }
+    defer {
+        signaling.cancel()
+        connection.incoming.continuation.finish()
+        candidates.continuation.finish()
+        stopping.finishPending()
+    }
+    var stops = stopping.started.stream.makeAsyncIterator()
+    candidates.continuation.yield(first)
+    connection.incoming.continuation.yield(SignalingMessage(.sessionStarted(sessionID: "closing", iceServers: [])))
+    try await waitFor { connection.sent.contains(firstICE) }
+    try #require(connection.sent.contains(firstICE))
+    connection.incoming.continuation.yield(SignalingMessage(.sessionEnded(sessionID: "closing", reason: .controllerDisconnected)))
+
+    let stop = try #require(await stops.next())
+    candidates.continuation.yield(late)
+    // Give a late candidate time to reach signaling while capture cleanup is still held open.
+    try await waitFor { connection.sent.contains(lateICE) }
+    stopping.finish(stop)
+
+    try await waitFor { peer.closed }
+    try #require(peer.closed)
+    candidates.continuation.yield(late)
+    candidates.continuation.finish()
+    connection.incoming.continuation.yield(SignalingMessage(.sessionStarted(sessionID: "next", iceServers: [])))
+    try await waitFor { connection.sent.contains(nextICE) }
+    connection.incoming.continuation.finish()
+    try await signaling.value
+    #expect(connection.sent.map(\.payload) == [
+        .registerHost(name: "Mac mini", installationID: "host"),
+        .offer(sessionID: "closing", sdp: "local-offer"),
+        firstICE.payload,
+        .offer(sessionID: "next", sdp: "local-offer"),
+        nextICE.payload,
+    ])
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func signalingSkipsPermissionRejectionWhenTheSessionEndsDuringCleanup() async throws {
+    let stopping = SuspendedAdapterCalls()
+    let receivingEnd = AsyncStream.makeStream(of: Void.self)
+    let capture = Capture { try? await stopping.start() }
+    capture.startError = DisplayCaptureError.screenRecordingDenied
+    let connection = HostSignalingConnection()
+    connection.beforeReceiving = { message in
+        if case .sessionEnded(sessionID: "first", reason: _) = message.payload { receivingEnd.continuation.yield() }
+    }
+    let host = HostSessionEngine(capture: capture, access: grantedHostPermissions(), makePeer: { _, _ in OfferPeer() },
+                                 send: connection.send)
+    let signaling = Task {
+        try await host.runSignaling(on: connection, name: "Mac mini", installationID: "host")
+    }
+    defer {
+        signaling.cancel()
+        connection.incoming.continuation.finish()
+        stopping.finishPending()
+    }
+    var stops = stopping.started.stream.makeAsyncIterator()
+    var end = receivingEnd.stream.makeAsyncIterator()
+    connection.incoming.continuation.yield(SignalingMessage(.sessionStarted(sessionID: "first", iceServers: [])))
+    let stop = try #require(await stops.next())
+    connection.incoming.continuation.yield(SignalingMessage(.sessionEnded(sessionID: "first", reason: .controllerDisconnected)))
+    _ = try #require(await end.next())
+    stopping.finish(stop)
+    connection.incoming.continuation.yield(SignalingMessage(.sessionStarted(sessionID: "next", iceServers: [])))
+
+    let rejection = SignalingMessage(.sessionEnded(sessionID: "next", reason: .hostScreenRecordingMissing))
+    try await waitFor { connection.sent.contains(rejection) }
+    #expect(connection.sent.map(\.payload) == [
+        .registerHost(name: "Mac mini", installationID: "host"),
+        rejection.payload,
+    ])
+    connection.incoming.continuation.finish()
+    try await signaling.value
+}
+
+@MainActor private final class HostSignalingConnection: SignalingConnection {
+    let incoming = AsyncStream.makeStream(of: SignalingMessage.self)
+    private(set) var delivered: [SignalingMessage] = []
+    private(set) var sent: [SignalingMessage] = []
+    var beforeReturningFromSend: @MainActor (SignalingMessage) async throws -> Void = { _ in }
+    var beforeReceiving: @MainActor (SignalingMessage) -> Void = { _ in }
+
+    func send(_ message: SignalingMessage) async throws {
+        sent.append(message)
+        try await beforeReturningFromSend(message)
+    }
+
+    func close(with code: NWProtocolWebSocket.CloseCode.Defined) async {
+        incoming.continuation.finish()
+    }
+
+    func run(
+        registering register: @MainActor () async throws -> Void,
+        receiving receive: @MainActor (SignalingMessage) async throws -> Void
+    ) async throws {
+        try await register()
+        for await message in incoming.stream {
+            beforeReceiving(message)
+            try await receive(message)
+            delivered.append(message)
+        }
+    }
+}
+
+@MainActor private func waitForPermissions(_ expected: HostPermissions, on host: HostSessionEngine) async throws {
+    try await waitFor { host.permissions == expected }
+    try #require(host.permissions == expected)
+}
+
+@MainActor private func waitFor(_ condition: () -> Bool) async throws {
+    let deadline = ContinuousClock.now + .seconds(5)
+    while !condition() && ContinuousClock.now < deadline {
+        try await Task.sleep(for: .milliseconds(25))
+    }
+}
+
+@MainActor private final class SuspendedAdapterCalls {
+    let started = AsyncStream.makeStream(of: Int.self)
+    private var nextID = 0
+    private var pending: [Int: CheckedContinuation<Void, any Error>] = [:]
+
+    func start() async throws {
+        try await withCheckedThrowingContinuation { continuation in
+            let id = nextID
+            nextID += 1
+            pending[id] = continuation
+            started.continuation.yield(id)
+        }
+    }
+
+    func finish(_ id: Int, error: (any Error)? = nil) {
+        let continuation = pending.removeValue(forKey: id)
+        if let error {
+            continuation?.resume(throwing: error)
+        } else {
+            continuation?.resume()
+        }
+    }
+
+    func finishPending() {
+        for id in Array(pending.keys) { finish(id, error: CancellationError()) }
     }
 }
 
@@ -374,7 +1216,7 @@ private final class VideoSink: SharedDisplayVideoSink {
     let offered = AsyncStream.makeStream(of: Void.self)
     let notifying = AsyncStream.makeStream(of: Void.self)
     defer { gate.continuation.finish() }
-    let host = HostSessionEngine(capture: capture, makePeer: { _, _ in peer }) { message in
+    let host = HostSessionEngine(capture: capture, access: grantedHostPermissions(), makePeer: { _, _ in peer }) { message in
         if message.kind == .offer { offered.continuation.yield() }
         if case .sessionEnded(_, let reason) = message.payload {
             #expect(reason == .peerEnded)
@@ -403,7 +1245,7 @@ private final class VideoSink: SharedDisplayVideoSink {
     let socket = RetrySocket()
     let signaling = HostSignaling()
     var delays = [Duration]()
-    let engine = HostSessionEngine(capture: Capture(), makePeer: { _, _ in OfferPeer() }, send: signaling.send)
+    let engine = HostSessionEngine(capture: Capture(), access: grantedHostPermissions(), makePeer: { _, _ in OfferPeer() }, send: signaling.send)
     await signaling.run(engine: engine, registration: HostSignaling.registration(name: "mini", installationID: "h"),
                         makeConnection: { socket }, sleep: { delay in
         delays.append(delay)
@@ -423,7 +1265,7 @@ private final class VideoSink: SharedDisplayVideoSink {
     capture.beforeStop = {
         for await _ in release.stream { break }
     }
-    let host = HostSessionEngine(capture: capture, makePeer: { _, _ in OfferPeer() }) {
+    let host = HostSessionEngine(capture: capture, access: grantedHostPermissions(), makePeer: { _, _ in OfferPeer() }) {
         messages.continuation.yield($0)
     }
     try await host.receive(SignalingMessage(.sessionStarted(sessionID: "s", iceServers: [])))
@@ -444,7 +1286,7 @@ private final class VideoSink: SharedDisplayVideoSink {
 
 @Test @MainActor func failedHostPeerCreationClearsIdentityAndNotifiesController() async throws {
     var sent: [SignalingMessage] = []
-    let host = HostSessionEngine(capture: Capture(), makePeer: { _, _ in throw CancellationError() }) { sent.append($0) }
+    let host = HostSessionEngine(capture: Capture(), access: grantedHostPermissions(), makePeer: { _, _ in throw CancellationError() }) { sent.append($0) }
     try await host.receive(SignalingMessage(.sessionStarted(sessionID: "s", iceServers: [], controllerName: "工作电脑")))
     #expect(host.state == .disconnected(.networkInterrupted))
     #expect(host.controllerName == nil)
@@ -460,7 +1302,7 @@ private final class VideoSink: SharedDisplayVideoSink {
     first.beforeStop = {
         for await _ in release.stream { break }
     }
-    let host = HostSessionEngine(makeCapture: { captures.removeFirst() }, makePeer: { _, _ in OfferPeer() }) {
+    let host = HostSessionEngine(makeCapture: { captures.removeFirst() }, permissionProbe: Capture(), access: grantedHostPermissions(), makePeer: { _, _ in OfferPeer() }) {
         messages.continuation.yield($0)
     }
     try await host.receive(SignalingMessage(.sessionStarted(sessionID: "first", iceServers: [])))
@@ -507,7 +1349,7 @@ private enum StalledShutdownStep: CaseIterable {
     let capture = Capture()
     let peer = OfferPeer()
     var posted: [PostedMouseEvent.Kind] = []
-    let host = HostSessionEngine(capture: capture, inject: {
+    let host = HostSessionEngine(capture: capture, access: grantedHostPermissions(), inject: {
         posted.append($0.kind)
         return true
     }, makePeer: { _, _ in peer }, send: signaling.send)
@@ -597,7 +1439,7 @@ private enum StalledShutdownStep: CaseIterable {
 @Test @MainActor func hostEndsFailedPeerAndPreservesRemoteReason() async throws {
     let peer = OfferPeer()
     var sent: [SignalingMessage] = []
-    let host = HostSessionEngine(capture: Capture(), makePeer: { _, _ in peer }, send: { sent.append($0) })
+    let host = HostSessionEngine(capture: Capture(), access: grantedHostPermissions(), makePeer: { _, _ in peer }, send: { sent.append($0) })
     for reason in [DisconnectReason.networkInterrupted, .controllerDisconnected] {
         try await host.receive(SignalingMessage(.sessionStarted(sessionID: "s", iceServers: [])))
         await peer.onPathChange?(.direct)
@@ -615,7 +1457,7 @@ private enum StalledShutdownStep: CaseIterable {
 @Test @MainActor func duplicateWebRTCFailuresEndHostSessionOnce() async throws {
     let peer = OfferPeer()
     var sent: [SignalingMessage] = []
-    let host = HostSessionEngine(capture: Capture(), makePeer: { _, _ in peer }, send: { sent.append($0) })
+    let host = HostSessionEngine(capture: Capture(), access: grantedHostPermissions(), makePeer: { _, _ in peer }, send: { sent.append($0) })
     try await host.receive(SignalingMessage(.sessionStarted(sessionID: "s", iceServers: [], controllerName: "工作电脑")))
     let reportPath = try #require(peer.onPathChange)
     await reportPath(.direct)
@@ -636,8 +1478,10 @@ private enum StalledShutdownStep: CaseIterable {
 @Test(.timeLimit(.minutes(1))) @MainActor func endingSessionWhileCaptureStartsDiscardsLateOffer() async throws {
     let capture = SuspendedCapture()
     var sent: [SignalingMessage] = []
-    let host = HostSessionEngine(capture: capture, makePeer: { _, _ in OfferPeer() }, send: { sent.append($0) })
-    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "s", iceServers: [])))
+    let host = HostSessionEngine(capture: capture, access: grantedHostPermissions(), makePeer: { _, _ in OfferPeer() }, send: { sent.append($0) })
+    let request = Task {
+        try await host.receive(SignalingMessage(.sessionStarted(sessionID: "s", iceServers: [])))
+    }
     var starts = capture.starting.stream.makeAsyncIterator()
     _ = await starts.next()
     try await host.receive(SignalingMessage(.sessionEnded(sessionID: "s", reason: .controllerDisconnected)))
@@ -645,6 +1489,7 @@ private enum StalledShutdownStep: CaseIterable {
     capture.resume?.resume()
     var stops = capture.stoppedAfterStart.stream.makeAsyncIterator()
     _ = await stops.next()
+    try await request.value
     #expect(sent.isEmpty)
 }
 
@@ -660,7 +1505,7 @@ private enum StalledShutdownStep: CaseIterable {
         for await _ in release.stream { break }
         answerReturned = !Task.isCancelled
     }
-    let host = HostSessionEngine(capture: capture, makePeer: { _, _ in peer }, send: { _ in })
+    let host = HostSessionEngine(capture: capture, access: grantedHostPermissions(), makePeer: { _, _ in peer }, send: { _ in })
     try await host.receive(SignalingMessage(.sessionStarted(sessionID: "s", iceServers: [])))
     let pump = Task {
         try await host.receive(SignalingMessage(.answer(sessionID: "s", sdp: "remote-answer")))
@@ -681,6 +1526,7 @@ private enum StalledShutdownStep: CaseIterable {
 }
 
 @MainActor private final class SuspendedCapture: DisplayCapture {
+    func checkScreenRecording() async throws {}
     let displayBounds: CGRect? = nil
     let starting = AsyncStream.makeStream(of: Void.self)
     let stoppedAfterStart = AsyncStream.makeStream(of: Void.self)
@@ -709,7 +1555,7 @@ private enum StalledShutdownStep: CaseIterable {
 @Test @MainActor func hostSendsEachImageOncePerSession() async throws {
     let peer = OfferPeer()
     let source = FakeCursorSource()
-    let host = HostSessionEngine(capture: Capture(), cursorSource: source, makePeer: { _, _ in peer }, send: { _ in })
+    let host = HostSessionEngine(capture: Capture(), access: grantedHostPermissions(), cursorSource: source, makePeer: { _, _ in peer }, send: { _ in })
     let bitmap = Data([1, 2, 3])
     let arrow = CursorShape(hash: "arrow", hotSpotX: 4, hotSpotY: 9, image: bitmap)
     let text = CursorShape(hash: "text", hotSpotX: 3, hotSpotY: 1, image: Data([8]))
@@ -745,4 +1591,82 @@ private enum StalledShutdownStep: CaseIterable {
     #expect(decoded.size == NSSize(width: 32, height: 32))
     #expect(decoded.representations.first?.pixelsWide == 64)
     #expect(shape.hotSpotX == 24 && shape.hotSpotY == 24)
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func hostPermissionRejectionLeavesSignalingOnlineForTheNextSession() async throws {
+    let socket = HostSignalingConnection()
+    let signaling = HostSignaling()
+    let access = PermissionAccess(screenRecording: true, accessibility: false)
+    let host = HostSessionEngine(capture: Capture(), access: access,
+                                 makePeer: { _, _ in OfferPeer() }, send: signaling.send)
+    var connectionCount = 0
+    let run = Task {
+        await signaling.run(engine: host, registration: HostSignaling.registration(name: "mini", installationID: "h"),
+                            makeConnection: {
+            connectionCount += 1
+            return connectionCount == 1 ? socket : nil
+        }, sleep: { _ in Issue.record("Permission rejection must not restart host signaling") })
+    }
+    defer {
+        socket.incoming.continuation.finish()
+        run.cancel()
+    }
+    socket.incoming.continuation.yield(SignalingMessage(.sessionStarted(
+        sessionID: "rejected", iceServers: [], controllerName: "工作电脑"
+    )))
+    let rejection = SignalingMessage(.sessionEnded(sessionID: "rejected", reason: .hostAccessibilityMissing))
+    try await waitFor { socket.sent.contains(rejection) }
+    try #require(socket.sent.contains(rejection))
+    #expect(host.state == .disconnected(.hostAccessibilityMissing))
+    #expect(host.state.label == "已断开（主机缺少辅助功能权限）")
+    #expect(host.controllerName == nil)
+
+    access.accessibilityGranted = true
+    socket.incoming.continuation.yield(SignalingMessage(.sessionStarted(
+        sessionID: "next", iceServers: [], controllerName: "工作电脑"
+    )))
+    let offer = SignalingMessage(.offer(sessionID: "next", sdp: "local-offer"))
+    try await waitFor { socket.sent.contains(offer) }
+    #expect(socket.sent == [HostSignaling.registration(name: "mini", installationID: "h"), rejection, offer])
+    #expect(connectionCount == 1)
+    #expect(host.state == .connecting)
+    #expect(host.controllerName == "工作电脑")
+    run.cancel()
+    socket.incoming.continuation.finish()
+    await run.value
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func hostRejectsSessionWhenAccessibilityIsRevokedDuringCaptureCleanup() async throws {
+    let stopping = SuspendedAdapterCalls()
+    let capture = Capture { try? await stopping.start() }
+    let access = grantedHostPermissions()
+    var sent: [SignalingMessage] = []
+    let host = HostSessionEngine(capture: capture, access: access, makePeer: { _, _ in OfferPeer() },
+                                 send: { sent.append($0) })
+    defer { stopping.finishPending() }
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "first", iceServers: [])))
+    try await host.receive(SignalingMessage(.sessionEnded(sessionID: "first", reason: .controllerDisconnected)))
+    var stops = stopping.started.stream.makeAsyncIterator()
+    let stop = try #require(await stops.next())
+    capture.beforeStop = nil
+    let startsBeforeRevocation = capture.startCount
+
+    var checkedDuringCleanup = false
+    access.onAccessibilityCheck = { checkedDuringCleanup = true }
+    let next = Task {
+        try await host.receive(SignalingMessage(.sessionStarted(sessionID: "next", iceServers: [])))
+    }
+    defer { next.cancel() }
+    // Let an early permission check sample the old grant. A check may also wait for cleanup.
+    try await waitFor { checkedDuringCleanup }
+    access.accessibilityGranted = false
+    stopping.finish(stop)
+    try await next.value
+
+    #expect(capture.startCount == startsBeforeRevocation, "The denied session must not start capture")
+    #expect(host.state == .disconnected(.hostAccessibilityMissing))
+    #expect(sent.map(\.payload) == [
+        .offer(sessionID: "first", sdp: "local-offer"),
+        .sessionEnded(sessionID: "next", reason: .hostAccessibilityMissing),
+    ])
 }
