@@ -1,4 +1,4 @@
-import CoreGraphics
+import AppKit
 import Observation
 import OSLog
 import RemoteCore
@@ -11,11 +11,19 @@ public enum ControllerMouseEvent {
 
 @MainActor @Observable public final class ControllerSessionEngine {
     public private(set) var hosts: [Device] = []
+    private var pointerOverVideo = false
+    private var currentCursor: NSCursor?
+    @ObservationIgnored private var cursorImages = CursorImages()
+
+    public var videoCursor: NSCursor? { pointerOverVideo ? currentCursor : nil }
+
+    public func setPointerOverVideo(_ inside: Bool) { pointerOverVideo = inside }
+
     private let logger = Logger(subsystem: "com.dkeepersun.macdesktop.controller", category: "Signaling")
     public private(set) var state = SessionState.idle
     public var name: String
     private let installationID: String
-    private let makePeer: MakeSessionPeer
+    private let makePeer: MakeControllerPeer
     private let makeConnection: (String) -> (any SignalingConnection)?
     private var address: String?
     private var connectionTask: Task<Void, Never>?
@@ -116,7 +124,7 @@ public enum ControllerMouseEvent {
     }
 
     public init(
-        name: String, installationID: String, makePeer: @escaping MakeSessionPeer,
+        name: String, installationID: String, makePeer: @escaping MakeControllerPeer,
         makeConnection: @escaping (String) -> (any SignalingConnection)? = SignalingSocket.init(serverAddress:)
     ) {
         self.name = name
@@ -196,6 +204,10 @@ public enum ControllerMouseEvent {
                     guard let self, let current, self.session === current else { return }
                     if case .closed = event { clearInput() }
                 }
+                peer.onCursor = { [weak self, weak current] shape in
+                    guard let self, let current, self.session === current else { return }
+                    if let cursor = cursorImages.cursor(for: shape) { currentCursor = cursor }
+                }
                 peer.onPathChange = { [weak self, weak current] path in
                     guard let self, let current, self.session === current else { return }
                     switch path {
@@ -238,10 +250,24 @@ public enum ControllerMouseEvent {
     }
 
     private func clearSession() {
+        currentCursor = nil
+        cursorImages = CursorImages()
         clearInput()
         session?.peer.onInput = nil
         session?.close()
         session = nil
         selectedHostID = nil
+    }
+}
+
+@MainActor private struct CursorImages {
+    private var images: [String: NSImage] = [:]
+
+    mutating func cursor(for shape: CursorShape) -> NSCursor? {
+        if images[shape.hash] == nil, let bytes = shape.image {
+            images[shape.hash] = NSImage(data: bytes)
+        }
+        guard let image = images[shape.hash] else { return nil }
+        return NSCursor(image: image, hotSpot: NSPoint(x: shape.hotSpotX, y: shape.hotSpotY))
     }
 }

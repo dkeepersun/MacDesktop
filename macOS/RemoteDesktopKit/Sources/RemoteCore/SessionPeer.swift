@@ -1,10 +1,29 @@
 import CoreVideo
+import Foundation
 
 package let inputChannelLabel = "input"
 
 public enum InputChannelEvent: Sendable {
     case message(InputMessage)
     case closed
+}
+
+package enum InputChannelMessage {
+    case input(InputMessage)
+    case cursor(CursorShape)
+}
+
+package struct InputChannelReceiver {
+    private var cursorReceiver = CursorShapeReceiver()
+
+    package init() {}
+
+    package mutating func receive(_ data: Data) -> InputChannelMessage? {
+        if let message = try? JSONDecoder().decode(InputMessage.self, from: data) {
+            return .input(message)
+        }
+        return cursorReceiver.receive(data).map(InputChannelMessage.cursor)
+    }
 }
 
 public enum VideoCodec: Sendable {
@@ -26,16 +45,25 @@ public protocol SharedDisplayVideoSink: AnyObject, Sendable {
     var onInput: ((InputChannelEvent) -> Void)? { get set }
     var canSendMouseMove: Bool { get }
     func sendInput(_ message: InputMessage) -> Bool
-    func addSharedDisplayTrack() throws -> any SharedDisplayVideoSink
-    func createDataChannel(label: String) throws
-    func makeOffer() async throws -> String
     func setRemoteDescription(_ sdp: String, type: SessionDescriptionType) async throws
     func makeAnswer() async throws -> String
     func addRemoteCandidate(_ candidate: ICECandidate) async throws
     func close()
 }
 
-public typealias MakeSessionPeer = @MainActor ([ICEServer], VideoCodec) throws -> any SessionPeer
+@MainActor public protocol HostSessionPeer: SessionPeer {
+    func addSharedDisplayTrack() throws -> any SharedDisplayVideoSink
+    func createDataChannel(label: String) throws
+    func makeOffer() async throws -> String
+    func sendCursor(_ shape: CursorShape) async -> Bool
+}
+
+@MainActor public protocol ControllerSessionPeer: SessionPeer {
+    var onCursor: ((CursorShape) -> Void)? { get set }
+}
+
+public typealias MakeHostPeer = @MainActor ([ICEServer], VideoCodec) throws -> any HostSessionPeer
+public typealias MakeControllerPeer = @MainActor ([ICEServer], VideoCodec) throws -> any ControllerSessionPeer
 public typealias SendSignalingMessage = @MainActor (SignalingMessage) async throws -> Void
 
 @MainActor package final class SignalingSession {

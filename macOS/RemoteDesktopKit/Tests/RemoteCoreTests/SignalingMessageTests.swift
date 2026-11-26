@@ -49,3 +49,19 @@ func rejectsMalformedInput(json: String) {
         try JSONDecoder().decode(InputMessage.self, from: Data(json.utf8))
     }
 }
+
+@Test func cursorFixturesRoundTrip() throws {
+    let directory = fixtureRoot.appending(path: "input")
+    for name in ["cursor-image", "cursor-reference", "cursor-part"] {
+        let input = try Data(contentsOf: directory.appending(path: name + ".json"))
+        let output: Data
+        if name == "cursor-part" {
+            output = try JSONEncoder().encode(JSONDecoder().decode(CursorShapePart.self, from: input))
+        } else {
+            let message = try JSONDecoder().decode(CursorShape.self, from: input)
+            #expect((message.image != nil) == (name == "cursor-image"))
+            output = try JSONEncoder().encode(message)
+        }
+        #expect(try canonicalJSON(input) == canonicalJSON(output))
+    }
+}

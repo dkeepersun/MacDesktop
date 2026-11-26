@@ -22,8 +22,10 @@ struct HostApp: App {
 
 @MainActor private final class HostStartup: NSObject, NSApplicationDelegate {
     let signaling = HostSignaling()
-    lazy var engine = HostSessionEngine(makeCapture: { ScreenCaptureKitDisplay() },
-                                        makePeer: WebRTCSessionFactory().makePeer, send: signaling.send)
+    lazy var engine = HostSessionEngine(
+        makeCapture: { ScreenCaptureKitDisplay() }, cursorSource: SystemCursorSource(),
+        makePeer: WebRTCSessionFactory().makePeer, send: signaling.send
+    )
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let configuration = UserDefaults.standard

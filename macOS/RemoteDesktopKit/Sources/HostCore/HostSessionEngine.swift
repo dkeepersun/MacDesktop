@@ -14,7 +14,8 @@ import RemoteCore
     public private(set) var controllerName: String?
     private let logger = Logger(subsystem: "com.dkeepersun.macdesktop.host", category: "Input")
     private let makeCapture: () -> any DisplayCapture
-    private let makePeer: MakeSessionPeer
+    private let cursorSource: (any CursorSource)?
+    private let makePeer: MakeHostPeer
     private let send: SendSignalingMessage
     private let inject: @MainActor (PostedMouseEvent) -> Bool
     private var capture: (any DisplayCapture)?
@@ -34,9 +35,11 @@ import RemoteCore
     public init(
         makeCapture: @escaping () -> any DisplayCapture,
         inject: @escaping @MainActor (PostedMouseEvent) -> Bool = QuartzMouseInjector().post,
-        makePeer: @escaping MakeSessionPeer, send: @escaping SendSignalingMessage
+        cursorSource: (any CursorSource)? = nil,
+        makePeer: @escaping MakeHostPeer, send: @escaping SendSignalingMessage
     ) {
         self.makeCapture = makeCapture
+        self.cursorSource = cursorSource
         self.makePeer = makePeer
         self.send = send
         self.inject = inject
@@ -45,9 +48,10 @@ import RemoteCore
     public convenience init(
         capture: any DisplayCapture,
         inject: @escaping @MainActor (PostedMouseEvent) -> Bool = QuartzMouseInjector().post,
-        makePeer: @escaping MakeSessionPeer, send: @escaping SendSignalingMessage
+        cursorSource: (any CursorSource)? = nil,
+        makePeer: @escaping MakeHostPeer, send: @escaping SendSignalingMessage
     ) {
-        self.init(makeCapture: { capture }, inject: inject, makePeer: makePeer, send: send)
+        self.init(makeCapture: { capture }, inject: inject, cursorSource: cursorSource, makePeer: makePeer, send: send)
     }
 
     public func receive(_ message: SignalingMessage) async throws {
@@ -71,6 +75,18 @@ import RemoteCore
                 }
                 let sink = try peer.addSharedDisplayTrack()
                 try peer.createDataChannel(label: inputChannelLabel)
+                var sentHashes = Set<String>()
+                var lastSent: CursorShape?
+                cursorSource?.start { [weak self, weak current, weak peer] sample in
+                    guard let current, self?.session === current else { return }
+                    let reference = CursorShape(hash: sample.hash, hotSpotX: sample.hotSpotX, hotSpotY: sample.hotSpotY)
+                    guard reference != lastSent else { return }
+                    let shape = sentHashes.contains(sample.hash) ? reference : sample
+                    if await peer?.sendCursor(shape) == true {
+                        sentHashes.insert(sample.hash)
+                        lastSent = reference
+                    }
+                }
                 let previousInput = inputTask
                 if previousInput == nil { startInput(for: current) }
                 offerTask = Task {
@@ -127,6 +143,7 @@ import RemoteCore
     private func finish(_ reason: DisconnectReason, notify: Bool) -> Task<Void, Never>? {
         guard let current = session else { return nil }
         let id = current.id
+        cursorSource?.stop()
         stopReceivingInput(on: current)
         let previousInput = inputTask
         let previousCapture = capture

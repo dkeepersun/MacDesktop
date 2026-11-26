@@ -57,8 +57,12 @@ struct ControllerApp: App {
                 .padding(8)
                 WebRTCVideoView(video: video)
                     .overlay {
-                        SessionMouseView(controller: controller, hasPicture: video.frameAspectRatio != nil)
-                            .aspectRatio(video.aspectRatio, contentMode: .fit)
+                        if video.frameAspectRatio != nil {
+                            SessionMouseView(controller: controller, cursor: controller.videoCursor)
+                                .aspectRatio(video.aspectRatio, contentMode: .fit)
+                                .onHover(perform: controller.setPointerOverVideo)
+                                .onDisappear { controller.setPointerOverVideo(false) }
+                        }
                     }
             }
             .frame(minWidth: 320, minHeight: 180)
@@ -80,17 +84,21 @@ struct ControllerApp: App {
 
 private struct SessionMouseView: NSViewRepresentable {
     let controller: ControllerSessionEngine
-    let hasPicture: Bool
+    let cursor: NSCursor?
 
     func makeNSView(context: Context) -> MouseSurface { MouseSurface(controller: controller) }
-    func updateNSView(_ view: MouseSurface, context: Context) { view.hasPicture = hasPicture }
+    func updateNSView(_ view: MouseSurface, context: Context) {
+        guard view.cursor !== cursor else { return }
+        view.cursor = cursor
+        view.window?.invalidateCursorRects(for: view)
+    }
     static func dismantleNSView(_ view: MouseSurface, coordinator: ()) { view.stop() }
 }
 
 private final class MouseSurface: NSView {
     private let controller: ControllerSessionEngine
     private var frameLink: CADisplayLink?
-    var hasPicture = false
+    var cursor: NSCursor?
     override var isFlipped: Bool { true }
 
     init(controller: ControllerSessionEngine) {
@@ -102,7 +110,10 @@ private final class MouseSurface: NSView {
 
     required init?(coder: NSCoder) { nil }
 
-    override func hitTest(_ point: NSPoint) -> NSView? { hasPicture ? super.hitTest(point) : nil }
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        if let cursor { addCursorRect(visibleRect, cursor: cursor) }
+    }
 
     override func viewWillMove(toWindow newWindow: NSWindow?) {
         stop()
@@ -132,7 +143,7 @@ private final class MouseSurface: NSView {
     @objc private func lostFocus(_ notification: Notification) { controller.releaseInput() }
 
     private func forward(_ action: ControllerMouseEvent, _ event: NSEvent) {
-        guard hasPicture, window?.isKeyWindow == true else { return }
+        guard window?.isKeyWindow == true else { return }
         controller.mouse(action, at: convert(event.locationInWindow, from: nil), in: bounds)
     }
 
