@@ -61,7 +61,7 @@ public enum DisplayCaptureError: Error {
     private var pendingMouseReleases: [MouseRelease] = []
     private var inputReleaseRetry: (mode: ReleaseRetryMode, task: Task<Void, Never>)?
     private var lastPoint = CGPoint.zero
-    private var lastPostedMouseEventID: UInt64?
+    private var highestPostedMouseEventID: UInt64?
     private var scrollRemainder = SIMD2<Double>.zero
     @ObservationIgnored private var permissionMonitor: Task<Void, Never>?
     @ObservationIgnored private var screenCheck: Task<Void, Never>?
@@ -431,7 +431,7 @@ public enum DisplayCaptureError: Error {
     private func startInput(for session: SignalingSession) {
         inputOpen = true
         lastInputID = nil
-        lastPostedMouseEventID = nil
+        highestPostedMouseEventID = nil
         scrollRemainder = .zero
         session.peer.onInput = { [weak self, weak session] event in
             guard let self, let session, self.session === session else { return }
@@ -605,8 +605,8 @@ public enum DisplayCaptureError: Error {
         guard inject(PostedMouseEvent(kind: kind, point: location, clickCount: clickCount,
                                       flags: flags ?? modifierFlags())) else { return false }
         // A delayed mouse-up can post after a newer drag.
-        if lastPostedMouseEventID.map({ $0 < eventID }) ?? true {
-            lastPostedMouseEventID = eventID
+        if highestPostedMouseEventID.map({ $0 < eventID }) ?? true {
+            highestPostedMouseEventID = eventID
             lastPoint = location
         }
         return true
@@ -685,8 +685,8 @@ public enum DisplayCaptureError: Error {
 
     private func retryInputRelease(_ mode: ReleaseRetryMode) -> Bool {
         if mode == .allInput { return releaseAll() }
-        guard inputOpen else { return false }
         for release in pendingMouseReleases {
+            guard inputOpen else { return false }
             if releaseMouse(release, capture: capture) {
                 pendingMouseReleases.removeAll { $0.button == release.button }
             }
