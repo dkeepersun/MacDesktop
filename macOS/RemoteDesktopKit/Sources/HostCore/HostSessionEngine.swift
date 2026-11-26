@@ -18,6 +18,13 @@ public enum DisplayCaptureError: Error {
 }
 
 @MainActor @Observable public final class HostSessionEngine {
+    private struct MouseRelease {
+        let button: MouseButton
+        let clickCount: Int
+        let point: CGPoint
+        let flags: CGEventFlags
+    }
+
     public private(set) var state = SessionState.idle
     public private(set) var controllerName: String?
     public private(set) var permissions: HostPermissions
@@ -44,6 +51,7 @@ public enum DisplayCaptureError: Error {
     private var captureCleanup: [ObjectIdentifier: Task<Void, Never>] = [:]
     private var pressed: [(button: MouseButton, clickCount: Int)] = []
     private var pressedKeys: [PhysicalKey] = []
+    private var pendingMouseReleases: [MouseRelease] = []
     private var inputReleaseRetry: Task<Void, Never>?
     private var lastPoint = CGPoint.zero
     @ObservationIgnored private var permissionMonitor: Task<Void, Never>?
@@ -486,6 +494,7 @@ public enum DisplayCaptureError: Error {
     }
 
     private func releaseHeldInput() async -> Bool {
+        pendingMouseReleases.removeAll()
         let released = await retryRelease { releaseAll() }
         updateReleaseRetry(needed: !released)
         return released
@@ -503,7 +512,7 @@ public enum DisplayCaptureError: Error {
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
                 guard let self else { return }
-                if releaseAll() {
+                if retryPendingReleases() {
                     inputReleaseRetry = nil
                     return
                 }
@@ -513,9 +522,9 @@ public enum DisplayCaptureError: Error {
 
     private func apply(_ action: InputMessage.Action, capture: (any DisplayCapture)?) async -> Bool {
         if inputReleaseRetry != nil, action != .releaseAll {
-            // An injection failure must not carry held modifiers into new input.
-            guard releaseAll(), inputOpen else { return false }
-            updateReleaseRetry(needed: false)
+            let released = retryPendingReleases()
+            guard inputOpen, released || !pendingMouseReleases.isEmpty else { return false }
+            if released { updateReleaseRetry(needed: false) }
         }
         switch action {
         case .echo:
@@ -530,9 +539,13 @@ public enum DisplayCaptureError: Error {
         case .keyUp(let key):
             guard pressedKeys.contains(key) else { return false }
             let released = await retryRelease { releaseKey(key) }
-            if !released { updateReleaseRetry(needed: true) }
+            if !released {
+                pendingMouseReleases.removeAll()
+                updateReleaseRetry(needed: true)
+            }
             return released
         case .move(let point):
+            guard pendingMouseReleases.isEmpty else { return false }
             if let held = pressed.last {
                 return post(.drag(held.button), at: point, clickCount: held.clickCount, capture: capture)
             }
@@ -542,22 +555,31 @@ public enum DisplayCaptureError: Error {
                   post(.down(button), at: point, clickCount: count, capture: capture) else { return false }
             pressed.append((button, count))
         case let .up(button, count, point):
-            guard let index = pressed.firstIndex(where: { $0.button == button }) else { return false }
-            let released = await retryRelease { post(.up(button), at: point, clickCount: count, capture: capture) }
-            guard released else { return false }
-            pressed.remove(at: index)
+            guard pressed.contains(where: { $0.button == button }),
+                  !pendingMouseReleases.contains(where: { $0.button == button }) else { return false }
+            let release = MouseRelease(button: button, clickCount: count, point: point, flags: modifierFlags())
+            if pendingMouseReleases.isEmpty,
+               await retryRelease(whileInputOpen: true, { releaseMouse(release, capture: capture) }) {
+                return true
+            }
+            if inputOpen {
+                pendingMouseReleases.append(release)
+                updateReleaseRetry(needed: true)
+            }
+            return false
         }
         return true
     }
 
     private func post(
-        _ kind: PostedMouseEvent.Kind, at point: CGPoint, clickCount: Int = 0, capture: (any DisplayCapture)?
+        _ kind: PostedMouseEvent.Kind, at point: CGPoint, clickCount: Int = 0,
+        flags: CGEventFlags? = nil, capture: (any DisplayCapture)?
     ) -> Bool {
         guard let bounds = capture?.displayBounds, bounds.width >= 1, bounds.height >= 1 else { return false }
         let location = CGPoint(x: bounds.minX + min(point.x * bounds.width, bounds.width - 1),
                                y: bounds.minY + min(point.y * bounds.height, bounds.height - 1))
         guard inject(PostedMouseEvent(kind: kind, point: location, clickCount: clickCount,
-                                      flags: modifierFlags())) else { return false }
+                                      flags: flags ?? modifierFlags())) else { return false }
         lastPoint = location
         return true
     }
@@ -593,6 +615,23 @@ public enum DisplayCaptureError: Error {
         return true
     }
 
+    private func releaseMouse(_ release: MouseRelease, capture: (any DisplayCapture)?) -> Bool {
+        guard post(.up(release.button), at: release.point, clickCount: release.clickCount,
+                   flags: release.flags, capture: capture) else { return false }
+        pressed.removeAll { $0.button == release.button }
+        return true
+    }
+
+    private func retryPendingReleases() -> Bool {
+        // A failed key release or a teardown uses the same task to clear all held input.
+        if pendingMouseReleases.isEmpty { return releaseAll() }
+        while inputOpen, let release = pendingMouseReleases.first {
+            guard releaseMouse(release, capture: capture) else { return false }
+            pendingMouseReleases.removeFirst()
+        }
+        return pendingMouseReleases.isEmpty
+    }
+
     private func releaseAll() -> Bool {
         for key in pressedKeys.reversed() {
             _ = releaseKey(key)
@@ -607,11 +646,13 @@ public enum DisplayCaptureError: Error {
         return pressed.isEmpty && pressedKeys.isEmpty
     }
 
-    private func retryRelease(_ release: () -> Bool) async -> Bool {
+    private func retryRelease(whileInputOpen: Bool = false, _ release: () -> Bool) async -> Bool {
         if release() { return true }
         logger.warning("输入松开失败，正在重试")
         for delay in [20, 40, 80] {
             do { try await Task.sleep(for: .milliseconds(delay)) } catch { return false }
+            // After input closes, teardown releases modifiers before mouse buttons.
+            guard !whileInputOpen || inputOpen else { return false }
             if release() { return true }
         }
         logger.error("重试后仍无法松开输入")
