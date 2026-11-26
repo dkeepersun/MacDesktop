@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"io"
 )
 
 type messageType string
@@ -147,7 +146,7 @@ type sessionEnded struct {
 }
 
 func decodeMessage(data []byte) (any, error) {
-	// Unmarshal enforces the JSON nesting limit before the token scan.
+	// Unmarshal checks the entire frame's syntax and nesting depth before the token scan.
 	var header envelope
 	if err := json.Unmarshal(data, &header); err != nil {
 		return nil, err
@@ -265,11 +264,5 @@ func validateUniqueJSONKeys(data []byte) error {
 		}
 	}
 
-	if _, err := decoder.Token(); err != io.EOF {
-		if err != nil {
-			return err
-		}
-		return fmt.Errorf("expected a single JSON value")
-	}
 	return nil
 }

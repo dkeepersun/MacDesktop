@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -419,8 +420,10 @@ func TestSignalingRejectsInvalidJSON(t *testing.T) {
 	assertInvalidSignalingFixtures(t, "../protocol/signaling/invalid-json/answer-*.json", typeAnswer)
 }
 
-func TestSignalingEnforcesJSONNestingLimit(t *testing.T) {
-	const maxJSONDepth = 10_000
+const maxJSONDepth = 10_000
+
+func startSignalingTestSession(t *testing.T) (*websocket.Conn, *websocket.Conn, string) {
+	t.Helper()
 	server := httptest.NewServer(newSignalingHandler(""))
 	t.Cleanup(server.Close)
 	host, controller := dialPeer(t, server), dialPeer(t, server)
@@ -428,7 +431,11 @@ func TestSignalingEnforcesJSONNestingLimit(t *testing.T) {
 	receive[deviceList](t, controller)
 	registerPeer(t, host, typeRegisterHost, "host-1", "Mac mini")
 	receive[deviceList](t, controller)
-	id := startSession(t, host, controller)
+	return host, controller, startSession(t, host, controller)
+}
+
+func TestSignalingEnforcesJSONNestingLimit(t *testing.T) {
+	host, controller, id := startSignalingTestSession(t)
 
 	answer := func(depth int) []byte {
 		// The envelope and the innermost object each count toward JSON depth.
@@ -445,6 +452,31 @@ func TestSignalingEnforcesJSONNestingLimit(t *testing.T) {
 	expect(t, host, sessionDescription{envelope: envelope{Type: typeAnswer}, SessionID: id, SDP: "v=0"})
 
 	expectInvalidSignalingClose(t, controller, host, id, reasonControllerDisconnected, answer(maxJSONDepth+1))
+}
+
+func TestSignalingBoundsExtraAllocationsForOverDepthObjects(t *testing.T) {
+	// The arrays and objects cross the depth limit at the same byte offset.
+	// Padding keeps transport costs comparable while only objects have keys.
+	const objectOpen = `{"next":`
+	arrayOpen := "[" + strings.Repeat(" ", len(objectOpen)-1)
+
+	allocatedOnRejection := func(open, close string) uint64 {
+		host, controller, id := startSignalingTestSession(t)
+		answer := fmt.Appendf(nil, `{"type":"answer","sessionId":%q,"sdp":"v=0","extension":%snull%s}`,
+			id, strings.Repeat(open, maxJSONDepth), strings.Repeat(close, maxJSONDepth))
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		expectInvalidSignalingClose(t, controller, host, id, reasonControllerDisconnected, answer)
+		runtime.ReadMemStats(&after)
+		return after.TotalAlloc - before.TotalAlloc
+	}
+	withArrays := allocatedOnRejection(arrayOpen, "]")
+	withObjects := allocatedOnRejection(objectOpen, "}")
+	// Allow for standard-library scanner overhead and process-wide allocation noise.
+	const allocationSlack = 1 << 20
+	if withObjects > withArrays+allocationSlack {
+		t.Fatalf("nested objects allocated %d extra bytes before rejection, want at most %d", withObjects-withArrays, allocationSlack)
+	}
 }
 
 func assertInvalidSignalingFixtures(t *testing.T, pattern string, defaultKind messageType) {
@@ -475,14 +507,7 @@ func assertInvalidSignalingFixtures(t *testing.T, pattern string, defaultKind me
 
 func assertInvalidNegotiationMessage(t *testing.T, kind messageType, message []byte) {
 	t.Helper()
-	server := httptest.NewServer(newSignalingHandler(""))
-	t.Cleanup(server.Close)
-	host, controller := dialPeer(t, server), dialPeer(t, server)
-	registerPeer(t, controller, typeRegisterController, "controller-1", "MacBook")
-	receive[deviceList](t, controller)
-	registerPeer(t, host, typeRegisterHost, "host-1", "Mac mini")
-	receive[deviceList](t, controller)
-	id := startSession(t, host, controller)
+	host, controller, id := startSignalingTestSession(t)
 
 	offer := sessionDescription{envelope: envelope{Type: typeOffer}, SessionID: id, SDP: "v=0\r\n"}
 	send(t, host, offer)
