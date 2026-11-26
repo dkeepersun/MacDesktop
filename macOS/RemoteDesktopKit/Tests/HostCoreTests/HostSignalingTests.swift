@@ -1,4 +1,5 @@
 import CoreVideo
+import Foundation
 import HostCore
 import RemoteCore
 import Testing
@@ -74,11 +75,223 @@ import Testing
     await host.close()
 }
 
+@Test(.timeLimit(.minutes(1))) @MainActor func hostPostsSharedDisplayMouseEventsAndEchoesTheirIDs() async throws {
+    let peer = OfferPeer()
+    var posted: [PostedMouseEvent] = []
+    let host = HostSessionEngine(capture: Capture(), inject: { event in
+        posted.append(event)
+        return true
+    }, makePeer: { _, _ in peer }, send: { _ in })
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
+    try #require(peer.onInput != nil)
+
+    let center = CGPoint(x: 0.5, y: 0.5)
+    let actions: [InputMessage.Action] = [
+        .move(.zero), .down(.left, 2, center), .move(CGPoint(x: 1, y: 1)),
+        .up(.left, 2, center), .down(.right, 1, center), .down(.left, 1, center), .releaseAll,
+    ]
+    var echoes = peer.echoes.stream.makeAsyncIterator()
+    for (index, action) in actions.enumerated() {
+        let id = UInt64(index + 1)
+        peer.onInput?(.message(InputMessage(id, action)))
+        #expect(await echoes.next() == InputMessage(id, .echo))
+    }
+
+    let centerOnDisplay = CGPoint(x: 0, y: 275)
+    #expect(posted == [
+        PostedMouseEvent(kind: .move, point: CGPoint(x: -400, y: 50)),
+        PostedMouseEvent(kind: .down(.left), point: centerOnDisplay, clickCount: 2),
+        PostedMouseEvent(kind: .drag(.left), point: CGPoint(x: 399, y: 499), clickCount: 2),
+        PostedMouseEvent(kind: .up(.left), point: centerOnDisplay, clickCount: 2),
+        PostedMouseEvent(kind: .down(.right), point: centerOnDisplay, clickCount: 1),
+        PostedMouseEvent(kind: .down(.left), point: centerOnDisplay, clickCount: 1),
+        PostedMouseEvent(kind: .up(.left), point: centerOnDisplay, clickCount: 1),
+        PostedMouseEvent(kind: .up(.right), point: centerOnDisplay, clickCount: 1),
+    ])
+    await host.close()
+}
+
+private enum ReleaseTrigger: CaseIterable {
+    case releaseAll
+    case channelClose
+    case sessionEnd
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: ReleaseTrigger.allCases)
+@MainActor private func hostRetriesRejectedReleaseWithoutMoreInput(trigger: ReleaseTrigger) async throws {
+    let peer = OfferPeer()
+    let recovered = AsyncStream.makeStream(of: Void.self)
+    var attempted: [PostedMouseEvent.Kind] = []
+    var rejectRightUp = true
+    let host = HostSessionEngine(capture: Capture(), inject: { event in
+        attempted.append(event.kind)
+        if event.kind == .up(.right) {
+            if rejectRightUp {
+                rejectRightUp = false
+                return false
+            }
+            recovered.continuation.yield()
+        }
+        return true
+    }, makePeer: { _, _ in peer }, send: { _ in })
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
+    let deliver = try #require(peer.onInput)
+    var echoes = peer.echoes.stream.makeAsyncIterator()
+    deliver(.message(InputMessage(1, .down(.left, 1, .zero))))
+    deliver(.message(InputMessage(2, .down(.right, 2, .zero))))
+    #expect(await echoes.next() == InputMessage(1, .echo))
+    #expect(await echoes.next() == InputMessage(2, .echo))
+
+    switch trigger {
+    case .releaseAll:
+        deliver(.message(InputMessage(3, .releaseAll)))
+    case .channelClose:
+        deliver(.closed)
+        deliver(.message(InputMessage(3, .move(.zero))))
+    case .sessionEnd:
+        try await host.receive(SignalingMessage(.sessionEnded(sessionID: "session-1", reason: .controllerDisconnected)))
+    }
+
+    let recoveredInTime = await withTaskGroup(of: Bool.self) { group in
+        group.addTask {
+            var posted = recovered.stream.makeAsyncIterator()
+            return await posted.next() != nil
+        }
+        group.addTask {
+            try? await Task.sleep(for: .seconds(2))
+            return false
+        }
+        defer { group.cancelAll() }
+        return await group.next() ?? false
+    }
+    #expect(recoveredInTime)
+    if trigger == .releaseAll, recoveredInTime {
+        #expect(await echoes.next() == InputMessage(3, .echo))
+    }
+    #expect(attempted == [.down(.left), .down(.right), .up(.right), .up(.left), .up(.right)])
+    await host.close()
+
+    if trigger == .channelClose {
+        try await host.receive(SignalingMessage(.sessionStarted(sessionID: "session-2", iceServers: [])))
+        deliver(.message(InputMessage(4, .down(.right, 1, .zero))))
+        peer.onInput?(.message(InputMessage(1, .move(.zero))))
+        #expect(await echoes.next() == InputMessage(1, .echo))
+        #expect(attempted.last == .move)
+        await host.close()
+    }
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func hostRetriesRejectedEchoWithoutReorderingLaterEchoes() async throws {
+    let peer = OfferPeer()
+    peer.rejectEchoOnce = 2
+    let host = HostSessionEngine(capture: Capture(), inject: { _ in true }, makePeer: { _, _ in peer }, send: { _ in })
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
+    let deliver = try #require(peer.onInput)
+    deliver(.message(InputMessage(1, .down(.left, 1, .zero))))
+    deliver(.message(InputMessage(2, .move(CGPoint(x: 0.5, y: 0.5)))))
+    deliver(.message(InputMessage(3, .up(.left, 1, .zero))))
+
+    #expect(await echoIDs(through: 3, from: peer.echoes.stream) == [1, 2, 3])
+    await host.close()
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func hostCoalescesQueuedMovementAcrossReleaseRetry() async throws {
+    let peer = OfferPeer()
+    let firstReleaseAttempt = AsyncStream.makeStream(of: Void.self)
+    var rejectLeftUp = true
+    let host = HostSessionEngine(capture: Capture(), inject: { event in
+        if event.kind == .up(.left), rejectLeftUp {
+            rejectLeftUp = false
+            firstReleaseAttempt.continuation.yield()
+            return false
+        }
+        return true
+    }, makePeer: { _, _ in peer }, send: { _ in })
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
+    let deliver = try #require(peer.onInput)
+    deliver(.message(InputMessage(1, .down(.left, 1, .zero))))
+    #expect(await echoIDs(through: 1, from: peer.echoes.stream) == [1])
+    deliver(.message(InputMessage(2, .up(.left, 1, .zero))))
+    var attempts = firstReleaseAttempt.stream.makeAsyncIterator()
+    _ = await attempts.next()
+
+    deliver(.message(InputMessage(3, .move(CGPoint(x: 0.1, y: 0.1)))))
+    deliver(.message(InputMessage(4, .move(CGPoint(x: 0.2, y: 0.2)))))
+    deliver(.message(InputMessage(4, .down(.left, 1, .zero))))
+    deliver(.message(InputMessage(5, .down(.right, 1, .zero))))
+    deliver(.message(InputMessage(6, .move(CGPoint(x: 0.3, y: 0.3)))))
+    deliver(.message(InputMessage(7, .move(CGPoint(x: 0.4, y: 0.4)))))
+
+    #expect(await echoIDs(through: 7, from: peer.echoes.stream) == [2, 4, 5, 7])
+    await host.close()
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func repeatedHostCloseWaitsForSessionCleanup() async throws {
+    let peer = OfferPeer()
+    let stopping = AsyncStream.makeStream(of: Void.self)
+    let continueStop = AsyncStream.makeStream(of: Void.self)
+    let capture = Capture(beforeStopping: {
+        stopping.continuation.yield()
+        var resume = continueStop.stream.makeAsyncIterator()
+        _ = await resume.next()
+    })
+    let host = HostSessionEngine(capture: capture, makePeer: { _, _ in peer }, send: { _ in })
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
+    let first = Task { await host.close() }
+    var stops = stopping.stream.makeAsyncIterator()
+    _ = await stops.next()
+
+    let requested = AsyncStream.makeStream(of: Void.self)
+    let second = Task {
+        requested.continuation.yield()
+        await host.close()
+        return peer.steps.last == "close"
+    }
+    var requests = requested.stream.makeAsyncIterator()
+    _ = await requests.next()
+    continueStop.continuation.finish()
+
+    #expect(await second.value)
+    await first.value
+}
+
+private func echoIDs(through end: UInt64, from stream: AsyncStream<InputMessage>) async -> [UInt64] {
+    await withTaskGroup(of: [UInt64].self) { group in
+        group.addTask {
+            var received: [UInt64] = []
+            for await message in stream {
+                received.append(message.eventID)
+                if message.eventID == end { break }
+            }
+            return received
+        }
+        group.addTask {
+            try? await Task.sleep(for: .seconds(2))
+            return []
+        }
+        defer { group.cancelAll() }
+        return await group.next() ?? []
+    }
+}
+
 @MainActor private final class OfferPeer: SessionPeer {
     let video = VideoSink()
     var channelLabels: [String] = []
     var steps: [String] = []
     let localCandidates: AsyncStream<ICECandidate>
+    var onInput: ((InputChannelEvent) -> Void)?
+    let canSendMouseMove = true
+    let echoes = AsyncStream.makeStream(of: InputMessage.self)
+    var rejectEchoOnce: UInt64?
+
+    func sendInput(_ message: InputMessage) -> Bool {
+        if message.eventID == rejectEchoOnce {
+            rejectEchoOnce = nil
+            return false
+        }
+        echoes.continuation.yield(message)
+        return true
+    }
 
     init(localCandidates: AsyncStream<ICECandidate> = AsyncStream { $0.finish() }) {
         self.localCandidates = localCandidates
@@ -116,12 +329,19 @@ private final class VideoSink: SharedDisplayVideoSink {
 
 @MainActor private final class Capture: DisplayCapture {
     var sink: (any SharedDisplayVideoSink)?
+    let displayBounds: CGRect? = CGRect(x: -400, y: 50, width: 800, height: 450)
+    private let beforeStopping: @MainActor () async -> Void
+
+    init(beforeStopping: @escaping @MainActor () async -> Void = {}) {
+        self.beforeStopping = beforeStopping
+    }
 
     func start(sendingTo sink: any SharedDisplayVideoSink) async throws {
         self.sink = sink
     }
 
     func stop() async {
+        await beforeStopping()
         sink = nil
     }
 }

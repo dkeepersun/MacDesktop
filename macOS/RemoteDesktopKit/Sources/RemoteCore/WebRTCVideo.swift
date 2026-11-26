@@ -2,16 +2,20 @@ import SwiftUI
 @preconcurrency import WebRTC
 
 @MainActor @Observable public final class WebRTCVideo {
-    fileprivate var aspectRatio: CGFloat = 16.0 / 9.0
+    public private(set) var frameAspectRatio: CGFloat?
+    public var aspectRatio: CGFloat { frameAspectRatio ?? 16.0 / 9.0 }
     @ObservationIgnored private var track: RTCVideoTrack?
     @ObservationIgnored private weak var renderer: RTCMTLNSVideoView?
     @ObservationIgnored private lazy var sizeObserver = VideoSizeObserver { [weak self] size in
-        self?.aspectRatio = size.width / size.height
+        guard let self, track != nil else { return }
+        frameAspectRatio = size.width / size.height
     }
 
     public init() {}
 
     func setTrack(_ track: RTCVideoTrack?) {
+        guard self.track !== track else { return }
+        frameAspectRatio = nil
         if let renderer {
             self.track?.remove(renderer)
             track?.add(renderer)

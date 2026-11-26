@@ -19,6 +19,8 @@ struct HostApp: App {
 
 @MainActor
 private final class HostStartup: NSObject, NSApplicationDelegate {
+    private var engine: HostSessionEngine?
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         let configuration = UserDefaults.standard
         let identity = InstallationIdentity(name: configuration.string(forKey: "hostName"))
@@ -29,6 +31,7 @@ private final class HostStartup: NSObject, NSApplicationDelegate {
         let engine = HostSessionEngine(
             capture: ScreenCaptureKitDisplay(), makePeer: factory.makePeer, send: socket.send
         )
+        self.engine = engine
 
         Task {
             do {
@@ -41,5 +44,14 @@ private final class HostStartup: NSObject, NSApplicationDelegate {
             }
             await engine.close()
         }
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let engine else { return .terminateNow }
+        Task {
+            await engine.close()
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
     }
 }
