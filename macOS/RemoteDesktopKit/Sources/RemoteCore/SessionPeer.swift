@@ -4,6 +4,7 @@ import Foundation
 package let inputChannelLabel = "input"
 
 public enum InputChannelEvent: Sendable {
+    case opened
     case message(InputMessage)
     case closed
 }
@@ -43,7 +44,7 @@ public protocol SharedDisplayVideoSink: AnyObject, Sendable {
     var onPathChange: PeerPathHandler? { get set }
     var localCandidates: AsyncStream<ICECandidate> { get }
     var onInput: ((InputChannelEvent) -> Void)? { get set }
-    var canSendMouseMove: Bool { get }
+    var hasInputBufferCapacity: Bool { get }
     func sendInput(_ message: InputMessage) -> Bool
     func setRemoteDescription(_ sdp: String, type: SessionDescriptionType) async throws
     func makeAnswer() async throws -> String

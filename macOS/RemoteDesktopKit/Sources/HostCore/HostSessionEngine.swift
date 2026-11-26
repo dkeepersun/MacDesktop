@@ -30,6 +30,7 @@ public enum DisplayCaptureError: Error {
     private let makePeer: MakeHostPeer
     private let send: SendSignalingMessage
     private let inject: @MainActor (PostedMouseEvent) -> Bool
+    private let injectKey: @MainActor (PostedKeyEvent) -> Bool
     private var capture: (any DisplayCapture)?
     private var session: SignalingSession?
     private var admission: (id: String, task: Task<Void, Error>)?
@@ -42,6 +43,8 @@ public enum DisplayCaptureError: Error {
     private var cleanupTask: Task<Void, Never>?
     private var captureCleanup: [ObjectIdentifier: Task<Void, Never>] = [:]
     private var pressed: [(button: MouseButton, clickCount: Int)] = []
+    private var pressedKeys: [PhysicalKey] = []
+    private var inputReleaseRetry: Task<Void, Never>?
     private var lastPoint = CGPoint.zero
     @ObservationIgnored private var permissionMonitor: Task<Void, Never>?
     @ObservationIgnored private var screenCheck: Task<Void, Never>?
@@ -55,7 +58,8 @@ public enum DisplayCaptureError: Error {
     public init(
         makeCapture: @escaping () -> any DisplayCapture, permissionProbe: any DisplayCapture,
         access: any HostPermissionAccess,
-        inject: @escaping @MainActor (PostedMouseEvent) -> Bool = QuartzMouseInjector().post,
+        inject: (@MainActor (PostedMouseEvent) -> Bool)? = nil,
+        injectKey: (@MainActor (PostedKeyEvent) -> Bool)? = nil,
         cursorSource: (any CursorSource)? = nil,
         makePeer: @escaping MakeHostPeer, send: @escaping SendSignalingMessage
     ) {
@@ -65,7 +69,9 @@ public enum DisplayCaptureError: Error {
         self.cursorSource = cursorSource
         self.makePeer = makePeer
         self.send = send
-        self.inject = inject
+        let quartz = QuartzInputInjector()
+        self.inject = inject ?? quartz.post
+        self.injectKey = injectKey ?? quartz.post
         permissions = HostPermissions(
             screenRecording: access.screenRecordingGranted ? .checking : .missing,
             accessibility: access.accessibilityGranted
@@ -94,12 +100,13 @@ public enum DisplayCaptureError: Error {
 
     public convenience init(
         capture: any DisplayCapture, access: any HostPermissionAccess,
-        inject: @escaping @MainActor (PostedMouseEvent) -> Bool = QuartzMouseInjector().post,
+        inject: (@MainActor (PostedMouseEvent) -> Bool)? = nil,
+        injectKey: (@MainActor (PostedKeyEvent) -> Bool)? = nil,
         cursorSource: (any CursorSource)? = nil,
         makePeer: @escaping MakeHostPeer, send: @escaping SendSignalingMessage
     ) {
         self.init(makeCapture: { capture }, permissionProbe: capture, access: access,
-                  inject: inject, cursorSource: cursorSource, makePeer: makePeer, send: send)
+                  inject: inject, injectKey: injectKey, cursorSource: cursorSource, makePeer: makePeer, send: send)
     }
 
     public func receive(_ message: SignalingMessage) async throws {
@@ -406,6 +413,8 @@ public enum DisplayCaptureError: Error {
         session.peer.onInput = { [weak self, weak session] event in
             guard let self, let session, self.session === session else { return }
             switch event {
+            case .opened:
+                break
             case .closed:
                 stopReceivingInput(on: session)
             case .message(let message):
@@ -473,16 +482,56 @@ public enum DisplayCaptureError: Error {
     }
 
     private func finishInput() async {
-        _ = await retryRelease { releaseButtons() }
-        pressed.removeAll()
+        _ = await releaseHeldInput()
+    }
+
+    private func releaseHeldInput() async -> Bool {
+        let released = await retryRelease { releaseAll() }
+        updateReleaseRetry(needed: !released)
+        return released
+    }
+
+    private func updateReleaseRetry(needed: Bool) {
+        guard needed else {
+            inputReleaseRetry?.cancel()
+            inputReleaseRetry = nil
+            return
+        }
+        guard inputReleaseRetry == nil else { return }
+        // Permission can recover after the session has already closed.
+        inputReleaseRetry = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+                guard let self else { return }
+                if releaseAll() {
+                    inputReleaseRetry = nil
+                    return
+                }
+            }
+        }
     }
 
     private func apply(_ action: InputMessage.Action, capture: (any DisplayCapture)?) async -> Bool {
+        if inputReleaseRetry != nil, action != .releaseAll {
+            // An injection failure must not carry held modifiers into new input.
+            guard releaseAll(), inputOpen else { return false }
+            updateReleaseRetry(needed: false)
+        }
         switch action {
         case .echo:
             return false
         case .releaseAll:
-            return await retryRelease { releaseButtons() }
+            return await releaseHeldInput()
+        case let .keyDown(key, repeatKey):
+            let held = pressedKeys.contains(key)
+            guard held == (repeatKey == true),
+                  postKey(key, isDown: true, isRepeat: held) else { return false }
+            if !held { pressedKeys.append(key) }
+        case .keyUp(let key):
+            guard pressedKeys.contains(key) else { return false }
+            let released = await retryRelease { releaseKey(key) }
+            if !released { updateReleaseRetry(needed: true) }
+            return released
         case .move(let point):
             if let held = pressed.last {
                 return post(.drag(held.button), at: point, clickCount: held.clickCount, capture: capture)
@@ -507,28 +556,65 @@ public enum DisplayCaptureError: Error {
         guard let bounds = capture?.displayBounds, bounds.width >= 1, bounds.height >= 1 else { return false }
         let location = CGPoint(x: bounds.minX + min(point.x * bounds.width, bounds.width - 1),
                                y: bounds.minY + min(point.y * bounds.height, bounds.height - 1))
-        guard inject(PostedMouseEvent(kind: kind, point: location, clickCount: clickCount)) else { return false }
+        guard inject(PostedMouseEvent(kind: kind, point: location, clickCount: clickCount,
+                                      flags: modifierFlags())) else { return false }
         lastPoint = location
         return true
     }
 
-    private func releaseButtons() -> Bool {
+    private func modifierFlags(releasing key: PhysicalKey? = nil) -> CGEventFlags {
+        pressedKeys.reduce(into: []) { flags, held in
+            if held != key, let modifier = KeyboardModifier.matching(held) {
+                flags.formUnion(modifier.flags)
+            }
+        }
+    }
+
+    private func postKey(_ key: PhysicalKey, isDown: Bool, isRepeat: Bool = false) -> Bool {
+        let virtualKey = key.virtualKey
+        let auxiliaryKey: UInt16?
+        if let native = key.macOSKey {
+            auxiliaryKey = native.kind == .auxiliary ? native.value : nil
+        } else {
+            auxiliaryKey = KeyboardMediaEvent.keyType(for: key.code)
+        }
+        guard virtualKey != nil || auxiliaryKey != nil else { return false }
+        var flags = modifierFlags(releasing: isDown ? nil : key)
+        if isDown, let virtualKey, let modifier = KeyboardModifier.matching(virtualKey) {
+            flags.formUnion(modifier.flags)
+        }
+        return injectKey(PostedKeyEvent(code: key.code, virtualKey: virtualKey, auxiliaryKey: auxiliaryKey,
+                                        isDown: isDown, isRepeat: isRepeat, flags: flags))
+    }
+
+    private func releaseKey(_ key: PhysicalKey) -> Bool {
+        guard postKey(key, isDown: false) else { return false }
+        pressedKeys.removeAll { $0 == key }
+        return true
+    }
+
+    private func releaseAll() -> Bool {
+        for key in pressedKeys.reversed() {
+            _ = releaseKey(key)
+        }
+        // Releasing a button with a held modifier can commit a different drag action.
+        guard modifierFlags().isEmpty else { return false }
         for held in pressed.reversed() {
             if inject(PostedMouseEvent(kind: .up(held.button), point: lastPoint, clickCount: held.clickCount)) {
                 pressed.removeAll { $0.button == held.button }
             }
         }
-        return pressed.isEmpty
+        return pressed.isEmpty && pressedKeys.isEmpty
     }
 
     private func retryRelease(_ release: () -> Bool) async -> Bool {
         if release() { return true }
-        logger.warning("鼠标按钮松开失败，正在重试")
+        logger.warning("输入松开失败，正在重试")
         for delay in [20, 40, 80] {
             do { try await Task.sleep(for: .milliseconds(delay)) } catch { return false }
             if release() { return true }
         }
-        logger.error("重试后仍无法松开鼠标按钮")
+        logger.error("重试后仍无法松开输入")
         return false
     }
     private var shouldWaitForScreenCheck: Bool {

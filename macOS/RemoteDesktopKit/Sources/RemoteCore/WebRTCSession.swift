@@ -48,7 +48,7 @@ private enum WebRTCError: Error {
 }
 
 @MainActor private final class WebRTCPeer: NSObject, HostSessionPeer, ControllerSessionPeer, RTCPeerConnectionDelegate, RTCDataChannelDelegate {
-    private static let mouseMoveBufferLimit: UInt64 = 1024
+    private static let inputBufferLimit: UInt64 = 1024
 
     var onPathChange: PeerPathHandler?
     let localCandidates: AsyncStream<ICECandidate>
@@ -102,9 +102,9 @@ private enum WebRTCError: Error {
         channel.delegate = self
     }
 
-    var canSendMouseMove: Bool {
+    var hasInputBufferCapacity: Bool {
         guard let inputChannel, inputChannel.readyState == .open else { return false }
-        return inputChannel.bufferedAmount <= Self.mouseMoveBufferLimit
+        return inputChannel.bufferedAmount <= Self.inputBufferLimit
     }
 
     func sendInput(_ message: InputMessage) -> Bool {
@@ -127,11 +127,16 @@ private enum WebRTCError: Error {
     }
 
     nonisolated func dataChannelDidChangeState(_ channel: RTCDataChannel) {
-        guard channel.readyState == .closed else { return }
+        let event: InputChannelEvent
+        switch channel.readyState {
+        case .open: event = .opened
+        case .closed: event = .closed
+        default: return
+        }
         DispatchQueue.main.async { [weak self] in
             guard let self, !closed, inputChannel === channel else { return }
-            receiver = InputChannelReceiver()
-            onInput?(.closed)
+            if case .closed = event { receiver = InputChannelReceiver() }
+            onInput?(event)
         }
     }
 
@@ -197,7 +202,7 @@ private enum WebRTCError: Error {
         DispatchQueue.main.async { [weak self] in
             guard let self, !closed, inputChannel == nil else { return }
             inputChannel = dataChannel
-            if dataChannel.readyState == .closed { onInput?(.closed) }
+            dataChannelDidChangeState(dataChannel)
         }
         dataChannel.delegate = self
     }

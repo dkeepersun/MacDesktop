@@ -245,6 +245,220 @@ private enum ReleaseTrigger: CaseIterable {
 }
 
 @Test(.timeLimit(.minutes(1)), arguments: ReleaseTrigger.allCases)
+@MainActor private func hostReleasesKeysAndModifiersWhenInputEnds(trigger: ReleaseTrigger) async throws {
+    let peer = OfferPeer()
+    let release = AsyncStream.makeStream(of: Void.self)
+    var posted: [PostedKeyEvent] = []
+    let host = HostSessionEngine(capture: Capture(), access: grantedHostPermissions(), injectKey: { event in
+        posted.append(event)
+        if event.virtualKey == 0x37, !event.isDown { release.continuation.yield() }
+        return true
+    }, makePeer: { _, _ in peer }, send: { _ in })
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
+    let deliver = try #require(peer.onInput)
+    deliver(.message(InputMessage(1, .keyDown("MetaLeft"))))
+    deliver(.message(InputMessage(2, .keyDown("ShiftRight"))))
+    deliver(.message(InputMessage(3, .keyDown("ArrowLeft"))))
+    #expect(await echoIDs(through: 3, from: peer.echoes.stream) == [1, 2, 3])
+
+    switch trigger {
+    case .releaseAll:
+        deliver(.message(InputMessage(4, .releaseAll)))
+        #expect(await echoIDs(through: 4, from: peer.echoes.stream) == [4])
+    case .channelClose:
+        deliver(.closed)
+        deliver(.message(InputMessage(4, .keyDown("KeyA"))))
+        let completed = await withTaskGroup(of: Bool.self) { group in
+            group.addTask {
+                var releases = release.stream.makeAsyncIterator()
+                return await releases.next() != nil
+            }
+            group.addTask {
+                try? await Task.sleep(for: .seconds(2))
+                return false
+            }
+            defer { group.cancelAll() }
+            return await group.next() ?? false
+        }
+        #expect(completed)
+    case .sessionEnd:
+        try await host.receive(SignalingMessage(.sessionEnded(sessionID: "session-1", reason: .controllerDisconnected)))
+        try await waitFor { posted.count == 6 }
+    }
+
+    #expect(posted.map(\.virtualKey) == [0x37, 0x3C, 0x7B, 0x7B, 0x3C, 0x37])
+    #expect(posted.map(\.isDown) == [true, true, true, false, false, false])
+    let shortcutFlags: CGEventFlags = [.maskCommand, .maskShift]
+    #expect(posted.map { $0.flags.intersection(shortcutFlags) } == [
+        .maskCommand, shortcutFlags, shortcutFlags, shortcutFlags, .maskCommand, [],
+    ])
+    await host.close()
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func failedPathReleasesMixedInputBeforeTheNextSession() async throws {
+    let peer = OfferPeer()
+    let keyboard = RecordingKeyboardInjector()
+    var mouse: [PostedMouseEvent] = []
+    let host = HostSessionEngine(capture: Capture(), access: grantedHostPermissions(), inject: {
+        mouse.append($0)
+        return true
+    }, injectKey: keyboard.post, makePeer: { _, _ in peer }, send: { _ in })
+
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "first", iceServers: [])))
+    let deliver = try #require(peer.onInput)
+    deliver(.message(InputMessage(1, .keyDown("MetaLeft"))))
+    deliver(.message(InputMessage(2, .down(.left, 1, .zero))))
+    #expect(await echoIDs(through: 2, from: peer.echoes.stream) == [1, 2])
+    let reportPath = try #require(peer.onPathChange)
+    await reportPath(.failed)
+    #expect(host.state == .disconnected(.networkInterrupted))
+    #expect(keyboard.posted.map(\.isDown) == [true, false])
+    #expect(mouse.map(\.kind) == [.down(.left), .up(.left)])
+
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "second", iceServers: [])))
+    deliver(.message(InputMessage(3, .keyDown("MetaLeft"))))
+    peer.onInput?(.message(InputMessage(1, .move(.zero))))
+    #expect(await echoIDs(through: 1, from: peer.echoes.stream) == [1])
+    #expect(mouse.last?.kind == .move)
+    #expect(mouse.last?.flags.contains(.maskCommand) == false)
+    await host.close()
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: [false, true])
+@MainActor func hostReleasesKeysFromThePreviousSessionWhenInjectionRecovers(waitWhileIdle: Bool) async throws {
+    let peer = OfferPeer()
+    let keyboard = RecordingKeyboardInjector()
+    let host = HostSessionEngine(capture: Capture(), access: grantedHostPermissions(), injectKey: keyboard.post,
+                                 makePeer: { _, _ in peer }, send: { _ in })
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
+    peer.onInput?(.message(InputMessage(1, .keyDown("MetaLeft"))))
+    #expect(await echoIDs(through: 1, from: peer.echoes.stream) == [1])
+    keyboard.permitted = false
+    await host.close()
+    #expect(keyboard.posted.map(\.isDown) == [true])
+    keyboard.permitted = true
+
+    if waitWhileIdle {
+        let released = keyboard.released.stream
+        let completed = await withTaskGroup(of: Bool.self) { group in
+            group.addTask {
+                var releases = released.makeAsyncIterator()
+                return await releases.next() != nil
+            }
+            group.addTask {
+                try? await Task.sleep(for: .seconds(2))
+                return false
+            }
+            defer { group.cancelAll() }
+            return await group.next() ?? false
+        }
+        #expect(completed)
+    }
+
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "session-2", iceServers: [])))
+    peer.onInput?(.message(InputMessage(1, .keyDown("KeyA"))))
+    #expect(await echoIDs(through: 1, from: peer.echoes.stream) == [1])
+    #expect(keyboard.posted.map(\.virtualKey) == [0x37, 0x37, 0x00])
+    #expect(keyboard.posted.map(\.isDown) == [true, false, true])
+    #expect(keyboard.posted.last?.flags.contains(.maskCommand) == false)
+    await host.close()
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func hostIgnoresUnpairedAndDuplicateKeysAndPreservesModifierSides() async throws {
+    let peer = OfferPeer()
+    var posted: [PostedKeyEvent] = []
+    let host = HostSessionEngine(capture: Capture(), access: grantedHostPermissions(), injectKey: { event in
+        posted.append(event)
+        return true
+    }, makePeer: { _, _ in peer }, send: { _ in })
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
+    let deliver = try #require(peer.onInput)
+    let inputs: [InputMessage] = [
+        InputMessage(1, .keyUp("MetaLeft")),
+        InputMessage(2, .keyDown("Unidentified")),
+        InputMessage(3, .keyDown("MetaRight", repeatKey: true)),
+        InputMessage(4, .keyDown("MetaLeft")),
+        InputMessage(4, .keyDown("KeyA")),
+        InputMessage(5, .keyDown("MetaRight")),
+        InputMessage(6, .keyUp("MetaLeft")),
+        InputMessage(7, .keyDown("KeyA")),
+        InputMessage(8, .keyUp("MetaRight")),
+        InputMessage(9, .keyUp("KeyA")),
+    ]
+    for message in inputs { deliver(.message(message)) }
+    #expect(await echoIDs(through: 9, from: peer.echoes.stream) == [4, 5, 6, 7, 8, 9])
+    #expect(posted.map(\.virtualKey) == [0x37, 0x36, 0x37, 0x00, 0x36, 0x00])
+    #expect(posted.map { $0.flags.contains(.maskCommand) } == [true, true, true, true, false, false])
+    await host.close()
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func hostInjectsMediaKeysAndReleasesThemWithOtherKeys() async throws {
+    let peer = OfferPeer()
+    var posted: [PostedKeyEvent] = []
+    let host = HostSessionEngine(capture: Capture(), access: grantedHostPermissions(), injectKey: { event in
+        posted.append(event)
+        return true
+    }, makePeer: { _, _ in peer }, send: { _ in })
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
+    peer.onInput?(.message(InputMessage(1, .keyDown("F8"))))
+    peer.onInput?(.message(InputMessage(2, .keyDown("MediaPlayPause"))))
+    peer.onInput?(.message(InputMessage(3, .keyDown("AudioVolumeUp"))))
+    peer.onInput?(.message(InputMessage(4, .keyDown("AudioVolumeUp", repeatKey: true))))
+    peer.onInput?(.message(InputMessage(5, .releaseAll)))
+    #expect(await echoIDs(through: 5, from: peer.echoes.stream) == [1, 2, 3, 4, 5])
+
+    #expect(posted.map(\.code) == [
+        "F8", "MediaPlayPause", "AudioVolumeUp", "AudioVolumeUp", "AudioVolumeUp", "MediaPlayPause", "F8",
+    ])
+    #expect(posted.map(\.virtualKey) == [0x64, nil, 0x48, 0x48, 0x48, nil, 0x64])
+    #expect(posted.map(\.auxiliaryKey) == [nil, 16, 0, 0, 0, 16, nil])
+    #expect(posted.map(\.isDown) == [true, true, true, true, false, false, false])
+    #expect(posted.map(\.isRepeat) == [false, false, false, true, false, false, false])
+    await host.close()
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func failedKeyUpDoesNotModifyLaterInput() async throws {
+    let peer = OfferPeer()
+    var rejectControlUpOnce = true
+    var posted: [PostedKeyEvent] = []
+    let host = HostSessionEngine(capture: Capture(), access: grantedHostPermissions(), injectKey: { event in
+        if event.virtualKey == 0x3B, !event.isDown, rejectControlUpOnce {
+            rejectControlUpOnce = false
+            return false
+        }
+        posted.append(event)
+        return true
+    }, makePeer: { _, _ in peer }, send: { _ in })
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
+    peer.onInput?(.message(InputMessage(1, .keyDown("ControlLeft"))))
+    peer.onInput?(.message(InputMessage(2, .keyUp("ControlLeft"))))
+    peer.onInput?(.message(InputMessage(3, .keyDown("KeyA"))))
+    #expect(await echoIDs(through: 3, from: peer.echoes.stream).last == 3)
+    #expect(posted.map(\.virtualKey) == [0x3B, 0x3B, 0x00])
+    #expect(posted.last?.flags.contains(.maskControl) == false)
+    await host.close()
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func hostInjectsAndReleasesUnidentifiedKeysByTheirNativeIdentity() async throws {
+    let peer = OfferPeer()
+    let keyboard = RecordingKeyboardInjector()
+    let host = HostSessionEngine(capture: Capture(), access: grantedHostPermissions(), injectKey: keyboard.post,
+                                 makePeer: { _, _ in peer }, send: { _ in })
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
+    let auxiliary = PhysicalKey(macOSKey: .init(.auxiliary, 23))
+    let virtual = PhysicalKey(macOSKey: .init(.virtual, 200))
+    peer.onInput?(.message(InputMessage(1, .keyDown(auxiliary))))
+    peer.onInput?(.message(InputMessage(2, .keyDown(virtual))))
+    peer.onInput?(.message(InputMessage(3, .keyUp(auxiliary))))
+    peer.onInput?(.message(InputMessage(4, .releaseAll)))
+    #expect(await echoIDs(through: 4, from: peer.echoes.stream) == [1, 2, 3, 4])
+    #expect(keyboard.posted.map(\.auxiliaryKey) == [23, nil, 23, nil])
+    #expect(keyboard.posted.map(\.virtualKey) == [nil, 200, nil, 200])
+    #expect(keyboard.posted.map(\.isDown) == [true, true, false, false])
+    await host.close()
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: ReleaseTrigger.allCases)
 @MainActor private func hostRetriesRejectedReleaseWithoutMoreInput(trigger: ReleaseTrigger) async throws {
     let peer = OfferPeer()
     let recovered = AsyncStream.makeStream(of: Void.self)
@@ -401,6 +615,19 @@ private func echoIDs(through end: UInt64, from stream: AsyncStream<InputMessage>
     }
 }
 
+@MainActor private final class RecordingKeyboardInjector {
+    var permitted = true
+    private(set) var posted: [PostedKeyEvent] = []
+    let released = AsyncStream.makeStream(of: Void.self)
+
+    func post(_ event: PostedKeyEvent) -> Bool {
+        guard permitted else { return false }
+        posted.append(event)
+        if !event.isDown { released.continuation.yield() }
+        return true
+    }
+}
+
 @MainActor private final class OfferPeer: HostSessionPeer {
     var acceptsCursor = true
     var shapes: [CursorShape] = []
@@ -418,7 +645,7 @@ private func echoIDs(through end: UInt64, from stream: AsyncStream<InputMessage>
     var onPathChange: PeerPathHandler?
     let localCandidates: AsyncStream<ICECandidate>
     var onInput: ((InputChannelEvent) -> Void)?
-    let canSendMouseMove = true
+    let hasInputBufferCapacity = true
     let echoes = AsyncStream.makeStream(of: InputMessage.self)
     var rejectEchoOnce: UInt64?
     var beforeOffer: @MainActor () async throws -> Void = {}

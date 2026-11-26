@@ -44,19 +44,95 @@ public enum ControllerMouseEvent {
     private var socket: (any SignalingConnection)?
     private var selectedHostID: String?
     private var session: SignalingSession?
-    private var inputClosed = true
+    private enum InputChannelState { case connecting, open, closed }
+    private var inputChannelState = InputChannelState.closed
     private var pendingMove: CGPoint?
     private var orderedInput: ArraySlice<InputMessage.Action> = []
     private var inputRetry: Task<Void, Never>?
-    private var pressed: Set<MouseButton> = []
+    private var inputSendBlockedAt: ContinuousClock.Instant?
+    private var releaseRetryDelay: Duration = .milliseconds(50)
+    private var localButtons: Set<MouseButton> = []
     private var nextInputID: UInt64 = 1
+    private let keyboard: any KeyboardEventTap
+    private var windowFocused = false
+    private var captureRequested = false
+    private enum CapturedKey { case forwarded, suppressUntilKeyUp }
+    private var capturedKeys: [PhysicalKey: CapturedKey] = [:]
+    public private(set) var keyboardCaptureAvailable = false
+    public var keyboardCaptureActive: Bool { keyboardCaptureAvailable && captureRequested }
+
+    public func setSessionWindowFocused(_ focused: Bool) {
+        guard windowFocused != focused else { return }
+        windowFocused = focused
+        if focused {
+            startKeyboardTap()
+        } else {
+            stopKeyboardTap()
+            releaseInput()
+        }
+    }
+
+    public func setKeyboardCapture(_ enabled: Bool) {
+        guard enabled != captureRequested, !enabled || keyboardCaptureAvailable else { return }
+        captureRequested = enabled
+        if !enabled { releaseInput() }
+    }
+
+    private func startKeyboardTap() {
+        guard windowFocused, inputChannelState == .open, !keyboardCaptureAvailable, accessibilityGranted() else { return }
+        keyboardCaptureAvailable = keyboard.start(
+            receiving: { [weak self] event in self?.receiveKey(event) ?? false },
+            interrupted: { [weak self] in
+                guard let self else { return }
+                setKeyboardCapture(false)
+                stopKeyboardTap()
+                startKeyboardTap()
+            }
+        )
+    }
+
+    private func stopKeyboardTap() {
+        keyboardCaptureAvailable = false
+        capturedKeys.removeAll()
+        keyboard.stop()
+    }
+
+    private func receiveKey(_ event: ControllerKeyEvent) -> Bool {
+        guard keyboardCaptureAvailable else { return false }
+        guard let key = event.key else { return keyboardCaptureActive }
+        if !event.isDown {
+            guard let captured = capturedKeys.removeValue(forKey: key) else { return false }
+            if captured == .forwarded { enqueueOrderedInput(.keyUp(key)) }
+            return true
+        }
+        if key.code == "Escape", event.hasCaptureShortcutModifiers {
+            if !event.isRepeat, capturedKeys[key] == nil {
+                capturedKeys[key] = .suppressUntilKeyUp
+                setKeyboardCapture(!captureRequested)
+            }
+            return true
+        }
+        if let captured = capturedKeys[key] {
+            if captured == .forwarded, event.isRepeat {
+                enqueueOrderedInput(.keyDown(key, repeatKey: true))
+            }
+            return true
+        }
+
+        guard keyboardCaptureActive else { return false }
+        if !event.isRepeat {
+            capturedKeys[key] = .forwarded
+            enqueueOrderedInput(.keyDown(key))
+        }
+        return true
+    }
 
     public func mouse(_ event: ControllerMouseEvent, at position: CGPoint, in picture: CGRect) {
-        guard !inputClosed, position.x.isFinite, position.y.isFinite,
+        guard inputChannelState != .closed, position.x.isFinite, position.y.isFinite,
               picture.width.isFinite, picture.height.isFinite, picture.width > 0, picture.height > 0,
               picture.minX.isFinite, picture.minY.isFinite else { return }
         if !picture.contains(position) {
-            guard case .up(let button, _) = event, pressed.contains(button) else { return }
+            guard case .up(let button, _) = event, localButtons.contains(button) else { return }
         }
         let point = CGPoint(x: min(1, max(0, (position.x - picture.minX) / picture.width)),
                             y: min(1, max(0, (position.y - picture.minY) / picture.height)))
@@ -64,61 +140,84 @@ public enum ControllerMouseEvent {
         case .move:
             pendingMove = point
         case .down(let button, let count):
-            guard count > 0, pressed.insert(button).inserted else { return }
-            sendButton(.down(button, count, point))
+            guard count > 0, localButtons.insert(button).inserted else { return }
+            enqueueOrderedInput(.down(button, count, point))
         case .up(let button, let count):
-            guard pressed.remove(button) != nil else { return }
-            sendButton(.up(button, max(1, count), point))
+            guard localButtons.remove(button) != nil else { return }
+            enqueueOrderedInput(.up(button, max(1, count), point))
         }
-    }
-
-    private func sendButton(_ action: InputMessage.Action) {
-        if let pendingMove {
-            // Preserve the last position before the button transition.
-            orderedInput.append(.move(pendingMove))
-            self.pendingMove = nil
-        }
-        enqueueOrderedInput(action)
     }
 
     public func releaseInput() {
-        guard !inputClosed else { return }
-        pendingMove = nil
-        pressed.removeAll()
-        enqueueOrderedInput(.releaseAll)
+        guard inputChannelState != .closed else { return }
+        cancelPendingInput()
+        flushOrderedInput()
+    }
+
+    private func cancelPendingInput() {
+        clearInputQueue(enqueueRelease: true)
+        // Match local key-ups with their captured key-downs after capture is toggled off.
+        capturedKeys = capturedKeys.mapValues { _ in .suppressUntilKeyUp }
     }
 
     private func enqueueOrderedInput(_ action: InputMessage.Action) {
+        if let pendingMove {
+            orderedInput.append(.move(pendingMove))
+            self.pendingMove = nil
+        }
         orderedInput.append(action)
         flushOrderedInput()
-        guard !orderedInput.isEmpty, inputRetry == nil else { return }
-        // Losing focus can pause the display link while a release is still pending.
-        inputRetry = Task { [weak self] in
-            while !Task.isCancelled {
-                do { try await Task.sleep(for: .milliseconds(50)) } catch { return }
-                guard let self else { return }
-                flushOrderedInput()
-                if orderedInput.isEmpty {
-                    inputRetry = nil
-                    return
-                }
-            }
-        }
     }
 
     private func flushOrderedInput() {
-        guard !orderedInput.isEmpty else { return }
-        while let action = orderedInput.first, sendInput(action), !inputClosed {
-            orderedInput.removeFirst()
+        guard inputChannelState == .open else { return }
+        while let action = orderedInput.first {
+            // Display frames and newly queued input must respect the release backoff.
+            if action == .releaseAll, inputRetry != nil { return }
+            let sent = sendInput(action)
+            guard inputChannelState == .open else { return }
+            if sent {
+                inputSendBlockedAt = nil
+                orderedInput.removeFirst()
+                continue
+            }
+            if action == .releaseAll {
+                scheduleInputRetry(after: releaseRetryDelay)
+                releaseRetryDelay = min(releaseRetryDelay * 2, .milliseconds(250))
+                return
+            }
+
+            let now = ContinuousClock.now
+            let blockedAt = inputSendBlockedAt ?? now
+            inputSendBlockedAt = blockedAt
+            if blockedAt.duration(to: now) >= .milliseconds(250) {
+                captureRequested = false
+                cancelPendingInput()
+                continue
+            }
+            scheduleInputRetry(after: .milliseconds(50))
+            return
         }
-        if orderedInput.isEmpty { orderedInput = [] }
+        orderedInput = []
+        inputRetry?.cancel()
+        inputRetry = nil
+    }
+
+    private func scheduleInputRetry(after delay: Duration) {
+        guard inputRetry == nil else { return }
+        inputRetry = Task { [weak self] in
+            do { try await Task.sleep(for: delay) } catch { return }
+            guard !Task.isCancelled, let self else { return }
+            inputRetry = nil
+            flushOrderedInput()
+        }
     }
 
     public func displayFrame() {
         flushOrderedInput()
-        guard orderedInput.isEmpty, let point = pendingMove,
-              session?.peer.canSendMouseMove == true, sendInput(.move(point)) else { return }
-        pendingMove = nil
+        guard inputChannelState == .open, orderedInput.isEmpty, let pendingMove,
+              session?.peer.hasInputBufferCapacity == true else { return }
+        if sendInput(.move(pendingMove)) { self.pendingMove = nil }
     }
 
     private func sendInput(_ action: InputMessage.Action) -> Bool {
@@ -129,24 +228,37 @@ public enum ControllerMouseEvent {
     }
 
     private func clearInput() {
-        inputClosed = true
-        inputRetry?.cancel()
-        inputRetry = nil
+        inputChannelState = .closed
+        captureRequested = false
+        stopKeyboardTap()
+        clearInputQueue()
+    }
+
+    private func clearInputQueue(enqueueRelease: Bool = false) {
+        // A pending release already covers the inputs this cancellation discards.
+        if !enqueueRelease || orderedInput.first != .releaseAll {
+            inputRetry?.cancel()
+            inputRetry = nil
+            inputSendBlockedAt = nil
+            releaseRetryDelay = .milliseconds(50)
+        }
         pendingMove = nil
-        orderedInput = []
-        pressed.removeAll()
+        orderedInput = enqueueRelease ? [.releaseAll] : []
+        localButtons.removeAll()
     }
 
     public init(
         name: String, installationID: String, makePeer: @escaping MakeControllerPeer,
         accessibilityGranted: @escaping () -> Bool = { AXIsProcessTrusted() },
-        makeConnection: @escaping (String) -> (any SignalingConnection)? = SignalingSocket.init(serverAddress:)
+        makeConnection: @escaping (String) -> (any SignalingConnection)? = SignalingSocket.init(serverAddress:),
+        keyboard: any KeyboardEventTap = QuartzKeyboardEventTap()
     ) {
         self.accessibilityGranted = accessibilityGranted
         self.name = name
         self.installationID = installationID
         self.makePeer = makePeer
         self.makeConnection = makeConnection
+        self.keyboard = keyboard
     }
 
     public func connect(to address: String) {
@@ -219,10 +331,19 @@ public enum ControllerMouseEvent {
                 let peer = try makePeer(iceServers, .h264)
                 let current = SignalingSession(id: id, peer: peer)
                 session = current
-                inputClosed = false
+                inputChannelState = .connecting
                 peer.onInput = { [weak self, weak current] event in
                     guard let self, let current, self.session === current else { return }
-                    if case .closed = event { clearInput() }
+                    switch event {
+                    case .opened where inputChannelState == .connecting:
+                        inputChannelState = .open
+                        flushOrderedInput()
+                        startKeyboardTap()
+                    case .closed:
+                        clearInput()
+                    default:
+                        break
+                    }
                 }
                 peer.onCursor = { [weak self, weak current] shape in
                     guard let self, let current, self.session === current else { return }
