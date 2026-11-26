@@ -1,13 +1,64 @@
+import Observation
 import RemoteCore
 
-@MainActor public final class HostSignaling {
+@MainActor @Observable public final class HostSignaling {
+    public private(set) var accessKeyError: String?
+    @ObservationIgnored public private(set) lazy var accessKey = loadAccessKey()
+    private let loadAccessKey: () -> String
+    private let persistAccessKey: (String) -> Bool
+    private let sleep: @MainActor (Duration) async throws -> Void
     private var connection: (any SignalingConnection)?
+    private var connectionTask: Task<Void, Never>?
     private var shutdownTask: Task<Void, Never>?
 
-    public init() {}
+    public convenience init() {
+        let store = AccessKeyStore(for: .host)
+        self.init(loadAccessKey: store.load, persistAccessKey: store.save)
+    }
 
-    public nonisolated static func registration(name: String, installationID: String) -> SignalingMessage {
-        SignalingMessage(.registerHost(name: name, installationID: installationID))
+    init(
+        loadAccessKey: @escaping () -> String, persistAccessKey: @escaping (String) -> Bool,
+        sleep: @escaping @MainActor (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
+    ) {
+        self.loadAccessKey = loadAccessKey
+        self.persistAccessKey = persistAccessKey
+        self.sleep = sleep
+    }
+
+    public nonisolated static func registration(
+        name: String, installationID: String, accessKey: String? = nil
+    ) -> SignalingMessage {
+        SignalingMessage(.registerHost(name: name, installationID: installationID, accessKey: accessKey))
+    }
+
+    public func saveAccessKey(_ newKey: String, reconnect: () -> Void) -> Bool {
+        let changed = !accessKey.utf8.elementsEqual(newKey.utf8)
+        if changed {
+            guard persistAccessKey(newKey) else { return false }
+            accessKey = newKey
+        }
+        if changed || accessKeyError != nil {
+            reconnect()
+        }
+        return true
+    }
+
+    public func connect(
+        engine: HostSessionEngine, name: String, installationID: String,
+        makeConnection: @escaping @MainActor () -> (any SignalingConnection)?
+    ) {
+        guard shutdownTask == nil else { return }
+        let registration = Self.registration(
+            name: name, installationID: installationID, accessKey: accessKey.isEmpty ? nil : accessKey
+        )
+        accessKeyError = nil
+        let previous = connectionTask
+        previous?.cancel()
+        connectionTask = Task {
+            await previous?.value
+            guard !Task.isCancelled else { return }
+            await run(engine: engine, registration: registration, makeConnection: makeConnection)
+        }
     }
 
     public func send(_ message: SignalingMessage) async throws {
@@ -27,6 +78,7 @@ import RemoteCore
             }
         }
         await shutdownTask?.value
+        connectionTask?.cancel()
     }
 
     private func completeShutdownStep(_ action: @escaping @MainActor () async -> Void) async {
@@ -46,9 +98,8 @@ import RemoteCore
         work.cancel()
     }
 
-    public func run(engine: HostSessionEngine, registration: SignalingMessage,
-                    makeConnection: () -> (any SignalingConnection)?,
-                    sleep: (Duration) async throws -> Void = { try await Task.sleep(for: $0) }) async {
+    private func run(engine: HostSessionEngine, registration: SignalingMessage,
+                     makeConnection: () -> (any SignalingConnection)?) async {
         let clock = ContinuousClock()
         var delay = 1
         while !Task.isCancelled, shutdownTask == nil, let socket = makeConnection() {
@@ -62,8 +113,11 @@ import RemoteCore
                     delay = 1
                     return true
                 })
-            } catch SignalingExit.replaced {
+            } catch let exit as SignalingExit {
                 connection = nil
+                if exit == .accessDenied, !Task.isCancelled, shutdownTask == nil {
+                    accessKeyError = "访问密钥无效"
+                }
                 return
             } catch {
                 // A failed attempt or a lost connection enters the same backoff.

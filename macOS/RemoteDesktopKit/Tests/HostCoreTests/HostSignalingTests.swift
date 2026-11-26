@@ -1912,6 +1912,7 @@ private enum ProbeFailure: Error {
     private(set) var sent: [SignalingMessage] = []
     var beforeReturningFromSend: @MainActor (SignalingMessage) async throws -> Void = { _ in }
     var beforeReceiving: @MainActor (SignalingMessage) -> Void = { _ in }
+    var afterReceiving: @MainActor () throws -> Void = {}
 
     func send(_ message: SignalingMessage) async throws {
         sent.append(message)
@@ -1932,6 +1933,7 @@ private enum ProbeFailure: Error {
             try await receive(message)
             delivered.append(message)
         }
+        try afterReceiving()
     }
 }
 
@@ -2009,18 +2011,110 @@ private enum ProbeFailure: Error {
 
 @Test @MainActor func hostRetriesWithBackoffAndRegistersOnRecovery() async throws {
     let socket = RetrySocket()
-    let signaling = HostSignaling()
     var delays = [Duration]()
-    let engine = HostSessionEngine(capture: Capture(), access: grantedHostPermissions(), makePeer: { _, _ in OfferPeer() }, send: signaling.send)
-    await signaling.run(engine: engine, registration: HostSignaling.registration(name: "mini", installationID: "h"),
-                        makeConnection: { socket }, sleep: { delay in
+    let signaling = HostSignaling(loadAccessKey: { "" }, persistAccessKey: { _ in false }, sleep: { delay in
         delays.append(delay)
         if delays.count == 4 { throw CancellationError() }
     })
+    let engine = HostSessionEngine(capture: Capture(), access: grantedHostPermissions(), makePeer: { _, _ in OfferPeer() }, send: signaling.send)
+    signaling.connect(engine: engine, name: "mini", installationID: "h") { socket }
+    try await waitFor { delays.count == 4 }
     #expect(delays == [.seconds(1), .seconds(2), .seconds(4), .seconds(1)])
     let registration = SignalingMessage(.registerHost(name: "mini", installationID: "h"))
     #expect(socket.sent == [registration, registration, registration])
     #expect(engine.state == .disconnected(.networkInterrupted))
+    await signaling.shutdown(engine: engine)
+}
+
+@Test @MainActor func hostStopsRetryingWhenRegistrationIsDenied() async throws {
+    let socket = HostSignalingConnection()
+    socket.incoming.continuation.finish()
+    socket.afterReceiving = { throw SignalingExit.accessDenied }
+    let signaling = HostSignaling(loadAccessKey: { "" }, persistAccessKey: { _ in false })
+    let engine = HostSessionEngine(capture: Capture(), access: grantedHostPermissions(),
+                                   makePeer: { _, _ in OfferPeer() }, send: signaling.send)
+    var connectionCount = 0
+
+    signaling.connect(engine: engine, name: "mini", installationID: "h") {
+        connectionCount += 1
+        return connectionCount == 1 ? socket : nil
+    }
+
+    try await waitFor { signaling.accessKeyError != nil }
+    #expect(signaling.accessKeyError == "访问密钥无效")
+    // A retryable initial close would start a second attempt after one second.
+    try await Task.sleep(for: .seconds(2))
+    #expect(connectionCount == 1)
+    #expect(socket.sent.map(\.payload) == [.registerHost(name: "mini", installationID: "h")])
+}
+
+@Test @MainActor func hostRegistersAgainWithEditedAccessKeyAfterRejection() async throws {
+    let rejected = HostSignalingConnection()
+    rejected.incoming.continuation.finish()
+    rejected.afterReceiving = { throw SignalingExit.accessDenied }
+    let accepted = HostSignalingConnection()
+    defer { accepted.incoming.continuation.finish() }
+    var savedKey = "wrong"
+    let signaling = HostSignaling(loadAccessKey: { savedKey }, persistAccessKey: {
+        savedKey = $0
+        return true
+    })
+    let engine = HostSessionEngine(capture: Capture(), access: grantedHostPermissions(),
+                                   makePeer: { _, _ in OfferPeer() }, send: signaling.send)
+
+    signaling.connect(engine: engine, name: "mini", installationID: "h", makeConnection: { rejected })
+    try await waitFor { signaling.accessKeyError != nil }
+    try #require(signaling.accessKeyError == "访问密钥无效")
+    #expect(rejected.sent.map(\.payload) == [.registerHost(name: "mini", installationID: "h", accessKey: "wrong")])
+
+    let saved = signaling.saveAccessKey(" correct key ") {
+        signaling.connect(engine: engine, name: "mini", installationID: "h", makeConnection: { accepted })
+    }
+    #expect(saved)
+    #expect(savedKey == " correct key ")
+    accepted.incoming.continuation.yield(SignalingMessage(.sessionStarted(sessionID: "s", iceServers: [])))
+    try await waitFor { accepted.sent.last?.kind == .offer }
+    #expect(signaling.accessKeyError == nil)
+    #expect(accepted.sent.map(\.payload) == [
+        .registerHost(name: "mini", installationID: "h", accessKey: " correct key "),
+        .offer(sessionID: "s", sdp: "local-offer"),
+    ])
+    await signaling.shutdown(engine: engine)
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func hostUsesLatestKeyAfterAnInterruptedRegistration() async throws {
+    let oldWrite = SuspendedAdapterCalls()
+    let oldSocket = HostSignalingConnection()
+    oldSocket.beforeReturningFromSend = { _ in try await oldWrite.start() }
+    let latestSocket = HostSignalingConnection()
+    defer {
+        oldWrite.finishPending()
+        oldSocket.incoming.continuation.finish()
+        latestSocket.incoming.continuation.finish()
+    }
+    let signaling = HostSignaling(loadAccessKey: { "old" }, persistAccessKey: { _ in true })
+    let engine = HostSessionEngine(capture: Capture(), access: grantedHostPermissions(),
+                                   makePeer: { _, _ in OfferPeer() }, send: signaling.send)
+    signaling.connect(engine: engine, name: "mini", installationID: "h") { oldSocket }
+    var oldWrites = oldWrite.started.stream.makeAsyncIterator()
+    let write = try #require(await oldWrites.next())
+
+    #expect(signaling.saveAccessKey("intermediate") {
+        signaling.connect(engine: engine, name: "mini", installationID: "h") {
+            Issue.record("An already superseded access key must not open a connection")
+            return nil
+        }
+    })
+    #expect(signaling.saveAccessKey("latest") {
+        signaling.connect(engine: engine, name: "mini", installationID: "h") { latestSocket }
+    })
+    #expect(latestSocket.sent.isEmpty)
+    oldWrite.finish(write, error: SignalingExit.accessDenied)
+
+    try await waitFor { !latestSocket.sent.isEmpty }
+    #expect(latestSocket.sent.map(\.payload) == [.registerHost(name: "mini", installationID: "h", accessKey: "latest")])
+    #expect(signaling.accessKeyError == nil)
+    await signaling.shutdown(engine: engine)
 }
 
 @Test(.timeLimit(.minutes(1))) @MainActor func hostNotifiesControllerWhileCaptureIsStopping() async throws {
@@ -2111,7 +2205,10 @@ private enum StalledShutdownStep: CaseIterable {
 @Test(.timeLimit(.minutes(1)), arguments: StalledShutdownStep.allCases)
 @MainActor private func hostShutdownEndsSessionBeforeClosingSignaling(stall: StalledShutdownStep) async throws {
     let socket = ShutdownSocket(stall: stall)
-    let signaling = HostSignaling()
+    let signaling = HostSignaling(loadAccessKey: { "" }, persistAccessKey: { _ in false }, sleep: { _ in
+        Issue.record("Host must not reconnect after shutdown")
+        throw CancellationError()
+    })
     let capture = Capture()
     let peer = OfferPeer()
     var posted: [PostedMouseEvent.Kind] = []
@@ -2119,13 +2216,7 @@ private enum StalledShutdownStep: CaseIterable {
         posted.append($0.kind)
         return true
     }, makePeer: { _, _ in peer }, send: signaling.send)
-    let run = Task {
-        await signaling.run(engine: host, registration: HostSignaling.registration(name: "mini", installationID: "h"),
-                            makeConnection: { socket }, sleep: { _ in
-            Issue.record("Host must not reconnect after shutdown")
-            throw CancellationError()
-        })
-    }
+    signaling.connect(engine: host, name: "mini", installationID: "h") { socket }
     let watchdog = Task {
         try await Task.sleep(for: .seconds(4))
         socket.finish()
@@ -2133,7 +2224,6 @@ private enum StalledShutdownStep: CaseIterable {
     defer {
         watchdog.cancel()
         socket.finish()
-        run.cancel()
     }
     var offers = socket.offers.stream.makeAsyncIterator()
     let offer: Void? = await offers.next()
@@ -2154,8 +2244,6 @@ private enum StalledShutdownStep: CaseIterable {
     ])
     // The held operation ignores cancellation and remains held until the test releases it.
     if stall != .none { #expect(socket.isStalled) }
-    socket.finish()
-    await run.value
 }
 
 @MainActor private final class ShutdownSocket: SignalingConnection {
@@ -2366,22 +2454,19 @@ private enum StalledShutdownStep: CaseIterable {
 
 @Test(.timeLimit(.minutes(1))) @MainActor func hostPermissionRejectionLeavesSignalingOnlineForTheNextSession() async throws {
     let socket = HostSignalingConnection()
-    let signaling = HostSignaling()
+    let signaling = HostSignaling(loadAccessKey: { "" }, persistAccessKey: { _ in false }, sleep: { _ in
+        Issue.record("Permission rejection must not restart host signaling")
+        throw CancellationError()
+    })
     let access = PermissionAccess(screenRecording: true, accessibility: false)
     let host = HostSessionEngine(capture: Capture(), access: access,
                                  makePeer: { _, _ in OfferPeer() }, send: signaling.send)
     var connectionCount = 0
-    let run = Task {
-        await signaling.run(engine: host, registration: HostSignaling.registration(name: "mini", installationID: "h"),
-                            makeConnection: {
-            connectionCount += 1
-            return connectionCount == 1 ? socket : nil
-        }, sleep: { _ in Issue.record("Permission rejection must not restart host signaling") })
+    signaling.connect(engine: host, name: "mini", installationID: "h") {
+        connectionCount += 1
+        return connectionCount == 1 ? socket : nil
     }
-    defer {
-        socket.incoming.continuation.finish()
-        run.cancel()
-    }
+    defer { socket.incoming.continuation.finish() }
     socket.incoming.continuation.yield(SignalingMessage(.sessionStarted(
         sessionID: "rejected", iceServers: [], controllerName: "工作电脑"
     )))
@@ -2402,9 +2487,7 @@ private enum StalledShutdownStep: CaseIterable {
     #expect(connectionCount == 1)
     #expect(host.state == .connecting)
     #expect(host.controllerName == "工作电脑")
-    run.cancel()
-    socket.incoming.continuation.finish()
-    await run.value
+    await signaling.shutdown(engine: host)
 }
 
 @Test(.timeLimit(.minutes(1))) @MainActor func hostRejectsSessionWhenAccessibilityIsRevokedDuringCaptureCleanup() async throws {
