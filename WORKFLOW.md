@@ -262,6 +262,9 @@ Use this only when completion is blocked by missing required tools or missing au
 3. A human may also move an issue to `Rework` or `Merging` at any time.
 4. You never move your own work to `Merging`.
 5. When the issue is in `Merging`, open and follow `.codex/skills/land/SKILL.md`, then run the `land` skill in a loop until the PR is merged. Do not call `gh pr merge` directly.
+   - Linear `Merging` records approval. Check it again immediately before merging.
+   - The land watcher requires successful `Verification / verify` for the current PR head, a mergeable PR, and GitHub review clearance (no `CHANGES_REQUESTED` reviews or unresolved inline threads). Top-level PR comments are discussion and have no effect on the watcher.
+   - To block landing, move the issue out of `Merging` in Linear or submit a GitHub `CHANGES_REQUESTED` review.
 6. Conflicts found while landing are a re-review trigger, not something to merge unseen. The approval covered the PR head the reviewer saw; a conflict resolution is new code nobody reviewed. So when you merge `origin/main` into the PR branch (with the `pull` skill) and Git reports a conflict in any file that is not Markdown (`*.md`):
    - Resolve it so that both sides keep their behaviour: the PR's change and whatever `origin/main` added. Read the other side's tests to know what it promises; never drop or weaken one of its tests to make the merge pass.
    - Where the two sides now interact (for example two features sharing the same DataChannel, queue or session engine), add a test at the seam that exercises both together.
