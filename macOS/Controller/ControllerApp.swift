@@ -5,10 +5,10 @@ import SwiftUI
 
 @main
 struct ControllerApp: App {
-    @AppStorage("serverAddress") private var serverAddress = SignalingSocket.defaultAddress
     @Environment(\.openWindow) private var openWindow
     @State private var controller: ControllerSessionEngine
     @State private var showsStatistics = false
+    private let serverAddress = ServerAddress.resolve()
     private let video: WebRTCVideo
 
     init() {
@@ -62,7 +62,7 @@ struct ControllerApp: App {
                 }
             }
             .frame(minWidth: 360, minHeight: 300)
-            .onChange(of: serverAddress, initial: true) {
+            .onAppear {
                 controller.connect(to: serverAddress)
             }
         }
@@ -131,11 +131,10 @@ struct ControllerApp: App {
         .defaultLaunchBehavior(.suppressed)
 
         Settings {
-            ControllerSettings(serverAddress: serverAddress, name: controller.name) { address, name in
+            ControllerSettings(name: controller.name) { name in
                 UserDefaults.standard.set(name, forKey: "controllerName")
                 controller.name = name
-                serverAddress = address
-                controller.connect(to: address)
+                controller.connect(to: serverAddress)
             }
         }
     }
@@ -309,17 +308,14 @@ private final class MouseSurface: NSView {
 }
 
 private struct ControllerSettings: View {
-    @State var serverAddress: String
     @State var name: String
-    let save: (String, String) -> Void
+    let save: (String) -> Void
 
     var body: some View {
         Form {
             TextField("控制端名称", text: $name)
-            TextField("Go 服务地址", text: $serverAddress, prompt: Text("http://mac-mini.local:8080"))
-            Button("保存") { save(serverAddress, name.trimmingCharacters(in: .whitespacesAndNewlines)) }
-                .disabled(serverAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
-                          name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            Button("保存") { save(name.trimmingCharacters(in: .whitespacesAndNewlines)) }
+                .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
         .padding()
         .frame(width: 440)
