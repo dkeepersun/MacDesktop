@@ -4,6 +4,8 @@ public enum SessionState: Equatable, Sendable {
     case direct
     case disconnected(DisconnectReason)
 
+    public var canDisconnect: Bool { self == .connecting || self == .direct }
+
     public var description: String {
         switch self {
         case .idle: "暂无会话"

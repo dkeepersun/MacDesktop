@@ -61,6 +61,14 @@ import RemoteCore
         }
     }
 
+    public func stop() async {
+        let task = connectionTask
+        connectionTask = nil
+        socket = nil
+        task?.cancel()
+        await task?.value
+    }
+
     public func requestSession(with host: Device) async throws -> Bool {
         guard let socket, host.role == .host, host.online else { return false }
         if let selectedHostID { return selectedHostID == host.installationID }
@@ -85,15 +93,16 @@ import RemoteCore
             try await handle(message, from: connection)
         } catch {
             guard socket === connection else { return }
-            if let id = session?.id {
-                clearSession(.networkInterrupted)
-                try await connection.send(SignalingMessage(.sessionEnded(sessionID: id, reason: .networkInterrupted)))
-            } else if case let .sessionStarted(id, _, _) = message.payload, selectedHostID != nil {
-                clearSession(.networkInterrupted)
-                try await connection.send(SignalingMessage(.sessionEnded(sessionID: id, reason: .networkInterrupted)))
+            let id: String
+            if let session {
+                id = session.id
+            } else if case let .sessionStarted(startedID, _, _) = message.payload, selectedHostID != nil {
+                id = startedID
             } else {
                 throw error
             }
+            clearSession(.networkInterrupted)
+            try await connection.send(SignalingMessage(.sessionEnded(sessionID: id, reason: .networkInterrupted)))
         }
     }
 

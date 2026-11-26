@@ -4,6 +4,7 @@ import SwiftUI
 
 @main
 struct ControllerApp: App {
+    @NSApplicationDelegateAdaptor(ControllerLifecycle.self) private var lifecycle
     @AppStorage("serverAddress") private var serverAddress = SignalingSocket.defaultAddress
     @Environment(\.openWindow) private var openWindow
     @State private var controller: ControllerSessionEngine
@@ -37,6 +38,7 @@ struct ControllerApp: App {
             }
             .frame(minWidth: 360, minHeight: 240)
             .onChange(of: serverAddress, initial: true) {
+                lifecycle.controller = controller
                 controller.connect(to: serverAddress)
             }
         }
@@ -47,7 +49,7 @@ struct ControllerApp: App {
                     Text(controller.state.description)
                     Spacer()
                     Button("断开会话") { Task { await controller.disconnect() } }
-                        .disabled(controller.state != .connecting && controller.state != .direct)
+                        .disabled(!controller.state.canDisconnect)
                 }
                 .padding(.horizontal)
                 WebRTCVideoView(video: video)
@@ -84,5 +86,18 @@ private struct ControllerSettings: View {
         }
         .padding()
         .frame(width: 440)
+    }
+}
+
+@MainActor private final class ControllerLifecycle: NSObject, NSApplicationDelegate {
+    weak var controller: ControllerSessionEngine?
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let controller else { return .terminateNow }
+        Task {
+            await controller.stop()
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
     }
 }

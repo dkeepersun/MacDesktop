@@ -19,6 +19,10 @@ public protocol SignalingConnection: AnyObject {
     ) async throws
 }
 
+public enum SignalingClose: Error {
+    case registrationReplaced
+}
+
 public final class SignalingSocket: SignalingConnection, Sendable {
     public static let defaultAddress = "http://localhost:8080"
     private let socket: URLSessionWebSocketTask
@@ -57,7 +61,14 @@ public final class SignalingSocket: SignalingConnection, Sendable {
             try await register()
             while !Task.isCancelled {
                 let data: Data
-                switch try await socket.receive() {
+                let frame: URLSessionWebSocketTask.Message
+                do {
+                    frame = try await socket.receive()
+                } catch {
+                    if socket.closeCode.rawValue == 4001 { throw SignalingClose.registrationReplaced }
+                    throw error
+                }
+                switch frame {
                 case .string(let text): data = Data(text.utf8)
                 case .data(let bytes): data = bytes
                 @unknown default: continue

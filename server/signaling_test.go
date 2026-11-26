@@ -326,14 +326,20 @@ func TestSignalingKeepsNewestOfflineDevices(t *testing.T) {
 	expectDeviceList(t, controller, append(devices, newDevice, onlineHost)...)
 }
 
-func TestReplacementEndsSessionAndKeepsHostOnline(t *testing.T) {
-	server := httptest.NewServer(newSignalingHandler())
-	t.Cleanup(server.Close)
+func registeredPeers(t *testing.T, server *httptest.Server) (*websocket.Conn, *websocket.Conn) {
+	t.Helper()
 	host, controller := dialPeer(t, server), dialPeer(t, server)
 	registerPeer(t, controller, typeRegisterController, "controller", "MacBook")
 	receive[deviceList](t, controller)
-	registerPeer(t, host, typeRegisterHost, "host-1", "old")
+	registerPeer(t, host, typeRegisterHost, "host-1", "mini")
 	receive[deviceList](t, controller)
+	return host, controller
+}
+
+func TestReplacementEndsSessionAndKeepsHostOnline(t *testing.T) {
+	server := httptest.NewServer(newSignalingHandler())
+	t.Cleanup(server.Close)
+	host, controller := registeredPeers(t, server)
 	id := startSession(t, host, controller)
 	replacement := dialPeer(t, server)
 	registerPeer(t, replacement, typeRegisterHost, "host-1", "new")
@@ -344,8 +350,8 @@ func TestReplacementEndsSessionAndKeepsHostOnline(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
-	if _, _, err := host.Read(ctx); err == nil || ctx.Err() != nil {
-		t.Fatalf("old connection still open: %v", err)
+	if _, _, err := host.Read(ctx); websocket.CloseStatus(err) != 4001 {
+		t.Fatalf("expected replacement close code 4001, got %v", err)
 	}
 	startSession(t, replacement, controller)
 }
@@ -353,11 +359,7 @@ func TestReplacementEndsSessionAndKeepsHostOnline(t *testing.T) {
 func TestHeartbeatTimesOutSilentHost(t *testing.T) {
 	server := httptest.NewServer(signalingHandlerWithHeartbeat(100*time.Millisecond, 300*time.Millisecond))
 	t.Cleanup(server.Close)
-	host, controller := dialPeer(t, server), dialPeer(t, server)
-	registerPeer(t, controller, typeRegisterController, "controller", "MacBook")
-	receive[deviceList](t, controller)
-	registerPeer(t, host, typeRegisterHost, "host-1", "mini")
-	receive[deviceList](t, controller)
+	host, controller := registeredPeers(t, server)
 	id := startSession(t, host, controller)
 	expect(t, controller, sessionEnded{envelope: envelope{Type: typeSessionEnded}, SessionID: id, Reason: reasonNetworkInterrupted})
 	list := receive[deviceList](t, controller)
@@ -369,11 +371,7 @@ func TestHeartbeatTimesOutSilentHost(t *testing.T) {
 func TestEitherPeerCanEndSession(t *testing.T) {
 	server := httptest.NewServer(newSignalingHandler())
 	t.Cleanup(server.Close)
-	host, controller := dialPeer(t, server), dialPeer(t, server)
-	registerPeer(t, controller, typeRegisterController, "controller", "MacBook")
-	receive[deviceList](t, controller)
-	registerPeer(t, host, typeRegisterHost, "host-1", "mini")
-	receive[deviceList](t, controller)
+	host, controller := registeredPeers(t, server)
 	for _, reason := range []disconnectReason{reasonPeerEnded, reasonNetworkInterrupted} {
 		for _, sender := range []*websocket.Conn{host, controller} {
 			receiver := controller

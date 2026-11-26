@@ -166,6 +166,7 @@ private final class VideoSink: SharedDisplayVideoSink {
 }
 
 @MainActor private final class ReconnectSocket: SignalingConnection {
+    var replaced = false
     let canRegister: Bool
     let record: (SignalingMessage) -> Void
 
@@ -182,6 +183,7 @@ private final class VideoSink: SharedDisplayVideoSink {
     func run(registering register: @MainActor () async throws -> Void,
              receiving receive: @MainActor (SignalingMessage) async throws -> Void) async throws {
         try await register()
+        if replaced { throw SignalingClose.registrationReplaced }
     }
 }
 
@@ -192,4 +194,20 @@ private final class VideoSink: SharedDisplayVideoSink {
     try await engine.receive(SignalingMessage(.sessionStarted(sessionID: "failed", iceServers: [])))
     #expect(engine.state == .disconnected(.networkInterrupted))
     #expect(sent.last?.payload == .sessionEnded(sessionID: "failed", reason: .networkInterrupted))
+}
+
+@Test @MainActor func replacedHostLeavesNewRegistrationOnline() async {
+    var attempts = 0
+    let signaling = HostSignaling(makeConnection: {
+        attempts += 1
+        let socket = ReconnectSocket(canRegister: true) { _ in }
+        socket.replaced = true
+        return socket
+    }, sleep: { _ in
+        Issue.record("Replaced host scheduled a reconnect")
+        throw CancellationError()
+    })
+    let engine = HostSessionEngine(capture: Capture(), makePeer: { _, _ in OfferPeer() }, send: signaling.send)
+    await signaling.run(engine: engine, name: "mini", installationID: "host")
+    #expect(attempts == 1)
 }

@@ -16,6 +16,9 @@ import (
 
 const maxOfflineDevices = 64
 
+// A superseded host must not reconnect and evict its replacement.
+const registrationReplaced websocket.StatusCode = 4001
+
 type deviceID struct {
 	role           deviceRole
 	installationID string
@@ -30,6 +33,7 @@ type peer struct {
 	id       deviceID
 	sessions map[string]*session
 	outbox   chan any
+	replaced chan struct{}
 	cancel   context.CancelFunc
 }
 
@@ -89,6 +93,7 @@ func (s *signaling) connect(w http.ResponseWriter, r *http.Request) {
 	p := &peer{
 		sessions: make(map[string]*session),
 		outbox:   make(chan any, 32),
+		replaced: make(chan struct{}),
 		cancel:   cancel,
 	}
 	heartbeatDone := make(chan struct{})
@@ -118,6 +123,9 @@ func (s *signaling) connect(w http.ResponseWriter, r *http.Request) {
 		for {
 			select {
 			case <-ctx.Done():
+				return
+			case <-p.replaced:
+				conn.Close(registrationReplaced, "registration replaced")
 				return
 			case message := <-p.outbox:
 				writeCtx, stop := context.WithTimeout(ctx, 5*time.Second)
@@ -162,7 +170,7 @@ func (s *signaling) handle(p *peer, message any) bool {
 	}
 
 	if entry := s.devices[p.id]; entry == nil || entry.peer != p {
-		return false
+		return true
 	}
 
 	switch message := message.(type) {
@@ -209,7 +217,7 @@ func (s *signaling) register(p *peer, message *registration) bool {
 	if previous := s.devices[id]; previous != nil {
 		if previous.peer != nil {
 			previous.peer.endSessions(reasonNetworkInterrupted)
-			previous.peer.cancel()
+			close(previous.peer.replaced)
 		}
 		s.offlineDevices = slices.DeleteFunc(s.offlineDevices, func(offlineID deviceID) bool {
 			return offlineID == id

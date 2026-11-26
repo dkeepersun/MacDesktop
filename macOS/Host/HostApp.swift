@@ -12,7 +12,7 @@ struct HostApp: App {
             if let engine = startup.engine {
                 Text(engine.state.description)
                 if let name = engine.controllerName { Text("控制端 · \(name)") }
-                if engine.state == .connecting || engine.state == .direct {
+                if engine.state.canDisconnect {
                     Button("断开会话") { Task { await engine.disconnect() } }
                 }
             }
@@ -27,6 +27,18 @@ struct HostApp: App {
 private final class HostStartup: NSObject, NSApplicationDelegate, ObservableObject {
     @Published private(set) var engine: HostSessionEngine?
 
+    private var signalingTask: Task<Void, Never>?
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let signalingTask else { return .terminateNow }
+        signalingTask.cancel()
+        Task {
+            await signalingTask.value
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         let configuration = UserDefaults.standard
         let identity = InstallationIdentity(name: configuration.string(forKey: "hostName"))
@@ -36,6 +48,6 @@ private final class HostStartup: NSObject, NSApplicationDelegate, ObservableObje
             capture: ScreenCaptureKitDisplay(), makePeer: WebRTCSessionFactory().makePeer, send: signaling.send
         )
         self.engine = engine
-        Task { await signaling.run(engine: engine, name: identity.name, installationID: identity.id) }
+        signalingTask = Task { await signaling.run(engine: engine, name: identity.name, installationID: identity.id) }
     }
 }

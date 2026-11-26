@@ -25,11 +25,15 @@ public final class HostSignaling {
                     try await engine.register(name: name, installationID: installationID)
                     delay = 1
                 }, receiving: engine.receive)
+            } catch SignalingClose.registrationReplaced {
+                connection = nil
+                await engine.close()
+                return
             } catch {
                 // Both a failed registration and a dropped connection use the retry below.
             }
             connection = nil
-            await engine.close()
+            await engine.close(reason: Task.isCancelled ? .hostDisconnected : .networkInterrupted)
             guard !Task.isCancelled else { return }
             do { try await sleep(.seconds(delay)) } catch { return }
             delay = min(delay * 2, 30)

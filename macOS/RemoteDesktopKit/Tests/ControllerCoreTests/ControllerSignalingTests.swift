@@ -244,3 +244,12 @@ import Testing
     #expect(fixture.controller.state == .disconnected(.peerEnded))
     try #require(await fixture.controller.requestSession(with: fixture.host))
 }
+
+@Test(.timeLimit(.minutes(1))) @MainActor func stoppingControllerWaitsForSignalingAndPeerCleanup() async throws {
+    let fixture = try await ControllerFixture()
+    try await fixture.startSession()
+    await fixture.controller.stop()
+    #expect(fixture.connection.ended)
+    #expect(fixture.peer.closed)
+    #expect(fixture.controller.state == .disconnected(.controllerDisconnected))
+}
