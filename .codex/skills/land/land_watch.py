@@ -4,24 +4,12 @@ from __future__ import annotations
 import asyncio
 import json
 import random
-import re
+import time
 from dataclasses import dataclass
-from datetime import datetime
 from typing import Any
 
 POLL_SECONDS = 10
 CHECKS_APPEAR_TIMEOUT_SECONDS = 120
-CODEX_CONNECTOR_LOGIN = "chatgpt-codex-connector[bot]"
-CODEX_ENVIRONMENT_NOTICE = (
-    "To use Codex here, [create an environment for this repo]"
-    "(https://chatgpt.com/codex/cloud/settings/environments)."
-)
-CODEX_BOTS = {
-    CODEX_CONNECTOR_LOGIN,
-    "github-actions[bot]",
-    "codex-gc-app[bot]",
-    "app/codex-gc-app",
-}
 MAX_GH_RETRIES = 5
 BASE_GH_BACKOFF_SECONDS = 2
 
@@ -29,10 +17,10 @@ BASE_GH_BACKOFF_SECONDS = 2
 @dataclass
 class PrInfo:
     number: int
-    url: str
+    state: str
     head_sha: str
-    mergeable: str | None
-    merge_state: str | None
+    mergeable: str
+    merge_state: str
 
 
 class RateLimitError(RuntimeError):
@@ -69,616 +57,170 @@ async def run_gh(*args: str) -> str:
     raise RateLimitError(last_error)
 
 
-async def get_pr_info() -> PrInfo:
+async def get_pr_info(pr_number: int | None = None) -> PrInfo:
+    pr_args = () if pr_number is None else (str(pr_number),)
     data = await run_gh(
-        "pr",
-        "view",
-        "--json",
-        "number,url,headRefOid,mergeable,mergeStateStatus",
+        "pr", "view", *pr_args, "--json",
+        "number,state,headRefOid,mergeable,mergeStateStatus",
     )
     parsed = json.loads(data)
     return PrInfo(
         number=parsed["number"],
-        url=parsed["url"],
+        state=parsed["state"],
         head_sha=parsed["headRefOid"],
-        mergeable=parsed.get("mergeable"),
-        merge_state=parsed.get("mergeStateStatus"),
+        mergeable=parsed["mergeable"],
+        merge_state=parsed["mergeStateStatus"],
     )
 
 
-async def get_paginated_list(endpoint: str) -> list[dict[str, Any]]:
-    page = 1
-    items: list[dict[str, Any]] = []
-    while True:
-        data = await run_gh(
-            "api",
-            "--method",
-            "GET",
-            endpoint,
-            "-f",
-            "per_page=100",
-            "-f",
-            f"page={page}",
-        )
-        batch = json.loads(data)
-        if not batch:
-            break
-        items.extend(batch)
-        page += 1
-    return items
+async def graphql_repositories(query: str, **variables: str) -> list[dict[str, Any]]:
+    args = ["api", "graphql", "--paginate", "--slurp", "-f", f"query={query}",
+            "-F", "owner={owner}", "-F", "repo={repo}"]
+    for key, value in variables.items():
+        args.extend(("-F", f"{key}={value}"))
+    pages = json.loads(await run_gh(*args))
+    return [page["data"]["repository"] for page in pages]
 
 
-async def get_issue_comments(pr_number: int) -> list[dict[str, Any]]:
-    return await get_paginated_list(
-        f"repos/{{owner}}/{{repo}}/issues/{pr_number}/comments",
+async def get_verify(head_sha: str) -> dict[str, Any] | None:
+    repositories = await graphql_repositories(
+        """
+        query($owner: String!, $repo: String!, $head: GitObjectID!, $endCursor: String) {
+          repository(owner: $owner, name: $repo) {
+            object(oid: $head) {
+              ... on Commit {
+                oid
+                statusCheckRollup {
+                  contexts(first: 100, after: $endCursor) {
+                    nodes {
+                      ... on CheckRun {
+                        databaseId
+                        name
+                        status
+                        conclusion
+                        checkSuite { workflowRun { workflow { name resourcePath } } }
+                      }
+                    }
+                    pageInfo { hasNextPage endCursor }
+                  }
+                }
+              }
+            }
+          }
+        }
+        """,
+        head=head_sha,
     )
-
-
-async def get_review_comments(pr_number: int) -> list[dict[str, Any]]:
-    return await get_paginated_list(
-        f"repos/{{owner}}/{{repo}}/pulls/{pr_number}/comments",
-    )
-
-
-async def get_reviews(pr_number: int) -> list[dict[str, Any]]:
-    page = 1
-    reviews: list[dict[str, Any]] = []
-    while True:
-        data = await run_gh(
-            "api",
-            "--method",
-            "GET",
-            f"repos/{{owner}}/{{repo}}/pulls/{pr_number}/reviews",
-            "-f",
-            "per_page=100",
-            "-f",
-            f"page={page}",
-        )
-        batch = json.loads(data)
-        if not batch:
-            break
-        reviews.extend(batch)
-        page += 1
-    return reviews
-
-
-async def get_check_runs(head_sha: str) -> list[dict[str, Any]]:
-    page = 1
-    check_runs: list[dict[str, Any]] = []
-    while True:
-        data = await run_gh(
-            "api",
-            "--method",
-            "GET",
-            f"repos/{{owner}}/{{repo}}/commits/{head_sha}/check-runs",
-            "-f",
-            "per_page=100",
-            "-f",
-            f"page={page}",
-        )
-        payload = json.loads(data)
-        batch = payload.get("check_runs", [])
-        if not batch:
-            break
-        check_runs.extend(batch)
-        total_count = payload.get("total_count")
-        if total_count is not None and len(check_runs) >= total_count:
-            break
-        page += 1
-    return check_runs
-
-
-def parse_time(value: str) -> datetime:
-    normalized = value.replace("Z", "+00:00")
-    return datetime.fromisoformat(normalized)
-
-
-CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
-
-
-def sanitize_terminal_output(value: str) -> str:
-    return CONTROL_CHARS_RE.sub("", value)
-
-
-def check_timestamp(check: dict[str, Any]) -> datetime | None:
-    for key in ("completed_at", "started_at", "run_started_at", "created_at"):
-        value = check.get(key)
-        if value:
-            return parse_time(value)
-    return None
-
-
-def dedupe_check_runs(check_runs: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    latest_by_name: dict[str, dict[str, Any]] = {}
-    for check in check_runs:
-        name = check.get("name", "unknown")
-        timestamp = check_timestamp(check)
-        if name not in latest_by_name:
-            latest_by_name[name] = check
+    matching = []
+    for repo in repositories:
+        commit = repo["object"]
+        if not commit or commit["oid"] != head_sha or not commit["statusCheckRollup"]:
             continue
-        existing = latest_by_name[name]
-        existing_timestamp = check_timestamp(existing)
-        if timestamp is None:
-            continue
-        if existing_timestamp is None or timestamp > existing_timestamp:
-            latest_by_name[name] = check
-    return list(latest_by_name.values())
-
-
-def summarize_checks(check_runs: list[dict[str, Any]]) -> tuple[bool, bool, list[str]]:
-    if not check_runs:
-        return True, False, ["no checks reported"]
-    check_runs = dedupe_check_runs(check_runs)
-    pending = False
-    failed = False
-    failures: list[str] = []
-    for check in check_runs:
-        status = check.get("status")
-        conclusion = check.get("conclusion")
-        name = check.get("name", "unknown")
-        if status != "completed":
-            pending = True
-            continue
-        if conclusion not in ("success", "skipped", "neutral"):
-            failed = True
-            failures.append(f"{name}: {conclusion}")
-    return pending, failed, failures
-
-
-def latest_review_request_at(comments: list[dict[str, Any]]) -> datetime | None:
-    latest: datetime | None = None
-    for comment in comments:
-        if is_codex_bot_user(comment.get("user", {})):
-            continue
-        body = comment.get("body") or ""
-        if "@codex review" not in body or is_ai_review_body(body.strip()):
-            continue
-        timestamp = comment_time(comment)
-        if timestamp is None:
-            continue
-        if latest is None or timestamp > latest:
-            latest = timestamp
-    return latest
-
-
-def filter_codex_comments(
-    comments: list[dict[str, Any]],
-    review_requested_at: datetime | None,
-) -> list[dict[str, Any]]:
-    latest_codex_reply = latest_codex_reply_by_thread(comments)
-    latest_issue_ack = latest_codex_issue_reply_time(comments)
-    codex_comments = [c for c in comments if is_codex_bot_user(c.get("user", {}))]
-    filtered: list[dict[str, Any]] = []
-    for comment in codex_comments:
-        created_time = comment_time(comment)
-        if created_time is None:
-            continue
-        if review_requested_at is not None and created_time <= review_requested_at:
-            continue
-        is_threaded = bool(
-            comment.get("in_reply_to_id") or comment.get("pull_request_review_id")
-        )
-        if not is_threaded:
-            if latest_issue_ack is not None and created_time <= latest_issue_ack:
+        for check in commit["statusCheckRollup"]["contexts"]["nodes"]:
+            if not check or check.get("name") != "verify":
                 continue
-        else:
-            thread_root = thread_root_id(comment)
-            last_reply = None
-            if thread_root is not None:
-                last_reply = latest_codex_reply.get(thread_root)
-            if last_reply and last_reply > created_time:
-                continue
-        filtered.append(comment)
-    return filtered
+            suite = check.get("checkSuite") or {}
+            run = suite.get("workflowRun") or {}
+            workflow = run.get("workflow") or {}
+            if (
+                workflow.get("name") == "Verification"
+                and workflow.get("resourcePath", "").endswith("/actions/workflows/verify.yml")
+            ):
+                matching.append(check)
+    # A rerun can register a new check for the same commit. Use the latest one.
+    return max(matching, key=lambda check: check["databaseId"], default=None)
 
 
-def is_codex_bot_user(user: dict[str, Any]) -> bool:
-    login = user.get("login") or ""
-    return login in CODEX_BOTS
-
-
-def is_bot_user(user: dict[str, Any]) -> bool:
-    login = user.get("login") or ""
-    if is_codex_bot_user(user):
-        return True
-    if user.get("type") == "Bot":
-        return True
-    return login.endswith("[bot]")
-
-
-def is_codex_reply_body(body: str) -> bool:
-    return body.startswith("[codex]")
-
-
-def is_ai_review_body(body: str) -> bool:
-    return body.partition("\n")[0].rstrip() == "[ai-review]"
-
-
-def has_trusted_ai_review_marker(comment: dict[str, Any], body: str) -> bool:
-    return is_ai_review_body(body) and (
-        comment.get("author_association") == "OWNER"
-        or is_codex_bot_user(comment.get("user", {}))
-    )
-
-
-def is_issue_review_body(body: str) -> bool:
-    return body.startswith("## Codex Review") or is_ai_review_body(body)
-
-
-def ai_review_verdict(body: str) -> str | None:
-    header, _, _ = body.replace("\r\n", "\n").partition("\n### ")
-    metadata = "\n".join(line.rstrip() for line in header.splitlines() if line.strip())
-    match = re.fullmatch(
-        r"\[ai-review\]\n## AI Review\n\*\*Verdict\*\*:[ \t]*"
-        r"(approved|changes required|escalated to human)"
-        r"(?:\n\*\*Round\*\*:[ \t]*[0-9]+)?",
-        metadata,
-    )
-    return match[1] if match else None
-
-
-def filter_top_level_comments(comments: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    ai_reviews: list[dict[str, Any]] = []
-    filtered: list[dict[str, Any]] = []
-    for comment in comments:
-        body = (comment.get("body") or "").strip()
-        if (
-            body == CODEX_ENVIRONMENT_NOTICE
-            and comment.get("user", {}).get("login") == CODEX_CONNECTOR_LOGIN
-        ):
-            continue
-        if (
-            has_trusted_ai_review_marker(comment, body)
-            and ai_review_verdict(body) is not None
-        ):
-            ai_reviews.append(comment)
-        else:
-            filtered.append(comment)
-
-    # GitHub's creation timestamps have second precision. Comment IDs break ties.
-    latest_review = max(
-        ai_reviews,
-        key=lambda comment: (comment.get("created_at") or "", comment.get("id") or 0),
-        default=None,
-    )
-    if latest_review is not None:
-        body = (latest_review.get("body") or "").strip()
-        if ai_review_verdict(body) != "approved":
-            filtered.append(latest_review)
-    return filtered
-
-
-def latest_codex_issue_reply_time(
-    comments: list[dict[str, Any]],
-) -> datetime | None:
-    latest: datetime | None = None
-    for comment in comments:
-        body = (comment.get("body") or "").strip()
-        if not is_codex_reply_body(body):
-            continue
-        created_time = comment_time(comment)
-        if created_time is None:
-            continue
-        if latest is None or created_time > latest:
-            latest = created_time
-    return latest
-
-
-def filter_human_issue_comments(comments: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    latest_ack = latest_codex_issue_reply_time(comments)
-    filtered: list[dict[str, Any]] = []
-    for comment in comments:
-        if is_bot_user(comment.get("user", {})):
-            continue
-        body = (comment.get("body") or "").strip()
-        if is_codex_reply_body(body):
-            continue
-        if is_issue_review_body(body):
-            continue
-        if "@codex review" in body:
-            continue
-        created_time = comment_time(comment)
-        if (
-            latest_ack is not None
-            and created_time is not None
-            and created_time <= latest_ack
-        ):
-            continue
-        filtered.append(comment)
-    return filtered
-
-
-def filter_issue_review_comments(
-    comments: list[dict[str, Any]],
+async def get_review_nodes(
+    pr_number: int, connection: str, fields: str,
 ) -> list[dict[str, Any]]:
-    latest_ack = latest_codex_issue_reply_time(comments)
-    filtered: list[dict[str, Any]] = []
-    for comment in comments:
-        body = (comment.get("body") or "").strip()
-        if not is_issue_review_body(body):
-            continue
-        created_time = comment_time(comment)
-        if (
-            latest_ack is not None
-            and created_time is not None
-            and created_time <= latest_ack
-            and not has_trusted_ai_review_marker(comment, body)
-        ):
-            continue
-        filtered.append(comment)
-    return filtered
-
-
-def thread_root_id(comment: dict[str, Any]) -> int | None:
-    return comment.get("in_reply_to_id") or comment.get("id")
-
-
-def comment_time(comment: dict[str, Any]) -> datetime | None:
-    timestamp = comment.get("updated_at") or comment.get("created_at")
-    if not timestamp:
-        return None
-    return parse_time(timestamp)
-
-
-def latest_codex_reply_by_thread(
-    comments: list[dict[str, Any]],
-) -> dict[int, datetime]:
-    latest: dict[int, datetime] = {}
-    for comment in comments:
-        body = (comment.get("body") or "").strip()
-        if not is_codex_reply_body(body):
-            continue
-        thread_root = thread_root_id(comment)
-        created_time = comment_time(comment)
-        if thread_root is None or created_time is None:
-            continue
-        existing = latest.get(thread_root)
-        if existing is None or created_time > existing:
-            latest[thread_root] = created_time
-    return latest
-
-
-def filter_human_review_comments(
-    comments: list[dict[str, Any]],
-) -> list[dict[str, Any]]:
-    latest_codex_reply = latest_codex_reply_by_thread(comments)
-    filtered: list[dict[str, Any]] = []
-    for comment in comments:
-        if is_bot_user(comment.get("user", {})):
-            continue
-        body = (comment.get("body") or "").strip()
-        if is_codex_reply_body(body):
-            continue
-        thread_root = thread_root_id(comment)
-        created_time = comment_time(comment)
-        last_codex_reply = None
-        if thread_root is not None:
-            last_codex_reply = latest_codex_reply.get(thread_root)
-        if last_codex_reply and created_time and created_time <= last_codex_reply:
-            continue
-        filtered.append(comment)
-    return filtered
-
-
-def is_blocking_review(
-    review: dict[str, Any],
-    review_requested_at: datetime | None,
-) -> bool:
-    created_at = review.get("submitted_at") or review.get("created_at")
-    if not created_at:
-        return False
-    user_login = review.get("user", {}).get("login")
-    created_time = parse_time(created_at)
-    if (
-        user_login in CODEX_BOTS
-        and review_requested_at is not None
-        and created_time <= review_requested_at
-    ):
-        return False
-    body = (review.get("body") or "").strip()
-    state = review.get("state")
-    if user_login in CODEX_BOTS:
-        return state == "CHANGES_REQUESTED"
-    if body.startswith("[codex]") or state in ("APPROVED", "DISMISSED"):
-        return False
-    blocking = False
-    if body or state == "CHANGES_REQUESTED":
-        blocking = True
-    elif state == "COMMENTED":
-        blocking = False
-    elif state:
-        blocking = state not in ("APPROVED", "DISMISSED")
-    return blocking
-
-
-def review_timestamp(review: dict[str, Any]) -> datetime | None:
-    created_at = review.get("submitted_at") or review.get("created_at")
-    if not created_at:
-        return None
-    return parse_time(created_at)
-
-
-def dedupe_reviews(reviews: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    latest_by_user: dict[str, dict[str, Any]] = {}
-    for review in reviews:
-        user_login = review.get("user", {}).get("login")
-        if not user_login:
-            continue
-        timestamp = review_timestamp(review)
-        if user_login not in latest_by_user:
-            latest_by_user[user_login] = review
-            continue
-        existing = latest_by_user[user_login]
-        existing_timestamp = review_timestamp(existing)
-        if timestamp is None:
-            continue
-        if existing_timestamp is None or timestamp > existing_timestamp:
-            latest_by_user[user_login] = review
-    return list(latest_by_user.values())
-
-
-def filter_blocking_reviews(
-    reviews: list[dict[str, Any]],
-    review_requested_at: datetime | None,
-) -> list[dict[str, Any]]:
+    repositories = await graphql_repositories(
+        f"""
+        query($owner: String!, $repo: String!, $number: Int!, $endCursor: String) {{
+          repository(owner: $owner, name: $repo) {{
+            pullRequest(number: $number) {{
+              {connection}(first: 100, after: $endCursor) {{
+                nodes {{ {fields} }}
+                pageInfo {{ hasNextPage endCursor }}
+              }}
+            }}
+          }}
+        }}
+        """,
+        number=str(pr_number),
+    )
     return [
-        review
-        for review in dedupe_reviews(reviews)
-        if is_blocking_review(review, review_requested_at)
+        node
+        for repo in repositories
+        for node in repo["pullRequest"][connection]["nodes"]
     ]
 
 
-def is_merge_conflicting(pr: PrInfo) -> bool:
-    return pr.mergeable == "CONFLICTING" or pr.merge_state == "DIRTY"
+def pr_exit_code(pr: PrInfo, head_sha: str) -> int | None:
+    if pr.state != "OPEN":
+        print(f"PR is {pr.state.lower()}.")
+        return 1
+    if pr.mergeable == "CONFLICTING" or pr.merge_state == "DIRTY":
+        print("PR has merge conflicts. Merge origin/main into the branch before retrying.")
+        return 5
+    if pr.head_sha != head_sha:
+        print("PR head updated. Sync the branch and restart verification.")
+        return 4
+    return None
 
 
-async def fetch_review_context(
-    pr_number: int,
-) -> tuple[
-    list[dict[str, Any]],
-    list[dict[str, Any]],
-    list[dict[str, Any]],
-    datetime | None,
-]:
-    issue_comments = filter_top_level_comments(await get_issue_comments(pr_number))
-    review_request_at = latest_review_request_at(issue_comments)
-    review_comments = await get_review_comments(pr_number)
-    reviews = await get_reviews(pr_number)
-    return issue_comments, review_comments, reviews, review_request_at
-
-
-def raise_on_human_feedback(
-    issue_comments: list[dict[str, Any]],
-    review_comments: list[dict[str, Any]],
-    reviews: list[dict[str, Any]],
-    review_request_at: datetime | None,
-) -> None:
-    human_issue_comments = filter_human_issue_comments(issue_comments)
-    issue_review_comments = filter_issue_review_comments(issue_comments)
-    human_review_comments = filter_human_review_comments(review_comments)
-    if human_issue_comments or human_review_comments or issue_review_comments:
-        print("Review comments detected. Address before merge.")
-        print(
-            "Reminder: decide whether feedback stays in scope; defer if needed "
-            "and note in your root-level update.",
-        )
-        raise SystemExit(2)
-    blocking_reviews = filter_blocking_reviews(reviews, review_request_at)
-    if blocking_reviews:
-        print("Review states/comments detected. Address before merge.")
-        print(
-            "Reminder: keep PR title/description aligned with the full scope "
-            "when changes expand.",
-        )
-        raise SystemExit(2)
-
-
-async def wait_for_codex(pr_number: int, checks_done: asyncio.Event) -> None:
-    print("Waiting for review feedback...", flush=True)
-    while True:
-        (
-            issue_comments,
-            review_comments,
-            reviews,
-            review_request_at,
-        ) = await fetch_review_context(pr_number)
-        bot_issue_comments = filter_codex_comments(issue_comments, review_request_at)
-        bot_review_comments = filter_codex_comments(review_comments, review_request_at)
-        bot_comments = bot_issue_comments + bot_review_comments
-        raise_on_human_feedback(
-            issue_comments,
-            review_comments,
-            reviews,
-            review_request_at,
-        )
-        if bot_comments:
-            latest = max(
-                bot_comments,
-                key=lambda comment: parse_time(comment["created_at"]),
-            )
-            body = sanitize_terminal_output(latest.get("body") or "").strip()
-            if body:
-                print("Codex left comments. Address feedback before merge.")
-                print(body)
-                raise SystemExit(2)
-        if checks_done.is_set():
-            return
-        await asyncio.sleep(POLL_SECONDS)
-
-
-async def wait_for_checks(head_sha: str, checks_done: asyncio.Event) -> None:
-    print("Waiting for CI checks...", flush=True)
-    empty_seconds = 0
-    while True:
-        check_runs = await get_check_runs(head_sha)
-        if not check_runs:
-            empty_seconds += POLL_SECONDS
-            if empty_seconds >= CHECKS_APPEAR_TIMEOUT_SECONDS:
-                print(
-                    "No checks detected after 120s; the Verification workflow "
-                    "should run on every PR, check CI configuration",
-                )
-                raise SystemExit(3)
-            await asyncio.sleep(POLL_SECONDS)
-            continue
-        empty_seconds = 0
-        pending, failed, failures = summarize_checks(check_runs)
-        if failed:
-            print("Checks failed:")
-            for failure in failures:
-                print(f"- {failure}")
-            raise SystemExit(3)
-        if not pending:
-            print("Checks passed")
-            checks_done.set()
-            return
-        await asyncio.sleep(POLL_SECONDS)
-
-
-async def watch_pr() -> None:
+async def watch_pr() -> int:
     pr = await get_pr_info()
-    if is_merge_conflicting(pr):
-        print(
-            "PR has merge conflicts. Resolve/rebase against main and push before "
-            "running land_watch again.",
-        )
-        raise SystemExit(5)
     head_sha = pr.head_sha
-    checks_done = asyncio.Event()
-    codex_task = asyncio.create_task(wait_for_codex(pr.number, checks_done))
-    checks_task = asyncio.create_task(wait_for_checks(head_sha, checks_done))
+    missing_since = None
+    print(f"Watching PR #{pr.number} at {head_sha} for Verification / verify and GitHub reviews.",
+          flush=True)
+    while True:
+        stop = pr_exit_code(pr, head_sha)
+        if stop is not None:
+            return stop
 
-    async def head_monitor() -> None:
-        while True:
-            current = await get_pr_info()
-            if is_merge_conflicting(current):
+        verify, reviews, threads = await asyncio.gather(
+            get_verify(head_sha),
+            get_review_nodes(pr.number, "latestOpinionatedReviews", "state"),
+            get_review_nodes(pr.number, "reviewThreads", "isResolved"),
+        )
+        if any(review["state"] == "CHANGES_REQUESTED" for review in reviews):
+            print("A GitHub review requests changes. Address before merge.")
+            return 2
+        if any(not thread["isResolved"] for thread in threads):
+            print("Unresolved GitHub review threads. Resolve them before merge.")
+            return 2
+
+        if verify is None:
+            now = time.monotonic()
+            if missing_since is None:
+                missing_since = now
+            if now - missing_since >= CHECKS_APPEAR_TIMEOUT_SECONDS:
                 print(
-                    "PR has merge conflicts. Resolve/rebase against main and push "
-                    "before running land_watch again.",
+                    f"No Verification / verify check detected for {head_sha} "
+                    f"after {CHECKS_APPEAR_TIMEOUT_SECONDS}s."
                 )
-                raise SystemExit(5)
-            if current.head_sha != head_sha:
-                print("PR head updated; pull/amend/force-push to retrigger CI")
-                raise SystemExit(4)
-            await asyncio.sleep(POLL_SECONDS)
+                return 3
+        else:
+            missing_since = None
+            if verify["status"] == "COMPLETED" and verify["conclusion"] != "SUCCESS":
+                print(f"Checks failed: Verification / verify: {verify['conclusion']}")
+                return 3
 
-    monitor_task = asyncio.create_task(head_monitor())
-    success_task = asyncio.gather(codex_task, checks_task)
+        if verify and verify["status"] == "COMPLETED" and pr.mergeable == "MERGEABLE":
+            # Recheck after the CI and review requests before handing this head to land.
+            current = await get_pr_info(pr.number)
+            stop = pr_exit_code(current, head_sha)
+            if stop is not None:
+                return stop
+            if current.mergeable == "MERGEABLE":
+                print(f"Checks passed: Verification / verify for {head_sha}")
+                return 0
 
-    done, pending = await asyncio.wait(
-        [monitor_task, success_task],
-        return_when=asyncio.FIRST_COMPLETED,
-    )
-    for task in pending:
-        task.cancel()
-    for task in done:
-        exc = task.exception()
-        if exc:
-            raise exc
+        await asyncio.sleep(POLL_SECONDS)
+        pr = await get_pr_info(pr.number)
 
 
 if __name__ == "__main__":
-    try:
-        asyncio.run(watch_pr())
-    except SystemExit as exc:
-        raise SystemExit(exc.code) from None
+    raise SystemExit(asyncio.run(watch_pr()))

@@ -1,0 +1,98 @@
+{
+  "21": [
+    {
+      "id": 7191105323,
+      "html_url": "https://github.com/dkeepersun/mac_desktop/pull/21#issuecomment-7191105323",
+      "body": "<!-- linear-linkback -->\n<details>\n<summary><a href=\"https://linear.app/dksun/issue/DKS-131/主机在鼠标松开注入持续失败后继续清理按钮\">DKS-131 主机在鼠标松开注入持续失败后继续清理按钮</a></summary>\n<p>\n\n@dk，主机成功注入鼠标按下后，如果显式鼠标松开在短时重试窗口内仍无法注入，主机会继续把按钮标记为按下。注入恢复后，下一次移动仍可能被当作拖动，直到收到「全部松开」或会话结束。此路径也存在于 P1-04 的基线中。复用其主机后台释放机制处理这种失败。 [DKS-104](https://linear.app/dksun/issue/DKS-104)\n\n## 验收标准\n\n- ☐ 通过 HostCore 假通道和假注入重现鼠标松开连续失败。注入恢复且没有新输入时，主机仍能完成松开。之后的移动为普通移动。\n- ☐ 释放等待与会话结束、通道关闭或新会话交错时，旧按钮得到清理，后续会话的按钮状态保持独立。\n- ☐ 保留普通点击、拖拽、黑边松开及修饰键清理行为。运行 `scripts/verify.sh`。\n\n延迟释放后的回显由 DKS-130 跟踪。\n</p>\n</details>\n<!-- linear-review-link -->\n<p><a href=\"https://linear.app/dksun/review/dks-131-主机在鼠标松开注入持续失败后继续清理按钮-ce635bcd5624?openGuide=true\">Review in Linear</a></p>\n",
+      "created_at": "2026-11-26T11:44:24Z",
+      "user": {
+        "login": "linear-code[bot]",
+        "type": "Bot"
+      }
+    },
+    {
+      "id": 7191268157,
+      "html_url": "https://github.com/dkeepersun/mac_desktop/pull/21#issuecomment-7191268157",
+      "body": "[ai-review]\n\n## AI Review\n\n**Verdict**: changes required\n**Round**: 1\n\n### Verification\n- scripts/verify.sh: Verification summary | Go tests=PASS | Swift Package tests=PASS | Host build=PASS | Controller build=PASS | total=243s\n- CI `verify`: 通过，提交 `db8a0e1`。[Verification 运行记录](https://github.com/dkeepersun/mac_desktop/actions/runs/45813266393/job/139886339689)\n- Commit statuses: 提交的状态列表为空，唯一检查来自 GitHub Actions。\n\n### Standards\n- `HostSignalingTests.swift:529`、`:562`、`:641` 用固定的第 4、5 次失败区分短时重试与后台重试。如果短时重试增加一次，空闲恢复用例仍可通过，但实际完成松开的是短时重试。会话结束用例也会提前触发。按 `.codex/skills/tdd/SKILL.md:14`，用假注入器的显式开关控制恢复，并从假通道回显等外部信号确认短时输入处理已结束，再恢复注入或结束会话。 — blocking\n- `HostSessionEngine.swift:625` 的 `retryPendingReleases()` 在鼠标释放队列为空时还会执行全量清理。显式表达两种清理模式，可以让调用方更容易看清清理范围。 — note\n- `HostSignalingTests.swift:528`、`:561` 的两个假注入闭包重复了拒绝松开和记录事件的逻辑，可复用本次新增的 `RecordingMouseInjector`。 — note\n\n### Spec\n- `HostSessionEngine.swift:558–567`、`:628–630` 会让一个失败的松开阻塞另一个按钮。让假注入器只拒绝左键松开，先发送左键按下和松开，再完成一次右击。当前实现会注入右键按下，却把右键松开排在左键之后，每次重试遇到左键失败就退出。基线会独立尝试右键松开。这违反 DKS-95「单击、双击、右键、拖拽在主机上都正确执行」。请在左键仍受阻时完成可成功的右键松开，并用 HostCore 假通道和假注入覆盖该序列。 — blocking\n- `HostSessionEngine.swift:547–551` 在有任意待松开按钮时丢弃所有移动。先按左键，再按右键，保持右键按住并让左键松开持续失败，下一条移动在基线会注入右键拖动，在当前实现中会被丢弃。DKS-131 要求「保留普通点击、拖拽、黑边松开及修饰键清理行为」。请保留仍按住的右键拖动，并继续防止待松开的左键产生误拖动。 — blocking\n\n### Follow-ups filed\n- 无\n\n### Manual checks\n- 不适用",
+      "created_at": "2026-11-26T11:52:10Z",
+      "user": {
+        "login": "dkeepersun",
+        "type": "User"
+      }
+    },
+    {
+      "id": 7191772759,
+      "html_url": "https://github.com/dkeepersun/mac_desktop/pull/21#issuecomment-7191772759",
+      "body": "[ai-review]\n\n## AI Review\n\n**Verdict**: changes required\n**Round**: 2\n\n### Verification\n- scripts/verify.sh: Verification summary | Go tests=PASS | Swift Package tests=PASS | Host build=PASS | Controller build=PASS | total=233s\n- CI `verify`: 提交 `ac0a512` 通过。[Verification 运行记录](https://github.com/dkeepersun/mac_desktop/actions/runs/45816687657/job/139898123608)\n- Commit statuses: 状态列表为空，唯一检查来自 GitHub Actions。\n- 审查期间 `origin/main` 前进到 `a097c77`（DKS-105）。本地合并在 `HostSessionEngine.swift` 冲突，已中止合并。上述本地结果针对 PR head `ac0a512`。\n\n### Standards\n- `HostSessionEngine.swift:597–601` 的 `lastPostedMouseEventID` 记录的是按协议顺序成功注入的最大事件 ID。后台可能稍后注入较早的事件，命名可体现这一点。 — note\n- `HostSignalingTests.swift:794–802` 的 `RecordingMouseInjector()` 默认拒绝左右键松开。构造时显式指定被拒绝的按钮，可以直接看出每个用例的故障条件。 — note\n\n### Spec\n- `HostSessionEngine.swift:647–655` 只在进入整批后台重试前检查 `inputOpen`。让 HostCore 假注入器拒绝两个按钮松开，保持 Shift 按下，等两个松开都进入后台重试后恢复注入。在第一个补松开的注入回调内同步发出 `.closed`。按代码路径，关闭回调将 `inputOpen` 设为 `false` 并安排清理，循环仍继续用缓存的 Shift 标志注入第二个松开，随后才松开 Shift。这违反 DKS-131 的通道关闭及修饰键清理要求。生产 WebRTC 适配器异步派发关闭通知，此处是公开 HostCore 适配器在同步回调下的静态发现。请在每次尝试前检查通道是否仍开放，让未松开的按钮交由全量清理路径处理，并用假通道和假注入断言关闭后的顺序为先松开 Shift，再松开剩余按钮。 — blocking\n\n### Follow-ups filed\n- 无\n\n### Manual checks\n- 不适用\n",
+      "created_at": "2026-11-26T12:15:37Z",
+      "user": {
+        "login": "dkeepersun",
+        "type": "User"
+      }
+    },
+    {
+      "id": 7192140553,
+      "html_url": "https://github.com/dkeepersun/mac_desktop/pull/21#issuecomment-7192140553",
+      "body": "[ai-review]\n\n## AI Review\n\n**Verdict**: approved\n**Round**: 3\n\n### Verification\n- scripts/verify.sh: Verification summary | Go tests=PASS | Swift Package tests=PASS | Host build=PASS | Controller build=PASS | total=127s\n- CI `verify`: PR 当前提交 `6c2c644` 通过。[Verification 运行记录](https://github.com/dkeepersun/mac_desktop/actions/runs/45819501916/job/139907765276)\n- Commit statuses: 状态列表为空，唯一检查来自 GitHub Actions。\n- 本地检出的 `6c2c644` 已包含 `origin/main` 的 `a097c77`。本地合并检查通过，140 项 Swift 测试通过。\n\n### Standards\n- 测试通过 HostCore 的假信令、假 DataChannel 和假注入器观察会话行为。PR 正文包含验证摘要、自查及边界检查、处置、影响范围和人工清单。\n- `HostSessionEngine.swift:675,697` 的显式与全量松开分别在注入成功后移除已按下的按钮。可复用这一步状态更新，同时保留各自的位置和修饰键规则。 — note\n- `HostSignalingTests.swift:658,741,833` 重复创建假对端、启动会话并取得回调，可以提取共同准备步骤并保留各场景的注入条件。 — note\n- `HostSignalingTests.swift:795–798` 等待拒绝信号后关闭通道。由拒绝注入的回调同步关闭能严格保证关闭发生在短时重试期间。 — note\n\n### Spec\n- 假通道用例通过后续回显确认短时松开重试已结束，并验证无新输入时恢复松开、下一次为普通移动、另一按钮的点击和拖动、会话切换以及通道同步关闭时先松开 Shift 再松开剩余按钮。DKS-105 的滚动位置、阶段、修饰键及回显在两项功能交错时均通过验证。\n- `HostSessionEngine.swift:605–611,675–677` 在较新的右键拖动之后，仍可按原坐标注入较早的左键松开，同时保留较新的拖动坐标供全量清理。假注入验证了事件位置，实际鼠标指针是否回跳尚未实测。 [Quartz 事件位置](https://developer.apple.com/documentation/coregraphics/cgevent/init%28mouseeventsource%3Amousetype%3Amousecursorposition%3Amousebutton%3A%29?language=objc) — note\n\n### Follow-ups filed\n- 无。延迟松开后补发回显由 DKS-130 跟踪。\n\n### Manual checks\n- 已追加至 [DKS-109](https://linear.app/dksun/issue/DKS-109/p1-13-阶段-1-人工验收#comment-3928a7c0)。\n",
+      "created_at": "2026-11-26T12:32:45Z",
+      "user": {
+        "login": "dkeepersun",
+        "type": "User"
+      }
+    }
+  ],
+  "26": [
+    {
+      "id": 7196283238,
+      "html_url": "https://github.com/dkeepersun/mac_desktop/pull/26#issuecomment-7196283238",
+      "body": "<!-- linear-linkback -->\n<details>\n<summary><a href=\"https://linear.app/dksun/issue/DKS-136/主机权限设置窗口只有-50-点宽内容看不到\">DKS-136 主机权限设置窗口只有 50 点宽，内容看不到</a></summary>\n<p>\n\n## 问题\n\n人工验收（[DKS-109](https://linear.app/dksun/issue/DKS-109/p1-13-阶段-1-人工验收)）时，在 Mac mini 上打开 Release 版主机 App，自动弹出的「主机权限设置」引导窗口太小，里面的内容看不到。`CGWindowListCopyWindowInfo` 测得这个窗口的尺寸是 **50 × 164 点**。\n\n原因在 `macOS/Host/HostApp.swift` 的 `HostStartup.showGuide()`：\n\n* 用 `NSWindow(contentViewController: NSHostingController(rootView: content))` 创建窗口，但内容（一段说明文字加 `HostPermissionRows`）没有设定宽度，窗口按 SwiftUI 的最小宽度来定尺寸，说明文字被挤到几乎一个字一行；\n* `styleMask` 是 `[.titled, .closable]`，不能调整大小，用户也拉不大。\n\n控制端的设置窗口已经用了 `.frame(width: 440)`，所以没有这个问题。\n\n## 要做的\n\n* 给引导窗口的内容设一个合适的固定宽度（比如 420 点），并让高度跟随内容：多行文字纵向展开、不截断。也可以给 `NSHostingController` 设上 `sizingOptions = [.preferredContentSize]`。确保权限状态变化（比如出现「重启主机」按钮）时，窗口高度跟着变，内容不被裁掉。\n* 菜单栏弹出面板（`MenuBarExtra` 的 `.window` 样式）也设一个最小宽度（比如 280 点），避免同样的问题。\n* 不改权限逻辑，不改 `HostCore`。\n\n## 验收标准\n\n- ☐ 引导窗口内容有固定宽度，高度跟随内容。权限状态变化后，内容完整显示、不被截断。\n- ☐ 菜单栏面板有最小宽度。\n- ☐ 能在测试里检查的部分（比如布局常量）就加测试；纯 AppKit 和 SwiftUI 的窗口尺寸，在 PR 里说明为什么只能人工验证。\n- ☐ `scripts/verify.sh` 和 CI `verify` 通过。\n- ☐ （人工验证）在没授权的主机上启动，引导窗口宽度正常，说明文字、两项权限和授权按钮都完整可见。授权后菜单栏面板的内容完整。\n\n[DKS-135](https://linear.app/dksun/issue/DKS-135/主机和控制端-app-启动时找不到内嵌的-webrtcframework)（rpath）也在改主机 App，但改的是项目设置和 `scripts/verify.sh`，和这张单不冲突，可以并行。\n</p>\n</details>\n<!-- linear-review-link -->\n<p><a href=\"https://linear.app/dksun/review/dks-136-修复主机权限引导与菜单栏面板尺寸-c41083380b08?openGuide=true\">Review in Linear</a></p>\n",
+      "created_at": "2026-11-26T15:27:03Z",
+      "user": {
+        "login": "linear-code[bot]",
+        "type": "Bot"
+      }
+    },
+    {
+      "id": 7196507961,
+      "html_url": "https://github.com/dkeepersun/mac_desktop/pull/26#issuecomment-7196507961",
+      "body": "[ai-review]\n\n## AI Review\n\n**Verdict**: approved\n**Round**: 1\n\n### Verification\n- scripts/verify.sh: `Verification summary | Go tests=PASS | Swift Package tests=PASS | Host build=PASS | Controller build=PASS | total=269s`。在独立检出中验证 PR head `83546f0`，该提交已包含最新 `origin/main`（`3b3a121`）。两项新增布局测试均通过。\n- CI `verify`: 通过。`Verification` 工作流在 `83546f0` 上成功执行了 `scripts/verify.sh`。[运行记录](https://github.com/dkeepersun/mac_desktop/actions/runs/45849210105/job/140010810359)\n- Commit statuses: 提交状态列表为空，`verify` 由 GitHub Actions 提供。\n\n### Standards\n- 核对了验证摘要、双轴自审及处置、边界检查、影响范围和人工清单。布局在主机 App 目标内，Swift Package 保留 ADR 0002 规定的三个库。没有阻塞项。\n- `HostWindowLayoutTests.swift` 通过仓库内的相对符号链接编译主机布局。测试覆盖共享布局，启动窗口和菜单栏入口由人工清单覆盖 — note\n\n### Spec\n- 引导窗口使用 420 点宽度并按内容计算理想高度，菜单栏面板使用 280 点最小宽度。`NSHostingController` 的默认尺寸选项会根据 SwiftUI 内容更新窗口的尺寸边界。权限逻辑、`HostCore` 和会话操作沿用原路径。没有阻塞项。[Apple 文档](https://developer.apple.com/documentation/swiftui/nshostingcontroller/sizingoptions)\n- `HostWindowLayoutTests.swift:18` 至 `:21` 同时改变文案长度和按钮数量。高度差断言无法分别验证多行文案和新增按钮各自导致的增高。现有测试验证宽度及受限高度下的尺寸，实际显示由人工清单覆盖 — note\n\n### Follow-ups filed\n- 无。\n\n### Manual checks\n- 三项核对已追加到阶段人工验收工单，涵盖未授权启动、权限状态变化后的窗口增高和重启后的菜单栏面板。[DKS-109](https://linear.app/dksun/issue/DKS-109/p1-13-阶段-1-人工验收#comment-4a75ea36)\n",
+      "created_at": "2026-11-26T15:36:41Z",
+      "user": {
+        "login": "dkeepersun",
+        "type": "User"
+      }
+    }
+  ],
+  "35": [
+    {
+      "id": 7200251185,
+      "html_url": "https://github.com/dkeepersun/mac_desktop/pull/35#issuecomment-7200251185",
+      "body": "<!-- linear-linkback -->\n<details>\n<summary><a href=\"https://linear.app/dksun/issue/DKS-147/修复-land-watch-将-ai-review-批准误报为待处理反馈\">DKS-147 修复 land_watch 将 AI Review 批准误报为待处理反馈</a></summary>\n<p>\n\n@dkeeper.sun\n\n## 问题\n\nDKS-136 进入 Merging 后，PR #26 的 `verify` 已通过。`land_watch.py` 仍把顶层 `[ai-review]` 批准评论判为待处理反馈并以 2 退出。手动巡查确认评论只有 Linear 关联和明确的 `approved` 结论，行内评论和正式评审为空。后续无人值守合并也可能遇到同样的误报。\n\n## 验收标准\n\n- ☐ 顶层 `[ai-review]` 评论明确批准且无其他待处理反馈时，`land_watch.py` 在 CI 通过后正常退出。\n- ☐ AI Review 要求改动、人工待处理意见和行内意见仍能阻止合并。\n- ☐ 为批准评论和待处理反馈分别加回归覆盖。\n</p>\n</details>\n<!-- linear-review-link -->\n<p><a href=\"https://linear.app/dksun/review/dks-147-修复合并监控误报-ai-review-批准-270f9097b427?openGuide=true\">Review in Linear</a></p>\n",
+      "created_at": "2026-11-26T18:16:00Z",
+      "user": {
+        "login": "linear-code[bot]",
+        "type": "Bot"
+      }
+    },
+    {
+      "id": 7200252333,
+      "html_url": "https://github.com/dkeepersun/mac_desktop/pull/35#issuecomment-7200252333",
+      "body": "To use Codex here, [create an environment for this repo](https://chatgpt.com/codex/cloud/settings/environments).",
+      "created_at": "2026-11-26T18:16:03Z",
+      "user": {
+        "login": "chatgpt-codex-connector[bot]",
+        "type": "Bot"
+      }
+    },
+    {
+      "id": 7202369477,
+      "html_url": "https://github.com/dkeepersun/mac_desktop/pull/35#issuecomment-7202369477",
+      "body": "[ai-review]\n\n## AI Review\n\n**Verdict**: escalated to human\n**Round**: 3\n\n### Verification\n- scripts/verify.sh: `Verification summary | Land watcher tests=PASS | Go tests=PASS | Swift Package tests=PASS | Host build=PASS | Controller build=PASS | total=302s`。`edf8705` 已包含 `origin/main` 的 `f6051b0`，本地合并检查无冲突。\n- CI `verify`: 通过。`Verification` 工作流的 `head_sha` 为 `edf8705`。[GitHub Actions 运行](https://github.com/dkeepersun/mac_desktop/actions/runs/45887315740/job/140141132001)\n- Commit statuses: 列表为空，`verify` 由 GitHub Actions 提供。\n\n### Standards\n- `.codex/skills/land/land_watch.py:391–409` 对受信作者的无结论 `[ai-review]` 意见忽略所有后续 `[codex]` 回复。按 `WORKFLOW.md:194–199` 和 `.codex/skills/land/SKILL.md:182–195`，意见应能通过明确的修复回复或有理由的回应处理。回放中，仓库所有者和 Codex 连接器的意见收到含原评论链接、修复说明和提交 SHA 的回复后，`origin/main` 均退出 0，当前版本均退出 2。请保留无关回复仍退出 2 的回归，并覆盖明确处理后 CI 通过时退出 0。 — blocking\n- `.codex/skills/land/land_watch.py:330–347` 对最终选中的评论重复解析结论。可以把已解析的结论与候选评论一起保留。 — note\n- `scripts/test_land_watch.py:167–178` 已覆盖不同秒的排序。PR 正文记录了同秒回放，现有测试尚未锁定同秒时按 GitHub 评论 ID 选择结论的行为。 — note\n- `.codex/skills/land/SKILL.md:85–96` 的手动备用路径仍等待 `## Codex Review`。仅有 Symphony 审查时，这条备用路径会继续等待。 — note\n- PR 正文包含真实验证摘要、双轴自审及处置、边界回放、影响范围和人工验证清单。回归经公开 CLI 执行，并纳入统一验证。\n\n### Spec\n- `.codex/skills/land/land_watch.py:308–315` 将首个 `###` 前的全部内容视为固定头部。按最新人工裁定，`[ai-review]`、`## AI Review` 和唯一的 `**Verdict**: approved` 已给出明确批准。CI 通过且无其他反馈时，在结论后添加普通段落 `Verification passed.`，退出码从 0 变成 2。请接受附带正文的明确批准并补 CLI 回归，同时保留对冲突结论的阻塞。 — blocking\n- `.codex/skills/land/land_watch.py:228–235`、`:367–379` 沿用对 `@codex review` 的子串匹配。给 PR #21 的通过回放添加人工待处理意见“请修复处理 `@codex review` 的代码”时，脚本将该意见当作审查命令并退出 0。工单要求人工待处理意见继续阻塞。请区分实际命令和意见中的引用，并覆盖此场景退出 2。 — blocking\n- PR #26 的原始批准和通过的 CI 回放退出 0。PR #21 的真实审查顺序退出 0，逆序退出 2。真实批准晚于两种作者的无结论意见时，两种回放均退出 2。环境提示、连接器真实意见、行内评论及正式评审均有回归。改动范围未涉及 `DKS-95` 的产品行为或 ADR。\n\n### Follow-ups filed\n- 既有跟踪项。[DKS-192 校验当前 head 的 Verification verify](https://linear.app/dksun/issue/DKS-192) · [DKS-193 识别未登记评审机器人的顶层改动请求](https://linear.app/dksun/issue/DKS-193)\n\n### Manual checks\n- 无。\n\n### Why escalated\n\n@dk\n\n- PR 修改了 `.codex/skills/land/land_watch.py`、`.codex/skills/SOURCE.md` 和 `scripts/verify.sh`。根据 `docs/agents/symphony-review.md` 第 4 节，代理工具和验证入口变更的合并决定由人工审查。以上阻塞项仍待处置。",
+      "created_at": "2026-11-26T20:09:52Z",
+      "user": {
+        "login": "dkeepersun",
+        "type": "User"
+      }
+    }
+  ]
+}
