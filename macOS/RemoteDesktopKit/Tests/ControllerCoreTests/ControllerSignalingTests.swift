@@ -1770,6 +1770,61 @@ private func largeCursorImage() throws -> Data {
     return try #require(bitmap.tiffRepresentation(using: .none, factor: 1))
 }
 
+@Test(.timeLimit(.minutes(1))) @MainActor func echoBackpressureRecoveryAtCapacityPreservesInputOrderAndRTT() async throws {
+    var now = ContinuousClock.now
+    let keyboard = FakeKeyboardTap()
+    let fixture = try await ControllerFixture(keyboard: keyboard, now: { now })
+    defer { fixture.connection.finish() }
+    try await fixture.startFocusedSession()
+
+    let echoes = AsyncStream.makeStream(of: InputMessage.self)
+    let peer = BufferedHostPeer { frame in
+        guard let message = try? JSONDecoder().decode(InputMessage.self, from: frame) else { return }
+        fixture.peer.onInput?(.message(message))
+        echoes.continuation.yield(message)
+    }
+    var writable = false
+    var rejectedEchoes = 0
+    peer.acceptsInput = {
+        if !writable { rejectedEchoes += 1 }
+        return writable
+    }
+    fixture.peer.forwardInput = { [weak peer] message in peer?.onInput?(.message(message)) }
+    let host = HostSessionEngine(
+        capture: InputTestCapture(), access: GrantedHostPermissionAccess(),
+        inject: { _ in
+            writable = true
+            return true
+        }, injectKey: { _ in true }, makePeer: { _, _ in peer },
+        send: { if $0.kind == .sessionEnded { echoes.continuation.finish() } }
+    )
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
+
+    _ = keyboard.key("KeyA")
+    now = now.advanced(by: .milliseconds(20))
+    for _ in 2...255 { _ = keyboard.key("KeyA", repeatKey: true) }
+    now = now.advanced(by: .milliseconds(20))
+    fixture.controller.mouse(.down(.left, 1), at: .zero, in: CGRect(x: 0, y: 0, width: 100, height: 100))
+    now = now.advanced(by: .milliseconds(60))
+    #expect(fixture.controller.inputEchoRTT == nil)
+
+    let timeout = Task {
+        do { try await Task.sleep(for: .seconds(2)) } catch { return }
+        echoes.continuation.finish()
+    }
+    defer { timeout.cancel() }
+    var received: [InputMessage] = []
+    for await echo in echoes.stream {
+        received.append(echo)
+        if echo.eventID == 256 { break }
+    }
+    #expect(rejectedEchoes > 0)
+    #expect(received == (1...256).map { InputMessage(UInt64($0), .echo) })
+    #expect(fixture.controller.inputEchoRTT?.average == .milliseconds(80))
+    #expect(fixture.controller.inputEchoRTT?.maximum == .milliseconds(100))
+    await host.close()
+}
+
 @Test(.timeLimit(.minutes(1))) @MainActor func networkFailureEndsCursorSyncAndNextSessionSendsImageAgain() async throws {
     let fixture = try await ControllerFixture()
     defer { fixture.connection.finish() }
@@ -1831,6 +1886,7 @@ private func largeCursorImage() throws -> Data {
     let localCandidates = AsyncStream<ICECandidate> { $0.finish() }
     var onInput: ((InputChannelEvent) -> Void)?
     let hasInputBufferCapacity = true
+    var acceptsInput: () -> Bool = { true }
     let backpressure = AsyncStream.makeStream(of: Void.self, bufferingPolicy: .bufferingNewest(1))
     private let receive: (Data) -> Void
     private let limit: UInt64 = 256 * 1024
@@ -1840,7 +1896,7 @@ private func largeCursorImage() throws -> Data {
     init(receive: @escaping (Data) -> Void) { self.receive = receive }
 
     func sendInput(_ message: InputMessage) -> Bool {
-        guard let frame = try? JSONEncoder().encode(message) else { return false }
+        guard acceptsInput(), let frame = try? JSONEncoder().encode(message) else { return false }
         return write(frame)
     }
 

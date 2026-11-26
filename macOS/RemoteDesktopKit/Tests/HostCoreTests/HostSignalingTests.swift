@@ -1005,6 +1005,85 @@ private enum ReleaseTrigger: CaseIterable {
     await host.close()
 }
 
+@Test(.timeLimit(.minutes(1)), arguments: [false, true])
+@MainActor func sustainedEchoBackpressureEndsSessionAndReleasesHeldInput(rejectFirstKeyUp: Bool) async throws {
+    let peer = OfferPeer()
+    let nextPeer = OfferPeer()
+    var peers = [peer, nextPeer]
+    var rejectedEchoes: [InputMessage] = []
+    peer.acceptsEcho = {
+        rejectedEchoes.append($0)
+        return false
+    }
+    var nextEchoes: [InputMessage] = []
+    nextPeer.acceptsEcho = {
+        nextEchoes.append($0)
+        return true
+    }
+    let keyboard = RecordingKeyboardInjector()
+    let mouse = RecordingMouseInjector(blockedReleases: [])
+    let capture = Capture()
+    var rejectKeyUp = rejectFirstKeyUp
+    var sent: [SignalingMessage] = []
+    let host = HostSessionEngine(
+        capture: capture, access: grantedHostPermissions(), inject: mouse.post, injectKey: { event in
+            if !event.isDown, rejectKeyUp {
+                rejectKeyUp = false
+                return false
+            }
+            return keyboard.post(event)
+        },
+        makePeer: { _, _ in peers.removeFirst() }, send: { sent.append($0) }
+    )
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "blocked", iceServers: [])))
+    let deliver = try #require(peer.onInput)
+    let corner = CGPoint(x: 1, y: 1)
+    deliver(.message(InputMessage(1, .keyDown("ShiftLeft"))))
+    deliver(.message(InputMessage(2, .down(.left, 1, .zero))))
+    for id in UInt64(3)...255 {
+        let action: InputMessage.Action = id.isMultiple(of: 2) ? .move(corner) : .keyDown("ShiftLeft", repeatKey: true)
+        deliver(.message(InputMessage(id, action)))
+    }
+    try await waitFor { keyboard.posted.count + mouse.posted.count >= 255 && rejectedEchoes.count >= 2 }
+    #expect(keyboard.posted.count + mouse.posted.count == 255)
+    #expect(!peer.closed)
+    #expect(rejectedEchoes.count >= 2)
+    #expect(rejectedEchoes.allSatisfy { $0 == InputMessage(1, .echo) })
+
+    deliver(.message(InputMessage(255, .up(.left, 1, .zero))))
+    deliver(.message(InputMessage(256, .keyUp("KeyA"))))
+    deliver(.message(InputMessage(257, .echo)))
+    deliver(.message(InputMessage(258, .move(corner))))
+    deliver(.message(InputMessage(259, .down(.right, 1, .zero))))
+    try await waitFor { peer.closed || mouse.posted.last?.kind == .down(.right) }
+    #expect(peer.closed)
+    #expect(host.state == .disconnected(.networkInterrupted))
+    await host.close()
+    #expect(capture.sink == nil)
+    #expect(peer.onInput == nil)
+    #expect(sent.filter { $0.kind == .sessionEnded } == [
+        SignalingMessage(.sessionEnded(sessionID: "blocked", reason: .networkInterrupted)),
+    ])
+    #expect(keyboard.posted.last?.code == "ShiftLeft")
+    #expect(keyboard.posted.last?.isDown == false)
+    #expect(!rejectKeyUp)
+    #expect(mouse.posted.last?.kind == .up(.left))
+    #expect(mouse.posted.last?.flags == [])
+    #expect(mouse.posted.last?.point == mouse.posted.dropLast().last?.point)
+    #expect(keyboard.posted.count + mouse.posted.count == 258)
+
+    let attemptsAfterClose = rejectedEchoes.count
+    deliver(.message(InputMessage(260, .keyDown("KeyB"))))
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "next", iceServers: [])))
+    let nextInput = try #require(nextPeer.onInput)
+    nextInput(.message(InputMessage(1, .keyDown("KeyA"))))
+    #expect(await echoIDs(through: 1, from: nextPeer.echoes.stream) == [1])
+    try await Task.sleep(for: .milliseconds(120))
+    #expect(rejectedEchoes.count == attemptsAfterClose)
+    #expect(nextEchoes == [InputMessage(1, .echo)])
+    await host.close()
+}
+
 @Test(.timeLimit(.minutes(1))) @MainActor func hostCoalescesQueuedMovementAcrossReleaseRetry() async throws {
     let peer = OfferPeer()
     let firstReleaseAttempt = AsyncStream.makeStream(of: Void.self)
@@ -1142,11 +1221,13 @@ private func echoIDs(through end: UInt64, from stream: AsyncStream<InputMessage>
     var onInput: ((InputChannelEvent) -> Void)?
     let hasInputBufferCapacity = true
     let echoes = AsyncStream.makeStream(of: InputMessage.self)
+    var acceptsEcho: (InputMessage) -> Bool = { _ in true }
     var rejectEchoOnce: UInt64?
     var beforeOffer: @MainActor () async throws -> Void = {}
     private(set) var videoConfiguration: SharedDisplayVideoConfiguration?
 
     func sendInput(_ message: InputMessage) -> Bool {
+        guard acceptsEcho(message) else { return false }
         if message.eventID == rejectEchoOnce {
             rejectEchoOnce = nil
             return false

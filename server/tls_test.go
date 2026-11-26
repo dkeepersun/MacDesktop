@@ -20,6 +20,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -34,7 +35,16 @@ func TestSignalingServesHTTPSAndWSS(t *testing.T) {
 	baseURL := "https://" + startGoService(t)
 	client := trustedHTTPClient(t, nil, cert)
 
-	t.Run("HTTPS admin", func(t *testing.T) {
+	t.Run("HTTPS admin requires the configured access key", func(t *testing.T) {
+		response, err := client.Get(baseURL + "/")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer response.Body.Close()
+		if response.StatusCode != http.StatusUnauthorized ||
+			!strings.HasPrefix(response.Header.Get("WWW-Authenticate"), `Basic realm="`) {
+			t.Fatalf("unauthenticated HTTPS admin returned %s without the expected Basic challenge", response.Status)
+		}
 		assertAdminOK(t, client, baseURL)
 	})
 	t.Run("WSS rejects registration without an access key", func(t *testing.T) {
@@ -57,8 +67,10 @@ func TestSignalingServesHTTPSAndWSS(t *testing.T) {
 }
 
 func TestSignalingWithoutTLSFilesServesHTTP(t *testing.T) {
+	t.Setenv("MAC_DESKTOP_ACCESS_KEY", "")
 	t.Setenv("TLS_CERT_FILE", "")
 	t.Setenv("TLS_KEY_FILE", "")
+	t.Setenv("TLS_TRUST_ROOTS_FILE", "")
 	address := startGoService(t)
 	client := &http.Client{Timeout: 5 * time.Second}
 	if state := assertAdminOK(t, client, "http://"+address); state != nil {
@@ -227,6 +239,31 @@ func TestSignalingRejectsInvalidTLSFilesAtStartup(t *testing.T) {
 		assertStartupFailure(t, binary, certPath, "chain certificate 1", "self-signature")
 	})
 	root := issueTestCertificate(t, 10, true, nil)
+	t.Run("trust roots without TLS files", func(t *testing.T) {
+		configureTLSTrustRoots(t, root.pem)
+		t.Setenv("TLS_CERT_FILE", "")
+		t.Setenv("TLS_KEY_FILE", "")
+		assertStartupFailure(t, binary, "TLS_TRUST_ROOTS_FILE requires TLS_CERT_FILE and TLS_KEY_FILE")
+	})
+	t.Run("unusable trust roots file", func(t *testing.T) {
+		configureTLSFiles(t, cert, key)
+		path := configureTLSTrustRoots(t, []byte("not a certificate"))
+		assertStartupFailure(t, binary, "TLS_TRUST_ROOTS_FILE", path, "no valid PEM certificates")
+	})
+	t.Run("missing intermediate", func(t *testing.T) {
+		intermediate := issueTestCertificate(t, 20, true, &root)
+		leaf := issueTestCertificate(t, 1, false, &intermediate)
+		certPath, _ := configureTLSFiles(t, leaf.pem, leaf.keyPEM(t))
+		configureTLSTrustRoots(t, root.pem)
+		assertStartupFailure(t, binary, certPath, "TLS_TRUST_ROOTS_FILE", "missing or unrelated intermediate")
+	})
+	t.Run("unrelated issuer", func(t *testing.T) {
+		intermediate := issueTestCertificate(t, 20, true, &root)
+		leaf := issueTestCertificate(t, 1, false, &intermediate)
+		certPath, _ := configureTLSFiles(t, slices.Concat(leaf.pem, root.pem), leaf.keyPEM(t))
+		configureTLSTrustRoots(t, root.pem)
+		assertStartupFailure(t, binary, certPath, "chain certificate 1", "issuer does not match subject of certificate 2")
+	})
 	for _, period := range invalidLeafValidityPeriods() {
 		t.Run(period.reason, func(t *testing.T) {
 			leaf := issueTestCertificateWithValidity(t, 1, false, &root, period.notBefore, period.notAfter)
@@ -301,6 +338,65 @@ func TestSignalingRejectsCorruptTLSChain(t *testing.T) {
 	}
 }
 
+func TestSignalingKeepsTLSChainWhenRenewalLacksTrustedIssuer(t *testing.T) {
+	root := issueTestCertificate(t, 10, true, nil)
+	upperIntermediate := issueTestCertificate(t, 20, true, &root)
+	intermediate := issueTestCertificate(t, 21, true, &upperIntermediate)
+	first := issueTestCertificate(t, 1, false, &intermediate)
+	second := issueTestCertificate(t, 2, false, &intermediate)
+	otherRoot := issueTestCertificate(t, 30, true, nil)
+	otherLeaf := issueTestCertificate(t, 3, false, &otherRoot)
+	certPath, keyPath := configureTLSFiles(t, slices.Concat(first.pem, intermediate.pem, upperIntermediate.pem), first.keyPEM(t))
+	configureTLSTrustRoots(t, root.pem)
+	address := startGoService(t)
+	client := trustedHTTPClient(t, nil, root.pem)
+	assertServedCert(t, client, address, 1)
+
+	cases := []struct {
+		name       string
+		chain      []byte
+		leaf       testCertificate
+		diagnostic string
+	}{
+		{"leaf only", second.pem, second, `chain certificate 1 (issuer "CN=21") cannot reach a trusted root`},
+		{"missing upper intermediate", slices.Concat(second.pem, intermediate.pem), second, `chain certificate 2 (issuer "CN=20") cannot reach a trusted root`},
+		{"unrelated issuer", slices.Concat(second.pem, root.pem), second, "issuer does not match subject of certificate 2"},
+		{"untrusted root in chain", slices.Concat(otherLeaf.pem, otherRoot.pem), otherLeaf, `chain certificate 2 (issuer "CN=30") cannot reach a trusted root`},
+	}
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			logFile := captureServiceLogs(t)
+			replaceTLSFile(t, certPath, test.chain)
+			replaceTLSFile(t, keyPath, test.leaf.keyPEM(t))
+			assertServedCert(t, client, address, 1)
+			assertServiceLog(t, logFile, "TLS certificate reload failed", certPath, test.diagnostic)
+		})
+	}
+
+	replaceTLSFile(t, certPath, slices.Concat(second.pem, intermediate.pem, upperIntermediate.pem, root.pem))
+	replaceTLSFile(t, keyPath, second.keyPEM(t))
+	assertServedCert(t, client, address, 2)
+}
+
+func TestSignalingServesLeafSignedDirectlyByTrustedRoot(t *testing.T) {
+	root := issueTestCertificate(t, 10, true, nil)
+	leaf := issueTestCertificate(t, 1, false, &root)
+	configureTLSFiles(t, leaf.pem, leaf.keyPEM(t))
+	configureTLSTrustRoots(t, root.pem)
+	address := startGoService(t)
+	assertServedCert(t, trustedHTTPClient(t, nil, root.pem), address, 1)
+}
+
+func configureTLSTrustRoots(t *testing.T, roots []byte) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "roots.pem")
+	if err := os.WriteFile(path, roots, 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TLS_TRUST_ROOTS_FILE", path)
+	return path
+}
+
 func assertServedCert(t *testing.T, client *http.Client, address string, serial int64) {
 	t.Helper()
 	state := assertAdminOK(t, client, "https://"+address)
@@ -352,7 +448,14 @@ func startGoService(t *testing.T) string {
 
 func assertAdminOK(t *testing.T, client *http.Client, baseURL string) *tls.ConnectionState {
 	t.Helper()
-	response, err := client.Get(baseURL + "/")
+	request, err := http.NewRequestWithContext(t.Context(), http.MethodGet, baseURL+"/", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if key := os.Getenv("MAC_DESKTOP_ACCESS_KEY"); key != "" {
+		request.SetBasicAuth("operator", key)
+	}
+	response, err := client.Do(request)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -391,6 +494,7 @@ func configureTLSFiles(t *testing.T, cert, key []byte) (certPath, keyPath string
 	}
 	t.Setenv("TLS_CERT_FILE", certPath)
 	t.Setenv("TLS_KEY_FILE", keyPath)
+	t.Setenv("TLS_TRUST_ROOTS_FILE", "")
 	return certPath, keyPath
 }
 
