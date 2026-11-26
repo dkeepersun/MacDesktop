@@ -104,7 +104,7 @@ private final class HostStartup: NSObject, NSApplicationDelegate {
         showGuideWhenPermissionStatusIsKnown()
         let configuration = UserDefaults.standard
         let identity = InstallationIdentity(name: configuration.string(forKey: "hostName"))
-        let address = configuration.string(forKey: "serverAddress") ?? SignalingSocket.defaultAddress
+        let address = ServerAddress.resolve()
         Task {
             await signaling.run(engine: engine, registration: HostSignaling.registration(
                 name: identity.name, installationID: identity.id

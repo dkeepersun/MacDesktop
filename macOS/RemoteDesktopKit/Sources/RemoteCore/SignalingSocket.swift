@@ -24,7 +24,6 @@ public protocol SignalingConnection: AnyObject {
 public enum SignalingExit: Error { case replaced }
 
 public final class SignalingSocket: SignalingConnection, Sendable {
-    public static let defaultAddress = "http://localhost:8080"
     private static let replacedInstallationCode = NWProtocolWebSocket.CloseCode.privateCode(4001)
     private let socket: NWConnection
     private let queue = DispatchQueue(label: "com.dkeepersun.macdesktop.signaling")
