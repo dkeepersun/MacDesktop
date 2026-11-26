@@ -34,29 +34,43 @@ import Testing
     }
 }
 
-@Test(.timeLimit(.minutes(1))) @MainActor func selectedLoopbackCandidatePairReportsDirectOnBothPeers() async throws {
+@Test(.timeLimit(.minutes(1)), arguments: [false, true])
+@MainActor func loopbackReportsDirectPathAndDTLSFailure(invalidFingerprint: Bool) async throws {
+    enum Event: Hashable { case hostDirect, controllerDirect, hostFailed }
     let factory = WebRTCSessionFactory()
     let host = try factory.makePeer(iceServers: [], codec: .h264)
     let controller = try factory.makePeer(iceServers: [], codec: .h264)
     defer { host.close(); controller.close() }
-    let selected = AsyncStream.makeStream(of: String.self)
-    host.onPathChange = { if case .direct = $0 { selected.continuation.yield("host") } }
-    controller.onPathChange = { if case .direct = $0 { selected.continuation.yield("controller") } }
+    let events = AsyncStream.makeStream(of: Event.self)
+    host.onPathChange = {
+        if case .direct = $0 { events.continuation.yield(.hostDirect) }
+        if case .failed = $0 { events.continuation.yield(.hostFailed) }
+    }
+    controller.onPathChange = { if case .direct = $0 { events.continuation.yield(.controllerDirect) } }
     try host.createDataChannel(label: "input")
     try await controller.setRemoteDescription(host.makeOffer(), type: .offer)
-    try await host.setRemoteDescription(controller.makeAnswer(), type: .answer)
+    var answer = try await controller.makeAnswer()
+    if invalidFingerprint {
+        // Change a certificate digest byte while leaving the ICE credentials intact.
+        let byte = try #require(answer.range(of: "(?<=a=fingerprint:sha-256 )[0-9A-Fa-f]{2}(?=:)",
+                                             options: .regularExpression))
+        answer.replaceSubrange(byte, with: answer[byte] == "00" ? "FF" : "00")
+    }
+    try await host.setRemoteDescription(answer, type: .answer)
     let hostICE = Task { for await candidate in host.localCandidates { try await controller.addRemoteCandidate(candidate) } }
     let controllerICE = Task { for await candidate in controller.localCandidates { try await host.addRemoteCandidate(candidate) } }
     defer { hostICE.cancel(); controllerICE.cancel() }
     let deadline = Task {
         try await Task.sleep(for: .seconds(8))
-        selected.continuation.finish()
+        events.continuation.finish()
     }
     defer { deadline.cancel() }
-    var peers: Set<String> = []
-    for await peer in selected.stream {
-        peers.insert(peer)
-        if peers.count == 2 { break }
+    var expected: Set<Event> = [.hostDirect, .controllerDirect]
+    if invalidFingerprint { expected.insert(.hostFailed) }
+    var observed: Set<Event> = []
+    for await event in events.stream {
+        observed.insert(event)
+        if observed == expected { break }
     }
-    #expect(peers == ["host", "controller"])
+    #expect(observed == expected)
 }

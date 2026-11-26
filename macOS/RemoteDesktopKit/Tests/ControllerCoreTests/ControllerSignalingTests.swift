@@ -421,6 +421,24 @@ import Testing
     #expect(fixture.controller.state == .disconnected(.hostBusy))
 }
 
+@Test(.timeLimit(.minutes(1))) @MainActor func duplicateWebRTCFailuresEndControllerSessionOnce() async throws {
+    let fixture = try await ControllerFixture()
+    defer { fixture.connection.finish() }
+    try await fixture.startSession()
+    let reportPath = try #require(fixture.peer.onPathChange)
+    await reportPath(.direct)
+    #expect(fixture.controller.state == .direct)
+
+    let overallFailure = Task { await reportPath(.failed) }
+    await reportPath(.failed)
+    await overallFailure.value
+    #expect(fixture.controller.state == .disconnected(.networkInterrupted))
+    #expect(fixture.peer.closed)
+    #expect(fixture.connection.sent.filter { $0.kind == .sessionEnded } == [
+        SignalingMessage(.sessionEnded(sessionID: "session-1", reason: .networkInterrupted)),
+    ])
+}
+
 @Test(.timeLimit(.minutes(1))) @MainActor func closingWindowBeforeSessionStartEndsLateSession() async throws {
     let fixture = try await ControllerFixture()
     defer { fixture.connection.finish() }

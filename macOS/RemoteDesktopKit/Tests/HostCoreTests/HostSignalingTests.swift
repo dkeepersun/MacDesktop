@@ -503,6 +503,27 @@ private final class VideoSink: SharedDisplayVideoSink {
     }
 }
 
+@Test @MainActor func duplicateWebRTCFailuresEndHostSessionOnce() async throws {
+    let peer = OfferPeer()
+    var sent: [SignalingMessage] = []
+    let host = HostSessionEngine(capture: Capture(), makePeer: { _, _ in peer }, send: { sent.append($0) })
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "s", iceServers: [], controllerName: "工作电脑")))
+    let reportPath = try #require(peer.onPathChange)
+    await reportPath(.direct)
+    #expect(host.state == .direct)
+
+    // Both the overall connection and ICE can report failure for the same peer.
+    let overallFailure = Task { await reportPath(.failed) }
+    await reportPath(.failed)
+    await overallFailure.value
+    #expect(host.state == .disconnected(.networkInterrupted))
+    #expect(host.controllerName == nil)
+    #expect(peer.steps.filter { $0 == "close" }.count == 1)
+    #expect(sent.filter { $0.kind == .sessionEnded } == [
+        SignalingMessage(.sessionEnded(sessionID: "s", reason: .networkInterrupted)),
+    ])
+}
+
 @Test(.timeLimit(.minutes(1))) @MainActor func endingSessionWhileCaptureStartsDiscardsLateOffer() async throws {
     let capture = SuspendedCapture()
     var sent: [SignalingMessage] = []

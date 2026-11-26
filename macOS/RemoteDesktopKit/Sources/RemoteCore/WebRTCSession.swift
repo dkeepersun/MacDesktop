@@ -190,8 +190,17 @@ private enum WebRTCError: Error {
     nonisolated func peerConnection(_ connection: RTCPeerConnection, didRemove stream: RTCMediaStream) {}
     nonisolated func peerConnectionShouldNegotiate(_ connection: RTCPeerConnection) {}
     nonisolated func peerConnection(_ connection: RTCPeerConnection, didChange state: RTCIceConnectionState) {
-        if state == .failed {
-            Task { @MainActor in await onPathChange?(.failed) }
+        if state == .failed { reportFailure() }
+    }
+
+    nonisolated func peerConnection(_ connection: RTCPeerConnection, didChange state: RTCPeerConnectionState) {
+        if state == .failed { reportFailure() }
+    }
+
+    private nonisolated func reportFailure() {
+        Task { @MainActor in
+            guard !closed else { return }
+            await onPathChange?(.failed)
         }
     }
 
