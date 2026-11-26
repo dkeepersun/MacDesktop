@@ -419,7 +419,35 @@ func TestSignalingRejectsInvalidJSON(t *testing.T) {
 	assertInvalidSignalingFixtures(t, "../protocol/signaling/invalid-json/answer-*.json", typeAnswer)
 }
 
-func assertInvalidSignalingFixtures(t *testing.T, pattern string, kind messageType) {
+func TestSignalingEnforcesJSONNestingLimit(t *testing.T) {
+	const maxJSONDepth = 10_000
+	server := httptest.NewServer(newSignalingHandler(""))
+	t.Cleanup(server.Close)
+	host, controller := dialPeer(t, server), dialPeer(t, server)
+	registerPeer(t, controller, typeRegisterController, "controller-1", "MacBook")
+	receive[deviceList](t, controller)
+	registerPeer(t, host, typeRegisterHost, "host-1", "Mac mini")
+	receive[deviceList](t, controller)
+	id := startSession(t, host, controller)
+
+	answer := func(depth int) []byte {
+		// The envelope and the innermost object each count toward JSON depth.
+		arrays := depth - 2
+		return fmt.Appendf(nil, `{"type":"answer","sessionId":%q,"sdp":"v=0","extension":%s{"nested":true}%s}`,
+			id, strings.Repeat("[", arrays), strings.Repeat("]", arrays))
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if err := controller.Write(ctx, websocket.MessageText, answer(maxJSONDepth)); err != nil {
+		t.Fatal(err)
+	}
+	expect(t, host, sessionDescription{envelope: envelope{Type: typeAnswer}, SessionID: id, SDP: "v=0"})
+
+	expectInvalidSignalingClose(t, controller, host, id, reasonControllerDisconnected, answer(maxJSONDepth+1))
+}
+
+func assertInvalidSignalingFixtures(t *testing.T, pattern string, defaultKind messageType) {
 	t.Helper()
 	fixtures, err := filepath.Glob(pattern)
 	if err != nil || len(fixtures) == 0 {
@@ -431,7 +459,7 @@ func assertInvalidSignalingFixtures(t *testing.T, pattern string, kind messageTy
 			if err != nil {
 				t.Fatal(err)
 			}
-			fixtureKind := kind
+			fixtureKind := defaultKind
 			// Duplicate-key fixtures still have a decodable message type.
 			if fixtureKind == "" {
 				var header envelope
@@ -466,9 +494,14 @@ func assertInvalidNegotiationMessage(t *testing.T, kind messageType, message []b
 		sender, other = controller, host
 		disconnected = reasonControllerDisconnected
 	}
+	expectInvalidSignalingClose(t, sender, other, id, disconnected, withSessionID(t, message, id))
+}
+
+func expectInvalidSignalingClose(t *testing.T, sender, other *websocket.Conn, id string, disconnected disconnectReason, message []byte) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	if err := sender.Write(ctx, websocket.MessageText, withSessionID(t, message, id)); err != nil {
+	if err := sender.Write(ctx, websocket.MessageText, message); err != nil {
 		t.Fatal(err)
 	}
 	closeResult := make(chan error, 1)

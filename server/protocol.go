@@ -147,11 +147,12 @@ type sessionEnded struct {
 }
 
 func decodeMessage(data []byte) (any, error) {
-	if err := validateUniqueJSONKeys(data); err != nil {
-		return nil, err
-	}
+	// Unmarshal enforces the JSON nesting limit before the token scan.
 	var header envelope
 	if err := json.Unmarshal(data, &header); err != nil {
+		return nil, err
+	}
+	if err := validateUniqueJSONKeys(data); err != nil {
 		return nil, err
 	}
 
