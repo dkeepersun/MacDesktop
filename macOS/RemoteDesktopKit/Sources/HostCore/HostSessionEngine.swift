@@ -5,12 +5,15 @@ import RemoteCore
 
 public enum DisplayCaptureError: Error {
     case screenRecordingDenied
+    case mainDisplayUnavailable
 }
 
 @MainActor public protocol DisplayCapture: AnyObject {
     var displayBounds: CGRect? { get }
+    var mainDisplay: SharedDisplayConfiguration? { get }
+    var onDisplayConfigurationChange: (@MainActor () -> Void)? { get set }
     func checkScreenRecording() async throws
-    func start(sendingTo sink: any SharedDisplayVideoSink) async throws
+    func start(displayID: CGDirectDisplayID, sendingTo sink: any SharedDisplayVideoSink) async throws
     func stop() async
 }
 
@@ -177,10 +180,15 @@ public enum DisplayCaptureError: Error {
         if previousInput != nil || previousStop != nil {
             guard try await canContinueStarting(current) else { return }
         }
+        guard let sharedDisplay = capture.mainDisplay else { throw DisplayCaptureError.mainDisplayUnavailable }
         self.capture = capture
+        capture.onDisplayConfigurationChange = { [weak self, weak current] in
+            guard let current else { return }
+            _ = self?.checkSharedDisplay(sharedDisplay, for: current)
+        }
         startCursorSync(for: current, peer: peer)
         startInput(for: current)
-        guard try await startCapture(capture, for: current, sendingTo: sink) else { return }
+        guard try await startCapture(capture, sharing: sharedDisplay, for: current, sendingTo: sink) else { return }
 
         let offer: Result<String, any Error>
         do { offer = .success(try await peer.makeOffer()) }
@@ -188,7 +196,9 @@ public enum DisplayCaptureError: Error {
         guard try await canContinueStarting(current) else { return }
         let sdp = try offer.get()
         if permissions.screenRecording == .checking {
-            guard try await startCapture(capture, for: current, sendingTo: sink, replacingCapture: true) else { return }
+            guard try await startCapture(
+                capture, sharing: sharedDisplay, for: current, sendingTo: sink, replacingCapture: true
+            ) else { return }
         }
         try await current.announce(sdp, type: .offer, send: send)
     }
@@ -209,7 +219,8 @@ public enum DisplayCaptureError: Error {
     }
 
     private func startCapture(
-        _ capture: any DisplayCapture, for session: SignalingSession, sendingTo sink: any SharedDisplayVideoSink, replacingCapture: Bool = false
+        _ capture: any DisplayCapture, sharing sharedDisplay: SharedDisplayConfiguration, for session: SignalingSession,
+        sendingTo sink: any SharedDisplayVideoSink, replacingCapture: Bool = false
     ) async throws -> Bool {
         var hasCapture = replacingCapture
         while true {
@@ -227,11 +238,12 @@ public enum DisplayCaptureError: Error {
                     await capture.stop()
                     try Task.checkCancellation()
                 }
-                try await capture.start(sendingTo: sink)
+                try await capture.start(displayID: sharedDisplay.id, sendingTo: sink)
             }
             captureStartup = startup
             let result = await startup.result
-            guard self.session === session, !Task.isCancelled else { return false }
+            // A display can disappear before AppKit delivers its change notification.
+            guard !Task.isCancelled, checkSharedDisplay(sharedDisplay, for: session) else { return false }
             captureStartup = nil
             switch result {
             case .success:
@@ -251,6 +263,13 @@ public enum DisplayCaptureError: Error {
                 throw error
             }
         }
+    }
+
+    private func checkSharedDisplay(_ sharedDisplay: SharedDisplayConfiguration, for current: SignalingSession) -> Bool {
+        guard session === current else { return false }
+        if capture?.mainDisplay == sharedDisplay { return true }
+        _ = finish(.sharedDisplayChanged, notify: true)
+        return false
     }
 
     private func canContinueStarting(_ session: SignalingSession) async throws -> Bool {
@@ -361,6 +380,7 @@ public enum DisplayCaptureError: Error {
         stopReceivingInput(on: current)
         let previousInput = inputTask
         let capture = self.capture
+        capture?.onDisplayConfigurationChange = nil
         let startup = captureStartup
         startup?.cancel()
         captureStartup = nil

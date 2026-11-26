@@ -135,6 +135,7 @@ import Testing
         )
         controller.connect(to: "server")
         try await connection.waitForRegistration()
+        try await connection.deliver(SignalingMessage(.deviceList([host])))
     }
 
     func startSession() async throws {
@@ -834,22 +835,50 @@ private enum InputCancellation: CaseIterable {
     #expect(fixture.connection.sent == [SignalingMessage(.registerController(name: "MacBook", installationID: "install-1"))])
 }
 
-@Test(.timeLimit(.minutes(1))) @MainActor func controllerListsOnlyOnlineHosts() async throws {
+@Test(.timeLimit(.minutes(1))) @MainActor func controllerListsOnlineAndOfflineHosts() async throws {
     let fixture = try await ControllerFixture()
     defer { fixture.connection.finish() }
+    let offlineHost = Device(role: .host, name: "Offline", installationID: "mini-2", online: false)
     try await fixture.connection.deliver(SignalingMessage(.deviceList([
         fixture.host,
-        Device(role: .host, name: "Offline", installationID: "mini-2", online: false),
+        offlineHost,
         Device(role: .controller, name: "MacBook", installationID: "install-1", online: true),
     ])))
-    #expect(fixture.controller.hosts == [fixture.host])
+    #expect(fixture.controller.hosts == [fixture.host, offlineHost])
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func hostStaysListedAndCanStartAnotherSessionAfterReregistering() async throws {
+    let fixture = try await ControllerFixture()
+    defer { fixture.connection.finish() }
+    let controller = fixture.controller
+    let connection = fixture.connection
+    let host = fixture.host
+    let offlineHost = Device(role: .host, name: host.name, installationID: host.installationID, online: false)
+    let request = SignalingMessage(.sessionRequest(hostInstallationID: host.installationID))
+
+    #expect(controller.hosts == [host])
+    try await fixture.startSession()
+
+    try await connection.deliver(SignalingMessage(.sessionEnded(sessionID: "session-1", reason: .hostDisconnected)))
+    try await connection.deliver(SignalingMessage(.deviceList([offlineHost])))
+    #expect(controller.hosts == [offlineHost])
+    #expect(try await !controller.requestSession(with: offlineHost))
+    #expect(try await !controller.requestSession(with: host))
+    #expect(controller.state == .disconnected(.hostDisconnected))
+    #expect(connection.sent.filter { $0.kind == .sessionRequest } == [request])
+
+    try await connection.deliver(SignalingMessage(.deviceList([host])))
+    #expect(controller.hosts == [host])
+    try #require(await controller.requestSession(with: host))
+    #expect(connection.sent.filter { $0.kind == .sessionRequest } == [request, request])
 }
 
 @Test(.timeLimit(.minutes(1))) @MainActor func selectingHostRequestsItsSessionOnce() async throws {
     let fixture = try await ControllerFixture()
     defer { fixture.connection.finish() }
-    #expect(try await fixture.controller.requestSession(with: fixture.host))
     let other = Device(role: .host, name: "Other", installationID: "mini-3", online: true)
+    try await fixture.connection.deliver(SignalingMessage(.deviceList([fixture.host, other])))
+    #expect(try await fixture.controller.requestSession(with: fixture.host))
     #expect(try await !fixture.controller.requestSession(with: other))
     #expect(try await fixture.controller.requestSession(with: fixture.host))
     #expect(Array(fixture.connection.sent.dropFirst()) == [SignalingMessage(.sessionRequest(hostInstallationID: "mini-1"))])
@@ -924,7 +953,6 @@ private enum InputCancellation: CaseIterable {
 @Test(.timeLimit(.minutes(1))) @MainActor func savingSameAddressWhileConnectedKeepsTheRegistrationAndSession() async throws {
     let fixture = try await ControllerFixture()
     defer { fixture.connection.finish() }
-    try await fixture.connection.deliver(SignalingMessage(.deviceList([fixture.host])))
     try await fixture.startSession()
     let reportPath = try #require(fixture.peer.onPathChange)
     await reportPath(.direct)
@@ -1372,11 +1400,15 @@ private func largeCursorImage() throws -> Data {
 }
 
 @MainActor private final class InputTestCapture: DisplayCapture, CursorSource {
+    var mainDisplay: SharedDisplayConfiguration? = SharedDisplayConfiguration(
+        id: 1, logicalSize: CGSize(width: 800, height: 450), pixelSize: CGSize(width: 800, height: 450)
+    )
+    var onDisplayConfigurationChange: (@MainActor () -> Void)?
     func checkScreenRecording() async throws {}
     let displayBounds: CGRect? = CGRect(x: 0, y: 0, width: 800, height: 450)
     private(set) var sample: ((CursorShape) async -> Void)?
 
-    func start(sendingTo sink: any SharedDisplayVideoSink) async throws {}
+    func start(displayID: CGDirectDisplayID, sendingTo sink: any SharedDisplayVideoSink) async throws {}
     func stop() async {}
     func start(_ sample: @escaping (CursorShape) async -> Void) { self.sample = sample }
     func stop() { sample = nil }
@@ -1454,6 +1486,21 @@ private final class InputTestVideoSink: SharedDisplayVideoSink {
     try #require(await fixture.controller.requestSession(with: fixture.host))
     try await fixture.connection.deliver(SignalingMessage(.sessionRejected(reason: .hostBusy)))
     #expect(fixture.controller.state == .disconnected(.hostBusy))
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func controllerDisplaysSharedDisplayChangeAndCanRequestAnotherSession() async throws {
+    let fixture = try await ControllerFixture()
+    defer { fixture.connection.finish() }
+    try await fixture.startSession()
+    await fixture.peer.onPathChange?(.direct)
+    let sent = fixture.connection.sent
+
+    try await fixture.connection.deliver(SignalingMessage(.sessionEnded(sessionID: "session-1", reason: .sharedDisplayChanged)))
+
+    #expect(fixture.controller.state.label == "已断开（共享显示器已变化）")
+    #expect(fixture.peer.closed)
+    #expect(fixture.connection.sent == sent)
+    try #require(await fixture.controller.requestSession(with: fixture.host))
 }
 
 @Test(.timeLimit(.minutes(1))) @MainActor func duplicateWebRTCFailuresEndControllerSessionOnce() async throws {

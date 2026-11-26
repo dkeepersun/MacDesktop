@@ -64,6 +64,126 @@ import Testing
     #expect(peer.steps.last == "close")
 }
 
+@Test(arguments: [
+    SharedDisplayConfiguration(
+        id: 1, logicalSize: CGSize(width: 800, height: 450), pixelSize: CGSize(width: 1600, height: 900)
+    ),
+    SharedDisplayConfiguration(
+        id: 1, logicalSize: CGSize(width: 400, height: 225), pixelSize: CGSize(width: 800, height: 450)
+    ),
+    SharedDisplayConfiguration(
+        id: 2, logicalSize: CGSize(width: 800, height: 450), pixelSize: CGSize(width: 800, height: 450)
+    ),
+    nil,
+] as [SharedDisplayConfiguration?])
+@MainActor func changingSharedDisplayConfigurationEndsHostSession(newMainDisplay: SharedDisplayConfiguration?) async throws {
+    let peer = OfferPeer()
+    let capture = Capture()
+    var sent: [SignalingMessage] = []
+    let host = HostSessionEngine(capture: capture, access: grantedHostPermissions(),
+                                 makePeer: { _, _ in peer }, send: { sent.append($0) })
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "s", iceServers: [])))
+    await peer.onPathChange?(.direct)
+
+    let reportChange = try #require(capture.onDisplayConfigurationChange)
+    capture.mainDisplay = newMainDisplay
+    reportChange()
+
+    #expect(host.state == .disconnected(.sharedDisplayChanged))
+    #expect(host.state.label == "已断开（共享显示器已变化）")
+    #expect(peer.closed)
+    await host.close()
+    #expect(sent.last == SignalingMessage(.sessionEnded(sessionID: "s", reason: .sharedDisplayChanged)))
+    #expect(capture.sink == nil)
+}
+
+@Test @MainActor func addingSecondaryDisplayKeepsHostSession() async throws {
+    let peer = OfferPeer()
+    let capture = Capture()
+    var sent: [SignalingMessage] = []
+    let host = HostSessionEngine(capture: capture, access: grantedHostPermissions(),
+                                 makePeer: { _, _ in peer }, send: { sent.append($0) })
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "s", iceServers: [])))
+    await peer.onPathChange?(.direct)
+
+    // macOS reports a configuration change while the main display stays the same.
+    let reportChange = try #require(capture.onDisplayConfigurationChange)
+    reportChange()
+
+    #expect(host.state == .direct)
+    #expect(!peer.closed)
+    #expect(capture.sink === peer.video)
+    #expect(sent == [SignalingMessage(.offer(sessionID: "s", sdp: "local-offer"))])
+    await host.close()
+}
+
+@Test @MainActor func sharedDisplayRemovalDuringCaptureStartupUsesDisplayChangeReason() async throws {
+    let capture = Capture()
+    let peer = OfferPeer()
+    var sent: [SignalingMessage] = []
+    capture.begin = { [weak capture] in
+        capture?.mainDisplay = nil
+        // Capture can fail before AppKit delivers its configuration notification.
+        throw DisplayCaptureError.mainDisplayUnavailable
+    }
+    let host = HostSessionEngine(capture: capture, access: grantedHostPermissions(),
+                                 makePeer: { _, _ in peer }, send: { sent.append($0) })
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "s", iceServers: [])))
+    await host.close()
+
+    #expect(host.state == .disconnected(.sharedDisplayChanged))
+    #expect(peer.closed)
+    #expect(sent == [SignalingMessage(.sessionEnded(sessionID: "s", reason: .sharedDisplayChanged))])
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func displayChangeReleasesHeldInputAndReconnectsOnNewMainDisplay() async throws {
+    let peer = OfferPeer()
+    let nextPeer = OfferPeer()
+    let capture = Capture()
+    var peers = [peer, nextPeer]
+    var posted: [PostedMouseEvent] = []
+    var rejectFirstRelease = true
+    var sent: [SignalingMessage] = []
+    let host = HostSessionEngine(capture: capture, access: grantedHostPermissions(), inject: { event in
+        posted.append(event)
+        if event.kind == .up(.left), rejectFirstRelease {
+            rejectFirstRelease = false
+            return false
+        }
+        return true
+    }, makePeer: { _, _ in peers.removeFirst() }, send: { sent.append($0) })
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "first", iceServers: [])))
+    let reportChange = try #require(capture.onDisplayConfigurationChange)
+    let sendInput = try #require(peer.onInput)
+    sendInput(.message(InputMessage(1, .down(.left, 1, CGPoint(x: 1, y: 1)))))
+    var echoes = peer.echoes.stream.makeAsyncIterator()
+    #expect(await echoes.next() == InputMessage(1, .echo))
+
+    capture.mainDisplay = SharedDisplayConfiguration(
+        id: 2, logicalSize: CGSize(width: 800, height: 450), pixelSize: CGSize(width: 800, height: 450)
+    )
+    reportChange()
+    reportChange()
+    #expect(host.state == .disconnected(.sharedDisplayChanged))
+    await host.close()
+
+    let point = CGPoint(x: 399, y: 499)
+    let release = PostedMouseEvent(kind: .up(.left), point: point, clickCount: 1)
+    #expect(posted == [PostedMouseEvent(kind: .down(.left), point: point, clickCount: 1), release, release])
+    #expect(sent.filter { $0.kind == .sessionEnded } == [
+        SignalingMessage(.sessionEnded(sessionID: "first", reason: .sharedDisplayChanged)),
+    ])
+
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "second", iceServers: [])))
+    await nextPeer.onPathChange?(.direct)
+    reportChange()
+    #expect(host.state == .direct)
+    #expect(capture.startedDisplayIDs == [1, 2])
+    #expect(capture.sink === nextPeer.video)
+    #expect(sent.last == SignalingMessage(.offer(sessionID: "second", sdp: "local-offer")))
+    await host.close()
+}
+
 @Test(.timeLimit(.minutes(1))) @MainActor func hostSendsOfferBeforeBufferedLocalCandidate() async throws {
     let candidate = ICECandidate(candidate: "local", sdpMid: "0", sdpMLineIndex: 0)
     let peer = OfferPeer(localCandidates: AsyncStream { output in
@@ -582,11 +702,17 @@ private final class VideoSink: SharedDisplayVideoSink {
 }
 
 @MainActor private final class Capture: DisplayCapture {
+    static let initialDisplay = SharedDisplayConfiguration(
+        id: 1, logicalSize: CGSize(width: 800, height: 450), pixelSize: CGSize(width: 800, height: 450)
+    )
+    var mainDisplay: SharedDisplayConfiguration? = initialDisplay
+    var onDisplayConfigurationChange: (@MainActor () -> Void)?
     var check: @MainActor () async throws -> Void = {}
     var begin: @MainActor () async throws -> Void = {}
     var startError: Error?
     var sink: (any SharedDisplayVideoSink)?
-    private(set) var startCount = 0
+    private(set) var startedDisplayIDs: [CGDirectDisplayID] = []
+    var startCount: Int { startedDisplayIDs.count }
     var beforeStop: (() async -> Void)?
     let displayBounds: CGRect? = CGRect(x: -400, y: 50, width: 800, height: 450)
 
@@ -596,8 +722,8 @@ private final class VideoSink: SharedDisplayVideoSink {
 
     func checkScreenRecording() async throws { try await check() }
 
-    func start(sendingTo sink: any SharedDisplayVideoSink) async throws {
-        startCount += 1
+    func start(displayID: CGDirectDisplayID, sendingTo sink: any SharedDisplayVideoSink) async throws {
+        startedDisplayIDs.append(displayID)
         if let startError { throw startError }
         try await begin()
         self.sink = sink
@@ -1752,6 +1878,8 @@ private enum StalledShutdownStep: CaseIterable {
 }
 
 @MainActor private final class SuspendedCapture: DisplayCapture {
+    var mainDisplay: SharedDisplayConfiguration? = Capture.initialDisplay
+    var onDisplayConfigurationChange: (@MainActor () -> Void)?
     func checkScreenRecording() async throws {}
     let displayBounds: CGRect? = nil
     let starting = AsyncStream.makeStream(of: Void.self)
@@ -1759,7 +1887,7 @@ private enum StalledShutdownStep: CaseIterable {
     var resume: CheckedContinuation<Void, Never>?
     var started = false
 
-    func start(sendingTo sink: any SharedDisplayVideoSink) async throws {
+    func start(displayID: CGDirectDisplayID, sendingTo sink: any SharedDisplayVideoSink) async throws {
         await withCheckedContinuation {
             resume = $0
             starting.continuation.yield()
