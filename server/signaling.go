@@ -7,7 +7,6 @@ import (
 	"crypto/subtle"
 	"log"
 	"net/http"
-	"os"
 	"slices"
 	"sort"
 	"strings"
@@ -68,8 +67,8 @@ type signaling struct {
 	changed           chan struct{}
 }
 
-func newSignalingHandler() http.Handler {
-	return newSignalingHandlerWithHeartbeat(15*time.Second, 10*time.Second, os.Getenv("MAC_DESKTOP_ACCESS_KEY"))
+func newSignalingHandler(accessKey string) http.Handler {
+	return newSignalingHandlerWithHeartbeat(15*time.Second, 10*time.Second, accessKey)
 }
 
 func newSignalingHandlerWithHeartbeat(interval, timeout time.Duration, accessKey string) http.Handler {

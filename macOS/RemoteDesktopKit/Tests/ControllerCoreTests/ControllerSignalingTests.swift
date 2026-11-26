@@ -53,7 +53,8 @@ import Testing
     #expect(controller.hosts == [host])
 }
 
-@Test(.timeLimit(.minutes(1))) @MainActor func accessDeniedStopsControllerRegistrationWithTheSameSettings() async throws {
+@Test(.timeLimit(.minutes(1)), arguments: [false, true])
+@MainActor func accessDeniedWaitsForNewSettingsOrAnExplicitRetry(retrySameKey: Bool) async throws {
     let rejected = FakeSignalingConnection()
     let restored = FakeSignalingConnection()
     var attempts = 0
@@ -77,17 +78,19 @@ import Testing
     rejected.finish(throwing: .accessDenied)
     while !rejected.ended { try await Task.sleep(for: .milliseconds(1)) }
 
-    #expect(controller.state.label == "访问密钥无效")
+    #expect(controller.accessKeyError == "访问密钥无效")
     #expect(controller.hosts.isEmpty)
     controller.connect(to: "server", accessKey: "incorrect-test-key")
     try await Task.sleep(for: .milliseconds(50))
     try #require(attempts == 1)
 
-    controller.connect(to: "server", accessKey: "correct-test-key")
+    let nextKey = retrySameKey ? "incorrect-test-key" : "correct-test-key"
+    controller.connect(to: "server", accessKey: nextKey, retryRejectedAccessKey: retrySameKey)
     try await restored.waitForRegistration()
-    #expect(controller.state == .idle)
+    #expect(controller.accessKeyError == nil)
+    #expect(attempts == 2)
     #expect(restored.sent == [SignalingMessage(.registerController(
-        name: "MacBook", installationID: "install-1", accessKey: "correct-test-key"
+        name: "MacBook", installationID: "install-1", accessKey: nextKey
     ))])
 }
 

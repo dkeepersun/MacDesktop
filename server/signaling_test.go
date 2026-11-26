@@ -86,15 +86,14 @@ func startSession(t *testing.T, host, controller *websocket.Conn) string {
 
 func TestRegistrationRequiresConfiguredAccessKey(t *testing.T) {
 	const key = "configured-test-key"
-	const wrongKey = "incorrect-test-key"
-	t.Setenv("MAC_DESKTOP_ACCESS_KEY", key)
+	const wrongKey = "configured-test-keY"
 
 	var logs bytes.Buffer
 	previousOutput := log.Writer()
 	log.SetOutput(&logs)
 	t.Cleanup(func() { log.SetOutput(previousOutput) })
 
-	server := httptest.NewServer(newSignalingHandler())
+	server := httptest.NewServer(newSignalingHandler(key))
 	t.Cleanup(server.Close)
 	controller := dialPeer(t, server)
 	controllerDevice := device{Role: roleController, InstallationID: "controller-1", Name: "MacBook", Online: true}
@@ -139,7 +138,7 @@ func TestRegistrationRequiresConfiguredAccessKey(t *testing.T) {
 }
 
 func TestSignalingSession(t *testing.T) {
-	server := httptest.NewServer(newSignalingHandler())
+	server := httptest.NewServer(newSignalingHandler(""))
 	t.Cleanup(server.Close)
 	host := dialPeer(t, server)
 	controller := dialPeer(t, server)
@@ -233,7 +232,7 @@ func TestSignalingSession(t *testing.T) {
 }
 
 func TestHostReportsMissingPermissionsAndRemainsAvailable(t *testing.T) {
-	server := httptest.NewServer(newSignalingHandler())
+	server := httptest.NewServer(newSignalingHandler(""))
 	t.Cleanup(server.Close)
 	host, controller := dialPeer(t, server), dialPeer(t, server)
 	registerPeer(t, controller, typeRegisterController, "controller-1", "MacBook")
@@ -278,7 +277,7 @@ func TestSignalingRejectsMissingOrNullNegotiationFields(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			server := httptest.NewServer(newSignalingHandler())
+			server := httptest.NewServer(newSignalingHandler(""))
 			t.Cleanup(server.Close)
 			host := dialPeer(t, server)
 			controller := dialPeer(t, server)
@@ -334,7 +333,7 @@ func TestSignalingRejectsDisallowedSessionEndReasons(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(string(tc.role)+"/"+string(tc.reason), func(t *testing.T) {
-			server := httptest.NewServer(newSignalingHandler())
+			server := httptest.NewServer(newSignalingHandler(""))
 			t.Cleanup(server.Close)
 			host := dialPeer(t, server)
 			controller := dialPeer(t, server)
@@ -367,7 +366,7 @@ func TestSignalingRejectsDisallowedSessionEndReasons(t *testing.T) {
 }
 
 func TestBusyHostAndDeviceUpdates(t *testing.T) {
-	server := httptest.NewServer(newSignalingHandler())
+	server := httptest.NewServer(newSignalingHandler(""))
 	t.Cleanup(server.Close)
 	host := dialPeer(t, server)
 	first := dialPeer(t, server)
@@ -434,7 +433,7 @@ func TestBusyHostAndDeviceUpdates(t *testing.T) {
 
 func TestSignalingKeepsNewestOfflineDevices(t *testing.T) {
 	const offlineLimit = 64
-	server := httptest.NewServer(newSignalingHandler())
+	server := httptest.NewServer(newSignalingHandler(""))
 	t.Cleanup(server.Close)
 	controller := dialPeer(t, server)
 	onlineController := device{Role: roleController, InstallationID: "controller-1", Name: "MacBook", Online: true}
@@ -511,7 +510,7 @@ func TestHeartbeatTimeoutEndsSessionAndMarksHostOffline(t *testing.T) {
 }
 
 func TestReconnectReplacesLiveInstallation(t *testing.T) {
-	server := httptest.NewServer(newSignalingHandler())
+	server := httptest.NewServer(newSignalingHandler(""))
 	t.Cleanup(server.Close)
 	host := dialPeer(t, server)
 	controller := dialPeer(t, server)
@@ -538,7 +537,7 @@ func TestReconnectReplacesLiveInstallation(t *testing.T) {
 }
 
 func TestHostSendsSessionEndBeforeGoingAway(t *testing.T) {
-	server := httptest.NewServer(newSignalingHandler())
+	server := httptest.NewServer(newSignalingHandler(""))
 	t.Cleanup(server.Close)
 	host, controller := dialPeer(t, server), dialPeer(t, server)
 	registerPeer(t, controller, typeRegisterController, "c", "MacBook")
@@ -563,7 +562,7 @@ func TestHostSendsSessionEndBeforeGoingAway(t *testing.T) {
 func TestEmptyCloseFramePreservesRoleReason(t *testing.T) {
 	for _, role := range []deviceRole{roleHost, roleController} {
 		t.Run(string(role), func(t *testing.T) {
-			server := httptest.NewServer(newSignalingHandler())
+			server := httptest.NewServer(newSignalingHandler(""))
 			t.Cleanup(server.Close)
 			host, controller := dialPeer(t, server), dialPeer(t, server)
 			registerPeer(t, controller, typeRegisterController, "c", "MacBook")

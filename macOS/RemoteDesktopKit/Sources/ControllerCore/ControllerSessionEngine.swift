@@ -13,6 +13,7 @@ public enum ControllerMouseEvent {
 
 @MainActor @Observable public final class ControllerSessionEngine {
     public private(set) var hosts: [Device] = []
+    public private(set) var accessKeyError: String?
     public var hostPermissionError: String? {
         guard case let .disconnected(reason) = state else { return nil }
         return switch reason {
@@ -302,14 +303,15 @@ public enum ControllerMouseEvent {
         self.now = now
     }
 
-    public func connect(to address: String, accessKey: String = "") {
-        guard self.address != address || !self.accessKey.utf8.elementsEqual(accessKey.utf8) else { return }
+    public func connect(to address: String, accessKey: String = "", retryRejectedAccessKey: Bool = false) {
+        let retrying = retryRejectedAccessKey && accessKeyError != nil
+        guard retrying || self.address != address || !self.accessKey.utf8.elementsEqual(accessKey.utf8) else { return }
         self.address = address
         self.accessKey = accessKey
+        accessKeyError = nil
         hosts = []
         socket = nil
         if state.active { state = .disconnected(.controllerDisconnected) }
-        if state == .accessKeyInvalid { state = .idle }
         clearSession()
         let previous = connectionTask
         previous?.cancel()
@@ -322,7 +324,7 @@ public enum ControllerMouseEvent {
                 hosts = []
                 socket = nil
                 // Retain rejected settings until they change. A cancelled task no longer owns them.
-                if !Task.isCancelled, state != .accessKeyInvalid { self.address = nil }
+                if !Task.isCancelled, accessKeyError == nil { self.address = nil }
             }
             guard let connection = makeConnection(address) else { return }
             socket = connection
@@ -335,7 +337,7 @@ public enum ControllerMouseEvent {
                     try await self.receive(message, from: connection)
                 })
             } catch SignalingExit.accessDenied {
-                if !Task.isCancelled { state = .accessKeyInvalid }
+                if !Task.isCancelled { accessKeyError = "访问密钥无效" }
             } catch {
                 if !Task.isCancelled {
                     logger.error("控制端信令失败：\(error.localizedDescription)")
