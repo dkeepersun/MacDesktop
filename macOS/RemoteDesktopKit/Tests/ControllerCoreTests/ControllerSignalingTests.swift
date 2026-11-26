@@ -1528,7 +1528,11 @@ private enum InputCancellation: CaseIterable {
     let closure = AsyncStream.makeStream(of: Void.self)
     private(set) var closed = false
     var beforeAnswer: (() async throws -> Void)?
-    var onPathChange: PeerPathHandler?
+    private var pathMonitor = ICEPathMonitor()
+    var onPathChange: PeerPathHandler? {
+        get { pathMonitor.onPathChange }
+        set { pathMonitor.onPathChange = newValue }
+    }
     let localCandidates = AsyncStream<ICECandidate> { $0.finish() }
     var onInput: ((InputChannelEvent) -> Void)?
     var hasInputBufferCapacity = true
@@ -1545,6 +1549,17 @@ private enum InputCancellation: CaseIterable {
     func readStatistics() async -> PeerStatistics {
         if let onReadStatistics { return await onReadStatistics() }
         return report
+    }
+
+    func selectICEPair(_ local: ICECandidateType, _ remote: ICECandidateType) async {
+        report = PeerStatistics(selectedCandidatePair: .init(
+            localType: local, remoteType: remote, roundTripTimeSeconds: nil
+        ))
+        await pathMonitor.report(PeerPath(localCandidateType: local, remoteCandidateType: remote))
+    }
+
+    func simulateICEInterruption() async {
+        await pathMonitor.refreshAfterDisconnection { await readStatistics().selectedCandidatePair }
     }
 
     func sendInput(_ message: InputMessage) -> Bool {
@@ -1589,6 +1604,8 @@ private enum InputCancellation: CaseIterable {
 
     func addRemoteCandidate(_ candidate: ICECandidate) async throws {}
     func close() {
+        pathMonitor.close()
+        pathMonitor = ICEPathMonitor()
         closed = true
         closure.continuation.finish()
     }
@@ -1963,6 +1980,81 @@ private final class InputTestVideoSink: SharedDisplayVideoSink {
     #expect(fixture.peer.closed)
     #expect(fixture.connection.sent == sent)
     try #require(await fixture.controller.requestSession(with: fixture.host))
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func controllerReportsTheSelectedICEPathAndCanDisconnectFromRelay() async throws {
+    let fixture = try await ControllerFixture()
+    defer { fixture.connection.finish() }
+    try await fixture.startSession()
+    let reportPath = try #require(fixture.peer.onPathChange)
+
+    func selectPair(_ local: ICECandidateType, _ remote: ICECandidateType) async {
+        fixture.peer.report = PeerStatistics(selectedCandidatePair: .init(
+            localType: local, remoteType: remote, roundTripTimeSeconds: nil
+        ))
+        await reportPath(PeerPath(localCandidateType: local, remoteCandidateType: remote))
+    }
+
+    #expect(fixture.controller.state.label == "连接中")
+    await selectPair(.host, .host)
+    #expect(fixture.controller.state.label == "直连")
+    #expect(await fixture.controller.sampleStatistics()?.path == .direct)
+    await selectPair(.host, .relay)
+    #expect(fixture.controller.state.label == "中继")
+    #expect(await fixture.controller.sampleStatistics()?.path == .relay)
+    await selectPair(.serverReflexive, .host)
+    #expect(fixture.controller.state.label == "直连")
+    await selectPair(.relay, .host)
+    #expect(fixture.controller.state.label == "中继")
+    #expect(fixture.controller.state.active)
+
+    await fixture.controller.disconnect()
+    await reportPath(.failed)
+    #expect(fixture.controller.state.label == "已断开（会话已结束）")
+    #expect(fixture.peer.closed)
+    #expect(fixture.connection.sent.filter { $0.kind == .sessionEnded } == [
+        SignalingMessage(.sessionEnded(sessionID: "session-1", reason: .peerEnded)),
+    ])
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: [false, true])
+@MainActor func controllerShowsTheCurrentPathAsICERecovers(directSelectedDuringRead: Bool) async throws {
+    let fixture = try await ControllerFixture()
+    defer { fixture.connection.finish() }
+    try await fixture.startSession()
+    let peer = fixture.peer
+    let reportPath = try #require(peer.onPathChange)
+
+    await peer.selectICEPair(.host, .relay)
+    #expect(fixture.controller.state.label == "中继")
+    #expect(await fixture.controller.sampleStatistics()?.path == .relay)
+
+    peer.report = PeerStatistics()
+    if directSelectedDuringRead {
+        peer.onReadStatistics = { [weak peer] in
+            guard let peer else { return PeerStatistics() }
+            let oldReport = peer.report
+            peer.onReadStatistics = nil
+            await peer.selectICEPair(.host, .host)
+            return oldReport
+        }
+    }
+    await peer.simulateICEInterruption()
+    if !directSelectedDuringRead {
+        #expect(fixture.controller.state.label == "连接中")
+        let statistics = try #require(await fixture.controller.sampleStatistics())
+        #expect(statistics.path == nil)
+        await peer.selectICEPair(.host, .host)
+    }
+    #expect(fixture.controller.state.label == "直连")
+    #expect(await fixture.controller.sampleStatistics()?.path == .direct)
+
+    try await fixture.connection.deliver(SignalingMessage(.sessionEnded(
+        sessionID: "session-1", reason: .sharedDisplayChanged
+    )))
+    await reportPath(.connecting)
+    #expect(fixture.controller.state.label == "已断开（共享显示器已变化）")
+    #expect(fixture.peer.closed)
 }
 
 @Test(.timeLimit(.minutes(1))) @MainActor func duplicateWebRTCFailuresEndControllerSessionOnce() async throws {

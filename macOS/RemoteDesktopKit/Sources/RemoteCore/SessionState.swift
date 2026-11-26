@@ -2,15 +2,22 @@ public enum SessionState: Equatable, Sendable {
     case idle
     case connecting
     case direct
+    case relay
     case disconnected(DisconnectReason)
 
-    public var active: Bool { self == .connecting || self == .direct }
+    public var active: Bool {
+        switch self {
+        case .connecting, .direct, .relay: true
+        case .idle, .disconnected: false
+        }
+    }
 
     public var label: String {
         switch self {
         case .idle: "无会话"
         case .connecting: "连接中"
         case .direct: "直连"
+        case .relay: "中继"
         case .disconnected(let reason):
             switch reason {
             case .peerEnded: "已断开（会话已结束）"
@@ -28,7 +35,15 @@ public enum SessionState: Equatable, Sendable {
 }
 
 public enum PeerPath: Sendable {
-    case direct, connecting, failed
+    case direct, relay, connecting, failed
+
+    public init(localCandidateType: ICECandidateType?, remoteCandidateType: ICECandidateType?) {
+        switch ICEConnectionPath(local: localCandidateType, remote: remoteCandidateType) {
+        case .direct: self = .direct
+        case .relay: self = .relay
+        case nil: self = .connecting
+        }
+    }
 }
 
 public typealias PeerPathHandler = @MainActor (PeerPath) async -> Void

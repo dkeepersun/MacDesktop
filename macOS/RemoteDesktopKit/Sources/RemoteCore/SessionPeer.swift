@@ -81,6 +81,13 @@ public typealias SendSignalingMessage = @MainActor (SignalingMessage) async thro
         self.peer = peer
     }
 
+    package func observePath(_ handler: @escaping PeerPathHandler) {
+        peer.onPathChange = { [weak self] path in
+            guard let self, !closed else { return }
+            await handler(path)
+        }
+    }
+
     package func announce(_ sdp: String, type: SessionDescriptionType, send: @escaping SendSignalingMessage) async throws {
         guard !closed, !Task.isCancelled else { return }
         let payload: SignalingMessage.Payload = switch type {

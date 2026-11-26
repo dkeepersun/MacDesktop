@@ -47,10 +47,60 @@ private enum WebRTCError: Error {
     case invalidCandidate
 }
 
+@MainActor package final class ICEPathMonitor {
+    package var onPathChange: PeerPathHandler?
+    private var path = PeerPath.connecting
+    private var revision: UInt64 = 0
+    private var closed = false
+
+    package init() {}
+
+    package func report(_ path: PeerPath) async {
+        guard !closed else { return }
+        revision &+= 1
+        self.path = path
+        await onPathChange?(path)
+    }
+
+    package func refreshAfterDisconnection(
+        readSelectedPair: () async -> PeerStatistics.CandidatePair?
+    ) async {
+        guard !closed, !Task.isCancelled, path == .direct || path == .relay else { return }
+        let previousRevision = revision
+        let pair = await readSelectedPair()
+        guard !closed, !Task.isCancelled, revision == previousRevision, pair == nil else { return }
+        await report(.connecting)
+    }
+
+    package func refreshAfterRemoteRelayCandidate(
+        readSelectedPair: () async -> PeerStatistics.CandidatePair?
+    ) async {
+        while !closed, !Task.isCancelled, path != .failed {
+            let previousRevision = revision
+            let pair = await readSelectedPair()
+            guard !closed, !Task.isCancelled else { return }
+            if revision != previousRevision { continue }
+            if pair?.path == .relay, path != .relay { await report(.relay) }
+            return
+        }
+    }
+
+    package func close() {
+        closed = true
+        onPathChange = nil
+    }
+}
+
 @MainActor private final class WebRTCPeer: NSObject, HostSessionPeer, ControllerSessionPeer, RTCPeerConnectionDelegate, RTCDataChannelDelegate {
     private static let inputBufferLimit: UInt64 = 1024
 
-    var onPathChange: PeerPathHandler?
+    private let pathMonitor = ICEPathMonitor()
+    private var iceDisconnectionCheck: Task<Void, Never>?
+    private var remoteRelayCheck: Task<Void, Never>?
+    var onPathChange: PeerPathHandler? {
+        get { pathMonitor.onPathChange }
+        set { pathMonitor.onPathChange = newValue }
+    }
     let localCandidates: AsyncStream<ICECandidate>
     private let candidateOutput: AsyncStream<ICECandidate>.Continuation
     private let factory: RTCPeerConnectionFactory
@@ -125,6 +175,17 @@ private enum WebRTCError: Error {
                 continuation.resume(returning: Self.statistics(from: report))
             }
         }
+    }
+
+    private func readFreshSelectedPair() async -> PeerStatistics.CandidatePair? {
+        guard !closed, !Task.isCancelled else { return nil }
+        // A report started before the ICE change may still be in flight.
+        // Let it finish and expire from WebRTC's 50 ms statistics cache.
+        _ = await readStatistics()
+        do { try await Task.sleep(for: .milliseconds(50)) }
+        catch { return nil }
+        guard !closed, !Task.isCancelled else { return nil }
+        return await readStatistics().selectedCandidatePair
     }
 
     private nonisolated static func statistics(from report: RTCStatisticsReport) -> PeerStatistics {
@@ -226,10 +287,22 @@ private enum WebRTCError: Error {
         }
         let rtcCandidate = RTCIceCandidate(sdp: candidate.candidate, sdpMLineIndex: index, sdpMid: candidate.sdpMid)
         try await connection.add(rtcCandidate)
+        guard !closed, !Task.isCancelled, ICECandidateType(sdp: candidate.candidate) == .relay else { return }
+        // An already selected peer-reflexive candidate can become relay in place.
+        remoteRelayCheck?.cancel()
+        remoteRelayCheck = Task { [weak self] in
+            guard let self else { return }
+            await pathMonitor.refreshAfterRemoteRelayCandidate(readSelectedPair: readFreshSelectedPair)
+        }
     }
 
     func close() {
         closed = true
+        iceDisconnectionCheck?.cancel()
+        iceDisconnectionCheck = nil
+        remoteRelayCheck?.cancel()
+        remoteRelayCheck = nil
+        pathMonitor.close()
         receiver = InputChannelReceiver()
         onCursor = nil
         onInput = nil
@@ -266,29 +339,39 @@ private enum WebRTCError: Error {
         if state == .failed { reportFailure() }
     }
 
+    @objc(peerConnection:didChangeStandardizedIceConnectionState:)
+    nonisolated func peerConnection(_ connection: RTCPeerConnection, didChangeStandardizedIceConnectionState state: RTCIceConnectionState) {
+        Task { @MainActor [weak self] in
+            guard let self, !closed else { return }
+            iceDisconnectionCheck?.cancel()
+            iceDisconnectionCheck = nil
+            guard state == .disconnected else { return }
+            // WebRTC reports a newly selected pair, but does not report clearing it.
+            iceDisconnectionCheck = Task { [weak self] in
+                while !Task.isCancelled, let self {
+                    await pathMonitor.refreshAfterDisconnection(readSelectedPair: readFreshSelectedPair)
+                    do { try await Task.sleep(for: .milliseconds(250)) }
+                    catch { return }
+                }
+            }
+        }
+    }
+
     nonisolated func peerConnection(_ connection: RTCPeerConnection, didChange state: RTCPeerConnectionState) {
         if state == .failed { reportFailure() }
     }
 
     private nonisolated func reportFailure() {
-        Task { @MainActor in
-            guard !closed else { return }
-            await onPathChange?(.failed)
-        }
+        Task { @MainActor [weak self] in await self?.pathMonitor.report(.failed) }
     }
 
     nonisolated func peerConnection(
         _ connection: RTCPeerConnection, didChangeLocalCandidate local: RTCIceCandidate,
         remoteCandidate remote: RTCIceCandidate, lastReceivedMs: Int32, changeReason: String
     ) {
-        func candidateType(_ candidate: RTCIceCandidate) -> ICECandidateType? {
-            let fields = candidate.sdp.split(separator: " ")
-            guard fields.count > 7, fields[6] == "typ" else { return nil }
-            return ICECandidateType(rawValue: String(fields[7]))
-        }
-        let connectionPath = ICEConnectionPath(local: candidateType(local), remote: candidateType(remote))
-        let path: PeerPath = connectionPath == .direct ? .direct : .connecting
-        Task { @MainActor in await onPathChange?(path) }
+        let path = PeerPath(localCandidateType: ICECandidateType(sdp: local.sdp),
+                            remoteCandidateType: ICECandidateType(sdp: remote.sdp))
+        Task { @MainActor [weak self] in await self?.pathMonitor.report(path) }
     }
     nonisolated func peerConnection(_ connection: RTCPeerConnection, didChange state: RTCIceGatheringState) {}
     nonisolated func peerConnection(_ connection: RTCPeerConnection, didRemove candidates: [RTCIceCandidate]) {}

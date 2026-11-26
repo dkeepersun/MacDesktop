@@ -3,6 +3,12 @@ public enum ICECandidateType: String, Sendable {
     case serverReflexive = "srflx"
     case peerReflexive = "prflx"
     case relay
+
+    init?(sdp: String) {
+        let fields = sdp.split(separator: " ")
+        guard fields.count > 7, fields[6] == "typ" else { return nil }
+        self.init(rawValue: String(fields[7]))
+    }
 }
 
 public enum ICEConnectionPath: Sendable {
