@@ -138,9 +138,10 @@ import Testing
         try await connection.deliver(SignalingMessage(.deviceList([host])))
     }
 
-    func startSession() async throws {
+    func startSession(openInput: Bool = false) async throws {
         try #require(await controller.requestSession(with: host))
         try await connection.deliver(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
+        if openInput { peer.onInput?(.opened) }
     }
 
     func startFocusedSession(capturingKeyboard: Bool = true) async throws {
@@ -353,6 +354,59 @@ import Testing
 }
 
 @Test(.timeLimit(.minutes(1)), arguments: [false, true])
+@MainActor func openingInputChannelFlushesClicksEvenAfterALongWait(rejectFirstSend: Bool) async throws {
+    let fixture = try await ControllerFixture()
+    defer { fixture.connection.finish() }
+    try await fixture.startSession()
+
+    let picture = CGRect(x: 0, y: 0, width: 1, height: 1)
+    let point = CGPoint(x: 0.25, y: 0.25)
+    fixture.peer.acceptInput = false
+    fixture.peer.hasInputBufferCapacity = false
+    fixture.controller.mouse(.down(.left, 1), at: point, in: picture)
+    fixture.controller.mouse(.up(.left, 1), at: point, in: picture)
+    try await Task.sleep(for: .milliseconds(275))
+    fixture.controller.displayFrame()
+    #expect(fixture.peer.inputAttempts.isEmpty)
+
+    fixture.peer.acceptInput = true
+    if rejectFirstSend { fixture.peer.rejectOnce = .down(.left, 1, point) }
+    fixture.peer.onInput?(.opened)
+    let up = InputMessage(2, .up(.left, 1, point))
+    if rejectFirstSend {
+        #expect(fixture.peer.inputSent.isEmpty)
+        #expect(await fixture.peer.waitForInput(up.action) == up)
+    }
+    #expect(fixture.peer.inputSent == [InputMessage(1, .down(.left, 1, point)), up])
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: [false, true])
+@MainActor func cancelledClicksAreNotReplayedWhenConnecting(closesChannel: Bool) async throws {
+    let fixture = try await ControllerFixture()
+    defer { fixture.connection.finish() }
+    try await fixture.startSession()
+
+    let controller = fixture.controller
+    let picture = CGRect(x: 0, y: 0, width: 1, height: 1)
+    let point = CGPoint(x: 0.25, y: 0.25)
+    controller.setSessionWindowFocused(true)
+    fixture.peer.acceptInput = false
+    controller.mouse(.down(.left, 1), at: point, in: picture)
+    controller.mouse(.up(.left, 1), at: point, in: picture)
+    if closesChannel {
+        fixture.peer.onInput?(.closed)
+    } else {
+        controller.setSessionWindowFocused(false)
+    }
+    #expect(fixture.peer.inputAttempts.isEmpty)
+
+    fixture.peer.acceptInput = true
+    fixture.peer.onInput?(.opened)
+    #expect(!controller.keyboardCaptureAvailable)
+    #expect(fixture.peer.inputSent == (closesChannel ? [] : [InputMessage(1, .releaseAll)]))
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: [false, true])
 @MainActor func captureStopsAndReleasesSentInputAfterAReliableSendStalls(queuesKeys: Bool) async throws {
     let keyboard = FakeKeyboardTap()
     let fixture = try await ControllerFixture(keyboard: keyboard)
@@ -429,8 +483,11 @@ import Testing
     fixture.peer.rejectedAction = nil
 
     if closesChannel {
+        let attemptsAtClose = fixture.peer.inputAttempts
+        try await Task.sleep(for: .milliseconds(275))
         controller.displayFrame()
         #expect(!controller.keyboardCaptureActive)
+        #expect(fixture.peer.inputAttempts == attemptsAtClose)
         #expect(fixture.peer.inputSent.isEmpty)
     } else {
         #expect(await fixture.peer.waitForInput(.keyUp("KeyA")) == InputMessage(4, .keyUp("KeyA")))
@@ -690,7 +747,7 @@ private enum InputCancellation: CaseIterable {
 @MainActor func shortDragKeepsItsMoveBeforeReleaseAndLaterHover(stalled: Bool) async throws {
     let fixture = try await ControllerFixture()
     defer { fixture.connection.finish() }
-    try await fixture.startSession()
+    try await fixture.startSession(openInput: true)
     let controller = fixture.controller
     let picture = CGRect(x: 0, y: 0, width: 1, height: 1)
     let start = CGPoint(x: 0.25, y: 0.25)
@@ -974,7 +1031,7 @@ private enum InputCancellation: CaseIterable {
 @Test(.timeLimit(.minutes(1))) @MainActor func mouseFramePreservesButtonOrderAndCoalescesEachMoveSegment() async throws {
     let fixture = try await ControllerFixture()
     defer { fixture.connection.finish() }
-    try await fixture.startSession()
+    try await fixture.startSession(openInput: true)
     let picture = CGRect(x: 0, y: 50, width: 200, height: 100)
     let controller = fixture.controller
 
@@ -1001,7 +1058,7 @@ private enum InputCancellation: CaseIterable {
 @Test(.timeLimit(.minutes(1))) @MainActor func retriesOnlyTheRejectedBlackBarReleaseWithoutAFrame() async throws {
     let fixture = try await ControllerFixture()
     defer { fixture.connection.finish() }
-    try await fixture.startSession()
+    try await fixture.startSession(openInput: true)
     let picture = CGRect(x: 40, y: 0, width: 120, height: 120)
     let position = CGPoint(x: 100, y: 60)
     let rightUp: InputMessage.Action = .up(.right, 1, CGPoint(x: 1, y: 0.5))
@@ -1024,7 +1081,7 @@ private enum InputCancellation: CaseIterable {
 @Test(.timeLimit(.minutes(1))) @MainActor func focusLossRetriesReleaseAllAndChannelCloseDiscardsPendingInput() async throws {
     let fixture = try await ControllerFixture()
     defer { fixture.connection.finish() }
-    try await fixture.startSession()
+    try await fixture.startSession(openInput: true)
     let picture = CGRect(x: 0, y: 0, width: 100, height: 100)
     let position = CGPoint(x: 50, y: 50)
     fixture.controller.mouse(.down(.left, 1), at: position, in: picture)
@@ -1045,7 +1102,7 @@ private enum InputCancellation: CaseIterable {
 @MainActor func blackBarReleasePreservesTheLatestInPictureMove(rejectMove: Bool) async throws {
     let fixture = try await ControllerFixture()
     defer { fixture.connection.finish() }
-    try await fixture.startSession()
+    try await fixture.startSession(openInput: true)
     let picture = CGRect(x: 40, y: 0, width: 120, height: 120)
     let down = InputMessage(1, .down(.left, 1, CGPoint(x: 0.5, y: 0.5)))
     let lastMove: InputMessage.Action = .move(CGPoint(x: 0.75, y: 0.25))
@@ -1229,7 +1286,7 @@ private let smallCursorPNG = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAIAAA
 @Test(.timeLimit(.minutes(1))) @MainActor func mouseReleasesAndEchoesWhileLargeCursorIsBackpressured() async throws {
     let fixture = try await ControllerFixture()
     defer { fixture.connection.finish() }
-    try await fixture.startSession()
+    try await fixture.startSession(openInput: true)
     let controller = fixture.controller
     controller.setPointerOverVideo(true)
 

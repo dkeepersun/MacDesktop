@@ -44,7 +44,8 @@ public enum ControllerMouseEvent {
     private var socket: (any SignalingConnection)?
     private var selectedHostID: String?
     private var session: SignalingSession?
-    private var inputClosed = true
+    private enum InputChannelState { case connecting, open, closed }
+    private var inputChannelState = InputChannelState.closed
     private var pendingMove: CGPoint?
     private var orderedInput: ArraySlice<InputMessage.Action> = []
     private var inputRetry: Task<Void, Never>?
@@ -53,7 +54,6 @@ public enum ControllerMouseEvent {
     private var localButtons: Set<MouseButton> = []
     private var nextInputID: UInt64 = 1
     private let keyboard: any KeyboardEventTap
-    private var keyboardChannelOpen = false
     private var windowFocused = false
     private var captureRequested = false
     private enum CapturedKey { case forwarded, suppressUntilKeyUp }
@@ -79,7 +79,7 @@ public enum ControllerMouseEvent {
     }
 
     private func startKeyboardTap() {
-        guard windowFocused, keyboardChannelOpen, !keyboardCaptureAvailable, accessibilityGranted() else { return }
+        guard windowFocused, inputChannelState == .open, !keyboardCaptureAvailable, accessibilityGranted() else { return }
         keyboardCaptureAvailable = keyboard.start(
             receiving: { [weak self] event in self?.receiveKey(event) ?? false },
             interrupted: { [weak self] in
@@ -128,7 +128,7 @@ public enum ControllerMouseEvent {
     }
 
     public func mouse(_ event: ControllerMouseEvent, at position: CGPoint, in picture: CGRect) {
-        guard !inputClosed, position.x.isFinite, position.y.isFinite,
+        guard inputChannelState != .closed, position.x.isFinite, position.y.isFinite,
               picture.width.isFinite, picture.height.isFinite, picture.width > 0, picture.height > 0,
               picture.minX.isFinite, picture.minY.isFinite else { return }
         if !picture.contains(position) {
@@ -149,7 +149,7 @@ public enum ControllerMouseEvent {
     }
 
     public func releaseInput() {
-        guard !inputClosed else { return }
+        guard inputChannelState != .closed else { return }
         cancelPendingInput()
         flushOrderedInput()
     }
@@ -170,11 +170,12 @@ public enum ControllerMouseEvent {
     }
 
     private func flushOrderedInput() {
+        guard inputChannelState == .open else { return }
         while let action = orderedInput.first {
             // Display frames and newly queued input must respect the release backoff.
             if action == .releaseAll, inputRetry != nil { return }
             let sent = sendInput(action)
-            guard !inputClosed else { return }
+            guard inputChannelState == .open else { return }
             if sent {
                 inputSendBlockedAt = nil
                 orderedInput.removeFirst()
@@ -214,7 +215,8 @@ public enum ControllerMouseEvent {
 
     public func displayFrame() {
         flushOrderedInput()
-        guard orderedInput.isEmpty, let pendingMove, session?.peer.hasInputBufferCapacity == true else { return }
+        guard inputChannelState == .open, orderedInput.isEmpty, let pendingMove,
+              session?.peer.hasInputBufferCapacity == true else { return }
         if sendInput(.move(pendingMove)) { self.pendingMove = nil }
     }
 
@@ -226,8 +228,7 @@ public enum ControllerMouseEvent {
     }
 
     private func clearInput() {
-        inputClosed = true
-        keyboardChannelOpen = false
+        inputChannelState = .closed
         captureRequested = false
         stopKeyboardTap()
         clearInputQueue()
@@ -330,12 +331,13 @@ public enum ControllerMouseEvent {
                 let peer = try makePeer(iceServers, .h264)
                 let current = SignalingSession(id: id, peer: peer)
                 session = current
-                inputClosed = false
+                inputChannelState = .connecting
                 peer.onInput = { [weak self, weak current] event in
                     guard let self, let current, self.session === current else { return }
                     switch event {
-                    case .opened where !inputClosed:
-                        keyboardChannelOpen = true
+                    case .opened where inputChannelState == .connecting:
+                        inputChannelState = .open
+                        flushOrderedInput()
                         startKeyboardTap()
                     case .closed:
                         clearInput()

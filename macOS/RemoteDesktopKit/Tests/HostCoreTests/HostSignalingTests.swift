@@ -411,6 +411,7 @@ private enum ReleaseTrigger: CaseIterable {
         "F8", "MediaPlayPause", "AudioVolumeUp", "AudioVolumeUp", "AudioVolumeUp", "MediaPlayPause", "F8",
     ])
     #expect(posted.map(\.virtualKey) == [0x64, nil, 0x48, 0x48, 0x48, nil, 0x64])
+    #expect(posted.map(\.auxiliaryKey) == [nil, 16, 0, 0, 0, 16, nil])
     #expect(posted.map(\.isDown) == [true, true, true, true, false, false, false])
     #expect(posted.map(\.isRepeat) == [false, false, false, true, false, false, false])
     await host.close()
