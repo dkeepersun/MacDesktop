@@ -10,37 +10,56 @@ struct HostApp: App {
 
     var body: some Scene {
         MenuBarExtra("主机", systemImage: "display") {
-            HostMenu(readPermissions: startup.readPermissions)
+            VStack(alignment: .leading, spacing: 12) {
+                HostPermissionRows(access: startup.access)
+                Divider()
+                Button("退出主机") { NSApp.terminate(nil) }
+            }
+            .padding()
         }
         .menuBarExtraStyle(.window)
     }
 }
 
-private struct HostMenu: View {
-    let readPermissions: () -> HostPermissions
+private struct HostPermissionRows: View {
+    let access: HostPermissionAccess
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            TimelineView(.periodic(from: .now, by: 2)) { _ in
-                let permissions = readPermissions()
-                VStack(alignment: .leading, spacing: 12) {
-                    permissionRow("屏幕录制", granted: permissions.screenRecording, settings: .screenRecording)
-                    permissionRow("辅助功能", granted: permissions.accessibility, settings: .accessibility)
+        TimelineView(.periodic(from: .now, by: 2)) { _ in
+            let permissions = access.current
+            VStack(alignment: .leading, spacing: 12) {
+                if permissions.screenRecording == .needsRestart {
+                    Text("屏幕录制：已授权，重启主机后生效")
+                    Button("重启主机") { restartHost() }
+                } else {
+                    permissionRow("屏幕录制", granted: permissions.screenRecording == .available, settings: .screenRecording)
                 }
-            }
-            Divider()
-            Button("退出主机") {
-                NSApplication.shared.terminate(nil)
+                permissionRow("辅助功能", granted: permissions.accessibility, settings: .accessibility)
             }
         }
-        .padding()
+    }
+
+    private func restartHost() {
+        // Wait for the old host to exit before registering the same installation ID again.
+        let relaunch = Process()
+        relaunch.executableURL = URL(fileURLWithPath: "/bin/sh")
+        relaunch.arguments = [
+            "-c", #"while kill -0 "$1" 2>/dev/null; do sleep 0.2; done; exec /usr/bin/open "$2""#,
+            "relaunch-host", String(ProcessInfo.processInfo.processIdentifier), Bundle.main.bundlePath,
+        ]
+        do {
+            try relaunch.run()
+            NSApp.terminate(nil)
+        } catch {
+            NSApp.presentError(error)
+        }
     }
 
     private func permissionRow(_ name: String, granted: Bool, settings: PrivacySettings) -> some View {
         VStack(alignment: .leading) {
             Text("\(name)：\(granted ? "已授权" : "未授权")")
             if !granted {
-                Link("打开\(name)设置", destination: settings.url)
+                Button("授权\(name)…") { access.request(settings) }
             }
         }
     }
@@ -48,9 +67,27 @@ private struct HostMenu: View {
 
 @MainActor
 private final class HostStartup: NSObject, NSApplicationDelegate {
-    let readPermissions: () -> HostPermissions = HostPermissions.current
+    let access = HostPermissionAccess()
+    private var guide: NSWindow?
+
+    private func showGuide() {
+        let content = VStack(alignment: .leading, spacing: 16) {
+            Text("授权后，局域网内的控制端可查看共享显示器并操作主机键鼠。")
+            HostPermissionRows(access: access)
+        }
+        .padding(20)
+        let window = NSWindow(contentViewController: NSHostingController(rootView: content))
+        window.title = "主机权限设置"
+        window.styleMask = [.titled, .closable]
+        window.isReleasedWhenClosed = false
+        window.center()
+        guide = window
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        if access.current.requiresGuidance { showGuide() }
         let configuration = UserDefaults.standard
         let identity = InstallationIdentity(name: configuration.string(forKey: "hostName"))
         let address = configuration.string(forKey: "serverAddress") ?? SignalingSocket.defaultAddress
@@ -58,7 +95,7 @@ private final class HostStartup: NSObject, NSApplicationDelegate {
 
         let factory = WebRTCSessionFactory()
         let engine = HostSessionEngine(
-            capture: ScreenCaptureKitDisplay(), readPermissions: readPermissions,
+            capture: ScreenCaptureKitDisplay(), access: access,
             makePeer: factory.makePeer, send: socket.send
         )
 

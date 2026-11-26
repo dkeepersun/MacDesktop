@@ -214,11 +214,30 @@ import Testing
     let fixture = try await ControllerFixture(accessibilityGranted: { granted })
     defer { fixture.connection.finish() }
     #expect(fixture.controller.keyboardCaptureUnavailableReason == "未授予辅助功能权限，键盘捕获不可用。")
+    granted = true
+    #expect(fixture.controller.keyboardCaptureUnavailableReason == nil)
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func missingAccessibilityAllowsSessionRequest() async throws {
+    let fixture = try await ControllerFixture(accessibilityGranted: { false })
+    defer { fixture.connection.finish() }
+    #expect(try await fixture.controller.requestSession(with: fixture.host))
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func hostPermissionDenialExplainsSessionEnd() async throws {
+    let fixture = try await ControllerFixture()
+    defer { fixture.connection.finish() }
     try await fixture.startSession()
     try await fixture.connection.deliver(SignalingMessage(.sessionEnded(sessionID: "session-1", reason: .hostAccessibilityMissing)))
     #expect(fixture.controller.hostPermissionError == "主机缺少辅助功能权限。")
-    granted = true
-    #expect(fixture.controller.keyboardCaptureUnavailableReason == nil)
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func retryClearsPreviousHostPermissionError() async throws {
+    let fixture = try await ControllerFixture()
+    defer { fixture.connection.finish() }
+    try await fixture.startSession()
+    try await fixture.connection.deliver(SignalingMessage(.sessionEnded(sessionID: "session-1", reason: .hostAccessibilityMissing)))
+    try #require(fixture.controller.hostPermissionError != nil)
     try await fixture.startSession()
     #expect(fixture.controller.hostPermissionError == nil)
 }

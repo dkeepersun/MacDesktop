@@ -1,6 +1,7 @@
 import CoreVideo
 import HostCore
 import RemoteCore
+import ScreenCaptureKit
 import Testing
 
 @Test func hostRegistrationUsesHostRole() {
@@ -14,7 +15,7 @@ import Testing
     var configuredServers: [ICEServer]?
     var configuredCodec: VideoCodec?
     var sent: [SignalingMessage] = []
-    let host = HostSessionEngine(capture: capture, readPermissions: grantedHostPermissions, makePeer: { servers, codec in
+    let host = HostSessionEngine(capture: capture, access: grantedHostPermissions(), makePeer: { servers, codec in
         configuredServers = servers
         configuredCodec = codec
         return peer
@@ -33,7 +34,7 @@ import Testing
 @Test @MainActor func hostQueuesEarlyICEUntilAnswerAndIgnoresOtherSessions() async throws {
     let peer = OfferPeer()
     let capture = Capture()
-    let host = HostSessionEngine(capture: capture, readPermissions: grantedHostPermissions, makePeer: { _, _ in peer }, send: { _ in })
+    let host = HostSessionEngine(capture: capture, access: grantedHostPermissions(), makePeer: { _, _ in peer }, send: { _ in })
     let candidate = ICECandidate(candidate: "valid-candidate", sdpMid: "0", sdpMLineIndex: 0)
     let other = ICECandidate(candidate: "other-candidate", sdpMid: "0", sdpMLineIndex: 0)
     try await host.receive(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
@@ -49,7 +50,7 @@ import Testing
 @Test @MainActor func hostStopsCaptureAndClosesPeerWhenSessionEnds() async throws {
     let peer = OfferPeer()
     let capture = Capture()
-    let host = HostSessionEngine(capture: capture, readPermissions: grantedHostPermissions, makePeer: { _, _ in peer }, send: { _ in })
+    let host = HostSessionEngine(capture: capture, access: grantedHostPermissions(), makePeer: { _, _ in peer }, send: { _ in })
     try await host.receive(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
     try await host.receive(SignalingMessage(.sessionEnded(sessionID: "session-1", reason: .controllerDisconnected)))
     #expect(capture.sink == nil)
@@ -63,7 +64,7 @@ import Testing
         output.finish()
     })
     let messages = AsyncStream.makeStream(of: SignalingMessage.self)
-    let host = HostSessionEngine(capture: Capture(), readPermissions: grantedHostPermissions, makePeer: { _, _ in peer }, send: { message in
+    let host = HostSessionEngine(capture: Capture(), access: grantedHostPermissions(), makePeer: { _, _ in peer }, send: { message in
         messages.continuation.yield(message)
     })
     try await host.receive(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
@@ -115,9 +116,11 @@ private final class VideoSink: SharedDisplayVideoSink {
 }
 
 @MainActor private final class Capture: DisplayCapture {
+    var startError: Error?
     var sink: (any SharedDisplayVideoSink)?
 
     func start(sendingTo sink: any SharedDisplayVideoSink) async throws {
+        if let startError { throw startError }
         self.sink = sink
     }
 
@@ -127,18 +130,17 @@ private final class VideoSink: SharedDisplayVideoSink {
 }
 
 @Test @MainActor func hostReportsCurrentPermissionsAndRejectsBeforeCapture() async throws {
-    var status = HostPermissions(screenRecording: false, accessibility: false)
-    let capture = Capture()
-    var sent: [SignalingMessage] = []
-    let host = HostSessionEngine(capture: capture, readPermissions: { status }, makePeer: { _, _ in OfferPeer() },
-                                 send: { sent.append($0) })
     let cases: [(Bool, Bool, DisconnectReason?)] = [
         (false, false, .hostPermissionsMissing), (true, false, .hostAccessibilityMissing),
         (false, true, .hostScreenRecordingMissing), (true, true, nil),
     ]
     for (screen, accessibility, reason) in cases {
-        status = HostPermissions(screenRecording: screen, accessibility: accessibility)
-        #expect(host.permissions.screenRecording == screen)
+        let capture = Capture()
+        var sent: [SignalingMessage] = []
+        let access = HostPermissionAccess(screenGranted: { screen }, accessibilityGranted: { accessibility })
+        let host = HostSessionEngine(capture: capture, access: access, makePeer: { _, _ in OfferPeer() },
+                                     send: { sent.append($0) })
+        #expect(host.permissions.screenRecording == (screen ? .available : .missing))
         #expect(host.permissions.accessibility == accessibility)
         try await host.receive(SignalingMessage(.sessionStarted(sessionID: "session", iceServers: [])))
         if let reason {
@@ -150,6 +152,45 @@ private final class VideoSink: SharedDisplayVideoSink {
     }
 }
 
-private func grantedHostPermissions() -> HostPermissions {
-    HostPermissions(screenRecording: true, accessibility: true)
+@MainActor private func grantedHostPermissions() -> HostPermissionAccess {
+    HostPermissionAccess(screenGranted: { true }, accessibilityGranted: { true })
+}
+
+@Test @MainActor func hostGuidesOwnerToRequestEachMissingPermission() {
+    var requested: [PrivacySettings] = []
+    let access = HostPermissionAccess(screenGranted: { false }, accessibilityGranted: { false },
+                                      requestAndOpen: { requested.append($0) })
+    let host = HostSessionEngine(capture: Capture(), access: access, makePeer: { _, _ in OfferPeer() }, send: { _ in })
+    #expect(host.permissions.requiresGuidance)
+    access.request(.screenRecording)
+    access.request(.accessibility)
+    #expect(requested == [.screenRecording, .accessibility])
+}
+
+@Test @MainActor func newlyGrantedScreenRecordingNeedsRestartBeforeSession() async throws {
+    var granted = false
+    let access = HostPermissionAccess(screenGranted: { granted }, accessibilityGranted: { true })
+    var sent: [SignalingMessage] = []
+    let host = HostSessionEngine(capture: Capture(), access: access, makePeer: { _, _ in OfferPeer() },
+                                 send: { sent.append($0) })
+    #expect(host.permissions.screenRecording == .missing)
+    granted = true
+    #expect(host.permissions.screenRecording == .needsRestart)
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "pending", iceServers: [])))
+    #expect(sent.last?.payload == .sessionEnded(sessionID: "pending", reason: .hostScreenRecordingMissing))
+}
+
+@Test @MainActor func capturePermissionDenialEndsOnlyTheSession() async throws {
+    let capture = Capture()
+    capture.startError = SCStreamError(.userDeclined)
+    let peer = OfferPeer()
+    var sent: [SignalingMessage] = []
+    let host = HostSessionEngine(capture: capture, access: grantedHostPermissions(), makePeer: { _, _ in peer },
+                                 send: { sent.append($0) })
+    for id in ["first", "second"] {
+        try await host.receive(SignalingMessage(.sessionStarted(sessionID: id, iceServers: [])))
+        #expect(sent.last?.payload == .sessionEnded(sessionID: id, reason: .hostScreenRecordingMissing))
+    }
+    #expect(host.permissions.screenRecording == .needsRestart)
+    #expect(peer.steps == ["close"])
 }

@@ -12,8 +12,8 @@ import ScreenCaptureKit
     public init() {}
 
     public func start(sendingTo sink: any SharedDisplayVideoSink) async throws {
-        guard CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess()
-        else { throw CaptureError.permissionRequired }
+        guard CGPreflightScreenCaptureAccess()
+        else { throw SCStreamError(.userDeclined) }
 
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         guard let display = content.displays.first(where: { $0.displayID == CGMainDisplayID() })
@@ -47,7 +47,6 @@ import ScreenCaptureKit
     }
 
     private enum CaptureError: Error {
-        case permissionRequired
         case mainDisplayUnavailable
     }
 }
