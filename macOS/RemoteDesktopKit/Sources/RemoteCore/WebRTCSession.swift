@@ -97,6 +97,13 @@ private enum WebRTCError: Error {
         channel.delegate = self
     }
 
+    private static let mouseMoveBufferLimit: UInt64 = 1024
+
+    var canSendMouseMove: Bool {
+        guard let inputChannel else { return false }
+        return inputChannel.readyState == .open && inputChannel.bufferedAmount <= Self.mouseMoveBufferLimit
+    }
+
     func sendInput(_ message: InputMessage) -> Bool {
         guard let inputChannel, inputChannel.readyState == .open,
               let data = try? JSONEncoder().encode(message) else { return false }

@@ -76,6 +76,7 @@ import Testing
 
 @MainActor private final class OfferPeer: SessionPeer {
     var onInput: ((InputChannelEvent) -> Void)?
+    let canSendMouseMove = true
     var sentInput: [InputMessage] = []
     func sendInput(_ message: InputMessage) -> Bool {
         sentInput.append(message)
@@ -162,7 +163,7 @@ private final class VideoSink: SharedDisplayVideoSink {
     }
 }
 
-@Test @MainActor func nextSessionRetriesFailedReleaseBeforeMoving() async throws {
+@Test(arguments: [false, true]) @MainActor func disconnectRetriesRejectedReleaseImmediately(channelClosed: Bool) async throws {
     let peer = OfferPeer()
     var types: [CGEventType] = []
     var failedFirstRelease = false
@@ -176,10 +177,13 @@ private final class VideoSink: SharedDisplayVideoSink {
     }, makePeer: { _, _ in peer }, send: { _ in })
     try await host.receive(SignalingMessage(.sessionStarted(sessionID: "first", iceServers: [])))
     peer.onInput?(.message(InputMessage(1, .down(.right, 1, .zero))))
+    peer.onInput?(.message(InputMessage(2, .down(.left, 1, .zero))))
+    if channelClosed { peer.onInput?(.closed) } else { await host.close() }
+    #expect(types == [.rightMouseDown, .leftMouseDown, .leftMouseUp, .rightMouseUp])
     await host.close()
     try await host.receive(SignalingMessage(.sessionStarted(sessionID: "second", iceServers: [])))
     peer.onInput?(.message(InputMessage(1, .move(.zero))))
-    #expect(types == [.rightMouseDown, .rightMouseUp, .mouseMoved])
+    #expect(types.last == .mouseMoved)
     await host.close()
 }
 

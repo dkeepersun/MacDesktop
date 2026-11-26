@@ -1,4 +1,5 @@
 import CoreGraphics
+import OSLog
 import RemoteCore
 
 @MainActor public protocol DisplayCapture: AnyObject {
@@ -13,6 +14,7 @@ import RemoteCore
     private let send: SendSignalingMessage
     private var session: SignalingSession?
 
+    private let logger = Logger(subsystem: "com.dkeepersun.macdesktop.host", category: "Input")
     private let inject: @MainActor (PostedMouseEvent) -> Bool
     private var pressed: [(button: MouseButton, count: Int)] = []
     private var lastPoint = CGPoint.zero
@@ -40,7 +42,7 @@ import RemoteCore
                 switch event {
                 case .closed:
                     session.peer.onInput = nil
-                    _ = releaseButtons()
+                    finishInput()
                 case .message(let message):
                     if apply(message.action) { session.peer.sendInput(InputMessage(message.eventID, .echo)) }
                 }
@@ -68,7 +70,7 @@ import RemoteCore
     public func close() async {
         guard let session else { return }
         session.peer.onInput = nil
-        _ = releaseButtons()
+        finishInput()
         await capture.stop()
         session.close()
         self.session = nil
@@ -104,6 +106,16 @@ import RemoteCore
             pressed.removeAll { $0.button == button }
         }
         return true
+    }
+
+    private func finishInput() {
+        guard !releaseButtons() else { return }
+        logger.error("断开时未能松开鼠标按钮，正在重试")
+        if !releaseButtons() {
+            logger.error("重试后仍有 \(self.pressed.count) 个鼠标按钮无法松开")
+            pressed.removeAll()
+            releasePending = false
+        }
     }
 
     private func releaseButtons() -> Bool {

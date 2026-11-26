@@ -23,70 +23,58 @@ public enum ControllerMouseEvent {
     private var session: SignalingSession?
 
     private var inputClosed = true
-    private var pending: [InputMessage.Action] = []
+    private var pendingMove: CGPoint?
     private var releaseRetry: Task<Void, Never>?
     private var pressed: Set<MouseButton> = []
     private var nextID: UInt64 = 1
 
     public func mouse(_ event: ControllerMouseEvent, at position: CGPoint, in picture: CGRect) {
         guard !inputClosed, releaseRetry == nil else { return }
-        guard picture.contains(position), picture.width > 0, picture.height > 0 else {
-            if case .up(let button, _) = event, pressed.contains(button) { releaseInput() }
-            return
+        guard picture.width > 0, picture.height > 0 else { return }
+        if !picture.contains(position) {
+            guard case .up(let button, _) = event, pressed.contains(button) else { return }
         }
-        let point = CGPoint(x: (position.x - picture.minX) / picture.width,
-                            y: (position.y - picture.minY) / picture.height)
+        let point = CGPoint(x: min(1, max(0, (position.x - picture.minX) / picture.width)),
+                            y: min(1, max(0, (position.y - picture.minY) / picture.height)))
         switch event {
         case .move:
-            if case .move = pending.last { pending.removeLast() }
-            pending.append(.move(point))
+            pendingMove = point
         case .down(let button, let count):
             pressed.insert(button)
-            enqueueButton(.down(button, count, point))
+            sendButton(.down(button, count, point))
         case .up(let button, let count):
             guard pressed.remove(button) != nil else { return }
-            enqueueButton(.up(button, count, point))
+            sendButton(.up(button, count, point))
         }
     }
 
-    private func enqueueButton(_ action: InputMessage.Action) {
-        if pending.isEmpty {
-            if !send(action) { recoverRelease() }
-        } else {
-            pending.append(action)
-        }
+    private func sendButton(_ action: InputMessage.Action) {
+        // A button carries its own position. Never replay an older congested move after it.
+        if session?.peer.canSendMouseMove != true { pendingMove = nil }
+        if !flushMove() || !send(action) { recoverRelease() }
+    }
+
+    private func flushMove() -> Bool {
+        guard let point = pendingMove else { return true }
+        pendingMove = nil
+        return send(.move(point))
     }
 
     public func displayFrame() {
-        guard !pending.isEmpty else { return }
-        var delivered = 0
-        var moved = false
-        for action in pending {
-            if case .move = action {
-                if moved { break }
-                moved = true
-            }
-            guard send(action) else {
-                recoverRelease()
-                return
-            }
-            delivered += 1
-        }
-        pending.removeFirst(delivered)
+        guard pendingMove != nil, session?.peer.canSendMouseMove == true else { return }
+        if !flushMove() { recoverRelease() }
     }
 
     public func releaseInput() {
         guard !inputClosed, releaseRetry == nil else { return }
-        let hasInput = !pressed.isEmpty || !pending.isEmpty
-        pending.removeAll()
-        pressed.removeAll()
+        let hasInput = !pressed.isEmpty || pendingMove != nil
+        discardInput()
         if !send(.releaseAll), hasInput { recoverRelease() }
     }
 
     // The display link can pause when the window loses focus.
     private func recoverRelease() {
-        pending.removeAll()
-        pressed.removeAll()
+        discardInput()
         releaseRetry = Task { [weak self] in
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .milliseconds(50)) } catch { return }
@@ -188,12 +176,16 @@ public enum ControllerMouseEvent {
         }
     }
 
+    private func discardInput() {
+        pendingMove = nil
+        pressed.removeAll()
+    }
+
     private func clearInput() {
         inputClosed = true
         releaseRetry?.cancel()
         releaseRetry = nil
-        pending.removeAll()
-        pressed.removeAll()
+        discardInput()
     }
 
     private func clearSession() {

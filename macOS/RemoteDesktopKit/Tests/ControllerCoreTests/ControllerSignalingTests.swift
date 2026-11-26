@@ -184,6 +184,7 @@ import Testing
     var onInput: ((InputChannelEvent) -> Void)?
     var sentInput: [InputMessage] = []
     var rejectNextInput = false
+    var canSendMouseMove = true
     func sendInput(_ message: InputMessage) -> Bool {
         if rejectNextInput { rejectNextInput = false; return false }
         sentInput.append(message)
@@ -277,4 +278,68 @@ import Testing
     fixture.controller.mouse(.down(.left, 1), at: .zero, in: picture)
     fixture.controller.releaseInput()
     #expect(fixture.peer.sentInput.isEmpty)
+}
+
+@Test @MainActor func frameDeliversLatestMoveOnBothSidesOfButton() async throws {
+    let fixture = try await ControllerFixture()
+    defer { fixture.connection.finish() }
+    try await fixture.startSession()
+    let picture = CGRect(x: 0, y: 0, width: 2, height: 2)
+    let middle = CGPoint(x: 1, y: 1)
+    let normalized = CGPoint(x: 0.5, y: 0.5)
+    fixture.controller.mouse(.move, at: .zero, in: picture)
+    fixture.controller.mouse(.down(.left, 1), at: middle, in: picture)
+    fixture.controller.mouse(.move, at: .zero, in: picture)
+    fixture.controller.mouse(.move, at: middle, in: picture)
+    fixture.controller.displayFrame()
+    #expect(fixture.peer.sentInput == [
+        InputMessage(1, .move(.zero)), InputMessage(2, .down(.left, 1, normalized)), InputMessage(3, .move(normalized))
+    ])
+}
+
+@Test @MainActor func releasingInBlackBarFinishesOnlyThatDragAtEdge() async throws {
+    let fixture = try await ControllerFixture()
+    defer { fixture.connection.finish() }
+    try await fixture.startSession()
+    let picture = CGRect(x: 20, y: 0, width: 100, height: 100)
+    let center = CGPoint(x: 70, y: 50)
+    for event in [ControllerMouseEvent.down(.left, 1), .down(.right, 2), .move] {
+        fixture.controller.mouse(event, at: center, in: picture)
+    }
+    fixture.controller.mouse(.up(.right, 2), at: .init(x: 0, y: 50), in: picture)
+    fixture.controller.mouse(.up(.left, 1), at: center, in: picture)
+    fixture.controller.displayFrame()
+    let midpoint = CGPoint(x: 0.5, y: 0.5)
+    #expect(fixture.peer.sentInput == [
+        InputMessage(1, .down(.left, 1, midpoint)), InputMessage(2, .down(.right, 2, midpoint)),
+        InputMessage(3, .move(midpoint)), InputMessage(4, .up(.right, 2, .init(x: 0, y: 0.5))),
+        InputMessage(5, .up(.left, 1, midpoint))
+    ])
+}
+
+@Test @MainActor func busyChannelKeepsLatestMoveWithoutDelayingButtons() async throws {
+    let fixture = try await ControllerFixture()
+    defer { fixture.connection.finish() }
+    try await fixture.startSession()
+    let picture = CGRect(x: 0, y: 0, width: 2, height: 2)
+    let controller = fixture.controller
+    fixture.peer.canSendMouseMove = false
+    controller.mouse(.move, at: .zero, in: picture)
+    controller.displayFrame()
+    controller.mouse(.down(.left, 1), at: .zero, in: picture)
+    controller.mouse(.move, at: .zero, in: picture)
+    controller.mouse(.up(.left, 1), at: .zero, in: picture)
+    controller.releaseInput()
+    controller.mouse(.move, at: .zero, in: picture)
+    controller.displayFrame()
+    controller.mouse(.move, at: .init(x: 1, y: 1), in: picture)
+    controller.displayFrame()
+    #expect(fixture.peer.sentInput == [
+        InputMessage(1, .down(.left, 1, .zero)), InputMessage(2, .up(.left, 1, .zero)), InputMessage(3, .releaseAll)
+    ])
+    fixture.peer.canSendMouseMove = true
+    controller.displayFrame()
+    controller.displayFrame()
+    #expect(fixture.peer.sentInput.count == 4)
+    #expect(fixture.peer.sentInput.last == InputMessage(4, .move(.init(x: 0.5, y: 0.5))))
 }
