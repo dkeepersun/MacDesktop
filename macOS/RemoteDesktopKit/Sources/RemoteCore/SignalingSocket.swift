@@ -58,22 +58,26 @@ public final class SignalingSocket: SignalingConnection, Sendable {
             socket.resume()
             defer { close() }
 
-            try await register()
-            while !Task.isCancelled {
-                let data: Data
-                let frame: URLSessionWebSocketTask.Message
-                do {
-                    frame = try await socket.receive()
-                } catch {
-                    if socket.closeCode.rawValue == 4001 { throw SignalingClose.registrationReplaced }
-                    throw error
+            // Keep one read pending while registration or SDP handling suspends,
+            // so Foundation processes close frames during those operations.
+            var reading = Task { try await socket.receive() }
+            defer { reading.cancel() }
+            do {
+                try await register()
+                while !Task.isCancelled {
+                    let data: Data
+                    let frame = try await reading.value
+                    reading = Task { try await socket.receive() }
+                    switch frame {
+                    case .string(let text): data = Data(text.utf8)
+                    case .data(let bytes): data = bytes
+                    @unknown default: continue
+                    }
+                    try await receive(JSONDecoder().decode(SignalingMessage.self, from: data))
                 }
-                switch frame {
-                case .string(let text): data = Data(text.utf8)
-                case .data(let bytes): data = bytes
-                @unknown default: continue
-                }
-                try await receive(JSONDecoder().decode(SignalingMessage.self, from: data))
+            } catch {
+                if socket.closeCode.rawValue == 4001 { throw SignalingClose.registrationReplaced }
+                throw error
             }
         } onCancel: {
             close()
