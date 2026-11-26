@@ -186,7 +186,8 @@ public enum ControllerMouseEvent {
     }
 
     public func requestSession(with host: Device) async throws -> Bool {
-        guard let socket, host.role == .host, host.online else { return false }
+        guard let socket, host.role == .host, host.online,
+              hosts.contains(where: { $0.installationID == host.installationID && $0.online }) else { return false }
         if let selectedHostID { return state.active && selectedHostID == host.installationID }
         state = .connecting
         selectedHostID = host.installationID
@@ -207,7 +208,7 @@ public enum ControllerMouseEvent {
         guard socket === connection else { return }
         switch message.payload {
         case let .deviceList(devices):
-            hosts = devices.filter { $0.role == .host && $0.online }
+            hosts = devices.filter { $0.role == .host }
         case let .sessionStarted(id, iceServers, _) where selectedHostID != nil && session == nil:
             guard state.active else {
                 clearSession()

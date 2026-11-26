@@ -22,17 +22,23 @@ struct ControllerApp: App {
     var body: some Scene {
         Window("控制端", id: "controller") {
             List(controller.hosts, id: \.installationID) { host in
-                Button(host.name) {
-                    Task {
-                        if (try? await controller.requestSession(with: host)) == true {
-                            openWindow(id: "session")
+                HStack {
+                    Button(host.name) {
+                        Task {
+                            if (try? await controller.requestSession(with: host)) == true {
+                                openWindow(id: "session")
+                            }
                         }
                     }
+                    .disabled(!host.online)
+                    Spacer()
+                    Text(host.online ? "在线" : "离线")
+                        .foregroundStyle(.secondary)
                 }
             }
             .overlay {
                 if controller.hosts.isEmpty {
-                    ContentUnavailableView("暂无在线主机", systemImage: "display")
+                    ContentUnavailableView("暂无主机", systemImage: "display")
                 }
             }
             .safeAreaInset(edge: .top, alignment: .leading) {
