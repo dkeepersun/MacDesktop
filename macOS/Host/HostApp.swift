@@ -10,22 +10,30 @@ struct HostApp: App {
 
     var body: some Scene {
         MenuBarExtra("主机", systemImage: "display") {
-            VStack(alignment: .leading, spacing: 12) {
-                TimelineView(.periodic(from: .now, by: 2)) { _ in
-                    let permissions = HostPermissions.current()
-                    VStack(alignment: .leading, spacing: 12) {
-                        permissionRow("屏幕录制", granted: permissions.screenRecording, settings: .screenRecording)
-                        permissionRow("辅助功能", granted: permissions.accessibility, settings: .accessibility)
-                    }
-                }
-                Divider()
-                Button("退出主机") {
-                    NSApplication.shared.terminate(nil)
-                }
-            }
-            .padding()
+            HostMenu(readPermissions: startup.readPermissions)
         }
         .menuBarExtraStyle(.window)
+    }
+}
+
+private struct HostMenu: View {
+    let readPermissions: () -> HostPermissions
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            TimelineView(.periodic(from: .now, by: 2)) { _ in
+                let permissions = readPermissions()
+                VStack(alignment: .leading, spacing: 12) {
+                    permissionRow("屏幕录制", granted: permissions.screenRecording, settings: .screenRecording)
+                    permissionRow("辅助功能", granted: permissions.accessibility, settings: .accessibility)
+                }
+            }
+            Divider()
+            Button("退出主机") {
+                NSApplication.shared.terminate(nil)
+            }
+        }
+        .padding()
     }
 
     private func permissionRow(_ name: String, granted: Bool, settings: PrivacySettings) -> some View {
@@ -40,6 +48,8 @@ struct HostApp: App {
 
 @MainActor
 private final class HostStartup: NSObject, NSApplicationDelegate {
+    let readPermissions: () -> HostPermissions = HostPermissions.current
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         let configuration = UserDefaults.standard
         let identity = InstallationIdentity(name: configuration.string(forKey: "hostName"))
@@ -48,7 +58,8 @@ private final class HostStartup: NSObject, NSApplicationDelegate {
 
         let factory = WebRTCSessionFactory()
         let engine = HostSessionEngine(
-            capture: ScreenCaptureKitDisplay(), makePeer: factory.makePeer, send: socket.send
+            capture: ScreenCaptureKitDisplay(), readPermissions: readPermissions,
+            makePeer: factory.makePeer, send: socket.send
         )
 
         Task {
