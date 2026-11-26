@@ -16,14 +16,30 @@ import (
 func loadTLSConfig() (*tls.Config, error) {
 	certPath := os.Getenv("TLS_CERT_FILE")
 	keyPath := os.Getenv("TLS_KEY_FILE")
+	rootsPath := os.Getenv("TLS_TRUST_ROOTS_FILE")
 	if certPath == "" && keyPath == "" {
+		if rootsPath != "" {
+			return nil, errors.New("TLS_TRUST_ROOTS_FILE requires TLS_CERT_FILE and TLS_KEY_FILE")
+		}
 		return nil, nil
 	}
 	if certPath == "" || keyPath == "" {
 		return nil, errors.New("TLS_CERT_FILE and TLS_KEY_FILE must be configured together")
 	}
 
-	certificate, err := loadTLSCertificate(certPath, keyPath)
+	var roots *x509.CertPool
+	if rootsPath != "" {
+		rootsPEM, err := os.ReadFile(rootsPath)
+		if err != nil {
+			return nil, fmt.Errorf("read TLS_TRUST_ROOTS_FILE %q: %w", rootsPath, err)
+		}
+		roots = x509.NewCertPool()
+		if !roots.AppendCertsFromPEM(rootsPEM) {
+			return nil, fmt.Errorf("load TLS_TRUST_ROOTS_FILE %q: no valid PEM certificates", rootsPath)
+		}
+	}
+
+	certificate, err := loadTLSCertificate(certPath, keyPath, roots)
 	if err != nil {
 		return nil, err
 	}
@@ -39,7 +55,7 @@ func loadTLSConfig() (*tls.Config, error) {
 
 			// A renewal can replace the files separately. Publish the new pair
 			// only after loading and validating both files.
-			renewed, err := loadTLSCertificate(certPath, keyPath)
+			renewed, err := loadTLSCertificate(certPath, keyPath, roots)
 			if err == nil {
 				certificate = renewed
 				lastError = ""
@@ -52,7 +68,7 @@ func loadTLSConfig() (*tls.Config, error) {
 	}, nil
 }
 
-func loadTLSCertificate(certPath, keyPath string) (*tls.Certificate, error) {
+func loadTLSCertificate(certPath, keyPath string, roots *x509.CertPool) (*tls.Certificate, error) {
 	certPEM, err := os.ReadFile(certPath)
 	if err != nil {
 		return nil, fmt.Errorf("load TLS certificate %q: %w", certPath, err)
@@ -125,6 +141,23 @@ func loadTLSCertificate(certPath, keyPath string) (*tls.Certificate, error) {
 	if reason != "" {
 		return nil, fmt.Errorf("load TLS certificate %q: leaf certificate is %s (NotBefore %s, NotAfter %s)",
 			certPath, reason, leaf.NotBefore.Format(time.RFC3339), leaf.NotAfter.Format(time.RFC3339))
+	}
+	if roots != nil {
+		intermediates := x509.NewCertPool()
+		for _, issuer := range chain[1:] {
+			intermediates.AddCert(issuer)
+		}
+		if _, err := leaf.Verify(x509.VerifyOptions{
+			Roots: roots, Intermediates: intermediates, CurrentTime: now,
+		}); err != nil {
+			var unknownAuthority x509.UnknownAuthorityError
+			if errors.As(err, &unknownAuthority) {
+				return nil, fmt.Errorf(
+					"load TLS certificate %q: chain certificate %d (issuer %q) cannot reach a trusted root in TLS_TRUST_ROOTS_FILE (check for a missing or unrelated intermediate): %w",
+					certPath, len(chain), last.Issuer.String(), err)
+			}
+			return nil, fmt.Errorf("load TLS certificate %q: verify chain against TLS_TRUST_ROOTS_FILE: %w", certPath, err)
+		}
 	}
 	return &certificate, nil
 }
