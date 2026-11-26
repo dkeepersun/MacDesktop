@@ -9,6 +9,12 @@ public enum ControllerMouseEvent {
     case up(MouseButton, Int)
 }
 
+private struct PendingMouseMove {
+    let point: CGPoint
+    // Keep the move between the reliable inputs that define its drag and modifier state.
+    var precedingActions: Int
+}
+
 @MainActor @Observable public final class ControllerSessionEngine {
     public private(set) var hosts: [Device] = []
     private let logger = Logger(subsystem: "com.dkeepersun.macdesktop.controller", category: "Signaling")
@@ -22,11 +28,12 @@ public enum ControllerMouseEvent {
     private var selectedHostID: String?
     private var session: SignalingSession?
     private var inputClosed = true
-    private var pendingMove: CGPoint?
+    private var pendingMove: PendingMouseMove?
     private var orderedInput: ArraySlice<InputMessage.Action> = []
     private var inputRetry: Task<Void, Never>?
     private var keyboardSendBlockedAt: ContinuousClock.Instant?
     private var pressed: Set<MouseButton> = []
+    private var sentButtons: Set<MouseButton> = []
     private var nextInputID: UInt64 = 1
     private let keyboard: any KeyboardEventTap
     private var keyboardChannelOpen = false
@@ -114,7 +121,7 @@ public enum ControllerMouseEvent {
                             y: min(1, max(0, (position.y - picture.minY) / picture.height)))
         switch event {
         case .move:
-            pendingMove = point
+            pendingMove = PendingMouseMove(point: point, precedingActions: orderedInput.count)
         case .down(let button, let count):
             guard count > 0, pressed.insert(button).inserted else { return }
             enqueueOrderedInput(.down(button, count, point))
@@ -137,7 +144,7 @@ public enum ControllerMouseEvent {
 
     private func discardPendingKeys() {
         var skippedModifiers: Set<PhysicalKey> = []
-        var skippedButtons: Set<MouseButton> = []
+        var heldButtons = sentButtons
         orderedInput = ArraySlice(orderedInput.filter { action in
             switch action {
             case .keyDown(_, true):
@@ -147,18 +154,15 @@ public enum ControllerMouseEvent {
                     skippedModifiers.formSymmetricDifference([modifier])
                 }
                 return false
-            case let .down(button, _, _), let .up(button, _, _):
-                guard skippedModifiers.isEmpty, !skippedButtons.contains(button) else {
-                    // A skipped button transition changes the matching down/up on the host.
-                    skippedButtons.formSymmetricDifference([button])
-                    return false
-                }
-                return true
+            case let .down(button, _, _):
+                return skippedModifiers.isEmpty && heldButtons.insert(button).inserted
+            case let .up(button, _, _):
+                return heldButtons.remove(button) != nil
             case .move:
-                return skippedModifiers.isEmpty && skippedButtons.isEmpty
+                return false
             case .releaseAll:
                 skippedModifiers.removeAll()
-                skippedButtons.removeAll()
+                heldButtons.removeAll()
                 return true
             case .echo:
                 return true
@@ -167,10 +171,8 @@ public enum ControllerMouseEvent {
     }
 
     private func enqueueOrderedInput(_ action: InputMessage.Action) {
-        if action.changesPointerContext, let pendingMove {
-            // The button or modifier transition would change how the host injects this move.
-            orderedInput.append(.move(pendingMove))
-            self.pendingMove = nil
+        if !action.changesPointerContext, pendingMove?.precedingActions == orderedInput.count {
+            pendingMove?.precedingActions += 1
         }
         orderedInput.append(action)
         flushOrderedInput()
@@ -197,8 +199,16 @@ public enum ControllerMouseEvent {
             setKeyboardCapture(false)
             return
         }
-        while let action = orderedInput.first, sendInput(action), !inputClosed {
+        while pendingMove?.precedingActions != 0, let action = orderedInput.first,
+              sendInput(action), !inputClosed {
+            switch action {
+            case .down(let button, _, _): sentButtons.insert(button)
+            case .up(let button, _, _): sentButtons.remove(button)
+            case .releaseAll: sentButtons.removeAll()
+            default: break
+            }
             orderedInput.removeFirst()
+            pendingMove?.precedingActions -= 1
         }
         if orderedInput.isEmpty { orderedInput = [] }
         if orderedInput.contains(where: \.isKeyTransition) {
@@ -210,9 +220,12 @@ public enum ControllerMouseEvent {
 
     public func displayFrame() {
         flushOrderedInput()
-        guard orderedInput.isEmpty, let point = pendingMove,
-              session?.peer.hasInputBufferCapacity == true, sendInput(.move(point)) else { return }
-        pendingMove = nil
+        guard let pendingMove, pendingMove.precedingActions == 0 else { return }
+        let sent = session?.peer.hasInputBufferCapacity == true && sendInput(.move(pendingMove.point))
+        // A blocked move must yield to button and key transitions waiting behind it.
+        guard sent || !orderedInput.isEmpty else { return }
+        self.pendingMove = nil
+        flushOrderedInput()
     }
 
     private func sendInput(_ action: InputMessage.Action) -> Bool {
@@ -234,6 +247,7 @@ public enum ControllerMouseEvent {
         pendingMove = nil
         orderedInput = []
         pressed.removeAll()
+        sentButtons.removeAll()
     }
 
     public init(

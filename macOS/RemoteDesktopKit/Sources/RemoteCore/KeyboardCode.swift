@@ -10,7 +10,12 @@ extension PhysicalKey {
 
 public enum KeyboardCode {
     public static func code(for virtualKey: CGKeyCode, isoKeyboard: Bool = false) -> String? {
-        codes[adjusted(virtualKey, isoKeyboard: isoKeyboard)]
+        // Apple system-action keycodes share physical positions with the standard F-keys.
+        switch virtualKey {
+        case 0xA0: "F3"       // Mission Control
+        case 0x81, 0x83: "F4" // Spotlight or Launchpad, depending on the keyboard
+        default: codes[adjusted(virtualKey, isoKeyboard: isoKeyboard)]
+        }
     }
 
     public static func virtualKey(for code: String, isoKeyboard: Bool = false) -> CGKeyCode? {

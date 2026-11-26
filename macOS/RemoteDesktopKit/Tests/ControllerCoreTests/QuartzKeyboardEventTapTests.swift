@@ -30,6 +30,20 @@ import Testing
 }
 
 @Test(arguments: [
+    (0xA0, 0x63, "F3"), (0x81, 0x76, "F4"), (0x83, 0x76, "F4"),
+] as [(CGKeyCode, CGKeyCode, String)], [true, false])
+@MainActor func appleTopRowVirtualKeysUseTheSamePhysicalCodeInBothModes(
+    key: (systemKey: CGKeyCode, functionKey: CGKeyCode, code: String), isDown: Bool
+) throws {
+    for virtualKey in [key.systemKey, key.functionKey] {
+        let event = try #require(CGEvent(keyboardEventSource: nil, virtualKey: virtualKey, keyDown: isDown))
+        let input = try #require(QuartzKeyboardEventTap.keyEvent(for: event.type, event))
+        #expect(input.key == PhysicalKey(key.code))
+        #expect(input.isDown == isDown)
+    }
+}
+
+@Test(arguments: [
     ([.maskControl, .maskAlternate, .maskCommand], true),
     ([.maskControl, .maskCommand], false),
     ([.maskControl, .maskAlternate, .maskCommand, .maskShift], false),
