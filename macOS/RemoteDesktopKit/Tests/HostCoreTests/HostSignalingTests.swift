@@ -26,7 +26,7 @@ import Testing
     #expect(configuredServers == servers)
     #expect(configuredCodec == .h264)
     #expect(capture.sink === peer.video)
-    #expect(peer.steps == ["screen track", "input", "offer"])
+    #expect(peer.channelLabels == ["input"])
     #expect(sent == [SignalingMessage(.offer(sessionID: "session-1", sdp: "local-offer"))])
 }
 
@@ -40,32 +40,53 @@ import Testing
     try await host.receive(SignalingMessage(.iceCandidate(sessionID: "old-session", candidate: other)))
     try await host.receive(SignalingMessage(.iceCandidate(sessionID: "session-1", candidate: candidate)))
     try await host.receive(SignalingMessage(.answer(sessionID: "old-session", sdp: "old-answer")))
-    #expect(peer.steps == ["screen track", "input", "offer"])
+    #expect(peer.steps.isEmpty)
 
     try await host.receive(SignalingMessage(.answer(sessionID: "session-1", sdp: "remote-answer")))
-    #expect(peer.steps == ["screen track", "input", "offer", "remote-answer", "valid-candidate"])
+    #expect(peer.steps == ["remote-answer", "valid-candidate"])
 
     try await host.receive(SignalingMessage(.sessionEnded(sessionID: "session-1", reason: .controllerDisconnected)))
     #expect(capture.sink == nil)
     #expect(peer.steps.last == "close")
 }
 
+@Test(.timeLimit(.minutes(1))) @MainActor func hostSendsOfferBeforeBufferedLocalCandidate() async throws {
+    let candidate = ICECandidate(candidate: "local", sdpMid: "0", sdpMLineIndex: 0)
+    let peer = OfferPeer(localCandidates: AsyncStream { output in
+        output.yield(candidate)
+        output.finish()
+    })
+    let messages = AsyncStream.makeStream(of: SignalingMessage.self)
+    let host = HostSessionEngine(capture: Capture(), makePeer: { _, _ in peer }, send: { message in
+        messages.continuation.yield(message)
+    })
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
+
+    var sent = messages.stream.makeAsyncIterator()
+    #expect(await sent.next() == SignalingMessage(.offer(sessionID: "session-1", sdp: "local-offer")))
+    #expect(await sent.next() == SignalingMessage(.iceCandidate(sessionID: "session-1", candidate: candidate)))
+    await host.close()
+}
+
 @MainActor private final class OfferPeer: SessionPeer {
     let video = VideoSink()
+    var channelLabels: [String] = []
     var steps: [String] = []
-    let localCandidates = AsyncStream<ICECandidate> { $0.finish() }
+    let localCandidates: AsyncStream<ICECandidate>
 
-    func addScreenTrack() throws -> any ScreenVideoSink {
-        steps.append("screen track")
+    init(localCandidates: AsyncStream<ICECandidate> = AsyncStream { $0.finish() }) {
+        self.localCandidates = localCandidates
+    }
+
+    func addSharedDisplayTrack() throws -> any SharedDisplayVideoSink {
         return video
     }
 
     func createDataChannel(label: String) throws {
-        steps.append(label)
+        channelLabels.append(label)
     }
 
     func makeOffer() async throws -> String {
-        steps.append("offer")
         return "local-offer"
     }
 
@@ -83,14 +104,14 @@ import Testing
     }
 }
 
-private final class VideoSink: ScreenVideoSink {
+private final class VideoSink: SharedDisplayVideoSink {
     func capture(_ buffer: CVPixelBuffer, timestampNanoseconds: Int64) {}
 }
 
 @MainActor private final class Capture: DisplayCapture {
-    var sink: (any ScreenVideoSink)?
+    var sink: (any SharedDisplayVideoSink)?
 
-    func start(sendingTo sink: any ScreenVideoSink) async throws {
+    func start(sendingTo sink: any SharedDisplayVideoSink) async throws {
         self.sink = sink
     }
 

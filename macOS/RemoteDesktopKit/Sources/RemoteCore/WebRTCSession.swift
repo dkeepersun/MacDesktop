@@ -56,7 +56,7 @@ private enum WebRTCError: Error {
         connection.delegate = self
     }
 
-    func addScreenTrack() throws -> any ScreenVideoSink {
+    func addSharedDisplayTrack() throws -> any SharedDisplayVideoSink {
         let source = factory.videoSource(forScreenCast: true)
         let track = factory.videoTrack(with: source, trackId: "shared-display")
         guard let sender = connection.add(track, streamIds: ["shared-display"])
@@ -65,7 +65,7 @@ private enum WebRTCError: Error {
         let parameters = sender.parameters
         parameters.degradationPreference = NSNumber(value: RTCDegradationPreference.maintainResolution.rawValue)
         sender.parameters = parameters
-        return WebRTCScreenTrack(source: source)
+        return WebRTCSharedDisplayTrack(source: source)
     }
 
     func createDataChannel(label: String) throws {
@@ -122,7 +122,7 @@ private enum WebRTCError: Error {
     }
 
     nonisolated func peerConnection(_ connection: RTCPeerConnection, didOpen dataChannel: RTCDataChannel) {
-        guard dataChannel.label == "input" else { return }
+        guard dataChannel.label == inputChannelLabel else { return }
         // WebRTC delivers this object on its signaling thread. Retain it on the main actor for the session.
         nonisolated(unsafe) let channel = dataChannel
         Task { @MainActor in
@@ -141,7 +141,7 @@ private enum WebRTCError: Error {
 }
 
 // The source and capturer stay immutable and receive frames on a single capture queue.
-private final class WebRTCScreenTrack: ScreenVideoSink, @unchecked Sendable {
+private final class WebRTCSharedDisplayTrack: SharedDisplayVideoSink, @unchecked Sendable {
     private let source: RTCVideoSource
     private let capturer: RTCVideoCapturer
 

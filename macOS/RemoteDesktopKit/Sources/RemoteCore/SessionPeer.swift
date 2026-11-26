@@ -1,5 +1,7 @@
 import CoreVideo
 
+package let inputChannelLabel = "input"
+
 public enum VideoCodec: Sendable {
     case h264
 }
@@ -9,13 +11,13 @@ public enum SessionDescriptionType: Sendable {
     case answer
 }
 
-public protocol ScreenVideoSink: AnyObject, Sendable {
+public protocol SharedDisplayVideoSink: AnyObject, Sendable {
     func capture(_ buffer: CVPixelBuffer, timestampNanoseconds: Int64)
 }
 
 @MainActor public protocol SessionPeer: AnyObject {
     var localCandidates: AsyncStream<ICECandidate> { get }
-    func addScreenTrack() throws -> any ScreenVideoSink
+    func addSharedDisplayTrack() throws -> any SharedDisplayVideoSink
     func createDataChannel(label: String) throws
     func makeOffer() async throws -> String
     func setRemoteDescription(_ sdp: String, type: SessionDescriptionType) async throws

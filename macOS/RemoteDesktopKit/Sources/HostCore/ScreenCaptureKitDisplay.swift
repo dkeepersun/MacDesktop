@@ -11,7 +11,7 @@ import ScreenCaptureKit
 
     public init() {}
 
-    public func start(sendingTo sink: any ScreenVideoSink) async throws {
+    public func start(sendingTo sink: any SharedDisplayVideoSink) async throws {
         guard CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess()
         else { throw CaptureError.permissionRequired }
 
@@ -54,9 +54,9 @@ import ScreenCaptureKit
 
 private final class DisplayStreamOutput: NSObject, SCStreamOutput {
     let queue = DispatchQueue(label: "com.dkeepersun.macdesktop.display-capture")
-    private let sink: any ScreenVideoSink
+    private let sink: any SharedDisplayVideoSink
 
-    init(sink: any ScreenVideoSink) {
+    init(sink: any SharedDisplayVideoSink) {
         self.sink = sink
     }
 

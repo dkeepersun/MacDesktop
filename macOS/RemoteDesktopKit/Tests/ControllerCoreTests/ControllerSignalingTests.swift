@@ -2,46 +2,177 @@ import ControllerCore
 import RemoteCore
 import Testing
 
-@Test func controllerRegistrationUsesControllerRole() {
-    let message = ControllerSignaling.registration(name: "MacBook", installationID: "controller-1")
-    #expect(message.payload == .registerController(name: "MacBook", installationID: "controller-1"))
+@Test(.timeLimit(.minutes(1))) @MainActor func replacingSignalingWaitsForOldConnectionAndClosesItsSession() async throws {
+    let first = FakeSignalingConnection()
+    let second = FakeSignalingConnection()
+    let peer = AnswerPeer()
+    let host = Device(role: .host, name: "Mac mini", installationID: "mini-1", online: true)
+    let controller = ControllerSessionEngine(
+        name: "MacBook", installationID: "install-1", makePeer: { _, _ in peer },
+        makeConnection: { address in
+            if address == "first" { return first }
+            #expect(first.ended)
+            #expect(peer.closed)
+            return second
+        }
+    )
+    defer {
+        first.finish()
+        second.finish()
+    }
+
+    controller.connect(to: "first")
+    try await first.waitForRegistration()
+    try await first.deliver(SignalingMessage(.deviceList([host])))
+    try #require(await controller.requestSession(with: host))
+    try await first.deliver(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
+
+    controller.connect(to: "second")
+    #expect(controller.hosts.isEmpty)
+    try await second.waitForRegistration()
+    #expect(first.ended)
+    #expect(peer.closed)
+    #expect(second.sent == [SignalingMessage(.registerController(name: "MacBook", installationID: "install-1"))])
 }
 
-@Test @MainActor func controllerRegistersRequestsHostAndAnswersOffer() async throws {
+@MainActor private final class FakeSignalingConnection: SignalingConnection {
+    private struct Delivery {
+        let message: SignalingMessage
+        let completion: CheckedContinuation<Void, any Error>
+    }
+
+    private let incoming = AsyncStream.makeStream(of: Delivery.self)
+    private let registered = AsyncStream.makeStream(of: Void.self)
+    private(set) var sent: [SignalingMessage] = []
+    private(set) var ended = false
+
+    func send(_ message: SignalingMessage) async throws {
+        sent.append(message)
+    }
+
+    func run(
+        registering register: @MainActor () async throws -> Void,
+        receiving receive: @MainActor (SignalingMessage) async throws -> Void
+    ) async throws {
+        defer {
+            ended = true
+            registered.continuation.finish()
+        }
+        try await register()
+        registered.continuation.yield()
+        for await delivery in incoming.stream {
+            do {
+                try await receive(delivery.message)
+                delivery.completion.resume()
+            } catch {
+                delivery.completion.resume(throwing: error)
+                throw error
+            }
+        }
+    }
+
+    func waitForRegistration() async throws {
+        var registrations = registered.stream.makeAsyncIterator()
+        let registration: Void? = await registrations.next()
+        try #require(registration != nil)
+    }
+
+    func deliver(_ message: SignalingMessage) async throws {
+        try await withCheckedThrowingContinuation { completion in
+            let result = incoming.continuation.yield(Delivery(message: message, completion: completion))
+            if case .terminated = result {
+                completion.resume(throwing: CancellationError())
+            }
+        }
+    }
+
+    func finish() {
+        incoming.continuation.finish()
+    }
+}
+
+@MainActor private struct ControllerFixture {
+    let connection = FakeSignalingConnection()
     let peer = AnswerPeer()
-    var sent: [SignalingMessage] = []
-    var hosts: [Device] = []
-    let controller = ControllerSessionEngine(makePeer: { _, _ in peer }, send: { sent.append($0) },
-                                             updateHosts: { hosts = $0 })
-    try await controller.register(name: "MacBook", installationID: "install-1")
+    let controller: ControllerSessionEngine
     let host = Device(role: .host, name: "Mac mini", installationID: "mini-1", online: true)
-    try await controller.receive(SignalingMessage(.deviceList([
-        host,
+
+    init() async throws {
+        controller = ControllerSessionEngine(
+            name: "MacBook", installationID: "install-1", makePeer: { [peer] _, _ in peer },
+            makeConnection: { [connection] _ in connection }
+        )
+        controller.connect(to: "server")
+        try await connection.waitForRegistration()
+    }
+
+    func startSession() async throws {
+        try #require(await controller.requestSession(with: host))
+        try await connection.deliver(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
+    }
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func controllerRegistersWithInstallationIDAndName() async throws {
+    let fixture = try await ControllerFixture()
+    defer { fixture.connection.finish() }
+    #expect(fixture.connection.sent == [SignalingMessage(.registerController(name: "MacBook", installationID: "install-1"))])
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func controllerListsOnlyOnlineHosts() async throws {
+    let fixture = try await ControllerFixture()
+    defer { fixture.connection.finish() }
+    try await fixture.connection.deliver(SignalingMessage(.deviceList([
+        fixture.host,
         Device(role: .host, name: "Offline", installationID: "mini-2", online: false),
         Device(role: .controller, name: "MacBook", installationID: "install-1", online: true),
     ])))
-    #expect(hosts == [host])
-    #expect(try await controller.requestSession(with: host))
-    try await controller.receive(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
-    try await controller.receive(SignalingMessage(.offer(sessionID: "session-1", sdp: "remote-offer")))
-    try await controller.receive(SignalingMessage(.offer(sessionID: "session-1", sdp: "remote-offer")))
-    let otherHost = Device(role: .host, name: "Other", installationID: "mini-3", online: true)
-    #expect(try await !controller.requestSession(with: otherHost))
-    #expect(try await controller.requestSession(with: host))
+    #expect(fixture.controller.hosts == [fixture.host])
+}
 
-    #expect(peer.steps == ["remote-offer", "answer"])
-    #expect(sent == [
-        SignalingMessage(.registerController(name: "MacBook", installationID: "install-1")),
-        SignalingMessage(.sessionRequest(hostInstallationID: "mini-1")),
-        SignalingMessage(.answer(sessionID: "session-1", sdp: "local-answer")),
-    ])
+@Test(.timeLimit(.minutes(1))) @MainActor func selectingHostRequestsItsSessionOnce() async throws {
+    let fixture = try await ControllerFixture()
+    defer { fixture.connection.finish() }
+    #expect(try await fixture.controller.requestSession(with: fixture.host))
+    let other = Device(role: .host, name: "Other", installationID: "mini-3", online: true)
+    #expect(try await !fixture.controller.requestSession(with: other))
+    #expect(try await fixture.controller.requestSession(with: fixture.host))
+    #expect(Array(fixture.connection.sent.dropFirst()) == [SignalingMessage(.sessionRequest(hostInstallationID: "mini-1"))])
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func repeatedOfferReceivesOneAnswer() async throws {
+    let fixture = try await ControllerFixture()
+    defer { fixture.connection.finish() }
+    try await fixture.startSession()
+    let offer = SignalingMessage(.offer(sessionID: "session-1", sdp: "remote-offer"))
+    try await fixture.connection.deliver(offer)
+    try await fixture.connection.deliver(offer)
+
+    #expect(fixture.peer.steps == ["remote-offer", "answer"])
+    let answers = fixture.connection.sent.filter {
+        if case .answer = $0.payload { return true }
+        return false
+    }
+    #expect(answers == [SignalingMessage(.answer(sessionID: "session-1", sdp: "local-answer"))])
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func signalingEndClearsHostsAndClosesSession() async throws {
+    let fixture = try await ControllerFixture()
+    try await fixture.connection.deliver(SignalingMessage(.deviceList([fixture.host])))
+    try await fixture.startSession()
+    fixture.connection.finish()
+    var closure = fixture.peer.closure.stream.makeAsyncIterator()
+    _ = await closure.next()
+    #expect(fixture.controller.hosts.isEmpty)
+    #expect(try await !fixture.controller.requestSession(with: fixture.host))
 }
 
 @MainActor private final class AnswerPeer: SessionPeer {
     var steps: [String] = []
+    let closure = AsyncStream.makeStream(of: Void.self)
+    private(set) var closed = false
     let localCandidates = AsyncStream<ICECandidate> { $0.finish() }
 
-    func addScreenTrack() throws -> any ScreenVideoSink { throw UnexpectedCall.addScreenTrack }
+    func addSharedDisplayTrack() throws -> any SharedDisplayVideoSink { throw UnexpectedCall.addSharedDisplayTrack }
     func createDataChannel(label: String) throws { throw UnexpectedCall.createDataChannel }
     func makeOffer() async throws -> String { throw UnexpectedCall.makeOffer }
     func setRemoteDescription(_ sdp: String, type: SessionDescriptionType) async throws {
@@ -55,9 +186,12 @@ import Testing
     }
 
     func addRemoteCandidate(_ candidate: ICECandidate) async throws {}
-    func close() {}
+    func close() {
+        closed = true
+        closure.continuation.finish()
+    }
 
     private enum UnexpectedCall: Error {
-        case addScreenTrack, createDataChannel, makeOffer
+        case addSharedDisplayTrack, createDataChannel, makeOffer
     }
 }

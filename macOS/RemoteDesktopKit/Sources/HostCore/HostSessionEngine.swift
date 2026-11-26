@@ -1,7 +1,7 @@
 import RemoteCore
 
 @MainActor public protocol DisplayCapture: AnyObject {
-    func start(sendingTo sink: any ScreenVideoSink) async throws
+    func start(sendingTo sink: any SharedDisplayVideoSink) async throws
     func stop() async
 }
 
@@ -23,8 +23,8 @@ import RemoteCore
             let peer = try makePeer(iceServers, .h264)
             let session = SignalingSession(id: id, peer: peer)
             self.session = session
-            let sink = try peer.addScreenTrack()
-            try peer.createDataChannel(label: "input")
+            let sink = try peer.addSharedDisplayTrack()
+            try peer.createDataChannel(label: inputChannelLabel)
             try await capture.start(sendingTo: sink)
             let offer = try await peer.makeOffer()
             try await session.announce(offer, type: .offer, send: send)
