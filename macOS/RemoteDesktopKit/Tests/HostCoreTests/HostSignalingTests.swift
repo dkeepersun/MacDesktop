@@ -99,13 +99,20 @@ import Testing
     let host = HostSessionEngine(capture: Capture(), access: grantedHostPermissions(),
                                  makePeer: { _, _ in peer }, send: { _ in })
     try await host.receive(SignalingMessage(.sessionStarted(sessionID: "s", iceServers: [])))
-    let reportPath = try #require(peer.onPathChange)
+    let reportPath = peer.pathMonitor.report
 
     #expect(host.state.label == "连接中")
     await reportPath(PeerPath(localCandidateType: .host, remoteCandidateType: .host))
     #expect(host.state.label == "直连")
     await reportPath(PeerPath(localCandidateType: .relay, remoteCandidateType: .host))
     #expect(host.state.label == "中继")
+    #expect(host.state.active)
+    await peer.pathMonitor.refreshAfterDisconnection {
+        .init(localType: .relay, remoteType: .host, roundTripTimeSeconds: nil)
+    }
+    #expect(host.state.label == "中继")
+    await peer.pathMonitor.refreshAfterDisconnection { nil }
+    #expect(host.state.label == "连接中")
     #expect(host.state.active)
     await reportPath(PeerPath(localCandidateType: .host, remoteCandidateType: .serverReflexive))
     #expect(host.state.label == "直连")
@@ -128,47 +135,53 @@ import Testing
     try await host.receive(SignalingMessage(.sessionStarted(sessionID: "s", iceServers: servers)))
     try await host.receive(SignalingMessage(.answer(sessionID: "s", sdp: "remote-answer")))
 
-    let reportPath = try #require(peer.onPathChange)
-    await reportPath(PeerPath(localCandidateType: .host, remoteCandidateType: .peerReflexive))
+    await peer.pathMonitor.report(PeerPath(localCandidateType: .host, remoteCandidateType: .peerReflexive))
     #expect(host.state.label == "直连")
 
-    peer.selectedPair = .init(localType: .host, remoteType: .relay, roundTripTimeSeconds: nil)
+    peer.afterApplyingRemoteCandidate = { monitor in
+        await monitor.refreshAfterRemoteRelayCandidate {
+            .init(localType: .host, remoteType: .relay, roundTripTimeSeconds: nil)
+        }
+    }
     let relay = ICECandidate(candidate: "candidate:1 1 udp 123 192.0.2.1 50000 typ relay", sdpMid: "0", sdpMLineIndex: 0)
     try await host.receive(SignalingMessage(.iceCandidate(sessionID: "s", candidate: relay)))
     try await waitFor { peer.appliedCandidates == [relay] }
     try #require(peer.appliedCandidates == [relay])
-    try await waitFor { host.state.label == "中继" }
     #expect(host.state.label == "中继")
     await host.close()
 }
 
 @Test(arguments: [false, true])
-@MainActor func hostRechecksSelectedPathAfterAnICEChangeDuringTheRead(relaySelected: Bool) async throws {
+@MainActor func hostShowsTheCurrentPathWhenAnOlderRelayReportArrives(relaySelected: Bool) async throws {
     let peer = OfferPeer()
     let host = HostSessionEngine(capture: Capture(), access: grantedHostPermissions(),
                                  makePeer: { _, _ in peer }, send: { _ in })
     let servers = [ICEServer(urls: ["turn:example.test"])]
     try await host.receive(SignalingMessage(.sessionStarted(sessionID: "s", iceServers: servers)))
     try await host.receive(SignalingMessage(.answer(sessionID: "s", sdp: "remote-answer")))
-    let reportPath = try #require(peer.onPathChange)
-    await reportPath(.relay)
+    await peer.pathMonitor.report(.relay)
 
-    var reads = 0
-    peer.onReadSelectedICEPath = {
-        reads += 1
-        if reads == 1 {
-            await reportPath(.direct)
-            return .relay
+    peer.afterApplyingRemoteCandidate = { monitor in
+        var oldPair: PeerStatistics.CandidatePair? = .init(
+            localType: .host, remoteType: .relay, roundTripTimeSeconds: nil
+        )
+        await monitor.refreshAfterRemoteRelayCandidate {
+            if let snapshot = oldPair {
+                oldPair = nil
+                await monitor.report(.direct)
+                return snapshot
+            }
+            return .init(
+                localType: .host, remoteType: relaySelected ? .relay : .host, roundTripTimeSeconds: nil
+            )
         }
-        return relaySelected ? .relay : .direct
     }
     let relay = ICECandidate(candidate: "candidate:1 1 udp 123 192.0.2.1 50000 typ relay", sdpMid: "0", sdpMLineIndex: 0)
     try await host.receive(SignalingMessage(.iceCandidate(sessionID: "s", candidate: relay)))
 
-    let expectedLabel = relaySelected ? "中继" : "直连"
-    try await waitFor { reads >= 2 && host.state.label == expectedLabel }
-    try #require(reads >= 2)
-    #expect(host.state.label == expectedLabel)
+    try await waitFor { peer.appliedCandidates == [relay] }
+    try #require(peer.appliedCandidates == [relay])
+    #expect(host.state.label == (relaySelected ? "中继" : "直连"))
     await host.close()
 }
 
@@ -1124,9 +1137,12 @@ private func echoIDs(through end: UInt64, from stream: AsyncStream<InputMessage>
     var steps: [String] = []
     var beforeAnswer: (() async -> Void)?
     private(set) var appliedCandidates: [ICECandidate] = []
-    var selectedPair: PeerStatistics.CandidatePair?
-    var onReadSelectedICEPath: (() async -> ICEConnectionPath?)?
-    var onPathChange: PeerPathHandler?
+    var afterApplyingRemoteCandidate: ((ICEPathMonitor) async -> Void)?
+    let pathMonitor = ICEPathMonitor()
+    var onPathChange: PeerPathHandler? {
+        get { pathMonitor.onPathChange }
+        set { pathMonitor.onPathChange = newValue }
+    }
     let localCandidates: AsyncStream<ICECandidate>
     var onInput: ((InputChannelEvent) -> Void)?
     let hasInputBufferCapacity = true
@@ -1171,14 +1187,12 @@ private func echoIDs(through end: UInt64, from stream: AsyncStream<InputMessage>
     func makeAnswer() async throws -> String { throw UnexpectedCall.makeAnswer }
     func addRemoteCandidate(_ candidate: ICECandidate) async throws {
         steps.append(candidate.candidate)
+        await afterApplyingRemoteCandidate?(pathMonitor)
         appliedCandidates.append(candidate)
-    }
-    func readSelectedICEPath() async -> ICEConnectionPath? {
-        if let onReadSelectedICEPath { return await onReadSelectedICEPath() }
-        return selectedPair?.path
     }
     private(set) var closed = false
     func close() {
+        pathMonitor.close()
         steps.append("close")
         closed = true
     }

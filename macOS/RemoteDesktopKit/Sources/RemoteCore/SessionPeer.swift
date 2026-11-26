@@ -49,7 +49,6 @@ public protocol SharedDisplayVideoSink: AnyObject, Sendable {
     func setRemoteDescription(_ sdp: String, type: SessionDescriptionType) async throws
     func makeAnswer() async throws -> String
     func addRemoteCandidate(_ candidate: ICECandidate) async throws
-    func readSelectedICEPath() async -> ICEConnectionPath?
     func close()
 }
 
@@ -76,9 +75,6 @@ public typealias SendSignalingMessage = @MainActor (SignalingMessage) async thro
     private var closed = false
     private var candidateSender: Task<Void, Error>?
     private var negotiation: Task<Void, Never>?
-    private var pathHandler: PeerPathHandler?
-    private var pathRefresh: Task<Void, Never>?
-    private var pathRevision: UInt64 = 0
 
     package init(id: String, peer: any SessionPeer) {
         self.id = id
@@ -86,11 +82,9 @@ public typealias SendSignalingMessage = @MainActor (SignalingMessage) async thro
     }
 
     package func observePath(_ handler: @escaping PeerPathHandler) {
-        pathHandler = handler
         peer.onPathChange = { [weak self] path in
             guard let self, !closed else { return }
-            pathRevision &+= 1
-            await pathHandler?(path)
+            await handler(path)
         }
     }
 
@@ -130,9 +124,6 @@ public typealias SendSignalingMessage = @MainActor (SignalingMessage) async thro
                 for await candidate in remoteCandidates.stream {
                     try Task.checkCancellation()
                     try await peer.addRemoteCandidate(candidate)
-                    if !closed, ICECandidateType(sdp: candidate.candidate) == .relay {
-                        refreshPathAfterRemoteRelayCandidate()
-                    }
                 }
             } catch {
                 guard !closed else { return }
@@ -147,28 +138,12 @@ public typealias SendSignalingMessage = @MainActor (SignalingMessage) async thro
         remoteCandidates.continuation.yield(candidate)
     }
 
-    private func refreshPathAfterRemoteRelayCandidate() {
-        pathRefresh?.cancel()
-        pathRefresh = Task { [weak self, peer] in
-            while !Task.isCancelled, let revision = self?.pathRevision {
-                let path = await peer.readSelectedICEPath()
-                guard let self, !closed, !Task.isCancelled else { return }
-                if pathRevision != revision { continue }
-                if path == .relay { await pathHandler?(.relay) }
-                return
-            }
-        }
-    }
-
     package func close() {
         guard !closed else { return }
         closed = true
         negotiation?.cancel()
         negotiation = nil
         remoteCandidates.continuation.finish()
-        pathRefresh?.cancel()
-        pathRefresh = nil
-        pathHandler = nil
         peer.onPathChange = nil
         candidateSender?.cancel()
         candidateSender = nil
