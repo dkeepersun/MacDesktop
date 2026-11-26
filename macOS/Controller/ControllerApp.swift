@@ -7,14 +7,18 @@ struct ControllerApp: App {
     @AppStorage("serverAddress") private var serverAddress = SignalingSocket.defaultAddress
     @Environment(\.openWindow) private var openWindow
     @State private var controller: ControllerSessionEngine
+    private let cursorDisplay: SessionCursorDisplay
     private let video: WebRTCVideo
 
     init() {
         let video = WebRTCVideo()
         self.video = video
+        let cursorDisplay = SessionCursorDisplay()
+        self.cursorDisplay = cursorDisplay
         let identity = InstallationIdentity()
         _controller = State(initialValue: ControllerSessionEngine(
-            name: identity.name, installationID: identity.id, makePeer: WebRTCSessionFactory(video: video).makePeer
+            name: identity.name, installationID: identity.id, makePeer: WebRTCSessionFactory(video: video).makePeer,
+            cursorDisplay: cursorDisplay
         ))
     }
 
@@ -41,7 +45,7 @@ struct ControllerApp: App {
         }
 
         Window("会话", id: "session") {
-            WebRTCVideoView(video: video, cursor: controller.videoCursor, pointerInside: controller.setPointerInsideVideo)
+            WebRTCVideoView(video: video, cursor: cursorDisplay.cursor, pointerInside: controller.setPointerInsideVideo)
                 .frame(minWidth: 320, minHeight: 180)
         }
         .defaultSize(width: 960, height: 540)

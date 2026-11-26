@@ -111,9 +111,9 @@ import Foundation
     let controller: ControllerSessionEngine
     let host = Device(role: .host, name: "Mac mini", installationID: "mini-1", online: true)
 
-    init() async throws {
+    init(cursorDisplay: any CursorDisplay = FakeCursorDisplay()) async throws {
         controller = ControllerSessionEngine(
-            name: "MacBook", installationID: "install-1", makePeer: { [peer] _, _ in peer },
+            name: "MacBook", installationID: "install-1", makePeer: { [peer] _, _ in peer }, cursorDisplay: cursorDisplay,
             makeConnection: { [connection] _ in connection }
         )
         controller.connect(to: "server")
@@ -214,32 +214,45 @@ import Foundation
 }
 
 @Test(.timeLimit(.minutes(1))) @MainActor func controllerResolvesCursorReferencesOnlyWithinSessionVideo() async throws {
-    let fixture = try await ControllerFixture()
+    let display = FakeCursorDisplay()
+    let fixture = try await ControllerFixture(cursorDisplay: display)
     defer { fixture.connection.finish() }
     try await fixture.startSession()
-    let repository = (0..<5).reduce(URL(fileURLWithPath: #filePath)) { path, _ in path.deletingLastPathComponent() }
-    let payload = try Data(contentsOf: repository.appending(path: "protocol/input/cursor-image.json"))
-    let shape = try JSONDecoder().decode(CursorShape.self, from: payload)
+    let image = Data([1, 2])
+    let shape = CursorShape(image: image, hotSpotX: 0, hotSpotY: 1)
     let controller = fixture.controller
     let deliver = try #require(fixture.peer.onCursorShape)
     controller.setPointerInsideVideo(true)
     deliver(shape.reference)
-    #expect(controller.videoCursor == nil)
+    #expect(display.hotSpot == nil)
     deliver(shape)
-    let image = try #require(controller.videoCursor?.image)
-    #expect(controller.videoCursor?.hotSpot.y == 1)
-    let moved = CursorShape(image: try #require(shape.image), hotSpotX: 1, hotSpotY: 0)
+    #expect(display.hotSpot == CGPoint(x: 0, y: 1))
+    let moved = CursorShape(image: image, hotSpotX: 1, hotSpotY: 0)
     deliver(moved.reference)
-    #expect(controller.videoCursor?.image === image)
-    #expect(controller.videoCursor?.hotSpot.x == 1)
+    #expect(display.prepared == [image])
+    #expect(display.hotSpot == CGPoint(x: 1, y: 0))
     controller.setPointerInsideVideo(false)
-    #expect(controller.videoCursor == nil)
+    #expect(display.hotSpot == nil)
+    deliver(shape.reference)
+    #expect(display.hotSpot == nil)
     controller.setPointerInsideVideo(true)
-    #expect(controller.videoCursor?.image === image)
+    #expect(display.hotSpot == CGPoint(x: 0, y: 1))
     try await fixture.connection.deliver(SignalingMessage(.sessionEnded(sessionID: "session-1", reason: .hostDisconnected)))
-    #expect(controller.videoCursor == nil)
+    #expect(display.hotSpot == nil)
     try await fixture.startSession()
     deliver(shape)
     fixture.peer.onCursorShape?(shape.reference)
-    #expect(controller.videoCursor == nil)
+    #expect(display.hotSpot == nil)
+}
+
+@MainActor private final class FakeCursorDisplay: CursorDisplay {
+    var prepared: [Data] = []
+    var hotSpot: CGPoint?
+
+    func prepareImage(_ data: Data) -> ApplyCursorImage? {
+        prepared.append(data)
+        return { self.hotSpot = $0 }
+    }
+
+    func restoreDefault() { hotSpot = nil }
 }

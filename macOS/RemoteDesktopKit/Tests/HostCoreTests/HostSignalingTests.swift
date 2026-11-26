@@ -142,6 +142,7 @@ private final class VideoSink: SharedDisplayVideoSink {
     let image = Data([1, 2])
     let first = CursorShape(image: image, hotSpotX: 0, hotSpotY: 1)
     let moved = CursorShape(image: image, hotSpotX: 1, hotSpotY: 0)
+    let other = CursorShape(image: Data([3]), hotSpotX: 0, hotSpotY: 0)
     for id in ["first", "second"] {
         try await host.receive(SignalingMessage(.sessionStarted(sessionID: id, iceServers: [])))
         peer.canSend = false
@@ -150,7 +151,9 @@ private final class VideoSink: SharedDisplayVideoSink {
         source.sample?(first)
         source.sample?(first)
         source.sample?(moved)
-        #expect(peer.sent == [first, moved.reference])
+        source.sample?(other)
+        source.sample?(first)
+        #expect(peer.sent == [first, moved.reference, other, first.reference])
         peer.sent.removeAll()
         await host.close()
         #expect(source.sample == nil)

@@ -2,10 +2,11 @@ import Foundation
 import RemoteCore
 import Testing
 
+private let repository = (0..<5).reduce(URL(fileURLWithPath: #filePath)) { path, _ in
+    path.deletingLastPathComponent()
+}
+
 @Test func sharedSignalingFixturesRoundTrip() throws {
-    let repository = (0..<5).reduce(URL(fileURLWithPath: #filePath)) { path, _ in
-        path.deletingLastPathComponent()
-    }
     let directory = repository.appending(path: "protocol/signaling", directoryHint: .isDirectory)
     let fixtures = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
         .filter { $0.pathExtension == "json" }
@@ -27,7 +28,6 @@ private func canonicalJSON(_ data: Data) throws -> Data {
 }
 
 @Test func sharedCursorFixturesRoundTrip() throws {
-    let repository = (0..<5).reduce(URL(fileURLWithPath: #filePath)) { path, _ in path.deletingLastPathComponent() }
     for name in ["cursor-image", "cursor-reference"] {
         let input = try Data(contentsOf: repository.appending(path: "protocol/input/\(name).json"))
         let shape = try JSONDecoder().decode(CursorShape.self, from: input)

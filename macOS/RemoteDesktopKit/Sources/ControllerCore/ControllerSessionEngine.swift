@@ -1,4 +1,4 @@
-import AppKit
+import Foundation
 import Observation
 import OSLog
 import RemoteCore
@@ -6,29 +6,30 @@ import RemoteCore
 @MainActor @Observable public final class ControllerSessionEngine {
     public private(set) var hosts: [Device] = []
     private var pointerInsideVideo = false
-    private var currentCursor: NSCursor?
-    @ObservationIgnored private var cursorImages: [String: NSImage] = [:]
-
-    public var videoCursor: NSCursor? { pointerInsideVideo ? currentCursor : nil }
+    private let cursorDisplay: any CursorDisplay
+    private var currentShape: CursorShape?
+    private var cursorImages: [String: ApplyCursorImage] = [:]
 
     public func setPointerInsideVideo(_ inside: Bool) {
         pointerInsideVideo = inside
+        updateCursor()
     }
 
     private func apply(_ shape: CursorShape) {
-        let image: NSImage
-        if let cached = cursorImages[shape.hash] {
-            image = cached
-        } else {
-            guard let data = shape.image, CursorShape.imageHash(data) == shape.hash,
-                  let decoded = NSImage(data: data), decoded.isValid else {
-                currentCursor = nil
-                return
-            }
-            cursorImages[shape.hash] = decoded
-            image = decoded
+        if cursorImages[shape.hash] == nil, let data = shape.image,
+           CursorShape.imageHash(data) == shape.hash {
+            cursorImages[shape.hash] = cursorDisplay.prepareImage(data)
         }
-        currentCursor = NSCursor(image: image, hotSpot: NSPoint(x: shape.hotSpotX, y: shape.hotSpotY))
+        currentShape = shape.reference
+        updateCursor()
+    }
+
+    private func updateCursor() {
+        guard pointerInsideVideo, let shape = currentShape, let apply = cursorImages[shape.hash] else {
+            cursorDisplay.restoreDefault()
+            return
+        }
+        apply(CGPoint(x: shape.hotSpotX, y: shape.hotSpotY))
     }
 
     private let logger = Logger(subsystem: "com.dkeepersun.macdesktop.controller", category: "Signaling")
@@ -44,8 +45,10 @@ import RemoteCore
 
     public init(
         name: String, installationID: String, makePeer: @escaping MakeSessionPeer,
+        cursorDisplay: any CursorDisplay = SessionCursorDisplay(),
         makeConnection: @escaping (String) -> (any SignalingConnection)? = SignalingSocket.init(serverAddress:)
     ) {
+        self.cursorDisplay = cursorDisplay
         self.name = name
         self.installationID = installationID
         self.makePeer = makePeer
@@ -128,7 +131,8 @@ import RemoteCore
     private func clearSession() {
         session?.peer.onCursorShape = nil
         cursorImages.removeAll()
-        currentCursor = nil
+        currentShape = nil
+        cursorDisplay.restoreDefault()
         session?.close()
         session = nil
         selectedHostID = nil
