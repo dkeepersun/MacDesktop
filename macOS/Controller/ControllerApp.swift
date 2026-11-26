@@ -5,11 +5,11 @@ import SwiftUI
 
 @main
 struct ControllerApp: App {
-    @AppStorage("serverAddress") private var serverAddress = SignalingSocket.defaultAddress
     @Environment(\.openWindow) private var openWindow
     @State private var controller: ControllerSessionEngine
     @State private var accessKey = ControllerAccessKey.load()
     @State private var showsStatistics = false
+    private let serverAddress = ServerAddress.resolve()
     private let video: WebRTCVideo
 
     init() {
@@ -65,7 +65,7 @@ struct ControllerApp: App {
                 }
             }
             .frame(minWidth: 360, minHeight: 300)
-            .onChange(of: serverAddress, initial: true) {
+            .onAppear {
                 controller.connect(to: serverAddress, accessKey: accessKey)
             }
         }
@@ -134,16 +134,14 @@ struct ControllerApp: App {
         .defaultLaunchBehavior(.suppressed)
 
         Settings {
-            ControllerSettings(serverAddress: serverAddress, name: controller.name, accessKey: accessKey) {
-                address, name, newAccessKey in
+            ControllerSettings(name: controller.name, accessKey: accessKey) { name, newAccessKey in
                 if !accessKey.utf8.elementsEqual(newAccessKey.utf8) {
                     guard ControllerAccessKey.save(newAccessKey) else { return false }
                     accessKey = newAccessKey
                 }
                 UserDefaults.standard.set(name, forKey: "controllerName")
                 controller.name = name
-                serverAddress = address
-                controller.connect(to: address, accessKey: newAccessKey, retryRejectedAccessKey: true)
+                controller.connect(to: serverAddress, accessKey: newAccessKey, retryRejectedAccessKey: true)
                 return true
             }
         }
@@ -318,25 +316,22 @@ private final class MouseSurface: NSView {
 }
 
 private struct ControllerSettings: View {
-    @State var serverAddress: String
     @State var name: String
     @State var accessKey: String
     @State private var saveFailed = false
-    let save: (String, String, String) -> Bool
+    let save: (String, String) -> Bool
 
     var body: some View {
         Form {
             TextField("控制端名称", text: $name)
-            TextField("Go 服务地址", text: $serverAddress, prompt: Text("http://mac-mini.local:8080"))
             SecureField("访问密钥", text: $accessKey)
             if saveFailed {
                 Text("无法保存访问密钥。").foregroundStyle(.red)
             }
             Button("保存") {
-                saveFailed = !save(serverAddress, name.trimmingCharacters(in: .whitespacesAndNewlines), accessKey)
+                saveFailed = !save(name.trimmingCharacters(in: .whitespacesAndNewlines), accessKey)
             }
-            .disabled(serverAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
-                      name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
         .padding()
         .frame(width: 440)

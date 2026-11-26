@@ -24,7 +24,6 @@ public protocol SignalingConnection: AnyObject {
 public enum SignalingExit: Error, Equatable { case replaced, accessDenied }
 
 public final class SignalingSocket: SignalingConnection, Sendable {
-    public static let defaultAddress = "http://localhost:8080"
     private static let replacedInstallationCode = NWProtocolWebSocket.CloseCode.privateCode(4001)
     private static let accessDeniedCode = NWProtocolWebSocket.CloseCode.privateCode(4003)
     private let socket: NWConnection

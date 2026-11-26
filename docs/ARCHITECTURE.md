@@ -91,6 +91,8 @@ ScreenCaptureKit、`CGEvent`、`CGEventTap` 和 WebRTC 都包在适配器接口�
 
 阶段 1 的 Go 服务跑在 Mac mini 本机，控制端和管理台在局域网内用 http 访问，ICE 服务器列表为空。首版上线时把 Go 服务、HTTPS 入口和 coturn 部署到机主现有的公网机器上，App 只内置一个域名入口，其余配置由 Go 服务下发（见 ADR 0003）。Mac mini 主动发起网络连接，家里的路由器无需开放屏幕共享端口。对 TURN 配置短期凭证、配额和流量监控。中继承载实际画面流量，带宽和出站流量是部署时要单独核算的部分。
 
+Go 服务启动时从 `TURN_URLS` 读取逗号分隔的 URI，例如 `turn:relay.example.test:3478?transport=udp,turn:relay.example.test:3478?transport=tcp,turns:relay.example.test:5349?transport=tcp`。`TURN_SHARED_SECRET` 使用 coturn 的 `static-auth-secret`，coturn 须开启 `use-auth-secret`。两个环境变量均为空时，Go 服务下发空的 ICE 服务器列表。只配置其中一个时，Go 服务会报告配置错误并退出。
+
 Tailscale + 系统屏幕共享可以保留为个人远程访问的备用方式。自研公网模式通过 WebRTC 和 TURN 建连。Mac mini 上第三方 VPN 的全局隧道、网络过滤、UDP 限制以及 VPN 启停可能影响两种建连路径，将实际在用的 VPN 纳入验收。
 
 ## 开发顺序与验收

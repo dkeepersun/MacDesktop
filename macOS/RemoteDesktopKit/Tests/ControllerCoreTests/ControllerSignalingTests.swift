@@ -53,14 +53,24 @@ import Testing
     #expect(controller.hosts == [host])
 }
 
-@Test(.timeLimit(.minutes(1)), arguments: [false, true])
-@MainActor func accessDeniedWaitsForNewSettingsOrAnExplicitRetry(retrySameKey: Bool) async throws {
+@Test(.timeLimit(.minutes(1)), arguments: [false, true], [false, true])
+@MainActor func accessDeniedWaitsForNewSettingsOrAnExplicitRetry(retrySameKey: Bool, usesOverride: Bool) async throws {
+    let suiteName = UUID().uuidString
+    let defaults = try #require(UserDefaults(suiteName: suiteName))
+    defer { defaults.removePersistentDomain(forName: suiteName) }
+    let builtInAddress = "https://remote.example:9443"
+    let developmentAddress = "http://127.0.0.1:8080"
+    if usesOverride { defaults.set(developmentAddress, forKey: "serverAddress") }
+    let address = ServerAddress.resolve(defaults: defaults, builtInAddress: builtInAddress)
+    let expectedAddress = usesOverride ? developmentAddress : builtInAddress
+
     let rejected = FakeSignalingConnection()
     let restored = FakeSignalingConnection()
     var attempts = 0
     let controller = ControllerSessionEngine(
         name: "MacBook", installationID: "install-1", makePeer: { _, _ in AnswerPeer() },
-        makeConnection: { _ in
+        makeConnection: { address in
+            #expect(address == expectedAddress)
             attempts += 1
             return attempts == 1 ? rejected : restored
         }
@@ -70,7 +80,7 @@ import Testing
         restored.finish()
     }
 
-    controller.connect(to: "server", accessKey: "incorrect-test-key")
+    controller.connect(to: address, accessKey: "incorrect-test-key")
     try await rejected.waitForRegistration()
     #expect(rejected.sent == [SignalingMessage(.registerController(
         name: "MacBook", installationID: "install-1", accessKey: "incorrect-test-key"
@@ -80,12 +90,12 @@ import Testing
 
     #expect(controller.accessKeyError == "访问密钥无效")
     #expect(controller.hosts.isEmpty)
-    controller.connect(to: "server", accessKey: "incorrect-test-key")
+    controller.connect(to: address, accessKey: "incorrect-test-key")
     try await Task.sleep(for: .milliseconds(50))
     try #require(attempts == 1)
 
     let nextKey = retrySameKey ? "incorrect-test-key" : "correct-test-key"
-    controller.connect(to: "server", accessKey: nextKey, retryRejectedAccessKey: retrySameKey)
+    controller.connect(to: address, accessKey: nextKey, retryRejectedAccessKey: retrySameKey)
     try await restored.waitForRegistration()
     #expect(controller.accessKeyError == nil)
     #expect(attempts == 2)
