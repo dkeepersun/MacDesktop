@@ -75,7 +75,10 @@ struct ControllerApp: App {
                     Toggle(isOn: $showsStatistics) { Label("统计", systemImage: "chart.bar") }
                         .toggleStyle(.button)
                         .disabled(!controller.state.active)
-                        .help("输入回显 RTT 显示最近 \(InputEchoRTT.windowSeconds) 秒的平均和最大值")
+                        .help("""
+                        输入回显 RTT 显示最近 \(InputEchoRTT.windowSeconds) 秒的平均和最大值，\
+                        回显按最近 \(InputEchoRTT.pendingEventLimit.formatted()) 次成功发送匹配
+                        """)
                     Button("断开会话") { Task { await controller.disconnect() } }
                         .disabled(!controller.state.active)
                 }
@@ -179,9 +182,9 @@ private struct SessionStatisticsOverlay: View {
         .padding(6)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
         .task {
-            controller.beginStatisticsSampling()
+            controller.resetStatisticsSampling()
             while !Task.isCancelled {
-                let updated = await controller.readStatistics()
+                let updated = await controller.sampleStatistics()
                 guard !Task.isCancelled else { return }
                 statistics = updated
                 inputEchoRTT = controller.inputEchoRTT

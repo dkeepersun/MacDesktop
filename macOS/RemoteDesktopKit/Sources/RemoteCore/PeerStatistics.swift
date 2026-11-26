@@ -5,6 +5,21 @@ public enum ICECandidateType: String, Sendable {
     case relay
 }
 
+public enum ICEConnectionPath: Sendable {
+    case direct
+    case relay
+
+    init?(local: ICECandidateType?, remote: ICECandidateType?) {
+        if local == .relay || remote == .relay {
+            self = .relay
+        } else if local != nil && remote != nil {
+            self = .direct
+        } else {
+            return nil
+        }
+    }
+}
+
 public struct PeerStatistics: Sendable {
     public struct InboundVideo: Sendable {
         public let id: String
@@ -33,6 +48,7 @@ public struct PeerStatistics: Sendable {
         public let localType: ICECandidateType?
         public let remoteType: ICECandidateType?
         public let roundTripTimeSeconds: Double?
+        public var path: ICEConnectionPath? { ICEConnectionPath(local: localType, remote: remoteType) }
 
         public init(localType: ICECandidateType?, remoteType: ICECandidateType?, roundTripTimeSeconds: Double?) {
             self.localType = localType

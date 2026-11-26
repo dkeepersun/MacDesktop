@@ -1,18 +1,16 @@
 import RemoteCore
 
 public struct ControllerSessionStatistics: Sendable {
-    public enum Path: Sendable { case direct, relay }
-
     public let framesPerSecond: Double?
     public let bitrateBitsPerSecond: Double?
     public let packetLoss: Double?
     public let roundTripTimeMilliseconds: Double?
-    public let path: Path?
+    public let path: ICEConnectionPath?
 
     init(report: PeerStatistics, previousVideo: PeerStatistics.InboundVideo?) {
         let pair = report.selectedCandidatePair
         roundTripTimeMilliseconds = pair?.roundTripTimeSeconds.map { $0 * 1_000 }
-        path = Self.path(for: pair)
+        path = pair?.path
 
         guard let video = report.inboundVideo, let previousVideo, video.id == previousVideo.id,
               video.timestampSeconds > previousVideo.timestampSeconds else {
@@ -38,11 +36,5 @@ public struct ControllerSessionStatistics: Sendable {
         } else {
             packetLoss = nil
         }
-    }
-
-    private static func path(for pair: PeerStatistics.CandidatePair?) -> Path? {
-        if pair?.localType == .relay || pair?.remoteType == .relay { return .relay }
-        guard pair?.localType != nil, pair?.remoteType != nil else { return nil }
-        return .direct
     }
 }

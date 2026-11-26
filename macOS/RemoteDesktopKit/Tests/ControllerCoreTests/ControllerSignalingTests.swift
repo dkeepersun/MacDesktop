@@ -210,6 +210,82 @@ import Testing
     #expect(fixture.controller.inputEchoRTT == nil)
 }
 
+@Test(.timeLimit(.minutes(1))) @MainActor func inputEchoRTTRecoversAfterSustainedMissingEchoes() async throws {
+    var now = ContinuousClock.now
+    let fixture = try await ControllerFixture(now: { now })
+    defer { fixture.connection.finish() }
+    try await fixture.startSession(openInput: true)
+    let picture = CGRect(x: 0, y: 0, width: 100, height: 100)
+    let position = CGPoint(x: 20, y: 30)
+
+    // Send one move per frame until the 4,096 most recent successful sends exclude the first.
+    for _ in 0..<4_097 {
+        fixture.controller.mouse(.move, at: position, in: picture)
+        fixture.controller.displayFrame()
+        now = now.advanced(by: .milliseconds(16))
+    }
+    try #require(fixture.peer.inputSent.count == 4_097)
+    let oldest = try #require(fixture.peer.inputSent.first)
+    let newest = try #require(fixture.peer.inputSent.last)
+    let skipped = fixture.peer.inputSent[1]
+    #expect(fixture.controller.inputEchoRTT == nil)
+    fixture.peer.onInput?(.message(InputMessage(oldest.eventID, .echo)))
+    #expect(fixture.controller.inputEchoRTT == nil)
+
+    fixture.peer.onInput?(.message(InputMessage(newest.eventID, .echo)))
+    now = now.advanced(by: .milliseconds(4))
+    fixture.peer.onInput?(.message(InputMessage(newest.eventID, .echo)))
+    fixture.peer.onInput?(.message(InputMessage(skipped.eventID, .echo)))
+    fixture.controller.mouse(.move, at: position, in: picture)
+    fixture.controller.displayFrame()
+    let next = try #require(fixture.peer.inputSent.last)
+    now = now.advanced(by: .milliseconds(24))
+    fixture.peer.onInput?(.message(InputMessage(next.eventID, .echo)))
+    #expect(fixture.controller.inputEchoRTT?.average == .milliseconds(20))
+    #expect(fixture.controller.inputEchoRTT?.maximum == .milliseconds(24))
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func rejectedInputDoesNotEvictPendingEchoes() async throws {
+    var now = ContinuousClock.now
+    let fixture = try await ControllerFixture(now: { now })
+    defer { fixture.connection.finish() }
+    try await fixture.startSession(openInput: true)
+    let receive = try #require(fixture.peer.onInput)
+    let picture = CGRect(x: 0, y: 0, width: 100, height: 100)
+    let position = CGPoint(x: 20, y: 30)
+    for _ in 0..<4_096 {
+        fixture.controller.mouse(.move, at: position, in: picture)
+        fixture.controller.displayFrame()
+    }
+
+    fixture.peer.acceptInput = false
+    fixture.controller.mouse(.move, at: position, in: picture)
+    fixture.controller.displayFrame()
+    let rejected = try #require(fixture.peer.inputAttempts.last)
+    #expect(fixture.peer.inputSent.count == 4_096)
+    now = now.advanced(by: .seconds(45))
+    receive(.message(InputMessage(rejected.eventID, .echo)))
+    #expect(fixture.controller.inputEchoRTT == nil)
+    let oldest = try #require(fixture.peer.inputSent.first)
+    receive(.message(InputMessage(oldest.eventID, .echo)))
+    #expect(fixture.controller.inputEchoRTT?.maximum == .seconds(45))
+
+    now = now.advanced(by: .milliseconds(5_001))
+    fixture.peer.acceptInput = true
+    fixture.peer.forwardInput = { message in
+        now = now.advanced(by: .milliseconds(20))
+        receive(.message(InputMessage(message.eventID, .echo)))
+    }
+    fixture.controller.displayFrame()
+    #expect(fixture.peer.inputSent.last == rejected)
+    #expect(fixture.controller.inputEchoRTT?.average == .milliseconds(20))
+    #expect(fixture.controller.inputEchoRTT?.maximum == .milliseconds(20))
+
+    receive(.closed)
+    receive(.message(InputMessage(rejected.eventID, .echo)))
+    #expect(fixture.controller.inputEchoRTT == nil)
+}
+
 @Test(.timeLimit(.minutes(1))) @MainActor func controllerReportsInboundVideoAndSelectedICEPairStatistics() async throws {
     let fixture = try await ControllerFixture()
     defer { fixture.connection.finish() }
@@ -220,7 +296,7 @@ import Testing
                             bytesReceived: 1_000, packetsReceived: 200, packetsLost: 10),
         selectedCandidatePair: .init(localType: .host, remoteType: .serverReflexive, roundTripTimeSeconds: 0.025)
     )
-    let first = try #require(await fixture.controller.readStatistics())
+    let first = try #require(await fixture.controller.sampleStatistics())
     #expect(first.framesPerSecond == 42)
     #expect(first.bitrateBitsPerSecond == nil)
     #expect(first.packetLoss == nil)
@@ -232,7 +308,7 @@ import Testing
                             bytesReceived: 501_000, packetsReceived: 295, packetsLost: 15),
         selectedCandidatePair: .init(localType: .host, remoteType: .relay, roundTripTimeSeconds: 0.125)
     )
-    let second = try #require(await fixture.controller.readStatistics())
+    let second = try #require(await fixture.controller.sampleStatistics())
     #expect(second.framesPerSecond == 60)
     #expect(second.bitrateBitsPerSecond == 2_000_000)
     #expect(second.packetLoss == 0.05)
@@ -253,7 +329,7 @@ import Testing
     }
 
     fixture.peer.report = report(at: 10, bytes: 100)
-    _ = await fixture.controller.readStatistics()
+    _ = await fixture.controller.sampleStatistics()
     let started = AsyncStream.makeStream(of: Void.self)
     let response = AsyncStream.makeStream(of: PeerStatistics.self)
     defer { response.continuation.finish() }
@@ -262,20 +338,20 @@ import Testing
         var reports = response.stream.makeAsyncIterator()
         return await reports.next() ?? PeerStatistics()
     }
-    let oldRead = Task { await fixture.controller.readStatistics() }
+    let oldRead = Task { await fixture.controller.sampleStatistics() }
     var requests = started.stream.makeAsyncIterator()
     _ = await requests.next()
 
     fixture.peer.onReadStatistics = nil
-    fixture.controller.beginStatisticsSampling()
+    fixture.controller.resetStatisticsSampling()
     fixture.peer.report = report(at: 60, bytes: 500_000)
-    let reopened = try #require(await fixture.controller.readStatistics())
+    let reopened = try #require(await fixture.controller.sampleStatistics())
     #expect(reopened.bitrateBitsPerSecond == nil)
 
     response.continuation.yield(report(at: 11, bytes: 200))
     #expect(await oldRead.value == nil)
     fixture.peer.report = report(at: 61, bytes: 650_000)
-    let next = try #require(await fixture.controller.readStatistics())
+    let next = try #require(await fixture.controller.sampleStatistics())
     #expect(next.bitrateBitsPerSecond == 1_200_000)
 }
 

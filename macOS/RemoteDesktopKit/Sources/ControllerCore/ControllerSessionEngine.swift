@@ -229,12 +229,12 @@ public enum ControllerMouseEvent {
         if sendInput(.move(pendingMove)) { self.pendingMove = nil }
     }
 
-    public func beginStatisticsSampling() {
+    public func resetStatisticsSampling() {
         previousVideoStatistics = nil
         statisticsSamplingGeneration &+= 1
     }
 
-    public func readStatistics() async -> ControllerSessionStatistics? {
+    public func sampleStatistics() async -> ControllerSessionStatistics? {
         guard let session, let peer = session.peer as? any ControllerSessionPeer else { return nil }
         let generation = statisticsSamplingGeneration
         let report = await peer.readStatistics()
@@ -248,10 +248,9 @@ public enum ControllerMouseEvent {
         guard let peer = session?.peer else { return false }
         let id = nextInputID
         inputEchoes.beginSend(id, at: now())
-        guard peer.sendInput(InputMessage(id, action)) else {
-            inputEchoes.rejectSend(id)
-            return false
-        }
+        let sent = peer.sendInput(InputMessage(id, action))
+        inputEchoes.finishSend(accepted: sent)
+        guard sent else { return false }
         nextInputID += 1
         return true
     }

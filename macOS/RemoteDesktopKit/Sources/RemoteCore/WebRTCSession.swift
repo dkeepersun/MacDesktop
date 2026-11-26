@@ -275,13 +275,13 @@ private enum WebRTCError: Error {
         _ connection: RTCPeerConnection, didChangeLocalCandidate local: RTCIceCandidate,
         remoteCandidate remote: RTCIceCandidate, lastReceivedMs: Int32, changeReason: String
     ) {
-        func isDirect(_ candidate: RTCIceCandidate) -> Bool {
+        func candidateType(_ candidate: RTCIceCandidate) -> ICECandidateType? {
             let fields = candidate.sdp.split(separator: " ")
-            guard fields.count > 7, fields[6] == "typ",
-                  let type = ICECandidateType(rawValue: String(fields[7])) else { return false }
-            return type != .relay
+            guard fields.count > 7, fields[6] == "typ" else { return nil }
+            return ICECandidateType(rawValue: String(fields[7]))
         }
-        let path: PeerPath = isDirect(local) && isDirect(remote) ? .direct : .connecting
+        let connectionPath = ICEConnectionPath(local: candidateType(local), remote: candidateType(remote))
+        let path: PeerPath = connectionPath == .direct ? .direct : .connecting
         Task { @MainActor in await onPathChange?(path) }
     }
     nonisolated func peerConnection(_ connection: RTCPeerConnection, didChange state: RTCIceGatheringState) {}
