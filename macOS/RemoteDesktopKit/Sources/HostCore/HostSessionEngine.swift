@@ -84,7 +84,7 @@ public enum DisplayCaptureError: Error {
         switch message.payload {
         case let .sessionStarted(id, iceServers) where session == nil && permissionWait == nil:
             schedulePermissionCheck()
-            if permissions.accessibility && screenCheck != nil {
+            if shouldWaitForScreenCheck {
                 guard await waitForScreenCheck(sessionID: id) else { return }
             }
             guard !Task.isCancelled else { return }
@@ -101,7 +101,11 @@ public enum DisplayCaptureError: Error {
             do { offer = .success(try await peer.makeOffer()) }
             catch { offer = .failure(error) }
             guard try await canContinueStarting(session) else { return }
-            try await session.announce(offer.get(), type: .offer, send: send)
+            let sdp = try offer.get()
+            if permissions.screenRecording == .checking {
+                guard try await startCapture(for: session, sendingTo: sink, replacingCapture: true) else { return }
+            }
+            try await session.announce(sdp, type: .offer, send: send)
         case let .answer(id, sdp) where session?.id == id:
             try await session?.setRemoteDescription(sdp, type: .answer)
         case let .iceCandidate(id, candidate) where session?.id == id:
@@ -113,7 +117,10 @@ public enum DisplayCaptureError: Error {
         }
     }
 
-    private func startCapture(for session: SignalingSession, sendingTo sink: any SharedDisplayVideoSink) async throws -> Bool {
+    private func startCapture(
+        for session: SignalingSession, sendingTo sink: any SharedDisplayVideoSink, replacingCapture: Bool = false
+    ) async throws -> Bool {
+        var hasCapture = replacingCapture
         while true {
             if permissions.screenRecording == .checking {
                 invalidateScreenCheck()
@@ -123,8 +130,12 @@ public enum DisplayCaptureError: Error {
             defer {
                 if captureCheckGeneration == generation { captureCheckGeneration = nil }
             }
-            let startup = Task { [capture] in
+            let startup = Task { [capture, hasCapture] in
                 try Task.checkCancellation()
+                if hasCapture {
+                    await capture.stop()
+                    try Task.checkCancellation()
+                }
                 try await capture.start(sendingTo: sink)
             }
             captureStartup = startup
@@ -136,41 +147,35 @@ public enum DisplayCaptureError: Error {
                 if permissions.screenRecording == .checking {
                     recordCaptureResult(.available, generation: generation)
                 }
-                return try await canContinueStarting(session)
+                guard try await canContinueStarting(session) else { return false }
+                if permissions.screenRecording != .checking { return true }
+                // A successful start under an older grant cannot verify the current one.
+                hasCapture = true
             case .failure(let error as DisplayCaptureError) where error == .screenRecordingDenied:
-                if generation != screenCheckGeneration {
-                    // Recheck the current grant before retrying a capture denied under an older grant.
-                    guard try await canContinueStarting(session, requiresVerifiedScreen: false) else { return false }
-                    continue
-                }
                 recordCaptureResult(.needsRestart, generation: generation)
-                schedulePermissionCheck()
-                _ = try await rejectIfMissingPermissions(sessionID: session.id, screenCaptureUnavailable: true)
-                return false
+                guard try await canContinueStarting(session) else { return false }
+                hasCapture = false
             case .failure(let error):
-                guard try await canContinueStarting(session, requiresVerifiedScreen: false) else { return false }
+                guard try await canContinueStarting(session) else { return false }
                 throw error
             }
         }
     }
 
-    private func canContinueStarting(
-        _ session: SignalingSession, requiresVerifiedScreen: Bool = true
-    ) async throws -> Bool {
+    private func canContinueStarting(_ session: SignalingSession) async throws -> Bool {
         guard self.session === session, closeTask == nil, !Task.isCancelled else { return false }
         schedulePermissionCheck()
-        if permissions.accessibility && screenCheck != nil {
+        if shouldWaitForScreenCheck {
             guard await waitForScreenCheck(sessionID: session.id) else { return false }
         }
         guard self.session === session, closeTask == nil, !Task.isCancelled else { return false }
-        let unverifiedScreen = requiresVerifiedScreen && permissions.accessibility && permissions.screenRecording == .checking
-        return try await !rejectIfMissingPermissions(sessionID: session.id, screenCaptureUnavailable: unverifiedScreen)
+        return try await !rejectIfMissingPermissions(sessionID: session.id)
     }
 
-    private func rejectIfMissingPermissions(sessionID: String, screenCaptureUnavailable: Bool = false) async throws -> Bool {
-        guard let reason = permissions.unavailablePermissionReason(screenCaptureUnavailable: screenCaptureUnavailable)
-        else { return false }
+    private func rejectIfMissingPermissions(sessionID: String) async throws -> Bool {
+        guard let reason = permissions.unavailablePermissionReason() else { return false }
         if session?.id == sessionID { await close() }
+        guard !Task.isCancelled else { return true }
         rejectingSessionID = sessionID
         defer {
             if rejectingSessionID == sessionID { rejectingSessionID = nil }
@@ -246,6 +251,7 @@ public enum DisplayCaptureError: Error {
             return
         }
         guard let session else { return }
+        session.stopSendingSignaling()
         stopReceivingInput(on: session)
         let startup = captureStartup
         startup?.cancel()
@@ -393,12 +399,16 @@ public enum DisplayCaptureError: Error {
         return false
     }
 
+    private var shouldWaitForScreenCheck: Bool {
+        permissions.accessibility && screenCheck != nil
+    }
+
     private func waitForScreenCheck(sessionID: String) async -> Bool {
         let (stream, updates) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
         permissionWait = (sessionID, updates, false)
         defer { permissionWait = nil }
         var iterator = stream.makeAsyncIterator()
-        while permissions.accessibility && screenCheck != nil {
+        while shouldWaitForScreenCheck {
             guard await iterator.next() != nil, permissionWait?.cancelled == false else { return false }
         }
         return !Task.isCancelled

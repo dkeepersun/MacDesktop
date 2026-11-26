@@ -42,7 +42,7 @@ public typealias SendSignalingMessage = @MainActor (SignalingMessage) async thro
     package let peer: any SessionPeer
     private var pendingCandidates: [ICECandidate]? = []
     private var candidateSender: Task<Void, Error>?
-    private var isClosed = false
+    private var signalingStopped = false
 
     package init(id: String, peer: any SessionPeer) {
         self.id = id
@@ -50,13 +50,13 @@ public typealias SendSignalingMessage = @MainActor (SignalingMessage) async thro
     }
 
     package func announce(_ sdp: String, type: SessionDescriptionType, send: @escaping SendSignalingMessage) async throws {
-        guard !isClosed, !Task.isCancelled else { return }
+        guard !signalingStopped, !Task.isCancelled else { return }
         let payload: SignalingMessage.Payload = switch type {
         case .offer: .offer(sessionID: id, sdp: sdp)
         case .answer: .answer(sessionID: id, sdp: sdp)
         }
         try await send(SignalingMessage(payload))
-        guard !isClosed, !Task.isCancelled else { return }
+        guard !signalingStopped, !Task.isCancelled else { return }
 
         // The peer buffers local candidates while its SDP is in flight.
         candidateSender = Task { [id, candidates = peer.localCandidates] in
@@ -87,9 +87,14 @@ public typealias SendSignalingMessage = @MainActor (SignalingMessage) async thro
         }
     }
 
-    package func close() {
-        isClosed = true
+    package func stopSendingSignaling() {
+        signalingStopped = true
         candidateSender?.cancel()
+        candidateSender = nil
+    }
+
+    package func close() {
+        stopSendingSignaling()
         peer.close()
     }
 }
