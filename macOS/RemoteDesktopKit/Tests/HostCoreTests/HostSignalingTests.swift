@@ -1,8 +1,8 @@
 import CoreVideo
 import Foundation
 import HostCore
+import Observation
 import RemoteCore
-import ScreenCaptureKit
 import Testing
 
 @Test func hostRegistrationUsesHostRole() {
@@ -118,8 +118,11 @@ private final class VideoSink: SharedDisplayVideoSink {
 }
 
 @MainActor private final class Capture: DisplayCapture {
+    var check: @MainActor () async throws -> Void = {}
     var startError: Error?
     var sink: (any SharedDisplayVideoSink)?
+
+    func checkScreenRecording() async throws { try await check() }
 
     func start(sendingTo sink: any SharedDisplayVideoSink) async throws {
         if let startError { throw startError }
@@ -139,9 +142,10 @@ private final class VideoSink: SharedDisplayVideoSink {
     for (screen, accessibility, reason) in cases {
         let capture = Capture()
         var sent: [SignalingMessage] = []
-        let access = HostPermissionAccess(screenGranted: { screen }, accessibilityGranted: { accessibility })
+        let access = PermissionAccess(screenRecording: screen, accessibility: accessibility)
         let host = HostSessionEngine(capture: capture, access: access, makePeer: { _, _ in OfferPeer() },
                                      send: { sent.append($0) })
+        await host.refreshPermissions()
         #expect(host.permissions.screenRecording == (screen ? .available : .missing))
         #expect(host.permissions.accessibility == accessibility)
         try await host.receive(SignalingMessage(.sessionStarted(sessionID: "session", iceServers: [])))
@@ -154,36 +158,100 @@ private final class VideoSink: SharedDisplayVideoSink {
     }
 }
 
-@MainActor private func grantedHostPermissions() -> HostPermissionAccess {
-    HostPermissionAccess(screenGranted: { true }, accessibilityGranted: { true })
+@MainActor private func grantedHostPermissions() -> PermissionAccess {
+    PermissionAccess(screenRecording: true, accessibility: true)
 }
 
-@Test @MainActor func hostGuidesOwnerToRequestEachMissingPermission() {
-    var requested: PrivacySettings?
-    var destinations: [URL] = []
-    let access = HostPermissionAccess(screenGranted: { false }, accessibilityGranted: { false },
-                                      requestAuthorization: { requested = $0 }, openSettings: { url in
-        #expect(requested?.url == url)
-        destinations.append(url)
-    })
+@MainActor private final class PermissionAccess: HostPermissionAccess {
+    var screenRecordingGranted: Bool
+    var accessibilityGranted: Bool
+    var onRequest: (PrivacySettings) -> Void = { _ in }
+    private(set) var requested: [PrivacySettings] = []
+    private(set) var destinations: [String] = []
+
+    init(screenRecording: Bool, accessibility: Bool) {
+        screenRecordingGranted = screenRecording
+        accessibilityGranted = accessibility
+    }
+
+    func requestAuthorization(_ permission: PrivacySettings) {
+        requested.append(permission)
+        onRequest(permission)
+    }
+
+    func openSettings(_ url: URL) {
+        destinations.append(url.absoluteString)
+    }
+}
+
+@Test @MainActor func hostPublishesPermissionChangesWithoutAnOpenView() async {
+    let access = PermissionAccess(screenRecording: false, accessibility: false)
+    let host = HostSessionEngine(capture: Capture(), access: access, makePeer: { _, _ in OfferPeer() }, send: { _ in })
+    let changes = AsyncStream.makeStream(of: Void.self)
+    withObservationTracking {
+        #expect(!host.permissions.accessibility)
+    } onChange: {
+        changes.continuation.finish()
+    }
+
+    access.accessibilityGranted = true
+    let published = await withTaskGroup(of: Bool.self) { group in
+        group.addTask {
+            var iterator = changes.stream.makeAsyncIterator()
+            await iterator.next()
+            return !Task.isCancelled
+        }
+        group.addTask {
+            try? await Task.sleep(for: .seconds(5))
+            return false
+        }
+        let published = await group.next() ?? false
+        group.cancelAll()
+        return published
+    }
+    #expect(published)
+    #expect(host.permissions.accessibility)
+}
+
+@Test @MainActor func hostRequestsMissingPermissionsAndRefreshesAfterRequest() {
+    let access = PermissionAccess(screenRecording: false, accessibility: false)
+    access.onRequest = { [weak access] permission in
+        if permission == .accessibility { access?.accessibilityGranted = true }
+    }
     let host = HostSessionEngine(capture: Capture(), access: access, makePeer: { _, _ in OfferPeer() }, send: { _ in })
     #expect(host.permissions.requiresGuidance)
-    access.request(.screenRecording)
-    access.request(.accessibility)
-    #expect(destinations == [PrivacySettings.screenRecording.url, PrivacySettings.accessibility.url])
-    #expect(access.requestedScreenRecording)
+
+    host.requestPermission(.screenRecording)
+    host.requestPermission(.accessibility)
+
+    #expect(access.requested == [.screenRecording, .accessibility])
+    #expect(host.permissions.accessibility)
+    #expect(host.requestedScreenRecording)
+}
+
+@Test @MainActor func hostOpensTheRequestedPrivacySettingsPage() {
+    let access = PermissionAccess(screenRecording: false, accessibility: false)
+    let host = HostSessionEngine(capture: Capture(), access: access, makePeer: { _, _ in OfferPeer() }, send: { _ in })
+
+    host.requestPermission(.screenRecording)
+    host.requestPermission(.accessibility)
+
+    #expect(access.destinations == [
+        "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
+        "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
+    ])
 }
 
 @Test @MainActor func newlyGrantedScreenRecordingNeedsRestartBeforeSession() async throws {
-    var granted = false
-    let access = HostPermissionAccess(screenGranted: { granted }, accessibilityGranted: { true },
-                                      checkCaptureAccess: { throw SCStreamError(.userDeclined) })
+    let access = PermissionAccess(screenRecording: false, accessibility: true)
+    let capture = Capture()
+    capture.check = { throw DisplayCaptureError.screenRecordingDenied }
     var sent: [SignalingMessage] = []
-    let host = HostSessionEngine(capture: Capture(), access: access, makePeer: { _, _ in OfferPeer() },
+    let host = HostSessionEngine(capture: capture, access: access, makePeer: { _, _ in OfferPeer() },
                                  send: { sent.append($0) })
     #expect(host.permissions.screenRecording == .missing)
-    granted = true
-    await access.checkNewScreenGrant()
+    access.screenRecordingGranted = true
+    await host.refreshPermissions()
     #expect(host.permissions.screenRecording == .needsRestart)
     try await host.receive(SignalingMessage(.sessionStarted(sessionID: "pending", iceServers: [])))
     #expect(sent.last?.payload == .sessionEnded(sessionID: "pending", reason: .hostScreenRecordingMissing))
@@ -191,7 +259,7 @@ private final class VideoSink: SharedDisplayVideoSink {
 
 @Test @MainActor func capturePermissionDenialEndsOnlyTheSession() async throws {
     let capture = Capture()
-    capture.startError = SCStreamError(.userDeclined)
+    capture.startError = DisplayCaptureError.screenRecordingDenied
     let peer = OfferPeer()
     var sent: [SignalingMessage] = []
     let host = HostSessionEngine(capture: capture, access: grantedHostPermissions(), makePeer: { _, _ in peer },
@@ -205,15 +273,92 @@ private final class VideoSink: SharedDisplayVideoSink {
 }
 
 @Test @MainActor func usableNewScreenGrantCanStartSessionWithoutRestart() async throws {
-    var granted = false
-    let access = HostPermissionAccess(screenGranted: { granted }, accessibilityGranted: { true },
-                                      checkCaptureAccess: {})
+    let access = PermissionAccess(screenRecording: false, accessibility: true)
     var sent: [SignalingMessage] = []
     let host = HostSessionEngine(capture: Capture(), access: access, makePeer: { _, _ in OfferPeer() },
                                  send: { sent.append($0) })
     #expect(host.permissions.screenRecording == .missing)
-    granted = true
-    await access.checkNewScreenGrant()
+    access.screenRecordingGranted = true
+    await host.refreshPermissions()
     try await host.receive(SignalingMessage(.sessionStarted(sessionID: "ready", iceServers: [])))
     #expect(sent.last?.payload == .offer(sessionID: "ready", sdp: "local-offer"))
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func newScreenGrantStaysUnavailableUntilCaptureIsVerified() async throws {
+    let checks = SuspendedScreenChecks()
+    let access = PermissionAccess(screenRecording: false, accessibility: true)
+    let capture = Capture()
+    capture.check = checks.start
+    let host = HostSessionEngine(capture: capture, access: access, makePeer: { _, _ in OfferPeer() }, send: { _ in })
+    var started = checks.started.stream.makeAsyncIterator()
+    defer { checks.finishPending() }
+
+    access.screenRecordingGranted = true
+    let refresh = Task { await host.refreshPermissions() }
+    let check = try #require(await started.next())
+    #expect(host.permissions.screenRecording == .checking)
+
+    checks.finish(check)
+    await refresh.value
+    #expect(host.permissions.screenRecording == .available)
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func staleScreenDenialCannotUndoAVerifiedGrant() async throws {
+    let checks = SuspendedScreenChecks()
+    let access = PermissionAccess(screenRecording: false, accessibility: true)
+    let capture = Capture()
+    capture.check = checks.start
+    var sent: [SignalingMessage] = []
+    let host = HostSessionEngine(capture: capture, access: access, makePeer: { _, _ in OfferPeer() },
+                                 send: { sent.append($0) })
+    var started = checks.started.stream.makeAsyncIterator()
+    defer { checks.finishPending() }
+
+    access.screenRecordingGranted = true
+    let oldRefresh = Task { await host.refreshPermissions() }
+    let oldCheck = try #require(await started.next())
+    access.screenRecordingGranted = false
+    await host.refreshPermissions()
+    #expect(host.permissions.screenRecording == .missing)
+
+    access.screenRecordingGranted = true
+    let newRefresh = Task { await host.refreshPermissions() }
+    let newCheck = try #require(await started.next())
+    checks.finish(newCheck)
+    await newRefresh.value
+    #expect(host.permissions.screenRecording == .available)
+
+    checks.finish(oldCheck, error: DisplayCaptureError.screenRecordingDenied)
+    await oldRefresh.value
+    #expect(host.permissions.screenRecording == .available)
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "regranted", iceServers: [])))
+    #expect(sent.last?.payload == .offer(sessionID: "regranted", sdp: "local-offer"))
+}
+
+@MainActor private final class SuspendedScreenChecks {
+    let started = AsyncStream.makeStream(of: Int.self)
+    private var nextID = 0
+    private var pending: [Int: CheckedContinuation<Void, any Error>] = [:]
+
+    func start() async throws {
+        try await withCheckedThrowingContinuation { continuation in
+            let id = nextID
+            nextID += 1
+            pending[id] = continuation
+            started.continuation.yield(id)
+        }
+    }
+
+    func finish(_ id: Int, error: (any Error)? = nil) {
+        let continuation = pending.removeValue(forKey: id)
+        if let error {
+            continuation?.resume(throwing: error)
+        } else {
+            continuation?.resume()
+        }
+    }
+
+    func finishPending() {
+        for id in Array(pending.keys) { finish(id, error: CancellationError()) }
+    }
 }

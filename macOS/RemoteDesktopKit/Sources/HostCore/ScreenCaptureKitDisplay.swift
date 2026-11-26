@@ -12,32 +12,55 @@ import ScreenCaptureKit
     public init() {}
 
     public func start(sendingTo sink: any SharedDisplayVideoSink) async throws {
-        guard CGPreflightScreenCaptureAccess()
-        else { throw SCStreamError(.userDeclined) }
-
-        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-        guard let display = content.displays.first(where: { $0.displayID == CGMainDisplayID() })
-        else { throw CaptureError.mainDisplayUnavailable }
-
-        let filter = SCContentFilter(display: display, excludingWindows: [])
-        let width = filter.contentRect.width * CGFloat(filter.pointPixelScale)
-        let height = filter.contentRect.height * CGFloat(filter.pointPixelScale)
-        guard width >= 2, height >= 2 else { throw CaptureError.mainDisplayUnavailable }
-
-        let scale = min(1, 1920 / width, 1080 / height)
-        let configuration = SCStreamConfiguration()
-        // NV12 uses 2×2 chroma blocks. Round each dimension down to the nearest even pixel.
-        configuration.width = max(2, Int(width * scale / 2) * 2)
-        configuration.height = max(2, Int(height * scale / 2) * 2)
-        configuration.minimumFrameInterval = CMTime(value: 1, timescale: 60)
-        configuration.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
-        configuration.showsCursor = false
-
         let output = DisplayStreamOutput(sink: sink)
-        let stream = SCStream(filter: filter, configuration: configuration, delegate: nil)
-        try stream.addStreamOutput(output, type: .screen, sampleHandlerQueue: output.queue)
-        try await stream.startCapture()
+        let stream = try await startStream(output: output) { filter in
+            let width = filter.contentRect.width * CGFloat(filter.pointPixelScale)
+            let height = filter.contentRect.height * CGFloat(filter.pointPixelScale)
+            guard width >= 2, height >= 2 else { throw CaptureError.mainDisplayUnavailable }
+
+            let scale = min(1, 1920 / width, 1080 / height)
+            let configuration = SCStreamConfiguration()
+            // NV12 uses 2×2 chroma blocks. Round each dimension down to the nearest even pixel.
+            configuration.width = max(2, Int(width * scale / 2) * 2)
+            configuration.height = max(2, Int(height * scale / 2) * 2)
+            configuration.minimumFrameInterval = CMTime(value: 1, timescale: 60)
+            configuration.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+            configuration.showsCursor = false
+            return configuration
+        }
         capture = (stream, output)
+    }
+
+    public func checkScreenRecording() async throws {
+        let output = DisplayStreamOutput(sink: nil)
+        let stream = try await startStream(output: output) { _ in
+            let configuration = SCStreamConfiguration()
+            configuration.width = 64
+            configuration.height = 64
+            configuration.minimumFrameInterval = CMTime(value: 1, timescale: 1)
+            return configuration
+        }
+        try? await stream.stopCapture()
+    }
+
+    private func startStream(
+        output: DisplayStreamOutput, configure: (SCContentFilter) throws -> SCStreamConfiguration
+    ) async throws -> SCStream {
+        guard CGPreflightScreenCaptureAccess() else { throw DisplayCaptureError.screenRecordingDenied }
+        do {
+            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            try Task.checkCancellation()
+            guard let display = content.displays.first(where: { $0.displayID == CGMainDisplayID() })
+            else { throw CaptureError.mainDisplayUnavailable }
+
+            let filter = SCContentFilter(display: display, excludingWindows: [])
+            let stream = SCStream(filter: filter, configuration: try configure(filter), delegate: nil)
+            try stream.addStreamOutput(output, type: .screen, sampleHandlerQueue: output.queue)
+            try await stream.startCapture()
+            return stream
+        } catch let error as SCStreamError where error.code == .userDeclined {
+            throw DisplayCaptureError.screenRecordingDenied
+        }
     }
 
     public func stop() async {
@@ -53,14 +76,14 @@ import ScreenCaptureKit
 
 private final class DisplayStreamOutput: NSObject, SCStreamOutput {
     let queue = DispatchQueue(label: "com.dkeepersun.macdesktop.display-capture")
-    private let sink: any SharedDisplayVideoSink
+    private let sink: (any SharedDisplayVideoSink)?
 
-    init(sink: any SharedDisplayVideoSink) {
+    init(sink: (any SharedDisplayVideoSink)?) {
         self.sink = sink
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sample: CMSampleBuffer, of type: SCStreamOutputType) {
-        guard type == .screen, sample.isValid,
+        guard let sink, type == .screen, sample.isValid,
               let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false)
                   as? [[SCStreamFrameInfo: Any]],
               let status = attachments.first?[.status] as? Int,

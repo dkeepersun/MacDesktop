@@ -11,7 +11,7 @@ struct HostApp: App {
     var body: some Scene {
         MenuBarExtra("主机", systemImage: "display") {
             VStack(alignment: .leading, spacing: 12) {
-                HostPermissionRows(access: startup.access)
+                HostPermissionRows(engine: startup.engine)
                 Divider()
                 Button("退出主机") { NSApp.terminate(nil) }
             }
@@ -22,25 +22,27 @@ struct HostApp: App {
 }
 
 private struct HostPermissionRows: View {
-    let access: HostPermissionAccess
+    let engine: HostSessionEngine
 
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 2)) { _ in
-            let permissions = access.current
-            VStack(alignment: .leading, spacing: 12) {
-                if permissions.screenRecording == .needsRestart {
-                    Text("屏幕录制：已授权，重启主机后生效")
-                    Button("重启主机") { restartHost() }
-                } else {
-                    permissionRow("屏幕录制", granted: permissions.screenRecording == .available, settings: .screenRecording)
-                }
-                if permissions.screenRecording == .missing && access.requestedScreenRecording {
+        let permissions = engine.permissions
+        VStack(alignment: .leading, spacing: 12) {
+            switch permissions.screenRecording {
+            case .needsRestart:
+                Text("屏幕录制：已授权，重启主机后生效")
+                Button("重启主机") { restartHost() }
+            case .checking:
+                Text("屏幕录制：正在验证授权")
+            case .missing:
+                permissionRow("屏幕录制", granted: false, settings: .screenRecording)
+                if engine.requestedScreenRecording {
                     Text("若已在系统设置中授权，重启主机后生效。")
                     Button("重启主机") { restartHost() }
                 }
-                permissionRow("辅助功能", granted: permissions.accessibility, settings: .accessibility)
+            case .available:
+                permissionRow("屏幕录制", granted: true, settings: .screenRecording)
             }
-            .task(id: permissions.screenRecording) { await access.checkNewScreenGrant() }
+            permissionRow("辅助功能", granted: permissions.accessibility, settings: .accessibility)
         }
     }
 
@@ -64,7 +66,7 @@ private struct HostPermissionRows: View {
         VStack(alignment: .leading) {
             Text("\(name)：\(granted ? "已授权" : "未授权")")
             if !granted {
-                Button("授权\(name)…") { access.request(settings) }
+                Button("授权\(name)…") { engine.requestPermission(settings) }
             }
         }
     }
@@ -72,13 +74,22 @@ private struct HostPermissionRows: View {
 
 @MainActor
 private final class HostStartup: NSObject, NSApplicationDelegate {
-    let access = HostPermissionAccess()
+    private lazy var socket = SignalingSocket(
+        serverAddress: UserDefaults.standard.string(forKey: "serverAddress") ?? SignalingSocket.defaultAddress
+    )
+    lazy var engine = HostSessionEngine(
+        capture: ScreenCaptureKitDisplay(), access: SystemHostPermissionAccess(),
+        makePeer: WebRTCSessionFactory().makePeer, send: { [socket] message in
+            guard let socket else { throw URLError(.badURL) }
+            try await socket.send(message)
+        }
+    )
     private var guide: NSWindow?
 
     private func showGuide() {
         let content = VStack(alignment: .leading, spacing: 16) {
             Text("授权后，局域网内的控制端可查看共享显示器并操作主机键鼠。")
-            HostPermissionRows(access: access)
+            HostPermissionRows(engine: engine)
         }
         .padding(20)
         let window = NSWindow(contentViewController: NSHostingController(rootView: content))
@@ -92,17 +103,17 @@ private final class HostStartup: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        if access.current.requiresGuidance { showGuide() }
-        let configuration = UserDefaults.standard
-        let identity = InstallationIdentity(name: configuration.string(forKey: "hostName"))
-        let address = configuration.string(forKey: "serverAddress") ?? SignalingSocket.defaultAddress
-        guard let socket = SignalingSocket(serverAddress: address) else { return }
-
-        let factory = WebRTCSessionFactory()
-        let engine = HostSessionEngine(
-            capture: ScreenCaptureKitDisplay(), access: access,
-            makePeer: factory.makePeer, send: socket.send
-        )
+        let engine = engine
+        if engine.permissions.requiresGuidance {
+            showGuide()
+        } else if engine.permissions.screenRecording == .checking {
+            Task {
+                await engine.refreshPermissions()
+                if engine.permissions.requiresGuidance { showGuide() }
+            }
+        }
+        let identity = InstallationIdentity(name: UserDefaults.standard.string(forKey: "hostName"))
+        guard let socket else { return }
 
         Task {
             do {
