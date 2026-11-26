@@ -26,7 +26,16 @@ public protocol SharedDisplayVideoSink: AnyObject, Sendable {
     func close()
 }
 
-public typealias MakeSessionPeer = @MainActor ([ICEServer], VideoCodec) throws -> any SessionPeer
+@MainActor public protocol HostSessionPeer: SessionPeer {
+    func sendCursor(_ shape: CursorShape) -> Bool
+}
+
+@MainActor public protocol ControllerSessionPeer: SessionPeer {
+    var onCursor: ((CursorShape) -> Void)? { get set }
+}
+
+public typealias MakeHostPeer = @MainActor ([ICEServer], VideoCodec) throws -> any HostSessionPeer
+public typealias MakeControllerPeer = @MainActor ([ICEServer], VideoCodec) throws -> any ControllerSessionPeer
 public typealias SendSignalingMessage = @MainActor (SignalingMessage) async throws -> Void
 
 @MainActor package final class SignalingSession {

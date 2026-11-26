@@ -50,33 +50,54 @@ import SwiftUI
 public struct WebRTCVideoView: View {
     private let video: WebRTCVideo
 
-    public init(video: WebRTCVideo) {
+    private let cursor: NSCursor?
+    private let pointerOverVideo: (Bool) -> Void
+
+    public init(video: WebRTCVideo, cursor: NSCursor?, pointerOverVideo: @escaping (Bool) -> Void) {
+        self.cursor = cursor
+        self.pointerOverVideo = pointerOverVideo
         self.video = video
     }
 
     public var body: some View {
         ZStack {
             Color.black
-            Renderer(video: video)
+            Renderer(video: video, cursor: cursor)
                 .aspectRatio(video.aspectRatio, contentMode: .fit)
+                .onHover(perform: pointerOverVideo)
+                .onDisappear { pointerOverVideo(false) }
         }
     }
 
     private struct Renderer: NSViewRepresentable {
         let video: WebRTCVideo
+        let cursor: NSCursor?
 
         func makeCoordinator() -> WebRTCVideo { video }
 
-        func makeNSView(context: Context) -> RTCMTLNSVideoView {
-            let renderer = RTCMTLNSVideoView(frame: .zero)
+        func makeNSView(context: Context) -> CursorVideoView {
+            let renderer = CursorVideoView(frame: .zero)
             video.attach(renderer)
             return renderer
         }
 
-        func updateNSView(_ nsView: RTCMTLNSVideoView, context: Context) {}
+        func updateNSView(_ nsView: CursorVideoView, context: Context) {
+            guard nsView.cursor !== cursor else { return }
+            nsView.cursor = cursor
+            nsView.window?.invalidateCursorRects(for: nsView)
+        }
 
-        static func dismantleNSView(_ nsView: RTCMTLNSVideoView, coordinator: WebRTCVideo) {
+        static func dismantleNSView(_ nsView: CursorVideoView, coordinator: WebRTCVideo) {
             coordinator.detach(nsView)
         }
+    }
+}
+
+private final class CursorVideoView: RTCMTLNSVideoView {
+    var cursor: NSCursor?
+
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        if let cursor { addCursorRect(visibleRect, cursor: cursor) }
     }
 }

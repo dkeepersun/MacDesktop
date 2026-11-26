@@ -1,3 +1,4 @@
+import Foundation
 import CoreVideo
 import HostCore
 import RemoteCore
@@ -74,7 +75,15 @@ import Testing
     await host.close()
 }
 
-@MainActor private final class OfferPeer: SessionPeer {
+@MainActor private final class OfferPeer: HostSessionPeer {
+    var acceptsCursor = true
+    var shapes: [CursorShape] = []
+    func sendCursor(_ shape: CursorShape) -> Bool {
+        guard acceptsCursor else { return false }
+        shapes.append(shape)
+        return true
+    }
+
     let video = VideoSink()
     var channelLabels: [String] = []
     var steps: [String] = []
@@ -124,4 +133,34 @@ private final class VideoSink: SharedDisplayVideoSink {
     func stop() async {
         sink = nil
     }
+}
+
+@MainActor private final class FakeCursorSource: CursorSource {
+    var sample: ((CursorShape) -> Void)?
+    func start(_ sample: @escaping (CursorShape) -> Void) { self.sample = sample }
+    func stop() { sample = nil }
+}
+
+@Test @MainActor func hostSendsEachImageOncePerSession() async throws {
+    let peer = OfferPeer()
+    let source = FakeCursorSource()
+    let host = HostSessionEngine(capture: Capture(), cursorSource: source, makePeer: { _, _ in peer }, send: { _ in })
+    let bitmap = Data([1, 2, 3])
+    let arrow = CursorShape(hash: "arrow", hotSpotX: 4, hotSpotY: 9, image: bitmap)
+    let text = CursorShape(hash: "text", hotSpotX: 3, hotSpotY: 1, image: Data([8]))
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "one", iceServers: [])))
+    peer.acceptsCursor = false
+    source.sample?(arrow)
+    peer.acceptsCursor = true
+    for shape in [arrow, arrow, text, arrow] { source.sample?(shape) }
+    source.sample?(CursorShape(hash: "arrow", hotSpotX: 5, hotSpotY: 2, image: bitmap))
+    try await host.receive(SignalingMessage(.sessionEnded(sessionID: "one", reason: .controllerDisconnected)))
+    #expect(source.sample == nil)
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "two", iceServers: [])))
+    source.sample?(arrow)
+    #expect(peer.shapes.map(\.hash) == ["arrow", "text", "arrow", "arrow", "arrow"])
+    #expect(peer.shapes.map(\.hotSpotX) == [4, 3, 4, 5, 4])
+    #expect(peer.shapes.map(\.hotSpotY) == [9, 1, 9, 2, 9])
+    #expect(peer.shapes.map(\.image) == [bitmap, Data([8]), nil, nil, bitmap])
+    await host.close()
 }

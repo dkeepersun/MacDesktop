@@ -1,3 +1,4 @@
+import AppKit
 import ControllerCore
 import RemoteCore
 import Testing
@@ -179,7 +180,8 @@ import Testing
     #expect(try await !fixture.controller.requestSession(with: fixture.host))
 }
 
-@MainActor private final class AnswerPeer: SessionPeer {
+@MainActor private final class AnswerPeer: ControllerSessionPeer {
+    var onCursor: ((CursorShape) -> Void)?
     var steps: [String] = []
     let closure = AsyncStream.makeStream(of: Void.self)
     private(set) var closed = false
@@ -207,4 +209,27 @@ import Testing
     private enum UnexpectedCall: Error {
         case addSharedDisplayTrack, createDataChannel, makeOffer
     }
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func controllerAppliesCachedCursorOnlyOverVideo() async throws {
+    let fixture = try await ControllerFixture()
+    defer { fixture.connection.finish() }
+    try await fixture.startSession()
+    let send = try #require(fixture.peer.onCursor)
+    let bitmap = try #require(Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAEUlEQVR4nGNgYGD4zwAFYAYAEv8B/8j9TtUAAAAASUVORK5CYII="))
+    send(CursorShape(hash: "arrow", hotSpotX: 0, hotSpotY: 1, image: bitmap))
+    #expect(fixture.controller.videoCursor == nil)
+    fixture.controller.setPointerOverVideo(true)
+    let first = try #require(fixture.controller.videoCursor)
+    #expect(first.hotSpot == CGPoint(x: 0, y: 1))
+    fixture.controller.setPointerOverVideo(false)
+    send(CursorShape(hash: "arrow", hotSpotX: 1, hotSpotY: 0))
+    #expect(fixture.controller.videoCursor == nil)
+    fixture.controller.setPointerOverVideo(true)
+    let second = try #require(fixture.controller.videoCursor)
+    #expect(second.image === first.image)
+    #expect(second.hotSpot == CGPoint(x: 1, y: 0))
+    try await fixture.connection.deliver(SignalingMessage(.sessionEnded(sessionID: "session-1", reason: .controllerDisconnected)))
+    send(CursorShape(hash: "arrow", hotSpotX: 0, hotSpotY: 0, image: bitmap))
+    #expect(fixture.controller.videoCursor == nil)
 }
