@@ -1493,6 +1493,10 @@ private enum InputCancellation: CaseIterable {
         return report
     }
 
+    func readSelectedICEPath() async -> ICEConnectionPath? {
+        await readStatistics().selectedCandidatePair?.path
+    }
+
     func sendInput(_ message: InputMessage) -> Bool {
         inputAttempts.append(message)
         guard acceptInput, rejectedAction != message.action else { return false }
@@ -1801,7 +1805,7 @@ private func largeCursorImage() throws -> Data {
     func makeAnswer() async throws -> String { "local-answer" }
     func setRemoteDescription(_ sdp: String, type: SessionDescriptionType) async throws {}
     func addRemoteCandidate(_ candidate: ICECandidate) async throws {}
-    func readStatistics() async -> PeerStatistics { PeerStatistics() }
+    func readSelectedICEPath() async -> ICEConnectionPath? { nil }
     func close() {}
 }
 

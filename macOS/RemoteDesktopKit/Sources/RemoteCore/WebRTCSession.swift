@@ -127,6 +127,17 @@ private enum WebRTCError: Error {
         }
     }
 
+    func readSelectedICEPath() async -> ICEConnectionPath? {
+        guard !closed, !Task.isCancelled else { return nil }
+        // A report started before the remote candidate arrived can still be in flight.
+        // Let it finish and expire from WebRTC's 50 ms statistics cache.
+        _ = await readStatistics()
+        do { try await Task.sleep(for: .milliseconds(50)) }
+        catch { return nil }
+        guard !closed, !Task.isCancelled else { return nil }
+        return await readStatistics().selectedCandidatePair?.path
+    }
+
     private nonisolated static func statistics(from report: RTCStatisticsReport) -> PeerStatistics {
         let records = report.statistics
         let inbound = records.values.first {
