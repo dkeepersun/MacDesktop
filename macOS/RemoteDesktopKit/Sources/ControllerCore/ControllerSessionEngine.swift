@@ -11,6 +11,7 @@ public enum ControllerMouseEvent {
 
 private struct PendingMouseMove {
     let point: CGPoint
+    let isDrag: Bool
     // Keep the move between the reliable inputs that define its drag and modifier state.
     var precedingActions: Int
 }
@@ -29,10 +30,11 @@ private struct PendingMouseMove {
     private var session: SignalingSession?
     private var inputClosed = true
     private var pendingMove: PendingMouseMove?
+    private var pendingHover: PendingMouseMove?
     private var orderedInput: ArraySlice<InputMessage.Action> = []
     private var inputRetry: Task<Void, Never>?
     private var keyboardSendBlockedAt: ContinuousClock.Instant?
-    private var pressed: Set<MouseButton> = []
+    private var localButtons: Set<MouseButton> = []
     private var sentButtons: Set<MouseButton> = []
     private var nextInputID: UInt64 = 1
     private let keyboard: any KeyboardEventTap
@@ -115,18 +117,25 @@ private struct PendingMouseMove {
               picture.width.isFinite, picture.height.isFinite, picture.width > 0, picture.height > 0,
               picture.minX.isFinite, picture.minY.isFinite else { return }
         if !picture.contains(position) {
-            guard case .up(let button, _) = event, pressed.contains(button) else { return }
+            guard case .up(let button, _) = event, localButtons.contains(button) else { return }
         }
         let point = CGPoint(x: min(1, max(0, (position.x - picture.minX) / picture.width)),
                             y: min(1, max(0, (position.y - picture.minY) / picture.height)))
         switch event {
         case .move:
-            pendingMove = PendingMouseMove(point: point, precedingActions: orderedInput.count)
+            let move = PendingMouseMove(point: point, isDrag: !localButtons.isEmpty, precedingActions: orderedInput.count)
+            if pendingMove?.isDrag == true, !move.isDrag {
+                // Keep the drag before its release and coalesce any later hover for the next frame.
+                pendingHover = move
+            } else {
+                pendingMove = move
+                pendingHover = nil
+            }
         case .down(let button, let count):
-            guard count > 0, pressed.insert(button).inserted else { return }
+            guard count > 0, localButtons.insert(button).inserted else { return }
             enqueueOrderedInput(.down(button, count, point))
         case .up(let button, let count):
-            guard pressed.remove(button) != nil else { return }
+            guard localButtons.remove(button) != nil else { return }
             enqueueOrderedInput(.up(button, max(1, count), point))
         }
     }
@@ -134,7 +143,8 @@ private struct PendingMouseMove {
     public func releaseInput() {
         guard !inputClosed else { return }
         pendingMove = nil
-        pressed.removeAll()
+        pendingHover = nil
+        localButtons.removeAll()
         // Match local key-ups with their captured key-downs after capture is toggled off.
         capturedKeys = capturedKeys.mapValues { _ in .suppressUntilKeyUp }
         discardPendingKeys()
@@ -158,21 +168,20 @@ private struct PendingMouseMove {
                 return skippedModifiers.isEmpty && heldButtons.insert(button).inserted
             case let .up(button, _, _):
                 return heldButtons.remove(button) != nil
-            case .move:
+            case .move, .echo:
                 return false
             case .releaseAll:
                 skippedModifiers.removeAll()
                 heldButtons.removeAll()
-                return true
-            case .echo:
                 return true
             }
         })
     }
 
     private func enqueueOrderedInput(_ action: InputMessage.Action) {
-        if !action.changesPointerContext, pendingMove?.precedingActions == orderedInput.count {
-            pendingMove?.precedingActions += 1
+        if !action.changesPointerContext {
+            if pendingMove?.precedingActions == orderedInput.count { pendingMove?.precedingActions += 1 }
+            if pendingHover?.precedingActions == orderedInput.count { pendingHover?.precedingActions += 1 }
         }
         orderedInput.append(action)
         flushOrderedInput()
@@ -209,9 +218,10 @@ private struct PendingMouseMove {
             }
             orderedInput.removeFirst()
             pendingMove?.precedingActions -= 1
+            pendingHover?.precedingActions -= 1
         }
         if orderedInput.isEmpty { orderedInput = [] }
-        if orderedInput.contains(where: \.isKeyTransition) {
+        if orderedInput.contains(where: \.isKeyboardAction) {
             if keyboardSendBlockedAt == nil { keyboardSendBlockedAt = ContinuousClock.now }
         } else {
             keyboardSendBlockedAt = nil
@@ -220,17 +230,26 @@ private struct PendingMouseMove {
 
     public func displayFrame() {
         flushOrderedInput()
-        guard let pendingMove, pendingMove.precedingActions == 0 else { return }
+        guard let pendingMove else { return }
+        guard pendingMove.precedingActions == 0 else {
+            // Backpressure ahead of the drag leaves only the most recent position pending.
+            if let pendingHover {
+                self.pendingMove = pendingHover
+                self.pendingHover = nil
+            }
+            return
+        }
         let sent = session?.peer.hasInputBufferCapacity == true && sendInput(.move(pendingMove.point))
         // A blocked move must yield to button and key transitions waiting behind it.
         guard sent || !orderedInput.isEmpty else { return }
-        self.pendingMove = nil
+        self.pendingMove = pendingHover
+        pendingHover = nil
         flushOrderedInput()
     }
 
     private func sendInput(_ action: InputMessage.Action) -> Bool {
         guard let peer = session?.peer else { return false }
-        guard !action.isKeyTransition || peer.hasInputBufferCapacity else { return false }
+        guard !action.isKeyboardAction || peer.hasInputBufferCapacity else { return false }
         guard peer.sendInput(InputMessage(nextInputID, action)) else { return false }
         nextInputID += 1
         return true
@@ -245,8 +264,9 @@ private struct PendingMouseMove {
         inputRetry = nil
         keyboardSendBlockedAt = nil
         pendingMove = nil
+        pendingHover = nil
         orderedInput = []
-        pressed.removeAll()
+        localButtons.removeAll()
         sentButtons.removeAll()
     }
 
@@ -372,7 +392,7 @@ private extension InputMessage.Action {
         }
     }
 
-    var isKeyTransition: Bool {
+    var isKeyboardAction: Bool {
         switch self {
         case .keyDown, .keyUp: true
         default: false

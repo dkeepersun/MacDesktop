@@ -12,8 +12,10 @@ public enum KeyboardCode {
     public static func code(for virtualKey: CGKeyCode, isoKeyboard: Bool = false) -> String? {
         // Apple system-action keycodes share physical positions with the standard F-keys.
         switch virtualKey {
-        case 0xA0: "F3"       // Mission Control
+        case 0xA0: "F3" // Mission Control
         case 0x81, 0x83: "F4" // Spotlight or Launchpad, depending on the keyboard
+        case 0xB0: "F5" // Dictation
+        case 0xB2: "F6" // Do Not Disturb
         default: codes[adjusted(virtualKey, isoKeyboard: isoKeyboard)]
         }
     }

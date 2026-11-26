@@ -31,6 +31,7 @@ import Testing
 
 @Test(arguments: [
     (0xA0, 0x63, "F3"), (0x81, 0x76, "F4"), (0x83, 0x76, "F4"),
+    (0xB0, 0x60, "F5"), (0xB2, 0x61, "F6"),
 ] as [(CGKeyCode, CGKeyCode, String)], [true, false])
 @MainActor func appleTopRowVirtualKeysUseTheSamePhysicalCodeInBothModes(
     key: (systemKey: CGKeyCode, functionKey: CGKeyCode, code: String), isDown: Bool

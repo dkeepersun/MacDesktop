@@ -426,6 +426,35 @@ import Testing
 }
 
 @Test(.timeLimit(.minutes(1)), arguments: [false, true])
+@MainActor func shortDragTakesPrecedenceOverHoverUnlessBackpressured(backpressured: Bool) async throws {
+    let fixture = try await ControllerFixture()
+    defer { fixture.connection.finish() }
+    try await fixture.startSession()
+    let controller = fixture.controller
+    let picture = CGRect(x: 0, y: 0, width: 1, height: 1)
+    let start = CGPoint(x: 0.25, y: 0.25)
+    let end = CGPoint(x: 0.5, y: 0.5)
+    let hover = CGPoint(x: 0.75, y: 0.75)
+
+    controller.displayFrame()
+    fixture.peer.acceptInput = !backpressured
+    controller.mouse(.down(.left, 1), at: start, in: picture)
+    controller.mouse(.move, at: end, in: picture)
+    controller.mouse(.up(.left, 1), at: end, in: picture)
+    controller.mouse(.move, at: hover, in: picture)
+    controller.displayFrame()
+
+    let down: InputMessage.Action = .down(.left, 1, start)
+    let up: InputMessage.Action = .up(.left, 1, end)
+    let moves: [InputMessage.Action] = backpressured ? [] : [.move(end)]
+    #expect(fixture.peer.inputSent.map(\.action) == (backpressured ? [] : [down] + moves + [up]))
+    fixture.peer.acceptInput = true
+    controller.displayFrame()
+    let expected = [down] + moves + [up, .move(hover)]
+    #expect(fixture.peer.inputSent == expected.enumerated().map { InputMessage(UInt64($0.offset + 1), $0.element) })
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: [false, true])
 @MainActor func focusLossPreservesQueuedMouseTransitions(capturesKeyboard: Bool) async throws {
     let keyboard = FakeKeyboardTap()
     let fixture = try await ControllerFixture(keyboard: keyboard)
