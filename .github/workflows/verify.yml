@@ -26,7 +26,13 @@ jobs:
       GO_VERSION: '1.27.4'
       XCODE_VERSION: '27.2'
       GOTOOLCHAIN: local
+      # The runner's workspace persists between jobs. Go makes its module cache read-only
+      # by default, which stops actions/checkout from cleaning the workspace.
+      GOFLAGS: -modcacherw
     steps:
+      - name: Unlock the previous run's Go module cache
+        run: if [[ -d .cache/go-mod ]]; then chmod -R u+w .cache/go-mod; fi
+
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
