@@ -17,16 +17,25 @@ public protocol SharedDisplayVideoSink: AnyObject, Sendable {
 
 @MainActor public protocol SessionPeer: AnyObject {
     var localCandidates: AsyncStream<ICECandidate> { get }
-    func addSharedDisplayTrack() throws -> any SharedDisplayVideoSink
-    func createDataChannel(label: String) throws
-    func makeOffer() async throws -> String
     func setRemoteDescription(_ sdp: String, type: SessionDescriptionType) async throws
     func makeAnswer() async throws -> String
     func addRemoteCandidate(_ candidate: ICECandidate) async throws
     func close()
 }
 
-public typealias MakeSessionPeer = @MainActor ([ICEServer], VideoCodec) throws -> any SessionPeer
+@MainActor public protocol HostSessionPeer: SessionPeer {
+    func addSharedDisplayTrack() throws -> any SharedDisplayVideoSink
+    func createDataChannel(label: String) throws
+    func makeOffer() async throws -> String
+    func sendCursor(_ shape: CursorShape) async -> Bool
+}
+
+@MainActor public protocol ControllerSessionPeer: SessionPeer {
+    var onCursor: ((CursorShape) -> Void)? { get set }
+}
+
+public typealias MakeHostPeer = @MainActor ([ICEServer], VideoCodec) throws -> any HostSessionPeer
+public typealias MakeControllerPeer = @MainActor ([ICEServer], VideoCodec) throws -> any ControllerSessionPeer
 public typealias SendSignalingMessage = @MainActor (SignalingMessage) async throws -> Void
 
 @MainActor package final class SignalingSession {
