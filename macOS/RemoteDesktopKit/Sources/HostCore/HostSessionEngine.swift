@@ -52,7 +52,7 @@ public enum DisplayCaptureError: Error {
     private var inputOpen = false
     private var queuedInput: ArraySlice<InputMessage> = []
     private var lastInputID: UInt64?
-    private var pendingEchoes: ArraySlice<UInt64> = []
+    private var pendingEchoes: ArraySlice<InputMessage> = []
     private var echoRetry: Task<Void, Never>?
     private var cleanupTask: Task<Void, Never>?
     private var captureCleanup: [ObjectIdentifier: Task<Void, Never>] = [:]
@@ -463,7 +463,7 @@ public enum DisplayCaptureError: Error {
             guard let self else { return }
             while inputOpen, let message = queuedInput.popFirst() {
                 if await apply(message, capture: capture), inputOpen {
-                    echo(message.eventID, on: session.peer)
+                    echo(message, on: session.peer)
                 }
             }
             queuedInput = []
@@ -483,16 +483,17 @@ public enum DisplayCaptureError: Error {
         drainInput(on: session)
     }
 
-    private func echo(_ eventID: UInt64, on peer: any SessionPeer) {
-        if pendingEchoes.isEmpty, peer.sendInput(InputMessage(eventID, .echo)) { return }
+    private func echo(_ input: InputMessage, on peer: any SessionPeer) {
+        let acknowledgement = InputMessage(input.eventID, .echo, echoTiming: input.echoTiming)
+        if pendingEchoes.isEmpty, peer.sendInput(acknowledgement) { return }
         guard inputOpen else { return }
-        pendingEchoes.append(eventID)
+        pendingEchoes.append(acknowledgement)
         guard echoRetry == nil else { return }
         echoRetry = Task { [weak self] in
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .milliseconds(50)) } catch { return }
                 guard let self else { return }
-                while let first = pendingEchoes.first, peer.sendInput(InputMessage(first, .echo)), inputOpen {
+                while let first = pendingEchoes.first, peer.sendInput(first), inputOpen {
                     pendingEchoes.removeFirst()
                 }
                 if pendingEchoes.isEmpty {

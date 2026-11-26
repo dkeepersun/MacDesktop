@@ -75,10 +75,7 @@ struct ControllerApp: App {
                     Toggle(isOn: $showsStatistics) { Label("统计", systemImage: "chart.bar") }
                         .toggleStyle(.button)
                         .disabled(!controller.state.active)
-                        .help("""
-                        输入回显 RTT 显示最近 \(InputEchoRTT.windowSeconds) 秒的平均和最大值，\
-                        回显按最近 \(InputEchoRTT.pendingEventLimit.formatted()) 次成功发送匹配
-                        """)
+                        .help("输入回显 RTT 统计最近 \(InputEchoRTT.windowSeconds) 秒内收到的回显，显示平均值和最大值")
                     Button("断开会话") { Task { await controller.disconnect() } }
                         .disabled(!controller.state.active)
                 }

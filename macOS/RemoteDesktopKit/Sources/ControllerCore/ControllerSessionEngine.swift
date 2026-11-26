@@ -247,8 +247,8 @@ public enum ControllerMouseEvent {
     private func sendInput(_ action: InputMessage.Action) -> Bool {
         guard let peer = session?.peer else { return false }
         let id = nextInputID
-        inputEchoes.beginSend(id, at: now())
-        let sent = peer.sendInput(InputMessage(id, action))
+        let timing = inputEchoes.beginSend(id, at: now())
+        let sent = peer.sendInput(InputMessage(id, action, echoTiming: timing))
         inputEchoes.finishSend(accepted: sent)
         guard sent else { return false }
         nextInputID += 1
@@ -373,7 +373,9 @@ public enum ControllerMouseEvent {
                     case .closed:
                         clearInput()
                     case .message(let message) where inputChannelState == .open && message.action == .echo:
-                        inputEchoes.receive(message.eventID, at: now())
+                        if let timing = message.echoTiming {
+                            inputEchoes.receive(message.eventID, timing: timing, at: now())
+                        }
                     default:
                         break
                     }

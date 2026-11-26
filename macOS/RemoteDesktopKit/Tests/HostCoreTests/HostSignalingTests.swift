@@ -883,11 +883,16 @@ private enum ReleaseTrigger: CaseIterable {
     let host = HostSessionEngine(capture: Capture(), access: grantedHostPermissions(), inject: { _ in true }, makePeer: { _, _ in peer }, send: { _ in })
     try await host.receive(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
     let deliver = try #require(peer.onInput)
+    let firstTiming = InputMessage.EchoTiming(sentAtNanoseconds: 0, authenticationCode: Data(repeating: 1, count: 32))
+    let secondTiming = InputMessage.EchoTiming(sentAtNanoseconds: 16_000_000, authenticationCode: Data(repeating: 2, count: 32))
     deliver(.message(InputMessage(1, .down(.left, 1, .zero))))
-    deliver(.message(InputMessage(2, .move(CGPoint(x: 0.5, y: 0.5)))))
-    deliver(.message(InputMessage(3, .up(.left, 1, .zero))))
+    deliver(.message(InputMessage(2, .move(CGPoint(x: 0.5, y: 0.5)), echoTiming: firstTiming)))
+    deliver(.message(InputMessage(3, .up(.left, 1, .zero), echoTiming: secondTiming)))
 
-    #expect(await echoIDs(through: 3, from: peer.echoes.stream) == [1, 2, 3])
+    var echoes = peer.echoes.stream.makeAsyncIterator()
+    #expect(await echoes.next() == InputMessage(1, .echo))
+    #expect(await echoes.next() == InputMessage(2, .echo, echoTiming: firstTiming))
+    #expect(await echoes.next() == InputMessage(3, .echo, echoTiming: secondTiming))
     await host.close()
 }
 

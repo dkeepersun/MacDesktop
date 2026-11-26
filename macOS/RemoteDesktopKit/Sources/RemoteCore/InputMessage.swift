@@ -58,16 +58,33 @@ public struct InputMessage: Codable, Equatable, Sendable {
         case echo
     }
 
+    // The host echoes the controller's timing data unchanged.
+    package struct EchoTiming: Codable, Equatable, Sendable {
+        package let sentAtNanoseconds: UInt64
+        package let authenticationCode: Data
+
+        package init(sentAtNanoseconds: UInt64, authenticationCode: Data) {
+            self.sentAtNanoseconds = sentAtNanoseconds
+            self.authenticationCode = authenticationCode
+        }
+    }
+
     public let eventID: UInt64
     public let action: Action
+    package let echoTiming: EchoTiming?
 
     public init(_ eventID: UInt64, _ action: Action) {
+        self.init(eventID, action, echoTiming: nil)
+    }
+
+    package init(_ eventID: UInt64, _ action: Action, echoTiming: EchoTiming?) {
         self.eventID = eventID
         self.action = action
+        self.echoTiming = echoTiming
     }
 
     private enum Field: String, CodingKey {
-        case eventID, type, button, clickCount, x, y, code, `repeat`, macOSKey
+        case eventID, echoTiming, type, button, clickCount, x, y, code, `repeat`, macOSKey
         case deltaX, deltaY, scrollPhase, momentumPhase
     }
     private enum Kind: String, Codable { case mouseDown, mouseMove, mouseUp, scroll, keyDown, keyUp, inputEcho, releaseAll }
@@ -76,6 +93,7 @@ public struct InputMessage: Codable, Equatable, Sendable {
         let fields = try decoder.container(keyedBy: Field.self)
         let kind = try fields.decode(Kind.self, forKey: .type)
         eventID = try fields.decode(UInt64.self, forKey: .eventID)
+        echoTiming = try fields.decodeIfPresent(EchoTiming.self, forKey: .echoTiming)
         func coordinate(_ key: Field) throws -> CGFloat {
             let value = try fields.decode(CGFloat.self, forKey: key)
             guard (0...1).contains(value) else {
@@ -131,6 +149,7 @@ public struct InputMessage: Codable, Equatable, Sendable {
     public func encode(to encoder: any Encoder) throws {
         var fields = encoder.container(keyedBy: Field.self)
         try fields.encode(eventID, forKey: .eventID)
+        try fields.encodeIfPresent(echoTiming, forKey: .echoTiming)
         func position(_ point: CGPoint) throws {
             try fields.encode(point.x, forKey: .x)
             try fields.encode(point.y, forKey: .y)

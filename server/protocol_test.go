@@ -54,24 +54,29 @@ func TestInputFixturesRoundTrip(t *testing.T) {
 		Kind  string `json:"kind"`
 		Value uint16 `json:"value"`
 	}
+	type echoTiming struct {
+		SentAtNanoseconds  uint64 `json:"sentAtNanoseconds"`
+		AuthenticationCode []byte `json:"authenticationCode"`
+	}
 	type input struct {
-		Type          string    `json:"type"`
-		ID            uint64    `json:"eventID"`
-		X             *float64  `json:"x,omitempty"`
-		Y             *float64  `json:"y,omitempty"`
-		Button        string    `json:"button,omitempty"`
-		Clicks        int       `json:"clickCount,omitempty"`
-		Code          string    `json:"code,omitempty"`
-		Repeat        *bool     `json:"repeat,omitempty"`
-		MacOSKey      *macOSKey `json:"macOSKey,omitempty"`
-		DeltaX        *float64  `json:"deltaX,omitempty"`
-		DeltaY        *float64  `json:"deltaY,omitempty"`
-		ScrollPhase   *uint32   `json:"scrollPhase,omitempty"`
-		MomentumPhase *uint32   `json:"momentumPhase,omitempty"`
+		Type          string      `json:"type"`
+		ID            uint64      `json:"eventID"`
+		X             *float64    `json:"x,omitempty"`
+		Y             *float64    `json:"y,omitempty"`
+		Button        string      `json:"button,omitempty"`
+		Clicks        int         `json:"clickCount,omitempty"`
+		Code          string      `json:"code,omitempty"`
+		Repeat        *bool       `json:"repeat,omitempty"`
+		MacOSKey      *macOSKey   `json:"macOSKey,omitempty"`
+		DeltaX        *float64    `json:"deltaX,omitempty"`
+		DeltaY        *float64    `json:"deltaY,omitempty"`
+		ScrollPhase   *uint32     `json:"scrollPhase,omitempty"`
+		MomentumPhase *uint32     `json:"momentumPhase,omitempty"`
+		EchoTiming    *echoTiming `json:"echoTiming,omitempty"`
 	}
 	fixtures := []string{
 		"mouseMove", "mouseDown", "mouseUp", "keyDown", "keyDown-repeat", "keyDown-macOSAuxiliary",
-		"keyUp", "keyUp-macOSVirtual", "releaseAll", "inputEcho",
+		"keyUp", "keyUp-macOSVirtual", "releaseAll", "mouseMove-timed", "inputEcho", "inputEcho-timed",
 		"scroll-trackpad", "scroll-momentum", "scroll-wheel",
 	}
 	for _, fixture := range fixtures {
