@@ -89,6 +89,8 @@ ScreenCaptureKit、`CGEvent`、`CGEventTap` 和 WebRTC 都包在适配器接口�
 2. 由主机发起 WebRTC 协商，两端通过 Go 服务交换 SDP 和 ICE 候选。ICE 服务器列表由 Go 服务在会话开始时下发。ICE 尝试建立直连，直连不可用时通过 TURN 中继连接。
 3. 连接中断时重新协商或结束会话，重连前重新检查授权。控制端和主机显示「连接中、直连、中继、已断开」状态，方便定位网络问题。
 
+在 WebSocket 信令的 UTF-8 JSON 消息中，每个对象内的成员名必须唯一。规则覆盖嵌套对象、数组中的对象和未知成员。成员名在解码 JSON 转义后按 Unicode 码点精确比较，区分大小写。无论重复成员的顺序和值如何，Go 服务、主机和控制端都拒绝整条消息。Go 服务沿用无效信令的 WebSocket 1008 关闭，主机和控制端沿用解码失败的断线处理。
+
 阶段 1 的 Go 服务跑在 Mac mini 本机，控制端和管理台在局域网内用 http 访问，ICE 服务器列表为空。首版上线时把 Go 服务、HTTPS 入口和 coturn 部署到机主现有的公网机器上，App 只内置一个域名入口，其余配置由 Go 服务下发（见 ADR 0003）。Mac mini 主动发起网络连接，家里的路由器无需开放屏幕共享端口。对 TURN 配置短期凭证、配额和流量监控。中继承载实际画面流量，带宽和出站流量是部署时要单独核算的部分。
 
 Go 服务启动时从 `TURN_URLS` 读取逗号分隔的 URI，例如 `turn:relay.example.test:3478?transport=udp,turn:relay.example.test:3478?transport=tcp,turns:relay.example.test:5349?transport=tcp`。`TURN_SHARED_SECRET` 使用 coturn 的 `static-auth-secret`，coturn 须开启 `use-auth-secret`。两个环境变量均为空时，Go 服务下发空的 ICE 服务器列表。只配置其中一个时，Go 服务会报告配置错误并退出。

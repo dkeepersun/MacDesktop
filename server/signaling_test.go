@@ -11,6 +11,8 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"reflect"
 	"regexp"
 	"slices"
@@ -179,6 +181,16 @@ func TestSignalingSession(t *testing.T) {
 	send(t, controller, answer)
 	answer.Authorization = nil
 	expect(t, host, answer)
+
+	extendedAnswer, err := os.ReadFile("../protocol/signaling/with-extensions/answer.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	send(t, controller, json.RawMessage(withSessionID(t, extendedAnswer, id)))
+	expect(t, host, sessionDescription{
+		envelope: envelope{Type: typeAnswer}, SessionID: id,
+		SDP: "v=0\r\na=x-extension:{\"candidate\":\"ice\"}\\path\r\n",
+	})
 
 	index := 0
 	mid := "video"
@@ -393,41 +405,80 @@ func TestSignalingRejectsMissingOrNullNegotiationFields(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			server := httptest.NewServer(newSignalingHandler(""))
-			t.Cleanup(server.Close)
-			host := dialPeer(t, server)
-			controller := dialPeer(t, server)
-			registerPeer(t, controller, typeRegisterController, "controller-1", "MacBook")
-			receive[deviceList](t, controller)
-			registerPeer(t, host, typeRegisterHost, "host-1", "Mac mini")
-			receive[deviceList](t, controller)
-			id := startSession(t, host, controller)
-
-			sender, other := host, controller
-			disconnected := reasonHostDisconnected
-			if tc.kind == typeAnswer {
-				sender, other = controller, host
-				disconnected = reasonControllerDisconnected
-			}
-			message := json.RawMessage(fmt.Sprintf(`{"type":%q,"sessionId":%q%s}`, tc.kind, id, tc.fields))
-			send(t, sender, message)
-
-			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-			defer cancel()
-			closeResult := make(chan error, 1)
-			go func() {
-				_, _, err := sender.Read(ctx)
-				closeResult <- err
-			}()
-			// Complete the close handshake while checking the next message for an unexpected relay.
-			expect(t, other, sessionEnded{
-				envelope: envelope{Type: typeSessionEnded}, SessionID: id, Reason: disconnected,
-			})
-			if err := <-closeResult; websocket.CloseStatus(err) != websocket.StatusPolicyViolation {
-				t.Fatalf("sender close status = %v with error %v, want policy violation", websocket.CloseStatus(err), err)
-			}
+			message := fmt.Appendf(nil, `{"type":%q,"sessionId":"session-1"%s}`, tc.kind, tc.fields)
+			assertInvalidNegotiationMessage(t, tc.kind, message)
 		})
 	}
+}
+
+func TestSignalingRejectsDuplicateKeys(t *testing.T) {
+	fixtures, err := filepath.Glob("../protocol/signaling/duplicate-keys/*.json")
+	if err != nil || len(fixtures) == 0 {
+		t.Fatalf("duplicate-key fixtures: %v (%d files)", err, len(fixtures))
+	}
+	for _, fixture := range fixtures {
+		t.Run(filepath.Base(fixture), func(t *testing.T) {
+			message, err := os.ReadFile(fixture)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var header envelope
+			if err := json.Unmarshal(message, &header); err != nil {
+				t.Fatal(err)
+			}
+			assertInvalidNegotiationMessage(t, header.Type, message)
+		})
+	}
+}
+
+func assertInvalidNegotiationMessage(t *testing.T, kind messageType, message []byte) {
+	t.Helper()
+	server := httptest.NewServer(newSignalingHandler(""))
+	t.Cleanup(server.Close)
+	host, controller := dialPeer(t, server), dialPeer(t, server)
+	registerPeer(t, controller, typeRegisterController, "controller-1", "MacBook")
+	receive[deviceList](t, controller)
+	registerPeer(t, host, typeRegisterHost, "host-1", "Mac mini")
+	receive[deviceList](t, controller)
+	id := startSession(t, host, controller)
+
+	offer := sessionDescription{envelope: envelope{Type: typeOffer}, SessionID: id, SDP: "v=0\r\n"}
+	send(t, host, offer)
+	expect(t, controller, offer)
+
+	sender, other := host, controller
+	disconnected := reasonHostDisconnected
+	if kind == typeAnswer {
+		sender, other = controller, host
+		disconnected = reasonControllerDisconnected
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if err := sender.Write(ctx, websocket.MessageText, withSessionID(t, message, id)); err != nil {
+		t.Fatal(err)
+	}
+	closeResult := make(chan error, 1)
+	go func() {
+		_, _, err := sender.Read(ctx)
+		closeResult <- err
+	}()
+	// Complete the close handshake while checking the next message for an unexpected relay.
+	expect(t, other, sessionEnded{
+		envelope: envelope{Type: typeSessionEnded}, SessionID: id, Reason: disconnected,
+	})
+	if err := <-closeResult; websocket.CloseStatus(err) != websocket.StatusPolicyViolation {
+		t.Fatalf("sender close status = %v with error %v, want policy violation", websocket.CloseStatus(err), err)
+	}
+}
+
+func withSessionID(t *testing.T, message []byte, id string) []byte {
+	t.Helper()
+	placeholder := []byte(`"session-1"`)
+	if bytes.Count(message, placeholder) != 1 {
+		t.Fatal("expected exactly one session ID placeholder")
+	}
+	// Preserve the rest of the raw JSON, including duplicate keys.
+	return bytes.Replace(message, placeholder, []byte(strconv.Quote(id)), 1)
 }
 
 func TestSignalingRejectsDisallowedSessionEndReasons(t *testing.T) {

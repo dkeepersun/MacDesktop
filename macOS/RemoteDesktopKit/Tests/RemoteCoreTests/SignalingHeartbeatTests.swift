@@ -4,7 +4,7 @@ import RemoteCore
 import Testing
 
 private enum SignalingSocketScenario: CaseIterable {
-    case stalled, replaced, accessDenied, goingAway, cancelled
+    case stalled, replaced, accessDenied, goingAway, cancelled, duplicateKeys
 }
 
 @Test(.timeLimit(.minutes(1)), arguments: SignalingSocketScenario.allCases)
@@ -32,14 +32,18 @@ private enum SignalingSocketScenario: CaseIterable {
     defer { listener.cancel() }
     var ready = ports.stream.makeAsyncIterator()
     let port = try #require(await ready.next())
-    let serverCloses = scenario == .replaced || scenario == .accessDenied
+    let checksHeartbeat = scenario == .stalled || scenario == .goingAway || scenario == .cancelled
     let socket = try #require(SignalingSocket(serverAddress: "127.0.0.1:\(port)",
-                                              heartbeatInterval: serverCloses ? .seconds(15) : .milliseconds(200),
+                                              heartbeatInterval: checksHeartbeat ? .milliseconds(200) : .seconds(15),
                                               pongTimeout: .milliseconds(200)))
+    var receivedMessages: [SignalingMessage] = []
     let run = Task {
         try await socket.run(registering: {
             try await socket.send(SignalingMessage(.registerHost(name: "mini", installationID: "h")))
-        }, receiving: { _ in })
+        }, receiving: { message in
+            receivedMessages.append(message)
+            try #require(receivedMessages.count == 1, "Unexpected second signaling message")
+        })
     }
     defer { run.cancel() }
     var accepted = connections.stream.makeAsyncIterator()
@@ -85,6 +89,18 @@ private enum SignalingSocketScenario: CaseIterable {
         #expect(close?.closeCode == .protocolCode(.goingAway))
         await closing.value
         _ = await run.result
+    case .duplicateKeys:
+        let directory = fixtureRoot.appending(path: "signaling", directoryHint: .isDirectory)
+        for name in ["with-extensions/answer.json", "duplicate-keys/answer-null-last.json"] {
+            let data = try Data(contentsOf: directory.appending(path: name))
+            let text = NWProtocolWebSocket.Metadata(opcode: .text)
+            let context = NWConnection.ContentContext(identifier: "server-message", metadata: [text])
+            server.send(content: data, contentContext: context, isComplete: true, completion: .idempotent)
+        }
+        await #expect(throws: DecodingError.self) { try await run.value }
+        #expect(receivedMessages == [
+            SignalingMessage(.answer(sessionID: "session-1", sdp: "v=0\r\na=x-extension:{\"candidate\":\"ice\"}\\path\r\n")),
+        ])
     }
 }
 

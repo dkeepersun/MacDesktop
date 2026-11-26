@@ -96,7 +96,7 @@ public final class SignalingSocket: SignalingConnection, Sendable {
             try await register()
             while true {
                 if let data = try await receiveFrame() {
-                    try await receive(JSONDecoder().decode(SignalingMessage.self, from: data))
+                    try await receive(SignalingMessage.decodeJSON(data))
                 }
             }
         } onCancel: {

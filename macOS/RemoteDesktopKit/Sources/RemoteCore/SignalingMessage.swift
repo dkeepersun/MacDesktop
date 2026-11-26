@@ -1,3 +1,5 @@
+import Foundation
+
 public enum DisconnectReason: String, Codable, Sendable {
     case peerEnded
     case hostDisconnected
@@ -107,6 +109,62 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
     public init(_ payload: Payload, authorization: String? = nil) {
         self.payload = payload
         self.authorization = authorization
+    }
+
+    package static func decodeJSON(_ data: Data) throws -> Self {
+        // Foundation also accepts UTF-16 and UTF-32. The wire format uses UTF-8,
+        // where a zero byte cannot occur in JSON text.
+        guard !data.contains(0) else {
+            throw DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: "Expected UTF-8 signaling JSON"))
+        }
+
+        let decoder = JSONDecoder()
+        let message = try decoder.decode(Self.self, from: data)
+        try rejectDuplicateJSONKeys(in: data, using: decoder)
+        return message
+    }
+
+    private static func rejectDuplicateJSONKeys(in data: Data, using decoder: JSONDecoder) throws {
+        // The decoder has checked the syntax. Look at the original bytes because
+        // its keyed containers have already collapsed duplicate keys.
+        let bytes = Array(data)
+        let quote = UInt8(ascii: "\"")
+        let backslash = UInt8(ascii: "\\")
+        let whitespace: Set<UInt8> = [0x20, 0x09, 0x0A, 0x0D]
+        var objectKeys: [Set<Data>] = []
+        var index = 0
+
+        while index < bytes.count {
+            let byte = bytes[index]
+            index += 1
+            switch byte {
+            case UInt8(ascii: "{"):
+                objectKeys.append([])
+            case UInt8(ascii: "}"):
+                objectKeys.removeLast()
+            case quote:
+                let start = index - 1
+                while index < bytes.count {
+                    let byte = bytes[index]
+                    index += 1
+                    if byte == quote { break }
+                    if byte == backslash { index += 1 }
+                }
+                var next = index
+                while next < bytes.count, whitespace.contains(bytes[next]) {
+                    next += 1
+                }
+                if next < bytes.count, bytes[next] == UInt8(ascii: ":") {
+                    let key = try decoder.decode(String.self, from: Data(bytes[start..<index]))
+                    // Compare decoded UTF-8 bytes to avoid Swift String's canonical equivalence.
+                    if !objectKeys[objectKeys.count - 1].insert(Data(key.utf8)).inserted {
+                        throw DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: "Duplicate JSON object key"))
+                    }
+                }
+            default:
+                break
+            }
+        }
     }
 
     private enum CodingKeys: String, CodingKey {

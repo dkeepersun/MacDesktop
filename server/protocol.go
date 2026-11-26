@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 )
@@ -149,6 +150,11 @@ func decodeMessage(data []byte) (any, error) {
 	if err := json.Unmarshal(data, &header); err != nil {
 		return nil, err
 	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	if err := rejectDuplicateJSONKeys(decoder); err != nil {
+		return nil, err
+	}
 
 	var message any
 	switch header.Type {
@@ -208,4 +214,41 @@ func unmarshalRequiredField(data []byte, name string, destination any) error {
 		return fmt.Errorf("missing or null %s", name)
 	}
 	return json.Unmarshal(*field, destination)
+}
+
+// The header decode has already validated the JSON syntax and nesting depth.
+// Read the original tokens because unmarshaling into a map discards duplicates.
+func rejectDuplicateJSONKeys(decoder *json.Decoder) error {
+	token, err := decoder.Token()
+	if err != nil {
+		return err
+	}
+	switch token {
+	case json.Delim('{'):
+		keys := make(map[string]struct{})
+		for decoder.More() {
+			key, err := decoder.Token()
+			if err != nil {
+				return err
+			}
+			name := key.(string)
+			if _, exists := keys[name]; exists {
+				return fmt.Errorf("duplicate JSON object key %q", name)
+			}
+			keys[name] = struct{}{}
+			if err := rejectDuplicateJSONKeys(decoder); err != nil {
+				return err
+			}
+		}
+	case json.Delim('['):
+		for decoder.More() {
+			if err := rejectDuplicateJSONKeys(decoder); err != nil {
+				return err
+			}
+		}
+	default:
+		return nil
+	}
+	_, err = decoder.Token()
+	return err
 }
