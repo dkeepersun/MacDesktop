@@ -2,11 +2,15 @@ import Foundation
 import RemoteCore
 import Testing
 
-@Test func sharedSignalingFixturesRoundTrip() throws {
+private var fixtureRoot: URL {
     let repository = (0..<5).reduce(URL(fileURLWithPath: #filePath)) { path, _ in
         path.deletingLastPathComponent()
     }
-    let directory = repository.appending(path: "protocol/signaling", directoryHint: .isDirectory)
+    return repository.appending(path: "protocol")
+}
+
+@Test func sharedSignalingFixturesRoundTrip() throws {
+    let directory = fixtureRoot.appending(path: "signaling", directoryHint: .isDirectory)
     let fixtures = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
         .filter { $0.pathExtension == "json" }
 
@@ -24,4 +28,24 @@ import Testing
 private func canonicalJSON(_ data: Data) throws -> Data {
     let value = try JSONSerialization.jsonObject(with: data)
     return try JSONSerialization.data(withJSONObject: value, options: .sortedKeys)
+}
+
+@Test(arguments: ["mouseMove", "mouseDown", "mouseUp", "releaseAll", "inputEcho"])
+func sharedInputFixtureRoundTrips(kind: String) throws {
+    let file = fixtureRoot.appending(path: "input/\(kind).json")
+    let data = try Data(contentsOf: file)
+    let message = try JSONDecoder().decode(InputMessage.self, from: data)
+    #expect(try canonicalJSON(JSONEncoder().encode(message)) == canonicalJSON(data))
+}
+
+@Test(arguments: [
+    #"{"type":"mouseMove","eventID":1,"x":0,"y":1.01}"#,
+    #"{"type":"mouseDown","eventID":2,"button":"middle","clickCount":1,"x":0,"y":0}"#,
+    #"{"type":"mouseUp","eventID":3,"button":"left","clickCount":0,"x":0,"y":0}"#,
+    #"{"type":"inputEcho","eventID":-1}"#,
+])
+func rejectsMalformedInput(json: String) {
+    #expect(throws: DecodingError.self) {
+        try JSONDecoder().decode(InputMessage.self, from: Data(json.utf8))
+    }
 }

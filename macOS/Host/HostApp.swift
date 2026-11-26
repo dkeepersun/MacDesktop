@@ -35,4 +35,12 @@ struct HostApp: App {
             ), makeConnection: { SignalingSocket(serverAddress: address) })
         }
     }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        Task {
+            await engine.close()
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
+    }
 }

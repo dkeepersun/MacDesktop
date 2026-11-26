@@ -7,7 +7,8 @@ import RemoteCore
 import ScreenCaptureKit
 
 @MainActor public final class ScreenCaptureKitDisplay: DisplayCapture {
-    private var capture: (stream: SCStream, output: DisplayStreamOutput)?
+    private var capture: (stream: SCStream, output: DisplayStreamOutput, bounds: CGRect)?
+    public var displayBounds: CGRect? { capture?.bounds }
 
     public init() {}
 
@@ -20,6 +21,7 @@ import ScreenCaptureKit
         else { throw CaptureError.mainDisplayUnavailable }
 
         let filter = SCContentFilter(display: display, excludingWindows: [])
+        let bounds = CGDisplayBounds(display.displayID)
         let width = filter.contentRect.width * CGFloat(filter.pointPixelScale)
         let height = filter.contentRect.height * CGFloat(filter.pointPixelScale)
         guard width >= 2, height >= 2 else { throw CaptureError.mainDisplayUnavailable }
@@ -37,7 +39,7 @@ import ScreenCaptureKit
         let stream = SCStream(filter: filter, configuration: configuration, delegate: nil)
         try stream.addStreamOutput(output, type: .screen, sampleHandlerQueue: output.queue)
         try await stream.startCapture()
-        capture = (stream, output)
+        capture = (stream, output, bounds)
     }
 
     public func stop() async {
