@@ -19,6 +19,7 @@ VERIFICATION = {
 
 FAKE_GH = """#!/usr/bin/env python3
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -33,7 +34,9 @@ def next_response(name):
     values = responses[name]
     return values[min(index, len(values) - 1)]
 
-if "/issues/" in " ".join(args) or "--comments" in args:
+pr_fields = args[args.index("--json") + 1].split(",") if "--json" in args else []
+top_level_query = re.search(r"\\bcomments\\s*[({]", " ".join(args))
+if "/issues/" in " ".join(args) or "--comments" in args or "comments" in pr_fields or top_level_query:
     (directory / "top-level-request").touch()
     print(json.dumps(responses["issue_comments"]))
 elif args[:2] == ["pr", "view"]:
@@ -41,15 +44,21 @@ elif args[:2] == ["pr", "view"]:
 elif args[:2] == ["api", "graphql"]:
     assert "--paginate" in args and "--slurp" in args, args
     query = next(arg for arg in args if arg.startswith("query="))
+    assert "after: $endCursor" in query and "pageInfo { hasNextPage endCursor }" in query, query
     if "statusCheckRollup" in query:
         assert f"head={responses['pr'][0]['headRefOid']}" in args, args
         pages = [{"object": commit} for commit in next_response("checks")]
     else:
         assert f"number={responses['pr'][0]['number']}" in args, args
         connection = next(name for name in responses["reviews"] if name + "(" in query)
+        late_feedback = responses["late_feedback"].get(connection)
+        after_final_pr_check = (directory / "pr").read_text() != "1"
         pages = [
             {"pullRequest": {connection: {"nodes": nodes}}}
-            for nodes in responses["reviews"][connection]
+            for nodes in (
+                [late_feedback] if late_feedback is not None and after_final_pr_check
+                else responses["reviews"][connection]
+            )
         ]
 
     print(json.dumps([{"data": {"repository": page}} for page in pages]))
@@ -81,7 +90,7 @@ def commit_checks(*nodes, head=HEAD):
 class LandWatchTests(unittest.TestCase):
     def run_watch(
         self, *, pr_number=35, issue_comments=(), check_snapshots=None,
-        review_pages=((),), thread_pages=((),), pr_updates=({},),
+        review_pages=((),), thread_pages=((),), pr_updates=({},), late_feedback=None,
     ):
         pr = {
             "number": pr_number,
@@ -93,6 +102,7 @@ class LandWatchTests(unittest.TestCase):
         responses = {
             "pr": [{**pr, **update} for update in pr_updates],
             "issue_comments": issue_comments,
+            "late_feedback": late_feedback or {},
             "checks": [[commit_checks(check_run())]] if check_snapshots is None else check_snapshots,
             "reviews": {
                 "latestOpinionatedReviews": review_pages,
@@ -210,6 +220,16 @@ class LandWatchTests(unittest.TestCase):
 
         self.assert_exit(result, 0)
 
+    def test_feedback_added_during_final_pr_check_blocks_same_head(self):
+        for connection, item in (
+            ("latestOpinionatedReviews", {"state": "CHANGES_REQUESTED"}),
+            ("reviewThreads", {"isResolved": False}),
+        ):
+            with self.subTest(connection=connection):
+                result = self.run_watch(late_feedback={connection: [item]})
+
+                self.assert_exit(result, 2)
+
     def test_conflicting_branch_uses_conflict_exit(self):
         result = self.run_watch(pr_updates=({"mergeable": "CONFLICTING"},))
 
@@ -217,10 +237,15 @@ class LandWatchTests(unittest.TestCase):
         self.assertIn("merge conflicts", result.stdout)
 
     def test_head_change_during_checks_requires_new_verification(self):
-        result = self.run_watch(pr_updates=({}, {"headRefOid": OLD_HEAD}))
+        for conclusion in ("SUCCESS", "FAILURE"):
+            with self.subTest(conclusion=conclusion):
+                result = self.run_watch(
+                    check_snapshots=[[commit_checks(check_run(conclusion=conclusion))]],
+                    pr_updates=({}, {"headRefOid": OLD_HEAD}),
+                )
 
-        self.assert_exit(result, 4)
-        self.assertIn("PR head updated", result.stdout)
+                self.assert_exit(result, 4)
+                self.assertIn("PR head updated", result.stdout)
 
     def test_conflict_during_checks_uses_conflict_exit(self):
         result = self.run_watch(pr_updates=({}, {"mergeStateStatus": "DIRTY"}))

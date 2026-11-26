@@ -173,15 +173,23 @@ async def watch_pr() -> int:
     pr = await get_pr_info()
     head_sha = pr.head_sha
     missing_since = None
-    print(f"Watching PR #{pr.number} at {head_sha} for Verification / verify and GitHub reviews.",
-          flush=True)
+    print(
+        f"Watching PR #{pr.number} at {head_sha} for Verification / verify and GitHub reviews.",
+        flush=True,
+    )
+    stop = pr_exit_code(pr, head_sha)
+    if stop is not None:
+        return stop
+
     while True:
+        verify = await get_verify(head_sha)
+        # Refresh the PR before reporting a check result, then read native feedback.
+        pr = await get_pr_info(pr.number)
         stop = pr_exit_code(pr, head_sha)
         if stop is not None:
             return stop
 
-        verify, reviews, threads = await asyncio.gather(
-            get_verify(head_sha),
+        reviews, threads = await asyncio.gather(
             get_review_nodes(pr.number, "latestOpinionatedReviews", "state"),
             get_review_nodes(pr.number, "reviewThreads", "isResolved"),
         )
@@ -209,17 +217,10 @@ async def watch_pr() -> int:
                 return 3
 
         if verify and verify["status"] == "COMPLETED" and pr.mergeable == "MERGEABLE":
-            # Recheck after the CI and review requests before handing this head to land.
-            current = await get_pr_info(pr.number)
-            stop = pr_exit_code(current, head_sha)
-            if stop is not None:
-                return stop
-            if current.mergeable == "MERGEABLE":
-                print(f"Checks passed: Verification / verify for {head_sha}")
-                return 0
+            print(f"Checks passed: Verification / verify for {head_sha}")
+            return 0
 
         await asyncio.sleep(POLL_SECONDS)
-        pr = await get_pr_info(pr.number)
 
 
 if __name__ == "__main__":

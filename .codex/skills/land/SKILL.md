@@ -40,13 +40,19 @@ description:
 
    Use the manual fallback if the watcher cannot run.
 
-4. Read the Linear state again immediately before merging. Proceed only while
-   it is `Merging`. Squash-merge the verified SHA, use the PR title and body for
-   the commit, and delete the remote branch.
+4. Read the PR title and body for the squash commit.
 
    ```sh
    pr_title=$(gh pr view "$pr_number" --json title --jq .title)
    pr_body=$(gh pr view "$pr_number" --json body --jq .body)
+   ```
+
+   Immediately before merging, run the watcher again and require success for
+   the recorded SHA.
+   If using the manual fallback, repeat its gate checks. Then read the Linear
+   state again and proceed only while it is `Merging`.
+
+   ```sh
    gh pr merge "$pr_number" --squash --delete-branch --match-head-commit "$head_sha" \
      --subject "$pr_title" --body "$pr_body"
    ```
@@ -81,7 +87,7 @@ Apply the same gates and use the recorded SHA for `--match-head-commit`.
 1. Query the PR's `headRefOid`, `state`, `mergeable` and `mergeStateStatus`.
    Require an open PR and `MERGEABLE`. Wait and recheck `UNKNOWN`. Follow the
    conflict steps for `CONFLICTING` or `DIRTY`.
-2. List PR-event runs from the `repos/{owner}/{repo}/actions/workflows/verify.yml/runs`
+2. List runs from the `repos/{owner}/{repo}/actions/workflows/verify.yml/runs`
    endpoint filtered by `head_sha`. For the latest `Verification` run for the
    recorded SHA, inspect `actions/runs/<id>/attempts/<attempt>/jobs`. Require the
    `verify` job's `head_sha` to match and its status and conclusion to be
@@ -90,5 +96,5 @@ Apply the same gates and use the recorded SHA for `--match-head-commit`.
 3. Query GitHub GraphQL for all pages of the PR's `latestOpinionatedReviews`
    and `reviewThreads`. Require no `CHANGES_REQUESTED` state and
    `isResolved: true` on every thread. The watcher includes the query shape.
-4. Recheck the PR SHA, mergeability and Linear state. Follow step 4 above only
-   when all gates still pass.
+4. Recheck the SHA and mergeability, then refresh the native review and thread
+   state. Read Linear again before merging the recorded SHA.
