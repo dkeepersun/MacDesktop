@@ -2,8 +2,11 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"encoding/base64"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
@@ -14,6 +17,89 @@ import (
 
 	"github.com/coder/websocket"
 )
+
+func TestAdminRequiresAccessKey(t *testing.T) {
+	const key = "configured:test-key"
+	const wrongKey = "configured:test-keY"
+	var logs bytes.Buffer
+	previousOutput := log.Writer()
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(previousOutput) })
+
+	server := httptest.NewServer(newSignalingHandler(key))
+	t.Cleanup(server.Close)
+	client := *server.Client()
+	client.Timeout = 5 * time.Second
+
+	for _, test := range []struct {
+		name     string
+		username string
+		password string
+		want     int
+	}{
+		{name: "missing credentials", want: http.StatusUnauthorized},
+		{name: "wrong password", username: "operator", password: wrongKey, want: http.StatusUnauthorized},
+		{name: "correct password", username: "operator", password: key, want: http.StatusOK},
+		{name: "empty username", password: key, want: http.StatusOK},
+	} {
+		for _, route := range []struct {
+			name string
+			path string
+		}{
+			{name: "page", path: "/"},
+			{name: "events", path: "/events"},
+		} {
+			t.Run(route.name+"/"+test.name, func(t *testing.T) {
+				request, err := http.NewRequestWithContext(t.Context(), http.MethodGet, server.URL+route.path, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if test.password != "" {
+					request.SetBasicAuth(test.username, test.password)
+				}
+				response, err := client.Do(request)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer response.Body.Close()
+				if response.StatusCode != test.want {
+					t.Fatalf("GET %s returned %s; want %d", route.path, response.Status, test.want)
+				}
+				if test.want == http.StatusUnauthorized {
+					if challenge := response.Header.Get("WWW-Authenticate"); !strings.HasPrefix(challenge, `Basic realm="`) {
+						t.Errorf("expected a Basic challenge; got %q", challenge)
+					}
+					return
+				}
+				if route.path == "/events" {
+					if contentType := response.Header.Get("Content-Type"); contentType != "text/event-stream" {
+						t.Errorf("Content-Type = %q; want text/event-stream", contentType)
+					}
+					readAdminRevision(t, bufio.NewReader(response.Body))
+					return
+				}
+				body, err := io.ReadAll(response.Body)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !strings.Contains(string(body), "<h1>管理台</h1>") {
+					t.Error("authenticated response did not contain the admin page")
+				}
+			})
+		}
+	}
+
+	log.SetOutput(previousOutput)
+	logsText := logs.String()
+	entries := regexp.MustCompile(`(?m)^\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2} .*127\.0\.0\.1:\d+`).FindAllString(logsText, -1)
+	if len(entries) != 4 {
+		t.Errorf("expected four timestamped rejections with source addresses; found %d", len(entries))
+	}
+	if strings.Contains(logsText, key) || strings.Contains(logsText, wrongKey) ||
+		strings.Contains(logsText, base64.StdEncoding.EncodeToString([]byte("operator:"+wrongKey))) {
+		t.Error("admin access logs included credentials")
+	}
+}
 
 func readAdminPage(t *testing.T, server *httptest.Server) string {
 	t.Helper()
