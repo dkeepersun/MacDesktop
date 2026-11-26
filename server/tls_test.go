@@ -20,6 +20,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -34,7 +35,16 @@ func TestSignalingServesHTTPSAndWSS(t *testing.T) {
 	baseURL := "https://" + startGoService(t)
 	client := trustedHTTPClient(t, nil, cert)
 
-	t.Run("HTTPS admin", func(t *testing.T) {
+	t.Run("HTTPS admin requires the configured access key", func(t *testing.T) {
+		response, err := client.Get(baseURL + "/")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer response.Body.Close()
+		if response.StatusCode != http.StatusUnauthorized ||
+			!strings.HasPrefix(response.Header.Get("WWW-Authenticate"), `Basic realm="`) {
+			t.Fatalf("unauthenticated HTTPS admin returned %s without the expected Basic challenge", response.Status)
+		}
 		assertAdminOK(t, client, baseURL)
 	})
 	t.Run("WSS rejects registration without an access key", func(t *testing.T) {
@@ -57,6 +67,7 @@ func TestSignalingServesHTTPSAndWSS(t *testing.T) {
 }
 
 func TestSignalingWithoutTLSFilesServesHTTP(t *testing.T) {
+	t.Setenv("MAC_DESKTOP_ACCESS_KEY", "")
 	t.Setenv("TLS_CERT_FILE", "")
 	t.Setenv("TLS_KEY_FILE", "")
 	address := startGoService(t)
@@ -352,7 +363,14 @@ func startGoService(t *testing.T) string {
 
 func assertAdminOK(t *testing.T, client *http.Client, baseURL string) *tls.ConnectionState {
 	t.Helper()
-	response, err := client.Get(baseURL + "/")
+	request, err := http.NewRequestWithContext(t.Context(), http.MethodGet, baseURL+"/", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if key := os.Getenv("MAC_DESKTOP_ACCESS_KEY"); key != "" {
+		request.SetBasicAuth("operator", key)
+	}
+	response, err := client.Do(request)
 	if err != nil {
 		t.Fatal(err)
 	}

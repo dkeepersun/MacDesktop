@@ -27,6 +27,22 @@ type adminSession struct {
 	ElapsedSeconds int64
 }
 
+func (s *signaling) requireAdminAccessKey(next http.HandlerFunc) http.HandlerFunc {
+	if s.accessKeyDigest == nil {
+		return next
+	}
+	return func(w http.ResponseWriter, r *http.Request) {
+		_, password, ok := r.BasicAuth()
+		if !ok || !s.acceptsAccessKey(password) {
+			log.Printf("admin access denied from %s", r.RemoteAddr)
+			w.Header().Set("WWW-Authenticate", `Basic realm="Mac Desktop Admin"`)
+			http.Error(w, "Unauthorized", http.StatusUnauthorized)
+			return
+		}
+		next(w, r)
+	}
+}
+
 func (s *signaling) serveAdmin(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")

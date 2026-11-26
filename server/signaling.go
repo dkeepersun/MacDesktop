@@ -95,9 +95,17 @@ func makeSignalingHandler(turn turnConfig, accessKey string, interval, timeout t
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /ws", s.connect)
-	mux.HandleFunc("GET /{$}", s.serveAdmin)
-	mux.HandleFunc("GET /events", s.serveAdminEvents)
+	mux.HandleFunc("GET /{$}", s.requireAdminAccessKey(s.serveAdmin))
+	mux.HandleFunc("GET /events", s.requireAdminAccessKey(s.serveAdminEvents))
 	return mux
+}
+
+func (s *signaling) acceptsAccessKey(key string) bool {
+	if s.accessKeyDigest == nil {
+		return true
+	}
+	digest := sha256.Sum256([]byte(key))
+	return subtle.ConstantTimeCompare(digest[:], s.accessKeyDigest[:]) == 1
 }
 
 func (s *signaling) connect(w http.ResponseWriter, r *http.Request) {
@@ -164,13 +172,10 @@ func (s *signaling) connect(w http.ResponseWriter, r *http.Request) {
 		if frameType == websocket.MessageText {
 			message, _ = decodeMessage(data)
 		}
-		if registration, ok := message.(*registration); ok && s.accessKeyDigest != nil {
-			digest := sha256.Sum256([]byte(registration.AccessKey))
-			if subtle.ConstantTimeCompare(digest[:], s.accessKeyDigest[:]) != 1 {
-				log.Printf("signaling registration denied from %s", r.RemoteAddr)
-				conn.Close(accessDenied, "access denied")
-				return
-			}
+		if registration, ok := message.(*registration); ok && !s.acceptsAccessKey(registration.AccessKey) {
+			log.Printf("signaling registration denied from %s", r.RemoteAddr)
+			conn.Close(accessDenied, "access denied")
+			return
 		}
 		if !s.handle(p, message) {
 			conn.Close(websocket.StatusPolicyViolation, "invalid signaling message")
