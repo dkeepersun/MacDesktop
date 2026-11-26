@@ -5,6 +5,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"os"
 	"time"
 )
 
@@ -21,7 +22,7 @@ func main() {
 		log.Fatal(err)
 	}
 	server := &http.Server{
-		Handler:           newSignalingHandlerWithTURN(turn),
+		Handler:           newSignalingHandlerWithTURN(turn, os.Getenv("MAC_DESKTOP_ACCESS_KEY")),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 	log.Printf("signaling listening on %s", listener.Addr())

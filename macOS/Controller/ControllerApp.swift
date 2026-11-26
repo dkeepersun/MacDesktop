@@ -7,6 +7,7 @@ import SwiftUI
 struct ControllerApp: App {
     @Environment(\.openWindow) private var openWindow
     @State private var controller: ControllerSessionEngine
+    @State private var accessKey = ControllerAccessKey.load()
     @State private var showsStatistics = false
     private let serverAddress = ServerAddress.resolve()
     private let video: WebRTCVideo
@@ -57,20 +58,22 @@ struct ControllerApp: App {
                 }
             }
             .safeAreaInset(edge: .bottom) {
-                if case .disconnected = controller.state {
+                if let error = controller.accessKeyError {
+                    Text(error).padding(8)
+                } else if case .disconnected = controller.state {
                     Text(controller.state.label).padding(8)
                 }
             }
             .frame(minWidth: 360, minHeight: 300)
             .onAppear {
-                controller.connect(to: serverAddress)
+                controller.connect(to: serverAddress, accessKey: accessKey)
             }
         }
 
         Window("会话", id: "session") {
             VStack {
                 HStack {
-                    Text(controller.state.label)
+                    Text(controller.accessKeyError ?? controller.state.label)
                     Spacer()
                     Toggle(isOn: $showsStatistics) { Label("统计", systemImage: "chart.bar") }
                         .toggleStyle(.button)
@@ -131,10 +134,15 @@ struct ControllerApp: App {
         .defaultLaunchBehavior(.suppressed)
 
         Settings {
-            ControllerSettings(name: controller.name) { name in
+            ControllerSettings(name: controller.name, accessKey: accessKey) { name, newAccessKey in
+                if !accessKey.utf8.elementsEqual(newAccessKey.utf8) {
+                    guard ControllerAccessKey.save(newAccessKey) else { return false }
+                    accessKey = newAccessKey
+                }
                 UserDefaults.standard.set(name, forKey: "controllerName")
                 controller.name = name
-                controller.connect(to: serverAddress)
+                controller.connect(to: serverAddress, accessKey: newAccessKey, retryRejectedAccessKey: true)
+                return true
             }
         }
     }
@@ -309,13 +317,21 @@ private final class MouseSurface: NSView {
 
 private struct ControllerSettings: View {
     @State var name: String
-    let save: (String) -> Void
+    @State var accessKey: String
+    @State private var saveFailed = false
+    let save: (String, String) -> Bool
 
     var body: some View {
         Form {
             TextField("控制端名称", text: $name)
-            Button("保存") { save(name.trimmingCharacters(in: .whitespacesAndNewlines)) }
-                .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            SecureField("访问密钥", text: $accessKey)
+            if saveFailed {
+                Text("无法保存访问密钥。").foregroundStyle(.red)
+            }
+            Button("保存") {
+                saveFailed = !save(name.trimmingCharacters(in: .whitespacesAndNewlines), accessKey)
+            }
+            .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
         .padding()
         .frame(width: 440)
