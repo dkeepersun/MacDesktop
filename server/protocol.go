@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 )
@@ -145,8 +146,12 @@ type sessionEnded struct {
 }
 
 func decodeMessage(data []byte) (any, error) {
+	// Unmarshal checks the entire frame's syntax and nesting depth before the token scan.
 	var header envelope
 	if err := json.Unmarshal(data, &header); err != nil {
+		return nil, err
+	}
+	if err := validateUniqueJSONKeys(data); err != nil {
 		return nil, err
 	}
 
@@ -208,4 +213,56 @@ func unmarshalRequiredField(data []byte, name string, destination any) error {
 		return fmt.Errorf("missing or null %s", name)
 	}
 	return json.Unmarshal(*field, destination)
+}
+
+func validateUniqueJSONKeys(data []byte) error {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	// The decoder handles JSON syntax. Each open object has its own key set
+	// and each open array has a nil entry.
+	var containers []map[string]struct{}
+	for {
+		if len(containers) > 0 {
+			if !decoder.More() {
+				if _, err := decoder.Token(); err != nil {
+					return err
+				}
+				containers = containers[:len(containers)-1]
+				if len(containers) == 0 {
+					break
+				}
+				continue
+			}
+			if keys := containers[len(containers)-1]; keys != nil {
+				token, err := decoder.Token()
+				if err != nil {
+					return err
+				}
+				name, ok := token.(string)
+				if !ok {
+					return fmt.Errorf("expected JSON object key")
+				}
+				if _, exists := keys[name]; exists {
+					return fmt.Errorf("duplicate JSON object key %q", name)
+				}
+				keys[name] = struct{}{}
+			}
+		}
+
+		value, err := decoder.Token()
+		if err != nil {
+			return err
+		}
+		switch value {
+		case json.Delim('{'):
+			containers = append(containers, make(map[string]struct{}))
+		case json.Delim('['):
+			containers = append(containers, nil)
+		}
+		if len(containers) == 0 {
+			break
+		}
+	}
+
+	return nil
 }
