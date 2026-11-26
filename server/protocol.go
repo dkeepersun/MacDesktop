@@ -111,6 +111,22 @@ type candidate struct {
 	SDPMLineIndex *int    `json:"sdpMLineIndex,omitempty"`
 }
 
+func (c *candidate) UnmarshalJSON(data []byte) error {
+	var fields struct {
+		SDPMid        *string `json:"sdpMid"`
+		SDPMLineIndex *int    `json:"sdpMLineIndex"`
+	}
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	var value string
+	if err := unmarshalRequiredField(data, "candidate", &value); err != nil {
+		return err
+	}
+	*c = candidate{Candidate: value, SDPMid: fields.SDPMid, SDPMLineIndex: fields.SDPMLineIndex}
+	return nil
+}
+
 type iceCandidate struct {
 	envelope
 	SessionID string    `json:"sessionId"`
@@ -141,10 +157,8 @@ func decodeMessage(data []byte) (any, error) {
 		message = new(sessionStarted)
 	case typeSessionRejected:
 		message = new(sessionRejected)
-	case typeOffer, typeAnswer:
-		message = new(sessionDescription)
-	case typeICECandidate:
-		message = new(iceCandidate)
+	case typeOffer, typeAnswer, typeICECandidate:
+		return decodeNegotiationMessage(data, header)
 	case typeSessionEnded:
 		message = new(sessionEnded)
 	default:
@@ -154,4 +168,39 @@ func decodeMessage(data []byte) (any, error) {
 		return nil, err
 	}
 	return message, nil
+}
+
+func decodeNegotiationMessage(data []byte, header envelope) (any, error) {
+	var fields struct {
+		SessionID string `json:"sessionId"`
+	}
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return nil, err
+	}
+
+	if header.Type == typeICECandidate {
+		message := &iceCandidate{envelope: header, SessionID: fields.SessionID}
+		if err := unmarshalRequiredField(data, "candidate", &message.Candidate); err != nil {
+			return nil, err
+		}
+		return message, nil
+	}
+	message := &sessionDescription{envelope: header, SessionID: fields.SessionID}
+	if err := unmarshalRequiredField(data, "sdp", &message.SDP); err != nil {
+		return nil, err
+	}
+	return message, nil
+}
+
+func unmarshalRequiredField(data []byte, name string, destination any) error {
+	// Map lookup matches the protocol key exactly. Struct field matching also accepts other casing.
+	var fields map[string]*json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	field := fields[name]
+	if field == nil {
+		return fmt.Errorf("missing or null %s", name)
+	}
+	return json.Unmarshal(*field, destination)
 }
