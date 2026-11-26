@@ -125,6 +125,13 @@ import Testing
         try #require(await controller.requestSession(with: host))
         try await connection.deliver(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
     }
+
+    func startFocusedSession(capturingKeyboard: Bool = true) async throws {
+        try await startSession()
+        controller.setSessionWindowFocused(true)
+        peer.onInput?(.opened)
+        controller.setKeyboardCapture(capturingKeyboard)
+    }
 }
 
 @MainActor private final class FakeKeyboardTap: KeyboardEventTap {
@@ -147,8 +154,9 @@ import Testing
         interrupt = nil
     }
 
-    func key(_ code: String, down: Bool = true, repeatKey: Bool = false, flags: CGEventFlags = []) -> Bool {
-        receive?(ControllerKeyEvent(code: code, isDown: down, isRepeat: repeatKey, flags: flags)) ?? false
+    func key(_ key: PhysicalKey, down: Bool = true, repeatKey: Bool = false, shortcutModifiers: Bool = false) -> Bool {
+        receive?(ControllerKeyEvent(key: key, isDown: down, isRepeat: repeatKey,
+                                    hasCaptureShortcutModifiers: shortcutModifiers)) ?? false
     }
 }
 
@@ -167,9 +175,9 @@ import Testing
 
     controller.setKeyboardCapture(true)
     #expect(controller.keyboardCaptureActive)
-    #expect(keyboard.key("MetaRight", flags: .maskCommand))
-    #expect(keyboard.key("Tab", flags: .maskCommand))
-    #expect(keyboard.key("Tab", down: false, flags: .maskCommand))
+    #expect(keyboard.key("MetaRight"))
+    #expect(keyboard.key("Tab"))
+    #expect(keyboard.key("Tab", down: false))
     #expect(keyboard.key("MetaRight", down: false))
 
     controller.setSessionWindowFocused(false)
@@ -186,27 +194,23 @@ import Testing
     let keyboard = FakeKeyboardTap()
     let fixture = try await ControllerFixture(keyboard: keyboard)
     defer { fixture.connection.finish() }
-    try await fixture.startSession()
-    fixture.controller.setSessionWindowFocused(true)
-    fixture.peer.onInput?(.opened)
-    fixture.controller.setKeyboardCapture(true)
+    try await fixture.startFocusedSession()
 
-    let shortcut: CGEventFlags = [.maskControl, .maskAlternate, .maskCommand]
-    #expect(keyboard.key("MetaLeft", flags: .maskCommand))
-    #expect(keyboard.key("ControlRight", flags: [.maskControl, .maskCommand]))
-    #expect(keyboard.key("AltLeft", flags: shortcut))
-    #expect(keyboard.key("Escape", flags: shortcut))
+    #expect(keyboard.key("MetaLeft"))
+    #expect(keyboard.key("ControlRight"))
+    #expect(keyboard.key("AltLeft"))
+    #expect(keyboard.key("Escape", shortcutModifiers: true))
     #expect(!fixture.controller.keyboardCaptureActive)
-    #expect(keyboard.key("Escape", repeatKey: true, flags: shortcut))
-    #expect(keyboard.key("Escape", down: false, flags: shortcut))
+    #expect(keyboard.key("Escape", repeatKey: true, shortcutModifiers: true))
+    #expect(keyboard.key("Escape", down: false, shortcutModifiers: true))
     #expect(!keyboard.key("KeyA"))
     #expect(fixture.peer.inputSent.map(\.action) == [
         .keyDown("MetaLeft"), .keyDown("ControlRight"), .keyDown("AltLeft"), .releaseAll,
     ])
 
-    #expect(keyboard.key("Escape", flags: shortcut))
+    #expect(keyboard.key("Escape", shortcutModifiers: true))
     #expect(fixture.controller.keyboardCaptureActive)
-    #expect(keyboard.key("Escape", down: false, flags: shortcut))
+    #expect(keyboard.key("Escape", down: false, shortcutModifiers: true))
     #expect(keyboard.key("MetaLeft", down: false))
     #expect(keyboard.key("ControlRight", down: false))
     #expect(keyboard.key("AltLeft", down: false))
@@ -224,10 +228,7 @@ import Testing
     keyboard.permitted = false
     let fixture = try await ControllerFixture(keyboard: keyboard)
     defer { fixture.connection.finish() }
-    try await fixture.startSession()
-    fixture.controller.setSessionWindowFocused(true)
-    fixture.peer.onInput?(.opened)
-    fixture.controller.setKeyboardCapture(true)
+    try await fixture.startFocusedSession()
 
     #expect(!fixture.controller.keyboardCaptureAvailable)
     #expect(!fixture.controller.keyboardCaptureActive)
@@ -250,14 +251,11 @@ import Testing
     let keyboard = FakeKeyboardTap()
     let fixture = try await ControllerFixture(keyboard: keyboard)
     defer { fixture.connection.finish() }
-    try await fixture.startSession()
-    fixture.controller.setSessionWindowFocused(true)
-    fixture.peer.onInput?(.opened)
-    fixture.controller.setKeyboardCapture(true)
+    try await fixture.startFocusedSession()
 
-    #expect(keyboard.key("MetaLeft", flags: .maskCommand))
+    #expect(keyboard.key("MetaLeft"))
     fixture.peer.rejectOnce = .keyDown("KeyQ")
-    #expect(keyboard.key("KeyQ", flags: .maskCommand))
+    #expect(keyboard.key("KeyQ"))
     fixture.peer.rejectOnce = .releaseAll
     if losesFocus {
         fixture.controller.setSessionWindowFocused(false)
@@ -269,50 +267,100 @@ import Testing
     #expect(fixture.peer.inputSent == [InputMessage(1, .keyDown("MetaLeft")), InputMessage(2, .releaseAll)])
 }
 
+@Test(.timeLimit(.minutes(1))) @MainActor func tapInterruptionReleasesKeysAndAllowsRecaptureWithoutRefocus() async throws {
+    let keyboard = FakeKeyboardTap()
+    let fixture = try await ControllerFixture(keyboard: keyboard)
+    defer { fixture.connection.finish() }
+    try await fixture.startFocusedSession()
+
+    #expect(keyboard.key("MetaLeft"))
+    keyboard.interrupt?()
+    #expect(!fixture.controller.keyboardCaptureActive)
+    #expect(fixture.controller.keyboardCaptureAvailable)
+    #expect(keyboard.key("Escape", shortcutModifiers: true))
+    #expect(fixture.controller.keyboardCaptureActive)
+    #expect(keyboard.key("KeyA"))
+    #expect(fixture.peer.inputSent.map(\.action) == [.keyDown("MetaLeft"), .releaseAll, .keyDown("KeyA")])
+}
+
 @Test(.timeLimit(.minutes(1))) @MainActor func repeatingEscapeCannotSendTheLocalShortcut() async throws {
     let keyboard = FakeKeyboardTap()
     let fixture = try await ControllerFixture(keyboard: keyboard)
     defer { fixture.connection.finish() }
-    try await fixture.startSession()
-    fixture.controller.setSessionWindowFocused(true)
-    fixture.peer.onInput?(.opened)
-    fixture.controller.setKeyboardCapture(true)
+    try await fixture.startFocusedSession()
 
     #expect(keyboard.key("Escape"))
-    #expect(keyboard.key("Escape", repeatKey: true, flags: [.maskControl, .maskAlternate, .maskCommand]))
+    #expect(keyboard.key("Escape", repeatKey: true, shortcutModifiers: true))
     #expect(fixture.controller.keyboardCaptureActive)
     #expect(keyboard.key("Escape", down: false))
     #expect(fixture.peer.inputSent.map(\.action) == [.keyDown("Escape"), .keyUp("Escape")])
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func capturedVendorKeyDownsAndUpsKeepDistinctIdentities() async throws {
+    let keyboard = FakeKeyboardTap()
+    let fixture = try await ControllerFixture(keyboard: keyboard)
+    defer { fixture.connection.finish() }
+    try await fixture.startFocusedSession()
+
+    let first = PhysicalKey(macOSKey: .init(.auxiliary, 23))
+    let second = PhysicalKey(macOSKey: .init(.virtual, 200))
+    #expect(keyboard.key(first))
+    #expect(keyboard.key(second))
+    #expect(keyboard.key(first, down: false))
+    #expect(keyboard.key(second, down: false))
+    #expect(fixture.peer.inputSent.map(\.action) == [.keyDown(first), .keyDown(second), .keyUp(first), .keyUp(second)])
 }
 
 @Test(.timeLimit(.minutes(1))) @MainActor func captureStopsInsteadOfReplayingKeysAfterAStall() async throws {
     let keyboard = FakeKeyboardTap()
     let fixture = try await ControllerFixture(keyboard: keyboard)
     defer { fixture.connection.finish() }
-    try await fixture.startSession()
-    fixture.controller.setSessionWindowFocused(true)
-    fixture.peer.onInput?(.opened)
-    fixture.controller.setKeyboardCapture(true)
+    try await fixture.startFocusedSession()
 
-    #expect(keyboard.key("MetaLeft", flags: .maskCommand))
-    fixture.peer.canSendMouseMove = false
-    #expect(keyboard.key("KeyQ", flags: .maskCommand))
+    #expect(keyboard.key("MetaLeft"))
+    fixture.peer.hasInputBufferCapacity = false
+    #expect(keyboard.key("KeyQ"))
     #expect(await fixture.peer.waitForInput(.releaseAll) == InputMessage(2, .releaseAll))
     #expect(!fixture.controller.keyboardCaptureActive)
-    fixture.peer.canSendMouseMove = true
+    fixture.peer.hasInputBufferCapacity = true
     fixture.controller.displayFrame()
     #expect(fixture.peer.inputSent.map(\.action) == [.keyDown("MetaLeft"), .releaseAll])
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: [false, true])
+@MainActor func arrowRepeatKeepsItsPlaceDuringBriefBackpressure(alreadyQueued: Bool) async throws {
+    let keyboard = FakeKeyboardTap()
+    let fixture = try await ControllerFixture(keyboard: keyboard)
+    defer { fixture.connection.finish() }
+    try await fixture.startFocusedSession()
+
+    let point = CGPoint(x: 0.25, y: 0.25)
+    let click: InputMessage.Action = .down(.left, 1, point)
+    let repeatArrow: InputMessage.Action = .keyDown("ArrowDown", repeatKey: true)
+    #expect(keyboard.key("ArrowDown"))
+    if alreadyQueued {
+        fixture.peer.acceptInput = false
+        fixture.controller.mouse(.down(.left, 1), at: point, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+    } else {
+        fixture.peer.rejectOnce = repeatArrow
+    }
+
+    #expect(keyboard.key("ArrowDown", repeatKey: true))
+    #expect(fixture.peer.inputSent == [InputMessage(1, .keyDown("ArrowDown"))])
+    fixture.peer.acceptInput = true
+    #expect(keyboard.key("ArrowDown", down: false))
+    #expect(fixture.controller.keyboardCaptureActive)
+    let expected: [InputMessage.Action] = [.keyDown("ArrowDown")] + (alreadyQueued ? [click] : []) +
+        [repeatArrow, .keyUp("ArrowDown")]
+    #expect(fixture.peer.inputSent == expected.enumerated().map { InputMessage(UInt64($0.offset + 1), $0.element) })
 }
 
 @Test(.timeLimit(.minutes(1))) @MainActor func focusLossCancelsClicksThatDependedOnAnUnsentModifierRelease() async throws {
     let keyboard = FakeKeyboardTap()
     let fixture = try await ControllerFixture(keyboard: keyboard)
     defer { fixture.connection.finish() }
-    try await fixture.startSession()
-    fixture.controller.setSessionWindowFocused(true)
-    fixture.peer.onInput?(.opened)
-    fixture.controller.setKeyboardCapture(true)
-    #expect(keyboard.key("MetaLeft", flags: .maskCommand))
+    try await fixture.startFocusedSession()
+    #expect(keyboard.key("MetaLeft"))
 
     fixture.peer.acceptInput = false
     #expect(keyboard.key("MetaLeft", down: false))
@@ -321,6 +369,76 @@ import Testing
     fixture.peer.acceptInput = true
     fixture.controller.setSessionWindowFocused(false)
     #expect(fixture.peer.inputSent.map(\.action) == [.keyDown("MetaLeft"), .releaseAll])
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func draggedMoveKeepsTheModifierHeldWhenItOccurred() async throws {
+    let keyboard = FakeKeyboardTap()
+    let fixture = try await ControllerFixture(keyboard: keyboard)
+    defer { fixture.connection.finish() }
+    try await fixture.startFocusedSession()
+
+    let picture = CGRect(x: 0, y: 0, width: 1, height: 1)
+    let start = CGPoint(x: 0.25, y: 0.25)
+    let end = CGPoint(x: 0.75, y: 0.75)
+    #expect(keyboard.key("ShiftLeft"))
+    fixture.controller.mouse(.down(.left, 1), at: start, in: picture)
+    fixture.controller.mouse(.move, at: CGPoint(x: 0.5, y: 0.5), in: picture)
+    fixture.controller.mouse(.move, at: end, in: picture)
+    #expect(keyboard.key("ShiftLeft", down: false))
+    fixture.controller.displayFrame()
+    fixture.controller.mouse(.up(.left, 1), at: end, in: picture)
+
+    #expect(fixture.peer.inputSent.map(\.action) == [
+        .keyDown("ShiftLeft"), .down(.left, 1, start), .move(end), .keyUp("ShiftLeft"), .up(.left, 1, end),
+    ])
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: [false, true])
+@MainActor func focusLossPreservesQueuedMouseTransitions(capturesKeyboard: Bool) async throws {
+    let keyboard = FakeKeyboardTap()
+    let fixture = try await ControllerFixture(keyboard: keyboard)
+    defer { fixture.connection.finish() }
+    try await fixture.startFocusedSession(capturingKeyboard: capturesKeyboard)
+
+    let point = CGPoint(x: 0.25, y: 0.25)
+    let picture = CGRect(x: 0, y: 0, width: 1, height: 1)
+    fixture.peer.acceptInput = false
+    fixture.controller.mouse(.down(.left, 1), at: point, in: picture)
+    if capturesKeyboard {
+        #expect(keyboard.key("KeyA"))
+    }
+    fixture.controller.mouse(.up(.left, 1), at: point, in: picture)
+    fixture.controller.setSessionWindowFocused(false)
+
+    fixture.peer.acceptInput = true
+    #expect(await fixture.peer.waitForInput(.releaseAll) == InputMessage(3, .releaseAll))
+    #expect(fixture.peer.inputSent == [
+        InputMessage(1, .down(.left, 1, point)),
+        InputMessage(2, .up(.left, 1, point)),
+        InputMessage(3, .releaseAll),
+    ])
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func focusLossPreservesAnIndependentClickAfterCancellingAModifiedClick() async throws {
+    let keyboard = FakeKeyboardTap()
+    let fixture = try await ControllerFixture(keyboard: keyboard)
+    defer { fixture.connection.finish() }
+    try await fixture.startFocusedSession()
+
+    let modified = CGPoint(x: 0.25, y: 0.25)
+    let independent = CGPoint(x: 0.75, y: 0.75)
+    let picture = CGRect(x: 0, y: 0, width: 1, height: 1)
+    fixture.peer.acceptInput = false
+    #expect(keyboard.key("MetaLeft"))
+    fixture.controller.mouse(.down(.left, 1), at: modified, in: picture)
+    fixture.controller.mouse(.up(.left, 1), at: modified, in: picture)
+    #expect(keyboard.key("MetaLeft", down: false))
+    fixture.controller.mouse(.down(.left, 1), at: independent, in: picture)
+    fixture.controller.mouse(.up(.left, 1), at: independent, in: picture)
+    fixture.peer.acceptInput = true
+    fixture.controller.setSessionWindowFocused(false)
+
+    #expect(fixture.peer.inputSent.map(\.action) == [.down(.left, 1, independent), .up(.left, 1, independent), .releaseAll])
 }
 
 @Test(.timeLimit(.minutes(1))) @MainActor func controllerRegistersWithInstallationIDAndName() async throws {
@@ -456,13 +574,13 @@ import Testing
     let lastMove: InputMessage.Action = .move(CGPoint(x: 0.75, y: 0.25))
 
     fixture.controller.mouse(.down(.left, 1), at: CGPoint(x: 100, y: 60), in: picture)
-    fixture.peer.canSendMouseMove = false
+    fixture.peer.hasInputBufferCapacity = false
     fixture.controller.mouse(.move, at: CGPoint(x: 110, y: 40), in: picture)
     fixture.controller.displayFrame()
     fixture.controller.mouse(.move, at: CGPoint(x: 130, y: 30), in: picture)
     fixture.controller.mouse(.move, at: CGPoint(x: 185, y: 20), in: picture)
     if rejectMove {
-        fixture.peer.canSendMouseMove = true
+        fixture.peer.hasInputBufferCapacity = true
         fixture.peer.rejectOnce = lastMove
     }
     fixture.controller.mouse(.up(.left, 1), at: CGPoint(x: 185, y: 30), in: picture)
@@ -482,7 +600,7 @@ import Testing
     private(set) var closed = false
     let localCandidates = AsyncStream<ICECandidate> { $0.finish() }
     var onInput: ((InputChannelEvent) -> Void)?
-    var canSendMouseMove = true
+    var hasInputBufferCapacity = true
     var acceptInput = true
     var rejectOnce: InputMessage.Action?
     private let inputMessages = AsyncStream.makeStream(of: InputMessage.self)

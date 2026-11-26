@@ -2,16 +2,16 @@ import ApplicationServices
 import RemoteCore
 
 public struct ControllerKeyEvent: Sendable {
-    public let code: String?
+    public let key: PhysicalKey?
     public let isDown: Bool
     public let isRepeat: Bool
-    public let flags: CGEventFlags
+    public let hasCaptureShortcutModifiers: Bool
 
-    public init(code: String?, isDown: Bool, isRepeat: Bool, flags: CGEventFlags) {
-        self.code = code
+    public init(key: PhysicalKey?, isDown: Bool, isRepeat: Bool, hasCaptureShortcutModifiers: Bool = false) {
+        self.key = key
         self.isDown = isDown
         self.isRepeat = isRepeat
-        self.flags = flags
+        self.hasCaptureShortcutModifiers = hasCaptureShortcutModifiers
     }
 }
 
@@ -80,37 +80,40 @@ public struct ControllerKeyEvent: Sendable {
         let suppress = MainActor.assumeIsolated {
             guard let receive = tap.receive else { return false }
             let suppressed = receive(input)
-            if suppressed, type == .flagsChanged, input.code == "CapsLock" {
+            if suppressed, type == .flagsChanged, input.key?.code == "CapsLock" {
                 // Quartz reports the lock transition without a corresponding physical key-up.
-                _ = receive(ControllerKeyEvent(code: input.code, isDown: false, isRepeat: false, flags: input.flags))
+                _ = receive(ControllerKeyEvent(key: input.key, isDown: false, isRepeat: false))
             }
             return suppressed
         }
         return suppress ? nil : Unmanaged.passUnretained(event)
     }
 
-    nonisolated private static func keyEvent(for type: CGEventType, _ event: CGEvent) -> ControllerKeyEvent? {
+    nonisolated package static func keyEvent(for type: CGEventType, _ event: CGEvent) -> ControllerKeyEvent? {
         if type.rawValue == KeyboardMediaEvent.eventType {
             guard let media = KeyboardMediaEvent(cgEvent: event) else { return nil }
-            return ControllerKeyEvent(code: media.code, isDown: media.isDown, isRepeat: media.isRepeat,
-                                      flags: event.flags)
+            return ControllerKeyEvent(key: media.key, isDown: media.isDown, isRepeat: media.isRepeat)
         }
-        guard let key = CGKeyCode(exactly: event.getIntegerValueField(.keyboardEventKeycode)) else { return nil }
+        guard let virtualKey = CGKeyCode(exactly: event.getIntegerValueField(.keyboardEventKeycode)) else { return nil }
 
         let flags = event.flags
-        let isoKeyboard = KeyboardCode.isISO(keyboardType: event.getIntegerValueField(.keyboardEventKeyboardType))
-        let code = KeyboardCode.code(for: key, isoKeyboard: isoKeyboard)
+        let code = KeyboardCode.code(for: virtualKey, keyboardType: event.getIntegerValueField(.keyboardEventKeyboardType))
+        let key = code.map { PhysicalKey($0) } ?? PhysicalKey(macOSKey: .init(.virtual, virtualKey))
         switch type {
         case .keyDown, .keyUp:
-            return ControllerKeyEvent(code: code, isDown: type == .keyDown,
+            let shortcut: CGEventFlags = [.maskControl, .maskAlternate, .maskCommand]
+            return ControllerKeyEvent(key: key, isDown: type == .keyDown,
                                       isRepeat: event.getIntegerValueField(.keyboardEventAutorepeat) != 0,
-                                      flags: flags)
+                                      hasCaptureShortcutModifiers: flags.intersection(
+                                          shortcut.union([.maskShift, .maskSecondaryFn])
+                                      ) == shortcut)
         case .flagsChanged where code == "CapsLock":
-            return ControllerKeyEvent(code: code, isDown: true, isRepeat: false, flags: flags)
+            return ControllerKeyEvent(key: key, isDown: true, isRepeat: false)
         case .flagsChanged:
-            guard let modifier = KeyboardModifier.matching(key) else { return nil }
-            return ControllerKeyEvent(code: code, isDown: flags.contains(modifier.deviceFlag),
-                                      isRepeat: false, flags: flags)
+            guard let modifier = KeyboardModifier.matching(virtualKey) else {
+                return ControllerKeyEvent(key: nil, isDown: false, isRepeat: false)
+            }
+            return ControllerKeyEvent(key: key, isDown: flags.contains(modifier.deviceFlag), isRepeat: false)
         default:
             return nil
         }

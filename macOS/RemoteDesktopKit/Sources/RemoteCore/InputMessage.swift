@@ -2,13 +2,41 @@ import Foundation
 
 public enum MouseButton: String, Codable, Sendable { case left, right }
 
+public struct PhysicalKey: Hashable, Sendable, ExpressibleByStringLiteral {
+    public let code: String
+    package let macOSKey: MacOSKey?
+
+    public init(_ code: String) {
+        self.code = code
+        macOSKey = nil
+    }
+
+    public init(stringLiteral value: String) { self.init(value) }
+
+    package init(macOSKey: MacOSKey) {
+        code = "Unidentified"
+        self.macOSKey = macOSKey
+    }
+
+    package struct MacOSKey: Codable, Hashable, Sendable {
+        package enum Kind: String, Codable, Sendable { case virtual, auxiliary }
+        package let kind: Kind
+        package let value: UInt16
+
+        package init(_ kind: Kind, _ value: UInt16) {
+            self.kind = kind
+            self.value = value
+        }
+    }
+}
+
 public struct InputMessage: Codable, Equatable, Sendable {
     public enum Action: Equatable, Sendable {
         case move(CGPoint)
         case down(MouseButton, Int, CGPoint)
         case up(MouseButton, Int, CGPoint)
-        case keyDown(String, repeatKey: Bool? = nil)
-        case keyUp(String)
+        case keyDown(PhysicalKey, repeatKey: Bool? = nil)
+        case keyUp(PhysicalKey)
         case releaseAll
         case echo
     }
@@ -21,7 +49,7 @@ public struct InputMessage: Codable, Equatable, Sendable {
         self.action = action
     }
 
-    private enum Field: String, CodingKey { case eventID, type, button, clickCount, x, y, code, `repeat` }
+    private enum Field: String, CodingKey { case eventID, type, button, clickCount, x, y, code, `repeat`, macOSKey }
     private enum Kind: String, Codable { case mouseDown, mouseMove, mouseUp, keyDown, keyUp, inputEcho, releaseAll }
 
     public init(from decoder: any Decoder) throws {
@@ -43,9 +71,15 @@ public struct InputMessage: Codable, Equatable, Sendable {
             guard !code.isEmpty else {
                 throw DecodingError.dataCorruptedError(forKey: .code, in: fields, debugDescription: "Expected a physical key code")
             }
+            let native = try fields.decodeIfPresent(PhysicalKey.MacOSKey.self, forKey: .macOSKey)
+            guard native == nil || code == "Unidentified" else {
+                throw DecodingError.dataCorruptedError(forKey: .macOSKey, in: fields,
+                                                       debugDescription: "A macOS key requires an unidentified physical code")
+            }
+            let key = native.map { PhysicalKey(macOSKey: $0) } ?? PhysicalKey(code)
             action = kind == .keyDown
-                ? .keyDown(code, repeatKey: try fields.decodeIfPresent(Bool.self, forKey: .repeat))
-                : .keyUp(code)
+                ? .keyDown(key, repeatKey: try fields.decodeIfPresent(Bool.self, forKey: .repeat))
+                : .keyUp(key)
         case .mouseDown, .mouseUp, .mouseMove:
             let point = try CGPoint(x: coordinate(.x), y: coordinate(.y))
             if kind == .mouseMove {
@@ -80,13 +114,15 @@ public struct InputMessage: Codable, Equatable, Sendable {
             try fields.encode(count, forKey: .clickCount)
         case .echo: kind = .inputEcho
         case .releaseAll: kind = .releaseAll
-        case let .keyDown(code, repeatKey):
+        case let .keyDown(key, repeatKey):
             kind = .keyDown
-            try fields.encode(code, forKey: .code)
+            try fields.encode(key.code, forKey: .code)
+            try fields.encodeIfPresent(key.macOSKey, forKey: .macOSKey)
             try fields.encodeIfPresent(repeatKey, forKey: .repeat)
-        case .keyUp(let code):
+        case .keyUp(let key):
             kind = .keyUp
-            try fields.encode(code, forKey: .code)
+            try fields.encode(key.code, forKey: .code)
+            try fields.encodeIfPresent(key.macOSKey, forKey: .macOSKey)
         }
         try fields.encode(kind, forKey: .type)
     }

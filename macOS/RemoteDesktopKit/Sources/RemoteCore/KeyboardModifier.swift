@@ -14,6 +14,10 @@ package struct KeyboardModifier: Sendable {
         modifiers[Int(key)]
     }
 
+    package static func matching(_ key: PhysicalKey) -> Self? {
+        key.virtualKey.flatMap { matching($0) }
+    }
+
     package static let allFlags = modifiers.values.reduce(into: CGEventFlags()) { $0.formUnion($1.flags) }
 
     // NX_DEVICE*KEYMASK in IOLLEvent.h distinguishes the two sides of each modifier.

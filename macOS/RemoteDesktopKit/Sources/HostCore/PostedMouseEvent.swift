@@ -26,6 +26,7 @@ public struct PostedMouseEvent: Equatable {
 public struct PostedKeyEvent {
     public let code: String
     public let virtualKey: CGKeyCode?
+    package let auxiliaryKey: UInt16?
     public let isDown: Bool
     public let isRepeat: Bool
     public let flags: CGEventFlags
@@ -67,8 +68,8 @@ public typealias QuartzMouseInjector = QuartzInputInjector
 
     func post(_ input: PostedKeyEvent) -> Bool {
         guard canPost() else { return false }
-        if KeyboardMediaEvent.supports(input.code) {
-            guard let event = KeyboardMediaEvent.makeEvent(code: input.code, isDown: input.isDown,
+        if let keyType = input.auxiliaryKey {
+            guard let event = KeyboardMediaEvent.makeEvent(keyType: keyType, isDown: input.isDown,
                                                             isRepeat: input.isRepeat, flags: input.flags) else { return false }
             event.post(tap: .cghidEventTap)
             return true

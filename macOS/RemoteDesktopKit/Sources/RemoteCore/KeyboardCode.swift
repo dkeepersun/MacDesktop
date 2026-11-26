@@ -1,6 +1,13 @@
 import Carbon
 import CoreGraphics
 
+extension PhysicalKey {
+    package var virtualKey: CGKeyCode? {
+        if let macOSKey { return macOSKey.kind == .virtual ? macOSKey.value : nil }
+        return KeyboardCode.virtualKey(for: code)
+    }
+}
+
 public enum KeyboardCode {
     public static func code(for virtualKey: CGKeyCode, isoKeyboard: Bool = false) -> String? {
         codes[adjusted(virtualKey, isoKeyboard: isoKeyboard)]
@@ -8,6 +15,15 @@ public enum KeyboardCode {
 
     public static func virtualKey(for code: String, isoKeyboard: Bool = false) -> CGKeyCode? {
         virtualKeys[code].map { adjusted($0, isoKeyboard: isoKeyboard) }
+    }
+
+    package static func code(for virtualKey: CGKeyCode, keyboardType: Int64) -> String? {
+        switch Int(virtualKey) {
+        case kVK_ANSI_Grave, kVK_ISO_Section:
+            code(for: virtualKey, isoKeyboard: isISO(keyboardType: keyboardType))
+        default:
+            code(for: virtualKey)
+        }
     }
 
     package static func isISO(keyboardType: Int64) -> Bool {

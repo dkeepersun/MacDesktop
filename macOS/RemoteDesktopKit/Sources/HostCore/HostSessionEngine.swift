@@ -24,8 +24,8 @@ import RemoteCore
     private var echoRetry: Task<Void, Never>?
     private var closeTask: Task<Void, Never>?
     private var pressed: [(button: MouseButton, clickCount: Int)] = []
-    private var pressedKeys: [String] = []
-    private var inputReleasePending = false
+    private var pressedKeys: [PhysicalKey] = []
+    private var inputReleaseRetry: Task<Void, Never>?
     private var lastPoint = CGPoint.zero
 
     public init(
@@ -167,30 +167,50 @@ import RemoteCore
 
     private func releaseHeldInput() async -> Bool {
         let released = await retryRelease { releaseAll() }
-        inputReleasePending = !released
+        updateReleaseRetry(needed: !released)
         return released
     }
 
+    private func updateReleaseRetry(needed: Bool) {
+        guard needed else {
+            inputReleaseRetry?.cancel()
+            inputReleaseRetry = nil
+            return
+        }
+        guard inputReleaseRetry == nil else { return }
+        // Permission can recover after the session has already closed.
+        inputReleaseRetry = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+                guard let self else { return }
+                if releaseAll() {
+                    inputReleaseRetry = nil
+                    return
+                }
+            }
+        }
+    }
+
     private func apply(_ action: InputMessage.Action) async -> Bool {
-        if inputReleasePending, action != .releaseAll {
+        if inputReleaseRetry != nil, action != .releaseAll {
             // An injection failure must not carry held modifiers into new input.
             guard releaseAll(), inputOpen else { return false }
-            inputReleasePending = false
+            updateReleaseRetry(needed: false)
         }
         switch action {
         case .echo:
             return false
         case .releaseAll:
             return await releaseHeldInput()
-        case let .keyDown(code, repeatKey):
-            let held = pressedKeys.contains(code)
+        case let .keyDown(key, repeatKey):
+            let held = pressedKeys.contains(key)
             guard held == (repeatKey == true),
-                  postKey(code, isDown: true, isRepeat: held) else { return false }
-            if !held { pressedKeys.append(code) }
-        case .keyUp(let code):
-            guard pressedKeys.contains(code) else { return false }
-            let released = await retryRelease { releaseKey(code) }
-            if !released { inputReleasePending = true }
+                  postKey(key, isDown: true, isRepeat: held) else { return false }
+            if !held { pressedKeys.append(key) }
+        case .keyUp(let key):
+            guard pressedKeys.contains(key) else { return false }
+            let released = await retryRelease { releaseKey(key) }
+            if !released { updateReleaseRetry(needed: true) }
             return released
         case .move(let point):
             if let held = pressed.last {
@@ -220,27 +240,34 @@ import RemoteCore
         return true
     }
 
-    private func modifierFlags(releasing code: String? = nil) -> CGEventFlags {
+    private func modifierFlags(releasing key: PhysicalKey? = nil) -> CGEventFlags {
         pressedKeys.reduce(into: []) { flags, held in
-            if held != code, let key = KeyboardCode.virtualKey(for: held), let modifier = KeyboardModifier.matching(key) {
+            if held != key, let modifier = KeyboardModifier.matching(held) {
                 flags.formUnion(modifier.flags)
             }
         }
     }
 
-    private func postKey(_ code: String, isDown: Bool, isRepeat: Bool = false) -> Bool {
-        let key = KeyboardCode.virtualKey(for: code)
-        guard key != nil || KeyboardMediaEvent.supports(code) else { return false }
-        var flags = modifierFlags(releasing: isDown ? nil : code)
-        if isDown, let key, let modifier = KeyboardModifier.matching(key) {
+    private func postKey(_ key: PhysicalKey, isDown: Bool, isRepeat: Bool = false) -> Bool {
+        let virtualKey = key.virtualKey
+        let auxiliaryKey: UInt16?
+        if let native = key.macOSKey {
+            auxiliaryKey = native.kind == .auxiliary ? native.value : nil
+        } else {
+            auxiliaryKey = KeyboardMediaEvent.keyType(for: key.code)
+        }
+        guard virtualKey != nil || auxiliaryKey != nil else { return false }
+        var flags = modifierFlags(releasing: isDown ? nil : key)
+        if isDown, let virtualKey, let modifier = KeyboardModifier.matching(virtualKey) {
             flags.formUnion(modifier.flags)
         }
-        return injectKey(PostedKeyEvent(code: code, virtualKey: key, isDown: isDown, isRepeat: isRepeat, flags: flags))
+        return injectKey(PostedKeyEvent(code: key.code, virtualKey: virtualKey, auxiliaryKey: auxiliaryKey,
+                                        isDown: isDown, isRepeat: isRepeat, flags: flags))
     }
 
-    private func releaseKey(_ code: String) -> Bool {
-        guard postKey(code, isDown: false) else { return false }
-        pressedKeys.removeAll { $0 == code }
+    private func releaseKey(_ key: PhysicalKey) -> Bool {
+        guard postKey(key, isDown: false) else { return false }
+        pressedKeys.removeAll { $0 == key }
         return true
     }
 
@@ -252,8 +279,8 @@ import RemoteCore
                 pressed.removeAll { $0.button == held.button }
             }
         }
-        for code in pressedKeys.reversed() {
-            _ = releaseKey(code)
+        for key in pressedKeys.reversed() {
+            _ = releaseKey(key)
         }
         return pressed.isEmpty && pressedKeys.isEmpty
     }

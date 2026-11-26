@@ -32,8 +32,8 @@ public enum ControllerMouseEvent {
     private var keyboardChannelOpen = false
     private var windowFocused = false
     private var captureRequested = false
-    private enum CapturedKey { case forwarded, released }
-    private var capturedKeys: [String: CapturedKey] = [:]
+    private enum CapturedKey { case forwarded, suppressUntilKeyUp }
+    private var capturedKeys: [PhysicalKey: CapturedKey] = [:]
     public private(set) var keyboardCaptureAvailable = false
     public var keyboardCaptureActive: Bool { keyboardCaptureAvailable && captureRequested }
 
@@ -62,6 +62,7 @@ public enum ControllerMouseEvent {
                 guard let self else { return }
                 setKeyboardCapture(false)
                 stopKeyboardTap()
+                startKeyboardTap()
             }
         )
     }
@@ -74,31 +75,30 @@ public enum ControllerMouseEvent {
 
     private func receiveKey(_ event: ControllerKeyEvent) -> Bool {
         guard keyboardCaptureAvailable else { return false }
-        guard let code = event.code else { return keyboardCaptureActive }
+        guard let key = event.key else { return keyboardCaptureActive }
         if !event.isDown {
-            guard let key = capturedKeys.removeValue(forKey: code) else { return false }
-            if key == .forwarded { enqueueOrderedInput(.keyUp(code)) }
+            guard let captured = capturedKeys.removeValue(forKey: key) else { return false }
+            if captured == .forwarded { enqueueOrderedInput(.keyUp(key)) }
             return true
         }
-        let shortcut: CGEventFlags = [.maskControl, .maskAlternate, .maskCommand]
-        if code == "Escape", event.flags.intersection(shortcut.union([.maskShift, .maskSecondaryFn])) == shortcut {
-            if !event.isRepeat, capturedKeys[code] == nil {
-                capturedKeys[code] = .released
+        if key.code == "Escape", event.hasCaptureShortcutModifiers {
+            if !event.isRepeat, capturedKeys[key] == nil {
+                capturedKeys[key] = .suppressUntilKeyUp
                 setKeyboardCapture(!captureRequested)
             }
             return true
         }
-        if let key = capturedKeys[code] {
-            if key == .forwarded, event.isRepeat, orderedInput.isEmpty {
-                _ = sendInput(.keyDown(code, repeatKey: true))
+        if let captured = capturedKeys[key] {
+            if captured == .forwarded, event.isRepeat {
+                enqueueOrderedInput(.keyDown(key, repeatKey: true))
             }
             return true
         }
 
         guard keyboardCaptureActive else { return false }
         if !event.isRepeat {
-            capturedKeys[code] = .forwarded
-            enqueueOrderedInput(.keyDown(code))
+            capturedKeys[key] = .forwarded
+            enqueueOrderedInput(.keyDown(key))
         }
         return true
     }
@@ -117,20 +117,11 @@ public enum ControllerMouseEvent {
             pendingMove = point
         case .down(let button, let count):
             guard count > 0, pressed.insert(button).inserted else { return }
-            sendButton(.down(button, count, point))
+            enqueueOrderedInput(.down(button, count, point))
         case .up(let button, let count):
             guard pressed.remove(button) != nil else { return }
-            sendButton(.up(button, max(1, count), point))
+            enqueueOrderedInput(.up(button, max(1, count), point))
         }
-    }
-
-    private func sendButton(_ action: InputMessage.Action) {
-        if let pendingMove {
-            // Preserve the last position before the button transition.
-            orderedInput.append(.move(pendingMove))
-            self.pendingMove = nil
-        }
-        enqueueOrderedInput(action)
     }
 
     public func releaseInput() {
@@ -138,14 +129,49 @@ public enum ControllerMouseEvent {
         pendingMove = nil
         pressed.removeAll()
         // Match local key-ups with their captured key-downs after capture is toggled off.
-        capturedKeys = capturedKeys.mapValues { _ in .released }
-        // Cancel unsent clicks and their modifiers together.
-        orderedInput = []
+        capturedKeys = capturedKeys.mapValues { _ in .suppressUntilKeyUp }
+        discardPendingKeys()
         keyboardSendBlockedAt = nil
         enqueueOrderedInput(.releaseAll)
     }
 
+    private func discardPendingKeys() {
+        var skippedModifiers: Set<PhysicalKey> = []
+        var skippedButtons: Set<MouseButton> = []
+        orderedInput = ArraySlice(orderedInput.filter { action in
+            switch action {
+            case .keyDown(_, true):
+                return false
+            case .keyDown, .keyUp:
+                if let modifier = action.changedModifier {
+                    skippedModifiers.formSymmetricDifference([modifier])
+                }
+                return false
+            case let .down(button, _, _), let .up(button, _, _):
+                guard skippedModifiers.isEmpty, !skippedButtons.contains(button) else {
+                    // A skipped button transition changes the matching down/up on the host.
+                    skippedButtons.formSymmetricDifference([button])
+                    return false
+                }
+                return true
+            case .move:
+                return skippedModifiers.isEmpty && skippedButtons.isEmpty
+            case .releaseAll:
+                skippedModifiers.removeAll()
+                skippedButtons.removeAll()
+                return true
+            case .echo:
+                return true
+            }
+        })
+    }
+
     private func enqueueOrderedInput(_ action: InputMessage.Action) {
+        if action.changesPointerContext, let pendingMove {
+            // The button or modifier transition would change how the host injects this move.
+            orderedInput.append(.move(pendingMove))
+            self.pendingMove = nil
+        }
         orderedInput.append(action)
         flushOrderedInput()
         guard !orderedInput.isEmpty, inputRetry == nil else { return }
@@ -185,14 +211,13 @@ public enum ControllerMouseEvent {
     public func displayFrame() {
         flushOrderedInput()
         guard orderedInput.isEmpty, let point = pendingMove,
-              session?.peer.canSendMouseMove == true, sendInput(.move(point)) else { return }
+              session?.peer.hasInputBufferCapacity == true, sendInput(.move(point)) else { return }
         pendingMove = nil
     }
 
     private func sendInput(_ action: InputMessage.Action) -> Bool {
         guard let peer = session?.peer else { return false }
-        // Apply the channel backlog limit before accepting another keyboard event.
-        guard !action.isKeyTransition || peer.canSendMouseMove else { return false }
+        guard !action.isKeyTransition || peer.hasInputBufferCapacity else { return false }
         guard peer.sendInput(InputMessage(nextInputID, action)) else { return false }
         nextInputID += 1
         return true
@@ -315,6 +340,24 @@ public enum ControllerMouseEvent {
 }
 
 private extension InputMessage.Action {
+    var changesPointerContext: Bool {
+        switch self {
+        case .down, .up: true
+        default: changedModifier != nil
+        }
+    }
+
+    var changedModifier: PhysicalKey? {
+        switch self {
+        case .keyDown(_, true):
+            nil
+        case let .keyDown(key, _), let .keyUp(key):
+            KeyboardModifier.matching(key) == nil ? nil : key
+        default:
+            nil
+        }
+    }
+
     var isKeyTransition: Bool {
         switch self {
         case .keyDown, .keyUp: true

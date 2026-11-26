@@ -32,22 +32,14 @@ func physicalKeysMapBothWays(virtualKey: CGKeyCode, code: String) {
     #expect(KeyboardCode.virtualKey(for: "F24") == nil)
 }
 
-@Test(arguments: [true, false])
-func mediaKeysRoundTripThroughQuartz(isDown: Bool) throws {
-    let event = try #require(KeyboardMediaEvent.makeEvent(code: "MediaPlayPause", isDown: isDown,
-                                                          isRepeat: isDown, flags: []))
-    let decoded = try #require(KeyboardMediaEvent(cgEvent: event))
-    #expect(decoded.code == "MediaPlayPause")
-    #expect(decoded.isDown == isDown)
-    #expect(decoded.isRepeat == isDown)
-}
-
-@Test(arguments: [(2, "F2"), (3, "F1")])
-func appleBrightnessKeysHavePhysicalFunctionCodes(auxiliaryType: Int, code: String) throws {
-    let event = try #require(NSEvent.otherEvent(with: .systemDefined, location: .zero, modifierFlags: [],
-                                               timestamp: 0, windowNumber: 0, context: nil, subtype: 8,
-                                               data1: (auxiliaryType << 16) | 0x0A00, data2: -1)?.cgEvent)
-    let decoded = try #require(KeyboardMediaEvent(cgEvent: event))
-    #expect(decoded.code == code)
-    #expect(decoded.isDown)
+@Test(arguments: [(true, true, 0x100A01), (false, false, 0x100B00)])
+func dedicatedMediaPlaybackUsesQuartzAuxiliaryButtonFields(isDown: Bool, isRepeat: Bool, data: Int) throws {
+    let keyType = try #require(KeyboardMediaEvent.keyType(for: "MediaPlayPause"))
+    let quartz = try #require(KeyboardMediaEvent.makeEvent(keyType: keyType, isDown: isDown,
+                                                            isRepeat: isRepeat, flags: []))
+    let event = try #require(NSEvent(cgEvent: quartz))
+    #expect(event.type == .systemDefined)
+    #expect(event.subtype.rawValue == 8)
+    #expect(event.data1 == data)
+    #expect(event.data2 == -1)
 }

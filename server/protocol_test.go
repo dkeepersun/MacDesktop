@@ -59,17 +59,25 @@ func TestSignalingFixturesRoundTrip(t *testing.T) {
 }
 
 func TestInputFixturesRoundTrip(t *testing.T) {
-	type input struct {
-		Type   string   `json:"type"`
-		ID     uint64   `json:"eventID"`
-		X      *float64 `json:"x,omitempty"`
-		Y      *float64 `json:"y,omitempty"`
-		Button string   `json:"button,omitempty"`
-		Clicks int      `json:"clickCount,omitempty"`
-		Code   string   `json:"code,omitempty"`
-		Repeat *bool    `json:"repeat,omitempty"`
+	type macOSKey struct {
+		Kind  string `json:"kind"`
+		Value uint16 `json:"value"`
 	}
-	fixtures := []string{"mouseMove", "mouseDown", "mouseUp", "keyDown", "keyDown-repeat", "keyUp", "releaseAll", "inputEcho"}
+	type input struct {
+		Type     string    `json:"type"`
+		ID       uint64    `json:"eventID"`
+		X        *float64  `json:"x,omitempty"`
+		Y        *float64  `json:"y,omitempty"`
+		Button   string    `json:"button,omitempty"`
+		Clicks   int       `json:"clickCount,omitempty"`
+		Code     string    `json:"code,omitempty"`
+		Repeat   *bool     `json:"repeat,omitempty"`
+		MacOSKey *macOSKey `json:"macOSKey,omitempty"`
+	}
+	fixtures := []string{
+		"mouseMove", "mouseDown", "mouseUp", "keyDown", "keyDown-repeat", "keyDown-macOSAuxiliary",
+		"keyUp", "keyUp-macOSVirtual", "releaseAll", "inputEcho",
+	}
 	for _, fixture := range fixtures {
 		t.Run(fixture, func(t *testing.T) {
 			data, err := os.ReadFile(filepath.Join("../protocol/input", fixture+".json"))
@@ -80,7 +88,8 @@ func TestInputFixturesRoundTrip(t *testing.T) {
 			if err := json.Unmarshal(data, &message); err != nil {
 				t.Fatal(err)
 			}
-			if message.Type != strings.TrimSuffix(fixture, "-repeat") || message.ID == 0 {
+			kind, _, _ := strings.Cut(fixture, "-")
+			if message.Type != kind || message.ID == 0 {
 				t.Fatalf("invalid input envelope: %s", data)
 			}
 			encoded, err := json.Marshal(message)
