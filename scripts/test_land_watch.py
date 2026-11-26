@@ -10,6 +10,11 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 LAND_WATCH = REPO_ROOT / ".codex/skills/land/land_watch.py"
 AI_APPROVAL = "[ai-review]\n\n## AI Review\n\n**Verdict**: approved\n**Round**: 1"
 AI_CHANGES_REQUIRED = AI_APPROVAL.replace("approved", "changes required")
+# Top-level notice posted by the Codex connector on PR #35 (comment 7200252333).
+CODEX_ENVIRONMENT_NOTICE = (
+    "To use Codex here, [create an environment for this repo]"
+    "(https://chatgpt.com/codex/cloud/settings/environments)."
+)
 
 FAKE_GH = """#!/usr/bin/env python3
 import json
@@ -34,29 +39,31 @@ else:
 """
 
 
-def comment(body, login="reviewer", user_type="User"):
+def comment(
+    body, login="reviewer", user_type="User", *, created_at="2026-11-27T00:00:00Z"
+):
     return {
         "body": body,
-        "created_at": "2026-11-27T00:00:00Z",
+        "created_at": created_at,
         "user": {"login": login, "type": user_type},
     }
 
 
 class LandWatchTests(unittest.TestCase):
     def run_watch(
-        self, issue_comments, *, inline_comments=(), reviews=(), check_conclusion="success"
+        self, issue_comments, *, inline_comments=(), reviews=(), check_runs=None
     ):
         responses = {
             "repos/{owner}/{repo}/issues/26/comments": issue_comments,
             "repos/{owner}/{repo}/pulls/26/comments": inline_comments,
             "repos/{owner}/{repo}/pulls/26/reviews": reviews,
-            "repos/{owner}/{repo}/commits/test-head/check-runs": {
+            "repos/{owner}/{repo}/commits/test-head/check-runs": check_runs or {
                 "total_count": 1,
                 "check_runs": [
                     {
                         "name": "verify",
                         "status": "completed",
-                        "conclusion": check_conclusion,
+                        "conclusion": "success",
                     },
                 ],
             },
@@ -91,20 +98,81 @@ class LandWatchTests(unittest.TestCase):
         self.assertIn("Checks passed", result.stdout)
 
     def test_ai_approval_does_not_override_failed_ci(self):
-        result = self.run_watch([comment(AI_APPROVAL)], check_conclusion="failure")
+        result = self.run_watch([comment(AI_APPROVAL)], check_runs={
+            "total_count": 1,
+            "check_runs": [{"name": "verify", "status": "completed", "conclusion": "failure"}],
+        })
 
         self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
         self.assertIn("Checks failed:", result.stdout)
 
+    def test_latest_ai_approval_supersedes_real_review_history(self):
+        # GitHub issue comments and verify check from PR #21, head 6c2c644.
+        fixture = Path(__file__).with_name("fixtures") / "land-watch-pr-21.json"
+        result = self.run_watch(**json.loads(fixture.read_text(encoding="utf-8")))
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Checks passed", result.stdout)
+
     def assert_feedback_blocks(self, issue_comments=(), **feedback):
         result = self.run_watch(
-            [*issue_comments, comment(AI_APPROVAL)],
+            [comment(AI_APPROVAL, created_at="2026-11-26T23:00:00Z"), *issue_comments],
             **feedback,
         )
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
 
-    def test_ai_changes_required_blocks_even_with_ai_approval(self):
-        self.assert_feedback_blocks([comment(AI_CHANGES_REQUIRED)])
+    def test_later_ai_changes_required_blocks_after_approval(self):
+        result = self.run_watch([
+            comment(AI_CHANGES_REQUIRED, created_at="2026-11-27T00:01:00Z"),
+            {
+                **comment(AI_APPROVAL, created_at="2026-11-27T00:00:00Z"),
+                "updated_at": "2026-11-27T00:02:00Z",
+            },
+            comment("[codex] Addressed earlier feedback.", created_at="2026-11-27T00:03:00Z"),
+        ])
+
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("Review comments detected", result.stdout)
+
+    def test_latest_ai_escalation_blocks_after_approval(self):
+        self.assert_feedback_blocks([
+            comment(AI_APPROVAL.replace("approved", "escalated to human")),
+        ])
+
+    def test_codex_environment_notice_does_not_block_approval(self):
+        result = self.run_watch([
+            comment("<!-- linear-linkback -->", "linear-code[bot]", "Bot"),
+            comment(
+                CODEX_ENVIRONMENT_NOTICE,
+                "chatgpt-codex-connector[bot]",
+                "Bot",
+                created_at="2026-11-26T18:16:03Z",
+            ),
+            comment(AI_APPROVAL),
+        ])
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Checks passed", result.stdout)
+
+    def test_same_connector_with_actionable_feedback_blocks_approval(self):
+        body = CODEX_ENVIRONMENT_NOTICE + "\n\nPlease fix the failing layout."
+        result = self.run_watch([
+            comment(
+                CODEX_ENVIRONMENT_NOTICE,
+                "chatgpt-codex-connector[bot]",
+                "Bot",
+                created_at="2026-11-26T18:16:03Z",
+            ),
+            comment(body, "chatgpt-codex-connector[bot]", "Bot"),
+            comment(AI_APPROVAL, created_at="2026-11-27T00:01:00Z"),
+        ])
+
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("Codex left comments", result.stdout)
+        self.assertIn("Please fix the failing layout.", result.stdout)
+
+    def test_environment_notice_text_posted_by_a_human_blocks_approval(self):
+        self.assert_feedback_blocks([comment(CODEX_ENVIRONMENT_NOTICE)])
 
     def test_ai_changes_required_can_quote_the_review_request_command(self):
         body = AI_CHANGES_REQUIRED + "\n\n### Spec\n- Fix the `@codex review` handling."

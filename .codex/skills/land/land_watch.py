@@ -11,8 +11,13 @@ from typing import Any
 
 POLL_SECONDS = 10
 CHECKS_APPEAR_TIMEOUT_SECONDS = 120
+CODEX_CONNECTOR_LOGIN = "chatgpt-codex-connector[bot]"
+CODEX_ENVIRONMENT_NOTICE = (
+    "To use Codex here, [create an environment for this repo]"
+    "(https://chatgpt.com/codex/cloud/settings/environments)."
+)
 CODEX_BOTS = {
-    "chatgpt-codex-connector[bot]",
+    CODEX_CONNECTOR_LOGIN,
     "github-actions[bot]",
     "codex-gc-app[bot]",
     "app/codex-gc-app",
@@ -303,6 +308,34 @@ def is_ai_review_approval(body: str) -> bool:
     ) is not None
 
 
+def current_issue_comments(comments: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    ai_reviews: list[dict[str, Any]] = []
+    current: list[dict[str, Any]] = []
+    for comment in comments:
+        body = (comment.get("body") or "").strip()
+        if (
+            body == CODEX_ENVIRONMENT_NOTICE
+            and comment.get("user", {}).get("login") == CODEX_CONNECTOR_LOGIN
+        ):
+            continue
+        if is_ai_review_body(body):
+            ai_reviews.append(comment)
+        else:
+            current.append(comment)
+
+    # GitHub's creation timestamps have second precision. Comment IDs break ties.
+    latest_review = max(
+        ai_reviews,
+        key=lambda comment: (comment.get("created_at") or "", comment.get("id") or 0),
+        default=None,
+    )
+    if latest_review is not None:
+        body = (latest_review.get("body") or "").strip()
+        if not is_ai_review_approval(body):
+            current.append(latest_review)
+    return current
+
+
 def latest_codex_issue_reply_time(
     comments: list[dict[str, Any]],
 ) -> datetime | None:
@@ -357,6 +390,7 @@ def filter_issue_review_comments(
             latest_ack is not None
             and created_time is not None
             and created_time <= latest_ack
+            and not is_ai_review_body(body)
         ):
             continue
         filtered.append(comment)
@@ -494,11 +528,7 @@ async def fetch_review_context(
     list[dict[str, Any]],
     datetime | None,
 ]:
-    issue_comments = [
-        comment
-        for comment in await get_issue_comments(pr_number)
-        if not is_ai_review_approval(comment.get("body") or "")
-    ]
+    issue_comments = current_issue_comments(await get_issue_comments(pr_number))
     review_request_at = latest_review_request_at(issue_comments)
     review_comments = await get_review_comments(pr_number)
     reviews = await get_reviews(pr_number)

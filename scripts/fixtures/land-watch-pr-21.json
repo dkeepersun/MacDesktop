@@ -1,0 +1,56 @@
+{
+  "issue_comments": [
+    {
+      "id": 7191105323,
+      "body": "<!-- linear-linkback -->\n<details>\n<summary><a href=\"https://linear.app/dksun/issue/DKS-131/主机在鼠标松开注入持续失败后继续清理按钮\">DKS-131 主机在鼠标松开注入持续失败后继续清理按钮</a></summary>\n<p>\n\n@dk，主机成功注入鼠标按下后，如果显式鼠标松开在短时重试窗口内仍无法注入，主机会继续把按钮标记为按下。注入恢复后，下一次移动仍可能被当作拖动，直到收到「全部松开」或会话结束。此路径也存在于 P1-04 的基线中。复用其主机后台释放机制处理这种失败。 [DKS-104](https://linear.app/dksun/issue/DKS-104)\n\n## 验收标准\n\n- ☐ 通过 HostCore 假通道和假注入重现鼠标松开连续失败。注入恢复且没有新输入时，主机仍能完成松开。之后的移动为普通移动。\n- ☐ 释放等待与会话结束、通道关闭或新会话交错时，旧按钮得到清理，后续会话的按钮状态保持独立。\n- ☐ 保留普通点击、拖拽、黑边松开及修饰键清理行为。运行 `scripts/verify.sh`。\n\n延迟释放后的回显由 DKS-130 跟踪。\n</p>\n</details>\n<!-- linear-review-link -->\n<p><a href=\"https://linear.app/dksun/review/dks-131-主机在鼠标松开注入持续失败后继续清理按钮-ce635bcd5624?openGuide=true\">Review in Linear</a></p>\n",
+      "created_at": "2026-11-26T11:44:24Z",
+      "updated_at": "2026-11-26T11:44:25Z",
+      "user": {
+        "login": "linear-code[bot]",
+        "type": "Bot"
+      }
+    },
+    {
+      "id": 7191268157,
+      "body": "[ai-review]\n\n## AI Review\n\n**Verdict**: changes required\n**Round**: 1\n\n### Verification\n- scripts/verify.sh: Verification summary | Go tests=PASS | Swift Package tests=PASS | Host build=PASS | Controller build=PASS | total=243s\n- CI `verify`: 通过，提交 `db8a0e1`。[Verification 运行记录](https://github.com/dkeepersun/mac_desktop/actions/runs/45813266393/job/139886339689)\n- Commit statuses: 提交的状态列表为空，唯一检查来自 GitHub Actions。\n\n### Standards\n- `HostSignalingTests.swift:529`、`:562`、`:641` 用固定的第 4、5 次失败区分短时重试与后台重试。如果短时重试增加一次，空闲恢复用例仍可通过，但实际完成松开的是短时重试。会话结束用例也会提前触发。按 `.codex/skills/tdd/SKILL.md:14`，用假注入器的显式开关控制恢复，并从假通道回显等外部信号确认短时输入处理已结束，再恢复注入或结束会话。 — blocking\n- `HostSessionEngine.swift:625` 的 `retryPendingReleases()` 在鼠标释放队列为空时还会执行全量清理。显式表达两种清理模式，可以让调用方更容易看清清理范围。 — note\n- `HostSignalingTests.swift:528`、`:561` 的两个假注入闭包重复了拒绝松开和记录事件的逻辑，可复用本次新增的 `RecordingMouseInjector`。 — note\n\n### Spec\n- `HostSessionEngine.swift:558–567`、`:628–630` 会让一个失败的松开阻塞另一个按钮。让假注入器只拒绝左键松开，先发送左键按下和松开，再完成一次右击。当前实现会注入右键按下，却把右键松开排在左键之后，每次重试遇到左键失败就退出。基线会独立尝试右键松开。这违反 DKS-95「单击、双击、右键、拖拽在主机上都正确执行」。请在左键仍受阻时完成可成功的右键松开，并用 HostCore 假通道和假注入覆盖该序列。 — blocking\n- `HostSessionEngine.swift:547–551` 在有任意待松开按钮时丢弃所有移动。先按左键，再按右键，保持右键按住并让左键松开持续失败，下一条移动在基线会注入右键拖动，在当前实现中会被丢弃。DKS-131 要求「保留普通点击、拖拽、黑边松开及修饰键清理行为」。请保留仍按住的右键拖动，并继续防止待松开的左键产生误拖动。 — blocking\n\n### Follow-ups filed\n- 无\n\n### Manual checks\n- 不适用",
+      "created_at": "2026-11-26T11:52:10Z",
+      "updated_at": "2026-11-26T11:52:10Z",
+      "user": {
+        "login": "dkeepersun",
+        "type": "User"
+      }
+    },
+    {
+      "id": 7191772759,
+      "body": "[ai-review]\n\n## AI Review\n\n**Verdict**: changes required\n**Round**: 2\n\n### Verification\n- scripts/verify.sh: Verification summary | Go tests=PASS | Swift Package tests=PASS | Host build=PASS | Controller build=PASS | total=233s\n- CI `verify`: 提交 `ac0a512` 通过。[Verification 运行记录](https://github.com/dkeepersun/mac_desktop/actions/runs/45816687657/job/139898123608)\n- Commit statuses: 状态列表为空，唯一检查来自 GitHub Actions。\n- 审查期间 `origin/main` 前进到 `a097c77`（DKS-105）。本地合并在 `HostSessionEngine.swift` 冲突，已中止合并。上述本地结果针对 PR head `ac0a512`。\n\n### Standards\n- `HostSessionEngine.swift:597–601` 的 `lastPostedMouseEventID` 记录的是按协议顺序成功注入的最大事件 ID。后台可能稍后注入较早的事件，命名可体现这一点。 — note\n- `HostSignalingTests.swift:794–802` 的 `RecordingMouseInjector()` 默认拒绝左右键松开。构造时显式指定被拒绝的按钮，可以直接看出每个用例的故障条件。 — note\n\n### Spec\n- `HostSessionEngine.swift:647–655` 只在进入整批后台重试前检查 `inputOpen`。让 HostCore 假注入器拒绝两个按钮松开，保持 Shift 按下，等两个松开都进入后台重试后恢复注入。在第一个补松开的注入回调内同步发出 `.closed`。按代码路径，关闭回调将 `inputOpen` 设为 `false` 并安排清理，循环仍继续用缓存的 Shift 标志注入第二个松开，随后才松开 Shift。这违反 DKS-131 的通道关闭及修饰键清理要求。生产 WebRTC 适配器异步派发关闭通知，此处是公开 HostCore 适配器在同步回调下的静态发现。请在每次尝试前检查通道是否仍开放，让未松开的按钮交由全量清理路径处理，并用假通道和假注入断言关闭后的顺序为先松开 Shift，再松开剩余按钮。 — blocking\n\n### Follow-ups filed\n- 无\n\n### Manual checks\n- 不适用\n",
+      "created_at": "2026-11-26T12:15:37Z",
+      "updated_at": "2026-11-26T12:15:37Z",
+      "user": {
+        "login": "dkeepersun",
+        "type": "User"
+      }
+    },
+    {
+      "id": 7192140553,
+      "body": "[ai-review]\n\n## AI Review\n\n**Verdict**: approved\n**Round**: 3\n\n### Verification\n- scripts/verify.sh: Verification summary | Go tests=PASS | Swift Package tests=PASS | Host build=PASS | Controller build=PASS | total=127s\n- CI `verify`: PR 当前提交 `6c2c644` 通过。[Verification 运行记录](https://github.com/dkeepersun/mac_desktop/actions/runs/45819501916/job/139907765276)\n- Commit statuses: 状态列表为空，唯一检查来自 GitHub Actions。\n- 本地检出的 `6c2c644` 已包含 `origin/main` 的 `a097c77`。本地合并检查通过，140 项 Swift 测试通过。\n\n### Standards\n- 测试通过 HostCore 的假信令、假 DataChannel 和假注入器观察会话行为。PR 正文包含验证摘要、自查及边界检查、处置、影响范围和人工清单。\n- `HostSessionEngine.swift:675,697` 的显式与全量松开分别在注入成功后移除已按下的按钮。可复用这一步状态更新，同时保留各自的位置和修饰键规则。 — note\n- `HostSignalingTests.swift:658,741,833` 重复创建假对端、启动会话并取得回调，可以提取共同准备步骤并保留各场景的注入条件。 — note\n- `HostSignalingTests.swift:795–798` 等待拒绝信号后关闭通道。由拒绝注入的回调同步关闭能严格保证关闭发生在短时重试期间。 — note\n\n### Spec\n- 假通道用例通过后续回显确认短时松开重试已结束，并验证无新输入时恢复松开、下一次为普通移动、另一按钮的点击和拖动、会话切换以及通道同步关闭时先松开 Shift 再松开剩余按钮。DKS-105 的滚动位置、阶段、修饰键及回显在两项功能交错时均通过验证。\n- `HostSessionEngine.swift:605–611,675–677` 在较新的右键拖动之后，仍可按原坐标注入较早的左键松开，同时保留较新的拖动坐标供全量清理。假注入验证了事件位置，实际鼠标指针是否回跳尚未实测。 [Quartz 事件位置](https://developer.apple.com/documentation/coregraphics/cgevent/init%28mouseeventsource%3Amousetype%3Amousecursorposition%3Amousebutton%3A%29?language=objc) — note\n\n### Follow-ups filed\n- 无。延迟松开后补发回显由 DKS-130 跟踪。\n\n### Manual checks\n- 已追加至 [DKS-109](https://linear.app/dksun/issue/DKS-109/p1-13-阶段-1-人工验收#comment-3928a7c0)。\n",
+      "created_at": "2026-11-26T12:32:45Z",
+      "updated_at": "2026-11-26T12:32:45Z",
+      "user": {
+        "login": "dkeepersun",
+        "type": "User"
+      }
+    }
+  ],
+  "check_runs": {
+    "total_count": 1,
+    "check_runs": [
+      {
+        "name": "verify",
+        "status": "completed",
+        "conclusion": "success",
+        "started_at": "2026-11-26T12:25:30Z",
+        "completed_at": "2026-11-26T12:27:00Z"
+      }
+    ]
+  }
+}
