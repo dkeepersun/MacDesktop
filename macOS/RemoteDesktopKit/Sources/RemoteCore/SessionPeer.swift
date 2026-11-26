@@ -16,6 +16,7 @@ public protocol SharedDisplayVideoSink: AnyObject, Sendable {
 }
 
 @MainActor public protocol SessionPeer: AnyObject {
+    var onConnectionChange: ConnectionChangeHandler? { get set }
     var localCandidates: AsyncStream<ICECandidate> { get }
     func addSharedDisplayTrack() throws -> any SharedDisplayVideoSink
     func createDataChannel(label: String) throws
@@ -78,6 +79,7 @@ public typealias SendSignalingMessage = @MainActor (SignalingMessage) async thro
 
     package func close() {
         candidateSender?.cancel()
+        peer.onConnectionChange = nil
         peer.close()
     }
 }

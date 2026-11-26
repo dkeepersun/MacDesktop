@@ -48,6 +48,7 @@ private enum WebRTCError: Error {
 }
 
 @MainActor private final class WebRTCPeer: NSObject, SessionPeer, RTCPeerConnectionDelegate {
+    var onConnectionChange: ConnectionChangeHandler?
     let localCandidates: AsyncStream<ICECandidate>
     private let candidateOutput: AsyncStream<ICECandidate>.Continuation
     private let factory: RTCPeerConnectionFactory
@@ -155,6 +156,23 @@ private enum WebRTCError: Error {
     nonisolated func peerConnection(_ connection: RTCPeerConnection, didRemove stream: RTCMediaStream) {}
     nonisolated func peerConnectionShouldNegotiate(_ connection: RTCPeerConnection) {}
     nonisolated func peerConnection(_ connection: RTCPeerConnection, didChange state: RTCIceConnectionState) {}
+    nonisolated func peerConnection(_ connection: RTCPeerConnection, didChange state: RTCPeerConnectionState) {
+        if state == .failed {
+            Task { @MainActor in await onConnectionChange?(.failed) }
+        }
+    }
+
+    nonisolated func peerConnection(
+        _ connection: RTCPeerConnection, didChangeLocalCandidate local: RTCIceCandidate,
+        remoteCandidate remote: RTCIceCandidate, lastReceivedMs: Int32, changeReason: String
+    ) {
+        let types = [local.sdp, remote.sdp].map { sdp in
+            let fields = sdp.split(separator: " ")
+            return fields.count > 7 && fields[6] == "typ" ? String(fields[7]) : ""
+        }
+        let direct = types.allSatisfy { ["host", "srflx", "prflx"].contains($0) }
+        Task { @MainActor in await onConnectionChange?(direct ? .direct : .connecting) }
+    }
     nonisolated func peerConnection(_ connection: RTCPeerConnection, didChange state: RTCIceGatheringState) {}
     nonisolated func peerConnection(_ connection: RTCPeerConnection, didRemove candidates: [RTCIceCandidate]) {}
 }

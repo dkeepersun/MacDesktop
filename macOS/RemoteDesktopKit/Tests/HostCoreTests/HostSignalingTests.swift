@@ -75,6 +75,7 @@ import Testing
 }
 
 @MainActor private final class OfferPeer: SessionPeer {
+    var onConnectionChange: ConnectionChangeHandler?
     let video = VideoSink()
     var channelLabels: [String] = []
     var steps: [String] = []
@@ -124,4 +125,71 @@ private final class VideoSink: SharedDisplayVideoSink {
     func stop() async {
         sink = nil
     }
+}
+
+@Test @MainActor func hostShowsSessionPathIdentityAndEndReasons() async throws {
+    let peer = OfferPeer()
+    var sent: [SignalingMessage] = []
+    let engine = HostSessionEngine(capture: Capture(), makePeer: { _, _ in peer }, send: { sent.append($0) })
+    let start = SignalingMessage(.sessionStarted(sessionID: "s", iceServers: [], controllerName: "Book"))
+    try await engine.receive(start)
+    #expect(engine.state == .connecting)
+    #expect(engine.controllerName == "Book")
+    await peer.onConnectionChange?(.direct)
+    #expect(engine.state == .direct)
+    await engine.disconnect()
+    #expect(engine.state == .disconnected(.peerEnded))
+    #expect(sent.last?.payload == .sessionEnded(sessionID: "s", reason: .peerEnded))
+    try await engine.receive(start)
+    await peer.onConnectionChange?(.failed)
+    #expect(engine.state == .disconnected(.networkInterrupted))
+    try await engine.receive(start)
+    try await engine.receive(SignalingMessage(.sessionEnded(sessionID: "s", reason: .controllerDisconnected)))
+    #expect(engine.state == .disconnected(.controllerDisconnected))
+}
+
+@Test @MainActor func hostRetriesWithBackoffAndRegistersAgain() async {
+    var attempts = 0
+    var sent: [SignalingMessage] = []
+    var delays: [Duration] = []
+    let signaling = HostSignaling(makeConnection: {
+        attempts += 1
+        return ReconnectSocket(canRegister: attempts != 2) { sent.append($0) }
+    }, sleep: { delay in
+        delays.append(delay)
+        if delays.count == 3 { throw CancellationError() }
+    })
+    let engine = HostSessionEngine(capture: Capture(), makePeer: { _, _ in OfferPeer() }, send: signaling.send)
+    await signaling.run(engine: engine, name: "mini", installationID: "host")
+    #expect(delays == [.seconds(1), .seconds(2), .seconds(1)])
+    #expect(sent.map(\.payload) == Array(repeating: .registerHost(name: "mini", installationID: "host"), count: 2))
+}
+
+@MainActor private final class ReconnectSocket: SignalingConnection {
+    let canRegister: Bool
+    let record: (SignalingMessage) -> Void
+
+    init(canRegister: Bool, record: @escaping (SignalingMessage) -> Void) {
+        self.canRegister = canRegister
+        self.record = record
+    }
+
+    func send(_ message: SignalingMessage) async throws {
+        guard canRegister else { throw CancellationError() }
+        record(message)
+    }
+
+    func run(registering register: @MainActor () async throws -> Void,
+             receiving receive: @MainActor (SignalingMessage) async throws -> Void) async throws {
+        try await register()
+    }
+}
+
+@Test @MainActor func peerCreationFailureEndsAllocatedSession() async throws {
+    var sent: [SignalingMessage] = []
+    let engine = HostSessionEngine(capture: Capture(), makePeer: { _, _ in throw CancellationError() },
+                                   send: { sent.append($0) })
+    try await engine.receive(SignalingMessage(.sessionStarted(sessionID: "failed", iceServers: [])))
+    #expect(engine.state == .disconnected(.networkInterrupted))
+    #expect(sent.last?.payload == .sessionEnded(sessionID: "failed", reason: .networkInterrupted))
 }

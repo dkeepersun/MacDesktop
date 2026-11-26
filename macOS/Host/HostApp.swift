@@ -1,6 +1,5 @@
 import AppKit
 import HostCore
-import OSLog
 import RemoteCore
 import SwiftUI
 
@@ -10,6 +9,13 @@ struct HostApp: App {
 
     var body: some Scene {
         MenuBarExtra("主机", systemImage: "display") {
+            if let engine = startup.engine {
+                Text(engine.state.description)
+                if let name = engine.controllerName { Text("控制端 · \(name)") }
+                if engine.state == .connecting || engine.state == .direct {
+                    Button("断开会话") { Task { await engine.disconnect() } }
+                }
+            }
             Button("退出主机") {
                 NSApplication.shared.terminate(nil)
             }
@@ -18,28 +24,18 @@ struct HostApp: App {
 }
 
 @MainActor
-private final class HostStartup: NSObject, NSApplicationDelegate {
+private final class HostStartup: NSObject, NSApplicationDelegate, ObservableObject {
+    @Published private(set) var engine: HostSessionEngine?
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         let configuration = UserDefaults.standard
         let identity = InstallationIdentity(name: configuration.string(forKey: "hostName"))
         let address = configuration.string(forKey: "serverAddress") ?? SignalingSocket.defaultAddress
-        guard let socket = SignalingSocket(serverAddress: address) else { return }
-
-        let factory = WebRTCSessionFactory()
+        let signaling = HostSignaling { SignalingSocket(serverAddress: address) }
         let engine = HostSessionEngine(
-            capture: ScreenCaptureKitDisplay(), makePeer: factory.makePeer, send: socket.send
+            capture: ScreenCaptureKitDisplay(), makePeer: WebRTCSessionFactory().makePeer, send: signaling.send
         )
-
-        Task {
-            do {
-                try await socket.run(registering: {
-                    try await engine.register(name: identity.name, installationID: identity.id)
-                }, receiving: engine.receive)
-            } catch {
-                Logger(subsystem: "com.dkeepersun.macdesktop.host", category: "Signaling")
-                    .error("主机信令已结束：\(error.localizedDescription)")
-            }
-            await engine.close()
-        }
+        self.engine = engine
+        Task { await signaling.run(engine: engine, name: identity.name, installationID: identity.id) }
     }
 }

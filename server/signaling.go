@@ -48,6 +48,8 @@ func (s *session) other(p *peer) *peer {
 }
 
 type signaling struct {
+	pingInterval   time.Duration
+	pongTimeout    time.Duration
 	mu             sync.Mutex
 	devices        map[deviceID]*registeredDevice
 	offlineDevices []deviceID // oldest disconnect first
@@ -56,10 +58,16 @@ type signaling struct {
 }
 
 func newSignalingHandler() http.Handler {
+	return signalingHandlerWithHeartbeat(20*time.Second, 10*time.Second)
+}
+
+func signalingHandlerWithHeartbeat(interval, timeout time.Duration) http.Handler {
 	s := &signaling{
-		devices:  make(map[deviceID]*registeredDevice),
-		revision: rand.Text(),
-		changed:  make(chan struct{}),
+		pingInterval: interval,
+		pongTimeout:  timeout,
+		devices:      make(map[deviceID]*registeredDevice),
+		revision:     rand.Text(),
+		changed:      make(chan struct{}),
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /ws", s.connect)
@@ -83,6 +91,26 @@ func (s *signaling) connect(w http.ResponseWriter, r *http.Request) {
 		outbox:   make(chan any, 32),
 		cancel:   cancel,
 	}
+	heartbeatDone := make(chan struct{})
+	go func() {
+		defer close(heartbeatDone)
+		defer cancel()
+		ticker := time.NewTicker(s.pingInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				deadline, stop := context.WithTimeout(ctx, s.pongTimeout)
+				err := conn.Ping(deadline)
+				stop()
+				if err != nil {
+					return
+				}
+			}
+		}
+	}()
 	writerDone := make(chan struct{})
 	go func() {
 		defer close(writerDone)
@@ -101,15 +129,19 @@ func (s *signaling) connect(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}()
+	networkInterrupted := false
 	defer func() {
 		cancel()
-		s.disconnect(p)
+		s.disconnect(p, networkInterrupted)
+		<-heartbeatDone
 		<-writerDone
 	}()
 
 	for {
 		frameType, data, err := conn.Read(ctx)
 		if err != nil {
+			status := websocket.CloseStatus(err)
+			networkInterrupted = status != websocket.StatusNormalClosure && status != websocket.StatusGoingAway
 			return
 		}
 		message, err := decodeMessage(data)
@@ -129,6 +161,10 @@ func (s *signaling) handle(p *peer, message any) bool {
 		return ok && s.register(p, registration)
 	}
 
+	if entry := s.devices[p.id]; entry == nil || entry.peer != p {
+		return false
+	}
+
 	switch message := message.(type) {
 	case *sessionRequest:
 		if p.id.role != roleController || message.HostInstallationID == "" {
@@ -146,7 +182,7 @@ func (s *signaling) handle(p *peer, message any) bool {
 		message.Authorization = nil
 		p.relay(message.SessionID, message)
 	case *sessionEnded:
-		if message.Reason != reasonPeerEnded &&
+		if message.Reason != reasonPeerEnded && message.Reason != reasonNetworkInterrupted &&
 			(p.id.role != roleHost || message.Reason != reasonSharedDisplayChanged) {
 			return false
 		}
@@ -172,7 +208,8 @@ func (s *signaling) register(p *peer, message *registration) bool {
 	id := deviceID{role: role, installationID: message.InstallationID}
 	if previous := s.devices[id]; previous != nil {
 		if previous.peer != nil {
-			return false
+			previous.peer.endSessions(reasonNetworkInterrupted)
+			previous.peer.cancel()
 		}
 		s.offlineDevices = slices.DeleteFunc(s.offlineDevices, func(offlineID deviceID) bool {
 			return offlineID == id
@@ -204,9 +241,10 @@ func (s *signaling) startSession(controller *peer, hostInstallationID string) {
 	host.sessions[current.id] = current
 	controller.sessions[current.id] = current
 	started := sessionStarted{
-		envelope:   envelope{Type: typeSessionStarted},
-		SessionID:  current.id,
-		ICEServers: []iceServer{},
+		envelope:       envelope{Type: typeSessionStarted},
+		SessionID:      current.id,
+		ICEServers:     []iceServer{},
+		ControllerName: s.devices[controller.id].name,
 	}
 	host.send(started)
 	controller.send(started)
@@ -225,11 +263,11 @@ func (s *session) end(sender *peer, message sessionEnded) {
 	s.other(sender).send(message)
 }
 
-func (s *signaling) disconnect(p *peer) {
+func (s *signaling) disconnect(p *peer, networkInterrupted bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if p.id.role == "" {
+	if entry := s.devices[p.id]; entry == nil || entry.peer != p {
 		return
 	}
 	s.devices[p.id].peer = nil
@@ -242,6 +280,15 @@ func (s *signaling) disconnect(p *peer) {
 	if p.id.role == roleController {
 		reason = reasonControllerDisconnected
 	}
+	if networkInterrupted {
+		reason = reasonNetworkInterrupted
+	}
+	p.endSessions(reason)
+	s.broadcastDevices()
+	s.notifyAdmin()
+}
+
+func (p *peer) endSessions(reason disconnectReason) {
 	for _, current := range p.sessions {
 		current.end(p, sessionEnded{
 			envelope:  envelope{Type: typeSessionEnded},
@@ -249,8 +296,6 @@ func (s *signaling) disconnect(p *peer) {
 			Reason:    reason,
 		})
 	}
-	s.broadcastDevices()
-	s.notifyAdmin()
 }
 
 func (s *signaling) broadcastDevices() {

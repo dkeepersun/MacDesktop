@@ -32,13 +32,15 @@ import Testing
     try #require(await controller.requestSession(with: host))
     try await first.deliver(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
 
+    controller.name = "Renamed"
+    #expect(first.sent.first?.payload == .registerController(name: "MacBook", installationID: "install-1"))
     controller.connect(to: "superseded")
     controller.connect(to: "second")
     #expect(controller.hosts.isEmpty)
     try await second.waitForRegistration()
     #expect(first.ended)
     #expect(peer.closed)
-    #expect(second.sent == [SignalingMessage(.registerController(name: "MacBook", installationID: "install-1"))])
+    #expect(second.sent == [SignalingMessage(.registerController(name: "Renamed", installationID: "install-1"))])
 }
 
 @MainActor private final class FakeSignalingConnection: SignalingConnection {
@@ -180,6 +182,7 @@ import Testing
 }
 
 @MainActor private final class AnswerPeer: SessionPeer {
+    var onConnectionChange: ConnectionChangeHandler?
     var steps: [String] = []
     let closure = AsyncStream.makeStream(of: Void.self)
     private(set) var closed = false
@@ -207,4 +210,37 @@ import Testing
     private enum UnexpectedCall: Error {
         case addSharedDisplayTrack, createDataChannel, makeOffer
     }
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func controllerShowsRejectionAndDisconnectReasons() async throws {
+    let fixture = try await ControllerFixture()
+    defer { fixture.connection.finish() }
+    try #require(await fixture.controller.requestSession(with: fixture.host))
+    #expect(fixture.controller.state == .connecting)
+    try await fixture.connection.deliver(SignalingMessage(.sessionRejected(reason: .hostBusy)))
+    #expect(fixture.controller.state == .disconnected(.hostBusy))
+    try await fixture.startSession()
+    await fixture.peer.onConnectionChange?(.direct)
+    #expect(fixture.controller.state == .direct)
+    await fixture.peer.onConnectionChange?(.failed)
+    #expect(fixture.controller.state == .disconnected(.networkInterrupted))
+    #expect(fixture.connection.sent.last?.payload == .sessionEnded(sessionID: "session-1", reason: .networkInterrupted))
+    try await fixture.startSession()
+    await fixture.controller.disconnect()
+    #expect(fixture.controller.state == .disconnected(.peerEnded))
+    try await fixture.startSession()
+    try await fixture.connection.deliver(SignalingMessage(.sessionEnded(sessionID: "session-1", reason: .hostDisconnected)))
+    #expect(fixture.controller.state == .disconnected(.hostDisconnected))
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func closingWindowDuringRequestEndsTheLateSession() async throws {
+    let fixture = try await ControllerFixture()
+    defer { fixture.connection.finish() }
+    try #require(await fixture.controller.requestSession(with: fixture.host))
+    await fixture.controller.disconnect()
+    try #require(await !fixture.controller.requestSession(with: fixture.host))
+    try await fixture.connection.deliver(SignalingMessage(.sessionStarted(sessionID: "late", iceServers: [])))
+    #expect(fixture.connection.sent.last?.payload == .sessionEnded(sessionID: "late", reason: .peerEnded))
+    #expect(fixture.controller.state == .disconnected(.peerEnded))
+    try #require(await fixture.controller.requestSession(with: fixture.host))
 }
