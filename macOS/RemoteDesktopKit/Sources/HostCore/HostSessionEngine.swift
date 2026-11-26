@@ -34,7 +34,12 @@ public enum DisplayCaptureError: Error {
         case allInput
     }
 
-    private static let pendingEchoLimit = 256
+    private enum ReleaseEchoCompletion {
+        case keyUp(PhysicalKey)
+        case releaseAll
+    }
+
+    private static let inputEchoQueueLimit = 256
 
     public private(set) var state = SessionState.idle
     public private(set) var controllerName: String?
@@ -66,6 +71,7 @@ public enum DisplayCaptureError: Error {
     private var pressedKeys: [PhysicalKey] = []
     private var pendingMouseReleases: [MouseRelease] = []
     private var inputReleaseRetry: (mode: ReleaseRetryMode, task: Task<Void, Never>)?
+    private var deferredReleaseEchoes: ArraySlice<(eventID: UInt64, completion: ReleaseEchoCompletion)> = []
     private var lastPoint = CGPoint.zero
     private var highestPostedMouseEventID: UInt64?
     private var scrollRemainder = SIMD2<Double>.zero
@@ -487,6 +493,7 @@ public enum DisplayCaptureError: Error {
         echoRetry?.cancel()
         echoRetry = nil
         pendingEchoes = []
+        deferredReleaseEchoes = []
         drainInput(on: session)
     }
 
@@ -494,10 +501,10 @@ public enum DisplayCaptureError: Error {
         if pendingEchoes.isEmpty, session.peer.sendInput(InputMessage(eventID, .echo)) { return }
         guard inputOpen else { return }
         pendingEchoes.append(eventID)
-        if pendingEchoes.count == Self.pendingEchoLimit {
+        if pendingEchoes.count == Self.inputEchoQueueLimit {
             // The channel may have recovered since the last retry.
             flushPendingEchoes(on: session.peer)
-            if pendingEchoes.count == Self.pendingEchoLimit {
+            if pendingEchoes.count == Self.inputEchoQueueLimit {
                 _ = finish(.networkInterrupted, notify: true)
             }
             return
@@ -531,11 +538,42 @@ public enum DisplayCaptureError: Error {
         _ = await releaseHeldInput()
     }
 
-    private func releaseHeldInput() async -> Bool {
+    private func deferReleaseEcho(_ eventID: UInt64, until completion: ReleaseEchoCompletion) {
+        guard inputOpen else { return }
+        // The controller only tracks recent unacknowledged input for RTT.
+        if deferredReleaseEchoes.count == Self.inputEchoQueueLimit {
+            deferredReleaseEchoes.removeFirst()
+        }
+        if deferredReleaseEchoes.startIndex >= Self.inputEchoQueueLimit {
+            deferredReleaseEchoes = Array(deferredReleaseEchoes)[...]
+        }
+        deferredReleaseEchoes.append((eventID, completion))
+    }
+
+    private func echoCompletedReleases(allReleased: Bool) {
+        guard let session, !deferredReleaseEchoes.isEmpty else { return }
+        // A newer echo retires earlier input IDs on the controller.
+        while inputOpen, let deferred = deferredReleaseEchoes.first {
+            switch deferred.completion {
+            case .keyUp(let key):
+                guard !pressedKeys.contains(key) else { return }
+            case .releaseAll:
+                guard allReleased else { return }
+            }
+            deferredReleaseEchoes.removeFirst()
+            echo(deferred.eventID, on: session)
+        }
+        deferredReleaseEchoes = []
+    }
+
+    private func releaseHeldInput(eventID: UInt64? = nil) async -> Bool {
         updateReleaseRetry(nil)
         pendingMouseReleases.removeAll()
         let released = await retryRelease { releaseAll() }
-        if !released { updateReleaseRetry(.allInput) }
+        if !released {
+            if let eventID { deferReleaseEcho(eventID, until: .releaseAll) }
+            updateReleaseRetry(.allInput)
+        }
         return released
     }
 
@@ -573,7 +611,7 @@ public enum DisplayCaptureError: Error {
             return false
         case .releaseAll:
             scrollRemainder = .zero
-            return await releaseHeldInput()
+            return await releaseHeldInput(eventID: eventID)
         case let .keyDown(key, repeatKey):
             let held = pressedKeys.contains(key)
             guard held == (repeatKey == true),
@@ -583,6 +621,7 @@ public enum DisplayCaptureError: Error {
             guard pressedKeys.contains(key) else { return false }
             let released = await retryRelease { releaseKey(key) }
             if !released {
+                deferReleaseEcho(eventID, until: .keyUp(key))
                 pendingMouseReleases.removeAll()
                 updateReleaseRetry(.allInput)
             }
@@ -722,13 +761,16 @@ public enum DisplayCaptureError: Error {
             _ = releaseKey(key)
         }
         // Releasing a button with a held modifier can commit a different drag action.
-        guard modifierFlags().isEmpty else { return false }
-        for held in pressed.reversed() {
-            if inject(PostedMouseEvent(kind: .up(held.button), point: lastPoint, clickCount: held.clickCount)) {
-                pressed.removeAll { $0.button == held.button }
+        if modifierFlags().isEmpty {
+            for held in pressed.reversed() {
+                if inject(PostedMouseEvent(kind: .up(held.button), point: lastPoint, clickCount: held.clickCount)) {
+                    pressed.removeAll { $0.button == held.button }
+                }
             }
         }
-        return pressed.isEmpty && pressedKeys.isEmpty
+        let released = pressed.isEmpty && pressedKeys.isEmpty
+        echoCompletedReleases(allReleased: released)
+        return released
     }
 
     private func retryRelease(whileInputOpen: Bool = false, _ release: () -> Bool) async -> Bool {
