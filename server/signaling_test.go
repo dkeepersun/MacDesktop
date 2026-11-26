@@ -393,7 +393,6 @@ func TestSignalingRejectsMissingOrNullNegotiationFields(t *testing.T) {
 		{name: "offer/miscased SDP", kind: typeOffer, fields: `,"SDP":"offer"`},
 		{name: "answer/miscased SDP after null", kind: typeAnswer, fields: `,"sdp":null,"SDP":"answer"`},
 		{name: "offer/wrong SDP type", kind: typeOffer, fields: `,"sdp":42`},
-		{name: "answer/duplicate SDP ending in null", kind: typeAnswer, fields: `,"sdp":"answer","sdp":null`},
 		{name: "ICE/missing candidate object", kind: typeICECandidate},
 		{name: "ICE/null candidate object", kind: typeICECandidate, fields: `,"candidate":null`},
 		{name: "ICE/missing candidate string", kind: typeICECandidate, fields: `,"candidate":{}`},
@@ -427,6 +426,22 @@ func TestSignalingRejectsDuplicateKeys(t *testing.T) {
 				t.Fatal(err)
 			}
 			assertInvalidNegotiationMessage(t, header.Type, message)
+		})
+	}
+}
+
+func TestSignalingRejectsInvalidJSON(t *testing.T) {
+	fixtures, err := filepath.Glob("../protocol/signaling/invalid-json/answer-*.json")
+	if err != nil || len(fixtures) == 0 {
+		t.Fatalf("invalid JSON fixtures: %v (%d files)", err, len(fixtures))
+	}
+	for _, fixture := range fixtures {
+		t.Run(filepath.Base(fixture), func(t *testing.T) {
+			message, err := os.ReadFile(fixture)
+			if err != nil {
+				t.Fatal(err)
+			}
+			assertInvalidNegotiationMessage(t, typeAnswer, message)
 		})
 	}
 }

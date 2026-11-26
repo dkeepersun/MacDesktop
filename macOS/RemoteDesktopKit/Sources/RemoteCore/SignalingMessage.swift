@@ -120,18 +120,23 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
 
         let decoder = JSONDecoder()
         let message = try decoder.decode(Self.self, from: data)
-        try rejectDuplicateJSONKeys(in: data, using: decoder)
+        try validateJSONStringsAndKeys(in: data, using: decoder)
         return message
     }
 
-    private static func rejectDuplicateJSONKeys(in data: Data, using decoder: JSONDecoder) throws {
-        // The decoder has checked the syntax. Look at the original bytes because
-        // its keyed containers have already collapsed duplicate keys.
+    private struct JSONContainer {
+        let closingByte: UInt8
+        var keys: Set<Data> = []
+    }
+
+    private static func validateJSONStringsAndKeys(in data: Data, using decoder: JSONDecoder) throws {
+        // Foundation collapses duplicate keys and can skip validating unused
+        // string values. Check the original tokens to cover both cases.
         let bytes = Array(data)
-        let quote = UInt8(ascii: "\"")
-        let backslash = UInt8(ascii: "\\")
         let whitespace: Set<UInt8> = [0x20, 0x09, 0x0A, 0x0D]
-        var objectKeys: [Set<Data>] = []
+        let objectEnd = UInt8(ascii: "}")
+        let arrayEnd = UInt8(ascii: "]")
+        var containers: [JSONContainer] = []
         var index = 0
 
         while index < bytes.count {
@@ -139,32 +144,78 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
             index += 1
             switch byte {
             case UInt8(ascii: "{"):
-                objectKeys.append([])
-            case UInt8(ascii: "}"):
-                objectKeys.removeLast()
-            case quote:
-                let start = index - 1
-                while index < bytes.count {
-                    let byte = bytes[index]
-                    index += 1
-                    if byte == quote { break }
-                    if byte == backslash { index += 1 }
+                containers.append(JSONContainer(closingByte: objectEnd))
+            case UInt8(ascii: "["):
+                containers.append(JSONContainer(closingByte: arrayEnd))
+            case objectEnd, arrayEnd:
+                guard containers.popLast()?.closingByte == byte else {
+                    throw invalidJSON("Mismatched JSON container")
                 }
+            case UInt8(ascii: "\""):
+                let start = index - 1
+                let hasUnicodeEscape = try scanJSONString(bytes, index: &index)
                 var next = index
                 while next < bytes.count, whitespace.contains(bytes[next]) {
                     next += 1
                 }
-                if next < bytes.count, bytes[next] == UInt8(ascii: ":") {
-                    let key = try decoder.decode(String.self, from: Data(bytes[start..<index]))
+                let isKey = next < bytes.count && bytes[next] == UInt8(ascii: ":")
+                if isKey || hasUnicodeEscape {
+                    // Decoding the whole token also checks Unicode surrogate pairing.
+                    let string = try decoder.decode(String.self, from: Data(bytes[start..<index]))
+                    guard isKey else { continue }
+                    guard let object = containers.indices.last, containers[object].closingByte == objectEnd else {
+                        throw invalidJSON("JSON object key outside an object")
+                    }
                     // Compare decoded UTF-8 bytes to avoid Swift String's canonical equivalence.
-                    if !objectKeys[objectKeys.count - 1].insert(Data(key.utf8)).inserted {
-                        throw DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: "Duplicate JSON object key"))
+                    if !containers[object].keys.insert(Data(string.utf8)).inserted {
+                        throw invalidJSON("Duplicate JSON object key")
                     }
                 }
             default:
                 break
             }
         }
+        guard containers.isEmpty else { throw invalidJSON("Unterminated JSON container") }
+    }
+
+    private static func scanJSONString(_ bytes: [UInt8], index: inout Int) throws -> Bool {
+        var hasUnicodeEscape = false
+        while index < bytes.count {
+            let byte = bytes[index]
+            index += 1
+            switch byte {
+            case UInt8(ascii: "\""):
+                return hasUnicodeEscape
+            case UInt8(ascii: "\\"):
+                guard index < bytes.count else { throw invalidJSON("Incomplete JSON escape") }
+                let escape = bytes[index]
+                index += 1
+                switch escape {
+                case UInt8(ascii: "u"):
+                    guard bytes.count - index >= 4, bytes[index..<(index + 4)].allSatisfy({
+                        (0x30...0x39).contains($0) || (0x41...0x46).contains($0) || (0x61...0x66).contains($0)
+                    }) else {
+                        throw invalidJSON("Invalid JSON Unicode escape")
+                    }
+                    index += 4
+                    hasUnicodeEscape = true
+                case UInt8(ascii: "\""), UInt8(ascii: "\\"), UInt8(ascii: "/"), UInt8(ascii: "b"),
+                    UInt8(ascii: "f"), UInt8(ascii: "n"), UInt8(ascii: "r"), UInt8(ascii: "t"):
+                    break
+                default:
+                    throw invalidJSON("Invalid JSON escape")
+                }
+            case 0..<0x20:
+                throw invalidJSON("Unescaped control byte in JSON string")
+            default:
+                break
+            }
+        }
+        throw invalidJSON("Unterminated JSON string")
+    }
+
+    private static func invalidJSON(_ description: String) -> DecodingError {
+        .dataCorrupted(.init(codingPath: [], debugDescription: description))
     }
 
     private enum CodingKeys: String, CodingKey {
