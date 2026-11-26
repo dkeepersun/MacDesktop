@@ -1,3 +1,5 @@
+import Foundation
+import Network
 import CoreVideo
 import HostCore
 import RemoteCore
@@ -23,6 +25,7 @@ import Testing
     let servers = [ICEServer(urls: ["stun:example.test"])]
     try await host.receive(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: servers)))
 
+    try await eventually { !sent.isEmpty }
     #expect(configuredServers == servers)
     #expect(configuredCodec == .h264)
     #expect(capture.sink === peer.video)
@@ -43,6 +46,7 @@ import Testing
     #expect(peer.steps.isEmpty)
 
     try await host.receive(SignalingMessage(.answer(sessionID: "session-1", sdp: "remote-answer")))
+    try await eventually { peer.steps.count == 2 }
     #expect(peer.steps == ["remote-answer", "valid-candidate"])
 }
 
@@ -75,6 +79,7 @@ import Testing
 }
 
 @MainActor private final class OfferPeer: SessionPeer {
+    var onConnectionChange: ((SessionState) -> Void)?
     let video = VideoSink()
     var channelLabels: [String] = []
     var steps: [String] = []
@@ -92,8 +97,9 @@ import Testing
         channelLabels.append(label)
     }
 
+    var offer: () async throws -> String = { "local-offer" }
     func makeOffer() async throws -> String {
-        return "local-offer"
+        try await offer()
     }
 
     func setRemoteDescription(_ sdp: String, type: SessionDescriptionType) async throws {
@@ -124,4 +130,116 @@ private final class VideoSink: SharedDisplayVideoSink {
     func stop() async {
         sink = nil
     }
+}
+
+@Test @MainActor func disconnectDuringOfferPreventsLateOffer() async throws {
+    let peer = OfferPeer()
+    let gate = AsyncStream.makeStream(of: Void.self)
+    let entered = AsyncStream.makeStream(of: Void.self)
+    peer.offer = {
+        entered.continuation.yield()
+        for await _ in gate.stream {}
+        return "late"
+    }
+    var messages: [SignalingMessage] = []
+    let engine = HostSessionEngine(capture: Capture(), makePeer: { _, _ in peer }, send: { messages.append($0) })
+    try await engine.receive(SignalingMessage(.sessionStarted(sessionID: "a", iceServers: [], controllerName: "Book")))
+    #expect(engine.state == .connecting)
+    #expect(engine.controllerName == "Book")
+    var events = entered.stream.makeAsyncIterator()
+    _ = await events.next()
+    try await engine.receive(SignalingMessage(.sessionEnded(sessionID: "a", reason: .peerEnded)))
+    gate.continuation.finish()
+    #expect(engine.state == .disconnected(.peerEnded))
+    #expect(peer.steps.last == "close")
+    await Task.yield()
+    #expect(messages.isEmpty)
+}
+
+@MainActor private func eventually(_ condition: () -> Bool) async throws {
+    let deadline = ContinuousClock.now + .seconds(3)
+    while !condition(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+    try #require(condition())
+}
+
+@Test @MainActor func hostShowsDirectUntilLocalRemoteOrWebRTCDisconnect() async throws {
+    for reason: DisconnectReason in [.peerEnded, .controllerDisconnected, .networkInterrupted] {
+        let peer = OfferPeer()
+        var sent: [SignalingMessage] = []
+        let engine = HostSessionEngine(capture: Capture(), makePeer: { _, _ in peer }, send: { sent.append($0) })
+        try await engine.receive(SignalingMessage(.sessionStarted(sessionID: "a", iceServers: [], controllerName: "Book")))
+        #expect(engine.state == .connecting)
+        peer.onConnectionChange?(.direct)
+        #expect(engine.state == .direct)
+        switch reason {
+        case .peerEnded: await engine.disconnect()
+        case .networkInterrupted: peer.onConnectionChange?(.disconnected(reason))
+        default: try await engine.receive(SignalingMessage(.sessionEnded(sessionID: "a", reason: reason)))
+        }
+        try await eventually { engine.state == .disconnected(reason) }
+        #expect(engine.controllerName == nil)
+        let ended = SignalingMessage(.sessionEnded(sessionID: "a", reason: reason))
+        #expect(sent.contains(ended) == (reason != .controllerDisconnected))
+    }
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func unresponsiveSignalingEndsDirectSessionAndHostRegistersAgain() async throws {
+    // Complete the WebSocket handshake and registration, then deliberately withhold pong.
+    let options = NWProtocolWebSocket.Options()
+    options.autoReplyPing = false
+    let parameters = NWParameters.tcp
+    parameters.requiredInterfaceType = .loopback
+    parameters.defaultProtocolStack.applicationProtocols.insert(options, at: 0)
+    let listener = try NWListener(using: parameters)
+    let queue = DispatchQueue(label: "test.silent-signaling")
+    let clients = AsyncStream.makeStream(of: NWConnection.self)
+    listener.newConnectionHandler = { clients.continuation.yield($0) }
+    queue.asyncAfter(deadline: .now() + 8) { clients.continuation.finish() }
+    listener.start(queue: queue)
+    defer { listener.cancel(); clients.continuation.finish() }
+    try await eventually { (listener.port?.rawValue ?? 0) != 0 }
+    let port = try #require(listener.port).rawValue
+    var delays: [Duration] = []
+    var engines: [HostSessionEngine] = []
+    let peer = OfferPeer()
+    let worker = Task {
+        await HostSignaling.run(name: "mini", installationID: "host-1", makeConnection: {
+            SignalingSocket(serverAddress: "127.0.0.1:\(port)", heartbeatInterval: .milliseconds(200),
+                            pongTimeout: .milliseconds(200))
+        }, connected: { connection in
+            let engine = HostSessionEngine(capture: Capture(), makePeer: { _, _ in peer }, send: connection.send)
+            engines.append(engine)
+            return engine
+        }, sleep: { delay in delays.append(delay); try await Task.sleep(for: .milliseconds(50)) })
+    }
+    defer { worker.cancel() }
+    var sockets = clients.stream.makeAsyncIterator()
+    var accepted: [NWConnection] = []
+    defer { for client in accepted { client.cancel() } }
+    for attempt in 0..<3 {
+        let client = try #require(await sockets.next())
+        queue.asyncAfter(deadline: .now() + 8) { client.cancel() }
+        accepted.append(client)
+        client.start(queue: queue)
+        let bytes: Data = try await withCheckedThrowingContinuation { reply in
+            client.receiveMessage { data, _, _, error in
+                if let data { reply.resume(returning: data) }
+                else { reply.resume(throwing: error ?? .posix(.ECONNRESET)) }
+            }
+        }
+        #expect(try JSONDecoder().decode(SignalingMessage.self, from: bytes).payload == .registerHost(name: "mini", installationID: "host-1"))
+        if attempt == 0 {
+            let start = SignalingMessage(.sessionStarted(sessionID: "a", iceServers: []))
+            let context = NWConnection.ContentContext(identifier: "start", metadata: [NWProtocolWebSocket.Metadata(opcode: .text)])
+            client.send(content: try JSONEncoder().encode(start), contentContext: context, isComplete: true,
+                        completion: .contentProcessed { _ in })
+            try await eventually { engines.first?.state == .connecting }
+            peer.onConnectionChange?(.direct)
+            #expect(engines.first?.state == .direct)
+        }
+    }
+    #expect(engines.first?.state == .disconnected(.networkInterrupted))
+    #expect(delays == [.seconds(1), .seconds(2)])
+    worker.cancel()
+    await worker.value
 }

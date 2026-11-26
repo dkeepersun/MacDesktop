@@ -32,13 +32,14 @@ import Testing
     try #require(await controller.requestSession(with: host))
     try await first.deliver(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
 
+    controller.name = "Renamed MacBook"
     controller.connect(to: "superseded")
     controller.connect(to: "second")
     #expect(controller.hosts.isEmpty)
     try await second.waitForRegistration()
     #expect(first.ended)
     #expect(peer.closed)
-    #expect(second.sent == [SignalingMessage(.registerController(name: "MacBook", installationID: "install-1"))])
+    #expect(second.sent == [SignalingMessage(.registerController(name: "Renamed MacBook", installationID: "install-1"))])
 }
 
 @MainActor private final class FakeSignalingConnection: SignalingConnection {
@@ -160,6 +161,7 @@ import Testing
     try await fixture.connection.deliver(offer)
     try await fixture.connection.deliver(offer)
 
+    try await eventually { fixture.connection.sent.contains(SignalingMessage(.answer(sessionID: "session-1", sdp: "local-answer"))) }
     #expect(fixture.peer.steps == ["remote-offer", "answer"])
     let answers = fixture.connection.sent.filter {
         if case .answer = $0.payload { return true }
@@ -180,6 +182,7 @@ import Testing
 }
 
 @MainActor private final class AnswerPeer: SessionPeer {
+    var onConnectionChange: ((SessionState) -> Void)?
     var steps: [String] = []
     let closure = AsyncStream.makeStream(of: Void.self)
     private(set) var closed = false
@@ -193,9 +196,10 @@ import Testing
         steps.append(sdp)
     }
 
+    var answer: () async throws -> String = { "local-answer" }
     func makeAnswer() async throws -> String {
         steps.append("answer")
-        return "local-answer"
+        return try await answer()
     }
 
     func addRemoteCandidate(_ candidate: ICECandidate) async throws {}
@@ -206,5 +210,56 @@ import Testing
 
     private enum UnexpectedCall: Error {
         case addSharedDisplayTrack, createDataChannel, makeOffer
+    }
+}
+
+@MainActor private func eventually(_ condition: () -> Bool) async throws {
+    let deadline = ContinuousClock.now + .seconds(3)
+    while !condition(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+    try #require(condition())
+}
+
+@Test @MainActor func lateAnswerFailureLeavesSignalingAndNewSessionIntact() async throws {
+    let fixture = try await ControllerFixture()
+    defer { fixture.connection.finish() }
+    let gate = AsyncStream.makeStream(of: Void.self)
+    let entered = AsyncStream.makeStream(of: Void.self)
+    fixture.peer.answer = {
+        entered.continuation.yield()
+        for await _ in gate.stream {}
+        throw CancellationError()
+    }
+    try await fixture.connection.deliver(SignalingMessage(.deviceList([fixture.host])))
+    try await fixture.startSession()
+    try await fixture.connection.deliver(SignalingMessage(.offer(sessionID: "session-1", sdp: "offer")))
+    var events = entered.stream.makeAsyncIterator()
+    _ = await events.next()
+    await fixture.controller.disconnect()
+    #expect(fixture.controller.state == .disconnected(.peerEnded))
+    try #require(await fixture.controller.requestSession(with: fixture.host))
+    try await fixture.connection.deliver(SignalingMessage(.sessionStarted(sessionID: "new", iceServers: [])))
+    gate.continuation.finish()
+    try await fixture.connection.deliver(SignalingMessage(.deviceList([fixture.host])))
+    #expect(fixture.controller.hosts == [fixture.host])
+    #expect(fixture.controller.state == .connecting)
+}
+
+@Test @MainActor func controllerReportsBusyAndSessionEndReasons() async throws {
+    let fixture = try await ControllerFixture()
+    defer { fixture.connection.finish() }
+    try #require(await fixture.controller.requestSession(with: fixture.host))
+    try await fixture.connection.deliver(SignalingMessage(.sessionRejected(reason: .hostBusy)))
+    #expect(fixture.controller.state == .disconnected(.hostBusy))
+    for reason: DisconnectReason in [.peerEnded, .hostDisconnected, .networkInterrupted] {
+        try await fixture.startSession()
+        #expect(fixture.controller.state == .connecting)
+        fixture.peer.onConnectionChange?(.direct)
+        #expect(fixture.controller.state == .direct)
+        switch reason {
+        case .peerEnded: await fixture.controller.disconnect()
+        case .networkInterrupted: fixture.peer.onConnectionChange?(.disconnected(reason))
+        default: try await fixture.connection.deliver(SignalingMessage(.sessionEnded(sessionID: "session-1", reason: reason)))
+        }
+        try await eventually { fixture.controller.state == .disconnected(reason) }
     }
 }

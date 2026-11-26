@@ -33,3 +33,33 @@ import Testing
         #expect(profiles == ["640c2a", "42e02a"], "\(description) profiles in payload preference order")
     }
 }
+@Test @MainActor func selectedLocalCandidatePairReportsDirectOnBothPeers() async throws {
+    let factory = WebRTCSessionFactory()
+    let host = try factory.makePeer(iceServers: [], codec: .h264)
+    let controller = try factory.makePeer(iceServers: [], codec: .h264)
+    defer {
+        host.close()
+        controller.close()
+    }
+    var hostDirect = false
+    var controllerDirect = false
+    host.onConnectionChange = { if case .direct = $0 { hostDirect = true } }
+    controller.onConnectionChange = { if case .direct = $0 { controllerDirect = true } }
+    try host.createDataChannel(label: "input")
+    let offer = try await host.makeOffer()
+    try await controller.setRemoteDescription(offer, type: .offer)
+    let answer = try await controller.makeAnswer()
+    try await host.setRemoteDescription(answer, type: .answer)
+    let toController = Task {
+        for await candidate in host.localCandidates { try await controller.addRemoteCandidate(candidate) }
+    }
+    let toHost = Task {
+        for await candidate in controller.localCandidates { try await host.addRemoteCandidate(candidate) }
+    }
+    defer { toController.cancel(); toHost.cancel() }
+    let deadline = ContinuousClock.now + .seconds(8)
+    while !(hostDirect && controllerDirect), ContinuousClock.now < deadline {
+        try await Task.sleep(for: .milliseconds(20))
+    }
+    #expect(hostDirect && controllerDirect)
+}

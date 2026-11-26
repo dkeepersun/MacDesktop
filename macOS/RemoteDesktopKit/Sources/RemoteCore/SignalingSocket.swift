@@ -19,11 +19,22 @@ public protocol SignalingConnection: AnyObject {
     ) async throws
 }
 
+public enum SignalingFailure: Error { case registrationReplaced }
+
 public final class SignalingSocket: SignalingConnection, Sendable {
     public static let defaultAddress = "http://localhost:8080"
     private let socket: URLSessionWebSocketTask
 
-    public init?(serverAddress: String) {
+    private let heartbeatInterval: Duration
+    private let pongTimeout: Duration
+
+    public convenience init?(serverAddress: String) {
+        self.init(serverAddress: serverAddress, heartbeatInterval: .seconds(15), pongTimeout: .seconds(10))
+    }
+
+    public init?(serverAddress: String, heartbeatInterval: Duration, pongTimeout: Duration) {
+        self.heartbeatInterval = heartbeatInterval
+        self.pongTimeout = pongTimeout
         let address = serverAddress.trimmingCharacters(in: .whitespacesAndNewlines)
         let urlString = address.contains("://") ? address : "http://" + address
         guard var components = URLComponents(string: urlString), let host = components.host, !host.isEmpty
@@ -52,20 +63,51 @@ public final class SignalingSocket: SignalingConnection, Sendable {
     ) async throws {
         try await withTaskCancellationHandler {
             socket.resume()
-            defer { close() }
+            let heartbeat = Task { try await monitorHeartbeat() }
+            defer {
+                heartbeat.cancel()
+                close()
+            }
 
-            try await register()
-            while !Task.isCancelled {
-                let data: Data
-                switch try await socket.receive() {
-                case .string(let text): data = Data(text.utf8)
-                case .data(let bytes): data = bytes
-                @unknown default: continue
+            do {
+                try await register()
+                while !Task.isCancelled {
+                    let data: Data
+                    switch try await socket.receive() {
+                    case .string(let text): data = Data(text.utf8)
+                    case .data(let bytes): data = bytes
+                    @unknown default: continue
+                    }
+                    try await receive(JSONDecoder().decode(SignalingMessage.self, from: data))
                 }
-                try await receive(JSONDecoder().decode(SignalingMessage.self, from: data))
+            } catch {
+                if socket.closeCode.rawValue == 4001 { throw SignalingFailure.registrationReplaced }
+                throw error
             }
         } onCancel: {
             close()
+        }
+    }
+
+    private func monitorHeartbeat() async throws {
+        while !Task.isCancelled {
+            try await Task.sleep(for: heartbeatInterval)
+            let deadline = Task {
+                try await Task.sleep(for: pongTimeout)
+                socket.cancel()
+            }
+            defer { deadline.cancel() }
+            do {
+                try await withCheckedThrowingContinuation { (reply: CheckedContinuation<Void, Error>) in
+                    socket.sendPing { error in
+                        if let error { reply.resume(throwing: error) }
+                        else { reply.resume() }
+                    }
+                }
+            } catch {
+                if !Task.isCancelled { socket.cancel() }
+                throw error
+            }
         }
     }
 

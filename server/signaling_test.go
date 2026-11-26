@@ -73,7 +73,7 @@ func startSession(t *testing.T, host, controller *websocket.Conn) string {
 	t.Helper()
 	requestSession(t, controller)
 	started := receive[sessionStarted](t, controller)
-	if started.Type != typeSessionStarted || started.SessionID == "" || started.ICEServers == nil || len(started.ICEServers) != 0 {
+	if started.Type != typeSessionStarted || started.SessionID == "" || started.ControllerName != "MacBook" || started.ICEServers == nil || len(started.ICEServers) != 0 {
 		t.Fatalf("invalid session start: %#v", started)
 	}
 	expect(t, host, started)
@@ -150,7 +150,7 @@ func TestSignalingSession(t *testing.T) {
 		t.Fatal(err)
 	}
 	expect(t, host, sessionEnded{
-		envelope: envelope{Type: typeSessionEnded}, SessionID: newID, Reason: reasonControllerDisconnected,
+		envelope: envelope{Type: typeSessionEnded}, SessionID: newID, Reason: reasonNetworkInterrupted,
 	})
 }
 
@@ -163,13 +163,11 @@ func TestSignalingRejectsDisallowedSessionEndReasons(t *testing.T) {
 		{roleController, reasonHostBusy},
 		{roleController, reasonHostDisconnected},
 		{roleController, reasonControllerDisconnected},
-		{roleController, reasonNetworkInterrupted},
 		{roleController, "unknownReason"},
 		{roleController, ""},
 		{roleHost, reasonHostBusy},
 		{roleHost, reasonHostDisconnected},
 		{roleHost, reasonControllerDisconnected},
-		{roleHost, reasonNetworkInterrupted},
 	}
 	for _, tc := range cases {
 		t.Run(string(tc.role)+"/"+string(tc.reason), func(t *testing.T) {
@@ -326,4 +324,63 @@ func TestSignalingKeepsNewestOfflineDevices(t *testing.T) {
 	devices[oldestIndex].Online = false
 	devices = slices.Delete(devices, oldestIndex-1, oldestIndex)
 	expectDeviceList(t, controller, append(devices, newDevice, onlineHost)...)
+}
+func registeredPeers(t *testing.T, server *httptest.Server) (*websocket.Conn, *websocket.Conn) {
+	t.Helper()
+	host, controller := dialPeer(t, server), dialPeer(t, server)
+	registerPeer(t, controller, typeRegisterController, "controller", "MacBook")
+	receive[deviceList](t, controller)
+	registerPeer(t, host, typeRegisterHost, "host-1", "mini")
+	receive[deviceList](t, controller)
+	return host, controller
+}
+
+func TestReplacementEndsSessionAndKeepsHostOnline(t *testing.T) {
+	server := httptest.NewServer(newSignalingHandler())
+	t.Cleanup(server.Close)
+	host, controller := registeredPeers(t, server)
+	id := startSession(t, host, controller)
+	replacement := dialPeer(t, server)
+	registerPeer(t, replacement, typeRegisterHost, "host-1", "new")
+	expect(t, controller, sessionEnded{envelope: envelope{Type: typeSessionEnded}, SessionID: id, Reason: reasonNetworkInterrupted})
+	list := receive[deviceList](t, controller)
+	if len(list.Devices) != 2 || list.Devices[1].Name != "new" || !list.Devices[1].Online {
+		t.Fatalf("devices = %+v", list)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if _, _, err := host.Read(ctx); websocket.CloseStatus(err) != 4001 {
+		t.Fatalf("expected replacement close code 4001, got %v", err)
+	}
+	startSession(t, replacement, controller)
+}
+
+func TestHeartbeatTimesOutSilentHost(t *testing.T) {
+	server := httptest.NewServer(signalingHandlerWithHeartbeat(100*time.Millisecond, 300*time.Millisecond))
+	t.Cleanup(server.Close)
+	host, controller := registeredPeers(t, server)
+	id := startSession(t, host, controller)
+	expect(t, controller, sessionEnded{envelope: envelope{Type: typeSessionEnded}, SessionID: id, Reason: reasonNetworkInterrupted})
+	list := receive[deviceList](t, controller)
+	if len(list.Devices) != 2 || list.Devices[1].Online || !list.Devices[0].Online {
+		t.Fatalf("devices = %+v", list)
+	}
+}
+
+func TestEitherPeerCanEndSession(t *testing.T) {
+	server := httptest.NewServer(newSignalingHandler())
+	t.Cleanup(server.Close)
+	host, controller := registeredPeers(t, server)
+	for _, reason := range []disconnectReason{reasonPeerEnded, reasonNetworkInterrupted} {
+		for _, sender := range []*websocket.Conn{host, controller} {
+			receiver := controller
+			if sender == controller {
+				receiver = host
+			}
+			id := startSession(t, host, controller)
+			ended := sessionEnded{envelope: envelope{Type: typeSessionEnded}, SessionID: id, Reason: reason}
+			send(t, sender, ended)
+			expect(t, receiver, ended)
+		}
+	}
 }

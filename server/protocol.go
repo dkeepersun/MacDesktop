@@ -88,6 +88,7 @@ type iceServer struct {
 }
 
 type sessionStarted struct {
+	ControllerName string `json:"controllerName,omitempty"`
 	envelope
 	SessionID  string      `json:"sessionId"`
 	ICEServers []iceServer `json:"iceServers"`
