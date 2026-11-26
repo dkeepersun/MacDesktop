@@ -53,7 +53,7 @@ public protocol SharedDisplayVideoSink: AnyObject, Sendable {
 }
 
 @MainActor public protocol HostSessionPeer: SessionPeer {
-    func addSharedDisplayTrack() throws -> any SharedDisplayVideoSink
+    func addSharedDisplayTrack(configuration: SharedDisplayVideoConfiguration) throws -> any SharedDisplayVideoSink
     func createDataChannel(label: String) throws
     func makeOffer() async throws -> String
     func sendCursor(_ shape: CursorShape) async -> Bool

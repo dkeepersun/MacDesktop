@@ -159,6 +159,35 @@ private func echo(for input: InputMessage) -> InputMessage {
     InputMessage(input.eventID, .echo)
 }
 
+@Test @MainActor func clicksFollowThePictureWhenEnteringAndLeavingFullScreen() async throws {
+    let fixture = try await ControllerFixture()
+    defer { fixture.connection.finish() }
+    try await fixture.startFocusedSession()
+
+    let windowed = CGSize(width: 960, height: 720)
+    let fullScreen = CGSize(width: 1920, height: 900)
+    let position = CGPoint(x: 240, y: 225)
+    let layouts: [(viewport: CGSize, blackBar: CGPoint, normalized: CGPoint)] = [
+        (windowed, CGPoint(x: 240, y: 0), CGPoint(x: 0.25, y: 0.25)),
+        (fullScreen, CGPoint(x: 0, y: 225), CGPoint(x: 0.05, y: 0.25)),
+        (windowed, CGPoint(x: 240, y: 0), CGPoint(x: 0.25, y: 0.25)),
+    ]
+
+    for (viewport, blackBar, normalized) in layouts {
+        let picture = ControllerSessionEngine.pictureRect(in: viewport, aspectRatio: 16.0 / 9.0)
+        let sentBeforeClick = fixture.peer.inputSent.count
+        fixture.controller.mouse(.down(.left, 1), at: blackBar, in: picture)
+        #expect(fixture.peer.inputSent.count == sentBeforeClick)
+
+        fixture.controller.mouse(.down(.left, 1), at: position, in: picture)
+        fixture.controller.mouse(.up(.left, 1), at: position, in: picture)
+        #expect(fixture.peer.inputSent.dropFirst(sentBeforeClick).map(\.action) == [
+            .down(.left, 1, normalized), .up(.left, 1, normalized),
+        ])
+        #expect(fixture.controller.keyboardCaptureActive)
+    }
+}
+
 @Test(.timeLimit(.minutes(1))) @MainActor func inputEchoRTTUsesSuccessfulSendsAndExpiresOldSamples() async throws {
     var now = ContinuousClock.now
     let fixture = try await ControllerFixture(now: { now })
@@ -1764,7 +1793,9 @@ private func largeCursorImage() throws -> Data {
         buffered = 0
     }
 
-    func addSharedDisplayTrack() throws -> any SharedDisplayVideoSink { InputTestVideoSink() }
+    func addSharedDisplayTrack(configuration: SharedDisplayVideoConfiguration) throws -> any SharedDisplayVideoSink {
+        InputTestVideoSink()
+    }
     func createDataChannel(label: String) throws {}
     func makeOffer() async throws -> String { "local-offer" }
     func makeAnswer() async throws -> String { "local-answer" }
@@ -1782,7 +1813,10 @@ private func largeCursorImage() throws -> Data {
     let displayBounds: CGRect? = CGRect(x: 0, y: 0, width: 800, height: 450)
     private(set) var sample: ((CursorShape) async -> Void)?
 
-    func start(displayID: CGDirectDisplayID, sendingTo sink: any SharedDisplayVideoSink) async throws {}
+    func start(
+        displayID: CGDirectDisplayID, configuration: SharedDisplayVideoConfiguration,
+        sendingTo sink: any SharedDisplayVideoSink
+    ) async throws {}
     func stop() async {}
     func start(_ sample: @escaping (CursorShape) async -> Void) { self.sample = sample }
     func stop() { sample = nil }

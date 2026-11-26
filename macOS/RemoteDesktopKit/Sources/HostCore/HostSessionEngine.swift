@@ -13,7 +13,10 @@ public enum DisplayCaptureError: Error {
     var mainDisplay: SharedDisplayConfiguration? { get }
     var onDisplayConfigurationChange: (@MainActor () -> Void)? { get set }
     func checkScreenRecording() async throws
-    func start(displayID: CGDirectDisplayID, sendingTo sink: any SharedDisplayVideoSink) async throws
+    func start(
+        displayID: CGDirectDisplayID, configuration: SharedDisplayVideoConfiguration,
+        sendingTo sink: any SharedDisplayVideoSink
+    ) async throws
     func stop() async
 }
 
@@ -41,6 +44,7 @@ public enum DisplayCaptureError: Error {
     private let permissionProbe: any DisplayCapture
     private let cursorSource: (any CursorSource)?
     private let makePeer: MakeHostPeer
+    private let videoConfiguration = SharedDisplayVideoConfiguration.lan
     private let send: SendSignalingMessage
     private let inject: @MainActor (PostedMouseEvent) -> Bool
     private let injectKey: @MainActor (PostedKeyEvent) -> Bool
@@ -179,7 +183,7 @@ public enum DisplayCaptureError: Error {
         guard !Task.isCancelled else { return }
         if try await rejectIfMissingPermissions(sessionID: id) { return }
 
-        let peer = try makePeer(iceServers, .h264)
+        let peer = try makePeer(iceServers, videoConfiguration.codec)
         let current = SignalingSession(id: id, peer: peer)
         session = current
         let capture = makeCapture()
@@ -191,7 +195,7 @@ public enum DisplayCaptureError: Error {
             case .failed: await self.finish(.networkInterrupted, notify: true)?.value
             }
         }
-        let sink = try peer.addSharedDisplayTrack()
+        let sink = try peer.addSharedDisplayTrack(configuration: videoConfiguration)
         try peer.createDataChannel(label: inputChannelLabel)
         let previousInput = inputTask
         let previousStop = captureCleanup[ObjectIdentifier(capture)]
@@ -253,13 +257,13 @@ public enum DisplayCaptureError: Error {
             defer {
                 if captureCheckGeneration == generation { captureCheckGeneration = nil }
             }
-            let startup = Task { [capture, hasCapture] in
+            let startup = Task { [capture, hasCapture, videoConfiguration] in
                 try Task.checkCancellation()
                 if hasCapture {
                     await capture.stop()
                     try Task.checkCancellation()
                 }
-                try await capture.start(displayID: sharedDisplay.id, sendingTo: sink)
+                try await capture.start(displayID: sharedDisplay.id, configuration: videoConfiguration, sendingTo: sink)
             }
             captureStartup = startup
             let result = await startup.result

@@ -76,6 +76,14 @@ struct ControllerApp: App {
                         .toggleStyle(.button)
                         .disabled(!controller.state.active)
                         .help("输入回显 RTT 统计最近 \(InputEchoRTT.windowSeconds) 秒内收到的回显，显示平均值和最大值")
+                    Button {
+                        controller.setKeyboardCapture(!controller.keyboardCaptureActive)
+                    } label: {
+                        Label(controller.keyboardCaptureActive ? "键盘捕获已开启" : "键盘捕获已关闭",
+                              systemImage: controller.keyboardCaptureActive ? "keyboard.fill" : "keyboard")
+                    }
+                    .disabled(!controller.keyboardCaptureAvailable)
+                    .help("使用 Control + Option + Command + Esc 切换键盘捕获")
                     Button("断开会话") { Task { await controller.disconnect() } }
                         .disabled(!controller.state.active)
                 }
@@ -109,25 +117,13 @@ struct ControllerApp: App {
                 }
             }
             .frame(minWidth: 320, minHeight: showsStatistics ? 224 : 180)
+            .windowFullScreenBehavior(.enabled)
             .onChange(of: controller.state.active) {
                 if !controller.state.active { showsStatistics = false }
             }
             .onDisappear {
                 showsStatistics = false
                 Task { await controller.disconnect() }
-            }
-            .toolbar {
-                ToolbarItem {
-                    Button {
-                        controller.setKeyboardCapture(!controller.keyboardCaptureActive)
-                    } label: {
-                        Label(controller.keyboardCaptureActive ? "键盘捕获已开启" : "键盘捕获已关闭",
-                              systemImage: controller.keyboardCaptureActive ? "keyboard.fill" : "keyboard")
-                            .labelStyle(.titleAndIcon)
-                    }
-                    .disabled(!controller.keyboardCaptureAvailable)
-                    .help("使用 Control + Option + Command + Esc 切换键盘捕获")
-                }
             }
         }
         .defaultSize(width: 960, height: 540)
@@ -145,16 +141,21 @@ struct ControllerApp: App {
     }
 
     private var sessionVideo: some View {
-        WebRTCVideoView(video: video)
-            .overlay {
-                let hasPicture = video.frameAspectRatio != nil
-                SessionMouseView(
-                    controller: controller, cursor: hasPicture ? controller.videoCursor : nil, hasPicture: hasPicture
-                )
-                .aspectRatio(video.aspectRatio, contentMode: .fit)
-                .onHover(perform: controller.setPointerOverVideo)
-                .onDisappear { controller.setPointerOverVideo(false) }
-            }
+        GeometryReader { geometry in
+            let picture = ControllerSessionEngine.pictureRect(in: geometry.size, aspectRatio: video.aspectRatio)
+            let hasPicture = video.frameAspectRatio != nil
+            WebRTCVideoView(video: video)
+                .frame(width: picture.width, height: picture.height)
+                .overlay {
+                    SessionMouseView(
+                        controller: controller, cursor: hasPicture ? controller.videoCursor : nil, hasPicture: hasPicture
+                    )
+                    .onHover(perform: controller.setPointerOverVideo)
+                    .onDisappear { controller.setPointerOverVideo(false) }
+                }
+                .position(x: picture.midX, y: picture.midY)
+        }
+        .background(.black)
     }
 }
 
