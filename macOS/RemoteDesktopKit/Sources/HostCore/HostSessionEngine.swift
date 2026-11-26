@@ -162,11 +162,16 @@ public enum DisplayCaptureError: Error {
         }
         let sink = try peer.addSharedDisplayTrack()
         try peer.createDataChannel(label: inputChannelLabel)
-        startCursorSync(for: current, peer: peer)
-        await inputTask?.value
-        await captureCleanup[ObjectIdentifier(capture)]?.value
+        let previousInput = inputTask
+        let previousStop = captureCleanup[ObjectIdentifier(capture)]
+        await previousInput?.value
+        await previousStop?.value
         guard session === current, !Task.isCancelled else { return }
+        if previousInput != nil || previousStop != nil {
+            guard try await canContinueStarting(current) else { return }
+        }
         self.capture = capture
+        startCursorSync(for: current, peer: peer)
         startInput(for: current)
         guard try await startCapture(capture, for: current, sendingTo: sink) else { return }
 

@@ -16,18 +16,17 @@ import Testing
     let capture = Capture()
     var configuredServers: [ICEServer]?
     var configuredCodec: VideoCodec?
-    let messages = AsyncStream.makeStream(of: SignalingMessage.self)
+    var sent: [SignalingMessage] = []
     let host = HostSessionEngine(capture: capture, access: grantedHostPermissions(), makePeer: { servers, codec in
         configuredServers = servers
         configuredCodec = codec
         return peer
-    }, send: { messages.continuation.yield($0) })
+    }, send: { sent.append($0) })
 
     let servers = [ICEServer(urls: ["stun:example.test"])]
     try await host.receive(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: servers)))
 
-    var sent = messages.stream.makeAsyncIterator()
-    #expect(await sent.next() == SignalingMessage(.offer(sessionID: "session-1", sdp: "local-offer")))
+    #expect(sent == [SignalingMessage(.offer(sessionID: "session-1", sdp: "local-offer"))])
     #expect(configuredServers == servers)
     #expect(configuredCodec == .h264)
     #expect(capture.sink === peer.video)
@@ -47,8 +46,8 @@ import Testing
     #expect(peer.steps.isEmpty)
 
     try await host.receive(SignalingMessage(.answer(sessionID: "session-1", sdp: "remote-answer")))
-    var applied = peer.appliedCandidates.stream.makeAsyncIterator()
-    #expect(await applied.next() == candidate)
+    try await waitFor { !peer.appliedCandidates.isEmpty }
+    #expect(peer.appliedCandidates == [candidate])
     #expect(peer.steps == ["remote-answer", "valid-candidate"])
     await host.close()
 }
@@ -62,6 +61,7 @@ import Testing
     try await waitFor { capture.sink == nil && peer.closed }
     #expect(capture.sink == nil)
     #expect(peer.closed)
+    #expect(peer.steps.last == "close")
 }
 
 @Test(.timeLimit(.minutes(1))) @MainActor func hostSendsOfferBeforeBufferedLocalCandidate() async throws {
@@ -252,7 +252,7 @@ private enum ReleaseTrigger: CaseIterable {
     let second = Task {
         requested.continuation.yield()
         await host.close()
-        return peer.closed
+        return peer.closed && capture.sink == nil
     }
     var requests = requested.stream.makeAsyncIterator()
     _ = await requests.next()
@@ -294,7 +294,7 @@ private func echoIDs(through end: UInt64, from stream: AsyncStream<InputMessage>
     var channelLabels: [String] = []
     var steps: [String] = []
     var beforeAnswer: (() async -> Void)?
-    let appliedCandidates = AsyncStream.makeStream(of: ICECandidate.self)
+    private(set) var appliedCandidates: [ICECandidate] = []
     var onPathChange: PeerPathHandler?
     let localCandidates: AsyncStream<ICECandidate>
     var onInput: ((InputChannelEvent) -> Void)?
@@ -338,7 +338,7 @@ private func echoIDs(through end: UInt64, from stream: AsyncStream<InputMessage>
     func makeAnswer() async throws -> String { throw UnexpectedCall.makeAnswer }
     func addRemoteCandidate(_ candidate: ICECandidate) async throws {
         steps.append(candidate.candidate)
-        appliedCandidates.continuation.yield(candidate)
+        appliedCandidates.append(candidate)
     }
     private(set) var closed = false
     func close() {
@@ -898,7 +898,7 @@ private enum ProbeFailure: Error {
 
     let answer = SignalingMessage(.answer(sessionID: "regranted", sdp: "remote-answer"))
     connection.incoming.continuation.yield(answer)
-    try await waitFor { connection.delivered.contains(answer) }
+    try await waitFor { peer.steps.contains("remote-answer") }
     #expect(peer.steps == ["remote-answer"])
     peer.onInput?(.message(InputMessage(1, .move(.zero))))
     #expect(await echoIDs(through: 1, from: peer.echoes.stream) == [1])
@@ -1626,4 +1626,40 @@ private enum StalledShutdownStep: CaseIterable {
     run.cancel()
     socket.incoming.continuation.finish()
     await run.value
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func hostRechecksPermissionAfterWaitingForPreviousCaptureToStop() async throws {
+    let stopping = SuspendedAdapterCalls()
+    let capture = Capture { try? await stopping.start() }
+    let access = grantedHostPermissions()
+    var peers: [OfferPeer] = []
+    var sent: [SignalingMessage] = []
+    let host = HostSessionEngine(capture: capture, access: access, makePeer: { _, _ in
+        let peer = OfferPeer()
+        peers.append(peer)
+        return peer
+    }, send: { sent.append($0) })
+    defer { stopping.finishPending() }
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "first", iceServers: [])))
+    try await host.receive(SignalingMessage(.sessionEnded(sessionID: "first", reason: .controllerDisconnected)))
+    var stops = stopping.started.stream.makeAsyncIterator()
+    let stop = try #require(await stops.next())
+    capture.beforeStop = nil
+    capture.begin = { Issue.record("Capture started after Accessibility access was revoked") }
+
+    let next = Task {
+        try await host.receive(SignalingMessage(.sessionStarted(sessionID: "next", iceServers: [])))
+    }
+    // Let the request progress while the old stop is still held by the fake adapter.
+    try await waitFor { peers.count == 2 }
+    try #require(peers.count == 2)
+    access.accessibilityGranted = false
+    stopping.finish(stop)
+    try await next.value
+
+    #expect(host.state == .disconnected(.hostAccessibilityMissing))
+    #expect(sent.map(\.payload) == [
+        .offer(sessionID: "first", sdp: "local-offer"),
+        .sessionEnded(sessionID: "next", reason: .hostAccessibilityMissing),
+    ])
 }
