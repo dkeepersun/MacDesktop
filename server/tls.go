@@ -36,8 +36,8 @@ func loadTLSConfig() (*tls.Config, error) {
 			mu.Lock()
 			defer mu.Unlock()
 
-			// A renewal can replace the files separately. Keep serving the last
-			// matching pair until both new files are readable and match.
+			// A renewal can replace the files separately. Publish the new pair
+			// only after loading and validating both files.
 			renewed, err := loadTLSCertificate(certPath, keyPath)
 			if err == nil {
 				certificate = renewed
@@ -62,25 +62,25 @@ func loadTLSCertificate(certPath, keyPath string) (*tls.Certificate, error) {
 	}
 
 	var leafPEM []byte
-	var chain [][]byte
+	var chain []*x509.Certificate
 	remaining := bytes.TrimSpace(certPEM)
 	for index := 1; ; index++ {
 		block, rest := pem.Decode(remaining)
-		encoded := remaining[:len(remaining)-len(rest)]
+		consumedPEM := remaining[:len(remaining)-len(rest)]
 		// pem.Decode can skip a malformed block and return a later one.
 		if block == nil || block.Type != "CERTIFICATE" ||
-			!bytes.HasPrefix(encoded, []byte("-----BEGIN CERTIFICATE-----")) ||
-			bytes.Contains(encoded, []byte("\n-----BEGIN ")) {
+			!bytes.HasPrefix(consumedPEM, []byte("-----BEGIN CERTIFICATE-----")) ||
+			bytes.Contains(consumedPEM, []byte("\n-----BEGIN ")) {
 			return nil, fmt.Errorf("load TLS certificate %q: chain certificate %d: malformed PEM block", certPath, index)
 		}
 		if index == 1 {
-			leafPEM = encoded
-		} else {
-			if _, err := x509.ParseCertificate(block.Bytes); err != nil {
-				return nil, fmt.Errorf("load TLS certificate %q: chain certificate %d: %w", certPath, index, err)
-			}
-			chain = append(chain, block.Bytes)
+			leafPEM = consumedPEM
 		}
+		parsed, err := x509.ParseCertificate(block.Bytes)
+		if err != nil {
+			return nil, fmt.Errorf("load TLS certificate %q: chain certificate %d: %w", certPath, index, err)
+		}
+		chain = append(chain, parsed)
 		remaining = bytes.TrimSpace(rest)
 		if len(remaining) == 0 {
 			break
@@ -91,6 +91,25 @@ func loadTLSCertificate(certPath, keyPath string) (*tls.Certificate, error) {
 	if err != nil {
 		return nil, fmt.Errorf("load TLS certificate %q and private key %q: %w", certPath, keyPath, err)
 	}
-	certificate.Certificate = append(certificate.Certificate, chain...)
+	for index, issuer := range chain[1:] {
+		child := chain[index]
+		if !bytes.Equal(child.RawIssuer, issuer.RawSubject) {
+			return nil, fmt.Errorf("load TLS certificate %q: chain certificate %d: issuer does not match subject of certificate %d", certPath, index+1, index+2)
+		}
+		if err := child.CheckSignatureFrom(issuer); err != nil {
+			return nil, fmt.Errorf("load TLS certificate %q: chain certificate %d: cannot verify signature from certificate %d: %w", certPath, index+1, index+2, err)
+		}
+		certificate.Certificate = append(certificate.Certificate, issuer.Raw)
+	}
+
+	last := chain[len(chain)-1]
+	// An omitted issuer may have the same name after a CA key rollover.
+	hasDifferentIssuerKey := len(last.AuthorityKeyId) > 0 && len(last.SubjectKeyId) > 0 &&
+		!bytes.Equal(last.AuthorityKeyId, last.SubjectKeyId)
+	if bytes.Equal(last.RawIssuer, last.RawSubject) && !hasDifferentIssuerKey {
+		if err := last.CheckSignature(last.SignatureAlgorithm, last.RawTBSCertificate, last.Signature); err != nil {
+			return nil, fmt.Errorf("load TLS certificate %q: chain certificate %d: invalid self-signature: %w", certPath, len(chain), err)
+		}
+	}
 	return &certificate, nil
 }

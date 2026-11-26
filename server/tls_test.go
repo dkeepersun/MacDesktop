@@ -11,6 +11,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"log"
 	"math/big"
 	"net"
@@ -19,7 +20,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
-	"strings"
 	"testing"
 	"time"
 
@@ -31,24 +31,29 @@ func TestSignalingServesHTTPSAndWSS(t *testing.T) {
 	t.Setenv("MAC_DESKTOP_ACCESS_KEY", accessKey)
 	cert, key := selfSignedKeyPair(t, 1)
 	configureTLSFiles(t, cert, key)
-	address := startGoService(t)
+	baseURL := "https://" + startGoService(t)
 	client := trustedHTTPClient(t, nil, cert)
 
-	assertAdminOK(t, client, "https://"+address)
-	rejected := dialWebSocketPeer(t, "https://"+address, client)
-	registerPeer(t, rejected, typeRegisterController, "rejected", "Unknown")
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	_, _, err := rejected.Read(ctx)
-	if got := websocket.CloseStatus(err); got != 4003 {
-		t.Fatalf("registration without an access key over WSS: close status = %d; want 4003 (%v)", got, err)
-	}
-
-	controller := dialWebSocketPeer(t, "https://"+address, client)
-	send(t, controller, registration{
-		envelope: envelope{Type: typeRegisterController}, InstallationID: "controller-1", Name: "MacBook", AccessKey: accessKey,
+	t.Run("HTTPS admin", func(t *testing.T) {
+		assertAdminOK(t, client, baseURL)
 	})
-	expectDeviceList(t, controller, device{Role: roleController, InstallationID: "controller-1", Name: "MacBook", Online: true})
+	t.Run("WSS rejects registration without an access key", func(t *testing.T) {
+		rejected := dialWebSocketPeer(t, baseURL, client)
+		registerPeer(t, rejected, typeRegisterController, "rejected", "Unknown")
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		_, _, err := rejected.Read(ctx)
+		if got := websocket.CloseStatus(err); got != 4003 {
+			t.Fatalf("close status = %d; want 4003 (%v)", got, err)
+		}
+	})
+	t.Run("WSS registers with the configured access key", func(t *testing.T) {
+		controller := dialWebSocketPeer(t, baseURL, client)
+		send(t, controller, registration{
+			envelope: envelope{Type: typeRegisterController}, InstallationID: "controller-1", Name: "MacBook", AccessKey: accessKey,
+		})
+		expectDeviceList(t, controller, device{Role: roleController, InstallationID: "controller-1", Name: "MacBook", Online: true})
+	})
 }
 
 func TestSignalingWithoutTLSFilesServesHTTP(t *testing.T) {
@@ -128,11 +133,7 @@ func assertServiceLog(t *testing.T, logFile *os.File, diagnostics ...string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, diagnostic := range diagnostics {
-		if !strings.Contains(string(logs), diagnostic) {
-			t.Errorf("service logs %q do not contain %q", logs, diagnostic)
-		}
-	}
+	assertDiagnostics(t, logs, diagnostics...)
 }
 
 func TestSignalingRejectsInvalidTLSFilesAtStartup(t *testing.T) {
@@ -173,6 +174,19 @@ func TestSignalingRejectsInvalidTLSFilesAtStartup(t *testing.T) {
 		certPath, _ := configureTLSFiles(t, append(cert, "-----BEGIN CERTIFICATE-----\nMIIC\n"...), key)
 		assertStartupFailure(t, binary, certPath, "chain certificate 2", "PEM")
 	})
+	t.Run("invalid leaf signature", func(t *testing.T) {
+		root := issueTestCertificate(t, 10, true, nil)
+		intermediate := issueTestCertificate(t, 20, true, &root)
+		leaf := issueTestCertificate(t, 1, false, &intermediate)
+		chain := slices.Concat(leaf.withCorruptSignature(t), intermediate.pem)
+		certPath, _ := configureTLSFiles(t, chain, leaf.keyPEM(t))
+		assertStartupFailure(t, binary, certPath, "chain certificate 1", "signature")
+	})
+	t.Run("invalid self-signature", func(t *testing.T) {
+		leaf := issueTestCertificate(t, 1, false, nil)
+		certPath, _ := configureTLSFiles(t, leaf.withCorruptSignature(t), leaf.keyPEM(t))
+		assertStartupFailure(t, binary, certPath, "chain certificate 1", "self-signature")
+	})
 }
 
 func assertStartupFailure(t *testing.T, binary string, diagnostics ...string) {
@@ -185,9 +199,14 @@ func assertStartupFailure(t *testing.T, binary string, diagnostics ...string) {
 	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
 		t.Fatalf("startup error = %v; want exit status 1\n%s", err, output)
 	}
+	assertDiagnostics(t, output, diagnostics...)
+}
+
+func assertDiagnostics(t *testing.T, output []byte, diagnostics ...string) {
+	t.Helper()
 	for _, diagnostic := range diagnostics {
-		if !strings.Contains(string(output), diagnostic) {
-			t.Errorf("startup output %q does not contain %q", output, diagnostic)
+		if !bytes.Contains(output, []byte(diagnostic)) {
+			t.Errorf("service output %q does not contain %q", output, diagnostic)
 		}
 	}
 }
@@ -198,18 +217,22 @@ func TestSignalingRejectsCorruptTLSChain(t *testing.T) {
 	first := issueTestCertificate(t, 1, false, &intermediate)
 	second := issueTestCertificate(t, 2, false, &intermediate)
 	firstChain := slices.Concat(first.pem, intermediate.pem)
-	secondChain := bytes.ReplaceAll(slices.Concat(second.pem, []byte("\n \t\n"), intermediate.pem), []byte("\n"), []byte("\r\n"))
+	secondChain := bytes.ReplaceAll(slices.Concat(second.pem, []byte("\n \t\n"), intermediate.pem, root.pem), []byte("\n"), []byte("\r\n"))
 	truncated, _, _ := bytes.Cut(intermediate.pem, []byte("-----END CERTIFICATE-----"))
 	badDER := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: []byte{1, 2, 3}})
 
 	cases := []struct {
 		name        string
 		replacement []byte
+		certificate int
 		diagnostic  string
 	}{
-		{"truncated PEM", slices.Concat(second.pem, truncated), "malformed PEM block"},
-		{"truncated PEM before valid PEM", slices.Concat(second.pem, truncated, intermediate.pem), "malformed PEM block"},
-		{"malformed DER", slices.Concat(second.pem, badDER), "x509:"},
+		{"truncated PEM", slices.Concat(second.pem, truncated), 2, "malformed PEM block"},
+		{"truncated PEM before valid PEM", slices.Concat(second.pem, truncated, intermediate.pem), 2, "malformed PEM block"},
+		{"malformed DER", slices.Concat(second.pem, badDER), 2, "x509:"},
+		{"invalid leaf signature", slices.Concat(second.withCorruptSignature(t), intermediate.pem), 1, "signature"},
+		{"invalid intermediate signature", slices.Concat(second.pem, intermediate.withCorruptSignature(t), root.pem), 2, "signature"},
+		{"incorrectly ordered issuers", slices.Concat(second.pem, root.pem, intermediate.pem), 1, "issuer does not match"},
 	}
 	for _, test := range cases {
 		t.Run(test.name, func(t *testing.T) {
@@ -222,7 +245,7 @@ func TestSignalingRejectsCorruptTLSChain(t *testing.T) {
 			replaceTLSFile(t, certPath, test.replacement)
 			replaceTLSFile(t, keyPath, second.keyPEM(t))
 			assertServedCert(t, client, address, 1)
-			assertServiceLog(t, logFile, "TLS certificate reload failed", certPath, "chain certificate 2", test.diagnostic)
+			assertServiceLog(t, logFile, "TLS certificate reload failed", certPath, fmt.Sprintf("chain certificate %d", test.certificate), test.diagnostic)
 
 			replaceTLSFile(t, certPath, secondChain)
 			assertServedCert(t, client, address, 2)
@@ -279,9 +302,9 @@ func startGoService(t *testing.T) string {
 	return listener.Addr().String()
 }
 
-func assertAdminOK(t *testing.T, client *http.Client, address string) *tls.ConnectionState {
+func assertAdminOK(t *testing.T, client *http.Client, baseURL string) *tls.ConnectionState {
 	t.Helper()
-	response, err := client.Get(address + "/")
+	response, err := client.Get(baseURL + "/")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -376,4 +399,12 @@ func (cert testCertificate) keyPEM(t *testing.T) []byte {
 		t.Fatal(err)
 	}
 	return pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: privateDER})
+}
+
+func (cert testCertificate) withCorruptSignature(t *testing.T) []byte {
+	t.Helper()
+	block, _ := pem.Decode(cert.pem)
+	// The signature is the final DER field. Leave the certificate body and key intact.
+	block.Bytes[len(block.Bytes)-1] ^= 1
+	return pem.EncodeToMemory(block)
 }
