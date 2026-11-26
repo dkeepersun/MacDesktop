@@ -112,6 +112,45 @@ func TestSignalingLogsFailedTLSRenewalAndKeepsLastCertificate(t *testing.T) {
 	assertServedCert(t, client, address, 2)
 }
 
+func TestSignalingRejectsTLSRenewalOutsideLeafValidityPeriod(t *testing.T) {
+	root := issueTestCertificate(t, 10, true, nil)
+	first := issueTestCertificate(t, 1, false, &root)
+	certPath, keyPath := configureTLSFiles(t, first.pem, first.keyPEM(t))
+	logFile := captureServiceLogs(t)
+	address := startGoService(t)
+	client := trustedHTTPClient(t, nil, root.pem)
+	assertServedCert(t, client, address, 1)
+
+	for index, period := range invalidLeafValidityPeriods() {
+		t.Run(period.reason, func(t *testing.T) {
+			candidate := issueTestCertificateWithValidity(t, int64(index)+2, false, &root, period.notBefore, period.notAfter)
+			replaceTLSFile(t, certPath, candidate.pem)
+			replaceTLSFile(t, keyPath, candidate.keyPEM(t))
+			assertServedCert(t, client, address, 1)
+			assertServiceLog(t, logFile, "TLS certificate reload failed", certPath, "leaf certificate is "+period.reason,
+				"NotBefore "+period.notBefore.Format(time.RFC3339), "NotAfter "+period.notAfter.Format(time.RFC3339))
+		})
+	}
+
+	renewed := issueTestCertificate(t, 4, false, &root)
+	replaceTLSFile(t, certPath, renewed.pem)
+	replaceTLSFile(t, keyPath, renewed.keyPEM(t))
+	assertServedCert(t, client, address, 4)
+}
+
+type testLeafValidityPeriod struct {
+	reason              string
+	notBefore, notAfter time.Time
+}
+
+func invalidLeafValidityPeriods() []testLeafValidityPeriod {
+	now := time.Now().UTC().Truncate(time.Second)
+	return []testLeafValidityPeriod{
+		{"expired", now.Add(-3 * time.Hour), now.Add(-2 * time.Hour)},
+		{"not yet valid", now.Add(2 * time.Hour), now.Add(3 * time.Hour)},
+	}
+}
+
 func captureServiceLogs(t *testing.T) *os.File {
 	t.Helper()
 	logFile, err := os.Create(filepath.Join(t.TempDir(), "service.log"))
@@ -187,6 +226,15 @@ func TestSignalingRejectsInvalidTLSFilesAtStartup(t *testing.T) {
 		certPath, _ := configureTLSFiles(t, leaf.withCorruptSignature(t), leaf.keyPEM(t))
 		assertStartupFailure(t, binary, certPath, "chain certificate 1", "self-signature")
 	})
+	root := issueTestCertificate(t, 10, true, nil)
+	for _, period := range invalidLeafValidityPeriods() {
+		t.Run(period.reason, func(t *testing.T) {
+			leaf := issueTestCertificateWithValidity(t, 1, false, &root, period.notBefore, period.notAfter)
+			certPath, _ := configureTLSFiles(t, leaf.pem, leaf.keyPEM(t))
+			assertStartupFailure(t, binary, certPath, "leaf certificate is "+period.reason,
+				"NotBefore "+period.notBefore.Format(time.RFC3339), "NotAfter "+period.notAfter.Format(time.RFC3339))
+		})
+	}
 }
 
 func assertStartupFailure(t *testing.T, binary string, diagnostics ...string) {
@@ -360,17 +408,22 @@ type testCertificate struct {
 
 func issueTestCertificate(t *testing.T, serial int64, isCA bool, issuer *testCertificate) testCertificate {
 	t.Helper()
+	now := time.Now()
+	return issueTestCertificateWithValidity(t, serial, isCA, issuer, now.Add(-time.Hour), now.Add(time.Hour))
+}
+
+func issueTestCertificateWithValidity(t *testing.T, serial int64, isCA bool, issuer *testCertificate, notBefore, notAfter time.Time) testCertificate {
+	t.Helper()
 	privateKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
-	now := time.Now()
 	serialNumber := big.NewInt(serial)
 	template := &x509.Certificate{
 		SerialNumber:          serialNumber,
 		Subject:               pkix.Name{CommonName: serialNumber.String()},
-		NotBefore:             now.Add(-time.Hour),
-		NotAfter:              now.Add(time.Hour),
+		NotBefore:             notBefore,
+		NotAfter:              notAfter,
 		BasicConstraintsValid: true,
 		IsCA:                  isCA,
 	}

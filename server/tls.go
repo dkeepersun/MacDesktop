@@ -10,6 +10,7 @@ import (
 	"log"
 	"os"
 	"sync"
+	"time"
 )
 
 func loadTLSConfig() (*tls.Config, error) {
@@ -110,6 +111,20 @@ func loadTLSCertificate(certPath, keyPath string) (*tls.Certificate, error) {
 		if err := last.CheckSignature(last.SignatureAlgorithm, last.RawTBSCertificate, last.Signature); err != nil {
 			return nil, fmt.Errorf("load TLS certificate %q: chain certificate %d: invalid self-signature: %w", certPath, len(chain), err)
 		}
+	}
+
+	leaf := chain[0]
+	now := time.Now()
+	var reason string
+	switch {
+	case now.Before(leaf.NotBefore):
+		reason = "not yet valid"
+	case now.After(leaf.NotAfter):
+		reason = "expired"
+	}
+	if reason != "" {
+		return nil, fmt.Errorf("load TLS certificate %q: leaf certificate is %s (NotBefore %s, NotAfter %s)",
+			certPath, reason, leaf.NotBefore.Format(time.RFC3339), leaf.NotAfter.Format(time.RFC3339))
 	}
 	return &certificate, nil
 }
