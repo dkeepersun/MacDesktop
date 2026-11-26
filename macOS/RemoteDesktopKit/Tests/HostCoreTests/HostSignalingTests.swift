@@ -414,14 +414,22 @@ private final class VideoSink: SharedDisplayVideoSink {
 
 @MainActor private final class PermissionAccess: HostPermissionAccess {
     var screenRecordingGranted: Bool
-    var accessibilityGranted: Bool
+    var accessibilityGranted: Bool {
+        get {
+            onAccessibilityCheck()
+            return accessibility
+        }
+        set { accessibility = newValue }
+    }
+    private var accessibility: Bool
+    var onAccessibilityCheck: () -> Void = {}
     var onRequest: (PrivacySettings) -> Void = { _ in }
     private(set) var requested: [PrivacySettings] = []
     private(set) var destinations: [String] = []
 
     init(screenRecording: Bool, accessibility: Bool) {
         screenRecordingGranted = screenRecording
-        accessibilityGranted = accessibility
+        self.accessibility = accessibility
     }
 
     func requestAuthorization(_ permission: PrivacySettings) {
@@ -1628,35 +1636,34 @@ private enum StalledShutdownStep: CaseIterable {
     await run.value
 }
 
-@Test(.timeLimit(.minutes(1))) @MainActor func hostRechecksPermissionAfterWaitingForPreviousCaptureToStop() async throws {
+@Test(.timeLimit(.minutes(1))) @MainActor func hostRejectsSessionWhenAccessibilityIsRevokedDuringCaptureCleanup() async throws {
     let stopping = SuspendedAdapterCalls()
     let capture = Capture { try? await stopping.start() }
     let access = grantedHostPermissions()
-    var peers: [OfferPeer] = []
     var sent: [SignalingMessage] = []
-    let host = HostSessionEngine(capture: capture, access: access, makePeer: { _, _ in
-        let peer = OfferPeer()
-        peers.append(peer)
-        return peer
-    }, send: { sent.append($0) })
+    let host = HostSessionEngine(capture: capture, access: access, makePeer: { _, _ in OfferPeer() },
+                                 send: { sent.append($0) })
     defer { stopping.finishPending() }
     try await host.receive(SignalingMessage(.sessionStarted(sessionID: "first", iceServers: [])))
     try await host.receive(SignalingMessage(.sessionEnded(sessionID: "first", reason: .controllerDisconnected)))
     var stops = stopping.started.stream.makeAsyncIterator()
     let stop = try #require(await stops.next())
     capture.beforeStop = nil
-    capture.begin = { Issue.record("Capture started after Accessibility access was revoked") }
+    let startsBeforeRevocation = capture.startCount
 
+    var checkedDuringCleanup = false
+    access.onAccessibilityCheck = { checkedDuringCleanup = true }
     let next = Task {
         try await host.receive(SignalingMessage(.sessionStarted(sessionID: "next", iceServers: [])))
     }
-    // Let the request progress while the old stop is still held by the fake adapter.
-    try await waitFor { peers.count == 2 }
-    try #require(peers.count == 2)
+    defer { next.cancel() }
+    // Let an early permission check sample the old grant. A check may also wait for cleanup.
+    try await waitFor { checkedDuringCleanup }
     access.accessibilityGranted = false
     stopping.finish(stop)
     try await next.value
 
+    #expect(capture.startCount == startsBeforeRevocation, "The denied session must not start capture")
     #expect(host.state == .disconnected(.hostAccessibilityMissing))
     #expect(sent.map(\.payload) == [
         .offer(sessionID: "first", sdp: "local-offer"),
