@@ -19,6 +19,7 @@ public enum DisplayCaptureError: Error {
 
 @MainActor @Observable public final class HostSessionEngine {
     private struct MouseRelease {
+        let eventID: UInt64
         let button: MouseButton
         let clickCount: Int
         let point: CGPoint
@@ -59,6 +60,7 @@ public enum DisplayCaptureError: Error {
     private var pendingMouseReleases: [MouseRelease] = []
     private var inputReleaseRetry: (mode: ReleaseRetryMode, task: Task<Void, Never>)?
     private var lastPoint = CGPoint.zero
+    private var lastPostedMouseEventID: UInt64?
     @ObservationIgnored private var permissionMonitor: Task<Void, Never>?
     @ObservationIgnored private var screenCheck: Task<Void, Never>?
     @ObservationIgnored private var screenCheckGeneration: UInt64 = 0
@@ -423,6 +425,7 @@ public enum DisplayCaptureError: Error {
     private func startInput(for session: SignalingSession) {
         inputOpen = true
         lastInputID = nil
+        lastPostedMouseEventID = nil
         session.peer.onInput = { [weak self, weak session] event in
             guard let self, let session, self.session === session else { return }
             switch event {
@@ -452,7 +455,7 @@ public enum DisplayCaptureError: Error {
         inputTask = Task { [weak self, capture] in
             guard let self else { return }
             while inputOpen, let message = queuedInput.popFirst() {
-                if await apply(message.action, capture: capture), inputOpen {
+                if await apply(message, capture: capture), inputOpen {
                     echo(message.eventID, on: session.peer)
                 }
             }
@@ -518,7 +521,7 @@ public enum DisplayCaptureError: Error {
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
                 guard !Task.isCancelled, let self else { return }
-                if retryPendingReleases(mode) {
+                if retryInputRelease(mode) {
                     inputReleaseRetry = nil
                     return
                 }
@@ -527,9 +530,11 @@ public enum DisplayCaptureError: Error {
         inputReleaseRetry = (mode, task)
     }
 
-    private func apply(_ action: InputMessage.Action, capture: (any DisplayCapture)?) async -> Bool {
+    private func apply(_ message: InputMessage, capture: (any DisplayCapture)?) async -> Bool {
+        let action = message.action
+        let eventID = message.eventID
         if let mode = inputReleaseRetry?.mode, action != .releaseAll {
-            let released = retryPendingReleases(mode)
+            let released = retryInputRelease(mode)
             guard inputOpen, released || mode == .mouseReleases else { return false }
             if released { updateReleaseRetry(nil) }
         }
@@ -553,18 +558,21 @@ public enum DisplayCaptureError: Error {
             return released
         case .move(let point):
             if let held = pressed.last(where: { !isMouseReleasePending($0.button) }) {
-                return post(.drag(held.button), at: point, clickCount: held.clickCount, capture: capture)
+                return post(.drag(held.button), at: point, eventID: eventID,
+                            clickCount: held.clickCount, capture: capture)
             }
             guard pendingMouseReleases.isEmpty else { return false }
-            return post(.move, at: point, capture: capture)
+            return post(.move, at: point, eventID: eventID, capture: capture)
         case let .down(button, count, point):
             guard !pressed.contains(where: { $0.button == button }),
-                  post(.down(button), at: point, clickCount: count, capture: capture) else { return false }
+                  post(.down(button), at: point, eventID: eventID,
+                       clickCount: count, capture: capture) else { return false }
             pressed.append((button, count))
         case let .up(button, count, point):
             guard pressed.contains(where: { $0.button == button }),
                   !isMouseReleasePending(button) else { return false }
-            let release = MouseRelease(button: button, clickCount: count, point: point, flags: modifierFlags())
+            let release = MouseRelease(eventID: eventID, button: button, clickCount: count,
+                                       point: point, flags: modifierFlags())
             if await retryRelease(whileInputOpen: true, { releaseMouse(release, capture: capture) }) {
                 return true
             }
@@ -578,7 +586,7 @@ public enum DisplayCaptureError: Error {
     }
 
     private func post(
-        _ kind: PostedMouseEvent.Kind, at point: CGPoint, clickCount: Int = 0,
+        _ kind: PostedMouseEvent.Kind, at point: CGPoint, eventID: UInt64, clickCount: Int = 0,
         flags: CGEventFlags? = nil, capture: (any DisplayCapture)?
     ) -> Bool {
         guard let bounds = capture?.displayBounds, bounds.width >= 1, bounds.height >= 1 else { return false }
@@ -586,7 +594,11 @@ public enum DisplayCaptureError: Error {
                                y: bounds.minY + min(point.y * bounds.height, bounds.height - 1))
         guard inject(PostedMouseEvent(kind: kind, point: location, clickCount: clickCount,
                                       flags: flags ?? modifierFlags())) else { return false }
-        lastPoint = location
+        // A delayed mouse-up can post after a newer drag.
+        if lastPostedMouseEventID.map({ $0 < eventID }) ?? true {
+            lastPostedMouseEventID = eventID
+            lastPoint = location
+        }
         return true
     }
 
@@ -622,7 +634,7 @@ public enum DisplayCaptureError: Error {
     }
 
     private func releaseMouse(_ release: MouseRelease, capture: (any DisplayCapture)?) -> Bool {
-        guard post(.up(release.button), at: release.point, clickCount: release.clickCount,
+        guard post(.up(release.button), at: release.point, eventID: release.eventID, clickCount: release.clickCount,
                    flags: release.flags, capture: capture) else { return false }
         pressed.removeAll { $0.button == release.button }
         return true
@@ -632,7 +644,7 @@ public enum DisplayCaptureError: Error {
         pendingMouseReleases.contains { $0.button == button }
     }
 
-    private func retryPendingReleases(_ mode: ReleaseRetryMode) -> Bool {
+    private func retryInputRelease(_ mode: ReleaseRetryMode) -> Bool {
         if mode == .allInput { return releaseAll() }
         guard inputOpen else { return false }
         for release in pendingMouseReleases {

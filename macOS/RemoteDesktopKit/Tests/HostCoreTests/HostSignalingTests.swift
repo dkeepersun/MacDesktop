@@ -582,10 +582,12 @@ private enum ReleaseTrigger: CaseIterable {
     #expect(mouse.posted.last?.flags.contains(.maskShift) == true)
     #expect(keyboard.posted.map(\.isDown) == [true, true])
 
-    deliver(.message(InputMessage(7, .move(.zero))))
+    deliver(.message(InputMessage(7, .releaseAll)))
     #expect(await echoIDs(through: 7, from: peer.echoes.stream) == [7])
-    #expect(mouse.posted.last?.kind == .drag(.right))
-    #expect(mouse.posted.last?.flags.contains(.maskShift) == true)
+    #expect(mouse.posted.last == PostedMouseEvent(
+        kind: .up(.right), point: CGPoint(x: 0, y: 275), clickCount: 1
+    ))
+    #expect(keyboard.posted.map(\.isDown) == [true, true, false, false])
     await host.close()
 }
 
@@ -671,14 +673,15 @@ private enum ReleaseTrigger: CaseIterable {
     let edge = CGPoint(x: 1, y: 1)
     deliverNext(.message(InputMessage(1, .down(.left, 2, edge))))
     deliver(.message(InputMessage(5, .releaseAll)))
-    deliverNext(.message(InputMessage(2, .move(.zero))))
-    deliverNext(.message(InputMessage(3, .up(.left, 2, .zero))))
+    deliverNext(.message(InputMessage(2, .move(CGPoint(x: 0.5, y: 0.5)))))
+    deliverNext(.message(InputMessage(3, .releaseAll)))
     #expect(await echoIDs(through: 3, from: nextPeer.echoes.stream) == [1, 2, 3])
     await host.close()
+    let nextPoint = CGPoint(x: 0, y: 275)
     #expect(Array(mouse.posted.dropFirst(2)) == [
         PostedMouseEvent(kind: .down(.left), point: CGPoint(x: 399, y: 499), clickCount: 2),
-        PostedMouseEvent(kind: .drag(.left), point: firstPoint, clickCount: 2),
-        PostedMouseEvent(kind: .up(.left), point: firstPoint, clickCount: 2),
+        PostedMouseEvent(kind: .drag(.left), point: nextPoint, clickCount: 2),
+        PostedMouseEvent(kind: .up(.left), point: nextPoint, clickCount: 2),
     ])
 }
 
