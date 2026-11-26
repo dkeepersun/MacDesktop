@@ -183,7 +183,9 @@ import Testing
 @MainActor private final class AnswerPeer: SessionPeer {
     var onInput: ((InputChannelEvent) -> Void)?
     var sentInput: [InputMessage] = []
+    var rejectNextInput = false
     func sendInput(_ message: InputMessage) -> Bool {
+        if rejectNextInput { rejectNextInput = false; return false }
         sentInput.append(message)
         return true
     }
@@ -236,4 +238,43 @@ import Testing
         InputMessage(2, .down(.right, 2, .init(x: 0.5, y: 0))),
         InputMessage(3, .up(.right, 2, .init(x: 0.5, y: 0)))
     ])
+}
+
+@Test @MainActor func shortDragBeforeFramePrecedesMouseUp() async throws {
+    let fixture = try await ControllerFixture()
+    defer { fixture.connection.finish() }
+    try await fixture.startSession()
+    let picture = CGRect(x: 0, y: 0, width: 100, height: 100)
+    fixture.controller.mouse(.down(.left, 1), at: .zero, in: picture)
+    fixture.controller.mouse(.move, at: .init(x: 50, y: 50), in: picture)
+    fixture.controller.mouse(.up(.left, 1), at: .init(x: 50, y: 50), in: picture)
+    fixture.controller.displayFrame()
+    let end = CGPoint(x: 0.5, y: 0.5)
+    #expect(fixture.peer.sentInput == [
+        InputMessage(1, .down(.left, 1, .zero)), InputMessage(2, .move(end)), InputMessage(3, .up(.left, 1, end))
+    ])
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func failedFocusReleaseRetriesWithoutDisplayFrames() async throws {
+    let fixture = try await ControllerFixture()
+    defer { fixture.connection.finish() }
+    try await fixture.startSession()
+    fixture.controller.mouse(.down(.right, 1), at: .zero, in: CGRect(x: 0, y: 0, width: 4, height: 4))
+    fixture.peer.rejectNextInput = true
+    fixture.controller.releaseInput()
+    try await Task.sleep(for: .milliseconds(250))
+    #expect(fixture.peer.sentInput.last == InputMessage(2, .releaseAll))
+}
+
+@Test @MainActor func closedChannelDiscardsQueuedAndSubsequentMouseInput() async throws {
+    let fixture = try await ControllerFixture()
+    defer { fixture.connection.finish() }
+    try await fixture.startSession()
+    let picture = CGRect(x: 0, y: 0, width: 100, height: 100)
+    fixture.controller.mouse(.move, at: .zero, in: picture)
+    fixture.peer.onInput?(.closed)
+    fixture.controller.displayFrame()
+    fixture.controller.mouse(.down(.left, 1), at: .zero, in: picture)
+    fixture.controller.releaseInput()
+    #expect(fixture.peer.sentInput.isEmpty)
 }

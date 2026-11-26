@@ -22,12 +22,14 @@ public enum ControllerMouseEvent {
     private var selectedHostID: String?
     private var session: SignalingSession?
 
-    private var pendingMove: CGPoint?
+    private var inputClosed = true
+    private var pending: [InputMessage.Action] = []
+    private var releaseRetry: Task<Void, Never>?
     private var pressed: Set<MouseButton> = []
     private var nextID: UInt64 = 1
 
     public func mouse(_ event: ControllerMouseEvent, at position: CGPoint, in picture: CGRect) {
-        guard session != nil else { return }
+        guard !inputClosed, releaseRetry == nil else { return }
         guard picture.contains(position), picture.width > 0, picture.height > 0 else {
             if case .up(let button, _) = event, pressed.contains(button) { releaseInput() }
             return
@@ -35,26 +37,66 @@ public enum ControllerMouseEvent {
         let point = CGPoint(x: (position.x - picture.minX) / picture.width,
                             y: (position.y - picture.minY) / picture.height)
         switch event {
-        case .move: pendingMove = point
+        case .move:
+            if case .move = pending.last { pending.removeLast() }
+            pending.append(.move(point))
         case .down(let button, let count):
-            pendingMove = nil
-            if send(.down(button, count, point)) { pressed.insert(button) }
+            pressed.insert(button)
+            enqueueButton(.down(button, count, point))
         case .up(let button, let count):
-            pendingMove = nil
-            guard pressed.contains(button) else { return }
-            if send(.up(button, count, point)) { pressed.remove(button) }
+            guard pressed.remove(button) != nil else { return }
+            enqueueButton(.up(button, count, point))
+        }
+    }
+
+    private func enqueueButton(_ action: InputMessage.Action) {
+        if pending.isEmpty {
+            if !send(action) { recoverRelease() }
+        } else {
+            pending.append(action)
         }
     }
 
     public func displayFrame() {
-        guard let pendingMove else { return }
-        self.pendingMove = nil
-        send(.move(pendingMove))
+        guard !pending.isEmpty else { return }
+        var delivered = 0
+        var moved = false
+        for action in pending {
+            if case .move = action {
+                if moved { break }
+                moved = true
+            }
+            guard send(action) else {
+                recoverRelease()
+                return
+            }
+            delivered += 1
+        }
+        pending.removeFirst(delivered)
     }
 
     public func releaseInput() {
-        pendingMove = nil
-        if send(.releaseAll) { pressed.removeAll() }
+        guard !inputClosed, releaseRetry == nil else { return }
+        let hasInput = !pressed.isEmpty || !pending.isEmpty
+        pending.removeAll()
+        pressed.removeAll()
+        if !send(.releaseAll), hasInput { recoverRelease() }
+    }
+
+    // The display link can pause when the window loses focus.
+    private func recoverRelease() {
+        pending.removeAll()
+        pressed.removeAll()
+        releaseRetry = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .milliseconds(50)) } catch { return }
+                guard let self, !Task.isCancelled else { return }
+                if send(.releaseAll) {
+                    releaseRetry = nil
+                    return
+                }
+            }
+        }
     }
 
     @discardableResult private func send(_ action: InputMessage.Action) -> Bool {
@@ -125,7 +167,12 @@ public enum ControllerMouseEvent {
         case let .deviceList(devices):
             hosts = devices.filter { $0.role == .host && $0.online }
         case let .sessionStarted(id, iceServers) where selectedHostID != nil && session == nil:
-            session = SignalingSession(id: id, peer: try makePeer(iceServers, .h264))
+            let peer = try makePeer(iceServers, .h264)
+            inputClosed = false
+            session = SignalingSession(id: id, peer: peer)
+            peer.onInput = { [weak self] event in
+                if case .closed = event { self?.clearInput() }
+            }
         case .sessionRejected where session == nil:
             selectedHostID = nil
         case let .offer(id, sdp) where session?.id == id:
@@ -141,9 +188,17 @@ public enum ControllerMouseEvent {
         }
     }
 
-    private func clearSession() {
-        pendingMove = nil
+    private func clearInput() {
+        inputClosed = true
+        releaseRetry?.cancel()
+        releaseRetry = nil
+        pending.removeAll()
         pressed.removeAll()
+    }
+
+    private func clearSession() {
+        clearInput()
+        session?.peer.onInput = nil
         session?.close()
         session = nil
         selectedHostID = nil

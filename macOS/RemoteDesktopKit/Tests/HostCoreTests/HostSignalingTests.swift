@@ -135,7 +135,8 @@ private final class VideoSink: SharedDisplayVideoSink {
 }
 
 @Test @MainActor func hostDragsEchoesAndReleasesOnEveryExit() async throws {
-    for ending in ["releaseAll", "channelClosed", "sessionEnded"] {
+    enum Ending: CaseIterable { case releaseAll, channelClosed, sessionEnded }
+    for ending in Ending.allCases {
         let peer = OfferPeer()
         var posted: [PostedMouseEvent] = []
         let host = HostSessionEngine(capture: Capture(), inject: { posted.append($0); return true },
@@ -146,17 +147,58 @@ private final class VideoSink: SharedDisplayVideoSink {
         peer.onInput?(.message(InputMessage(1, .down(.left, 2, center))))
         peer.onInput?(.message(InputMessage(2, .move(center))))
         switch ending {
-        case "releaseAll": peer.onInput?(.message(InputMessage(3, .releaseAll)))
-        case "channelClosed": peer.onInput?(.closed)
-        default: try await host.receive(SignalingMessage(.sessionEnded(sessionID: "s", reason: .controllerDisconnected)))
+        case .releaseAll: peer.onInput?(.message(InputMessage(3, .releaseAll)))
+        case .channelClosed: peer.onInput?(.closed)
+        case .sessionEnded: try await host.receive(SignalingMessage(.sessionEnded(sessionID: "s", reason: .controllerDisconnected)))
         }
         #expect(posted == [
             PostedMouseEvent(type: .leftMouseDown, point: point, button: .left, clickCount: 2),
             PostedMouseEvent(type: .leftMouseDragged, point: point, button: .left, clickCount: 2),
             PostedMouseEvent(type: .leftMouseUp, point: point, button: .left, clickCount: 2)
         ])
-        let ids: [UInt64] = ending == "releaseAll" ? [1, 2, 3] : [1, 2]
+        let ids: [UInt64] = ending == .releaseAll ? [1, 2, 3] : [1, 2]
         #expect(peer.sentInput == ids.map { InputMessage($0, .echo) })
         await host.close()
     }
+}
+
+@Test @MainActor func nextSessionRetriesFailedReleaseBeforeMoving() async throws {
+    let peer = OfferPeer()
+    var types: [CGEventType] = []
+    var failedFirstRelease = false
+    let host = HostSessionEngine(capture: Capture(), inject: {
+        if $0.type == .rightMouseUp && !failedFirstRelease {
+            failedFirstRelease = true
+            return false
+        }
+        types.append($0.type)
+        return true
+    }, makePeer: { _, _ in peer }, send: { _ in })
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "first", iceServers: [])))
+    peer.onInput?(.message(InputMessage(1, .down(.right, 1, .zero))))
+    await host.close()
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "second", iceServers: [])))
+    peer.onInput?(.message(InputMessage(1, .move(.zero))))
+    #expect(types == [.rightMouseDown, .rightMouseUp, .mouseMoved])
+    await host.close()
+}
+
+@Test @MainActor func hostTracksBothButtonsAtSharedDisplayEdge() async throws {
+    let peer = OfferPeer()
+    var posted: [PostedMouseEvent] = []
+    let host = HostSessionEngine(capture: Capture(), inject: { posted.append($0); return true },
+                                 makePeer: { _, _ in peer }, send: { _ in })
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "s", iceServers: [])))
+    let edge = CGPoint(x: 1, y: 1)
+    let actions: [InputMessage.Action] = [
+        .down(.left, 1, edge), .down(.right, 1, edge), .move(edge), .up(.right, 1, edge), .move(edge), .releaseAll
+    ]
+    for (index, action) in actions.enumerated() {
+        peer.onInput?(.message(InputMessage(UInt64(index + 1), action)))
+    }
+    #expect(posted.map(\.type) == [.leftMouseDown, .rightMouseDown, .rightMouseDragged, .rightMouseUp,
+                                  .leftMouseDragged, .leftMouseUp])
+    #expect(posted.allSatisfy { $0.point == CGPoint(x: -201, y: 199) })
+    #expect(peer.sentInput == (1...6).map { InputMessage(UInt64($0), .echo) })
+    await host.close()
 }

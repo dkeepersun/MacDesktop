@@ -17,7 +17,12 @@ import RemoteCore
     private var pressed: [(button: MouseButton, count: Int)] = []
     private var lastPoint = CGPoint.zero
 
-    public init(capture: any DisplayCapture, inject: @escaping @MainActor (PostedMouseEvent) -> Bool = QuartzMouseInjector().post, makePeer: @escaping MakeSessionPeer, send: @escaping SendSignalingMessage) {
+    private var releasePending = false
+
+    public init(
+        capture: any DisplayCapture, inject: @escaping @MainActor (PostedMouseEvent) -> Bool = QuartzMouseInjector().post,
+        makePeer: @escaping MakeSessionPeer, send: @escaping SendSignalingMessage
+    ) {
         self.inject = inject
         self.capture = capture
         self.makePeer = makePeer
@@ -33,7 +38,9 @@ import RemoteCore
             peer.onInput = { [weak self, weak session] event in
                 guard let self, let session, self.session === session else { return }
                 switch event {
-                case .closed: _ = releaseButtons()
+                case .closed:
+                    session.peer.onInput = nil
+                    _ = releaseButtons()
                 case .message(let message):
                     if apply(message.action) { session.peer.sendInput(InputMessage(message.eventID, .echo)) }
                 }
@@ -68,43 +75,33 @@ import RemoteCore
     }
 
     private func apply(_ action: InputMessage.Action) -> Bool {
+        if releasePending && !releaseButtons() { return false }
+        func post(_ type: CGEventType, _ point: CGPoint, _ button: MouseButton, _ count: Int) -> Bool {
+            guard let bounds = capture.displayBounds, bounds.width >= 1, bounds.height >= 1 else { return false }
+            let location = CGPoint(x: bounds.minX + min(point.x * bounds.width, bounds.width - 1),
+                                   y: bounds.minY + min(point.y * bounds.height, bounds.height - 1))
+            guard inject(PostedMouseEvent(type: type, point: location, button: button, clickCount: count)) else { return false }
+            lastPoint = location
+            return true
+        }
+
         switch action {
-        case .releaseAll: return releaseButtons()
         case .echo: return false
-        default: break
-        }
-        guard let bounds = capture.displayBounds, bounds.width >= 1, bounds.height >= 1 else { return false }
-        func location(_ point: CGPoint) -> CGPoint {
-            CGPoint(x: bounds.minX + min(point.x * bounds.width, bounds.width - 1),
-                    y: bounds.minY + min(point.y * bounds.height, bounds.height - 1))
-        }
-        let event: PostedMouseEvent
-        switch action {
+        case .releaseAll: return releaseButtons()
         case let .move(point):
-            let held = pressed.last
-            let type: CGEventType = switch held?.button {
-            case .left: .leftMouseDragged
-            case .right: .rightMouseDragged
-            case nil: .mouseMoved
-            }
-            event = PostedMouseEvent(type: type, point: location(point), button: held?.button ?? .left, clickCount: held?.count ?? 0)
+            guard let held = pressed.last else { return post(.mouseMoved, point, .left, 0) }
+            return post(held.button == .left ? .leftMouseDragged : .rightMouseDragged, point, held.button, held.count)
         case let .down(button, count, point):
-            event = PostedMouseEvent(type: button == .left ? .leftMouseDown : .rightMouseDown,
-                                     point: location(point), button: button, clickCount: count)
-        case let .up(button, count, point):
-            guard pressed.contains(where: { $0.button == button }) else { return false }
-            event = PostedMouseEvent(type: button == .left ? .leftMouseUp : .rightMouseUp,
-                                     point: location(point), button: button, clickCount: count)
-        case .echo, .releaseAll: return false
-        }
-        guard inject(event) else { return false }
-        lastPoint = event.point
-        switch action {
-        case let .down(button, count, _):
+            guard post(button == .left ? .leftMouseDown : .rightMouseDown, point, button, count) else { return false }
             pressed.removeAll { $0.button == button }
             pressed.append((button, count))
-        case let .up(button, _, _): pressed.removeAll { $0.button == button }
-        default: break
+        case let .up(button, count, point):
+            guard pressed.contains(where: { $0.button == button }) else { return false }
+            guard post(button == .left ? .leftMouseUp : .rightMouseUp, point, button, count) else {
+                releasePending = true
+                return false
+            }
+            pressed.removeAll { $0.button == button }
         }
         return true
     }
@@ -116,6 +113,7 @@ import RemoteCore
                 pressed.removeAll { $0.button == held.button }
             }
         }
-        return pressed.isEmpty
+        releasePending = !pressed.isEmpty
+        return !releasePending
     }
 }

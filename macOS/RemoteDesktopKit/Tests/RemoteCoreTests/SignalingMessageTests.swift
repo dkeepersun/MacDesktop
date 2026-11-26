@@ -34,3 +34,11 @@ private func canonicalJSON(_ data: Data) throws -> Data {
         #expect(try canonicalJSON(JSONEncoder().encode(message)) == canonicalJSON(data))
     }
 }
+
+@Test func inputRejectsInvalidCoordinatesAndClickCount() {
+    for fields in [#""x":1.01,"y":0,"clickCount":1"#, #""x":0,"y":-0.1,"clickCount":1"#,
+                   #""x":0,"y":1,"clickCount":0"#] {
+        let data = Data(#"{"type":"mouseDown","eventID":1,"button":"left",\#(fields)}"#.utf8)
+        #expect(throws: DecodingError.self) { try JSONDecoder().decode(InputMessage.self, from: data) }
+    }
+}
