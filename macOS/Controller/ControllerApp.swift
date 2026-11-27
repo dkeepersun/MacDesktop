@@ -16,9 +16,16 @@ struct ControllerApp: App {
         let video = WebRTCVideo()
         self.video = video
         let identity = InstallationIdentity(name: UserDefaults.standard.string(forKey: "controllerName"))
-        _controller = State(initialValue: ControllerSessionEngine(
-            name: identity.name, installationID: identity.id, makePeer: WebRTCSessionFactory(video: video).makePeer
-        ))
+        let defaults = UserDefaults.standard
+        let preferenceKey = "keyboardCapturePreferred"
+        defaults.register(defaults: [preferenceKey: true])
+        let controller = ControllerSessionEngine(
+            name: identity.name, installationID: identity.id, makePeer: WebRTCSessionFactory(video: video).makePeer,
+            keyboardCapturePreferred: defaults.bool(forKey: preferenceKey),
+            saveKeyboardCapturePreference: { defaults.set($0, forKey: preferenceKey) }
+        )
+        video.onPictureReadyChanged = { [weak controller] ready in controller?.setSessionPictureReady(ready) }
+        _controller = State(initialValue: controller)
     }
 
     var body: some Scene {
@@ -44,18 +51,11 @@ struct ControllerApp: App {
                 }
             }
             .safeAreaInset(edge: .top, alignment: .leading) {
-                TimelineView(.periodic(from: .now, by: 2)) { _ in
-                    let reason = controller.keyboardCaptureUnavailableReason
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("辅助功能：\(reason == nil ? "已授权" : "未授权")")
-                        Text("控制端需要辅助功能权限来截获键盘，将系统快捷键也转发给主机。")
-                        if let reason {
-                            Text("\(reason)仍可开始会话。")
-                        }
-                        Link("打开辅助功能设置", destination: PrivacySettings.accessibility.url)
-                    }
-                    .padding()
+                HStack {
+                    accessibilityStatus
+                    if !controller.accessibilityGranted { accessibilityButton }
                 }
+                .padding()
             }
             .safeAreaInset(edge: .bottom) {
                 if let error = controller.accessKeyError {
@@ -71,26 +71,8 @@ struct ControllerApp: App {
         }
 
         Window("会话", id: "session") {
-            VStack {
-                HStack {
-                    Text(controller.accessKeyError ?? controller.state.label)
-                    Spacer()
-                    Toggle(isOn: $showsStatistics) { Label("统计", systemImage: "chart.bar") }
-                        .toggleStyle(.button)
-                        .disabled(!controller.state.active)
-                        .help("输入回显 RTT 统计最近 \(InputEchoRTT.windowSeconds) 秒内收到的回显，显示平均值和最大值")
-                    Button {
-                        controller.setKeyboardCapture(!controller.keyboardCaptureActive)
-                    } label: {
-                        Label(controller.keyboardCaptureActive ? "键盘捕获已开启" : "键盘捕获已关闭",
-                              systemImage: controller.keyboardCaptureActive ? "keyboard.fill" : "keyboard")
-                    }
-                    .disabled(!controller.keyboardCaptureAvailable)
-                    .help("使用 Control + Option + Command + Esc 切换键盘捕获")
-                    Button("断开会话") { Task { await controller.disconnect() } }
-                        .disabled(!controller.state.active)
-                }
-                .padding(8)
+            VStack(spacing: 0) {
+                sessionToolbar
                 if let error = controller.hostPermissionError {
                     ContentUnavailableView("无法开始会话", systemImage: "lock", description: Text(error))
                 } else {
@@ -109,13 +91,6 @@ struct ControllerApp: App {
                                         .allowsHitTesting(false)
                                 }
                             }
-                    }
-                    .safeAreaInset(edge: .bottom) {
-                        TimelineView(.periodic(from: .now, by: 2)) { _ in
-                            if let reason = controller.keyboardCaptureUnavailableReason {
-                                Text(reason).padding(6)
-                            }
-                        }
                     }
                 }
             }
@@ -145,6 +120,66 @@ struct ControllerApp: App {
                 return true
             }
         }
+    }
+
+    private var accessibilityStatus: some View {
+        Text(controller.accessibilityGranted ? "辅助功能已授权" : "辅助功能未授权")
+            .foregroundStyle(.secondary)
+    }
+
+    private var accessibilityButton: some View {
+        Button {
+            controller.requestAccessibility()
+        } label: {
+            Label("授权辅助功能", systemImage: "accessibility")
+                .labelStyle(.titleAndIcon)
+        }
+        .buttonStyle(.borderedProminent)
+    }
+
+    private var sessionToolbar: some View {
+        VStack(spacing: 8) {
+            HStack {
+                Group {
+                    if controller.accessibilityGranted {
+                        Button {
+                            controller.setKeyboardCapture(!controller.keyboardCaptureActive)
+                        } label: {
+                            Label(controller.keyboardCaptureActive ? "键盘捕获已开启" : "键盘捕获已关闭",
+                                  systemImage: controller.keyboardCaptureActive ? "keyboard.fill" : "keyboard")
+                                .labelStyle(.titleAndIcon)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(!controller.keyboardCaptureAvailable)
+                    } else {
+                        accessibilityButton
+                    }
+                }
+                .fixedSize(horizontal: true, vertical: false)
+                Spacer()
+                VStack(alignment: .trailing, spacing: 2) {
+                    accessibilityStatus
+                    if controller.keyboardCaptureAvailable {
+                        Text("⌃⌥⌘⎋ 切换")
+                            .foregroundStyle(.secondary)
+                            .accessibilityLabel("使用 Control + Option + Command + Esc 切换键盘捕获")
+                    }
+                }
+                .font(.caption)
+            }
+            HStack {
+                Text(controller.accessKeyError ?? controller.state.label)
+                Spacer()
+                Toggle(isOn: $showsStatistics) { Label("统计", systemImage: "chart.bar") }
+                    .toggleStyle(.button)
+                    .disabled(!controller.state.active)
+                    .help("输入回显 RTT 统计最近 \(InputEchoRTT.windowSeconds) 秒内收到的回显，显示平均值和最大值")
+                Button("断开会话") { Task { await controller.disconnect() } }
+                    .disabled(!controller.state.active)
+            }
+        }
+        .padding(8)
+        .background(.bar)
     }
 
     private var sessionVideo: some View {

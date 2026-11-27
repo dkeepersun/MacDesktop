@@ -3,8 +3,14 @@ import Synchronization
 @preconcurrency import WebRTC
 
 @MainActor @Observable public final class WebRTCVideo {
-    public private(set) var frameAspectRatio: CGFloat?
+    public private(set) var frameAspectRatio: CGFloat? {
+        didSet {
+            let ready = frameAspectRatio != nil
+            if ready != (oldValue != nil) { onPictureReadyChanged?(ready) }
+        }
+    }
     public var aspectRatio: CGFloat { frameAspectRatio ?? 16.0 / 9.0 }
+    @ObservationIgnored public var onPictureReadyChanged: ((Bool) -> Void)?
     @ObservationIgnored private var track: RTCVideoTrack?
     @ObservationIgnored private weak var renderer: RTCMTLNSVideoView?
     @ObservationIgnored private var frameObserver: VideoFrameObserver?
