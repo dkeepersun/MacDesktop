@@ -13,10 +13,12 @@ private final class SessionVideoSink: SharedDisplayVideoSink {
     }
 
     func capture(_ buffer: CVPixelBuffer, timestampNanoseconds: Int64) {
-        destination.withLock { $0?.capture(buffer, timestampNanoseconds: timestampNanoseconds) }
+        // An admitted frame can finish without holding up session teardown.
+        let sink = destination.withLock { $0 }
+        sink?.capture(buffer, timestampNanoseconds: timestampNanoseconds)
     }
 
-    func stop() {
+    func stopAcceptingFrames() {
         destination.withLock { $0 = nil }
     }
 }
@@ -505,7 +507,7 @@ public enum DisplayCaptureError: Error {
 
     private func stopSession() -> Task<Void, Never>? {
         guard let current = session else { return nil }
-        captureSink?.stop()
+        captureSink?.stopAcceptingFrames()
         captureSink = nil
         cursorSource?.stop()
         if inputOpen { logger.notice("Closing input channel during session teardown") }

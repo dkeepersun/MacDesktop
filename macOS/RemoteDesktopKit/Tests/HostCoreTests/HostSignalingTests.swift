@@ -47,6 +47,34 @@ import Testing
     #expect(summary.contains("编码器：VideoToolbox"))
 }
 
+@Test(.timeLimit(.minutes(1))) @MainActor func hostClosesWhileAnAdmittedFrameIsStillInTheCaptureAdapter() async throws {
+    let entered = AsyncStream.makeStream(of: Void.self)
+    let release = DispatchSemaphore(value: 0)
+    let stalled = Mutex(false)
+    let peer = OfferPeer(video: VideoSink {
+        entered.continuation.finish()
+        if release.wait(timeout: .now() + .seconds(2)) == .timedOut {
+            stalled.withLock { $0 = true }
+        }
+    })
+    let capture = Capture()
+    let host = HostSessionEngine(capture: capture, access: grantedHostPermissions(), makePeer: { _, _ in peer }, send: { _ in })
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "closing", iceServers: [])))
+    let sink = try #require(capture.sink)
+    let frame = Task.detached {
+        sink.capture(try testVideoBuffer(), timestampNanoseconds: 1)
+    }
+    var admissions = entered.stream.makeAsyncIterator()
+    _ = await admissions.next()
+
+    await host.close()
+
+    #expect(peer.closed)
+    #expect(!stalled.withLock { $0 })
+    release.signal()
+    try await frame.value
+}
+
 @Test(.timeLimit(.minutes(1))) @MainActor func hostLogsAndSendsVideoDiagnosticsWhenTheSessionIsActive() async throws {
     let peer = OfferPeer()
     let capture = Capture()
@@ -1740,7 +1768,7 @@ private func echoIDs(through end: UInt64, from stream: AsyncStream<InputMessage>
         return true
     }
 
-    let video = VideoSink()
+    let video: VideoSink
     var channelLabels: [String] = []
     var steps: [String] = []
     var beforeAnswer: (() async -> Void)?
@@ -1772,8 +1800,9 @@ private func echoIDs(through end: UInt64, from stream: AsyncStream<InputMessage>
         return true
     }
 
-    init(localCandidates: AsyncStream<ICECandidate> = AsyncStream { $0.finish() }) {
+    init(localCandidates: AsyncStream<ICECandidate> = AsyncStream { $0.finish() }, video: VideoSink = VideoSink()) {
         self.localCandidates = localCandidates
+        self.video = video
     }
 
     func addSharedDisplayTrack(configuration: SharedDisplayVideoConfiguration) throws -> any SharedDisplayVideoSink {
@@ -1833,10 +1862,16 @@ private func echoIDs(through end: UInt64, from stream: AsyncStream<InputMessage>
 }
 
 private final class VideoSink: SharedDisplayVideoSink {
+    private let beforeCapture: @Sendable () -> Void
     private let frames = Mutex(0)
     var frameCount: Int { frames.withLock { $0 } }
 
+    init(beforeCapture: @escaping @Sendable () -> Void = {}) {
+        self.beforeCapture = beforeCapture
+    }
+
     func capture(_ buffer: CVPixelBuffer, timestampNanoseconds: Int64) {
+        beforeCapture()
         frames.withLock { $0 += 1 }
     }
 }
