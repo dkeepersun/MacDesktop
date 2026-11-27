@@ -25,17 +25,21 @@ import os
             NSPasteboard(name: name).changeCount == count &&
                 remoteWrite.withLock { !$0.isInProgress && $0.changeCount != count }
         }) {
-            guard let items = NSPasteboard(name: name).pasteboardItems else { return nil }
+            guard let items = NSPasteboard(name: name).pasteboardItems else { return .unavailable }
+            guard items.count <= ClipboardPayload.maximumItems else { return .tooManyItems }
             let declared = items.map { (item: $0, types: $0.types) }
-            guard !declared.contains(where: { $0.types.contains(.fileURL) }) else { return [] }
-            return declared.map { item, types in
+            guard declared.allSatisfy({ $0.types.count <= ClipboardPayload.maximumFormatsPerItem }) else {
+                return .tooManyItems
+            }
+            guard !declared.contains(where: { $0.types.contains(.fileURL) }) else { return .items([]) }
+            return .items(declared.map { item, types in
                 types.compactMap { type in
                     guard let format = ClipboardFormat.allCases.first(where: { $0.pasteboardType == type }) else { return nil }
                     return (format, {
                         format == .plainText ? item.string(forType: type).map { Data($0.utf8) } : item.data(forType: type)
                     })
                 }
-            }
+            })
         }
     }
 
@@ -119,11 +123,18 @@ package struct ClipboardWriter: Sendable {
 
 package struct ClipboardReader: Sendable {
     package typealias Representation = (format: ClipboardFormat, read: () -> Data?)
+    package enum LoadedItems {
+        case items([[Representation]])
+        case tooManyItems
+        case unavailable
+    }
+
     private let matchesChangeCount: @Sendable (Int) -> Bool
-    private let loadItems: @Sendable () -> [[Representation]]?
+    private let loadItems: @Sendable () -> LoadedItems
+    private let queue = DispatchQueue(label: "mac-desktop.clipboard-reader", qos: .utility)
 
     package init(matchesChangeCount: @escaping @Sendable (Int) -> Bool = { _ in true },
-                 loadItems: @escaping @Sendable () -> [[Representation]]?) {
+                 loadItems: @escaping @Sendable () -> LoadedItems) {
         self.matchesChangeCount = matchesChangeCount
         self.loadItems = loadItems
     }
@@ -132,23 +143,26 @@ package struct ClipboardReader: Sendable {
         at expectedCount: Int, maximumBytes: Int, operation: ClipboardOperation,
         completion: @escaping @MainActor (ClipboardSnapshot) -> Void
     ) {
-        // A superseded read may still be waiting on its provider.
-        DispatchQueue.global(qos: .utility).async {
+        queue.async {
             guard !operation.isCancelled else { return }
             let snapshot: ClipboardSnapshot = autoreleasepool {
                 guard matchesChangeCount(expectedCount) else { return .readFailed }
                 let result = self.snapshot(maximumBytes: maximumBytes, operation: operation)
                 return matchesChangeCount(expectedCount) ? result : .readFailed
             }
-            if operation.isCancelled {
-                guard case .tooLarge = snapshot else { return }
-            }
+            guard !operation.isCancelled else { return }
             DispatchQueue.main.async { completion(snapshot) }
         }
     }
 
     private func snapshot(maximumBytes: Int, operation: ClipboardOperation) -> ClipboardSnapshot {
-        guard !operation.isCancelled, let items = loadItems() else { return .readFailed }
+        guard !operation.isCancelled else { return .readFailed }
+        let items: [[Representation]]
+        switch loadItems() {
+        case let .items(loaded): items = loaded
+        case .tooManyItems: return .tooManyItems
+        case .unavailable: return .readFailed
+        }
         var contents: ClipboardContents = []
         var remaining = maximumBytes
         for item in items {

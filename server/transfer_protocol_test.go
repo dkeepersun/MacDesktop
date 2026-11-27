@@ -18,15 +18,14 @@ func TestTransferFixturesRoundTrip(t *testing.T) {
 		ByteCount int    `json:"byteCount"`
 	}
 	type control struct {
-		Type               string `json:"type"`
-		TransferID         string `json:"transferID"`
-		ContentType        string `json:"contentType,omitempty"`
-		ManifestByteCount  int    `json:"manifestByteCount,omitempty"`
-		ByteCount          *int   `json:"byteCount,omitempty"`
-		Revision           uint64 `json:"revision,omitempty"`
-		AcknowledgedChunks uint64 `json:"acknowledgedChunks,omitempty"`
-		Enabled            *bool  `json:"enabled,omitempty"`
-		Reason             string `json:"reason,omitempty"`
+		Type              string `json:"type"`
+		TransferID        string `json:"transferID"`
+		ContentType       string `json:"contentType,omitempty"`
+		ManifestByteCount int    `json:"manifestByteCount,omitempty"`
+		ByteCount         *int   `json:"byteCount,omitempty"`
+		Revision          uint64 `json:"revision,omitempty"`
+		Enabled           *bool  `json:"enabled,omitempty"`
+		Reason            string `json:"reason,omitempty"`
 	}
 	const id = "01234567-89AB-4CDE-8FAB-0123456789AB"
 	for _, tc := range []struct{ fixture, kind string }{
@@ -35,10 +34,9 @@ func TestTransferFixturesRoundTrip(t *testing.T) {
 		{"end", "end"},
 		{"cancel", "cancel"},
 		{"ack", "ack"},
-		{"ack-manifest", "ack"},
 		{"error", "error"},
 		{"error-clipboard-too-large", "error"},
-		{"error-clipboard-retry", "error"},
+		{"error-clipboard-too-many-items", "error"},
 		{"clipboardSync", "clipboardSync"},
 	} {
 		t.Run(tc.fixture, func(t *testing.T) {
@@ -87,10 +85,6 @@ func TestTransferFixturesRoundTrip(t *testing.T) {
 				if message.Enabled == nil || *message.Enabled {
 					t.Fatalf("invalid clipboardSync payload: %s", original)
 				}
-			case "ack-manifest":
-				if message.AcknowledgedChunks != 32 {
-					t.Fatalf("invalid manifest acknowledgment: %s", original)
-				}
 			case "error":
 				if message.Reason != "invalidContent" {
 					t.Fatalf("invalid error payload: %s", original)
@@ -99,9 +93,9 @@ func TestTransferFixturesRoundTrip(t *testing.T) {
 				if message.Reason != "clipboardTooLarge" {
 					t.Fatalf("invalid oversized clipboard error payload: %s", original)
 				}
-			case "error-clipboard-retry":
-				if message.Reason != "clipboardRetry" {
-					t.Fatalf("invalid clipboard retry payload: %s", original)
+			case "error-clipboard-too-many-items":
+				if message.Reason != "clipboardTooManyItems" {
+					t.Fatalf("invalid clipboard item-limit payload: %s", original)
 				}
 			}
 			encoded, err := json.Marshal(message)

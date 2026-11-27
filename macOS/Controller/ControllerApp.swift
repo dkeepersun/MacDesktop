@@ -198,8 +198,8 @@ struct ControllerApp: App {
                 Button("断开会话") { Task { await controller.disconnect() } }
                     .disabled(!controller.state.active)
             }
-            if controller.showsClipboardTooLarge {
-                Text("剪贴板内容超过 20 MB，未同步")
+            if let notice = controller.clipboardNotice {
+                Text(verbatim: notice)
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

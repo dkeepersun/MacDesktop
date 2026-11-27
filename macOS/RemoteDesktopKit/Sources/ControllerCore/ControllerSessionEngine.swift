@@ -100,7 +100,7 @@ public enum ControllerMouseEvent {
     private let transferSleep: TransferSleep
     public private(set) var clipboardSyncEnabled: Bool
     public private(set) var clipboardSyncStatus: ClipboardSyncStatus = .unavailable
-    public private(set) var showsClipboardTooLarge = false
+    public private(set) var clipboardNotice: String?
     @ObservationIgnored private var clipboardNoticeDismissal: Task<Void, Never>?
     private let saveClipboardSyncPreference: (Bool) -> Void
     @ObservationIgnored private var previousVideoStatistics: PeerStatistics.InboundVideo?
@@ -599,7 +599,9 @@ public enum ControllerMouseEvent {
                         clipboardSyncStatus = status
                         if status != .enabled { dismissClipboardNotice() }
                     case .clipboardTooLarge:
-                        showClipboardNotice()
+                        showClipboardNotice("剪贴板内容超过 20 MB，未同步")
+                    case .clipboardTooManyItems:
+                        showClipboardNotice("剪贴板项目过多，未同步")
                     }
                 }
                 inputChannelState = .connecting
@@ -776,14 +778,14 @@ public enum ControllerMouseEvent {
         sessionRestore = nil
     }
 
-    private func showClipboardNotice() {
+    private func showClipboardNotice(_ message: String) {
         clipboardNoticeDismissal?.cancel()
-        showsClipboardTooLarge = true
+        clipboardNotice = message
         clipboardNoticeDismissal = Task { [weak self, transferSleep] in
             do { try await transferSleep(.seconds(3)) }
             catch { return }
             guard let self, !Task.isCancelled else { return }
-            showsClipboardTooLarge = false
+            clipboardNotice = nil
             clipboardNoticeDismissal = nil
         }
     }
@@ -791,7 +793,7 @@ public enum ControllerMouseEvent {
     private func dismissClipboardNotice() {
         clipboardNoticeDismissal?.cancel()
         clipboardNoticeDismissal = nil
-        showsClipboardTooLarge = false
+        clipboardNotice = nil
     }
 }
 

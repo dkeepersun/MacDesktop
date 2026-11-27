@@ -6,7 +6,7 @@ package struct TransferControl: Codable {
     }
 
     package enum Failure: String, Codable {
-        case invalidContent, clipboardWriteFailed, clipboardTooLarge, clipboardRetry
+        case invalidContent, clipboardWriteFailed, clipboardTooLarge, clipboardTooManyItems
     }
 
     package var type: Kind
@@ -15,13 +15,12 @@ package struct TransferControl: Codable {
     package var manifestByteCount: Int?
     package var byteCount: Int?
     package var revision: UInt64?
-    package var acknowledgedChunks: UInt64?
     package var enabled: Bool?
     package var reason: Failure?
 
     package init(
         _ type: Kind, id: UUID, contentType: String? = nil, byteCount: Int? = nil, manifestByteCount: Int? = nil,
-        revision: UInt64? = nil, acknowledgedChunks: UInt64? = nil, enabled: Bool? = nil, reason: Failure? = nil
+        revision: UInt64? = nil, enabled: Bool? = nil, reason: Failure? = nil
     ) {
         self.type = type
         transferID = id
@@ -29,7 +28,6 @@ package struct TransferControl: Codable {
         self.byteCount = byteCount
         self.manifestByteCount = manifestByteCount
         self.revision = revision
-        self.acknowledgedChunks = acknowledgedChunks
         self.enabled = enabled
         self.reason = reason
     }

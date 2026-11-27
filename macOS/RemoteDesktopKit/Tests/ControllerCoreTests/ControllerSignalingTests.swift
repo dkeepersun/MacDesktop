@@ -2525,119 +2525,6 @@ private func largeCursorImage() throws -> Data {
     #expect(hostChannel.sent.isEmpty)
 }
 
-@Test(.timeLimit(.minutes(1))) @MainActor func sessionHandlesInputWhileHostClipboardWaitsForImageData() async throws {
-    let began = AsyncStream.makeStream(of: Void.self)
-    let finished = AsyncStream.makeStream(of: Bool.self)
-    let imageReady = DispatchSemaphore(value: 0)
-    defer { imageReady.signal() }
-    let image = Data([0x89, 0x50, 0x4E, 0x47])
-    let hostClipboard = SessionTestClipboard(reader: ClipboardReader {
-        [[(.png, {
-            began.continuation.yield()
-            let released = imageReady.wait(timeout: .now() + .seconds(5)) == .success
-            finished.continuation.yield(released)
-            return image
-        })]]
-    })
-    let hostPeer = BufferedHostPeer { _ in }
-    let hostClock = SessionTransferClock()
-    var postedKeys: [PostedKeyEvent] = []
-    var postedMouse: [PostedMouseEvent] = []
-    let host = HostSessionEngine(
-        capture: InputTestCapture(), access: GrantedHostPermissionAccess(),
-        inject: { postedMouse.append($0); return true }, injectKey: { postedKeys.append($0); return true },
-        clipboard: hostClipboard, transferSleep: hostClock.sleep,
-        makePeer: { _, _ in hostPeer }, send: { _ in }
-    )
-    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
-
-    let controllerClipboard = SessionTestClipboard()
-    let controllerChannel = SessionTransferChannel()
-    let controller = ClipboardTransfer(clipboard: controllerClipboard, channel: controllerChannel,
-                                       role: .controller, sleep: SessionTransferClock().sleep)
-    defer { controller.close() }
-    let hostChannel = hostPeer.clipboardChannel
-    hostChannel.open()
-    controllerChannel.open()
-    controllerChannel.deliver(to: hostChannel)
-    hostChannel.deliver(to: controllerChannel)
-
-    hostClipboard.copy([.png: image])
-    hostClock.tick()
-    var reads = began.stream.makeAsyncIterator()
-    try #require(await reads.next() != nil)
-    hostPeer.onInput?(.message(InputMessage(1, .keyDown("KeyA"))))
-    hostPeer.onInput?(.message(InputMessage(2, .down(.left, 1, .zero))))
-    try #require(await waitFor(.seconds(1)) {
-        postedKeys.contains { $0.code == "KeyA" && $0.isDown } &&
-            postedMouse.contains { $0.kind == .down(.left) }
-    })
-    #expect(hostChannel.sent.isEmpty)
-    imageReady.signal()
-    var completions = finished.stream.makeAsyncIterator()
-    #expect(await completions.next() == true)
-
-    try await hostChannel.waitForTransferEnd(ticking: hostClock)
-    hostChannel.deliver(to: controllerChannel)
-    #expect(controllerClipboard.firstItemContents == [.png: image])
-    await host.close()
-}
-
-@Test(.timeLimit(.minutes(1)), arguments: [false, true])
-@MainActor func clipboardTransferReadsLatestCopyWhileAnOldProviderIsBlocked(reopensChannel: Bool) async throws {
-    let began = AsyncStream.makeStream(of: Void.self)
-    let oldProvider = DispatchSemaphore(value: 0)
-    defer { oldProvider.signal() }
-    let text = "较新的文字"
-    let data = Data(text.utf8)
-    let reads = Mutex(0)
-    let source = SessionTestClipboard(reader: ClipboardReader {
-        let read = reads.withLock { value in
-            value += 1
-            return value
-        }
-        if read == 1 {
-            return [[(.png, {
-                began.continuation.yield()
-                _ = oldProvider.wait(timeout: .now() + .seconds(10))
-                return Data([0xA1])
-            })]]
-        }
-        return [[(.plainText, { data })]]
-    })
-    let destination = SessionTestClipboard()
-    let hostChannel = SessionTransferChannel()
-    let controllerChannel = SessionTransferChannel()
-    let sleep: TransferSleep = { _ in try await Task.sleep(for: .seconds(3600)) }
-    let host = ClipboardTransfer(clipboard: source, channel: hostChannel, role: .host, sleep: sleep)
-    let controller = ClipboardTransfer(clipboard: destination, channel: controllerChannel, role: .controller, sleep: sleep)
-    defer { host.close(); controller.close() }
-
-    func openChannels() {
-        hostChannel.open()
-        controllerChannel.open()
-        controllerChannel.deliver(to: hostChannel)
-        hostChannel.deliver(to: controllerChannel)
-    }
-    openChannels()
-    source.copy([.png: Data([0xA1])])
-    host.checkClipboard()
-    var events = began.stream.makeAsyncIterator()
-    try #require(await events.next() != nil)
-    if reopensChannel {
-        hostChannel.close()
-        controllerChannel.close()
-        openChannels()
-    }
-    source.copy(text)
-    host.checkClipboard()
-
-    try #require(await waitFor(.seconds(2)) {
-        hostChannel.deliver(to: controllerChannel)
-        return destination.text == text
-    })
-}
-
 @Test(.timeLimit(.minutes(1)), arguments: [true, false])
 @MainActor func sessionHandlesInputWhileHostClipboardWritesReceivedImage(closeWhileWaiting: Bool) async throws {
     let began = AsyncStream.makeStream(of: Void.self)
@@ -2700,7 +2587,7 @@ private func largeCursorImage() throws -> Data {
 
 @Test @MainActor func clipboardTransferLeavesDestinationUntouchedWhenADeclaredFormatCannotBeRead() async throws {
     let source = SessionTestClipboard(reader: ClipboardReader {
-        [[(.plainText, { Data("只读到纯文本".utf8) }), (.html, { nil })]]
+        .items([[(.plainText, { Data("只读到纯文本".utf8) }), (.html, { nil })]])
     })
     let destination = SessionTestClipboard()
     destination.copy("保留目标剪贴板")
@@ -2726,7 +2613,8 @@ private func largeCursorImage() throws -> Data {
     #expect(destination.text == "保留目标剪贴板")
 }
 
-@Test(.timeLimit(.minutes(1))) @MainActor func sessionShowsOversizedCopiesAndDismissesTheNotice() async throws {
+@Test(.timeLimit(.minutes(1)), arguments: [false, true])
+@MainActor func sessionShowsClipboardLimitAndDismissesTheNotice(tooManyItems: Bool) async throws {
     let clipboard = SessionTestClipboard()
     let pollClock = SessionTransferClock()
     let noticeClock = SessionTransferClock()
@@ -2752,22 +2640,27 @@ private func largeCursorImage() throws -> Data {
     hostChannel.deliver(to: controllerChannel)
     try #require(controller.clipboardSyncStatus == .enabled)
 
-    let oversized = [ClipboardFormat.png: Data(repeating: 0xFF, count: 20 * 1024 * 1024 + 1)]
+    let oversized: ClipboardContents = tooManyItems
+        ? Array(repeating: [.init(.plainText, Data([0x41]))], count: 257)
+        : [[.init(.png, Data(repeating: 0xFF, count: 20 * 1024 * 1024 + 1))]]
+    let notice = tooManyItems ? "剪贴板项目过多，未同步" : "剪贴板内容超过 20 MB，未同步"
     clipboard.copy(oversized)
     controller.setSessionWindowFocused(true)
-    try #require(controller.showsClipboardTooLarge)
+    try #require(await waitFor(.seconds(2)) { controller.clipboardNotice == notice })
     #expect(controllerChannel.sent.isEmpty)
     noticeClock.tick()
-    try #require(await waitFor(.seconds(2)) { !controller.showsClipboardTooLarge })
+    try #require(await waitFor(.seconds(2)) { controller.clipboardNotice == nil })
 
     hostClipboard.copy(oversized)
     hostTransfer.checkClipboard()
-    hostChannel.deliver(to: controllerChannel)
-    try #require(controller.showsClipboardTooLarge)
+    try #require(await waitFor(.seconds(2)) {
+        hostChannel.deliver(to: controllerChannel)
+        return controller.clipboardNotice == notice
+    })
     #expect(clipboard.changeCount == 1)
 
     controllerChannel.close()
-    #expect(!controller.showsClipboardTooLarge)
+    #expect(controller.clipboardNotice == nil)
 }
 
 @Test(.timeLimit(.minutes(1))) @MainActor func sessionClipboardPreferenceSurvivesControllerRestart() async throws {
