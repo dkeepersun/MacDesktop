@@ -91,8 +91,9 @@ class WeakNetworkTest(unittest.TestCase):
             self.assertFalse((root / "state").exists())
             self.assertFalse((root / "calls").exists())
 
-    def test_restores_after_sigkill_on_either_side_of_pf_enable(self):
-        for stop in ("before-enable", "after-enable"):
+    def test_restores_after_sigkill_during_anchor_load_or_pf_enable(self):
+        markers = {"during-load": "partial-anchor", "before-enable": "loaded", "after-enable": "pf-enabled"}
+        for stop, marker in markers.items():
             with self.subTest(stop=stop), tempfile.TemporaryDirectory(dir=REPO / ".cache") as temporary:
                 root = Path(temporary)
                 command, env = self.simulated_session(root, stop)
@@ -101,7 +102,6 @@ class WeakNetworkTest(unittest.TestCase):
                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 )
                 try:
-                    marker = "loaded" if stop == "before-enable" else "pf-enabled"
                     deadline = time.monotonic() + 5
                     while not (root / marker).exists() and process.poll() is None and time.monotonic() < deadline:
                         time.sleep(0.02)
@@ -122,6 +122,13 @@ class WeakNetworkTest(unittest.TestCase):
                 calls = (root / "calls").read_text().splitlines()
                 self.assertEqual(calls.count("pfctl -e"), int(stop == "after-enable"))
                 self.assertEqual(calls.count("pfctl -d"), 1)
+                if stop == "during-load":
+                    relaunched = subprocess.run(
+                        [*command, "wan-fair", "192.0.2.1", "192.0.2.2"], env={**env, "TEST_STOP": "relaunch"},
+                        capture_output=True, text=True, timeout=8,
+                    )
+                    self.assertEqual(relaunched.returncode, 0, relaunched.stderr)
+                    self.assertFalse((root / "partial-anchor").exists())
 
     def test_retries_restore_after_real_pf_disable_error(self):
         with tempfile.TemporaryDirectory(dir=REPO / ".cache") as temporary:
@@ -213,7 +220,7 @@ class WeakNetworkTest(unittest.TestCase):
                     process.stdout.close()
                     process.stderr.close()
                 self.assertFalse((root / "state").exists())
-                clear_anchor = "pfctl -a com.apple/mac-desktop-weak-network -F dummynet\n"
+                clear_anchor = "pfctl -a com.apple/mac-desktop-weak-network -f /dev/null\n"
                 calls = (root / "calls").read_text()
                 self.assertFalse((root / "pf-enabled").exists())
                 self.assertEqual(calls.count("pfctl -e\n"), 0 if stop == "load-error" else 1)
@@ -276,7 +283,7 @@ if name == "pfctl":
     elif args == ["-v", "-s", "Anchors"]:
         for ruleset in ("com.apple", "com.apple/lab", "com.apple/lab/nested"):
             print(" ", ruleset)
-        if profile == "occupied-anchor":
+        if profile == "occupied-anchor" or (root / "partial-anchor").exists():
             print("  com.apple/mac-desktop-weak-network")
     elif args[:3] == ["-a", "com.apple/mac-desktop-weak-network", "-s"]:
         if profile != "occupied-anchor":
@@ -300,6 +307,8 @@ if name == "pfctl":
             time.sleep(0.5)
         if stop == "after-enable":
             time.sleep(10)
+        if stop == "relaunch":
+            (root / "state" / "running").unlink()
     elif args == ["-d"]:
         if os.environ["TEST_STOP"] == "disable-error":
             print("pfctl: DIOCSTOP: Input/output error", file=sys.stderr)
@@ -308,14 +317,19 @@ if name == "pfctl":
             print("pfctl: pf not enabled", file=sys.stderr)
             sys.exit(1)
         pf_enabled.unlink()
-    elif args[-2:] == ["-F", "dummynet"]:
-        assert args[:2] == ["-a", "com.apple/mac-desktop-weak-network"]
-        if os.environ["TEST_STOP"] == "killed":
-            time.sleep(0.2)
-        (root / "loaded").unlink(missing_ok=True)
     elif "-f" in args and "-n" not in args:
+        assert args[:2] == ["-a", "com.apple/mac-desktop-weak-network"]
+        if args[-1] == "/dev/null":
+            if os.environ["TEST_STOP"] == "killed":
+                time.sleep(0.2)
+            (root / "partial-anchor").unlink(missing_ok=True)
+            (root / "loaded").unlink(missing_ok=True)
+            sys.exit(0)
         if os.environ["TEST_STOP"] == "load-error":
             sys.exit(1)
+        if os.environ["TEST_STOP"] == "during-load":
+            (root / "partial-anchor").touch()
+            time.sleep(10)
         (root / "loaded").touch()
         if os.environ["TEST_STOP"] == "before-enable":
             time.sleep(10)

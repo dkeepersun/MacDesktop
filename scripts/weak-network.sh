@@ -83,7 +83,8 @@ require_pf_can_enable() {
 cleanup() {
     # Remove packet classification before deleting pipes that can still hold packets.
     if [[ -f "$state/anchor" ]]; then
-        /sbin/pfctl -a "$anchor" -F dummynet || return 1
+        # An interrupted load can leave pending transactions in other rulesets of this anchor.
+        /sbin/pfctl -q -a "$anchor" -f /dev/null || return 1
         rm "$state/anchor"
     fi
     local pipe
