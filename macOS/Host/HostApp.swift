@@ -124,7 +124,7 @@ private final class HostStartup: NSObject, NSApplicationDelegate, NSWindowDelega
         power: SystemHostPowerManagement(),
         access: SystemHostPermissionAccess(), cursorSource: SystemCursorSource(),
         clipboard: SystemClipboardText(),
-        makePeer: WebRTCSessionFactory().makePeer, send: signaling.send
+        makePeer: WebRTCSessionFactory.monitoringHostEncoder().makePeer, send: signaling.send
     )
     private var guide: NSWindow?
     private var settings: NSWindow?

@@ -92,3 +92,45 @@ func rejectsMalformedInput(json: String) {
         #expect(try canonicalJSON(input) == canonicalJSON(output))
     }
 }
+
+@Test(arguments: [
+    ("hostVideoDiagnostics", 6.0 as Double?, VideoNetworkInterface.wifi,
+     VideoEncoderAcceleration.hardware as VideoEncoderAcceleration?),
+    ("hostVideoDiagnostics-no-encoded-frames", nil, .ethernet, nil),
+])
+func hostVideoDiagnosticsFixtureRoundTripsThroughTheInputChannel(
+    name: String, encodeMilliseconds: Double?, networkInterface: VideoNetworkInterface,
+    encoderAcceleration: VideoEncoderAcceleration?
+) throws {
+    let data = try Data(contentsOf: protocolFixtureRoot.appending(path: "input/\(name).json"))
+    var receiver = InputChannelReceiver()
+    guard case .hostVideoDiagnostics(let sample)? = receiver.receive(data) else {
+        Issue.record("Expected host video diagnostics on the existing input channel")
+        return
+    }
+    #expect(sample.encodeMilliseconds == encodeMilliseconds)
+    #expect(sample.networkInterface == networkInterface)
+    #expect(sample.encoderAcceleration == encoderAcceleration)
+    #expect(try canonicalJSON(JSONEncoder().encode(sample)) == canonicalJSON(data))
+}
+
+@Test(arguments: [
+    #"{"type":"hostVideoDiagnostics","encodeMilliseconds":1}"#,
+    #"{"type":"hostVideoDiagnostics","idleFrames":0,"encodeMilliseconds":-1}"#,
+    #"{"type":"hostVideoDiagnostics","idleFrames":0,"qualityLimitationDurationsSeconds":{"cpu":-1}}"#,
+    #"{"type":"hostVideoDiagnostics","idleFrames":0,"qualityLimitationDurationsSeconds":{"cpu":null}}"#,
+    #"{"type":"hostVideoDiagnostics","idleFrames":0,"qualityLimitationReason":""}"#,
+    #"{"type":"hostVideoDiagnostics","idleFrames":0,"qualityLimitationDurationsSeconds":{"cp\u202eu":1}}"#,
+    #"{"type":"hostVideoDiagnostics","idleFrames":0,"encoderImplementation":"unsafe\nline"}"#,
+    #"{"type":"hostVideoDiagnostics","idleFrames":0,"networkInterface":"cellular"}"#,
+    #"{"type":"hostVideoDiagnostics","idleFrames":0,"encoderAcceleration":"unsupported"}"#,
+])
+func inputChannelRejectsMalformedHostVideoDiagnostics(_ json: String) {
+    var receiver = InputChannelReceiver()
+    #expect(receiver.receive(Data(json.utf8)) == nil)
+    guard case .input(let echo)? = receiver.receive(Data(#"{"type":"inputEcho","eventID":1}"#.utf8)) else {
+        Issue.record("Diagnostics must not affect input echoes")
+        return
+    }
+    #expect(echo == InputMessage(1, .echo))
+}

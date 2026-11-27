@@ -6,10 +6,13 @@ import Dispatch
 import Foundation
 import RemoteCore
 import ScreenCaptureKit
+import Synchronization
 
 @MainActor public final class ScreenCaptureKitDisplay: NSObject, DisplayCapture {
     private var capture: (stream: SCStream, output: DisplayStreamOutput, bounds: CGRect)?
     public var displayBounds: CGRect? { capture?.bounds }
+    private let counts = DisplayFrameCounter()
+    public var frameCounts: CaptureFrameCounts { counts.snapshot }
 
     public var mainDisplay: SharedDisplayConfiguration? {
         let id = CGMainDisplayID()
@@ -43,7 +46,7 @@ import ScreenCaptureKit
         displayID: CGDirectDisplayID, configuration video: SharedDisplayVideoConfiguration,
         sendingTo sink: any SharedDisplayVideoSink
     ) async throws {
-        let output = DisplayStreamOutput(sink: sink)
+        let output = makeStreamOutput(sendingTo: sink)
         let (stream, bounds) = try await startStream(displayID: displayID, output: output) { filter in
             let width = filter.contentRect.width * CGFloat(filter.pointPixelScale)
             let height = filter.contentRect.height * CGFloat(filter.pointPixelScale)
@@ -59,6 +62,10 @@ import ScreenCaptureKit
             return configuration
         }
         capture = (stream, output, bounds)
+    }
+
+    func makeStreamOutput(sendingTo sink: any SharedDisplayVideoSink) -> DisplayStreamOutput {
+        DisplayStreamOutput(sink: sink, counts: counts)
     }
 
     public func checkScreenRecording() async throws {
@@ -103,24 +110,45 @@ import ScreenCaptureKit
     }
 }
 
-private final class DisplayStreamOutput: NSObject, SCStreamOutput {
+private final class DisplayFrameCounter: Sendable {
+    private let counts = Mutex(CaptureFrameCounts())
+    var snapshot: CaptureFrameCounts { counts.withLock { $0 } }
+
+    func recordIdleFrame() { counts.withLock { $0.idle += 1 } }
+    func recordDeliveredFrame() { counts.withLock { $0.delivered += 1 } }
+}
+
+final class DisplayStreamOutput: NSObject, SCStreamOutput {
     let queue = DispatchQueue(label: "com.dkeepersun.macdesktop.display-capture")
     private let sink: (any SharedDisplayVideoSink)?
+    private let counts: DisplayFrameCounter?
 
-    init(sink: (any SharedDisplayVideoSink)?) {
+    fileprivate init(sink: (any SharedDisplayVideoSink)?, counts: DisplayFrameCounter? = nil) {
         self.sink = sink
+        self.counts = counts
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sample: CMSampleBuffer, of type: SCStreamOutputType) {
-        guard let sink, type == .screen, sample.isValid,
+        guard type == .screen else { return }
+        receiveScreenSample(sample)
+    }
+
+    func receiveScreenSample(_ sample: CMSampleBuffer) {
+        guard let sink, sample.isValid,
               let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false)
                   as? [[SCStreamFrameInfo: Any]],
-              let status = attachments.first?[.status] as? Int,
-              status == SCFrameStatus.complete.rawValue,
-              let buffer = sample.imageBuffer,
-              sample.presentationTimeStamp.isNumeric
+              let status = attachments.first?[.status] as? Int
         else { return }
+        if status == SCFrameStatus.idle.rawValue {
+            counts?.recordIdleFrame()
+            return
+        }
+        let isComplete = status == SCFrameStatus.complete.rawValue
+        guard isComplete || status == SCFrameStatus.started.rawValue, let buffer = sample.imageBuffer,
+              sample.presentationTimeStamp.isNumeric else { return }
 
+        counts?.recordDeliveredFrame()
+        guard isComplete else { return }
         let timestamp = CMTimeConvertScale(sample.presentationTimeStamp, timescale: 1_000_000_000, method: .default)
         sink.capture(buffer, timestampNanoseconds: timestamp.value)
     }

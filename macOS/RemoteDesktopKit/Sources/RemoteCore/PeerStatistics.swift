@@ -27,6 +27,43 @@ public enum ICEConnectionPath: Sendable {
 }
 
 public struct PeerStatistics: Sendable {
+    public struct OutboundVideo: Sendable {
+        public let id: String
+        public let timestampSeconds: Double
+        public let framesPerSecond: Double?
+        public let framesSent: Double?
+        public let framesEncoded: Double?
+        public let totalEncodeTime: Double?
+        public let bytesSent: Double?
+        public let targetBitrate: Double?
+        public let qualityLimitationReason: String?
+        public let qualityLimitationDurations: [String: Double]?
+        public let encoderImplementation: String?
+        public let powerEfficientEncoder: Bool?
+
+        public init(
+            id: String, timestampSeconds: Double, framesPerSecond: Double? = nil,
+            framesSent: Double? = nil,
+            framesEncoded: Double? = nil, totalEncodeTime: Double? = nil, bytesSent: Double? = nil,
+            targetBitrate: Double? = nil, qualityLimitationReason: String? = nil,
+            qualityLimitationDurations: [String: Double]? = nil, encoderImplementation: String? = nil,
+            powerEfficientEncoder: Bool? = nil
+        ) {
+            self.id = id
+            self.timestampSeconds = timestampSeconds
+            self.framesPerSecond = framesPerSecond
+            self.framesSent = framesSent
+            self.framesEncoded = framesEncoded
+            self.totalEncodeTime = totalEncodeTime
+            self.bytesSent = bytesSent
+            self.targetBitrate = targetBitrate
+            self.qualityLimitationReason = qualityLimitationReason
+            self.qualityLimitationDurations = qualityLimitationDurations
+            self.encoderImplementation = encoderImplementation
+            self.powerEfficientEncoder = powerEfficientEncoder
+        }
+    }
+
     public struct InboundVideo: Sendable {
         public let id: String
         public let timestampSeconds: Double
@@ -35,10 +72,21 @@ public struct PeerStatistics: Sendable {
         public let bytesReceived: Double?
         public let packetsReceived: Double?
         public let packetsLost: Double?
+        public let jitterBufferDelay: Double?
+        public let jitterBufferEmittedCount: Double?
+        public let totalDecodeTime: Double?
+        public let totalProcessingDelay: Double?
+        public let framesDropped: Double?
+        public let freezeCount: Double?
+        public let totalFreezesDuration: Double?
+        public let decoderImplementation: String?
 
         public init(
             id: String, timestampSeconds: Double, framesPerSecond: Double?, framesDecoded: Double?,
-            bytesReceived: Double?, packetsReceived: Double?, packetsLost: Double?
+            bytesReceived: Double?, packetsReceived: Double?, packetsLost: Double?,
+            jitterBufferDelay: Double? = nil, jitterBufferEmittedCount: Double? = nil, totalDecodeTime: Double? = nil,
+            totalProcessingDelay: Double? = nil, framesDropped: Double? = nil, freezeCount: Double? = nil,
+            totalFreezesDuration: Double? = nil, decoderImplementation: String? = nil
         ) {
             self.id = id
             self.timestampSeconds = timestampSeconds
@@ -47,6 +95,14 @@ public struct PeerStatistics: Sendable {
             self.bytesReceived = bytesReceived
             self.packetsReceived = packetsReceived
             self.packetsLost = packetsLost
+            self.jitterBufferDelay = jitterBufferDelay
+            self.jitterBufferEmittedCount = jitterBufferEmittedCount
+            self.totalDecodeTime = totalDecodeTime
+            self.totalProcessingDelay = totalProcessingDelay
+            self.framesDropped = framesDropped
+            self.freezeCount = freezeCount
+            self.totalFreezesDuration = totalFreezesDuration
+            self.decoderImplementation = decoderImplementation
         }
     }
 
@@ -54,20 +110,30 @@ public struct PeerStatistics: Sendable {
         public let localType: ICECandidateType?
         public let remoteType: ICECandidateType?
         public let roundTripTimeSeconds: Double?
+        public let localNetworkInterface: VideoNetworkInterface?
         public var path: ICEConnectionPath? { ICEConnectionPath(local: localType, remote: remoteType) }
 
-        public init(localType: ICECandidateType?, remoteType: ICECandidateType?, roundTripTimeSeconds: Double?) {
+        public init(
+            localType: ICECandidateType?, remoteType: ICECandidateType?, roundTripTimeSeconds: Double?,
+            localNetworkInterface: VideoNetworkInterface? = nil
+        ) {
             self.localType = localType
             self.remoteType = remoteType
             self.roundTripTimeSeconds = roundTripTimeSeconds
+            self.localNetworkInterface = localNetworkInterface
         }
     }
 
     public let inboundVideo: InboundVideo?
+    public let outboundVideo: OutboundVideo?
     public let selectedCandidatePair: CandidatePair?
 
-    public init(inboundVideo: InboundVideo? = nil, selectedCandidatePair: CandidatePair? = nil) {
+    public init(
+        inboundVideo: InboundVideo? = nil, outboundVideo: OutboundVideo? = nil,
+        selectedCandidatePair: CandidatePair? = nil
+    ) {
         self.inboundVideo = inboundVideo
+        self.outboundVideo = outboundVideo
         self.selectedCandidatePair = selectedCandidatePair
     }
 }

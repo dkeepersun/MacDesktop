@@ -1,0 +1,6 @@
+{
+  "type": "hostVideoDiagnostics",
+  "idleFrames": 5,
+  "sendFramesPerSecond": 0,
+  "networkInterface": "ethernet"
+}

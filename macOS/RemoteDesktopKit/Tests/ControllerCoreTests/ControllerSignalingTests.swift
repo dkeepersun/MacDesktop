@@ -194,6 +194,8 @@ import Testing
         now: @escaping () -> ContinuousClock.Instant = { .now }, savedHostID: String? = nil,
         resumeHostID: String? = nil,
         hostOnline: Bool = true,
+        renderIntervalSeconds: @escaping @MainActor () -> Double? = { nil },
+        logVideoDiagnostics: (@MainActor (String) -> Void)? = nil,
         clipboard: (any ClipboardText)? = nil, transferSleep: @escaping TransferSleep = { try await Task.sleep(for: $0) },
         clipboardSyncEnabled: Bool = true, saveClipboardSyncPreference: @escaping (Bool) -> Void = { _ in }
     ) async throws {
@@ -204,7 +206,9 @@ import Testing
             makeConnection: { [connection] _ in connection }, keyboard: keyboard ?? FakeKeyboardTap(),
             keyboardCapturePreferred: keyboardCapturePreferred,
             saveKeyboardCapturePreference: saveKeyboardCapturePreference, now: now,
-            savedHostID: savedHostID, resumeHostID: resumeHostID, clipboard: clipboard, transferSleep: transferSleep,
+            savedHostID: savedHostID, resumeHostID: resumeHostID,
+            renderIntervalSeconds: renderIntervalSeconds, logVideoDiagnostics: logVideoDiagnostics,
+            clipboard: clipboard, transferSleep: transferSleep,
             clipboardSyncEnabled: clipboardSyncEnabled, saveClipboardSyncPreference: saveClipboardSyncPreference
         )
         controller.connect(to: "server")
@@ -541,9 +545,156 @@ private func echo(for input: InputMessage) -> InputMessage {
     #expect(second.packetLoss == 0.05)
     #expect(second.roundTripTimeMilliseconds == 125)
     #expect(second.path == .relay)
+    #expect(second.connectionFields(inputEchoRTT: nil).contains {
+        $0.label == "码率" && $0.value == "\(2.formatted()) 兆比特/秒"
+    })
 }
 
-@Test(.timeLimit(.minutes(1))) @MainActor func reopeningStatisticsStartsFreshAndDiscardsTheOldRead() async throws {
+@Test(.timeLimit(.minutes(1))) @MainActor func copiedDiagnosticsIdentifyTheInterfacesOfTheSelectedLocalTURNAllocations() async throws {
+    let fixture = try await ControllerFixture()
+    defer { fixture.connection.finish() }
+    try await fixture.startSession(openInput: true)
+
+    let hostCandidate: [String: NSObject] = [
+        "candidateType": "relay" as NSString, "networkAdapterType": "unknown" as NSString,
+        "foundation": "351" as NSString, "protocol": "udp" as NSString,
+        "address": "203.0.113.10" as NSString, "port": 49162 as NSNumber,
+        "relatedAddress": "198.51.100.20" as NSString,
+    ]
+    var hostCandidates = LocalICECandidates()
+    hostCandidates.add("candidate:11 1 udp 2122260223 192.168.1.20 51200 typ host generation 0 network-id 1")
+    hostCandidates.add("candidate:12 1 udp 2122194687 10.0.1.20 51201 typ host generation 0 network-id 2")
+    hostCandidates.add("candidate:351 1 udp 41885439 203.0.113.10 49161 typ relay raddr 198.51.100.20 rport 55200 generation 0 network-id 1")
+    hostCandidates.add("candidate:351 1 udp 41754367 203.0.113.10 49162 typ relay raddr 198.51.100.20 rport 55201 generation 0 network-id 2")
+    let hostAddresses: [String: VideoNetworkInterface] = ["192.168.1.20": .ethernet, "10.0.1.20": .wifi]
+    let hostInterface = hostCandidates.networkInterface(for: hostCandidate) { hostAddresses[$0] }
+    fixture.peer.onInput?(.hostVideoDiagnostics(.init(
+        captureFramesPerSecond: 60, idleFrames: 0, networkInterface: hostInterface
+    )))
+
+    let controllerCandidate: [String: NSObject] = [
+        "candidateType": "relay" as NSString, "networkType": "unknown" as NSString,
+        "foundation": "352" as NSString, "protocol": "udp" as NSString,
+        "address": "203.0.113.10" as NSString, "port": 49164 as NSNumber,
+        "relatedAddress": "198.51.100.21" as NSString,
+    ]
+    var controllerCandidates = LocalICECandidates()
+    controllerCandidates.add("candidate:352 1 udp 41754367 203.0.113.10 49164 typ relay raddr 198.51.100.21 rport 55202 generation 0 network-id 2")
+    controllerCandidates.add("candidate:14 1 udp 2122194687 192.168.2.21 51204 typ host generation 0 network-id 2")
+    let controllerInterface = controllerCandidates.networkInterface(for: controllerCandidate) {
+        $0 == "192.168.2.21" ? .ethernet : nil
+    }
+    fixture.peer.report = PeerStatistics(selectedCandidatePair: .init(
+        localType: .relay, remoteType: .relay, roundTripTimeSeconds: 0.02, localNetworkInterface: controllerInterface
+    ))
+
+    let statistics = try #require(await fixture.controller.sampleStatistics())
+    let text = statistics.diagnosticsText(inputEchoRTT: nil)
+    #expect(text.contains("主机网络接口：Wi-Fi"))
+    #expect(text.contains("控制端网络接口：有线"))
+    #expect(text.contains("连接路径：中继"))
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func controllerLogsAndCopiesVideoLatencyWithoutOpeningStatistics() async throws {
+    @MainActor final class Renderer {
+        var intervalSeconds: Double? = 1.0 / 30
+    }
+    let renderer = Renderer()
+    let log = AsyncStream.makeStream(of: String.self)
+    defer { log.continuation.finish() }
+    var now = ContinuousClock.now
+    let fixture = try await ControllerFixture(
+        now: { now }, renderIntervalSeconds: { renderer.intervalSeconds },
+        logVideoDiagnostics: { log.continuation.yield($0) }
+    )
+    defer { fixture.connection.finish() }
+    try await fixture.startSession(openInput: true)
+    let picture = CGRect(x: 0, y: 0, width: 100, height: 100)
+    for offset in 1...3 {
+        now += .seconds(1.0 / 60)
+        fixture.controller.mouse(.move, at: CGPoint(x: offset, y: offset), in: picture)
+        fixture.controller.displayFrame()
+    }
+    #expect(fixture.peer.inputSent.count == 3)
+    let lastMove = try #require(fixture.peer.inputSent.last)
+    now += .milliseconds(12)
+    fixture.peer.onInput?(.message(InputMessage(lastMove.eventID, .echo)))
+    #expect(fixture.controller.inputEchoRTT?.average == .milliseconds(12))
+    fixture.peer.onInput?(.hostVideoDiagnostics(.init(
+        captureFramesPerSecond: 57.5, idleFrames: 20,
+        outbound: .init(id: "send", timestampSeconds: 5, framesEncoded: 50, totalEncodeTime: 0.3),
+        networkInterface: .wifi, encoderAcceleration: .hardware
+    )))
+    let pair = PeerStatistics.CandidatePair(
+        localType: .host, remoteType: .host, roundTripTimeSeconds: 0.024, localNetworkInterface: .ethernet
+    )
+    fixture.peer.report = PeerStatistics(
+        inboundVideo: .init(
+            id: "receive", timestampSeconds: 4, framesPerSecond: nil, framesDecoded: 0,
+            bytesReceived: nil, packetsReceived: nil, packetsLost: nil,
+            jitterBufferDelay: 0, jitterBufferEmittedCount: 0, totalDecodeTime: 0, totalProcessingDelay: 0
+        ), selectedCandidatePair: pair
+    )
+    let empty = try #require(await fixture.controller.sampleStatistics())
+    #expect(empty.jitterBufferMilliseconds == nil)
+    #expect(empty.decodeMilliseconds == nil)
+    #expect(empty.processingMilliseconds == nil)
+    #expect(empty.estimatedLatencyMilliseconds == nil)
+
+    fixture.peer.report = PeerStatistics(
+        inboundVideo: .init(
+            id: "receive", timestampSeconds: 5, framesPerSecond: 60, framesDecoded: 50,
+            bytesReceived: nil, packetsReceived: nil, packetsLost: nil,
+            jitterBufferDelay: 0.8, jitterBufferEmittedCount: 100, totalDecodeTime: 0.2, totalProcessingDelay: 1,
+            framesDropped: 7, freezeCount: 2, totalFreezesDuration: 0.75, decoderImplementation: "VideoToolbox"
+        ), selectedCandidatePair: pair
+    )
+    var logs = log.stream.makeAsyncIterator()
+    let message = try #require(await logs.next())
+    let statistics = try #require(fixture.controller.sessionStatistics)
+    #expect(statistics.jitterBufferMilliseconds == 8)
+    #expect(statistics.decodeMilliseconds == 4)
+    #expect(statistics.processingMilliseconds == 20)
+    #expect(abs((statistics.estimatedLatencyMilliseconds ?? 0) - 63.333333) < 0.000001)
+    let overlay = statistics.connectionFields(inputEchoRTT: fixture.controller.inputEchoRTT) + statistics.videoLatencyFields
+    for (label, value) in [
+        ("帧率", "\(60.formatted()) 帧/秒"),
+        ("网络往返延迟", "\(24.formatted()) 毫秒"),
+        ("输入回显平均", "\(12.formatted()) 毫秒"),
+        ("估算单程延迟", "\(63.33.formatted()) 毫秒"),
+        ("卡顿总时长", "\(0.75.formatted()) 秒"),
+        ("编码器", "硬件"),
+    ] {
+        #expect(overlay.contains { $0.label == label && $0.value == value }, "\(label)：\(value)")
+    }
+    let estimate = "估算单程延迟：\(63.33.formatted()) ms"
+    #expect(message.contains(estimate))
+    let text = statistics.diagnosticsText(inputEchoRTT: fixture.controller.inputEchoRTT)
+    for line in [
+        estimate, "渲染一帧估算：\(33.33.formatted()) ms",
+        "WebRTC RTT：\(24.formatted()) ms",
+        "主机网络接口：Wi-Fi", "控制端网络接口：有线", "连接路径：直连",
+        "采集帧率：\(57.5.formatted()) fps", "静止跳过帧：20", "平均编码耗时：6 ms",
+        "累计丢帧：7", "卡顿次数：2", "卡顿总时长：\(0.75.formatted()) s", "解码器：VideoToolbox", "编码器：硬件",
+    ] {
+        #expect(text.contains(line))
+    }
+    renderer.intervalSeconds = nil
+    let withoutRenderer = try #require(await fixture.controller.sampleStatistics())
+    #expect(withoutRenderer.estimatedLatencyMilliseconds == nil)
+
+    renderer.intervalSeconds = 1.0 / 30
+    now += .seconds(10)
+    let expired = try #require(await fixture.controller.sampleStatistics())
+    #expect(expired.estimatedLatencyMilliseconds == nil)
+    #expect(expired.decodeMilliseconds == 4)
+    #expect(expired.diagnosticsText(inputEchoRTT: nil).contains("编码器：未知"))
+
+    try await fixture.connection.deliver(SignalingMessage(.sessionEnded(sessionID: "session-1", reason: .peerEnded)))
+    #expect(fixture.controller.sessionStatistics == nil)
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func reconnectingStartsFreshAndDiscardsStatisticsFromTheClosedSession() async throws {
     let fixture = try await ControllerFixture()
     defer { fixture.connection.finish() }
     try await fixture.startSession()
@@ -570,7 +721,10 @@ private func echo(for input: InputMessage) -> InputMessage {
     _ = await requests.next()
 
     fixture.peer.onReadStatistics = nil
-    fixture.controller.resetStatisticsSampling()
+    try await fixture.connection.deliver(SignalingMessage(.sessionEnded(sessionID: "session-1", reason: .peerEnded)))
+    #expect(fixture.controller.sessionStatistics == nil)
+    try #require(await fixture.controller.requestSession(with: fixture.host))
+    try await fixture.connection.deliver(SignalingMessage(.sessionStarted(sessionID: "session-2", iceServers: [])))
     fixture.peer.report = report(at: 60, bytes: 500_000)
     let reopened = try #require(await fixture.controller.sampleStatistics())
     #expect(reopened.bitrateBitsPerSecond == nil)
@@ -2073,6 +2227,8 @@ private func makeTestFrame(width: Int, height: Int) throws -> CVPixelBuffer {
         case .cursor(let shape):
             receivedCursor = shape
             fixture.peer.onCursor?(shape)
+        case .hostVideoDiagnostics(let sample):
+            fixture.peer.onInput?(.hostVideoDiagnostics(sample))
         case nil: break
         }
     }
@@ -2335,7 +2491,16 @@ private func largeCursorImage() throws -> Data {
     let ended = SignalingMessage(.sessionEnded(sessionID: "session-1", reason: .peerEnded))
     try await fixture.connection.deliver(ended)
     #expect(controller.clipboardSyncStatus == .unavailable)
+    var readFinalStatistics = false
+    hostPeer.beforeFinalStatistics = {
+        readFinalStatistics = true
+        #expect(hostChannel.onTransfer == nil)
+        queuedByController.forEach(receiveOnHost)
+        #expect(hostClipboard.text == "会话结束前排队的主机内容")
+        #expect(hostChannel.sent.isEmpty)
+    }
     await host.close()
+    #expect(readFinalStatistics)
     queuedByHost.forEach(receiveOnController)
     queuedByController.forEach(receiveOnHost)
     controllerClock.tick()
@@ -2567,6 +2732,16 @@ private func largeCursorImage() throws -> Data {
 @MainActor private final class BufferedHostPeer: HostSessionPeer {
     let clipboardChannel = SessionTransferChannel()
     var transferChannel: (any TransferChannel)? { clipboardChannel }
+    func readStatistics() async -> PeerStatistics { PeerStatistics() }
+    func sendVideoDiagnostics(_ sample: HostVideoDiagnostics) -> Bool { false }
+    var beforeFinalStatistics: (() -> Void)?
+    func closeWithFinalStatistics() -> Task<PeerStatistics?, Never> {
+        Task {
+            beforeFinalStatistics?()
+            close()
+            return nil
+        }
+    }
     var onPathChange: PeerPathHandler?
     let localCandidates = AsyncStream<ICECandidate> { $0.finish() }
     var onInput: ((InputChannelEvent) -> Void)?
@@ -2617,6 +2792,7 @@ private func largeCursorImage() throws -> Data {
 }
 
 @MainActor private final class InputTestCapture: DisplayCapture, CursorSource {
+    let frameCounts = CaptureFrameCounts()
     var mainDisplay: SharedDisplayConfiguration?
     var onDisplayConfigurationChange: (@MainActor () -> Void)?
     func checkScreenRecording() async throws {}
