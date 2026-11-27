@@ -67,11 +67,12 @@ class WeakNetworkTest(unittest.TestCase):
         script.write_text(source.replace("/var/run/mac-desktop-weak-network", str(root / "state"))
                           .replace("/sbin/pfctl", str(root / "pfctl"))
                           .replace("/usr/sbin/dnctl", str(root / "dnctl"))
+                          .replace('rmdir "$state"', f'"{root / "rmdir"}" "$state"')
                           .replace("(( EUID == 0 ))", "true"))
         shim = root / "shim"
         shim.write_text(f"#!{sys.executable}\n" + WEAK_NETWORK_COMMANDS)
         shim.chmod(0o755)
-        for command in ("pfctl", "dnctl"):
+        for command in ("pfctl", "dnctl", "rmdir"):
             (root / command).symlink_to(shim)
         return ["bash", str(script)], {**os.environ, "TEST_ROOT": str(root), "TEST_STOP": stop}
 
@@ -88,7 +89,7 @@ class WeakNetworkTest(unittest.TestCase):
 
     def test_restores_only_its_rules_pipes_and_pf_reference(self):
         (REPO / ".cache").mkdir(exist_ok=True)
-        for stop in ("interrupt", "restore", "load-error", "enable-interrupt", "killed"):
+        for stop in ("interrupt", "restore", "load-error", "enable-interrupt", "killed", "late-restore"):
             with self.subTest(stop=stop), tempfile.TemporaryDirectory(dir=REPO / ".cache") as temporary:
                 root = Path(temporary)
                 command, env = self.simulated_session(root, stop)
@@ -105,10 +106,15 @@ class WeakNetworkTest(unittest.TestCase):
                         self.assertTrue((root / marker).exists(), f"mock PF did not reach {marker}")
                         if stop in ("interrupt", "enable-interrupt"):
                             os.killpg(process.pid, signal.SIGINT)
-                        elif stop == "killed":
+                        elif stop in ("killed", "late-restore"):
                             os.killpg(process.pid, signal.SIGKILL)
                             process.wait(timeout=5)
                             first = subprocess.Popen([*command, "--restore"], env=env, stderr=subprocess.PIPE, text=True)
+                            if stop == "late-restore":
+                                deadline = time.monotonic() + 5
+                                while not (root / "removing").exists() and time.monotonic() < deadline:
+                                    time.sleep(0.02)
+                                self.assertTrue((root / "removing").exists(), "first restore did not reach rmdir")
                             second = subprocess.run([*command, "--restore"], env=env, capture_output=True, text=True, timeout=8)
                             _, first_error = first.communicate(timeout=8)
                             self.assertEqual(first.returncode, 0, first_error)
@@ -118,7 +124,8 @@ class WeakNetworkTest(unittest.TestCase):
                             self.assertEqual(restored.returncode, 0)
                     _, errors = process.communicate(timeout=8)
                     expected_exit = {"interrupt": 130, "restore": 0, "load-error": 1,
-                                     "enable-interrupt": 130, "killed": -signal.SIGKILL}
+                                     "enable-interrupt": 130, "killed": -signal.SIGKILL,
+                                     "late-restore": -signal.SIGKILL}
                     self.assertEqual(process.returncode, expected_exit[stop], errors)
                 finally:
                     if process.poll() is None:
@@ -150,6 +157,15 @@ import time
 root = Path(os.environ["TEST_ROOT"])
 name = Path(sys.argv[0]).name
 args = sys.argv[1:]
+if name == "rmdir":
+    removing = root / "removing"
+    if os.environ["TEST_STOP"] == "late-restore" and not removing.exists():
+        removing.touch()
+        deadline = time.monotonic() + 1
+        while not (root / "state" / "stop").exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+    os.rmdir(args[0])
+    sys.exit(0)
 with (root / "calls").open("a") as log:
     print(name, *args, file=log)
 if name == "pfctl":

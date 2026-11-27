@@ -46,7 +46,7 @@ cleanup() {
         fi
         rm "$state/enable"
     fi
-    rm -f "$state/stop" "$state/rules"
+    rm -f "$state/running" "$state/rules"
     rmdir "$state"
 }
 
@@ -67,13 +67,14 @@ restore() (
     # Keep a reference to the original directory while waiting for its owner.
     cd "$state" 2>/dev/null || exit 0
     open_lock
-    if /usr/bin/lockf -s -t 0 9; then
-        :
-    else
+    local deadline=$((SECONDS + 5))
+    until /usr/bin/lockf -s -t 0 9; do
         [[ $? == 75 ]] || die "Cannot lock the weak-network state."
-        touch stop 2>/dev/null || :
-        /usr/bin/lockf -s -t 5 9 || die "Weak-network cleanup is still running."
-    fi
+        # A stop request must never recreate a file during cleanup.
+        rm -f running
+        (( SECONDS < deadline )) || die "Weak-network cleanup is still running."
+        sleep 0.1
+    done
     [[ . -ef "$state" ]] || exit 0
     trap '' INT TERM HUP
     cleanup
@@ -164,7 +165,7 @@ trap finish EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
-[[ ! -f "$state/stop" ]] || exit 0
+touch "$state/running"
 
 root_rules=$(/sbin/pfctl -s dummynet)
 [[ "$root_rules" == *'dummynet-anchor "com.apple/*"'* ]] || die "PF does not have the macOS dummynet anchor."
@@ -182,4 +183,4 @@ pf_enable_token >/dev/null || die "$(<"$state/enable")"
 touch "$state/anchor"
 /sbin/pfctl -a "$anchor" -f "$state/rules"
 printf '%s\n' "$preset active for UDP between $host and $peer. Ctrl+C or --restore ends it."
-while [[ ! -f "$state/stop" ]]; do sleep 1; done
+while [[ -f "$state/running" ]]; do sleep 1; done
