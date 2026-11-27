@@ -263,14 +263,14 @@ public enum ControllerMouseEvent {
         inputEchoes.beginSend(id, at: now())
         let sent = peer.sendInput(message)
         inputEchoes.finishSend(accepted: sent)
-        inputLogger.debug("sendInput type=\(message.typeName, privacy: .public) eventID=\(id, privacy: .public) accepted=\(sent, privacy: .public)")
+        inputLogger.log(level: message.isMouseButtonTransition ? .default : .debug,
+                        "sendInput type=\(message.typeName, privacy: .public) eventID=\(id, privacy: .public) accepted=\(sent, privacy: .public)")
         guard sent else { return false }
         nextInputID += 1
         return true
     }
 
     private func clearInput() {
-        if inputChannelState != .closed { inputLogger.notice("Input channel closed") }
         inputChannelState = .closed
         inputEchoes = InputEchoTracker()
         captureRequested = false
@@ -394,6 +394,7 @@ public enum ControllerMouseEvent {
                         flushOrderedInput()
                         startKeyboardTap()
                     case .closed:
+                        inputLogger.notice("WebRTC reported input channel closed")
                         clearInput()
                     case .message(let message) where inputChannelState == .open:
                         switch message.action {
@@ -460,6 +461,7 @@ public enum ControllerMouseEvent {
         previousVideoStatistics = nil
         currentCursor = nil
         cursorImages = CursorImages()
+        if inputChannelState != .closed { inputLogger.notice("Closing input channel during session teardown") }
         clearInput()
         session?.peer.onInput = nil
         session?.close()

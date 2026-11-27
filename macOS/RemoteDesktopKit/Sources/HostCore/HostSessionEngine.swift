@@ -411,6 +411,7 @@ public enum DisplayCaptureError: Error {
     private func stopSession() -> Task<Void, Never>? {
         guard let current = session else { return nil }
         cursorSource?.stop()
+        if inputOpen { logger.notice("Closing input channel during session teardown") }
         stopReceivingInput(on: current)
         let previousInput = inputTask
         let capture = self.capture
@@ -452,9 +453,11 @@ public enum DisplayCaptureError: Error {
             case .opened:
                 logger.notice("Input channel opened")
             case .closed:
+                logger.notice("WebRTC reported input channel closed")
                 stopReceivingInput(on: session)
             case .message(let message):
-                logger.debug("Received type=\(message.typeName, privacy: .public) eventID=\(message.eventID, privacy: .public)")
+                logger.log(level: message.isMouseButtonTransition ? .default : .debug,
+                           "Received type=\(message.typeName, privacy: .public) eventID=\(message.eventID, privacy: .public)")
                 enqueueInput(message, on: session)
             }
         }
@@ -484,7 +487,8 @@ public enum DisplayCaptureError: Error {
             while inputOpen, let message = queuedInput.popFirst() {
                 let executed = await apply(message, capture: capture)
                 let outcome = executed.map { $0 ? "executed" : "not executed" } ?? "no immediate result"
-                logger.debug("Injection result eventID=\(message.eventID, privacy: .public) outcome=\(outcome, privacy: .public)")
+                logger.log(level: message.isMouseButtonTransition ? .default : .debug,
+                           "Injection result eventID=\(message.eventID, privacy: .public) outcome=\(outcome, privacy: .public)")
                 if let executed, inputOpen {
                     sendInputResult(InputMessage(message.eventID, executed ? .echo : .notExecuted), on: session)
                 }
@@ -497,7 +501,6 @@ public enum DisplayCaptureError: Error {
 
     private func stopReceivingInput(on session: SignalingSession) {
         guard inputOpen else { return }
-        logger.notice("Input channel closed")
         inputOpen = false
         session.peer.onInput = nil
         queuedInput = []
