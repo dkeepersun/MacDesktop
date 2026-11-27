@@ -110,7 +110,7 @@ package struct ClipboardReader: Sendable {
         at expectedCount: Int, maximumBytes: Int, operation: ClipboardOperation,
         completion: @escaping @MainActor (ClipboardSnapshot) -> Void
     ) {
-        // A blocking provider from a cancelled session must not hold up a later read.
+        // A superseded read may still be waiting on its provider.
         DispatchQueue.global(qos: .utility).async {
             guard !operation.isCancelled else { return }
             let snapshot: ClipboardSnapshot = autoreleasepool {
@@ -118,7 +118,9 @@ package struct ClipboardReader: Sendable {
                 let result = self.snapshot(maximumBytes: maximumBytes, operation: operation)
                 return matchesChangeCount(expectedCount) ? result : .readFailed
             }
-            guard !operation.isCancelled else { return }
+            if operation.isCancelled {
+                guard case .tooLarge = snapshot else { return }
+            }
             DispatchQueue.main.async { completion(snapshot) }
         }
     }

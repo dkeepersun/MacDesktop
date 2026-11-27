@@ -2583,11 +2583,13 @@ private func largeCursorImage() throws -> Data {
     await host.close()
 }
 
-@Test(.timeLimit(.minutes(1))) @MainActor func clipboardTransferStartsNewSessionReadWhileAnOldProviderIsBlocked() async throws {
+@Test(.timeLimit(.minutes(1)), arguments: [false, true])
+@MainActor func clipboardTransferReadsLatestCopyWhileAnOldProviderIsBlocked(reopensChannel: Bool) async throws {
     let began = AsyncStream.makeStream(of: Void.self)
     let oldProvider = DispatchSemaphore(value: 0)
     defer { oldProvider.signal() }
-    let data = Data("新会话复制".utf8)
+    let text = "较新的文字"
+    let data = Data(text.utf8)
     let reads = Mutex(0)
     let source = SessionTestClipboard(reader: ClipboardReader {
         let read = reads.withLock { value in
@@ -2597,7 +2599,7 @@ private func largeCursorImage() throws -> Data {
         if read == 1 {
             return [[(.png, {
                 began.continuation.yield()
-                _ = oldProvider.wait(timeout: .now() + .seconds(5))
+                _ = oldProvider.wait(timeout: .now() + .seconds(10))
                 return Data([0xA1])
             })]]
         }
@@ -2618,19 +2620,21 @@ private func largeCursorImage() throws -> Data {
         hostChannel.deliver(to: controllerChannel)
     }
     openChannels()
-    source.copy("旧会话复制")
+    source.copy([.png: Data([0xA1])])
     host.checkClipboard()
     var events = began.stream.makeAsyncIterator()
     try #require(await events.next() != nil)
-    hostChannel.close()
-    controllerChannel.close()
-    openChannels()
-    source.copy("触发新会话读取")
+    if reopensChannel {
+        hostChannel.close()
+        controllerChannel.close()
+        openChannels()
+    }
+    source.copy(text)
     host.checkClipboard()
 
-    try #require(await waitFor(.seconds(1)) {
+    try #require(await waitFor(.seconds(2)) {
         hostChannel.deliver(to: controllerChannel)
-        return destination.text == "新会话复制"
+        return destination.text == text
     })
 }
 

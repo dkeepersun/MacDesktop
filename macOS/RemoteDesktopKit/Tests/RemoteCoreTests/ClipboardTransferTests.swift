@@ -176,6 +176,36 @@ import Testing
     #expect(pair.controllerClipboard.changeCount == 2)
 }
 
+@Test @MainActor func clipboardTransferPreservesACompleteCopyWhenTheNextCopyIsInvalid() async throws {
+    let pair = ClipboardPair()
+    defer { pair.close() }
+
+    let first = try pair.collectCopy(String(repeating: "A", count: 1_100_000), from: .host)
+    let expected = String(repeating: "B", count: 1_100_000)
+    let second = try pair.collectCopy(expected, from: .host)
+    var invalid = try pair.collectCopy(String(repeating: "C", count: 1_100_000), from: .host)
+    let lastChunk = try #require(invalid.lastIndex { $0.isBinary })
+    invalid[lastChunk].data[invalid[lastChunk].data.count - 1] = 0xFF
+    let invalidID = try JSONDecoder().decode(TransferControl.self, from: invalid[0].data).transferID
+
+    pair.controllerChannel.receive(first)
+    pair.controllerChannel.receive(second)
+    pair.controllerChannel.receive(invalid)
+
+    try #require(await pair.waitFor {
+        pair.controllerChannel.sent.contains { packet in
+            guard !packet.isBinary,
+                  let control = try? JSONDecoder().decode(TransferControl.self, from: packet.data) else { return false }
+            return control.transferID == invalidID && control.reason == .invalidContent
+        }
+    })
+    try #require(await pair.waitFor {
+        pair.controllerClipboard.items.first?.first?.data.first == 0x42
+    })
+    let keptValidCopy = pair.controllerClipboard.text == expected
+    #expect(keptValidCopy)
+}
+
 @Test @MainActor func clipboardTransferAccepts20MiBButNotOneByteMore() async throws {
     let pair = ClipboardPair()
     defer { pair.close() }
@@ -359,20 +389,47 @@ private enum ClipboardReadInterruption: Sendable {
     #expect(pair.hostClipboard.text == "获焦时复制")
 }
 
-@Test @MainActor func clipboardTransferReportsMeasuredOversizeAfterANewerCopy() {
+@Test(arguments: [false, true])
+@MainActor func clipboardTransferReportsMeasuredOversizeWithinTheSameSession(reopensChannel: Bool) {
     let pair = ClipboardPair()
     defer { pair.close() }
     pair.hostClipboard.deferNextRead = true
     pair.hostClipboard.nextSnapshot = .tooLarge
     pair.hostClipboard.copy("已经测量大小的复制")
     pair.host.checkClipboard()
+    if reopensChannel {
+        pair.close()
+        pair.hostChannel.open()
+        pair.controllerChannel.open()
+        pair.deliver()
+    }
     pair.hostClipboard.copy("较新的可同步复制")
+    pair.host.checkClipboard()
+    pair.deliver()
+    #expect(pair.controllerClipboard.text == "较新的可同步复制")
 
     pair.hostClipboard.completeDeferredRead()
     pair.deliver()
 
-    #expect(pair.oversizeNoticeCount == 1)
+    #expect(pair.oversizeNoticeCount == (reopensChannel ? 0 : 1))
     #expect(pair.controllerClipboard.text == "较新的可同步复制")
+}
+
+@Test @MainActor func clipboardTransferAppliesAWinningRemoteCopyWhileLocalReadIsBlocked() throws {
+    let pair = ClipboardPair()
+    defer { pair.close() }
+    pair.hostClipboard.deferNextRead = true
+    pair.hostClipboard.copy([.png: Data([0xA1])])
+    pair.host.checkClipboard()
+
+    let text = "控制端复制"
+    pair.hostChannel.receive(try pair.collectCopy(text, from: .controller))
+    #expect(pair.hostClipboard.text == text)
+
+    pair.hostClipboard.completeDeferredRead()
+    pair.deliver()
+    #expect(pair.hostClipboard.text == text)
+    #expect(pair.controllerClipboard.text == text)
 }
 
 @Test @MainActor func clipboardTransferReadsNewCopiesBeforeAnOldSessionReadReturns() throws {
