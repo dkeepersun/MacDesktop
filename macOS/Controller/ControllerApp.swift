@@ -150,12 +150,12 @@ struct ControllerApp: App {
     private var sessionVideo: some View {
         GeometryReader { geometry in
             let picture = ControllerSessionEngine.pictureRect(in: geometry.size, aspectRatio: video.aspectRatio)
-            let hasPicture = video.frameAspectRatio != nil
             WebRTCVideoView(video: video)
                 .frame(width: picture.width, height: picture.height)
                 .overlay {
                     SessionMouseView(
-                        controller: controller, cursor: hasPicture ? controller.videoCursor : nil, hasPicture: hasPicture
+                        controller: controller, video: video, cursor: controller.videoCursor,
+                        frameAspectRatio: video.frameAspectRatio
                     )
                     .onHover(perform: controller.setPointerOverVideo)
                     .onDisappear { controller.setPointerOverVideo(false) }
@@ -227,34 +227,45 @@ private struct SessionStatisticsOverlay: View {
 
 private struct SessionMouseView: NSViewRepresentable {
     let controller: ControllerSessionEngine
+    let video: WebRTCVideo
     let cursor: NSCursor?
-    let hasPicture: Bool
+    let frameAspectRatio: CGFloat?
 
-    func makeNSView(context: Context) -> MouseSurface { MouseSurface(controller: controller) }
+    func makeNSView(context: Context) -> MouseSurface { MouseSurface(controller: controller, video: video) }
     func updateNSView(_ view: MouseSurface, context: Context) {
-        view.hasPicture = hasPicture
-        guard view.cursor !== cursor else { return }
-        view.cursor = cursor
-        view.window?.invalidateCursorRects(for: view)
+        view.updatePicture(cursor: frameAspectRatio == nil ? nil : cursor)
     }
     static func dismantleNSView(_ view: MouseSurface, coordinator: ()) { view.stop() }
 }
 
 private final class MouseSurface: NSView {
     private let controller: ControllerSessionEngine
+    private let input: SessionMouseInput
     private var frameLink: CADisplayLink?
-    var cursor: NSCursor?
-    var hasPicture = false
+    private var cursor: NSCursor?
+    private var focus: SessionMouseInput.Focus {
+        guard window?.isKeyWindow == true else { return .windowNotKey }
+        return NSApp.isActive ? .focused : .applicationInactive
+    }
+
     override var isFlipped: Bool { true }
 
-    init(controller: ControllerSessionEngine) {
+    init(controller: ControllerSessionEngine, video: WebRTCVideo) {
         self.controller = controller
+        input = SessionMouseInput(controller: controller, video: video)
         super.init(frame: .zero)
         addTrackingArea(NSTrackingArea(rect: .zero, options: [.activeInKeyWindow, .inVisibleRect, .mouseMoved],
                                        owner: self, userInfo: nil))
     }
 
     required init?(coder: NSCoder) { nil }
+
+    func updatePicture(cursor: NSCursor?) {
+        if window != nil { updateFocus() }
+        guard self.cursor !== cursor else { return }
+        self.cursor = cursor
+        window?.invalidateCursorRects(for: self)
+    }
 
     override func resetCursorRects() {
         super.resetCursorRects()
@@ -286,7 +297,7 @@ private final class MouseSurface: NSView {
 
     func stop() {
         guard let frameLink else { return }
-        controller.setSessionWindowFocused(false)
+        input.stop()
         frameLink.invalidate()
         self.frameLink = nil
         NotificationCenter.default.removeObserver(self)
@@ -294,12 +305,11 @@ private final class MouseSurface: NSView {
 
     @objc private func displayFrame(_ link: CADisplayLink) { controller.displayFrame() }
     @objc private func updateFocus(_: Notification? = nil) {
-        controller.setSessionWindowFocused(window?.isKeyWindow == true && NSApp.isActive)
+        input.updateFocus(focus)
     }
 
     private func forward(_ action: ControllerMouseEvent, _ event: NSEvent) {
-        guard hasPicture, window?.isKeyWindow == true, NSApp.isActive else { return }
-        controller.mouse(action, at: convert(event.locationInWindow, from: nil), in: bounds)
+        input.forward(action, at: convert(event.locationInWindow, from: nil), in: bounds, focus: focus)
     }
 
     override func mouseMoved(with event: NSEvent) { forward(.move, event) }

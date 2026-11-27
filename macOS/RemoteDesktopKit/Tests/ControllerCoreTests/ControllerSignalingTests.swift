@@ -7,6 +7,7 @@ import HostCore
 import Network
 import RemoteCore
 import Testing
+@preconcurrency import WebRTC
 
 @Test(.timeLimit(.minutes(1))) @MainActor func replacingSignalingWaitsForOldConnectionAndClosesItsSession() async throws {
     let first = FakeSignalingConnection()
@@ -116,6 +117,7 @@ import Testing
     private(set) var sent: [SignalingMessage] = []
     private(set) var ended = false
     let answers = AsyncStream.makeStream(of: SignalingMessage.self)
+    var forward: SendSignalingMessage?
 
     private let onRun: @MainActor () -> Void
 
@@ -127,6 +129,7 @@ import Testing
         try Task.checkCancellation()
         sent.append(message)
         if message.kind == .answer { answers.continuation.yield(message) }
+        try await forward?(message)
     }
 
     func close(with code: NWProtocolWebSocket.CloseCode.Defined) async { finish() }
@@ -1740,6 +1743,152 @@ private let smallCursorPNG = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAIAAA
     #expect(channelOpen)
 }
 
+@Test(.timeLimit(.minutes(1))) @MainActor func webRTCLoopbackInjectsClickAndSamplesInputEchoRTTWithoutMetal() async throws {
+    let connection = FakeSignalingConnection()
+    defer { connection.finish() }
+    let video = WebRTCVideo()
+    // Use software VP8 so the test can send video frames in the developer sandbox.
+    let vp8Factory = RTCPeerConnectionFactory(
+        encoderFactory: LoopbackVideoEncoderFactory(), decoderFactory: LoopbackVideoDecoderFactory()
+    )
+    let controller = ControllerSessionEngine(
+        name: "MacBook", installationID: "controller", makePeer: WebRTCSessionFactory(factory: vp8Factory, video: video).makePeer,
+        accessibilityGranted: { false }, makeConnection: { _ in connection }
+    )
+    var posted: [PostedMouseEvent] = []
+    let displaySize = CGSize(width: 640, height: 480)
+    let capture = InputTestCapture(size: displaySize)
+    let host = HostSessionEngine(
+        capture: capture, access: GrantedHostPermissionAccess(), inject: {
+            posted.append($0)
+            return true
+        },
+        makePeer: WebRTCSessionFactory(factory: vp8Factory).makePeer, send: connection.deliver
+    )
+    connection.forward = { [weak host] message in
+        try await host?.receive(message)
+    }
+
+    controller.connect(to: "loopback")
+    try await connection.waitForRegistration()
+    let device = Device(role: .host, name: "Mac mini", installationID: "host", online: true)
+    try await connection.deliver(SignalingMessage(.deviceList([device])))
+    try #require(await controller.requestSession(with: device))
+    let start = SignalingMessage(.sessionStarted(sessionID: "loopback", iceServers: []))
+    try await connection.deliver(start)
+    try await host.receive(start)
+
+    try #require(await waitFor(.seconds(8)) { host.state == .direct && controller.state == .direct })
+
+    let mouse = SessionMouseInput(controller: controller, video: video)
+    // The native view can still have its pre-frame 16:9 bounds when 4:3 video arrives.
+    let bounds = CGRect(x: 0, y: 0, width: 800, height: 450)
+    func click(at position: CGPoint = CGPoint(x: 250, y: 112.5), focus: SessionMouseInput.Focus, passesForwardingGuards: Bool) {
+        #expect(mouse.forward(.down(.left, 1), at: position, in: bounds, focus: focus) == passesForwardingGuards)
+        #expect(mouse.forward(.up(.left, 1), at: position, in: bounds, focus: focus) == passesForwardingGuards)
+    }
+
+    mouse.updateFocus(.focused)
+    #expect(video.frameAspectRatio == nil)
+    click(focus: .focused, passesForwardingGuards: false)
+
+    let frame = try makeTestFrame(width: 640, height: 480)
+    _ = try await waitFor(.seconds(8), interval: .milliseconds(33)) {
+        if video.frameAspectRatio != nil { return true }
+        try capture.deliverFrame(frame)
+        return false
+    }
+    let expectedRatio: CGFloat = 4.0 / 3.0
+    #expect(video.frameAspectRatio == expectedRatio)
+    #expect(posted.isEmpty)
+    #expect(controller.inputEchoRTT == nil)
+    click(focus: .windowNotKey, passesForwardingGuards: false)
+    click(focus: .applicationInactive, passesForwardingGuards: false)
+    click(at: CGPoint(x: 50, y: 112.5), focus: .focused, passesForwardingGuards: true)
+    click(focus: .focused, passesForwardingGuards: true)
+
+    _ = try await waitFor(.seconds(3)) { posted.count >= 2 && controller.inputEchoRTT != nil }
+    let sharedDisplayPoint = CGPoint(x: 160, y: 120)
+    #expect(posted == [
+        PostedMouseEvent(kind: .down(.left), point: sharedDisplayPoint, clickCount: 1),
+        PostedMouseEvent(kind: .up(.left), point: sharedDisplayPoint, clickCount: 1),
+    ])
+    #expect(controller.inputEchoRTT != nil)
+
+    await controller.disconnect()
+    #expect(video.frameAspectRatio == nil)
+    #expect(controller.inputEchoRTT == nil)
+    click(focus: .focused, passesForwardingGuards: false)
+    await host.close()
+    #expect(host.state == .disconnected(.peerEnded))
+}
+
+private final class LoopbackVideoEncoderFactory: RTCDefaultVideoEncoderFactory {
+    override func supportedCodecs() -> [RTCVideoCodecInfo] { RTCVideoEncoderVP8.supportedCodecs() }
+}
+
+private final class LoopbackVideoDecoderFactory: RTCDefaultVideoDecoderFactory {
+    override func supportedCodecs() -> [RTCVideoCodecInfo] { RTCVideoDecoderVP8.supportedCodecs() }
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func videoKeepsPictureWhenTheSameTrackIsNegotiatedAgain() async throws {
+    let video = WebRTCVideo()
+    let vp8Factory = RTCPeerConnectionFactory(
+        encoderFactory: LoopbackVideoEncoderFactory(), decoderFactory: LoopbackVideoDecoderFactory()
+    )
+    // The session API takes the app's H.264 setting. The injected factory negotiates VP8.
+    let host = try WebRTCSessionFactory(factory: vp8Factory).makePeer(iceServers: [], codec: .h264)
+    let controller = try WebRTCSessionFactory(factory: vp8Factory, video: video).makePeer(iceServers: [], codec: .h264)
+    defer { host.close(); controller.close() }
+
+    let sink = try host.addSharedDisplayTrack(configuration: .lan)
+    func negotiate() async throws {
+        try await controller.setRemoteDescription(host.makeOffer(), type: .offer)
+        try await host.setRemoteDescription(controller.makeAnswer(), type: .answer)
+    }
+    try await negotiate()
+    let hostICE = Task { for await candidate in host.localCandidates { try await controller.addRemoteCandidate(candidate) } }
+    let controllerICE = Task { for await candidate in controller.localCandidates { try await host.addRemoteCandidate(candidate) } }
+    defer { hostICE.cancel(); controllerICE.cancel() }
+
+    func receivePicture(width: Int, height: Int, aspectRatio: CGFloat) async throws -> Bool {
+        let frame = try makeTestFrame(width: width, height: height)
+        return try await waitFor(.seconds(5), interval: .milliseconds(33)) {
+            if video.frameAspectRatio == aspectRatio { return true }
+            sink.capture(frame, timestampNanoseconds: Int64(DispatchTime.now().uptimeNanoseconds))
+            return false
+        }
+    }
+
+    let initialRatio: CGFloat = 4.0 / 3.0
+    try #require(await receivePicture(width: 640, height: 480, aspectRatio: initialRatio))
+
+    // WebRTC returns a new Objective-C track wrapper when the adapter reads the receiver again.
+    try await negotiate()
+    #expect(video.frameAspectRatio == initialRatio)
+    #expect(try await receivePicture(width: 480, height: 640, aspectRatio: 0.75))
+
+    controller.close()
+    #expect(video.frameAspectRatio == nil)
+}
+
+private func makeTestFrame(width: Int, height: Int) throws -> CVPixelBuffer {
+    var buffer: CVPixelBuffer?
+    try #require(CVPixelBufferCreate(nil, width, height, kCVPixelFormatType_32BGRA, nil, &buffer) == kCVReturnSuccess)
+    return try #require(buffer)
+}
+
+@MainActor private func waitFor(
+    _ timeout: Duration, interval: Duration = .milliseconds(10), until ready: () throws -> Bool
+) async throws -> Bool {
+    let deadline = ContinuousClock.now + timeout
+    while try !ready() {
+        guard ContinuousClock.now < deadline else { return false }
+        try await Task.sleep(for: interval)
+    }
+    return true
+}
+
 @Test(.timeLimit(.minutes(1))) @MainActor func mouseReleasesAndEchoesWhileLargeCursorIsBackpressured() async throws {
     let fixture = try await ControllerFixture()
     defer { fixture.connection.finish() }
@@ -1974,19 +2123,27 @@ private func largeCursorImage() throws -> Data {
 }
 
 @MainActor private final class InputTestCapture: DisplayCapture, CursorSource {
-    var mainDisplay: SharedDisplayConfiguration? = SharedDisplayConfiguration(
-        id: 1, logicalSize: CGSize(width: 800, height: 450), pixelSize: CGSize(width: 800, height: 450)
-    )
+    var mainDisplay: SharedDisplayConfiguration?
     var onDisplayConfigurationChange: (@MainActor () -> Void)?
     func checkScreenRecording() async throws {}
-    let displayBounds: CGRect? = CGRect(x: 0, y: 0, width: 800, height: 450)
+    let displayBounds: CGRect?
     private(set) var sample: ((CursorShape) async -> Void)?
+    private var videoSink: (any SharedDisplayVideoSink)?
+
+    init(size: CGSize = CGSize(width: 800, height: 450)) {
+        mainDisplay = SharedDisplayConfiguration(id: 1, logicalSize: size, pixelSize: size)
+        displayBounds = CGRect(origin: .zero, size: size)
+    }
 
     func start(
         displayID: CGDirectDisplayID, configuration: SharedDisplayVideoConfiguration,
         sendingTo sink: any SharedDisplayVideoSink
-    ) async throws {}
-    func stop() async {}
+    ) async throws { videoSink = sink }
+    func stop() async { videoSink = nil }
+    func deliverFrame(_ buffer: CVPixelBuffer) throws {
+        let sink = try #require(videoSink)
+        sink.capture(buffer, timestampNanoseconds: Int64(DispatchTime.now().uptimeNanoseconds))
+    }
     func start(_ sample: @escaping (CursorShape) async -> Void) { self.sample = sample }
     func stop() { sample = nil }
 }

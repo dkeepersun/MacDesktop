@@ -1,4 +1,5 @@
 import SwiftUI
+import Synchronization
 @preconcurrency import WebRTC
 
 @MainActor @Observable public final class WebRTCVideo {
@@ -6,48 +7,63 @@ import SwiftUI
     public var aspectRatio: CGFloat { frameAspectRatio ?? 16.0 / 9.0 }
     @ObservationIgnored private var track: RTCVideoTrack?
     @ObservationIgnored private weak var renderer: RTCMTLNSVideoView?
-    @ObservationIgnored private lazy var sizeObserver = VideoSizeObserver { [weak self] size in
-        guard let self, track != nil else { return }
-        frameAspectRatio = size.width / size.height
-    }
+    @ObservationIgnored private var frameObserver: VideoFrameObserver?
 
     public init() {}
 
     func setTrack(_ track: RTCVideoTrack?) {
-        guard self.track !== track else { return }
-        frameAspectRatio = nil
-        if let renderer {
-            self.track?.remove(renderer)
-            track?.add(renderer)
-        }
+        guard self.track?.trackId != track?.trackId else { return }
+        if let frameObserver { self.track?.remove(frameObserver) }
+        if let renderer { self.track?.remove(renderer) }
         self.track = track
+        frameAspectRatio = nil
+        frameObserver = track.map { track in
+            let observer = VideoFrameObserver { [weak self] observer, size in
+                guard let self, frameObserver === observer else { return }
+                frameAspectRatio = size.width / size.height
+            }
+            track.add(observer)
+            return observer
+        }
+        if let renderer { track?.add(renderer) }
     }
 
     fileprivate func attach(_ renderer: RTCMTLNSVideoView) {
         if let previous = self.renderer { detach(previous) }
         self.renderer = renderer
-        renderer.delegate = sizeObserver
         track?.add(renderer)
     }
 
     fileprivate func detach(_ renderer: RTCMTLNSVideoView) {
         guard self.renderer === renderer else { return }
         track?.remove(renderer)
-        renderer.delegate = nil
         self.renderer = nil
     }
 }
 
-@MainActor private final class VideoSizeObserver: NSObject, RTCVideoViewDelegate {
-    private let sizeChanged: @MainActor (CGSize) -> Void
+@MainActor private final class VideoFrameObserver: NSObject, RTCVideoRenderer {
+    private let latestSize = Mutex<CGSize?>(nil)
+    private let sizeChanged: @MainActor (VideoFrameObserver, CGSize) -> Void
 
-    init(sizeChanged: @escaping @MainActor (CGSize) -> Void) {
+    init(sizeChanged: @escaping @MainActor (VideoFrameObserver, CGSize) -> Void) {
         self.sizeChanged = sizeChanged
     }
 
-    nonisolated func videoView(_ videoView: any RTCVideoRenderer, didChangeVideoSize size: CGSize) {
-        guard size.width > 0, size.height > 0 else { return }
-        Task { @MainActor in sizeChanged(size) }
+    nonisolated func setSize(_ size: CGSize) {}
+
+    nonisolated func renderFrame(_ frame: RTCVideoFrame?) {
+        guard let frame, frame.width > 0, frame.height > 0 else { return }
+        let rotated = frame.rotation == ._90 || frame.rotation == ._270
+        let size = CGSize(width: Int(rotated ? frame.height : frame.width),
+                          height: Int(rotated ? frame.width : frame.height))
+        latestSize.withLock { previous in
+            guard previous != size else { return }
+            previous = size
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                sizeChanged(self, size)
+            }
+        }
     }
 }
 
