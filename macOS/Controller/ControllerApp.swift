@@ -52,7 +52,7 @@ struct ControllerApp: App {
                 controller.connect(to: serverAddress, accessKey: accessKey)
             }
         }
-        .onChange(of: controller.restoredSessionReady) {
+        .onChange(of: controller.hasRestoredSessionWindowRequest) {
             if !appDelegate.isTerminating, controller.takeRestoredSessionWindowRequest() {
                 openWindow(id: "session")
             }
@@ -215,8 +215,9 @@ private final class ControllerAppDelegate: NSObject, NSApplicationDelegate {
     let controller: ControllerSessionEngine
     let video: WebRTCVideo
     weak var sessionWindow: NSWindow?
-    private var closedLastWindow = false
-    private(set) var isTerminating = false
+    private enum Termination { case running, closingLastWindow, quitting, ready }
+    private var termination = Termination.running
+    var isTerminating: Bool { termination != .running }
 
     override init() {
         let video = WebRTCVideo()
@@ -251,8 +252,15 @@ private final class ControllerAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
-        closedLastWindow = true
-        return true
+        guard !isTerminating else { return false }
+        termination = .closingLastWindow
+        // AppKit's termination run loop can block main-actor cleanup started from the main queue.
+        Task {
+            await prepareToTerminate(afterLastWindowClosed: true)
+            termination = .ready
+            sender.terminate(nil)
+        }
+        return false
     }
 
     @objc private func windowWillClose(_ notification: Notification) {
@@ -264,15 +272,23 @@ private final class ControllerAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard !isTerminating else { return .terminateLater }
-        isTerminating = true
-        let afterLastWindowClosed = closedLastWindow
+        switch termination {
+        case .ready: return .terminateNow
+        case .closingLastWindow: return .terminateCancel
+        case .quitting: return .terminateLater
+        case .running: break
+        }
+        termination = .quitting
         Task {
-            let hostID = await controller.shutdown(afterLastWindowClosed: afterLastWindowClosed)
-            UserDefaults.standard.set(hostID, forKey: Self.resumeHostKey)
+            await prepareToTerminate(afterLastWindowClosed: false)
             sender.reply(toApplicationShouldTerminate: true)
         }
         return .terminateLater
+    }
+
+    private func prepareToTerminate(afterLastWindowClosed: Bool) async {
+        let hostID = await controller.shutdown(afterLastWindowClosed: afterLastWindowClosed)
+        UserDefaults.standard.set(hostID, forKey: Self.resumeHostKey)
     }
 }
 

@@ -89,12 +89,12 @@ public enum ControllerMouseEvent {
     private var socket: (any SignalingConnection)?
     private var isShuttingDown = false
     private var selectedHostID: String?
-    private var lastStartedHostID: String?
+    private var lastConnectedHostID: String?
     private var resumeHostID: String?
     private enum SessionRestore { case requested, ready }
     private var sessionRestore: SessionRestore?
     public var sessionHostID: String? { state.active ? selectedHostID : nil }
-    public var restoredSessionReady: Bool { sessionRestore == .ready }
+    public var hasRestoredSessionWindowRequest: Bool { sessionRestore == .ready }
     private var session: SignalingSession?
     @ObservationIgnored private var previousVideoStatistics: PeerStatistics.InboundVideo?
     @ObservationIgnored private var statisticsSamplingGeneration: UInt64 = 0
@@ -107,6 +107,7 @@ public enum ControllerMouseEvent {
     private var releaseRetryDelay: Duration = .milliseconds(50)
     private var localButtons: Set<MouseButton> = []
     private var nextInputID: UInt64 = 1
+    @ObservationIgnored private var shutdownRelease: (eventID: UInt64, completion: AsyncStream<Void>.Continuation)?
     private let now: () -> ContinuousClock.Instant
     @ObservationIgnored private var inputEchoes = InputEchoTracker()
     public var inputEchoRTT: InputEchoRTT? { inputEchoes.summary(at: now()) }
@@ -374,6 +375,7 @@ public enum ControllerMouseEvent {
 
     private func clearInput() {
         inputChannelState = .closed
+        shutdownRelease?.completion.finish()
         inputEchoes = InputEchoTracker()
         captureSuspended = false
         stopKeyboardTap()
@@ -415,7 +417,7 @@ public enum ControllerMouseEvent {
         self.keyboardCapturePreferred = keyboardCapturePreferred
         self.saveKeyboardCapturePreference = saveKeyboardCapturePreference
         self.now = now
-        lastStartedHostID = savedHostID
+        lastConnectedHostID = savedHostID
         self.resumeHostID = resumeHostID ?? savedHostID
         permissionMonitor = Task { [weak self] in
             while !Task.isCancelled {
@@ -522,13 +524,13 @@ public enum ControllerMouseEvent {
                 let peer = try makePeer(iceServers, .h264)
                 let current = SignalingSession(id: id, peer: peer)
                 session = current
-                lastStartedHostID = selectedHostID
                 inputChannelState = .connecting
                 peer.onInput = { [weak self, weak current] event in
                     guard let self, let current, self.session === current else { return }
                     switch event {
                     case .opened where inputChannelState == .connecting:
                         inputChannelState = .open
+                        lastConnectedHostID = selectedHostID
                         inputLogger.notice("Input channel opened")
                         flushOrderedInput()
                         startKeyboardTap()
@@ -540,6 +542,9 @@ public enum ControllerMouseEvent {
                         case .echo:
                             inputLogger.debug("Received inputEcho eventID=\(message.eventID, privacy: .public)")
                             inputEchoes.receive(message.eventID, at: now())
+                            if let shutdownRelease, shutdownRelease.eventID == message.eventID {
+                                shutdownRelease.completion.finish()
+                            }
                         case .notExecuted:
                             inputLogger.debug("Received inputNotExecuted eventID=\(message.eventID, privacy: .public)")
                             inputEchoes.discardUnexecuted(message.eventID)
@@ -587,7 +592,7 @@ public enum ControllerMouseEvent {
     }
 
     public func takeRestoredSessionWindowRequest() -> Bool {
-        guard restoredSessionReady else { return false }
+        guard hasRestoredSessionWindowRequest else { return false }
         sessionRestore = nil
         return true
     }
@@ -607,31 +612,43 @@ public enum ControllerMouseEvent {
 
     private func endUserSession() -> Task<Void, Never>? {
         resumeHostID = nil
-        lastStartedHostID = nil
+        lastConnectedHostID = nil
         return end(.peerEnded)
     }
 
     public func shutdown(afterLastWindowClosed: Bool) async -> String? {
         guard !isShuttingDown else { return nil }
         isShuttingDown = true
-        let hostToRestore = afterLastWindowClosed ? lastStartedHostID : nil
+        let hostToRestore = afterLastWindowClosed ? lastConnectedHostID : nil
         permissionMonitor?.cancel()
         let connection = socket
         socket = nil
         if state.active { state = .disconnected(.controllerDisconnected) }
-        if inputChannelState == .open {
-            stopKeyboardTap()
-            clearInputQueue()
-            if !sendInput(.releaseAll) {
-                try? await Task.sleep(for: .milliseconds(50))
-                if inputChannelState == .open { _ = sendInput(.releaseAll) }
-            }
-        }
+        if inputChannelState == .open { await releaseInputBeforeShutdown() }
         clearSession()
         // The Go service ends the session when the controller's WebSocket closes.
         await connection?.close(with: .goingAway)
         connectionTask?.cancel()
         return hostToRestore
+    }
+
+    private func releaseInputBeforeShutdown() async {
+        stopKeyboardTap()
+        let (releaseFinished, completion) = AsyncStream.makeStream(of: Void.self)
+        shutdownRelease = (nextInputID, completion)
+        // A successful send can still be queued in SCTP. Leave time for the host to echo execution.
+        let deadline = ContinuousClock.now + .milliseconds(500)
+        let timeout = Task {
+            do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
+            completion.finish()
+        }
+        clearInputQueue(enqueueRelease: true)
+        flushOrderedInput()
+
+        var waiting = releaseFinished.makeAsyncIterator()
+        _ = await waiting.next()
+        timeout.cancel()
+        shutdownRelease = nil
     }
 
     private func end(_ reason: DisconnectReason) -> Task<Void, Never>? {
