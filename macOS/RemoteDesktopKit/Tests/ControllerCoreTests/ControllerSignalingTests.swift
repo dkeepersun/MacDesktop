@@ -524,7 +524,8 @@ private func echo(for input: InputMessage) -> InputMessage {
 
     fixture.peer.report = PeerStatistics(
         inboundVideo: .init(id: "video", timestampSeconds: 10, framesPerSecond: 42, framesDecoded: 80,
-                            bytesReceived: 1_000, packetsReceived: 200, packetsLost: 10),
+                            bytesReceived: 1_000, packetsReceived: 200, packetsLost: 10,
+                            recovery: .init(retransmittedPackets: 4, fecPacketsReceived: 6)),
         selectedCandidatePair: .init(localType: .host, remoteType: .serverReflexive, roundTripTimeSeconds: 0.025)
     )
     let first = try #require(await fixture.controller.sampleStatistics())
@@ -536,7 +537,8 @@ private func echo(for input: InputMessage) -> InputMessage {
 
     fixture.peer.report = PeerStatistics(
         inboundVideo: .init(id: "video", timestampSeconds: 12, framesPerSecond: nil, framesDecoded: 200,
-                            bytesReceived: 501_000, packetsReceived: 295, packetsLost: 15),
+                            bytesReceived: 501_000, packetsReceived: 315, packetsLost: 15,
+                            recovery: .init(retransmittedPackets: 12, fecPacketsReceived: 18)),
         selectedCandidatePair: .init(localType: .host, remoteType: .relay, roundTripTimeSeconds: 0.125)
     )
     let second = try #require(await fixture.controller.sampleStatistics())
@@ -646,7 +648,10 @@ private func echo(for input: InputMessage) -> InputMessage {
             id: "receive", timestampSeconds: 5, framesPerSecond: 60, framesDecoded: 50,
             bytesReceived: nil, packetsReceived: nil, packetsLost: nil,
             jitterBufferDelay: 0.8, jitterBufferEmittedCount: 100, totalDecodeTime: 0.2, totalProcessingDelay: 1,
-            framesDropped: 7, freezeCount: 2, totalFreezesDuration: 0.75, decoderImplementation: "VideoToolbox"
+            framesDropped: 7, freezeCount: 2, totalFreezesDuration: 0.75, decoderImplementation: "VideoToolbox",
+            jitterBufferTargetDelay: 1.2, frameWidth: 1280, frameHeight: 720,
+            recovery: .init(nackCount: 12, pliCount: 3, firCount: 0, retransmittedPackets: 9,
+                            fecPacketsReceived: 40, observedFECRecoveries: 2)
         ), selectedCandidatePair: pair
     )
     var logs = log.stream.makeAsyncIterator()
@@ -676,6 +681,8 @@ private func echo(for input: InputMessage) -> InputMessage {
         "主机网络接口：Wi-Fi", "控制端网络接口：有线", "连接路径：直连",
         "采集帧率：\(57.5.formatted()) fps", "静止跳过帧：20", "平均编码耗时：6 ms",
         "累计丢帧：7", "卡顿次数：2", "卡顿总时长：\(0.75.formatted()) s", "解码器：VideoToolbox", "编码器：硬件",
+        "分辨率：1280 × 720", "抖动缓冲目标：12 ms",
+        "NACK：12", "RTX 重传包：9", "FEC 冗余包：40", "FEC 丢弃包：—", "FEC 恢复包：≥2", "PLI：3", "FIR：0",
     ] {
         #expect(text.contains(line))
     }
@@ -2063,6 +2070,7 @@ private let smallCursorPNG = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAIAAA
     defer { connection.finish() }
     let video = WebRTCVideo()
     // Use software VP8 so the test can send video frames in the developer sandbox.
+    WebRTCSessionFactory.initializeWebRTC()
     let vp8Factory = RTCPeerConnectionFactory(
         encoderFactory: LoopbackVideoEncoderFactory(), decoderFactory: LoopbackVideoDecoderFactory()
     )
@@ -2153,6 +2161,7 @@ private final class LoopbackVideoDecoderFactory: RTCDefaultVideoDecoderFactory {
 
 @Test(.timeLimit(.minutes(1))) @MainActor func videoKeepsPictureWhenTheSameTrackIsNegotiatedAgain() async throws {
     let video = WebRTCVideo()
+    WebRTCSessionFactory.initializeWebRTC()
     let vp8Factory = RTCPeerConnectionFactory(
         encoderFactory: LoopbackVideoEncoderFactory(), decoderFactory: LoopbackVideoDecoderFactory()
     )

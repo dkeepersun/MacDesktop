@@ -2,14 +2,14 @@ import CoreGraphics
 
 public struct SharedDisplayVideoConfiguration: Sendable {
     public enum DegradationPreference: Sendable {
-        case maintainResolution
+        case maintainFramerate
     }
 
     // 15 Mbps is the midpoint of the 10–20 Mbps starting range for H.264 LAN screen sharing.
     // It leaves headroom for scrolling and window dragging while WebRTC adapts to available bandwidth.
     public static let lan = Self(
         maximumWidth: 1920, maximumHeight: 1080, framesPerSecond: 60,
-        maximumBitrateBitsPerSecond: 15_000_000, codec: .h264, degradationPreference: .maintainResolution
+        maximumBitrateBitsPerSecond: 15_000_000, codec: .h264, degradationPreference: .maintainFramerate
     )
 
     public let maximumWidth: Int

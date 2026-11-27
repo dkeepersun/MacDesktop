@@ -14,14 +14,14 @@ import Synchronization
     public var renderIntervalSeconds: Double? {
         // RTCMTLNSVideoView configures drawing on its embedded MetalKit view.
         guard frameAspectRatio != nil, let renderer, renderer.window != nil,
-              let metalView = renderer.subviews.first(where: { $0 is MTKView }) as? MTKView,
+              let metalView = renderer.drawingView,
               metalView.device != nil, !metalView.isPaused, !metalView.enableSetNeedsDisplay,
               metalView.preferredFramesPerSecond > 0 else { return nil }
         return 1.0 / Double(metalView.preferredFramesPerSecond)
     }
     @ObservationIgnored public var onPictureReadyChanged: ((Bool) -> Void)?
     @ObservationIgnored private var track: RTCVideoTrack?
-    @ObservationIgnored private weak var renderer: RTCMTLNSVideoView?
+    @ObservationIgnored private weak var renderer: SharedDisplayRenderer?
     @ObservationIgnored private var frameObserver: VideoFrameObserver?
 
     public init() {}
@@ -43,16 +43,39 @@ import Synchronization
         if let renderer { track?.add(renderer) }
     }
 
-    fileprivate func attach(_ renderer: RTCMTLNSVideoView) {
+    fileprivate func attach(_ renderer: SharedDisplayRenderer) {
         if let previous = self.renderer { detach(previous) }
         self.renderer = renderer
         track?.add(renderer)
     }
 
-    fileprivate func detach(_ renderer: RTCMTLNSVideoView) {
+    fileprivate func detach(_ renderer: SharedDisplayRenderer) {
         guard self.renderer === renderer else { return }
         track?.remove(renderer)
         self.renderer = nil
+    }
+}
+
+@MainActor package final class SharedDisplayRenderer: RTCMTLNSVideoView {
+    package var drawingView: MTKView? { subviews.lazy.compactMap { $0 as? MTKView }.first }
+
+    package override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        let center = NotificationCenter.default
+        center.removeObserver(self, name: NSWindow.didChangeScreenNotification, object: nil)
+        center.removeObserver(self, name: NSApplication.didChangeScreenParametersNotification, object: nil)
+        if let window {
+            center.addObserver(self, selector: #selector(updateRefreshRate(_:)),
+                               name: NSWindow.didChangeScreenNotification, object: window)
+            center.addObserver(self, selector: #selector(updateRefreshRate(_:)),
+                               name: NSApplication.didChangeScreenParametersNotification, object: nil)
+        }
+        updateRefreshRate(nil)
+    }
+
+    @objc private func updateRefreshRate(_ notification: Notification?) {
+        let refreshRate = window?.screen?.maximumFramesPerSecond ?? 60
+        drawingView?.preferredFramesPerSecond = refreshRate > 0 ? refreshRate : 60
     }
 }
 
@@ -98,15 +121,15 @@ public struct WebRTCVideoView: View {
 
         func makeCoordinator() -> WebRTCVideo { video }
 
-        func makeNSView(context: Context) -> RTCMTLNSVideoView {
-            let renderer = RTCMTLNSVideoView(frame: .zero)
+        func makeNSView(context: Context) -> SharedDisplayRenderer {
+            let renderer = SharedDisplayRenderer(frame: .zero)
             video.attach(renderer)
             return renderer
         }
 
-        func updateNSView(_ nsView: RTCMTLNSVideoView, context: Context) {}
+        func updateNSView(_ nsView: SharedDisplayRenderer, context: Context) {}
 
-        static func dismantleNSView(_ nsView: RTCMTLNSVideoView, coordinator: WebRTCVideo) {
+        static func dismantleNSView(_ nsView: SharedDisplayRenderer, coordinator: WebRTCVideo) {
             coordinator.detach(nsView)
         }
     }
