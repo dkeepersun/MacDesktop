@@ -25,10 +25,6 @@ public struct HostPermissions: Equatable {
 
     public var accessibilityStatus: PermissionStatus { accessibility ? .enabled : .disabled }
 
-    public var summaryStatus: PermissionStatus {
-        requiresGuidance ? .disabled : screenRecordingStatus
-    }
-
     public var requiresGuidance: Bool {
         unavailablePermissionReason() != nil
     }

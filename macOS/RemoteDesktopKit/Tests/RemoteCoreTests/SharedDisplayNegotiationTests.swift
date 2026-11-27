@@ -35,8 +35,8 @@ import Testing
 }
 
 @Test(.timeLimit(.minutes(1)), arguments: [false, true])
-@MainActor func loopbackReportsDirectPathAndDTLSFailure(invalidFingerprint: Bool) async throws {
-    enum Event: Hashable { case hostDirect, controllerDirect, hostFailed }
+@MainActor func loopbackOpensInputOnlyWithValidDTLS(invalidFingerprint: Bool) async throws {
+    enum Event: Hashable { case hostDirect, controllerDirect, hostInputOpened, hostFailed }
     let factory = WebRTCSessionFactory()
     let host = try factory.makePeer(iceServers: [], codec: .h264)
     let controller = try factory.makePeer(iceServers: [], codec: .h264)
@@ -47,6 +47,7 @@ import Testing
         if case .failed = $0 { events.continuation.yield(.hostFailed) }
     }
     controller.onPathChange = { if case .direct = $0 { events.continuation.yield(.controllerDirect) } }
+    host.onInput = { if case .opened = $0 { events.continuation.yield(.hostInputOpened) } }
     try host.createDataChannel(label: "input")
     try await controller.setRemoteDescription(host.makeOffer(), type: .offer)
     var answer = try await controller.makeAnswer()
@@ -66,11 +67,11 @@ import Testing
     }
     defer { deadline.cancel() }
     var expected: Set<Event> = [.hostDirect, .controllerDirect]
-    if invalidFingerprint { expected.insert(.hostFailed) }
+    expected.insert(invalidFingerprint ? .hostFailed : .hostInputOpened)
     var observed: Set<Event> = []
     for await event in events.stream {
         observed.insert(event)
-        if observed == expected { break }
+        if observed.isSuperset(of: expected) { break }
     }
     #expect(observed == expected)
 }

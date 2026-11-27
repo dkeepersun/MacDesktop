@@ -1,0 +1,109 @@
+import Foundation
+import RemoteCore
+
+let unknownControllerName = "未知控制端"
+
+public enum HostMenuIcon: Equatable {
+    case idle, connecting, active, error
+}
+
+public struct HostMenuStatus {
+    public enum Action: Equatable {
+        case retryGoService, openSettings, openPermissions
+        case showSessionRecovery(String, disconnectSessionID: String? = nil)
+    }
+
+    public struct Row {
+        public let detail: String
+        public let action: Action?
+
+        init(_ detail: String, action: Action? = nil) {
+            self.detail = detail
+            self.action = action
+        }
+    }
+
+    public let goService: Row
+    public let permissions: Row
+    public let session: Row
+}
+
+extension HostGoServiceConnectionState {
+    var menuRow: HostMenuStatus.Row {
+        switch self {
+        case .connecting: .init("正在连接", action: .retryGoService)
+        case .connected: .init("已连接")
+        case .reconnecting(let reason): .init("正在重连 · 上次：\(reason)", action: .retryGoService)
+        case .unavailable(let reason): .init("连不上 · \(reason)", action: .retryGoService)
+        case .accessDenied: .init("连不上 · \(Self.invalidAccessKey)", action: .openSettings)
+        }
+    }
+}
+
+extension HostPermissions {
+    func menuRow(notification: PermissionStatus) -> HostMenuStatus.Row {
+        var problems: [String] = []
+        switch screenRecording {
+        case .missing: problems.append("屏幕录制未授权")
+        case .checking: problems.append("正在检测屏幕录制")
+        case .needsRestart: problems.append("屏幕录制需重启生效")
+        case .available: break
+        }
+        if !accessibility { problems.append("辅助功能未授权") }
+        if notification == .disabled { problems.append("通知未授权") }
+        if notification == .checking { problems.append("正在检测通知") }
+        if problems.isEmpty { return .init("全部正常") }
+        return .init(problems.joined(separator: "、"), action: .openPermissions)
+    }
+}
+
+extension HostSessionState {
+    var menuIcon: HostMenuIcon {
+        switch self {
+        case .idle: .idle
+        case .connecting: .connecting
+        case .direct, .relay: .active
+        case .inputChannelClosed: .error
+        case .disconnected(let reason): reason.endedNormally ? .idle : .error
+        }
+    }
+
+    func menuRow(controller: String?, elapsed: Duration) -> HostMenuStatus.Row {
+        let controller = controller ?? unknownControllerName
+        switch self {
+        case .idle:
+            return .init("空闲")
+        case .connecting:
+            return .init("\(controller) · 连接中")
+        case .direct, .relay:
+            let time = elapsed.formatted(.time(pattern: .hourMinuteSecond).locale(Locale(identifier: "zh-Hans-CN")))
+            return .init("\(controller) · \(label) · 已连接 \(time)")
+        case .inputChannelClosed(let sessionID):
+            return .init("\(controller) · \(label)",
+                         action: .showSessionRecovery("画面仍可能在共享。断开后可从控制端重新连接。",
+                                                      disconnectSessionID: sessionID))
+        case .disconnected(let reason):
+            if reason.endedNormally { return .init("空闲 · \(label)") }
+            let action: HostMenuStatus.Action = switch reason {
+            case .hostPermissionsMissing, .hostAccessibilityMissing, .hostScreenRecordingMissing:
+                .openPermissions
+            case .sharedDisplayChanged:
+                .showSessionRecovery("确认共享显示器可用后，从控制端重新连接。")
+            case .hostBusy:
+                .showSessionRecovery("等当前会话结束后，从控制端重新连接。")
+            default:
+                .showSessionRecovery("检查主机和控制端的网络连接后，从控制端重新连接。")
+            }
+            return .init(label, action: action)
+        }
+    }
+}
+
+private extension DisconnectReason {
+    var endedNormally: Bool {
+        switch self {
+        case .peerEnded, .controllerDisconnected, .hostDisconnected: true
+        default: false
+        }
+    }
+}
