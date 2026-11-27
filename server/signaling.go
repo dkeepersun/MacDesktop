@@ -32,6 +32,7 @@ type registeredDevice struct {
 }
 
 var errInvalidSignalingMessage = errors.New("invalid signaling message")
+var errSignalingStopped = errors.New("signaling stopped")
 
 const (
 	replacedInstallation websocket.StatusCode = 4001
@@ -69,6 +70,7 @@ type signaling struct {
 	devices           map[deviceID]*registeredDevice
 	registryPath      string
 	offlineDevices    []deviceID // oldest disconnect first
+	stopping          bool
 	revision          string
 	changed           chan struct{}
 }
@@ -190,9 +192,11 @@ func (s *signaling) connect(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if err := s.handle(p, message); err != nil {
-			if err == errInvalidSignalingMessage {
+			switch err {
+			case errSignalingStopped:
+			case errInvalidSignalingMessage:
 				conn.Close(websocket.StatusPolicyViolation, err.Error())
-			} else {
+			default:
 				log.Printf("save device registration: %v", err)
 				conn.Close(websocket.StatusInternalError, "could not save device registration")
 			}
@@ -205,6 +209,9 @@ func (s *signaling) handle(p *peer, message any) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	if s.stopping {
+		return errSignalingStopped
+	}
 	if p.id.role == "" {
 		registration, ok := message.(*registration)
 		if !ok {
@@ -254,12 +261,12 @@ func (s *signaling) handle(p *peer, message any) error {
 	return nil
 }
 
-func validDeviceIdentity(name, installationID string) bool {
+func validDeviceRegistrationFields(name, installationID string) bool {
 	return strings.TrimSpace(name) != "" && strings.TrimSpace(installationID) != ""
 }
 
 func (s *signaling) register(p *peer, message *registration) error {
-	if !validDeviceIdentity(message.Name, message.InstallationID) {
+	if !validDeviceRegistrationFields(message.Name, message.InstallationID) {
 		return errInvalidSignalingMessage
 	}
 	role := roleHost
@@ -340,7 +347,7 @@ func (s *signaling) disconnect(p *peer, interrupted bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if p.id.role == "" || s.devices[p.id] == nil || s.devices[p.id].peer != p {
+	if s.stopping || p.id.role == "" || s.devices[p.id] == nil || s.devices[p.id].peer != p {
 		return
 	}
 	entry := s.devices[p.id]

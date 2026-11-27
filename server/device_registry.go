@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"cmp"
 	"encoding/json"
 	"errors"
@@ -9,7 +10,10 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"time"
+	"unicode/utf16"
+	"unicode/utf8"
 )
 
 const deviceRegistryFilename = "devices.json"
@@ -21,7 +25,29 @@ type savedDevice struct {
 	LastSeen       time.Time  `json:"lastSeen"`
 }
 
-func (d *registeredDevice) savedWithID(id deviceID) savedDevice {
+func (d *savedDevice) decodeFields(fields map[string]json.RawMessage) error {
+	for key, value := range fields {
+		var destination any
+		switch key {
+		case "role":
+			destination = &d.Role
+		case "installationId":
+			destination = &d.InstallationID
+		case "name":
+			destination = &d.Name
+		case "lastSeen":
+			destination = &d.LastSeen
+		default:
+			return fmt.Errorf("unknown field %q", key)
+		}
+		if err := json.Unmarshal(value, destination); err != nil {
+			return fmt.Errorf("field %q: %w", key, err)
+		}
+	}
+	return nil
+}
+
+func (d *registeredDevice) registryRecord(id deviceID) savedDevice {
 	return savedDevice{Role: id.role, InstallationID: id.installationID, Name: d.name, LastSeen: d.lastSeen}
 }
 
@@ -49,17 +75,30 @@ func (s *signaling) loadDeviceRegistry(dir string) error {
 	if err != nil {
 		return fmt.Errorf("read device registry: %w", err)
 	}
-	var records []savedDevice
+	if !utf8.Valid(data) {
+		return fmt.Errorf("decode device registry %q: invalid UTF-8", path)
+	}
+	var records []map[string]json.RawMessage
 	if err := json.Unmarshal(data, &records); err != nil {
 		return fmt.Errorf("decode device registry %q: %w", path, err)
 	}
 	if records == nil {
 		return fmt.Errorf("decode device registry %q: expected a device array", path)
 	}
-	for index, record := range records {
+	if !validRegistryUnicodeEscapes(data) {
+		return fmt.Errorf("decode device registry %q: unpaired UTF-16 surrogate", path)
+	}
+	if err := validateUniqueJSONKeys(data); err != nil {
+		return fmt.Errorf("decode device registry %q: %w", path, err)
+	}
+	for index, fields := range records {
+		var record savedDevice
+		if err := record.decodeFields(fields); err != nil {
+			return fmt.Errorf("decode device registry %q: invalid device at entry %d: %w", path, index+1, err)
+		}
 		id := deviceID{role: record.Role, installationID: record.InstallationID}
 		if (id.role != roleHost && id.role != roleController) ||
-			!validDeviceIdentity(record.Name, id.installationID) || record.LastSeen.IsZero() {
+			!validDeviceRegistrationFields(record.Name, id.installationID) || record.LastSeen.IsZero() {
 			return fmt.Errorf("decode device registry %q: invalid device at entry %d", path, index+1)
 		}
 		if _, exists := s.devices[id]; exists {
@@ -72,6 +111,57 @@ func (s *signaling) loadDeviceRegistry(dir string) error {
 	return nil
 }
 
+// JSON syntax has already been validated. Reject surrogate escapes that encoding/json would replace.
+func validRegistryUnicodeEscapes(data []byte) bool {
+	const escapeLength = 6 // \u followed by four hexadecimal digits
+	for i := 0; i < len(data); i++ {
+		if data[i] != '\\' {
+			continue
+		}
+		i++
+		if data[i] != 'u' {
+			continue
+		}
+		code, _ := strconv.ParseUint(string(data[i+1:i+5]), 16, 16)
+		i += 4
+		if !utf16.IsSurrogate(rune(code)) {
+			continue
+		}
+		next := data[i+1:]
+		if code >= 0xdc00 || len(next) < escapeLength || !bytes.HasPrefix(next, []byte("\\u")) {
+			return false
+		}
+		low, _ := strconv.ParseUint(string(next[2:escapeLength]), 16, 16)
+		if low < 0xdc00 || low > 0xdfff {
+			return false
+		}
+		i += escapeLength
+	}
+	return true
+}
+
+func (s *signaling) saveDeviceRegistryOnShutdown() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	// Freeze signaling so disconnects cannot prune the final snapshot.
+	s.stopping = true
+	if s.registryPath == "" || len(s.devices) == 0 {
+		return nil
+	}
+	stoppedAt := time.Now().UTC()
+	for _, entry := range s.devices {
+		if entry.peer != nil {
+			entry.lastSeen = stoppedAt
+		}
+	}
+	// A failed disconnect save can leave changes even when every device is offline.
+	if err := s.saveDeviceRegistry(); err != nil {
+		return fmt.Errorf("save device registry %q on shutdown: %w", s.registryPath, err)
+	}
+	return nil
+}
+
 // The caller holds s.mu, so concurrent registrations cannot overwrite newer data.
 func (s *signaling) saveDeviceRegistry() error {
 	if s.registryPath == "" {
@@ -81,13 +171,13 @@ func (s *signaling) saveDeviceRegistry() error {
 	// A restart makes the previously connected devices offline after the existing queue.
 	for _, id := range s.offlineDevices {
 		if entry := s.devices[id]; entry.peer == nil {
-			records = append(records, entry.savedWithID(id))
+			records = append(records, entry.registryRecord(id))
 		}
 	}
 	offlineCount := len(records)
 	for id, entry := range s.devices {
 		if entry.peer != nil {
-			records = append(records, entry.savedWithID(id))
+			records = append(records, entry.registryRecord(id))
 		}
 	}
 	slices.SortFunc(records[offlineCount:], func(left, right savedDevice) int {
