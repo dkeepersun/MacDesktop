@@ -150,7 +150,7 @@ struct ControllerApp: App {
                         .buttonStyle(.borderedProminent)
                         .disabled(!controller.keyboardCaptureAvailable)
                         .help("切换键盘转发")
-                        .accessibilityHint("也可使用 Control + Option + Command + Esc 切换键盘转发")
+                        .accessibilityHint("也可同时按下控制键、选项键、命令键和退出键切换键盘转发")
                     }
                 } else if controller.keyboardCaptureAvailable {
                     Text(forwardingLabel).foregroundStyle(.secondary)
@@ -194,7 +194,7 @@ struct ControllerApp: App {
                 Toggle(isOn: $showsStatistics) { Label("统计", systemImage: "chart.bar") }
                     .toggleStyle(.button)
                     .disabled(!controller.state.active)
-                    .help("输入回显 RTT 统计最近 \(InputEchoRTT.windowSeconds) 秒内收到的回显，显示平均值和最大值")
+                    .help("统计最近 \(InputEchoRTT.windowSeconds) 秒内收到的输入回显，显示往返延迟的平均值和最大值")
                 Button("断开会话") { Task { await controller.disconnect() } }
                     .disabled(!controller.state.active)
             }
@@ -351,10 +351,10 @@ private struct SessionStatisticsOverlay: View {
 
     var body: some View {
         Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 2) {
-            metric("帧率", value(statistics?.framesPerSecond, unit: "fps"))
-            metric("码率", value(statistics?.bitrateBitsPerSecond.map { $0 / 1_000_000 }, unit: "Mb/s"))
+            metric("帧率", value(statistics?.framesPerSecond, unit: "帧/秒"))
+            metric("码率", value(statistics?.bitrateBitsPerSecond.map { $0 / 1_000_000 }, unit: "兆比特/秒"))
             metric("丢包", statistics?.packetLoss?.formatted(.percent.precision(.fractionLength(1))) ?? "—")
-            metric("WebRTC RTT", value(statistics?.roundTripTimeMilliseconds, unit: "ms"))
+            metric("网络往返延迟", value(statistics?.roundTripTimeMilliseconds, unit: "毫秒"))
             metric("连接路径", pathLabel)
             metric("输入回显平均", milliseconds(inputEchoRTT?.average))
             metric("输入回显最大", milliseconds(inputEchoRTT?.maximum))
@@ -399,7 +399,7 @@ private struct SessionStatisticsOverlay: View {
     private func milliseconds(_ duration: Duration?) -> String {
         guard let duration else { return "—" }
         let (seconds, attoseconds) = duration.components
-        return value(Double(seconds) * 1_000 + Double(attoseconds) / 1e15, unit: "ms")
+        return value(Double(seconds) * 1_000 + Double(attoseconds) / 1e15, unit: "毫秒")
     }
 }
 

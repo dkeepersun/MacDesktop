@@ -35,11 +35,13 @@ struct HostApp: App {
 
 private struct HostSettings: View {
     let signaling: HostSignaling
+    let loginItem: HostLoginItemSettings
     @State var accessKey: String
     @State private var saveFailed = false
     let reconnect: () -> Void
 
     var body: some View {
+        let approval = loginItem.approvalPrompt
         Form {
             SecureField("访问密钥", text: $accessKey)
             if let error = signaling.accessKeyError {
@@ -50,6 +52,17 @@ private struct HostSettings: View {
             }
             Button("保存") {
                 saveFailed = !signaling.saveAccessKey(accessKey, reconnect: reconnect)
+            }
+            Toggle("开机自动启动", isOn: Binding(get: { loginItem.isEnabled }, set: loginItem.setEnabled))
+                .disabled(approval != nil)
+            if let approval {
+                HStack {
+                    Text(approval.message).foregroundStyle(.secondary)
+                    Button(approval.buttonTitle, action: approval.openSettings)
+                }
+            }
+            if loginItem.updateFailed {
+                Text("无法更新开机自动启动。").foregroundStyle(.red)
             }
         }
         .padding()
@@ -101,27 +114,47 @@ private struct HostPermissionRows: View {
 }
 
 @MainActor
-private final class HostStartup: NSObject, NSApplicationDelegate {
+private final class HostStartup: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let signaling = HostSignaling()
+    private let loginItem = HostLoginItemSettings()
     private lazy var identity = InstallationIdentity(name: UserDefaults.standard.string(forKey: "hostName"))
     private lazy var serverAddress = ServerAddress.resolve()
     lazy var engine = HostSessionEngine(
         makeCapture: { ScreenCaptureKitDisplay() }, permissionProbe: ScreenCaptureKitDisplay(),
+        power: SystemHostPowerManagement(),
         access: SystemHostPermissionAccess(), cursorSource: SystemCursorSource(),
         clipboard: SystemClipboardText(),
         makePeer: WebRTCSessionFactory().makePeer, send: signaling.send
     )
     private var guide: NSWindow?
     private var settings: NSWindow?
+    private var loginItemStatusTask: Task<Void, Never>?
 
     func showSettings() {
         if settings == nil {
             settings = makeWindow(title: "主机设置", content: HostSettings(
-                signaling: signaling, accessKey: signaling.accessKey, reconnect: { [weak self] in self?.connect() }
+                signaling: signaling, loginItem: loginItem, accessKey: signaling.accessKey,
+                reconnect: { [weak self] in self?.connect() }
             ))
+            settings?.delegate = self
         }
+        loginItem.refresh()
         NSApp.activate(ignoringOtherApps: true)
         settings?.makeKeyAndOrderFront(nil)
+        if loginItemStatusTask == nil {
+            loginItemStatusTask = Task { [loginItem] in
+                while !Task.isCancelled {
+                    do { try await Task.sleep(for: .seconds(1)) }
+                    catch { return }
+                    loginItem.refresh()
+                }
+            }
+        }
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        loginItemStatusTask?.cancel()
+        loginItemStatusTask = nil
     }
 
     func showPermissions() {
@@ -149,6 +182,7 @@ private final class HostStartup: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         showGuideWhenPermissionStatusIsKnown()
+        loginItem.registerOnFirstLaunch()
         connect()
     }
 
