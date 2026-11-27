@@ -68,7 +68,7 @@ type signaling struct {
 	mu                sync.Mutex
 	devices           map[deviceID]*registeredDevice
 	registryPath      string
-	offlineDevices    []deviceID // oldest last seen after startup, then disconnect order
+	offlineDevices    []deviceID // oldest disconnect first
 	revision          string
 	changed           chan struct{}
 }
@@ -254,8 +254,12 @@ func (s *signaling) handle(p *peer, message any) error {
 	return nil
 }
 
+func validDeviceIdentity(name, installationID string) bool {
+	return strings.TrimSpace(name) != "" && strings.TrimSpace(installationID) != ""
+}
+
 func (s *signaling) register(p *peer, message *registration) error {
-	if strings.TrimSpace(message.Name) == "" || strings.TrimSpace(message.InstallationID) == "" {
+	if !validDeviceIdentity(message.Name, message.InstallationID) {
 		return errInvalidSignalingMessage
 	}
 	role := roleHost

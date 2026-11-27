@@ -88,22 +88,8 @@ func TestSignalingPreservesOfflineRetentionAcrossRestart(t *testing.T) {
 	registerPeer(t, controller, typeRegisterController, controllerDevice.InstallationID, controllerDevice.Name)
 	devices := []device{controllerDevice}
 	expectDeviceList(t, controller, devices...)
-	for i := range 65 {
-		host := dialPeer(t, initial)
-		id := fmt.Sprintf("host-%02d", i)
-		registerPeer(t, host, typeRegisterHost, id, id)
-		devices = append(devices, device{Role: roleHost, InstallationID: id, Name: id, Online: true})
-		expectDeviceList(t, controller, devices...)
-		if err := host.Close(websocket.StatusNormalClosure, ""); err != nil {
-			t.Fatal(err)
-		}
-		devices[len(devices)-1].Online = false
-		if i == 64 {
-			devices = slices.Delete(devices, 1, 2)
-		}
-		expectDeviceList(t, controller, devices...)
-	}
-
+	// These hosts stay online longer than the others. Their registration time
+	// must not make them older than hosts that already disconnected.
 	for i := 65; i <= 66; i++ {
 		host := dialPeer(t, initial)
 		id := fmt.Sprintf("host-%02d", i)
@@ -111,6 +97,23 @@ func TestSignalingPreservesOfflineRetentionAcrossRestart(t *testing.T) {
 		devices = append(devices, device{Role: roleHost, InstallationID: id, Name: id, Online: true})
 		expectDeviceList(t, controller, devices...)
 	}
+	for i := range 65 {
+		host := dialPeer(t, initial)
+		id := fmt.Sprintf("host-%02d", i)
+		registerPeer(t, host, typeRegisterHost, id, id)
+		insertAt := len(devices) - 2
+		devices = slices.Insert(devices, insertAt, device{Role: roleHost, InstallationID: id, Name: id, Online: true})
+		expectDeviceList(t, controller, devices...)
+		if err := host.Close(websocket.StatusNormalClosure, ""); err != nil {
+			t.Fatal(err)
+		}
+		devices[insertAt].Online = false
+		if i == 64 {
+			devices = slices.Delete(devices, 1, 2)
+		}
+		expectDeviceList(t, controller, devices...)
+	}
+
 	restarted := startRegistryTestServer(t)
 	controller = dialPeer(t, restarted)
 	registerPeer(t, controller, typeRegisterController, controllerDevice.InstallationID, controllerDevice.Name)

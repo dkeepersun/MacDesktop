@@ -14,7 +14,7 @@
 | --- | --- | --- |
 | 主机 | 显示本机状态，采集**共享显示器**的画面，同步光标形状，执行已授权的键鼠操作 | Swift、SwiftUI 菜单栏 App、ScreenCaptureKit、Core Graphics `CGEvent`、stasel/WebRTC |
 | 控制端 | 主机列表、发起会话、显示画面、截获并转发键鼠操作 | Swift、SwiftUI App、`CGEventTap`、stasel/WebRTC |
-| Go 服务 | 设备登记、配对、授权、在线状态、邀请、会话管理与信令，提供管理台 | HTTPS + WebSocket、单实例 Go 服务、SQLite 保存设备、授权和审计事件、`html/template` 渲染管理台 |
+| Go 服务 | 设备登记、配对、授权、在线状态、邀请、会话管理与信令，提供管理台 | HTTPS + WebSocket、单实例 Go 服务、文件保存设备登记、`html/template` 渲染管理台（后续采用 SQLite 保存设备、授权和审计事件） |
 | 访客观看页面（阶段 3） | 被邀请的人免安装观看或临时操作 | TypeScript、`RTCPeerConnection`、`RTCDataChannel` |
 | STUN/TURN | 辅助两端建立直连，无法直连时转发加密流量 | coturn，连接时签发短期 TURN 凭证 |
 

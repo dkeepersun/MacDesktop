@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strings"
 	"time"
 )
 
@@ -20,6 +19,10 @@ type savedDevice struct {
 	InstallationID string     `json:"installationId"`
 	Name           string     `json:"name"`
 	LastSeen       time.Time  `json:"lastSeen"`
+}
+
+func (d *registeredDevice) savedWithID(id deviceID) savedDevice {
+	return savedDevice{Role: id.role, InstallationID: id.installationID, Name: d.name, LastSeen: d.lastSeen}
 }
 
 func (s *signaling) loadDeviceRegistry(dir string) error {
@@ -56,7 +59,7 @@ func (s *signaling) loadDeviceRegistry(dir string) error {
 	for index, record := range records {
 		id := deviceID{role: record.Role, installationID: record.InstallationID}
 		if (id.role != roleHost && id.role != roleController) ||
-			strings.TrimSpace(id.installationID) == "" || strings.TrimSpace(record.Name) == "" || record.LastSeen.IsZero() {
+			!validDeviceIdentity(record.Name, id.installationID) || record.LastSeen.IsZero() {
 			return fmt.Errorf("decode device registry %q: invalid device at entry %d", path, index+1)
 		}
 		if _, exists := s.devices[id]; exists {
@@ -65,13 +68,6 @@ func (s *signaling) loadDeviceRegistry(dir string) error {
 		s.devices[id] = &registeredDevice{name: record.Name, lastSeen: record.LastSeen}
 		s.offlineDevices = append(s.offlineDevices, id)
 	}
-	slices.SortFunc(s.offlineDevices, func(left, right deviceID) int {
-		return cmp.Or(
-			s.devices[left].lastSeen.Compare(s.devices[right].lastSeen),
-			cmp.Compare(left.role, right.role),
-			cmp.Compare(left.installationID, right.installationID),
-		)
-	})
 	s.registryPath = path
 	return nil
 }
@@ -82,11 +78,21 @@ func (s *signaling) saveDeviceRegistry() error {
 		return nil
 	}
 	records := make([]savedDevice, 0, len(s.devices))
-	for id, entry := range s.devices {
-		records = append(records, savedDevice{
-			Role: id.role, InstallationID: id.installationID, Name: entry.name, LastSeen: entry.lastSeen,
-		})
+	// A restart makes the previously connected devices offline after the existing queue.
+	for _, id := range s.offlineDevices {
+		if entry := s.devices[id]; entry.peer == nil {
+			records = append(records, entry.savedWithID(id))
+		}
 	}
+	offlineCount := len(records)
+	for id, entry := range s.devices {
+		if entry.peer != nil {
+			records = append(records, entry.savedWithID(id))
+		}
+	}
+	slices.SortFunc(records[offlineCount:], func(left, right savedDevice) int {
+		return cmp.Or(cmp.Compare(left.Role, right.Role), cmp.Compare(left.InstallationID, right.InstallationID))
+	})
 	dir, err := os.Open(filepath.Dir(s.registryPath))
 	if err != nil {
 		return err

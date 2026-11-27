@@ -6,7 +6,7 @@ EC2 的 `/etc/mac-desktop/server.env` 设置 `MAC_DESKTOP_DATA_DIR=/var/lib/mac-
 
 重启后打开管理台，已登记的设备显示为离线，活动会话列表为空。设备重新连接后恢复在线。登记文件损坏或无法读取时，服务在启动日志中报告文件路径和原因并退出。通过 `journalctl -u mac-desktop.service` 查看错误。
 
-重启时恢复完整的设备表。运行中发生设备断开时，服务最多保留最近的 64 台离线设备，淘汰结果一起保存。刚恢复的离线设备按最后在线时间排序。
+重启时恢复完整的设备表。运行中发生设备断开时，服务最多保留最近的 64 台离线设备，淘汰结果一起保存。原先在线的设备按重启时刚断开处理。
 
 ## 备份
 
@@ -23,11 +23,19 @@ sudo install -m 0600 /var/lib/mac-desktop/devices.json \
 选定一份备份，替换示例中的源路径。先停止服务，保留一份现有文件供排查，再将备份写入同目录的临时文件并改名。文件必须是普通文件，且服务用户可读写。
 
 ```sh
-sudo systemctl stop mac-desktop.service
-sudo install -o mac-desktop -g mac-desktop -m 0600 \
+sudo sh <<'SH'
+set -eu
+systemctl stop mac-desktop.service
+install -d -m 0700 /var/backups/mac-desktop
+if [ -f /var/lib/mac-desktop/devices.json ]; then
+  install -m 0600 /var/lib/mac-desktop/devices.json \
+    "/var/backups/mac-desktop/devices-before-restore-$(date -u +%Y%m%dT%H%M%SZ).json"
+fi
+install -o mac-desktop -g mac-desktop -m 0600 \
   /path/to/devices-backup.json /var/lib/mac-desktop/.devices-restore.json
-sudo mv -fT /var/lib/mac-desktop/.devices-restore.json /var/lib/mac-desktop/devices.json
-sudo systemctl start mac-desktop.service
+mv -fT /var/lib/mac-desktop/.devices-restore.json /var/lib/mac-desktop/devices.json
+systemctl start mac-desktop.service
+SH
 ```
 
 启动后在管理台确认恢复的设备已列出。恢复的登记采用备份时的名称和最后在线时间。
