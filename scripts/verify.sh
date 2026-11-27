@@ -32,6 +32,13 @@ run_step() {
     summary+=" | $name=$result"
 }
 
+test_package() (
+    cd "$repo_root" &&
+        shellcheck scripts/package.sh &&
+        bash scripts/package.sh --dry-run >/dev/null &&
+        python3 scripts/test_package.py
+)
+
 test_go() (
     cd "$repo_root/server" &&
         GOPATH="$repo_root/.cache/go" GOCACHE="$repo_root/.cache/go-build" \
@@ -106,6 +113,7 @@ build_app() (
 
 run_step "Land watcher tests" python3 "$repo_root/scripts/test_land_watch.py"
 run_step "Deployment checks" test_deploy
+run_step "Packaging checks" test_package
 run_step "Go tests" test_go
 run_step "Swift Package tests" test_swift
 run_step "Host build" build_app Host NO
