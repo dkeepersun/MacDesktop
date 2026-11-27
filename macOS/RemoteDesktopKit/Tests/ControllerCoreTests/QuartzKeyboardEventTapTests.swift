@@ -3,10 +3,16 @@ import ControllerCore
 import RemoteCore
 import Testing
 
-func auxiliaryKeyEvent(data1: Int, sender: UInt64 = 0) throws -> CGEvent {
+enum AuxiliaryKeyState: Int, CaseIterable {
+    case down = 0x0A00
+    case repeated = 0x0A01
+    case up = 0x0B00
+}
+
+func auxiliaryKeyEvent(action: Int, state: AuxiliaryKeyState, sender: UInt64 = 0) throws -> CGEvent {
     let event = try #require(NSEvent.otherEvent(with: .systemDefined, location: .zero, modifierFlags: [],
                                                timestamp: 0, windowNumber: 0, context: nil, subtype: 8,
-                                               data1: data1, data2: -1)?.cgEvent)
+                                               data1: (action << 16) | state.rawValue, data2: -1)?.cgEvent)
     try setNativeKeySender(sender, on: event)
     return event
 }
@@ -66,11 +72,11 @@ private func setNativeKeySender(_ sender: UInt64, on event: CGEvent) throws {
 @MainActor func dedicatedMediaKeysUseMediaCodesForBothTransitions(action: Int, code: String) throws {
     let sender: UInt64 = 0x1_0000_0100
     let tap = QuartzKeyboardEventTap { $0 == sender ? (0x046D, false) : (nil, false) }
-    for (transition, isDown) in [(0x0A00, true), (0x0B00, false)] {
-        let event = try auxiliaryKeyEvent(data1: (action << 16) | transition, sender: sender)
+    for state in [AuxiliaryKeyState.down, .up] {
+        let event = try auxiliaryKeyEvent(action: action, state: state, sender: sender)
         let input = try decodedKeyEvent(event, through: tap)
         #expect(input.key == PhysicalKey(code))
-        #expect(input.isDown == isDown)
+        #expect(input.isDown == (state == .down))
         #expect(!input.isRepeat)
     }
 }
@@ -88,8 +94,10 @@ private func setNativeKeySender(_ sender: UInt64, on event: CGEvent) throws {
     let sender: UInt64 = 0x1_0000_0110
     let auxiliaryTap = QuartzKeyboardEventTap { $0 == sender ? (0x05AC, false) : (nil, false) }
     let standardTap = QuartzKeyboardEventTap { $0 == sender ? (0x05AC, false) : (nil, false) }
-    for (transition, isDown, repeats) in [(0x0A00, true, false), (0x0A01, true, true), (0x0B00, false, false)] {
-        let auxiliary = try auxiliaryKeyEvent(data1: (key.auxiliaryType << 16) | transition, sender: sender)
+    for state in AuxiliaryKeyState.allCases {
+        let isDown = state != .up
+        let repeats = state == .repeated
+        let auxiliary = try auxiliaryKeyEvent(action: key.auxiliaryType, state: state, sender: sender)
         let standard = try virtualKeyEvent(code: key.virtualKey, isDown: isDown, isRepeat: repeats, sender: sender)
 
         for (event, tap) in [(auxiliary, auxiliaryTap), (standard, standardTap)] {
@@ -109,25 +117,39 @@ private func setNativeKeySender(_ sender: UInt64, on event: CGEvent) throws {
     let downSender: UInt64 = knownSender.down ? sender : 0
     let upSender: UInt64 = knownSender.up ? sender : 0
     let tap = QuartzKeyboardEventTap { $0 == sender ? (0x05AC, false) : (nil, false) }
-    let down = try auxiliaryDown ? auxiliaryKeyEvent(data1: 0x100A00, sender: downSender)
+    let down = try auxiliaryDown ? auxiliaryKeyEvent(action: 0x10, state: .down, sender: downSender)
         : virtualKeyEvent(code: 0x64, isDown: true, sender: downSender)
     let up = try auxiliaryDown ? virtualKeyEvent(code: 0x64, isDown: false, sender: upSender)
-        : auxiliaryKeyEvent(data1: 0x100B00, sender: upSender)
+        : auxiliaryKeyEvent(action: 0x10, state: .up, sender: upSender)
     for _ in 0..<2 {
         #expect(try decodedKeyEvent(down, through: tap).key == "F8")
         #expect(releasedKeys(for: up, through: tap) == ["F8"])
     }
 }
 
+@Test(arguments: [false, true])
+@MainActor func aKnownExternalKeyboardKeepsItsFunctionAndDedicatedVolumeKeysSeparate(volumeHeld: Bool) throws {
+    let sender: UInt64 = 0x1_0000_0100
+    let tap = QuartzKeyboardEventTap { _ in (0x046D, false) }
+    let volumeDown = try auxiliaryKeyEvent(action: 0x00, state: .down, sender: sender)
+    let volumeUp = try auxiliaryKeyEvent(action: 0x00, state: .up, sender: sender)
+    let functionDown = try virtualKeyEvent(code: 0x6F, isDown: true, sender: sender)
+    let functionUp = try virtualKeyEvent(code: 0x6F, isDown: false, sender: sender)
+    let key: PhysicalKey = volumeHeld ? "AudioVolumeUp" : "F12"
+    #expect(try decodedKeyEvent(volumeHeld ? volumeDown : functionDown, through: tap).key == key)
+    expectUnpairedReleaseToStayLocal(volumeHeld ? functionUp : volumeUp, through: tap)
+    #expect(releasedKeys(for: volumeHeld ? volumeUp : functionUp, through: tap) == [key])
+}
+
 @Test(arguments: [
     (0, 0x1_0000_0100), (0x1_0000_0120, 0x1_0000_0120),
-    (0x1_0000_0120, 0x1_0000_0130), (0x1_0000_0120, 0x1_0000_0100),
+    (0x1_0000_0120, 0),
 ] as [(UInt64, UInt64)])
 @MainActor func anUnidentifiedMediaPressKeepsItsFunctionCodeThroughRelease(senders: (down: UInt64, up: UInt64)) throws {
     let external: UInt64 = 0x1_0000_0100
     let tap = QuartzKeyboardEventTap { $0 == external ? (0x046D, false) : (nil, false) }
-    let down = try auxiliaryKeyEvent(data1: 0x100A00, sender: senders.down)
-    let up = try auxiliaryKeyEvent(data1: 0x100B00, sender: senders.up)
+    let down = try auxiliaryKeyEvent(action: 0x10, state: .down, sender: senders.down)
+    let up = try auxiliaryKeyEvent(action: 0x10, state: .up, sender: senders.up)
     #expect(try decodedKeyEvent(down, through: tap).key == "F8")
     #expect(try decodedKeyEvent(up, through: tap).key == "F8")
 }
@@ -137,18 +159,18 @@ private func setNativeKeySender(_ sender: UInt64, on event: CGEvent) throws {
     let apple: UInt64 = 0x1_0000_0110
     let external: UInt64 = 0x1_0000_0100
     let tap = QuartzKeyboardEventTap { $0 == apple ? (0x004C, false) : (0x046D, false) }
-    let appleDown = try auxiliaryKeyEvent(data1: 0x100A00, sender: apple)
-    let mediaDown = try auxiliaryKeyEvent(data1: 0x100A00, sender: external)
+    let appleDown = try auxiliaryKeyEvent(action: 0x10, state: .down, sender: apple)
+    let mediaDown = try auxiliaryKeyEvent(action: 0x10, state: .down, sender: external)
     #expect(try decodedKeyEvent(appleDown, through: tap).key == "F8")
     #expect(try decodedKeyEvent(mediaDown, through: tap).key == "MediaPlayPause")
 
-    let firstUp = try auxiliaryKeyEvent(data1: 0x100B00, sender: missingReleaseSender ? 0 : external)
+    let firstUp = try auxiliaryKeyEvent(action: 0x10, state: .up, sender: missingReleaseSender ? 0 : external)
     let released = releasedKeys(for: firstUp, through: tap)
     if missingReleaseSender {
         #expect(released == ["F8", "MediaPlayPause"])
     } else {
         #expect(released == ["MediaPlayPause"])
-        let appleUp = try auxiliaryKeyEvent(data1: 0x100B00, sender: apple)
+        let appleUp = try auxiliaryKeyEvent(action: 0x10, state: .up, sender: apple)
         #expect(try decodedKeyEvent(appleUp, through: tap).key == "F8")
     }
     expectUnpairedReleaseToStayLocal(firstUp, through: tap)
@@ -157,13 +179,13 @@ private func setNativeKeySender(_ sender: UInt64, on event: CGEvent) throws {
 @Test @MainActor func senderlessRepeatKeepsAnUnambiguousCodeAcrossTwoHeldSenders() throws {
     let tap = QuartzKeyboardEventTap { _ in (0x05AC, false) }
     for sender: UInt64 in [0x1_0000_0110, 0x1_0000_0120] {
-        let press = try auxiliaryKeyEvent(data1: 0x100A00, sender: sender)
+        let press = try auxiliaryKeyEvent(action: 0x10, state: .down, sender: sender)
         #expect(try decodedKeyEvent(press, through: tap).key == "F8")
     }
-    let repeated = try decodedKeyEvent(auxiliaryKeyEvent(data1: 0x100A01), through: tap)
+    let repeated = try decodedKeyEvent(auxiliaryKeyEvent(action: 0x10, state: .repeated), through: tap)
     #expect(repeated.key == "F8")
     #expect(repeated.isRepeat)
-    let release = try decodedKeyEvent(auxiliaryKeyEvent(data1: 0x100B00), through: tap)
+    let release = try decodedKeyEvent(auxiliaryKeyEvent(action: 0x10, state: .up), through: tap)
     #expect(release.key == "F8")
     #expect(!release.isDown)
 }
@@ -173,15 +195,15 @@ private func setNativeKeySender(_ sender: UInt64, on event: CGEvent) throws {
     let local: UInt64 = 0x1_0000_0100
     let captured: UInt64 = 0x1_0000_0110
     let tap = QuartzKeyboardEventTap { _ in (0x046D, false) }
-    let localDown = try auxiliaryKeyEvent(data1: 0x0A00, sender: local)
+    let localDown = try auxiliaryKeyEvent(action: 0x00, state: .down, sender: local)
     #expect(!tap.handleKeyEvent(localDown) { _ in false })
 
-    let capturedDown = try auxiliaryKeyEvent(data1: 0x0A00, sender: captured)
+    let capturedDown = try auxiliaryKeyEvent(action: 0x00, state: .down, sender: captured)
     #expect(try decodedKeyEvent(capturedDown, through: tap).key == "AudioVolumeUp")
 
-    let localRepeat = try auxiliaryKeyEvent(data1: 0x0A01, sender: local)
-    let localUp = try auxiliaryKeyEvent(data1: 0x0B00, sender: local)
-    let capturedUp = try auxiliaryKeyEvent(data1: 0x0B00, sender: captured)
+    let localRepeat = try auxiliaryKeyEvent(action: 0x00, state: .repeated, sender: local)
+    let localUp = try auxiliaryKeyEvent(action: 0x00, state: .up, sender: local)
+    let capturedUp = try auxiliaryKeyEvent(action: 0x00, state: .up, sender: captured)
     if !localReleasesFirst {
         #expect(try decodedKeyEvent(capturedUp, through: tap).key == "AudioVolumeUp")
     }
@@ -200,11 +222,12 @@ private func setNativeKeySender(_ sender: UInt64, on event: CGEvent) throws {
     let external: UInt64 = 0x1_0000_0100
     let unclassified: UInt64 = 0x1_0000_0120
     let tap = QuartzKeyboardEventTap { $0 == external ? (0x046D, false) : (nil, false) }
-    for (data1, sender, code) in [
-        (0x100A00, external, "MediaPlayPause"), (0x100A00, unclassified, "F8"),
-        (0x100B00, unclassified, "F8"), (0x100B00, external, "MediaPlayPause"),
-    ] {
-        let event = try auxiliaryKeyEvent(data1: data1, sender: sender)
+    let transitions: [(AuxiliaryKeyState, UInt64, String)] = [
+        (.down, external, "MediaPlayPause"), (.down, unclassified, "F8"),
+        (.up, unclassified, "F8"), (.up, external, "MediaPlayPause"),
+    ]
+    for (state, sender, code) in transitions {
+        let event = try auxiliaryKeyEvent(action: 0x10, state: state, sender: sender)
         #expect(try decodedKeyEvent(event, through: tap).key == PhysicalKey(code))
     }
 }
@@ -220,9 +243,9 @@ private func setNativeKeySender(_ sender: UInt64, on event: CGEvent) throws {
     let pressAction = fromApple ? actions.seek : actions.track
     let releaseAction = fromApple ? actions.track : actions.seek
     let expected = PhysicalKey(fromApple ? actions.functionCode : actions.mediaCode)
-    let down = try auxiliaryKeyEvent(data1: (pressAction << 16) | 0x0A00, sender: sender)
-    let repeatKey = try auxiliaryKeyEvent(data1: (releaseAction << 16) | 0x0A01, sender: sender)
-    let up = try auxiliaryKeyEvent(data1: (releaseAction << 16) | 0x0B00, sender: sender)
+    let down = try auxiliaryKeyEvent(action: pressAction, state: .down, sender: sender)
+    let repeatKey = try auxiliaryKeyEvent(action: releaseAction, state: .repeated, sender: sender)
+    let up = try auxiliaryKeyEvent(action: releaseAction, state: .up, sender: sender)
     #expect(try decodedKeyEvent(down, through: tap).key == expected)
     #expect(try decodedKeyEvent(repeatKey, through: tap).key == expected)
     #expect(try decodedKeyEvent(up, through: tap).key == expected)
@@ -232,15 +255,15 @@ private func setNativeKeySender(_ sender: UInt64, on event: CGEvent) throws {
     let external: UInt64 = 0x1_0000_0100
     let apple: UInt64 = 0x1_0000_0110
     let tap = QuartzKeyboardEventTap { $0 == apple ? (0x05AC, false) : (0x046D, false) }
-    let appleDown = try auxiliaryKeyEvent(data1: 0x130A00, sender: apple)
-    let externalDown = try auxiliaryKeyEvent(data1: 0x110A00, sender: external)
+    let appleDown = try auxiliaryKeyEvent(action: 0x13, state: .down, sender: apple)
+    let externalDown = try auxiliaryKeyEvent(action: 0x11, state: .down, sender: external)
     #expect(try decodedKeyEvent(appleDown, through: tap).key == "F9")
     #expect(try decodedKeyEvent(externalDown, through: tap).key == "MediaTrackNext")
 
-    let ambiguousUp = try auxiliaryKeyEvent(data1: 0x110B00)
+    let ambiguousUp = try auxiliaryKeyEvent(action: 0x11, state: .up)
     #expect(releasedKeys(for: ambiguousUp, through: tap) == ["F9", "MediaTrackNext"])
 
-    let externalUp = try auxiliaryKeyEvent(data1: 0x110B00, sender: external)
+    let externalUp = try auxiliaryKeyEvent(action: 0x11, state: .up, sender: external)
     expectUnpairedReleaseToStayLocal(externalUp, through: tap)
 }
 
@@ -275,8 +298,7 @@ private func setNativeKeySender(_ sender: UInt64, on event: CGEvent) throws {
 
 @Test(arguments: [true, false])
 @MainActor func quartzPreservesUnidentifiedAuxiliaryAndVirtualKeys(isDown: Bool) throws {
-    let state = isDown ? 0x0A00 : 0x0B00
-    let illuminationToggle = try auxiliaryKeyEvent(data1: (23 << 16) | state)
+    let illuminationToggle = try auxiliaryKeyEvent(action: 23, state: isDown ? .down : .up)
     let vendorKey = try #require(CGEvent(keyboardEventSource: nil, virtualKey: 200, keyDown: isDown))
     let events: [(CGEvent, PhysicalKey.MacOSKey)] = [
         (illuminationToggle, .init(.auxiliary, 23)), (vendorKey, .init(.virtual, 200)),

@@ -553,15 +553,15 @@ private func echo(for input: InputMessage) -> InputMessage {
     (0x10, "MediaPlayPause", 0x10),
     (0x13, "MediaTrackNext", 0x11),
     (0x14, "MediaTrackPrevious", 0x12),
-] as [(Int, PhysicalKey, UInt16)], [UInt64(0), 0x1_0000_0120, 0x1_0000_0100])
-@MainActor func mediaKeyReachesTheHostEvenWhenItsRepeatAndReleaseHaveNoKnownSender(
+] as [(Int, PhysicalKey, UInt16)], [UInt64(0), 0x1_0000_0100])
+@MainActor func mediaKeyReachesTheHostWhenItsRepeatAndReleaseMayLackASenderID(
     sample: (action: Int, code: PhysicalKey, postedAction: UInt16), sender: UInt64
 ) async throws {
     let external: UInt64 = 0x1_0000_0100
-    let events = try [(0x0A00, external), (0x0A01, sender), (0x0B00, sender)].map { transition, sender in
-        try auxiliaryKeyEvent(data1: (sample.action << 16) | transition, sender: sender)
+    let events = try AuxiliaryKeyState.allCases.map { state in
+        try auxiliaryKeyEvent(action: sample.action, state: state, sender: state == .down ? external : sender)
     }
-    try await expectMediaKeyGesture(events, senderVendors: [external: 0x046D], code: sample.code,
+    try await expectMediaKeyGesture(events, lookupVendor: { $0 == external ? 0x046D : nil }, code: sample.code,
                                     postedAction: sample.postedAction)
 }
 
@@ -574,13 +574,14 @@ private func echo(for input: InputMessage) -> InputMessage {
 ) async throws {
     let first: UInt64 = 0x1_0000_0100
     let second: UInt64 = 0x1_0000_0110
-    let firstAction = sample.firstAction << 16
-    let secondAction = sample.secondAction << 16
-    let events = try [
-        (firstAction | 0x0A00, first), (secondAction | 0x0A00, second), (firstAction | 0x0B00, first),
-        (secondAction | 0x0A01, second), (secondAction | 0x0B00, second),
-    ].map { try auxiliaryKeyEvent(data1: $0.0, sender: $0.1) }
-    try await expectMediaKeyGesture(events, senderVendors: [first: 0x046D, second: 0x046D],
+    let events = [
+        try auxiliaryKeyEvent(action: sample.firstAction, state: .down, sender: first),
+        try auxiliaryKeyEvent(action: sample.secondAction, state: .down, sender: second),
+        try auxiliaryKeyEvent(action: sample.firstAction, state: .up, sender: first),
+        try auxiliaryKeyEvent(action: sample.secondAction, state: .repeated, sender: second),
+        try auxiliaryKeyEvent(action: sample.secondAction, state: .up, sender: second),
+    ]
+    try await expectMediaKeyGesture(events, lookupVendor: { _ in 0x046D },
                                     code: sample.code, postedAction: sample.postedAction)
 }
 
@@ -588,22 +589,22 @@ private func echo(for input: InputMessage) -> InputMessage {
 @MainActor func virtualAndAuxiliaryPressesHoldTheHostKeyTogether(apple: Bool, virtualReleasesFirst: Bool) async throws {
     let auxiliarySender: UInt64 = 0x1_0000_0100
     let virtualSender: UInt64 = 0x1_0000_0110
-    let action = apple ? 0x10_0000 : 0
+    let action = apple ? 0x10 : 0x00
     let keyCode: CGKeyCode = apple ? 0x64 : 0x48
     let vendor = apple ? 0x05AC : 0x046D
-    let auxiliaryDown = try auxiliaryKeyEvent(data1: action | 0x0A00, sender: auxiliarySender)
+    let auxiliaryDown = try auxiliaryKeyEvent(action: action, state: .down, sender: auxiliarySender)
     let virtualDown = try virtualKeyEvent(code: keyCode, isDown: true, sender: virtualSender)
-    let auxiliaryUp = try auxiliaryKeyEvent(data1: action | 0x0B00, sender: auxiliarySender)
+    let auxiliaryUp = try auxiliaryKeyEvent(action: action, state: .up, sender: auxiliarySender)
     let virtualUp = try virtualKeyEvent(code: keyCode, isDown: false, sender: virtualSender)
     let events: [CGEvent]
     if virtualReleasesFirst {
-        let repeated = try auxiliaryKeyEvent(data1: action | 0x0A01, sender: auxiliarySender)
+        let repeated = try auxiliaryKeyEvent(action: action, state: .repeated, sender: auxiliarySender)
         events = [auxiliaryDown, virtualDown, virtualUp, repeated, auxiliaryUp]
     } else {
         let repeated = try virtualKeyEvent(code: keyCode, isDown: true, isRepeat: true, sender: virtualSender)
         events = [auxiliaryDown, virtualDown, auxiliaryUp, repeated, virtualUp]
     }
-    try await expectMediaKeyGesture(events, senderVendors: [auxiliarySender: vendor, virtualSender: vendor],
+    try await expectMediaKeyGesture(events, lookupVendor: { _ in vendor },
                                     code: apple ? "F8" : "AudioVolumeUp", postedAction: apple ? keyCode : 0,
                                     postedKey: apple ? \.virtualKey : \.auxiliaryKey)
 }
@@ -612,20 +613,61 @@ private func echo(for input: InputMessage) -> InputMessage {
 @MainActor func appleTopRowGestureSurvivesAFormatChangeAndMissingSender(auxiliaryDown: Bool) async throws {
     let sender: UInt64 = 0x1_0000_0110
     let events: [CGEvent] = auxiliaryDown ? [
-        try auxiliaryKeyEvent(data1: 0x100A00, sender: sender),
+        try auxiliaryKeyEvent(action: 0x10, state: .down, sender: sender),
         try virtualKeyEvent(code: 0x64, isDown: true, isRepeat: true, sender: 0),
         try virtualKeyEvent(code: 0x64, isDown: false, sender: 0),
     ] : [
         try virtualKeyEvent(code: 0x64, isDown: true, sender: sender),
-        try auxiliaryKeyEvent(data1: 0x100A01),
-        try auxiliaryKeyEvent(data1: 0x100B00),
+        try auxiliaryKeyEvent(action: 0x10, state: .repeated),
+        try auxiliaryKeyEvent(action: 0x10, state: .up),
     ]
-    try await expectMediaKeyGesture(events, senderVendors: [sender: 0x05AC], code: "F8",
+    try await expectMediaKeyGesture(events, lookupVendor: { _ in 0x05AC }, code: "F8",
                                     postedAction: 0x64, postedKey: \.virtualKey)
 }
 
 @Test(.timeLimit(.minutes(1)), arguments: [false, true])
-@MainActor func aNewMediaPressStaysLocalAfterCaptureIsTurnedOff(restoresCapture: Bool) async throws {
+@MainActor func aVolumePressKeepsItsFunctionCodeWhenTheSenderBecomesRecognizable(hasSenderOnDown: Bool) async throws {
+    let sender: UInt64 = 0x1_0000_0100
+    var vendorID: Int?
+    let events = [
+        try auxiliaryKeyEvent(action: 0x00, state: .down, sender: hasSenderOnDown ? sender : 0),
+        try virtualKeyEvent(code: 0x48, isDown: true, isRepeat: true, sender: sender),
+        try virtualKeyEvent(code: 0x48, isDown: false, sender: sender),
+    ]
+    try await expectMediaKeyGesture(events, lookupVendor: { _ in
+        defer { vendorID = 0x046D }
+        return hasSenderOnDown ? vendorID : 0x046D
+    }, code: "F12", postedAction: 0x6F, postedKey: \.virtualKey)
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: [nil, 0x046D] as [Int?])
+@MainActor func anOrphanReleaseFromAnotherSenderLeavesTheFunctionKeyHeld(vendorID: Int?) async throws {
+    let keyboard = FakeKeyboardTap()
+    let fixture = try await ControllerFixture(keyboard: keyboard)
+    defer { fixture.connection.finish() }
+    try await fixture.startFocusedSession()
+
+    let first: UInt64 = 0x1_0000_0100
+    let second: UInt64 = 0x1_0000_0110
+    let quartz = QuartzKeyboardEventTap { ($0 == second ? vendorID : nil, false) }
+    keyboard.quartz = quartz
+
+    let down = try auxiliaryKeyEvent(action: 0x10, state: .down, sender: first)
+    let orphanUp = try auxiliaryKeyEvent(action: 0x10, state: .up, sender: second)
+    let repeated = try auxiliaryKeyEvent(action: 0x10, state: .repeated, sender: first)
+    let up = try auxiliaryKeyEvent(action: 0x10, state: .up, sender: first)
+    #expect(quartz.handleKeyEvent(down, receiving: keyboard.emit))
+    #expect(!quartz.handleKeyEvent(orphanUp, receiving: keyboard.emit))
+    #expect(fixture.peer.inputSent.map(\.action) == [.keyDown("F8")])
+    #expect(quartz.handleKeyEvent(repeated, receiving: keyboard.emit))
+    #expect(quartz.handleKeyEvent(up, receiving: keyboard.emit))
+    #expect(fixture.peer.inputSent.map(\.action) == [.keyDown("F8"), .keyDown("F8", repeatKey: true), .keyUp("F8")])
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: [false, true], [false, true])
+@MainActor func aNewMediaPressStaysLocalAfterCaptureIsTurnedOff(
+    restoresCapture: Bool, localTransitionsHaveSender: Bool
+) async throws {
     let keyboard = FakeKeyboardTap()
     let fixture = try await ControllerFixture(keyboard: keyboard)
     defer { fixture.connection.finish() }
@@ -635,20 +677,23 @@ private func echo(for input: InputMessage) -> InputMessage {
     let localSender: UInt64 = 0x1_0000_0110
     let quartz = QuartzKeyboardEventTap { _ in (0x046D, false) }
     keyboard.quartz = quartz
-    let capturedDown = try auxiliaryKeyEvent(data1: 0x0A00, sender: capturedSender)
+    let capturedDown = try auxiliaryKeyEvent(action: 0x00, state: .down, sender: capturedSender)
     #expect(quartz.handleKeyEvent(capturedDown, receiving: keyboard.emit))
 
     fixture.controller.setKeyboardCapture(false)
-    let localDown = try auxiliaryKeyEvent(data1: 0x0A00, sender: localSender)
+    let localDown = try auxiliaryKeyEvent(action: 0x00, state: .down, sender: localSender)
     #expect(!quartz.handleKeyEvent(localDown, receiving: keyboard.emit))
     if restoresCapture { fixture.controller.setKeyboardCapture(true) }
 
-    let capturedUp = try auxiliaryKeyEvent(data1: 0x0B00, sender: capturedSender)
-    #expect(quartz.handleKeyEvent(capturedUp, receiving: keyboard.emit))
-    for transition in [0x0A01, 0x0B00] {
-        let event = try auxiliaryKeyEvent(data1: transition, sender: localSender)
-        #expect(!quartz.handleKeyEvent(event, receiving: keyboard.emit))
+    if localTransitionsHaveSender {
+        let capturedUp = try auxiliaryKeyEvent(action: 0x00, state: .up, sender: capturedSender)
+        #expect(quartz.handleKeyEvent(capturedUp, receiving: keyboard.emit))
     }
+    let transitionSender = localTransitionsHaveSender ? localSender : 0
+    let localRepeat = try auxiliaryKeyEvent(action: 0x00, state: .repeated, sender: transitionSender)
+    #expect(!quartz.handleKeyEvent(localRepeat, receiving: keyboard.emit))
+    let localUp = try auxiliaryKeyEvent(action: 0x00, state: .up, sender: transitionSender)
+    #expect(!quartz.handleKeyEvent(localUp, receiving: keyboard.emit))
     #expect(fixture.peer.inputSent.map(\.action) == [.keyDown("AudioVolumeUp"), .releaseAll])
 }
 
@@ -663,29 +708,41 @@ private func echo(for input: InputMessage) -> InputMessage {
     let current: UInt64 = 0x1_0000_0110
     let quartz = QuartzKeyboardEventTap { _ in (0x046D, false) }
     keyboard.quartz = quartz
-    func emit(_ transition: Int, from sender: UInt64) throws {
-        let event = try auxiliaryKeyEvent(data1: transition, sender: sender)
+    func emit(_ state: AuxiliaryKeyState, from sender: UInt64) throws {
+        let event = try auxiliaryKeyEvent(action: 0x00, state: state, sender: sender)
         #expect(quartz.handleKeyEvent(event, receiving: keyboard.emit))
     }
 
-    try emit(0x0A00, from: cancelled)
+    try emit(.down, from: cancelled)
     fixture.controller.setKeyboardCapture(false)
     fixture.controller.setKeyboardCapture(true)
-    try emit(0x0A00, from: current)
-    try emit(0x0A01, from: cancelled)
-    if cancelledReleasesFirst { try emit(0x0B00, from: cancelled) }
-    try emit(0x0A01, from: current)
-    try emit(0x0B00, from: current)
+    try emit(.down, from: current)
+    try emit(.repeated, from: cancelled)
+    if cancelledReleasesFirst { try emit(.up, from: cancelled) }
+    try emit(.repeated, from: current)
+    try emit(.up, from: current)
     #expect(fixture.peer.inputSent.map(\.action) == [
         .keyDown("AudioVolumeUp"), .releaseAll, .keyDown("AudioVolumeUp"),
         .keyDown("AudioVolumeUp", repeatKey: true), .keyUp("AudioVolumeUp"),
     ])
-    if !cancelledReleasesFirst { try emit(0x0B00, from: cancelled) }
+    if !cancelledReleasesFirst { try emit(.up, from: cancelled) }
     #expect(fixture.peer.inputSent.count == 5)
 }
 
+@MainActor private func connectHostInput(
+    to controllerPeer: AnswerPeer, echoes: AsyncStream<InputMessage>.Continuation
+) -> BufferedHostPeer {
+    let hostPeer = BufferedHostPeer { frame in
+        if let echo = try? JSONDecoder().decode(InputMessage.self, from: frame) {
+            echoes.yield(echo)
+        }
+    }
+    controllerPeer.forwardInput = { [weak hostPeer] message in hostPeer?.onInput?(.message(message)) }
+    return hostPeer
+}
+
 @MainActor private func expectMediaKeyGesture(
-    _ events: [CGEvent], senderVendors: [UInt64: Int],
+    _ events: [CGEvent], lookupVendor: @escaping (UInt64) -> Int?,
     code: PhysicalKey, postedAction: UInt16, postedKey: KeyPath<PostedKeyEvent, UInt16?> = \.auxiliaryKey
 ) async throws {
     let keyboard = FakeKeyboardTap()
@@ -695,12 +752,7 @@ private func echo(for input: InputMessage) -> InputMessage {
 
     let echoes = AsyncStream.makeStream(of: InputMessage.self)
     defer { echoes.continuation.finish() }
-    let hostPeer = BufferedHostPeer { frame in
-        if let echo = try? JSONDecoder().decode(InputMessage.self, from: frame) {
-            echoes.continuation.yield(echo)
-        }
-    }
-    fixture.peer.forwardInput = { [weak hostPeer] message in hostPeer?.onInput?(.message(message)) }
+    let hostPeer = connectHostInput(to: fixture.peer, echoes: echoes.continuation)
     var posted: [PostedKeyEvent] = []
     let host = HostSessionEngine(capture: InputTestCapture(), access: GrantedHostPermissionAccess(), injectKey: { event in
         posted.append(event)
@@ -708,7 +760,7 @@ private func echo(for input: InputMessage) -> InputMessage {
     }, makePeer: { _, _ in hostPeer }, send: { _ in })
     try await host.receive(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
 
-    let quartz = QuartzKeyboardEventTap { (senderVendors[$0], false) }
+    let quartz = QuartzKeyboardEventTap { (lookupVendor($0), false) }
     keyboard.quartz = quartz
     for event in events {
         #expect(quartz.handleKeyEvent(event, receiving: keyboard.emit))
@@ -1148,12 +1200,8 @@ private enum InputCancellation: CaseIterable {
     var releasedWithoutModifier = false
     var rejectKeyUpOnce = trigger == .focusLossDuringDrag
     let echoes = AsyncStream.makeStream(of: InputMessage.self)
-    let hostPeer = BufferedHostPeer { frame in
-        if let echo = try? JSONDecoder().decode(InputMessage.self, from: frame) {
-            echoes.continuation.yield(echo)
-        }
-    }
-    fixture.peer.forwardInput = { [weak hostPeer] message in hostPeer?.onInput?(.message(message)) }
+    defer { echoes.continuation.finish() }
+    let hostPeer = connectHostInput(to: fixture.peer, echoes: echoes.continuation)
     let host = HostSessionEngine(capture: InputTestCapture(), access: GrantedHostPermissionAccess(), inject: { event in
         injectedMouse.append(event)
         if event.kind == .up(.left) { releasedWithoutModifier = injectedKeys.last?.isDown == false }
