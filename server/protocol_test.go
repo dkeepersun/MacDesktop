@@ -2,11 +2,14 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+	"unicode"
+	"unicode/utf8"
 )
 
 func TestSignalingFixturesRoundTrip(t *testing.T) {
@@ -143,54 +146,104 @@ func TestCursorFixtures(t *testing.T) {
 }
 
 func TestHostVideoDiagnosticsFixture(t *testing.T) {
-	input, err := os.ReadFile("../protocol/input/hostVideoDiagnostics.json")
+	for _, name := range []string{"hostVideoDiagnostics", "hostVideoDiagnostics-no-encoded-frames"} {
+		t.Run(name, func(t *testing.T) { assertHostVideoDiagnosticsFixture(t, name) })
+	}
+}
+
+func assertHostVideoDiagnosticsFixture(t *testing.T, name string) {
+	t.Helper()
+	input, err := os.ReadFile("../protocol/input/" + name + ".json")
 	if err != nil {
 		t.Fatal(err)
 	}
-	var message struct {
-		Type                              string             `json:"type"`
-		CaptureFramesPerSecond            *float64           `json:"captureFramesPerSecond,omitempty"`
-		IdleFrames                        *uint64            `json:"idleFrames"`
-		SendFramesPerSecond               *float64           `json:"sendFramesPerSecond,omitempty"`
-		EncodeMilliseconds                *float64           `json:"encodeMilliseconds,omitempty"`
-		TargetBitrateBitsPerSecond        *float64           `json:"targetBitrateBitsPerSecond,omitempty"`
-		BitrateBitsPerSecond              *float64           `json:"bitrateBitsPerSecond,omitempty"`
-		QualityLimitationReason           *string            `json:"qualityLimitationReason,omitempty"`
-		QualityLimitationDurationsSeconds map[string]float64 `json:"qualityLimitationDurationsSeconds,omitempty"`
-		EncoderImplementation             *string            `json:"encoderImplementation,omitempty"`
-		PowerEfficientEncoder             *bool              `json:"powerEfficientEncoder,omitempty"`
-		NetworkInterface                  *string            `json:"networkInterface,omitempty"`
-	}
-	if len(input) > 1024 {
-		t.Fatal("host video diagnostics exceeds the DataChannel size limit")
-	}
-	if err := json.Unmarshal(input, &message); err != nil {
+	message, err := decodeHostVideoDiagnostics(input)
+	if err != nil {
 		t.Fatal(err)
-	}
-	if message.Type != "hostVideoDiagnostics" || message.IdleFrames == nil || message.EncodeMilliseconds == nil {
-		t.Fatal("missing host video diagnostics fields")
-	}
-	for _, value := range []*float64{
-		message.CaptureFramesPerSecond, message.SendFramesPerSecond, message.EncodeMilliseconds,
-		message.TargetBitrateBitsPerSecond, message.BitrateBitsPerSecond,
-	} {
-		if value != nil && *value < 0 {
-			t.Fatal("negative host video diagnostic")
-		}
-	}
-	for _, duration := range message.QualityLimitationDurationsSeconds {
-		if duration < 0 {
-			t.Fatal("negative quality limitation duration")
-		}
-	}
-	if iface := message.NetworkInterface; iface != nil && *iface != "wifi" && *iface != "ethernet" {
-		t.Fatalf("unknown interface type %q", *iface)
 	}
 	output, err := json.Marshal(message)
 	if err != nil {
 		t.Fatal(err)
 	}
 	assertSameJSON(t, input, output)
+}
+
+func TestRejectsMalformedHostVideoDiagnostics(t *testing.T) {
+	for name, input := range map[string]string{
+		"missing idle frames":                         `{"type":"hostVideoDiagnostics","encodeMilliseconds":1}`,
+		"negative encode time":                        `{"type":"hostVideoDiagnostics","idleFrames":0,"encodeMilliseconds":-1}`,
+		"negative limitation duration":                `{"type":"hostVideoDiagnostics","idleFrames":0,"qualityLimitationDurationsSeconds":{"cpu":-1}}`,
+		"null limitation duration":                    `{"type":"hostVideoDiagnostics","idleFrames":0,"qualityLimitationDurationsSeconds":{"cpu":null}}`,
+		"empty limitation reason":                     `{"type":"hostVideoDiagnostics","idleFrames":0,"qualityLimitationReason":""}`,
+		"format character in duration key":            `{"type":"hostVideoDiagnostics","idleFrames":0,"qualityLimitationDurationsSeconds":{"cp\u202eu":1}}`,
+		"control character in encoder implementation": `{"type":"hostVideoDiagnostics","idleFrames":0,"encoderImplementation":"unsafe\nline"}`,
+		"unknown network interface":                   `{"type":"hostVideoDiagnostics","idleFrames":0,"networkInterface":"cellular"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := decodeHostVideoDiagnostics([]byte(input)); err == nil {
+				t.Fatal("accepted malformed host video diagnostics")
+			}
+		})
+	}
+}
+
+type hostVideoDiagnostics struct {
+	Type                              string               `json:"type"`
+	CaptureFramesPerSecond            *float64             `json:"captureFramesPerSecond,omitempty"`
+	IdleFrames                        *uint64              `json:"idleFrames"`
+	SendFramesPerSecond               *float64             `json:"sendFramesPerSecond,omitempty"`
+	EncodeMilliseconds                *float64             `json:"encodeMilliseconds,omitempty"`
+	TargetBitrateBitsPerSecond        *float64             `json:"targetBitrateBitsPerSecond,omitempty"`
+	BitrateBitsPerSecond              *float64             `json:"bitrateBitsPerSecond,omitempty"`
+	QualityLimitationReason           *string              `json:"qualityLimitationReason,omitempty"`
+	QualityLimitationDurationsSeconds *map[string]*float64 `json:"qualityLimitationDurationsSeconds,omitempty"`
+	EncoderImplementation             *string              `json:"encoderImplementation,omitempty"`
+	PowerEfficientEncoder             *bool                `json:"powerEfficientEncoder,omitempty"`
+	NetworkInterface                  *string              `json:"networkInterface,omitempty"`
+}
+
+// The input channel is peer-to-peer. Go validates its shared fixtures here.
+func decodeHostVideoDiagnostics(input []byte) (hostVideoDiagnostics, error) {
+	var message hostVideoDiagnostics
+	if len(input) > 1024 || !utf8.Valid(input) {
+		return message, errors.New("invalid host video diagnostics frame")
+	}
+	if err := json.Unmarshal(input, &message); err != nil {
+		return message, err
+	}
+	if message.Type != "hostVideoDiagnostics" || message.IdleFrames == nil {
+		return message, errors.New("missing host video diagnostics fields")
+	}
+	for _, value := range []*float64{
+		message.CaptureFramesPerSecond, message.SendFramesPerSecond, message.EncodeMilliseconds,
+		message.TargetBitrateBitsPerSecond, message.BitrateBitsPerSecond,
+	} {
+		if value != nil && *value < 0 {
+			return message, errors.New("negative host video diagnostic")
+		}
+	}
+	for _, value := range []*string{message.QualityLimitationReason, message.EncoderImplementation} {
+		if value != nil && !validDiagnosticString(*value) {
+			return message, errors.New("invalid host video diagnostic string")
+		}
+	}
+	if durations := message.QualityLimitationDurationsSeconds; durations != nil {
+		for reason, duration := range *durations {
+			if !validDiagnosticString(reason) || duration == nil || *duration < 0 {
+				return message, errors.New("invalid quality limitation duration")
+			}
+		}
+	}
+	if iface := message.NetworkInterface; iface != nil && *iface != "wifi" && *iface != "ethernet" {
+		return message, errors.New("unknown video network interface")
+	}
+	return message, nil
+}
+
+func validDiagnosticString(value string) bool {
+	return value != "" && strings.IndexFunc(value, func(r rune) bool {
+		return unicode.IsControl(r) || unicode.Is(unicode.Cf, r)
+	}) == -1
 }
 
 func assertSameJSON(t *testing.T, original, output []byte) {

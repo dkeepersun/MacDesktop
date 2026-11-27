@@ -340,17 +340,8 @@ private enum WebRTCError: Error {
         }
     }
 
-    func close() { _ = close(finalStatistics: nil) }
-
-    func close(readingFinalStatistics receive: @escaping @MainActor (PeerStatistics?) -> Void) -> Task<Void, Never>? {
-        close(finalStatistics: receive)
-    }
-
-    private func close(finalStatistics receive: (@MainActor (PeerStatistics?) -> Void)?) -> Task<Void, Never>? {
-        guard !closed else {
-            receive?(nil)
-            return nil
-        }
+    private func beginClose() -> Bool {
+        guard !closed else { return false }
         closed = true
         iceDisconnectionCheck?.cancel()
         iceDisconnectionCheck = nil
@@ -365,12 +356,16 @@ private enum WebRTCError: Error {
         inputChannel?.delegate = nil
         inputChannel?.close()
         inputChannel = nil
-        guard let receive else {
-            connection.close()
-            return nil
-        }
+        return true
+    }
 
-        // The input channel is closed. Keep the native RTP stream alive briefly for its final report.
+    func close() {
+        if beginClose() { connection.close() }
+    }
+
+    func closeWithFinalStatistics() -> Task<PeerStatistics?, Never> {
+        guard beginClose() else { return Task { nil } }
+        // The host has stopped feeding the RTP stream. Keep it briefly for its final report.
         let response = statisticsResponse()
         return Task {
             let timeout = Task {
@@ -382,7 +377,7 @@ private enum WebRTCError: Error {
             let finalReport = await reports.next()
             timeout.cancel()
             connection.close()
-            receive(finalReport)
+            return finalReport
         }
     }
 

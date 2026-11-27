@@ -99,7 +99,7 @@ public enum ControllerMouseEvent {
     @ObservationIgnored private var previousVideoStatistics: PeerStatistics.InboundVideo?
     @ObservationIgnored private var statisticsTask: Task<Void, Never>?
     @ObservationIgnored private var hostVideoSample: (sample: HostVideoDiagnostics, receivedAt: ContinuousClock.Instant)?
-    @ObservationIgnored private var renderIntervalSeconds: Double?
+    private let renderIntervalSeconds: @MainActor () -> Double?
     private let logVideoDiagnostics: @MainActor (String) -> Void
     public private(set) var sessionStatistics: ControllerSessionStatistics?
     private enum InputChannelState { case connecting, open, closed }
@@ -342,10 +342,7 @@ public enum ControllerMouseEvent {
         }
     }
 
-    public func displayFrame(renderIntervalSeconds: Double? = nil) {
-        if let renderIntervalSeconds, renderIntervalSeconds.isFinite, renderIntervalSeconds > 0 {
-            self.renderIntervalSeconds = renderIntervalSeconds
-        }
+    public func displayFrame() {
         flushOrderedInput()
         guard inputChannelState == .open, orderedInput.isEmpty, let pendingMove,
               session?.peer.hasInputBufferCapacity == true else { return }
@@ -361,7 +358,7 @@ public enum ControllerMouseEvent {
         }
         let statistics = ControllerSessionStatistics(
             report: report, previousVideo: previousVideoStatistics,
-            hostVideo: hostVideo, renderIntervalSeconds: renderIntervalSeconds
+            hostVideo: hostVideo, renderIntervalSeconds: renderIntervalSeconds()
         )
         previousVideoStatistics = report.inboundVideo
         sessionStatistics = statistics
@@ -404,7 +401,6 @@ public enum ControllerMouseEvent {
 
     private func clearInput() {
         inputChannelState = .closed
-        hostVideoSample = nil
         shutdownRelease?.completion.finish()
         inputEchoes = InputEchoTracker()
         captureSuspended = false
@@ -436,6 +432,7 @@ public enum ControllerMouseEvent {
         now: @escaping () -> ContinuousClock.Instant = { .now },
         savedHostID: String? = nil,
         resumeHostID: String? = nil,
+        renderIntervalSeconds: @escaping @MainActor () -> Double? = { nil },
         logVideoDiagnostics: (@MainActor (String) -> Void)? = nil
     ) {
         self.access = access
@@ -448,6 +445,7 @@ public enum ControllerMouseEvent {
         self.keyboardCapturePreferred = keyboardCapturePreferred
         self.saveKeyboardCapturePreference = saveKeyboardCapturePreference
         self.now = now
+        self.renderIntervalSeconds = renderIntervalSeconds
         let videoLogger = Logger(subsystem: "com.dkeepersun.macdesktop.controller", category: "video")
         self.logVideoDiagnostics = logVideoDiagnostics ?? { message in
             videoLogger.notice("\(message, privacy: .public)")
@@ -578,6 +576,7 @@ public enum ControllerMouseEvent {
                         startKeyboardTap()
                     case .closed:
                         inputLogger.notice("WebRTC reported input channel closed")
+                        hostVideoSample = nil
                         clearInput()
                     case .hostVideoDiagnostics(let sample) where inputChannelState == .open:
                         hostVideoSample = (sample, now())
@@ -726,7 +725,7 @@ public enum ControllerMouseEvent {
         statisticsTask = nil
         previousVideoStatistics = nil
         sessionStatistics = nil
-        renderIntervalSeconds = nil
+        hostVideoSample = nil
         currentCursor = nil
         cursorImages = CursorImages()
         if inputChannelState != .closed { inputLogger.notice("Closing input channel during session teardown") }

@@ -237,7 +237,8 @@ private final class ControllerAppDelegate: NSObject, NSApplicationDelegate {
             name: identity.name, installationID: identity.id, makePeer: WebRTCSessionFactory(video: video).makePeer,
             keyboardCapturePreferred: defaults.bool(forKey: preferenceKey),
             saveKeyboardCapturePreference: { defaults.set($0, forKey: preferenceKey) },
-            savedHostID: savedHostID, resumeHostID: requestedHostID
+            savedHostID: savedHostID, resumeHostID: requestedHostID,
+            renderIntervalSeconds: { video.renderIntervalSeconds }
         )
         self.controller = controller
         super.init()
@@ -451,9 +452,7 @@ private final class MouseSurface: NSView {
         NotificationCenter.default.removeObserver(self)
     }
 
-    @objc private func displayFrame(_ link: CADisplayLink) {
-        controller.displayFrame(renderIntervalSeconds: link.targetTimestamp - link.timestamp)
-    }
+    @objc private func displayFrame(_: CADisplayLink) { controller.displayFrame() }
     @objc private func updateFocus(_: Notification? = nil) {
         input.updateFocus(focus)
     }

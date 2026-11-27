@@ -39,10 +39,19 @@ struct HostVideoSampling {
         let outbound = report.outboundVideo
         let prior = lastVideo?.report
         let network = report.selectedCandidatePair?.localNetworkInterface
+        func rate(_ metric: KeyPath<PeerStatistics.OutboundVideo, Double?>) -> Double? {
+            guard let outbound, let total = outbound[keyPath: metric] else { return nil }
+            guard let prior else {
+                // A new peer starts with zero RTP counters.
+                return Self.perSecond(total, over: start.seconds(until: time))
+            }
+            guard outbound.id == prior.id, let baseline = prior[keyPath: metric] else { return nil }
+            return Self.perSecond(total - baseline, over: outbound.timestampSeconds - prior.timestampSeconds)
+        }
         let sample = Self.snapshot(
             reading, since: previous, video: outbound,
-            sendFramesPerSecond: outbound?.framesPerSecond ?? Self.rate(\.framesSent, for: outbound, since: prior),
-            bitrate: Self.rate(\.bytesSent, for: outbound, since: prior).map { $0 * 8 },
+            sendFramesPerSecond: outbound?.framesPerSecond ?? rate(\.framesSent),
+            bitrate: rate(\.bytesSent).map { $0 * 8 },
             network: network
         )
         previous = reading
@@ -78,15 +87,6 @@ struct HostVideoSampling {
             outbound: video, sendFramesPerSecond: sendFramesPerSecond, bitrateBitsPerSecond: bitrate,
             networkInterface: network
         )
-    }
-
-    private static func rate(
-        _ metric: KeyPath<PeerStatistics.OutboundVideo, Double?>,
-        for current: PeerStatistics.OutboundVideo?, since previous: PeerStatistics.OutboundVideo?
-    ) -> Double? {
-        guard let current, let previous, current.id == previous.id,
-              let first = previous[keyPath: metric], let last = current[keyPath: metric] else { return nil }
-        return perSecond(last - first, over: current.timestampSeconds - previous.timestampSeconds)
     }
 
     private static func perSecond(_ total: Double?, over seconds: Double) -> Double? {

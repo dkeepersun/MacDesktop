@@ -66,7 +66,7 @@ public protocol SharedDisplayVideoSink: AnyObject, Sendable {
     func makeOffer() async throws -> String
     func sendCursor(_ shape: CursorShape) async -> Bool
     func sendVideoDiagnostics(_ sample: HostVideoDiagnostics)
-    func close(readingFinalStatistics receive: @escaping @MainActor (PeerStatistics?) -> Void) -> Task<Void, Never>?
+    func closeWithFinalStatistics() -> Task<PeerStatistics?, Never>
 }
 
 @MainActor public protocol ControllerSessionPeer: SessionPeer {
@@ -148,9 +148,7 @@ public typealias SendSignalingMessage = @MainActor (SignalingMessage) async thro
     }
 
     @discardableResult
-    package func close(
-        finalHostStatistics receive: (@MainActor (PeerStatistics?) -> Void)? = nil
-    ) -> Task<Void, Never>? {
+    package func close(readFinalHostStatistics: Bool = false) -> Task<PeerStatistics?, Never>? {
         guard !closed else { return nil }
         closed = true
         negotiation?.cancel()
@@ -159,8 +157,8 @@ public typealias SendSignalingMessage = @MainActor (SignalingMessage) async thro
         peer.onPathChange = nil
         candidateSender?.cancel()
         candidateSender = nil
-        if let receive, let host = peer as? any HostSessionPeer {
-            return host.close(readingFinalStatistics: receive)
+        if readFinalHostStatistics, let host = peer as? any HostSessionPeer {
+            return host.closeWithFinalStatistics()
         }
         peer.close()
         return nil

@@ -37,7 +37,10 @@ public struct ControllerSessionStatistics: Sendable {
         freezeCount = video?.freezeCount
         totalFreezesDuration = video?.totalFreezesDuration
         decoderImplementation = video?.decoderImplementation
-        renderIntervalMilliseconds = renderIntervalSeconds.map { $0 * 1_000 }
+        renderIntervalMilliseconds = renderIntervalSeconds.flatMap {
+            let milliseconds = $0 * 1_000
+            return milliseconds.isFinite && milliseconds > 0 ? milliseconds : nil
+        }
 
         if let encode = hostVideo?.encodeMilliseconds, let rtt = roundTripTimeMilliseconds,
            let jitter = jitterBufferMilliseconds, let decode = decodeMilliseconds, let render = renderIntervalMilliseconds {

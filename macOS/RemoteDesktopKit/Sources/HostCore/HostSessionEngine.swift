@@ -1,7 +1,25 @@
 import CoreGraphics
+import CoreVideo
 import Observation
 import OSLog
 import RemoteCore
+import Synchronization
+
+private final class SessionVideoSink: SharedDisplayVideoSink {
+    private let destination: Mutex<(any SharedDisplayVideoSink)?>
+
+    init(_ destination: any SharedDisplayVideoSink) {
+        self.destination = Mutex(destination)
+    }
+
+    func capture(_ buffer: CVPixelBuffer, timestampNanoseconds: Int64) {
+        destination.withLock { $0?.capture(buffer, timestampNanoseconds: timestampNanoseconds) }
+    }
+
+    func stop() {
+        destination.withLock { $0 = nil }
+    }
+}
 
 public enum DisplayCaptureError: Error {
     case screenRecordingDenied
@@ -75,6 +93,7 @@ public enum DisplayCaptureError: Error {
     private let injectKey: @MainActor (PostedKeyEvent) -> Bool
     private let injectScroll: @MainActor (PostedScrollEvent) -> Bool
     private var capture: (any DisplayCapture)?
+    @ObservationIgnored private var captureSink: SessionVideoSink?
     private var session: SignalingSession?
     @ObservationIgnored private var videoSampling: HostVideoSampling?
     @ObservationIgnored private var videoSamplingTask: Task<Void, Never>?
@@ -254,7 +273,8 @@ public enum DisplayCaptureError: Error {
             case .failed: await self.finish(.networkInterrupted, notify: true)?.value
             }
         }
-        let sink = try peer.addSharedDisplayTrack(configuration: videoConfiguration)
+        let sink = SessionVideoSink(try peer.addSharedDisplayTrack(configuration: videoConfiguration))
+        captureSink = sink
         try peer.createDataChannel(label: inputChannelLabel)
         let previousInput = inputTask
         let previousStop = captureCleanup[ObjectIdentifier(capture)]
@@ -485,6 +505,8 @@ public enum DisplayCaptureError: Error {
 
     private func stopSession() -> Task<Void, Never>? {
         guard let current = session else { return nil }
+        captureSink?.stop()
+        captureSink = nil
         cursorSource?.stop()
         if inputOpen { logger.notice("Closing input channel during session teardown") }
         stopReceivingInput(on: current)
@@ -505,13 +527,16 @@ public enum DisplayCaptureError: Error {
         if let capture, let sampling {
             let counts = capture.frameCounts
             let endedAt = ContinuousClock.now
-            finalStatistics = current.close { [logVideoDiagnostics] report in
+            let finalReport = current.close(readFinalHostStatistics: true)
+            finalStatistics = Task { [logVideoDiagnostics] in
+                let report = await finalReport?.value
                 let summary = sampling.summary(finalReport: report, counts: counts, at: endedAt)
                 let title = report?.outboundVideo == nil ? "主机画面会话汇总（RTP 为最近可用采样）" : "主机画面会话汇总"
                 logVideoDiagnostics(([title] + summary.diagnosticLines).joined(separator: " | "))
             }
         } else {
-            finalStatistics = current.close()
+            current.close()
+            finalStatistics = nil
         }
 
         guard let capture else { return finalStatistics }

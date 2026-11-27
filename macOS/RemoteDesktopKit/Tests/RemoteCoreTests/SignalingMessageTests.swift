@@ -93,15 +93,21 @@ func rejectsMalformedInput(json: String) {
     }
 }
 
-@Test func hostVideoDiagnosticsFixtureRoundTripsThroughTheInputChannel() throws {
-    let data = try Data(contentsOf: protocolFixtureRoot.appending(path: "input/hostVideoDiagnostics.json"))
+@Test(arguments: [
+    ("hostVideoDiagnostics", 6.0 as Double?, VideoNetworkInterface.wifi),
+    ("hostVideoDiagnostics-no-encoded-frames", nil, .ethernet),
+])
+func hostVideoDiagnosticsFixtureRoundTripsThroughTheInputChannel(
+    name: String, encodeMilliseconds: Double?, networkInterface: VideoNetworkInterface
+) throws {
+    let data = try Data(contentsOf: protocolFixtureRoot.appending(path: "input/\(name).json"))
     var receiver = InputChannelReceiver()
     guard case .hostVideoDiagnostics(let sample)? = receiver.receive(data) else {
         Issue.record("Expected host video diagnostics on the existing input channel")
         return
     }
-    #expect(sample.encodeMilliseconds == 6)
-    #expect(sample.networkInterface == .wifi)
+    #expect(sample.encodeMilliseconds == encodeMilliseconds)
+    #expect(sample.networkInterface == networkInterface)
     #expect(try canonicalJSON(JSONEncoder().encode(sample)) == canonicalJSON(data))
 }
 
@@ -109,7 +115,11 @@ func rejectsMalformedInput(json: String) {
     #"{"type":"hostVideoDiagnostics","encodeMilliseconds":1}"#,
     #"{"type":"hostVideoDiagnostics","idleFrames":0,"encodeMilliseconds":-1}"#,
     #"{"type":"hostVideoDiagnostics","idleFrames":0,"qualityLimitationDurationsSeconds":{"cpu":-1}}"#,
+    #"{"type":"hostVideoDiagnostics","idleFrames":0,"qualityLimitationDurationsSeconds":{"cpu":null}}"#,
+    #"{"type":"hostVideoDiagnostics","idleFrames":0,"qualityLimitationReason":""}"#,
+    #"{"type":"hostVideoDiagnostics","idleFrames":0,"qualityLimitationDurationsSeconds":{"cp\u202eu":1}}"#,
     #"{"type":"hostVideoDiagnostics","idleFrames":0,"encoderImplementation":"unsafe\nline"}"#,
+    #"{"type":"hostVideoDiagnostics","idleFrames":0,"networkInterface":"cellular"}"#,
 ])
 func inputChannelRejectsMalformedHostVideoDiagnostics(_ json: String) {
     var receiver = InputChannelReceiver()
