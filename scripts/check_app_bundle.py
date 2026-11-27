@@ -1,0 +1,43 @@
+"""Check the resources macOS reads from a built app bundle."""
+
+import plistlib
+import subprocess
+import sys
+from pathlib import Path
+
+
+def check_app_bundle(app: Path) -> None:
+    name = {"Host": "主机", "Controller": "控制端"}[app.stem]
+    contents = app / "Contents"
+    with (contents / "Info.plist").open("rb") as file:
+        info = plistlib.load(file)
+    if info.get("CFBundleDevelopmentRegion") != "zh-Hans":
+        raise ValueError("CFBundleDevelopmentRegion must be zh-Hans")
+    localizations = info.get("CFBundleLocalizations")
+    if not isinstance(localizations, list) or "zh-Hans" not in localizations:
+        raise ValueError("CFBundleLocalizations must declare zh-Hans")
+    if info.get("CFBundleDisplayName") != name:
+        raise ValueError(f"CFBundleDisplayName in Info.plist must be {name}")
+
+    strings_path = contents / "Resources/zh-Hans.lproj/InfoPlist.strings"
+    strings = plistlib.loads(subprocess.check_output([
+        "plutil", "-convert", "xml1", "-o", "-", str(strings_path),
+    ]))
+    for key in ("CFBundleName", "CFBundleDisplayName"):
+        if strings.get(key) != name:
+            raise ValueError(f"{key} in {strings_path.name} must be {name}")
+
+    if info.get("CFBundleIconFile") not in ("AppIcon", "AppIcon.icns"):
+        raise ValueError("CFBundleIconFile must name AppIcon")
+    icon = contents / "Resources/AppIcon.icns"
+    with icon.open("rb") as file:
+        if file.read(4) != b"icns":
+            raise ValueError(f"{icon.name} is not an ICNS image")
+
+
+if __name__ == "__main__":
+    app = Path(sys.argv[1])
+    try:
+        check_app_bundle(app)
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        sys.exit(f"{app}: {error}")

@@ -150,7 +150,7 @@ struct ControllerApp: App {
                         .buttonStyle(.borderedProminent)
                         .disabled(!controller.keyboardCaptureAvailable)
                         .help("切换键盘转发")
-                        .accessibilityHint("也可使用 Control + Option + Command + Esc 切换键盘转发")
+                        .accessibilityHint("也可同时按下控制键、选项键、命令键和退出键切换键盘转发")
                     }
                 } else if controller.keyboardCaptureAvailable {
                     Text(forwardingLabel).foregroundStyle(.secondary)
@@ -180,7 +180,7 @@ struct ControllerApp: App {
                 Toggle(isOn: $showsStatistics) { Label("统计", systemImage: "chart.bar") }
                     .toggleStyle(.button)
                     .disabled(!controller.state.active)
-                    .help("输入回显 RTT 统计最近 \(InputEchoRTT.windowSeconds) 秒内收到的回显，显示平均值和最大值")
+                    .help("统计最近 \(InputEchoRTT.windowSeconds) 秒内收到的输入回显，显示往返延迟的平均值和最大值")
                 Button("断开会话") { Task { await controller.disconnect() } }
                     .disabled(!controller.state.active)
             }

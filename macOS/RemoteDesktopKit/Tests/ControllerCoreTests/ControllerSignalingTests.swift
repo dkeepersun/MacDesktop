@@ -541,6 +541,9 @@ private func echo(for input: InputMessage) -> InputMessage {
     #expect(second.packetLoss == 0.05)
     #expect(second.roundTripTimeMilliseconds == 125)
     #expect(second.path == .relay)
+    #expect(second.connectionFields(inputEchoRTT: nil).contains {
+        $0.label == "码率" && $0.value == "\(2.formatted()) 兆比特/秒"
+    })
 }
 
 @Test(.timeLimit(.minutes(1))) @MainActor func controllerLogsAndCopiesVideoLatencyWithoutOpeningStatistics() async throws {
@@ -564,6 +567,10 @@ private func echo(for input: InputMessage) -> InputMessage {
         fixture.controller.displayFrame()
     }
     #expect(fixture.peer.inputSent.count == 3)
+    let lastMove = try #require(fixture.peer.inputSent.last)
+    now += .milliseconds(12)
+    fixture.peer.onInput?(.message(InputMessage(lastMove.eventID, .echo)))
+    #expect(fixture.controller.inputEchoRTT?.average == .milliseconds(12))
     fixture.peer.onInput?(.hostVideoDiagnostics(.init(
         captureFramesPerSecond: 57.5, idleFrames: 20,
         outbound: .init(id: "send", timestampSeconds: 5, framesEncoded: 50, totalEncodeTime: 0.3),
@@ -599,13 +606,24 @@ private func echo(for input: InputMessage) -> InputMessage {
     #expect(statistics.jitterBufferMilliseconds == 8)
     #expect(statistics.decodeMilliseconds == 4)
     #expect(statistics.processingMilliseconds == 20)
-    #expect(statistics.videoLatencyFields.contains { $0.label == "编码器" && $0.value == "硬件" })
     #expect(abs((statistics.estimatedLatencyMilliseconds ?? 0) - 63.333333) < 0.000001)
+    let overlay = statistics.connectionFields(inputEchoRTT: fixture.controller.inputEchoRTT) + statistics.videoLatencyFields
+    for (label, value) in [
+        ("帧率", "\(60.formatted()) 帧/秒"),
+        ("网络往返延迟", "\(24.formatted()) 毫秒"),
+        ("输入回显平均", "\(12.formatted()) 毫秒"),
+        ("估算单程延迟", "\(63.33.formatted()) 毫秒"),
+        ("卡顿总时长", "\(0.75.formatted()) 秒"),
+        ("编码器", "硬件"),
+    ] {
+        #expect(overlay.contains { $0.label == label && $0.value == value }, "\(label)：\(value)")
+    }
     let estimate = "估算单程延迟：\(63.33.formatted()) ms"
     #expect(message.contains(estimate))
     let text = statistics.diagnosticsText(inputEchoRTT: fixture.controller.inputEchoRTT)
     for line in [
         estimate, "渲染一帧估算：\(33.33.formatted()) ms",
+        "WebRTC RTT：\(24.formatted()) ms",
         "主机网络接口：Wi-Fi", "控制端网络接口：有线", "连接路径：直连",
         "采集帧率：\(57.5.formatted()) fps", "静止跳过帧：20", "平均编码耗时：6 ms",
         "累计丢帧：7", "卡顿次数：2", "卡顿总时长：\(0.75.formatted()) s", "解码器：VideoToolbox", "编码器：硬件",

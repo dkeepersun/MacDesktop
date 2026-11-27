@@ -68,7 +68,8 @@ test_swift() (
 
 build_app() (
     set -o pipefail
-    configuration=Debug
+    configuration="$2"
+    signing_allowed="$3"
     derived_data="$repo_root/.build/DerivedData"
     args=(-project RemoteDesktop.xcodeproj
           -scheme "$1"
@@ -88,7 +89,7 @@ build_app() (
     mkdir -p "$xcode_home" &&
         cd "$repo_root/macOS" &&
         CFFIXED_USER_HOME="$xcode_home" SWIFTPM_MODULECACHE_OVERRIDE="$repo_root/.cache/xcode-swiftpm-module-cache" \
-        xcodebuild "${args[@]}" "CODE_SIGNING_ALLOWED=$2" build || exit $?
+        xcodebuild "${args[@]}" "CODE_SIGNING_ALLOWED=$signing_allowed" build || exit $?
 
     app="$derived_data/Build/Products/$configuration/$1.app"
     framework="$app/Contents/Frameworks/WebRTC.framework"
@@ -109,6 +110,8 @@ build_app() (
         printf 'Missing LC_RPATH %s in %s\n' "$framework_rpath" "$executable" >&2
         exit 1
     fi
+
+    python3 "$repo_root/scripts/check_app_bundle.py" "$app"
 )
 
 run_step "Land watcher tests" python3 "$repo_root/scripts/test_land_watch.py"
@@ -116,15 +119,18 @@ run_step "Deployment checks" test_deploy
 run_step "Packaging checks" test_package
 run_step "Go tests" test_go
 run_step "Swift Package tests" test_swift
-run_step "Host build" build_app Host NO
-run_step "Controller build" build_app Controller NO
+run_step "App icon sources" python3 "$repo_root/scripts/generate_app_icons.py" --check
+run_step "Host build (Debug)" build_app Host Debug NO
+run_step "Controller build (Debug)" build_app Controller Debug NO
+run_step "Host build (Release)" build_app Host Release NO
+run_step "Controller build (Release)" build_app Controller Release NO
 
 if [[ "${1:-}" == --signed ]]; then
     if (( exit_status == 0 )); then
         verify_remaining_steps=yes
     fi
-    run_step "Host signed build" build_app Host YES
-    run_step "Controller signed build" build_app Controller YES
+    run_step "Host signed build" build_app Host Debug YES
+    run_step "Controller signed build" build_app Controller Debug YES
 fi
 
 printf '%s | total=%ss\n' "$summary" "$((SECONDS - started_at))"

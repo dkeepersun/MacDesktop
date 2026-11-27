@@ -2,6 +2,12 @@ import Foundation
 import RemoteCore
 
 public struct ControllerSessionStatistics: Sendable {
+    private enum Output {
+        case overlay, diagnostics
+
+        var millisecondsUnit: String { self == .overlay ? "毫秒" : "ms" }
+    }
+
     public let framesPerSecond: Double?
     public let bitrateBitsPerSecond: Double?
     public let packetLoss: Double?
@@ -78,38 +84,47 @@ public struct ControllerSessionStatistics: Sendable {
     }
 
     public func connectionFields(inputEchoRTT: InputEchoRTT?) -> [(label: String, value: String)] {
+        connectionFields(inputEchoRTT: inputEchoRTT, for: .overlay)
+    }
+
+    private func connectionFields(
+        inputEchoRTT: InputEchoRTT?, for output: Output
+    ) -> [(label: String, value: String)] {
         let pathLabel: String = switch path {
         case .direct: "直连"
         case .relay: "中继"
         case nil: "—"
         }
+        let localized = output == .overlay
+        let milliseconds = output.millisecondsUnit
         return [
-            ("帧率", diagnosticValue(framesPerSecond, unit: "fps")),
-            ("码率", diagnosticValue(bitrateBitsPerSecond.map { $0 / 1_000_000 }, unit: "Mb/s")),
+            ("帧率", diagnosticValue(framesPerSecond, unit: localized ? "帧/秒" : "fps")),
+            ("码率", diagnosticValue(bitrateBitsPerSecond.map { $0 / 1_000_000 }, unit: localized ? "兆比特/秒" : "Mb/s")),
             ("丢包", packetLoss?.formatted(.percent.precision(.fractionLength(1))) ?? "—"),
-            ("WebRTC RTT", diagnosticValue(roundTripTimeMilliseconds, unit: "ms")),
+            (localized ? "网络往返延迟" : "WebRTC RTT", diagnosticValue(roundTripTimeMilliseconds, unit: milliseconds)),
             ("连接路径", pathLabel),
-            ("输入回显平均", Self.format(inputEchoRTT?.average)),
-            ("输入回显最大", Self.format(inputEchoRTT?.maximum)),
+            ("输入回显平均", Self.format(inputEchoRTT?.average, unit: milliseconds)),
+            ("输入回显最大", Self.format(inputEchoRTT?.maximum, unit: milliseconds)),
         ]
     }
 
     public var videoLatencyFields: [(label: String, value: String)] {
-        latencyFields + [("编码器", (hostVideo?.encoderAcceleration ?? .unknown).label)]
+        latencyFields(for: .overlay) + [("编码器", (hostVideo?.encoderAcceleration ?? .unknown).label)]
     }
 
-    private var latencyFields: [(label: String, value: String)] {
-        [
-            ("估算单程延迟", diagnosticValue(estimatedLatencyMilliseconds, unit: "ms")),
-            ("主机编码", diagnosticValue(hostVideo?.encodeMilliseconds, unit: "ms")),
-            ("网络单程估算", diagnosticValue(roundTripTimeMilliseconds.map { $0 / 2 }, unit: "ms")),
-            ("抖动缓冲", diagnosticValue(jitterBufferMilliseconds, unit: "ms")),
-            ("解码", diagnosticValue(decodeMilliseconds, unit: "ms")),
-            ("处理", diagnosticValue(processingMilliseconds, unit: "ms")),
-            ("渲染一帧估算", diagnosticValue(renderIntervalMilliseconds, unit: "ms")),
+    private func latencyFields(for output: Output) -> [(label: String, value: String)] {
+        let milliseconds = output.millisecondsUnit
+        return [
+            ("估算单程延迟", diagnosticValue(estimatedLatencyMilliseconds, unit: milliseconds)),
+            ("主机编码", diagnosticValue(hostVideo?.encodeMilliseconds, unit: milliseconds)),
+            ("网络单程估算", diagnosticValue(roundTripTimeMilliseconds.map { $0 / 2 }, unit: milliseconds)),
+            ("抖动缓冲", diagnosticValue(jitterBufferMilliseconds, unit: milliseconds)),
+            ("解码", diagnosticValue(decodeMilliseconds, unit: milliseconds)),
+            ("处理", diagnosticValue(processingMilliseconds, unit: milliseconds)),
+            ("渲染一帧估算", diagnosticValue(renderIntervalMilliseconds, unit: milliseconds)),
             ("累计丢帧", diagnosticValue(framesDropped)),
             ("卡顿次数", diagnosticValue(freezeCount)),
-            ("卡顿总时长", diagnosticValue(totalFreezesDuration, unit: "s")),
+            ("卡顿总时长", diagnosticValue(totalFreezesDuration, unit: output == .overlay ? "秒" : "s")),
             ("解码器", decoderImplementation ?? "—"),
         ]
     }
@@ -120,18 +135,18 @@ public struct ControllerSessionStatistics: Sendable {
 
     func diagnosticLines(inputEchoRTT: InputEchoRTT?) -> [String] {
         ["控制端会话诊断"]
-            + connectionFields(inputEchoRTT: inputEchoRTT).map { "\($0.label)：\($0.value)" }
+            + connectionFields(inputEchoRTT: inputEchoRTT, for: .diagnostics).map { "\($0.label)：\($0.value)" }
             + ["控制端网络接口：\(localNetworkInterface?.label ?? "—")", "画面延迟"]
-            + latencyFields.map { "\($0.label)：\($0.value)" }
+            + latencyFields(for: .diagnostics).map { "\($0.label)：\($0.value)" }
             + ["主机画面"]
             + (hostVideo?.diagnosticLines ?? [
                 "主机网络接口：—", "主机画面采样：—", "编码器：\(VideoEncoderAcceleration.unknown.label)",
             ])
     }
 
-    private static func format(_ duration: Duration?) -> String {
+    private static func format(_ duration: Duration?, unit: String) -> String {
         guard let duration else { return "—" }
         let (seconds, attoseconds) = duration.components
-        return diagnosticValue(Double(seconds) * 1_000 + Double(attoseconds) / 1e15, unit: "ms")
+        return diagnosticValue(Double(seconds) * 1_000 + Double(attoseconds) / 1e15, unit: unit)
     }
 }
