@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import Network
 import SystemConfiguration
 
 package struct LocalICECandidates: Sendable {
@@ -104,13 +105,7 @@ extension VideoNetworkInterface {
         var names = Set<String>()
         for entry in sequence(first: interfaces, next: { $0.pointee.ifa_next }) {
             let interface = entry.pointee
-            guard let ip = interface.ifa_addr, ip.pointee.sa_family == AF_INET || ip.pointee.sa_family == AF_INET6
-            else { continue }
-            var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
-            guard getnameinfo(ip, socklen_t(ip.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0
-            else { continue }
-            let numeric = String(decoding: host.prefix { $0 != 0 }.map(UInt8.init(bitPattern:)), as: UTF8.self)
-            if numeric.split(separator: "%").first == address {
+            if let ip = interface.ifa_addr, let numeric = numericIP(ip), numeric.split(separator: "%").first == address {
                 names.insert(String(cString: interface.ifa_name))
             }
         }
@@ -124,4 +119,70 @@ extension VideoNetworkInterface {
         if type == kSCNetworkInterfaceTypeEthernet as String { return .ethernet }
         return nil
     }
+}
+
+package struct LocalInterfaceSubnet {
+    private let address: [UInt8]
+    private let mask: [UInt8]
+
+    package init?(address: String, mask: [UInt8]) {
+        guard let bytes = Self.unicastAddress(address), bytes.count == mask.count, mask.contains(where: { $0 != 0 })
+        else { return nil }
+        self.address = bytes
+        self.mask = mask
+    }
+
+    static func contains(local: String, remote: String, subnets: [Self]) -> Bool {
+        guard let local = unicastAddress(local), let remote = unicastAddress(remote),
+              local.count == remote.count, local != remote else { return false }
+        // A scoped address can occur on multiple interfaces. ICE stats omit the scope.
+        let matches = subnets.filter { $0.address == local }
+        guard matches.count == 1, let subnet = matches.first else { return false }
+        return subnet.mask.indices.allSatisfy { (local[$0] & subnet.mask[$0]) == (remote[$0] & subnet.mask[$0]) }
+    }
+
+    package static func active() -> [Self] {
+        var interfaces: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&interfaces) == 0, let interfaces else { return [] }
+        defer { freeifaddrs(interfaces) }
+        return sequence(first: interfaces, next: { $0.pointee.ifa_next }).compactMap { entry in
+            let interface = entry.pointee
+            guard interface.ifa_flags & UInt32(IFF_UP) != 0,
+                  interface.ifa_flags & UInt32(IFF_LOOPBACK | IFF_POINTOPOINT) == 0,
+                  let address = interface.ifa_addr, let mask = interface.ifa_netmask,
+                  let numeric = numericIP(address)?.split(separator: "%").first else { return nil }
+            let offset: Int?
+            let byteCount: Int
+            switch Int32(address.pointee.sa_family) {
+            case AF_INET: (offset, byteCount) = (MemoryLayout<sockaddr_in>.offset(of: \.sin_addr), 4)
+            case AF_INET6: (offset, byteCount) = (MemoryLayout<sockaddr_in6>.offset(of: \.sin6_addr), 16)
+            default: return nil
+            }
+            guard let offset else { return nil }
+            // Darwin can omit trailing zero bytes from the sockaddr netmask.
+            let bytes = UnsafeRawBufferPointer(start: mask, count: Int(mask.pointee.sa_len))
+            var netmask = Array(bytes.dropFirst(offset).prefix(byteCount))
+            netmask.append(contentsOf: repeatElement(0, count: byteCount - netmask.count))
+            return Self(address: String(numeric), mask: netmask)
+        }
+    }
+
+    private static func unicastAddress(_ address: String) -> [UInt8]? {
+        if let ipv4 = IPv4Address(address), ipv4 != .any, ipv4 != .broadcast, !ipv4.isLoopback, !ipv4.isMulticast {
+            return Array(ipv4.rawValue)
+        }
+        if let ipv6 = IPv6Address(address), ipv6.interface == nil, !ipv6.isAny,
+           !ipv6.isLoopback, !ipv6.isMulticast, ipv6.asIPv4 == nil {
+            return Array(ipv6.rawValue)
+        }
+        return nil
+    }
+}
+
+private func numericIP(_ address: UnsafePointer<sockaddr>) -> String? {
+    guard address.pointee.sa_family == AF_INET || address.pointee.sa_family == AF_INET6 else { return nil }
+    var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+    guard getnameinfo(address, socklen_t(address.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0
+    else { return nil }
+    return String(decoding: host.prefix { $0 != 0 }.map(UInt8.init(bitPattern:)), as: UTF8.self)
 }

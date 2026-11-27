@@ -4,7 +4,7 @@ import RemoteCore
 import Testing
 @preconcurrency import WebRTC
 
-@Test @MainActor func senderPrefersFramerateAndOnlyUsesABitrateFloorForHostPairs() throws {
+@Test @MainActor func senderPrefersFramerateAndOnlyUsesABitrateFloorForConfirmedLAN() throws {
     WebRTCSessionFactory.initializeWebRTC()
     let factory = RTCPeerConnectionFactory()
     let configuration = RTCConfiguration()
@@ -26,9 +26,51 @@ import Testing
     #expect(sender.parameters.encodings.first?.maxFramerate?.intValue == 60)
 
     video.update(pair: .init(localType: .host, remoteType: .host, roundTripTimeSeconds: 0.01,
-                             availableOutgoingBitrate: 3_200_000, id: "lan"), now: start)
-    #expect(sender.parameters.encodings.first?.minBitrateBps?.intValue == 4_000_000)
-    #expect(sender.parameters.encodings.first?.scaleResolutionDownBy?.doubleValue == 1)
+                             availableOutgoingBitrate: 3_200_000, id: "unconfirmed"), now: start)
+    #expect(sender.parameters.encodings.first?.minBitrateBps == nil)
+    #expect(sender.parameters.encodings.first?.scaleResolutionDownBy?.doubleValue == 2)
+
+    let ipv4 = try #require(LocalInterfaceSubnet(address: "192.168.4.10", mask: [255, 255, 254, 0]))
+    let ipv6Mask = [UInt8](repeating: 255, count: 8) + [UInt8](repeating: 0, count: 8)
+    let ipv6 = try #require(LocalInterfaceSubnet(address: "2001:db8:1:2::10", mask: ipv6Mask))
+    let otherInterface = try #require(LocalInterfaceSubnet(address: "2001:db8:1:3::10", mask: ipv6Mask))
+    for (local, remote, expectedLAN) in [
+        ("192.168.4.10", "192.168.5.20", true),
+        ("192.168.4.10", "192.168.6.20", false),
+        ("2001:0db8:1:2::10", "2001:db8:1:2::20", true),
+        ("2001:db8:1:2::10", "2001:db8:1:3::20", false),
+        ("2001:db8:1:2::10", "unavailable.local", false),
+        ("2001:db8:1:2::99", "2001:db8:1:2::20", false),
+    ] {
+        let pair = PeerStatistics.CandidatePair(
+            local: ["candidateType": "host" as NSString, "address": local as NSString],
+            remote: ["candidateType": "host" as NSString, "address": remote as NSString],
+            roundTripTimeSeconds: 0.01, availableOutgoingBitrate: 3_200_000,
+            id: "\(local)-\(remote)", selectionChangeCount: 1, localSubnets: { [ipv4, ipv6, otherInterface] }
+        )
+        #expect(pair.path == .direct)
+        video.update(pair: pair, now: start)
+        let expectedFloor: Int? = expectedLAN ? 4_000_000 : nil
+        let expectedScale: Double = expectedLAN ? 1 : 2
+        #expect(sender.parameters.encodings.first?.minBitrateBps?.intValue == expectedFloor)
+        #expect(sender.parameters.encodings.first?.scaleResolutionDownBy?.doubleValue == expectedScale)
+    }
+    for (remoteType, vpn, subnets) in [
+        ("host", true, [ipv6]),
+        ("relay", false, [ipv6]),
+        ("host", false, [ipv6, ipv6]),
+    ] {
+        let pair = PeerStatistics.CandidatePair(
+            local: ["candidateType": "host" as NSString, "address": "2001:db8:1:2::10" as NSString,
+                    "vpn": NSNumber(value: vpn)],
+            remote: ["candidateType": remoteType as NSString, "address": "2001:db8:1:2::20" as NSString],
+            roundTripTimeSeconds: 0.01, availableOutgoingBitrate: 3_200_000,
+            id: "unconfirmed-subnet", selectionChangeCount: 1, localSubnets: { subnets }
+        )
+        video.update(pair: pair, now: start)
+        #expect(sender.parameters.encodings.first?.minBitrateBps == nil)
+        #expect(sender.parameters.encodings.first?.scaleResolutionDownBy?.doubleValue == 2)
+    }
 
     let restricted = PeerStatistics.CandidatePair(localType: .host, remoteType: .relay, roundTripTimeSeconds: 0.15,
                                                   availableOutgoingBitrate: 3_200_000, id: "relay", selectionChangeCount: 1)
@@ -36,9 +78,12 @@ import Testing
     #expect(sender.parameters.encodings.first?.minBitrateBps == nil)
     #expect(sender.parameters.encodings.first?.scaleResolutionDownBy?.doubleValue == 2)
 
-    let recovered = PeerStatistics.CandidatePair(localType: .host, remoteType: .serverReflexive,
-                                                 roundTripTimeSeconds: 0.07, availableOutgoingBitrate: 12_000_000,
-                                                 id: "direct", selectionChangeCount: 1)
+    let recovered = PeerStatistics.CandidatePair(
+        local: ["candidateType": "host" as NSString, "address": "2001:db8:1:2::10" as NSString],
+        remote: ["candidateType": "host" as NSString, "address": "2001:db8:1:3::20" as NSString],
+        roundTripTimeSeconds: 0.07, availableOutgoingBitrate: 12_000_000,
+        id: "direct", selectionChangeCount: 1, localSubnets: { [ipv6] }
+    )
     video.update(pair: recovered, now: start + .seconds(2))
     video.update(pair: restricted, now: start + .seconds(3))
     for second in 4...8 { video.update(pair: recovered, now: start + .seconds(second)) }

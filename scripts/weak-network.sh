@@ -56,12 +56,13 @@ require_inert_pf_ruleset() {
 }
 
 require_pf_can_enable() {
-    local info status states rulesets ruleset
+    local info label status states rulesets ruleset
     info=$(pf_read -s info) || die "Cannot read PF status."
-    read -r status <<< "$info"
+    read -r label status _ <<< "$info"
+    [[ "$label" == "Status:" ]] || die "Cannot determine whether PF is enabled."
     case "$status" in
-        "Status: Enabled"|"Status: Enabled for "*) die "PF is already enabled. Refusing to change it." ;;
-        "Status: Disabled"|"Status: Disabled for "*) ;;
+        Enabled) die "PF is already enabled. Refusing to change it." ;;
+        Disabled) ;;
         *) die "Cannot determine whether PF is enabled." ;;
     esac
 

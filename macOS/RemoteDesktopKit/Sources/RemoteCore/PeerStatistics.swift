@@ -150,6 +150,7 @@ public struct PeerStatistics: Sendable {
         public let roundTripTimeSeconds: Double?
         public let localNetworkInterface: VideoNetworkInterface?
         package let availableOutgoingBitrate: Double?
+        package let isSameLAN: Bool
         public var path: ICEConnectionPath? { ICEConnectionPath(local: localType, remote: remoteType) }
 
         public init(
@@ -163,7 +164,7 @@ public struct PeerStatistics: Sendable {
         package init(
             localType: ICECandidateType?, remoteType: ICECandidateType?, roundTripTimeSeconds: Double?,
             localNetworkInterface: VideoNetworkInterface? = nil, availableOutgoingBitrate: Double? = nil,
-            id: String?, selectionChangeCount: UInt32? = nil
+            id: String?, selectionChangeCount: UInt32? = nil, isSameLAN: Bool = false
         ) {
             self.localType = localType
             self.remoteType = remoteType
@@ -172,6 +173,7 @@ public struct PeerStatistics: Sendable {
             self.availableOutgoingBitrate = availableOutgoingBitrate
             self.id = id
             self.selectionChangeCount = selectionChangeCount
+            self.isSameLAN = isSameLAN
         }
     }
 

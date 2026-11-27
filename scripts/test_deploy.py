@@ -153,6 +153,7 @@ class WeakNetworkTest(unittest.TestCase):
         dormant_rules = "PF 当前停用且已载有其他规则，启用会影响整机网络，已取消"
         for profile, error in (
             ("enabled", "PF is already enabled"),
+            ("unknown-status", "Cannot determine whether PF is enabled"),
             ("root-filter", dormant_rules),
             ("nested-nat", dormant_rules),
             ("nested-dummynet", dormant_rules),
@@ -173,6 +174,20 @@ class WeakNetworkTest(unittest.TestCase):
                 self.assertTrue(all(call.startswith("pfctl ") and " -s " in call for call in calls), calls)
                 self.assertIn(error, result.stderr)
                 self.assertFalse((root / "state").exists())
+
+    def test_starts_with_pf_disabled_before_its_first_enable(self):
+        with tempfile.TemporaryDirectory(dir=REPO / ".cache") as temporary:
+            root = Path(temporary)
+            command, env = self.simulated_session(root, "relaunch", pf_profile="disabled-never-enabled")
+            result = subprocess.run(
+                [*command, "wan-fair", "192.0.2.1", "192.0.2.2"], env=env,
+                capture_output=True, text=True, timeout=8,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            calls = (root / "calls").read_text().splitlines()
+            self.assertEqual(calls.count("pfctl -e"), 1)
+            self.assertEqual(calls.count("pfctl -d"), 1)
+            self.assertFalse((root / "state").exists())
 
     def test_restores_only_its_rules_pipes_and_pf_state(self):
         for stop in ("interrupt", "restore", "load-error", "enable-interrupt", "killed", "late-restore"):
@@ -264,8 +279,10 @@ if name == "pfctl":
     profile = os.environ["TEST_PF_PROFILE"]
     if args == ["-s", "info"]:
         status = {
-            "enabled": "Status: Enabled for 0 days 01:00:00",
+            "enabled": "Status: Enabled for 0 days 01:00:00           Debug: Urgent",
             "disabled-clean": "Status: Disabled for 0 days 00:01:00",
+            "disabled-never-enabled": "Status: Disabled                              Debug: Urgent",
+            "unknown-status": "Status: DisabledUnknown                        Debug: Urgent",
         }
         print("Status: Enabled" if pf_enabled.exists() else status.get(profile, "Status: Disabled"))
     elif args == ["-s", "rules"]:

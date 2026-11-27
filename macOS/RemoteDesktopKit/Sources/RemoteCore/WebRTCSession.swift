@@ -344,7 +344,7 @@ enum WebRTCError: Error {
             }
             let local = candidate("localCandidateId")
             return PeerStatistics.CandidatePair(
-                localType: local?.candidateType, remoteType: candidate("remoteCandidateId")?.candidateType,
+                local: local?.values, remote: candidate("remoteCandidateId")?.values,
                 roundTripTimeSeconds: pair.number("currentRoundTripTime"),
                 localNetworkInterface: local.flatMap {
                     localCandidates.networkInterface(for: $0.values, matchingAddress: VideoNetworkInterface.matching)
@@ -579,9 +579,28 @@ private extension RTCStatistics {
         guard let number = (values[key] as? NSNumber)?.doubleValue, number.isFinite else { return nil }
         return number
     }
+}
 
-    var candidateType: ICECandidateType? {
-        (values["candidateType"] as? String).flatMap(ICECandidateType.init(rawValue:))
+extension PeerStatistics.CandidatePair {
+    package init(
+        local: [String: NSObject]?, remote: [String: NSObject]?, roundTripTimeSeconds: Double?,
+        localNetworkInterface: VideoNetworkInterface? = nil, availableOutgoingBitrate: Double? = nil,
+        id: String, selectionChangeCount: UInt32?, localSubnets: () -> [LocalInterfaceSubnet] = LocalInterfaceSubnet.active
+    ) {
+        let localType = (local?["candidateType"] as? String).flatMap(ICECandidateType.init(rawValue:))
+        let remoteType = (remote?["candidateType"] as? String).flatMap(ICECandidateType.init(rawValue:))
+        let isSameLAN: Bool
+        if localType == .host, remoteType == .host, local?["vpn"] as? Bool != true,
+           let localAddress = local?["address"] as? String, let remoteAddress = remote?["address"] as? String {
+            isSameLAN = LocalInterfaceSubnet.contains(local: localAddress, remote: remoteAddress, subnets: localSubnets())
+        } else {
+            isSameLAN = false
+        }
+        self.init(
+            localType: localType, remoteType: remoteType, roundTripTimeSeconds: roundTripTimeSeconds,
+            localNetworkInterface: localNetworkInterface, availableOutgoingBitrate: availableOutgoingBitrate,
+            id: id, selectionChangeCount: selectionChangeCount, isSameLAN: isSameLAN
+        )
     }
 }
 

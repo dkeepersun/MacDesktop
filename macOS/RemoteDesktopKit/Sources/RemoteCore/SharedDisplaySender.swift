@@ -31,7 +31,7 @@ import Foundation
     }
 
     package mutating func update(pair: PeerStatistics.CandidatePair?, now: ContinuousClock.Instant) {
-        let isLAN = pair?.localType == .host && pair?.remoteType == .host
+        let isLAN = pair?.isSameLAN == true
         if isLAN {
             resolution = .full
             recovery = nil
