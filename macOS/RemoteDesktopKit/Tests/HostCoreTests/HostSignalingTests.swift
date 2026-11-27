@@ -1612,12 +1612,17 @@ private enum ReleaseTrigger: CaseIterable {
     await host.close()
 }
 
-@Test(.timeLimit(.minutes(2)), arguments: [false, true])
+@Test(.timeLimit(.minutes(1)), arguments: [false, true])
 @MainActor func hostBoundsDeferredReleaseEchoes(closesBeforeRecovery: Bool) async throws {
     let peer = OfferPeer()
     let nextPeer = OfferPeer()
     var peers = [peer, nextPeer]
     let keyboard = RecordingKeyboardInjector()
+    var resumeBackgroundRetry: AsyncStream<Void>.Continuation?
+    defer {
+        keyboard.permitted = true
+        resumeBackgroundRetry?.finish()
+    }
     var echoedIDs: [UInt64] = []
     var rejectedIDs: [UInt64] = []
     peer.acceptsEcho = {
@@ -1625,8 +1630,23 @@ private enum ReleaseTrigger: CaseIterable {
         if $0.action == .notExecuted { rejectedIDs.append($0.eventID) }
         return true
     }
-    let host = HostSessionEngine(capture: Capture(), access: grantedHostPermissions(), injectKey: keyboard.post,
-                                 makePeer: { _, _ in peers.removeFirst() }, send: { _ in })
+    let host = HostSessionEngine(
+        capture: Capture(), access: grantedHostPermissions(), injectKey: keyboard.post,
+        sleepBeforeReleaseRetry: { phase, _ in
+            guard !Task.isCancelled else { return }
+            switch phase {
+            case .short:
+                // A new short retry cancels the previous background retry.
+                resumeBackgroundRetry = nil
+            case .background:
+                guard !keyboard.permitted else { return }
+                let (wakeups, resume) = AsyncStream<Void>.makeStream()
+                resumeBackgroundRetry = resume
+                var wakeup = wakeups.makeAsyncIterator()
+                _ = await wakeup.next()
+            }
+        }, makePeer: { _, _ in peers.removeFirst() }, send: { _ in }
+    )
     try await host.receive(SignalingMessage(.sessionStarted(sessionID: "first", iceServers: [])))
     let deliver = try #require(peer.onInput)
     deliver(.message(InputMessage(1, .keyDown("ShiftLeft"))))
@@ -1640,7 +1660,7 @@ private enum ReleaseTrigger: CaseIterable {
         }
         let nextID = batch.upperBound + 1
         deliver(.message(InputMessage(nextID, .keyDown("KeyB"))))
-        try await waitFor(timeout: .seconds(100)) { rejectedIDs.contains(nextID) || peer.closed }
+        try await waitFor { rejectedIDs.contains(nextID) || peer.closed }
         try #require(rejectedIDs.contains(nextID))
     }
     try #require(!peer.closed)
@@ -1649,11 +1669,15 @@ private enum ReleaseTrigger: CaseIterable {
 
     if closesBeforeRecovery {
         deliver(.closed)
+        try #require(peer.onInput == nil)
         try await host.receive(SignalingMessage(.sessionEnded(sessionID: "first", reason: .controllerDisconnected)))
         try await host.receive(SignalingMessage(.sessionStarted(sessionID: "second", iceServers: [])))
         try #require(keyboard.posted.map(\.isDown) == [true])
     }
+    try await waitFor { resumeBackgroundRetry != nil }
+    let resume = try #require(resumeBackgroundRetry)
     keyboard.permitted = true
+    resume.yield()
     try await waitFor { keyboard.posted.last?.isDown == false }
     try #require(keyboard.posted.map(\.isDown) == [true, false])
 
