@@ -7,12 +7,23 @@ func auxiliaryKeyEvent(data1: Int, sender: UInt64 = 0) throws -> CGEvent {
     let event = try #require(NSEvent.otherEvent(with: .systemDefined, location: .zero, modifierFlags: [],
                                                timestamp: 0, windowNumber: 0, context: nil, subtype: 8,
                                                data1: data1, data2: -1)?.cgEvent)
+    try setNativeKeySender(sender, on: event)
+    return event
+}
+
+func virtualKeyEvent(code: CGKeyCode, isDown: Bool, isRepeat: Bool = false, sender: UInt64) throws -> CGEvent {
+    let event = try #require(CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: isDown))
+    event.setIntegerValueField(.keyboardEventAutorepeat, value: isRepeat ? 1 : 0)
+    try setNativeKeySender(sender, on: event)
+    return event
+}
+
+private func setNativeKeySender(_ sender: UInt64, on event: CGEvent) throws {
     if sender != 0 {
         let senderField = try #require(CGEventField(rawValue: 87))
         event.setIntegerValueField(senderField, value: Int64(bitPattern: sender))
         try #require(event.getIntegerValueField(senderField) == Int64(bitPattern: sender))
     }
-    return event
 }
 
 @MainActor private func decodedKeyEvent(
@@ -75,18 +86,32 @@ func auxiliaryKeyEvent(data1: Int, sender: UInt64 = 0) throws -> CGEvent {
     key: (auxiliaryType: Int, virtualKey: CGKeyCode, code: String)
 ) throws {
     let sender: UInt64 = 0x1_0000_0110
-    let tap = QuartzKeyboardEventTap { $0 == sender ? (0x05AC, false) : (nil, false) }
+    let auxiliaryTap = QuartzKeyboardEventTap { $0 == sender ? (0x05AC, false) : (nil, false) }
+    let standardTap = QuartzKeyboardEventTap { $0 == sender ? (0x05AC, false) : (nil, false) }
     for (transition, isDown, repeats) in [(0x0A00, true, false), (0x0A01, true, true), (0x0B00, false, false)] {
         let auxiliary = try auxiliaryKeyEvent(data1: (key.auxiliaryType << 16) | transition, sender: sender)
-        let standard = try #require(CGEvent(keyboardEventSource: nil, virtualKey: key.virtualKey, keyDown: isDown))
-        standard.setIntegerValueField(.keyboardEventAutorepeat, value: repeats ? 1 : 0)
+        let standard = try virtualKeyEvent(code: key.virtualKey, isDown: isDown, isRepeat: repeats, sender: sender)
 
-        for event in [auxiliary, standard] {
+        for (event, tap) in [(auxiliary, auxiliaryTap), (standard, standardTap)] {
             let input = try decodedKeyEvent(event, through: tap)
             #expect(input.key == PhysicalKey(key.code))
             #expect(input.isDown == isDown)
             #expect(input.isRepeat == repeats)
         }
+    }
+}
+
+@Test(arguments: [false, true])
+@MainActor func anApplePressCanReleaseThroughEitherNativeFormat(auxiliaryDown: Bool) throws {
+    let sender: UInt64 = 0x1_0000_0110
+    let tap = QuartzKeyboardEventTap { $0 == sender ? (0x05AC, false) : (nil, false) }
+    let down = try auxiliaryDown ? auxiliaryKeyEvent(data1: 0x100A00, sender: sender)
+        : virtualKeyEvent(code: 0x64, isDown: true, sender: sender)
+    let up = try auxiliaryDown ? virtualKeyEvent(code: 0x64, isDown: false, sender: sender)
+        : auxiliaryKeyEvent(data1: 0x100B00, sender: sender)
+    for _ in 0..<2 {
+        #expect(try decodedKeyEvent(down, through: tap).key == "F8")
+        #expect(releasedKeys(for: up, through: tap) == ["F8"])
     }
 }
 
