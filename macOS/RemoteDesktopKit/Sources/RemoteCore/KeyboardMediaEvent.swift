@@ -1,22 +1,22 @@
 import AppKit
 import IOKit.hidsystem
 
-package struct KeyboardMediaEvent {
-    package let key: PhysicalKey
+package struct KeyboardMediaEvent: Sendable {
+    package let keyType: UInt16
     package let isDown: Bool
     package let isRepeat: Bool
 
     package static let eventType = UInt32(NSEvent.EventType.systemDefined.rawValue)
 
     private static let auxiliaryButtons = Int16(NX_SUBTYPE_AUX_CONTROL_BUTTONS)
-    private static let keyTypes = [
-        "AudioVolumeUp": NX_KEYTYPE_SOUND_UP, "AudioVolumeDown": NX_KEYTYPE_SOUND_DOWN,
-        "AudioVolumeMute": NX_KEYTYPE_MUTE, "Eject": NX_KEYTYPE_EJECT,
-        "MediaPlayPause": NX_KEYTYPE_PLAY, "MediaTrackNext": NX_KEYTYPE_NEXT,
-        "MediaTrackPrevious": NX_KEYTYPE_PREVIOUS,
+    private static let mediaCodes = [
+        NX_KEYTYPE_SOUND_UP: "AudioVolumeUp", NX_KEYTYPE_SOUND_DOWN: "AudioVolumeDown",
+        NX_KEYTYPE_MUTE: "AudioVolumeMute", NX_KEYTYPE_EJECT: "Eject",
+        NX_KEYTYPE_PLAY: "MediaPlayPause", NX_KEYTYPE_NEXT: "MediaTrackNext",
+        NX_KEYTYPE_PREVIOUS: "MediaTrackPrevious",
     ]
     // The Apple top row uses the W3C function-key position even in auxiliary mode.
-    private static let capturedCodes = [
+    private static let fallbackCodes = [
         NX_KEYTYPE_BRIGHTNESS_DOWN: "F1", NX_KEYTYPE_BRIGHTNESS_UP: "F2",
         NX_KEYTYPE_ILLUMINATION_DOWN: "F5", NX_KEYTYPE_ILLUMINATION_UP: "F6",
         NX_KEYTYPE_PREVIOUS: "F7", NX_KEYTYPE_REWIND: "F7", NX_KEYTYPE_PLAY: "F8",
@@ -25,7 +25,9 @@ package struct KeyboardMediaEvent {
         NX_KEYTYPE_EJECT: "Eject",
     ]
 
-    package static func keyType(for code: String) -> UInt16? { keyTypes[code].map(UInt16.init) }
+    private static let keyTypes = Dictionary(uniqueKeysWithValues: mediaCodes.map { ($0.value, UInt16($0.key)) })
+
+    package static func keyType(for code: String) -> UInt16? { keyTypes[code] }
 
     package init?(cgEvent: CGEvent) {
         guard let event = NSEvent(cgEvent: cgEvent), event.type == .systemDefined,
@@ -36,10 +38,27 @@ package struct KeyboardMediaEvent {
         case Int(NSEvent.EventType.keyUp.rawValue): isDown = false
         default: return nil
         }
-        let keyType = UInt16((event.data1 >> 16) & 0xFFFF)
-        key = Self.capturedCodes[Int32(keyType)].map { PhysicalKey($0) }
-            ?? PhysicalKey(macOSKey: .init(.auxiliary, keyType))
+        keyType = UInt16((event.data1 >> 16) & 0xFFFF)
         isRepeat = event.data1 & 1 != 0
+    }
+
+    package var dedicatedKey: PhysicalKey? {
+        Self.mediaCodes[Int32(keyType)].map { PhysicalKey($0) }
+    }
+
+    package var fallbackKey: PhysicalKey {
+        Self.fallbackCodes[Int32(keyType)].map { PhysicalKey($0) }
+            ?? PhysicalKey(macOSKey: .init(.auxiliary, keyType))
+    }
+
+    package var trackAlias: UInt16? {
+        switch Int32(keyType) {
+        case NX_KEYTYPE_NEXT: UInt16(NX_KEYTYPE_FAST)
+        case NX_KEYTYPE_FAST: UInt16(NX_KEYTYPE_NEXT)
+        case NX_KEYTYPE_PREVIOUS: UInt16(NX_KEYTYPE_REWIND)
+        case NX_KEYTYPE_REWIND: UInt16(NX_KEYTYPE_PREVIOUS)
+        default: nil
+        }
     }
 
     package static func makeEvent(keyType: UInt16, isDown: Bool, isRepeat: Bool, flags: CGEventFlags) -> CGEvent? {

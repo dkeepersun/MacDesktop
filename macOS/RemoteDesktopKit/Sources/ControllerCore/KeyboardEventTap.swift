@@ -1,4 +1,6 @@
 import ApplicationServices
+import IOKit
+import IOKit.hid
 import RemoteCore
 
 public struct ControllerKeyEvent: Sendable {
@@ -24,12 +26,33 @@ public struct ControllerKeyEvent: Sendable {
 }
 
 @MainActor public final class QuartzKeyboardEventTap: KeyboardEventTap {
+    // Quartz's undocumented HID sender field contains an IORegistry entry ID when available.
+    nonisolated private static let hidSenderField = CGEventField(rawValue: 87)
+
+    private enum NativeKeyEvent: Sendable {
+        case key(ControllerKeyEvent)
+        case auxiliary(KeyboardMediaEvent, sender: UInt64)
+    }
+
+    private struct HeldMediaPress: Hashable {
+        let action: UInt16
+        let sender: UInt64
+        let senderIsKnown: Bool
+        let key: PhysicalKey
+    }
+
+    private let lookupSender: (UInt64) -> (vendorID: Int?, builtIn: Bool)
+    private var heldMediaKeys: [HeldMediaPress] = []
     private var port: CFMachPort?
     private var source: CFRunLoopSource?
     private var receive: (@MainActor (ControllerKeyEvent) -> Bool)?
     private var interrupt: (@MainActor () -> Void)?
 
-    public init() {}
+    public convenience init() { self.init(lookupSender: Self.hidSenderProperties) }
+
+    package init(lookupSender: @escaping (UInt64) -> (vendorID: Int?, builtIn: Bool)) {
+        self.lookupSender = lookupSender
+    }
 
     isolated deinit { stop() }
 
@@ -66,6 +89,7 @@ public struct ControllerKeyEvent: Sendable {
         source = nil
         receive = nil
         interrupt = nil
+        heldMediaKeys.removeAll()
     }
 
     private static let callback: CGEventTapCallBack = { _, type, event, context in
@@ -76,24 +100,92 @@ public struct ControllerKeyEvent: Sendable {
             MainActor.assumeIsolated { tap.interrupt?() }
             return Unmanaged.passUnretained(event)
         }
-        guard let input = keyEvent(for: type, event) else { return Unmanaged.passUnretained(event) }
-        let suppress = MainActor.assumeIsolated {
-            guard let receive = tap.receive else { return false }
-            let suppressed = receive(input)
-            if suppressed, type == .flagsChanged, input.key?.code == "CapsLock" {
-                // Quartz reports the lock transition without a corresponding physical key-up.
-                _ = receive(ControllerKeyEvent(key: input.key, isDown: false, isRepeat: false))
-            }
-            return suppressed
-        }
+        let suppress = tap.handleKeyEvent(event) { tap.receive?($0) ?? false }
         return suppress ? nil : Unmanaged.passUnretained(event)
     }
 
-    nonisolated package static func keyEvent(for type: CGEventType, _ event: CGEvent) -> ControllerKeyEvent? {
+    nonisolated package func handleKeyEvent(
+        _ event: CGEvent, receiving: @MainActor (ControllerKeyEvent) -> Bool
+    ) -> Bool {
+        let type = event.type
+        guard let native = Self.decodeKeyEvent(for: type, event) else { return false }
+        return MainActor.assumeIsolated {
+            handle(native, type: type, receiving: receiving)
+        }
+    }
+
+    private func handle(
+        _ native: NativeKeyEvent, type: CGEventType, receiving: @MainActor (ControllerKeyEvent) -> Bool
+    ) -> Bool {
+        switch native {
+        case .key(let input):
+            let suppressed = receiving(input)
+            if suppressed, type == .flagsChanged, input.key?.code == "CapsLock" {
+                // Quartz reports the lock transition without a corresponding physical key-up.
+                _ = receiving(ControllerKeyEvent(key: input.key, isDown: false, isRepeat: false))
+            }
+            return suppressed
+        case .auxiliary(let media, let sender):
+            return handleMediaKey(media, sender: sender, receiving: receiving)
+        }
+    }
+
+    private func handleMediaKey(
+        _ media: KeyboardMediaEvent, sender: UInt64, receiving: @MainActor (ControllerKeyEvent) -> Bool
+    ) -> Bool {
+        let fallback = media.fallbackKey
+        let dedicated = media.dedicatedKey ?? fallback
+        let alias = media.trackAlias
+        func receive(_ key: PhysicalKey?) -> Bool {
+            receiving(ControllerKeyEvent(key: key, isDown: media.isDown, isRepeat: media.isRepeat))
+        }
+        guard dedicated != fallback || alias != nil else { return receive(fallback) }
+
+        let action = media.keyType
+        let exact = heldMediaKeys.first { $0.action == action && $0.sender == sender }
+        if media.isDown, !media.isRepeat {
+            if let exact { return receive(exact.key) }
+            let external = isExternalMediaSender(sender)
+            let key = external == true ? dedicated : fallback
+            heldMediaKeys.append(HeldMediaPress(action: action, sender: sender, senderIsKnown: external != nil, key: key))
+            return receive(key)
+        }
+
+        let candidates = heldMediaKeys.filter { $0.action == action || $0.action == alias }
+        let matching: [HeldMediaPress]
+        if sender != 0, let press = exact ?? candidates.first(where: { $0.sender == sender }) {
+            matching = [press]
+        } else if candidates.isEmpty || isExternalMediaSender(sender) == nil {
+            // An unidentified release must clear every possible press to avoid a stuck key.
+            matching = candidates
+        } else {
+            matching = candidates.filter { !$0.senderIsKnown }
+        }
+
+        var keys = Set(matching.map(\.key))
+        if media.isDown {
+            return receive(keys.count == 1 ? keys.first : nil)
+        }
+
+        let released = Set(matching)
+        heldMediaKeys.removeAll { released.contains($0) }
+        var suppressed = false
+        for press in matching where keys.remove(press.key) != nil {
+            if receive(press.key) { suppressed = true }
+        }
+        return suppressed
+    }
+
+    nonisolated private static func decodeKeyEvent(for type: CGEventType, _ event: CGEvent) -> NativeKeyEvent? {
         if type.rawValue == KeyboardMediaEvent.eventType {
             guard let media = KeyboardMediaEvent(cgEvent: event) else { return nil }
-            return ControllerKeyEvent(key: media.key, isDown: media.isDown, isRepeat: media.isRepeat)
+            let sender = hidSenderField.map { UInt64(bitPattern: event.getIntegerValueField($0)) } ?? 0
+            return .auxiliary(media, sender: sender)
         }
+        return virtualKeyEvent(for: type, event).map(NativeKeyEvent.key)
+    }
+
+    nonisolated private static func virtualKeyEvent(for type: CGEventType, _ event: CGEvent) -> ControllerKeyEvent? {
         guard let virtualKey = CGKeyCode(exactly: event.getIntegerValueField(.keyboardEventKeycode)) else { return nil }
 
         let flags = event.flags
@@ -117,5 +209,22 @@ public struct ControllerKeyEvent: Sendable {
         default:
             return nil
         }
+    }
+
+    private func isExternalMediaSender(_ sender: UInt64) -> Bool? {
+        guard sender != 0 else { return nil }
+        let properties = lookupSender(sender)
+        if properties.builtIn { return false }
+        guard let vendorID = properties.vendorID, (1...0xFFFF).contains(vendorID) else { return nil }
+        return vendorID != 0x05AC && vendorID != 0x004C // Apple USB and Bluetooth vendor IDs.
+    }
+
+    private static func hidSenderProperties(_ sender: UInt64) -> (vendorID: Int?, builtIn: Bool) {
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, IORegistryEntryIDMatching(sender))
+        guard service != 0 else { return (nil, false) }
+        defer { IOObjectRelease(service) }
+        let vendor = IORegistryEntryCreateCFProperty(service, kIOHIDVendorIDKey as CFString, nil, 0)?.takeRetainedValue()
+        let builtIn = IORegistryEntryCreateCFProperty(service, kIOHIDBuiltInKey as CFString, nil, 0)?.takeRetainedValue()
+        return (vendor as? Int, builtIn as? Bool == true)
     }
 }

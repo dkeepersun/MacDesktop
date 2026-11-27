@@ -536,9 +536,53 @@ private func echo(for input: InputMessage) -> InputMessage {
     }
 
     func key(_ key: PhysicalKey, down: Bool = true, repeatKey: Bool = false, shortcutModifiers: Bool = false) -> Bool {
-        receive?(ControllerKeyEvent(key: key, isDown: down, isRepeat: repeatKey,
-                                    hasCaptureShortcutModifiers: shortcutModifiers)) ?? false
+        emit(ControllerKeyEvent(key: key, isDown: down, isRepeat: repeatKey,
+                                hasCaptureShortcutModifiers: shortcutModifiers))
     }
+
+    func emit(_ event: ControllerKeyEvent) -> Bool { receive?(event) ?? false }
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: [UInt64(0), 0x1_0000_0120])
+@MainActor func mediaKeyReachesTheHostWhenItsRepeatAndReleaseHaveNoKnownSender(sender: UInt64) async throws {
+    let keyboard = FakeKeyboardTap()
+    let fixture = try await ControllerFixture(keyboard: keyboard)
+    defer { fixture.connection.finish() }
+    try await fixture.startFocusedSession()
+
+    let echoes = AsyncStream.makeStream(of: InputMessage.self)
+    defer { echoes.continuation.finish() }
+    let hostPeer = BufferedHostPeer { frame in
+        if let echo = try? JSONDecoder().decode(InputMessage.self, from: frame) {
+            echoes.continuation.yield(echo)
+        }
+    }
+    fixture.peer.forwardInput = { [weak hostPeer] message in hostPeer?.onInput?(.message(message)) }
+    var posted: [PostedKeyEvent] = []
+    let host = HostSessionEngine(capture: InputTestCapture(), access: GrantedHostPermissionAccess(), injectKey: { event in
+        posted.append(event)
+        return true
+    }, makePeer: { _, _ in hostPeer }, send: { _ in })
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
+
+    let external: UInt64 = 0x1_0000_0100
+    let quartz = QuartzKeyboardEventTap { $0 == external ? (0x046D, false) : (nil, false) }
+    for (data1, eventSender) in [(0x100A00, external), (0x100A01, sender), (0x100B00, sender)] {
+        let event = try auxiliaryKeyEvent(data1: data1, sender: eventSender)
+        #expect(quartz.handleKeyEvent(event, receiving: keyboard.emit))
+    }
+    try #require(fixture.peer.inputSent.map(\.action) == [
+        .keyDown("MediaPlayPause"), .keyDown("MediaPlayPause", repeatKey: true), .keyUp("MediaPlayPause"),
+    ])
+
+    var returned = echoes.stream.makeAsyncIterator()
+    for input in fixture.peer.inputSent {
+        #expect(await returned.next() == echo(for: input))
+    }
+    #expect(posted.map(\.auxiliaryKey) == [16, 16, 16])
+    #expect(posted.map(\.isDown) == [true, true, false])
+    #expect(posted.map(\.isRepeat) == [false, true, false])
+    await host.close()
 }
 
 @Test(.timeLimit(.minutes(1))) @MainActor func capturesAndForwardsPhysicalKeysOnlyInTheFocusedSession() async throws {
