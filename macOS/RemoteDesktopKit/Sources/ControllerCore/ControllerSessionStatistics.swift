@@ -1,18 +1,63 @@
+import Foundation
 import RemoteCore
 
 public struct ControllerSessionStatistics: Sendable {
+    private enum Output {
+        case overlay, diagnostics
+
+        var millisecondsUnit: String { self == .overlay ? "毫秒" : "ms" }
+    }
+
     public let framesPerSecond: Double?
     public let bitrateBitsPerSecond: Double?
     public let packetLoss: Double?
     public let roundTripTimeMilliseconds: Double?
     public let path: ICEConnectionPath?
+    public let jitterBufferMilliseconds: Double?
+    public let decodeMilliseconds: Double?
+    public let processingMilliseconds: Double?
+    public let estimatedLatencyMilliseconds: Double?
+    private let renderIntervalMilliseconds: Double?
+    private let framesDropped: Double?
+    private let freezeCount: Double?
+    private let totalFreezesDuration: Double?
+    private let decoderImplementation: String?
+    private let hostVideo: HostVideoDiagnostics?
+    private let localNetworkInterface: VideoNetworkInterface?
 
-    init(report: PeerStatistics, previousVideo: PeerStatistics.InboundVideo?) {
+    init(
+        report: PeerStatistics, previousVideo: PeerStatistics.InboundVideo?,
+        hostVideo: HostVideoDiagnostics?, renderIntervalSeconds: Double?
+    ) {
         let pair = report.selectedCandidatePair
         roundTripTimeMilliseconds = pair?.roundTripTimeSeconds.map { $0 * 1_000 }
         path = pair?.path
+        localNetworkInterface = pair?.localNetworkInterface
+        self.hostVideo = hostVideo
 
-        guard let video = report.inboundVideo, let previousVideo, video.id == previousVideo.id,
+        let video = report.inboundVideo
+        jitterBufferMilliseconds = averageMilliseconds(video?.jitterBufferDelay, count: video?.jitterBufferEmittedCount)
+        decodeMilliseconds = averageMilliseconds(video?.totalDecodeTime, count: video?.framesDecoded)
+        processingMilliseconds = averageMilliseconds(video?.totalProcessingDelay, count: video?.framesDecoded)
+        framesDropped = video?.framesDropped
+        freezeCount = video?.freezeCount
+        totalFreezesDuration = video?.totalFreezesDuration
+        decoderImplementation = video?.decoderImplementation
+        renderIntervalMilliseconds = renderIntervalSeconds.flatMap {
+            let milliseconds = $0 * 1_000
+            return milliseconds.isFinite && milliseconds > 0 ? milliseconds : nil
+        }
+
+        if let encode = hostVideo?.encodeMilliseconds, let rtt = roundTripTimeMilliseconds,
+           let jitter = jitterBufferMilliseconds, let decode = decodeMilliseconds, let render = renderIntervalMilliseconds {
+            // Processing already spans buffering and decoding.
+            let estimate = encode + rtt / 2 + jitter + decode + render
+            estimatedLatencyMilliseconds = estimate.isFinite ? estimate : nil
+        } else {
+            estimatedLatencyMilliseconds = nil
+        }
+
+        guard let video, let previousVideo, video.id == previousVideo.id,
               video.timestampSeconds > previousVideo.timestampSeconds else {
             framesPerSecond = report.inboundVideo?.framesPerSecond
             bitrateBitsPerSecond = nil
@@ -36,5 +81,72 @@ public struct ControllerSessionStatistics: Sendable {
         } else {
             packetLoss = nil
         }
+    }
+
+    public func connectionFields(inputEchoRTT: InputEchoRTT?) -> [(label: String, value: String)] {
+        connectionFields(inputEchoRTT: inputEchoRTT, for: .overlay)
+    }
+
+    private func connectionFields(
+        inputEchoRTT: InputEchoRTT?, for output: Output
+    ) -> [(label: String, value: String)] {
+        let pathLabel: String = switch path {
+        case .direct: "直连"
+        case .relay: "中继"
+        case nil: "—"
+        }
+        let localized = output == .overlay
+        let milliseconds = output.millisecondsUnit
+        return [
+            ("帧率", diagnosticValue(framesPerSecond, unit: localized ? "帧/秒" : "fps")),
+            ("码率", diagnosticValue(bitrateBitsPerSecond.map { $0 / 1_000_000 }, unit: localized ? "兆比特/秒" : "Mb/s")),
+            ("丢包", packetLoss?.formatted(.percent.precision(.fractionLength(1))) ?? "—"),
+            (localized ? "网络往返延迟" : "WebRTC RTT", diagnosticValue(roundTripTimeMilliseconds, unit: milliseconds)),
+            ("连接路径", pathLabel),
+            ("输入回显平均", Self.format(inputEchoRTT?.average, unit: milliseconds)),
+            ("输入回显最大", Self.format(inputEchoRTT?.maximum, unit: milliseconds)),
+        ]
+    }
+
+    public var videoLatencyFields: [(label: String, value: String)] {
+        latencyFields(for: .overlay) + [("编码器", (hostVideo?.encoderAcceleration ?? .unknown).label)]
+    }
+
+    private func latencyFields(for output: Output) -> [(label: String, value: String)] {
+        let milliseconds = output.millisecondsUnit
+        return [
+            ("估算单程延迟", diagnosticValue(estimatedLatencyMilliseconds, unit: milliseconds)),
+            ("主机编码", diagnosticValue(hostVideo?.encodeMilliseconds, unit: milliseconds)),
+            ("网络单程估算", diagnosticValue(roundTripTimeMilliseconds.map { $0 / 2 }, unit: milliseconds)),
+            ("抖动缓冲", diagnosticValue(jitterBufferMilliseconds, unit: milliseconds)),
+            ("解码", diagnosticValue(decodeMilliseconds, unit: milliseconds)),
+            ("处理", diagnosticValue(processingMilliseconds, unit: milliseconds)),
+            ("渲染一帧估算", diagnosticValue(renderIntervalMilliseconds, unit: milliseconds)),
+            ("累计丢帧", diagnosticValue(framesDropped)),
+            ("卡顿次数", diagnosticValue(freezeCount)),
+            ("卡顿总时长", diagnosticValue(totalFreezesDuration, unit: output == .overlay ? "秒" : "s")),
+            ("解码器", decoderImplementation ?? "—"),
+        ]
+    }
+
+    public func diagnosticsText(inputEchoRTT: InputEchoRTT?) -> String {
+        diagnosticLines(inputEchoRTT: inputEchoRTT).joined(separator: "\n")
+    }
+
+    func diagnosticLines(inputEchoRTT: InputEchoRTT?) -> [String] {
+        ["控制端会话诊断"]
+            + connectionFields(inputEchoRTT: inputEchoRTT, for: .diagnostics).map { "\($0.label)：\($0.value)" }
+            + ["控制端网络接口：\(localNetworkInterface?.label ?? "—")", "画面延迟"]
+            + latencyFields(for: .diagnostics).map { "\($0.label)：\($0.value)" }
+            + ["主机画面"]
+            + (hostVideo?.diagnosticLines ?? [
+                "主机网络接口：—", "主机画面采样：—", "编码器：\(VideoEncoderAcceleration.unknown.label)",
+            ])
+    }
+
+    private static func format(_ duration: Duration?, unit: String) -> String {
+        guard let duration else { return "—" }
+        let (seconds, attoseconds) = duration.components
+        return diagnosticValue(Double(seconds) * 1_000 + Double(attoseconds) / 1e15, unit: unit)
     }
 }

@@ -1,7 +1,27 @@
 import CoreGraphics
+import CoreVideo
 import Observation
 import OSLog
 import RemoteCore
+import Synchronization
+
+private final class SessionVideoSink: SharedDisplayVideoSink {
+    private let destination: Mutex<(any SharedDisplayVideoSink)?>
+
+    init(_ destination: any SharedDisplayVideoSink) {
+        self.destination = Mutex(destination)
+    }
+
+    func capture(_ buffer: CVPixelBuffer, timestampNanoseconds: Int64) {
+        // An admitted frame can finish without holding up session teardown.
+        let sink = destination.withLock { $0 }
+        sink?.capture(buffer, timestampNanoseconds: timestampNanoseconds)
+    }
+
+    func stopAcceptingFrames() {
+        destination.withLock { $0 = nil }
+    }
+}
 
 public enum DisplayCaptureError: Error {
     case screenRecordingDenied
@@ -11,6 +31,7 @@ public enum DisplayCaptureError: Error {
 @MainActor public protocol DisplayCapture: AnyObject {
     var displayBounds: CGRect? { get }
     var mainDisplay: SharedDisplayConfiguration? { get }
+    var frameCounts: CaptureFrameCounts { get }
     var onDisplayConfigurationChange: (@MainActor () -> Void)? { get set }
     func checkScreenRecording() async throws
     func start(
@@ -64,6 +85,7 @@ public enum DisplayCaptureError: Error {
     private let logger: Logger
     private let permissionLogger = Logger(subsystem: "com.dkeepersun.macdesktop.host", category: "permissions")
     private let logInjectionResult: @MainActor (OSLogType, UInt64, String) -> Void
+    private let logVideoDiagnostics: @MainActor (String) -> Void
     private let makeCapture: () -> any DisplayCapture
     private let permissionProbe: any DisplayCapture
     private let cursorSource: (any CursorSource)?
@@ -76,14 +98,18 @@ public enum DisplayCaptureError: Error {
     private let injectKey: @MainActor (PostedKeyEvent) -> Bool
     private let injectScroll: @MainActor (PostedScrollEvent) -> Bool
     private var capture: (any DisplayCapture)?
+    @ObservationIgnored private var captureSink: SessionVideoSink?
     private var session: SignalingSession?
+    @ObservationIgnored private var videoSampling: HostVideoSampling?
+    @ObservationIgnored private var videoSamplingTask: Task<Void, Never>?
     private var admission: (id: String, task: Task<Void, Error>)?
     private var inputTask: Task<Void, Never>?
     private var inputOpen = false
     private var queuedInput: ArraySlice<InputMessage> = []
     private var lastInputID: UInt64?
     private var pendingInputResults: [InputMessage] = []
-    private var inputResultRetry: Task<Void, Never>?
+    @ObservationIgnored private var pendingVideoDiagnostics: HostVideoDiagnostics?
+    private var inputSendRetry: Task<Void, Never>?
     private var cleanupTask: Task<Void, Never>?
     private var captureCleanup: [ObjectIdentifier: Task<Void, Never>] = [:]
     private var pressed: [(button: MouseButton, clickCount: Int)] = []
@@ -112,6 +138,7 @@ public enum DisplayCaptureError: Error {
         injectKey: (@MainActor (PostedKeyEvent) -> Bool)? = nil,
         injectScroll: (@MainActor (PostedScrollEvent) -> Bool)? = nil,
         logInjectionResult: (@MainActor (OSLogType, UInt64, String) -> Void)? = nil,
+        logVideoDiagnostics: (@MainActor (String) -> Void)? = nil,
         cursorSource: (any CursorSource)? = nil,
         clipboard: (any Clipboard)? = nil,
         transferSleep: @escaping TransferSleep = { try await Task.sleep(for: $0) },
@@ -130,6 +157,10 @@ public enum DisplayCaptureError: Error {
         self.logger = logger
         self.logInjectionResult = logInjectionResult ?? { level, eventID, outcome in
             logger.log(level: level, "Injection result eventID=\(eventID, privacy: .public) outcome=\(outcome, privacy: .public)")
+        }
+        let videoLogger = Logger(subsystem: "com.dkeepersun.macdesktop.host", category: "video")
+        self.logVideoDiagnostics = logVideoDiagnostics ?? { message in
+            videoLogger.notice("\(message, privacy: .public)")
         }
         let quartz = QuartzInputInjector()
         self.inject = inject ?? quartz.post
@@ -184,6 +215,7 @@ public enum DisplayCaptureError: Error {
         injectKey: (@MainActor (PostedKeyEvent) -> Bool)? = nil,
         injectScroll: (@MainActor (PostedScrollEvent) -> Bool)? = nil,
         logInjectionResult: (@MainActor (OSLogType, UInt64, String) -> Void)? = nil,
+        logVideoDiagnostics: (@MainActor (String) -> Void)? = nil,
         cursorSource: (any CursorSource)? = nil,
         clipboard: (any Clipboard)? = nil,
         transferSleep: @escaping TransferSleep = { try await Task.sleep(for: $0) },
@@ -191,8 +223,9 @@ public enum DisplayCaptureError: Error {
     ) {
         self.init(makeCapture: { capture }, permissionProbe: capture, power: power, access: access,
                   inject: inject, injectKey: injectKey, injectScroll: injectScroll,
-                  logInjectionResult: logInjectionResult, cursorSource: cursorSource,
-                  clipboard: clipboard, transferSleep: transferSleep, makePeer: makePeer, send: send)
+                  logInjectionResult: logInjectionResult, logVideoDiagnostics: logVideoDiagnostics,
+                  cursorSource: cursorSource, clipboard: clipboard, transferSleep: transferSleep,
+                  makePeer: makePeer, send: send)
     }
 
     public func receive(_ message: SignalingMessage) async throws {
@@ -260,7 +293,8 @@ public enum DisplayCaptureError: Error {
             case .failed: await self.finish(.networkInterrupted, notify: true)?.value
             }
         }
-        let sink = try peer.addSharedDisplayTrack(configuration: videoConfiguration)
+        let sink = SessionVideoSink(try peer.addSharedDisplayTrack(configuration: videoConfiguration))
+        captureSink = sink
         try peer.createDataChannel(label: inputChannelLabel)
         current.installClipboardTransfer(clipboard: clipboard, role: .host, sleep: transferSleep)
         try peer.createDataChannel(label: transferChannelLabel)
@@ -280,7 +314,9 @@ public enum DisplayCaptureError: Error {
         }
         startCursorSync(for: current, peer: peer)
         startInput(for: current)
+        videoSampling = HostVideoSampling(at: .now, counts: capture.frameCounts)
         guard try await startCapture(capture, sharing: sharedDisplay, for: current, sendingTo: sink) else { return }
+        startVideoSampling(for: current, peer: peer, capture: capture)
 
         let offer: Result<String, any Error>
         do { offer = .success(try await peer.makeOffer()) }
@@ -293,6 +329,33 @@ public enum DisplayCaptureError: Error {
             ) else { return }
         }
         try await current.announce(sdp, type: .offer, send: send)
+    }
+
+    private func startVideoSampling(
+        for current: SignalingSession, peer: any HostSessionPeer, capture: any DisplayCapture
+    ) {
+        videoSamplingTask = Task { [weak self, weak current] in
+            let clock = ContinuousClock()
+            var deadline = clock.now + videoDiagnosticsInterval
+            while !Task.isCancelled {
+                do { try await clock.sleep(until: deadline) }
+                catch { return }
+                guard !Task.isCancelled, let current, self?.session === current else { return }
+                let report = await peer.readStatistics()
+                guard !Task.isCancelled, let self, self.session === current,
+                      let sample = videoSampling?.sample(
+                        report, encoderAcceleration: peer.encoderAcceleration, counts: capture.frameCounts, at: clock.now
+                      )
+                else { return }
+                logVideoDiagnostics((["主机画面采样"] + sample.diagnosticLines).joined(separator: " | "))
+                if inputOpen {
+                    pendingVideoDiagnostics = sample
+                    flushPendingVideoDiagnostics(on: current.peer)
+                    if pendingVideoDiagnostics != nil { retryInputSends(on: current) }
+                }
+                deadline = max(deadline + videoDiagnosticsInterval, clock.now + .seconds(1))
+            }
+        }
     }
 
     private func startCursorSync(for current: SignalingSession, peer: any HostSessionPeer) {
@@ -471,11 +534,17 @@ public enum DisplayCaptureError: Error {
 
     private func stopSession() -> Task<Void, Never>? {
         guard let current = session else { return nil }
+        captureSink?.stopAcceptingFrames()
+        captureSink = nil
         cursorSource?.stop()
         if inputOpen { logger.notice("Closing input channel during session teardown") }
         stopReceivingInput(on: current)
         let previousInput = inputTask
         let capture = self.capture
+        videoSamplingTask?.cancel()
+        videoSamplingTask = nil
+        let sampling = videoSampling
+        videoSampling = nil
         capture?.onDisplayConfigurationChange = nil
         let startup = captureStartup
         startup?.cancel()
@@ -484,9 +553,25 @@ public enum DisplayCaptureError: Error {
         session = nil
         self.capture = nil
         power?.allowDisplaySleep()
-        current.close()
+        let finalStatistics: Task<Void, Never>?
+        if let capture, let sampling, let peer = current.peer as? any HostSessionPeer {
+            let counts = capture.frameCounts
+            let endedAt = ContinuousClock.now
+            let finalReport = current.close(readFinalHostStatistics: true)
+            finalStatistics = Task { [logVideoDiagnostics] in
+                let report = await finalReport?.value
+                let summary = sampling.summary(
+                    finalReport: report, encoderAcceleration: peer.encoderAcceleration, counts: counts, at: endedAt
+                )
+                let title = report?.outboundVideo == nil ? "主机画面会话汇总（RTP 为最近可用采样）" : "主机画面会话汇总"
+                logVideoDiagnostics(([title] + summary.diagnosticLines).joined(separator: " | "))
+            }
+        } else {
+            current.close()
+            finalStatistics = nil
+        }
 
-        guard let capture else { return nil }
+        guard let capture else { return finalStatistics }
         let key = ObjectIdentifier(capture)
         let stop = Task {
             await previousInput?.value
@@ -496,12 +581,16 @@ public enum DisplayCaptureError: Error {
             captureCleanup[key] = nil
         }
         captureCleanup[key] = stop
+        let finished = Task {
+            await stop.value
+            await finalStatistics?.value
+        }
         let previousCleanup = cleanupTask
         cleanupTask = Task {
-            await stop.value
+            await finished.value
             await previousCleanup?.value
         }
-        return stop
+        return finished
     }
 
     private func startInput(for session: SignalingSession) {
@@ -520,6 +609,8 @@ public enum DisplayCaptureError: Error {
             case .message(let message):
                 logger.debug("Received type=\(message.typeName, privacy: .public) eventID=\(message.eventID, privacy: .public)")
                 enqueueInput(message, on: session)
+            case .hostVideoDiagnostics:
+                break
             }
         }
     }
@@ -573,9 +664,10 @@ public enum DisplayCaptureError: Error {
         inputOpen = false
         session.peer.onInput = nil
         queuedInput = []
-        inputResultRetry?.cancel()
-        inputResultRetry = nil
+        inputSendRetry?.cancel()
+        inputSendRetry = nil
         pendingInputResults = []
+        pendingVideoDiagnostics = nil
         deferredReleaseEchoes = []
         drainInput(on: session)
     }
@@ -592,14 +684,19 @@ public enum DisplayCaptureError: Error {
             }
             return
         }
-        guard inputResultRetry == nil else { return }
-        inputResultRetry = Task { [weak self, weak session] in
+        retryInputSends(on: session)
+    }
+
+    private func retryInputSends(on session: SignalingSession) {
+        guard inputSendRetry == nil else { return }
+        inputSendRetry = Task { [weak self, weak session] in
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .milliseconds(50)) } catch { return }
                 guard let self, let session, self.session === session, inputOpen else { return }
                 flushPendingInputResults(on: session.peer)
-                if pendingInputResults.isEmpty {
-                    inputResultRetry = nil
+                flushPendingVideoDiagnostics(on: session.peer)
+                if pendingInputResults.isEmpty, pendingVideoDiagnostics == nil {
+                    inputSendRetry = nil
                     return
                 }
             }
@@ -615,6 +712,12 @@ public enum DisplayCaptureError: Error {
             sentCount += 1
         }
         if sentCount > 0 { pendingInputResults.removeFirst(sentCount) }
+    }
+
+    private func flushPendingVideoDiagnostics(on peer: any SessionPeer) {
+        guard pendingInputResults.isEmpty, let sample = pendingVideoDiagnostics,
+              let peer = peer as? any HostSessionPeer, peer.sendVideoDiagnostics(sample) else { return }
+        pendingVideoDiagnostics = nil
     }
 
     private func transmitInputResult(_ result: InputMessage, on peer: any SessionPeer) -> Bool {

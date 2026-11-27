@@ -5,11 +5,170 @@ import Foundation
 import Network
 import OSLog
 import RemoteCore
+import Synchronization
 import Testing
 
 @Test func hostRegistrationUsesHostRole() {
     let message = HostSignaling.registration(name: "Mac mini", installationID: "host-1")
     #expect(message.payload == .registerHost(name: "Mac mini", installationID: "host-1"))
+}
+
+@Test(arguments: [
+    ("(RTCVideoEncoderH264.mm:736): Compression session created with hw accl enabled\n" as String?,
+     VideoEncoderAcceleration.hardware, "硬件"),
+    ("(RTCVideoEncoderH264.mm:738): Compression session created with hw accl disabled\n", .software, "软件"),
+    (nil, .unknown, "未知"),
+])
+@MainActor func hostReportsVideoToolboxAccelerationFromTheEncoderLog(
+    encoderLine: String?, acceleration: VideoEncoderAcceleration, label: String
+) async throws {
+    let notices = Mutex<[String]>([])
+    let encoderLog = VideoEncoderLog { line in notices.withLock { $0.append(line) } }
+    let peer = OfferPeer()
+    peer.encoderLog = encoderLog
+    var logs: [String] = []
+    let host = HostSessionEngine(
+        capture: Capture(), access: grantedHostPermissions(), logVideoDiagnostics: { logs.append($0) },
+        makePeer: { _, _ in peer }, send: { _ in }
+    )
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "encoder-status", iceServers: [])))
+
+    encoderLog.receive("(ice.cc:10): Unrelated WebRTC Info log")
+    if let encoderLine { encoderLog.receive(encoderLine) }
+    await host.close()
+
+    #expect(peer.encoderAcceleration == acceleration)
+    #expect(try #require(logs.last).contains("编码器：\(label)"))
+    #expect(notices.withLock { $0.count } == (encoderLine == nil ? 0 : 1))
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func hostSummarizesFinalRTPBeforeTheFirstPeriodicSample() async throws {
+    let peer = OfferPeer()
+    let capture = Capture()
+    let power = RecordingHostPower()
+    var logs: [String] = []
+    let host = HostSessionEngine(
+        capture: capture, power: power, access: grantedHostPermissions(),
+        logVideoDiagnostics: { logs.append($0) },
+        makePeer: { _, _ in peer }, send: { _ in }
+    )
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "short-session", iceServers: [])))
+    peer.report = PeerStatistics(outboundVideo: .init(
+        id: "video", timestampSeconds: 2, framesEncoded: 30, totalEncodeTime: 0.12, bytesSent: 1_000,
+        encoderImplementation: "VideoToolbox"
+    ))
+    capture.frameCounts = .init(delivered: 30, idle: 5)
+    let sink = try #require(capture.sink)
+    let buffer = try testVideoBuffer()
+    sink.capture(buffer, timestampNanoseconds: 1)
+    peer.beforeFinalStatistics = {
+        #expect(!peer.closed)
+        #expect(power.events == [.preventSystemSleep, .declareUserActivity, .preventDisplaySleep, .allowDisplaySleep])
+        sink.capture(buffer, timestampNanoseconds: 2)
+        #expect(peer.video.frameCount == 1)
+    }
+    await host.close()
+
+    let summary = try #require(logs.last)
+    #expect(peer.closed)
+    #expect(peer.videoDiagnostics.isEmpty)
+    #expect(summary.contains("会话汇总"))
+    #expect(summary.contains("静止跳过帧：5"))
+    #expect(summary.contains("平均编码耗时：4 ms"))
+    #expect(summary.contains("编码器实现：VideoToolbox"))
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func hostClosesWhileAnAdmittedFrameIsStillInTheCaptureAdapter() async throws {
+    let entered = AsyncStream.makeStream(of: Void.self)
+    let release = DispatchSemaphore(value: 0)
+    let stalled = Mutex(false)
+    let peer = OfferPeer(video: VideoSink {
+        entered.continuation.finish()
+        if release.wait(timeout: .now() + .seconds(2)) == .timedOut {
+            stalled.withLock { $0 = true }
+        }
+    })
+    let capture = Capture()
+    let host = HostSessionEngine(capture: capture, access: grantedHostPermissions(), makePeer: { _, _ in peer }, send: { _ in })
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "closing", iceServers: [])))
+    let sink = try #require(capture.sink)
+    let frame = Task.detached {
+        sink.capture(try testVideoBuffer(), timestampNanoseconds: 1)
+    }
+    var admissions = entered.stream.makeAsyncIterator()
+    _ = await admissions.next()
+
+    await host.close()
+
+    #expect(peer.closed)
+    #expect(!stalled.withLock { $0 })
+    release.signal()
+    try await frame.value
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func hostLogsAndSendsVideoDiagnosticsWhenTheSessionIsActive() async throws {
+    let peer = OfferPeer()
+    peer.encoderLog = VideoEncoderLog { _ in }
+    let capture = Capture()
+    let log = AsyncStream.makeStream(of: String.self)
+    defer { log.continuation.finish() }
+    let host = HostSessionEngine(
+        capture: capture, access: grantedHostPermissions(),
+        logVideoDiagnostics: { log.continuation.yield($0) },
+        makePeer: { _, _ in peer }, send: { _ in }
+    )
+    peer.hasInputBufferCapacity = false
+    peer.report = PeerStatistics(outboundVideo: .init(
+        id: "video", timestampSeconds: 5, framesSent: 0, framesEncoded: 0, totalEncodeTime: 0, bytesSent: 1_250_000
+    ))
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "diagnostics", iceServers: [])))
+    var messages = log.stream.makeAsyncIterator()
+    let empty = try #require(await messages.next())
+    #expect(empty.contains("平均编码耗时：—"))
+    let firstBitrate = try #require(empty.components(separatedBy: " | ").first { $0.hasPrefix("实际发送码率：") })
+    #expect(firstBitrate.hasSuffix(" Mb/s"))
+    #expect(peer.videoDiagnostics.isEmpty)
+
+    peer.hasInputBufferCapacity = true
+    try await waitFor(timeout: .seconds(1)) { !peer.videoDiagnostics.isEmpty }
+    #expect(peer.videoDiagnostics.count == 1)
+    #expect(peer.videoDiagnostics.first?.encodeMilliseconds == nil)
+    peer.encoderLog?.receive("Compression session created with hw accl enabled")
+    peer.report = PeerStatistics(
+        outboundVideo: .init(
+            id: "video", timestampSeconds: 10, framesSent: 250,
+            framesEncoded: 250, totalEncodeTime: 1.5, bytesSent: 2_500_000,
+            targetBitrate: 3_000_000, qualityLimitationReason: "cpu",
+            qualityLimitationDurations: ["cpu": 1.25, "none": 3.75],
+            encoderImplementation: "VideoToolbox", powerEfficientEncoder: true
+        ),
+        selectedCandidatePair: .init(
+            localType: .host, remoteType: .host, roundTripTimeSeconds: 0.01, localNetworkInterface: .wifi
+        )
+    )
+    capture.frameCounts = .init(delivered: 250, idle: 20)
+    let sampled = try #require(await messages.next())
+    let sent = try #require(peer.videoDiagnostics.last)
+    #expect(sampled.contains("VideoToolbox"))
+    #expect(sent.captureFramesPerSecond.map { $0 > 0 } == true)
+    #expect(sent.idleFrames == 20)
+    #expect(sent.sendFramesPerSecond == 50)
+    #expect(sent.encodeMilliseconds == 6)
+    #expect(sent.bitrateBitsPerSecond == 2_000_000)
+    #expect(sent.targetBitrateBitsPerSecond == 3_000_000)
+    #expect(sent.qualityLimitationReason == "cpu")
+    #expect(sent.qualityLimitationDurationsSeconds == ["cpu": 1.25, "none": 3.75])
+    #expect(sent.powerEfficientEncoder == true)
+    #expect(sent.encoderAcceleration == .hardware)
+    #expect(sent.networkInterface == .wifi)
+
+    peer.report = PeerStatistics()
+    capture.frameCounts = .init(delivered: 260, idle: 23)
+    await host.close()
+    let summary = try #require(await messages.next())
+    #expect(summary.contains("会话汇总"))
+    #expect(summary.contains("静止跳过帧：23"))
+    #expect(summary.contains("平均编码耗时：6 ms"))
 }
 
 @Test @MainActor func hostPreventsSystemIdleSleepUntilItQuits() async {
@@ -109,8 +268,86 @@ private enum SessionPowerEnd: CaseIterable {
     #expect(sent == [SignalingMessage(.offer(sessionID: "session-1", sdp: "local-offer"))])
     #expect(configuredServers == servers)
     #expect(configuredCodec == .h264)
-    #expect(capture.sink === peer.video)
+    try capture.expectFrameDelivered(to: peer.video)
     #expect(peer.channelLabels.sorted() == ["input", "transfer"])
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func hostSendsOnlyTheLatestSnapshotAfterQueuedInputResults() async throws {
+    let peer = OfferPeer()
+    peer.acceptsVideoDiagnostics = false
+    var rejectEchoes = true
+    var rejectedEchoes = 0
+    peer.acceptsEcho = { _ in
+        if rejectEchoes {
+            rejectedEchoes += 1
+            return false
+        }
+        // An accepted input result leaves bytes in the DataChannel buffer.
+        peer.acceptsVideoDiagnostics = false
+        return true
+    }
+    let capture = Capture()
+    let log = AsyncStream.makeStream(of: String.self)
+    defer { log.continuation.finish() }
+    let host = HostSessionEngine(
+        capture: capture, access: grantedHostPermissions(), injectKey: { _ in true },
+        logVideoDiagnostics: { log.continuation.yield($0) },
+        makePeer: { _, _ in peer }, send: { _ in }
+    )
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "diagnostics-priority", iceServers: [])))
+    let deliver = try #require(peer.onInput)
+    deliver(.message(InputMessage(1, .keyDown("KeyA"))))
+    deliver(.message(InputMessage(2, .keyUp("KeyA"))))
+
+    var samples = log.stream.makeAsyncIterator()
+    capture.frameCounts = .init(idle: 1)
+    _ = try #require(await samples.next())
+    capture.frameCounts = .init(idle: 4)
+    _ = try #require(await samples.next())
+    #expect(peer.videoDiagnostics.isEmpty)
+
+    peer.acceptsVideoDiagnostics = true
+    let previousRejections = rejectedEchoes
+    try await waitFor(timeout: .seconds(1)) { rejectedEchoes > previousRejections }
+    #expect(rejectedEchoes > previousRejections)
+    #expect(peer.videoDiagnostics.isEmpty)
+
+    rejectEchoes = false
+    #expect(await echoIDs(through: 2, from: peer.echoes.stream) == [1, 2])
+    #expect(peer.videoDiagnostics.isEmpty)
+
+    peer.acceptsVideoDiagnostics = true
+    try await waitFor(timeout: .seconds(1)) { !peer.videoDiagnostics.isEmpty }
+    #expect(peer.videoDiagnostics.map(\.idleFrames) == [3])
+    await host.close()
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: [false, true])
+@MainActor func hostDiscardsBlockedDiagnosticsOnClose(closingChannel: Bool) async throws {
+    let peer = OfferPeer()
+    peer.acceptsVideoDiagnostics = false
+    let log = AsyncStream.makeStream(of: String.self)
+    defer { log.continuation.finish() }
+    let host = HostSessionEngine(
+        capture: Capture(), access: grantedHostPermissions(),
+        logVideoDiagnostics: { log.continuation.yield($0) },
+        makePeer: { _, _ in peer }, send: { _ in }
+    )
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "diagnostics-close", iceServers: [])))
+    var samples = log.stream.makeAsyncIterator()
+    _ = try #require(await samples.next())
+    #expect(peer.videoDiagnostics.isEmpty)
+
+    if closingChannel {
+        let deliver = try #require(peer.onInput)
+        deliver(.closed)
+    } else {
+        await host.close()
+    }
+    peer.acceptsVideoDiagnostics = true
+    try await Task.sleep(for: .milliseconds(150))
+    #expect(peer.videoDiagnostics.isEmpty)
+    await host.close()
 }
 
 @Test(arguments: [
@@ -306,7 +543,7 @@ private enum SessionPowerEnd: CaseIterable {
 
     #expect(host.state == .direct)
     #expect(!peer.closed)
-    #expect(capture.sink === peer.video)
+    try capture.expectFrameDelivered(to: peer.video)
     #expect(sent == [SignalingMessage(.offer(sessionID: "s", sdp: "local-offer"))])
     await host.close()
 }
@@ -373,7 +610,7 @@ private enum SessionPowerEnd: CaseIterable {
     reportChange()
     #expect(host.state == .direct)
     #expect(capture.startedDisplayIDs == [1, 2])
-    #expect(capture.sink === nextPeer.video)
+    try capture.expectFrameDelivered(to: nextPeer.video)
     #expect(sent.last == SignalingMessage(.offer(sessionID: "second", sdp: "local-offer")))
     await host.close()
 }
@@ -1697,6 +1934,31 @@ private func echoIDs(through end: UInt64, from stream: AsyncStream<InputMessage>
 
 @MainActor private final class OfferPeer: HostSessionPeer {
     let transferChannel: (any TransferChannel)? = nil
+    var report = PeerStatistics()
+    var encoderLog: VideoEncoderLog?
+    var encoderAcceleration: VideoEncoderAcceleration { encoderLog?.acceleration ?? .unknown }
+    var videoDiagnostics: [HostVideoDiagnostics] = []
+    var acceptsVideoDiagnostics = true
+    func readStatistics() async -> PeerStatistics { report }
+    func sendVideoDiagnostics(_ sample: HostVideoDiagnostics) -> Bool {
+        guard hasInputBufferCapacity, acceptsVideoDiagnostics else { return false }
+        videoDiagnostics.append(sample)
+        return true
+    }
+    var beforeFinalStatistics: (() -> Void)?
+    func closeWithFinalStatistics() -> Task<PeerStatistics?, Never> {
+        let final = report
+        guard let beforeFinalStatistics else {
+            close()
+            return Task { final }
+        }
+        self.beforeFinalStatistics = nil
+        return Task {
+            beforeFinalStatistics()
+            close()
+            return final
+        }
+    }
     var acceptsCursor = true
     var shapes: [CursorShape] = []
     func sendCursor(_ shape: CursorShape) -> Bool {
@@ -1705,7 +1967,7 @@ private func echoIDs(through end: UInt64, from stream: AsyncStream<InputMessage>
         return true
     }
 
-    let video = VideoSink()
+    let video: VideoSink
     var channelLabels: [String] = []
     var steps: [String] = []
     var beforeAnswer: (() async -> Void)?
@@ -1720,7 +1982,7 @@ private func echoIDs(through end: UInt64, from stream: AsyncStream<InputMessage>
     }
     let localCandidates: AsyncStream<ICECandidate>
     var onInput: ((InputChannelEvent) -> Void)?
-    let hasInputBufferCapacity = true
+    var hasInputBufferCapacity = true
     let echoes = AsyncStream.makeStream(of: InputMessage.self)
     var acceptsEcho: (InputMessage) -> Bool = { _ in true }
     var rejectEchoOnce: UInt64?
@@ -1737,8 +1999,9 @@ private func echoIDs(through end: UInt64, from stream: AsyncStream<InputMessage>
         return true
     }
 
-    init(localCandidates: AsyncStream<ICECandidate> = AsyncStream { $0.finish() }) {
+    init(localCandidates: AsyncStream<ICECandidate> = AsyncStream { $0.finish() }, video: VideoSink = VideoSink()) {
         self.localCandidates = localCandidates
+        self.video = video
     }
 
     func addSharedDisplayTrack(configuration: SharedDisplayVideoConfiguration) throws -> any SharedDisplayVideoSink {
@@ -1798,10 +2061,28 @@ private func echoIDs(through end: UInt64, from stream: AsyncStream<InputMessage>
 }
 
 private final class VideoSink: SharedDisplayVideoSink {
-    func capture(_ buffer: CVPixelBuffer, timestampNanoseconds: Int64) {}
+    private let beforeCapture: @Sendable () -> Void
+    private let frames = Mutex(0)
+    var frameCount: Int { frames.withLock { $0 } }
+
+    init(beforeCapture: @escaping @Sendable () -> Void = {}) {
+        self.beforeCapture = beforeCapture
+    }
+
+    func capture(_ buffer: CVPixelBuffer, timestampNanoseconds: Int64) {
+        beforeCapture()
+        frames.withLock { $0 += 1 }
+    }
+}
+
+private func testVideoBuffer() throws -> CVPixelBuffer {
+    var buffer: CVPixelBuffer?
+    #expect(CVPixelBufferCreate(nil, 2, 2, kCVPixelFormatType_32BGRA, nil, &buffer) == kCVReturnSuccess)
+    return try #require(buffer)
 }
 
 @MainActor private final class Capture: DisplayCapture {
+    var frameCounts = CaptureFrameCounts()
     static let initialDisplay = SharedDisplayConfiguration(
         id: 1, logicalSize: CGSize(width: 800, height: 450), pixelSize: CGSize(width: 800, height: 450)
     )
@@ -1839,6 +2120,13 @@ private final class VideoSink: SharedDisplayVideoSink {
     func stop() async {
         await beforeStop?()
         sink = nil
+    }
+
+    func expectFrameDelivered(to video: VideoSink) throws {
+        let sink = try #require(sink)
+        let before = video.frameCount
+        sink.capture(try testVideoBuffer(), timestampNanoseconds: 1)
+        #expect(video.frameCount == before + 1)
     }
 }
 
@@ -2400,7 +2688,7 @@ private enum ProbeFailure: Error {
     try #require(connection.sent.dropFirst().first == offer)
     #expect(verifiedAtOffer)
     #expect(host.permissions.screenRecording == .available)
-    #expect(capture.sink === peer.video)
+    try capture.expectFrameDelivered(to: peer.video)
 
     let answer = SignalingMessage(.answer(sessionID: "regranted", sdp: "remote-answer"))
     connection.incoming.continuation.yield(answer)
@@ -3123,6 +3411,7 @@ private enum StalledShutdownStep: CaseIterable {
 }
 
 @MainActor private final class SuspendedCapture: DisplayCapture {
+    let frameCounts = CaptureFrameCounts()
     var mainDisplay: SharedDisplayConfiguration? = Capture.initialDisplay
     var onDisplayConfigurationChange: (@MainActor () -> Void)?
     func checkScreenRecording() async throws {}

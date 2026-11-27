@@ -1,0 +1,15 @@
+{
+  "type": "hostVideoDiagnostics",
+  "captureFramesPerSecond": 57.5,
+  "idleFrames": 20,
+  "sendFramesPerSecond": 50,
+  "encodeMilliseconds": 6,
+  "targetBitrateBitsPerSecond": 3000000,
+  "bitrateBitsPerSecond": 2000000,
+  "qualityLimitationReason": "cpu",
+  "qualityLimitationDurationsSeconds": {"cpu": 1.25, "none": 3.75},
+  "encoderImplementation": "VideoToolbox",
+  "encoderAcceleration": "hardware",
+  "powerEfficientEncoder": true,
+  "networkInterface": "wifi"
+}

@@ -104,7 +104,11 @@ public enum ControllerMouseEvent {
     @ObservationIgnored private var clipboardNoticeDismissal: Task<Void, Never>?
     private let saveClipboardSyncPreference: (Bool) -> Void
     @ObservationIgnored private var previousVideoStatistics: PeerStatistics.InboundVideo?
-    @ObservationIgnored private var statisticsSamplingGeneration: UInt64 = 0
+    @ObservationIgnored private var statisticsTask: Task<Void, Never>?
+    @ObservationIgnored private var hostVideoSample: (sample: HostVideoDiagnostics, receivedAt: ContinuousClock.Instant)?
+    private let renderIntervalSeconds: @MainActor () -> Double?
+    private let logVideoDiagnostics: @MainActor (String) -> Void
+    public private(set) var sessionStatistics: ControllerSessionStatistics?
     private enum InputChannelState { case connecting, open, closed }
     private var inputChannelState = InputChannelState.closed
     private var pendingMove: CGPoint?
@@ -360,19 +364,41 @@ public enum ControllerMouseEvent {
         if sendInput(.move(pendingMove)) { self.pendingMove = nil }
     }
 
-    public func resetStatisticsSampling() {
-        previousVideoStatistics = nil
-        statisticsSamplingGeneration &+= 1
-    }
-
     public func sampleStatistics() async -> ControllerSessionStatistics? {
         guard let session, let peer = session.peer as? any ControllerSessionPeer else { return nil }
-        let generation = statisticsSamplingGeneration
         let report = await peer.readStatistics()
-        guard !Task.isCancelled, self.session === session, statisticsSamplingGeneration == generation else { return nil }
-        let statistics = ControllerSessionStatistics(report: report, previousVideo: previousVideoStatistics)
+        guard !Task.isCancelled, self.session === session else { return nil }
+        let hostVideo = hostVideoSample.flatMap {
+            now() - $0.receivedAt < videoDiagnosticsInterval * 2 ? $0.sample : nil
+        }
+        let statistics = ControllerSessionStatistics(
+            report: report, previousVideo: previousVideoStatistics,
+            hostVideo: hostVideo, renderIntervalSeconds: renderIntervalSeconds()
+        )
         previousVideoStatistics = report.inboundVideo
+        sessionStatistics = statistics
         return statistics
+    }
+
+    private func startStatisticsSampling(for current: SignalingSession) {
+        statisticsTask = Task { [weak self, weak current] in
+            let clock = ContinuousClock()
+            let start = clock.now
+            var nextSample = start + .seconds(1)
+            var nextLog = start + videoDiagnosticsInterval
+            while !Task.isCancelled {
+                do { try await clock.sleep(until: nextSample) }
+                catch { return }
+                guard let self, let current, session === current else { return }
+                let statistics = await sampleStatistics()
+                let sampledAt = clock.now
+                if sampledAt >= nextLog, let statistics {
+                    logVideoDiagnostics(statistics.diagnosticLines(inputEchoRTT: inputEchoRTT).joined(separator: " | "))
+                    nextLog = max(nextLog + videoDiagnosticsInterval, sampledAt + .seconds(1))
+                }
+                nextSample = max(nextSample + .seconds(1), sampledAt)
+            }
+        }
     }
 
     private func sendInput(_ action: InputMessage.Action) -> Bool {
@@ -421,6 +447,8 @@ public enum ControllerMouseEvent {
         now: @escaping () -> ContinuousClock.Instant = { .now },
         savedHostID: String? = nil,
         resumeHostID: String? = nil,
+        renderIntervalSeconds: @escaping @MainActor () -> Double? = { nil },
+        logVideoDiagnostics: (@MainActor (String) -> Void)? = nil,
         clipboard: (any Clipboard)? = nil,
         transferSleep: @escaping TransferSleep = { try await Task.sleep(for: $0) },
         clipboardSyncEnabled: Bool = true,
@@ -436,6 +464,11 @@ public enum ControllerMouseEvent {
         self.keyboardCapturePreferred = keyboardCapturePreferred
         self.saveKeyboardCapturePreference = saveKeyboardCapturePreference
         self.now = now
+        self.renderIntervalSeconds = renderIntervalSeconds
+        let videoLogger = Logger(subsystem: "com.dkeepersun.macdesktop.controller", category: "video")
+        self.logVideoDiagnostics = logVideoDiagnostics ?? { message in
+            videoLogger.notice("\(message, privacy: .public)")
+        }
         lastConnectedHostID = savedHostID
         self.resumeHostID = resumeHostID ?? savedHostID
         self.clipboard = clipboard
@@ -581,7 +614,10 @@ public enum ControllerMouseEvent {
                         startKeyboardTap()
                     case .closed:
                         inputLogger.notice("WebRTC reported input channel closed")
+                        hostVideoSample = nil
                         clearInput()
+                    case .hostVideoDiagnostics(let sample) where inputChannelState == .open:
+                        hostVideoSample = (sample, now())
                     case .message(let message) where inputChannelState == .open:
                         switch message.action {
                         case .echo:
@@ -613,6 +649,7 @@ public enum ControllerMouseEvent {
                     case .failed: await self.end(.networkInterrupted)?.value
                     }
                 }
+                startStatisticsSampling(for: current)
                 if sessionRestore == .requested { sessionRestore = .ready }
             } catch {
                 finishSession(.networkInterrupted)
@@ -723,7 +760,11 @@ public enum ControllerMouseEvent {
 
     private func clearSession() {
         pictureReady = false
+        statisticsTask?.cancel()
+        statisticsTask = nil
         previousVideoStatistics = nil
+        sessionStatistics = nil
+        hostVideoSample = nil
         currentCursor = nil
         cursorImages = CursorImages()
         if inputChannelState != .closed { inputLogger.notice("Closing input channel during session teardown") }

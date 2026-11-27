@@ -66,8 +66,8 @@ struct ControllerApp: App {
                 } else {
                     GeometryReader { geometry in
                         let showsPanel = showsStatistics && controller.state.active
-                        let compact = geometry.size.width < 520 || geometry.size.height < 280
-                        let panelWidth: CGFloat = 164
+                        let compact = geometry.size.width < 520 || geometry.size.height < 360
+                        let panelWidth: CGFloat = 208
 
                         sessionVideo
                             .padding(.trailing, showsPanel && compact ? panelWidth : 0)
@@ -75,8 +75,8 @@ struct ControllerApp: App {
                                 if showsPanel {
                                     SessionStatisticsOverlay(controller: controller)
                                         .padding(8)
-                                        .frame(width: compact ? panelWidth : nil, alignment: .trailing)
-                                        .allowsHitTesting(false)
+                                        .frame(width: panelWidth, alignment: .trailing)
+                                        .frame(maxHeight: geometry.size.height, alignment: .top)
                                 }
                             }
                     }
@@ -269,6 +269,7 @@ private final class ControllerAppDelegate: NSObject, NSApplicationDelegate {
             keyboardCapturePreferred: defaults.bool(forKey: preferenceKey),
             saveKeyboardCapturePreference: { defaults.set($0, forKey: preferenceKey) },
             savedHostID: savedHostID, resumeHostID: requestedHostID,
+            renderIntervalSeconds: { video.renderIntervalSeconds },
             clipboard: SystemClipboard(),
             clipboardSyncEnabled: defaults.bool(forKey: clipboardPreferenceKey),
             saveClipboardSyncPreference: { defaults.set($0, forKey: clipboardPreferenceKey) }
@@ -351,60 +352,59 @@ private struct SessionWindowReference: NSViewRepresentable {
 
 private struct SessionStatisticsOverlay: View {
     let controller: ControllerSessionEngine
-    @State private var statistics: ControllerSessionStatistics?
-    @State private var inputEchoRTT: InputEchoRTT?
+    @State private var copied = false
 
     var body: some View {
-        Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 2) {
-            metric("帧率", value(statistics?.framesPerSecond, unit: "帧/秒"))
-            metric("码率", value(statistics?.bitrateBitsPerSecond.map { $0 / 1_000_000 }, unit: "兆比特/秒"))
-            metric("丢包", statistics?.packetLoss?.formatted(.percent.precision(.fractionLength(1))) ?? "—")
-            metric("网络往返延迟", value(statistics?.roundTripTimeMilliseconds, unit: "毫秒"))
-            metric("连接路径", pathLabel)
-            metric("输入回显平均", milliseconds(inputEchoRTT?.average))
-            metric("输入回显最大", milliseconds(inputEchoRTT?.maximum))
+        VStack(alignment: .leading, spacing: 6) {
+            if let statistics = controller.sessionStatistics {
+                ViewThatFits(in: .vertical) {
+                    metricGrid(statistics)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .allowsHitTesting(false)
+                    ScrollView { metricGrid(statistics) }
+                }
+                Button(copied ? "已复制诊断信息" : "复制诊断信息") {
+                    let pasteboard = NSPasteboard.general
+                    pasteboard.clearContents()
+                    copied = pasteboard.setString(
+                        statistics.diagnosticsText(inputEchoRTT: controller.inputEchoRTT), forType: .string
+                    )
+                }
+            } else {
+                Text("正在获取统计…")
+                    .allowsHitTesting(false)
+            }
         }
         .font(.caption.monospacedDigit())
         .lineLimit(1)
         .minimumScaleFactor(0.8)
         .padding(6)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
-        .task {
-            controller.resetStatisticsSampling()
-            while !Task.isCancelled {
-                let updated = await controller.sampleStatistics()
-                guard !Task.isCancelled else { return }
-                statistics = updated
-                inputEchoRTT = controller.inputEchoRTT
-                try? await Task.sleep(for: .seconds(1))
+        .background {
+            RoundedRectangle(cornerRadius: 8)
+                .fill(.regularMaterial)
+                .allowsHitTesting(false)
+        }
+    }
+
+    private func metricGrid(_ statistics: ControllerSessionStatistics) -> some View {
+        Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 2) {
+            metricRows(statistics.connectionFields(inputEchoRTT: controller.inputEchoRTT))
+            Divider().gridCellUnsizedAxes(.horizontal).gridCellColumns(2)
+            Text("画面延迟")
+                .fontWeight(.semibold)
+                .accessibilityAddTraits(.isHeader)
+                .gridCellColumns(2)
+            metricRows(statistics.videoLatencyFields)
+        }
+    }
+
+    private func metricRows(_ fields: [(label: String, value: String)]) -> some View {
+        ForEach(fields.indices, id: \.self) { index in
+            GridRow {
+                Text(fields[index].label).foregroundStyle(.secondary)
+                Text(fields[index].value).gridColumnAlignment(.trailing)
             }
         }
-    }
-
-    private var pathLabel: String {
-        switch statistics?.path {
-        case .direct: "直连"
-        case .relay: "中继"
-        case nil: "—"
-        }
-    }
-
-    private func metric(_ label: String, _ value: String) -> some View {
-        GridRow {
-            Text(label).foregroundStyle(.secondary)
-            Text(value).gridColumnAlignment(.trailing)
-        }
-    }
-
-    private func value(_ number: Double?, unit: String) -> String {
-        guard let number else { return "—" }
-        return "\(number.formatted(.number.precision(.fractionLength(1)))) \(unit)"
-    }
-
-    private func milliseconds(_ duration: Duration?) -> String {
-        guard let duration else { return "—" }
-        let (seconds, attoseconds) = duration.components
-        return value(Double(seconds) * 1_000 + Double(attoseconds) / 1e15, unit: "毫秒")
     }
 }
 
@@ -486,7 +486,7 @@ private final class MouseSurface: NSView {
         NotificationCenter.default.removeObserver(self)
     }
 
-    @objc private func displayFrame(_ link: CADisplayLink) { controller.displayFrame() }
+    @objc private func displayFrame(_: CADisplayLink) { controller.displayFrame() }
     @objc private func updateFocus(_: Notification? = nil) {
         input.updateFocus(focus)
     }
