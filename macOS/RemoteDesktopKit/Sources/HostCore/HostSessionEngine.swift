@@ -347,7 +347,9 @@ public enum DisplayCaptureError: Error {
                         report, encoderAcceleration: peer.encoderAcceleration, counts: capture.frameCounts, at: clock.now
                       )
                 else { return }
-                logVideoDiagnostics((["主机画面采样"] + sample.diagnosticLines).joined(separator: " | "))
+                logVideoDiagnostics(Self.videoLog(
+                    "主机画面采样", sample: sample, largestKeyFrameBytes: report.outboundVideo?.largestKeyFrameBytes
+                ))
                 if inputOpen {
                     pendingVideoDiagnostics = sample
                     flushPendingVideoDiagnostics(on: current.peer)
@@ -356,6 +358,14 @@ public enum DisplayCaptureError: Error {
                 deadline = max(deadline + videoDiagnosticsInterval, clock.now + .seconds(1))
             }
         }
+    }
+
+    private static func videoLog(_ title: String, sample: HostVideoDiagnostics, largestKeyFrameBytes: Int?) -> String {
+        var lines = [title] + sample.diagnosticLines
+        if let bytes = largestKeyFrameBytes {
+            lines.append("最大关键帧：\(bytes) B")
+        }
+        return lines.joined(separator: " | ")
     }
 
     private func startCursorSync(for current: SignalingSession, peer: any HostSessionPeer) {
@@ -564,7 +574,10 @@ public enum DisplayCaptureError: Error {
                     finalReport: report, encoderAcceleration: peer.encoderAcceleration, counts: counts, at: endedAt
                 )
                 let title = report?.outboundVideo == nil ? "主机画面会话汇总（RTP 为最近可用采样）" : "主机画面会话汇总"
-                logVideoDiagnostics(([title] + summary.diagnosticLines).joined(separator: " | "))
+                logVideoDiagnostics(Self.videoLog(
+                    title, sample: summary,
+                    largestKeyFrameBytes: report?.outboundVideo?.largestKeyFrameBytes ?? sampling.largestKeyFrameBytes
+                ))
             }
         } else {
             current.close()

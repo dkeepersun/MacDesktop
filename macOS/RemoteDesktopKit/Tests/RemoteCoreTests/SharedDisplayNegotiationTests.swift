@@ -1,6 +1,72 @@
 import Foundation
+import MetalKit
 import RemoteCore
 import Testing
+@preconcurrency import WebRTC
+
+@Test @MainActor func senderPrefersFramerateAndOnlyUsesABitrateFloorForHostPairs() throws {
+    WebRTCSessionFactory.initializeWebRTC()
+    let factory = RTCPeerConnectionFactory()
+    let configuration = RTCConfiguration()
+    configuration.sdpSemantics = .unifiedPlan
+    let constraints = RTCMediaConstraints(mandatoryConstraints: nil, optionalConstraints: nil)
+    let connection = try #require(factory.peerConnection(with: configuration, constraints: constraints, delegate: nil))
+    defer { connection.close() }
+    let source = factory.videoSource(forScreenCast: true)
+    let track = factory.videoTrack(with: source, trackId: "shared-display")
+    let sender = try #require(connection.add(track, streamIds: ["shared-display"]))
+    var video = try SharedDisplaySender(sender: sender, configuration: .lan)
+    let start = ContinuousClock.now
+
+    #expect(sender.parameters.degradationPreference?.intValue == RTCDegradationPreference.maintainFramerate.rawValue)
+    #expect(sender.parameters.encodings.first?.networkPriority == .high)
+    #expect(sender.parameters.encodings.first?.bitratePriority == 4)
+    #expect(sender.parameters.encodings.first?.minBitrateBps == nil)
+    #expect(sender.parameters.encodings.first?.maxBitrateBps?.intValue == 15_000_000)
+    #expect(sender.parameters.encodings.first?.maxFramerate?.intValue == 60)
+
+    video.update(pair: .init(localType: .host, remoteType: .host, roundTripTimeSeconds: 0.01,
+                             availableOutgoingBitrate: 3_200_000), now: start)
+    #expect(sender.parameters.encodings.first?.minBitrateBps?.intValue == 4_000_000)
+    #expect(sender.parameters.encodings.first?.scaleResolutionDownBy?.doubleValue == 1)
+
+    let restricted = PeerStatistics.CandidatePair(localType: .host, remoteType: .relay, roundTripTimeSeconds: 0.15,
+                                                  availableOutgoingBitrate: 3_200_000)
+    video.update(pair: restricted, now: start + .seconds(1))
+    #expect(sender.parameters.encodings.first?.minBitrateBps == nil)
+    #expect(sender.parameters.encodings.first?.scaleResolutionDownBy?.doubleValue == 2)
+
+    let recovered = PeerStatistics.CandidatePair(localType: .host, remoteType: .serverReflexive,
+                                                 roundTripTimeSeconds: 0.07, availableOutgoingBitrate: 12_000_000)
+    video.update(pair: recovered, now: start + .seconds(2))
+    video.update(pair: restricted, now: start + .seconds(3))
+    for second in 4...8 { video.update(pair: recovered, now: start + .seconds(second)) }
+    #expect(sender.parameters.encodings.first?.scaleResolutionDownBy?.doubleValue == 2)
+    video.update(pair: recovered, now: start + .seconds(9))
+    #expect(sender.parameters.encodings.first?.scaleResolutionDownBy?.doubleValue == 1.5)
+    for second in 10...15 { video.update(pair: recovered, now: start + .seconds(second)) }
+    #expect(sender.parameters.encodings.first?.scaleResolutionDownBy?.doubleValue == 1)
+    #expect(sender.parameters.encodings.first?.minBitrateBps == nil)
+
+    video.update(pair: restricted, now: start + .seconds(16))
+    video.update(pair: recovered, now: start + .seconds(17))
+    video.update(pair: recovered, now: start + .seconds(22))
+    #expect(sender.parameters.encodings.first?.scaleResolutionDownBy?.doubleValue == 2)
+}
+
+@Test @MainActor func metalRendererUses60FPSBeforeItHasAScreen() throws {
+    let renderer = SharedDisplayRenderer(frame: .zero)
+    if renderer.drawingView == nil {
+        // The sandbox can hide GPU devices from the native renderer.
+        renderer.addSubview(MTKView(frame: .zero, device: nil))
+    }
+    let drawingView = try #require(renderer.drawingView)
+    drawingView.preferredFramesPerSecond = 30
+    renderer.viewDidMoveToWindow()
+    #expect(drawingView.preferredFramesPerSecond == 60)
+    #expect(!drawingView.isPaused)
+    #expect(!drawingView.enableSetNeedsDisplay)
+}
 
 @Test @MainActor func offerAndAnswerPreferHighThenBaselineFor1080p60() async throws {
     let hostFactory = WebRTCSessionFactory()
@@ -12,6 +78,7 @@ import Testing
         controller.close()
     }
     _ = try host.addSharedDisplayTrack(configuration: .lan)
+    try host.createDataChannel(label: "input")
     let offer = try await host.makeOffer()
     try await controller.setRemoteDescription(offer, type: .offer)
     let answer = try await controller.makeAnswer()
@@ -20,18 +87,25 @@ import Testing
     for (description, sdp) in [("offer", offer), ("answer", answer)] {
         let lines = sdp.split(whereSeparator: \.isNewline)
         let video = try #require(lines.first { $0.hasPrefix("m=video ") })
+        #expect(lines.contains { $0.hasPrefix("a=rtpmap:") && $0.hasSuffix(" flexfec-03/90000") })
+        #expect(lines.contains { $0.hasPrefix("a=extmap:") && $0.hasSuffix(" http://www.webrtc.org/experiments/rtp-hdrext/playout-delay") })
         var profiles: [Substring] = []
         for payload in video.split(separator: " ").dropFirst(3) {
             let mapping = try #require(lines.first { $0.hasPrefix("a=rtpmap:\(payload) ") })
             let codec = try #require(mapping.split(separator: " ").last)
-            if ["rtx/90000", "red/90000", "ulpfec/90000"].contains(codec.lowercased()) { continue }
+            if ["rtx/90000", "red/90000", "ulpfec/90000", "flexfec-03/90000"].contains(codec.lowercased()) { continue }
             #expect(codec == "H264/90000")
+            #expect(lines.contains("a=rtcp-fb:\(payload) nack"[...]))
+            let rtx = try #require(lines.first { $0.hasPrefix("a=fmtp:") && $0.hasSuffix(" apt=\(payload)") })
+            let rtxPayload = rtx.dropFirst("a=fmtp:".count).prefix { $0 != " " }
+            #expect(lines.contains("a=rtpmap:\(rtxPayload) rtx/90000"[...]))
             let format = try #require(lines.first { $0.hasPrefix("a=fmtp:\(payload) ") })
             let key = try #require(format.range(of: "profile-level-id="))
             profiles.append(format[key.upperBound...].prefix { $0.isHexDigit })
         }
         #expect(profiles == ["640c2a", "42e02a"], "\(description) profiles in payload preference order")
     }
+    #expect(offer.split(whereSeparator: \.isNewline).contains { $0.hasPrefix("a=ssrc-group:FEC-FR ") })
 }
 
 @Test(.timeLimit(.minutes(1)), arguments: [false, true])

@@ -2,9 +2,11 @@
 
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 REPO = Path(__file__).resolve().parents[1]
@@ -12,6 +14,139 @@ GO_LISTENER = "LISTEN 0 4096 *:9443 *:* users:((\"server\",pid=42,fd=3))"
 TURN_TCP = "LISTEN 0 1024 10.0.0.10:3478 0.0.0.0:* users:((\"turnserver\",pid=43,fd=3))"
 TURN_UDP = "UNCONN 0 0 10.0.0.10:3478 0.0.0.0:* users:((\"turnserver\",pid=43,fd=4))"
 RELAY_SOCKET = "UNCONN 0 0 10.0.0.10:{port} 0.0.0.0:* users:((\"{process}\",pid={pid},fd=9))"
+
+
+class WeakNetworkTest(unittest.TestCase):
+    def test_shell_syntax_and_shellcheck(self):
+        for command in (["bash", "-n"], ["shellcheck"]):
+            result = subprocess.run(
+                [*command, "scripts/weak-network.sh"], cwd=REPO, capture_output=True, text=True, timeout=5,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_presets_use_scoped_udp_rules(self):
+        for preset, bandwidth, delay, loss in (
+            ("lan-wifi", "0", "0", "0.02"),
+            ("wan-good", "20Mbit/s", "20", "0.005"),
+            ("wan-fair", "8Mbit/s", "50", "0.02"),
+            ("wan-poor", "4Mbit/s", "75", "0.03"),
+        ):
+            with self.subTest(preset=preset):
+                result = subprocess.run(
+                    ["bash", "scripts/weak-network.sh", "--dry-run", preset, "192.0.2.1", "192.0.2.2"],
+                    cwd=REPO, capture_output=True, text=True, timeout=5,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                rules = [line for line in result.stdout.splitlines() if line.startswith("dummynet ")]
+                self.assertTrue(any("out quick inet proto udp from 192.0.2.1 to 192.0.2.2" in line for line in rules))
+                self.assertTrue(any("in quick inet proto udp from 192.0.2.2 to 192.0.2.1" in line for line in rules))
+                self.assertTrue(all("proto udp" in line and " any " not in line for line in rules))
+                self.assertIn(f"bw {bandwidth} delay {delay} plr {loss}", result.stdout)
+                if preset == "lan-wifi":
+                    self.assertIn("probability 20%", result.stdout)
+                    self.assertIn("delay 25 plr 0.02", result.stdout)
+                if sys.platform == "darwin":
+                    parsed = subprocess.run(
+                        ["/sbin/pfctl", "-n", "-a", "com.apple/mac-desktop-weak-network", "-f", "-"],
+                        input="\n".join(rules) + "\n", capture_output=True, text=True, timeout=5,
+                    )
+                    self.assertEqual(parsed.returncode, 0, parsed.stderr)
+
+    def test_rejects_address_expressions_and_mixed_families(self):
+        for peer in ("any", "192.0.2.0/24", "192.0.2.2\nblock all", "fd00::2"):
+            result = subprocess.run(
+                ["bash", "scripts/weak-network.sh", "--dry-run", "wan-good", "192.0.2.1", peer],
+                cwd=REPO, capture_output=True, text=True, timeout=5,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertNotIn("dummynet", result.stdout)
+
+    def test_restores_only_its_rules_pipes_and_pf_reference(self):
+        (REPO / ".cache").mkdir(exist_ok=True)
+        for stop in ("interrupt", "restore", "load-error", "enable-interrupt"):
+            with self.subTest(stop=stop), tempfile.TemporaryDirectory(dir=REPO / ".cache") as temporary:
+                root = Path(temporary)
+                script = root / "weak-network.sh"
+                source = (REPO / "scripts/weak-network.sh").read_text()
+                script.write_text(source.replace("/var/run/mac-desktop-weak-network", str(root / "state"))
+                                  .replace("/sbin/pfctl", str(root / "pfctl"))
+                                  .replace("/usr/sbin/dnctl", str(root / "dnctl"))
+                                  .replace("(( EUID == 0 ))", "true"))
+                shim = root / "shim"
+                shim.write_text(f"#!{sys.executable}\n" + WEAK_NETWORK_COMMANDS)
+                shim.chmod(0o755)
+                for command in ("pfctl", "dnctl"):
+                    (root / command).symlink_to(shim)
+                env = {**os.environ, "TEST_ROOT": str(root), "TEST_STOP": stop}
+                process = subprocess.Popen(
+                    ["bash", str(script), "wan-fair", "192.0.2.1", "192.0.2.2"],
+                    env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True,
+                )
+                try:
+                    if stop != "load-error":
+                        marker = "enabling" if stop == "enable-interrupt" else "loaded"
+                        deadline = time.monotonic() + 5
+                        while not (root / marker).exists() and process.poll() is None and time.monotonic() < deadline:
+                            time.sleep(0.02)
+                        self.assertTrue((root / marker).exists(), f"mock PF did not reach {marker}")
+                        if stop in ("interrupt", "enable-interrupt"):
+                            os.killpg(process.pid, signal.SIGINT)
+                        else:
+                            restored = subprocess.run(["bash", str(script), "--restore"], env=env, timeout=8)
+                            self.assertEqual(restored.returncode, 0)
+                    _, errors = process.communicate(timeout=8)
+                    expected_exit = {"interrupt": 130, "restore": 0, "load-error": 1, "enable-interrupt": 130}
+                    self.assertEqual(process.returncode, expected_exit[stop], errors)
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+                        process.communicate()
+                self.assertFalse((root / "state").exists())
+                clear_anchor = "pfctl -a com.apple/mac-desktop-weak-network -F dummynet\n"
+                self.assertTrue((root / "calls").read_text().endswith(
+                    ("" if stop == "enable-interrupt" else clear_anchor) +
+                    "dnctl pipe show 42870\n"
+                    "dnctl pipe delete 42870\n"
+                    "dnctl pipe show 42871\n"
+                    "dnctl pipe delete 42871\n"
+                    "pfctl -X 216\n"
+                ))
+
+
+WEAK_NETWORK_COMMANDS = """
+import os
+from pathlib import Path
+import sys
+import time
+
+root = Path(os.environ["TEST_ROOT"])
+name = Path(sys.argv[0]).name
+args = sys.argv[1:]
+with (root / "calls").open("a") as log:
+    print(name, *args, file=log)
+if name == "pfctl":
+    if args == ["-s", "dummynet"]:
+        print('dummynet-anchor "com.apple/*"')
+    elif args == ["-E"]:
+        if os.environ["TEST_STOP"] == "enable-interrupt":
+            (root / "enabling").touch()
+            time.sleep(0.5)
+        print("Token : 216", file=sys.stderr)
+    elif args[-2:] == ["-F", "dummynet"]:
+        assert args[:2] == ["-a", "com.apple/mac-desktop-weak-network"]
+        (root / "loaded").unlink(missing_ok=True)
+    elif "-f" in args and "-n" not in args:
+        if os.environ["TEST_STOP"] == "load-error":
+            sys.exit(1)
+        (root / "loaded").touch()
+elif args[2] == "config":
+    (root / args[1]).touch()
+elif args[1] == "show":
+    if (root / args[2]).exists():
+        print(args[2] + ":")
+elif args[1] == "delete":
+    (root / args[2]).unlink()
+"""
 
 
 class DeploymentTest(unittest.TestCase):

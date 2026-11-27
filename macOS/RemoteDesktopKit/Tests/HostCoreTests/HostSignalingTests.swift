@@ -140,7 +140,7 @@ import Testing
             framesEncoded: 250, totalEncodeTime: 1.5, bytesSent: 2_500_000,
             targetBitrate: 3_000_000, qualityLimitationReason: "cpu",
             qualityLimitationDurations: ["cpu": 1.25, "none": 3.75],
-            encoderImplementation: "VideoToolbox", powerEfficientEncoder: true
+            encoderImplementation: "VideoToolbox", powerEfficientEncoder: true, largestKeyFrameBytes: 44_032
         ),
         selectedCandidatePair: .init(
             localType: .host, remoteType: .host, roundTripTimeSeconds: 0.01, localNetworkInterface: .wifi
@@ -150,6 +150,7 @@ import Testing
     let sampled = try #require(await messages.next())
     let sent = try #require(peer.videoDiagnostics.last)
     #expect(sampled.contains("VideoToolbox"))
+    #expect(sampled.contains("最大关键帧：44032 B"))
     #expect(sent.captureFramesPerSecond.map { $0 > 0 } == true)
     #expect(sent.idleFrames == 20)
     #expect(sent.sendFramesPerSecond == 50)
@@ -169,6 +170,7 @@ import Testing
     #expect(summary.contains("会话汇总"))
     #expect(summary.contains("静止跳过帧：23"))
     #expect(summary.contains("平均编码耗时：6 ms"))
+    #expect(summary.contains("最大关键帧：44032 B"))
 }
 
 @Test @MainActor func hostPreventsSystemIdleSleepUntilItQuits() async {
@@ -377,7 +379,7 @@ private enum SessionPowerEnd: CaseIterable {
     #expect(capture.videoConfiguration?.framesPerSecond == 60)
     #expect(peer.videoConfiguration?.framesPerSecond == 60)
     #expect(peer.videoConfiguration?.maximumBitrateBitsPerSecond == 15_000_000)
-    #expect(peer.videoConfiguration?.degradationPreference == .maintainResolution)
+    #expect(peer.videoConfiguration?.degradationPreference == .maintainFramerate)
 }
 
 @Test @MainActor func hostQueuesEarlyICEUntilAnswerAndIgnoresOtherSessions() async throws {
