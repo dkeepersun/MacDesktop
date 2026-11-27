@@ -2,6 +2,7 @@
 
 import os
 from pathlib import Path
+import shlex
 import signal
 import subprocess
 import sys
@@ -71,14 +72,17 @@ class WeakNetworkTest(unittest.TestCase):
             self.assertNotIn("dummynet", result.stdout)
 
     def simulated_session(self, root, stop, pf_profile="disabled-clean"):
+        def fixture_path(name):
+            return shlex.quote(str(root / name))
+
         script = root / "weak-network.sh"
         source = (REPO / "scripts/weak-network.sh").read_text()
         if stop == "late-restore":
-            source = source.replace("/usr/bin/lockf", f'"{root / "lockf"}"')
-        script.write_text(source.replace("/var/run/mac-desktop-weak-network", str(root / "state"))
-                          .replace("/sbin/pfctl", str(root / "pfctl"))
-                          .replace("/usr/sbin/dnctl", str(root / "dnctl"))
-                          .replace('rmdir "$state"', f'"{root / "rmdir"}" "$state"')
+            source = source.replace("/usr/bin/lockf", fixture_path("lockf"))
+        script.write_text(source.replace("/var/run/mac-desktop-weak-network", fixture_path("state"))
+                          .replace("/sbin/pfctl", fixture_path("pfctl"))
+                          .replace("/usr/sbin/dnctl", fixture_path("dnctl"))
+                          .replace('rmdir "$state"', f'{fixture_path("rmdir")} "$state"')
                           .replace("(( EUID == 0 ))", "true"))
         shim = root / "shim"
         shim.write_text(f"#!{sys.executable}\n" + WEAK_NETWORK_COMMANDS)
@@ -232,7 +236,9 @@ class WeakNetworkTest(unittest.TestCase):
 
     def test_restores_only_its_rules_pipes_and_pf_state(self):
         for stop in ("interrupt", "restore", "load-error", "enable-interrupt", "killed", "late-restore"):
-            with self.subTest(stop=stop), tempfile.TemporaryDirectory(dir=REPO / ".cache") as temporary:
+            with self.subTest(stop=stop), tempfile.TemporaryDirectory(
+                dir=REPO / ".cache", prefix="weak network $state ",
+            ) as temporary:
                 root = Path(temporary)
                 command, env = self.simulated_session(root, stop)
                 process = subprocess.Popen(
