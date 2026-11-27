@@ -113,20 +113,50 @@ import Testing
     let items = Array(repeating: [ClipboardRepresentation(.plainText, Data([0x41]))], count: 600_000)
     pair.hostClipboard.copy(items)
 
+    pair.host.checkClipboard()
+    #expect(pair.hostChannel.sent.isEmpty)
+    try #require(await pair.waitFor { !pair.hostChannel.sent.isEmpty })
     let packets = try pair.hostChannel.collectTransfer(from: pair.host, maximumChecks: 128)
     let start = try JSONDecoder().decode(TransferControl.self, from: try #require(packets.first).data)
     #expect(start.byteCount == 600_000)
     #expect(try #require(start.manifestByteCount) > 20 * 1024 * 1024)
-    for packet in packets {
+    for packet in packets.dropLast() {
         pair.controllerChannel.receive([packet])
         await Task.yield()
     }
+    pair.controllerChannel.receive([try #require(packets.last)])
+    #expect(pair.controllerClipboard.changeCount == 0)
+    try #require(await pair.waitFor { pair.controllerClipboard.changeCount != 0 })
     #expect(pair.controllerClipboard.items.count == items.count)
     let arrivedIntact = pair.controllerClipboard.items == items
     #expect(arrivedIntact)
 }
 
-@Test @MainActor func clipboardTransferAccepts20MiBButNotOneByteMore() throws {
+@Test @MainActor func clipboardTransferKeepsCopiesInOrderWhileLargeReceivesAreAssembled() async throws {
+    let pair = ClipboardPair()
+    defer { pair.close() }
+
+    func collectImage(_ byte: UInt8) async throws -> [TransferTestChannel.Packet] {
+        pair.hostClipboard.copy([.png: Data(repeating: byte, count: 2 * 1024 * 1024)])
+        pair.host.checkClipboard()
+        try #require(await pair.waitFor { !pair.hostChannel.sent.isEmpty })
+        return try pair.hostChannel.collectTransfer(from: pair.host, maximumChecks: 16)
+    }
+
+    let olderImage = try await collectImage(0xA1)
+    let text = try pair.collectCopy("较新的文字", from: .host)
+    let newerImage = try await collectImage(0xB2)
+    pair.controllerChannel.receive(olderImage)
+    pair.controllerChannel.receive(text)
+    pair.controllerChannel.receive(newerImage)
+
+    #expect(pair.controllerClipboard.text == "较新的文字")
+    #expect(pair.controllerClipboard.changeCount == 1)
+    try #require(await pair.waitFor { pair.controllerClipboard.firstItemContents[.png]?.first == 0xB2 })
+    #expect(pair.controllerClipboard.changeCount == 2)
+}
+
+@Test @MainActor func clipboardTransferAccepts20MiBButNotOneByteMore() async throws {
     let pair = ClipboardPair()
     defer { pair.close() }
     let text = String(repeating: "é", count: 10 * 1024 * 1024)
@@ -140,13 +170,14 @@ import Testing
     pair.deliver()
 
     pair.controllerChannel.receive(try pair.collectCopy(text, from: .host))
+    try #require(await pair.waitFor { pair.controllerClipboard.changeCount != 0 })
     let matches = pair.controllerClipboard.text == text
     #expect(matches)
 }
 
 @Test(arguments: [true, false]) @MainActor func clipboardTransferLimitsTheWholeCopyAndReportsOnce(
     fromHost: Bool
-) throws {
+) async throws {
     let pair = ClipboardPair()
     defer { pair.close() }
     let (clipboard, sender, channel, receiver, destination) = pair.direction(fromHost: fromHost)
@@ -154,8 +185,12 @@ import Testing
         .png: Data(repeating: 0xFF, count: 18 * 1024 * 1024),
         .tiff: Data(repeating: 0xFE, count: 2 * 1024 * 1024),
     ]
-    let packets = try pair.collectCopy(exactLimit, from: fromHost ? .host : .controller)
+    clipboard.copy(exactLimit)
+    sender.checkClipboard()
+    try #require(await pair.waitFor { !channel.sent.isEmpty })
+    let packets = try channel.collectTransfer(from: sender, maximumChecks: 100)
     receiver.receive(packets)
+    try #require(await pair.waitFor { destination.changeCount != 0 })
     pair.deliver()
     let arrivedIntact = destination.firstItemContents == exactLimit
     #expect(arrivedIntact)
@@ -273,6 +308,52 @@ import Testing
 
 private enum ClipboardReadInterruption: Sendable {
     case newCopy, disableAndReenable, closeAndReopen
+}
+
+@Test(arguments: [true, false]) @MainActor func clipboardTransferUsesRemoteCopyWhenPendingLocalReadCannotSync(
+    oversized: Bool
+) throws {
+    let pair = ClipboardPair()
+    defer { pair.close() }
+    pair.controllerClipboard.deferNextRead = true
+    pair.controllerClipboard.nextSnapshot = oversized ? .tooLarge : .readFailed
+    pair.controllerClipboard.copy("不能同步的控制端复制")
+    pair.controller.checkClipboard()
+
+    pair.controllerChannel.receive(try pair.collectCopy("完整的主机复制", from: .host))
+    #expect(pair.controllerClipboard.text == "不能同步的控制端复制")
+    pair.controllerClipboard.completeDeferredRead()
+    #expect(pair.controllerClipboard.text == "完整的主机复制")
+    #expect(pair.oversizeNoticeCount == (oversized ? 1 : 0))
+}
+
+@Test @MainActor func clipboardTransferSendsACompletedReadWithoutWaitingForAnotherPoll() {
+    let pair = ClipboardPair()
+    defer { pair.close() }
+    pair.controllerClipboard.deferNextRead = true
+    pair.controllerClipboard.copy("获焦时复制")
+    pair.controller.checkClipboard()
+
+    pair.controllerClipboard.completeDeferredRead()
+    pair.deliver()
+    #expect(pair.hostClipboard.text == "获焦时复制")
+}
+
+@Test @MainActor func clipboardTransferReadsNewCopiesBeforeAnOldSessionReadReturns() throws {
+    let pair = ClipboardPair()
+    defer { pair.close() }
+    pair.controllerClipboard.deferNextRead = true
+    pair.controllerClipboard.copy("旧会话等待读取")
+    pair.controller.checkClipboard()
+    pair.close()
+    pair.hostChannel.open()
+    pair.controllerChannel.open()
+    pair.deliver()
+
+    pair.hostChannel.receive(try pair.collectCopy("新会话复制", from: .controller))
+    pair.controllerClipboard.completeDeferredRead()
+    pair.deliver()
+    #expect(pair.hostClipboard.text == "新会话复制")
 }
 
 @Test(arguments: [ClipboardReadInterruption.newCopy, .disableAndReenable, .closeAndReopen])
@@ -595,6 +676,15 @@ func clipboardTransferControlFixtureRoundTrip(_ fixture: String, _ kind: String)
         }
     }
 
+    func waitFor(_ condition: () -> Bool) async -> Bool {
+        let clock = ContinuousClock()
+        let deadline = clock.now + .seconds(15)
+        while !condition(), clock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(2))
+        }
+        return condition()
+    }
+
     func collectCopy(_ text: String, from role: ClipboardTransfer.Role) throws -> [TransferTestChannel.Packet] {
         try collectCopy([.plainText: Data(text.utf8)], from: role)
     }
@@ -617,6 +707,7 @@ func clipboardTransferControlFixtureRoundTrip(_ fixture: String, _ kind: String)
 
 @MainActor private final class TransferTestClipboard: Clipboard {
     var deferNextRead = false
+    var nextSnapshot: ClipboardSnapshot?
     private var deferredRead: (() -> Void)?
     private(set) var changeCount = 0
     private(set) var items: ClipboardContents = []
@@ -626,7 +717,8 @@ func clipboardTransferControlFixtureRoundTrip(_ fixture: String, _ kind: String)
     var text: String? { firstItemContents[.plainText].flatMap { String(data: $0, encoding: .utf8) } }
 
     func readContents(maximumBytes: Int, completion: @escaping @MainActor (ClipboardSnapshot) -> Void) {
-        let snapshot = ClipboardSnapshot.contents(items)
+        let snapshot = nextSnapshot ?? .contents(items)
+        nextSnapshot = nil
         if deferNextRead {
             deferNextRead = false
             deferredRead = { completion(snapshot) }

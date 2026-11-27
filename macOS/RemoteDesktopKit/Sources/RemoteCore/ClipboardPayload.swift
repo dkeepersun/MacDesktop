@@ -1,38 +1,77 @@
 import Foundation
 
-struct ClipboardPayload {
-    private struct Representation: Decodable {
+struct ClipboardPayload: Sendable {
+    private struct Representation: Codable, Sendable {
         let format: ClipboardFormat
         let byteCount: Int
     }
 
+    enum Preparation: Sendable {
+        case ready(ClipboardPayload)
+        case tooLarge
+        case unavailable
+    }
+
     static let maximumBytes = 20 * 1024 * 1024
+    static let inlineBytes = 1024 * 1024
+    static let inlineItems = 256
     private static let maximumWireBytes = (Int(UInt32.max) + 1) * TransferChunk.maximumPayloadSize
 
     let bytes: Data
     let byteCount: Int
     let manifestByteCount: Int?
 
-    init?(items: ClipboardContents, byteCount: Int) {
+    static func needsPreparationOffMain(_ snapshot: ClipboardSnapshot) -> Bool {
+        guard case let .contents(items) = snapshot else { return false }
+        if items.count > inlineItems { return true }
+        guard singlePlainText(in: items) == nil, let bytes = contentSize(items) else { return false }
+        return bytes > inlineBytes
+    }
+
+    static func prepare(_ snapshot: ClipboardSnapshot) -> Preparation {
+        switch snapshot {
+        case .tooLarge: return .tooLarge
+        case .readFailed: return .unavailable
+        case let .contents(items):
+            guard !items.isEmpty else { return .unavailable }
+            guard let size = contentSize(items) else { return .tooLarge }
+            guard let payload = ClipboardPayload(items: items, byteCount: size) else { return .unavailable }
+            return .ready(payload)
+        }
+    }
+
+    private static func contentSize(_ items: ClipboardContents) -> Int? {
+        var remaining = maximumBytes
+        for representation in items.joined() {
+            guard representation.data.count <= remaining else { return nil }
+            remaining -= representation.data.count
+        }
+        return maximumBytes - remaining
+    }
+
+    private static func singlePlainText(in items: ClipboardContents) -> Data? {
+        guard items.count == 1, let item = items.first, item.count == 1,
+              let text = item.first, text.format == .plainText else { return nil }
+        return text.data
+    }
+
+    private init?(items: ClipboardContents, byteCount: Int) {
         self.byteCount = byteCount
-        if items.count == 1, let item = items.first, item.count == 1,
-           let text = item.first, text.format == .plainText {
-            bytes = text.data
+        if let text = Self.singlePlainText(in: items) {
+            bytes = text
             manifestByteCount = nil
             return
         }
 
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .withoutEscapingSlashes
         var payload = Data([0x5B]) // [
         for (itemIndex, item) in items.enumerated() {
+            guard !Task.isCancelled, let encoded = try? encoder.encode(item.map({
+                Representation(format: $0.format, byteCount: $0.data.count)
+            })) else { return nil }
             if itemIndex != 0 { payload.append(0x2C) }
-            payload.append(0x5B)
-            for (index, representation) in item.enumerated() {
-                if index != 0 { payload.append(0x2C) }
-                // Format names are fixed ASCII tokens and lengths are decimal integers.
-                let entry = #"{"format":"\#(representation.format.rawValue)","byteCount":\#(representation.data.count)}"#
-                payload.append(contentsOf: entry.utf8)
-            }
-            payload.append(0x5D)
+            payload.append(encoded)
         }
         payload.append(0x5D)
         guard payload.count <= Self.maximumWireBytes - byteCount else { return nil }
@@ -57,7 +96,7 @@ struct ClipboardPayload {
     }
 
     // Keep only one item's JSON in memory, then retain its validated representation lengths.
-    struct Manifest {
+    struct Manifest: Sendable {
         private enum Position { case opening, nextItem, item, separator, closed }
 
         private static let maximumItemBytes = 1024
@@ -75,6 +114,7 @@ struct ClipboardPayload {
         }
 
         var isComplete: Bool { position == .closed && remainingContentBytes == 0 }
+        var itemCount: Int { items.count }
 
         mutating func append(_ bytes: Data) -> Bool {
             for byte in bytes {
@@ -139,10 +179,11 @@ struct ClipboardPayload {
             var contents: ClipboardContents = []
             contents.reserveCapacity(items.count)
             for entries in items {
+                guard !Task.isCancelled else { return nil }
                 var item: [ClipboardRepresentation] = []
                 for entry in entries {
                     let end = offset + entry.byteCount
-                    let data = bytes.subdata(in: offset..<end)
+                    let data = bytes[offset..<end]
                     if entry.format == .plainText, String(data: data, encoding: .utf8) == nil { return nil }
                     item.append(ClipboardRepresentation(entry.format, data))
                     offset = end
