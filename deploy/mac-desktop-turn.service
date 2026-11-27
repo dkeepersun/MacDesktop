@@ -1,0 +1,23 @@
+[Unit]
+Description=Mac Desktop coturn
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=notify
+TimeoutStartSec=30s
+User=mac-desktop-turn
+Group=mac-desktop-turn
+SupplementaryGroups=mac-desktop-tls
+RuntimeDirectory=mac-desktop-turn
+StateDirectory=mac-desktop-turn
+StateDirectoryMode=0700
+ExecStart=/usr/local/lib/mac-desktop/turnserver -c /etc/mac-desktop/turnserver.conf
+Restart=on-failure
+RestartSec=5s
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target

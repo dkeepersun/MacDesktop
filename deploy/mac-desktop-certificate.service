@@ -1,0 +1,18 @@
+[Unit]
+Description=Issue or renew the Mac Desktop certificate via ACME DNS-01
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+Environment=ACME_DNS_PROVIDER=route53
+EnvironmentFile=/etc/mac-desktop/acme.env
+EnvironmentFile=/etc/mac-desktop/server.env
+UnsetEnvironment=MAC_DESKTOP_ACCESS_KEY TURN_SHARED_SECRET
+StateDirectory=mac-desktop-acme
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/mac-desktop-acme
+UMask=0077
+ExecStart=/usr/local/lib/mac-desktop/lego run --server letsencrypt --accept-tos --path /var/lib/mac-desktop-acme --cert.name ${TURN_REALM} --email ${ACME_EMAIL} --dns ${ACME_DNS_PROVIDER} --domains ${TURN_REALM}
+# Also retry publication if a previous run issued the certificate but could not deploy it.
+ExecStart=/usr/local/lib/mac-desktop/publish-certificate /var/lib/mac-desktop-acme/certificates/${TURN_REALM}.crt /var/lib/mac-desktop-acme/certificates/${TURN_REALM}.key ${TURN_REALM}

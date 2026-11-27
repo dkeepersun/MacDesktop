@@ -38,6 +38,14 @@ test_go() (
         GOMODCACHE="$repo_root/.cache/go-mod" go test ./...
 )
 
+test_deploy() (
+    cd "$repo_root" &&
+        shellcheck deploy/install.sh deploy/publish-certificate.sh &&
+        bash deploy/install.sh --dry-run &&
+        bash deploy/publish-certificate.sh --dry-run &&
+        python3 scripts/test_deploy.py
+)
+
 test_swift() (
     args=(--cache-path "$repo_root/.cache/swiftpm"
           --config-path "$repo_root/.cache/swiftpm-config"
@@ -97,6 +105,7 @@ build_app() (
 )
 
 run_step "Land watcher tests" python3 "$repo_root/scripts/test_land_watch.py"
+run_step "Deployment checks" test_deploy
 run_step "Go tests" test_go
 run_step "Swift Package tests" test_swift
 run_step "Host build" build_app Host NO
