@@ -3,12 +3,17 @@ import Foundation
 import UniformTypeIdentifiers
 
 @MainActor public final class SystemClipboard: Clipboard {
+    package enum WriteSource: Sendable { case local, remote }
+
+    public static let general = SystemClipboard()
+
     private let queue: DispatchQueue
     private let readChange: @Sendable () -> ClipboardChange?
+    private let replaceContents: @Sendable (ClipboardContents, WriteSource) -> ClipboardWriteResult
     private let reader: ClipboardReader
     private let writer: ClipboardWriter
 
-    public convenience init() {
+    private convenience init() {
         let queue = DispatchQueue(label: "mac-desktop.clipboard", qos: .utility)
         let pasteboard = NativePasteboard(queue: queue)
         self.init(queue: queue, observeChange: pasteboard.observeChange, loadItems: pasteboard.loadItems,
@@ -19,10 +24,11 @@ import UniformTypeIdentifiers
         queue: DispatchQueue = DispatchQueue(label: "mac-desktop.clipboard", qos: .utility),
         observeChange: @escaping @Sendable () -> ClipboardChange?,
         loadItems: @escaping @Sendable () -> ClipboardReader.LoadedItems,
-        replaceContents: @escaping @Sendable (ClipboardContents) -> ClipboardWriteResult
+        replaceContents: @escaping @Sendable (ClipboardContents, WriteSource) -> ClipboardWriteResult
     ) {
         self.queue = queue
         readChange = observeChange
+        self.replaceContents = replaceContents
         reader = ClipboardReader(queue: queue, matchesChangeCount: { expected in
             guard let observed = observeChange() else { return false }
             return observed.count == expected && !observed.isRemoteWrite
@@ -30,7 +36,21 @@ import UniformTypeIdentifiers
         writer = ClipboardWriter(queue: queue) { contents, expected, operation in
             guard let observed = observeChange() else { return .failed }
             guard observed.count == expected, operation.beginWrite() else { return .changed }
-            return replaceContents(contents)
+            return replaceContents(contents, .remote)
+        }
+    }
+
+    public func copyText(_ text: String) async -> Bool {
+        let contents = [[ClipboardRepresentation(.plainText, Data(text.utf8))]]
+        return await withCheckedContinuation { completion in
+            queue.async { [replaceContents] in
+                let result = autoreleasepool { replaceContents(contents, .local) }
+                if case .written = result {
+                    completion.resume(returning: true)
+                } else {
+                    completion.resume(returning: false)
+                }
+            }
         }
     }
 
@@ -112,12 +132,15 @@ private final class NativePasteboard: @unchecked Sendable {
         })
     }
 
-    func replaceContents(_ contents: ClipboardContents) -> ClipboardWriteResult {
+    func replaceContents(_ contents: ClipboardContents, source: SystemClipboard.WriteSource) -> ClipboardWriteResult {
         guard !contents.isEmpty, let pasteboard = connect(), PasteboardClear(pasteboard) == noErr else { return .failed }
         let written = putItems(contents, into: pasteboard)
-        isRemoteWrite = PasteboardSynchronize(pasteboard).contains(.clientIsOwner)
+        let flags = PasteboardSynchronize(pasteboard)
+        // Another local reference can still belong to this app after replacing our write.
+        let ownsWrite = flags.contains(.clientIsOwner) && !flags.contains(.modified)
+        isRemoteWrite = ownsWrite && source == .remote
         generation += 1
-        guard isRemoteWrite else { return .changed }
+        guard ownsWrite else { return .changed }
         return written ? .written(changeCount: generation) : .failed
     }
 

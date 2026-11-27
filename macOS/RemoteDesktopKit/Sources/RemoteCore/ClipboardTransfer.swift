@@ -247,6 +247,7 @@ public enum TransferChannelEvent: Sendable {
         preferred = value
         guard poll != nil else { return }
         resetContent()
+        pendingPolicy = nil
         resetClipboardBaseline()
         sendPreference()
     }
@@ -254,9 +255,9 @@ public enum TransferChannelEvent: Sendable {
     package func checkClipboard() {
         guard poll != nil, let buffered = channel.bufferedAmount else { return }
         flushPolicy()
-        guard enabled else { return }
+        guard enabled || changeCount == nil else { return }
 
-        if !observeClipboard() { flushOutgoing(buffered: buffered) }
+        if !observeClipboard(), enabled { flushOutgoing(buffered: buffered) }
     }
 
     private func flushOutgoing(buffered: UInt64) {
@@ -274,6 +275,7 @@ public enum TransferChannelEvent: Sendable {
             clipboardObservation = nil
             if changeCount == nil, let observation {
                 changeCount = observation.count
+                flushPolicy()
             }
             guard enabled, let buffered = channel.bufferedAmount else { return }
             if let observation {
@@ -459,7 +461,8 @@ public enum TransferChannelEvent: Sendable {
     }
 
     private func flushPolicy() {
-        guard let policy = pendingPolicy, send(policy) else { return }
+        // An enable request or acknowledgement promises a usable clipboard baseline.
+        guard let policy = pendingPolicy, !preferred || changeCount != nil, send(policy) else { return }
         pendingPolicy = nil
         if role == .host { enabled = preferred }
     }
@@ -480,9 +483,9 @@ public enum TransferChannelEvent: Sendable {
             firstPolicy = false
             preferred = value
             resetContent()
-            if needsBaseline { resetClipboardBaseline() }
             // The ordered acknowledgement follows any content queued under the previous setting.
             pendingPolicy = TransferControl(.ack, id: id)
+            if needsBaseline { resetClipboardBaseline() }
             checkClipboard()
         case .ack:
             guard role == .controller, id == expectedPolicyAck else { return }
