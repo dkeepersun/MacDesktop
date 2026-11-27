@@ -138,6 +138,68 @@ private enum SignalingSocketScenario: CaseIterable {
 }
 
 @Test(.timeLimit(.minutes(1)))
+@MainActor private func signalingStaysConnectedWhenARegularPingIsDelayed() async throws {
+    let (listener, port, connections) = try await listenForSignaling(autoReplyPing: false)
+    defer { listener.cancel() }
+    var delayNextProbe = false
+    let configuredSocket = SignalingSocket(
+        serverAddress: "127.0.0.1:\(port)",
+        heartbeatInterval: .milliseconds(200),
+        pongTimeout: .seconds(1),
+        sleepUntilProbe: { scheduled in
+            // Simulate resuming after the old Pong deadline without blocking other tests.
+            let resumeAt = delayNextProbe ? scheduled + .seconds(1.5) : scheduled
+            delayNextProbe = false
+            try await ContinuousClock().sleep(until: resumeAt)
+        }
+    )
+    let socket = try #require(configuredSocket)
+    let offer = SignalingMessage(.offer(sessionID: "session-1", sdp: "offer"))
+    let answer = SignalingMessage(.answer(sessionID: "session-1", sdp: "answer"))
+    let run = Task {
+        try await socket.run(registering: {
+            try await socket.send(SignalingMessage(.registerHost(name: "mini", installationID: "h")))
+        }, receiving: { message in
+            try #require(message == offer)
+            try await socket.send(answer)
+        }, didConfirmRegistration: {
+            delayNextProbe = true
+        })
+    }
+    defer { run.cancel() }
+    var accepted = connections.makeAsyncIterator()
+    let server = try #require(await accepted.next())
+    defer { server.cancel() }
+    let watchdog = Task {
+        try await Task.sleep(for: .seconds(8))
+        Issue.record("Signaling did not finish the exchange after a delayed Ping")
+        server.cancel()
+    }
+    defer { watchdog.cancel() }
+
+    let (_, registration) = await readFrame(from: server)
+    try #require(registration?.opcode == .text)
+    // The third Ping proves the delayed second Ping's Pong was accepted.
+    for probe in 1...3 {
+        let (payload, ping) = await readFrame(from: server)
+        try #require(ping?.opcode == .ping, "Expected Ping \(probe)")
+        if probe == 2 { try await Task.sleep(for: .milliseconds(100)) }
+        let pong = NWProtocolWebSocket.Metadata(opcode: .pong)
+        let context = NWConnection.ContentContext(identifier: "pong", metadata: [pong])
+        server.send(content: payload, contentContext: context, isComplete: true, completion: .idempotent)
+    }
+
+    let text = NWProtocolWebSocket.Metadata(opcode: .text)
+    let context = NWConnection.ContentContext(identifier: "offer", metadata: [text])
+    server.send(content: try JSONEncoder().encode(offer), contentContext: context,
+                isComplete: true, completion: .idempotent)
+    let (data, _) = await readFrame(from: server)
+    #expect(try JSONDecoder().decode(SignalingMessage.self, from: #require(data)) == answer)
+    await socket.close(with: .goingAway)
+    _ = await run.result
+}
+
+@Test(.timeLimit(.minutes(1)))
 @MainActor private func signalingReportsRegistrationTimeoutWhenHandshakeStalls() async throws {
     // Accept TCP without answering the WebSocket handshake.
     let (listener, port, connections) = try await listenForSignaling(autoReplyPing: nil)

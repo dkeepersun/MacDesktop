@@ -43,14 +43,23 @@ public final class SignalingSocket: SignalingConnection, Sendable {
     private let queue = DispatchQueue(label: "com.dkeepersun.macdesktop.signaling")
     private let heartbeatInterval: Duration
     private let pongTimeout: Duration
+    private let sleepUntilProbe: @MainActor @Sendable (ContinuousClock.Instant) async throws -> Void
 
     public convenience init?(serverAddress: String) {
         self.init(serverAddress: serverAddress, heartbeatInterval: .seconds(15), pongTimeout: .seconds(10))
     }
 
-    package init?(serverAddress: String, heartbeatInterval: Duration, pongTimeout: Duration) {
+    package init?(
+        serverAddress: String,
+        heartbeatInterval: Duration,
+        pongTimeout: Duration,
+        sleepUntilProbe: @escaping @MainActor @Sendable (ContinuousClock.Instant) async throws -> Void = {
+            try await ContinuousClock().sleep(until: $0)
+        }
+    ) {
         self.heartbeatInterval = heartbeatInterval
         self.pongTimeout = pongTimeout
+        self.sleepUntilProbe = sleepUntilProbe
         let address = serverAddress.trimmingCharacters(in: .whitespacesAndNewlines)
         let urlString = address.contains("://") ? address : "http://" + address
         guard var components = URLComponents(string: urlString), let host = components.host, !host.isEmpty
@@ -174,7 +183,7 @@ public final class SignalingSocket: SignalingConnection, Sendable {
         }
     }
 
-    private func send(_ data: Data, metadata: NWProtocolWebSocket.Metadata) async throws {
+    @MainActor private func send(_ data: Data, metadata: NWProtocolWebSocket.Metadata) async throws {
         let context = NWConnection.ContentContext(identifier: "signaling", metadata: [metadata])
         try await withCheckedThrowingContinuation { (written: CheckedContinuation<Void, Error>) in
             socket.send(content: data, contentContext: context, isComplete: true, completion: .contentProcessed { error in
@@ -191,16 +200,18 @@ public final class SignalingSocket: SignalingConnection, Sendable {
     ) async throws {
         let clock = ContinuousClock()
         var probeAt = firstProbe
+        var firstPongDeadline: ContinuousClock.Instant? = firstProbe + pongTimeout
         var confirm = didConfirmRegistration
         while !Task.isCancelled {
-            try await clock.sleep(until: probeAt)
+            try await sleepUntilProbe(probeAt)
             let pong = AsyncStream.makeStream(of: Bool.self, bufferingPolicy: .bufferingNewest(1))
             let ping = NWProtocolWebSocket.Metadata(opcode: .ping)
             ping.setPongHandler(queue) { error in
                 pong.continuation.yield(error == nil)
                 pong.continuation.finish()
             }
-            let waitUntil = probeAt + pongTimeout
+            // Keep the initial deadline. A regular Ping gets its full reply window when sent.
+            let waitUntil = firstPongDeadline ?? (clock.now + pongTimeout)
             let deadline = Task {
                 try await clock.sleep(until: waitUntil)
                 onTimeout()
@@ -213,6 +224,7 @@ public final class SignalingSocket: SignalingConnection, Sendable {
                 if await replies.next() == true {
                     if !Task.isCancelled { confirm?() }
                     confirm = nil
+                    firstPongDeadline = nil
                     probeAt = clock.now + heartbeatInterval
                     continue
                 }
