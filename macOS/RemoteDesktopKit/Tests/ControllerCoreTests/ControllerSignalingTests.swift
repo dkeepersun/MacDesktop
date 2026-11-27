@@ -2634,13 +2634,17 @@ private func largeCursorImage() throws -> Data {
     })
 }
 
-@Test(.timeLimit(.minutes(1))) @MainActor func sessionHandlesInputWhileHostClipboardWritesReceivedImage() async throws {
+@Test(.timeLimit(.minutes(1)), arguments: [true, false])
+@MainActor func sessionHandlesInputWhileHostClipboardWritesReceivedImage(closeWhileWaiting: Bool) async throws {
     let began = AsyncStream.makeStream(of: Void.self)
+    let admitted = AsyncStream.makeStream(of: Bool.self)
     let writeReady = DispatchSemaphore(value: 0)
     defer { writeReady.signal() }
-    let hostClipboard = SessionTestClipboard(writer: ClipboardWriter { _, count, _ in
+    let hostClipboard = SessionTestClipboard(writer: ClipboardWriter { _, count, operation in
         began.continuation.yield()
-        return writeReady.wait(timeout: .now() + .seconds(5)) == .success ? .written(changeCount: count + 1) : .failed
+        let canWrite = writeReady.wait(timeout: .now() + .seconds(5)) == .success && operation.beginWrite()
+        admitted.continuation.yield(canWrite)
+        return canWrite ? .written(changeCount: count + 1) : .changed
     })
     let hostPeer = BufferedHostPeer { _ in }
     var postedKeys: [PostedKeyEvent] = []
@@ -2677,10 +2681,17 @@ private func largeCursorImage() throws -> Data {
             postedMouse.contains { $0.kind == .down(.left) }
     })
     #expect(hostClipboard.changeCount == 0)
+    if closeWhileWaiting { await host.close() }
     writeReady.signal()
-    try #require(await waitFor(.seconds(2)) { hostClipboard.changeCount == 1 })
-    #expect(hostClipboard.firstItemContents[.png] == image)
-    await host.close()
+    var commits = admitted.stream.makeAsyncIterator()
+    #expect(await commits.next() == !closeWhileWaiting)
+    if closeWhileWaiting {
+        #expect(hostClipboard.changeCount == 0)
+    } else {
+        try #require(await waitFor(.seconds(2)) { hostClipboard.changeCount == 1 })
+        #expect(hostClipboard.firstItemContents[.png] == image)
+        await host.close()
+    }
 }
 
 @Test @MainActor func clipboardTransferLeavesDestinationUntouchedWhenADeclaredFormatCannotBeRead() async throws {
@@ -2869,6 +2880,7 @@ private func largeCursorImage() throws -> Data {
                 completion(result)
             }
         } else {
+            guard operation.beginWrite() else { completion(.changed); return }
             copy(contents)
             completion(.written(changeCount: changeCount))
         }

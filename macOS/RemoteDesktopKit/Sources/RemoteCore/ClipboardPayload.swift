@@ -1,7 +1,7 @@
 import Foundation
 
 struct ClipboardPayload: Sendable {
-    private struct Representation: Codable, Sendable {
+    private struct Representation: Codable, Equatable, Sendable {
         let format: ClipboardFormat
         let byteCount: Int
     }
@@ -16,7 +16,6 @@ struct ClipboardPayload: Sendable {
     static let inlineBytes = 1024 * 1024
     static let inlineItems = 256
     private static let maximumWireBytes = (Int(UInt32.max) + 1) * TransferChunk.maximumPayloadSize
-    private static let maximumEmptyItems = 16 * 1024
     private static let maximumItemBytes = 1024
 
     let bytes: Data
@@ -68,18 +67,20 @@ struct ClipboardPayload: Sendable {
         let encoder = JSONEncoder()
         encoder.outputFormatting = .withoutEscapingSlashes
         var payload = Data([0x5B]) // [
-        var emptyItems = 0
+        var previousEntries: [Representation] = []
+        var encodedItem = Data()
         for (itemIndex, item) in items.enumerated() {
-            guard !item.isEmpty else { return nil }
-            if item.allSatisfy({ $0.data.isEmpty }) {
-                emptyItems += 1
-                guard emptyItems <= Self.maximumEmptyItems else { return nil }
-            }
-            guard !Task.isCancelled, let encoded = try? encoder.encode(item.map({
+            guard !item.isEmpty, !Task.isCancelled else { return nil }
+            let entries = item.map {
                 Representation(format: $0.format, byteCount: $0.data.count)
-            })) else { return nil }
+            }
+            if entries != previousEntries {
+                guard let encoded = try? encoder.encode(entries) else { return nil }
+                previousEntries = entries
+                encodedItem = encoded
+            }
             if itemIndex != 0 { payload.append(0x2C) }
-            payload.append(encoded)
+            payload.append(encodedItem)
         }
         payload.append(0x5D)
         guard payload.count <= Self.maximumWireBytes - byteCount else { return nil }
@@ -92,9 +93,7 @@ struct ClipboardPayload: Sendable {
 
     static func manifestLength(of message: TransferControl, byteCount: Int) -> Int? {
         if let count = message.manifestByteCount {
-            let maximumItems = byteCount + maximumEmptyItems
-            let maximumManifestBytes = maximumItems * (maximumItemBytes + 1) + 2
-            guard message.contentType == nil, (1...maximumManifestBytes).contains(count) else { return nil }
+            guard message.contentType == nil, (1...(maximumWireBytes - byteCount)).contains(count) else { return nil }
             return count
         }
         return message.contentType == ClipboardFormat.plainText.rawValue ? 0 : nil
@@ -108,15 +107,20 @@ struct ClipboardPayload: Sendable {
     // Keep only one item's JSON in memory, then retain its validated representation lengths.
     struct Manifest: Sendable {
         private enum Position { case opening, nextItem, item, separator, closed }
+        private struct ItemRun {
+            let entries: [Representation]
+            var count = 1
+        }
 
         private let decoder = JSONDecoder()
         private var position = Position.opening
         private var item = Data()
+        private var previousItem = Data()
         private var inString = false
         private var escaped = false
         private var depth = 0
-        private var items: [[Representation]] = []
-        private var emptyItems = 0
+        private var runs: [ItemRun] = []
+        private(set) var itemCount = 0
         private var remainingContentBytes: Int
 
         init(byteCount: Int) {
@@ -124,7 +128,6 @@ struct ClipboardPayload: Sendable {
         }
 
         var isComplete: Bool { position == .closed && remainingContentBytes == 0 }
-        var itemCount: Int { items.count }
 
         mutating func append(_ bytes: Data) -> Bool {
             for byte in bytes {
@@ -168,21 +171,27 @@ struct ClipboardPayload: Sendable {
             }
             guard depth == 0 else { return true }
 
-            guard String(data: item, encoding: .utf8) != nil,
-                  let entries = try? decoder.decode([Representation].self, from: item),
-                  !entries.isEmpty, entries.count <= ClipboardFormat.allCases.count else { return false }
-            var formats: Set<ClipboardFormat> = []
-            let bytesBeforeItem = remainingContentBytes
+            let entries: [Representation]
+            if item == previousItem, let last = runs.last {
+                entries = last.entries
+            } else {
+                guard String(data: item, encoding: .utf8) != nil,
+                      let decoded = try? decoder.decode([Representation].self, from: item),
+                      !decoded.isEmpty, decoded.count <= ClipboardFormat.allCases.count,
+                      Set(decoded.map(\.format)).count == decoded.count else { return false }
+                entries = decoded
+                previousItem = item
+            }
             for entry in entries {
-                guard formats.insert(entry.format).inserted,
-                      (0...remainingContentBytes).contains(entry.byteCount) else { return false }
+                guard (0...remainingContentBytes).contains(entry.byteCount) else { return false }
                 remainingContentBytes -= entry.byteCount
             }
-            if remainingContentBytes == bytesBeforeItem {
-                emptyItems += 1
-                guard emptyItems <= ClipboardPayload.maximumEmptyItems else { return false }
+            if let last = runs.indices.last, runs[last].entries == entries {
+                runs[last].count += 1
+            } else {
+                runs.append(ItemRun(entries: entries))
             }
-            items.append(entries)
+            itemCount += 1
             item.removeAll(keepingCapacity: true)
             position = .separator
             return true
@@ -192,35 +201,38 @@ struct ClipboardPayload: Sendable {
             guard isComplete else { return nil }
             var offset = bytes.startIndex
             var contents: ClipboardContents = []
-            contents.reserveCapacity(items.count)
-            for entries in items {
-                guard !Task.isCancelled else { return nil }
-                var item: [ClipboardRepresentation] = []
-                for entry in entries {
-                    let end = offset + entry.byteCount
-                    let data = bytes[offset..<end]
-                    if entry.format == .plainText, String(data: data, encoding: .utf8) == nil { return nil }
-                    item.append(ClipboardRepresentation(entry.format, data))
-                    offset = end
+            for run in runs {
+                for _ in 0..<run.count {
+                    guard !Task.isCancelled else { return nil }
+                    var item: [ClipboardRepresentation] = []
+                    for entry in run.entries {
+                        let end = offset + entry.byteCount
+                        let data = bytes[offset..<end]
+                        if entry.format == .plainText, String(data: data, encoding: .utf8) == nil { return nil }
+                        item.append(ClipboardRepresentation(entry.format, data))
+                        offset = end
+                    }
+                    contents.append(item)
                 }
-                contents.append(item)
             }
             return contents
         }
     }
 
     struct ManifestReader: Sendable {
+        static let chunkWindow: UInt64 = 64
         let id = UUID()
         private let chunks: AsyncStream<Data>.Continuation
         let result: Task<Manifest?, Never>
 
-        init(byteCount: Int, onInvalid: @escaping @MainActor (UUID) -> Void) {
-            // Limit queued parsing work independently of the manifest's cumulative length.
-            let stream = AsyncStream<Data>.makeStream(bufferingPolicy: .bufferingOldest(1024))
+        init(byteCount: Int, onProgress: @escaping @MainActor (UUID, UInt64) -> Void,
+             onInvalid: @escaping @MainActor (UUID) -> Void) {
+            let stream = AsyncStream<Data>.makeStream(bufferingPolicy: .bufferingOldest(Int(Self.chunkWindow)))
             chunks = stream.continuation
             let id = id
             result = Task.detached(priority: .userInitiated) {
                 var manifest = Manifest(byteCount: byteCount)
+                var processed: UInt64 = 0
                 for await chunk in stream.stream {
                     guard !Task.isCancelled else { return nil }
                     guard manifest.append(chunk) else {
@@ -228,6 +240,8 @@ struct ClipboardPayload: Sendable {
                         await onInvalid(id)
                         return nil
                     }
+                    processed += 1
+                    if processed.isMultiple(of: Self.chunkWindow / 2) { await onProgress(id, processed) }
                 }
                 return manifest.isComplete ? manifest : nil
             }

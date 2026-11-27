@@ -1,4 +1,5 @@
 import AppKit
+import os
 
 @MainActor public final class SystemClipboard: Clipboard {
     private let pasteboard: NSPasteboard
@@ -8,10 +9,15 @@ import AppKit
     public init(pasteboard: NSPasteboard = .general) {
         self.pasteboard = pasteboard
         let name = pasteboard.name
+        let lastRemoteWrite = OSAllocatedUnfairLock(initialState: Optional<Int>.none)
         writer = ClipboardWriter { contents, changeCount, operation in
-            Self.write(contents, to: NSPasteboard(name: name), at: changeCount, operation: operation)
+            Self.write(contents, to: NSPasteboard(name: name), at: changeCount, operation: operation) { count in
+                lastRemoteWrite.withLock { $0 = count }
+            }
         }
-        reader = ClipboardReader(changeCount: { NSPasteboard(name: name).changeCount }) {
+        reader = ClipboardReader(matchesChangeCount: { count in
+            NSPasteboard(name: name).changeCount == count && lastRemoteWrite.withLock { $0 != count }
+        }) {
             guard let items = NSPasteboard(name: name).pasteboardItems else { return nil }
             let declared = items.map { (item: $0, types: $0.types) }
             guard !declared.contains(where: { $0.types.contains(.fileURL) }) else { return [] }
@@ -43,7 +49,8 @@ import AppKit
     }
 
     private nonisolated static func write(
-        _ contents: ClipboardContents, to pasteboard: NSPasteboard, at changeCount: Int, operation: ClipboardOperation
+        _ contents: ClipboardContents, to pasteboard: NSPasteboard, at changeCount: Int, operation: ClipboardOperation,
+        recordWrite: (Int) -> Void
     ) -> ClipboardWriteResult {
         guard !contents.isEmpty else { return .failed }
         var items: [NSPasteboardItem] = []
@@ -61,8 +68,9 @@ import AppKit
             }
             items.append(item)
         }
-        guard pasteboard.changeCount == changeCount, !operation.isCancelled else { return .changed }
+        guard pasteboard.changeCount == changeCount, operation.beginWrite() else { return .changed }
         let count = pasteboard.clearContents()
+        recordWrite(count)
         return pasteboard.writeObjects(items) ? .written(changeCount: count) : .failed
     }
 }
@@ -89,11 +97,12 @@ package struct ClipboardWriter: Sendable {
 
 package struct ClipboardReader: Sendable {
     package typealias Representation = (format: ClipboardFormat, read: () -> Data?)
-    private let changeCount: (@Sendable () -> Int)?
+    private let matchesChangeCount: @Sendable (Int) -> Bool
     private let loadItems: @Sendable () -> [[Representation]]?
 
-    package init(changeCount: (@Sendable () -> Int)? = nil, loadItems: @escaping @Sendable () -> [[Representation]]?) {
-        self.changeCount = changeCount
+    package init(matchesChangeCount: @escaping @Sendable (Int) -> Bool = { _ in true },
+                 loadItems: @escaping @Sendable () -> [[Representation]]?) {
+        self.matchesChangeCount = matchesChangeCount
         self.loadItems = loadItems
     }
 
@@ -105,10 +114,9 @@ package struct ClipboardReader: Sendable {
         DispatchQueue.global(qos: .utility).async {
             guard !operation.isCancelled else { return }
             let snapshot: ClipboardSnapshot = autoreleasepool {
-                if let changeCount, changeCount() != expectedCount { return .readFailed }
+                guard matchesChangeCount(expectedCount) else { return .readFailed }
                 let result = self.snapshot(maximumBytes: maximumBytes, operation: operation)
-                if let changeCount, changeCount() != expectedCount { return .readFailed }
-                return result
+                return matchesChangeCount(expectedCount) ? result : .readFailed
             }
             guard !operation.isCancelled else { return }
             DispatchQueue.main.async { completion(snapshot) }
