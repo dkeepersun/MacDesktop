@@ -2,21 +2,28 @@ import AppKit
 import os
 
 @MainActor public final class SystemClipboard: Clipboard {
+    private struct RemoteWrite: Equatable, Sendable {
+        var isInProgress = false
+        var changeCount: Int?
+    }
+
     private let pasteboard: NSPasteboard
+    private let remoteWrite: OSAllocatedUnfairLock<RemoteWrite>
     private let reader: ClipboardReader
     private let writer: ClipboardWriter
 
     public init(pasteboard: NSPasteboard = .general) {
         self.pasteboard = pasteboard
         let name = pasteboard.name
-        let lastRemoteWrite = OSAllocatedUnfairLock(initialState: Optional<Int>.none)
+        let remoteWrite = OSAllocatedUnfairLock(initialState: RemoteWrite())
+        self.remoteWrite = remoteWrite
         writer = ClipboardWriter { contents, changeCount, operation in
-            Self.write(contents, to: NSPasteboard(name: name), at: changeCount, operation: operation) { count in
-                lastRemoteWrite.withLock { $0 = count }
-            }
+            Self.write(contents, to: NSPasteboard(name: name), at: changeCount, operation: operation,
+                       remoteWrite: remoteWrite)
         }
         reader = ClipboardReader(matchesChangeCount: { count in
-            NSPasteboard(name: name).changeCount == count && lastRemoteWrite.withLock { $0 != count }
+            NSPasteboard(name: name).changeCount == count &&
+                remoteWrite.withLock { !$0.isInProgress && $0.changeCount != count }
         }) {
             guard let items = NSPasteboard(name: name).pasteboardItems else { return nil }
             let declared = items.map { (item: $0, types: $0.types) }
@@ -34,6 +41,14 @@ import os
 
     public var changeCount: Int { pasteboard.changeCount }
 
+    public var observedChange: ClipboardChange? {
+        let before = remoteWrite.withLock { $0 }
+        guard !before.isInProgress else { return nil }
+        let count = changeCount
+        guard remoteWrite.withLock({ $0 == before }) else { return nil }
+        return ClipboardChange(count: count, isRemoteWrite: count == before.changeCount)
+    }
+
     public func readContents(
         at changeCount: Int, maximumBytes: Int, operation: ClipboardOperation,
         completion: @escaping @MainActor (ClipboardSnapshot) -> Void
@@ -50,7 +65,7 @@ import os
 
     private nonisolated static func write(
         _ contents: ClipboardContents, to pasteboard: NSPasteboard, at changeCount: Int, operation: ClipboardOperation,
-        recordWrite: (Int) -> Void
+        remoteWrite: OSAllocatedUnfairLock<RemoteWrite>
     ) -> ClipboardWriteResult {
         guard !contents.isEmpty else { return .failed }
         var items: [NSPasteboardItem] = []
@@ -68,10 +83,17 @@ import os
             }
             items.append(item)
         }
-        guard pasteboard.changeCount == changeCount, operation.beginWrite() else { return .changed }
+        guard pasteboard.changeCount == changeCount else { return .changed }
+        let admitted = remoteWrite.withLock { state in
+            guard operation.beginWrite() else { return false }
+            state.isInProgress = true
+            return true
+        }
+        guard admitted else { return .changed }
         let count = pasteboard.clearContents()
-        recordWrite(count)
-        return pasteboard.writeObjects(items) ? .written(changeCount: count) : .failed
+        let written = pasteboard.writeObjects(items)
+        remoteWrite.withLock { $0 = RemoteWrite(changeCount: count) }
+        return written ? .written(changeCount: count) : .failed
     }
 }
 

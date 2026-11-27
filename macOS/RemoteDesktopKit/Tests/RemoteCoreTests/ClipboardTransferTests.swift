@@ -206,6 +206,33 @@ import Testing
     #expect(keptValidCopy)
 }
 
+@Test @MainActor func clipboardTransferRecoversAfterReceiveAssemblyCapacityIsReached() async throws {
+    let pair = ClipboardPair()
+    defer { pair.close() }
+
+    for character: Character in ["A", "B", "C"] {
+        let packets = try pair.collectCopy(String(repeating: character, count: 1_100_000), from: .host)
+        pair.controllerChannel.receive(packets)
+    }
+    let overflow = try pair.collectCopy(String(repeating: "D", count: 1_100_000), from: .host)
+    let overflowID = try JSONDecoder().decode(TransferControl.self, from: overflow[0].data).transferID
+    pair.controllerChannel.receive(overflow)
+
+    let packet = try #require(pair.controllerChannel.sent.first)
+    let error = try JSONDecoder().decode(TransferControl.self, from: packet.data)
+    #expect(error.transferID == overflowID)
+    #expect(error.reason == .clipboardWriteFailed)
+    try #require(await pair.waitFor {
+        pair.controllerClipboard.items.first?.first?.data.first == 0x43
+    })
+    pair.deliver()
+    let next = try pair.collectCopy(String(repeating: "E", count: 1_100_000), from: .host)
+    pair.controllerChannel.receive(next)
+    #expect(await pair.waitFor {
+        pair.controllerClipboard.items.first?.first?.data.first == 0x45
+    })
+}
+
 @Test @MainActor func clipboardTransferAccepts20MiBButNotOneByteMore() async throws {
     let pair = ClipboardPair()
     defer { pair.close() }
@@ -467,6 +494,38 @@ private enum ClipboardReadInterruption: Sendable {
 
     #expect(pair.controllerClipboard.text == (closesChannel ? nil : "较新的控制端复制"))
     #expect(pair.hostClipboard.text == (closesChannel ? "较旧的主机复制" : "较新的控制端复制"))
+}
+
+@Test(arguments: [false, true])
+@MainActor func clipboardTransferPreservesANewSessionCopyAcrossAnAdmittedWrite(finishesBeforeEnd: Bool) throws {
+    let pair = ClipboardPair()
+    defer { pair.close() }
+    pair.controllerClipboard.deferNextAdmittedWrite = true
+    pair.controllerChannel.receive(try pair.collectCopy("上一会话的写入", from: .host))
+    #expect(pair.controllerClipboard.changeCount == 0)
+
+    pair.close()
+    pair.hostChannel.open()
+    pair.controllerChannel.open()
+    pair.deliver()
+
+    let newText = "新会话的复制"
+    var packets = try pair.collectCopy(newText, from: .host)
+    let end = packets.removeLast()
+    pair.controllerChannel.receive(packets)
+    if finishesBeforeEnd {
+        pair.controllerClipboard.completeDeferredWrite()
+    }
+    pair.controllerChannel.receive([end])
+    if !finishesBeforeEnd {
+        pair.controllerClipboard.completeDeferredWrite()
+    }
+    pair.controller.checkClipboard()
+
+    #expect(pair.controllerClipboard.text == newText)
+    pair.deliver()
+    pair.controller.checkClipboard()
+    #expect(pair.controllerChannel.sent.isEmpty)
 }
 
 @Test(arguments: [ClipboardReadInterruption.newCopy, .disableAndReenable, .closeAndReopen])
@@ -848,11 +907,18 @@ func clipboardTransferControlFixtureRoundTrip(_ fixture: String, _ kind: String)
 @MainActor private final class TransferTestClipboard: Clipboard {
     var deferNextRead = false
     var deferNextWrite = false
+    var deferNextAdmittedWrite = false
     var nextSnapshot: ClipboardSnapshot?
     private var deferredRead: (() -> Void)?
     private var deferredWrite: (() -> Void)?
+    private var hasAdmittedWrite = false
+    private var remoteWriteCount: Int?
     private(set) var changeCount = 0
     private(set) var items: ClipboardContents = []
+    var observedChange: ClipboardChange? {
+        guard !hasAdmittedWrite else { return nil }
+        return ClipboardChange(count: changeCount, isRemoteWrite: changeCount == remoteWriteCount)
+    }
     var firstItemContents: [ClipboardFormat: Data] {
         Dictionary(uniqueKeysWithValues: items.first?.map { ($0.format, $0.data) } ?? [])
     }
@@ -860,7 +926,7 @@ func clipboardTransferControlFixtureRoundTrip(_ fixture: String, _ kind: String)
 
     func readContents(at changeCount: Int, maximumBytes: Int, operation: ClipboardOperation,
                       completion: @escaping @MainActor (ClipboardSnapshot) -> Void) {
-        let snapshot = nextSnapshot ?? .contents(items)
+        let snapshot = nextSnapshot ?? (changeCount == remoteWriteCount ? .readFailed : .contents(items))
         nextSnapshot = nil
         if deferNextRead {
             deferNextRead = false
@@ -880,12 +946,24 @@ func clipboardTransferControlFixtureRoundTrip(_ fixture: String, _ kind: String)
                        completion: @escaping @MainActor (ClipboardWriteResult) -> Void) {
         let write = { [weak self] in
             guard let self else { return }
-            guard self.changeCount == expectedCount, operation.beginWrite() else {
+            guard !self.hasAdmittedWrite, self.changeCount == expectedCount, operation.beginWrite() else {
                 completion(.changed)
                 return
             }
-            self.copy(contents)
-            completion(.written(changeCount: self.changeCount))
+            let commit = { [weak self] in
+                guard let self else { return }
+                self.hasAdmittedWrite = false
+                self.copy(contents)
+                self.remoteWriteCount = self.changeCount
+                completion(.written(changeCount: self.changeCount))
+            }
+            if self.deferNextAdmittedWrite {
+                self.deferNextAdmittedWrite = false
+                self.hasAdmittedWrite = true
+                self.deferredWrite = commit
+            } else {
+                commit()
+            }
         }
         if deferNextWrite {
             deferNextWrite = false
