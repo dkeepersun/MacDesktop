@@ -6,7 +6,7 @@ package struct TransferControl: Codable {
     }
 
     package enum Failure: String, Codable {
-        case invalidContent, clipboardWriteFailed, clipboardTooLarge
+        case invalidContent, clipboardWriteFailed, clipboardTooLarge, clipboardRetry
     }
 
     package var type: Kind

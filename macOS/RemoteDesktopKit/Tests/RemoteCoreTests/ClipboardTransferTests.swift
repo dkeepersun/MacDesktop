@@ -214,23 +214,40 @@ import Testing
         let packets = try pair.collectCopy(String(repeating: character, count: 1_100_000), from: .host)
         pair.controllerChannel.receive(packets)
     }
-    let overflow = try pair.collectCopy(String(repeating: "D", count: 1_100_000), from: .host)
-    let overflowID = try JSONDecoder().decode(TransferControl.self, from: overflow[0].data).transferID
+    let expected = String(repeating: "D", count: 20 * 1024 * 1024)
+    let overflow = try pair.collectCopy(expected, from: .host)
     pair.controllerChannel.receive(overflow)
 
-    let packet = try #require(pair.controllerChannel.sent.first)
-    let error = try JSONDecoder().decode(TransferControl.self, from: packet.data)
-    #expect(error.transferID == overflowID)
-    #expect(error.reason == .clipboardWriteFailed)
     try #require(await pair.waitFor {
-        pair.controllerClipboard.items.first?.first?.data.first == 0x43
+        for _ in 0..<100 {
+            pair.deliver()
+            pair.host.checkClipboard()
+        }
+        return pair.controllerClipboard.items.first?.first?.data.first == 0x44
     })
+    let arrivedIntact = pair.controllerClipboard.text == expected
+    #expect(arrivedIntact)
+    #expect(pair.oversizeNoticeCount == 0)
+}
+
+@Test @MainActor func clipboardTransferSkipsARetryAfterTheLocalClipboardChangesDuringAWrite() throws {
+    let pair = ClipboardPair()
+    defer { pair.close() }
+
+    let original = try pair.collectCopy("之前发送的复制", from: .host)
+    let id = try JSONDecoder().decode(TransferControl.self, from: original[0].data).transferID
+    pair.hostClipboard.deferNextWrite = true
+    pair.hostChannel.receive(try pair.collectCopy("等待写入的控制端复制", from: .controller))
+    let latest = "主机更新的本地内容"
+    pair.hostClipboard.copy(latest)
+
+    let retry = try JSONEncoder().encode(TransferControl(.error, id: id, reason: .clipboardRetry))
+    pair.hostChannel.receive([(retry, false)])
+    #expect(pair.hostChannel.sent.isEmpty)
+
+    pair.hostClipboard.completeDeferredWrite()
     pair.deliver()
-    let next = try pair.collectCopy(String(repeating: "E", count: 1_100_000), from: .host)
-    pair.controllerChannel.receive(next)
-    #expect(await pair.waitFor {
-        pair.controllerClipboard.items.first?.first?.data.first == 0x45
-    })
+    #expect(pair.controllerClipboard.text == latest)
 }
 
 @Test @MainActor func clipboardTransferAccepts20MiBButNotOneByteMore() async throws {
@@ -785,6 +802,7 @@ private enum ClipboardReadInterruption: Sendable {
     ("ack-manifest", "ack"),
     ("error", "error"),
     ("error-clipboard-too-large", "error"),
+    ("error-clipboard-retry", "error"),
     ("clipboardSync", "clipboardSync"),
 ])
 func clipboardTransferControlFixtureRoundTrip(_ fixture: String, _ kind: String) throws {

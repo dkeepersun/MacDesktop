@@ -131,6 +131,12 @@ public enum TransferChannelEvent: Sendable {
         let contents: ClipboardContents
     }
 
+    private struct ReceiveRetry {
+        let id: UUID
+        let localChangeAtStart: Int
+        var requested = false
+    }
+
     private struct Incoming: Sendable {
         let id: UUID
         let byteCount: Int
@@ -194,13 +200,25 @@ public enum TransferChannelEvent: Sendable {
     }
 
     private struct Outgoing {
-        let id = UUID()
+        let id: UUID
         let payload: ClipboardPayload
         let revision: UInt64
+        let changeCount: Int
         var started = false
         var offset = 0
         var nextSequence: UInt64 = 0
         var acknowledgedChunks: UInt64 = 0
+
+        init(id: UUID = UUID(), payload: ClipboardPayload, revision: UInt64, changeCount: Int) {
+            self.id = id
+            self.payload = payload
+            self.revision = revision
+            self.changeCount = changeCount
+        }
+
+        func retry() -> Outgoing {
+            Outgoing(id: id, payload: payload, revision: revision, changeCount: changeCount)
+        }
 
         var awaitsManifestProgress: Bool {
             guard let count = payload.manifestByteCount, count > ClipboardPayload.inlineBytes, offset < count else {
@@ -241,9 +259,11 @@ public enum TransferChannelEvent: Sendable {
     private var incoming: Incoming?
     private var assembly: (token: UUID, task: Task<Void, Never>)?
     private var pendingAssemblies: [Incoming] = []
+    private var receiveRetry: ReceiveRetry?
     private var receivedCopy: ReceivedCopy?
     private var outgoing: Outgoing?
     private var pendingCopy: Outgoing?
+    private var lastSentCopy: Outgoing?
     private var highestRevision: UInt64 = 0
     private var clipboardVersion: CopyVersion?
     private var backpressured = false
@@ -294,6 +314,7 @@ public enum TransferChannelEvent: Sendable {
         flushManifestAck()
         if captureClipboardChange() { return }
         applyReceivedCopy()
+        flushReceiveRetry()
         flushOutgoing(buffered: buffered)
     }
 
@@ -316,6 +337,7 @@ public enum TransferChannelEvent: Sendable {
         changeCount = count
         localChangeCount = count
         pendingCopy = nil
+        lastSentCopy = nil
 
         // Reserve the revision when the local copy is observed so a remote start cannot
         // change which copy wins just by arriving before a slow provider finishes.
@@ -384,7 +406,7 @@ public enum TransferChannelEvent: Sendable {
         if copyIsCurrent {
             if case let .ready(payload) = preparation, let version = read.version {
                 clipboardVersion = version
-                pendingCopy = Outgoing(payload: payload, revision: version.revision)
+                pendingCopy = Outgoing(payload: payload, revision: version.revision, changeCount: read.changeCount)
             }
         } else if captureClipboardChange() {
             return
@@ -460,9 +482,11 @@ public enum TransferChannelEvent: Sendable {
         assembly?.task.cancel()
         assembly = nil
         discardPendingAssemblies()
+        receiveRetry = nil
         receivedCopy = nil
         outgoing = nil
         pendingCopy = nil
+        lastSentCopy = nil
         pendingManifestAck = nil
         pendingOversizeNotices = 0
         backpressured = false
@@ -502,6 +526,19 @@ public enum TransferChannelEvent: Sendable {
         pendingManifestAck = nil
     }
 
+    private func flushReceiveRetry() {
+        guard let retry = receiveRetry, !retry.requested, pendingAssemblies.count < Self.pendingAssemblyLimit else {
+            return
+        }
+        guard retry.localChangeAtStart == localChangeCount else {
+            receiveRetry = nil
+            return
+        }
+        if send(TransferControl(.error, id: retry.id, reason: .clipboardRetry)) {
+            receiveRetry?.requested = true
+        }
+    }
+
     private func receiveControl(_ message: TransferControl) {
         guard enabled || message.type == .clipboardSync || message.type == .ack else { return }
         let id = message.transferID
@@ -523,6 +560,10 @@ public enum TransferChannelEvent: Sendable {
                 checkClipboard()
                 return
             }
+            if lastSentCopy?.id == id {
+                lastSentCopy = nil
+                return
+            }
             guard role == .controller, id == expectedPolicyAck else { return }
             expectedPolicyAck = nil
             enabled = preferred
@@ -541,12 +582,15 @@ public enum TransferChannelEvent: Sendable {
             }
             highestRevision = max(highestRevision, revision)
             let source: Role = role == .controller ? .host : .controller
+            let localChangeAtStart = if let retry = receiveRetry, retry.id == id { retry.localChangeAtStart }
+                else { localChangeCount }
+            receiveRetry = nil
             // An ordered start for a new ID supersedes a transfer whose end never arrived.
             incoming?.manifestReader?.cancel()
             pendingManifestAck = nil
             incoming = Incoming(id: id, byteCount: count, manifestByteCount: manifestByteCount,
                                 version: CopyVersion(revision: revision, source: source),
-                                localChangeAtStart: localChangeCount,
+                                localChangeAtStart: localChangeAtStart,
                                 onManifestProgress: { [weak self] reader, chunks in
                                     self?.recordManifestProgress(chunks, for: id, reader: reader)
                                 }, onInvalidManifest: { [weak self] reader in
@@ -567,9 +611,9 @@ public enum TransferChannelEvent: Sendable {
                 } else if pendingAssemblies.count < Self.pendingAssemblyLimit {
                     pendingAssemblies.append(transfer)
                 } else {
-                    // Keep both the newer candidate and its fallback while validation is busy.
+                    // Leave the snapshot with its sender until there is room to receive it.
                     transfer.manifestReader?.cancel()
-                    _ = send(TransferControl(.error, id: id, reason: .clipboardWriteFailed))
+                    receiveRetry = ReceiveRetry(id: id, localChangeAtStart: transfer.localChangeAtStart)
                 }
             } else {
                 finishReceivedCopy(transfer.assemble(), id: id)
@@ -581,10 +625,18 @@ public enum TransferChannelEvent: Sendable {
                 pendingManifestAck = nil
             }
         case .error:
-            if message.reason == .clipboardTooLarge {
+            switch message.reason {
+            case .clipboardTooLarge:
                 if role == .controller { onEvent?(.clipboardTooLarge) }
-            } else if outgoing?.id == id {
-                outgoing = nil
+            case .clipboardRetry:
+                guard let copy = lastSentCopy, copy.id == id else { return }
+                lastSentCopy = nil
+                guard copy.changeCount == clipboard.changeCount else { return }
+                pendingCopy = copy.retry()
+                checkClipboard()
+            default:
+                if outgoing?.id == id { outgoing = nil }
+                if lastSentCopy?.id == id { lastSentCopy = nil }
             }
         }
     }
@@ -617,6 +669,7 @@ public enum TransferChannelEvent: Sendable {
         if let next = pendingAssemblies.popLast() {
             assembleLargeCopy(next)
         }
+        flushReceiveRetry()
     }
 
     private func discardPendingAssemblies() {
@@ -669,6 +722,7 @@ public enum TransferChannelEvent: Sendable {
         case let .written(count):
             cancelClipboardRead()
             pendingCopy = nil
+            lastSentCopy = nil
             changeCount = count
             clipboardVersion = version
             _ = send(TransferControl(.ack, id: id))
@@ -727,7 +781,10 @@ public enum TransferChannelEvent: Sendable {
                 transfer.offset = end
                 transfer.nextSequence += 1
             } else {
-                if send(TransferControl(.end, id: transfer.id)) { outgoing = nil }
+                if send(TransferControl(.end, id: transfer.id)) {
+                    if transfer.changeCount == changeCount { lastSentCopy = transfer }
+                    outgoing = nil
+                }
                 return
             }
             outgoing = transfer

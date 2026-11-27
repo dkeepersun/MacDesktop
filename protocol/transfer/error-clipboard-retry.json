@@ -1,0 +1,5 @@
+{
+  "type": "error",
+  "transferID": "01234567-89AB-4CDE-8FAB-0123456789AB",
+  "reason": "clipboardRetry"
+}

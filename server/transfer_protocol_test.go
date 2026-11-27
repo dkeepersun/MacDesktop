@@ -38,6 +38,7 @@ func TestTransferFixturesRoundTrip(t *testing.T) {
 		{"ack-manifest", "ack"},
 		{"error", "error"},
 		{"error-clipboard-too-large", "error"},
+		{"error-clipboard-retry", "error"},
 		{"clipboardSync", "clipboardSync"},
 	} {
 		t.Run(tc.fixture, func(t *testing.T) {
@@ -97,6 +98,10 @@ func TestTransferFixturesRoundTrip(t *testing.T) {
 			case "error-clipboard-too-large":
 				if message.Reason != "clipboardTooLarge" {
 					t.Fatalf("invalid oversized clipboard error payload: %s", original)
+				}
+			case "error-clipboard-retry":
+				if message.Reason != "clipboardRetry" {
+					t.Fatalf("invalid clipboard retry payload: %s", original)
 				}
 			}
 			encoded, err := json.Marshal(message)
