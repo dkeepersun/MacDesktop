@@ -19,6 +19,9 @@ struct HostApp: App {
                     Button("断开会话") { Task { await startup.engine.disconnect() } }
                         .disabled(!startup.engine.state.active)
                     Divider()
+                    PermissionRow("权限", status: startup.engine.permissions.summaryStatus) {
+                        Button("权限设置…") { startup.showPermissions() }
+                    }
                     HostPermissionRows(engine: startup.engine)
                     Divider()
                     Button("设置…") { startup.showSettings() }
@@ -60,39 +63,36 @@ private struct HostPermissionRows: View {
     var body: some View {
         let permissions = engine.permissions
         VStack(alignment: .leading, spacing: 12) {
-            switch permissions.screenRecording {
-            case .needsRestart:
-                Text("屏幕录制：已授权，重启主机后生效")
-                Button("重启主机") { restartHost() }
-            case .checking:
-                Text("屏幕录制：正在验证授权")
-            case .missing:
-                permissionRow("屏幕录制", granted: false, settings: .screenRecording)
-                if engine.requestedScreenRecording {
-                    Text("若已在系统设置中授权，重启主机后生效。")
-                    Button("重启主机") { restartHost() }
+            PermissionRow("屏幕录制", status: permissions.screenRecordingStatus) {
+                HStack {
+                    if permissions.screenRecordingAction == .authorize {
+                        Button("授权") { engine.requestPermission(.screenRecording) }
+                            .accessibilityLabel("授权屏幕录制")
+                    }
+                    if permissions.screenRecordingAction == .restart ||
+                        (permissions.screenRecording == .missing && engine.requestedScreenRecording) {
+                        Button("重启主机", action: AppRelaunch.restart)
+                            .help("若已在系统设置中授权，重启主机后生效")
+                    }
                 }
-            case .available:
-                permissionRow("屏幕录制", granted: true, settings: .screenRecording)
             }
-            permissionRow("辅助功能", granted: permissions.accessibility, settings: .accessibility)
-        }
-    }
-
-    private func restartHost() {
-        do {
-            try HostRelaunch.openAfterExit()
-            NSApp.terminate(nil)
-        } catch {
-            NSApp.presentError(error)
-        }
-    }
-
-    private func permissionRow(_ name: String, granted: Bool, settings: PrivacySettings) -> some View {
-        VStack(alignment: .leading) {
-            Text("\(name)：\(granted ? "已授权" : "未授权")")
-            if !granted {
-                Button("授权\(name)…") { engine.requestPermission(settings) }
+            PermissionRow("辅助功能", status: permissions.accessibilityStatus) {
+                if let action = engine.accessibilityAction {
+                    Button(action.label) {
+                        if action == .authorize {
+                            engine.requestPermission(.accessibility)
+                        } else {
+                            Task { await engine.resetAccessibility() }
+                        }
+                    }
+                    .accessibilityLabel("\(action.label)辅助功能")
+                    .disabled(engine.accessibilityResetInProgress)
+                }
+            }
+            if let message = engine.accessibilityResetResult?.message {
+                Text(message)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
         }
     }
@@ -121,17 +121,18 @@ private final class HostStartup: NSObject, NSApplicationDelegate {
         settings?.makeKeyAndOrderFront(nil)
     }
 
-    private func showGuide() {
-        let content = HostWindowLayout.permissionGuide(
-            VStack(alignment: .leading, spacing: 16) {
-                Text("授权后，局域网内的控制端可查看共享显示器并操作主机键鼠。")
-                HostPermissionRows(engine: engine)
-            }
-        )
-        let window = makeWindow(title: "主机权限设置", content: content)
-        guide = window
+    func showPermissions() {
+        if guide == nil {
+            let content = HostWindowLayout.permissionGuide(
+                VStack(alignment: .leading, spacing: 16) {
+                    Text("授权后，局域网内的控制端可查看共享显示器并操作主机键鼠。")
+                    HostPermissionRows(engine: engine)
+                }
+            )
+            guide = makeWindow(title: "主机权限设置", content: content)
+        }
         NSApp.activate(ignoringOtherApps: true)
-        window.makeKeyAndOrderFront(nil)
+        guide?.makeKeyAndOrderFront(nil)
     }
 
     private func makeWindow(title: String, content: some View) -> NSWindow {
@@ -158,7 +159,7 @@ private final class HostStartup: NSObject, NSApplicationDelegate {
     private func showGuideWhenPermissionStatusIsKnown() {
         let permissions = engine.permissions
         if permissions.requiresGuidance {
-            showGuide()
+            showPermissions()
             return
         }
         guard permissions.screenRecording == .checking else { return }

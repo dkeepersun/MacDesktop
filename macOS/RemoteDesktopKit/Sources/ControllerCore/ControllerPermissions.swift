@@ -1,9 +1,11 @@
 import AppKit
 @preconcurrency import ApplicationServices
+import RemoteCore
 
 @MainActor public protocol ControllerPermissionAccess {
     var accessibilityGranted: Bool { get }
     func requestAuthorization()
+    func resetAccessibility() async -> AccessibilityResetResult
     func openSettings(_ url: URL)
 }
 
@@ -20,4 +22,6 @@ import AppKit
     public func openSettings(_ url: URL) {
         NSWorkspace.shared.open(url)
     }
+
+    public func resetAccessibility() async -> AccessibilityResetResult { await AccessibilityReset.run() }
 }

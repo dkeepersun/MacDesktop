@@ -46,8 +46,15 @@ public enum DisplayCaptureError: Error {
     public private(set) var controllerName: String?
     public private(set) var permissions: HostPermissions
     public private(set) var requestedScreenRecording = false
+    private var accessibilityRecovery = AccessibilityRecovery.initial
+    public var accessibilityResetInProgress: Bool { accessibilityRecovery == .resetting }
+    public var accessibilityResetResult: AccessibilityResetResult? { accessibilityRecovery.result }
+    public var accessibilityAction: PermissionAction? {
+        accessibilityRecovery.action(granted: permissions.accessibility)
+    }
     private let access: any HostPermissionAccess
     private let logger: Logger
+    private let permissionLogger = Logger(subsystem: "com.dkeepersun.macdesktop.host", category: "permissions")
     private let logInjectionResult: @MainActor (OSLogType, UInt64, String) -> Void
     private let makeCapture: () -> any DisplayCapture
     private let permissionProbe: any DisplayCapture
@@ -131,9 +138,25 @@ public enum DisplayCaptureError: Error {
     }
 
     public func requestPermission(_ permission: PrivacySettings) {
-        if permission == .screenRecording { requestedScreenRecording = true }
+        switch permission {
+        case .screenRecording:
+            requestedScreenRecording = true
+        case .accessibility:
+            guard !accessibilityResetInProgress else { return }
+            if !permissions.accessibility { accessibilityRecovery = .requested }
+        }
         access.requestAuthorization(permission)
         access.openSettings(permission.url)
+        schedulePermissionCheck()
+    }
+
+    public func resetAccessibility() async {
+        guard accessibilityAction == .resetAccessibility, !accessibilityResetInProgress else { return }
+        accessibilityRecovery = .resetting
+        let result = await access.resetAccessibility()
+        accessibilityRecovery = .finished(result)
+        if result == .reset { access.requestAuthorization(.accessibility) }
+        access.openSettings(PrivacySettings.accessibility.url)
         schedulePermissionCheck()
     }
 
@@ -906,7 +929,11 @@ public enum DisplayCaptureError: Error {
     private func publishPermissions(screenRecording: HostPermissions.ScreenRecording) {
         let current = HostPermissions(screenRecording: screenRecording, accessibility: access.accessibilityGranted)
         guard current != permissions else { return }
+        if current.accessibility && !permissions.accessibility && !accessibilityResetInProgress {
+            accessibilityRecovery = .initial
+        }
         permissions = current
+        permissionLogger.notice("Host permissions changed screenRecording=\(String(describing: current.screenRecording), privacy: .public) accessibilityGranted=\(current.accessibility, privacy: .public)")
         permissionWait?.updates.yield()
     }
 }

@@ -574,11 +574,11 @@ private func echo(for input: InputMessage) -> InputMessage {
 @MainActor private final class FakeKeyboardTap: KeyboardEventTap {
     var permitted = true
     private var receive: (@MainActor (ControllerKeyEvent) -> Bool)?
-    private(set) var interrupt: (@MainActor () -> Void)?
+    private(set) var interrupt: (@MainActor (KeyboardEventTapInterruption) -> Void)?
 
     func start(
         receiving: @escaping @MainActor (ControllerKeyEvent) -> Bool,
-        interrupted: @escaping @MainActor () -> Void
+        interrupted: @escaping @MainActor (KeyboardEventTapInterruption) -> Void
     ) -> Bool {
         guard permitted else { return false }
         receive = receiving
@@ -601,11 +601,19 @@ private func echo(for input: InputMessage) -> InputMessage {
     var accessibilityGranted: Bool
     private(set) var authorizationRequests = 0
     private(set) var settingsURLs: [URL] = []
+    var resetResult = AccessibilityResetResult.reset
+    var onReset: (() -> Void)?
+    private(set) var resets = 0
 
     init(granted: Bool = true) { accessibilityGranted = granted }
 
     func requestAuthorization() { authorizationRequests += 1 }
     func openSettings(_ url: URL) { settingsURLs.append(url) }
+    func resetAccessibility() async -> AccessibilityResetResult {
+        resets += 1
+        onReset?()
+        return resetResult
+    }
 }
 
 @Test(.timeLimit(.minutes(1))) @MainActor func capturesAndForwardsPhysicalKeysOnlyInTheFocusedSession() async throws {
@@ -725,19 +733,27 @@ private func echo(for input: InputMessage) -> InputMessage {
     keyboard.permitted = false
     let fixture = try await ControllerFixture(keyboard: keyboard)
     defer { fixture.connection.finish() }
+    #expect(fixture.controller.keyboardCaptureStatus == .sessionOnly)
     try await fixture.startFocusedSession()
 
+    #expect(fixture.controller.keyboardCaptureStatus == .captureFailed)
+    #expect(fixture.controller.keyboardCaptureStatus.label == "截获失败")
+    #expect(fixture.controller.accessibilityAction == .resetAccessibility)
     #expect(!fixture.controller.keyboardCaptureAvailable)
     #expect(!fixture.controller.keyboardCaptureActive)
     #expect(!keyboard.key("KeyA"))
     #expect(fixture.peer.inputSent.isEmpty)
 
     fixture.controller.setSessionWindowFocused(false)
+    #expect(fixture.controller.keyboardCaptureStatus == .captureFailed)
     keyboard.permitted = true
     fixture.controller.setSessionWindowFocused(true)
+    #expect(fixture.controller.keyboardCaptureStatus == .enabled)
+    #expect(fixture.controller.accessibilityAction == nil)
     fixture.controller.setKeyboardCapture(true)
     #expect(keyboard.key("KeyA"))
     fixture.peer.onInput?(.closed)
+    #expect(fixture.controller.keyboardCaptureStatus == .sessionOnly)
     #expect(!fixture.controller.keyboardCaptureActive)
     #expect(!keyboard.key("KeyB"))
     #expect(fixture.peer.inputSent.map(\.action) == [.releaseAll, .keyDown("KeyA")])
@@ -764,14 +780,17 @@ private func echo(for input: InputMessage) -> InputMessage {
     #expect(fixture.peer.inputSent == [InputMessage(1, .keyDown("MetaLeft")), InputMessage(2, .releaseAll)])
 }
 
-@Test(.timeLimit(.minutes(1))) @MainActor func tapInterruptionReleasesKeysAndAllowsRecaptureWithoutRefocus() async throws {
+@Test(.timeLimit(.minutes(1)), arguments: KeyboardEventTapInterruption.allCases)
+@MainActor func tapInterruptionReleasesKeysAndAllowsRecaptureWithoutRefocus(
+    reason: KeyboardEventTapInterruption
+) async throws {
     let keyboard = FakeKeyboardTap()
     let fixture = try await ControllerFixture(keyboard: keyboard)
     defer { fixture.connection.finish() }
     try await fixture.startFocusedSession()
 
     #expect(keyboard.key("MetaLeft"))
-    keyboard.interrupt?()
+    keyboard.interrupt?(reason)
     #expect(!fixture.controller.keyboardCaptureActive)
     #expect(fixture.controller.keyboardCaptureAvailable)
     #expect(keyboard.key("Escape", shortcutModifiers: true))
@@ -789,7 +808,7 @@ private func echo(for input: InputMessage) -> InputMessage {
     let point = CGPoint(x: 0.5, y: 0.5)
     let picture = CGRect(x: 0, y: 0, width: 1, height: 1)
     fixture.controller.mouse(.down(.left, 1), at: point, in: picture)
-    keyboard.interrupt?()
+    keyboard.interrupt?(.tapDisabledByUserInput)
     fixture.controller.mouse(.up(.left, 1), at: point, in: picture)
 
     #expect(fixture.peer.inputSent.map(\.action) == [.down(.left, 1, point), .up(.left, 1, point)])
@@ -2482,23 +2501,65 @@ private final class InputTestVideoSink: SharedDisplayVideoSink {
     try await fixture.startFocusedSession()
     let controller = fixture.controller
     #expect(!controller.accessibilityGranted)
+    #expect(controller.accessibilityAction == .authorize)
     #expect(!keyboard.key("KeyA"))
 
     controller.requestAccessibility()
     #expect(access.authorizationRequests == 1)
     #expect(access.settingsURLs == [PrivacySettings.accessibility.url])
     #expect(!controller.accessibilityGranted)
+    #expect(controller.accessibilityAction == .resetAccessibility)
 
     access.accessibilityGranted = true
     try #require(await waitFor(.seconds(3)) { controller.keyboardCaptureActive })
     #expect(controller.accessibilityGranted)
+    #expect(controller.accessibilityAction == nil)
     #expect(keyboard.key("KeyA"))
 
     access.accessibilityGranted = false
     try #require(await waitFor(.seconds(3)) { !controller.accessibilityGranted })
     #expect(!controller.keyboardCaptureActive)
+    #expect(controller.accessibilityAction == .authorize)
     #expect(!keyboard.key("KeyB"))
     #expect(fixture.peer.inputSent == [InputMessage(1, .keyDown("KeyA")), InputMessage(2, .releaseAll)])
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func controllerReauthorizesAfterResetAndOffersRestartIfCaptureStillFails() async throws {
+    let keyboard = FakeKeyboardTap()
+    keyboard.permitted = false
+    let access = FakeControllerPermissionAccess()
+    access.onReset = { [weak access] in access?.accessibilityGranted = false }
+    let fixture = try await ControllerFixture(keyboard: keyboard, access: access)
+    defer { fixture.connection.finish() }
+    try await fixture.startFocusedSession()
+    let controller = fixture.controller
+    #expect(!controller.keyboardCaptureNeedsRestart)
+
+    await controller.resetAccessibility()
+    #expect(access.resets == 1)
+    #expect(access.authorizationRequests == 1)
+    #expect(access.settingsURLs == [PrivacySettings.accessibility.url])
+    #expect(!controller.accessibilityGranted)
+    #expect(!controller.keyboardCaptureNeedsRestart)
+
+    access.accessibilityGranted = true
+    try #require(await waitFor(.seconds(3)) { controller.keyboardCaptureNeedsRestart })
+    #expect(controller.keyboardCaptureStatus == .captureFailed)
+    #expect(controller.accessibilityAction == .resetAccessibility)
+
+    keyboard.permitted = true
+    try #require(await waitFor(.seconds(3)) { controller.keyboardCaptureActive })
+    #expect(!controller.keyboardCaptureNeedsRestart)
+    #expect(controller.accessibilityAction == nil)
+
+    controller.setSessionWindowFocused(false)
+    keyboard.permitted = false
+    controller.setSessionWindowFocused(true)
+    #expect(controller.keyboardCaptureStatus == .captureFailed)
+    #expect(!controller.keyboardCaptureNeedsRestart)
+    await controller.disconnect()
+    #expect(controller.keyboardCaptureStatus == .sessionOnly)
+    #expect(controller.accessibilityAction == nil)
 }
 
 @Test(.timeLimit(.minutes(1))) @MainActor func missingAccessibilityAllowsSessionRequest() async throws {
@@ -2543,6 +2604,7 @@ private final class InputTestVideoSink: SharedDisplayVideoSink {
     var accessibilityGranted = true
     func requestAuthorization(_ permission: PrivacySettings) {}
     func openSettings(_ url: URL) {}
+    func resetAccessibility() async -> AccessibilityResetResult { .failed }
 }
 
 @Test(.timeLimit(.minutes(1)))

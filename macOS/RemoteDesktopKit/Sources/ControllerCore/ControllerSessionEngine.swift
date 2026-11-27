@@ -25,17 +25,42 @@ public enum ControllerMouseEvent {
     private let access: any ControllerPermissionAccess
     @ObservationIgnored private var permissionMonitor: Task<Void, Never>?
     public private(set) var accessibilityGranted: Bool
+    private var accessibilityRecovery = AccessibilityRecovery.initial
+    private var unverifiedAccessibilityGrant = false
+    public var accessibilityStatus: PermissionStatus { accessibilityGranted ? .enabled : .disabled }
+    public var accessibilityResetInProgress: Bool { accessibilityRecovery == .resetting }
+    public var accessibilityResetResult: AccessibilityResetResult? { accessibilityRecovery.result }
+    public var accessibilityAction: PermissionAction? {
+        accessibilityRecovery.action(granted: accessibilityGranted, captureFailed: keyboardCaptureStatus == .captureFailed)
+    }
 
     public func requestAccessibility() {
-        guard !accessibilityGranted else { return }
+        guard !accessibilityGranted, !accessibilityResetInProgress else { return }
+        accessibilityRecovery = .requested
         access.requestAuthorization()
         access.openSettings(PrivacySettings.accessibility.url)
         refreshAccessibility()
     }
 
+    public func resetAccessibility() async {
+        guard accessibilityAction == .resetAccessibility, !accessibilityResetInProgress else { return }
+        accessibilityRecovery = .resetting
+        stopKeyboardTap(releaseIfCapturing: true)
+        let result = await access.resetAccessibility()
+        accessibilityRecovery = .finished(result)
+        if result == .reset { access.requestAuthorization() }
+        access.openSettings(PrivacySettings.accessibility.url)
+        refreshAccessibility()
+    }
+
     private func refreshAccessibility() {
+        guard !accessibilityResetInProgress else { return }
         let granted = access.accessibilityGranted
-        if accessibilityGranted != granted { accessibilityGranted = granted }
+        if accessibilityGranted != granted {
+            accessibilityGranted = granted
+            unverifiedAccessibilityGrant = granted
+            if granted, accessibilityRecovery.result != .reset { accessibilityRecovery = .initial }
+        }
         if granted {
             startKeyboardTap()
         } else if keyboardCaptureAvailable {
@@ -86,7 +111,12 @@ public enum ControllerMouseEvent {
     private var captureSuspended = false
     private enum CapturedKey { case forwarded, suppressUntilKeyUp }
     private var capturedKeys: [PhysicalKey: CapturedKey] = [:]
-    public private(set) var keyboardCaptureAvailable = false
+    public private(set) var keyboardCaptureStatus = PermissionStatus.sessionOnly
+    public var keyboardCaptureNeedsRestart: Bool {
+        keyboardCaptureStatus == .captureFailed && accessibilityGranted &&
+            (unverifiedAccessibilityGrant || accessibilityResetResult == .reset)
+    }
+    public var keyboardCaptureAvailable: Bool { keyboardCaptureStatus == .enabled }
     public var keyboardCaptureActive: Bool { keyboardCaptureAvailable && keyboardCapturePreferred && !captureSuspended }
 
     public func setSessionWindowFocused(_ focused: Bool) {
@@ -123,26 +153,44 @@ public enum ControllerMouseEvent {
 
     private func startKeyboardTap() {
         guard windowFocused, pictureReady, inputChannelState == .open,
-              !keyboardCaptureAvailable, accessibilityGranted, orderedInput.first != .releaseAll else { return }
-        keyboardCaptureAvailable = keyboard.start(
+              !keyboardCaptureAvailable, accessibilityGranted, !accessibilityResetInProgress,
+              orderedInput.first != .releaseAll else { return }
+        let started = keyboard.start(
             receiving: { [weak self] event in self?.receiveKey(event) ?? false },
-            interrupted: { [weak self] in
-                guard let self else { return }
+            interrupted: { [weak self] reason in
+                guard let self, keyboardCaptureAvailable else { return }
+                logKeyboardTap(reason.rawValue)
                 let wasCapturing = keyboardCaptureActive
                 captureSuspended = true
                 stopKeyboardTap()
-                if wasCapturing { releaseInput() }
-                startKeyboardTap()
+                if wasCapturing {
+                    releaseInput()
+                } else {
+                    startKeyboardTap()
+                }
             }
         )
+        keyboardCaptureStatus = started ? .enabled : .captureFailed
+        logKeyboardTap(started ? "started" : "creationFailed")
+        if started {
+            accessibilityRecovery = .initial
+            unverifiedAccessibilityGrant = false
+        }
     }
 
     private func stopKeyboardTap(releaseIfCapturing: Bool = false) {
         let shouldRelease = releaseIfCapturing && keyboardCaptureActive
-        keyboardCaptureAvailable = false
+        if keyboardCaptureAvailable {
+            keyboardCaptureStatus = .sessionOnly
+            logKeyboardTap("stopped")
+        }
         capturedKeys.removeAll()
         keyboard.stop()
         if shouldRelease { releaseInput() }
+    }
+
+    private func logKeyboardTap(_ event: String) {
+        inputLogger.notice("Keyboard event tap \(event, privacy: .public) accessibilityGranted=\(self.accessibilityGranted, privacy: .public) windowFocused=\(self.windowFocused, privacy: .public) pictureReady=\(self.pictureReady, privacy: .public) inputChannelState=\(String(describing: self.inputChannelState), privacy: .public)")
     }
 
     private func receiveKey(_ event: ControllerKeyEvent) -> Bool {
@@ -314,6 +362,7 @@ public enum ControllerMouseEvent {
         inputEchoes = InputEchoTracker()
         captureSuspended = false
         stopKeyboardTap()
+        keyboardCaptureStatus = .sessionOnly
         clearInputQueue()
     }
 
