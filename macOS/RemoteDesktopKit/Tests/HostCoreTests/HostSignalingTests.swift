@@ -13,6 +13,441 @@ import Testing
     #expect(message.payload == .registerHost(name: "Mac mini", installationID: "host-1"))
 }
 
+@Test(arguments: [DisconnectReason.peerEnded, .controllerDisconnected, .networkInterrupted])
+@MainActor func hostNotifiesOnceWhenControlBeginsAndEnds(reason: DisconnectReason) async throws {
+    let notifications = RecordingHostNotifications()
+    let peer = OfferPeer()
+    let host = HostSessionEngine(
+        capture: Capture(), notifications: notifications, access: grantedHostPermissions(),
+        makePeer: { _, _ in peer }, send: { _ in }
+    )
+    let start = SignalingMessage(.sessionStarted(sessionID: "s", iceServers: [], controllerName: "工作电脑"))
+    let end = SignalingMessage(.sessionEnded(sessionID: "s", reason: reason))
+
+    try await host.receive(start)
+    await peer.onPathChange?(.direct)
+    let input = try #require(peer.onInput)
+    input(.opened)
+    try await host.receive(start)
+    await peer.onPathChange?(.connecting)
+    await peer.onPathChange?(.relay)
+    input(.opened)
+
+    if reason == .networkInterrupted {
+        await peer.onPathChange?(.failed)
+    } else {
+        try await host.receive(end)
+    }
+    try await host.receive(end)
+    let signaling = HostSignaling(loadAccessKey: { "" }, persistAccessKey: { _ in false })
+    await signaling.shutdown(engine: host)
+    #expect(notifications.bodies == ["控制端 工作电脑 正在查看并控制这台 Mac", "工作电脑 已断开"])
+}
+
+@Test @MainActor func hostSkipsNotificationWhenPermissionIsRestoredOnTheSameTurn() async throws {
+    let notifications = RecordingHostNotifications()
+    notifications.authorization = .denied
+    let peer = OfferPeer()
+    let host = HostSessionEngine(
+        capture: Capture(), notifications: notifications, access: grantedHostPermissions(),
+        makePeer: { _, _ in peer }, send: { _ in }
+    )
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "s", iceServers: [], controllerName: "工作电脑")))
+    let input = try #require(peer.onInput)
+    input(.opened)
+    notifications.authorization = .authorized
+
+    let signaling = HostSignaling(loadAccessKey: { "" }, persistAccessKey: { _ in false })
+    await signaling.shutdown(engine: host)
+    #expect(notifications.bodies == ["工作电脑 已断开"])
+}
+
+@Test @MainActor func hostMenuShowsConnectionInProgressUntilTheSessionPathRecovers() async throws {
+    let notifications = RecordingHostNotifications()
+    let peer = OfferPeer()
+    let host = HostSessionEngine(
+        capture: Capture(), notifications: notifications, access: grantedHostPermissions(),
+        makePeer: { _, _ in peer }, send: { _ in }
+    )
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "s", iceServers: [], controllerName: "工作电脑")))
+    await peer.selectICEPair(.host, .host)
+    let input = try #require(peer.onInput)
+    input(.opened)
+
+    let connectedSample = ContinuousClock.now + .seconds(65)
+    let began = "控制端 工作电脑 正在查看并控制这台 Mac"
+    #expect(host.menuIcon == .active)
+    #expect(host.menuStatus(goService: .connected, now: connectedSample).session.detail == "工作电脑 · 直连 · 已连接 0:01:05")
+    try await waitFor { notifications.bodies == [began] }
+
+    peer.selectedPair = nil
+    let interruptionBegan = ContinuousClock.now
+    await peer.simulateICEInterruption()
+    #expect(host.state == .connecting)
+    #expect(host.menuIcon == .connecting)
+    #expect(host.menuStatus(goService: .connected, now: connectedSample).session.detail == "工作电脑 · 连接中")
+    // Cross a displayed second on both sides of a duplicate path-loss event.
+    try await Task.sleep(for: .seconds(1))
+    await peer.onPathChange?(.connecting)
+    try await Task.sleep(for: .seconds(1))
+    #expect(notifications.bodies == [began])
+
+    await peer.selectICEPair(.host, .relay)
+    let recoveredSample = connectedSample + interruptionBegan.duration(to: .now)
+    input(.opened)
+    #expect(host.state == .relay)
+    #expect(host.menuIcon == .active)
+    #expect(host.menuStatus(goService: .connected, now: recoveredSample).session.detail == "工作电脑 · 中继 · 已连接 0:01:05")
+    #expect(host.menuStatus(goService: .connected, now: recoveredSample + .seconds(1)).session.detail
+            == "工作电脑 · 中继 · 已连接 0:01:06")
+
+    try await host.receive(SignalingMessage(.sessionEnded(sessionID: "s", reason: .peerEnded)))
+    let signaling = HostSignaling(loadAccessKey: { "" }, persistAccessKey: { _ in false })
+    await signaling.shutdown(engine: host)
+    #expect(notifications.bodies == [began, "工作电脑 已断开"])
+}
+
+@Test(arguments: [PeerPath.direct, .relay])
+@MainActor func hostDoesNotReportAnActiveSessionWhenTransportFailsAfterICE(path: PeerPath) async throws {
+    let notifications = RecordingHostNotifications()
+    let peer = OfferPeer()
+    let host = HostSessionEngine(
+        capture: Capture(), notifications: notifications, access: grantedHostPermissions(),
+        makePeer: { _, _ in peer }, send: { _ in }
+    )
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "s", iceServers: [], controllerName: "工作电脑")))
+    let reportPath = try #require(peer.onPathChange)
+    let input = try #require(peer.onInput)
+    await reportPath(path)
+    #expect(host.menuIcon == .connecting)
+    #expect(host.menuStatus(goService: .connected).session.detail == "工作电脑 · 连接中")
+
+    await reportPath(.failed)
+    input(.opened)
+    #expect(host.menuIcon == .error)
+    #expect(host.menuStatus(goService: .connected).session.detail == "已断开（网络中断）")
+
+    let signaling = HostSignaling(loadAccessKey: { "" }, persistAccessKey: { _ in false })
+    await signaling.shutdown(engine: host)
+    #expect(notifications.bodies.isEmpty)
+}
+
+@Test(arguments: [false, true])
+@MainActor func hostShowsAnInputChannelErrorWhileVideoIsStillShared(controlBegan: Bool) async throws {
+    let notifications = RecordingHostNotifications()
+    let capture = Capture()
+    let peer = OfferPeer()
+    let nextPeer = OfferPeer()
+    var peers = [peer, nextPeer]
+    let host = HostSessionEngine(
+        capture: capture, notifications: notifications, access: grantedHostPermissions(),
+        makePeer: { _, _ in peers.removeFirst() }, send: { _ in }
+    )
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "s", iceServers: [], controllerName: "工作电脑")))
+    await peer.onPathChange?(.direct)
+    let input = try #require(peer.onInput)
+    if controlBegan { input(.opened) }
+    input(.closed)
+    input(.opened)
+    await peer.onPathChange?(.connecting)
+    #expect(host.menuIcon == .error)
+    await peer.onPathChange?(.relay)
+
+    #expect(host.menuIcon == .error)
+    let row = host.menuStatus(goService: .connected).session
+    #expect(row.detail == "工作电脑 · 输入通道已关闭")
+    #expect(row.action == .showSessionRecovery("画面仍可能在共享。断开后可从控制端重新连接。", disconnectSessionID: "s"))
+    try capture.expectFrameDelivered(to: peer.video)
+
+    try await host.receive(SignalingMessage(.sessionEnded(sessionID: "s", reason: .peerEnded)))
+    #expect(host.menuIcon == .idle)
+    #expect(host.menuStatus(goService: .connected).session.detail == "空闲 · 已断开（会话已结束）")
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "next", iceServers: [])))
+    input(.closed)
+    #expect(host.menuIcon == .connecting)
+    nextPeer.onInput?(.closed)
+    await host.disconnectInputChannelFailure(sessionID: "s")
+    #expect(host.state == .inputChannelClosed(sessionID: "next"))
+    await host.disconnectInputChannelFailure(sessionID: "next")
+    #expect(host.state == .disconnected(.peerEnded))
+
+    let signaling = HostSignaling(loadAccessKey: { "" }, persistAccessKey: { _ in false })
+    await signaling.shutdown(engine: host)
+    #expect(notifications.bodies == (controlBegan
+            ? ["控制端 工作电脑 正在查看并控制这台 Mac", "工作电脑 已断开"] : []))
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: [true, false])
+@MainActor func hostSkipsNotificationsUnlessAuthorizedAtEventAndDelivery(authorizedAtDelivery: Bool) async throws {
+    let notifications = RecordingHostNotifications()
+    let delivery = SuspendedAdapterCalls()
+    defer { delivery.finishPending() }
+    notifications.beforePost = { body in
+        if body == "控制端 A 正在查看并控制这台 Mac" { try? await delivery.start() }
+    }
+    var peer = OfferPeer()
+    let host = HostSessionEngine(
+        capture: Capture(), notifications: notifications, access: grantedHostPermissions(),
+        makePeer: { _, _ in peer }, send: { _ in }
+    )
+    func connect(_ controller: String) async throws {
+        peer = OfferPeer()
+        try await host.receive(SignalingMessage(.sessionStarted(
+            sessionID: controller, iceServers: [], controllerName: controller
+        )))
+        let input = try #require(peer.onInput)
+        input(.opened)
+    }
+
+    try await connect("A")
+    var posts = delivery.started.stream.makeAsyncIterator()
+    let first = try #require(await posts.next())
+
+    notifications.authorization = .denied
+    await host.disconnect()
+    try await connect("B")
+    await host.disconnect()
+    try await waitFor { host.notificationPermissionStatus == .disabled }
+    try #require(host.notificationPermissionStatus == .disabled)
+
+    notifications.authorization = .authorized
+    try await connect("C")
+    await host.disconnect()
+    try await waitFor { host.notificationPermissionStatus == .enabled }
+    try #require(host.notificationPermissionStatus == .enabled)
+
+    notifications.authorization = authorizedAtDelivery ? .authorized : .denied
+    delivery.finish(first)
+    let signaling = HostSignaling(loadAccessKey: { "" }, persistAccessKey: { _ in false })
+    await signaling.shutdown(engine: host)
+    var expected = ["控制端 A 正在查看并控制这台 Mac"]
+    if authorizedAtDelivery {
+        expected += ["控制端 C 正在查看并控制这台 Mac", "C 已断开"]
+    }
+    #expect(notifications.bodies == expected)
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func hostCanBeControlledWithoutNotificationPermission() async throws {
+    let notifications = RecordingHostNotifications()
+    notifications.authorization = .notDetermined
+    let peer = OfferPeer()
+    let keyboard = RecordingKeyboardInjector()
+    let host = HostSessionEngine(
+        capture: Capture(), notifications: notifications, access: grantedHostPermissions(), injectKey: keyboard.post,
+        makePeer: { _, _ in peer }, send: { _ in }
+    )
+
+    try await waitFor { host.notificationPermissionStatus == .disabled }
+    #expect(host.notificationPermissionAction == .authorize)
+    #expect(notifications.requests == 0)
+    await host.enableNotifications()
+    #expect(notifications.requests == 1)
+    try await waitFor { host.notificationPermissionAction == .openSettings }
+    #expect(host.notificationPermissionAction == .openSettings)
+    await host.enableNotifications()
+    #expect(notifications.settingsOpened == 1)
+
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "s", iceServers: [], controllerName: "工作电脑")))
+    await peer.onPathChange?(.direct)
+    let input = try #require(peer.onInput)
+    input(.opened)
+    #expect(host.menuIcon == .active)
+    input(.message(InputMessage(1, .keyDown("KeyA"))))
+    #expect(await echoIDs(through: 1, from: peer.echoes.stream) == [1])
+    #expect(keyboard.posted.map(\.code) == ["KeyA"])
+    await host.disconnect()
+    #expect(host.state == .disconnected(.peerEnded))
+
+    let signaling = HostSignaling(loadAccessKey: { "" }, persistAccessKey: { _ in false })
+    await signaling.shutdown(engine: host)
+    #expect(notifications.bodies.isEmpty)
+}
+
+@Test(arguments: [false, true])
+@MainActor func hostMenuTracksSessionIconAndElapsedTime(inputOpensBeforePath: Bool) async throws {
+    let peer = OfferPeer()
+    let host = HostSessionEngine(
+        capture: Capture(), access: grantedHostPermissions(),
+        makePeer: { _, _ in peer }, send: { _ in }
+    )
+    let start = SignalingMessage(.sessionStarted(sessionID: "s", iceServers: [], controllerName: "工作电脑"))
+
+    #expect(host.menuIcon == .idle)
+    #expect(host.menuStatus(goService: .connected).session.detail == "空闲")
+
+    try await host.receive(start)
+    #expect(host.menuIcon == .connecting)
+    #expect(host.menuStatus(goService: .connected).session.detail == "工作电脑 · 连接中")
+
+    let input = try #require(peer.onInput)
+    if inputOpensBeforePath {
+        input(.opened)
+        #expect(host.menuIcon == .connecting)
+        #expect(host.menuStatus(goService: .connected).session.detail == "工作电脑 · 连接中")
+        await peer.onPathChange?(.direct)
+    } else {
+        await peer.onPathChange?(.direct)
+        #expect(host.menuIcon == .connecting)
+        input(.opened)
+    }
+    let now = ContinuousClock.now
+    #expect(host.menuIcon == .active)
+    #expect(host.menuStatus(goService: .connected, now: now + .seconds(65)).session.detail
+            == "工作电脑 · 直连 · 已连接 0:01:05")
+    await peer.onPathChange?(.relay)
+    #expect(host.menuIcon == .active)
+    #expect(host.menuStatus(goService: .connected, now: now + .seconds(66)).session.detail
+            == "工作电脑 · 中继 · 已连接 0:01:06")
+
+    await host.disconnect()
+    #expect(host.menuIcon == .idle)
+    #expect(host.menuStatus(goService: .connected).session.detail == "空闲 · 已断开（会话已结束）")
+
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "next", iceServers: [])))
+    await peer.onPathChange?(.failed)
+    #expect(host.menuIcon == .error)
+    let error = host.menuStatus(goService: .connected).session
+    #expect(error.detail == "已断开（网络中断）")
+    #expect(error.action == .showSessionRecovery("检查主机和控制端的网络连接后，从控制端重新连接。"))
+}
+
+@Test @MainActor func hostMenuNamesMissingPermissionsAndLinksToPermissionSettings() async throws {
+    let access = PermissionAccess(screenRecording: false, accessibility: false)
+    let notifications = RecordingHostNotifications()
+    notifications.authorization = .denied
+    let host = HostSessionEngine(
+        capture: Capture(), notifications: notifications, access: access,
+        makePeer: { _, _ in OfferPeer() }, send: { _ in }
+    )
+    try await waitFor { host.notificationPermissionStatus == .disabled }
+    let missing = host.menuStatus(goService: .connected).permissions
+    #expect(missing.detail == "屏幕录制未授权、辅助功能未授权、通知未授权")
+    #expect(missing.action == .openPermissions)
+
+    access.screenRecordingGranted = true
+    access.accessibilityGranted = true
+    notifications.authorization = .authorized
+    await host.enableNotifications()
+    try await waitFor { host.menuStatus(goService: .connected).permissions.detail == "全部正常" }
+    #expect(host.menuStatus(goService: .connected).permissions.action == nil)
+    #expect(host.notificationPermissionAction == nil)
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func hostMenuShowsGoServiceLossAndRecovery() async throws {
+    let initial = HostSignalingConnection()
+    let unreachable = HostSignalingConnection()
+    let recovered = HostSignalingConnection()
+    let backoff = SuspendedAdapterCalls()
+    let registration = SuspendedAdapterCalls()
+    initial.beforeReturningFromSend = { _ in try await registration.start() }
+    recovered.beforeReturningFromSend = { _ in try await registration.start() }
+    recovered.afterReceiving = { throw SignalingExit.replaced }
+    let failure = URLError(.cannotConnectToHost)
+    unreachable.beforeReturningFromSend = { _ in throw failure }
+    var sockets = [initial, unreachable, recovered].makeIterator()
+    let signaling = HostSignaling(loadAccessKey: { "" }, persistAccessKey: { _ in false }, sleep: { _ in
+        try await backoff.start()
+    })
+    let host = HostSessionEngine(
+        capture: Capture(), access: grantedHostPermissions(),
+        makePeer: { _, _ in OfferPeer() }, send: signaling.send
+    )
+    defer {
+        initial.incoming.continuation.finish()
+        recovered.incoming.continuation.finish()
+        registration.finishPending()
+        backoff.finishPending()
+    }
+
+    signaling.connect(engine: host, name: "主机", installationID: "h") { sockets.next() }
+    var writes = registration.started.stream.makeAsyncIterator()
+    let sent = try #require(await writes.next())
+    #expect(host.menuStatus(goService: signaling.connectionState).goService.detail == "正在连接")
+    registration.finish(sent)
+    try await waitFor { signaling.connectionState == .connected }
+    try #require(host.menuStatus(goService: signaling.connectionState).goService.detail == "已连接")
+    #expect(host.menuStatus(goService: signaling.connectionState).goService.action == nil)
+
+    var retries = backoff.started.stream.makeAsyncIterator()
+    initial.incoming.continuation.finish()
+    let first = try #require(await retries.next())
+    #expect(host.menuStatus(goService: signaling.connectionState).goService.detail == "正在重连 · 上次：连接已中断")
+    #expect(host.menuStatus(goService: signaling.connectionState).goService.action == .retryGoService)
+
+    backoff.finish(first)
+    let second = try #require(await retries.next())
+    let retrying = "正在重连 · 上次：\(failure.localizedDescription)"
+    #expect(host.menuStatus(goService: signaling.connectionState).goService.detail == retrying)
+    #expect(host.menuStatus(goService: signaling.connectionState).goService.action == .retryGoService)
+
+    backoff.finish(second)
+    let retryWrite = try #require(await writes.next())
+    #expect(host.menuStatus(goService: signaling.connectionState).goService.detail == retrying)
+    registration.finish(retryWrite)
+    try await waitFor { signaling.connectionState == .connected }
+    #expect(host.menuStatus(goService: signaling.connectionState).goService.detail == "已连接")
+
+    recovered.incoming.continuation.finish()
+    try await waitFor { signaling.connectionState == .unavailable(reason: "同一主机已从另一处连接") }
+    #expect(host.menuStatus(goService: signaling.connectionState).goService.detail == "连不上 · 同一主机已从另一处连接")
+    await signaling.shutdown(engine: host)
+}
+
+@Test @MainActor func quittingHostCompletesDisconnectNotificationAndVideoSummary() async throws {
+    let notifications = RecordingHostNotifications()
+    let peer = OfferPeer()
+    var videoLogs: [String] = []
+    let host = HostSessionEngine(
+        capture: Capture(), notifications: notifications, access: grantedHostPermissions(),
+        logVideoDiagnostics: { videoLogs.append($0) },
+        makePeer: { _, _ in peer }, send: { _ in }
+    )
+    notifications.beforePost = { body in
+        if body == "工作电脑 已断开" { try? await Task.sleep(for: .milliseconds(250)) }
+    }
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "s", iceServers: [], controllerName: "工作电脑")))
+    let input = try #require(peer.onInput)
+    input(.opened)
+    try await waitFor { notifications.bodies.count == 1 }
+    peer.report = PeerStatistics(outboundVideo: .init(
+        id: "video", timestampSeconds: 2, framesEncoded: 30, totalEncodeTime: 0.12, bytesSent: 1_000,
+        encoderImplementation: "VideoToolbox"
+    ))
+
+    let signaling = HostSignaling(loadAccessKey: { "" }, persistAccessKey: { _ in false })
+    await signaling.shutdown(engine: host)
+
+    #expect(host.state == .disconnected(.hostDisconnected))
+    #expect(notifications.bodies == ["控制端 工作电脑 正在查看并控制这台 Mac", "工作电脑 已断开"])
+    #expect(peer.closed)
+    let summary = try #require(videoLogs.last)
+    #expect(summary.contains("会话汇总"))
+    #expect(summary.contains("平均编码耗时：4 ms"))
+}
+
+@MainActor private final class RecordingHostNotifications: HostNotificationAccess {
+    var authorization = HostNotificationAuthorization.authorized
+    var bodies: [String] = []
+    var requests = 0
+    var settingsOpened = 0
+    var beforePost: (String) async -> Void = { _ in }
+
+    func readAuthorization(_ completion: @escaping @Sendable (HostNotificationAuthorization) -> Void) {
+        completion(authorization)
+    }
+
+    func requestAuthorization() async {
+        requests += 1
+        authorization = .denied
+    }
+
+    func openSettings() { settingsOpened += 1 }
+    func post(body: String) async {
+        await beforePost(body)
+        bodies.append(body)
+    }
+}
+
 @Test(arguments: [
     ("(RTCVideoEncoderH264.mm:736): Compression session created with hw accl enabled\n" as String?,
      VideoEncoderAcceleration.hardware, "硬件"),
@@ -419,6 +854,7 @@ private enum SessionPowerEnd: CaseIterable {
     let reportPath = try #require(peer.onPathChange)
 
     #expect(host.state.label == "连接中")
+    peer.onInput?(.opened)
     await peer.selectICEPair(.host, .host)
     #expect(host.state.label == "直连")
     await peer.selectICEPair(.relay, .host)
@@ -451,6 +887,7 @@ private enum SessionPowerEnd: CaseIterable {
     try await host.receive(SignalingMessage(.sessionStarted(sessionID: "s", iceServers: servers)))
     try await host.receive(SignalingMessage(.answer(sessionID: "s", sdp: "remote-answer")))
 
+    peer.onInput?(.opened)
     await peer.selectICEPair(.host, .peerReflexive)
     #expect(host.state.label == "直连")
 
@@ -473,6 +910,7 @@ private enum SessionPowerEnd: CaseIterable {
     let servers = [ICEServer(urls: ["turn:example.test"])]
     try await host.receive(SignalingMessage(.sessionStarted(sessionID: "s", iceServers: servers)))
     try await host.receive(SignalingMessage(.answer(sessionID: "s", sdp: "remote-answer")))
+    peer.onInput?(.opened)
     await peer.selectICEPair(.host, .relay)
     let oldPair = peer.selectedPair
     let currentPair = PeerStatistics.CandidatePair(
@@ -536,6 +974,7 @@ private enum SessionPowerEnd: CaseIterable {
                                  makePeer: { _, _ in peer }, send: { sent.append($0) })
     try await host.receive(SignalingMessage(.sessionStarted(sessionID: "s", iceServers: [])))
     await peer.onPathChange?(.direct)
+    peer.onInput?(.opened)
 
     // macOS reports a configuration change while the main display stays the same.
     let reportChange = try #require(capture.onDisplayConfigurationChange)
@@ -607,6 +1046,7 @@ private enum SessionPowerEnd: CaseIterable {
 
     try await host.receive(SignalingMessage(.sessionStarted(sessionID: "second", iceServers: [])))
     await nextPeer.onPathChange?(.direct)
+    nextPeer.onInput?(.opened)
     reportChange()
     #expect(host.state == .direct)
     #expect(capture.startedDisplayIDs == [1, 2])
@@ -2200,16 +2640,22 @@ private func testVideoBuffer() throws -> CVPixelBuffer {
     let access = PermissionAccess(screenRecording: false, accessibility: true)
     let capture = Capture()
     capture.check = { throw DisplayCaptureError.screenRecordingDenied }
-    let host = HostSessionEngine(capture: capture, access: access, makePeer: { _, _ in OfferPeer() }, send: { _ in })
+    let host = HostSessionEngine(
+        capture: capture, notifications: RecordingHostNotifications(), access: access,
+        makePeer: { _, _ in OfferPeer() }, send: { _ in }
+    )
+    try await waitFor { host.notificationPermissionStatus == .enabled }
     #expect(host.permissions.screenRecording == .missing)
     #expect(host.permissions.screenRecordingStatus == .disabled)
-    #expect(host.permissions.summaryStatus == .disabled)
+    #expect(host.menuStatus(goService: .connected).permissions.detail == "屏幕录制未授权")
+    #expect(host.menuStatus(goService: .connected).permissions.action == .openPermissions)
 
     access.screenRecordingGranted = true
     try await waitForPermissions(HostPermissions(screenRecording: .needsRestart, accessibility: true), on: host)
     #expect(host.permissions.screenRecordingStatus == .needsRestart)
     #expect(host.screenRecordingActions == [.restart])
-    #expect(host.permissions.summaryStatus == .disabled)
+    #expect(host.menuStatus(goService: .connected).permissions.detail == "屏幕录制需重启生效")
+    #expect(host.menuStatus(goService: .connected).permissions.action == .openPermissions)
     #expect(host.permissions.requiresGuidance)
 }
 
@@ -2218,10 +2664,16 @@ private func testVideoBuffer() throws -> CVPixelBuffer {
     let result: AccessibilityResetResult = resetSucceeded ? .reset : .commandCopied
     let access = PermissionAccess(screenRecording: true, accessibility: false)
     access.resetResult = result
-    let host = HostSessionEngine(capture: Capture(), access: access, makePeer: { _, _ in OfferPeer() }, send: { _ in })
+    let host = HostSessionEngine(
+        capture: Capture(), notifications: RecordingHostNotifications(), access: access,
+        makePeer: { _, _ in OfferPeer() }, send: { _ in }
+    )
+    try await waitForPermissions(HostPermissions(screenRecording: .available, accessibility: false), on: host)
+    try await waitFor { host.notificationPermissionStatus == .enabled }
     #expect(host.permissions.accessibilityStatus == .disabled)
     #expect(host.accessibilityActions == [.authorize, .resetAccessibility])
-    #expect(host.permissions.summaryStatus == .disabled)
+    #expect(host.menuStatus(goService: .connected).permissions.detail == "辅助功能未授权")
+    #expect(host.menuStatus(goService: .connected).permissions.action == .openPermissions)
 
     host.requestPermission(.accessibility)
     #expect(host.accessibilityActions == [.authorize, .resetAccessibility])
@@ -2236,7 +2688,8 @@ private func testVideoBuffer() throws -> CVPixelBuffer {
     access.accessibilityGranted = true
     try await waitForPermissions(HostPermissions(screenRecording: .available, accessibility: true), on: host)
     #expect(host.permissions.accessibilityStatus == .enabled)
-    #expect(host.permissions.summaryStatus == .enabled)
+    #expect(host.menuStatus(goService: .connected).permissions.detail == "全部正常")
+    #expect(host.menuStatus(goService: .connected).permissions.action == nil)
     #expect(host.accessibilityActions.isEmpty)
 }
 
@@ -3019,6 +3472,7 @@ private enum ProbeFailure: Error {
     #expect(capture.sink != nil)
     #expect(host.controllerName == "工作电脑")
     await peer.onPathChange?(.direct)
+    peer.onInput?(.opened)
     #expect(host.state == .direct)
     let end = Task { await host.disconnect() }
     var notifications = notifying.stream.makeAsyncIterator()
@@ -3043,6 +3497,7 @@ private enum ProbeFailure: Error {
     let registration = SignalingMessage(.registerHost(name: "mini", installationID: "h"))
     #expect(socket.sent == [registration, registration, registration])
     #expect(engine.state == .disconnected(.networkInterrupted))
+    #expect(engine.menuStatus(goService: signaling.connectionState).goService.detail == "连不上 · 连接已中断")
     await signaling.shutdown(engine: engine)
 }
 
@@ -3102,13 +3557,17 @@ private enum ProbeFailure: Error {
     await signaling.shutdown(engine: engine)
 }
 
-@Test(.timeLimit(.minutes(1))) @MainActor func hostUsesLatestKeyAfterAnInterruptedRegistration() async throws {
+@Test(.timeLimit(.minutes(1)), arguments: [false, true])
+@MainActor func hostUsesLatestKeyAfterAnInterruptedRegistration(oldWriteSucceeds: Bool) async throws {
     let oldWrite = SuspendedAdapterCalls()
     let oldSocket = HostSignalingConnection()
     oldSocket.beforeReturningFromSend = { _ in try await oldWrite.start() }
     let latestSocket = HostSignalingConnection()
+    let latestWrite = SuspendedAdapterCalls()
+    latestSocket.beforeReturningFromSend = { _ in try await latestWrite.start() }
     defer {
         oldWrite.finishPending()
+        latestWrite.finishPending()
         oldSocket.incoming.continuation.finish()
         latestSocket.incoming.continuation.finish()
     }
@@ -3129,11 +3588,16 @@ private enum ProbeFailure: Error {
         signaling.connect(engine: engine, name: "mini", installationID: "h") { latestSocket }
     })
     #expect(latestSocket.sent.isEmpty)
-    oldWrite.finish(write, error: SignalingExit.accessDenied)
+    oldWrite.finish(write, error: oldWriteSucceeds ? nil : SignalingExit.accessDenied)
 
-    try await waitFor { !latestSocket.sent.isEmpty }
+    var latestWrites = latestWrite.started.stream.makeAsyncIterator()
+    let current = try #require(await latestWrites.next())
     #expect(latestSocket.sent.map(\.payload) == [.registerHost(name: "mini", installationID: "h", accessKey: "latest")])
     #expect(signaling.accessKeyError == nil)
+    #expect(engine.menuStatus(goService: signaling.connectionState).goService.detail == "正在连接")
+    latestWrite.finish(current)
+    try await waitFor { signaling.connectionState == .connected }
+    #expect(engine.menuStatus(goService: signaling.connectionState).goService.detail == "已连接")
     await signaling.shutdown(engine: engine)
 }
 
@@ -3221,7 +3685,9 @@ private enum ProbeFailure: Error {
     func run(registering register: @MainActor () async throws -> Void,
              receiving receive: @MainActor (SignalingMessage) async throws -> Void) async throws {
         attempts += 1
-        if attempts != 2 { try await register() }
+        if attempts != 2 {
+            try await register()
+        }
         if attempts == 4 {
             try await receive(SignalingMessage(.sessionStarted(sessionID: "after-reconnect", iceServers: [])))
         }
@@ -3346,6 +3812,7 @@ private enum StalledShutdownStep: CaseIterable {
     try await host.receive(SignalingMessage(.sessionStarted(sessionID: "s", iceServers: [], controllerName: "工作电脑")))
     let reportPath = try #require(peer.onPathChange)
     await reportPath(.direct)
+    peer.onInput?(.opened)
     #expect(host.state == .direct)
 
     // Both the overall connection and ICE can report failure for the same peer.

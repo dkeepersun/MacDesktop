@@ -9,27 +9,95 @@ struct HostApp: App {
     @NSApplicationDelegateAdaptor(HostStartup.self) private var startup
 
     var body: some Scene {
-        MenuBarExtra("主机", systemImage: "display") {
+        MenuBarExtra {
             HostWindowLayout.menuPanel(
                 VStack(alignment: .leading, spacing: 12) {
-                    Text(startup.signaling.accessKeyError ?? startup.engine.state.label)
-                    if let name = startup.engine.controllerName {
-                        Text("控制端：\(name)")
+                    TimelineView(.animation(minimumInterval: 1, paused: startup.engine.menuIcon != .active)) { _ in
+                        let status = startup.engine.menuStatus(goService: startup.signaling.connectionState)
+                        VStack(alignment: .leading, spacing: 8) {
+                            statusRow("Go 服务", status.goService)
+                            statusRow("权限", status.permissions, defaultAction: .openPermissions)
+                            statusRow("当前会话", status.session)
+                        }
                     }
-                    Button("断开会话") { Task { await startup.engine.disconnect() } }
-                        .disabled(!startup.engine.state.active)
                     Divider()
-                    PermissionRow("权限", status: startup.engine.permissions.summaryStatus) {
-                        Button("权限设置…") { startup.showPermissions() }
-                    }
                     HostPermissionRows(engine: startup.engine)
                     Divider()
+                    Button("断开会话") { Task { await startup.engine.disconnect() } }
+                        .disabled(!startup.engine.state.active)
                     Button("设置…") { startup.showSettings() }
                     Button("退出主机") { NSApp.terminate(nil) }
                 }
             )
+        } label: {
+            startup.engine.menuIcon.label
         }
         .menuBarExtraStyle(.window)
+    }
+
+    @ViewBuilder private func statusRow(
+        _ title: String, _ row: HostMenuStatus.Row, defaultAction: HostMenuStatus.Action? = nil
+    ) -> some View {
+        let action = row.action ?? defaultAction
+        let label = HStack(spacing: 8) {
+            Circle()
+                .fill(row.action == nil ? Color.green : Color.red)
+                .frame(width: 7, height: 7)
+                .accessibilityHidden(true)
+            Text(title).fixedSize()
+            Text(row.detail).foregroundStyle(.secondary)
+            Spacer(minLength: 0)
+            if action != nil {
+                Image(systemName: "chevron.right")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
+            }
+        }
+        .accessibilityElement(children: .combine)
+        .frame(maxWidth: 360, alignment: .leading)
+
+        if let action {
+            let (hint, perform): (String, () -> Void) = switch action {
+            case .retryGoService: ("重新连接 Go 服务", startup.connect)
+            case .openSettings: ("打开主机设置", startup.showSettings)
+            case .openPermissions: ("打开权限设置", startup.showPermissions)
+            case .showSessionRecovery(let guidance, let disconnectSessionID):
+                ("查看会话恢复方法", {
+                    startup.showSessionRecovery(
+                        reason: row.detail, guidance: guidance, disconnectSessionID: disconnectSessionID
+                    )
+                })
+            }
+            Button(action: perform) { label }
+                .buttonStyle(.plain)
+                .accessibilityHint(hint)
+        } else {
+            label
+        }
+    }
+}
+
+private extension HostMenuIcon {
+    var label: some View {
+        let (symbol, color, description): (String, NSColor?, String) = switch self {
+        case .idle: ("display", nil, "主机，空闲")
+        case .connecting: ("hourglass", .systemYellow, "主机，正在连接会话")
+        case .active: ("play.display", .systemRed, "主机，会话进行中")
+        case .error: ("exclamationmark.triangle.fill", .systemOrange, "主机，会话出错")
+        }
+        return menuBarImage(symbol: symbol, color: color).accessibilityLabel(description)
+    }
+
+    private func menuBarImage(symbol: String, color: NSColor?) -> Image {
+        guard let image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil) else {
+            return Image(systemName: "display")
+        }
+        if let color, let colored = image.withSymbolConfiguration(.init(paletteColors: [color])) {
+            colored.isTemplate = false
+            return Image(nsImage: colored).renderingMode(.original)
+        }
+        return Image(nsImage: image).renderingMode(.template)
     }
 }
 
@@ -104,6 +172,14 @@ private struct HostPermissionRows: View {
                 }
                 .disabled(engine.accessibilityResetInProgress)
             }
+            PermissionRow("通知（可选）", status: engine.notificationPermissionStatus) {
+                if let action = engine.notificationPermissionAction {
+                    Button(action.label) {
+                        Task { await engine.enableNotifications() }
+                    }
+                    .accessibilityLabel("设置通知权限")
+                }
+            }
             if let message = engine.accessibilityResetResult?.message {
                 Text(message)
                     .font(.caption)
@@ -122,6 +198,7 @@ private final class HostStartup: NSObject, NSApplicationDelegate, NSWindowDelega
     lazy var engine = HostSessionEngine(
         makeCapture: { ScreenCaptureKitDisplay() }, permissionProbe: ScreenCaptureKitDisplay(),
         power: SystemHostPowerManagement(),
+        notifications: SystemHostNotifications(),
         access: SystemHostPermissionAccess(), cursorSource: SystemCursorSource(),
         clipboard: SystemClipboard.general,
         makePeer: WebRTCSessionFactory.monitoringHostEncoder().makePeer, send: signaling.send
@@ -171,6 +248,18 @@ private final class HostStartup: NSObject, NSApplicationDelegate, NSWindowDelega
         guide?.makeKeyAndOrderFront(nil)
     }
 
+    func showSessionRecovery(reason: String, guidance: String, disconnectSessionID: String?) {
+        let alert = NSAlert()
+        alert.messageText = reason
+        alert.informativeText = guidance
+        alert.addButton(withTitle: disconnectSessionID == nil ? "好" : "取消")
+        if disconnectSessionID != nil { alert.addButton(withTitle: "断开会话") }
+        NSApp.activate(ignoringOtherApps: true)
+        if alert.runModal() == .alertSecondButtonReturn, let disconnectSessionID {
+            Task { await engine.disconnectInputChannelFailure(sessionID: disconnectSessionID) }
+        }
+    }
+
     private func makeWindow(title: String, content: some View) -> NSWindow {
         let window = NSWindow(contentViewController: NSHostingController(rootView: content))
         window.title = title
@@ -186,7 +275,7 @@ private final class HostStartup: NSObject, NSApplicationDelegate, NSWindowDelega
         connect()
     }
 
-    private func connect() {
+    func connect() {
         let address = serverAddress
         signaling.connect(engine: engine, name: identity.name, installationID: identity.id) {
             SignalingSocket(serverAddress: address)
