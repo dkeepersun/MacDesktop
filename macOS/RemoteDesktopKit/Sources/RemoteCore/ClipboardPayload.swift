@@ -8,6 +8,8 @@ struct ClipboardPayload: Sendable {
 
     enum Preparation: Sendable {
         case ready(ClipboardPayload)
+        case files([URL])
+        case invalidContent
         case tooLarge
         case tooManyItems
         case unavailable
@@ -23,8 +25,9 @@ struct ClipboardPayload: Sendable {
     let manifestByteCount: Int?
 
     static func needsPreparationOffMain(_ snapshot: ClipboardSnapshot) -> Bool {
-        guard case let .contents(items) = snapshot, !exceedsItemLimits(items),
-              singlePlainText(in: items) == nil, let size = contentSize(items) else { return false }
+        guard case let .contents(items) = snapshot else { return false }
+        if exceedsItemLimits(items) { return items.joined().contains { $0.format == .fileURL } }
+        guard singlePlainText(in: items) == nil, let size = contentSize(items) else { return false }
         return size > 1024 * 1024
     }
 
@@ -32,8 +35,20 @@ struct ClipboardPayload: Sendable {
         switch snapshot {
         case .tooLarge: return .tooLarge
         case .tooManyItems: return .tooManyItems
-        case .readFailed: return .unavailable
+        case .readFailed: return .invalidContent
         case let .contents(items):
+            let files = items.joined().filter { $0.format == .fileURL }
+            if !files.isEmpty {
+                var urls: [URL] = []
+                for file in files {
+                    guard let uri = String(data: file.data, encoding: .utf8),
+                          let url = URL(string: uri), url.isFileURL,
+                          url.host() == nil || url.host() == "" || url.host() == "localhost",
+                          url.path.hasPrefix("/"), url.path != "/" else { return .invalidContent }
+                    urls.append(url)
+                }
+                return .files(urls)
+            }
             guard !exceedsItemLimits(items) else { return .tooManyItems }
             guard !items.isEmpty, items.allSatisfy({ !$0.isEmpty }) else { return .unavailable }
             guard let size = contentSize(items) else { return .tooLarge }
@@ -112,7 +127,7 @@ struct ClipboardPayload: Sendable {
                 guard (1...maximumFormatsPerItem).contains(item.count),
                       Set(item.map(\.format)).count == item.count else { return nil }
                 for entry in item {
-                    guard (0...remaining).contains(entry.byteCount) else { return nil }
+                    guard entry.format != .fileURL, (0...remaining).contains(entry.byteCount) else { return nil }
                     remaining -= entry.byteCount
                 }
             }

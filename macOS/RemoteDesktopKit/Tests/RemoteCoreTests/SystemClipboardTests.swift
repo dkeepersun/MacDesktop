@@ -42,6 +42,33 @@ import Testing
     }
 }
 
+@Test @MainActor func systemClipboardReadsAndWritesOnlyFileURLsForAFinderCopy() async throws {
+    let files: ClipboardContents = [
+        [.init(.fileURL, Data("file:///tmp/first%20file.txt".utf8))],
+        [.init(.fileURL, Data("file:///tmp/folder/".utf8))],
+    ] + (0..<256).map { [.init(.fileURL, Data("file:///tmp/sample-\($0).txt".utf8))] }
+    let source = RecordingPasteboard(contents: [
+        files[0] + [.init(.plainText, Data("first file.txt".utf8))],
+        [.init(.plainText, Data("unrelated representation".utf8))],
+    ] + files.dropFirst())
+    let clipboard = SystemClipboard(makePasteboard: { source })
+    let snapshot = await withCheckedContinuation { completion in
+        clipboard.readContents(at: 1, maximumBytes: 4096, operation: ClipboardOperation()) {
+            completion.resume(returning: $0)
+        }
+    }
+    guard case let .contents(read) = snapshot else {
+        Issue.record("Expected Finder's file URL items")
+        return
+    }
+    #expect(read == files)
+
+    let destination = RecordingPasteboard(contents: [])
+    let result = await write(read, to: SystemClipboard(makePasteboard: { destination }), operation: ClipboardOperation())
+    guard case .written = result else { Issue.record("Expected file URLs to be published"); return }
+    #expect(destination.visibleContents == files)
+}
+
 private enum WriteInterruption: CaseIterable {
     case localCopy, cancellation
 }
@@ -101,7 +128,17 @@ private final class RecordingPasteboard: SystemPasteboardAccess, Sendable {
     }
 
     var changeCount: Int { state.withLock { $0.count } }
-    var pasteboardItems: [NSPasteboardItem]? { nil }
+    var pasteboardItems: [NSPasteboardItem]? {
+        visibleContents.map { representations in
+            let item = NSPasteboardItem()
+            for representation in representations {
+                if let type = Self.formats.first(where: { $0.value == representation.format })?.key {
+                    item.setData(representation.data, forType: type)
+                }
+            }
+            return item
+        }
+    }
     var visibleContents: ClipboardContents { state.withLock { $0.contents } }
     var preparationViews: [ClipboardContents] { state.withLock { $0.preparationViews } }
     var publicationViews: [ClipboardContents] { state.withLock { $0.publicationViews } }
@@ -126,14 +163,15 @@ private final class RecordingPasteboard: SystemPasteboardAccess, Sendable {
         }
     }
 
+    private static let formats: [NSPasteboard.PasteboardType: ClipboardFormat] = [
+        .string: .plainText, .html: .html, .png: .png, .fileURL: .fileURL,
+    ]
+
     func writeObjects(_ objects: [any NSPasteboardWriting]) -> Bool {
         guard let items = objects as? [NSPasteboardItem] else { return false }
-        let representations: [NSPasteboard.PasteboardType: ClipboardFormat] = [
-            .string: .plainText, .html: .html, .png: .png,
-        ]
         let contents: ClipboardContents = items.map { item in
             item.types.compactMap { type in
-                guard let format = representations[type], let data = item.data(forType: type) else { return nil }
+                guard let format = Self.formats[type], let data = item.data(forType: type) else { return nil }
                 return ClipboardRepresentation(format, data)
             }
         }

@@ -3,7 +3,7 @@
 主机创建名为 `transfer` 的可靠、有序通道。控制报文是 UTF-8 JSON 文本消息，内容块是二进制消息。单条消息最多 64 KiB（65,536 字节），包含报文头。
 
 - `clipboardSync` 由控制端在通道打开和开关切换时发送，携带新的 UUID 和 `enabled`。主机丢弃当前收发状态，并用相同 UUID 回复 `ack`。控制端仅在收到当前开关对应的确认后处理剪贴板内容。
-- `start` 携带传输 UUID、原始字节数 `byteCount` 和复制修订 `revision`。每个方向同时最多进行一次内容传输，单次复制的所有格式合计最多 20 MiB（20,971,520 字节）。
+- `start` 携带传输 UUID、原始字节数 `byteCount` 和复制修订 `revision`。每个方向同时最多进行一次剪贴板内容传输，单次复制的所有格式合计最多 20 MiB（20,971,520 字节）。
 - 单个项目且只有纯文本时，`start` 用 `contentType: "text/plain"`，内容块直接承载 UTF-8。
 - 其他复制的 `start` 用 `manifestByteCount` 代替 `contentType`。二进制有效载荷先放最多 512 KiB 的 UTF-8 JSON 清单，再按项目顺序和各项目内的格式顺序拼接原始数据。清单和原始数据均可跨块。清单开销从 20 MiB 的原始数据上限中排除。
 - 清单用数组表示 1 至 256 个项目，每个项目包含 1 至 32 种格式。每项给出 `format` 和非负的 `byteCount`。同一项目里的格式不重复，所有项目各格式的大小之和等于总 `byteCount`。零字节格式及项目按原顺序保留。格式支持 `text/plain`、`text/rtf`、`text/html`、`image/png` 和 `image/tiff`。样例 `clipboard-manifest.json` 的末尾换行仅用于文件展示。
@@ -14,3 +14,14 @@
 - 未收到有效的 `end` 时，下一个通过校验且 UUID 不同的 `start` 接替未完成的接收。
 - `cancel` 丢弃对应传输在 `end` 前的未完成接收。
 - `error` 携带 `reason`。接收端用 `invalidContent` 或 `clipboardWriteFailed` 通知失败。主机拒绝本地超限复制时发送 `clipboardTooLarge`（字节上限）或 `clipboardTooManyItems`（项目或格式数上限），用新 UUID 标识事件。超限事件没有对应的 `start`、块或 `end`。控制端本地超限时直接向工具栏发出事件。
+
+## 访达文件
+
+每个方向同时最多传输一份文件选择，剪贴板内容可继续使用独立的 UUID 发送。
+
+- `fileStart` 携带 UUID、文件总字节数 `byteCount`、清单字节数 `manifestByteCount` 和剪贴板 `revision`。20 MiB 的剪贴板内容上限仅适用于 `start`。发送端发现单个文件超过 2 GiB 时，在发出 `fileStart` 前询问用户。
+- `file-manifest.json` 是文件清单示例。每个条目包含从 0 开始的顶层选择序号 `root` 和路径组件数组 `path`。同一顶层项目的条目连续，首条路径只有顶层名称，父目录先于子项。常规文件有 `byteCount`，空文件为 0，省略该字段表示目录。发送端跳过符号链接。接收端验证路径组件、父目录、重复条目及文件总大小。
+- 二进制有效载荷由 UTF-8 JSON 清单和按清单顺序连接的文件字节组成。接收端把清单解析存于内存，因此清单最多 16 MiB，长度不包含样例末尾换行。文件数据另按块写入磁盘，总流长度受块序号范围约束。除了最后一块，其余块的有效载荷均为 65,516 字节。文件内容使用同一个 32 位块序号从 0 开始，文本和文件使用不同的传输 UUID。
+- 发送端每批最多发 32 块。接收端写完一批临时文件后发 `fileProgress`，`nextSequence` 是下一批应从哪个块序号开始。发送端在收到本批确认后才能继续发送，同时遵守通道高、低水位。
+- 最后一批确认后发送端发 `end`。接收端校验并发布接收文件夹中的顶层项目，按剪贴板修订写入接收后的文件 URL，最后用 `ack` 确认完成。过时的修订保留接收文件，并确认完成。若写入失败，发送 `clipboardWriteFailed`。
+- 任一端可发送 `cancel`。接收端能够取消时回复 `cancel`。发送端发出 `end` 后等待接收端的结果，已开始向系统剪贴板提交时以写入结果为准。乱序、重复或无效数据使用 `invalidContent`，磁盘读写或发布失败使用 `fileTransferFailed`。取消、错误、关闭剪贴板同步及断开会话均清理未发布的临时目录。

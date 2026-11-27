@@ -34,9 +34,11 @@ public final class ClipboardOperation: Sendable {
         }
     }
 
-    package func cancel() {
+    @discardableResult package func cancel() -> Bool {
         state.withLock {
-            if $0 == .pending { $0 = .cancelled }
+            guard $0 != .writing else { return false }
+            $0 = .cancelled
+            return true
         }
     }
 }
@@ -53,6 +55,7 @@ public enum ClipboardFormat: String, CaseIterable, Codable, Sendable {
     case html = "text/html"
     case png = "image/png"
     case tiff = "image/tiff"
+    case fileURL = "public.file-url"
 }
 
 public struct ClipboardRepresentation: Equatable, Sendable {
@@ -87,6 +90,8 @@ package enum ClipboardTransferEvent {
     case statusChanged(ClipboardSyncStatus)
     case clipboardTooLarge
     case clipboardTooManyItems
+    case failure(TransferControl.Failure)
+    case file(FileTransferEvent)
 }
 
 public enum TransferChannelEvent: Sendable {
@@ -125,6 +130,7 @@ public enum TransferChannelEvent: Sendable {
         let version: CopyVersion
         let localChangeAtStart: Int
         let contents: ClipboardContents
+        var isFile = false
     }
 
     private struct Incoming {
@@ -186,8 +192,8 @@ public enum TransferChannelEvent: Sendable {
         }
     }
 
-    private static let highWater: UInt64 = 512 * 1024
-    private static let lowWater: UInt64 = 128 * 1024
+    static let highWater: UInt64 = 512 * 1024
+    static let lowWater: UInt64 = 128 * 1024
 
     private let clipboard: any Clipboard
     private let channel: any TransferChannel
@@ -200,11 +206,11 @@ public enum TransferChannelEvent: Sendable {
     private var localCopyGeneration = 0
     private var clipboardObservation: ClipboardOperation?
     private var clipboardRead: ClipboardRead?
-    private var clipboardWrite: ClipboardOperation?
+    private var clipboardWrite: (operation: ClipboardOperation, fileID: UUID?)?
     private var outgoingPreparation: Task<Void, Never>?
     private var poll: Task<Void, Never>?
     private var pendingPolicy: TransferControl?
-    private var pendingLimitNotices: [TransferControl.Failure] = []
+    private var pendingErrors: [TransferControl] = []
     private var expectedPolicyAck: UUID?
     private var firstPolicy = true
     private var incoming: Incoming?
@@ -214,10 +220,14 @@ public enum TransferChannelEvent: Sendable {
     private var highestRevision: UInt64 = 0
     private var clipboardVersion: CopyVersion?
     private var backpressured = false
+    private var files: FileTransfer?
+    private var incomingFileCopy: (id: UUID, version: CopyVersion, localChangeAtStart: Int)?
 
     package init(
         clipboard: any Clipboard, channel: any TransferChannel, role: Role,
-        enabled: Bool = true, sleep: @escaping TransferSleep, onEvent: ((ClipboardTransferEvent) -> Void)? = nil
+        enabled: Bool = true, sleep: @escaping TransferSleep, files configuration: FileTransferConfiguration? = nil,
+        fileNow: @escaping () -> ContinuousClock.Instant = { .now },
+        onEvent: ((ClipboardTransferEvent) -> Void)? = nil
     ) {
         self.clipboard = clipboard
         self.channel = channel
@@ -225,6 +235,17 @@ public enum TransferChannelEvent: Sendable {
         self.sleep = sleep
         self.onEvent = onEvent
         preferred = enabled
+        if let configuration {
+            files = FileTransfer(channel: channel, configuration: configuration, now: fileNow) { [weak self] id, revision in
+                self?.recordFileStart(id: id, revision: revision)
+            } onFiles: { [weak self] id, urls in
+                self?.finishReceivedFiles(id: id, urls: urls)
+            } onDiscard: { [weak self] id in
+                self?.discardReceivedFiles(id: id) ?? true
+            } onEvent: { event in
+                onEvent?(.file(event))
+            }
+        }
         channel.onTransfer = { [weak self] event in self?.handle(event) }
         if channel.bufferedAmount != nil { start() }
     }
@@ -233,7 +254,7 @@ public enum TransferChannelEvent: Sendable {
         poll?.cancel()
         clipboardObservation?.cancel()
         clipboardRead?.operation.cancel()
-        clipboardWrite?.cancel()
+        clipboardWrite?.operation.cancel()
         outgoingPreparation?.cancel()
     }
 
@@ -252,17 +273,20 @@ public enum TransferChannelEvent: Sendable {
         sendPreference()
     }
 
+    package func cancelFileTransfer(_ id: UUID) {
+        files?.cancel(id: id)
+    }
+
     package func checkClipboard() {
         guard poll != nil, let buffered = channel.bufferedAmount else { return }
         flushPolicy()
         guard enabled || changeCount == nil else { return }
+        if enabled {
+            files?.flush()
+            flushErrors()
+        }
 
-        if !observeClipboard(), enabled { flushOutgoing(buffered: buffered) }
-    }
-
-    private func flushOutgoing(buffered: UInt64) {
-        flushLimitNotice()
-        flushContent(buffered: buffered)
+        if !observeClipboard(), enabled { flushContent(buffered: buffered) }
     }
 
     @discardableResult
@@ -282,7 +306,7 @@ public enum TransferChannelEvent: Sendable {
                 if captureClipboardChange(observation) { return }
                 applyReceivedCopy(at: observation.count)
             }
-            flushOutgoing(buffered: buffered)
+            flushContent(buffered: buffered)
         }
         return true
     }
@@ -304,6 +328,7 @@ public enum TransferChannelEvent: Sendable {
         changeCount = count
         localCopyGeneration += 1
         pendingCopy = nil
+        files?.discardUnstartedSelection()
 
         // Reserve the revision when the local copy is observed so a remote start cannot
         // change which copy wins just by arriving before a slow provider finishes.
@@ -362,24 +387,34 @@ public enum TransferChannelEvent: Sendable {
         switch preparation {
         case .tooLarge: reportLimit(.clipboardTooLarge)
         case .tooManyItems: reportLimit(.clipboardTooManyItems)
-        case .ready, .unavailable: break
+        case .ready, .files, .invalidContent, .unavailable: break
         }
-        if !copyIsCurrent { flushLimitNotice() }
         if copyIsCurrent {
-            if case let .ready(payload) = preparation, let version = read.version {
-                clipboardVersion = version
-                pendingCopy = Outgoing(payload: payload, revision: version.revision)
+            switch preparation {
+            case let .ready(payload):
+                if let version = read.version {
+                    clipboardVersion = version
+                    pendingCopy = Outgoing(payload: payload, revision: version.revision)
+                }
+            case let .files(urls):
+                if let version = read.version, let files {
+                    clipboardVersion = version
+                    files.startSelection(urls, revision: version.revision)
+                }
+            case .invalidContent:
+                reportFailure(.invalidContent, id: UUID())
+            case .tooLarge, .tooManyItems, .unavailable: break
             }
         } else if let observation, captureClipboardChange(observation) {
             return
         }
         if let observation { applyReceivedCopy(at: observation.count) }
-        flushOutgoing(buffered: buffered)
+        flushContent(buffered: buffered)
     }
 
     private func reportLimit(_ reason: TransferControl.Failure) {
         if role == .host {
-            pendingLimitNotices.append(reason)
+            queueError(reason, id: UUID())
         } else {
             onEvent?(reason == .clipboardTooLarge ? .clipboardTooLarge : .clipboardTooManyItems)
         }
@@ -415,7 +450,8 @@ public enum TransferChannelEvent: Sendable {
     }
 
     private var pollDelay: Duration {
-        if outgoing != nil || pendingCopy != nil || pendingPolicy != nil || !pendingLimitNotices.isEmpty {
+        if files?.needsPolling == true || outgoing != nil || pendingCopy != nil ||
+            pendingPolicy != nil || !pendingErrors.isEmpty {
             return .milliseconds(20)
         }
         return .milliseconds(100)
@@ -435,17 +471,19 @@ public enum TransferChannelEvent: Sendable {
 
     private func resetContent() {
         enabled = false
+        files?.stop()
+        incomingFileCopy = nil
         clipboardRead?.operation.cancel()
         clipboardRead = nil
         outgoingPreparation?.cancel()
         outgoingPreparation = nil
-        clipboardWrite?.cancel()
+        clipboardWrite?.operation.cancel()
         clipboardWrite = nil
         incoming = nil
         receivedCopy = nil
         outgoing = nil
         pendingCopy = nil
-        pendingLimitNotices.removeAll()
+        pendingErrors.removeAll()
         backpressured = false
         highestRevision = 0
         clipboardVersion = nil
@@ -464,19 +502,38 @@ public enum TransferChannelEvent: Sendable {
         // An enable request or acknowledgement promises a usable clipboard baseline.
         guard let policy = pendingPolicy, !preferred || changeCount != nil, send(policy) else { return }
         pendingPolicy = nil
-        if role == .host { enabled = preferred }
+        if role == .host {
+            enabled = preferred
+            onEvent?(.statusChanged(enabled ? .enabled : .disabled))
+        }
     }
 
-    private func flushLimitNotice() {
-        guard let reason = pendingLimitNotices.first, let buffered = channel.bufferedAmount, buffered < Self.highWater,
-              send(TransferControl(.error, id: UUID(), reason: reason)) else { return }
-        pendingLimitNotices.removeFirst()
+    private func queueError(_ reason: TransferControl.Failure, id: UUID) {
+        if pendingErrors.count == 32 {
+            let replaced = pendingErrors.firstIndex { $0.reason == reason } ?? pendingErrors.startIndex
+            pendingErrors.remove(at: replaced)
+        }
+        pendingErrors.append(TransferControl(.error, id: id, reason: reason))
+        flushErrors()
+    }
+
+    private func flushErrors() {
+        for _ in 0..<4 {
+            guard let error = pendingErrors.first, let buffered = channel.bufferedAmount,
+                  buffered < Self.highWater, send(error) else { return }
+            pendingErrors.removeFirst()
+        }
     }
 
     private func receiveControl(_ message: TransferControl) {
         guard enabled || message.type == .clipboardSync || message.type == .ack else { return }
+        if enabled, files?.receive(message) == true { return }
         let id = message.transferID
         switch message.type {
+        case .fileStart:
+            reportFailure(.fileTransferFailed, id: id)
+        case .fileProgress:
+            break
         case .clipboardSync:
             guard role == .host, let value = message.enabled else { return }
             let needsBaseline = !firstPolicy || !value
@@ -501,7 +558,7 @@ public enum TransferChannelEvent: Sendable {
             guard let count = message.byteCount, (0...ClipboardPayload.maximumBytes).contains(count),
                   let manifestByteCount = ClipboardPayload.manifestLength(of: message),
                   let revision = message.revision, revision > 0 else {
-                _ = send(TransferControl(.error, id: id, reason: .invalidContent))
+                reportFailure(.invalidContent, id: id)
                 return
             }
             highestRevision = max(highestRevision, revision)
@@ -526,16 +583,47 @@ public enum TransferChannelEvent: Sendable {
                 if role == .controller { onEvent?(.clipboardTooLarge) }
             case .clipboardTooManyItems:
                 if role == .controller { onEvent?(.clipboardTooManyItems) }
-            default:
+            case .invalidContent, .clipboardWriteFailed, .fileTransferFailed:
                 if outgoing?.id == id { outgoing = nil }
+                if let reason = message.reason { onEvent?(.failure(reason)) }
+            case nil: break
             }
         }
     }
 
+    private func recordFileStart(id: UUID, revision: UInt64) {
+        highestRevision = max(highestRevision, revision)
+        let source: Role = role == .controller ? .host : .controller
+        incomingFileCopy = (id, CopyVersion(revision: revision, source: source), localCopyGeneration)
+    }
+
+    private func finishReceivedFiles(id: UUID, urls: [URL]) {
+        guard let copy = incomingFileCopy, copy.id == id else { return }
+        incomingFileCopy = nil
+        let contents = urls.map { [ClipboardRepresentation(.fileURL, Data($0.absoluteString.utf8))] }
+        finishReceivedCopy(ReceivedCopy(id: id, version: copy.version, localChangeAtStart: copy.localChangeAtStart,
+                                        contents: contents, isFile: true))
+    }
+
+    private func discardReceivedFiles(id: UUID) -> Bool {
+        if let write = clipboardWrite, write.fileID == id {
+            guard write.operation.cancel() else { return false }
+            clipboardWrite = nil
+        }
+        if incomingFileCopy?.id == id { incomingFileCopy = nil }
+        if receivedCopy?.id == id, receivedCopy?.isFile == true { receivedCopy = nil }
+        return true
+    }
+
     private func finishReceivedCopy(_ copy: ReceivedCopy) {
         guard copy.localChangeAtStart == localCopyGeneration,
-              receivedCopy.map({ $0.version < copy.version }) ?? true else { return }
+              receivedCopy.map({ $0.version < copy.version }) ?? true else {
+            if copy.isFile { files?.finishClipboardDelivery(id: copy.id) }
+            return
+        }
+        let superseded = receivedCopy
         receivedCopy = copy
+        if let superseded, superseded.isFile { files?.finishClipboardDelivery(id: superseded.id) }
         // Check for local copies made after the last poll before delivery.
         observeClipboard()
     }
@@ -546,46 +634,65 @@ public enum TransferChannelEvent: Sendable {
         receivedCopy = nil
         // Even an unsendable local copy made during the transfer keeps its contents.
         guard copy.localChangeAtStart == localCopyGeneration,
-              clipboardVersion.map({ $0 < copy.version }) ?? true else { return }
+              clipboardVersion.map({ $0 < copy.version }) ?? true else {
+            if copy.isFile { files?.finishClipboardDelivery(id: copy.id) }
+            return
+        }
         let operation = ClipboardOperation()
-        clipboardWrite = operation
+        clipboardWrite = (operation, copy.isFile ? copy.id : nil)
         clipboard.writeContents(copy.contents, at: observedCount, operation: operation) { [weak self] result in
-            self?.finishClipboardWrite(result, id: copy.id, version: copy.version, operation: operation)
+            self?.finishClipboardWrite(result, copy: copy, operation: operation)
         }
     }
 
     private func finishClipboardWrite(
-        _ result: ClipboardWriteResult, id: UUID, version: CopyVersion, operation: ClipboardOperation
+        _ result: ClipboardWriteResult, copy: ReceivedCopy, operation: ClipboardOperation
     ) {
-        guard clipboardWrite === operation else { return }
+        guard clipboardWrite?.operation === operation else { return }
         clipboardWrite = nil
         switch result {
         case let .written(count):
             pendingCopy = nil
             changeCount = count
-            clipboardVersion = version
-            _ = send(TransferControl(.ack, id: id))
+            clipboardVersion = copy.version
+            if copy.isFile {
+                files?.finishClipboardDelivery(id: copy.id)
+            } else {
+                _ = send(TransferControl(.ack, id: copy.id))
+            }
         case .changed:
+            if copy.isFile { files?.finishClipboardDelivery(id: copy.id) }
             observeClipboard()
             return
         case .failed:
-            _ = send(TransferControl(.error, id: id, reason: .clipboardWriteFailed))
+            if copy.isFile {
+                files?.finishClipboardDelivery(id: copy.id, failure: .clipboardWriteFailed)
+            } else {
+                reportFailure(.clipboardWriteFailed, id: copy.id)
+            }
         }
         if receivedCopy != nil { observeClipboard() }
     }
 
     private func receiveChunk(_ data: Data) {
         guard let chunk = TransferChunk(packet: data) else {
+            files?.rejectMalformedChunk()
             if let id = incoming?.id { reject(id) }
             return
         }
+        if files?.receive(chunk) == true { return }
         guard incoming?.id == chunk.id else { return }
         if incoming?.append(chunk) == false { reject(chunk.id) }
     }
 
     private func reject(_ id: UUID) {
         incoming = nil
-        _ = send(TransferControl(.error, id: id, reason: .invalidContent))
+        reportFailure(.invalidContent, id: id)
+    }
+
+    private func reportFailure(_ reason: TransferControl.Failure, id: UUID) {
+        queueError(reason, id: id)
+        onEvent?(.failure(reason))
     }
 
     private func flushContent(buffered: UInt64) {

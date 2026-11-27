@@ -197,7 +197,8 @@ import Testing
         hostOnline: Bool = true,
         renderIntervalSeconds: @escaping @MainActor () -> Double? = { nil },
         logVideoDiagnostics: (@MainActor (String) -> Void)? = nil,
-        clipboard: (any Clipboard)? = nil, transferSleep: @escaping TransferSleep = { try await Task.sleep(for: $0) },
+        clipboard: (any Clipboard)? = nil, fileTransfers: FileTransferConfiguration? = nil,
+        transferSleep: @escaping TransferSleep = { try await Task.sleep(for: $0) },
         clipboardSyncEnabled: Bool = true, saveClipboardSyncPreference: @escaping (Bool) -> Void = { _ in }
     ) async throws {
         host = Device(role: .host, name: "Mac mini", installationID: "mini-1", online: hostOnline)
@@ -209,7 +210,7 @@ import Testing
             saveKeyboardCapturePreference: saveKeyboardCapturePreference, now: now,
             savedHostID: savedHostID, resumeHostID: resumeHostID,
             renderIntervalSeconds: renderIntervalSeconds, logVideoDiagnostics: logVideoDiagnostics,
-            clipboard: clipboard, transferSleep: transferSleep,
+            clipboard: clipboard, fileTransfers: fileTransfers, transferSleep: transferSleep,
             clipboardSyncEnabled: clipboardSyncEnabled, saveClipboardSyncPreference: saveClipboardSyncPreference
         )
         controller.connect(to: "server")
@@ -2525,6 +2526,92 @@ private func largeCursorImage() throws -> Data {
     #expect(hostChannel.sent.isEmpty)
 }
 
+@Test(.timeLimit(.minutes(1)), arguments: [true, false])
+@MainActor func fileCopyKeepsSessionInputIndependentAndDisconnectClearsItsPresentation(fromHost: Bool) async throws {
+    let directory = URL(fileURLWithPath: #filePath)
+        .appending(path: "../../../../../.cache/file-transfer-tests/\(UUID())")
+        .standardizedFileURL
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let sample = directory.appendingPathComponent("sample.bin")
+    try Data(repeating: 7, count: 1024 * 1024).write(to: sample)
+    let files = FileTransferConfiguration(
+        receivingFolder: LocalReceivingFolder(directory: directory.appendingPathComponent("receiving-folder", isDirectory: true))
+    )
+    let controllerClipboard = SessionTestClipboard()
+    let hostClipboard = SessionTestClipboard()
+    let controllerClock = SessionTransferClock()
+    let hostClock = SessionTransferClock()
+    let keyboard = FakeKeyboardTap()
+    let fixture = try await ControllerFixture(keyboard: keyboard, clipboard: controllerClipboard,
+                                              fileTransfers: files, transferSleep: controllerClock.sleep)
+    defer { fixture.connection.finish() }
+    try await fixture.startFocusedSession()
+    let controller = fixture.controller
+    let hostPeer = BufferedHostPeer { _ in }
+    var postedKeys: [PostedKeyEvent] = []
+    var postedMouse: [PostedMouseEvent] = []
+    let host = HostSessionEngine(
+        capture: InputTestCapture(), access: GrantedHostPermissionAccess(),
+        inject: { postedMouse.append($0); return true }, injectKey: { postedKeys.append($0); return true },
+        clipboard: hostClipboard, fileTransfers: files,
+        transferSleep: hostClock.sleep, makePeer: { _, _ in hostPeer }, send: { _ in }
+    )
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
+    fixture.peer.forwardInput = { [weak hostPeer] in hostPeer?.onInput?(.message($0)) }
+
+    let hostChannel = hostPeer.clipboardChannel
+    let controllerChannel = fixture.peer.clipboardChannel
+    hostChannel.open()
+    controllerChannel.open()
+    controllerChannel.deliver(to: hostChannel)
+    hostChannel.deliver(to: controllerChannel)
+    try #require(controller.clipboardSyncStatus == .enabled)
+
+    let sender = fromHost ? hostChannel : controllerChannel
+    let receiver = fromHost ? controllerChannel : hostChannel
+    let source = fromHost ? hostClipboard : controllerClipboard
+    let target = fromHost ? controllerClipboard : hostClipboard
+    let senderClock = fromHost ? hostClock : controllerClock
+    source.copy([.fileURL: Data(sample.absoluteString.utf8)])
+    try #require(await waitFor(.seconds(2)) {
+        senderClock.tick()
+        return sender.sent.contains { $0.isBinary }
+    })
+    sender.bufferedAmount = 512 * 1024
+    sender.deliver(to: receiver)
+    #expect(host.transferPresentation.activeFiles.first?.receiving == !fromHost)
+    #expect(controller.transferPresentation.activeFiles.first?.receiving == fromHost)
+
+    let key: PhysicalKey = "KeyA"
+    _ = keyboard.key(key)
+    controller.mouse(.down(.left, 1), at: .zero, in: CGRect(x: 0, y: 0, width: 100, height: 100))
+    #expect(fixture.peer.inputSent.contains { $0.action == .keyDown(key) })
+    #expect(fixture.peer.inputSent.contains { $0.action == .down(.left, 1, .zero) })
+    try #require(await waitFor(.seconds(2)) {
+        postedKeys.contains { $0.code == "KeyA" && $0.isDown } &&
+            postedMouse.contains { $0.kind == .down(.left) }
+    })
+    #expect(target.items.isEmpty)
+
+    let invalid = TransferControl(.start, id: UUID(), contentType: "text/plain", byteCount: -1, revision: 2)
+    receiver.onTransfer?(.message(try JSONEncoder().encode(invalid), isBinary: false))
+    receiver.deliver(to: sender)
+    #expect(controller.clipboardNotice == "剪贴板内容无效，未同步")
+    #expect(host.transferPresentation.notice == "剪贴板内容无效，未同步")
+
+    let ended = SignalingMessage(.sessionEnded(sessionID: "session-1", reason: .peerEnded))
+    try await host.receive(ended)
+    try await fixture.connection.deliver(ended)
+    #expect(host.transferPresentation.activeFiles.isEmpty)
+    #expect(controller.transferPresentation.activeFiles.isEmpty)
+    #expect(host.transferPresentation.notice == nil)
+    #expect(controller.clipboardNotice == nil)
+    #expect(postedKeys.contains { $0.code == "KeyA" && !$0.isDown })
+    #expect(postedMouse.contains { $0.kind == .up(.left) })
+    await host.close()
+}
+
 private enum HostClipboardReadInterruption: CaseIterable, Sendable {
     case newCopy, disableSync, endSession
 }
@@ -2779,7 +2866,8 @@ private final class SlowHostPasteboard: NSObject, SystemPasteboardAccess, NSPast
     host.checkClipboard()
     try #require(await waitFor(.seconds(2)) { source.completedReads == 1 })
     host.checkClipboard()
-    #expect(hostChannel.sent.isEmpty)
+    #expect(hostChannel.sent.count == 1)
+    #expect(hostChannel.controls().first?.reason == .invalidContent)
     hostChannel.deliver(to: controllerChannel)
     #expect(destination.text == "保留目标剪贴板")
 }

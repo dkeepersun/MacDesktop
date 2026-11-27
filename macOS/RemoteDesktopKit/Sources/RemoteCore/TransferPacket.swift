@@ -2,11 +2,11 @@ import Foundation
 
 package struct TransferControl: Codable {
     package enum Kind: String, Codable {
-        case start, end, cancel, ack, error, clipboardSync
+        case start, end, cancel, ack, error, clipboardSync, fileStart, fileProgress
     }
 
     package enum Failure: String, Codable {
-        case invalidContent, clipboardWriteFailed, clipboardTooLarge, clipboardTooManyItems
+        case invalidContent, clipboardWriteFailed, clipboardTooLarge, clipboardTooManyItems, fileTransferFailed
     }
 
     package var type: Kind
@@ -17,10 +17,11 @@ package struct TransferControl: Codable {
     package var revision: UInt64?
     package var enabled: Bool?
     package var reason: Failure?
+    package var nextSequence: Int?
 
     package init(
         _ type: Kind, id: UUID, contentType: String? = nil, byteCount: Int? = nil, manifestByteCount: Int? = nil,
-        revision: UInt64? = nil, enabled: Bool? = nil, reason: Failure? = nil
+        revision: UInt64? = nil, enabled: Bool? = nil, reason: Failure? = nil, nextSequence: Int? = nil
     ) {
         self.type = type
         transferID = id
@@ -30,6 +31,7 @@ package struct TransferControl: Codable {
         self.revision = revision
         self.enabled = enabled
         self.reason = reason
+        self.nextSequence = nextSequence
     }
 }
 
