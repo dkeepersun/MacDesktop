@@ -661,7 +661,7 @@ private func echo(for input: InputMessage) -> InputMessage {
     #expect(keyboard.key("AltLeft"))
     #expect(keyboard.key("Escape", shortcutModifiers: true))
     #expect(!fixture.controller.keyboardCaptureActive)
-    #expect(fixture.controller.keyboardCaptureStatus == .disabled)
+    #expect(fixture.controller.keyboardCaptureStatus == .enabled)
     #expect(keyboard.key("Escape", repeatKey: true, shortcutModifiers: true))
     #expect(keyboard.key("Escape", down: false, shortcutModifiers: true))
     #expect(!keyboard.key("KeyA"))
@@ -2522,7 +2522,7 @@ private final class InputTestVideoSink: SharedDisplayVideoSink {
     try await fixture.startFocusedSession()
     let controller = fixture.controller
     #expect(!controller.accessibilityGranted)
-    #expect(controller.accessibilityActions == [.authorize])
+    #expect(controller.accessibilityActions == [.authorize, .resetAccessibility])
     #expect(!keyboard.key("KeyA"))
 
     controller.requestAccessibility()
@@ -2543,7 +2543,7 @@ private final class InputTestVideoSink: SharedDisplayVideoSink {
     access.accessibilityGranted = false
     try #require(await waitFor(.seconds(3)) { !controller.accessibilityGranted })
     #expect(!controller.keyboardCaptureActive)
-    #expect(controller.accessibilityActions == [.authorize])
+    #expect(controller.accessibilityActions == [.authorize, .resetAccessibility])
     #expect(!keyboard.key("KeyB"))
     #expect(fixture.peer.inputSent == [InputMessage(1, .keyDown("KeyA")), InputMessage(2, .releaseAll)])
 }

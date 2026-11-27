@@ -36,7 +36,7 @@ public enum ControllerMouseEvent {
 
     public func requestAccessibility() {
         guard !accessibilityGranted, !accessibilityResetInProgress else { return }
-        accessibilityRecovery = .requested
+        accessibilityRecovery = .initial
         access.requestAuthorization()
         access.openSettings(PrivacySettings.accessibility.url)
         refreshAccessibility()
@@ -119,7 +119,7 @@ public enum ControllerMouseEvent {
     public var keyboardCaptureStatus: PermissionStatus {
         switch keyboardTapState {
         case .stopped: session == nil ? .sessionOnly : .disabled
-        case .running: keyboardCaptureActive ? .enabled : .disabled
+        case .running: .enabled
         case .failed: .captureFailed
         }
     }

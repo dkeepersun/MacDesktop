@@ -13,7 +13,7 @@ public enum AccessibilityResetResult: Equatable {
 }
 
 package enum AccessibilityRecovery: Equatable {
-    case initial, requested, resetting, finished(AccessibilityResetResult)
+    case initial, resetting, finished(AccessibilityResetResult)
 
     package var result: AccessibilityResetResult? {
         if case .finished(let result) = self { return result }
@@ -21,11 +21,8 @@ package enum AccessibilityRecovery: Equatable {
     }
 
     package func actions(granted: Bool, captureFailed: Bool = false) -> [PermissionAction] {
-        var actions: [PermissionAction] = granted ? [] : [.authorize]
-        if self == .resetting || (granted ? captureFailed : self != .initial) {
-            actions.append(.resetAccessibility)
-        }
-        return actions
+        if !granted { return [.authorize, .resetAccessibility] }
+        return self == .resetting || captureFailed ? [.resetAccessibility] : []
     }
 }
 

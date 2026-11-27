@@ -45,7 +45,7 @@ public enum DisplayCaptureError: Error {
     public private(set) var state = SessionState.idle
     public private(set) var controllerName: String?
     public private(set) var permissions: HostPermissions
-    public private(set) var requestedScreenRecording = false
+    private var requestedScreenRecording = false
     public var screenRecordingActions: [PermissionAction] {
         switch permissions.screenRecording {
         case .missing: requestedScreenRecording ? [.authorize, .restart] : [.authorize]
@@ -150,7 +150,7 @@ public enum DisplayCaptureError: Error {
             requestedScreenRecording = true
         case .accessibility:
             guard !accessibilityResetInProgress else { return }
-            if !permissions.accessibility { accessibilityRecovery = .requested }
+            if !permissions.accessibility { accessibilityRecovery = .initial }
         }
         access.requestAuthorization(permission)
         access.openSettings(permission.url)

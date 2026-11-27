@@ -1852,7 +1852,7 @@ private final class VideoSink: SharedDisplayVideoSink {
     access.resetResult = result
     let host = HostSessionEngine(capture: Capture(), access: access, makePeer: { _, _ in OfferPeer() }, send: { _ in })
     #expect(host.permissions.accessibilityStatus == .disabled)
-    #expect(host.accessibilityActions == [.authorize])
+    #expect(host.accessibilityActions == [.authorize, .resetAccessibility])
     #expect(host.permissions.summaryStatus == .disabled)
 
     host.requestPermission(.accessibility)
@@ -1885,7 +1885,7 @@ private final class VideoSink: SharedDisplayVideoSink {
 
     #expect(access.requested == [.screenRecording, .accessibility])
     #expect(host.permissions.accessibility)
-    #expect(host.requestedScreenRecording)
+    #expect(host.screenRecordingActions == [.authorize, .restart])
 }
 
 @Test @MainActor func hostOpensTheRequestedPrivacySettingsPage() {

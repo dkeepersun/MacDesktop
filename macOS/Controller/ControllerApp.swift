@@ -129,25 +129,33 @@ struct ControllerApp: App {
     }
 
     private func permissionRows(inSessionToolbar: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+        let forwardingLabel = controller.keyboardCaptureActive ? "转发中" : "转发已关闭"
+        return VStack(alignment: .leading, spacing: 6) {
             PermissionRow("辅助功能", status: controller.accessibilityStatus) {
                 HStack(spacing: 6) {
                     ForEach(controller.accessibilityActions, id: \.self) { action in
-                        Button(action.label) {
-                            if action == .authorize {
-                                controller.requestAccessibility()
-                            } else {
+                        if action == .authorize {
+                            if !inSessionToolbar { authorizeAccessibility(action.label) }
+                        } else {
+                            Button(action.label) {
                                 Task { await controller.resetAccessibility() }
                             }
+                            .accessibilityLabel("重置并重新授权辅助功能")
                         }
-                        .buttonStyle(.borderedProminent)
-                        .accessibilityLabel("\(action.label)辅助功能")
                     }
                 }
                 .disabled(controller.accessibilityResetInProgress)
             }
             PermissionRow("键盘截获", status: controller.keyboardCaptureStatus) {
-                if inSessionToolbar && controller.keyboardCaptureAvailable {
+                if inSessionToolbar && !controller.accessibilityGranted {
+                    authorizeAccessibility("授权辅助功能")
+                } else if controller.keyboardCaptureNeedsRestart {
+                    Button(PermissionAction.restart.label + "控制端") {
+                        let arguments = controller.sessionHostID.map { [Self.resumeHostArgument, $0] } ?? []
+                        AppRelaunch.restart(arguments: arguments)
+                    }
+                    .disabled(controller.accessibilityResetInProgress)
+                } else if inSessionToolbar {
                     HStack(spacing: 6) {
                         Text("⌃⌥⌘⎋")
                             .font(.caption)
@@ -156,18 +164,16 @@ struct ControllerApp: App {
                         Button {
                             controller.setKeyboardCapture(!controller.keyboardCaptureActive)
                         } label: {
-                            Label(controller.keyboardCaptureActive ? "关闭捕获" : "开启捕获", systemImage: "keyboard")
+                            Label(forwardingLabel, systemImage: controller.keyboardCaptureActive ? "keyboard.fill" : "keyboard")
                                 .labelStyle(.titleAndIcon)
                         }
                         .buttonStyle(.borderedProminent)
-                        .accessibilityHint("也可使用 Control + Option + Command + Esc 切换键盘捕获")
+                        .disabled(!controller.keyboardCaptureAvailable)
+                        .help("切换键盘转发")
+                        .accessibilityHint("也可使用 Control + Option + Command + Esc 切换键盘转发")
                     }
-                } else if controller.keyboardCaptureNeedsRestart {
-                    Button(PermissionAction.restart.label + "控制端") {
-                        let arguments = controller.sessionHostID.map { [Self.resumeHostArgument, $0] } ?? []
-                        AppRelaunch.restart(arguments: arguments)
-                    }
-                    .disabled(controller.accessibilityResetInProgress)
+                } else if controller.keyboardCaptureAvailable {
+                    Text(forwardingLabel).foregroundStyle(.secondary)
                 }
             }
             if let message = controller.accessibilityResetResult?.message {
@@ -176,6 +182,13 @@ struct ControllerApp: App {
                     .foregroundStyle(.secondary)
             }
         }
+    }
+
+    private func authorizeAccessibility(_ title: String) -> some View {
+        Button(title) { controller.requestAccessibility() }
+            .buttonStyle(.borderedProminent)
+            .accessibilityLabel("授权辅助功能")
+            .disabled(controller.accessibilityResetInProgress)
     }
 
     private var sessionToolbar: some View {
