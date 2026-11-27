@@ -61,6 +61,22 @@ private func setNativeKeySender(_ sender: UInt64, on event: CGEvent) throws {
     }
 }
 
+@Test @MainActor func externalVolumeGestureRemainsIndependentOfItsStandardFunctionKey() throws {
+    let sender: UInt64 = 0x1_0000_0100
+    let tap = QuartzKeyboardEventTap { _ in (0x046D, false) }
+    let events: [(CGEvent, PhysicalKey, Bool)] = [
+        (try virtualKeyEvent(code: 0x6F, isDown: true, sender: sender), "F12", true),
+        (try auxiliaryKeyEvent(action: 0x00, state: .down, sender: sender), "AudioVolumeUp", true),
+        (try virtualKeyEvent(code: 0x48, isDown: false, sender: 0), "AudioVolumeUp", false),
+        (try virtualKeyEvent(code: 0x6F, isDown: false, sender: sender), "F12", false),
+    ]
+    for (event, code, isDown) in events {
+        let input = try decodedKeyEvent(event, through: tap)
+        #expect(input.key == code)
+        #expect(input.isDown == isDown)
+    }
+}
+
 // The auxiliary types are from Apple's ev_keymap.h. The virtual key codes are
 // from HIToolbox's Events.h and the physical positions from Apple's keyboard guide.
 @Test(arguments: [

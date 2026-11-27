@@ -44,19 +44,24 @@ public extension KeyboardEventTap {
         case media(MediaTransition)
     }
 
-    private struct MediaTransition: Sendable {
-        let action: PhysicalKey
+    private struct MediaAction: Equatable, Sendable {
+        enum Format: Equatable, Sendable { case auxiliary, virtual }
+        let format: Format
+        let fallbackKey: PhysicalKey
         let dedicatedKey: PhysicalKey?
+    }
+
+    private struct MediaTransition: Sendable {
+        let action: MediaAction
         let sender: UInt64
         let isDown: Bool
         let isRepeat: Bool
     }
 
-    private enum MediaPress {
-        case pending(PhysicalKey)
-        case captured(PhysicalKey)
-        case local
-        case cancelled
+    private struct MediaPress {
+        enum State { case pending, captured, local, cancelled }
+        let action: MediaAction
+        var state = State.pending
     }
 
     private let lookupSender: (UInt64) -> (vendorID: Int?, builtIn: Bool)
@@ -112,14 +117,9 @@ public extension KeyboardEventTap {
 
     public func cancelCapturedMediaKeys() -> Set<PhysicalKey> {
         var keys: Set<PhysicalKey> = []
-        for (action, press) in heldMediaKeys {
-            switch press {
-            case .pending(let key), .captured(let key):
-                heldMediaKeys[action] = .cancelled
-                keys.insert(key)
-            case .local, .cancelled:
-                break
-            }
+        for (key, press) in heldMediaKeys where press.state == .pending || press.state == .captured {
+            heldMediaKeys[key]?.state = .cancelled
+            keys.insert(key)
         }
         return keys
     }
@@ -166,37 +166,46 @@ public extension KeyboardEventTap {
         _ media: MediaTransition, receiving: @MainActor (ControllerKeyEvent) -> Bool
     ) -> Bool {
         let action = media.action
-        let press = heldMediaKeys[action]
+        let exactKey = heldMediaKeys.first { $0.value.action == action }?.key
         if media.isDown, !media.isRepeat {
-            switch press {
-            case .pending?, .captured?: return true
-            case .local?: return false
-            case .cancelled?, nil: break
+            if let exactKey, let press = heldMediaKeys[exactKey] {
+                if press.state != .cancelled { return press.state != .local }
+                heldMediaKeys.removeValue(forKey: exactKey)
             }
 
             let key: PhysicalKey
-            if let dedicated = media.dedicatedKey, usesDedicatedMediaKeys(media.sender) {
+            if let dedicated = action.dedicatedKey, usesDedicatedMediaKeys(media.sender) {
                 key = dedicated
             } else {
-                key = action
+                key = action.fallbackKey
             }
-            heldMediaKeys[action] = .pending(key)
+            if let press = heldMediaKeys[key], press.state != .cancelled {
+                return press.state != .local
+            }
+            heldMediaKeys[key] = MediaPress(action: action)
             let captured = receiving(ControllerKeyEvent(key: key, isDown: true, isRepeat: false))
             // A cancellation during the callback can already have ended capture of this press.
-            if case .pending? = heldMediaKeys[action] {
-                heldMediaKeys[action] = captured ? .captured(key) : .local
+            if heldMediaKeys[key]?.state == .pending {
+                heldMediaKeys[key]?.state = captured ? .captured : .local
             }
             return captured
         }
 
-        if !media.isDown { heldMediaKeys.removeValue(forKey: action) }
-        switch press {
-        case .captured(let key):
+        func alternateFormatKey(_ key: PhysicalKey?) -> PhysicalKey? {
+            guard let key, let press = heldMediaKeys[key], press.action.format != action.format else { return nil }
+            return key
+        }
+        // Prefer the original native action. The virtual format can identify dedicated volume directly.
+        guard let key = exactKey ?? alternateFormatKey(action.dedicatedKey) ?? alternateFormatKey(action.fallbackKey),
+              let press = heldMediaKeys[key] else { return false }
+        if !media.isDown { heldMediaKeys.removeValue(forKey: key) }
+        switch press.state {
+        case .captured:
             _ = receiving(ControllerKeyEvent(key: key, isDown: media.isDown, isRepeat: media.isRepeat))
             return true
         case .cancelled:
             return true
-        case .pending, .local, nil:
+        case .pending, .local:
             return false
         }
     }
@@ -208,15 +217,16 @@ public extension KeyboardEventTap {
             guard let dedicated = media.dedicatedKey, dedicated != fallback else {
                 return .key(ControllerKeyEvent(key: fallback, isDown: media.isDown, isRepeat: media.isRepeat))
             }
-            return .media(MediaTransition(action: fallback, dedicatedKey: dedicated, sender: hidSender(of: event),
+            let action = MediaAction(format: .auxiliary, fallbackKey: fallback, dedicatedKey: dedicated)
+            return .media(MediaTransition(action: action, sender: hidSender(of: event),
                                           isDown: media.isDown, isRepeat: media.isRepeat))
         }
 
         guard let input = virtualKeyEvent(for: type, event) else { return nil }
-        if let key = input.key, let action = virtualMediaActions[key] {
-            return .media(MediaTransition(action: action, dedicatedKey: action == key ? nil : key,
-                                          sender: hidSender(of: event), isDown: input.isDown,
-                                          isRepeat: input.isRepeat))
+        if let key = input.key, let fallback = virtualMediaActions[key] {
+            let action = MediaAction(format: .virtual, fallbackKey: fallback, dedicatedKey: fallback == key ? nil : key)
+            return .media(MediaTransition(action: action, sender: hidSender(of: event),
+                                          isDown: input.isDown, isRepeat: input.isRepeat))
         }
         return .key(input)
     }

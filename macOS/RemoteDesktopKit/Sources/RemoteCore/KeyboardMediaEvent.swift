@@ -2,7 +2,7 @@ import AppKit
 import IOKit.hidsystem
 
 package struct KeyboardMediaEvent: Sendable {
-    package let keyType: UInt16
+    private let keyType: UInt16
     package let isDown: Bool
     package let isRepeat: Bool
 
@@ -54,9 +54,7 @@ package struct KeyboardMediaEvent: Sendable {
 
     private var trackAlias: UInt16? {
         switch Int32(keyType) {
-        case NX_KEYTYPE_NEXT: UInt16(NX_KEYTYPE_FAST)
         case NX_KEYTYPE_FAST: UInt16(NX_KEYTYPE_NEXT)
-        case NX_KEYTYPE_PREVIOUS: UInt16(NX_KEYTYPE_REWIND)
         case NX_KEYTYPE_REWIND: UInt16(NX_KEYTYPE_PREVIOUS)
         default: nil
         }
