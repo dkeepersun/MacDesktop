@@ -28,6 +28,30 @@ public enum DisplayCaptureError: Error {
     case mainDisplayUnavailable
 }
 
+public enum HostSessionState: Equatable, Sendable {
+    case idle, connecting, direct, relay
+    case inputChannelClosed(sessionID: String)
+    case disconnected(DisconnectReason)
+
+    public var active: Bool {
+        switch self {
+        case .connecting, .direct, .relay, .inputChannelClosed: true
+        case .idle, .disconnected: false
+        }
+    }
+
+    public var label: String {
+        switch self {
+        case .idle: SessionState.idle.label
+        case .connecting: SessionState.connecting.label
+        case .direct: SessionState.direct.label
+        case .relay: SessionState.relay.label
+        case .inputChannelClosed: "输入通道已关闭"
+        case .disconnected(let reason): SessionState.disconnected(reason).label
+        }
+    }
+}
+
 @MainActor public protocol DisplayCapture: AnyObject {
     var displayBounds: CGRect? { get }
     var mainDisplay: SharedDisplayConfiguration? { get }
@@ -60,12 +84,46 @@ public enum DisplayCaptureError: Error {
         case releaseAll
     }
 
+    private struct SessionTiming {
+        private let startedAt: ContinuousClock.Instant
+        private var pausedAt: ContinuousClock.Instant?
+        private var pausedDuration: Duration = .zero
+
+        init(startedAt: ContinuousClock.Instant) {
+            self.startedAt = startedAt
+            pausedAt = startedAt
+        }
+
+        mutating func update(isConnected: Bool, at now: ContinuousClock.Instant) {
+            if !isConnected {
+                pausedAt = pausedAt ?? now
+            } else if let pausedAt {
+                pausedDuration += pausedAt.duration(to: now)
+                self.pausedAt = nil
+            }
+        }
+
+        func elapsed(at now: ContinuousClock.Instant) -> Duration {
+            max(.zero, startedAt.duration(to: pausedAt ?? now) - pausedDuration)
+        }
+    }
+
     private static let inputQueueLimit = 256
     private static let inputResultQueueLimit = 256
 
-    public private(set) var state = SessionState.idle
+    public private(set) var state = HostSessionState.idle
     public private(set) var controllerName: String?
+    private var sessionTiming: SessionTiming?
+    private var selectedSessionPath: ICEConnectionPath?
+    private var inputChannelReady = false
+    public var menuIcon: HostMenuIcon { state.menuIcon }
     public private(set) var permissions: HostPermissions
+    private var notificationAuthorization: HostNotificationAuthorization?
+    public var notificationPermissionAction: HostNotificationPermissionAction? { notificationAuthorization?.action }
+    public var notificationPermissionStatus: PermissionStatus {
+        guard notificationAuthorization != nil else { return .checking }
+        return notificationPermissionAction == nil ? .enabled : .disabled
+    }
     private var requestedScreenRecording = false
     public var screenRecordingActions: [PermissionAction] {
         switch permissions.screenRecording {
@@ -81,6 +139,9 @@ public enum DisplayCaptureError: Error {
         accessibilityRecovery.actions(granted: permissions.accessibility)
     }
     private let power: (any HostPowerManagement)?
+    private let notifications: (any HostNotificationAccess)?
+    @ObservationIgnored private var notificationDelivery: Task<Void, Never>?
+    @ObservationIgnored private var notificationPermissionCheck: Task<Void, Never>?
     private let access: any HostPermissionAccess
     private let logger: Logger
     private let permissionLogger = Logger(subsystem: "com.dkeepersun.macdesktop.host", category: "permissions")
@@ -133,6 +194,7 @@ public enum DisplayCaptureError: Error {
     public init(
         makeCapture: @escaping () -> any DisplayCapture, permissionProbe: any DisplayCapture,
         power: (any HostPowerManagement)? = nil,
+        notifications: (any HostNotificationAccess)? = nil,
         access: any HostPermissionAccess,
         inject: (@MainActor (PostedMouseEvent) -> Bool)? = nil,
         injectKey: (@MainActor (PostedKeyEvent) -> Bool)? = nil,
@@ -145,6 +207,7 @@ public enum DisplayCaptureError: Error {
         makePeer: @escaping MakeHostPeer, send: @escaping SendSignalingMessage
     ) {
         self.power = power
+        self.notifications = notifications
         self.access = access
         self.makeCapture = makeCapture
         self.permissionProbe = permissionProbe
@@ -172,11 +235,13 @@ public enum DisplayCaptureError: Error {
         )
         power?.preventSystemSleep()
         schedulePermissionCheck()
+        scheduleNotificationPermissionCheck()
         permissionMonitor = Task { [weak self] in
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .seconds(2)) }
                 catch { return }
                 self?.schedulePermissionCheck()
+                self?.scheduleNotificationPermissionCheck()
             }
         }
     }
@@ -184,6 +249,7 @@ public enum DisplayCaptureError: Error {
     deinit {
         permissionMonitor?.cancel()
         screenCheck?.cancel()
+        notificationPermissionCheck?.cancel()
     }
 
     public func requestPermission(_ permission: PrivacySettings) {
@@ -199,6 +265,26 @@ public enum DisplayCaptureError: Error {
         schedulePermissionCheck()
     }
 
+    public func enableNotifications() async {
+        guard let notifications else { return }
+        let authorization = await notifications.authorizationStatus()
+        switch authorization.action {
+        case .authorize: await notifications.requestAuthorization()
+        case .openSettings: notifications.openSettings()
+        case nil: break
+        }
+        scheduleNotificationPermissionCheck()
+    }
+
+    private func scheduleNotificationPermissionCheck() {
+        guard let notifications, notificationPermissionCheck == nil else { return }
+        notificationPermissionCheck = Task { [weak self] in
+            let authorization = await notifications.authorizationStatus()
+            self?.notificationAuthorization = authorization
+            self?.notificationPermissionCheck = nil
+        }
+    }
+
     public func resetAccessibility() async {
         guard !accessibilityResetInProgress, accessibilityActions.contains(.resetAccessibility) else { return }
         accessibilityRecovery = .resetting
@@ -210,7 +296,8 @@ public enum DisplayCaptureError: Error {
     }
 
     public convenience init(
-        capture: any DisplayCapture, power: (any HostPowerManagement)? = nil, access: any HostPermissionAccess,
+        capture: any DisplayCapture, power: (any HostPowerManagement)? = nil,
+        notifications: (any HostNotificationAccess)? = nil, access: any HostPermissionAccess,
         inject: (@MainActor (PostedMouseEvent) -> Bool)? = nil,
         injectKey: (@MainActor (PostedKeyEvent) -> Bool)? = nil,
         injectScroll: (@MainActor (PostedScrollEvent) -> Bool)? = nil,
@@ -221,7 +308,8 @@ public enum DisplayCaptureError: Error {
         transferSleep: @escaping TransferSleep = { try await Task.sleep(for: $0) },
         makePeer: @escaping MakeHostPeer, send: @escaping SendSignalingMessage
     ) {
-        self.init(makeCapture: { capture }, permissionProbe: capture, power: power, access: access,
+        self.init(makeCapture: { capture }, permissionProbe: capture, power: power,
+                  notifications: notifications, access: access,
                   inject: inject, injectKey: injectKey, injectScroll: injectScroll,
                   logInjectionResult: logInjectionResult, logVideoDiagnostics: logVideoDiagnostics,
                   cursorSource: cursorSource, clipboard: clipboard, transferSleep: transferSleep,
@@ -236,6 +324,8 @@ public enum DisplayCaptureError: Error {
         guard !isShuttingDown else { return nil }
         switch message.payload {
         case let .sessionStarted(id, iceServers, name) where session == nil && admission == nil:
+            selectedSessionPath = nil
+            inputChannelReady = false
             state = .connecting
             controllerName = name
             let task = Task {
@@ -287,11 +377,14 @@ public enum DisplayCaptureError: Error {
         current.observePath { [weak self, weak current] path in
             guard let self, let current, self.session === current else { return }
             switch path {
-            case .direct: self.state = .direct
-            case .relay: self.state = .relay
-            case .connecting: self.state = .connecting
-            case .failed: await self.finish(.networkInterrupted, notify: true)?.value
+            case .direct: self.selectedSessionPath = .direct
+            case .relay: self.selectedSessionPath = .relay
+            case .connecting: self.selectedSessionPath = nil
+            case .failed:
+                await self.finish(.networkInterrupted, notify: true)?.value
+                return
             }
+            self.refreshSessionPath()
         }
         let sink = SessionVideoSink(try peer.addSharedDisplayTrack(configuration: videoConfiguration))
         captureSink = sink
@@ -454,8 +547,7 @@ public enum DisplayCaptureError: Error {
     }
 
     private func reportEnd(id: String, reason: DisconnectReason, after cleanup: Task<Void, Never>?) async throws {
-        state = .disconnected(reason)
-        controllerName = nil
+        sessionDisconnected(reason)
         await cleanup?.value
         guard !Task.isCancelled else { return }
         // The service can accept the next session before this write returns.
@@ -504,6 +596,20 @@ public enum DisplayCaptureError: Error {
 
     public func disconnect() async { await finish(.peerEnded, notify: true)?.value }
 
+    public func disconnectInputChannelFailure(sessionID: String) async {
+        guard state == .inputChannelClosed(sessionID: sessionID) else { return }
+        await disconnect()
+    }
+
+    public func menuStatus(goService: HostGoServiceConnectionState, now: ContinuousClock.Instant = .now) -> HostMenuStatus {
+        let elapsed = sessionTiming?.elapsed(at: now) ?? .zero
+        return HostMenuStatus(
+            goService: goService.menuRow,
+            permissions: permissions.menuRow(notification: notificationPermissionStatus),
+            session: state.menuRow(controller: controllerName, elapsed: elapsed)
+        )
+    }
+
     public func close() async {
         _ = finish(.networkInterrupted, notify: false)
         await cleanupTask?.value
@@ -514,6 +620,13 @@ public enum DisplayCaptureError: Error {
         isShuttingDown = true
         _ = finish(.hostDisconnected, notify: true)
         power?.allowSystemSleep()
+        if let delivery = notificationDelivery {
+            let previousCleanup = cleanupTask
+            cleanupTask = Task {
+                await previousCleanup?.value
+                await delivery.value
+            }
+        }
         return cleanupTask
     }
 
@@ -523,8 +636,7 @@ public enum DisplayCaptureError: Error {
         admission = nil
         permissionWait?.updates.finish()
         permissionWait = nil
-        state = .disconnected(reason)
-        controllerName = nil
+        sessionDisconnected(reason)
         let previousCleanup = cleanupTask
         let captureStop = stopSession()
         if notify {
@@ -540,6 +652,53 @@ public enum DisplayCaptureError: Error {
             return task
         }
         return captureStop
+    }
+
+    private func refreshSessionPath(at now: ContinuousClock.Instant = .now) {
+        if case .inputChannelClosed = state { return }
+        let nextState: HostSessionState = switch inputChannelReady ? selectedSessionPath : nil {
+        case .direct: .direct
+        case .relay: .relay
+        case nil: .connecting
+        }
+        sessionTiming?.update(isConnected: nextState != .connecting, at: now)
+        state = nextState
+    }
+
+    private func inputChannelOpened() {
+        guard inputOpen, sessionTiming == nil else { return }
+        inputChannelReady = true
+        let now = ContinuousClock.now
+        sessionTiming = SessionTiming(startedAt: now)
+        refreshSessionPath(at: now)
+        let controller = controllerName.map { "控制端 \($0)" } ?? unknownControllerName
+        postSessionNotification("\(controller) 正在查看并控制这台 Mac")
+    }
+
+    private func sessionDisconnected(_ reason: DisconnectReason) {
+        if sessionTiming != nil {
+            postSessionNotification("\(controllerName ?? unknownControllerName) 已断开")
+        }
+        sessionTiming = nil
+        state = .disconnected(reason)
+        controllerName = nil
+    }
+
+    private func postSessionNotification(_ body: String) {
+        guard let notifications else { return }
+        let (eventAuthorization, result) = AsyncStream.makeStream(of: HostNotificationAuthorization.self)
+        notifications.readAuthorization { status in
+            result.yield(status)
+            result.finish()
+        }
+        notificationDelivery = Task { [previous = notificationDelivery] in
+            await previous?.value
+            var eventStatus = eventAuthorization.makeAsyncIterator()
+            guard await eventStatus.next() == .authorized,
+                  await notifications.authorizationStatus() == .authorized
+            else { return }
+            await notifications.post(body: body)
+        }
     }
 
     private func stopSession() -> Task<Void, Never>? {
@@ -616,8 +775,11 @@ public enum DisplayCaptureError: Error {
             switch event {
             case .opened:
                 logger.notice("Input channel opened")
+                inputChannelOpened()
             case .closed:
                 logger.notice("WebRTC reported input channel closed")
+                inputChannelReady = false
+                state = .inputChannelClosed(sessionID: session.id)
                 stopReceivingInput(on: session)
             case .message(let message):
                 logger.debug("Received type=\(message.typeName, privacy: .public) eventID=\(message.eventID, privacy: .public)")

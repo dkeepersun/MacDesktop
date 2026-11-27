@@ -12,6 +12,11 @@ public protocol SignalingConnection: AnyObject {
 
 public enum SignalingExit: Error, Equatable { case replaced, accessDenied }
 
+private struct SignalingCloseError: LocalizedError {
+    let reason: String
+    var errorDescription: String? { reason }
+}
+
 public final class SignalingSocket: SignalingConnection, Sendable {
     private static let replacedInstallationCode = NWProtocolWebSocket.CloseCode.privateCode(4001)
     private static let accessDeniedCode = NWProtocolWebSocket.CloseCode.privateCode(4003)
@@ -98,11 +103,15 @@ public final class SignalingSocket: SignalingConnection, Sendable {
             socket.receiveMessage { data, context, _, error in
                 let metadata = context?.protocolMetadata(definition: NWProtocolWebSocket.definition)
                     as? NWProtocolWebSocket.Metadata
-                if metadata?.opcode == .close {
-                    if metadata?.closeCode == Self.replacedInstallationCode {
+                if let metadata, metadata.opcode == .close {
+                    if metadata.closeCode == Self.replacedInstallationCode {
                         continuation.resume(throwing: SignalingExit.replaced)
-                    } else if metadata?.closeCode == Self.accessDeniedCode {
+                    } else if metadata.closeCode == Self.accessDeniedCode {
                         continuation.resume(throwing: SignalingExit.accessDenied)
+                    } else if let data, let reason = String(data: data, encoding: .utf8), !reason.isEmpty {
+                        continuation.resume(throwing: SignalingCloseError(reason: reason))
+                    } else if metadata.closeCode == .protocolCode(.internalServerError) {
+                        continuation.resume(throwing: SignalingCloseError(reason: "Go 服务内部错误"))
                     } else {
                         continuation.resume(throwing: CancellationError())
                     }
