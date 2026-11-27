@@ -198,6 +198,11 @@ struct ControllerApp: App {
                 Button("断开会话") { Task { await controller.disconnect() } }
                     .disabled(!controller.state.active)
             }
+            if let notice = controller.clipboardNotice {
+                Text(verbatim: notice)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
         }
         .padding(8)
         .background(.bar)
@@ -265,7 +270,7 @@ private final class ControllerAppDelegate: NSObject, NSApplicationDelegate {
             saveKeyboardCapturePreference: { defaults.set($0, forKey: preferenceKey) },
             savedHostID: savedHostID, resumeHostID: requestedHostID,
             renderIntervalSeconds: { video.renderIntervalSeconds },
-            clipboard: SystemClipboardText(),
+            clipboard: SystemClipboard.general,
             clipboardSyncEnabled: defaults.bool(forKey: clipboardPreferenceKey),
             saveClipboardSyncPreference: { defaults.set($0, forKey: clipboardPreferenceKey) }
         )
@@ -359,11 +364,8 @@ private struct SessionStatisticsOverlay: View {
                     ScrollView { metricGrid(statistics) }
                 }
                 Button(copied ? "已复制诊断信息" : "复制诊断信息") {
-                    let pasteboard = NSPasteboard.general
-                    pasteboard.clearContents()
-                    copied = pasteboard.setString(
-                        statistics.diagnosticsText(inputEchoRTT: controller.inputEchoRTT), forType: .string
-                    )
+                    let text = statistics.diagnosticsText(inputEchoRTT: controller.inputEchoRTT)
+                    Task { copied = await SystemClipboard.general.copyText(text) }
                 }
             } else {
                 Text("正在获取统计…")

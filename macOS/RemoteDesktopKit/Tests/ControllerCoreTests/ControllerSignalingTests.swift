@@ -6,6 +6,7 @@ import Foundation
 import HostCore
 import Network
 import RemoteCore
+import Synchronization
 import Testing
 @preconcurrency import WebRTC
 
@@ -196,7 +197,7 @@ import Testing
         hostOnline: Bool = true,
         renderIntervalSeconds: @escaping @MainActor () -> Double? = { nil },
         logVideoDiagnostics: (@MainActor (String) -> Void)? = nil,
-        clipboard: (any ClipboardText)? = nil, transferSleep: @escaping TransferSleep = { try await Task.sleep(for: $0) },
+        clipboard: (any Clipboard)? = nil, transferSleep: @escaping TransferSleep = { try await Task.sleep(for: $0) },
         clipboardSyncEnabled: Bool = true, saveClipboardSyncPreference: @escaping (Bool) -> Void = { _ in }
     ) async throws {
         host = Device(role: .host, name: "Mac mini", installationID: "mini-1", online: hostOnline)
@@ -2346,7 +2347,8 @@ private func largeCursorImage() throws -> Data {
     let keyboard = FakeKeyboardTap()
     var savedPreference: Bool?
     let fixture = try await ControllerFixture(
-        keyboard: keyboard, clipboard: controllerClipboard, transferSleep: controllerClock.sleep,
+        keyboard: keyboard, renderIntervalSeconds: { 0.02 },
+        clipboard: controllerClipboard, transferSleep: controllerClock.sleep,
         saveClipboardSyncPreference: { savedPreference = $0 }
     )
     defer { fixture.connection.finish() }
@@ -2404,7 +2406,11 @@ private func largeCursorImage() throws -> Data {
     controllerChannel.deliver(to: hostChannel)
 
     controllerChannel.bufferedAmount = 512 * 1024
-    controllerClipboard.copy("等待缓冲回落")
+    let bufferedCopy: [ClipboardFormat: Data] = [
+        .plainText: Data("等待缓冲回落".utf8),
+        .png: Data(repeating: 0xA1, count: 256 * 1024),
+    ]
+    controllerClipboard.copy(bufferedCopy)
     controller.setSessionWindowFocused(false)
     controller.setSessionWindowFocused(true)
     #expect(controllerChannel.sent.isEmpty)
@@ -2420,6 +2426,13 @@ private func largeCursorImage() throws -> Data {
     })
     #expect(controllerChannel.sent.isEmpty)
 
+    fixture.peer.onInput?(.hostVideoDiagnostics(.init(captureFramesPerSecond: 60, idleFrames: 0, networkInterface: .wifi)))
+    let statistics = try #require(await controller.sampleStatistics())
+    let diagnostics = statistics.diagnosticsText(inputEchoRTT: controller.inputEchoRTT)
+    #expect(diagnostics.contains("主机网络接口：Wi-Fi"))
+    #expect(diagnostics.contains("渲染一帧估算：\(20.formatted()) ms"))
+    #expect(controllerChannel.sent.isEmpty)
+
     controller.setClipboardSyncEnabled(false)
     #expect(savedPreference == false)
     #expect(controller.clipboardSyncStatus == .awaitingHost)
@@ -2428,7 +2441,7 @@ private func largeCursorImage() throws -> Data {
     hostClipboard.copy("主机尚未收到关闭命令")
     try await hostChannel.waitForTransferEnd(ticking: hostClock)
     hostChannel.deliver(to: controllerChannel)
-    #expect(controllerClipboard.text == "等待缓冲回落")
+    #expect(controllerClipboard.firstItemContents == bufferedCopy)
     let staleAck = try JSONEncoder().encode(initialAck)
     controllerChannel.onTransfer?(.message(staleAck, isBinary: false))
     #expect(controller.clipboardSyncStatus == .awaitingHost)
@@ -2512,6 +2525,144 @@ private func largeCursorImage() throws -> Data {
     #expect(hostChannel.sent.isEmpty)
 }
 
+@Test(.timeLimit(.minutes(1)), arguments: [true, false])
+@MainActor func sessionHandlesInputWhileHostClipboardWritesReceivedImage(closeWhileWaiting: Bool) async throws {
+    let began = AsyncStream.makeStream(of: Void.self)
+    let admitted = AsyncStream.makeStream(of: Bool.self)
+    let writeReady = DispatchSemaphore(value: 0)
+    defer { writeReady.signal() }
+    let hostClipboard = SessionTestClipboard(writer: ClipboardWriter { _, count, operation in
+        began.continuation.yield()
+        let canWrite = writeReady.wait(timeout: .now() + .seconds(5)) == .success && operation.beginWrite()
+        admitted.continuation.yield(canWrite)
+        return canWrite ? .written(changeCount: count + 1) : .changed
+    })
+    let hostPeer = BufferedHostPeer { _ in }
+    var postedKeys: [PostedKeyEvent] = []
+    var postedMouse: [PostedMouseEvent] = []
+    let host = HostSessionEngine(
+        capture: InputTestCapture(), access: GrantedHostPermissionAccess(),
+        inject: { postedMouse.append($0); return true }, injectKey: { postedKeys.append($0); return true },
+        clipboard: hostClipboard, makePeer: { _, _ in hostPeer }, send: { _ in }
+    )
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
+
+    let controllerClipboard = SessionTestClipboard()
+    let controllerClock = SessionTransferClock()
+    let controllerChannel = SessionTransferChannel()
+    let controller = ClipboardTransfer(clipboard: controllerClipboard, channel: controllerChannel,
+                                       role: .controller, sleep: controllerClock.sleep)
+    defer { controller.close() }
+    let hostChannel = hostPeer.clipboardChannel
+    hostChannel.open()
+    controllerChannel.open()
+    controllerChannel.deliver(to: hostChannel)
+    hostChannel.deliver(to: controllerChannel)
+    let image = Data(repeating: 0xA1, count: 2 * 1024 * 1024)
+    controllerClipboard.copy([.png: image])
+    try await controllerChannel.waitForTransferEnd(ticking: controllerClock)
+    controllerChannel.deliver(to: hostChannel)
+
+    var writes = began.stream.makeAsyncIterator()
+    try #require(await writes.next() != nil)
+    hostPeer.onInput?(.message(InputMessage(1, .keyDown("KeyA"))))
+    hostPeer.onInput?(.message(InputMessage(2, .down(.left, 1, .zero))))
+    try #require(await waitFor(.seconds(1)) {
+        postedKeys.contains { $0.code == "KeyA" && $0.isDown } &&
+            postedMouse.contains { $0.kind == .down(.left) }
+    })
+    #expect(hostClipboard.changeCount == 0)
+    if closeWhileWaiting { await host.close() }
+    writeReady.signal()
+    var commits = admitted.stream.makeAsyncIterator()
+    #expect(await commits.next() == !closeWhileWaiting)
+    if closeWhileWaiting {
+        #expect(hostClipboard.changeCount == 0)
+    } else {
+        try #require(await waitFor(.seconds(2)) { hostClipboard.changeCount == 1 })
+        #expect(hostClipboard.firstItemContents[.png] == image)
+        await host.close()
+    }
+}
+
+@Test @MainActor func clipboardTransferLeavesDestinationUntouchedWhenADeclaredFormatCannotBeRead() async throws {
+    let source = SessionTestClipboard(reader: ClipboardReader {
+        .items([[(.plainText, { Data("只读到纯文本".utf8) }), (.html, { nil })]])
+    })
+    let destination = SessionTestClipboard()
+    destination.copy("保留目标剪贴板")
+
+    let hostChannel = SessionTransferChannel()
+    let controllerChannel = SessionTransferChannel()
+    let sleep: TransferSleep = { _ in try await Task.sleep(for: .seconds(3600)) }
+    let host = ClipboardTransfer(clipboard: source, channel: hostChannel, role: .host, sleep: sleep)
+    let controller = ClipboardTransfer(clipboard: destination, channel: controllerChannel, role: .controller, sleep: sleep)
+    defer { host.close(); controller.close() }
+
+    hostChannel.open()
+    controllerChannel.open()
+    controllerChannel.deliver(to: hostChannel)
+    hostChannel.deliver(to: controllerChannel)
+
+    source.copy("触发读取")
+    host.checkClipboard()
+    try #require(await waitFor(.seconds(2)) { source.completedReads == 1 })
+    host.checkClipboard()
+    #expect(hostChannel.sent.isEmpty)
+    hostChannel.deliver(to: controllerChannel)
+    #expect(destination.text == "保留目标剪贴板")
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: [false, true])
+@MainActor func sessionShowsClipboardLimitAndDismissesTheNotice(tooManyItems: Bool) async throws {
+    let clipboard = SessionTestClipboard()
+    let pollClock = SessionTransferClock()
+    let noticeClock = SessionTransferClock()
+    let fixture = try await ControllerFixture(clipboard: clipboard, transferSleep: { duration in
+        if duration == .seconds(3) {
+            try await noticeClock.sleep(duration)
+        } else {
+            try await pollClock.sleep(duration)
+        }
+    })
+    defer { fixture.connection.finish() }
+    try await fixture.startSession()
+    let controller = fixture.controller
+    let controllerChannel = fixture.peer.clipboardChannel
+    let hostChannel = SessionTransferChannel()
+    let hostClipboard = SessionTestClipboard()
+    let hostClock = SessionTransferClock()
+    let hostTransfer = ClipboardTransfer(clipboard: hostClipboard, channel: hostChannel, role: .host, sleep: hostClock.sleep)
+    defer { hostTransfer.close() }
+    hostChannel.open()
+    controllerChannel.open()
+    controllerChannel.deliver(to: hostChannel)
+    hostChannel.deliver(to: controllerChannel)
+    try #require(controller.clipboardSyncStatus == .enabled)
+
+    let oversized: ClipboardContents = tooManyItems
+        ? Array(repeating: [.init(.plainText, Data([0x41]))], count: 257)
+        : [[.init(.png, Data(repeating: 0xFF, count: 20 * 1024 * 1024 + 1))]]
+    let notice = tooManyItems ? "剪贴板项目过多，未同步" : "剪贴板内容超过 20 MB，未同步"
+    clipboard.copy(oversized)
+    controller.setSessionWindowFocused(true)
+    try #require(await waitFor(.seconds(2)) { controller.clipboardNotice == notice })
+    #expect(controllerChannel.sent.isEmpty)
+    noticeClock.tick()
+    try #require(await waitFor(.seconds(2)) { controller.clipboardNotice == nil })
+
+    hostClipboard.copy(oversized)
+    hostTransfer.checkClipboard()
+    try #require(await waitFor(.seconds(2)) {
+        hostChannel.deliver(to: controllerChannel)
+        return controller.clipboardNotice == notice
+    })
+    #expect(clipboard.changeCount == 1)
+
+    controllerChannel.close()
+    #expect(controller.clipboardNotice == nil)
+}
+
 @Test(.timeLimit(.minutes(1))) @MainActor func sessionClipboardPreferenceSurvivesControllerRestart() async throws {
     var savedPreference: Bool?
     let first = try await ControllerFixture(saveClipboardSyncPreference: { savedPreference = $0 })
@@ -2583,19 +2734,71 @@ private func largeCursorImage() throws -> Data {
     #expect(signalingClosed)
 }
 
-@MainActor private final class SessionTestClipboard: ClipboardText {
+@MainActor private final class SessionTestClipboard: Clipboard {
+    private let reader: ClipboardReader?
+    private let writer: ClipboardWriter?
+    private(set) var completedReads = 0
     private(set) var changeCount = 0
-    private(set) var text: String?
+    private(set) var items: ClipboardContents = []
+    var firstItemContents: [ClipboardFormat: Data] {
+        Dictionary(uniqueKeysWithValues: items.first?.map { ($0.format, $0.data) } ?? [])
+    }
+    var text: String? { firstItemContents[.plainText].flatMap { String(data: $0, encoding: .utf8) } }
 
-    func readText() -> String? { text }
+    init(reader: ClipboardReader? = nil, writer: ClipboardWriter? = nil) {
+        self.reader = reader
+        self.writer = writer
+    }
 
-    func writeText(_ text: String) -> Int? {
-        copy(text)
-        return changeCount
+    func observeChange(operation: ClipboardOperation, completion: @escaping @MainActor (ClipboardChange?) -> Void) {
+        completion(ClipboardChange(count: changeCount))
+    }
+
+    func readContents(at changeCount: Int, maximumBytes: Int, operation: ClipboardOperation,
+                      completion: @escaping @MainActor (ClipboardSnapshot) -> Void) {
+        if let reader {
+            reader.readContents(at: changeCount, maximumBytes: maximumBytes, operation: operation) { [weak self] snapshot in
+                self?.completedReads += 1
+                completion(snapshot)
+            }
+        } else {
+            completion(.contents(items))
+        }
+    }
+
+    func writeContents(_ contents: ClipboardContents, at expectedCount: Int, operation: ClipboardOperation,
+                       completion: @escaping @MainActor (ClipboardWriteResult) -> Void) {
+        guard !operation.isCancelled, changeCount == expectedCount else {
+            completion(.changed)
+            return
+        }
+        if let writer {
+            writer.writeContents(contents, at: expectedCount, operation: operation) { [weak self] result in
+                if let self, case let .written(count) = result {
+                    items = contents
+                    changeCount = count
+                }
+                completion(result)
+            }
+        } else {
+            guard operation.beginWrite() else { completion(.changed); return }
+            copy(contents)
+            completion(.written(changeCount: changeCount))
+        }
     }
 
     func copy(_ text: String) {
-        self.text = text
+        copy([.plainText: Data(text.utf8)])
+    }
+
+    func copy(_ contents: [ClipboardFormat: Data]) {
+        copy([ClipboardFormat.allCases.compactMap { format in
+            contents[format].map { ClipboardRepresentation(format, $0) }
+        }])
+    }
+
+    func copy(_ items: ClipboardContents) {
+        self.items = items
         changeCount += 1
     }
 }

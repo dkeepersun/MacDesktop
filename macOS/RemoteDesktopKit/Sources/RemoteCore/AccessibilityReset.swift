@@ -1,4 +1,4 @@
-import AppKit
+import Foundation
 
 public enum AccessibilityResetResult: Equatable {
     case reset, commandCopied, failed
@@ -48,9 +48,7 @@ package enum AccessibilityRecovery: Equatable {
         }
         if succeeded { return .reset }
 
-        let pasteboard = NSPasteboard.general
-        pasteboard.clearContents()
-        let copied = pasteboard.setString("/usr/bin/tccutil reset Accessibility \(bundleID)", forType: .string)
+        let copied = await SystemClipboard.general.copyText("/usr/bin/tccutil reset Accessibility \(bundleID)")
         return copied ? .commandCopied : .failed
     }
 }
