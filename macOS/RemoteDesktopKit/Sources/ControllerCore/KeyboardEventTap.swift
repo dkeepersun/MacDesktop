@@ -37,7 +37,6 @@ public struct ControllerKeyEvent: Sendable {
         receiving: @escaping @MainActor (ControllerKeyEvent) -> Bool,
         interrupted: @escaping @MainActor () -> Void
     ) -> Bool {
-        guard AXIsProcessTrusted() else { return false }
         let mediaMask = CGEventMask(1) << KeyboardMediaEvent.eventType
         let mask = [CGEventType.keyDown, .keyUp, .flagsChanged].reduce(mediaMask) {
             $0 | (1 << $1.rawValue)
