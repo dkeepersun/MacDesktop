@@ -16,6 +16,8 @@ struct ClipboardPayload: Sendable {
     static let inlineBytes = 1024 * 1024
     static let inlineItems = 256
     private static let maximumWireBytes = (Int(UInt32.max) + 1) * TransferChunk.maximumPayloadSize
+    private static let maximumEmptyItems = 16 * 1024
+    private static let maximumItemBytes = 1024
 
     let bytes: Data
     let byteCount: Int
@@ -66,7 +68,13 @@ struct ClipboardPayload: Sendable {
         let encoder = JSONEncoder()
         encoder.outputFormatting = .withoutEscapingSlashes
         var payload = Data([0x5B]) // [
+        var emptyItems = 0
         for (itemIndex, item) in items.enumerated() {
+            guard !item.isEmpty else { return nil }
+            if item.allSatisfy({ $0.data.isEmpty }) {
+                emptyItems += 1
+                guard emptyItems <= Self.maximumEmptyItems else { return nil }
+            }
             guard !Task.isCancelled, let encoded = try? encoder.encode(item.map({
                 Representation(format: $0.format, byteCount: $0.data.count)
             })) else { return nil }
@@ -84,7 +92,9 @@ struct ClipboardPayload: Sendable {
 
     static func manifestLength(of message: TransferControl, byteCount: Int) -> Int? {
         if let count = message.manifestByteCount {
-            guard message.contentType == nil, (1...(maximumWireBytes - byteCount)).contains(count) else { return nil }
+            let maximumItems = byteCount + maximumEmptyItems
+            let maximumManifestBytes = maximumItems * (maximumItemBytes + 1) + 2
+            guard message.contentType == nil, (1...maximumManifestBytes).contains(count) else { return nil }
             return count
         }
         return message.contentType == ClipboardFormat.plainText.rawValue ? 0 : nil
@@ -99,7 +109,6 @@ struct ClipboardPayload: Sendable {
     struct Manifest: Sendable {
         private enum Position { case opening, nextItem, item, separator, closed }
 
-        private static let maximumItemBytes = 1024
         private let decoder = JSONDecoder()
         private var position = Position.opening
         private var item = Data()
@@ -107,6 +116,7 @@ struct ClipboardPayload: Sendable {
         private var escaped = false
         private var depth = 0
         private var items: [[Representation]] = []
+        private var emptyItems = 0
         private var remainingContentBytes: Int
 
         init(byteCount: Int) {
@@ -142,7 +152,7 @@ struct ClipboardPayload: Sendable {
 
         private mutating func appendItemByte(_ byte: UInt8) -> Bool {
             // Literal NUL is invalid JSON and could trigger JSONDecoder's UTF-16/32 detection.
-            guard item.count < Self.maximumItemBytes, byte != 0 else { return false }
+            guard item.count < ClipboardPayload.maximumItemBytes, byte != 0 else { return false }
             item.append(byte)
             if inString {
                 if escaped { escaped = false }
@@ -162,10 +172,15 @@ struct ClipboardPayload: Sendable {
                   let entries = try? decoder.decode([Representation].self, from: item),
                   !entries.isEmpty, entries.count <= ClipboardFormat.allCases.count else { return false }
             var formats: Set<ClipboardFormat> = []
+            let bytesBeforeItem = remainingContentBytes
             for entry in entries {
                 guard formats.insert(entry.format).inserted,
                       (0...remainingContentBytes).contains(entry.byteCount) else { return false }
                 remainingContentBytes -= entry.byteCount
+            }
+            if remainingContentBytes == bytesBeforeItem {
+                emptyItems += 1
+                guard emptyItems <= ClipboardPayload.maximumEmptyItems else { return false }
             }
             items.append(entries)
             item.removeAll(keepingCapacity: true)
@@ -191,6 +206,43 @@ struct ClipboardPayload: Sendable {
                 contents.append(item)
             }
             return contents
+        }
+    }
+
+    struct ManifestReader: Sendable {
+        let id = UUID()
+        private let chunks: AsyncStream<Data>.Continuation
+        let result: Task<Manifest?, Never>
+
+        init(byteCount: Int, onInvalid: @escaping @MainActor (UUID) -> Void) {
+            // Limit queued parsing work independently of the manifest's cumulative length.
+            let stream = AsyncStream<Data>.makeStream(bufferingPolicy: .bufferingOldest(1024))
+            chunks = stream.continuation
+            let id = id
+            result = Task.detached(priority: .userInitiated) {
+                var manifest = Manifest(byteCount: byteCount)
+                for await chunk in stream.stream {
+                    guard !Task.isCancelled else { return nil }
+                    guard manifest.append(chunk) else {
+                        stream.continuation.finish()
+                        await onInvalid(id)
+                        return nil
+                    }
+                }
+                return manifest.isComplete ? manifest : nil
+            }
+        }
+
+        func append(_ data: Data) -> Bool {
+            if case .enqueued = chunks.yield(data) { return true }
+            return false
+        }
+
+        func finish() { chunks.finish() }
+
+        func cancel() {
+            result.cancel()
+            chunks.finish()
         }
     }
 }
