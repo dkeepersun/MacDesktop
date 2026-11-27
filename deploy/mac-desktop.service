@@ -1,0 +1,24 @@
+[Unit]
+Description=Mac Desktop signaling and admin console
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=exec
+User=mac-desktop
+Group=mac-desktop
+SupplementaryGroups=mac-desktop-tls
+EnvironmentFile=/etc/mac-desktop/server.env
+StateDirectory=mac-desktop
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/mac-desktop
+ExecStartPre=/usr/bin/test -w ${MAC_DESKTOP_DATA_DIR}
+ExecStart=/usr/local/lib/mac-desktop/server -listen=:${MAC_DESKTOP_PORT}
+Restart=on-failure
+RestartSec=5s
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target
