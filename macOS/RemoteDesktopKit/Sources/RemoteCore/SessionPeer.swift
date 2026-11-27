@@ -7,12 +7,14 @@ package let transferChannelLabel = "transfer"
 public enum InputChannelEvent: Sendable {
     case opened
     case message(InputMessage)
+    case hostVideoDiagnostics(HostVideoDiagnostics)
     case closed
 }
 
 package enum InputChannelMessage {
     case input(InputMessage)
     case cursor(CursorShape)
+    case hostVideoDiagnostics(HostVideoDiagnostics)
 }
 
 package struct InputChannelReceiver {
@@ -21,8 +23,13 @@ package struct InputChannelReceiver {
     package init() {}
 
     package mutating func receive(_ data: Data) -> InputChannelMessage? {
-        if let message = try? JSONDecoder().decode(InputMessage.self, from: data) {
+        let decoder = JSONDecoder()
+        if let message = try? decoder.decode(InputMessage.self, from: data) {
             return .input(message)
+        }
+        if data.count <= HostVideoDiagnostics.maxFrameBytes,
+           let sample = try? decoder.decode(HostVideoDiagnostics.self, from: data), sample.isValid {
+            return .hostVideoDiagnostics(sample)
         }
         return cursorReceiver.receive(data).map(InputChannelMessage.cursor)
     }
@@ -51,19 +58,26 @@ public protocol SharedDisplayVideoSink: AnyObject, Sendable {
     func setRemoteDescription(_ sdp: String, type: SessionDescriptionType) async throws
     func makeAnswer() async throws -> String
     func addRemoteCandidate(_ candidate: ICECandidate) async throws
+    func readStatistics() async -> PeerStatistics
     func close()
 }
 
 @MainActor public protocol HostSessionPeer: SessionPeer {
+    var encoderAcceleration: VideoEncoderAcceleration { get }
     func addSharedDisplayTrack(configuration: SharedDisplayVideoConfiguration) throws -> any SharedDisplayVideoSink
     func createDataChannel(label: String) throws
     func makeOffer() async throws -> String
     func sendCursor(_ shape: CursorShape) async -> Bool
+    func sendVideoDiagnostics(_ sample: HostVideoDiagnostics) -> Bool
+    func closeWithFinalStatistics() -> Task<PeerStatistics?, Never>
+}
+
+public extension HostSessionPeer {
+    var encoderAcceleration: VideoEncoderAcceleration { .unknown }
 }
 
 @MainActor public protocol ControllerSessionPeer: SessionPeer {
     var onCursor: ((CursorShape) -> Void)? { get set }
-    func readStatistics() async -> PeerStatistics
 }
 
 public typealias MakeHostPeer = @MainActor ([ICEServer], VideoCodec) throws -> any HostSessionPeer
@@ -155,8 +169,9 @@ public typealias SendSignalingMessage = @MainActor (SignalingMessage) async thro
         clipboardTransfer = nil
     }
 
-    package func close() {
-        guard !closed else { return }
+    @discardableResult
+    package func close(readFinalHostStatistics: Bool = false) -> Task<PeerStatistics?, Never>? {
+        guard !closed else { return nil }
         closed = true
         negotiation?.cancel()
         negotiation = nil
@@ -165,6 +180,10 @@ public typealias SendSignalingMessage = @MainActor (SignalingMessage) async thro
         candidateSender?.cancel()
         candidateSender = nil
         closeClipboardTransfer()
+        if readFinalHostStatistics, let host = peer as? any HostSessionPeer {
+            return host.closeWithFinalStatistics()
+        }
         peer.close()
+        return nil
     }
 }

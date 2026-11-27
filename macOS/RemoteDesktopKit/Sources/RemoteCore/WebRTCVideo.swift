@@ -1,3 +1,4 @@
+import MetalKit
 import SwiftUI
 import Synchronization
 @preconcurrency import WebRTC
@@ -10,6 +11,14 @@ import Synchronization
         }
     }
     public var aspectRatio: CGFloat { frameAspectRatio ?? 16.0 / 9.0 }
+    public var renderIntervalSeconds: Double? {
+        // RTCMTLNSVideoView configures drawing on its embedded MetalKit view.
+        guard frameAspectRatio != nil, let renderer, renderer.window != nil,
+              let metalView = renderer.subviews.first(where: { $0 is MTKView }) as? MTKView,
+              metalView.device != nil, !metalView.isPaused, !metalView.enableSetNeedsDisplay,
+              metalView.preferredFramesPerSecond > 0 else { return nil }
+        return 1.0 / Double(metalView.preferredFramesPerSecond)
+    }
     @ObservationIgnored public var onPictureReadyChanged: ((Bool) -> Void)?
     @ObservationIgnored private var track: RTCVideoTrack?
     @ObservationIgnored private weak var renderer: RTCMTLNSVideoView?
