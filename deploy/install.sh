@@ -29,6 +29,7 @@ lego_binary=$3
 env_file=$4
 config_dir=/etc/mac-desktop
 install_dir=/usr/local/lib/mac-desktop
+state_dir=/var/lib/mac-desktop
 trust_roots=/etc/pki/tls/certs/ca-bundle.crt
 
 for binary in "$go_binary" "$turn_binary" "$lego_binary"; do
@@ -44,7 +45,7 @@ while IFS= read -r line || [[ -n $line ]]; do
     key=${line%%=*}
     value=${line#*=}
     case "$key" in
-        MAC_DESKTOP_PORT|MAC_DESKTOP_ACCESS_KEY|TLS_CERT_FILE|TLS_KEY_FILE|TLS_TRUST_ROOTS_FILE|TURN_URLS|TURN_SHARED_SECRET|TURN_REALM|TURN_PRIVATE_IP|TURN_PUBLIC_IP)
+        MAC_DESKTOP_PORT|MAC_DESKTOP_ACCESS_KEY|MAC_DESKTOP_DATA_DIR|TLS_CERT_FILE|TLS_KEY_FILE|TLS_TRUST_ROOTS_FILE|TURN_URLS|TURN_SHARED_SECRET|TURN_REALM|TURN_PRIVATE_IP|TURN_PUBLIC_IP)
             [[ $line == *=* && $value =~ ^[A-Za-z0-9_./,:?=+-]+$ && ! ${config[$key]+set} ]] ||
                 fail "invalid or repeated assignment for $key"
             config[$key]=$value
@@ -52,6 +53,10 @@ while IFS= read -r line || [[ -n $line ]]; do
         *) fail 'ENV_FILE contains an unsupported line (expected KEY=value or a comment)' ;;
     esac
 done < "$env_file"
+
+config[MAC_DESKTOP_DATA_DIR]=${config[MAC_DESKTOP_DATA_DIR]:-$state_dir}
+[[ ${config[MAC_DESKTOP_DATA_DIR]} == "$state_dir" ]] ||
+    fail "MAC_DESKTOP_DATA_DIR must match systemd StateDirectory ($state_dir)"
 
 for key in MAC_DESKTOP_ACCESS_KEY TURN_SHARED_SECRET; do
     [[ ${config[$key]:-} =~ ^[[:xdigit:]]{64}$ ]] || fail "$key must be generated with openssl rand -hex 32"

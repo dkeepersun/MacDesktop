@@ -100,7 +100,9 @@ sudo bash deploy/install.sh \
   /etc/mac-desktop/deploy.env
 ```
 
-安装脚本先检查端口。若发现其他进程占用，脚本报告端口、协议及 `ss` 的进程信息并退出。重复运行允许 Mac Desktop 当前服务占用自己的端口。安装完成时，Go 服务和本部署的 coturn 会重启并设为开机自启，现有会话会断开。Go 的工作目录位于持久磁盘的 `/var/lib/mac-desktop`。当前版本的设备和会话状态保存在内存里，服务重启后在线设备会重新登记。
+安装脚本先检查端口。若发现其他进程占用，脚本报告端口、协议及 `ss` 的进程信息并退出。重复运行允许 Mac Desktop 当前服务占用自己的端口。安装完成时，Go 服务和本部署的 coturn 会重启并设为开机自启，现有会话会断开。当前版本的设备和会话状态保存在内存里，服务重启后在线设备会重新登记。
+
+`MAC_DESKTOP_DATA_DIR` 预留给 Go 服务的设备登记持久化，默认且在本部署中使用 `/var/lib/mac-desktop`。systemd 创建此目录，权限为 `0700`，并以 `mac-desktop` 服务账号检查目录可写后启动 Go 服务。设备记录的读取与保存由 [DKS-197](https://linear.app/dksun/issue/DKS-197) 实现。
 
 ## 验证管理台、TURN 和续期
 
@@ -170,6 +172,15 @@ sudo openssl x509 -in /etc/mac-desktop/tls/current/fullchain.pem -noout -serial 
 ```
 
 命令会检查续期是否到期。验证实际续期时，保持一条经 TURN 中继的会话，并记录两个服务的 `MainPID`。续期后确认会话连续、两个 PID 均保持一致。使用 `openssl s_client -connect "$domain:5349" -servername "$domain" </dev/null | openssl x509 -noout -serial` 查看 coturn 对新握手返回的证书序列号，再用端口 `9443` 验证 Go 服务。两者应与发布文件里的序列号一致。H3 记录部署和管理台结果，H4 记录跨网 TURN 与 App 实测结果。
+
+## H3 部署记录
+
+部署和验证完成后，在 H3 工单评论中记录以下四项。访问密钥、TURN 共享密钥和 DNS API 凭证保留在 EC2 本机。[DKS-157](https://linear.app/dksun/issue/DKS-157)
+
+- 部署方式。记录仓库提交、`deploy/install.sh`、已启用的 `mac-desktop.service` 和 `mac-desktop-turn.service`，以及 Go 数据目录 `/var/lib/mac-desktop`。
+- 端口。记录实际的 Go HTTPS、TURN 监听和 UDP 中继范围。默认是 `9443/TCP`、`3478/UDP+TCP`、`5349/TCP`、`61000–61099/UDP`。
+- 续期方式。记录 lego 使用的 DNS-01 服务商、`mac-desktop-certificate.timer` 和证书发布位置 `/etc/mac-desktop/tls/current`。
+- 日志位置。记录 systemd journal 中的 `mac-desktop.service`、`mac-desktop-turn.service` 和 `mac-desktop-certificate.service`。
 
 ## 回滚
 

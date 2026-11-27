@@ -12,6 +12,7 @@ EnvironmentFile=/etc/mac-desktop/server.env
 StateDirectory=mac-desktop
 StateDirectoryMode=0700
 WorkingDirectory=/var/lib/mac-desktop
+ExecStartPre=/usr/bin/test -w ${MAC_DESKTOP_DATA_DIR}
 ExecStart=/usr/local/lib/mac-desktop/server -listen=:${MAC_DESKTOP_PORT}
 Restart=on-failure
 RestartSec=5s
