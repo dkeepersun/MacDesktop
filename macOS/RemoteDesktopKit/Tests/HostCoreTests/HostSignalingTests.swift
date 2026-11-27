@@ -269,7 +269,7 @@ private enum SessionPowerEnd: CaseIterable {
     #expect(configuredServers == servers)
     #expect(configuredCodec == .h264)
     try capture.expectFrameDelivered(to: peer.video)
-    #expect(peer.channelLabels == ["input"])
+    #expect(peer.channelLabels.sorted() == ["input", "transfer"])
 }
 
 @Test(.timeLimit(.minutes(1))) @MainActor func hostSendsOnlyTheLatestSnapshotAfterQueuedInputResults() async throws {
@@ -1933,6 +1933,7 @@ private func echoIDs(through end: UInt64, from stream: AsyncStream<InputMessage>
 }
 
 @MainActor private final class OfferPeer: HostSessionPeer {
+    let transferChannel: (any TransferChannel)? = nil
     var report = PeerStatistics()
     var encoderLog: VideoEncoderLog?
     var encoderAcceleration: VideoEncoderAcceleration { encoderLog?.acceleration ?? .unknown }
@@ -1958,7 +1959,6 @@ private func echoIDs(through end: UInt64, from stream: AsyncStream<InputMessage>
             return final
         }
     }
-
     var acceptsCursor = true
     var shapes: [CursorShape] = []
     func sendCursor(_ shape: CursorShape) -> Bool {

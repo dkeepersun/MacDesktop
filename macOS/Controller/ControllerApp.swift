@@ -177,6 +177,20 @@ struct ControllerApp: App {
             HStack {
                 Text(controller.accessKeyError ?? controller.state.label)
                 Spacer()
+                Toggle(isOn: Binding(
+                    get: { controller.clipboardSyncEnabled },
+                    set: { controller.setClipboardSyncEnabled($0) }
+                )) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("剪贴板同步")
+                        if let status = clipboardSyncStatusLabel {
+                            Text(status)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                .toggleStyle(.switch)
                 Toggle(isOn: $showsStatistics) { Label("统计", systemImage: "chart.bar") }
                     .toggleStyle(.button)
                     .disabled(!controller.state.active)
@@ -187,6 +201,17 @@ struct ControllerApp: App {
         }
         .padding(8)
         .background(.bar)
+    }
+
+    private var clipboardSyncStatusLabel: String? {
+        switch controller.clipboardSyncStatus {
+        case .awaitingHost:
+            controller.clipboardSyncEnabled ? "正在开启，等待主机确认" : "正在关闭，等待主机确认"
+        case .unavailable where controller.state.active:
+            "同步通道未连接"
+        default:
+            nil
+        }
     }
 
     private var sessionVideo: some View {
@@ -225,7 +250,8 @@ private final class ControllerAppDelegate: NSObject, NSApplicationDelegate {
         let defaults = UserDefaults.standard
         let identity = InstallationIdentity(name: defaults.string(forKey: "controllerName"))
         let preferenceKey = "keyboardCapturePreferred"
-        defaults.register(defaults: [preferenceKey: true])
+        let clipboardPreferenceKey = "clipboardSyncEnabled"
+        defaults.register(defaults: [preferenceKey: true, clipboardPreferenceKey: true])
 
         let savedHostID = defaults.string(forKey: Self.resumeHostKey)
         defaults.removeObject(forKey: Self.resumeHostKey)
@@ -238,7 +264,10 @@ private final class ControllerAppDelegate: NSObject, NSApplicationDelegate {
             keyboardCapturePreferred: defaults.bool(forKey: preferenceKey),
             saveKeyboardCapturePreference: { defaults.set($0, forKey: preferenceKey) },
             savedHostID: savedHostID, resumeHostID: requestedHostID,
-            renderIntervalSeconds: { video.renderIntervalSeconds }
+            renderIntervalSeconds: { video.renderIntervalSeconds },
+            clipboard: SystemClipboardText(),
+            clipboardSyncEnabled: defaults.bool(forKey: clipboardPreferenceKey),
+            saveClipboardSyncPreference: { defaults.set($0, forKey: clipboardPreferenceKey) }
         )
         self.controller = controller
         super.init()

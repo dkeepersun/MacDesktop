@@ -89,6 +89,8 @@ public enum DisplayCaptureError: Error {
     private let makeCapture: () -> any DisplayCapture
     private let permissionProbe: any DisplayCapture
     private let cursorSource: (any CursorSource)?
+    private let clipboard: (any ClipboardText)?
+    private let transferSleep: TransferSleep
     private let makePeer: MakeHostPeer
     private let videoConfiguration = SharedDisplayVideoConfiguration.lan
     private let send: SendSignalingMessage
@@ -138,6 +140,8 @@ public enum DisplayCaptureError: Error {
         logInjectionResult: (@MainActor (OSLogType, UInt64, String) -> Void)? = nil,
         logVideoDiagnostics: (@MainActor (String) -> Void)? = nil,
         cursorSource: (any CursorSource)? = nil,
+        clipboard: (any ClipboardText)? = nil,
+        transferSleep: @escaping TransferSleep = { try await Task.sleep(for: $0) },
         makePeer: @escaping MakeHostPeer, send: @escaping SendSignalingMessage
     ) {
         self.power = power
@@ -145,6 +149,8 @@ public enum DisplayCaptureError: Error {
         self.makeCapture = makeCapture
         self.permissionProbe = permissionProbe
         self.cursorSource = cursorSource
+        self.clipboard = clipboard
+        self.transferSleep = transferSleep
         self.makePeer = makePeer
         self.send = send
         let logger = Logger(subsystem: "com.dkeepersun.macdesktop.host", category: "input")
@@ -211,12 +217,15 @@ public enum DisplayCaptureError: Error {
         logInjectionResult: (@MainActor (OSLogType, UInt64, String) -> Void)? = nil,
         logVideoDiagnostics: (@MainActor (String) -> Void)? = nil,
         cursorSource: (any CursorSource)? = nil,
+        clipboard: (any ClipboardText)? = nil,
+        transferSleep: @escaping TransferSleep = { try await Task.sleep(for: $0) },
         makePeer: @escaping MakeHostPeer, send: @escaping SendSignalingMessage
     ) {
         self.init(makeCapture: { capture }, permissionProbe: capture, power: power, access: access,
                   inject: inject, injectKey: injectKey, injectScroll: injectScroll,
                   logInjectionResult: logInjectionResult, logVideoDiagnostics: logVideoDiagnostics,
-                  cursorSource: cursorSource, makePeer: makePeer, send: send)
+                  cursorSource: cursorSource, clipboard: clipboard, transferSleep: transferSleep,
+                  makePeer: makePeer, send: send)
     }
 
     public func receive(_ message: SignalingMessage) async throws {
@@ -287,6 +296,8 @@ public enum DisplayCaptureError: Error {
         let sink = SessionVideoSink(try peer.addSharedDisplayTrack(configuration: videoConfiguration))
         captureSink = sink
         try peer.createDataChannel(label: inputChannelLabel)
+        current.installClipboardTransfer(clipboard: clipboard, role: .host, sleep: transferSleep)
+        try peer.createDataChannel(label: transferChannelLabel)
         let previousInput = inputTask
         let previousStop = captureCleanup[ObjectIdentifier(capture)]
         await previousInput?.value
