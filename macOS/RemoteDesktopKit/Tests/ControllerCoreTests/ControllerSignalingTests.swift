@@ -193,7 +193,9 @@ import Testing
         keyboardCapturePreferred: Bool = true, saveKeyboardCapturePreference: @escaping (Bool) -> Void = { _ in },
         now: @escaping () -> ContinuousClock.Instant = { .now }, savedHostID: String? = nil,
         resumeHostID: String? = nil,
-        hostOnline: Bool = true
+        hostOnline: Bool = true,
+        clipboard: (any ClipboardText)? = nil, transferSleep: @escaping TransferSleep = { try await Task.sleep(for: $0) },
+        clipboardSyncEnabled: Bool = true, saveClipboardSyncPreference: @escaping (Bool) -> Void = { _ in }
     ) async throws {
         host = Device(role: .host, name: "Mac mini", installationID: "mini-1", online: hostOnline)
         controller = ControllerSessionEngine(
@@ -202,7 +204,8 @@ import Testing
             makeConnection: { [connection] _ in connection }, keyboard: keyboard ?? FakeKeyboardTap(),
             keyboardCapturePreferred: keyboardCapturePreferred,
             saveKeyboardCapturePreference: saveKeyboardCapturePreference, now: now,
-            savedHostID: savedHostID, resumeHostID: resumeHostID
+            savedHostID: savedHostID, resumeHostID: resumeHostID, clipboard: clipboard, transferSleep: transferSleep,
+            clipboardSyncEnabled: clipboardSyncEnabled, saveClipboardSyncPreference: saveClipboardSyncPreference
         )
         controller.connect(to: "server")
         try await connection.waitForRegistration()
@@ -1724,6 +1727,8 @@ private enum InputCancellation: CaseIterable {
 }
 
 @MainActor private final class AnswerPeer: ControllerSessionPeer {
+    let clipboardChannel = SessionTransferChannel()
+    var transferChannel: (any TransferChannel)? { clipboardChannel }
     var onCursor: ((CursorShape) -> Void)?
     var steps: [String] = []
     let closure = AsyncStream.makeStream(of: Void.self)
@@ -2177,6 +2182,214 @@ private func largeCursorImage() throws -> Data {
     await host.close()
 }
 
+@Test(.timeLimit(.minutes(1))) @MainActor func sessionClipboardTransferLifecycleKeepsInputIndependent() async throws {
+    let controllerClipboard = SessionTestClipboard()
+    let hostClipboard = SessionTestClipboard()
+    let controllerClock = SessionTransferClock()
+    let hostClock = SessionTransferClock()
+    let keyboard = FakeKeyboardTap()
+    var savedPreference: Bool?
+    let fixture = try await ControllerFixture(
+        keyboard: keyboard, clipboard: controllerClipboard, transferSleep: controllerClock.sleep,
+        saveClipboardSyncPreference: { savedPreference = $0 }
+    )
+    defer { fixture.connection.finish() }
+    let hostPeer = BufferedHostPeer { _ in }
+    var postedKeys: [PostedKeyEvent] = []
+    var postedMouse: [PostedMouseEvent] = []
+    let host = HostSessionEngine(
+        capture: InputTestCapture(), access: GrantedHostPermissionAccess(),
+        inject: { postedMouse.append($0); return true }, injectKey: { postedKeys.append($0); return true },
+        clipboard: hostClipboard,
+        transferSleep: hostClock.sleep, makePeer: { _, _ in hostPeer }, send: { _ in }
+    )
+    let controller = fixture.controller
+    let controllerChannel = fixture.peer.clipboardChannel
+    let hostChannel = hostPeer.clipboardChannel
+    try await fixture.startSession(openInput: true)
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
+    fixture.peer.forwardInput = { [weak hostPeer] in hostPeer?.onInput?(.message($0)) }
+
+    // Copy while the transfer channel is still connecting. An input open event must not start it.
+    controllerClipboard.copy("连接前")
+    controller.setSessionWindowFocused(true)
+    #expect(controllerChannel.sent.isEmpty)
+
+    hostChannel.open()
+    controllerChannel.open()
+    try #require(controllerChannel.controls().first?.enabled == true)
+    controllerChannel.deliver(to: hostChannel)
+    hostChannel.deliver(to: controllerChannel)
+    #expect(hostClipboard.text == nil)
+
+    controller.setSessionWindowFocused(false)
+    controllerClipboard.copy("切回窗口")
+    controller.setSessionWindowFocused(true)
+    controllerChannel.deliver(to: hostChannel)
+    #expect(hostClipboard.text == "切回窗口")
+    hostChannel.deliver(to: controllerChannel)
+
+    controllerClipboard.copy("会话期间的本机变化")
+    controllerClock.tick()
+    try #require(await waitFor(.seconds(2)) { !controllerChannel.sent.isEmpty })
+    controllerChannel.deliver(to: hostChannel)
+    #expect(hostClipboard.text == "会话期间的本机变化")
+    hostChannel.deliver(to: controllerChannel)
+
+    hostClipboard.copy("主机轮询")
+    hostClock.tick()
+    try #require(await waitFor(.seconds(2)) { !hostChannel.sent.isEmpty })
+    hostChannel.deliver(to: controllerChannel)
+    #expect(controllerClipboard.text == "主机轮询")
+    controllerChannel.deliver(to: hostChannel)
+
+    controllerChannel.bufferedAmount = 512 * 1024
+    controllerClipboard.copy("等待缓冲回落")
+    controller.setSessionWindowFocused(false)
+    controller.setSessionWindowFocused(true)
+    #expect(controllerChannel.sent.isEmpty)
+    controller.setSessionPictureReady(true)
+    let key: PhysicalKey = "KeyA"
+    _ = keyboard.key(key)
+    controller.mouse(.down(.left, 1), at: .zero, in: CGRect(x: 0, y: 0, width: 100, height: 100))
+    #expect(fixture.peer.inputSent.contains { $0.action == .keyDown(key) })
+    #expect(fixture.peer.inputSent.contains { $0.action == .down(.left, 1, .zero) })
+    try #require(await waitFor(.seconds(2)) {
+        postedKeys.contains { $0.code == "KeyA" && $0.isDown } &&
+            postedMouse.contains { $0.kind == .down(.left) }
+    })
+    #expect(controllerChannel.sent.isEmpty)
+
+    controller.setClipboardSyncEnabled(false)
+    #expect(savedPreference == false)
+    controllerChannel.deliver(to: hostChannel)
+    hostChannel.deliver(to: controllerChannel)
+    controllerChannel.bufferedAmount = 0
+    controllerClipboard.copy("控制端关闭后")
+    hostClipboard.copy("主机关闭后")
+    controller.setSessionWindowFocused(false)
+    controller.setSessionWindowFocused(true)
+    let controllerSleeps = controllerClock.sleeps
+    let hostSleeps = hostClock.sleeps
+    controllerClock.tick()
+    hostClock.tick()
+    try #require(await waitFor(.seconds(2)) {
+        controllerClock.sleeps > controllerSleeps && hostClock.sleeps > hostSleeps
+    })
+    #expect(controllerChannel.sent.isEmpty)
+    #expect(hostChannel.sent.isEmpty)
+
+    controller.setClipboardSyncEnabled(true)
+    controllerChannel.deliver(to: hostChannel)
+    hostChannel.deliver(to: controllerChannel)
+    #expect(controllerChannel.sent.isEmpty)
+    #expect(hostChannel.sent.isEmpty)
+
+    controllerChannel.close()
+    hostChannel.close()
+    controllerClipboard.copy("通道关闭后")
+    controller.setSessionWindowFocused(false)
+    controller.setSessionWindowFocused(true)
+    #expect(controllerChannel.sent.isEmpty)
+    #expect(hostChannel.sent.isEmpty)
+
+    hostChannel.open()
+    controllerChannel.open()
+    controllerChannel.deliver(to: hostChannel)
+    hostChannel.deliver(to: controllerChannel)
+    let ended = SignalingMessage(.sessionEnded(sessionID: "session-1", reason: .peerEnded))
+    try await fixture.connection.deliver(ended)
+    #expect(controllerChannel.onTransfer == nil)
+    #expect(controllerChannel.bufferedAmount != nil)
+    await host.close()
+    #expect(hostChannel.onTransfer == nil)
+    #expect(hostChannel.bufferedAmount != nil)
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func sessionClipboardPreferenceSurvivesControllerRestart() async throws {
+    var savedPreference: Bool?
+    let first = try await ControllerFixture(saveClipboardSyncPreference: { savedPreference = $0 })
+    defer { first.connection.finish() }
+    first.controller.setClipboardSyncEnabled(false)
+
+    let next = try await ControllerFixture(
+        clipboard: SessionTestClipboard(), clipboardSyncEnabled: try #require(savedPreference as Bool?)
+    )
+    defer { next.connection.finish() }
+    try await next.startSession()
+    next.peer.clipboardChannel.open()
+    #expect(!next.controller.clipboardSyncEnabled)
+    #expect(next.peer.clipboardChannel.controls().first?.enabled == false)
+}
+
+@MainActor private final class SessionTestClipboard: ClipboardText {
+    private(set) var changeCount = 0
+    private(set) var text: String?
+
+    func readText() -> String? { text }
+
+    func writeText(_ text: String) -> Int? {
+        copy(text)
+        return changeCount
+    }
+
+    func copy(_ text: String) {
+        self.text = text
+        changeCount += 1
+    }
+}
+
+@MainActor private final class SessionTransferClock {
+    private let ticks = AsyncStream<Void>.makeStream()
+    private(set) var sleeps = 0
+
+    func sleep(_: Duration) async throws {
+        sleeps += 1
+        var iterator = ticks.stream.makeAsyncIterator()
+        guard await iterator.next() != nil else { throw CancellationError() }
+    }
+
+    func tick() {
+        ticks.continuation.yield()
+    }
+}
+
+@MainActor private final class SessionTransferChannel: TransferChannel {
+    var onTransfer: ((TransferChannelEvent) -> Void)?
+    var bufferedAmount: UInt64?
+    private(set) var sent: [(Data, isBinary: Bool)] = []
+
+    func open() {
+        bufferedAmount = 0
+        onTransfer?(.opened)
+    }
+
+    func close() {
+        bufferedAmount = nil
+        onTransfer?(.closed)
+    }
+
+    func sendTransfer(_ data: Data, isBinary: Bool) -> Bool {
+        guard bufferedAmount != nil else { return false }
+        sent.append((data, isBinary))
+        return true
+    }
+
+    func controls() -> [TransferControl] {
+        sent.compactMap { data, isBinary in
+            isBinary ? nil : try? JSONDecoder().decode(TransferControl.self, from: data)
+        }
+    }
+
+    func deliver(to other: SessionTransferChannel) {
+        let packets = sent
+        sent.removeAll()
+        for (packet, isBinary) in packets {
+            other.onTransfer?(.message(packet, isBinary: isBinary))
+        }
+    }
+}
+
 @Test(.timeLimit(.minutes(1))) @MainActor func networkFailureEndsCursorSyncAndNextSessionSendsImageAgain() async throws {
     let fixture = try await ControllerFixture()
     defer { fixture.connection.finish() }
@@ -2234,6 +2447,8 @@ private func largeCursorImage() throws -> Data {
 }
 
 @MainActor private final class BufferedHostPeer: HostSessionPeer {
+    let clipboardChannel = SessionTransferChannel()
+    var transferChannel: (any TransferChannel)? { clipboardChannel }
     var onPathChange: PeerPathHandler?
     let localCandidates = AsyncStream<ICECandidate> { $0.finish() }
     var onInput: ((InputChannelEvent) -> Void)?

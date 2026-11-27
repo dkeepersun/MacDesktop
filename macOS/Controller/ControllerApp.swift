@@ -177,6 +177,11 @@ struct ControllerApp: App {
             HStack {
                 Text(controller.accessKeyError ?? controller.state.label)
                 Spacer()
+                Toggle("剪贴板同步", isOn: Binding(
+                    get: { controller.clipboardSyncEnabled },
+                    set: { controller.setClipboardSyncEnabled($0) }
+                ))
+                .toggleStyle(.switch)
                 Toggle(isOn: $showsStatistics) { Label("统计", systemImage: "chart.bar") }
                     .toggleStyle(.button)
                     .disabled(!controller.state.active)
@@ -225,7 +230,8 @@ private final class ControllerAppDelegate: NSObject, NSApplicationDelegate {
         let defaults = UserDefaults.standard
         let identity = InstallationIdentity(name: defaults.string(forKey: "controllerName"))
         let preferenceKey = "keyboardCapturePreferred"
-        defaults.register(defaults: [preferenceKey: true])
+        let clipboardPreferenceKey = "clipboardSyncEnabled"
+        defaults.register(defaults: [preferenceKey: true, clipboardPreferenceKey: true])
 
         let savedHostID = defaults.string(forKey: Self.resumeHostKey)
         defaults.removeObject(forKey: Self.resumeHostKey)
@@ -237,7 +243,10 @@ private final class ControllerAppDelegate: NSObject, NSApplicationDelegate {
             name: identity.name, installationID: identity.id, makePeer: WebRTCSessionFactory(video: video).makePeer,
             keyboardCapturePreferred: defaults.bool(forKey: preferenceKey),
             saveKeyboardCapturePreference: { defaults.set($0, forKey: preferenceKey) },
-            savedHostID: savedHostID, resumeHostID: requestedHostID
+            savedHostID: savedHostID, resumeHostID: requestedHostID,
+            clipboard: SystemClipboardText(),
+            clipboardSyncEnabled: defaults.bool(forKey: clipboardPreferenceKey),
+            saveClipboardSyncPreference: { defaults.set($0, forKey: clipboardPreferenceKey) }
         )
         self.controller = controller
         super.init()
