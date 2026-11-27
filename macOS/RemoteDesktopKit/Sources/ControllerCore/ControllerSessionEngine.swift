@@ -260,7 +260,7 @@ public enum ControllerMouseEvent {
         guard let peer = session?.peer else { return false }
         let id = nextInputID
         let message = InputMessage(id, action)
-        inputEchoes.beginSend(id, at: now())
+        inputEchoes.beginSend(message, at: now())
         let sent = peer.sendInput(message)
         inputEchoes.finishSend(accepted: sent)
         inputLogger.debug("sendInput type=\(message.typeName, privacy: .public) eventID=\(id, privacy: .public) accepted=\(sent, privacy: .public)")

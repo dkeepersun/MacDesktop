@@ -280,6 +280,38 @@ private func echo(for input: InputMessage) -> InputMessage {
     #expect(fixture.controller.inputEchoRTT == nil)
 }
 
+@Test(.timeLimit(.minutes(1))) @MainActor func inputEchoRTTIncludesDelayedMouseUpAfterNewerEcho() async throws {
+    var now = ContinuousClock.now
+    let fixture = try await ControllerFixture(now: { now })
+    defer { fixture.connection.finish() }
+    try await fixture.startSession(openInput: true)
+    let receive = try #require(fixture.peer.onInput)
+    let picture = CGRect(x: 0, y: 0, width: 100, height: 100)
+    let position = CGPoint(x: 20, y: 30)
+
+    fixture.controller.mouse(.down(.left, 1), at: position, in: picture)
+    fixture.controller.mouse(.up(.left, 1), at: position, in: picture)
+    let delayedUp = try #require(fixture.peer.inputSent.last)
+    now = now.advanced(by: .milliseconds(100))
+    fixture.controller.mouse(.move, at: position, in: picture)
+    fixture.controller.displayFrame()
+    let move = try #require(fixture.peer.inputSent.last)
+
+    now = now.advanced(by: .milliseconds(20))
+    receive(.message(echo(for: move)))
+    #expect(fixture.controller.inputEchoRTT?.average == .milliseconds(20))
+    now = now.advanced(by: .milliseconds(280))
+    receive(.message(echo(for: delayedUp)))
+    #expect(fixture.controller.inputEchoRTT?.average == .milliseconds(210))
+    #expect(fixture.controller.inputEchoRTT?.maximum == .milliseconds(400))
+
+    now = now.advanced(by: .milliseconds(50))
+    receive(.message(echo(for: delayedUp)))
+    receive(.message(echo(for: move)))
+    #expect(fixture.controller.inputEchoRTT?.average == .milliseconds(210))
+    #expect(fixture.controller.inputEchoRTT?.maximum == .milliseconds(400))
+}
+
 @Test(.timeLimit(.minutes(1))) @MainActor func inputEchoRTTExpiresPendingInputAfterTenSeconds() async throws {
     var now = ContinuousClock.now
     let fixture = try await ControllerFixture(now: { now })
@@ -289,21 +321,25 @@ private func echo(for input: InputMessage) -> InputMessage {
     let position = CGPoint(x: 20, y: 30)
     fixture.controller.mouse(.down(.left, 1), at: position, in: picture)
     let down = try #require(fixture.peer.inputSent.last)
+    fixture.controller.mouse(.up(.left, 1), at: position, in: picture)
+    let expiredUp = try #require(fixture.peer.inputSent.last)
 
     now = now.advanced(by: .milliseconds(1))
-    fixture.controller.mouse(.up(.left, 1), at: position, in: picture)
+    fixture.controller.mouse(.down(.right, 1), at: position, in: picture)
+    fixture.controller.mouse(.up(.right, 1), at: position, in: picture)
     let up = try #require(fixture.peer.inputSent.last)
 
     now = now.advanced(by: .seconds(10))
     fixture.peer.onInput?(.message(echo(for: down)))
     #expect(fixture.controller.inputEchoRTT == nil)
     fixture.peer.onInput?(.message(echo(for: up)))
+    fixture.peer.onInput?(.message(echo(for: expiredUp)))
     #expect(fixture.controller.inputEchoRTT?.average == .seconds(10))
     #expect(fixture.controller.inputEchoRTT?.maximum == .seconds(10))
 }
 
-@Test(.timeLimit(.minutes(1))) @MainActor func inputEchoRTTClearsWhenInputChannelCloses() async throws {
-    let now = ContinuousClock.now
+@Test(.timeLimit(.minutes(1))) @MainActor func inputEchoRTTClearsWhenInputChannelClosesAndRestarts() async throws {
+    var now = ContinuousClock.now
     let fixture = try await ControllerFixture(now: { now })
     defer { fixture.connection.finish() }
     try await fixture.startSession(openInput: true)
@@ -320,6 +356,20 @@ private func echo(for input: InputMessage) -> InputMessage {
     receive(.closed)
     receive(.message(echo(for: up)))
     #expect(fixture.controller.inputEchoRTT == nil)
+
+    try await fixture.connection.deliver(SignalingMessage(.sessionEnded(sessionID: "session-1", reason: .hostDisconnected)))
+    try #require(await fixture.controller.requestSession(with: fixture.host))
+    try await fixture.connection.deliver(SignalingMessage(.sessionStarted(sessionID: "session-2", iceServers: [])))
+    let receiveNext = try #require(fixture.peer.onInput)
+    receiveNext(.opened)
+    fixture.controller.mouse(.down(.right, 1), at: position, in: picture)
+    let nextDown = try #require(fixture.peer.inputSent.last)
+    now = now.advanced(by: .milliseconds(20))
+    receive(.message(echo(for: nextDown)))
+    receiveNext(.message(echo(for: up)))
+    #expect(fixture.controller.inputEchoRTT == nil)
+    receiveNext(.message(echo(for: nextDown)))
+    #expect(fixture.controller.inputEchoRTT?.average == .milliseconds(20))
 }
 
 @Test(.timeLimit(.minutes(1))) @MainActor func inputEchoRTTRecoversAfterEvictionAndSkippedEchoes() async throws {

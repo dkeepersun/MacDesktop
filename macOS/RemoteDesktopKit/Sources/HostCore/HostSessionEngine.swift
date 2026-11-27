@@ -47,7 +47,8 @@ public enum DisplayCaptureError: Error {
     public private(set) var permissions: HostPermissions
     public private(set) var requestedScreenRecording = false
     private let access: any HostPermissionAccess
-    private let logger = Logger(subsystem: "com.dkeepersun.macdesktop.host", category: "input")
+    private let logger: Logger
+    private let logInjectionResult: @MainActor (OSLogType, UInt64, String) -> Void
     private let makeCapture: () -> any DisplayCapture
     private let permissionProbe: any DisplayCapture
     private let cursorSource: (any CursorSource)?
@@ -91,6 +92,7 @@ public enum DisplayCaptureError: Error {
         inject: (@MainActor (PostedMouseEvent) -> Bool)? = nil,
         injectKey: (@MainActor (PostedKeyEvent) -> Bool)? = nil,
         injectScroll: (@MainActor (PostedScrollEvent) -> Bool)? = nil,
+        logInjectionResult: (@MainActor (OSLogType, UInt64, String) -> Void)? = nil,
         cursorSource: (any CursorSource)? = nil,
         makePeer: @escaping MakeHostPeer, send: @escaping SendSignalingMessage
     ) {
@@ -100,6 +102,11 @@ public enum DisplayCaptureError: Error {
         self.cursorSource = cursorSource
         self.makePeer = makePeer
         self.send = send
+        let logger = Logger(subsystem: "com.dkeepersun.macdesktop.host", category: "input")
+        self.logger = logger
+        self.logInjectionResult = logInjectionResult ?? { level, eventID, outcome in
+            logger.log(level: level, "Injection result eventID=\(eventID, privacy: .public) outcome=\(outcome, privacy: .public)")
+        }
         let quartz = QuartzInputInjector()
         self.inject = inject ?? quartz.post
         self.injectKey = injectKey ?? quartz.post
@@ -135,12 +142,13 @@ public enum DisplayCaptureError: Error {
         inject: (@MainActor (PostedMouseEvent) -> Bool)? = nil,
         injectKey: (@MainActor (PostedKeyEvent) -> Bool)? = nil,
         injectScroll: (@MainActor (PostedScrollEvent) -> Bool)? = nil,
+        logInjectionResult: (@MainActor (OSLogType, UInt64, String) -> Void)? = nil,
         cursorSource: (any CursorSource)? = nil,
         makePeer: @escaping MakeHostPeer, send: @escaping SendSignalingMessage
     ) {
         self.init(makeCapture: { capture }, permissionProbe: capture, access: access,
                   inject: inject, injectKey: injectKey, injectScroll: injectScroll,
-                  cursorSource: cursorSource, makePeer: makePeer, send: send)
+                  logInjectionResult: logInjectionResult, cursorSource: cursorSource, makePeer: makePeer, send: send)
     }
 
     public func receive(_ message: SignalingMessage) async throws {
@@ -496,7 +504,7 @@ public enum DisplayCaptureError: Error {
             while inputOpen, let message = queuedInput.popFirst() {
                 let executed = await apply(message, capture: capture)
                 let outcome = executed.map { $0 ? "executed" : "not executed" } ?? "no immediate result"
-                logger.debug("Injection result eventID=\(message.eventID, privacy: .public) outcome=\(outcome, privacy: .public)")
+                logInjectionResult(.debug, message.eventID, outcome)
                 if let executed, inputOpen {
                     sendInputResult(InputMessage(message.eventID, executed ? .echo : .notExecuted), on: session)
                 }
@@ -786,9 +794,13 @@ public enum DisplayCaptureError: Error {
     private func retryInputRelease(_ mode: ReleaseRetryMode) -> Bool {
         if mode == .allInput { return releaseAll() }
         for release in pendingMouseReleases {
-            guard inputOpen else { return false }
+            guard inputOpen, let session else { return false }
             if releaseMouse(release, capture: capture) {
                 pendingMouseReleases.removeAll { $0.button == release.button }
+                logInjectionResult(.debug, release.eventID, "executed (background)")
+                if inputOpen {
+                    sendInputResult(InputMessage(release.eventID, .echo), on: session)
+                }
             }
         }
         return pendingMouseReleases.isEmpty
