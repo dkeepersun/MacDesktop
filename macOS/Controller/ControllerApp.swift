@@ -1,5 +1,6 @@
 import AppKit
 import ControllerCore
+import OSLog
 import RemoteCore
 import SwiftUI
 
@@ -241,7 +242,13 @@ private struct SessionMouseView: NSViewRepresentable {
 }
 
 private final class MouseSurface: NSView {
+    private enum ForwardingBlock: String {
+        case noPicture, windowNotKey, applicationInactive
+    }
+
     private let controller: ControllerSessionEngine
+    private let logger = Logger(subsystem: "com.dkeepersun.macdesktop.controller", category: "input")
+    private var loggedBlocks: Set<ForwardingBlock> = []
     private var frameLink: CADisplayLink?
     var cursor: NSCursor?
     var hasPicture = false
@@ -298,7 +305,21 @@ private final class MouseSurface: NSView {
     }
 
     private func forward(_ action: ControllerMouseEvent, _ event: NSEvent) {
-        guard hasPicture, window?.isKeyWindow == true, NSApp.isActive else { return }
+        let block: ForwardingBlock? = if !hasPicture {
+            .noPicture
+        } else if window?.isKeyWindow != true {
+            .windowNotKey
+        } else if !NSApp.isActive {
+            .applicationInactive
+        } else {
+            nil
+        }
+        if let block {
+            if loggedBlocks.insert(block).inserted {
+                logger.notice("Mouse forwarding blocked: \(block.rawValue, privacy: .public)")
+            }
+            return
+        }
         controller.mouse(action, at: convert(event.locationInWindow, from: nil), in: bounds)
     }
 

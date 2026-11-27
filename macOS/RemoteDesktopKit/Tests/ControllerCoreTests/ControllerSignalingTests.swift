@@ -116,6 +116,7 @@ import Testing
     private(set) var sent: [SignalingMessage] = []
     private(set) var ended = false
     let answers = AsyncStream.makeStream(of: SignalingMessage.self)
+    var forward: SendSignalingMessage?
 
     private let onRun: @MainActor () -> Void
 
@@ -127,6 +128,7 @@ import Testing
         try Task.checkCancellation()
         sent.append(message)
         if message.kind == .answer { answers.continuation.yield(message) }
+        try await forward?(message)
     }
 
     func close(with code: NWProtocolWebSocket.CloseCode.Defined) async { finish() }
@@ -1738,6 +1740,61 @@ private let smallCursorPNG = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAIAAA
     #expect(second.hotSpot == NSPoint(x: 0, y: 1))
     #expect(received == [large, arrow])
     #expect(channelOpen)
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func webRTCLoopbackInjectsClickAndSamplesInputEchoRTT() async throws {
+    let connection = FakeSignalingConnection()
+    defer { connection.finish() }
+    let controller = ControllerSessionEngine(
+        name: "MacBook", installationID: "controller", makePeer: WebRTCSessionFactory().makePeer,
+        accessibilityGranted: { false }, makeConnection: { _ in connection }
+    )
+    var posted: [PostedMouseEvent] = []
+    let host = HostSessionEngine(
+        capture: InputTestCapture(), access: GrantedHostPermissionAccess(), inject: {
+            posted.append($0)
+            return true
+        },
+        makePeer: WebRTCSessionFactory().makePeer, send: connection.deliver
+    )
+    connection.forward = { [weak host] message in
+        try await host?.receive(message)
+    }
+
+    controller.connect(to: "loopback")
+    try await connection.waitForRegistration()
+    let device = Device(role: .host, name: "Mac mini", installationID: "host", online: true)
+    try await connection.deliver(SignalingMessage(.deviceList([device])))
+    try #require(await controller.requestSession(with: device))
+    let start = SignalingMessage(.sessionStarted(sessionID: "loopback", iceServers: []))
+    try await connection.deliver(start)
+    try await host.receive(start)
+
+    let connectionDeadline = ContinuousClock.now + .seconds(8)
+    while (host.state != .direct || controller.state != .direct), ContinuousClock.now < connectionDeadline {
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    #expect(host.state == .direct)
+    #expect(controller.state == .direct)
+
+    let picture = CGRect(x: 0, y: 0, width: 200, height: 100)
+    let position = CGPoint(x: 50, y: 50)
+    controller.mouse(.down(.left, 1), at: position, in: picture)
+    controller.mouse(.up(.left, 1), at: position, in: picture)
+
+    let inputDeadline = ContinuousClock.now + .seconds(3)
+    while (posted.count < 2 || controller.inputEchoRTT == nil), ContinuousClock.now < inputDeadline {
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    let sharedDisplayPoint = CGPoint(x: 200, y: 225)
+    #expect(posted == [
+        PostedMouseEvent(kind: .down(.left), point: sharedDisplayPoint, clickCount: 1),
+        PostedMouseEvent(kind: .up(.left), point: sharedDisplayPoint, clickCount: 1),
+    ])
+    #expect(controller.inputEchoRTT != nil)
+
+    await controller.disconnect()
+    await host.close()
 }
 
 @Test(.timeLimit(.minutes(1))) @MainActor func mouseReleasesAndEchoesWhileLargeCursorIsBackpressured() async throws {

@@ -75,6 +75,23 @@ public struct InputMessage: Codable, Equatable, Sendable {
         case mouseDown, mouseMove, mouseUp, scroll, keyDown, keyUp, releaseAll, inputEcho, inputNotExecuted
     }
 
+    // Only the message type is safe to include in diagnostics.
+    package var typeName: String { kind.rawValue }
+
+    private var kind: Kind {
+        switch action {
+        case .down: .mouseDown
+        case .move: .mouseMove
+        case .up: .mouseUp
+        case .scroll: .scroll
+        case .keyDown: .keyDown
+        case .keyUp: .keyUp
+        case .releaseAll: .releaseAll
+        case .echo: .inputEcho
+        case .notExecuted: .inputNotExecuted
+        }
+    }
+
     public init(from decoder: any Decoder) throws {
         let fields = try decoder.container(keyedBy: Field.self)
         let kind = try fields.decode(Kind.self, forKey: .type)
@@ -135,40 +152,33 @@ public struct InputMessage: Codable, Equatable, Sendable {
     public func encode(to encoder: any Encoder) throws {
         var fields = encoder.container(keyedBy: Field.self)
         try fields.encode(eventID, forKey: .eventID)
+        try fields.encode(kind, forKey: .type)
         func position(_ point: CGPoint) throws {
             try fields.encode(point.x, forKey: .x)
             try fields.encode(point.y, forKey: .y)
         }
-        let kind: Kind
         switch action {
         case .move(let point):
-            kind = .mouseMove
             try position(point)
         case let .down(button, count, point), let .up(button, count, point):
-            if case .down = action { kind = .mouseDown } else { kind = .mouseUp }
             try position(point)
             try fields.encode(button, forKey: .button)
             try fields.encode(count, forKey: .clickCount)
         case let .scroll(scroll, point):
-            kind = .scroll
             try fields.encode(scroll.deltaX, forKey: .deltaX)
             try fields.encode(scroll.deltaY, forKey: .deltaY)
             try fields.encodeIfPresent(scroll.scrollPhase, forKey: .scrollPhase)
             try fields.encodeIfPresent(scroll.momentumPhase, forKey: .momentumPhase)
             if let point { try position(point) }
-        case .echo: kind = .inputEcho
-        case .notExecuted: kind = .inputNotExecuted
-        case .releaseAll: kind = .releaseAll
+        case .echo, .notExecuted, .releaseAll:
+            break
         case let .keyDown(key, repeatKey):
-            kind = .keyDown
             try fields.encode(key.code, forKey: .code)
             try fields.encodeIfPresent(key.macOSKey, forKey: .macOSKey)
             try fields.encodeIfPresent(repeatKey, forKey: .repeat)
         case .keyUp(let key):
-            kind = .keyUp
             try fields.encode(key.code, forKey: .code)
             try fields.encodeIfPresent(key.macOSKey, forKey: .macOSKey)
         }
-        try fields.encode(kind, forKey: .type)
     }
 }
