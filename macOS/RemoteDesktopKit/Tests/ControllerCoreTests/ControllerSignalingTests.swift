@@ -140,8 +140,7 @@ import Testing
 
     func run(
         registering register: @MainActor () async throws -> Void,
-        receiving receive: @MainActor (SignalingMessage) async throws -> Void,
-        didConfirmRegistration: (@MainActor () -> Void)?
+        receiving receive: @MainActor (SignalingMessage) async throws -> Void
     ) async throws {
         onRun()
         defer {

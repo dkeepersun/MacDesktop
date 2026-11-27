@@ -339,8 +339,8 @@ import Testing
     let recovered = HostSignalingConnection()
     let backoff = SuspendedAdapterCalls()
     let registration = SuspendedAdapterCalls()
-    initial.beforeConfirmingRegistration = registration.start
-    recovered.beforeConfirmingRegistration = registration.start
+    initial.beforeReturningFromSend = { _ in try await registration.start() }
+    recovered.beforeReturningFromSend = { _ in try await registration.start() }
     recovered.afterReceiving = { throw SignalingExit.replaced }
     let failure = URLError(.cannotConnectToHost)
     unreachable.beforeReturningFromSend = { _ in throw failure }
@@ -365,7 +365,7 @@ import Testing
     #expect(host.menuStatus(goService: signaling.connectionState).goService.detail == "正在连接")
     registration.finish(sent)
     try await waitFor { signaling.connectionState == .connected }
-    #expect(host.menuStatus(goService: signaling.connectionState).goService.detail == "已连接")
+    try #require(host.menuStatus(goService: signaling.connectionState).goService.detail == "已连接")
     #expect(host.menuStatus(goService: signaling.connectionState).goService.action == nil)
 
     var retries = backoff.started.stream.makeAsyncIterator()
@@ -3384,7 +3384,6 @@ private enum ProbeFailure: Error {
     private(set) var delivered: [SignalingMessage] = []
     private(set) var sent: [SignalingMessage] = []
     var beforeReturningFromSend: @MainActor (SignalingMessage) async throws -> Void = { _ in }
-    var beforeConfirmingRegistration: @MainActor () async throws -> Void = {}
     var beforeReceiving: @MainActor (SignalingMessage) -> Void = { _ in }
     var afterReceiving: @MainActor () throws -> Void = {}
 
@@ -3399,14 +3398,9 @@ private enum ProbeFailure: Error {
 
     func run(
         registering register: @MainActor () async throws -> Void,
-        receiving receive: @MainActor (SignalingMessage) async throws -> Void,
-        didConfirmRegistration: (@MainActor () -> Void)?
+        receiving receive: @MainActor (SignalingMessage) async throws -> Void
     ) async throws {
         try await register()
-        if let didConfirmRegistration {
-            try await beforeConfirmingRegistration()
-            didConfirmRegistration()
-        }
         for await message in incoming.stream {
             beforeReceiving(message)
             try await receive(message)
@@ -3503,6 +3497,7 @@ private enum ProbeFailure: Error {
     let registration = SignalingMessage(.registerHost(name: "mini", installationID: "h"))
     #expect(socket.sent == [registration, registration, registration])
     #expect(engine.state == .disconnected(.networkInterrupted))
+    #expect(engine.menuStatus(goService: signaling.connectionState).goService.detail == "连不上 · 连接已中断")
     await signaling.shutdown(engine: engine)
 }
 
@@ -3562,13 +3557,17 @@ private enum ProbeFailure: Error {
     await signaling.shutdown(engine: engine)
 }
 
-@Test(.timeLimit(.minutes(1))) @MainActor func hostUsesLatestKeyAfterAnInterruptedRegistration() async throws {
+@Test(.timeLimit(.minutes(1)), arguments: [false, true])
+@MainActor func hostUsesLatestKeyAfterAnInterruptedRegistration(oldWriteSucceeds: Bool) async throws {
     let oldWrite = SuspendedAdapterCalls()
     let oldSocket = HostSignalingConnection()
     oldSocket.beforeReturningFromSend = { _ in try await oldWrite.start() }
     let latestSocket = HostSignalingConnection()
+    let latestWrite = SuspendedAdapterCalls()
+    latestSocket.beforeReturningFromSend = { _ in try await latestWrite.start() }
     defer {
         oldWrite.finishPending()
+        latestWrite.finishPending()
         oldSocket.incoming.continuation.finish()
         latestSocket.incoming.continuation.finish()
     }
@@ -3589,11 +3588,16 @@ private enum ProbeFailure: Error {
         signaling.connect(engine: engine, name: "mini", installationID: "h") { latestSocket }
     })
     #expect(latestSocket.sent.isEmpty)
-    oldWrite.finish(write, error: SignalingExit.accessDenied)
+    oldWrite.finish(write, error: oldWriteSucceeds ? nil : SignalingExit.accessDenied)
 
-    try await waitFor { !latestSocket.sent.isEmpty }
+    var latestWrites = latestWrite.started.stream.makeAsyncIterator()
+    let current = try #require(await latestWrites.next())
     #expect(latestSocket.sent.map(\.payload) == [.registerHost(name: "mini", installationID: "h", accessKey: "latest")])
     #expect(signaling.accessKeyError == nil)
+    #expect(engine.menuStatus(goService: signaling.connectionState).goService.detail == "正在连接")
+    latestWrite.finish(current)
+    try await waitFor { signaling.connectionState == .connected }
+    #expect(engine.menuStatus(goService: signaling.connectionState).goService.detail == "已连接")
     await signaling.shutdown(engine: engine)
 }
 
@@ -3679,12 +3683,10 @@ private enum ProbeFailure: Error {
     func send(_ message: SignalingMessage) async throws { sent.append(message) }
     func close(with code: NWProtocolWebSocket.CloseCode.Defined) async {}
     func run(registering register: @MainActor () async throws -> Void,
-             receiving receive: @MainActor (SignalingMessage) async throws -> Void,
-             didConfirmRegistration: (@MainActor () -> Void)?) async throws {
+             receiving receive: @MainActor (SignalingMessage) async throws -> Void) async throws {
         attempts += 1
         if attempts != 2 {
             try await register()
-            didConfirmRegistration?()
         }
         if attempts == 4 {
             try await receive(SignalingMessage(.sessionStarted(sessionID: "after-reconnect", iceServers: [])))
@@ -3771,10 +3773,8 @@ private enum StalledShutdownStep: CaseIterable {
     }
 
     func run(registering register: @MainActor () async throws -> Void,
-             receiving receive: @MainActor (SignalingMessage) async throws -> Void,
-             didConfirmRegistration: (@MainActor () -> Void)?) async throws {
+             receiving receive: @MainActor (SignalingMessage) async throws -> Void) async throws {
         try await register()
-        didConfirmRegistration?()
         try await receive(SignalingMessage(.sessionStarted(sessionID: "s", iceServers: [])))
         for await _ in closed.stream {}
     }

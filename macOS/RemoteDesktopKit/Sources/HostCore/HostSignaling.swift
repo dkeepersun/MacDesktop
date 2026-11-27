@@ -123,10 +123,9 @@ public enum HostGoServiceConnectionState: Equatable {
             var registrationWrittenAt: ContinuousClock.Instant?
             var failureReason = "连接已中断"
             do {
-                try await engine.runSignaling(on: socket, registration: registration, didWriteRegistration: {
+                try await engine.runSignaling(on: socket, registration: registration, didRegister: {
+                    guard !Task.isCancelled, self.shutdownTask == nil else { return }
                     registrationWrittenAt = clock.now
-                }, didConfirmRegistration: {
-                    guard self.shutdownTask == nil else { return }
                     self.connectionState = .connected
                 }, shouldReceive: {
                     guard self.shutdownTask == nil else { return false }

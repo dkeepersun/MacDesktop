@@ -551,22 +551,15 @@ public enum HostSessionState: Equatable, Sendable {
 
     func runSignaling(
         on connection: any SignalingConnection, registration: SignalingMessage,
-        didWriteRegistration: @escaping @MainActor () -> Void = {},
-        didConfirmRegistration: (@MainActor () -> Void)? = nil,
+        didRegister: @escaping @MainActor () -> Void = {},
         shouldReceive: @escaping @MainActor () -> Bool = { true }
     ) async throws {
         var sendError: (any Error)?
         var reader: Task<Void, Error>?
-        let confirmRegistration: (@MainActor () -> Void)? = didConfirmRegistration.map { confirmed in
-            { @MainActor in
-                guard reader?.isCancelled == false else { return }
-                confirmed()
-            }
-        }
         let task = Task {
             try await connection.run(registering: {
                 try await connection.send(registration)
-                didWriteRegistration()
+                didRegister()
             }, receiving: { message in
                 guard !Task.isCancelled, shouldReceive(), let admission = self.handle(message) else { return }
                 Task {
@@ -577,7 +570,7 @@ public enum HostSessionState: Equatable, Sendable {
                         reader?.cancel()
                     }
                 }
-            }, didConfirmRegistration: confirmRegistration)
+            })
         }
         reader = task
         let result = await withTaskCancellationHandler {
