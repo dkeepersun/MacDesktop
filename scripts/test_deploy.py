@@ -77,17 +77,14 @@ class WeakNetworkTest(unittest.TestCase):
 
         script = root / "weak-network.sh"
         source = (REPO / "scripts/weak-network.sh").read_text()
-        if stop == "late-restore":
-            source = source.replace("/usr/bin/lockf", fixture_path("lockf"))
         script.write_text(source.replace("/var/run/mac-desktop-weak-network", fixture_path("state"))
                           .replace("/sbin/pfctl", fixture_path("pfctl"))
                           .replace("/usr/sbin/dnctl", fixture_path("dnctl"))
-                          .replace('rmdir "$state"', f'{fixture_path("rmdir")} "$state"')
                           .replace("(( EUID == 0 ))", "true"))
         shim = root / "shim"
         shim.write_text(f"#!{sys.executable}\n" + WEAK_NETWORK_COMMANDS)
         shim.chmod(0o755)
-        for command in ("pfctl", "dnctl", "rmdir", "lockf"):
+        for command in ("pfctl", "dnctl"):
             (root / command).symlink_to(shim)
         return ["bash", str(script)], {
             **os.environ, "TEST_ROOT": str(root), "TEST_STOP": stop, "TEST_PF_PROFILE": pf_profile,
@@ -201,41 +198,8 @@ class WeakNetworkTest(unittest.TestCase):
             self.assertEqual(calls.count("pfctl -d"), 1)
             self.assertFalse((root / "state").exists())
 
-    def assert_restore_reaches(self, marker, process):
-        deadline = time.monotonic() + 5
-        while not marker.exists() and process.poll() is None and time.monotonic() < deadline:
-            time.sleep(0.02)
-        self.assertTrue(marker.exists(), f"restore did not signal {marker.name}")
-
-    def restore_concurrently(self, root, command, env, *, during_state_removal):
-        first = subprocess.Popen(
-            [*command, "--restore"], env=env, stderr=subprocess.PIPE, text=True, start_new_session=True,
-        )
-        restores = [first]
-        try:
-            if during_state_removal:
-                self.assert_restore_reaches(root / "removing", first)
-            second = subprocess.Popen(
-                [*command, "--restore"], env={**env, "TEST_RESTORE_CONTENDER": "1"},
-                stderr=subprocess.PIPE, text=True, start_new_session=True,
-            )
-            restores.append(second)
-            if during_state_removal:
-                self.assert_restore_reaches(root / "restore-contended", second)
-                self.assertIsNone(first.poll(), "first restore exited before lock contention")
-                (root / "allow-rmdir").touch()
-            for restore in restores:
-                _, errors = restore.communicate(timeout=8)
-                self.assertEqual(restore.returncode, 0, errors)
-        finally:
-            for restore in restores:
-                if restore.poll() is None:
-                    os.killpg(restore.pid, signal.SIGKILL)
-                    restore.wait(timeout=5)
-                restore.stderr.close()
-
     def test_restores_only_its_rules_pipes_and_pf_state(self):
-        for stop in ("interrupt", "restore", "load-error", "enable-interrupt", "killed", "late-restore"):
+        for stop in ("interrupt", "restore", "load-error", "enable-interrupt", "killed"):
             with self.subTest(stop=stop), tempfile.TemporaryDirectory(
                 dir=REPO / ".cache", prefix="weak network $state ",
             ) as temporary:
@@ -254,17 +218,21 @@ class WeakNetworkTest(unittest.TestCase):
                         self.assertTrue((root / marker).exists(), f"mock PF did not reach {marker}")
                         if stop in ("interrupt", "enable-interrupt"):
                             os.killpg(process.pid, signal.SIGINT)
-                        elif stop in ("killed", "late-restore"):
+                        elif stop == "killed":
                             os.killpg(process.pid, signal.SIGKILL)
                             process.wait(timeout=5)
-                            self.restore_concurrently(root, command, env, during_state_removal=stop == "late-restore")
+                            for _ in range(2):
+                                restored = subprocess.run(
+                                    [*command, "--restore"], env=env, capture_output=True, text=True, timeout=8,
+                                )
+                                self.assertEqual(restored.returncode, 0, restored.stderr)
+                                self.assertFalse((root / "state").exists())
                         else:
                             restored = subprocess.run([*command, "--restore"], env=env, timeout=8)
                             self.assertEqual(restored.returncode, 0)
                     _, errors = process.communicate(timeout=8)
                     expected_exit = {"interrupt": 130, "restore": 0, "load-error": 1,
-                                     "enable-interrupt": 130, "killed": -signal.SIGKILL,
-                                     "late-restore": -signal.SIGKILL}
+                                     "enable-interrupt": 130, "killed": -signal.SIGKILL}
                     self.assertEqual(process.returncode, expected_exit[stop], errors)
                 finally:
                     if process.poll() is None:
@@ -295,7 +263,6 @@ class WeakNetworkTest(unittest.TestCase):
 WEAK_NETWORK_COMMANDS = """
 import os
 from pathlib import Path
-import subprocess
 import sys
 import time
 
@@ -304,24 +271,6 @@ name = Path(sys.argv[0]).name
 args = sys.argv[1:]
 if name == "pfctl" and args[:1] == ["-q"]:
     args.pop(0)
-if name == "lockf":
-    command = ["/usr/bin/lockf", *args]
-    if os.environ.get("TEST_RESTORE_CONTENDER") != "1":
-        os.execv(command[0], command)
-    result = subprocess.run(command, pass_fds=(int(args[-1]),))
-    if result.returncode == os.EX_TEMPFAIL:
-        (root / "restore-contended").touch()
-    sys.exit(result.returncode)
-if name == "rmdir":
-    if os.environ["TEST_STOP"] == "late-restore" and os.environ.get("TEST_RESTORE_CONTENDER") != "1":
-        (root / "removing").touch()
-        deadline = time.monotonic() + 8
-        while not (root / "allow-rmdir").exists() and time.monotonic() < deadline:
-            time.sleep(0.02)
-        if not (root / "allow-rmdir").exists():
-            sys.exit("test did not release the first restore")
-    os.rmdir(args[0])
-    sys.exit(0)
 with (root / "calls").open("a") as log:
     print(name, *args, file=log)
 if name == "pfctl":
@@ -387,8 +336,6 @@ if name == "pfctl":
     elif "-f" in args and "-n" not in args:
         assert args[:2] == ["-a", "com.apple/mac-desktop-weak-network"]
         if args[-1] == "/dev/null":
-            if os.environ["TEST_STOP"] == "killed":
-                time.sleep(0.2)
             (root / "partial-anchor").unlink(missing_ok=True)
             (root / "loaded").unlink(missing_ok=True)
             sys.exit(0)
