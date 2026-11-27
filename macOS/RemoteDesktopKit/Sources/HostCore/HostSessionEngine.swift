@@ -66,6 +66,11 @@ public enum HostSessionState: Equatable, Sendable {
 }
 
 @MainActor @Observable public final class HostSessionEngine {
+    public enum ReleaseRetryPhase: Sendable {
+        case short
+        case background
+    }
+
     private struct MouseRelease {
         let eventID: UInt64
         let button: MouseButton
@@ -160,6 +165,7 @@ public enum HostSessionState: Equatable, Sendable {
     private let inject: @MainActor (PostedMouseEvent) -> Bool
     private let injectKey: @MainActor (PostedKeyEvent) -> Bool
     private let injectScroll: @MainActor (PostedScrollEvent) -> Bool
+    private let sleepBeforeReleaseRetry: @MainActor (ReleaseRetryPhase, Duration) async -> Void
     private var capture: (any DisplayCapture)?
     @ObservationIgnored private var captureSink: SessionVideoSink?
     private var session: SignalingSession?
@@ -207,6 +213,9 @@ public enum HostSessionState: Equatable, Sendable {
         clipboard: (any Clipboard)? = nil,
         fileTransfers: FileTransferConfiguration? = nil,
         transferSleep: @escaping TransferSleep = { try await Task.sleep(for: $0) },
+        sleepBeforeReleaseRetry: @escaping @MainActor (ReleaseRetryPhase, Duration) async -> Void = { _, delay in
+            try? await Task.sleep(for: delay)
+        },
         makePeer: @escaping MakeHostPeer, send: @escaping SendSignalingMessage
     ) {
         self.power = power
@@ -219,6 +228,7 @@ public enum HostSessionState: Equatable, Sendable {
         self.clipboard = clipboard
         self.fileTransfers = fileTransfers
         self.transferSleep = transferSleep
+        self.sleepBeforeReleaseRetry = sleepBeforeReleaseRetry
         self.makePeer = makePeer
         self.send = send
         let logger = Logger(subsystem: "com.dkeepersun.macdesktop.host", category: "input")
@@ -967,9 +977,9 @@ public enum HostSessionState: Equatable, Sendable {
             return
         }
         // Permission can recover after the session has already closed.
-        let task = Task { [weak self] in
+        let task = Task { [weak self, sleepBeforeReleaseRetry] in
             while !Task.isCancelled {
-                do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+                await sleepBeforeReleaseRetry(.background, .milliseconds(250))
                 guard !Task.isCancelled, let self else { return }
                 if retryInputRelease(mode) {
                     inputReleaseRetry = nil
@@ -1173,9 +1183,9 @@ public enum HostSessionState: Equatable, Sendable {
         if release() { return true }
         logger.warning("输入松开失败，正在重试")
         for delay in [20, 40, 80] {
-            do { try await Task.sleep(for: .milliseconds(delay)) } catch { return false }
+            await sleepBeforeReleaseRetry(.short, .milliseconds(delay))
             // After input closes, teardown releases modifiers before mouse buttons.
-            guard !whileInputOpen || inputOpen else { return false }
+            guard !Task.isCancelled, !whileInputOpen || inputOpen else { return false }
             if release() { return true }
         }
         logger.error("重试后仍无法松开输入")
