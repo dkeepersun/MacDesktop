@@ -423,15 +423,22 @@ public enum DisplayCaptureError: Error {
 
     func runSignaling(
         on connection: any SignalingConnection, registration: SignalingMessage,
-        didRegister: @escaping @MainActor () -> Void = {},
+        didWriteRegistration: @escaping @MainActor () -> Void = {},
+        didConfirmRegistration: (@MainActor () -> Void)? = nil,
         shouldReceive: @escaping @MainActor () -> Bool = { true }
     ) async throws {
         var sendError: (any Error)?
         var reader: Task<Void, Error>?
+        let confirmRegistration: (@MainActor () -> Void)? = didConfirmRegistration.map { confirmed in
+            { @MainActor in
+                guard reader?.isCancelled == false else { return }
+                confirmed()
+            }
+        }
         let task = Task {
             try await connection.run(registering: {
                 try await connection.send(registration)
-                didRegister()
+                didWriteRegistration()
             }, receiving: { message in
                 guard !Task.isCancelled, shouldReceive(), let admission = self.handle(message) else { return }
                 Task {
@@ -442,7 +449,7 @@ public enum DisplayCaptureError: Error {
                         reader?.cancel()
                     }
                 }
-            })
+            }, didConfirmRegistration: confirmRegistration)
         }
         reader = task
         let result = await withTaskCancellationHandler {
@@ -482,6 +489,13 @@ public enum DisplayCaptureError: Error {
         isShuttingDown = true
         _ = finish(.hostDisconnected, notify: true)
         power?.allowSystemSleep()
+        if let delivery = notificationDelivery {
+            let previousCleanup = cleanupTask
+            cleanupTask = Task {
+                await previousCleanup?.value
+                await delivery.value
+            }
+        }
         return cleanupTask
     }
 

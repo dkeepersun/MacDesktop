@@ -36,21 +36,35 @@ private func listenForSignaling(autoReplyPing: Bool) async throws
 }
 
 private enum SignalingSocketScenario: CaseIterable {
-    case stalled, replaced, accessDenied, goingAway, cancelled
+    case registrationConfirmed, stalled, replaced, accessDenied, goingAway, cancelled
 }
 
 @Test(.timeLimit(.minutes(1)), arguments: SignalingSocketScenario.allCases)
 @MainActor private func signalingSocketHandlesHeartbeatAndClose(scenario: SignalingSocketScenario) async throws {
     let (listener, port, connections) = try await listenForSignaling(autoReplyPing: false)
     defer { listener.cancel() }
+    let verifyRegistration = scenario == .registrationConfirmed || scenario == .accessDenied
     let serverCloses = scenario == .replaced || scenario == .accessDenied
     let socket = try #require(SignalingSocket(serverAddress: "127.0.0.1:\(port)",
-                                              heartbeatInterval: serverCloses ? .seconds(15) : .milliseconds(200),
-                                              pongTimeout: .milliseconds(200)))
-    let run = Task {
+                                              heartbeatInterval: verifyRegistration || serverCloses
+                                                  ? .seconds(15) : .milliseconds(200),
+                                              pongTimeout: verifyRegistration ? .seconds(4) : .milliseconds(200)))
+    let confirmations = AsyncStream.makeStream(of: Void.self)
+    var confirmed = false
+    let confirmRegistration: (@MainActor () -> Void)?
+    if verifyRegistration {
+        confirmRegistration = {
+            confirmed = true
+            confirmations.continuation.yield()
+        }
+    } else {
+        confirmRegistration = nil
+    }
+    let run = Task<Void, Error> {
+        defer { confirmations.continuation.finish() }
         try await socket.run(registering: {
             try await socket.send(SignalingMessage(.registerHost(name: "mini", installationID: "h")))
-        }, receiving: { _ in })
+        }, receiving: { _ in }, didConfirmRegistration: confirmRegistration)
     }
     defer { run.cancel() }
     var accepted = connections.makeAsyncIterator()
@@ -67,6 +81,18 @@ private enum SignalingSocketScenario: CaseIterable {
     let registration = try JSONDecoder().decode(SignalingMessage.self, from: #require(received))
     #expect(registration.kind == .registerHost)
     switch scenario {
+    case .registrationConfirmed:
+        let (payload, ping) = await readFrame(from: server)
+        try #require(ping?.opcode == .ping)
+        #expect(!confirmed)
+        let pong = NWProtocolWebSocket.Metadata(opcode: .pong)
+        let context = NWConnection.ContentContext(identifier: "registration-probe", metadata: [pong])
+        server.send(content: payload, contentContext: context, isComplete: true, completion: .idempotent)
+        var events = confirmations.stream.makeAsyncIterator()
+        try #require(await events.next() != nil)
+        #expect(confirmed)
+        await socket.close(with: .goingAway)
+        _ = await run.result
     case .stalled:
         let (_, ping) = await readFrame(from: server)
         try #require(ping?.opcode == .ping)
@@ -78,6 +104,7 @@ private enum SignalingSocketScenario: CaseIterable {
         server.send(content: Data(), contentContext: context, isComplete: true, completion: .idempotent)
         let expected: SignalingExit = scenario == .replaced ? .replaced : .accessDenied
         await #expect(throws: expected) { try await run.value }
+        #expect(!confirmed)
     case .goingAway, .cancelled:
         // A second ping demonstrates that the first pong kept the connection alive.
         for _ in 0..<2 {

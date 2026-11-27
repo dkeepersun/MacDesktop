@@ -58,14 +58,14 @@ import Testing
     await host.enableNotifications()
     #expect(notifications.settingsOpened == 1)
 
-    let readsBeforeSession = notifications.authorizationReads
     try await host.receive(SignalingMessage(.sessionStarted(sessionID: "s", iceServers: [], controllerName: "工作电脑")))
     await peer.onPathChange?(.direct)
     #expect(host.state == .direct)
     await host.disconnect()
     #expect(host.state == .disconnected(.peerEnded))
 
-    try await waitFor { notifications.authorizationReads >= readsBeforeSession + 2 }
+    let signaling = HostSignaling(loadAccessKey: { "" }, persistAccessKey: { _ in false })
+    await signaling.shutdown(engine: host)
     #expect(notifications.bodies.isEmpty)
 }
 
@@ -133,6 +133,8 @@ import Testing
     let unreachable = HostSignalingConnection()
     let recovered = HostSignalingConnection()
     let backoff = SuspendedAdapterCalls()
+    let registration = SuspendedAdapterCalls()
+    initial.beforeConfirmingRegistration = registration.start
     let failure = URLError(.cannotConnectToHost)
     unreachable.beforeReturningFromSend = { _ in throw failure }
     var sockets = [initial, unreachable, recovered].makeIterator()
@@ -146,11 +148,15 @@ import Testing
     defer {
         initial.incoming.continuation.finish()
         recovered.incoming.continuation.finish()
+        registration.finishPending()
         backoff.finishPending()
     }
 
     signaling.connect(engine: host, name: "主机", installationID: "h") { sockets.next() }
+    var writes = registration.started.stream.makeAsyncIterator()
+    let sent = try #require(await writes.next())
     #expect(host.menuStatus(server: signaling.connectionState).server.detail == "正在连接")
+    registration.finish(sent)
     try await waitFor { signaling.connectionState == .connected }
     #expect(host.menuStatus(server: signaling.connectionState).server.detail == "已连接")
     #expect(host.menuStatus(server: signaling.connectionState).server.action == nil)
@@ -172,17 +178,35 @@ import Testing
     await signaling.shutdown(engine: host)
 }
 
+@Test @MainActor func quittingHostWaitsForTheDisconnectNotification() async throws {
+    let notifications = RecordingHostNotifications()
+    let peer = OfferPeer()
+    let host = HostSessionEngine(
+        capture: Capture(), notifications: notifications, access: grantedHostPermissions(),
+        makePeer: { _, _ in peer }, send: { _ in }
+    )
+    notifications.beforePost = { body in
+        if body == "工作电脑 已断开" { try? await Task.sleep(for: .milliseconds(250)) }
+    }
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "s", iceServers: [], controllerName: "工作电脑")))
+    await peer.onPathChange?(.direct)
+    try await waitFor { notifications.bodies.count == 1 }
+
+    let signaling = HostSignaling(loadAccessKey: { "" }, persistAccessKey: { _ in false })
+    await signaling.shutdown(engine: host)
+
+    #expect(host.state == .disconnected(.hostDisconnected))
+    #expect(notifications.bodies == ["控制端 工作电脑 正在查看并控制这台 Mac", "工作电脑 已断开"])
+}
+
 @MainActor private final class RecordingHostNotifications: HostNotificationAccess {
     var authorization = HostNotificationAuthorization.authorized
     var bodies: [String] = []
-    var authorizationReads = 0
     var requests = 0
     var settingsOpened = 0
+    var beforePost: (String) async -> Void = { _ in }
 
-    func authorizationStatus() async -> HostNotificationAuthorization {
-        authorizationReads += 1
-        return authorization
-    }
+    func authorizationStatus() async -> HostNotificationAuthorization { authorization }
 
     func requestAuthorization() async {
         requests += 1
@@ -190,7 +214,10 @@ import Testing
     }
 
     func openSettings() { settingsOpened += 1 }
-    func post(body: String) async { bodies.append(body) }
+    func post(body: String) async {
+        await beforePost(body)
+        bodies.append(body)
+    }
 }
 
 @Test @MainActor func hostPreventsSystemIdleSleepUntilItQuits() async {
@@ -2823,6 +2850,7 @@ private enum ProbeFailure: Error {
     private(set) var delivered: [SignalingMessage] = []
     private(set) var sent: [SignalingMessage] = []
     var beforeReturningFromSend: @MainActor (SignalingMessage) async throws -> Void = { _ in }
+    var beforeConfirmingRegistration: @MainActor () async throws -> Void = {}
     var beforeReceiving: @MainActor (SignalingMessage) -> Void = { _ in }
     var afterReceiving: @MainActor () throws -> Void = {}
 
@@ -2837,9 +2865,14 @@ private enum ProbeFailure: Error {
 
     func run(
         registering register: @MainActor () async throws -> Void,
-        receiving receive: @MainActor (SignalingMessage) async throws -> Void
+        receiving receive: @MainActor (SignalingMessage) async throws -> Void,
+        didConfirmRegistration: (@MainActor () -> Void)?
     ) async throws {
         try await register()
+        if let didConfirmRegistration {
+            try await beforeConfirmingRegistration()
+            didConfirmRegistration()
+        }
         for await message in incoming.stream {
             beforeReceiving(message)
             try await receive(message)
@@ -3111,9 +3144,13 @@ private enum ProbeFailure: Error {
     func send(_ message: SignalingMessage) async throws { sent.append(message) }
     func close(with code: NWProtocolWebSocket.CloseCode.Defined) async {}
     func run(registering register: @MainActor () async throws -> Void,
-             receiving receive: @MainActor (SignalingMessage) async throws -> Void) async throws {
+             receiving receive: @MainActor (SignalingMessage) async throws -> Void,
+             didConfirmRegistration: (@MainActor () -> Void)?) async throws {
         attempts += 1
-        if attempts != 2 { try await register() }
+        if attempts != 2 {
+            try await register()
+            didConfirmRegistration?()
+        }
         if attempts == 4 {
             try await receive(SignalingMessage(.sessionStarted(sessionID: "after-reconnect", iceServers: [])))
         }
@@ -3199,8 +3236,10 @@ private enum StalledShutdownStep: CaseIterable {
     }
 
     func run(registering register: @MainActor () async throws -> Void,
-             receiving receive: @MainActor (SignalingMessage) async throws -> Void) async throws {
+             receiving receive: @MainActor (SignalingMessage) async throws -> Void,
+             didConfirmRegistration: (@MainActor () -> Void)?) async throws {
         try await register()
+        didConfirmRegistration?()
         try await receive(SignalingMessage(.sessionStarted(sessionID: "s", iceServers: [])))
         for await _ in closed.stream {}
     }

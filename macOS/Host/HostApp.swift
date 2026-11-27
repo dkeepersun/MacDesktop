@@ -21,6 +21,8 @@ struct HostApp: App {
                         }
                     }
                     Divider()
+                    HostPermissionRows(engine: startup.engine)
+                    Divider()
                     Button("断开会话") { Task { await startup.engine.disconnect() } }
                         .disabled(!startup.engine.state.active)
                     Button("设置…") { startup.showSettings() }
@@ -28,9 +30,7 @@ struct HostApp: App {
                 }
             )
         } label: {
-            let icon = startup.engine.menuIcon
-            icon.image
-                .accessibilityLabel(icon.accessibilityLabel)
+            startup.engine.menuIcon.label
         }
         .menuBarExtraStyle(.window)
     }
@@ -74,13 +74,17 @@ struct HostApp: App {
 }
 
 private extension HostMenuIcon {
-    var image: Image {
-        let (symbol, color): (String, NSColor?) = switch self {
-        case .idle: ("display", nil)
-        case .connecting: ("hourglass", .systemYellow)
-        case .active: ("play.display", .systemRed)
-        case .error: ("exclamationmark.triangle.fill", .systemOrange)
+    var label: some View {
+        let (symbol, color, description): (String, NSColor?, String) = switch self {
+        case .idle: ("display", nil, "主机，空闲")
+        case .connecting: ("hourglass", .systemYellow, "主机，正在连接会话")
+        case .active: ("play.display", .systemRed, "主机，会话进行中")
+        case .error: ("exclamationmark.triangle.fill", .systemOrange, "主机，会话出错")
         }
+        return menuBarImage(symbol: symbol, color: color).accessibilityLabel(description)
+    }
+
+    private func menuBarImage(symbol: String, color: NSColor?) -> Image {
         guard let image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil) else {
             return Image(systemName: "display")
         }
@@ -89,15 +93,6 @@ private extension HostMenuIcon {
             return Image(nsImage: colored).renderingMode(.original)
         }
         return Image(nsImage: image).renderingMode(.template)
-    }
-
-    var accessibilityLabel: String {
-        switch self {
-        case .idle: "主机，空闲"
-        case .connecting: "主机，正在连接会话"
-        case .active: "主机，会话进行中"
-        case .error: "主机，会话出错"
-        }
     }
 }
 

@@ -120,18 +120,21 @@ public enum HostServerConnectionState: Equatable {
                 return
             }
             connection = socket
-            var registeredAt: ContinuousClock.Instant?
-            let failureReason: String
+            var registrationWrittenAt: ContinuousClock.Instant?
+            var registrationConfirmed = false
+            var failureReason = "连接已中断"
             do {
-                try await engine.runSignaling(on: socket, registration: registration, didRegister: {
-                    registeredAt = clock.now
-                    if !Task.isCancelled, self.shutdownTask == nil { self.connectionState = .connected }
+                try await engine.runSignaling(on: socket, registration: registration, didWriteRegistration: {
+                    registrationWrittenAt = clock.now
+                }, didConfirmRegistration: {
+                    guard self.shutdownTask == nil else { return }
+                    registrationConfirmed = true
+                    self.connectionState = .connected
                 }, shouldReceive: {
                     guard self.shutdownTask == nil else { return false }
                     delay = 1
                     return true
                 })
-                failureReason = "连接已中断"
             } catch let exit as SignalingExit {
                 connection = nil
                 guard !Task.isCancelled, shutdownTask == nil else { return }
@@ -140,18 +143,16 @@ public enum HostServerConnectionState: Equatable {
                 case .replaced: .unavailable(reason: "同一主机已从另一处连接")
                 }
                 return
-            } catch is CancellationError {
-                failureReason = "连接已中断"
             } catch {
-                failureReason = error.localizedDescription
+                if !(error is CancellationError) { failureReason = error.localizedDescription }
             }
             connection = nil
             guard !Task.isCancelled, shutdownTask == nil else { return }
-            connectionState = registeredAt == nil
-                ? .unavailable(reason: failureReason)
-                : .reconnecting(reason: failureReason)
+            connectionState = registrationConfirmed
+                ? .reconnecting(reason: failureReason)
+                : .unavailable(reason: failureReason)
             // A registration write alone can precede an immediate server disconnect.
-            if let registeredAt, registeredAt.duration(to: clock.now) >= .seconds(30) { delay = 1 }
+            if let registrationWrittenAt, registrationWrittenAt.duration(to: clock.now) >= .seconds(30) { delay = 1 }
             do { try await sleep(.seconds(delay)) } catch { return }
             delay = min(delay * 2, 30)
         }

@@ -6,8 +6,18 @@ public protocol SignalingConnection: AnyObject {
     @MainActor func close(with code: NWProtocolWebSocket.CloseCode.Defined) async
     @MainActor func run(
         registering register: @MainActor () async throws -> Void,
-        receiving receive: @MainActor (SignalingMessage) async throws -> Void
+        receiving receive: @MainActor (SignalingMessage) async throws -> Void,
+        didConfirmRegistration: (@MainActor () -> Void)?
     ) async throws
+}
+
+public extension SignalingConnection {
+    @MainActor func run(
+        registering register: @MainActor () async throws -> Void,
+        receiving receive: @MainActor (SignalingMessage) async throws -> Void
+    ) async throws {
+        try await run(registering: register, receiving: receive, didConfirmRegistration: nil)
+    }
 }
 
 public enum SignalingExit: Error, Equatable { case replaced, accessDenied }
@@ -73,16 +83,25 @@ public final class SignalingSocket: SignalingConnection, Sendable {
 
     @MainActor public func run(
         registering register: @MainActor () async throws -> Void,
-        receiving receive: @MainActor (SignalingMessage) async throws -> Void
+        receiving receive: @MainActor (SignalingMessage) async throws -> Void,
+        didConfirmRegistration: (@MainActor () -> Void)?
     ) async throws {
         socket.start(queue: queue)
         try await withTaskCancellationHandler {
-            let heartbeat = Task { try await monitorHeartbeat() }
+            let registrationDeadline = Task {
+                try await Task.sleep(for: heartbeatInterval + pongTimeout)
+                socket.cancel()
+            }
             defer {
-                heartbeat.cancel()
+                registrationDeadline.cancel()
                 socket.cancel()
             }
             try await register()
+            registrationDeadline.cancel()
+            let heartbeat = Task {
+                try await monitorHeartbeat(confirmingRegistration: didConfirmRegistration)
+            }
+            defer { heartbeat.cancel() }
             while true {
                 if let data = try await receiveFrame() {
                     try await receive(JSONDecoder().decode(SignalingMessage.self, from: data))
@@ -129,9 +148,11 @@ public final class SignalingSocket: SignalingConnection, Sendable {
         }
     }
 
-    private func monitorHeartbeat() async throws {
+    @MainActor private func monitorHeartbeat(confirmingRegistration didConfirmRegistration: (@MainActor () -> Void)?) async throws {
+        var confirm = didConfirmRegistration
         while !Task.isCancelled {
-            try await Task.sleep(for: heartbeatInterval)
+            // The Go service reads the probe after processing the preceding registration frame.
+            if confirm == nil { try await Task.sleep(for: heartbeatInterval) }
             let pong = AsyncStream.makeStream(of: Bool.self, bufferingPolicy: .bufferingNewest(1))
             let ping = NWProtocolWebSocket.Metadata(opcode: .ping)
             ping.setPongHandler(queue) { error in
@@ -146,7 +167,11 @@ public final class SignalingSocket: SignalingConnection, Sendable {
             do {
                 try await send(Data(), metadata: ping)
                 var replies = pong.stream.makeAsyncIterator()
-                if await replies.next() == true { continue }
+                if await replies.next() == true {
+                    if !Task.isCancelled { confirm?() }
+                    confirm = nil
+                    continue
+                }
             } catch {
                 // The connection may already have failed while writing the ping.
             }
