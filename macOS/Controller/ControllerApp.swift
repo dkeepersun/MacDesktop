@@ -9,6 +9,7 @@ struct ControllerApp: App {
     @State private var controller: ControllerSessionEngine
     @State private var accessKey = ControllerAccessKey.load()
     @State private var showsStatistics = false
+    private static let resumeHostArgument = "--resume-host"
     private let serverAddress = ServerAddress.resolve()
     private let video: WebRTCVideo
 
@@ -19,10 +20,15 @@ struct ControllerApp: App {
         let defaults = UserDefaults.standard
         let preferenceKey = "keyboardCapturePreferred"
         defaults.register(defaults: [preferenceKey: true])
+        let arguments = ProcessInfo.processInfo.arguments
+        let resumeHostID = arguments.firstIndex(of: Self.resumeHostArgument).flatMap {
+            arguments.dropFirst($0 + 1).first
+        }
         let controller = ControllerSessionEngine(
             name: identity.name, installationID: identity.id, makePeer: WebRTCSessionFactory(video: video).makePeer,
             keyboardCapturePreferred: defaults.bool(forKey: preferenceKey),
-            saveKeyboardCapturePreference: { defaults.set($0, forKey: preferenceKey) }
+            saveKeyboardCapturePreference: { defaults.set($0, forKey: preferenceKey) },
+            resumeHostID: resumeHostID
         )
         video.onPictureReadyChanged = { [weak controller] ready in controller?.setSessionPictureReady(ready) }
         _controller = State(initialValue: controller)
@@ -64,6 +70,9 @@ struct ControllerApp: App {
             .frame(minWidth: 360, minHeight: 300)
             .onAppear {
                 controller.connect(to: serverAddress, accessKey: accessKey)
+            }
+            .onChange(of: controller.restoredSessionRequested) { _, requested in
+                if requested { openWindow(id: "session") }
             }
         }
 
@@ -120,27 +129,24 @@ struct ControllerApp: App {
     }
 
     private func permissionRows(inSessionToolbar: Bool) -> some View {
-        let captureStatus: PermissionStatus = switch controller.keyboardCaptureStatus {
-        case .sessionOnly where controller.state.active: .disabled
-        case .enabled where inSessionToolbar && !controller.keyboardCaptureActive: .disabled
-        default: controller.keyboardCaptureStatus
-        }
-        return VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 6) {
             PermissionRow("辅助功能", status: controller.accessibilityStatus) {
-                if let action = controller.accessibilityAction {
-                    Button(action.label) {
-                        if action == .authorize {
-                            controller.requestAccessibility()
-                        } else {
-                            Task { await controller.resetAccessibility() }
+                HStack(spacing: 6) {
+                    ForEach(controller.accessibilityActions, id: \.self) { action in
+                        Button(action.label) {
+                            if action == .authorize {
+                                controller.requestAccessibility()
+                            } else {
+                                Task { await controller.resetAccessibility() }
+                            }
                         }
+                        .buttonStyle(.borderedProminent)
+                        .accessibilityLabel("\(action.label)辅助功能")
                     }
-                    .buttonStyle(.borderedProminent)
-                    .accessibilityLabel("\(action.label)辅助功能")
-                    .disabled(controller.accessibilityResetInProgress)
                 }
+                .disabled(controller.accessibilityResetInProgress)
             }
-            PermissionRow("键盘截获", status: captureStatus) {
+            PermissionRow("键盘截获", status: controller.keyboardCaptureStatus) {
                 if inSessionToolbar && controller.keyboardCaptureAvailable {
                     HStack(spacing: 6) {
                         Text("⌃⌥⌘⎋")
@@ -157,8 +163,11 @@ struct ControllerApp: App {
                         .accessibilityHint("也可使用 Control + Option + Command + Esc 切换键盘捕获")
                     }
                 } else if controller.keyboardCaptureNeedsRestart {
-                    Button("重新启动控制端", action: AppRelaunch.restart)
-                        .disabled(controller.accessibilityResetInProgress)
+                    Button(PermissionAction.restart.label + "控制端") {
+                        let arguments = controller.sessionHostID.map { [Self.resumeHostArgument, $0] } ?? []
+                        AppRelaunch.restart(arguments: arguments)
+                    }
+                    .disabled(controller.accessibilityResetInProgress)
                 }
             }
             if let message = controller.accessibilityResetResult?.message {

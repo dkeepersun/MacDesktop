@@ -20,10 +20,12 @@ package enum AccessibilityRecovery: Equatable {
         return nil
     }
 
-    package func action(granted: Bool, captureFailed: Bool = false) -> PermissionAction? {
-        if self == .resetting { return .resetAccessibility }
-        if granted { return captureFailed ? .resetAccessibility : nil }
-        return self == .initial ? .authorize : .resetAccessibility
+    package func actions(granted: Bool, captureFailed: Bool = false) -> [PermissionAction] {
+        var actions: [PermissionAction] = granted ? [] : [.authorize]
+        if self == .resetting || (granted ? captureFailed : self != .initial) {
+            actions.append(.resetAccessibility)
+        }
+        return actions
     }
 }
 

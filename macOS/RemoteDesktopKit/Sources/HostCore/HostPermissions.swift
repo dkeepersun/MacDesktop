@@ -23,14 +23,6 @@ public struct HostPermissions: Equatable {
         }
     }
 
-    public var screenRecordingAction: PermissionAction? {
-        switch screenRecording {
-        case .missing: .authorize
-        case .needsRestart: .restart
-        case .checking, .available: nil
-        }
-    }
-
     public var accessibilityStatus: PermissionStatus { accessibility ? .enabled : .disabled }
 
     public var summaryStatus: PermissionStatus {

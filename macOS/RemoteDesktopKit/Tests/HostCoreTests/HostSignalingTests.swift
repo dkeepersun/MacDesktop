@@ -1840,7 +1840,7 @@ private final class VideoSink: SharedDisplayVideoSink {
     access.screenRecordingGranted = true
     try await waitForPermissions(HostPermissions(screenRecording: .needsRestart, accessibility: true), on: host)
     #expect(host.permissions.screenRecordingStatus == .needsRestart)
-    #expect(host.permissions.screenRecordingAction == .restart)
+    #expect(host.screenRecordingActions == [.restart])
     #expect(host.permissions.summaryStatus == .disabled)
     #expect(host.permissions.requiresGuidance)
 }
@@ -1852,22 +1852,24 @@ private final class VideoSink: SharedDisplayVideoSink {
     access.resetResult = result
     let host = HostSessionEngine(capture: Capture(), access: access, makePeer: { _, _ in OfferPeer() }, send: { _ in })
     #expect(host.permissions.accessibilityStatus == .disabled)
-    #expect(host.accessibilityAction == .authorize)
+    #expect(host.accessibilityActions == [.authorize])
     #expect(host.permissions.summaryStatus == .disabled)
 
     host.requestPermission(.accessibility)
-    #expect(host.accessibilityAction == .resetAccessibility)
+    #expect(host.accessibilityActions == [.authorize, .resetAccessibility])
+    host.requestPermission(.accessibility)
+    #expect(access.requested == [.accessibility, .accessibility])
     await host.resetAccessibility()
     #expect(access.resets == 1)
     #expect(host.accessibilityResetResult == result)
-    #expect(access.destinations == Array(repeating: PrivacySettings.accessibility.url.absoluteString, count: 2))
-    #expect(access.requested == (result == .reset ? [.accessibility, .accessibility] : [.accessibility]))
+    #expect(access.destinations == Array(repeating: PrivacySettings.accessibility.url.absoluteString, count: 3))
+    #expect(access.requested == Array(repeating: .accessibility, count: resetSucceeded ? 3 : 2))
 
     access.accessibilityGranted = true
     try await waitForPermissions(HostPermissions(screenRecording: .available, accessibility: true), on: host)
     #expect(host.permissions.accessibilityStatus == .enabled)
     #expect(host.permissions.summaryStatus == .enabled)
-    #expect(host.accessibilityAction == nil)
+    #expect(host.accessibilityActions.isEmpty)
 }
 
 @Test @MainActor func hostRequestsMissingPermissionsAndRefreshesAfterRequest() {

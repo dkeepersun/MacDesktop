@@ -64,30 +64,32 @@ private struct HostPermissionRows: View {
         let permissions = engine.permissions
         VStack(alignment: .leading, spacing: 12) {
             PermissionRow("屏幕录制", status: permissions.screenRecordingStatus) {
-                HStack {
-                    if permissions.screenRecordingAction == .authorize {
-                        Button("授权") { engine.requestPermission(.screenRecording) }
-                            .accessibilityLabel("授权屏幕录制")
-                    }
-                    if permissions.screenRecordingAction == .restart ||
-                        (permissions.screenRecording == .missing && engine.requestedScreenRecording) {
-                        Button("重启主机", action: AppRelaunch.restart)
-                            .help("若已在系统设置中授权，重启主机后生效")
+                HStack(spacing: 6) {
+                    ForEach(engine.screenRecordingActions, id: \.self) { action in
+                        if action == .authorize {
+                            Button(action.label) { engine.requestPermission(.screenRecording) }
+                                .accessibilityLabel("授权屏幕录制")
+                        } else {
+                            Button("重启主机") { AppRelaunch.restart() }
+                                .help("若已在系统设置中授权，重启主机后生效")
+                        }
                     }
                 }
             }
             PermissionRow("辅助功能", status: permissions.accessibilityStatus) {
-                if let action = engine.accessibilityAction {
-                    Button(action.label) {
-                        if action == .authorize {
-                            engine.requestPermission(.accessibility)
-                        } else {
-                            Task { await engine.resetAccessibility() }
+                HStack(spacing: 6) {
+                    ForEach(engine.accessibilityActions, id: \.self) { action in
+                        Button(action.label) {
+                            if action == .authorize {
+                                engine.requestPermission(.accessibility)
+                            } else {
+                                Task { await engine.resetAccessibility() }
+                            }
                         }
+                        .accessibilityLabel("\(action.label)辅助功能")
                     }
-                    .accessibilityLabel("\(action.label)辅助功能")
-                    .disabled(engine.accessibilityResetInProgress)
                 }
+                .disabled(engine.accessibilityResetInProgress)
             }
             if let message = engine.accessibilityResetResult?.message {
                 Text(message)

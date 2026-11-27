@@ -30,8 +30,8 @@ public enum ControllerMouseEvent {
     public var accessibilityStatus: PermissionStatus { accessibilityGranted ? .enabled : .disabled }
     public var accessibilityResetInProgress: Bool { accessibilityRecovery == .resetting }
     public var accessibilityResetResult: AccessibilityResetResult? { accessibilityRecovery.result }
-    public var accessibilityAction: PermissionAction? {
-        accessibilityRecovery.action(granted: accessibilityGranted, captureFailed: keyboardCaptureStatus == .captureFailed)
+    public var accessibilityActions: [PermissionAction] {
+        accessibilityRecovery.actions(granted: accessibilityGranted, captureFailed: keyboardTapState == .failed)
     }
 
     public func requestAccessibility() {
@@ -43,7 +43,7 @@ public enum ControllerMouseEvent {
     }
 
     public func resetAccessibility() async {
-        guard accessibilityAction == .resetAccessibility, !accessibilityResetInProgress else { return }
+        guard !accessibilityResetInProgress, accessibilityActions.contains(.resetAccessibility) else { return }
         accessibilityRecovery = .resetting
         stopKeyboardTap(releaseIfCapturing: true)
         let result = await access.resetAccessibility()
@@ -88,6 +88,9 @@ public enum ControllerMouseEvent {
     private var connectionTask: Task<Void, Never>?
     private var socket: (any SignalingConnection)?
     private var selectedHostID: String?
+    private var resumeHostID: String?
+    public var sessionHostID: String? { state.active ? selectedHostID : nil }
+    public private(set) var restoredSessionRequested = false
     private var session: SignalingSession?
     @ObservationIgnored private var previousVideoStatistics: PeerStatistics.InboundVideo?
     @ObservationIgnored private var statisticsSamplingGeneration: UInt64 = 0
@@ -111,12 +114,20 @@ public enum ControllerMouseEvent {
     private var captureSuspended = false
     private enum CapturedKey { case forwarded, suppressUntilKeyUp }
     private var capturedKeys: [PhysicalKey: CapturedKey] = [:]
-    public private(set) var keyboardCaptureStatus = PermissionStatus.sessionOnly
+    private enum KeyboardTapState { case stopped, running, failed }
+    private var keyboardTapState = KeyboardTapState.stopped
+    public var keyboardCaptureStatus: PermissionStatus {
+        switch keyboardTapState {
+        case .stopped: session == nil ? .sessionOnly : .disabled
+        case .running: keyboardCaptureActive ? .enabled : .disabled
+        case .failed: .captureFailed
+        }
+    }
     public var keyboardCaptureNeedsRestart: Bool {
-        keyboardCaptureStatus == .captureFailed && accessibilityGranted &&
+        keyboardTapState == .failed && accessibilityGranted &&
             (unverifiedAccessibilityGrant || accessibilityResetResult == .reset)
     }
-    public var keyboardCaptureAvailable: Bool { keyboardCaptureStatus == .enabled }
+    public var keyboardCaptureAvailable: Bool { keyboardTapState == .running }
     public var keyboardCaptureActive: Bool { keyboardCaptureAvailable && keyboardCapturePreferred && !captureSuspended }
 
     public func setSessionWindowFocused(_ focused: Bool) {
@@ -170,7 +181,7 @@ public enum ControllerMouseEvent {
                 }
             }
         )
-        keyboardCaptureStatus = started ? .enabled : .captureFailed
+        keyboardTapState = started ? .running : .failed
         logKeyboardTap(started ? "started" : "creationFailed")
         if started {
             accessibilityRecovery = .initial
@@ -181,7 +192,7 @@ public enum ControllerMouseEvent {
     private func stopKeyboardTap(releaseIfCapturing: Bool = false) {
         let shouldRelease = releaseIfCapturing && keyboardCaptureActive
         if keyboardCaptureAvailable {
-            keyboardCaptureStatus = .sessionOnly
+            keyboardTapState = .stopped
             logKeyboardTap("stopped")
         }
         capturedKeys.removeAll()
@@ -362,7 +373,7 @@ public enum ControllerMouseEvent {
         inputEchoes = InputEchoTracker()
         captureSuspended = false
         stopKeyboardTap()
-        keyboardCaptureStatus = .sessionOnly
+        keyboardTapState = .stopped
         clearInputQueue()
     }
 
@@ -386,7 +397,8 @@ public enum ControllerMouseEvent {
         keyboard: any KeyboardEventTap = QuartzKeyboardEventTap(),
         keyboardCapturePreferred: Bool = true,
         saveKeyboardCapturePreference: @escaping (Bool) -> Void = { _ in },
-        now: @escaping () -> ContinuousClock.Instant = { .now }
+        now: @escaping () -> ContinuousClock.Instant = { .now },
+        resumeHostID: String? = nil
     ) {
         self.access = access
         accessibilityGranted = access.accessibilityGranted
@@ -398,6 +410,7 @@ public enum ControllerMouseEvent {
         self.keyboardCapturePreferred = keyboardCapturePreferred
         self.saveKeyboardCapturePreference = saveKeyboardCapturePreference
         self.now = now
+        self.resumeHostID = resumeHostID
         permissionMonitor = Task { [weak self] in
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .seconds(2)) }
@@ -476,6 +489,12 @@ public enum ControllerMouseEvent {
         switch message.payload {
         case let .deviceList(devices):
             hosts = devices.filter { $0.role == .host }
+            if let resumeHostID {
+                self.resumeHostID = nil
+                if !state.active, let host = hosts.first(where: { $0.installationID == resumeHostID && $0.online }) {
+                    restoredSessionRequested = (try? await requestSession(with: host)) == true
+                }
+            }
         case let .sessionStarted(id, iceServers, _) where selectedHostID != nil && session == nil:
             guard state.active else {
                 clearSession()

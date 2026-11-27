@@ -24,7 +24,7 @@ public enum PermissionStatus: Equatable {
     }
 }
 
-public enum PermissionAction: Equatable {
+public enum PermissionAction: Hashable {
     case authorize, resetAccessibility, restart
 
     public var label: String {

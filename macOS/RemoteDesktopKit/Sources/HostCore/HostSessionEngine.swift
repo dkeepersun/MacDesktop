@@ -46,11 +46,18 @@ public enum DisplayCaptureError: Error {
     public private(set) var controllerName: String?
     public private(set) var permissions: HostPermissions
     public private(set) var requestedScreenRecording = false
+    public var screenRecordingActions: [PermissionAction] {
+        switch permissions.screenRecording {
+        case .missing: requestedScreenRecording ? [.authorize, .restart] : [.authorize]
+        case .needsRestart: [.restart]
+        case .checking, .available: []
+        }
+    }
     private var accessibilityRecovery = AccessibilityRecovery.initial
     public var accessibilityResetInProgress: Bool { accessibilityRecovery == .resetting }
     public var accessibilityResetResult: AccessibilityResetResult? { accessibilityRecovery.result }
-    public var accessibilityAction: PermissionAction? {
-        accessibilityRecovery.action(granted: permissions.accessibility)
+    public var accessibilityActions: [PermissionAction] {
+        accessibilityRecovery.actions(granted: permissions.accessibility)
     }
     private let access: any HostPermissionAccess
     private let logger: Logger
@@ -151,7 +158,7 @@ public enum DisplayCaptureError: Error {
     }
 
     public func resetAccessibility() async {
-        guard accessibilityAction == .resetAccessibility, !accessibilityResetInProgress else { return }
+        guard !accessibilityResetInProgress, accessibilityActions.contains(.resetAccessibility) else { return }
         accessibilityRecovery = .resetting
         let result = await access.resetAccessibility()
         accessibilityRecovery = .finished(result)
