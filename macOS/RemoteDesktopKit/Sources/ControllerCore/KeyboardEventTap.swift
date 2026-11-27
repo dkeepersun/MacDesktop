@@ -8,6 +8,7 @@ public struct ControllerKeyEvent: Sendable {
     public let isDown: Bool
     public let isRepeat: Bool
     public let hasCaptureShortcutModifiers: Bool
+    var beginsAdditionalPress = false
 
     public init(key: PhysicalKey?, isDown: Bool, isRepeat: Bool, hasCaptureShortcutModifiers: Bool = false) {
         self.key = key
@@ -167,8 +168,10 @@ public struct ControllerKeyEvent: Sendable {
     private func handleMediaKey(
         _ media: MediaTransition, receiving: @MainActor (ControllerKeyEvent) -> Bool
     ) -> Bool {
-        func receive(_ key: PhysicalKey?) -> Bool {
-            receiving(ControllerKeyEvent(key: key, isDown: media.isDown, isRepeat: media.isRepeat))
+        func receive(_ key: PhysicalKey?, beginsAdditionalPress: Bool = false) -> Bool {
+            var input = ControllerKeyEvent(key: key, isDown: media.isDown, isRepeat: media.isRepeat)
+            input.beginsAdditionalPress = beginsAdditionalPress
+            return receiving(input)
         }
 
         let action = media.action
@@ -178,9 +181,10 @@ public struct ControllerKeyEvent: Sendable {
             if let exact { return exact.captured }
             let source = mediaSender(sender)
             let key = media.key(for: source)
+            let beginsAdditionalPress = heldMediaKeys.contains { $0.key == key && $0.captured }
             let press = HeldMediaPress(action: action, sender: sender, source: source, key: key)
             heldMediaKeys.append(press)
-            press.captured = receive(key)
+            press.captured = receive(key, beginsAdditionalPress: beginsAdditionalPress)
             return press.captured
         }
 

@@ -618,6 +618,33 @@ private func echo(for input: InputMessage) -> InputMessage {
                                     postedAction: 0x64, postedKey: \.virtualKey)
 }
 
+@Test(.timeLimit(.minutes(1)), arguments: [false, true])
+@MainActor func aNewMediaPressStaysLocalAfterCaptureIsTurnedOff(restoresCapture: Bool) async throws {
+    let keyboard = FakeKeyboardTap()
+    let fixture = try await ControllerFixture(keyboard: keyboard)
+    defer { fixture.connection.finish() }
+    try await fixture.startFocusedSession()
+
+    let capturedSender: UInt64 = 0x1_0000_0100
+    let localSender: UInt64 = 0x1_0000_0110
+    let quartz = QuartzKeyboardEventTap { _ in (0x046D, false) }
+    let capturedDown = try auxiliaryKeyEvent(data1: 0x0A00, sender: capturedSender)
+    #expect(quartz.handleKeyEvent(capturedDown, receiving: keyboard.emit))
+
+    fixture.controller.setKeyboardCapture(false)
+    let localDown = try auxiliaryKeyEvent(data1: 0x0A00, sender: localSender)
+    #expect(!quartz.handleKeyEvent(localDown, receiving: keyboard.emit))
+    if restoresCapture { fixture.controller.setKeyboardCapture(true) }
+
+    let capturedUp = try auxiliaryKeyEvent(data1: 0x0B00, sender: capturedSender)
+    #expect(quartz.handleKeyEvent(capturedUp, receiving: keyboard.emit))
+    for transition in [0x0A01, 0x0B00] {
+        let event = try auxiliaryKeyEvent(data1: transition, sender: localSender)
+        #expect(!quartz.handleKeyEvent(event, receiving: keyboard.emit))
+    }
+    #expect(fixture.peer.inputSent.map(\.action) == [.keyDown("AudioVolumeUp"), .releaseAll])
+}
+
 @MainActor private func expectMediaKeyGesture(
     _ events: [CGEvent], senderVendors: [UInt64: Int],
     code: PhysicalKey, postedAction: UInt16, postedKey: KeyPath<PostedKeyEvent, UInt16?> = \.auxiliaryKey

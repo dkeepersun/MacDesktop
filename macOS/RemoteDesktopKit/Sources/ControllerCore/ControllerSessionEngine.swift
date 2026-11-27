@@ -121,6 +121,7 @@ public enum ControllerMouseEvent {
             return true
         }
         if let captured = capturedKeys[key] {
+            if event.beginsAdditionalPress, !keyboardCaptureActive { return false }
             if captured == .forwarded, event.isRepeat {
                 enqueueOrderedInput(.keyDown(key, repeatKey: true))
             }
