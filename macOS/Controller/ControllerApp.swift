@@ -5,34 +5,14 @@ import SwiftUI
 
 @main
 struct ControllerApp: App {
+    @NSApplicationDelegateAdaptor(ControllerAppDelegate.self) private var appDelegate
     @Environment(\.openWindow) private var openWindow
-    @State private var controller: ControllerSessionEngine
     @State private var accessKey = ControllerAccessKey.load()
     @State private var showsStatistics = false
-    private static let resumeHostArgument = "--resume-host"
     private let serverAddress = ServerAddress.resolve()
-    private let video: WebRTCVideo
 
-    init() {
-        let video = WebRTCVideo()
-        self.video = video
-        let identity = InstallationIdentity(name: UserDefaults.standard.string(forKey: "controllerName"))
-        let defaults = UserDefaults.standard
-        let preferenceKey = "keyboardCapturePreferred"
-        defaults.register(defaults: [preferenceKey: true])
-        let arguments = ProcessInfo.processInfo.arguments
-        let resumeHostID = arguments.firstIndex(of: Self.resumeHostArgument).flatMap {
-            arguments.dropFirst($0 + 1).first
-        }
-        let controller = ControllerSessionEngine(
-            name: identity.name, installationID: identity.id, makePeer: WebRTCSessionFactory(video: video).makePeer,
-            keyboardCapturePreferred: defaults.bool(forKey: preferenceKey),
-            saveKeyboardCapturePreference: { defaults.set($0, forKey: preferenceKey) },
-            resumeHostID: resumeHostID
-        )
-        video.onPictureReadyChanged = { [weak controller] ready in controller?.setSessionPictureReady(ready) }
-        _controller = State(initialValue: controller)
-    }
+    private var controller: ControllerSessionEngine { appDelegate.controller }
+    private var video: WebRTCVideo { appDelegate.video }
 
     var body: some Scene {
         Window("控制端", id: "controller") {
@@ -71,8 +51,10 @@ struct ControllerApp: App {
             .onAppear {
                 controller.connect(to: serverAddress, accessKey: accessKey)
             }
-            .onChange(of: controller.restoredSessionRequested) { _, requested in
-                if requested { openWindow(id: "session") }
+        }
+        .onChange(of: controller.restoredSessionReady) {
+            if !appDelegate.isTerminating, controller.takeRestoredSessionWindowRequest() {
+                openWindow(id: "session")
             }
         }
 
@@ -105,14 +87,13 @@ struct ControllerApp: App {
             .onChange(of: controller.state.active) {
                 if !controller.state.active { showsStatistics = false }
             }
-            .onDisappear {
-                showsStatistics = false
-                Task { await controller.disconnect() }
-            }
+            .onDisappear { showsStatistics = false }
+            .background(SessionWindowReference { appDelegate.sessionWindow = $0 }.allowsHitTesting(false))
         }
         .defaultSize(width: 960, height: 540)
         .windowResizability(.contentMinSize)
         .defaultLaunchBehavior(.suppressed)
+        .restorationBehavior(.disabled)
 
         Settings {
             ControllerSettings(name: controller.name, accessKey: accessKey) { name, newAccessKey in
@@ -151,8 +132,7 @@ struct ControllerApp: App {
                     authorizeAccessibility("授权辅助功能")
                 } else if controller.keyboardCaptureNeedsRestart {
                     Button(PermissionAction.restart.label + "控制端") {
-                        let arguments = controller.sessionHostID.map { [Self.resumeHostArgument, $0] } ?? []
-                        AppRelaunch.restart(arguments: arguments)
+                        appDelegate.restartForKeyboardCapture()
                     }
                     .disabled(controller.accessibilityResetInProgress)
                 } else if inSessionToolbar {
@@ -225,6 +205,97 @@ struct ControllerApp: App {
                 .position(x: picture.midX, y: picture.midY)
         }
         .background(.black)
+    }
+}
+
+@MainActor
+private final class ControllerAppDelegate: NSObject, NSApplicationDelegate {
+    private static let resumeHostArgument = "--resume-host"
+    private static let resumeHostKey = "resumeHostAfterLastWindowClosed"
+    let controller: ControllerSessionEngine
+    let video: WebRTCVideo
+    weak var sessionWindow: NSWindow?
+    private var closedLastWindow = false
+    private(set) var isTerminating = false
+
+    override init() {
+        let video = WebRTCVideo()
+        self.video = video
+        let defaults = UserDefaults.standard
+        let identity = InstallationIdentity(name: defaults.string(forKey: "controllerName"))
+        let preferenceKey = "keyboardCapturePreferred"
+        defaults.register(defaults: [preferenceKey: true])
+
+        let savedHostID = defaults.string(forKey: Self.resumeHostKey)
+        defaults.removeObject(forKey: Self.resumeHostKey)
+        let arguments = ProcessInfo.processInfo.arguments
+        let requestedHostID = arguments.firstIndex(of: Self.resumeHostArgument).flatMap {
+            arguments.dropFirst($0 + 1).first
+        }
+        let controller = ControllerSessionEngine(
+            name: identity.name, installationID: identity.id, makePeer: WebRTCSessionFactory(video: video).makePeer,
+            keyboardCapturePreferred: defaults.bool(forKey: preferenceKey),
+            saveKeyboardCapturePreference: { defaults.set($0, forKey: preferenceKey) },
+            savedHostID: savedHostID, resumeHostID: requestedHostID
+        )
+        self.controller = controller
+        super.init()
+        video.onPictureReadyChanged = { [weak controller] ready in controller?.setSessionPictureReady(ready) }
+        NotificationCenter.default.addObserver(self, selector: #selector(windowWillClose),
+                                               name: NSWindow.willCloseNotification, object: nil)
+    }
+
+    func restartForKeyboardCapture() {
+        let arguments = controller.sessionHostID.map { [Self.resumeHostArgument, $0] } ?? []
+        AppRelaunch.restart(arguments: arguments)
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        closedLastWindow = true
+        return true
+    }
+
+    @objc private func windowWillClose(_ notification: Notification) {
+        guard !isTerminating, let window = notification.object as? NSWindow, window === sessionWindow,
+              NSApp.windows.contains(where: {
+                  $0 !== window && !($0 is NSPanel) && ($0.isVisible || $0.isMiniaturized)
+              }) else { return }
+        controller.sessionWindowClosed()
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard !isTerminating else { return .terminateLater }
+        isTerminating = true
+        let afterLastWindowClosed = closedLastWindow
+        Task {
+            let hostID = await controller.shutdown(afterLastWindowClosed: afterLastWindowClosed)
+            UserDefaults.standard.set(hostID, forKey: Self.resumeHostKey)
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
+    }
+}
+
+private struct SessionWindowReference: NSViewRepresentable {
+    let register: (NSWindow) -> Void
+
+    func makeNSView(context: Context) -> WindowReference { WindowReference(register: register) }
+    func updateNSView(_ view: WindowReference, context: Context) {}
+
+    final class WindowReference: NSView {
+        let register: (NSWindow) -> Void
+
+        init(register: @escaping (NSWindow) -> Void) {
+            self.register = register
+            super.init(frame: .zero)
+        }
+
+        required init?(coder: NSCoder) { nil }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if let window { register(window) }
+        }
     }
 }
 
