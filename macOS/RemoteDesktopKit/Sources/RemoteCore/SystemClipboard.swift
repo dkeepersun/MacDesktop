@@ -1,63 +1,63 @@
 import AppKit
-import os
+import ApplicationServices
 
 @MainActor public final class SystemClipboard: Clipboard {
-    private struct RemoteWrite: Equatable, Sendable {
-        var isInProgress = false
-        var changeCount: Int?
-    }
-
-    private let pasteboard: NSPasteboard
-    private let remoteWrite: OSAllocatedUnfairLock<RemoteWrite>
+    private let readChangeCount: @MainActor () -> Int
+    private let replaceItems: @MainActor ([NSPasteboardItem]) -> (count: Int, written: Bool)
     private let reader: ClipboardReader
-    private let writer: ClipboardWriter
-
-    public init(pasteboard: NSPasteboard = .general) {
-        self.pasteboard = pasteboard
-        let name = pasteboard.name
-        let remoteWrite = OSAllocatedUnfairLock(initialState: RemoteWrite())
-        self.remoteWrite = remoteWrite
-        writer = ClipboardWriter { contents, changeCount, operation in
-            Self.write(contents, to: NSPasteboard(name: name), at: changeCount, operation: operation,
-                       remoteWrite: remoteWrite)
+    private var remoteWriteCount: Int?
+    private lazy var writer = ClipboardWriter { [weak self] contents, expectedCount, operation in
+        guard let items = Self.prepareItems(contents, operation: operation) else {
+            return operation.isCancelled ? .changed : .failed
         }
-        reader = ClipboardReader(matchesChangeCount: { count in
-            NSPasteboard(name: name).changeCount == count &&
-                remoteWrite.withLock { !$0.isInProgress && $0.changeCount != count }
-        }) {
-            guard let items = NSPasteboard(name: name).pasteboardItems else { return .unavailable }
-            guard items.count <= ClipboardPayload.maximumItems else { return .tooManyItems }
-            let declared = items.map { (item: $0, types: $0.types) }
-            guard declared.allSatisfy({ $0.types.count <= ClipboardPayload.maximumFormatsPerItem }) else {
-                return .tooManyItems
-            }
-            guard !declared.contains(where: { $0.types.contains(.fileURL) }) else { return .items([]) }
-            return .items(declared.map { item, types in
-                types.compactMap { type in
-                    guard let format = ClipboardFormat.allCases.first(where: { $0.pasteboardType == type }) else { return nil }
-                    return (format, {
-                        format == .plainText ? item.string(forType: type).map { Data($0.utf8) } : item.data(forType: type)
-                    })
-                }
-            })
+        return DispatchQueue.main.sync {
+            guard let self, self.changeCount == expectedCount, operation.beginWrite() else { return .changed }
+            let (count, written) = self.replaceItems(items)
+            self.remoteWriteCount = count
+            return written ? .written(changeCount: count) : .failed
         }
     }
 
-    public var changeCount: Int { pasteboard.changeCount }
+    public convenience init(pasteboard: NSPasteboard = .general) {
+        // Pasteboard Manager uses legacy names for these system pasteboards.
+        let name = switch pasteboard.name {
+        case .general: "com.apple.pasteboard.clipboard"
+        case .find: "com.apple.pasteboard.find"
+        default: pasteboard.name.rawValue
+        }
+        self.init(changeCount: { pasteboard.changeCount }, loadItems: {
+            Self.loadItems(named: name)
+        }, replaceItems: { items in
+            let count = pasteboard.clearContents()
+            return (count, pasteboard.writeObjects(items))
+        })
+    }
+
+    package init(
+        changeCount: @escaping @MainActor () -> Int,
+        loadItems: @escaping @Sendable () -> ClipboardReader.LoadedItems,
+        replaceItems: @escaping @MainActor ([NSPasteboardItem]) -> (count: Int, written: Bool)
+    ) {
+        readChangeCount = changeCount
+        self.replaceItems = replaceItems
+        reader = ClipboardReader(loadItems: loadItems)
+    }
+
+    public var changeCount: Int { readChangeCount() }
 
     public var observedChange: ClipboardChange? {
-        let before = remoteWrite.withLock { $0 }
-        guard !before.isInProgress else { return nil }
         let count = changeCount
-        guard remoteWrite.withLock({ $0 == before }) else { return nil }
-        return ClipboardChange(count: count, isRemoteWrite: count == before.changeCount)
+        return ClipboardChange(count: count, isRemoteWrite: count == remoteWriteCount)
     }
 
     public func readContents(
         at changeCount: Int, maximumBytes: Int, operation: ClipboardOperation,
         completion: @escaping @MainActor (ClipboardSnapshot) -> Void
     ) {
-        reader.readContents(at: changeCount, maximumBytes: maximumBytes, operation: operation, completion: completion)
+        reader.readContents(at: changeCount, maximumBytes: maximumBytes, operation: operation, matchesChangeCount: { [weak self] count in
+            guard let self else { return false }
+            return self.changeCount == count && self.remoteWriteCount != count
+        }, completion: completion)
     }
 
     public func writeContents(
@@ -67,37 +67,60 @@ import os
         writer.writeContents(contents, at: changeCount, operation: operation, completion: completion)
     }
 
-    private nonisolated static func write(
-        _ contents: ClipboardContents, to pasteboard: NSPasteboard, at changeCount: Int, operation: ClipboardOperation,
-        remoteWrite: OSAllocatedUnfairLock<RemoteWrite>
-    ) -> ClipboardWriteResult {
-        guard !contents.isEmpty else { return .failed }
+    private nonisolated static func loadItems(named name: String) -> ClipboardReader.LoadedItems {
+        // The connection and its flavor cache belong to this background read.
+        var reference: Pasteboard?
+        guard PasteboardCreate(name as CFString, &reference) == noErr, let reference else { return .unavailable }
+        PasteboardSynchronize(reference)
+        var count = 0
+        guard PasteboardGetItemCount(reference, &count) == noErr else { return .unavailable }
+        guard count <= ClipboardPayload.maximumItems else { return .tooManyItems }
+
+        var declarations: [(item: PasteboardItemID, types: [String])] = []
+        for index in 0..<count {
+            var itemID: PasteboardItemID?
+            var flavors: CFArray?
+            guard PasteboardGetItemIdentifier(reference, index + 1, &itemID) == noErr, let itemID,
+                  PasteboardCopyItemFlavors(reference, itemID, &flavors) == noErr,
+                  let types = flavors as? [String] else { return .unavailable }
+            guard types.count <= ClipboardPayload.maximumFormatsPerItem else { return .tooManyItems }
+            declarations.append((itemID, types))
+        }
+        guard !declarations.contains(where: { $0.types.contains(NSPasteboard.PasteboardType.fileURL.rawValue) }) else {
+            return .items([])
+        }
+        return .items(declarations.map { item, types in
+            types.compactMap { type in
+                guard let format = ClipboardFormat.allCases.first(where: { $0.pasteboardType.rawValue == type }) else { return nil }
+                return (format, {
+                    var data: CFData?
+                    guard PasteboardCopyItemFlavorData(reference, item, type as CFString, &data) == noErr else { return nil }
+                    return data as Data?
+                })
+            }
+        })
+    }
+
+    private nonisolated static func prepareItems(
+        _ contents: ClipboardContents, operation: ClipboardOperation
+    ) -> sending [NSPasteboardItem]? {
+        guard !contents.isEmpty else { return nil }
         var items: [NSPasteboardItem] = []
         for representations in contents {
-            guard !operation.isCancelled else { return .changed }
+            guard !operation.isCancelled else { return nil }
             let item = NSPasteboardItem()
             for representation in representations {
                 let type = representation.format.pasteboardType
                 if representation.format == .plainText {
                     guard let text = String(data: representation.data, encoding: .utf8),
-                          item.setString(text, forType: type) else { return .failed }
+                          item.setString(text, forType: type) else { return nil }
                 } else {
-                    guard item.setData(representation.data, forType: type) else { return .failed }
+                    guard item.setData(representation.data, forType: type) else { return nil }
                 }
             }
             items.append(item)
         }
-        guard pasteboard.changeCount == changeCount else { return .changed }
-        let admitted = remoteWrite.withLock { state in
-            guard operation.beginWrite() else { return false }
-            state.isInProgress = true
-            return true
-        }
-        guard admitted else { return .changed }
-        let count = pasteboard.clearContents()
-        let written = pasteboard.writeObjects(items)
-        remoteWrite.withLock { $0 = RemoteWrite(changeCount: count) }
-        return written ? .written(changeCount: count) : .failed
+        return items
     }
 }
 
@@ -129,26 +152,25 @@ package struct ClipboardReader: Sendable {
         case unavailable
     }
 
-    private let matchesChangeCount: @Sendable (Int) -> Bool
     private let loadItems: @Sendable () -> LoadedItems
     private let queue = DispatchQueue(label: "mac-desktop.clipboard-reader", qos: .utility)
 
-    package init(matchesChangeCount: @escaping @Sendable (Int) -> Bool = { _ in true },
-                 loadItems: @escaping @Sendable () -> LoadedItems) {
-        self.matchesChangeCount = matchesChangeCount
+    package init(loadItems: @escaping @Sendable () -> LoadedItems) {
         self.loadItems = loadItems
     }
 
     @MainActor package func readContents(
         at expectedCount: Int, maximumBytes: Int, operation: ClipboardOperation,
+        matchesChangeCount: @escaping @MainActor (Int) -> Bool = { _ in true },
         completion: @escaping @MainActor (ClipboardSnapshot) -> Void
     ) {
         queue.async {
             guard !operation.isCancelled else { return }
             let snapshot: ClipboardSnapshot = autoreleasepool {
-                guard matchesChangeCount(expectedCount) else { return .readFailed }
+                guard DispatchQueue.main.sync(execute: { matchesChangeCount(expectedCount) }) else { return .readFailed }
                 let result = self.snapshot(maximumBytes: maximumBytes, operation: operation)
-                return matchesChangeCount(expectedCount) ? result : .readFailed
+                guard !operation.isCancelled else { return .readFailed }
+                return DispatchQueue.main.sync { matchesChangeCount(expectedCount) ? result : .readFailed }
             }
             guard !operation.isCancelled else { return }
             DispatchQueue.main.async { completion(snapshot) }
@@ -171,6 +193,7 @@ package struct ClipboardReader: Sendable {
                 guard !operation.isCancelled, let data = entry.read() else { return .readFailed }
                 // Stop requesting representations once the total exceeds the limit.
                 guard data.count <= remaining else { return .tooLarge }
+                if entry.format == .plainText, String(data: data, encoding: .utf8) == nil { return .readFailed }
                 remaining -= data.count
                 representations.append(ClipboardRepresentation(entry.format, data))
             }
