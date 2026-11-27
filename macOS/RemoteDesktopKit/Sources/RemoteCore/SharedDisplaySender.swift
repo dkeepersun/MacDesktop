@@ -10,7 +10,7 @@ import Foundation
 
     private let sender: RTCRtpSender
     private var resolution = Resolution.full
-    private var recovery: (startedAt: ContinuousClock.Instant, sampledAt: ContinuousClock.Instant)?
+    private var recovery: (pairID: String, startedAt: ContinuousClock.Instant, sampledAt: ContinuousClock.Instant)?
 
     package init(sender: RTCRtpSender, configuration: SharedDisplayVideoConfiguration) throws {
         self.sender = sender
@@ -34,7 +34,7 @@ import Foundation
             resolution = .full
             recovery = nil
         } else {
-            adaptResolution(to: pair?.availableOutgoingBitrate, now: now)
+            adaptResolution(to: pair, now: now)
         }
 
         let parameters = sender.parameters
@@ -47,8 +47,8 @@ import Foundation
         sender.parameters = parameters
     }
 
-    private mutating func adaptResolution(to bitrate: Double?, now: ContinuousClock.Instant) {
-        guard let bitrate else {
+    private mutating func adaptResolution(to pair: PeerStatistics.CandidatePair?, now: ContinuousClock.Instant) {
+        guard let bitrate = pair?.availableOutgoingBitrate else {
             recovery = nil
             return
         }
@@ -69,12 +69,12 @@ import Foundation
         case .twoThirds: (recoveryThreshold, higherResolution) = (10_000_000, .full)
         case .half: (recoveryThreshold, higherResolution) = (6_000_000, .twoThirds)
         }
-        guard bitrate >= recoveryThreshold else {
+        guard let pairID = pair?.id, bitrate >= recoveryThreshold else {
             recovery = nil
             return
         }
-        guard let recovery, now - recovery.sampledAt <= .seconds(2) else {
-            recovery = (now, now)
+        guard let recovery, recovery.pairID == pairID, now - recovery.sampledAt <= .seconds(2) else {
+            recovery = (pairID, now, now)
             return
         }
         if now - recovery.startedAt >= .seconds(5) {

@@ -24,6 +24,72 @@ pf_enable_token() {
     printf '%s\n' "${BASH_REMATCH[1]}"
 }
 
+pf_read() {
+    local output
+    # Some pfctl show commands print ioctl errors while exiting successfully.
+    if output=$(LC_ALL=C /sbin/pfctl -q "$@" 2>&1) &&
+        [[ "$output" != pfctl:* && "$output" != *$'\n'pfctl:* ]]; then
+        printf '%s' "$output"
+    else
+        printf '%s\n' "$output" >&2
+        return 1
+    fi
+}
+
+release_pf_reference() {
+    local result
+    if result=$(LC_ALL=C /sbin/pfctl -q -X "$1" 2>&1); then return 0; fi
+    # A previous restore may have released the token before deleting state.
+    case "$result" in
+        "pfctl: pf: token invalid"|"pfctl: DIOCSTOPREF: No such file or directory") return 0 ;;
+    esac
+    printf '%s\n' "$result" >&2
+    return 1
+}
+
+require_inert_pf_ruleset() {
+    local kind listing rule
+    local anchor_hook='^(anchor|(nat|binat|rdr|dummynet)-anchor) "[^"]+"( all)?$'
+    local scrub_hook='^scrub-anchor "[^"]+"( all( fragment reassemble)?)?$'
+    for kind in rules nat dummynet; do
+        listing=$(pf_read "$@" -s "$kind") || die "Cannot inspect loaded PF $kind."
+        while read -r rule; do
+            case "$rule" in
+                ""|"FILTER RULES:"|"TRANSLATION RULES:"|"DUMMYNET RULES:") continue ;;
+            esac
+            [[ "$rule" =~ $anchor_hook || "$rule" =~ $scrub_hook ]] ||
+                die "PF 当前停用且已载有其他规则，启用会影响整机网络，已取消"
+        done <<< "$listing"
+    done
+}
+
+require_pf_can_enable() {
+    local info status states rulesets ruleset disabled=no
+    info=$(pf_read -s info) || die "Cannot read PF status."
+    read -r status <<< "$info"
+    case "$status" in
+        "Status: Enabled"|"Status: Enabled for "*) ;;
+        "Status: Disabled"|"Status: Disabled for "*) disabled=yes ;;
+        *) die "Cannot determine whether PF is enabled." ;;
+    esac
+
+    # Enabling PF activates every loaded ruleset. Check the root and all named
+    # anchors, since pfctl's NAT and dummynet listings do not recurse.
+    if [[ "$disabled" == yes ]]; then
+        states=$(pf_read -s states) || die "Cannot inspect existing PF states."
+        [[ -z "$states" || "$states" == "STATES:" ]] ||
+            die "PF is disabled and has existing states. Refusing to enable it."
+        require_inert_pf_ruleset
+    fi
+    rulesets=$(pf_read -v -s Anchors) || die "Cannot list loaded PF anchors."
+    while read -r ruleset; do
+        [[ -n "$ruleset" ]] || continue
+        [[ "$ruleset" != "$anchor" && "$ruleset" != "$anchor/"* ]] ||
+            die "The weak-network PF anchor is already in use."
+        if [[ "$disabled" == yes ]]; then require_inert_pf_ruleset -a "$ruleset"; fi
+    done <<< "$rulesets"
+}
+
 cleanup() {
     # Remove packet classification before deleting pipes that can still hold packets.
     if [[ -f "$state/anchor" ]]; then
@@ -42,7 +108,7 @@ cleanup() {
     if [[ -f "$state/enable" ]]; then
         local token
         if token=$(pf_enable_token); then
-            /sbin/pfctl -X "$token" || return 1
+            release_pf_reference "$token" || return 1
         fi
         rm "$state/enable"
     fi
@@ -167,10 +233,9 @@ trap 'exit 143' TERM
 trap 'exit 129' HUP
 touch "$state/running"
 
-root_rules=$(/sbin/pfctl -s dummynet)
+require_pf_can_enable
+root_rules=$(pf_read -s dummynet)
 [[ "$root_rules" == *'dummynet-anchor "com.apple/*"'* ]] || die "PF does not have the macOS dummynet anchor."
-existing_rules=$(/sbin/pfctl -a "$anchor" -s dummynet)
-[[ -z "$existing_rules" ]] || die "The weak-network PF anchor is already in use."
 for pipe in "$out_pipe" "$in_pipe" "$jitter_pipe"; do
     if pipe_exists "$pipe"; then die "Dummynet pipe $pipe is already in use."; fi
 done

@@ -26,18 +26,19 @@ import Testing
     #expect(sender.parameters.encodings.first?.maxFramerate?.intValue == 60)
 
     video.update(pair: .init(localType: .host, remoteType: .host, roundTripTimeSeconds: 0.01,
-                             availableOutgoingBitrate: 3_200_000), now: start)
+                             availableOutgoingBitrate: 3_200_000, id: "lan"), now: start)
     #expect(sender.parameters.encodings.first?.minBitrateBps?.intValue == 4_000_000)
     #expect(sender.parameters.encodings.first?.scaleResolutionDownBy?.doubleValue == 1)
 
     let restricted = PeerStatistics.CandidatePair(localType: .host, remoteType: .relay, roundTripTimeSeconds: 0.15,
-                                                  availableOutgoingBitrate: 3_200_000)
+                                                  availableOutgoingBitrate: 3_200_000, id: "relay")
     video.update(pair: restricted, now: start + .seconds(1))
     #expect(sender.parameters.encodings.first?.minBitrateBps == nil)
     #expect(sender.parameters.encodings.first?.scaleResolutionDownBy?.doubleValue == 2)
 
     let recovered = PeerStatistics.CandidatePair(localType: .host, remoteType: .serverReflexive,
-                                                 roundTripTimeSeconds: 0.07, availableOutgoingBitrate: 12_000_000)
+                                                 roundTripTimeSeconds: 0.07, availableOutgoingBitrate: 12_000_000,
+                                                 id: "direct")
     video.update(pair: recovered, now: start + .seconds(2))
     video.update(pair: restricted, now: start + .seconds(3))
     for second in 4...8 { video.update(pair: recovered, now: start + .seconds(second)) }
@@ -52,6 +53,27 @@ import Testing
     video.update(pair: recovered, now: start + .seconds(17))
     video.update(pair: recovered, now: start + .seconds(22))
     #expect(sender.parameters.encodings.first?.scaleResolutionDownBy?.doubleValue == 2)
+
+    video.update(pair: restricted, now: start + .seconds(23))
+    for second in 24...28 { video.update(pair: recovered, now: start + .seconds(second)) }
+    let recoveredRelay = PeerStatistics.CandidatePair(localType: .host, remoteType: .relay,
+                                                      roundTripTimeSeconds: 0.15, availableOutgoingBitrate: 12_000_000,
+                                                      id: "relay")
+    video.update(pair: recoveredRelay, now: start + .seconds(29))
+    #expect(sender.parameters.encodings.first?.scaleResolutionDownBy?.doubleValue == 2)
+    for second in 30...33 { video.update(pair: recoveredRelay, now: start + .seconds(second)) }
+    #expect(sender.parameters.encodings.first?.scaleResolutionDownBy?.doubleValue == 2)
+    video.update(pair: recoveredRelay, now: start + .seconds(34))
+    #expect(sender.parameters.encodings.first?.scaleResolutionDownBy?.doubleValue == 1.5)
+
+    for second in 35...39 { video.update(pair: recoveredRelay, now: start + .seconds(second)) }
+    let alternateRelay = PeerStatistics.CandidatePair(localType: .host, remoteType: .relay,
+                                                      roundTripTimeSeconds: 0.15, availableOutgoingBitrate: 12_000_000,
+                                                      id: "alternate-relay")
+    video.update(pair: alternateRelay, now: start + .seconds(40))
+    #expect(sender.parameters.encodings.first?.scaleResolutionDownBy?.doubleValue == 1.5)
+    for second in 41...45 { video.update(pair: alternateRelay, now: start + .seconds(second)) }
+    #expect(sender.parameters.encodings.first?.scaleResolutionDownBy?.doubleValue == 1)
 }
 
 @Test @MainActor func metalRendererUses60FPSBeforeItHasAScreen() throws {
@@ -147,4 +169,8 @@ import Testing
         if observed == expected { break }
     }
     #expect(observed == expected)
+    if observed == expected && !invalidFingerprint {
+        let report = await host.readStatistics()
+        #expect(report.selectedCandidatePair?.id?.isEmpty == false)
+    }
 }

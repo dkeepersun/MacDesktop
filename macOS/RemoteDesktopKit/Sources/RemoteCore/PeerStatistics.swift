@@ -143,6 +143,7 @@ public struct PeerStatistics: Sendable {
     }
 
     public struct CandidatePair: Sendable {
+        package let id: String?
         public let localType: ICECandidateType?
         public let remoteType: ICECandidateType?
         public let roundTripTimeSeconds: Double?
@@ -152,13 +153,23 @@ public struct PeerStatistics: Sendable {
 
         public init(
             localType: ICECandidateType?, remoteType: ICECandidateType?, roundTripTimeSeconds: Double?,
-            localNetworkInterface: VideoNetworkInterface? = nil, availableOutgoingBitrate: Double? = nil
+            localNetworkInterface: VideoNetworkInterface? = nil
+        ) {
+            self.init(localType: localType, remoteType: remoteType, roundTripTimeSeconds: roundTripTimeSeconds,
+                      localNetworkInterface: localNetworkInterface, id: nil)
+        }
+
+        package init(
+            localType: ICECandidateType?, remoteType: ICECandidateType?, roundTripTimeSeconds: Double?,
+            localNetworkInterface: VideoNetworkInterface? = nil, availableOutgoingBitrate: Double? = nil,
+            id: String?
         ) {
             self.localType = localType
             self.remoteType = remoteType
             self.roundTripTimeSeconds = roundTripTimeSeconds
             self.localNetworkInterface = localNetworkInterface
             self.availableOutgoingBitrate = availableOutgoingBitrate
+            self.id = id
         }
     }
 

@@ -17,6 +17,9 @@ RELAY_SOCKET = "UNCONN 0 0 10.0.0.10:{port} 0.0.0.0:* users:((\"{process}\",pid=
 
 
 class WeakNetworkTest(unittest.TestCase):
+    def setUp(self):
+        (REPO / ".cache").mkdir(exist_ok=True)
+
     def test_shell_syntax_and_shellcheck(self):
         for command in (["bash", "-n"], ["shellcheck"]):
             result = subprocess.run(
@@ -61,7 +64,7 @@ class WeakNetworkTest(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertNotIn("dummynet", result.stdout)
 
-    def simulated_session(self, root, stop):
+    def simulated_session(self, root, stop, pf_profile="enabled"):
         script = root / "weak-network.sh"
         source = (REPO / "scripts/weak-network.sh").read_text()
         script.write_text(source.replace("/var/run/mac-desktop-weak-network", str(root / "state"))
@@ -74,10 +77,11 @@ class WeakNetworkTest(unittest.TestCase):
         shim.chmod(0o755)
         for command in ("pfctl", "dnctl", "rmdir"):
             (root / command).symlink_to(shim)
-        return ["bash", str(script)], {**os.environ, "TEST_ROOT": str(root), "TEST_STOP": stop}
+        return ["bash", str(script)], {
+            **os.environ, "TEST_ROOT": str(root), "TEST_STOP": stop, "TEST_PF_PROFILE": pf_profile,
+        }
 
     def test_recovers_an_abandoned_directory_before_any_setup(self):
-        (REPO / ".cache").mkdir(exist_ok=True)
         with tempfile.TemporaryDirectory(dir=REPO / ".cache") as temporary:
             root = Path(temporary)
             command, env = self.simulated_session(root, "empty")
@@ -87,12 +91,73 @@ class WeakNetworkTest(unittest.TestCase):
             self.assertFalse((root / "state").exists())
             self.assertFalse((root / "calls").exists())
 
+    def test_restores_after_pf_reference_was_already_released(self):
+        for remaining_token in (None, "18446744073709551614"):
+            with self.subTest(remaining_token=remaining_token), tempfile.TemporaryDirectory(
+                dir=REPO / ".cache"
+            ) as temporary:
+                root = Path(temporary)
+                command, env = self.simulated_session(root, "released")
+                state = root / "state"
+                state.mkdir()
+                (state / "enable").write_text("Token : 18446744073709551615\n")
+                if remaining_token is not None:
+                    (root / "reference").write_text(remaining_token)
+                for _ in range(2):
+                    restored = subprocess.run([*command, "--restore"], env=env, capture_output=True,
+                                              text=True, timeout=8)
+                    self.assertEqual(restored.returncode, 0, restored.stderr)
+                self.assertFalse(state.exists())
+                self.assertEqual((root / "calls").read_text().splitlines(),
+                                 ["pfctl -X 18446744073709551615"])
+                if remaining_token is not None:
+                    self.assertEqual((root / "reference").read_text(), remaining_token)
+
+    def test_retains_pf_reference_state_on_release_error(self):
+        with tempfile.TemporaryDirectory(dir=REPO / ".cache") as temporary:
+            root = Path(temporary)
+            command, env = self.simulated_session(root, "release-error")
+            state = root / "state"
+            state.mkdir()
+            (state / "enable").write_text("Token : 216\n")
+            (root / "reference").write_text("216")
+            restored = subprocess.run([*command, "--restore"], env=env, capture_output=True, text=True, timeout=8)
+            self.assertNotEqual(restored.returncode, 0)
+            self.assertIn("DIOCSTOPREF: Input/output error", restored.stderr)
+            self.assertTrue((state / "enable").is_file())
+            self.assertEqual((root / "reference").read_text(), "216")
+
+    def test_rejects_unsafe_pf_setup_before_network_changes(self):
+        dormant_rules = "PF 当前停用且已载有其他规则，启用会影响整机网络，已取消"
+        for profile, error in (
+            ("root-filter", dormant_rules),
+            ("nested-nat", dormant_rules),
+            ("nested-dummynet", dormant_rules),
+            ("nested-query-error", "DIOCGETRULES"),
+            ("dormant-state", "PF is disabled and has existing states"),
+            ("occupied-anchor", "The weak-network PF anchor is already in use"),
+        ):
+            with self.subTest(profile=profile), tempfile.TemporaryDirectory(dir=REPO / ".cache") as temporary:
+                root = Path(temporary)
+                command, env = self.simulated_session(root, "load-error", pf_profile=profile)
+                result = subprocess.run(
+                    [*command, "wan-fair", "192.0.2.1", "192.0.2.2"], env=env,
+                    capture_output=True, text=True, timeout=8,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertTrue((root / "calls").exists(), result.stderr)
+                calls = (root / "calls").read_text().splitlines()
+                self.assertTrue(all(call.startswith("pfctl ") and " -s " in call for call in calls), calls)
+                self.assertIn(error, result.stderr)
+                self.assertFalse((root / "state").exists())
+
     def test_restores_only_its_rules_pipes_and_pf_reference(self):
-        (REPO / ".cache").mkdir(exist_ok=True)
-        for stop in ("interrupt", "restore", "load-error", "enable-interrupt", "killed", "late-restore"):
+        for stop in ("interrupt", "restore", "load-error", "enable-interrupt", "killed", "late-restore",
+                     "disabled-clean"):
             with self.subTest(stop=stop), tempfile.TemporaryDirectory(dir=REPO / ".cache") as temporary:
                 root = Path(temporary)
-                command, env = self.simulated_session(root, stop)
+                profile = "disabled-clean" if stop == "disabled-clean" else "enabled"
+                command, env = self.simulated_session(root, stop, pf_profile=profile)
                 process = subprocess.Popen(
                     [*command, "wan-fair", "192.0.2.1", "192.0.2.2"],
                     env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True,
@@ -125,7 +190,7 @@ class WeakNetworkTest(unittest.TestCase):
                     _, errors = process.communicate(timeout=8)
                     expected_exit = {"interrupt": 130, "restore": 0, "load-error": 1,
                                      "enable-interrupt": 130, "killed": -signal.SIGKILL,
-                                     "late-restore": -signal.SIGKILL}
+                                     "late-restore": -signal.SIGKILL, "disabled-clean": 0}
                     self.assertEqual(process.returncode, expected_exit[stop], errors)
                 finally:
                     if process.poll() is None:
@@ -157,6 +222,8 @@ import time
 root = Path(os.environ["TEST_ROOT"])
 name = Path(sys.argv[0]).name
 args = sys.argv[1:]
+if name == "pfctl" and args[:1] == ["-q"]:
+    args.pop(0)
 if name == "rmdir":
     removing = root / "removing"
     if os.environ["TEST_STOP"] == "late-restore" and not removing.exists():
@@ -169,13 +236,60 @@ if name == "rmdir":
 with (root / "calls").open("a") as log:
     print(name, *args, file=log)
 if name == "pfctl":
-    if args == ["-s", "dummynet"]:
+    reference = root / "reference"
+    profile = os.environ["TEST_PF_PROFILE"]
+    if args == ["-s", "info"]:
+        status = {
+            "enabled": "Status: Enabled for 0 days 01:00:00",
+            "disabled-clean": "Status: Disabled for 0 days 00:01:00",
+        }
+        print("Status: Enabled" if profile == "occupied-anchor" else status.get(profile, "Status: Disabled"))
+    elif args == ["-s", "rules"]:
+        print('scrub-anchor "com.apple/*" all fragment reassemble')
+        print('anchor "com.apple/*" all')
+        if profile == "root-filter":
+            print("block drop all")
+    elif args == ["-s", "nat"]:
+        print('nat-anchor "com.apple/*" all')
+        print('rdr-anchor "com.apple/*" all')
+    elif args == ["-s", "dummynet"]:
         print('dummynet-anchor "com.apple/*"')
+    elif args == ["-s", "states"] and profile == "dormant-state":
+        print("all udp 192.0.2.10:12345 -> 198.51.100.2:3478 MULTIPLE:MULTIPLE")
+    elif args == ["-v", "-s", "Anchors"]:
+        for ruleset in ("com.apple", "com.apple/lab", "com.apple/lab/nested"):
+            print(" ", ruleset)
+        if profile == "occupied-anchor":
+            print("  com.apple/mac-desktop-weak-network")
+    elif args[:3] == ["-a", "com.apple/mac-desktop-weak-network", "-s"]:
+        if profile != "occupied-anchor":
+            print("pfctl: DIOCGETRULES: Invalid argument", file=sys.stderr)
+    elif args[:2] == ["-a", "com.apple"] and args[2:] == ["-s", "rules"]:
+        print('anchor "200.AirDrop/*" all')
+    elif args[:2] == ["-a", "com.apple/lab/nested"] and args[2:3] == ["-s"]:
+        if profile == "nested-nat" and args[3] == "nat":
+            print("nat on en0 inet from 192.0.2.0/24 to any -> 198.51.100.5")
+        if profile == "nested-dummynet" and args[3] == "dummynet":
+            print("dummynet out all pipe 1")
+        if profile == "nested-query-error" and args[3] == "rules":
+            print("pfctl: DIOCGETRULES: Input/output error", file=sys.stderr)
     elif args == ["-E"]:
         if os.environ["TEST_STOP"] == "enable-interrupt":
             (root / "enabling").touch()
             time.sleep(0.5)
+        reference.write_text("216")
         print("Token : 216", file=sys.stderr)
+    elif args[0] == "-X":
+        if os.environ["TEST_STOP"] == "release-error":
+            print("pfctl: DIOCSTOPREF: Input/output error", file=sys.stderr)
+            sys.exit(1)
+        if not reference.exists():
+            print("pfctl: DIOCSTOPREF: No such file or directory", file=sys.stderr)
+            sys.exit(1)
+        if reference.read_text() != args[1]:
+            print("pfctl: pf: token invalid", file=sys.stderr)
+            sys.exit(1)
+        reference.unlink()
     elif args[-2:] == ["-F", "dummynet"]:
         assert args[:2] == ["-a", "com.apple/mac-desktop-weak-network"]
         if os.environ["TEST_STOP"] == "killed":

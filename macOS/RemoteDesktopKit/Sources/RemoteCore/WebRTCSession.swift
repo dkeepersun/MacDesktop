@@ -346,7 +346,7 @@ enum WebRTCError: Error {
                 roundTripTimeSeconds: pair.number("currentRoundTripTime"),
                 localNetworkInterface: local.flatMap {
                     localCandidates.networkInterface(for: $0.values, matchingAddress: VideoNetworkInterface.matching)
-                }, availableOutgoingBitrate: pair.number("availableOutgoingBitrate")
+                }, availableOutgoingBitrate: pair.number("availableOutgoingBitrate"), id: pair.id
             )
         }
         return PeerStatistics(inboundVideo: video, outboundVideo: sentVideo, selectedCandidatePair: pair)
