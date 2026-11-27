@@ -1,5 +1,6 @@
 import CoreVideo
 import Foundation
+import Synchronization
 @preconcurrency import WebRTC
 
 @MainActor public final class WebRTCSessionFactory {
@@ -131,6 +132,7 @@ private enum WebRTCError: Error {
     }
     let localCandidates: AsyncStream<ICECandidate>
     private let candidateOutput: AsyncStream<ICECandidate>.Continuation
+    private let candidateInterfaces = Mutex(LocalICECandidates())
     private let factory: RTCPeerConnectionFactory
     private let connection: RTCPeerConnection
     private let video: WebRTCVideo?
@@ -236,8 +238,9 @@ private enum WebRTCError: Error {
         stream: AsyncStream<PeerStatistics>, continuation: AsyncStream<PeerStatistics>.Continuation
     ) {
         let response = AsyncStream.makeStream(of: PeerStatistics.self, bufferingPolicy: .bufferingNewest(1))
-        connection.statistics { @Sendable report in
-            response.continuation.yield(Self.statistics(from: report))
+        connection.statistics { @Sendable [weak self] report in
+            let candidates = self?.candidateInterfaces.withLock { $0 } ?? LocalICECandidates()
+            response.continuation.yield(Self.statistics(from: report, localCandidates: candidates))
             response.continuation.finish()
         }
         return response
@@ -254,7 +257,9 @@ private enum WebRTCError: Error {
         return await readStatistics().selectedCandidatePair
     }
 
-    private nonisolated static func statistics(from report: RTCStatisticsReport) -> PeerStatistics {
+    private nonisolated static func statistics(
+        from report: RTCStatisticsReport, localCandidates: LocalICECandidates
+    ) -> PeerStatistics {
         let records = report.statistics
         let inbound = records.values.first {
             $0.type == "inbound-rtp" && $0.values["kind"] as? String == "video"
@@ -308,7 +313,9 @@ private enum WebRTCError: Error {
             return PeerStatistics.CandidatePair(
                 localType: local?.candidateType, remoteType: candidate("remoteCandidateId")?.candidateType,
                 roundTripTimeSeconds: pair.number("currentRoundTripTime"),
-                localNetworkInterface: local?.networkInterface
+                localNetworkInterface: local.flatMap {
+                    localCandidates.networkInterface(for: $0.values, matchingAddress: VideoNetworkInterface.matching)
+                }
             )
         }
         return PeerStatistics(inboundVideo: video, outboundVideo: sentVideo, selectedCandidatePair: pair)
@@ -443,6 +450,7 @@ private enum WebRTCError: Error {
     }
 
     nonisolated func peerConnection(_ connection: RTCPeerConnection, didGenerate candidate: RTCIceCandidate) {
+        candidateInterfaces.withLock { $0.add(candidate.sdp) }
         candidateOutput.yield(ICECandidate(
             candidate: candidate.sdp, sdpMid: candidate.sdpMid, sdpMLineIndex: Int(candidate.sdpMLineIndex)
         ))
@@ -510,7 +518,11 @@ private enum WebRTCError: Error {
         Task { @MainActor [weak self] in await self?.pathMonitor.report(path) }
     }
     nonisolated func peerConnection(_ connection: RTCPeerConnection, didChange state: RTCIceGatheringState) {}
-    nonisolated func peerConnection(_ connection: RTCPeerConnection, didRemove candidates: [RTCIceCandidate]) {}
+    nonisolated func peerConnection(_ connection: RTCPeerConnection, didRemove candidates: [RTCIceCandidate]) {
+        candidateInterfaces.withLock { interfaces in
+            for candidate in candidates { interfaces.remove(candidate.sdp) }
+        }
+    }
 }
 
 private extension RTCStatistics {
@@ -521,18 +533,6 @@ private extension RTCStatistics {
 
     var candidateType: ICECandidateType? {
         (values["candidateType"] as? String).flatMap(ICECandidateType.init(rawValue:))
-    }
-
-    var networkInterface: VideoNetworkInterface? {
-        for key in ["networkAdapterType", "networkType"] {
-            if let value = values[key] as? String, let type = VideoNetworkInterface(rawValue: value) { return type }
-        }
-        for key in ["relatedAddress", "address"] {
-            if let address = values[key] as? String, let type = VideoNetworkInterface.matching(address: address) {
-                return type
-            }
-        }
-        return nil
     }
 }
 

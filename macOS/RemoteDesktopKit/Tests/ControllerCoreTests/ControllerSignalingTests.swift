@@ -550,6 +550,51 @@ private func echo(for input: InputMessage) -> InputMessage {
     })
 }
 
+@Test(.timeLimit(.minutes(1))) @MainActor func copiedDiagnosticsIdentifyTheInterfacesOfTheSelectedLocalTURNAllocations() async throws {
+    let fixture = try await ControllerFixture()
+    defer { fixture.connection.finish() }
+    try await fixture.startSession(openInput: true)
+
+    let hostCandidate: [String: NSObject] = [
+        "candidateType": "relay" as NSString, "networkAdapterType": "unknown" as NSString,
+        "foundation": "351" as NSString, "protocol": "udp" as NSString,
+        "address": "203.0.113.10" as NSString, "port": 49162 as NSNumber,
+        "relatedAddress": "198.51.100.20" as NSString,
+    ]
+    var hostCandidates = LocalICECandidates()
+    hostCandidates.add("candidate:11 1 udp 2122260223 192.168.1.20 51200 typ host generation 0 network-id 1")
+    hostCandidates.add("candidate:12 1 udp 2122194687 10.0.1.20 51201 typ host generation 0 network-id 2")
+    hostCandidates.add("candidate:351 1 udp 41885439 203.0.113.10 49161 typ relay raddr 198.51.100.20 rport 55200 generation 0 network-id 1")
+    hostCandidates.add("candidate:351 1 udp 41754367 203.0.113.10 49162 typ relay raddr 198.51.100.20 rport 55201 generation 0 network-id 2")
+    let hostAddresses: [String: VideoNetworkInterface] = ["192.168.1.20": .ethernet, "10.0.1.20": .wifi]
+    let hostInterface = hostCandidates.networkInterface(for: hostCandidate) { hostAddresses[$0] }
+    fixture.peer.onInput?(.hostVideoDiagnostics(.init(
+        captureFramesPerSecond: 60, idleFrames: 0, networkInterface: hostInterface
+    )))
+
+    let controllerCandidate: [String: NSObject] = [
+        "candidateType": "relay" as NSString, "networkType": "unknown" as NSString,
+        "foundation": "352" as NSString, "protocol": "udp" as NSString,
+        "address": "203.0.113.10" as NSString, "port": 49164 as NSNumber,
+        "relatedAddress": "198.51.100.21" as NSString,
+    ]
+    var controllerCandidates = LocalICECandidates()
+    controllerCandidates.add("candidate:352 1 udp 41754367 203.0.113.10 49164 typ relay raddr 198.51.100.21 rport 55202 generation 0 network-id 2")
+    controllerCandidates.add("candidate:14 1 udp 2122194687 192.168.2.21 51204 typ host generation 0 network-id 2")
+    let controllerInterface = controllerCandidates.networkInterface(for: controllerCandidate) {
+        $0 == "192.168.2.21" ? .ethernet : nil
+    }
+    fixture.peer.report = PeerStatistics(selectedCandidatePair: .init(
+        localType: .relay, remoteType: .relay, roundTripTimeSeconds: 0.02, localNetworkInterface: controllerInterface
+    ))
+
+    let statistics = try #require(await fixture.controller.sampleStatistics())
+    let text = statistics.diagnosticsText(inputEchoRTT: nil)
+    #expect(text.contains("主机网络接口：Wi-Fi"))
+    #expect(text.contains("控制端网络接口：有线"))
+    #expect(text.contains("连接路径：中继"))
+}
+
 @Test(.timeLimit(.minutes(1))) @MainActor func controllerLogsAndCopiesVideoLatencyWithoutOpeningStatistics() async throws {
     @MainActor final class Renderer {
         var intervalSeconds: Double? = 1.0 / 30
