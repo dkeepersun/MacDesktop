@@ -12,6 +12,11 @@ die() {
     exit 1
 }
 
+open_lock() {
+    umask 077
+    exec 9>"$state.lock"
+}
+
 pf_enable_token() {
     local output
     output=$(<"$state/enable")
@@ -41,7 +46,7 @@ cleanup() {
         fi
         rm "$state/enable"
     fi
-    rm -f "$state/pid" "$state/stop" "$state/rules"
+    rm -f "$state/stop" "$state/rules"
     rmdir "$state"
 }
 
@@ -58,23 +63,21 @@ pipe_exists() {
     [[ "$listing" == "$1:"* ]]
 }
 
-restore() {
-    [[ -d "$state" ]] || return 0
-    [[ -f "$state/pid" ]] || die "The weak-network session is starting or stopping. Try restore again."
-    local pid
-    pid=$(<"$state/pid")
-    if kill -0 "$pid" 2>/dev/null; then
-        # Let the running shell own cleanup while it is alive.
-        touch "$state/stop"
-        local deadline=$((SECONDS + 5))
-        while [[ -d "$state" ]] && kill -0 "$pid" 2>/dev/null && (( SECONDS < deadline )); do
-            sleep 0.1
-        done
-        [[ -d "$state" ]] || return 0
-        if kill -0 "$pid" 2>/dev/null; then die "Weak-network cleanup is still running."; fi
+restore() (
+    # Keep a reference to the original directory while waiting for its owner.
+    cd "$state" 2>/dev/null || exit 0
+    open_lock
+    if /usr/bin/lockf -s -t 0 9; then
+        :
+    else
+        [[ $? == 75 ]] || die "Cannot lock the weak-network state."
+        touch stop 2>/dev/null || :
+        /usr/bin/lockf -s -t 5 9 || die "Weak-network cleanup is still running."
     fi
+    [[ . -ef "$state" ]] || exit 0
+    trap '' INT TERM HUP
     cleanup
-}
+)
 
 address_family() {
     local address="$1"
@@ -118,6 +121,12 @@ configure_pipe() {
     fi
 }
 
+configure_pipes() {
+    configure_pipe "$out_pipe" "$delay"
+    configure_pipe "$in_pipe" "$delay"
+    if [[ "$preset" == lan-wifi ]]; then configure_pipe "$jitter_pipe" 25; fi
+}
+
 if [[ "${1:-}" == --restore && $# == 1 ]]; then
     (( EUID == 0 )) || die "Run --restore with sudo."
     restore
@@ -143,20 +152,19 @@ peer_family=$(address_family "$peer") || die "Use a literal peer IP address."
 
 if [[ "$dry_run" == yes ]]; then
     print_rules
-    configure_pipe "$out_pipe" "$delay"
-    configure_pipe "$in_pipe" "$delay"
-    if [[ "$preset" == lan-wifi ]]; then configure_pipe "$jitter_pipe" 25; fi
+    configure_pipes
     exit
 fi
 
 (( EUID == 0 )) || die "Run the weak-network session with sudo."
-umask 077
+open_lock
+/usr/bin/lockf -s -t 0 9 || die "A weak-network session already holds the lock. Use --restore."
 mkdir "$state" || die "A weak-network session already exists. Use --restore."
 trap finish EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
-printf '%s\n' "$$" > "$state/pid"
+[[ ! -f "$state/stop" ]] || exit 0
 
 root_rules=$(/sbin/pfctl -s dummynet)
 [[ "$root_rules" == *'dummynet-anchor "com.apple/*"'* ]] || die "PF does not have the macOS dummynet anchor."
@@ -167,9 +175,7 @@ for pipe in "$out_pipe" "$in_pipe" "$jitter_pipe"; do
 done
 print_rules > "$state/rules"
 /sbin/pfctl -n -a "$anchor" -f "$state/rules"
-configure_pipe "$out_pipe" "$delay"
-configure_pipe "$in_pipe" "$delay"
-if [[ "$preset" == lan-wifi ]]; then configure_pipe "$jitter_pipe" 25; fi
+configure_pipes
 # Preserve the reference token even when Ctrl+C arrives during pfctl -E.
 (trap '' INT TERM HUP; exec /sbin/pfctl -E) > "$state/enable" 2>&1 || die "$(<"$state/enable")"
 pf_enable_token >/dev/null || die "$(<"$state/enable")"

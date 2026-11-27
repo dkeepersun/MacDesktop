@@ -61,25 +61,39 @@ class WeakNetworkTest(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertNotIn("dummynet", result.stdout)
 
+    def simulated_session(self, root, stop):
+        script = root / "weak-network.sh"
+        source = (REPO / "scripts/weak-network.sh").read_text()
+        script.write_text(source.replace("/var/run/mac-desktop-weak-network", str(root / "state"))
+                          .replace("/sbin/pfctl", str(root / "pfctl"))
+                          .replace("/usr/sbin/dnctl", str(root / "dnctl"))
+                          .replace("(( EUID == 0 ))", "true"))
+        shim = root / "shim"
+        shim.write_text(f"#!{sys.executable}\n" + WEAK_NETWORK_COMMANDS)
+        shim.chmod(0o755)
+        for command in ("pfctl", "dnctl"):
+            (root / command).symlink_to(shim)
+        return ["bash", str(script)], {**os.environ, "TEST_ROOT": str(root), "TEST_STOP": stop}
+
+    def test_recovers_an_abandoned_directory_before_any_setup(self):
+        (REPO / ".cache").mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=REPO / ".cache") as temporary:
+            root = Path(temporary)
+            command, env = self.simulated_session(root, "empty")
+            (root / "state").mkdir()
+            restored = subprocess.run([*command, "--restore"], env=env, capture_output=True, text=True, timeout=8)
+            self.assertEqual(restored.returncode, 0, restored.stderr)
+            self.assertFalse((root / "state").exists())
+            self.assertFalse((root / "calls").exists())
+
     def test_restores_only_its_rules_pipes_and_pf_reference(self):
         (REPO / ".cache").mkdir(exist_ok=True)
-        for stop in ("interrupt", "restore", "load-error", "enable-interrupt"):
+        for stop in ("interrupt", "restore", "load-error", "enable-interrupt", "killed"):
             with self.subTest(stop=stop), tempfile.TemporaryDirectory(dir=REPO / ".cache") as temporary:
                 root = Path(temporary)
-                script = root / "weak-network.sh"
-                source = (REPO / "scripts/weak-network.sh").read_text()
-                script.write_text(source.replace("/var/run/mac-desktop-weak-network", str(root / "state"))
-                                  .replace("/sbin/pfctl", str(root / "pfctl"))
-                                  .replace("/usr/sbin/dnctl", str(root / "dnctl"))
-                                  .replace("(( EUID == 0 ))", "true"))
-                shim = root / "shim"
-                shim.write_text(f"#!{sys.executable}\n" + WEAK_NETWORK_COMMANDS)
-                shim.chmod(0o755)
-                for command in ("pfctl", "dnctl"):
-                    (root / command).symlink_to(shim)
-                env = {**os.environ, "TEST_ROOT": str(root), "TEST_STOP": stop}
+                command, env = self.simulated_session(root, stop)
                 process = subprocess.Popen(
-                    ["bash", str(script), "wan-fair", "192.0.2.1", "192.0.2.2"],
+                    [*command, "wan-fair", "192.0.2.1", "192.0.2.2"],
                     env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True,
                 )
                 try:
@@ -91,19 +105,33 @@ class WeakNetworkTest(unittest.TestCase):
                         self.assertTrue((root / marker).exists(), f"mock PF did not reach {marker}")
                         if stop in ("interrupt", "enable-interrupt"):
                             os.killpg(process.pid, signal.SIGINT)
+                        elif stop == "killed":
+                            os.killpg(process.pid, signal.SIGKILL)
+                            process.wait(timeout=5)
+                            first = subprocess.Popen([*command, "--restore"], env=env, stderr=subprocess.PIPE, text=True)
+                            second = subprocess.run([*command, "--restore"], env=env, capture_output=True, text=True, timeout=8)
+                            _, first_error = first.communicate(timeout=8)
+                            self.assertEqual(first.returncode, 0, first_error)
+                            self.assertEqual(second.returncode, 0, second.stderr)
                         else:
-                            restored = subprocess.run(["bash", str(script), "--restore"], env=env, timeout=8)
+                            restored = subprocess.run([*command, "--restore"], env=env, timeout=8)
                             self.assertEqual(restored.returncode, 0)
                     _, errors = process.communicate(timeout=8)
-                    expected_exit = {"interrupt": 130, "restore": 0, "load-error": 1, "enable-interrupt": 130}
+                    expected_exit = {"interrupt": 130, "restore": 0, "load-error": 1,
+                                     "enable-interrupt": 130, "killed": -signal.SIGKILL}
                     self.assertEqual(process.returncode, expected_exit[stop], errors)
                 finally:
                     if process.poll() is None:
                         process.kill()
-                        process.communicate()
+                        process.wait(timeout=5)
+                    process.stdout.close()
+                    process.stderr.close()
                 self.assertFalse((root / "state").exists())
                 clear_anchor = "pfctl -a com.apple/mac-desktop-weak-network -F dummynet\n"
-                self.assertTrue((root / "calls").read_text().endswith(
+                calls = (root / "calls").read_text()
+                self.assertEqual(calls.count("pfctl -X 216\n"), 1)
+                self.assertEqual(calls.count(clear_anchor), 0 if stop == "enable-interrupt" else 1)
+                self.assertTrue(calls.endswith(
                     ("" if stop == "enable-interrupt" else clear_anchor) +
                     "dnctl pipe show 42870\n"
                     "dnctl pipe delete 42870\n"
@@ -134,6 +162,8 @@ if name == "pfctl":
         print("Token : 216", file=sys.stderr)
     elif args[-2:] == ["-F", "dummynet"]:
         assert args[:2] == ["-a", "com.apple/mac-desktop-weak-network"]
+        if os.environ["TEST_STOP"] == "killed":
+            time.sleep(0.2)
         (root / "loaded").unlink(missing_ok=True)
     elif "-f" in args and "-n" not in args:
         if os.environ["TEST_STOP"] == "load-error":
