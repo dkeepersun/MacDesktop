@@ -1,10 +1,14 @@
 """Exercise the deployment entry points without root, systemd or EC2."""
 
+from contextlib import contextmanager, suppress
 import os
 from pathlib import Path
+import shlex
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 REPO = Path(__file__).resolve().parents[1]
@@ -12,6 +16,342 @@ GO_LISTENER = "LISTEN 0 4096 *:9443 *:* users:((\"server\",pid=42,fd=3))"
 TURN_TCP = "LISTEN 0 1024 10.0.0.10:3478 0.0.0.0:* users:((\"turnserver\",pid=43,fd=3))"
 TURN_UDP = "UNCONN 0 0 10.0.0.10:3478 0.0.0.0:* users:((\"turnserver\",pid=43,fd=4))"
 RELAY_SOCKET = "UNCONN 0 0 10.0.0.10:{port} 0.0.0.0:* users:((\"{process}\",pid={pid},fd=9))"
+
+
+class WeakNetworkTest(unittest.TestCase):
+    def setUp(self):
+        (REPO / ".cache").mkdir(exist_ok=True)
+
+    def test_shell_syntax_and_shellcheck(self):
+        for command in (["bash", "-n"], ["shellcheck"]):
+            result = subprocess.run(
+                [*command, "scripts/weak-network.sh"], cwd=REPO, capture_output=True, text=True, timeout=5,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_help_warns_against_other_pf_tools_during_a_session(self):
+        result = subprocess.run(
+            ["bash", "scripts/weak-network.sh", "--help"], cwd=REPO, capture_output=True, text=True, timeout=5,
+        )
+        self.assertIn("运行期间不要开启其他依赖 PF 的工具", result.stderr)
+
+    def test_presets_use_scoped_udp_rules(self):
+        for preset, bandwidth, delay, loss in (
+            ("lan-wifi", "0", "0", "0.02"),
+            ("wan-good", "20Mbit/s", "20", "0.005"),
+            ("wan-fair", "8Mbit/s", "50", "0.02"),
+            ("wan-poor", "4Mbit/s", "75", "0.03"),
+        ):
+            with self.subTest(preset=preset):
+                result = subprocess.run(
+                    ["bash", "scripts/weak-network.sh", "--dry-run", preset, "192.0.2.1", "192.0.2.2"],
+                    cwd=REPO, capture_output=True, text=True, timeout=5,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                rules = [line for line in result.stdout.splitlines() if line.startswith("dummynet ")]
+                self.assertTrue(any("out quick inet proto udp from 192.0.2.1 to 192.0.2.2" in line for line in rules))
+                self.assertTrue(any("in quick inet proto udp from 192.0.2.2 to 192.0.2.1" in line for line in rules))
+                self.assertTrue(all("proto udp" in line and " any " not in line for line in rules))
+                self.assertIn(f"bw {bandwidth} delay {delay} plr {loss}", result.stdout)
+                if preset == "lan-wifi":
+                    self.assertIn("probability 20%", result.stdout)
+                    self.assertIn("delay 25 plr 0.02", result.stdout)
+                if sys.platform == "darwin":
+                    parsed = subprocess.run(
+                        ["/sbin/pfctl", "-n", "-a", "com.apple/mac-desktop-weak-network", "-f", "-"],
+                        input="\n".join(rules) + "\n", capture_output=True, text=True, timeout=5,
+                    )
+                    self.assertEqual(parsed.returncode, 0, parsed.stderr)
+
+    def test_rejects_address_expressions_and_mixed_families(self):
+        for peer in ("any", "192.0.2.0/24", "192.0.2.2\nblock all", "fd00::2"):
+            result = subprocess.run(
+                ["bash", "scripts/weak-network.sh", "--dry-run", "wan-good", "192.0.2.1", peer],
+                cwd=REPO, capture_output=True, text=True, timeout=5,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertNotIn("dummynet", result.stdout)
+
+    def simulated_session(self, root, stop, pf_profile="disabled-clean"):
+        def fixture_path(name):
+            return shlex.quote(str(root / name))
+
+        script = root / "weak-network.sh"
+        source = (REPO / "scripts/weak-network.sh").read_text()
+        script.write_text(source.replace("/var/run/mac-desktop-weak-network", fixture_path("state"))
+                          .replace("/sbin/pfctl", fixture_path("pfctl"))
+                          .replace("/usr/sbin/dnctl", fixture_path("dnctl"))
+                          .replace("(( EUID == 0 ))", "true"))
+        shim = root / "shim"
+        shim.write_text(f"#!{sys.executable}\n" + WEAK_NETWORK_COMMANDS)
+        shim.chmod(0o755)
+        for command in ("pfctl", "dnctl"):
+            (root / command).symlink_to(shim)
+        return ["bash", str(script)], {
+            **os.environ, "TEST_ROOT": str(root), "TEST_STOP": stop, "TEST_PF_PROFILE": pf_profile,
+        }
+
+    @contextmanager
+    def run_simulated_session(self, command, env):
+        with subprocess.Popen(
+            [*command, "wan-fair", "192.0.2.1", "192.0.2.2"],
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True,
+        ) as process:
+            try:
+                yield process
+            finally:
+                if process.poll() is None:
+                    with suppress(ProcessLookupError):
+                        os.killpg(process.pid, signal.SIGKILL)
+                    process.wait(timeout=5)
+
+    def wait_for_pf_marker(self, root, marker, process):
+        deadline = time.monotonic() + 5
+        while not (root / marker).exists() and process.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertTrue((root / marker).exists(), f"mock PF did not reach {marker}")
+
+    def restore_session(self, command, env, root):
+        restored = subprocess.run([*command, "--restore"], env=env, capture_output=True, text=True, timeout=8)
+        self.assertEqual(restored.returncode, 0, restored.stderr)
+        for path in ("state", "loaded", "pf-enabled", "42870", "42871"):
+            self.assertFalse((root / path).exists(), path)
+
+    def restore_abandoned_session_twice(self, command, env, root):
+        self.restore_session(command, env, root)
+        self.restore_session(command, env, root)
+
+    def start_and_restore_session(self, command, env, root):
+        with self.run_simulated_session(command, env) as process:
+            self.wait_for_pf_marker(root, "pf-enabled", process)
+            self.restore_session(command, env, root)
+            output, errors = process.communicate(timeout=8)
+            self.assertEqual(process.returncode, 0, errors)
+            self.assertIn("wan-fair active for UDP", output)
+
+    def test_recovers_an_abandoned_directory_before_any_setup(self):
+        with tempfile.TemporaryDirectory(dir=REPO / ".cache") as temporary:
+            root = Path(temporary)
+            command, env = self.simulated_session(root, "empty")
+            (root / "state").mkdir()
+            restored = subprocess.run([*command, "--restore"], env=env, capture_output=True, text=True, timeout=8)
+            self.assertEqual(restored.returncode, 0, restored.stderr)
+            self.assertFalse((root / "state").exists())
+            self.assertFalse((root / "calls").exists())
+
+    def test_restores_after_sigkill_during_anchor_load_or_pf_enable(self):
+        markers = {"during-load": "partial-anchor", "before-enable": "loaded", "after-enable": "pf-enabled"}
+        for stop, marker in markers.items():
+            with self.subTest(stop=stop), tempfile.TemporaryDirectory(dir=REPO / ".cache") as temporary:
+                root = Path(temporary)
+                command, env = self.simulated_session(root, stop)
+                with self.run_simulated_session(command, env) as process:
+                    self.wait_for_pf_marker(root, marker, process)
+                    self.assertTrue((root / "state" / "we-enabled-pf").is_file())
+                    os.killpg(process.pid, signal.SIGKILL)
+                    self.assertEqual(process.wait(timeout=5), -signal.SIGKILL)
+
+                self.restore_abandoned_session_twice(command, env, root)
+                calls = (root / "calls").read_text().splitlines()
+                self.assertEqual(calls.count("pfctl -e"), int(stop == "after-enable"))
+                self.assertEqual(calls.count("pfctl -d"), 1)
+                if stop == "during-load":
+                    self.start_and_restore_session(command, {**env, "TEST_STOP": "restore"}, root)
+                    relaunch_calls = (root / "calls").read_text().splitlines()[len(calls):]
+                    self.assertEqual(relaunch_calls.count("pfctl -e"), 1)
+                    self.assertEqual(relaunch_calls.count("pfctl -d"), 1)
+                    self.assertFalse((root / "partial-anchor").exists())
+
+    def test_retries_restore_after_real_pf_disable_error(self):
+        with tempfile.TemporaryDirectory(dir=REPO / ".cache") as temporary:
+            root = Path(temporary)
+            command, env = self.simulated_session(root, "disable-error")
+            state = root / "state"
+            state.mkdir()
+            (state / "we-enabled-pf").touch()
+            (root / "pf-enabled").touch()
+            restored = subprocess.run([*command, "--restore"], env=env, capture_output=True, text=True, timeout=8)
+            self.assertNotEqual(restored.returncode, 0)
+            self.assertIn("DIOCSTOP: Input/output error", restored.stderr)
+            self.assertTrue((state / "we-enabled-pf").is_file())
+            self.assertTrue((root / "pf-enabled").is_file())
+            restored = subprocess.run([*command, "--restore"], env={**env, "TEST_STOP": "restore"},
+                                      capture_output=True, text=True, timeout=8)
+            self.assertEqual(restored.returncode, 0, restored.stderr)
+            self.assertFalse(state.exists())
+            self.assertFalse((root / "pf-enabled").exists())
+
+    def test_rejects_unsafe_pf_setup_before_network_changes(self):
+        dormant_rules = "PF 当前停用且已载有其他规则，启用会影响整机网络，已取消"
+        for profile, error in (
+            ("enabled", "PF is already enabled"),
+            ("unknown-status", "Cannot determine whether PF is enabled"),
+            ("root-filter", dormant_rules),
+            ("nested-nat", dormant_rules),
+            ("nested-dummynet", dormant_rules),
+            ("nested-query-error", "DIOCGETRULES"),
+            ("dormant-state", "PF is disabled and has existing states"),
+            ("occupied-anchor", "The weak-network PF anchor is already in use"),
+        ):
+            with self.subTest(profile=profile), tempfile.TemporaryDirectory(dir=REPO / ".cache") as temporary:
+                root = Path(temporary)
+                command, env = self.simulated_session(root, "load-error", pf_profile=profile)
+                result = subprocess.run(
+                    [*command, "wan-fair", "192.0.2.1", "192.0.2.2"], env=env,
+                    capture_output=True, text=True, timeout=8,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertTrue((root / "calls").exists(), result.stderr)
+                calls = (root / "calls").read_text().splitlines()
+                self.assertTrue(all(call.startswith("pfctl ") and " -s " in call for call in calls), calls)
+                self.assertIn(error, result.stderr)
+                if profile == "occupied-anchor":
+                    anchor_query = "pfctl -a com.apple/mac-desktop-weak-network -s "
+                    self.assertFalse(any(call.startswith(anchor_query) for call in calls), calls)
+                self.assertFalse((root / "state").exists())
+
+    def test_starts_with_pf_disabled_before_its_first_enable(self):
+        with tempfile.TemporaryDirectory(dir=REPO / ".cache") as temporary:
+            root = Path(temporary)
+            command, env = self.simulated_session(root, "restore", pf_profile="disabled-never-enabled")
+            self.start_and_restore_session(command, env, root)
+            calls = (root / "calls").read_text().splitlines()
+            self.assertEqual(calls.count("pfctl -e"), 1)
+            self.assertEqual(calls.count("pfctl -d"), 1)
+
+    def test_restores_only_its_rules_pipes_and_pf_state(self):
+        for stop in ("interrupt", "restore", "load-error", "enable-interrupt", "killed"):
+            with self.subTest(stop=stop), tempfile.TemporaryDirectory(
+                dir=REPO / ".cache", prefix="weak network $state ",
+            ) as temporary:
+                root = Path(temporary)
+                command, env = self.simulated_session(root, stop)
+                with self.run_simulated_session(command, env) as process:
+                    if stop != "load-error":
+                        marker = "enabling" if stop == "enable-interrupt" else "pf-enabled"
+                        self.wait_for_pf_marker(root, marker, process)
+                        if stop in ("interrupt", "enable-interrupt"):
+                            os.killpg(process.pid, signal.SIGINT)
+                        elif stop == "killed":
+                            os.killpg(process.pid, signal.SIGKILL)
+                            process.wait(timeout=5)
+                            self.restore_abandoned_session_twice(command, env, root)
+                        else:
+                            self.restore_session(command, env, root)
+                    _, errors = process.communicate(timeout=8)
+                    expected_exit = {"interrupt": 130, "restore": 0, "load-error": 1,
+                                     "enable-interrupt": 130, "killed": -signal.SIGKILL}
+                    self.assertEqual(process.returncode, expected_exit[stop], errors)
+                self.assertFalse((root / "state").exists())
+                clear_anchor = "pfctl -a com.apple/mac-desktop-weak-network -f /dev/null\n"
+                calls = (root / "calls").read_text()
+                self.assertFalse((root / "pf-enabled").exists())
+                self.assertEqual(calls.count("pfctl -e\n"), 0 if stop == "load-error" else 1)
+                self.assertEqual(calls.count("pfctl -d\n"), 1)
+                self.assertEqual(calls.count(clear_anchor), 1)
+                self.assertEqual(calls.count("dnctl pipe delete 42870\n"), 1)
+                self.assertEqual(calls.count("dnctl pipe delete 42871\n"), 1)
+                self.assertTrue(calls.endswith(
+                    clear_anchor +
+                    "dnctl pipe show 42870\n"
+                    "dnctl pipe delete 42870\n"
+                    "dnctl pipe show 42871\n"
+                    "dnctl pipe delete 42871\n"
+                    "pfctl -d\n"
+                ))
+
+
+
+WEAK_NETWORK_COMMANDS = """
+import os
+from pathlib import Path
+import sys
+import time
+
+root = Path(os.environ["TEST_ROOT"])
+name = Path(sys.argv[0]).name
+args = sys.argv[1:]
+if name == "pfctl" and args[:1] == ["-q"]:
+    args.pop(0)
+with (root / "calls").open("a") as log:
+    print(name, *args, file=log)
+if name == "pfctl":
+    pf_enabled = root / "pf-enabled"
+    profile = os.environ["TEST_PF_PROFILE"]
+    if args == ["-s", "info"]:
+        status = {
+            "enabled": "Status: Enabled for 0 days 01:00:00           Debug: Urgent",
+            "disabled-clean": "Status: Disabled for 0 days 00:01:00",
+            "disabled-never-enabled": "Status: Disabled                              Debug: Urgent",
+            "unknown-status": "Status: DisabledUnknown                        Debug: Urgent",
+        }
+        print("Status: Enabled" if pf_enabled.exists() else status.get(profile, "Status: Disabled"))
+    elif args == ["-s", "rules"]:
+        print('scrub-anchor "com.apple/*" all fragment reassemble')
+        print('anchor "com.apple/*" all')
+        if profile == "root-filter":
+            print("block drop all")
+    elif args == ["-s", "nat"]:
+        print('nat-anchor "com.apple/*" all')
+        print('rdr-anchor "com.apple/*" all')
+    elif args == ["-s", "dummynet"]:
+        print('dummynet-anchor "com.apple/*"')
+    elif args == ["-s", "states"] and profile == "dormant-state":
+        print("all udp 192.0.2.10:12345 -> 198.51.100.2:3478 MULTIPLE:MULTIPLE")
+    elif args == ["-v", "-s", "Anchors"]:
+        for ruleset in ("com.apple", "com.apple/lab", "com.apple/lab/nested"):
+            print(" ", ruleset)
+        if profile == "occupied-anchor" or (root / "partial-anchor").exists():
+            print("  com.apple/mac-desktop-weak-network")
+    elif args[:2] == ["-a", "com.apple"] and args[2:] == ["-s", "rules"]:
+        print('anchor "200.AirDrop/*" all')
+    elif args[:2] == ["-a", "com.apple/lab/nested"] and args[2:3] == ["-s"]:
+        if profile == "nested-nat" and args[3] == "nat":
+            print("nat on en0 inet from 192.0.2.0/24 to any -> 198.51.100.5")
+        if profile == "nested-dummynet" and args[3] == "dummynet":
+            print("dummynet out all pipe 1")
+        if profile == "nested-query-error" and args[3] == "rules":
+            print("pfctl: DIOCGETRULES: Input/output error", file=sys.stderr)
+    elif args == ["-e"]:
+        assert (root / "state" / "we-enabled-pf").exists()
+        assert (root / "loaded").exists()
+        pf_enabled.touch()
+        stop = os.environ["TEST_STOP"]
+        if stop == "enable-interrupt":
+            (root / "enabling").touch()
+            time.sleep(0.5)
+        if stop == "after-enable":
+            time.sleep(10)
+    elif args == ["-d"]:
+        if os.environ["TEST_STOP"] == "disable-error":
+            print("pfctl: DIOCSTOP: Input/output error", file=sys.stderr)
+            sys.exit(1)
+        if not pf_enabled.exists():
+            print("pfctl: pf not enabled", file=sys.stderr)
+            sys.exit(1)
+        pf_enabled.unlink()
+    elif "-f" in args and "-n" not in args:
+        assert args[:2] == ["-a", "com.apple/mac-desktop-weak-network"]
+        if args[-1] == "/dev/null":
+            (root / "partial-anchor").unlink(missing_ok=True)
+            (root / "loaded").unlink(missing_ok=True)
+            sys.exit(0)
+        if os.environ["TEST_STOP"] == "load-error":
+            sys.exit(1)
+        if os.environ["TEST_STOP"] == "during-load":
+            (root / "partial-anchor").touch()
+            time.sleep(10)
+        (root / "loaded").touch()
+        if os.environ["TEST_STOP"] == "before-enable":
+            time.sleep(10)
+elif args[2] == "config":
+    (root / args[1]).touch()
+elif args[1] == "show":
+    if (root / args[2]).exists():
+        print(args[2] + ":")
+elif args[1] == "delete":
+    (root / args[2]).unlink()
+"""
 
 
 class DeploymentTest(unittest.TestCase):
