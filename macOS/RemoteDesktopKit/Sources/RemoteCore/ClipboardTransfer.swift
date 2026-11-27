@@ -237,6 +237,7 @@ public enum TransferChannelEvent: Sendable {
     private var outgoingPreparation: Task<Void, Never>?
     private var poll: Task<Void, Never>?
     private var pendingPolicy: TransferControl?
+    private var pendingClipboardAck: UUID?
     private var pendingErrors: [TransferControl] = []
     private var expectedPolicyAck: UUID?
     private var firstPolicy = true
@@ -313,6 +314,7 @@ public enum TransferChannelEvent: Sendable {
         guard enabled || changeCount == nil else { return }
         if enabled {
             files?.flush()
+            flushClipboardAck()
             flushErrors()
         }
 
@@ -454,7 +456,8 @@ public enum TransferChannelEvent: Sendable {
             guard poll != nil, channel.bufferedAmount != nil else { return }
             if isBinary {
                 if enabled { receiveChunk(data) }
-            } else if data.count <= TransferChunk.maximumPacketSize,
+            } else if data.count <= TransferChunk.maximumPacketSize, !data.contains(0),
+                      String(data: data, encoding: .utf8) != nil,
                       let control = try? JSONDecoder().decode(TransferControl.self, from: data) {
                 receiveControl(control)
             }
@@ -477,7 +480,7 @@ public enum TransferChannelEvent: Sendable {
 
     private var pollDelay: Duration {
         if files?.needsPolling == true || outgoing != nil || pendingCopy != nil ||
-            pendingPolicy != nil || !pendingErrors.isEmpty {
+            pendingPolicy != nil || pendingClipboardAck != nil || !pendingErrors.isEmpty {
             return .milliseconds(20)
         }
         return .milliseconds(100)
@@ -510,6 +513,7 @@ public enum TransferChannelEvent: Sendable {
         receivedCopy = nil
         outgoing = nil
         pendingCopy = nil
+        pendingClipboardAck = nil
         pendingErrors.removeAll()
         highestRevision = 0
         clipboardVersion = nil
@@ -550,6 +554,11 @@ public enum TransferChannelEvent: Sendable {
             guard let error = pendingErrors.first, sender.send(error) else { return }
             pendingErrors.removeFirst()
         }
+    }
+
+    private func flushClipboardAck() {
+        guard let id = pendingClipboardAck, sender.send(TransferControl(.ack, id: id)) else { return }
+        pendingClipboardAck = nil
     }
 
     private func receiveControl(_ message: TransferControl) {
@@ -659,7 +668,7 @@ public enum TransferChannelEvent: Sendable {
 
     private func applyReceivedCopy(at observedCount: Int) {
         guard clipboardRead == nil, clipboardWrite == nil, let copy = receivedCopy,
-              observedCount == changeCount else { return }
+              observedCount == changeCount, copy.isFile || pendingClipboardAck == nil else { return }
         receivedCopy = nil
         // Even an unsendable local copy made during the transfer keeps its contents.
         guard copy.localChangeAtStart == localCopyGeneration,
@@ -687,7 +696,8 @@ public enum TransferChannelEvent: Sendable {
             if copy.isFile {
                 files?.finishClipboardDelivery(id: copy.id, result: result)
             } else {
-                _ = sender.send(TransferControl(.ack, id: copy.id))
+                pendingClipboardAck = copy.id
+                flushClipboardAck()
             }
         case .changed:
             if copy.isFile { files?.finishClipboardDelivery(id: copy.id, result: result) }
@@ -705,8 +715,9 @@ public enum TransferChannelEvent: Sendable {
 
     private func receiveChunk(_ data: Data) {
         guard let chunk = TransferChunk(packet: data) else {
-            files?.rejectMalformedChunk()
-            if let id = incoming?.id { reject(id) }
+            guard let id = TransferChunk.transferID(in: data) else { return }
+            files?.rejectMalformedChunk(id: id)
+            if incoming?.id == id { reject(id) }
             return
         }
         if files?.receive(chunk) == true { return }

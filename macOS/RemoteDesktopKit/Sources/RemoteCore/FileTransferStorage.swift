@@ -32,19 +32,11 @@ public struct LocalReceivingFolder: FileReceivingFolder {
     }
 
     public func publish(_ roots: [StagedFile], from staging: URL) throws -> [URL] {
-        var published: [URL] = []
-        do {
-            for item in roots {
-                try Task.checkCancellation()
-                published.append(try moveWithoutReplacing(item))
-            }
-            try Task.checkCancellation()
-            try FileManager.default.removeItem(at: staging)
-            return published
-        } catch {
-            for url in published.reversed() { try? FileManager.default.removeItem(at: url) }
-            throw error
-        }
+        let published = try roots.map(moveWithoutReplacing)
+        // Finder or a sync process can replace a published path. Cleanup is confined to staging.
+        try Task.checkCancellation()
+        try FileManager.default.removeItem(at: staging)
+        return published
     }
 
     public func discard(_ staging: URL) {

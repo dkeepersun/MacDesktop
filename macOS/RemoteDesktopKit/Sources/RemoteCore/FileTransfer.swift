@@ -296,8 +296,8 @@ package enum FileTransferEvent {
         return true
     }
 
-    func rejectMalformedChunk() {
-        if let incoming { reject(incoming, reason: .invalidContent) }
+    func rejectMalformedChunk(id: UUID) {
+        if let incoming, incoming.progress.id == id { reject(incoming, reason: .invalidContent) }
     }
 
     private func writeWindow(_ transfer: Incoming) {

@@ -1287,6 +1287,69 @@ private enum FileClipboardDelivery: CaseIterable {
     #expect(pair.hostClipboard.text == "next clipboard copy")
 }
 
+@Test @MainActor func clipboardAcknowledgesSuccessfulWritesAfterBackpressure() throws {
+    let pair = ClipboardPair()
+    defer { pair.close() }
+    let first = try pair.collectCopy("first copy", from: .host)
+    let next = try pair.collectCopy("next copy", from: .host)
+    let expected = try [first, next].map { packets in
+        let start = try #require(packets.first)
+        return try JSONDecoder().decode(TransferControl.self, from: start.data).transferID
+    }
+    pair.controllerChannel.bufferedAmount = 512 * 1024
+    pair.controllerChannel.receive(first)
+    #expect(pair.controllerClipboard.text == "first copy")
+    pair.controllerChannel.receive(next)
+    #expect(pair.controllerChannel.sent.isEmpty)
+    pair.controllerChannel.bufferedAmount = 256 * 1024
+    pair.controller.checkClipboard()
+    #expect(pair.controllerChannel.sent.isEmpty)
+
+    pair.controllerChannel.bufferedAmount = 128 * 1024
+    pair.controller.checkClipboard()
+    #expect(pair.controllerClipboard.text == "next copy")
+    #expect(pair.controllerChannel.controls.filter { $0.type == .ack }.map(\.transferID) == expected)
+}
+
+@Test(arguments: [false, true]) @MainActor func malformedFileChunkLeavesConcurrentClipboardCopyIntact(
+    oversized: Bool
+) throws {
+    let files = try TransferDirectories()
+    defer { files.remove() }
+    let pair = ClipboardPair(fileConfiguration: files.configuration)
+    defer { pair.close() }
+
+    let clipboard = try pair.collectCopy("unrelated clipboard copy", from: .host)
+    let fileID = UUID()
+    let start = TransferControl(.fileStart, id: fileID, byteCount: 0, manifestByteCount: 1, revision: 2)
+    pair.controllerChannel.receive([try #require(clipboard.first), (try JSONEncoder().encode(start), false)])
+    let payload = oversized ? Data(count: TransferChunk.maximumPayloadSize + 1) : Data()
+    let malformed = TransferChunk(id: fileID, sequence: 0, payload: payload)
+    pair.controllerChannel.receive([(malformed.encode(), true)])
+    pair.controllerChannel.receive(Array(clipboard.dropFirst()))
+
+    #expect(pair.controllerClipboard.text == "unrelated clipboard copy")
+    let errors = pair.controllerChannel.controls.filter { $0.type == .error }
+    #expect(errors.map(\.transferID) == [fileID])
+    #expect(errors.map(\.reason) == [.invalidContent])
+    #expect(files.receivedNames == [])
+}
+
+@Test @MainActor func fileStartRequiresUTF8ControlJSON() throws {
+    let files = try TransferDirectories()
+    defer { files.remove() }
+    let pair = ClipboardPair(fileConfiguration: files.configuration)
+    defer { pair.close() }
+
+    let url = protocolFixtureRoot.appending(path: "transfer/file-start.json")
+    let text = try String(contentsOf: url, encoding: .utf8)
+    let utf16 = try #require(text.data(using: .utf16LittleEndian))
+    pair.controllerChannel.receive([(utf16, false)])
+    #expect(pair.receivedFileBytes.isEmpty)
+    pair.controllerChannel.receive([(Data(text.utf8), false)])
+    #expect(pair.receivedFileBytes == [0])
+}
+
 @Test @MainActor func folderCopyAcceptsALargeManifestAndRenamesConflictingChildren() async throws {
     let files = try TransferDirectories()
     defer { files.remove() }
@@ -1350,32 +1413,51 @@ private enum FileClipboardDelivery: CaseIterable {
     })
 }
 
-@Test @MainActor func fileTransferReportsAPublishFailureAndDiscardsStaging() async throws {
+@Test(arguments: [false, true]) @MainActor func fileTransferReportsAPublishFailureAndDiscardsStaging(
+    afterFirstMove: Bool
+) async throws {
     let files = try TransferDirectories()
     defer { files.remove() }
-    let source = try files.sparseFile(named: "sample.bin", size: 10)
-    let configuration = FileTransferConfiguration(receivingFolder: FailingReceivingFolder(directory: files.destination))
+    let source = files.source.appendingPathComponent("sample.bin")
+    let contents = Data([1, 2, 3])
+    try contents.write(to: source)
+    let second = try files.sparseFile(named: "other.bin", size: 10)
+    let configuration = FileTransferConfiguration(receivingFolder:
+        FailingReceivingFolder(directory: files.destination, afterFirstMove: afterFirstMove))
     let pair = ClipboardPair(fileConfiguration: configuration)
     defer { pair.close() }
-    pair.hostClipboard.copyFiles([source])
+    pair.hostClipboard.copyFiles([source, second])
     pair.host.checkClipboard()
 
     try #require(await pair.driveFileTransfers {
-        pair.fileFailures.count == 2 && files.receivedNames == []
+        pair.fileFailures.count == 2 && files.receivedNames?.isSubset(of: ["sample.bin"]) == true
     })
     #expect(pair.fileFailures == [.fileTransferFailed, .fileTransferFailed])
     #expect(pair.completedFiles.isEmpty)
     #expect(pair.controllerClipboard.items.isEmpty)
+    if afterFirstMove {
+        #expect(files.receivedNames == ["sample.bin"])
+        #expect(try Data(contentsOf: files.destination.appendingPathComponent("sample.bin")) == contents)
+    } else {
+        #expect(files.receivedNames == [])
+    }
 }
 
 private struct FailingReceivingFolder: FileReceivingFolder {
     private let receivingFolder: LocalReceivingFolder
 
-    init(directory: URL) { receivingFolder = LocalReceivingFolder(directory: directory) }
+    private let afterFirstMove: Bool
+
+    init(directory: URL, afterFirstMove: Bool) {
+        receivingFolder = LocalReceivingFolder(directory: directory)
+        self.afterFirstMove = afterFirstMove
+    }
 
     func makeStagingDirectory() throws -> URL { try receivingFolder.makeStagingDirectory() }
     func publish(_ roots: [StagedFile], from staging: URL) throws -> [URL] {
-        throw CocoaError(.fileWriteNoPermission)
+        guard afterFirstMove, let last = roots.last else { throw CocoaError(.fileWriteNoPermission) }
+        try FileManager.default.removeItem(at: last.url)
+        return try receivingFolder.publish(roots, from: staging)
     }
     func discard(_ staging: URL) { receivingFolder.discard(staging) }
 }

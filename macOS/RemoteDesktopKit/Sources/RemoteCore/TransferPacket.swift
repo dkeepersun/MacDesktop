@@ -51,12 +51,18 @@ package struct TransferChunk {
     }
 
     package init?(packet: Data) {
-        guard packet.count > Self.headerSize, packet.count <= Self.maximumPacketSize else { return nil }
-        let (bytes, sequence) = packet.withUnsafeBytes {
-            ($0.loadUnaligned(as: uuid_t.self), $0.loadUnaligned(fromByteOffset: 16, as: UInt32.self))
+        guard packet.count > Self.headerSize, packet.count <= Self.maximumPacketSize,
+              let id = Self.transferID(in: packet) else { return nil }
+        let sequence = packet.withUnsafeBytes {
+            $0.loadUnaligned(fromByteOffset: 16, as: UInt32.self)
         }
-        self.init(id: UUID(uuid: bytes), sequence: UInt32(bigEndian: sequence),
+        self.init(id: id, sequence: UInt32(bigEndian: sequence),
                   payload: packet.dropFirst(Self.headerSize))
+    }
+
+    static func transferID(in packet: Data) -> UUID? {
+        guard packet.count >= MemoryLayout<uuid_t>.size else { return nil }
+        return packet.withUnsafeBytes { UUID(uuid: $0.loadUnaligned(as: uuid_t.self)) }
     }
 
     package func encode() -> Data {
