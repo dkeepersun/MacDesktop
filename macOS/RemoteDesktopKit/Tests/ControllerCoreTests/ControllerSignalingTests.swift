@@ -2746,6 +2746,30 @@ private enum RestoreWindowOpening: CaseIterable { case pending, automatic, manua
     #expect(fixture.peer.closed)
 }
 
+@Test(.timeLimit(.minutes(1)), arguments: [true, false])
+@MainActor func peerFailureBeforeSignalingEndsRestoreRespectsHostStatus(hostOnline: Bool) async throws {
+    let fixture = try await ControllerFixture(savedHostID: "mini-1")
+    defer { fixture.connection.finish() }
+    let controller = fixture.controller
+    try await fixture.connection.deliver(SignalingMessage(.sessionStarted(sessionID: "restored", iceServers: [])))
+    try #require(controller.hasRestoredSessionWindowRequest)
+
+    await fixture.peer.onPathChange?(.failed)
+    #expect(controller.state == .disconnected(.networkInterrupted))
+    #expect(fixture.peer.closed)
+    try await fixture.connection.deliver(SignalingMessage(
+        .sessionEnded(sessionID: "restored", reason: .networkInterrupted)
+    ))
+    try await fixture.connection.deliver(SignalingMessage(.deviceList([fixture.host])))
+    #expect(controller.state == .disconnected(.networkInterrupted))
+    let host = Device(role: .host, name: fixture.host.name, installationID: fixture.host.installationID, online: hostOnline)
+    try await fixture.connection.deliver(SignalingMessage(.deviceList([host])))
+
+    #expect(controller.hosts == [host])
+    #expect(controller.state == (hostOnline ? .disconnected(.networkInterrupted) : .idle))
+    #expect(!controller.takeRestoredSessionWindowRequest())
+}
+
 @Test(.timeLimit(.minutes(1))) @MainActor func accessibilityGrantStartsCaptureInTheExistingSession() async throws {
     let access = FakeControllerPermissionAccess(granted: false)
     let keyboard = FakeKeyboardTap()

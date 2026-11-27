@@ -478,12 +478,12 @@ public enum ControllerMouseEvent {
         try await requestSession(with: host, restoring: false)
     }
 
-    private func isHostOnline(_ installationID: String) -> Bool {
-        hosts.contains { $0.installationID == installationID && $0.online }
+    private func onlineHost(withID installationID: String) -> Device? {
+        hosts.first { $0.installationID == installationID && $0.online }
     }
 
     private func requestSession(with host: Device, restoring: Bool) async throws -> Bool {
-        guard let socket, host.role == .host, host.online, isHostOnline(host.installationID) else { return false }
+        guard let socket, host.role == .host, host.online, onlineHost(withID: host.installationID) != nil else { return false }
         if let selectedHostID {
             guard state.active, selectedHostID == host.installationID else { return false }
             if !restoring { sessionRestore = nil }
@@ -511,13 +511,13 @@ public enum ControllerMouseEvent {
         switch message.payload {
         case let .deviceList(devices):
             hosts = devices.filter { $0.role == .host }
-            if case let .interrupted(hostID) = sessionRestore {
+            if case let .interrupted(hostID) = sessionRestore, onlineHost(withID: hostID) == nil {
                 sessionRestore = nil
-                if !isHostOnline(hostID) { state = .idle }
+                state = .idle
             }
             if let resumeHostID {
                 self.resumeHostID = nil
-                if !state.active, let host = hosts.first(where: { $0.installationID == resumeHostID && $0.online }) {
+                if !state.active, let host = onlineHost(withID: resumeHostID) {
                     _ = try? await requestSession(with: host, restoring: true)
                 }
             }
@@ -577,13 +577,12 @@ public enum ControllerMouseEvent {
                 }
                 if sessionRestore == .requested { sessionRestore = .ready }
             } catch {
-                clearSession()
-                state = .disconnected(.networkInterrupted)
+                finishSession(.networkInterrupted)
                 try await connection.send(SignalingMessage(.sessionEnded(sessionID: id, reason: .networkInterrupted)))
             }
         case let .sessionRejected(reason) where session == nil && selectedHostID != nil:
             if state.active {
-                finishSignaledSession(reason)
+                finishSession(reason)
             } else {
                 clearSession()
             }
@@ -594,7 +593,7 @@ public enum ControllerMouseEvent {
         case let .iceCandidate(id, candidate) where session?.id == id:
             session?.addRemoteCandidate(candidate)
         case let .sessionEnded(id, reason) where session?.id == id:
-            finishSignaledSession(reason)
+            finishSession(reason)
         default:
             break
         }
@@ -606,15 +605,15 @@ public enum ControllerMouseEvent {
         return true
     }
 
-    private func finishSignaledSession(_ reason: DisconnectReason) {
+    private func finishSession(_ reason: DisconnectReason) {
         let restoringHostID = sessionRestore == nil ? nil : selectedHostID
         let hostWentOffline = restoringHostID.map {
-            reason == .hostDisconnected || (reason == .networkInterrupted && !isHostOnline($0))
+            reason == .hostDisconnected || (reason == .networkInterrupted && onlineHost(withID: $0) == nil)
         } ?? false
         state = hostWentOffline ? .idle : .disconnected(reason)
         clearSession()
         if let restoringHostID, reason == .networkInterrupted, !hostWentOffline {
-            // A host signaling disconnect sends the session end before the offline device list.
+            // The device list may confirm that the host went offline after either peer reported a failure.
             sessionRestore = .interrupted(hostID: restoringHostID)
         }
     }
@@ -670,10 +669,12 @@ public enum ControllerMouseEvent {
 
     private func end(_ reason: DisconnectReason) -> Task<Void, Never>? {
         guard state.active else { return nil }
-        state = .disconnected(reason)
         // While a request is pending, its reply supplies the session ID to end.
-        guard let id = session?.id else { return nil }
-        clearSession()
+        guard let id = session?.id else {
+            state = .disconnected(reason)
+            return nil
+        }
+        finishSession(reason)
         guard let socket else { return nil }
         return Task { [weak self] in
             guard self?.socket === socket else { return }
