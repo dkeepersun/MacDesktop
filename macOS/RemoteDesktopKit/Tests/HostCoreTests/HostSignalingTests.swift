@@ -128,6 +128,9 @@ import Testing
     #expect(peer.videoDiagnostics.isEmpty)
 
     peer.hasInputBufferCapacity = true
+    try await waitFor(timeout: .seconds(1)) { !peer.videoDiagnostics.isEmpty }
+    #expect(peer.videoDiagnostics.count == 1)
+    #expect(peer.videoDiagnostics.first?.encodeMilliseconds == nil)
     peer.encoderLog?.receive("Compression session created with hw accl enabled")
     peer.report = PeerStatistics(
         outboundVideo: .init(
@@ -186,6 +189,84 @@ import Testing
     #expect(configuredCodec == .h264)
     try capture.expectFrameDelivered(to: peer.video)
     #expect(peer.channelLabels == ["input"])
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func hostSendsOnlyTheLatestSnapshotAfterQueuedInputResults() async throws {
+    let peer = OfferPeer()
+    peer.acceptsVideoDiagnostics = false
+    var rejectEchoes = true
+    var rejectedEchoes = 0
+    peer.acceptsEcho = { _ in
+        if rejectEchoes {
+            rejectedEchoes += 1
+            return false
+        }
+        // An accepted input result leaves bytes in the DataChannel buffer.
+        peer.acceptsVideoDiagnostics = false
+        return true
+    }
+    let capture = Capture()
+    let log = AsyncStream.makeStream(of: String.self)
+    defer { log.continuation.finish() }
+    let host = HostSessionEngine(
+        capture: capture, access: grantedHostPermissions(), injectKey: { _ in true },
+        logVideoDiagnostics: { log.continuation.yield($0) },
+        makePeer: { _, _ in peer }, send: { _ in }
+    )
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "diagnostics-priority", iceServers: [])))
+    let deliver = try #require(peer.onInput)
+    deliver(.message(InputMessage(1, .keyDown("KeyA"))))
+    deliver(.message(InputMessage(2, .keyUp("KeyA"))))
+
+    var samples = log.stream.makeAsyncIterator()
+    capture.frameCounts = .init(idle: 1)
+    _ = try #require(await samples.next())
+    capture.frameCounts = .init(idle: 4)
+    _ = try #require(await samples.next())
+    #expect(peer.videoDiagnostics.isEmpty)
+
+    peer.acceptsVideoDiagnostics = true
+    let previousRejections = rejectedEchoes
+    try await waitFor(timeout: .seconds(1)) { rejectedEchoes > previousRejections }
+    #expect(rejectedEchoes > previousRejections)
+    #expect(peer.videoDiagnostics.isEmpty)
+
+    rejectEchoes = false
+    #expect(await echoIDs(through: 2, from: peer.echoes.stream) == [1, 2])
+    #expect(peer.videoDiagnostics.isEmpty)
+
+    peer.acceptsVideoDiagnostics = true
+    try await waitFor(timeout: .seconds(1)) { !peer.videoDiagnostics.isEmpty }
+    #expect(peer.videoDiagnostics.map(\.idleFrames) == [3])
+    await host.close()
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: [false, true])
+@MainActor func hostDiscardsBlockedDiagnosticsOnClose(closingChannel: Bool) async throws {
+    let peer = OfferPeer()
+    peer.acceptsVideoDiagnostics = false
+    let log = AsyncStream.makeStream(of: String.self)
+    defer { log.continuation.finish() }
+    let host = HostSessionEngine(
+        capture: Capture(), access: grantedHostPermissions(),
+        logVideoDiagnostics: { log.continuation.yield($0) },
+        makePeer: { _, _ in peer }, send: { _ in }
+    )
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "diagnostics-close", iceServers: [])))
+    var samples = log.stream.makeAsyncIterator()
+    _ = try #require(await samples.next())
+    #expect(peer.videoDiagnostics.isEmpty)
+
+    if closingChannel {
+        let deliver = try #require(peer.onInput)
+        deliver(.closed)
+    } else {
+        await host.close()
+    }
+    peer.acceptsVideoDiagnostics = true
+    try await Task.sleep(for: .milliseconds(150))
+    #expect(peer.videoDiagnostics.isEmpty)
+    await host.close()
 }
 
 @Test(arguments: [
@@ -1775,9 +1856,12 @@ private func echoIDs(through end: UInt64, from stream: AsyncStream<InputMessage>
     var encoderLog: VideoEncoderLog?
     var encoderAcceleration: VideoEncoderAcceleration { encoderLog?.acceleration ?? .unknown }
     var videoDiagnostics: [HostVideoDiagnostics] = []
+    var acceptsVideoDiagnostics = true
     func readStatistics() async -> PeerStatistics { report }
-    func sendVideoDiagnostics(_ sample: HostVideoDiagnostics) {
+    func sendVideoDiagnostics(_ sample: HostVideoDiagnostics) -> Bool {
+        guard hasInputBufferCapacity, acceptsVideoDiagnostics else { return false }
         videoDiagnostics.append(sample)
+        return true
     }
     var beforeFinalStatistics: (() -> Void)?
     func closeWithFinalStatistics() -> Task<PeerStatistics?, Never> {

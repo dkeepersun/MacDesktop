@@ -2327,7 +2327,7 @@ private func largeCursorImage() throws -> Data {
 
 @MainActor private final class BufferedHostPeer: HostSessionPeer {
     func readStatistics() async -> PeerStatistics { PeerStatistics() }
-    func sendVideoDiagnostics(_ sample: HostVideoDiagnostics) {}
+    func sendVideoDiagnostics(_ sample: HostVideoDiagnostics) -> Bool { false }
     func closeWithFinalStatistics() -> Task<PeerStatistics?, Never> {
         close()
         return Task { nil }

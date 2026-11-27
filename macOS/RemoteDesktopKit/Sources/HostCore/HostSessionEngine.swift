@@ -105,7 +105,8 @@ public enum DisplayCaptureError: Error {
     private var queuedInput: ArraySlice<InputMessage> = []
     private var lastInputID: UInt64?
     private var pendingInputResults: [InputMessage] = []
-    private var inputResultRetry: Task<Void, Never>?
+    @ObservationIgnored private var pendingVideoDiagnostics: HostVideoDiagnostics?
+    private var inputSendRetry: Task<Void, Never>?
     private var cleanupTask: Task<Void, Never>?
     private var captureCleanup: [ObjectIdentifier: Task<Void, Never>] = [:]
     private var pressed: [(button: MouseButton, clickCount: Int)] = []
@@ -328,8 +329,10 @@ public enum DisplayCaptureError: Error {
                       )
                 else { return }
                 logVideoDiagnostics((["主机画面采样"] + sample.diagnosticLines).joined(separator: " | "))
-                if inputOpen, pendingInputResults.isEmpty, peer.hasInputBufferCapacity {
-                    peer.sendVideoDiagnostics(sample)
+                if inputOpen {
+                    pendingVideoDiagnostics = sample
+                    flushPendingVideoDiagnostics(on: current.peer)
+                    if pendingVideoDiagnostics != nil { retryInputSends(on: current) }
                 }
                 deadline = max(deadline + videoDiagnosticsInterval, clock.now + .seconds(1))
             }
@@ -638,9 +641,10 @@ public enum DisplayCaptureError: Error {
         inputOpen = false
         session.peer.onInput = nil
         queuedInput = []
-        inputResultRetry?.cancel()
-        inputResultRetry = nil
+        inputSendRetry?.cancel()
+        inputSendRetry = nil
         pendingInputResults = []
+        pendingVideoDiagnostics = nil
         deferredReleaseEchoes = []
         drainInput(on: session)
     }
@@ -657,14 +661,19 @@ public enum DisplayCaptureError: Error {
             }
             return
         }
-        guard inputResultRetry == nil else { return }
-        inputResultRetry = Task { [weak self, weak session] in
+        retryInputSends(on: session)
+    }
+
+    private func retryInputSends(on session: SignalingSession) {
+        guard inputSendRetry == nil else { return }
+        inputSendRetry = Task { [weak self, weak session] in
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .milliseconds(50)) } catch { return }
                 guard let self, let session, self.session === session, inputOpen else { return }
                 flushPendingInputResults(on: session.peer)
-                if pendingInputResults.isEmpty {
-                    inputResultRetry = nil
+                flushPendingVideoDiagnostics(on: session.peer)
+                if pendingInputResults.isEmpty, pendingVideoDiagnostics == nil {
+                    inputSendRetry = nil
                     return
                 }
             }
@@ -680,6 +689,12 @@ public enum DisplayCaptureError: Error {
             sentCount += 1
         }
         if sentCount > 0 { pendingInputResults.removeFirst(sentCount) }
+    }
+
+    private func flushPendingVideoDiagnostics(on peer: any SessionPeer) {
+        guard pendingInputResults.isEmpty, let sample = pendingVideoDiagnostics,
+              let peer = peer as? any HostSessionPeer, peer.sendVideoDiagnostics(sample) else { return }
+        pendingVideoDiagnostics = nil
     }
 
     private func transmitInputResult(_ result: InputMessage, on peer: any SessionPeer) -> Bool {

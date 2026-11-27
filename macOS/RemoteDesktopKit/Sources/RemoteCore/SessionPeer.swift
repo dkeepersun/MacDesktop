@@ -66,7 +66,7 @@ public protocol SharedDisplayVideoSink: AnyObject, Sendable {
     func createDataChannel(label: String) throws
     func makeOffer() async throws -> String
     func sendCursor(_ shape: CursorShape) async -> Bool
-    func sendVideoDiagnostics(_ sample: HostVideoDiagnostics)
+    func sendVideoDiagnostics(_ sample: HostVideoDiagnostics) -> Bool
     func closeWithFinalStatistics() -> Task<PeerStatistics?, Never>
 }
 

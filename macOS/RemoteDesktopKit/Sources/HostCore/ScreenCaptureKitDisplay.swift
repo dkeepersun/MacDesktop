@@ -46,7 +46,7 @@ import Synchronization
         displayID: CGDirectDisplayID, configuration video: SharedDisplayVideoConfiguration,
         sendingTo sink: any SharedDisplayVideoSink
     ) async throws {
-        let output = DisplayStreamOutput(sink: sink, counts: counts)
+        let output = makeStreamOutput(sendingTo: sink)
         let (stream, bounds) = try await startStream(displayID: displayID, output: output) { filter in
             let width = filter.contentRect.width * CGFloat(filter.pointPixelScale)
             let height = filter.contentRect.height * CGFloat(filter.pointPixelScale)
@@ -62,6 +62,10 @@ import Synchronization
             return configuration
         }
         capture = (stream, output, bounds)
+    }
+
+    func makeStreamOutput(sendingTo sink: any SharedDisplayVideoSink) -> DisplayStreamOutput {
+        DisplayStreamOutput(sink: sink, counts: counts)
     }
 
     public func checkScreenRecording() async throws {
@@ -114,18 +118,23 @@ private final class DisplayFrameCounter: Sendable {
     func recordDeliveredFrame() { counts.withLock { $0.delivered += 1 } }
 }
 
-private final class DisplayStreamOutput: NSObject, SCStreamOutput {
+final class DisplayStreamOutput: NSObject, SCStreamOutput {
     let queue = DispatchQueue(label: "com.dkeepersun.macdesktop.display-capture")
     private let sink: (any SharedDisplayVideoSink)?
     private let counts: DisplayFrameCounter?
 
-    init(sink: (any SharedDisplayVideoSink)?, counts: DisplayFrameCounter? = nil) {
+    fileprivate init(sink: (any SharedDisplayVideoSink)?, counts: DisplayFrameCounter? = nil) {
         self.sink = sink
         self.counts = counts
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sample: CMSampleBuffer, of type: SCStreamOutputType) {
-        guard let sink, type == .screen, sample.isValid,
+        guard type == .screen else { return }
+        receiveScreenSample(sample)
+    }
+
+    func receiveScreenSample(_ sample: CMSampleBuffer) {
+        guard let sink, sample.isValid,
               let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false)
                   as? [[SCStreamFrameInfo: Any]],
               let status = attachments.first?[.status] as? Int
@@ -134,11 +143,13 @@ private final class DisplayStreamOutput: NSObject, SCStreamOutput {
             counts?.recordIdleFrame()
             return
         }
-        guard status == SCFrameStatus.complete.rawValue, let buffer = sample.imageBuffer,
+        let isComplete = status == SCFrameStatus.complete.rawValue
+        guard isComplete || status == SCFrameStatus.started.rawValue, let buffer = sample.imageBuffer,
               sample.presentationTimeStamp.isNumeric else { return }
 
-        let timestamp = CMTimeConvertScale(sample.presentationTimeStamp, timescale: 1_000_000_000, method: .default)
         counts?.recordDeliveredFrame()
+        guard isComplete else { return }
+        let timestamp = CMTimeConvertScale(sample.presentationTimeStamp, timescale: 1_000_000_000, method: .default)
         sink.capture(buffer, timestampNanoseconds: timestamp.value)
     }
 }

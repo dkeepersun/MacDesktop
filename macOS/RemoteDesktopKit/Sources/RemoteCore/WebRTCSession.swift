@@ -200,11 +200,10 @@ private enum WebRTCError: Error {
         return inputChannel.sendData(RTCDataBuffer(data: data, isBinary: false))
     }
 
-    func sendVideoDiagnostics(_ sample: HostVideoDiagnostics) {
-        // Diagnostics are snapshots. Leave queued input results and cursor frames ahead of them.
+    func sendVideoDiagnostics(_ sample: HostVideoDiagnostics) -> Bool {
         guard let inputChannel, inputChannel.readyState == .open, inputChannel.bufferedAmount == 0,
-              let data = try? JSONEncoder().encode(sample), data.count <= HostVideoDiagnostics.maxFrameBytes else { return }
-        _ = inputChannel.sendData(RTCDataBuffer(data: data, isBinary: false))
+              let data = try? JSONEncoder().encode(sample), data.count <= HostVideoDiagnostics.maxFrameBytes else { return false }
+        return inputChannel.sendData(RTCDataBuffer(data: data, isBinary: false))
     }
 
     func readStatistics() async -> PeerStatistics {
