@@ -2468,12 +2468,15 @@ private func largeCursorImage() throws -> Data {
 
 @MainActor private final class SessionTestClipboard: Clipboard {
     private(set) var changeCount = 0
-    private(set) var contents: [ClipboardFormat: Data] = [:]
+    private(set) var items: ClipboardContents = []
+    var contents: [ClipboardFormat: Data] {
+        Dictionary(uniqueKeysWithValues: items.first?.map { ($0.format, $0.data) } ?? [])
+    }
     var text: String? { contents[.plainText].flatMap { String(data: $0, encoding: .utf8) } }
 
-    func readContents() -> [ClipboardFormat: Data] { contents }
+    func readContents(maximumBytes: Int) -> ClipboardSnapshot { .contents(items) }
 
-    func writeContents(_ contents: [ClipboardFormat: Data]) -> Int? {
+    func writeContents(_ contents: ClipboardContents) -> Int? {
         copy(contents)
         return changeCount
     }
@@ -2483,7 +2486,13 @@ private func largeCursorImage() throws -> Data {
     }
 
     func copy(_ contents: [ClipboardFormat: Data]) {
-        self.contents = contents
+        copy([ClipboardFormat.allCases.compactMap { format in
+            contents[format].map { ClipboardRepresentation(format, $0) }
+        }])
+    }
+
+    func copy(_ items: ClipboardContents) {
+        self.items = items
         changeCount += 1
     }
 }

@@ -44,6 +44,39 @@ import Testing
     #expect(pair.hostChannel.sent.isEmpty)
 }
 
+@Test @MainActor func clipboardTransferPreservesItemAndFormatOrderAndCountsAllItems() {
+    var notices = 0
+    let pair = ClipboardPair { event in
+        if case .clipboardTooLarge = event { notices += 1 }
+    }
+    defer { pair.close() }
+
+    let items: ClipboardContents = [
+        [.init(.rtf, Data("rtf".utf8)), .init(.plainText, Data("first".utf8))],
+        [.init(.png, Data([0xFF])), .init(.html, Data("<b>second</b>".utf8))],
+        [.init(.png, Data([0x00, 0xAA]))],
+    ]
+    pair.hostClipboard.copy(items)
+    pair.host.checkClipboard()
+    pair.deliver()
+    #expect(pair.controllerClipboard.items == items)
+    pair.controller.checkClipboard()
+    #expect(pair.controllerChannel.sent.isEmpty)
+
+    let reversedItems = Array(items.reversed())
+    pair.controllerClipboard.copy(reversedItems)
+    pair.controller.checkClipboard()
+    pair.deliver()
+    #expect(pair.hostClipboard.items == reversedItems)
+
+    let largeItem = [ClipboardRepresentation(.png, Data(repeating: 0xA1, count: 11 * 1024 * 1024))]
+    pair.controllerClipboard.copy([largeItem, largeItem])
+    pair.controller.checkClipboard()
+    #expect(notices == 1)
+    #expect(pair.controllerChannel.sent.isEmpty)
+    #expect(pair.hostClipboard.items == reversedItems)
+}
+
 @Test @MainActor func clipboardTransferPausesLargeImagesAtHighWaterAndResumesAtLowWater() throws {
     let pair = ClipboardPair()
     defer { pair.close() }
@@ -136,6 +169,36 @@ import Testing
     #expect(notices == 1)
     let keptPrevious = destination.contents == exactLimit
     #expect(keptPrevious)
+}
+
+@Test(arguments: [true, false]) @MainActor func clipboardTransferReportsOversizeWhileAnEarlierCopyIsBackpressured(
+    fromHost: Bool
+) {
+    var notices = 0
+    let pair = ClipboardPair { event in
+        if case .clipboardTooLarge = event { notices += 1 }
+    }
+    defer { pair.close() }
+    let (clipboard, sender, channel, destination) = fromHost
+        ? (pair.hostClipboard, pair.host, pair.hostChannel, pair.controllerClipboard)
+        : (pair.controllerClipboard, pair.controller, pair.controllerChannel, pair.hostClipboard)
+    clipboard.copy([.png: Data(repeating: 0xA1, count: 512 * 1024)])
+    sender.checkClipboard()
+    pair.deliver()
+    channel.bufferedAmount = 512 * 1024
+
+    clipboard.copy([.png: Data(repeating: 0xFF, count: 20 * 1024 * 1024 + 1)])
+    sender.checkClipboard()
+    clipboard.copy("背压期间的下一次复制")
+    sender.checkClipboard()
+
+    channel.bufferedAmount = 128 * 1024
+    for _ in 0..<16 {
+        sender.checkClipboard()
+        pair.deliver()
+    }
+    #expect(notices == 1)
+    #expect(destination.text == "背压期间的下一次复制")
 }
 
 @Test(arguments: [true, false]) @MainActor func clipboardTransferConvergesWhenBothSidesCopy(
@@ -239,10 +302,10 @@ import Testing
     let pair = ClipboardPair()
     defer { pair.close() }
     let id = UUID()
-    let start = Data("""
-        {"type":"start","transferID":"\(id.uuidString)","representations":\(manifest),"byteCount":2,"revision":1}
-        """.utf8)
-    let chunk = TransferChunk(id: id, sequence: 0, payload: Data([0x41, 0x42]))
+    let manifestData = Data("[\(manifest)]".utf8)
+    let start = try JSONEncoder().encode(TransferControl(.start, id: id, byteCount: 2,
+                                                        manifestByteCount: manifestData.count, revision: 1))
+    let chunk = TransferChunk(id: id, sequence: 0, payload: manifestData + Data([0x41, 0x42]))
     let end = try JSONEncoder().encode(TransferControl(.end, id: id))
     pair.controllerChannel.receive([(start, false), (chunk.encode(), true), (end, false)])
     #expect(pair.controllerClipboard.contents.isEmpty)
@@ -374,6 +437,24 @@ func clipboardTransferControlFixtureRoundTrip(_ fixture: String, _ kind: String)
     #expect(try encoder.encode(decoded) == canonical)
 }
 
+@Test @MainActor func clipboardTransferReceivesSharedMultiItemFixture() throws {
+    let pair = ClipboardPair()
+    defer { pair.close() }
+    let directory = protocolFixtureRoot.appending(path: "transfer")
+    let start = try Data(contentsOf: directory.appending(path: "start-mixed.json"))
+    let control = try JSONDecoder().decode(TransferControl.self, from: start)
+    let manifest = try String(contentsOf: directory.appending(path: "clipboard-manifest.json"), encoding: .utf8)
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+    let html = Data("<b>你好</b>".utf8)
+    let text = Data("你好".utf8)
+    let png = Data([0x89, 0x50, 0x4E, 0x47, 0x00])
+    let payload = Data(manifest.utf8) + html + text + png
+    let chunk = TransferChunk(id: control.transferID, sequence: 0, payload: payload)
+    let end = try JSONEncoder().encode(TransferControl(.end, id: control.transferID))
+    pair.controllerChannel.receive([(start, false), (chunk.encode(), true), (end, false)])
+    #expect(pair.controllerClipboard.items == [[.init(.html, html), .init(.plainText, text)], [.init(.png, png)]])
+}
+
 @Test func clipboardTransferBinaryFixtureRoundTrip() throws {
     let url = protocolFixtureRoot.appending(path: "transfer/chunk.hex")
     let hex = try String(contentsOf: url, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -437,12 +518,15 @@ func clipboardTransferControlFixtureRoundTrip(_ fixture: String, _ kind: String)
 
 @MainActor private final class TransferTestClipboard: Clipboard {
     private(set) var changeCount = 0
-    private(set) var contents: [ClipboardFormat: Data] = [:]
+    private(set) var items: ClipboardContents = []
+    var contents: [ClipboardFormat: Data] {
+        Dictionary(uniqueKeysWithValues: items.first?.map { ($0.format, $0.data) } ?? [])
+    }
     var text: String? { contents[.plainText].flatMap { String(data: $0, encoding: .utf8) } }
 
-    func readContents() -> [ClipboardFormat: Data] { contents }
+    func readContents(maximumBytes: Int) -> ClipboardSnapshot { .contents(items) }
 
-    func writeContents(_ contents: [ClipboardFormat: Data]) -> Int? {
+    func writeContents(_ contents: ClipboardContents) -> Int? {
         copy(contents)
         return changeCount
     }
@@ -452,7 +536,13 @@ func clipboardTransferControlFixtureRoundTrip(_ fixture: String, _ kind: String)
     }
 
     func copy(_ contents: [ClipboardFormat: Data]) {
-        self.contents = contents
+        copy([ClipboardFormat.allCases.compactMap { format in
+            contents[format].map { ClipboardRepresentation(format, $0) }
+        }])
+    }
+
+    func copy(_ items: ClipboardContents) {
+        self.items = items
         changeCount += 1
     }
 }

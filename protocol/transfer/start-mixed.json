@@ -1,11 +1,7 @@
 {
   "type": "start",
   "transferID": "01234567-89AB-4CDE-8FAB-0123456789AB",
-  "representations": [
-    {"format": "text/plain", "byteCount": 6},
-    {"format": "text/html", "byteCount": 13},
-    {"format": "image/png", "byteCount": 5}
-  ],
   "byteCount": 24,
-  "revision": 1
+  "revision": 1,
+  "manifestByteCount": 118
 }
