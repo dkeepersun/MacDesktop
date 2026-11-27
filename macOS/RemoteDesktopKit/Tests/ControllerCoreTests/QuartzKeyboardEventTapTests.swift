@@ -101,14 +101,18 @@ private func setNativeKeySender(_ sender: UInt64, on event: CGEvent) throws {
     }
 }
 
-@Test(arguments: [false, true])
-@MainActor func anApplePressCanReleaseThroughEitherNativeFormat(auxiliaryDown: Bool) throws {
+@Test(arguments: [false, true], [(true, true), (true, false), (false, true), (false, false)])
+@MainActor func anApplePressCanReleaseThroughEitherNativeFormat(
+    auxiliaryDown: Bool, knownSender: (down: Bool, up: Bool)
+) throws {
     let sender: UInt64 = 0x1_0000_0110
+    let downSender: UInt64 = knownSender.down ? sender : 0
+    let upSender: UInt64 = knownSender.up ? sender : 0
     let tap = QuartzKeyboardEventTap { $0 == sender ? (0x05AC, false) : (nil, false) }
-    let down = try auxiliaryDown ? auxiliaryKeyEvent(data1: 0x100A00, sender: sender)
-        : virtualKeyEvent(code: 0x64, isDown: true, sender: sender)
-    let up = try auxiliaryDown ? virtualKeyEvent(code: 0x64, isDown: false, sender: sender)
-        : auxiliaryKeyEvent(data1: 0x100B00, sender: sender)
+    let down = try auxiliaryDown ? auxiliaryKeyEvent(data1: 0x100A00, sender: downSender)
+        : virtualKeyEvent(code: 0x64, isDown: true, sender: downSender)
+    let up = try auxiliaryDown ? virtualKeyEvent(code: 0x64, isDown: false, sender: upSender)
+        : auxiliaryKeyEvent(data1: 0x100B00, sender: upSender)
     for _ in 0..<2 {
         #expect(try decodedKeyEvent(down, through: tap).key == "F8")
         #expect(releasedKeys(for: up, through: tap) == ["F8"])

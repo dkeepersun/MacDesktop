@@ -184,21 +184,30 @@ public struct ControllerKeyEvent: Sendable {
             return press.captured
         }
 
-        let candidates = heldMediaKeys.filter { $0.action == action || $0.action == media.alias }
+        func matchesAction(_ press: HeldMediaPress) -> Bool {
+            press.action == action || press.action == media.alias
+        }
+
+        func matchesKey(_ press: HeldMediaPress) -> Bool {
+            press.key == media.key(for: press.source) || (press.source == .unknown && press.key == media.dedicated)
+        }
+
         func pressFromSender() -> HeldMediaPress? {
-            exact ?? candidates.first { $0.sender == sender } ?? heldMediaKeys.first {
-                $0.sender == sender && $0.key == media.key(for: $0.source)
-            }
+            exact ?? heldMediaKeys.first { $0.sender == sender && matchesAction($0) }
+                ?? heldMediaKeys.first { $0.sender == sender && matchesKey($0) }
         }
 
         let matching: [HeldMediaPress]
         if sender != 0, let press = pressFromSender() {
             matching = [press]
-        } else if candidates.isEmpty || mediaSender(sender) == .unknown {
-            // An unidentified release must clear every possible press to avoid a stuck key.
-            matching = candidates
         } else {
-            matching = candidates.filter { $0.source == .unknown }
+            let candidates = heldMediaKeys.filter { matchesAction($0) || matchesKey($0) }
+            // An unidentified release clears every plausible press, including across native formats.
+            if candidates.isEmpty || mediaSender(sender) == .unknown {
+                matching = candidates
+            } else {
+                matching = candidates.filter { $0.source == .unknown }
+            }
         }
 
         if media.isDown {
@@ -226,10 +235,10 @@ public struct ControllerKeyEvent: Sendable {
             guard let dedicated = media.dedicatedKey, dedicated != fallback else {
                 return .key(ControllerKeyEvent(key: fallback, isDown: media.isDown, isRepeat: media.isRepeat))
             }
-            return .media(MediaTransition(action: .auxiliary(media.keyType), alias: media.trackAlias.map {
-                .auxiliary($0)
-            }, sender: hidSender(of: event), fallback: fallback, dedicated: dedicated,
-            isDown: media.isDown, isRepeat: media.isRepeat))
+            let alias = media.trackAlias.map(MediaTransition.Action.auxiliary)
+            return .media(MediaTransition(action: .auxiliary(media.keyType), alias: alias, sender: hidSender(of: event),
+                                          fallback: fallback, dedicated: dedicated, isDown: media.isDown,
+                                          isRepeat: media.isRepeat))
         }
 
         guard let input = virtualKeyEvent(for: type, event) else { return nil }

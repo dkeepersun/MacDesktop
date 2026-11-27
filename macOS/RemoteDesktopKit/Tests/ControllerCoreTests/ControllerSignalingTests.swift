@@ -602,6 +602,22 @@ private func echo(for input: InputMessage) -> InputMessage {
                                     postedKey: apple ? \.virtualKey : \.auxiliaryKey)
 }
 
+@Test(.timeLimit(.minutes(1)), arguments: [false, true])
+@MainActor func appleTopRowGestureSurvivesAFormatChangeAndMissingSender(auxiliaryDown: Bool) async throws {
+    let sender: UInt64 = 0x1_0000_0110
+    let events: [CGEvent] = auxiliaryDown ? [
+        try auxiliaryKeyEvent(data1: 0x100A00, sender: sender),
+        try virtualKeyEvent(code: 0x64, isDown: true, isRepeat: true, sender: 0),
+        try virtualKeyEvent(code: 0x64, isDown: false, sender: 0),
+    ] : [
+        try virtualKeyEvent(code: 0x64, isDown: true, sender: sender),
+        try auxiliaryKeyEvent(data1: 0x100A01),
+        try auxiliaryKeyEvent(data1: 0x100B00),
+    ]
+    try await expectMediaKeyGesture(events, senderVendors: [sender: 0x05AC], code: "F8",
+                                    postedAction: 0x64, postedKey: \.virtualKey)
+}
+
 @MainActor private func expectMediaKeyGesture(
     _ events: [CGEvent], senderVendors: [UInt64: Int],
     code: PhysicalKey, postedAction: UInt16, postedKey: KeyPath<PostedKeyEvent, UInt16?> = \.auxiliaryKey
