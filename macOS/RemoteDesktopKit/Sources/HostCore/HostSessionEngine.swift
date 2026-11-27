@@ -84,12 +84,36 @@ public enum HostSessionState: Equatable, Sendable {
         case releaseAll
     }
 
+    private struct SessionTiming {
+        private let startedAt: ContinuousClock.Instant
+        private var pausedAt: ContinuousClock.Instant?
+        private var pausedDuration: Duration = .zero
+
+        init(startedAt: ContinuousClock.Instant) {
+            self.startedAt = startedAt
+            pausedAt = startedAt
+        }
+
+        mutating func update(isConnected: Bool, at now: ContinuousClock.Instant) {
+            if !isConnected {
+                pausedAt = pausedAt ?? now
+            } else if let pausedAt {
+                pausedDuration += pausedAt.duration(to: now)
+                self.pausedAt = nil
+            }
+        }
+
+        func elapsed(at now: ContinuousClock.Instant) -> Duration {
+            max(.zero, startedAt.duration(to: pausedAt ?? now) - pausedDuration)
+        }
+    }
+
     private static let inputQueueLimit = 256
     private static let inputResultQueueLimit = 256
 
     public private(set) var state = HostSessionState.idle
     public private(set) var controllerName: String?
-    private var sessionConnectedAt: ContinuousClock.Instant?
+    private var sessionTiming: SessionTiming?
     private var selectedSessionPath: ICEConnectionPath?
     private var inputChannelReady = false
     public var menuIcon: HostMenuIcon { state.menuIcon }
@@ -575,7 +599,7 @@ public enum HostSessionState: Equatable, Sendable {
     }
 
     public func menuStatus(goService: HostGoServiceConnectionState, now: ContinuousClock.Instant = .now) -> HostMenuStatus {
-        let elapsed = sessionConnectedAt.map { max(.zero, $0.duration(to: now)) } ?? .zero
+        let elapsed = sessionTiming?.elapsed(at: now) ?? .zero
         return HostMenuStatus(
             goService: goService.menuRow,
             permissions: permissions.menuRow(notification: notificationPermissionStatus),
@@ -627,29 +651,32 @@ public enum HostSessionState: Equatable, Sendable {
         return captureStop
     }
 
-    private func refreshSessionPath() {
+    private func refreshSessionPath(at now: ContinuousClock.Instant = .now) {
         if case .inputChannelClosed = state { return }
-        state = switch inputChannelReady ? selectedSessionPath : nil {
+        let nextState: HostSessionState = switch inputChannelReady ? selectedSessionPath : nil {
         case .direct: .direct
         case .relay: .relay
         case nil: .connecting
         }
+        sessionTiming?.update(isConnected: nextState != .connecting, at: now)
+        state = nextState
     }
 
     private func inputChannelOpened() {
-        guard inputOpen, sessionConnectedAt == nil else { return }
+        guard inputOpen, sessionTiming == nil else { return }
         inputChannelReady = true
-        sessionConnectedAt = .now
-        refreshSessionPath()
+        let now = ContinuousClock.now
+        sessionTiming = SessionTiming(startedAt: now)
+        refreshSessionPath(at: now)
         let controller = controllerName.map { "控制端 \($0)" } ?? unknownControllerName
         postSessionNotification("\(controller) 正在查看并控制这台 Mac")
     }
 
     private func sessionDisconnected(_ reason: DisconnectReason) {
-        if sessionConnectedAt != nil {
+        if sessionTiming != nil {
             postSessionNotification("\(controllerName ?? unknownControllerName) 已断开")
         }
-        sessionConnectedAt = nil
+        sessionTiming = nil
         state = .disconnected(reason)
         controllerName = nil
     }

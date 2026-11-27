@@ -74,26 +74,32 @@ import Testing
     let input = try #require(peer.onInput)
     input(.opened)
 
-    let sampleTime = ContinuousClock.now + .seconds(65)
+    let connectedSample = ContinuousClock.now + .seconds(65)
     let began = "控制端 工作电脑 正在查看并控制这台 Mac"
     #expect(host.menuIcon == .active)
-    #expect(host.menuStatus(goService: .connected, now: sampleTime).session.detail == "工作电脑 · 直连 · 已连接 0:01:05")
+    #expect(host.menuStatus(goService: .connected, now: connectedSample).session.detail == "工作电脑 · 直连 · 已连接 0:01:05")
     try await waitFor { notifications.bodies == [began] }
 
     peer.selectedPair = nil
+    let interruptionBegan = ContinuousClock.now
     await peer.simulateICEInterruption()
     #expect(host.state == .connecting)
     #expect(host.menuIcon == .connecting)
-    #expect(host.menuStatus(goService: .connected, now: sampleTime).session.detail == "工作电脑 · 连接中")
-    // Ensure a timer restarted at recovery would show a different elapsed second at the same sample time.
+    #expect(host.menuStatus(goService: .connected, now: connectedSample).session.detail == "工作电脑 · 连接中")
+    // Cross a displayed second on both sides of a duplicate path-loss event.
+    try await Task.sleep(for: .seconds(1))
+    await peer.onPathChange?(.connecting)
     try await Task.sleep(for: .seconds(1))
     #expect(notifications.bodies == [began])
 
     await peer.selectICEPair(.host, .relay)
+    let recoveredSample = connectedSample + interruptionBegan.duration(to: .now)
     input(.opened)
     #expect(host.state == .relay)
     #expect(host.menuIcon == .active)
-    #expect(host.menuStatus(goService: .connected, now: sampleTime).session.detail == "工作电脑 · 中继 · 已连接 0:01:05")
+    #expect(host.menuStatus(goService: .connected, now: recoveredSample).session.detail == "工作电脑 · 中继 · 已连接 0:01:05")
+    #expect(host.menuStatus(goService: .connected, now: recoveredSample + .seconds(1)).session.detail
+            == "工作电脑 · 中继 · 已连接 0:01:06")
 
     try await host.receive(SignalingMessage(.sessionEnded(sessionID: "s", reason: .peerEnded)))
     let signaling = HostSignaling(loadAccessKey: { "" }, persistAccessKey: { _ in false })
