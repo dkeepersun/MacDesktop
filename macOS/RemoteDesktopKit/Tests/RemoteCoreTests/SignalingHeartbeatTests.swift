@@ -3,15 +3,11 @@ import Network
 import RemoteCore
 import Testing
 
-private enum SignalingSocketScenario: CaseIterable {
-    case stalled, replaced, accessDenied, goingAway, cancelled
-}
-
-@Test(.timeLimit(.minutes(1)), arguments: SignalingSocketScenario.allCases)
-@MainActor private func signalingSocketHandlesHeartbeatAndClose(scenario: SignalingSocketScenario) async throws {
+private func listenForSignaling(autoReplyPing: Bool) async throws
+    -> (listener: NWListener, port: UInt16, connections: AsyncStream<NWConnection>) {
     let parameters = NWParameters.tcp
     let ws = NWProtocolWebSocket.Options()
-    ws.autoReplyPing = false
+    ws.autoReplyPing = autoReplyPing
     parameters.defaultProtocolStack.applicationProtocols.insert(ws, at: 0)
     parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
     let listener = try NWListener(using: parameters)
@@ -29,9 +25,24 @@ private enum SignalingSocketScenario: CaseIterable {
         connections.continuation.yield(connection)
     }
     listener.start(queue: .global())
-    defer { listener.cancel() }
     var ready = ports.stream.makeAsyncIterator()
-    let port = try #require(await ready.next())
+    do {
+        let port = try #require(await ready.next())
+        return (listener, port, connections.stream)
+    } catch {
+        listener.cancel()
+        throw error
+    }
+}
+
+private enum SignalingSocketScenario: CaseIterable {
+    case stalled, replaced, accessDenied, goingAway, cancelled
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: SignalingSocketScenario.allCases)
+@MainActor private func signalingSocketHandlesHeartbeatAndClose(scenario: SignalingSocketScenario) async throws {
+    let (listener, port, connections) = try await listenForSignaling(autoReplyPing: false)
+    defer { listener.cancel() }
     let serverCloses = scenario == .replaced || scenario == .accessDenied
     let socket = try #require(SignalingSocket(serverAddress: "127.0.0.1:\(port)",
                                               heartbeatInterval: serverCloses ? .seconds(15) : .milliseconds(200),
@@ -42,7 +53,7 @@ private enum SignalingSocketScenario: CaseIterable {
         }, receiving: { _ in })
     }
     defer { run.cancel() }
-    var accepted = connections.stream.makeAsyncIterator()
+    var accepted = connections.makeAsyncIterator()
     let server = try #require(await accepted.next())
     defer { server.cancel() }
     let watchdog = Task {
@@ -86,6 +97,62 @@ private enum SignalingSocketScenario: CaseIterable {
         await closing.value
         _ = await run.result
     }
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: [Device.Role.host, .controller])
+@MainActor private func signalingSocketDeliversValidUTF8AndRejectsInvalidUTF8(role: Device.Role) async throws {
+    let registration: SignalingMessage
+    let description: SignalingMessage
+    switch role {
+    case .host:
+        registration = SignalingMessage(.registerHost(name: "mini", installationID: "h"))
+        description = SignalingMessage(.answer(sessionID: "session-1", sdp: "v=0\r\ns=会话\r\n"))
+    case .controller:
+        registration = SignalingMessage(.registerController(name: "MacBook", installationID: "c"))
+        description = SignalingMessage(.offer(sessionID: "session-1", sdp: "v=0\r\ns=共享显示器🖥�\r\n"))
+    }
+    let candidate = SignalingMessage(.iceCandidate(sessionID: "session-1", candidate: ICECandidate(
+        candidate: "candidate:1 1 UDP 2122260223 192.0.2.1 55000 typ host", sdpMid: "画面", sdpMLineIndex: 0
+    )))
+
+    let (listener, port, connections) = try await listenForSignaling(autoReplyPing: true)
+    defer { listener.cancel() }
+    let socket = try #require(SignalingSocket(serverAddress: "127.0.0.1:\(port)"))
+    var received: [SignalingMessage] = []
+    let run = Task {
+        try await socket.run(registering: {
+            try await socket.send(registration)
+        }, receiving: { received.append($0) })
+    }
+    defer { run.cancel() }
+    var accepted = connections.makeAsyncIterator()
+    let server = try #require(await accepted.next())
+    defer { server.cancel() }
+    let watchdog = Task {
+        try await Task.sleep(for: .seconds(4))
+        Issue.record("Signaling did not finish the UTF-8 exchange for \(role) before the test deadline")
+        server.cancel()
+    }
+    defer { watchdog.cancel() }
+
+    let (registrationData, _) = await readFrame(from: server)
+    #expect(try JSONDecoder().decode(SignalingMessage.self, from: #require(registrationData)) == registration)
+    let fixtureStem = description.kind.rawValue
+    for name in ["\(fixtureStem)-utf8", "ice-candidate-utf8", "invalid-utf8/\(fixtureStem)"] {
+        let data = try Data(contentsOf: protocolFixtureRoot.appending(path: "signaling/\(name).json"))
+        let text = NWProtocolWebSocket.Metadata(opcode: .text)
+        let context = NWConnection.ContentContext(identifier: name, metadata: [text])
+        try await withCheckedThrowingContinuation { (written: CheckedContinuation<Void, Error>) in
+            server.send(content: data, contentContext: context, isComplete: true, completion: .contentProcessed { error in
+                if let error { written.resume(throwing: error) }
+                else { written.resume() }
+            })
+        }
+    }
+
+    // Network.framework can reject the text frame before JSON decoding.
+    await #expect(throws: (any Error).self) { try await run.value }
+    #expect(received == [description, candidate])
 }
 
 private func readFrame(from server: NWConnection) async -> (Data?, NWProtocolWebSocket.Metadata?) {

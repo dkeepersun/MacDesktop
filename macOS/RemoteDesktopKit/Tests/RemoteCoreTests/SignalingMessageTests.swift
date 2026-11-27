@@ -2,7 +2,7 @@ import Foundation
 import RemoteCore
 import Testing
 
-private var fixtureRoot: URL {
+var protocolFixtureRoot: URL {
     let repository = (0..<5).reduce(URL(fileURLWithPath: #filePath)) { path, _ in
         path.deletingLastPathComponent()
     }
@@ -10,7 +10,7 @@ private var fixtureRoot: URL {
 }
 
 @Test func sharedSignalingFixturesRoundTrip() throws {
-    let directory = fixtureRoot.appending(path: "signaling", directoryHint: .isDirectory)
+    let directory = protocolFixtureRoot.appending(path: "signaling", directoryHint: .isDirectory)
     let fixtures = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
         .filter { $0.pathExtension == "json" }
 
@@ -36,7 +36,7 @@ private func canonicalJSON(_ data: Data) throws -> Data {
     "scroll-trackpad", "scroll-momentum", "scroll-wheel",
 ])
 func sharedInputFixtureRoundTrips(kind: String) throws {
-    let file = fixtureRoot.appending(path: "input/\(kind).json")
+    let file = protocolFixtureRoot.appending(path: "input/\(kind).json")
     let data = try Data(contentsOf: file)
     let message = try JSONDecoder().decode(InputMessage.self, from: data)
     #expect(try canonicalJSON(JSONEncoder().encode(message)) == canonicalJSON(data))
@@ -44,7 +44,7 @@ func sharedInputFixtureRoundTrips(kind: String) throws {
 
 @Test(arguments: [("inputEcho", 4, InputMessage.Action.echo), ("inputNotExecuted", 5, .notExecuted)])
 func sharedInputResultIsRecognizedByTheInputChannel(kind: String, eventID: UInt64, action: InputMessage.Action) throws {
-    let data = try Data(contentsOf: fixtureRoot.appending(path: "input/\(kind).json"))
+    let data = try Data(contentsOf: protocolFixtureRoot.appending(path: "input/\(kind).json"))
     var receiver = InputChannelReceiver()
     guard case .input(let message)? = receiver.receive(data) else {
         Issue.record("Expected an input result for \(kind)")
@@ -78,7 +78,7 @@ func rejectsMalformedInput(json: String) {
 }
 
 @Test func cursorFixturesRoundTrip() throws {
-    let directory = fixtureRoot.appending(path: "input")
+    let directory = protocolFixtureRoot.appending(path: "input")
     for name in ["cursor-image", "cursor-reference", "cursor-part"] {
         let input = try Data(contentsOf: directory.appending(path: name + ".json"))
         let output: Data

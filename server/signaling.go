@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
@@ -183,7 +184,7 @@ func (s *signaling) connect(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		var message any
-		if frameType == websocket.MessageText {
+		if frameType == websocket.MessageText && utf8.Valid(data) {
 			message, _ = decodeMessage(data)
 		}
 		if registration, ok := message.(*registration); ok && !s.acceptsAccessKey(registration.AccessKey) {
