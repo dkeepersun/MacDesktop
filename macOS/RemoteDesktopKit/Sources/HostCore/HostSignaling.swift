@@ -1,8 +1,20 @@
+import Foundation
 import Observation
 import RemoteCore
 
+public enum HostServerConnectionState: Equatable {
+    case connecting, connected
+    case reconnecting(reason: String), unavailable(reason: String)
+    case accessDenied
+
+    static let invalidAccessKey = "访问密钥无效"
+}
+
 @MainActor @Observable public final class HostSignaling {
-    public private(set) var accessKeyError: String?
+    public private(set) var connectionState = HostServerConnectionState.connecting
+    public var accessKeyError: String? {
+        connectionState == .accessDenied ? HostServerConnectionState.invalidAccessKey : nil
+    }
     @ObservationIgnored public private(set) lazy var accessKey = loadAccessKey()
     private let loadAccessKey: () -> String
     private let persistAccessKey: (String) -> Bool
@@ -51,7 +63,7 @@ import RemoteCore
         let registration = Self.registration(
             name: name, installationID: installationID, accessKey: accessKey.isEmpty ? nil : accessKey
         )
-        accessKeyError = nil
+        connectionState = .connecting
         let previous = connectionTask
         previous?.cancel()
         connectionTask = Task {
@@ -102,31 +114,44 @@ import RemoteCore
                      makeConnection: () -> (any SignalingConnection)?) async {
         let clock = ContinuousClock()
         var delay = 1
-        while !Task.isCancelled, shutdownTask == nil, let socket = makeConnection() {
+        while !Task.isCancelled, shutdownTask == nil {
+            guard let socket = makeConnection() else {
+                connectionState = .unavailable(reason: "Go 服务地址无效")
+                return
+            }
             connection = socket
             var registeredAt: ContinuousClock.Instant?
+            let failureReason: String
             do {
                 try await engine.runSignaling(on: socket, registration: registration, didRegister: {
                     registeredAt = clock.now
+                    if !Task.isCancelled, self.shutdownTask == nil { self.connectionState = .connected }
                 }, shouldReceive: {
                     guard self.shutdownTask == nil else { return false }
                     delay = 1
                     return true
                 })
+                failureReason = "连接已中断"
             } catch let exit as SignalingExit {
                 connection = nil
-                if exit == .accessDenied, !Task.isCancelled, shutdownTask == nil {
-                    accessKeyError = "访问密钥无效"
+                guard !Task.isCancelled, shutdownTask == nil else { return }
+                connectionState = switch exit {
+                case .accessDenied: .accessDenied
+                case .replaced: .unavailable(reason: "同一主机已从另一处连接")
                 }
                 return
+            } catch is CancellationError {
+                failureReason = "连接已中断"
             } catch {
-                // A failed attempt or a lost connection enters the same backoff.
+                failureReason = error.localizedDescription
             }
             connection = nil
-            guard shutdownTask == nil else { return }
+            guard !Task.isCancelled, shutdownTask == nil else { return }
+            connectionState = registeredAt == nil
+                ? .unavailable(reason: failureReason)
+                : .reconnecting(reason: failureReason)
             // A registration write alone can precede an immediate server disconnect.
             if let registeredAt, registeredAt.duration(to: clock.now) >= .seconds(30) { delay = 1 }
-            guard !Task.isCancelled else { return }
             do { try await sleep(.seconds(delay)) } catch { return }
             delay = min(delay * 2, 30)
         }

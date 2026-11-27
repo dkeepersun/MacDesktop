@@ -12,6 +12,187 @@ import Testing
     #expect(message.payload == .registerHost(name: "Mac mini", installationID: "host-1"))
 }
 
+@Test(arguments: [DisconnectReason.peerEnded, .controllerDisconnected, .networkInterrupted])
+@MainActor func hostNotifiesOnceWhenControlBeginsAndEnds(reason: DisconnectReason) async throws {
+    let notifications = RecordingHostNotifications()
+    let peer = OfferPeer()
+    let host = HostSessionEngine(
+        capture: Capture(), notifications: notifications, access: grantedHostPermissions(),
+        makePeer: { _, _ in peer }, send: { _ in }
+    )
+    let start = SignalingMessage(.sessionStarted(sessionID: "s", iceServers: [], controllerName: "工作电脑"))
+    let end = SignalingMessage(.sessionEnded(sessionID: "s", reason: reason))
+
+    try await host.receive(start)
+    #expect(notifications.bodies.isEmpty)
+    await peer.onPathChange?(.direct)
+    try await host.receive(start)
+    await peer.onPathChange?(.connecting)
+    await peer.onPathChange?(.relay)
+
+    if reason == .networkInterrupted {
+        await peer.onPathChange?(.failed)
+    } else {
+        try await host.receive(end)
+    }
+    try await host.receive(end)
+    await host.close()
+
+    try await waitFor { notifications.bodies.count >= 2 }
+    #expect(notifications.bodies == ["控制端 工作电脑 正在查看并控制这台 Mac", "工作电脑 已断开"])
+}
+
+@Test @MainActor func hostCanBeControlledWithoutNotificationPermission() async throws {
+    let notifications = RecordingHostNotifications()
+    notifications.authorization = .notDetermined
+    let peer = OfferPeer()
+    let host = HostSessionEngine(
+        capture: Capture(), notifications: notifications, access: grantedHostPermissions(),
+        makePeer: { _, _ in peer }, send: { _ in }
+    )
+
+    try await waitFor { host.notificationPermissionStatus == .disabled }
+    #expect(notifications.requests == 0)
+    await host.enableNotifications()
+    #expect(notifications.requests == 1)
+    await host.enableNotifications()
+    #expect(notifications.settingsOpened == 1)
+
+    let readsBeforeSession = notifications.authorizationReads
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "s", iceServers: [], controllerName: "工作电脑")))
+    await peer.onPathChange?(.direct)
+    #expect(host.state == .direct)
+    await host.disconnect()
+    #expect(host.state == .disconnected(.peerEnded))
+
+    try await waitFor { notifications.authorizationReads >= readsBeforeSession + 2 }
+    #expect(notifications.bodies.isEmpty)
+}
+
+@Test @MainActor func hostMenuTracksSessionIconAndElapsedTime() async throws {
+    let peer = OfferPeer()
+    let host = HostSessionEngine(
+        capture: Capture(), access: grantedHostPermissions(),
+        makePeer: { _, _ in peer }, send: { _ in }
+    )
+    let start = SignalingMessage(.sessionStarted(sessionID: "s", iceServers: [], controllerName: "工作电脑"))
+
+    #expect(host.menuIcon == .idle)
+    #expect(host.menuStatus(server: .connected).session.detail == "空闲")
+
+    try await host.receive(start)
+    #expect(host.menuIcon == .connecting)
+    #expect(host.menuStatus(server: .connected).session.detail == "工作电脑 · 连接中")
+
+    await peer.onPathChange?(.direct)
+    let now = ContinuousClock.now
+    #expect(host.menuIcon == .active)
+    let sixtyFiveSeconds = Duration.seconds(65).formatted(.time(pattern: .hourMinuteSecond))
+    #expect(host.menuStatus(server: .connected, now: now + .seconds(65)).session.detail
+            == "工作电脑 · 直连 · 已连接 \(sixtyFiveSeconds)")
+    await peer.onPathChange?(.relay)
+    #expect(host.menuIcon == .active)
+
+    await host.disconnect()
+    #expect(host.menuIcon == .idle)
+    #expect(host.menuStatus(server: .connected).session.detail == "空闲 · 已断开（会话已结束）")
+
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "next", iceServers: [])))
+    await peer.onPathChange?(.failed)
+    #expect(host.menuIcon == .error)
+    let error = host.menuStatus(server: .connected).session
+    #expect(error.detail == "已断开（网络中断）")
+    #expect(error.action == .dismissSessionError)
+    host.dismissSessionError()
+    #expect(host.menuIcon == .idle)
+}
+
+@Test @MainActor func hostMenuNamesMissingPermissionsAndLinksToPermissionSettings() async throws {
+    let access = PermissionAccess(screenRecording: false, accessibility: false)
+    let notifications = RecordingHostNotifications()
+    notifications.authorization = .denied
+    let host = HostSessionEngine(
+        capture: Capture(), notifications: notifications, access: access,
+        makePeer: { _, _ in OfferPeer() }, send: { _ in }
+    )
+    try await waitFor { host.notificationPermissionStatus == .disabled }
+    let missing = host.menuStatus(server: .connected).permissions
+    #expect(missing.detail == "屏幕录制未授权、辅助功能未授权、通知未授权")
+    #expect(missing.action == .openPermissions)
+
+    access.screenRecordingGranted = true
+    access.accessibilityGranted = true
+    notifications.authorization = .authorized
+    await host.enableNotifications()
+    try await waitFor { host.menuStatus(server: .connected).permissions.detail == "全部正常" }
+    #expect(host.menuStatus(server: .connected).permissions.action == nil)
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func hostMenuShowsGoServiceLossAndRecovery() async throws {
+    let initial = HostSignalingConnection()
+    let unreachable = HostSignalingConnection()
+    let recovered = HostSignalingConnection()
+    let backoff = SuspendedAdapterCalls()
+    let failure = URLError(.cannotConnectToHost)
+    unreachable.beforeReturningFromSend = { _ in throw failure }
+    var sockets = [initial, unreachable, recovered].makeIterator()
+    let signaling = HostSignaling(loadAccessKey: { "" }, persistAccessKey: { _ in false }, sleep: { _ in
+        try await backoff.start()
+    })
+    let host = HostSessionEngine(
+        capture: Capture(), access: grantedHostPermissions(),
+        makePeer: { _, _ in OfferPeer() }, send: signaling.send
+    )
+    defer {
+        initial.incoming.continuation.finish()
+        recovered.incoming.continuation.finish()
+        backoff.finishPending()
+    }
+
+    signaling.connect(engine: host, name: "主机", installationID: "h") { sockets.next() }
+    #expect(host.menuStatus(server: signaling.connectionState).server.detail == "正在连接")
+    try await waitFor { signaling.connectionState == .connected }
+    #expect(host.menuStatus(server: signaling.connectionState).server.detail == "已连接")
+    #expect(host.menuStatus(server: signaling.connectionState).server.action == nil)
+
+    var retries = backoff.started.stream.makeAsyncIterator()
+    initial.incoming.continuation.finish()
+    let first = try #require(await retries.next())
+    #expect(host.menuStatus(server: signaling.connectionState).server.detail == "正在重连 · 连接已中断")
+    #expect(host.menuStatus(server: signaling.connectionState).server.action == .retryServer)
+
+    backoff.finish(first)
+    let second = try #require(await retries.next())
+    #expect(host.menuStatus(server: signaling.connectionState).server.detail == "连不上 · \(failure.localizedDescription)")
+    #expect(host.menuStatus(server: signaling.connectionState).server.action == .retryServer)
+
+    backoff.finish(second)
+    try await waitFor { signaling.connectionState == .connected }
+    #expect(host.menuStatus(server: signaling.connectionState).server.detail == "已连接")
+    await signaling.shutdown(engine: host)
+}
+
+@MainActor private final class RecordingHostNotifications: HostNotificationAccess {
+    var authorization = HostNotificationAuthorization.authorized
+    var bodies: [String] = []
+    var authorizationReads = 0
+    var requests = 0
+    var settingsOpened = 0
+
+    func authorizationStatus() async -> HostNotificationAuthorization {
+        authorizationReads += 1
+        return authorization
+    }
+
+    func requestAuthorization() async {
+        requests += 1
+        authorization = .denied
+    }
+
+    func openSettings() { settingsOpened += 1 }
+    func post(body: String) async { bodies.append(body) }
+}
+
 @Test @MainActor func hostPreventsSystemIdleSleepUntilItQuits() async {
     let power = RecordingHostPower()
     let signaling = HostSignaling(loadAccessKey: { "" }, persistAccessKey: { _ in false })
