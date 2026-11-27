@@ -1,17 +1,24 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"flag"
 	"log"
 	"net"
 	"net/http"
 	"os"
+	"os/signal"
+	"syscall"
 	"time"
 )
 
 func main() {
 	address := flag.String("listen", ":8080", "HTTP or HTTPS listen address")
 	flag.Parse()
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 
 	turn, err := loadTURNConfig()
 	if err != nil {
@@ -25,22 +32,52 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	log.Fatal(serveSignaling(server, listener))
+	served := make(chan error, 1)
+	go func() { served <- serveSignaling(server, listener) }()
+	select {
+	case err := <-served:
+		log.Fatal(err)
+	case <-ctx.Done():
+		stop()
+		saveErr := server.signaling.saveDeviceRegistryOnShutdown()
+		closeErr := server.Close()
+		serveErr := <-served
+		if errors.Is(serveErr, http.ErrServerClosed) {
+			serveErr = nil
+		}
+		if err := errors.Join(saveErr, closeErr, serveErr); err != nil {
+			log.Fatal(err)
+		}
+	}
 }
 
-func newSignalingServer(turn turnConfig) (*http.Server, error) {
+type signalingServer struct {
+	*http.Server
+	signaling *signaling
+}
+
+func newSignalingServer(turn turnConfig) (*signalingServer, error) {
 	tlsConfig, err := loadTLSConfig()
 	if err != nil {
 		return nil, err
 	}
-	return &http.Server{
-		Handler:           newSignalingHandlerWithTURN(turn, os.Getenv("MAC_DESKTOP_ACCESS_KEY")),
-		ReadHeaderTimeout: 5 * time.Second,
-		TLSConfig:         tlsConfig,
+	signaling := newSignaling(turn, os.Getenv("MAC_DESKTOP_ACCESS_KEY"))
+	if dir := os.Getenv("MAC_DESKTOP_DATA_DIR"); dir != "" {
+		if err := signaling.loadDeviceRegistry(dir); err != nil {
+			return nil, err
+		}
+	}
+	return &signalingServer{
+		Server: &http.Server{
+			Handler:           signaling.handler(),
+			ReadHeaderTimeout: 5 * time.Second,
+			TLSConfig:         tlsConfig,
+		},
+		signaling: signaling,
 	}, nil
 }
 
-func serveSignaling(server *http.Server, listener net.Listener) error {
+func serveSignaling(server *signalingServer, listener net.Listener) error {
 	if server.TLSConfig != nil {
 		log.Printf("signaling listening on https://%s", listener.Addr())
 		return server.ServeTLS(listener, "", "")
