@@ -211,7 +211,7 @@ package struct ClipboardReader: Sendable {
             guard !operation.isCancelled else { return }
             let snapshot: ClipboardSnapshot = autoreleasepool {
                 guard matchesChangeCount(expectedCount) else { return .readFailed }
-                let result = self.snapshot(maximumBytes: maximumBytes, operation: operation)
+                let result = self.snapshot(at: expectedCount, maximumBytes: maximumBytes, operation: operation)
                 guard !operation.isCancelled else { return .readFailed }
                 return matchesChangeCount(expectedCount) ? result : .readFailed
             }
@@ -220,7 +220,7 @@ package struct ClipboardReader: Sendable {
         }
     }
 
-    private func snapshot(maximumBytes: Int, operation: ClipboardOperation) -> ClipboardSnapshot {
+    private func snapshot(at expectedCount: Int, maximumBytes: Int, operation: ClipboardOperation) -> ClipboardSnapshot {
         guard !operation.isCancelled else { return .readFailed }
         let items: [[Representation]]
         switch loadItems() {
@@ -233,7 +233,9 @@ package struct ClipboardReader: Sendable {
         for item in items {
             var representations: [ClipboardRepresentation] = []
             for entry in item {
-                guard !operation.isCancelled, let data = entry.read() else { return .readFailed }
+                // A provider may have been waiting while the user made another copy.
+                guard !operation.isCancelled, matchesChangeCount(expectedCount),
+                      let data = entry.read() else { return .readFailed }
                 // Stop requesting representations once the total exceeds the limit.
                 guard data.count <= remaining else { return .tooLarge }
                 if entry.format == .plainText, String(data: data, encoding: .utf8) == nil { return .readFailed }
