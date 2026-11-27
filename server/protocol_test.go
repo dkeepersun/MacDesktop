@@ -142,6 +142,57 @@ func TestCursorFixtures(t *testing.T) {
 	}
 }
 
+func TestHostVideoDiagnosticsFixture(t *testing.T) {
+	input, err := os.ReadFile("../protocol/input/hostVideoDiagnostics.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var message struct {
+		Type                              string             `json:"type"`
+		CaptureFramesPerSecond            *float64           `json:"captureFramesPerSecond,omitempty"`
+		IdleFrames                        *uint64            `json:"idleFrames"`
+		SendFramesPerSecond               *float64           `json:"sendFramesPerSecond,omitempty"`
+		EncodeMilliseconds                *float64           `json:"encodeMilliseconds,omitempty"`
+		TargetBitrateBitsPerSecond        *float64           `json:"targetBitrateBitsPerSecond,omitempty"`
+		BitrateBitsPerSecond              *float64           `json:"bitrateBitsPerSecond,omitempty"`
+		QualityLimitationReason           *string            `json:"qualityLimitationReason,omitempty"`
+		QualityLimitationDurationsSeconds map[string]float64 `json:"qualityLimitationDurationsSeconds,omitempty"`
+		EncoderImplementation             *string            `json:"encoderImplementation,omitempty"`
+		PowerEfficientEncoder             *bool              `json:"powerEfficientEncoder,omitempty"`
+		NetworkInterface                  *string            `json:"networkInterface,omitempty"`
+	}
+	if len(input) > 1024 {
+		t.Fatal("host video diagnostics exceeds the DataChannel size limit")
+	}
+	if err := json.Unmarshal(input, &message); err != nil {
+		t.Fatal(err)
+	}
+	if message.Type != "hostVideoDiagnostics" || message.IdleFrames == nil || message.EncodeMilliseconds == nil {
+		t.Fatal("missing host video diagnostics fields")
+	}
+	for _, value := range []*float64{
+		message.CaptureFramesPerSecond, message.SendFramesPerSecond, message.EncodeMilliseconds,
+		message.TargetBitrateBitsPerSecond, message.BitrateBitsPerSecond,
+	} {
+		if value != nil && *value < 0 {
+			t.Fatal("negative host video diagnostic")
+		}
+	}
+	for _, duration := range message.QualityLimitationDurationsSeconds {
+		if duration < 0 {
+			t.Fatal("negative quality limitation duration")
+		}
+	}
+	if iface := message.NetworkInterface; iface != nil && *iface != "wifi" && *iface != "ethernet" {
+		t.Fatalf("unknown interface type %q", *iface)
+	}
+	output, err := json.Marshal(message)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertSameJSON(t, input, output)
+}
+
 func assertSameJSON(t *testing.T, original, output []byte) {
 	t.Helper()
 	var want, got any

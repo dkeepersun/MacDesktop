@@ -92,3 +92,15 @@ func rejectsMalformedInput(json: String) {
         #expect(try canonicalJSON(input) == canonicalJSON(output))
     }
 }
+
+@Test func hostVideoDiagnosticsFixtureRoundTripsThroughTheInputChannel() throws {
+    let data = try Data(contentsOf: protocolFixtureRoot.appending(path: "input/hostVideoDiagnostics.json"))
+    var receiver = InputChannelReceiver()
+    guard case .hostVideoDiagnostics(let sample)? = receiver.receive(data) else {
+        Issue.record("Expected host video diagnostics on the existing input channel")
+        return
+    }
+    #expect(sample.encodeMilliseconds == 6)
+    #expect(sample.networkInterface == .wifi)
+    #expect(try canonicalJSON(JSONEncoder().encode(sample)) == canonicalJSON(data))
+}

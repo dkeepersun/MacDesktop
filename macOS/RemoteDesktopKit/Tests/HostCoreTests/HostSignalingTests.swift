@@ -12,6 +12,59 @@ import Testing
     #expect(message.payload == .registerHost(name: "Mac mini", installationID: "host-1"))
 }
 
+@Test(.timeLimit(.minutes(1))) @MainActor func hostLogsAndSendsVideoDiagnosticsWhenTheSessionIsActive() async throws {
+    let peer = OfferPeer()
+    let capture = Capture()
+    let log = AsyncStream.makeStream(of: String.self)
+    defer { log.continuation.finish() }
+    let host = HostSessionEngine(
+        capture: capture, access: grantedHostPermissions(),
+        logVideoDiagnostics: { log.continuation.yield($0) },
+        makePeer: { _, _ in peer }, send: { _ in }
+    )
+    peer.report = PeerStatistics(outboundVideo: .init(
+        id: "video", timestampSeconds: 5, framesEncoded: 0, totalEncodeTime: 0, bytesSent: 1_000
+    ))
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "diagnostics", iceServers: [])))
+    var messages = log.stream.makeAsyncIterator()
+    let empty = try #require(await messages.next())
+    #expect(empty.contains("平均编码耗时：—"))
+    #expect(peer.videoDiagnostics.last?.encodeMilliseconds == nil)
+
+    peer.report = PeerStatistics(
+        outboundVideo: .init(
+            id: "video", timestampSeconds: 10, framesPerSecond: 50,
+            framesEncoded: 250, totalEncodeTime: 1.5, bytesSent: 1_251_000,
+            targetBitrate: 3_000_000, qualityLimitationReason: "cpu",
+            qualityLimitationDurations: ["cpu": 1.25, "none": 3.75],
+            encoderImplementation: "VideoToolbox", powerEfficientEncoder: true
+        ),
+        selectedCandidatePair: .init(
+            localType: .host, remoteType: .host, roundTripTimeSeconds: 0.01, localNetworkInterface: .wifi
+        )
+    )
+    capture.frameCounts = .init(delivered: 250, idle: 20)
+    let sampled = try #require(await messages.next())
+    let sent = try #require(peer.videoDiagnostics.last)
+    #expect(sampled.contains("VideoToolbox"))
+    #expect(sent.captureFramesPerSecond.map { $0 > 0 } == true)
+    #expect(sent.idleFrames == 20)
+    #expect(sent.sendFramesPerSecond == 50)
+    #expect(sent.encodeMilliseconds == 6)
+    #expect(sent.bitrateBitsPerSecond == 2_000_000)
+    #expect(sent.targetBitrateBitsPerSecond == 3_000_000)
+    #expect(sent.qualityLimitationReason == "cpu")
+    #expect(sent.qualityLimitationDurationsSeconds == ["cpu": 1.25, "none": 3.75])
+    #expect(sent.powerEfficientEncoder == true)
+    #expect(sent.networkInterface == .wifi)
+
+    capture.frameCounts = .init(delivered: 260, idle: 23)
+    await host.close()
+    let summary = try #require(await messages.next())
+    #expect(summary.contains("会话汇总"))
+    #expect(summary.contains("静止跳过帧：23"))
+}
+
 @Test(.timeLimit(.minutes(1))) @MainActor func hostStartsSharingDisplayAndSendsOffer() async throws {
     let peer = OfferPeer()
     let capture = Capture()
@@ -1617,6 +1670,13 @@ private func echoIDs(through end: UInt64, from stream: AsyncStream<InputMessage>
 }
 
 @MainActor private final class OfferPeer: HostSessionPeer {
+    var report = PeerStatistics()
+    var videoDiagnostics: [HostVideoDiagnostics] = []
+    func readStatistics() async -> PeerStatistics { report }
+    func sendVideoDiagnostics(_ sample: HostVideoDiagnostics) {
+        videoDiagnostics.append(sample)
+    }
+
     var acceptsCursor = true
     var shapes: [CursorShape] = []
     func sendCursor(_ shape: CursorShape) -> Bool {
@@ -1722,6 +1782,7 @@ private final class VideoSink: SharedDisplayVideoSink {
 }
 
 @MainActor private final class Capture: DisplayCapture {
+    var frameCounts = CaptureFrameCounts()
     static let initialDisplay = SharedDisplayConfiguration(
         id: 1, logicalSize: CGSize(width: 800, height: 450), pixelSize: CGSize(width: 800, height: 450)
     )
@@ -3032,6 +3093,7 @@ private enum StalledShutdownStep: CaseIterable {
 }
 
 @MainActor private final class SuspendedCapture: DisplayCapture {
+    let frameCounts = CaptureFrameCounts()
     var mainDisplay: SharedDisplayConfiguration? = Capture.initialDisplay
     var onDisplayConfigurationChange: (@MainActor () -> Void)?
     func checkScreenRecording() async throws {}

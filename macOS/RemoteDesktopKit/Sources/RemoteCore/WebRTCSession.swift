@@ -174,6 +174,13 @@ private enum WebRTCError: Error {
         return inputChannel.sendData(RTCDataBuffer(data: data, isBinary: false))
     }
 
+    func sendVideoDiagnostics(_ sample: HostVideoDiagnostics) {
+        // Diagnostics are snapshots. Leave queued input results and cursor frames ahead of them.
+        guard let inputChannel, inputChannel.readyState == .open, inputChannel.bufferedAmount == 0,
+              let data = try? JSONEncoder().encode(sample), data.count <= HostVideoDiagnostics.maxFrameBytes else { return }
+        _ = inputChannel.sendData(RTCDataBuffer(data: data, isBinary: false))
+    }
+
     func readStatistics() async -> PeerStatistics {
         await withCheckedContinuation { continuation in
             connection.statistics { @Sendable report in
@@ -203,12 +210,34 @@ private enum WebRTCError: Error {
                 id: video.id, timestampSeconds: video.timestamp_us / 1_000_000,
                 framesPerSecond: video.number("framesPerSecond"), framesDecoded: video.number("framesDecoded"),
                 bytesReceived: video.number("bytesReceived"), packetsReceived: video.number("packetsReceived"),
-                packetsLost: video.number("packetsLost")
+                packetsLost: video.number("packetsLost"),
+                jitterBufferDelay: video.number("jitterBufferDelay"),
+                jitterBufferEmittedCount: video.number("jitterBufferEmittedCount"),
+                totalDecodeTime: video.number("totalDecodeTime"), totalProcessingDelay: video.number("totalProcessingDelay"),
+                framesDropped: video.number("framesDropped"), freezeCount: video.number("freezeCount"),
+                totalFreezesDuration: video.number("totalFreezesDuration"),
+                decoderImplementation: video.values["decoderImplementation"] as? String
+            )
+        }
+        let outbound = records.values.first {
+            $0.type == "outbound-rtp" && $0.values["kind"] as? String == "video"
+        }
+        let sentVideo = outbound.map { video in
+            PeerStatistics.OutboundVideo(
+                id: video.id, timestampSeconds: video.timestamp_us / 1_000_000,
+                framesPerSecond: video.number("framesPerSecond"),
+                framesEncoded: video.number("framesEncoded"), totalEncodeTime: video.number("totalEncodeTime"),
+                bytesSent: video.number("bytesSent"), targetBitrate: video.number("targetBitrate"),
+                qualityLimitationReason: video.values["qualityLimitationReason"] as? String,
+                qualityLimitationDurations: (video.values["qualityLimitationDurations"] as? [String: NSNumber])?
+                    .mapValues(\.doubleValue),
+                encoderImplementation: video.values["encoderImplementation"] as? String,
+                powerEfficientEncoder: video.values["powerEfficientEncoder"] as? Bool
             )
         }
 
         let pairID: String?
-        if let transportID = inbound?.values["transportId"] as? String {
+        if let transportID = (inbound ?? outbound)?.values["transportId"] as? String {
             pairID = records[transportID]?.values["selectedCandidatePairId"] as? String
         } else {
             let selected = records.values.compactMap { record in
@@ -217,17 +246,17 @@ private enum WebRTCError: Error {
             pairID = selected.count == 1 ? selected.first : nil
         }
         let pair = pairID.flatMap { records[$0] }.map { pair in
-            func candidateType(_ key: String) -> ICECandidateType? {
-                guard let id = pair.values[key] as? String,
-                      let type = records[id]?.values["candidateType"] as? String else { return nil }
-                return ICECandidateType(rawValue: type)
+            func candidate(_ key: String) -> RTCStatistics? {
+                (pair.values[key] as? String).flatMap { records[$0] }
             }
+            let local = candidate("localCandidateId")
             return PeerStatistics.CandidatePair(
-                localType: candidateType("localCandidateId"), remoteType: candidateType("remoteCandidateId"),
-                roundTripTimeSeconds: pair.number("currentRoundTripTime")
+                localType: local?.candidateType, remoteType: candidate("remoteCandidateId")?.candidateType,
+                roundTripTimeSeconds: pair.number("currentRoundTripTime"),
+                localNetworkInterface: local?.networkInterface
             )
         }
-        return PeerStatistics(inboundVideo: video, selectedCandidatePair: pair)
+        return PeerStatistics(inboundVideo: video, outboundVideo: sentVideo, selectedCandidatePair: pair)
     }
 
     nonisolated func dataChannel(_ channel: RTCDataChannel, didReceiveMessageWith buffer: RTCDataBuffer) {
@@ -238,6 +267,7 @@ private enum WebRTCError: Error {
             switch receiver.receive(data) {
             case .input(let message): onInput?(.message(message))
             case .cursor(let shape): onCursor?(shape)
+            case .hostVideoDiagnostics(let sample): onInput?(.hostVideoDiagnostics(sample))
             case nil: break
             }
         }
@@ -383,7 +413,26 @@ private enum WebRTCError: Error {
 }
 
 private extension RTCStatistics {
-    func number(_ key: String) -> Double? { (values[key] as? NSNumber)?.doubleValue }
+    func number(_ key: String) -> Double? {
+        guard let number = (values[key] as? NSNumber)?.doubleValue, number.isFinite else { return nil }
+        return number
+    }
+
+    var candidateType: ICECandidateType? {
+        (values["candidateType"] as? String).flatMap(ICECandidateType.init(rawValue:))
+    }
+
+    var networkInterface: VideoNetworkInterface? {
+        for key in ["networkAdapterType", "networkType"] {
+            if let value = values[key] as? String, let type = VideoNetworkInterface(rawValue: value) { return type }
+        }
+        for key in ["relatedAddress", "address"] {
+            if let address = values[key] as? String, let type = VideoNetworkInterface.matching(address: address) {
+                return type
+            }
+        }
+        return nil
+    }
 }
 
 // The source and capturer stay immutable and receive frames on a single capture queue.
