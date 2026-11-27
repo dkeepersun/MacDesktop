@@ -242,16 +242,20 @@ private struct SessionMouseView: NSViewRepresentable {
 }
 
 private final class MouseSurface: NSView {
-    private enum ForwardingBlock: String {
-        case noPicture, windowNotKey, applicationInactive
+    private enum ForwardingState: String {
+        case noPicture, windowNotKey, applicationInactive, enabled
     }
 
     private let controller: ControllerSessionEngine
     private let logger = Logger(subsystem: "com.dkeepersun.macdesktop.controller", category: "input")
-    private var loggedBlocks: Set<ForwardingBlock> = []
+    private var lastForwardingState: ForwardingState?
     private var frameLink: CADisplayLink?
     var cursor: NSCursor?
-    var hasPicture = false
+    var hasPicture = false {
+        didSet {
+            if hasPicture != oldValue, window != nil { updateForwardingState() }
+        }
+    }
     override var isFlipped: Bool { true }
 
     init(controller: ControllerSessionEngine) {
@@ -297,29 +301,37 @@ private final class MouseSurface: NSView {
         frameLink.invalidate()
         self.frameLink = nil
         NotificationCenter.default.removeObserver(self)
+        lastForwardingState = nil
     }
 
     @objc private func displayFrame(_ link: CADisplayLink) { controller.displayFrame() }
     @objc private func updateFocus(_: Notification? = nil) {
         controller.setSessionWindowFocused(window?.isKeyWindow == true && NSApp.isActive)
+        updateForwardingState()
     }
 
-    private func forward(_ action: ControllerMouseEvent, _ event: NSEvent) {
-        let block: ForwardingBlock? = if !hasPicture {
+    @discardableResult private func updateForwardingState() -> ForwardingState {
+        let state: ForwardingState = if !hasPicture {
             .noPicture
         } else if window?.isKeyWindow != true {
             .windowNotKey
         } else if !NSApp.isActive {
             .applicationInactive
         } else {
-            nil
+            .enabled
         }
-        if let block {
-            if loggedBlocks.insert(block).inserted {
-                logger.notice("Mouse forwarding blocked: \(block.rawValue, privacy: .public)")
-            }
-            return
+        guard state != lastForwardingState else { return state }
+        lastForwardingState = state
+        if state == .enabled {
+            logger.notice("Mouse forwarding enabled")
+        } else {
+            logger.notice("Mouse forwarding blocked: \(state.rawValue, privacy: .public)")
         }
+        return state
+    }
+
+    private func forward(_ action: ControllerMouseEvent, _ event: NSEvent) {
+        guard updateForwardingState() == .enabled else { return }
         controller.mouse(action, at: convert(event.locationInWindow, from: nil), in: bounds)
     }
 

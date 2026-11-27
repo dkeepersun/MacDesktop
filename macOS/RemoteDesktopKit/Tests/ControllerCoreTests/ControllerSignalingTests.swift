@@ -5,8 +5,9 @@ import CoreVideo
 import Foundation
 import HostCore
 import Network
-import RemoteCore
+@testable import RemoteCore
 import Testing
+@preconcurrency import WebRTC
 
 @Test(.timeLimit(.minutes(1))) @MainActor func replacingSignalingWaitsForOldConnectionAndClosesItsSession() async throws {
     let first = FakeSignalingConnection()
@@ -1742,7 +1743,7 @@ private let smallCursorPNG = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAIAAA
     #expect(channelOpen)
 }
 
-@Test(.timeLimit(.minutes(1))) @MainActor func webRTCLoopbackInjectsClickAndSamplesInputEchoRTT() async throws {
+@Test(.timeLimit(.minutes(1))) @MainActor func webRTCLoopbackInjectsClickAndSamplesInputEchoRTTWithoutMetal() async throws {
     let connection = FakeSignalingConnection()
     defer { connection.finish() }
     let controller = ControllerSessionEngine(
@@ -1777,10 +1778,36 @@ private let smallCursorPNG = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAIAAA
     #expect(host.state == .direct)
     #expect(controller.state == .direct)
 
-    let picture = CGRect(x: 0, y: 0, width: 200, height: 100)
-    let position = CGPoint(x: 50, y: 50)
-    controller.mouse(.down(.left, 1), at: position, in: picture)
-    controller.mouse(.up(.left, 1), at: position, in: picture)
+    // Drive the video track directly so the input round trip requires neither Metal nor a video encoder.
+    let video = WebRTCVideo()
+    let factory = RTCPeerConnectionFactory()
+    let source = factory.videoSource()
+    let track = factory.videoTrack(with: source, trackId: "shared-display")
+    let renderer = HeadlessVideoRenderer()
+    track.add(renderer)
+    video.setTrack(track)
+    defer {
+        video.setTrack(nil)
+        track.remove(renderer)
+    }
+    #expect(video.frameAspectRatio == nil)
+    try captureTestFrame(on: source, width: 200, height: 100, timestamp: 1_000_000)
+    let frameDeadline = Task {
+        try await Task.sleep(for: .seconds(3))
+        renderer.frames.continuation.finish()
+    }
+    defer { frameDeadline.cancel() }
+    var frames = renderer.frames.stream.makeAsyncIterator()
+    try #require(await frames.next() == CGSize(width: 200, height: 100))
+
+    try await waitForPictureRatio(2, on: video)
+    #expect(video.frameAspectRatio == 2)
+    if let aspectRatio = video.frameAspectRatio {
+        let picture = ControllerSessionEngine.pictureRect(in: CGSize(width: 200, height: 100), aspectRatio: aspectRatio)
+        let position = CGPoint(x: 50, y: 50)
+        controller.mouse(.down(.left, 1), at: position, in: picture)
+        controller.mouse(.up(.left, 1), at: position, in: picture)
+    }
 
     let inputDeadline = ContinuousClock.now + .seconds(3)
     while (posted.count < 2 || controller.inputEchoRTT == nil), ContinuousClock.now < inputDeadline {
@@ -1795,6 +1822,73 @@ private let smallCursorPNG = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAIAAA
 
     await controller.disconnect()
     await host.close()
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func videoKeepsPictureWhenTheSameTrackIsWrappedAgain() async throws {
+    let video = WebRTCVideo()
+    let factory = RTCPeerConnectionFactory()
+    let source = factory.videoSource()
+    let track = factory.videoTrack(with: source, trackId: "shared-display")
+    let configuration = RTCConfiguration()
+    configuration.sdpSemantics = .unifiedPlan
+    let constraints = RTCMediaConstraints(mandatoryConstraints: nil, optionalConstraints: nil)
+    let peer = try #require(factory.peerConnection(with: configuration, constraints: constraints, delegate: nil))
+    defer {
+        video.setTrack(nil)
+        peer.close()
+    }
+    let sender = try #require(peer.add(track, streamIds: ["shared-display"]))
+    let first = try #require(sender.track as? RTCVideoTrack)
+    let refreshed = try #require(sender.track as? RTCVideoTrack)
+    try #require(first !== refreshed && first.trackId == refreshed.trackId)
+
+    video.setTrack(first)
+    try captureTestFrame(on: source, width: 200, height: 100, timestamp: 1_000_000)
+    try await waitForPictureRatio(2, on: video)
+    try #require(video.frameAspectRatio == 2)
+
+    video.setTrack(refreshed)
+    #expect(video.frameAspectRatio == 2)
+    try captureTestFrame(on: source, width: 100, height: 200, timestamp: 100_000_000)
+    try await waitForPictureRatio(0.5, on: video)
+    #expect(video.frameAspectRatio == 0.5)
+
+    let replacement = factory.videoTrack(with: source, trackId: "new-display")
+    video.setTrack(replacement)
+    #expect(video.frameAspectRatio == nil)
+    try captureTestFrame(on: source, width: 200, height: 100, timestamp: 200_000_000)
+    try await waitForPictureRatio(2, on: video)
+    #expect(video.frameAspectRatio == 2)
+
+    video.setTrack(nil)
+    #expect(video.frameAspectRatio == nil)
+}
+
+@MainActor private func captureTestFrame(on source: RTCVideoSource, width: Int, height: Int, timestamp: Int64) throws {
+    let capturer = RTCVideoCapturer(delegate: source)
+    var buffer: CVPixelBuffer?
+    try #require(CVPixelBufferCreate(nil, width, height, kCVPixelFormatType_32BGRA, nil, &buffer) == kCVReturnSuccess)
+    source.capturer(capturer, didCapture: RTCVideoFrame(
+        buffer: RTCCVPixelBuffer(pixelBuffer: try #require(buffer)), rotation: ._0, timeStampNs: timestamp
+    ))
+}
+
+@MainActor private func waitForPictureRatio(_ ratio: CGFloat, on video: WebRTCVideo) async throws {
+    let deadline = ContinuousClock.now + .seconds(1)
+    while video.frameAspectRatio != ratio, ContinuousClock.now < deadline {
+        try await Task.sleep(for: .milliseconds(10))
+    }
+}
+
+private final class HeadlessVideoRenderer: NSObject, RTCVideoRenderer {
+    let frames = AsyncStream.makeStream(of: CGSize.self, bufferingPolicy: .bufferingNewest(1))
+
+    func setSize(_ size: CGSize) {}
+
+    func renderFrame(_ frame: RTCVideoFrame?) {
+        guard let frame else { return }
+        frames.continuation.yield(CGSize(width: Int(frame.width), height: Int(frame.height)))
+    }
 }
 
 @Test(.timeLimit(.minutes(1))) @MainActor func mouseReleasesAndEchoesWhileLargeCursorIsBackpressured() async throws {
