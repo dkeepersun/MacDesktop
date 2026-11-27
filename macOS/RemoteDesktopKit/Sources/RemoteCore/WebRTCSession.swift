@@ -137,7 +137,7 @@ enum WebRTCError: Error {
 
 @MainActor private final class WebRTCPeer: NSObject, HostSessionPeer, ControllerSessionPeer, TransferChannel,
     RTCPeerConnectionDelegate, RTCDataChannelDelegate {
-    private static let pointerBufferLimit: UInt64 = 1024
+    private static let movementBufferLimit: UInt64 = 1024
 
     private let pathMonitor = ICEPathMonitor()
     private var iceDisconnectionCheck: Task<Void, Never>?
@@ -234,9 +234,14 @@ enum WebRTCError: Error {
         return inputChannel.sendData(RTCDataBuffer(data: data, isBinary: false))
     }
 
+    var hasInputBufferCapacity: Bool {
+        guard let inputChannel, inputChannel.readyState == .open else { return false }
+        return inputChannel.bufferedAmount <= Self.movementBufferLimit
+    }
+
     func sendPointer(_ message: InputMessage) -> Bool {
         guard case .move = message.action, let pointerChannel, pointerChannel.readyState == .open,
-              pointerChannel.bufferedAmount <= Self.pointerBufferLimit,
+              pointerChannel.bufferedAmount <= Self.movementBufferLimit,
               let data = try? JSONEncoder().encode(message) else { return false }
         return pointerChannel.sendData(RTCDataBuffer(data: data, isBinary: false))
     }

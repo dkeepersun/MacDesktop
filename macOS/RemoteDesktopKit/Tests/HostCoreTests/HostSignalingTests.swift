@@ -1075,6 +1075,82 @@ private enum SessionPowerEnd: CaseIterable {
     await host.close()
 }
 
+@Test(.timeLimit(.minutes(1))) @MainActor func failedPointerInjectionDoesNotReinstateAnOlderPosition() async throws {
+    let peer = OfferPeer()
+    var acceptsMouse = false
+    var attempts: [CGPoint] = []
+    let host = HostSessionEngine(capture: Capture(), access: grantedHostPermissions(), inject: {
+        attempts.append($0.point)
+        return acceptsMouse
+    }, makePeer: { _, _ in peer }, send: { _ in })
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
+    let pointer = try #require(peer.onPointer)
+    pointer(.message(InputMessage(2, .move(.zero))))
+    try await waitFor { attempts.count == 1 }
+
+    acceptsMouse = true
+    pointer(.message(InputMessage(1, .move(CGPoint(x: 0.5, y: 0.5)))))
+    let input = try #require(peer.onInput)
+    input(.message(InputMessage(3, .releaseAll)))
+    var replies = peer.echoes.stream.makeAsyncIterator()
+    try #require(await replies.next() == InputMessage(3, .echo))
+    #expect(attempts == [CGPoint(x: -400, y: 50)])
+    pointer(.message(InputMessage(4, .move(CGPoint(x: 1, y: 1)))))
+    try await waitFor { attempts.count == 2 }
+    #expect(attempts.last == CGPoint(x: 399, y: 499))
+    await host.close()
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func delayedReleasePreservesTheNewerPointerPosition() async throws {
+    let peer = OfferPeer()
+    var posted: [PostedMouseEvent] = []
+    let host = HostSessionEngine(capture: Capture(), access: grantedHostPermissions(), inject: {
+        posted.append($0)
+        return true
+    }, makePeer: { _, _ in peer }, send: { _ in })
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
+    let input = try #require(peer.onInput)
+    let pointer = try #require(peer.onPointer)
+    var replies = peer.echoes.stream.makeAsyncIterator()
+    input(.message(InputMessage(1, .down(.left, 1, .zero))))
+    try #require(await replies.next() == InputMessage(1, .echo))
+    pointer(.message(InputMessage(3, .move(CGPoint(x: 0.75, y: 0.75)))))
+    try await waitFor { posted.count == 2 }
+    input(.message(InputMessage(2, .up(.left, 1, CGPoint(x: 0.5, y: 0.5)))))
+    try #require(await replies.next() == InputMessage(2, .echo))
+
+    #expect(posted.suffix(2) == [
+        PostedMouseEvent(kind: .up(.left), point: CGPoint(x: 0, y: 275), clickCount: 1, finalDragClickCount: 1),
+        PostedMouseEvent(kind: .move, point: CGPoint(x: 200, y: 387.5)),
+    ])
+    await host.close()
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func anotherButtonDoesNotReplaceTheDragEndpoint() async throws {
+    let peer = OfferPeer()
+    var posted: [PostedMouseEvent] = []
+    let host = HostSessionEngine(capture: Capture(), access: grantedHostPermissions(), inject: {
+        posted.append($0)
+        return true
+    }, makePeer: { _, _ in peer }, send: { _ in })
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
+    let input = try #require(peer.onInput)
+    let pointer = try #require(peer.onPointer)
+    var replies = peer.echoes.stream.makeAsyncIterator()
+    input(.message(InputMessage(1, .down(.left, 1, .zero))))
+    try #require(await replies.next() == InputMessage(1, .echo))
+    pointer(.message(InputMessage(2, .move(CGPoint(x: 0.5, y: 0.5)))))
+    try await waitFor { posted.count == 2 }
+    let endpoint = CGPoint(x: 1, y: 1)
+    input(.message(InputMessage(3, .down(.right, 2, endpoint))))
+    input(.message(InputMessage(4, .up(.left, 1, endpoint))))
+    try #require(await replies.next() == InputMessage(3, .echo))
+    try #require(await replies.next() == InputMessage(4, .echo))
+    #expect(posted.last == PostedMouseEvent(kind: .up(.left), point: CGPoint(x: 399, y: 499), clickCount: 1,
+                                           finalDragClickCount: 1))
+    await host.close()
+}
+
 @Test(.timeLimit(.minutes(1))) @MainActor func hostAppliesLatestPointerMoveWithoutDiscardingInterleavedInput() async throws {
     let peer = OfferPeer()
     var mouse: [PostedMouseEvent] = []

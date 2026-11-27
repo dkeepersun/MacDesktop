@@ -217,9 +217,10 @@ import Testing
         try await connection.deliver(SignalingMessage(.deviceList([host])))
     }
 
-    func startSession(openInput: Bool = false) async throws {
+    func startSession(openInput: Bool = false, hasPointer: Bool = true) async throws {
         try #require(await controller.requestSession(with: host))
         try await connection.deliver(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
+        if hasPointer { peer.onPointer?(.opened) }
         if openInput { peer.onInput?(.opened) }
     }
 
@@ -492,7 +493,7 @@ private func echo(for input: InputMessage) -> InputMessage {
     fixture.controller.displayFrame()
     let rejected = try #require(fixture.peer.inputAttempts.last)
     fixture.controller.releaseInput()
-    #expect(fixture.peer.inputAttempts.last == InputMessage(rejected.eventID, .releaseAll))
+    #expect(fixture.peer.inputAttempts.last == InputMessage(rejected.eventID + 1, .releaseAll))
     #expect(fixture.peer.inputSent == [accepted])
     now = now.advanced(by: .milliseconds(10))
     receive(.message(echo(for: rejected)))
@@ -956,8 +957,8 @@ private func echo(for input: InputMessage) -> InputMessage {
         fixture.controller.setKeyboardCapture(false)
     }
 
-    #expect(await fixture.peer.waitForInput(.releaseAll) == InputMessage(2, .releaseAll))
-    #expect(fixture.peer.inputSent == [InputMessage(1, .keyDown("MetaLeft")), InputMessage(2, .releaseAll)])
+    #expect(await fixture.peer.waitForInput(.releaseAll) == InputMessage(3, .releaseAll))
+    #expect(fixture.peer.inputSent == [InputMessage(1, .keyDown("MetaLeft")), InputMessage(3, .releaseAll)])
 }
 
 @Test(.timeLimit(.minutes(1)), arguments: KeyboardEventTapInterruption.allCases)
@@ -1020,6 +1021,64 @@ private func echo(for input: InputMessage) -> InputMessage {
     #expect(keyboard.key(first, down: false))
     #expect(keyboard.key(second, down: false))
     #expect(fixture.peer.inputSent.map(\.action) == [.keyDown(first), .keyDown(second), .keyUp(first), .keyUp(second)])
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func movementFallsBackWhenPointerIsUnavailable() async throws {
+    let fixture = try await ControllerFixture()
+    defer { fixture.connection.finish() }
+    try await fixture.startSession(openInput: true, hasPointer: false)
+    let controller = fixture.controller
+    let pointer = try #require(fixture.peer.onPointer)
+    let picture = CGRect(x: 0, y: 0, width: 1, height: 1)
+    let start = CGPoint(x: 0.25, y: 0.25)
+    let middle = CGPoint(x: 0.5, y: 0.5)
+    let end = CGPoint(x: 0.75, y: 0.75)
+
+    fixture.peer.hasInputBufferCapacity = false
+    controller.mouse(.move, at: start, in: picture)
+    controller.displayFrame()
+    #expect(fixture.peer.inputSent.isEmpty)
+    fixture.peer.hasInputBufferCapacity = true
+    controller.displayFrame()
+    #expect(fixture.peer.inputSent == [InputMessage(1, .move(start))])
+    #expect(fixture.peer.pointerSent.isEmpty)
+
+    pointer(.opened)
+    controller.mouse(.move, at: middle, in: picture)
+    controller.displayFrame()
+    #expect(fixture.peer.pointerSent == [InputMessage(2, .move(middle))])
+
+    fixture.peer.acceptPointer = false
+    controller.mouse(.move, at: end, in: picture)
+    controller.displayFrame()
+    #expect(fixture.peer.inputSent.count == 1)
+
+    pointer(.closed)
+    controller.displayFrame()
+    #expect(fixture.peer.inputSent == [InputMessage(1, .move(start)), InputMessage(3, .move(end))])
+    #expect(fixture.peer.pointerSent.count == 1)
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func delayedMouseUpKeepsItsSequenceBeforeLaterHover() async throws {
+    let fixture = try await ControllerFixture()
+    defer { fixture.connection.finish() }
+    try await fixture.startSession(openInput: true)
+    let controller = fixture.controller
+    fixture.peer.onPointer?(.opened)
+    let picture = CGRect(x: 0, y: 0, width: 1, height: 1)
+    let start = CGPoint(x: 0.25, y: 0.25)
+    let end = CGPoint(x: 0.5, y: 0.5)
+    let hover = CGPoint(x: 0.75, y: 0.75)
+    controller.mouse(.down(.left, 1), at: start, in: picture)
+    fixture.peer.acceptInput = false
+    controller.mouse(.up(.left, 1), at: end, in: picture)
+    controller.mouse(.move, at: hover, in: picture)
+    controller.displayFrame()
+    #expect(fixture.peer.pointerSent == [InputMessage(3, .move(hover))])
+
+    fixture.peer.acceptInput = true
+    controller.displayFrame()
+    #expect(fixture.peer.inputSent == [InputMessage(1, .down(.left, 1, start)), InputMessage(2, .up(.left, 1, end))])
 }
 
 @Test(.timeLimit(.minutes(1))) @MainActor func pointerMovesWhileReliableInputIsBlocked() async throws {
@@ -1131,7 +1190,7 @@ private func echo(for input: InputMessage) -> InputMessage {
     fixture.peer.acceptInput = true
     fixture.peer.onInput?(.opened)
     #expect(!controller.keyboardCaptureAvailable)
-    #expect(fixture.peer.inputSent == (closesChannel ? [] : [InputMessage(1, .releaseAll)]))
+    #expect(fixture.peer.inputSent == (closesChannel ? [] : [InputMessage(3, .releaseAll)]))
 }
 
 @Test(.timeLimit(.minutes(1)), arguments: [false, true])
@@ -1156,7 +1215,7 @@ private func echo(for input: InputMessage) -> InputMessage {
         #expect(keyboard.key("MetaLeft", down: false))
     }
     #expect(fixture.controller.keyboardCaptureActive)
-    #expect(await fixture.peer.waitForInput(.releaseAll) == InputMessage(3, .releaseAll))
+    #expect(await fixture.peer.waitForInput(.releaseAll) == InputMessage(queuesKeys ? 9 : 6, .releaseAll))
     #expect(blockedAt.duration(to: .now) >= .milliseconds(250))
     #expect(!fixture.controller.keyboardCaptureActive)
     fixture.peer.rejectedAction = nil
@@ -1164,7 +1223,7 @@ private func echo(for input: InputMessage) -> InputMessage {
     #expect(fixture.peer.inputSent == [
         InputMessage(1, .keyDown("MetaLeft")),
         InputMessage(2, .down(.left, 1, point)),
-        InputMessage(3, .releaseAll),
+        InputMessage(queuesKeys ? 9 : 6, .releaseAll),
     ])
 }
 
@@ -1181,8 +1240,8 @@ private func echo(for input: InputMessage) -> InputMessage {
     fixture.controller.mouse(.down(.right, 1), at: point, in: picture)
     fixture.controller.mouse(.up(.right, 1), at: point, in: picture)
 
-    #expect(await fixture.peer.waitForInput(.releaseAll) == InputMessage(2, .releaseAll))
-    #expect(fixture.peer.inputSent == [InputMessage(1, .down(.left, 1, point)), InputMessage(2, .releaseAll)])
+    #expect(await fixture.peer.waitForInput(.releaseAll) == InputMessage(5, .releaseAll))
+    #expect(fixture.peer.inputSent == [InputMessage(1, .down(.left, 1, point)), InputMessage(5, .releaseAll)])
 }
 
 @Test(.timeLimit(.minutes(1)), arguments: [false, true])
@@ -1204,7 +1263,7 @@ private func echo(for input: InputMessage) -> InputMessage {
     controller.displayFrame()
     controller.displayFrame()
     #expect(fixture.peer.inputAttempts.map(\.action) == [.releaseAll])
-    #expect(fixture.peer.pointerSent == [InputMessage(1, .move(point))])
+    #expect(fixture.peer.pointerSent == [InputMessage(4, .move(point))])
 
     try await Task.sleep(for: .milliseconds(350))
     #expect(fixture.peer.inputSent.isEmpty)
@@ -1219,11 +1278,11 @@ private func echo(for input: InputMessage) -> InputMessage {
         #expect(fixture.peer.inputAttempts == attemptsAtClose)
         #expect(fixture.peer.inputSent.isEmpty)
     } else {
-        #expect(await fixture.peer.waitForInput(.keyUp("KeyA")) == InputMessage(4, .keyUp("KeyA")))
+        #expect(await fixture.peer.waitForInput(.keyUp("KeyA")) == InputMessage(3, .keyUp("KeyA")))
         #expect(controller.keyboardCaptureActive)
         #expect(fixture.peer.inputSent == [
-            InputMessage(2, .releaseAll),
-            InputMessage(3, .keyDown("KeyA")), InputMessage(4, .keyUp("KeyA")),
+            InputMessage(1, .releaseAll),
+            InputMessage(2, .keyDown("KeyA")), InputMessage(3, .keyUp("KeyA")),
         ])
     }
 }
@@ -1382,7 +1441,7 @@ private enum InputCancellation: CaseIterable {
     try #require(fixture.peer.inputSent == [
         InputMessage(1, .keyDown(modifier)),
         InputMessage(2, .down(.left, 1, start)),
-        InputMessage(3, .releaseAll),
+        InputMessage(queuesDrag ? 7 : 4, .releaseAll),
     ])
 
     var returned = echoes.stream.makeAsyncIterator()
@@ -1575,8 +1634,8 @@ private enum InputCancellation: CaseIterable {
     fixture.controller.setSessionWindowFocused(false)
 
     fixture.peer.acceptInput = true
-    #expect(await fixture.peer.waitForInput(.releaseAll) == InputMessage(1, .releaseAll))
-    #expect(fixture.peer.inputSent == [InputMessage(1, .releaseAll)])
+    #expect(await fixture.peer.waitForInput(.releaseAll) == InputMessage(capturesKeyboard ? 4 : 3, .releaseAll))
+    #expect(fixture.peer.inputSent == [InputMessage(capturesKeyboard ? 4 : 3, .releaseAll)])
 }
 
 @Test(.timeLimit(.minutes(1))) @MainActor func focusLossDropsModifiedAndIndependentClicks() async throws {
@@ -1598,7 +1657,7 @@ private enum InputCancellation: CaseIterable {
     fixture.peer.acceptInput = true
     fixture.controller.setSessionWindowFocused(false)
 
-    #expect(fixture.peer.inputSent == [InputMessage(1, .releaseAll)])
+    #expect(fixture.peer.inputSent == [InputMessage(7, .releaseAll)])
 }
 
 @Test(.timeLimit(.minutes(1))) @MainActor func focusLossEndsSentDragAndDropsTheIndependentClick() async throws {
@@ -1622,7 +1681,7 @@ private enum InputCancellation: CaseIterable {
     fixture.controller.setSessionWindowFocused(false)
 
     #expect(fixture.peer.inputSent == [
-        InputMessage(1, .down(.left, 1, start)), InputMessage(2, .releaseAll),
+        InputMessage(1, .down(.left, 1, start)), InputMessage(7, .releaseAll),
     ])
 }
 
@@ -1957,6 +2016,7 @@ private enum InputCancellation: CaseIterable {
     let localCandidates = AsyncStream<ICECandidate> { $0.finish() }
     var onInput: ((InputChannelEvent) -> Void)?
     var onPointer: ((InputChannelEvent) -> Void)?
+    var hasInputBufferCapacity = true
     var report = PeerStatistics()
     var onReadStatistics: (() async -> PeerStatistics)?
     var acceptInput = true
@@ -3199,6 +3259,7 @@ private final class SlowHostPasteboard: NSObject, SystemPasteboardAccess, NSPast
     let localCandidates = AsyncStream<ICECandidate> { $0.finish() }
     var onInput: ((InputChannelEvent) -> Void)?
     var onPointer: ((InputChannelEvent) -> Void)?
+    let hasInputBufferCapacity = true
     var acceptsInput: () -> Bool = { true }
     let backpressure = AsyncStream.makeStream(of: Void.self, bufferingPolicy: .bufferingNewest(1))
     private let receive: (Data) -> Void

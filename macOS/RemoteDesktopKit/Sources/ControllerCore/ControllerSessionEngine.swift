@@ -111,8 +111,9 @@ public enum ControllerMouseEvent {
     public private(set) var sessionStatistics: ControllerSessionStatistics?
     private enum InputChannelState { case connecting, open, closed }
     private var inputChannelState = InputChannelState.closed
+    private var pointerChannelOpen = false
     private var pendingMove: CGPoint?
-    private var orderedInput: ArraySlice<InputMessage.Action> = []
+    private var orderedInput: ArraySlice<InputMessage> = []
     private var inputRetry: Task<Void, Never>?
     private var inputSendBlockedAt: ContinuousClock.Instant?
     private var releaseRetryDelay: Duration = .milliseconds(50)
@@ -189,7 +190,7 @@ public enum ControllerMouseEvent {
     private func startKeyboardTap() {
         guard !isShuttingDown, windowFocused, pictureReady, inputChannelState == .open,
               !keyboardCaptureAvailable, accessibilityGranted, !accessibilityResetInProgress,
-              orderedInput.first != .releaseAll else { return }
+              orderedInput.first?.action != .releaseAll else { return }
         let started = keyboard.start(
             receiving: { [weak self] event in self?.receiveKey(event) ?? false },
             interrupted: { [weak self] reason in
@@ -281,11 +282,11 @@ public enum ControllerMouseEvent {
             pendingMove = point
         case .down(let button, let count):
             guard count > 0, localButtons.insert(button).inserted else { return }
-            pendingMove = nil
+            if pointerChannelOpen { pendingMove = nil }
             enqueueOrderedInput(.down(button, count, point))
         case .up(let button, let count):
             guard localButtons.remove(button) != nil else { return }
-            pendingMove = nil
+            if pointerChannelOpen { pendingMove = nil }
             enqueueOrderedInput(.up(button, max(1, count), point))
         case .scroll(let scroll):
             guard scroll.deltaX.isFinite, scroll.deltaY.isFinite else { return }
@@ -306,16 +307,26 @@ public enum ControllerMouseEvent {
     }
 
     private func enqueueOrderedInput(_ action: InputMessage.Action) {
-        orderedInput.append(action)
+        if !pointerChannelOpen, let pendingMove {
+            orderedInput.append(makeInput(.move(pendingMove)))
+            self.pendingMove = nil
+        }
+        orderedInput.append(makeInput(action))
         flushOrderedInput()
+    }
+
+    private func makeInput(_ action: InputMessage.Action) -> InputMessage {
+        defer { nextInputID += 1 }
+        return InputMessage(nextInputID, action)
     }
 
     private func flushOrderedInput() {
         guard inputChannelState == .open else { return }
-        while let action = orderedInput.first {
+        while let message = orderedInput.first {
+            let action = message.action
             // Display frames and newly queued input must respect the release backoff.
             if action == .releaseAll, inputRetry != nil { return }
-            let sent = sendInput(action)
+            let sent = sendInput(message)
             guard inputChannelState == .open else { return }
             if sent {
                 inputSendBlockedAt = nil
@@ -359,7 +370,15 @@ public enum ControllerMouseEvent {
         flushOrderedInput()
         guard !isShuttingDown, inputChannelState != .closed, let pendingMove,
               let peer = session?.peer as? any ControllerSessionPeer else { return }
-        if peer.sendPointer(InputMessage(nextInputID, .move(pendingMove))) {
+        let message = InputMessage(nextInputID, .move(pendingMove))
+        let sent: Bool
+        if pointerChannelOpen {
+            sent = peer.sendPointer(message)
+        } else {
+            guard inputChannelState == .open, orderedInput.isEmpty, peer.hasInputBufferCapacity else { return }
+            sent = sendInput(message)
+        }
+        if sent {
             nextInputID += 1
             self.pendingMove = nil
         }
@@ -402,21 +421,18 @@ public enum ControllerMouseEvent {
         }
     }
 
-    private func sendInput(_ action: InputMessage.Action) -> Bool {
+    private func sendInput(_ message: InputMessage) -> Bool {
         guard let peer = session?.peer else { return false }
-        let id = nextInputID
-        let message = InputMessage(id, action)
         inputEchoes.beginSend(message, at: now())
         let sent = peer.sendInput(message)
         inputEchoes.finishSend(accepted: sent)
-        inputLogger.debug("sendInput type=\(message.typeName, privacy: .public) eventID=\(id, privacy: .public) accepted=\(sent, privacy: .public)")
-        guard sent else { return false }
-        nextInputID += 1
-        return true
+        inputLogger.debug("sendInput type=\(message.typeName, privacy: .public) eventID=\(message.eventID, privacy: .public) accepted=\(sent, privacy: .public)")
+        return sent
     }
 
     private func clearInput() {
         inputChannelState = .closed
+        pointerChannelOpen = false
         shutdownRelease?.completion.finish()
         inputEchoes = InputEchoTracker()
         captureSuspended = false
@@ -427,14 +443,15 @@ public enum ControllerMouseEvent {
 
     private func clearInputQueue(enqueueRelease: Bool = false) {
         // A pending release already covers the inputs this cancellation discards.
-        if !enqueueRelease || orderedInput.first != .releaseAll {
+        let existingRelease = orderedInput.first.flatMap { $0.action == .releaseAll ? $0 : nil }
+        if !enqueueRelease || existingRelease == nil {
             inputRetry?.cancel()
             inputRetry = nil
             inputSendBlockedAt = nil
             releaseRetryDelay = .milliseconds(50)
         }
         pendingMove = nil
-        orderedInput = enqueueRelease ? [.releaseAll] : []
+        orderedInput = enqueueRelease ? [existingRelease ?? makeInput(.releaseAll)] : []
         localButtons.removeAll()
     }
 
@@ -608,7 +625,15 @@ public enum ControllerMouseEvent {
                 inputChannelState = .connecting
                 peer.onPointer = { [weak self, weak current] event in
                     guard let self, let current, self.session === current else { return }
-                    if case .closed = event { pendingMove = nil }
+                    switch event {
+                    case .opened:
+                        pointerChannelOpen = true
+                        orderedInput.removeAll { if case .move = $0.action { true } else { false } }
+                    case .closed:
+                        pointerChannelOpen = false
+                    case .message, .hostVideoDiagnostics:
+                        break
+                    }
                 }
                 peer.onInput = { [weak self, weak current] event in
                     guard let self, let current, self.session === current else { return }
@@ -733,15 +758,16 @@ public enum ControllerMouseEvent {
 
     private func releaseInputBeforeShutdown() async {
         stopKeyboardTap()
+        clearInputQueue(enqueueRelease: true)
+        guard let release = orderedInput.first else { return }
         let (releaseFinished, completion) = AsyncStream.makeStream(of: Void.self)
-        shutdownRelease = (nextInputID, completion)
+        shutdownRelease = (release.eventID, completion)
         // A successful send can still be queued in SCTP. Leave time for the host to echo execution.
         let deadline = ContinuousClock.now + .milliseconds(500)
         let timeout = Task {
             do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
             completion.finish()
         }
-        clearInputQueue(enqueueRelease: true)
         flushOrderedInput()
 
         var waiting = releaseFinished.makeAsyncIterator()

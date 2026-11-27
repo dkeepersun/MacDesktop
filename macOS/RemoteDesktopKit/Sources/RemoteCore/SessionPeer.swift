@@ -54,6 +54,7 @@ public protocol SharedDisplayVideoSink: AnyObject, Sendable {
     var localCandidates: AsyncStream<ICECandidate> { get }
     var onInput: ((InputChannelEvent) -> Void)? { get set }
     var onPointer: ((InputChannelEvent) -> Void)? { get set }
+    var hasInputBufferCapacity: Bool { get }
     func sendInput(_ message: InputMessage) -> Bool
     var transferChannel: (any TransferChannel)? { get }
     func setRemoteDescription(_ sdp: String, type: SessionDescriptionType) async throws
