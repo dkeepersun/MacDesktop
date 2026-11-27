@@ -2,6 +2,7 @@ import CoreVideo
 import Foundation
 
 package let inputChannelLabel = "input"
+package let transferChannelLabel = "transfer"
 
 public enum InputChannelEvent: Sendable {
     case opened
@@ -46,6 +47,7 @@ public protocol SharedDisplayVideoSink: AnyObject, Sendable {
     var onInput: ((InputChannelEvent) -> Void)? { get set }
     var hasInputBufferCapacity: Bool { get }
     func sendInput(_ message: InputMessage) -> Bool
+    var transferChannel: (any TransferChannel)? { get }
     func setRemoteDescription(_ sdp: String, type: SessionDescriptionType) async throws
     func makeAnswer() async throws -> String
     func addRemoteCandidate(_ candidate: ICECandidate) async throws
@@ -75,10 +77,20 @@ public typealias SendSignalingMessage = @MainActor (SignalingMessage) async thro
     private var closed = false
     private var candidateSender: Task<Void, Error>?
     private var negotiation: Task<Void, Never>?
+    package private(set) var clipboardTransfer: ClipboardTransfer?
 
     package init(id: String, peer: any SessionPeer) {
         self.id = id
         self.peer = peer
+    }
+
+    package func installClipboardTransfer(
+        clipboard: (any ClipboardText)?, role: ClipboardTransfer.Role, enabled: Bool = true,
+        sleep: @escaping TransferSleep, onStatusChange: ((ClipboardSyncStatus) -> Void)? = nil
+    ) {
+        guard let clipboard, let channel = peer.transferChannel else { return }
+        clipboardTransfer = ClipboardTransfer(clipboard: clipboard, channel: channel, role: role,
+                                              enabled: enabled, sleep: sleep, onStatusChange: onStatusChange)
     }
 
     package func observePath(_ handler: @escaping PeerPathHandler) {
@@ -138,6 +150,11 @@ public typealias SendSignalingMessage = @MainActor (SignalingMessage) async thro
         remoteCandidates.continuation.yield(candidate)
     }
 
+    package func closeClipboardTransfer() {
+        clipboardTransfer?.close()
+        clipboardTransfer = nil
+    }
+
     package func close() {
         guard !closed else { return }
         closed = true
@@ -147,6 +164,7 @@ public typealias SendSignalingMessage = @MainActor (SignalingMessage) async thro
         peer.onPathChange = nil
         candidateSender?.cancel()
         candidateSender = nil
+        closeClipboardTransfer()
         peer.close()
     }
 }

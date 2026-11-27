@@ -96,6 +96,11 @@ public enum ControllerMouseEvent {
     public var sessionHostID: String? { state.active ? selectedHostID : nil }
     public var hasRestoredSessionWindowRequest: Bool { sessionRestore == .ready }
     private var session: SignalingSession?
+    private let clipboard: (any ClipboardText)?
+    private let transferSleep: TransferSleep
+    public private(set) var clipboardSyncEnabled: Bool
+    public private(set) var clipboardSyncStatus: ClipboardSyncStatus = .unavailable
+    private let saveClipboardSyncPreference: (Bool) -> Void
     @ObservationIgnored private var previousVideoStatistics: PeerStatistics.InboundVideo?
     @ObservationIgnored private var statisticsSamplingGeneration: UInt64 = 0
     private enum InputChannelState { case connecting, open, closed }
@@ -139,6 +144,7 @@ public enum ControllerMouseEvent {
         guard windowFocused != focused else { return }
         windowFocused = focused
         if focused {
+            session?.clipboardTransfer?.checkClipboard()
             captureSuspended = false
             refreshAccessibility()
         } else {
@@ -165,6 +171,13 @@ public enum ControllerMouseEvent {
             saveKeyboardCapturePreference(enabled)
         }
         if !enabled { releaseInput() }
+    }
+
+    public func setClipboardSyncEnabled(_ enabled: Bool) {
+        guard enabled != clipboardSyncEnabled else { return }
+        clipboardSyncEnabled = enabled
+        session?.clipboardTransfer?.setEnabled(enabled)
+        saveClipboardSyncPreference(enabled)
     }
 
     private func startKeyboardTap() {
@@ -405,7 +418,11 @@ public enum ControllerMouseEvent {
         saveKeyboardCapturePreference: @escaping (Bool) -> Void = { _ in },
         now: @escaping () -> ContinuousClock.Instant = { .now },
         savedHostID: String? = nil,
-        resumeHostID: String? = nil
+        resumeHostID: String? = nil,
+        clipboard: (any ClipboardText)? = nil,
+        transferSleep: @escaping TransferSleep = { try await Task.sleep(for: $0) },
+        clipboardSyncEnabled: Bool = true,
+        saveClipboardSyncPreference: @escaping (Bool) -> Void = { _ in }
     ) {
         self.access = access
         accessibilityGranted = access.accessibilityGranted
@@ -419,6 +436,10 @@ public enum ControllerMouseEvent {
         self.now = now
         lastConnectedHostID = savedHostID
         self.resumeHostID = resumeHostID ?? savedHostID
+        self.clipboard = clipboard
+        self.transferSleep = transferSleep
+        self.clipboardSyncEnabled = clipboardSyncEnabled
+        self.saveClipboardSyncPreference = saveClipboardSyncPreference
         permissionMonitor = Task { [weak self] in
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .seconds(2)) }
@@ -531,6 +552,12 @@ public enum ControllerMouseEvent {
                 let peer = try makePeer(iceServers, .h264)
                 let current = SignalingSession(id: id, peer: peer)
                 session = current
+                current.installClipboardTransfer(clipboard: clipboard, role: .controller,
+                                                 enabled: clipboardSyncEnabled, sleep: transferSleep) {
+                    [weak self, weak current] status in
+                    guard let self, let current, session === current else { return }
+                    clipboardSyncStatus = status
+                }
                 inputChannelState = .connecting
                 peer.onInput = { [weak self, weak current] event in
                     guard let self, let current, self.session === current else { return }
@@ -639,6 +666,7 @@ public enum ControllerMouseEvent {
         permissionMonitor?.cancel()
         let connection = socket
         socket = nil
+        session?.closeClipboardTransfer()
         if state.active { state = .disconnected(.controllerDisconnected) }
         if inputChannelState == .open { await releaseInputBeforeShutdown() }
         clearSession()
