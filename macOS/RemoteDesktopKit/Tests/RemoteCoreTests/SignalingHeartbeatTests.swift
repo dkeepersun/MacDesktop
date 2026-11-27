@@ -203,6 +203,81 @@ private enum SignalingSocketScenario: CaseIterable {
 }
 
 @Test(.timeLimit(.minutes(1)))
+@MainActor private func controllerStaysConnectedWhenFirstHeartbeatIsDelayedAfterRegistration() async throws {
+    let (listener, port, connections) = try await listenForSignaling(autoReplyPing: false)
+    defer { listener.cancel() }
+    var receivedDeviceList = false
+    var delayFirstProbe = true
+    let configuredSocket = SignalingSocket(
+        serverAddress: "127.0.0.1:\(port)",
+        heartbeatInterval: .seconds(1.5),
+        pongTimeout: .seconds(1),
+        delayHeartbeat: { point in
+            if point == .beforeSending, delayFirstProbe {
+                delayFirstProbe = false
+                try #require(receivedDeviceList)
+                // The first Ping is due now. Hold it past the old Pong deadline.
+                try await Task.sleep(for: .seconds(1.5))
+            }
+        }
+    )
+    let socket = try #require(configuredSocket)
+    let registration = SignalingMessage(.registerController(name: "MacBook", installationID: "c"))
+    let deviceList = SignalingMessage(.deviceList([
+        Device(role: .controller, name: "MacBook", installationID: "c", online: true),
+        Device(role: .host, name: "mini", installationID: "h", online: true),
+    ]))
+    let offer = SignalingMessage(.offer(sessionID: "session-1", sdp: "offer"))
+    let answer = SignalingMessage(.answer(sessionID: "session-1", sdp: "answer"))
+    let run = Task {
+        try await socket.run(registering: {
+            try await socket.send(registration)
+        }, receiving: { message in
+            if message == deviceList {
+                receivedDeviceList = true
+            } else {
+                try #require(message == offer)
+                try await socket.send(answer)
+            }
+        })
+    }
+    defer { run.cancel() }
+    var accepted = connections.makeAsyncIterator()
+    let server = try #require(await accepted.next())
+    defer { server.cancel() }
+    let watchdog = Task {
+        try await Task.sleep(for: .seconds(8))
+        Issue.record("Controller did not finish the exchange after a delayed first heartbeat")
+        server.cancel()
+    }
+    defer { watchdog.cancel() }
+
+    let (registrationData, _) = await readFrame(from: server)
+    #expect(try JSONDecoder().decode(SignalingMessage.self, from: #require(registrationData)) == registration)
+    let text = NWProtocolWebSocket.Metadata(opcode: .text)
+    let listContext = NWConnection.ContentContext(identifier: "device-list", metadata: [text])
+    server.send(content: try JSONEncoder().encode(deviceList), contentContext: listContext,
+                isComplete: true, completion: .idempotent)
+    // A second Ping proves the delayed first Ping's Pong was accepted.
+    for probe in 1...2 {
+        let (payload, ping) = await readFrame(from: server)
+        try #require(ping?.opcode == .ping, "Expected controller Ping \(probe)")
+        if probe == 1 { try await Task.sleep(for: .milliseconds(100)) }
+        let pong = NWProtocolWebSocket.Metadata(opcode: .pong)
+        let context = NWConnection.ContentContext(identifier: "pong", metadata: [pong])
+        server.send(content: payload, contentContext: context, isComplete: true, completion: .idempotent)
+    }
+
+    let offerContext = NWConnection.ContentContext(identifier: "offer", metadata: [text])
+    server.send(content: try JSONEncoder().encode(offer), contentContext: offerContext,
+                isComplete: true, completion: .idempotent)
+    let (data, _) = await readFrame(from: server)
+    #expect(try JSONDecoder().decode(SignalingMessage.self, from: #require(data)) == answer)
+    await socket.close(with: .goingAway)
+    _ = await run.result
+}
+
+@Test(.timeLimit(.minutes(1)))
 @MainActor private func signalingReportsRegistrationTimeoutWhenHandshakeStalls() async throws {
     // Accept TCP without answering the WebSocket handshake.
     let (listener, port, connections) = try await listenForSignaling(autoReplyPing: nil)
@@ -233,14 +308,31 @@ private enum SignalingSocketScenario: CaseIterable {
 @MainActor private func controllerKeepsFirstHeartbeatDeadlineAfterSlowRegistration() async throws {
     let (listener, port, connections) = try await listenForSignaling(autoReplyPing: false)
     defer { listener.cancel() }
-    let socket = try #require(SignalingSocket(serverAddress: "127.0.0.1:\(port)",
-                                              heartbeatInterval: .seconds(2), pongTimeout: .seconds(2)))
+    let deviceList = SignalingMessage(.deviceList([
+        Device(role: .controller, name: "MacBook", installationID: "c", online: true),
+    ]))
+    let registrationConfirmed = AsyncStream.makeStream(of: Void.self, bufferingPolicy: .bufferingNewest(1))
+    let configuredSocket = SignalingSocket(
+        serverAddress: "127.0.0.1:\(port)",
+        heartbeatInterval: .seconds(1),
+        pongTimeout: .seconds(3),
+        delayHeartbeat: { point in
+            if point == .beforeSending {
+                var confirmations = registrationConfirmed.stream.makeAsyncIterator()
+                try #require(await confirmations.next() != nil)
+            }
+        }
+    )
+    let socket = try #require(configuredSocket)
     let started = ContinuousClock.now
     let run = Task {
         try await socket.run(registering: {
             try await Task.sleep(for: .seconds(2.5))
             try await socket.send(SignalingMessage(.registerController(name: "MacBook", installationID: "c")))
-        }, receiving: { _ in })
+        }, receiving: { message in
+            try #require(message == deviceList)
+            registrationConfirmed.continuation.yield()
+        })
     }
     defer { run.cancel() }
     var accepted = connections.makeAsyncIterator()
@@ -255,12 +347,16 @@ private enum SignalingSocketScenario: CaseIterable {
 
     let (registration, _) = await readFrame(from: server)
     #expect(try JSONDecoder().decode(SignalingMessage.self, from: #require(registration)).kind == .registerController)
+    let text = NWProtocolWebSocket.Metadata(opcode: .text)
+    let context = NWConnection.ContentContext(identifier: "device-list", metadata: [text])
+    server.send(content: try JSONEncoder().encode(deviceList), contentContext: context,
+                isComplete: true, completion: .idempotent)
     let (_, probe) = await readFrame(from: server)
     try #require(probe?.opcode == .ping)
     let error = try #require(runError(await run.result))
     #expect(error.localizedDescription == "等待 Go 服务心跳响应超时")
-    // The original connection budget is four seconds. Restarting it after the write takes 6.5 seconds.
-    #expect(started.duration(to: .now) < .seconds(5.5))
+    // The original budget is four seconds. A fresh window at the late Ping takes at least 5.5 seconds.
+    #expect(started.duration(to: .now) < .seconds(4.9))
 }
 
 private func runError(_ result: Result<Void, any Error>) -> (any Error)? {

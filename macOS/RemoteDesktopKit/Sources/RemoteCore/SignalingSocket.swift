@@ -133,18 +133,28 @@ public final class SignalingSocket: SignalingConnection, Sendable {
                 registrationDeadline.cancel()
                 try Task.checkCancellation()
                 if let timeout { throw timeout }
+                var controllerRegisteredBeforeProbe = false
                 let heartbeat = Task {
-                    // The host probes right after registration. The controller keeps its
-                    // original first heartbeat deadline, measured from connection start.
+                    // The host probes right after writing registration to confirm it.
+                    // The controller schedules its first probe from connection start.
                     let firstProbe = didConfirmRegistration == nil ? scheduledProbe : clock.now
-                    try await monitorHeartbeat(firstProbe: firstProbe, confirmingRegistration: didConfirmRegistration) {
+                    try await monitorHeartbeat(
+                        firstProbe: firstProbe,
+                        controllerRegisteredBeforeProbe: { controllerRegisteredBeforeProbe },
+                        confirmingRegistration: didConfirmRegistration
+                    ) {
                         timeout = .pongTimedOut
                     }
                 }
                 defer { heartbeat.cancel() }
                 while true {
                     if let data = try await receiveFrame() {
-                        try await receive(JSONDecoder().decode(SignalingMessage.self, from: data))
+                        let message = try JSONDecoder().decode(SignalingMessage.self, from: data)
+                        // The Go service sends the device list only after controller registration.
+                        if didConfirmRegistration == nil, message.kind == .deviceList, clock.now <= scheduledProbe {
+                            controllerRegisteredBeforeProbe = true
+                        }
+                        try await receive(message)
                     }
                 }
             } catch {
@@ -199,6 +209,7 @@ public final class SignalingSocket: SignalingConnection, Sendable {
 
     @MainActor private func monitorHeartbeat(
         firstProbe: ContinuousClock.Instant,
+        controllerRegisteredBeforeProbe: @MainActor () -> Bool,
         confirmingRegistration didConfirmRegistration: (@MainActor () -> Void)?,
         onTimeout: @escaping @MainActor () -> Void
     ) async throws {
@@ -211,8 +222,14 @@ public final class SignalingSocket: SignalingConnection, Sendable {
             try await delayHeartbeat?(.beforeSending)
             let pong = AsyncStream.makeStream(of: Bool.self, bufferingPolicy: .bufferingNewest(1))
             let ping = NWProtocolWebSocket.Metadata(opcode: .ping)
-            // Keep the initial deadline. A regular Ping gets its full reply window when sent.
-            let waitUntil = firstPongDeadline ?? (clock.now + pongTimeout)
+            // Keep the initial budget while probing for registration. Once registered,
+            // a Ping gets its full reply window when sent.
+            let waitUntil: ContinuousClock.Instant
+            if let firstPongDeadline, !controllerRegisteredBeforeProbe() {
+                waitUntil = firstPongDeadline
+            } else {
+                waitUntil = clock.now + pongTimeout
+            }
             let pongArrivedInTime = Mutex(false)
             ping.setPongHandler(queue) { error in
                 if error == nil {
