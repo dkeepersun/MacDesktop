@@ -25,6 +25,7 @@ struct HostVideoSampling {
     private var previous: CaptureReading
     private var lastVideo: (report: PeerStatistics.OutboundVideo, measuredAt: ContinuousClock.Instant)?
     private var lastNetworkInterface: VideoNetworkInterface?
+    var largestKeyFrameBytes: Int? { lastVideo?.report.largestKeyFrameBytes }
 
     init(at time: ContinuousClock.Instant, counts: CaptureFrameCounts) {
         let reading = CaptureReading(time: time, counts: counts)

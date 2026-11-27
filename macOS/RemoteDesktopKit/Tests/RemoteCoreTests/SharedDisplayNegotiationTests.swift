@@ -1,6 +1,102 @@
 import Foundation
+import MetalKit
 import RemoteCore
 import Testing
+@preconcurrency import WebRTC
+
+@Test @MainActor func senderUsesNativeFrameratePreferenceAndOnlySetsAFloorForPrivateHostPairs() throws {
+    WebRTCSessionFactory.initializeWebRTC()
+    let factory = RTCPeerConnectionFactory()
+    let configuration = RTCConfiguration()
+    configuration.sdpSemantics = .unifiedPlan
+    let constraints = RTCMediaConstraints(mandatoryConstraints: nil, optionalConstraints: nil)
+    let connection = try #require(factory.peerConnection(with: configuration, constraints: constraints, delegate: nil))
+    defer { connection.close() }
+    let source = factory.videoSource(forScreenCast: true)
+    let track = factory.videoTrack(with: source, trackId: "shared-display")
+    let sender = try #require(connection.add(track, streamIds: ["shared-display"]))
+    let video = try SharedDisplaySender(sender: sender, configuration: .lan)
+
+    #expect(sender.parameters.degradationPreference?.intValue == RTCDegradationPreference.maintainFramerate.rawValue)
+    #expect(sender.parameters.encodings.first?.networkPriority == .high)
+    #expect(sender.parameters.encodings.first?.bitratePriority == 4)
+    #expect(sender.parameters.encodings.first?.minBitrateBps == nil)
+    #expect(sender.parameters.encodings.first?.maxBitrateBps?.intValue == 15_000_000)
+    #expect(sender.parameters.encodings.first?.maxFramerate?.intValue == 60)
+
+    video.updateBitrateFloor(for: .init(localType: .host, remoteType: .host, roundTripTimeSeconds: 0.01))
+    #expect(sender.parameters.encodings.first?.minBitrateBps == nil)
+    #expect(sender.parameters.encodings.first?.scaleResolutionDownBy?.doubleValue == 1)
+
+    func expectBitrateFloor(
+        local: String, remote: String, localType: String = "host", remoteType: String = "host",
+        localVPN: NSNumber? = nil, expectedLAN: Bool
+    ) {
+        var localCandidate: [String: NSObject] = ["candidateType": localType as NSString, "address": local as NSString]
+        localCandidate["vpn"] = localVPN
+        let pair = PeerStatistics.CandidatePair(
+            local: localCandidate,
+            remote: ["candidateType": remoteType as NSString, "address": remote as NSString],
+            roundTripTimeSeconds: 0.01
+        )
+        video.updateBitrateFloor(for: pair)
+        let encoding = sender.parameters.encodings.first
+        let expectedFloor: Int? = expectedLAN ? 4_000_000 : nil
+        let context = "\(localType) \(local) ↔ \(remoteType) \(remote)"
+        #expect(encoding?.minBitrateBps?.intValue == expectedFloor, "\(context)")
+        #expect(encoding?.scaleResolutionDownBy?.doubleValue == 1, "\(context)")
+    }
+
+    let hostAddresses: [(String, String, Bool)] = [
+        ("192.168.4.10", "192.168.4.20", true),
+        ("192.168.4.10", "192.168.6.20", true),
+        ("10.0.0.1", "172.16.0.1", true),
+        ("172.31.255.254", "169.254.1.1", true),
+        ("fc00::10", "fd00::20", true),
+        ("fe80::10", "febf::20", true),
+        ("2606:4700:1:2::10", "2606:4700:1:2::20", false),
+        ("2001:0db8:1:2::10", "2001:db8:1:2::20", false),
+        ("192.168.4.10", "8.8.8.8", false),
+        ("2606:4700:1:2::10", "fd00::20", false),
+        ("10.0.0.1", "172.15.255.254", false),
+        ("172.32.0.1", "10.0.0.1", false),
+        ("169.253.1.1", "169.254.1.1", false),
+        ("169.254.1.1", "169.255.1.1", false),
+        ("fe7f::10", "fe80::20", false),
+        ("febf::10", "fec0::20", false),
+        ("192.168.4.10", "::ffff:192.168.4.20", false),
+        ("192.168.4.10", "unavailable.local", false),
+    ]
+    for (local, remote, expectedLAN) in hostAddresses {
+        expectBitrateFloor(local: local, remote: remote, expectedLAN: expectedLAN)
+    }
+    for (localType, remoteType, expectedLAN) in [
+        ("srflx", "host", false),
+        ("host", "relay", false),
+        ("host", "host", true),
+    ] {
+        expectBitrateFloor(
+            local: "10.0.0.1", remote: "10.0.0.2", localType: localType, remoteType: remoteType,
+            localVPN: NSNumber(value: true), expectedLAN: expectedLAN
+        )
+    }
+    video.updateBitrateFloor(for: nil)
+    #expect(sender.parameters.encodings.first?.minBitrateBps == nil)
+}
+
+@Test @MainActor func metalRendererUses60FPSBeforeItHasAScreen() throws {
+    let renderer = SharedDisplayRenderer(frame: .zero)
+    if renderer.drawingView == nil {
+        // The sandbox can hide GPU devices from the native renderer.
+        renderer.addSubview(MTKView(frame: .zero, device: nil))
+    }
+    let drawingView = try #require(renderer.drawingView)
+    drawingView.preferredFramesPerSecond = 30
+    renderer.viewDidMoveToWindow()
+    #expect(drawingView.preferredFramesPerSecond == 60)
+    #expect(!drawingView.isPaused)
+    #expect(!drawingView.enableSetNeedsDisplay)
+}
 
 @Test @MainActor func offerAndAnswerPreferHighThenBaselineFor1080p60() async throws {
     let hostFactory = WebRTCSessionFactory()
@@ -12,6 +108,7 @@ import Testing
         controller.close()
     }
     _ = try host.addSharedDisplayTrack(configuration: .lan)
+    try host.createDataChannel(label: "input")
     let offer = try await host.makeOffer()
     try await controller.setRemoteDescription(offer, type: .offer)
     let answer = try await controller.makeAnswer()
@@ -20,18 +117,25 @@ import Testing
     for (description, sdp) in [("offer", offer), ("answer", answer)] {
         let lines = sdp.split(whereSeparator: \.isNewline)
         let video = try #require(lines.first { $0.hasPrefix("m=video ") })
+        #expect(lines.contains { $0.hasPrefix("a=rtpmap:") && $0.hasSuffix(" flexfec-03/90000") })
+        #expect(lines.contains { $0.hasPrefix("a=extmap:") && $0.hasSuffix(" http://www.webrtc.org/experiments/rtp-hdrext/playout-delay") })
         var profiles: [Substring] = []
         for payload in video.split(separator: " ").dropFirst(3) {
             let mapping = try #require(lines.first { $0.hasPrefix("a=rtpmap:\(payload) ") })
             let codec = try #require(mapping.split(separator: " ").last)
-            if ["rtx/90000", "red/90000", "ulpfec/90000"].contains(codec.lowercased()) { continue }
+            if ["rtx/90000", "red/90000", "ulpfec/90000", "flexfec-03/90000"].contains(codec.lowercased()) { continue }
             #expect(codec == "H264/90000")
+            #expect(lines.contains("a=rtcp-fb:\(payload) nack"[...]))
+            let rtx = try #require(lines.first { $0.hasPrefix("a=fmtp:") && $0.hasSuffix(" apt=\(payload)") })
+            let rtxPayload = rtx.dropFirst("a=fmtp:".count).prefix { $0 != " " }
+            #expect(lines.contains("a=rtpmap:\(rtxPayload) rtx/90000"[...]))
             let format = try #require(lines.first { $0.hasPrefix("a=fmtp:\(payload) ") })
             let key = try #require(format.range(of: "profile-level-id="))
             profiles.append(format[key.upperBound...].prefix { $0.isHexDigit })
         }
         #expect(profiles == ["640c2a", "42e02a"], "\(description) profiles in payload preference order")
     }
+    #expect(offer.split(whereSeparator: \.isNewline).contains { $0.hasPrefix("a=ssrc-group:FEC-FR ") })
 }
 
 @Test(.timeLimit(.minutes(1)), arguments: [false, true])
