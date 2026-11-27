@@ -9,6 +9,7 @@ package final class VideoEncoderLog: Sendable {
     private static let threadKey = "com.dkeepersun.macdesktop.videoEncoderLog"
     private static let logger = Logger(subsystem: "com.dkeepersun.macdesktop.host", category: "video")
     private let mode = Mutex(VideoEncoderAcceleration.unknown)
+    private let largestKeyFrame = Mutex<Int?>(nil)
     private let notice: @Sendable (String) -> Void
 
     package init(notice: (@Sendable (String) -> Void)? = nil) {
@@ -18,6 +19,11 @@ package final class VideoEncoderLog: Sendable {
     }
 
     package var acceleration: VideoEncoderAcceleration { mode.withLock { $0 } }
+    var largestKeyFrameBytes: Int? { largestKeyFrame.withLock { $0 } }
+
+    func recordKeyFrame(bytes: Int) {
+        largestKeyFrame.withLock { $0 = max($0 ?? 0, bytes) }
+    }
 
     package func receive(_ message: String) {
         let prefix = "Compression session created with hw accl "
@@ -67,6 +73,17 @@ final class ObservedH264Encoder: RTCVideoEncoderH264 {
 
     override func startEncode(with settings: RTCVideoEncoderSettings, numberOfCores: Int32) -> Int {
         log.capturing { super.startEncode(with: settings, numberOfCores: numberOfCores) }
+    }
+
+    override func setCallback(_ callback: RTCVideoEncoderCallback?) {
+        guard let callback else {
+            super.setCallback(nil)
+            return
+        }
+        super.setCallback { [log] frame, info in
+            if frame.frameType == .videoFrameKey { log.recordKeyFrame(bytes: frame.buffer.count) }
+            return callback(frame, info)
+        }
     }
 
     override func encode(_ frame: RTCVideoFrame, codecSpecificInfo info: (any RTCCodecSpecificInfo)?,

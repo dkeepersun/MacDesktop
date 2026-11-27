@@ -18,6 +18,9 @@ public struct ControllerSessionStatistics: Sendable {
     public let processingMilliseconds: Double?
     public let estimatedLatencyMilliseconds: Double?
     private let renderIntervalMilliseconds: Double?
+    private let jitterBufferTargetMilliseconds: Double?
+    private let frameSize: String?
+    private let recovery: PeerStatistics.VideoRecovery?
     private let framesDropped: Double?
     private let freezeCount: Double?
     private let totalFreezesDuration: Double?
@@ -37,6 +40,14 @@ public struct ControllerSessionStatistics: Sendable {
 
         let video = report.inboundVideo
         jitterBufferMilliseconds = averageMilliseconds(video?.jitterBufferDelay, count: video?.jitterBufferEmittedCount)
+        jitterBufferTargetMilliseconds = averageMilliseconds(video?.jitterBufferTargetDelay,
+                                                               count: video?.jitterBufferEmittedCount)
+        recovery = video?.recovery
+        if let width = video?.frameWidth, let height = video?.frameHeight, width > 0, height > 0 {
+            frameSize = "\(diagnosticValue(width)) × \(diagnosticValue(height))"
+        } else {
+            frameSize = nil
+        }
         decodeMilliseconds = averageMilliseconds(video?.totalDecodeTime, count: video?.framesDecoded)
         processingMilliseconds = averageMilliseconds(video?.totalProcessingDelay, count: video?.framesDecoded)
         framesDropped = video?.framesDropped
@@ -73,14 +84,22 @@ public struct ControllerSessionStatistics: Sendable {
 
         framesPerSecond = video.framesPerSecond ?? change(\.framesDecoded).flatMap { $0 >= 0 ? $0 / elapsed : nil }
         bitrateBitsPerSecond = change(\.bytesReceived).flatMap { $0 >= 0 ? $0 * 8 / elapsed : nil }
-        if let received = change(\.packetsReceived), received >= 0, let lost = change(\.packetsLost) {
+        if let first = Self.mediaPacketsReceived(previousVideo), let last = Self.mediaPacketsReceived(video),
+           last >= first, let lost = change(\.packetsLost) {
             // Late or duplicate packets can reduce WebRTC's cumulative loss estimate.
             let lost = max(0, lost)
-            let total = received + lost
+            let total = (last - first) + lost
             packetLoss = total > 0 ? lost / total : nil
         } else {
             packetLoss = nil
         }
+    }
+
+    private static func mediaPacketsReceived(_ video: PeerStatistics.InboundVideo) -> Double? {
+        guard let received = video.packetsReceived else { return nil }
+        // Video packetsLost measures the primary stream, while packetsReceived also includes repair traffic.
+        let media = received - (video.recovery.retransmittedPackets ?? 0) - (video.recovery.fecPacketsReceived ?? 0)
+        return media >= 0 ? media : nil
     }
 
     public func connectionFields(inputEchoRTT: InputEchoRTT?) -> [(label: String, value: String)] {
@@ -99,6 +118,7 @@ public struct ControllerSessionStatistics: Sendable {
         let milliseconds = output.millisecondsUnit
         return [
             ("帧率", diagnosticValue(framesPerSecond, unit: localized ? "帧/秒" : "fps")),
+            ("分辨率", frameSize ?? "—"),
             ("码率", diagnosticValue(bitrateBitsPerSecond.map { $0 / 1_000_000 }, unit: localized ? "兆比特/秒" : "Mb/s")),
             ("丢包", packetLoss?.formatted(.percent.precision(.fractionLength(1))) ?? "—"),
             (localized ? "网络往返延迟" : "WebRTC RTT", diagnosticValue(roundTripTimeMilliseconds, unit: milliseconds)),
@@ -119,12 +139,20 @@ public struct ControllerSessionStatistics: Sendable {
             ("主机编码", diagnosticValue(hostVideo?.encodeMilliseconds, unit: milliseconds)),
             ("网络单程估算", diagnosticValue(roundTripTimeMilliseconds.map { $0 / 2 }, unit: milliseconds)),
             ("抖动缓冲", diagnosticValue(jitterBufferMilliseconds, unit: milliseconds)),
+            ("抖动缓冲目标", diagnosticValue(jitterBufferTargetMilliseconds, unit: milliseconds)),
             ("解码", diagnosticValue(decodeMilliseconds, unit: milliseconds)),
             ("处理", diagnosticValue(processingMilliseconds, unit: milliseconds)),
             ("渲染一帧估算", diagnosticValue(renderIntervalMilliseconds, unit: milliseconds)),
             ("累计丢帧", diagnosticValue(framesDropped)),
             ("卡顿次数", diagnosticValue(freezeCount)),
             ("卡顿总时长", diagnosticValue(totalFreezesDuration, unit: output == .overlay ? "秒" : "s")),
+            ("NACK", diagnosticValue(recovery?.nackCount)),
+            ("RTX 重传包", diagnosticValue(recovery?.retransmittedPackets)),
+            ("FEC 冗余包", diagnosticValue(recovery?.fecPacketsReceived)),
+            ("FEC 丢弃包", diagnosticValue(recovery?.fecPacketsDiscarded)),
+            ("FEC 恢复包", recovery?.observedFECRecoveries.map { "≥\($0)" } ?? "—"),
+            ("PLI", diagnosticValue(recovery?.pliCount)),
+            ("FIR", diagnosticValue(recovery?.firCount)),
             ("解码器", decoderImplementation ?? "—"),
         ]
     }

@@ -104,13 +104,7 @@ extension VideoNetworkInterface {
         var names = Set<String>()
         for entry in sequence(first: interfaces, next: { $0.pointee.ifa_next }) {
             let interface = entry.pointee
-            guard let ip = interface.ifa_addr, ip.pointee.sa_family == AF_INET || ip.pointee.sa_family == AF_INET6
-            else { continue }
-            var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
-            guard getnameinfo(ip, socklen_t(ip.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0
-            else { continue }
-            let numeric = String(decoding: host.prefix { $0 != 0 }.map(UInt8.init(bitPattern:)), as: UTF8.self)
-            if numeric.split(separator: "%").first == address {
+            if let ip = interface.ifa_addr, let numeric = numericIP(ip), numeric.split(separator: "%").first == address {
                 names.insert(String(cString: interface.ifa_name))
             }
         }
@@ -124,4 +118,12 @@ extension VideoNetworkInterface {
         if type == kSCNetworkInterfaceTypeEthernet as String { return .ethernet }
         return nil
     }
+}
+
+private func numericIP(_ address: UnsafePointer<sockaddr>) -> String? {
+    guard address.pointee.sa_family == AF_INET || address.pointee.sa_family == AF_INET6 else { return nil }
+    var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+    guard getnameinfo(address, socklen_t(address.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0
+    else { return nil }
+    return String(decoding: host.prefix { $0 != 0 }.map(UInt8.init(bitPattern:)), as: UTF8.self)
 }

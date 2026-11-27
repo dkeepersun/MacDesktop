@@ -40,6 +40,7 @@ public struct PeerStatistics: Sendable {
         public let qualityLimitationDurations: [String: Double]?
         public let encoderImplementation: String?
         public let powerEfficientEncoder: Bool?
+        public let largestKeyFrameBytes: Int?
 
         public init(
             id: String, timestampSeconds: Double, framesPerSecond: Double? = nil,
@@ -47,7 +48,7 @@ public struct PeerStatistics: Sendable {
             framesEncoded: Double? = nil, totalEncodeTime: Double? = nil, bytesSent: Double? = nil,
             targetBitrate: Double? = nil, qualityLimitationReason: String? = nil,
             qualityLimitationDurations: [String: Double]? = nil, encoderImplementation: String? = nil,
-            powerEfficientEncoder: Bool? = nil
+            powerEfficientEncoder: Bool? = nil, largestKeyFrameBytes: Int? = nil
         ) {
             self.id = id
             self.timestampSeconds = timestampSeconds
@@ -61,6 +62,31 @@ public struct PeerStatistics: Sendable {
             self.qualityLimitationDurations = qualityLimitationDurations
             self.encoderImplementation = encoderImplementation
             self.powerEfficientEncoder = powerEfficientEncoder
+            self.largestKeyFrameBytes = largestKeyFrameBytes
+        }
+    }
+
+    public struct VideoRecovery: Sendable {
+        public let nackCount: Double?
+        public let pliCount: Double?
+        public let firCount: Double?
+        public let retransmittedPackets: Double?
+        public let fecPacketsReceived: Double?
+        public let fecPacketsDiscarded: Double?
+        public let observedFECRecoveries: Int?
+
+        public init(
+            nackCount: Double? = nil, pliCount: Double? = nil, firCount: Double? = nil,
+            retransmittedPackets: Double? = nil, fecPacketsReceived: Double? = nil, fecPacketsDiscarded: Double? = nil,
+            observedFECRecoveries: Int? = nil
+        ) {
+            self.nackCount = nackCount
+            self.pliCount = pliCount
+            self.firCount = firCount
+            self.retransmittedPackets = retransmittedPackets
+            self.fecPacketsReceived = fecPacketsReceived
+            self.fecPacketsDiscarded = fecPacketsDiscarded
+            self.observedFECRecoveries = observedFECRecoveries
         }
     }
 
@@ -80,13 +106,19 @@ public struct PeerStatistics: Sendable {
         public let freezeCount: Double?
         public let totalFreezesDuration: Double?
         public let decoderImplementation: String?
+        public let jitterBufferTargetDelay: Double?
+        public let frameWidth: Double?
+        public let frameHeight: Double?
+        public let recovery: VideoRecovery
 
         public init(
             id: String, timestampSeconds: Double, framesPerSecond: Double?, framesDecoded: Double?,
             bytesReceived: Double?, packetsReceived: Double?, packetsLost: Double?,
             jitterBufferDelay: Double? = nil, jitterBufferEmittedCount: Double? = nil, totalDecodeTime: Double? = nil,
             totalProcessingDelay: Double? = nil, framesDropped: Double? = nil, freezeCount: Double? = nil,
-            totalFreezesDuration: Double? = nil, decoderImplementation: String? = nil
+            totalFreezesDuration: Double? = nil, decoderImplementation: String? = nil,
+            jitterBufferTargetDelay: Double? = nil, frameWidth: Double? = nil, frameHeight: Double? = nil,
+            recovery: VideoRecovery = .init()
         ) {
             self.id = id
             self.timestampSeconds = timestampSeconds
@@ -103,6 +135,10 @@ public struct PeerStatistics: Sendable {
             self.freezeCount = freezeCount
             self.totalFreezesDuration = totalFreezesDuration
             self.decoderImplementation = decoderImplementation
+            self.jitterBufferTargetDelay = jitterBufferTargetDelay
+            self.frameWidth = frameWidth
+            self.frameHeight = frameHeight
+            self.recovery = recovery
         }
     }
 
@@ -111,16 +147,26 @@ public struct PeerStatistics: Sendable {
         public let remoteType: ICECandidateType?
         public let roundTripTimeSeconds: Double?
         public let localNetworkInterface: VideoNetworkInterface?
+        package let qualifiesForLANBitrateFloor: Bool
         public var path: ICEConnectionPath? { ICEConnectionPath(local: localType, remote: remoteType) }
 
         public init(
             localType: ICECandidateType?, remoteType: ICECandidateType?, roundTripTimeSeconds: Double?,
             localNetworkInterface: VideoNetworkInterface? = nil
         ) {
+            self.init(localType: localType, remoteType: remoteType, roundTripTimeSeconds: roundTripTimeSeconds,
+                      localNetworkInterface: localNetworkInterface, qualifiesForLANBitrateFloor: false)
+        }
+
+        package init(
+            localType: ICECandidateType?, remoteType: ICECandidateType?, roundTripTimeSeconds: Double?,
+            localNetworkInterface: VideoNetworkInterface?, qualifiesForLANBitrateFloor: Bool
+        ) {
             self.localType = localType
             self.remoteType = remoteType
             self.roundTripTimeSeconds = roundTripTimeSeconds
             self.localNetworkInterface = localNetworkInterface
+            self.qualifiesForLANBitrateFloor = qualifiesForLANBitrateFloor
         }
     }
 
