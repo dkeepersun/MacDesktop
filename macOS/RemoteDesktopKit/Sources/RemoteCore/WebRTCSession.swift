@@ -590,13 +590,13 @@ extension PeerStatistics.CandidatePair {
     ) {
         let localType = (local?["candidateType"] as? String).flatMap(ICECandidateType.init(rawValue:))
         let remoteType = (remote?["candidateType"] as? String).flatMap(ICECandidateType.init(rawValue:))
-        let isSameLAN = localType == .host && remoteType == .host
+        let qualifiesForLANBitrateFloor = localType == .host && remoteType == .host
             && Self.isLANAddress(local?["address"] as? String)
             && Self.isLANAddress(remote?["address"] as? String)
         self.init(
             localType: localType, remoteType: remoteType, roundTripTimeSeconds: roundTripTimeSeconds,
             localNetworkInterface: localNetworkInterface, availableOutgoingBitrate: availableOutgoingBitrate,
-            id: id, selectionChangeCount: selectionChangeCount, isSameLAN: isSameLAN
+            id: id, selectionChangeCount: selectionChangeCount, qualifiesForLANBitrateFloor: qualifiesForLANBitrateFloor
         )
     }
 

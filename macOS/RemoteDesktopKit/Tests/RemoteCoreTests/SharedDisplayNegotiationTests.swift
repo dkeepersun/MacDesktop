@@ -1,6 +1,8 @@
+import CoreVideo
 import Foundation
 import MetalKit
 import RemoteCore
+import Synchronization
 import Testing
 @preconcurrency import WebRTC
 
@@ -18,7 +20,9 @@ import Testing
     var video = try SharedDisplaySender(sender: sender, configuration: .lan)
     let start = ContinuousClock.now
 
-    #expect(sender.parameters.degradationPreference?.intValue == RTCDegradationPreference.maintainFramerate.rawValue)
+    #expect(
+        sender.parameters.degradationPreference?.intValue == RTCDegradationPreference.maintainFramerateAndResolution.rawValue
+    )
     #expect(sender.parameters.encodings.first?.networkPriority == .high)
     #expect(sender.parameters.encodings.first?.bitratePriority == 4)
     #expect(sender.parameters.encodings.first?.minBitrateBps == nil)
@@ -145,6 +149,142 @@ import Testing
     }
     video.update(pair: reselectedRelay, now: start + .seconds(57))
     #expect(sender.parameters.encodings.first?.scaleResolutionDownBy?.doubleValue == 1.5)
+}
+
+@Test(.timeLimit(.minutes(1))) func receivedResolutionFollowsBandwidthRecoveryOnTheSelectedPath() async throws {
+    await WebRTCSessionFactory.initializeWebRTC()
+    let factory = RTCPeerConnectionFactory(
+        encoderFactory: SoftwareVideoEncoderFactory(), decoderFactory: SoftwareVideoDecoderFactory()
+    )
+    let configuration = RTCConfiguration()
+    configuration.sdpSemantics = .unifiedPlan
+    let constraints = RTCMediaConstraints(mandatoryConstraints: nil, optionalConstraints: nil)
+    let host = try #require(factory.peerConnection(with: configuration, constraints: constraints, delegate: nil))
+    let controller = try #require(factory.peerConnection(with: configuration, constraints: constraints, delegate: nil))
+    defer {
+        host.close()
+        controller.close()
+    }
+
+    // VP8 can run without VideoToolbox in CI. Camera mode exposes its native QP
+    // scaler, which H.264 also exposes for screen sharing.
+    let source = factory.videoSource(forScreenCast: false)
+    let capturer = RTCVideoCapturer(delegate: source)
+    let track = factory.videoTrack(with: source, trackId: "shared-display")
+    let sender = try #require(host.add(track, streamIds: ["shared-display"]))
+    let sample = try await MainActor.run {
+        var video = try SharedDisplaySender(sender: sender, configuration: .lan)
+        let start = ContinuousClock.now
+        return { @MainActor @Sendable (bitrate: Double, path: String, changes: UInt32, second: Int) in
+            video.update(pair: .init(localType: .host, remoteType: .serverReflexive, roundTripTimeSeconds: 0.08,
+                                     availableOutgoingBitrate: bitrate, id: path, selectionChangeCount: changes),
+                         now: start + .seconds(second))
+        }
+    }
+    await sample(3_200_000, "direct", 1, 0)
+    try #require(host.setBweMinBitrateBps(350_000, currentBitrateBps: 350_000, maxBitrateBps: 350_000))
+
+    try await host.setLocalDescription(host.offer(for: constraints))
+    try await controller.setRemoteDescription(gatheredDescription(host))
+    let receivedTrack = try #require(controller.receivers.compactMap { $0.track as? RTCVideoTrack }.first)
+    let frames = ReceivedFrameSizes()
+    receivedTrack.add(frames)
+    defer { receivedTrack.remove(frames) }
+    try await controller.setLocalDescription(controller.answer(for: constraints))
+    try await host.setRemoteDescription(gatheredDescription(controller))
+
+    let noisy = try (1...4).map { try resolutionTestBuffer(noiseSeed: UInt32($0)) }
+    let flat = try resolutionTestBuffer(noiseSeed: nil)
+    let half = CGSize(width: 960, height: 540)
+    let twoThirds = CGSize(width: 1280, height: 720)
+    func receive(_ buffers: [CVPixelBuffer], during duration: Duration) async throws -> Set<CGSize> {
+        frames.takeSizes()
+        let deadline = ContinuousClock.now + duration
+        var index = 0
+        while ContinuousClock.now < deadline {
+            let frame = RTCVideoFrame(buffer: RTCCVPixelBuffer(pixelBuffer: buffers[index % buffers.count]),
+                                      rotation: ._0, timeStampNs: Int64(DispatchTime.now().uptimeNanoseconds))
+            source.capturer(capturer, didCapture: frame)
+            index += 1
+            try await Task.sleep(for: .milliseconds(16))
+        }
+        return frames.takeSizes()
+    }
+    let initial = try await receive([flat], during: .seconds(4))
+    #expect(initial == [half])
+    let underPressure = try await receive(noisy, during: .seconds(5))
+    #expect(underPressure == [half])
+    await sample(3_200_000, "direct", 1, 7)
+    let afterPressure = try await receive([flat], during: .seconds(6))
+    #expect(afterPressure == [half])
+
+    for second in 8...12 { await sample(12_000_000, "direct", 1, second) }
+    await sample(12_000_000, "alternate", 2, 13)
+    let afterSwitch = try await receive([flat], during: .seconds(1))
+    #expect(afterSwitch == [half])
+    for second in 14...17 { await sample(12_000_000, "alternate", 2, second) }
+    let beforeRecovery = try await receive([flat], during: .seconds(1))
+    #expect(beforeRecovery == [half])
+    await sample(12_000_000, "alternate", 2, 18)
+    let afterRecovery = try await receive([flat], during: .seconds(2))
+    #expect(afterRecovery.contains(twoThirds))
+    #expect(afterRecovery.isSubset(of: [half, twoThirds]))
+}
+
+private final class SoftwareVideoEncoderFactory: RTCDefaultVideoEncoderFactory {
+    override func supportedCodecs() -> [RTCVideoCodecInfo] { RTCVideoEncoderVP8.supportedCodecs() }
+}
+
+private final class SoftwareVideoDecoderFactory: RTCDefaultVideoDecoderFactory {
+    override func supportedCodecs() -> [RTCVideoCodecInfo] { RTCVideoEncoderVP8.supportedCodecs() }
+}
+
+private final class ReceivedFrameSizes: NSObject, RTCVideoRenderer, Sendable {
+    private let sizes = Mutex(Set<CGSize>())
+
+    func setSize(_ size: CGSize) {}
+
+    func renderFrame(_ frame: RTCVideoFrame?) {
+        guard let frame else { return }
+        sizes.withLock { _ = $0.insert(CGSize(width: Int(frame.width), height: Int(frame.height))) }
+    }
+
+    @discardableResult func takeSizes() -> Set<CGSize> {
+        sizes.withLock {
+            let observed = $0
+            $0.removeAll()
+            return observed
+        }
+    }
+}
+
+private func gatheredDescription(_ peer: RTCPeerConnection) async throws -> RTCSessionDescription {
+    let deadline = ContinuousClock.now + .seconds(5)
+    while peer.iceGatheringState != .complete, ContinuousClock.now < deadline {
+        try await Task.sleep(for: .milliseconds(20))
+    }
+    try #require(peer.iceGatheringState == .complete)
+    return try #require(peer.localDescription)
+}
+
+private func resolutionTestBuffer(noiseSeed: UInt32?) throws -> CVPixelBuffer {
+    var buffer: CVPixelBuffer?
+    try #require(CVPixelBufferCreate(nil, 1920, 1080, kCVPixelFormatType_32BGRA, nil, &buffer) == kCVReturnSuccess)
+    let frame = try #require(buffer)
+    CVPixelBufferLockBaseAddress(frame, [])
+    defer { CVPixelBufferUnlockBaseAddress(frame, []) }
+    let pixels = try #require(CVPixelBufferGetBaseAddress(frame)).assumingMemoryBound(to: UInt32.self)
+    let stride = CVPixelBufferGetBytesPerRow(frame) / MemoryLayout<UInt32>.stride
+    var random = noiseSeed ?? 0
+    for row in 0..<1080 {
+        for column in 0..<1920 {
+            if noiseSeed != nil {
+                random = 1_664_525 &* random &+ 1_013_904_223
+            }
+            pixels[row * stride + column] = 0xff00_0000 | (random >> 8)
+        }
+    }
+    return frame
 }
 
 @Test @MainActor func metalRendererUses60FPSBeforeItHasAScreen() throws {

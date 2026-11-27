@@ -25,14 +25,17 @@ import Foundation
         encoding.scaleResolutionDownBy = NSNumber(value: resolution.rawValue)
         switch configuration.degradationPreference {
         case .maintainFramerate:
-            parameters.degradationPreference = NSNumber(value: RTCDegradationPreference.maintainFramerate.rawValue)
+            // Keep native CPU and QP adaptation from changing resolution outside the bandwidth recovery window.
+            parameters.degradationPreference = NSNumber(
+                value: RTCDegradationPreference.maintainFramerateAndResolution.rawValue
+            )
         }
         sender.parameters = parameters
     }
 
     package mutating func update(pair: PeerStatistics.CandidatePair?, now: ContinuousClock.Instant) {
-        let isLAN = pair?.isSameLAN == true
-        if isLAN {
+        let usesLANVideoPolicy = pair?.qualifiesForLANBitrateFloor == true
+        if usesLANVideoPolicy {
             resolution = .full
             recovery = nil
         } else {
@@ -41,7 +44,7 @@ import Foundation
 
         let parameters = sender.parameters
         guard let encoding = parameters.encodings.first else { return }
-        let floor: NSNumber? = isLAN ? 4_000_000 : nil
+        let floor: NSNumber? = usesLANVideoPolicy ? 4_000_000 : nil
         guard encoding.minBitrateBps != floor || encoding.scaleResolutionDownBy?.doubleValue != resolution.rawValue
         else { return }
         encoding.minBitrateBps = floor
