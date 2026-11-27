@@ -43,7 +43,8 @@ package struct KeyboardMediaEvent: Sendable {
     }
 
     package var dedicatedKey: PhysicalKey? {
-        Self.mediaCodes[Int32(keyType)].map { PhysicalKey($0) }
+        let code = Self.mediaCodes[Int32(keyType)] ?? trackAlias.flatMap { Self.mediaCodes[Int32($0)] }
+        return code.map { PhysicalKey($0) }
     }
 
     package var fallbackKey: PhysicalKey {

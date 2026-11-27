@@ -27,8 +27,29 @@ func auxiliaryKeyEvent(data1: Int, sender: UInt64 = 0) throws -> CGEvent {
     return try #require(inputs.first)
 }
 
+@MainActor private func releasedKeys(
+    for event: CGEvent, through tap: QuartzKeyboardEventTap
+) -> [PhysicalKey] {
+    var keys: [PhysicalKey] = []
+    let suppressed = tap.handleKeyEvent(event) { input in
+        #expect(!input.isDown)
+        if let key = input.key { keys.append(key) }
+        return true
+    }
+    #expect(suppressed)
+    return keys
+}
+
+@MainActor private func expectUnpairedReleaseToStayLocal(_ event: CGEvent, through tap: QuartzKeyboardEventTap) {
+    #expect(!tap.handleKeyEvent(event) { _ in
+        Issue.record("Unpaired media release was forwarded")
+        return true
+    })
+}
+
 @Test(arguments: [
     (0x10, "MediaPlayPause"), (0x11, "MediaTrackNext"), (0x12, "MediaTrackPrevious"),
+    (0x13, "MediaTrackNext"), (0x14, "MediaTrackPrevious"),
     (0x00, "AudioVolumeUp"), (0x01, "AudioVolumeDown"), (0x07, "AudioVolumeMute"),
 ])
 @MainActor func dedicatedMediaKeysUseMediaCodesForBothTransitions(action: Int, code: String) throws {
@@ -92,26 +113,16 @@ func auxiliaryKeyEvent(data1: Int, sender: UInt64 = 0) throws -> CGEvent {
     #expect(try decodedKeyEvent(appleDown, through: tap).key == "F8")
     #expect(try decodedKeyEvent(mediaDown, through: tap).key == "MediaPlayPause")
 
-    var released: [PhysicalKey] = []
     let firstUp = try auxiliaryKeyEvent(data1: 0x100B00, sender: missingReleaseSender ? 0 : external)
-    let suppressed = tap.handleKeyEvent(firstUp) { event in
-        #expect(!event.isDown)
-        if let key = event.key { released.append(key) }
-        return true
-    }
-    #expect(suppressed)
+    let released = releasedKeys(for: firstUp, through: tap)
     if missingReleaseSender {
-        #expect(released.count == 2)
-        #expect(Set(released) == ["F8", "MediaPlayPause"])
+        #expect(released == ["F8", "MediaPlayPause"])
     } else {
         #expect(released == ["MediaPlayPause"])
         let appleUp = try auxiliaryKeyEvent(data1: 0x100B00, sender: apple)
         #expect(try decodedKeyEvent(appleUp, through: tap).key == "F8")
     }
-    #expect(!tap.handleKeyEvent(firstUp) { _ in
-        Issue.record("Unpaired media release was forwarded")
-        return true
-    })
+    expectUnpairedReleaseToStayLocal(firstUp, through: tap)
 }
 
 @Test @MainActor func senderlessRepeatKeepsAnUnambiguousCodeAcrossTwoHeldSenders() throws {
@@ -126,6 +137,34 @@ func auxiliaryKeyEvent(data1: Int, sender: UInt64 = 0) throws -> CGEvent {
     let release = try decodedKeyEvent(auxiliaryKeyEvent(data1: 0x100B00), through: tap)
     #expect(release.key == "F8")
     #expect(!release.isDown)
+}
+
+@Test(arguments: [false, true])
+@MainActor func aLocalMediaPressDoesNotEndOrExtendACapturedPress(localReleasesFirst: Bool) throws {
+    let local: UInt64 = 0x1_0000_0100
+    let captured: UInt64 = 0x1_0000_0110
+    let tap = QuartzKeyboardEventTap { _ in (0x046D, false) }
+    let localDown = try auxiliaryKeyEvent(data1: 0x0A00, sender: local)
+    #expect(!tap.handleKeyEvent(localDown) { _ in false })
+
+    let capturedDown = try auxiliaryKeyEvent(data1: 0x0A00, sender: captured)
+    #expect(try decodedKeyEvent(capturedDown, through: tap).key == "AudioVolumeUp")
+
+    let localRepeat = try auxiliaryKeyEvent(data1: 0x0A01, sender: local)
+    let localUp = try auxiliaryKeyEvent(data1: 0x0B00, sender: local)
+    let capturedUp = try auxiliaryKeyEvent(data1: 0x0B00, sender: captured)
+    if !localReleasesFirst {
+        #expect(try decodedKeyEvent(capturedUp, through: tap).key == "AudioVolumeUp")
+    }
+    for event in [localRepeat, localUp] {
+        #expect(!tap.handleKeyEvent(event) { _ in
+            Issue.record("A locally held media key was forwarded")
+            return true
+        })
+    }
+    if localReleasesFirst {
+        #expect(try decodedKeyEvent(capturedUp, through: tap).key == "AudioVolumeUp")
+    }
 }
 
 @Test @MainActor func anUnclassifiedSenderReleasesOnlyItsOwnPressWhenItsIdentifierIsAvailable() throws {
@@ -169,22 +208,11 @@ func auxiliaryKeyEvent(data1: Int, sender: UInt64 = 0) throws -> CGEvent {
     #expect(try decodedKeyEvent(appleDown, through: tap).key == "F9")
     #expect(try decodedKeyEvent(externalDown, through: tap).key == "MediaTrackNext")
 
-    var released: [PhysicalKey] = []
     let ambiguousUp = try auxiliaryKeyEvent(data1: 0x110B00)
-    let suppressed = tap.handleKeyEvent(ambiguousUp) { event in
-        #expect(!event.isDown)
-        if let key = event.key { released.append(key) }
-        return true
-    }
-    #expect(suppressed)
-    #expect(released.count == 2)
-    #expect(Set(released) == ["F9", "MediaTrackNext"])
+    #expect(releasedKeys(for: ambiguousUp, through: tap) == ["F9", "MediaTrackNext"])
 
     let externalUp = try auxiliaryKeyEvent(data1: 0x110B00, sender: external)
-    #expect(!tap.handleKeyEvent(externalUp) { _ in
-        Issue.record("Unpaired media release was forwarded")
-        return true
-    })
+    expectUnpairedReleaseToStayLocal(externalUp, through: tap)
 }
 
 @Test(arguments: [

@@ -543,8 +543,43 @@ private func echo(for input: InputMessage) -> InputMessage {
     func emit(_ event: ControllerKeyEvent) -> Bool { receive?(event) ?? false }
 }
 
-@Test(.timeLimit(.minutes(1)), arguments: [UInt64(0), 0x1_0000_0120])
-@MainActor func mediaKeyReachesTheHostWhenItsRepeatAndReleaseHaveNoKnownSender(sender: UInt64) async throws {
+@Test(.timeLimit(.minutes(1)), arguments: [
+    (0x10, "MediaPlayPause", 0x10),
+    (0x13, "MediaTrackNext", 0x11),
+    (0x14, "MediaTrackPrevious", 0x12),
+] as [(Int, PhysicalKey, UInt16)], [UInt64(0), 0x1_0000_0120, 0x1_0000_0100])
+@MainActor func mediaKeyReachesTheHostEvenWhenItsRepeatAndReleaseHaveNoKnownSender(
+    sample: (action: Int, code: PhysicalKey, postedAction: UInt16), sender: UInt64
+) async throws {
+    let external: UInt64 = 0x1_0000_0100
+    let events = [(0x0A00, external), (0x0A01, sender), (0x0B00, sender)].map { transition, sender in
+        ((sample.action << 16) | transition, sender)
+    }
+    try await expectMediaKeyGesture(events, externalSenders: [external], code: sample.code,
+                                    postedAction: sample.postedAction)
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: [
+    (0x00, 0x00, "AudioVolumeUp", 0x00),
+    (0x13, 0x11, "MediaTrackNext", 0x11),
+] as [(Int, Int, PhysicalKey, UInt16)])
+@MainActor func twoMediaSendersHoldTheHostKeyUntilTheLastRelease(
+    sample: (firstAction: Int, secondAction: Int, code: PhysicalKey, postedAction: UInt16)
+) async throws {
+    let first: UInt64 = 0x1_0000_0100
+    let second: UInt64 = 0x1_0000_0110
+    let firstAction = sample.firstAction << 16
+    let secondAction = sample.secondAction << 16
+    try await expectMediaKeyGesture([
+        (firstAction | 0x0A00, first), (secondAction | 0x0A00, second), (firstAction | 0x0B00, first),
+        (secondAction | 0x0A01, second), (secondAction | 0x0B00, second),
+    ], externalSenders: [first, second], code: sample.code, postedAction: sample.postedAction)
+}
+
+@MainActor private func expectMediaKeyGesture(
+    _ events: [(data1: Int, sender: UInt64)], externalSenders: Set<UInt64>,
+    code: PhysicalKey, postedAction: UInt16
+) async throws {
     let keyboard = FakeKeyboardTap()
     let fixture = try await ControllerFixture(keyboard: keyboard)
     defer { fixture.connection.finish() }
@@ -565,21 +600,20 @@ private func echo(for input: InputMessage) -> InputMessage {
     }, makePeer: { _, _ in hostPeer }, send: { _ in })
     try await host.receive(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
 
-    let external: UInt64 = 0x1_0000_0100
-    let quartz = QuartzKeyboardEventTap { $0 == external ? (0x046D, false) : (nil, false) }
-    for (data1, eventSender) in [(0x100A00, external), (0x100A01, sender), (0x100B00, sender)] {
-        let event = try auxiliaryKeyEvent(data1: data1, sender: eventSender)
+    let quartz = QuartzKeyboardEventTap { externalSenders.contains($0) ? (0x046D, false) : (nil, false) }
+    for (data1, sender) in events {
+        let event = try auxiliaryKeyEvent(data1: data1, sender: sender)
         #expect(quartz.handleKeyEvent(event, receiving: keyboard.emit))
     }
     try #require(fixture.peer.inputSent.map(\.action) == [
-        .keyDown("MediaPlayPause"), .keyDown("MediaPlayPause", repeatKey: true), .keyUp("MediaPlayPause"),
+        .keyDown(code), .keyDown(code, repeatKey: true), .keyUp(code),
     ])
 
     var returned = echoes.stream.makeAsyncIterator()
     for input in fixture.peer.inputSent {
         #expect(await returned.next() == echo(for: input))
     }
-    #expect(posted.map(\.auxiliaryKey) == [16, 16, 16])
+    #expect(posted.map(\.auxiliaryKey) == Array(repeating: postedAction, count: 3))
     #expect(posted.map(\.isDown) == [true, true, false])
     #expect(posted.map(\.isRepeat) == [false, true, false])
     await host.close()

@@ -34,11 +34,21 @@ public struct ControllerKeyEvent: Sendable {
         case auxiliary(KeyboardMediaEvent, sender: UInt64)
     }
 
-    private struct HeldMediaPress: Hashable {
+    private enum MediaSender { case appleOrBuiltIn, external, unknown }
+
+    private final class HeldMediaPress {
         let action: UInt16
         let sender: UInt64
-        let senderIsKnown: Bool
+        let source: MediaSender
         let key: PhysicalKey
+        var captured = false
+
+        init(action: UInt16, sender: UInt64, source: MediaSender, key: PhysicalKey) {
+            self.action = action
+            self.sender = sender
+            self.source = source
+            self.key = key
+        }
     }
 
     private let lookupSender: (UInt64) -> (vendorID: Int?, builtIn: Bool)
@@ -135,45 +145,51 @@ public struct ControllerKeyEvent: Sendable {
     ) -> Bool {
         let fallback = media.fallbackKey
         let dedicated = media.dedicatedKey ?? fallback
-        let alias = media.trackAlias
         func receive(_ key: PhysicalKey?) -> Bool {
             receiving(ControllerKeyEvent(key: key, isDown: media.isDown, isRepeat: media.isRepeat))
         }
-        guard dedicated != fallback || alias != nil else { return receive(fallback) }
+        guard dedicated != fallback else { return receive(fallback) }
 
         let action = media.keyType
         let exact = heldMediaKeys.first { $0.action == action && $0.sender == sender }
         if media.isDown, !media.isRepeat {
-            if let exact { return receive(exact.key) }
-            let external = isExternalMediaSender(sender)
-            let key = external == true ? dedicated : fallback
-            heldMediaKeys.append(HeldMediaPress(action: action, sender: sender, senderIsKnown: external != nil, key: key))
-            return receive(key)
+            if let exact { return exact.captured }
+            let source = mediaSender(sender)
+            let key = source == .external ? dedicated : fallback
+            let press = HeldMediaPress(action: action, sender: sender, source: source, key: key)
+            heldMediaKeys.append(press)
+            press.captured = receive(key)
+            return press.captured
         }
 
+        let alias = media.trackAlias
         let candidates = heldMediaKeys.filter { $0.action == action || $0.action == alias }
         let matching: [HeldMediaPress]
         if sender != 0, let press = exact ?? candidates.first(where: { $0.sender == sender }) {
             matching = [press]
-        } else if candidates.isEmpty || isExternalMediaSender(sender) == nil {
+        } else if candidates.isEmpty || mediaSender(sender) == .unknown {
             // An unidentified release must clear every possible press to avoid a stuck key.
             matching = candidates
         } else {
-            matching = candidates.filter { !$0.senderIsKnown }
+            matching = candidates.filter { $0.source == .unknown }
         }
 
-        var keys = Set(matching.map(\.key))
         if media.isDown {
+            guard matching.isEmpty || matching.contains(where: \.captured) else { return false }
+            let keys = Set(matching.map(\.key))
             return receive(keys.count == 1 ? keys.first : nil)
         }
 
-        let released = Set(matching)
-        heldMediaKeys.removeAll { released.contains($0) }
-        var suppressed = false
-        for press in matching where keys.remove(press.key) != nil {
-            if receive(press.key) { suppressed = true }
+        let released = Set(matching.map(ObjectIdentifier.init))
+        heldMediaKeys.removeAll { released.contains(ObjectIdentifier($0)) }
+        let captured = matching.filter(\.captured)
+        var keys = Set(captured.map(\.key))
+        // The session holds one entry per code even if several native presses share it.
+        keys.subtract(heldMediaKeys.lazy.filter(\.captured).map(\.key))
+        for press in captured where keys.remove(press.key) != nil {
+            _ = receive(press.key)
         }
-        return suppressed
+        return !captured.isEmpty
     }
 
     nonisolated private static func decodeKeyEvent(for type: CGEventType, _ event: CGEvent) -> NativeKeyEvent? {
@@ -211,12 +227,13 @@ public struct ControllerKeyEvent: Sendable {
         }
     }
 
-    private func isExternalMediaSender(_ sender: UInt64) -> Bool? {
-        guard sender != 0 else { return nil }
+    private func mediaSender(_ sender: UInt64) -> MediaSender {
+        guard sender != 0 else { return .unknown }
         let properties = lookupSender(sender)
-        if properties.builtIn { return false }
-        guard let vendorID = properties.vendorID, (1...0xFFFF).contains(vendorID) else { return nil }
-        return vendorID != 0x05AC && vendorID != 0x004C // Apple USB and Bluetooth vendor IDs.
+        if properties.builtIn { return .appleOrBuiltIn }
+        guard let vendorID = properties.vendorID, (1...0xFFFF).contains(vendorID) else { return .unknown }
+        // Apple USB and Bluetooth vendor IDs identify the vendor. Layouts can vary by model.
+        return vendorID == 0x05AC || vendorID == 0x004C ? .appleOrBuiltIn : .external
     }
 
     private static func hidSenderProperties(_ sender: UInt64) -> (vendorID: Int?, builtIn: Bool) {
