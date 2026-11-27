@@ -13,9 +13,9 @@ struct HostApp: App {
             HostWindowLayout.menuPanel(
                 VStack(alignment: .leading, spacing: 12) {
                     TimelineView(.animation(minimumInterval: 1, paused: startup.engine.menuIcon != .active)) { _ in
-                        let status = startup.engine.menuStatus(server: startup.signaling.connectionState)
+                        let status = startup.engine.menuStatus(goService: startup.signaling.connectionState)
                         VStack(alignment: .leading, spacing: 8) {
-                            statusRow("Go 服务", status.server)
+                            statusRow("Go 服务", status.goService)
                             statusRow("权限", status.permissions, defaultAction: .openPermissions)
                             statusRow("当前会话", status.session)
                         }
@@ -59,7 +59,7 @@ struct HostApp: App {
 
         if let action {
             let (hint, perform): (String, () -> Void) = switch action {
-            case .retryServer: ("重新连接 Go 服务", startup.connect)
+            case .retryGoService: ("重新连接 Go 服务", startup.connect)
             case .openSettings: ("打开主机设置", startup.showSettings)
             case .openPermissions: ("打开权限设置", startup.showPermissions)
             case .dismissSessionError: ("关闭会话错误提示", startup.engine.dismissSessionError)
@@ -168,8 +168,8 @@ private struct HostPermissionRows: View {
                 .disabled(engine.accessibilityResetInProgress)
             }
             PermissionRow("通知（可选）", status: engine.notificationPermissionStatus) {
-                if engine.notificationPermissionStatus == .disabled {
-                    Button(engine.notificationAuthorization == .denied ? "打开系统设置…" : "授权") {
+                if let action = engine.notificationPermissionAction {
+                    Button(action.label) {
                         Task { await engine.enableNotifications() }
                     }
                     .accessibilityLabel("设置通知权限")

@@ -47,13 +47,11 @@ public enum DisplayCaptureError: Error {
     private var sessionConnectedAt: ContinuousClock.Instant?
     public var menuIcon: HostMenuIcon { HostMenuIcon(state: state) }
     public private(set) var permissions: HostPermissions
-    public private(set) var notificationAuthorization: HostNotificationAuthorization?
+    private var notificationAuthorization: HostNotificationAuthorization?
+    public var notificationPermissionAction: HostNotificationPermissionAction? { notificationAuthorization?.action }
     public var notificationPermissionStatus: PermissionStatus {
-        switch notificationAuthorization {
-        case .none: .checking
-        case .notDetermined, .denied: .disabled
-        case .authorized: .enabled
-        }
+        guard notificationAuthorization != nil else { return .checking }
+        return notificationPermissionAction == nil ? .enabled : .disabled
     }
     private var requestedScreenRecording = false
     public var screenRecordingActions: [PermissionAction] {
@@ -188,10 +186,11 @@ public enum DisplayCaptureError: Error {
 
     public func enableNotifications() async {
         guard let notifications else { return }
-        switch await notifications.authorizationStatus() {
-        case .notDetermined: await notifications.requestAuthorization()
-        case .denied: notifications.openSettings()
-        case .authorized: break
+        let authorization = await notifications.authorizationStatus()
+        switch authorization.action {
+        case .authorize: await notifications.requestAuthorization()
+        case .openSettings: notifications.openSettings()
+        case nil: break
         }
         scheduleNotificationPermissionCheck()
     }
@@ -476,10 +475,10 @@ public enum DisplayCaptureError: Error {
 
     public func disconnect() async { await finish(.peerEnded, notify: true)?.value }
 
-    public func menuStatus(server: HostServerConnectionState, now: ContinuousClock.Instant = .now) -> HostMenuStatus {
+    public func menuStatus(goService: HostGoServiceConnectionState, now: ContinuousClock.Instant = .now) -> HostMenuStatus {
         let elapsed = sessionConnectedAt.map { max(.zero, $0.duration(to: now)) } ?? .zero
         return HostMenuStatus(
-            server: server.menuRow,
+            goService: goService.menuRow,
             permissions: permissions.menuRow(notification: notificationPermissionStatus),
             session: state.hostMenuRow(controller: controllerName, elapsed: elapsed)
         )
@@ -554,8 +553,9 @@ public enum DisplayCaptureError: Error {
     private func postSessionNotification(_ body: String) {
         guard let notifications else { return }
         notificationDelivery = Task { [previous = notificationDelivery] in
+            let authorizedAtEvent = await notifications.authorizationStatus() == .authorized
             await previous?.value
-            guard await notifications.authorizationStatus() == .authorized else { return }
+            guard authorizedAtEvent, await notifications.authorizationStatus() == .authorized else { return }
             await notifications.post(body: body)
         }
     }

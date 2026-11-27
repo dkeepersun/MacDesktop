@@ -22,6 +22,20 @@ public extension SignalingConnection {
 
 public enum SignalingExit: Error, Equatable { case replaced, accessDenied }
 
+private enum SignalingFailure: LocalizedError {
+    case closed(String)
+    case registrationTimedOut
+    case pongTimedOut
+
+    var errorDescription: String? {
+        switch self {
+        case .closed(let reason): reason
+        case .registrationTimedOut: "向 Go 服务登记超时"
+        case .pongTimedOut: "等待 Go 服务心跳响应超时"
+        }
+    }
+}
+
 public final class SignalingSocket: SignalingConnection, Sendable {
     private static let replacedInstallationCode = NWProtocolWebSocket.CloseCode.privateCode(4001)
     private static let accessDeniedCode = NWProtocolWebSocket.CloseCode.privateCode(4003)
@@ -88,24 +102,42 @@ public final class SignalingSocket: SignalingConnection, Sendable {
     ) async throws {
         socket.start(queue: queue)
         try await withTaskCancellationHandler {
+            let clock = ContinuousClock()
+            let scheduledProbe = clock.now + heartbeatInterval
+            let registrationTimeout = scheduledProbe + pongTimeout
+            var timeout: SignalingFailure?
             let registrationDeadline = Task {
-                try await Task.sleep(for: heartbeatInterval + pongTimeout)
+                try await clock.sleep(until: registrationTimeout)
+                timeout = .registrationTimedOut
                 socket.cancel()
             }
             defer {
                 registrationDeadline.cancel()
                 socket.cancel()
             }
-            try await register()
-            registrationDeadline.cancel()
-            let heartbeat = Task {
-                try await monitorHeartbeat(confirmingRegistration: didConfirmRegistration)
-            }
-            defer { heartbeat.cancel() }
-            while true {
-                if let data = try await receiveFrame() {
-                    try await receive(JSONDecoder().decode(SignalingMessage.self, from: data))
+            do {
+                try await register()
+                registrationDeadline.cancel()
+                try Task.checkCancellation()
+                if let timeout { throw timeout }
+                let heartbeat = Task {
+                    // The host probes right after registration. The controller keeps its
+                    // original first heartbeat deadline, measured from connection start.
+                    let firstProbe = didConfirmRegistration == nil ? scheduledProbe : clock.now
+                    try await monitorHeartbeat(firstProbe: firstProbe, confirmingRegistration: didConfirmRegistration) {
+                        timeout = .pongTimedOut
+                    }
                 }
+                defer { heartbeat.cancel() }
+                while true {
+                    if let data = try await receiveFrame() {
+                        try await receive(JSONDecoder().decode(SignalingMessage.self, from: data))
+                    }
+                }
+            } catch {
+                try Task.checkCancellation()
+                if let timeout { throw timeout }
+                throw error
             }
         } onCancel: {
             Task { await close(with: .goingAway) }
@@ -117,11 +149,15 @@ public final class SignalingSocket: SignalingConnection, Sendable {
             socket.receiveMessage { data, context, _, error in
                 let metadata = context?.protocolMetadata(definition: NWProtocolWebSocket.definition)
                     as? NWProtocolWebSocket.Metadata
-                if metadata?.opcode == .close {
-                    if metadata?.closeCode == Self.replacedInstallationCode {
+                if let metadata, metadata.opcode == .close {
+                    if metadata.closeCode == Self.replacedInstallationCode {
                         continuation.resume(throwing: SignalingExit.replaced)
-                    } else if metadata?.closeCode == Self.accessDeniedCode {
+                    } else if metadata.closeCode == Self.accessDeniedCode {
                         continuation.resume(throwing: SignalingExit.accessDenied)
+                    } else if let data, let reason = String(data: data, encoding: .utf8), !reason.isEmpty {
+                        continuation.resume(throwing: SignalingFailure.closed(reason))
+                    } else if metadata.closeCode == .protocolCode(.internalServerError) {
+                        continuation.resume(throwing: SignalingFailure.closed("Go 服务内部错误"))
                     } else {
                         continuation.resume(throwing: CancellationError())
                     }
@@ -148,19 +184,26 @@ public final class SignalingSocket: SignalingConnection, Sendable {
         }
     }
 
-    @MainActor private func monitorHeartbeat(confirmingRegistration didConfirmRegistration: (@MainActor () -> Void)?) async throws {
+    @MainActor private func monitorHeartbeat(
+        firstProbe: ContinuousClock.Instant,
+        confirmingRegistration didConfirmRegistration: (@MainActor () -> Void)?,
+        onTimeout: @escaping @MainActor () -> Void
+    ) async throws {
+        let clock = ContinuousClock()
+        var probeAt = firstProbe
         var confirm = didConfirmRegistration
         while !Task.isCancelled {
-            // The Go service reads the probe after processing the preceding registration frame.
-            if confirm == nil { try await Task.sleep(for: heartbeatInterval) }
+            try await clock.sleep(until: probeAt)
             let pong = AsyncStream.makeStream(of: Bool.self, bufferingPolicy: .bufferingNewest(1))
             let ping = NWProtocolWebSocket.Metadata(opcode: .ping)
             ping.setPongHandler(queue) { error in
                 pong.continuation.yield(error == nil)
                 pong.continuation.finish()
             }
+            let waitUntil = probeAt + pongTimeout
             let deadline = Task {
-                try await Task.sleep(for: pongTimeout)
+                try await clock.sleep(until: waitUntil)
+                onTimeout()
                 socket.cancel()
             }
             defer { deadline.cancel() }
@@ -170,6 +213,7 @@ public final class SignalingSocket: SignalingConnection, Sendable {
                 if await replies.next() == true {
                     if !Task.isCancelled { confirm?() }
                     confirm = nil
+                    probeAt = clock.now + heartbeatInterval
                     continue
                 }
             } catch {

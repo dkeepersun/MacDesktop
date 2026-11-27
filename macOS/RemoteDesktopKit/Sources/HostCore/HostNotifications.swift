@@ -3,6 +3,25 @@ import UserNotifications
 
 public enum HostNotificationAuthorization: Equatable, Sendable {
     case notDetermined, denied, authorized
+
+    var action: HostNotificationPermissionAction? {
+        switch self {
+        case .notDetermined: .authorize
+        case .denied: .openSettings
+        case .authorized: nil
+        }
+    }
+}
+
+public enum HostNotificationPermissionAction: Equatable {
+    case authorize, openSettings
+
+    public var label: String {
+        switch self {
+        case .authorize: "授权"
+        case .openSettings: "打开系统设置…"
+        }
+    }
 }
 
 @MainActor public protocol HostNotificationAccess {

@@ -17,7 +17,7 @@ public enum HostMenuIcon: Equatable {
 
 public struct HostMenuStatus {
     public enum Action: Equatable {
-        case retryServer, openSettings, openPermissions, dismissSessionError
+        case retryGoService, openSettings, openPermissions, dismissSessionError
     }
 
     public struct Row {
@@ -30,18 +30,18 @@ public struct HostMenuStatus {
         }
     }
 
-    public let server: Row
+    public let goService: Row
     public let permissions: Row
     public let session: Row
 }
 
-extension HostServerConnectionState {
+extension HostGoServiceConnectionState {
     var menuRow: HostMenuStatus.Row {
         switch self {
-        case .connecting: .init("正在连接", action: .retryServer)
+        case .connecting: .init("正在连接", action: .retryGoService)
         case .connected: .init("已连接")
-        case .reconnecting(let reason): .init("正在重连 · \(reason)", action: .retryServer)
-        case .unavailable(let reason): .init("连不上 · \(reason)", action: .retryServer)
+        case .reconnecting(let reason): .init("正在重连 · \(reason)", action: .retryGoService)
+        case .unavailable(let reason): .init("连不上 · \(reason)", action: .retryGoService)
         case .accessDenied: .init("连不上 · \(Self.invalidAccessKey)", action: .openSettings)
         }
     }
@@ -72,7 +72,7 @@ extension SessionState {
         case .connecting:
             return .init("\(controller ?? "未知控制端") · \(label)")
         case .active:
-            let time = elapsed.formatted(.time(pattern: .hourMinuteSecond))
+            let time = elapsed.formatted(.time(pattern: .hourMinuteSecond).locale(Locale(identifier: "zh-Hans-CN")))
             return .init("\(controller ?? "未知控制端") · \(label) · 已连接 \(time)")
         case .error:
             let action: HostMenuStatus.Action = switch self {

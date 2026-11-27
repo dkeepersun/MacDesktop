@@ -3,12 +3,14 @@ import Network
 import RemoteCore
 import Testing
 
-private func listenForSignaling(autoReplyPing: Bool) async throws
+private func listenForSignaling(autoReplyPing: Bool?) async throws
     -> (listener: NWListener, port: UInt16, connections: AsyncStream<NWConnection>) {
     let parameters = NWParameters.tcp
-    let ws = NWProtocolWebSocket.Options()
-    ws.autoReplyPing = autoReplyPing
-    parameters.defaultProtocolStack.applicationProtocols.insert(ws, at: 0)
+    if let autoReplyPing {
+        let ws = NWProtocolWebSocket.Options()
+        ws.autoReplyPing = autoReplyPing
+        parameters.defaultProtocolStack.applicationProtocols.insert(ws, at: 0)
+    }
     parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
     let listener = try NWListener(using: parameters)
     let ports = AsyncThrowingStream.makeStream(of: UInt16.self)
@@ -36,17 +38,16 @@ private func listenForSignaling(autoReplyPing: Bool) async throws
 }
 
 private enum SignalingSocketScenario: CaseIterable {
-    case registrationConfirmed, stalled, replaced, accessDenied, goingAway, cancelled
+    case registrationConfirmed, stalled, registrationRejected, replaced, accessDenied, goingAway, cancelled
 }
 
 @Test(.timeLimit(.minutes(1)), arguments: SignalingSocketScenario.allCases)
 @MainActor private func signalingSocketHandlesHeartbeatAndClose(scenario: SignalingSocketScenario) async throws {
     let (listener, port, connections) = try await listenForSignaling(autoReplyPing: false)
     defer { listener.cancel() }
-    let verifyRegistration = scenario == .registrationConfirmed || scenario == .accessDenied
-    let serverCloses = scenario == .replaced || scenario == .accessDenied
+    let verifyRegistration = [.registrationConfirmed, .registrationRejected, .accessDenied].contains(scenario)
     let socket = try #require(SignalingSocket(serverAddress: "127.0.0.1:\(port)",
-                                              heartbeatInterval: verifyRegistration || serverCloses
+                                              heartbeatInterval: verifyRegistration || scenario == .replaced
                                                   ? .seconds(15) : .milliseconds(200),
                                               pongTimeout: verifyRegistration ? .seconds(4) : .milliseconds(200)))
     let confirmations = AsyncStream.makeStream(of: Void.self)
@@ -96,7 +97,17 @@ private enum SignalingSocketScenario: CaseIterable {
     case .stalled:
         let (_, ping) = await readFrame(from: server)
         try #require(ping?.opcode == .ping)
-        await #expect(throws: (any Error).self) { try await run.value }
+        let error = try #require(runError(await run.result))
+        #expect(error.localizedDescription == "等待 Go 服务心跳响应超时")
+    case .registrationRejected:
+        let close = NWProtocolWebSocket.Metadata(opcode: .close)
+        close.closeCode = .protocolCode(.internalServerError)
+        let context = NWConnection.ContentContext(identifier: "registration-rejected", metadata: [close])
+        server.send(content: Data("could not save device registration".utf8),
+                    contentContext: context, isComplete: true, completion: .idempotent)
+        let error = try #require(runError(await run.result))
+        #expect(error.localizedDescription == "could not save device registration")
+        #expect(!confirmed)
     case .replaced, .accessDenied:
         let close = NWProtocolWebSocket.Metadata(opcode: .close)
         close.closeCode = .privateCode(scenario == .replaced ? 4001 : 4003)
@@ -124,6 +135,72 @@ private enum SignalingSocketScenario: CaseIterable {
         await closing.value
         _ = await run.result
     }
+}
+
+@Test(.timeLimit(.minutes(1)))
+@MainActor private func signalingReportsRegistrationTimeoutWhenHandshakeStalls() async throws {
+    // Accept TCP without answering the WebSocket handshake.
+    let (listener, port, connections) = try await listenForSignaling(autoReplyPing: nil)
+    defer { listener.cancel() }
+    let socket = try #require(SignalingSocket(serverAddress: "127.0.0.1:\(port)",
+                                              heartbeatInterval: .milliseconds(400), pongTimeout: .milliseconds(400)))
+    let run = Task {
+        try await socket.run(registering: {
+            try await socket.send(SignalingMessage(.registerHost(name: "mini", installationID: "h")))
+        }, receiving: { _ in })
+    }
+    defer { run.cancel() }
+    var accepted = connections.makeAsyncIterator()
+    let server = try #require(await accepted.next())
+    defer { server.cancel() }
+    let watchdog = Task {
+        try await Task.sleep(for: .seconds(4))
+        Issue.record("Registration did not time out")
+        server.cancel()
+    }
+    defer { watchdog.cancel() }
+
+    let error = try #require(runError(await run.result))
+    #expect(error.localizedDescription == "向 Go 服务登记超时")
+}
+
+@Test(.timeLimit(.minutes(1)))
+@MainActor private func controllerKeepsFirstHeartbeatDeadlineAfterSlowRegistration() async throws {
+    let (listener, port, connections) = try await listenForSignaling(autoReplyPing: false)
+    defer { listener.cancel() }
+    let socket = try #require(SignalingSocket(serverAddress: "127.0.0.1:\(port)",
+                                              heartbeatInterval: .seconds(2), pongTimeout: .seconds(2)))
+    let started = ContinuousClock.now
+    let run = Task {
+        try await socket.run(registering: {
+            try await Task.sleep(for: .seconds(2.5))
+            try await socket.send(SignalingMessage(.registerController(name: "MacBook", installationID: "c")))
+        }, receiving: { _ in })
+    }
+    defer { run.cancel() }
+    var accepted = connections.makeAsyncIterator()
+    let server = try #require(await accepted.next())
+    defer { server.cancel() }
+    let watchdog = Task {
+        try await Task.sleep(for: .seconds(8))
+        Issue.record("Controller heartbeat did not time out")
+        server.cancel()
+    }
+    defer { watchdog.cancel() }
+
+    let (registration, _) = await readFrame(from: server)
+    #expect(try JSONDecoder().decode(SignalingMessage.self, from: #require(registration)).kind == .registerController)
+    let (_, probe) = await readFrame(from: server)
+    try #require(probe?.opcode == .ping)
+    let error = try #require(runError(await run.result))
+    #expect(error.localizedDescription == "等待 Go 服务心跳响应超时")
+    // The original connection budget is four seconds. Restarting it after the write takes 6.5 seconds.
+    #expect(started.duration(to: .now) < .seconds(5.5))
+}
+
+private func runError(_ result: Result<Void, any Error>) -> (any Error)? {
+    if case .failure(let error) = result { return error }
+    return nil
 }
 
 @Test(.timeLimit(.minutes(1)), arguments: [Device.Role.host, .controller])

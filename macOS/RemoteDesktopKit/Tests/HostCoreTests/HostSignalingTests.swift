@@ -36,10 +36,59 @@ import Testing
         try await host.receive(end)
     }
     try await host.receive(end)
-    await host.close()
-
-    try await waitFor { notifications.bodies.count >= 2 }
+    let signaling = HostSignaling(loadAccessKey: { "" }, persistAccessKey: { _ in false })
+    await signaling.shutdown(engine: host)
     #expect(notifications.bodies == ["控制端 工作电脑 正在查看并控制这台 Mac", "工作电脑 已断开"])
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: [true, false])
+@MainActor func hostSkipsNotificationsUnlessAuthorizedAtEventAndDelivery(authorizedAtDelivery: Bool) async throws {
+    let notifications = RecordingHostNotifications()
+    let delivery = SuspendedAdapterCalls()
+    defer { delivery.finishPending() }
+    notifications.beforePost = { body in
+        if body == "控制端 A 正在查看并控制这台 Mac" { try? await delivery.start() }
+    }
+    var peer = OfferPeer()
+    let host = HostSessionEngine(
+        capture: Capture(), notifications: notifications, access: grantedHostPermissions(),
+        makePeer: { _, _ in peer }, send: { _ in }
+    )
+    func connect(_ controller: String) async throws {
+        peer = OfferPeer()
+        try await host.receive(SignalingMessage(.sessionStarted(
+            sessionID: controller, iceServers: [], controllerName: controller
+        )))
+        let connected = try #require(peer.onPathChange)
+        await connected(.direct)
+    }
+
+    try await connect("A")
+    var posts = delivery.started.stream.makeAsyncIterator()
+    let first = try #require(await posts.next())
+
+    notifications.authorization = .denied
+    await host.disconnect()
+    try await connect("B")
+    await host.disconnect()
+    try await waitFor { host.notificationPermissionStatus == .disabled }
+    try #require(host.notificationPermissionStatus == .disabled)
+
+    notifications.authorization = .authorized
+    try await connect("C")
+    await host.disconnect()
+    try await waitFor { host.notificationPermissionStatus == .enabled }
+    try #require(host.notificationPermissionStatus == .enabled)
+
+    notifications.authorization = authorizedAtDelivery ? .authorized : .denied
+    delivery.finish(first)
+    let signaling = HostSignaling(loadAccessKey: { "" }, persistAccessKey: { _ in false })
+    await signaling.shutdown(engine: host)
+    var expected = ["控制端 A 正在查看并控制这台 Mac"]
+    if authorizedAtDelivery {
+        expected += ["控制端 C 正在查看并控制这台 Mac", "C 已断开"]
+    }
+    #expect(notifications.bodies == expected)
 }
 
 @Test @MainActor func hostCanBeControlledWithoutNotificationPermission() async throws {
@@ -52,9 +101,12 @@ import Testing
     )
 
     try await waitFor { host.notificationPermissionStatus == .disabled }
+    #expect(host.notificationPermissionAction == .authorize)
     #expect(notifications.requests == 0)
     await host.enableNotifications()
     #expect(notifications.requests == 1)
+    try await waitFor { host.notificationPermissionAction == .openSettings }
+    #expect(host.notificationPermissionAction == .openSettings)
     await host.enableNotifications()
     #expect(notifications.settingsOpened == 1)
 
@@ -78,29 +130,28 @@ import Testing
     let start = SignalingMessage(.sessionStarted(sessionID: "s", iceServers: [], controllerName: "工作电脑"))
 
     #expect(host.menuIcon == .idle)
-    #expect(host.menuStatus(server: .connected).session.detail == "空闲")
+    #expect(host.menuStatus(goService: .connected).session.detail == "空闲")
 
     try await host.receive(start)
     #expect(host.menuIcon == .connecting)
-    #expect(host.menuStatus(server: .connected).session.detail == "工作电脑 · 连接中")
+    #expect(host.menuStatus(goService: .connected).session.detail == "工作电脑 · 连接中")
 
     await peer.onPathChange?(.direct)
     let now = ContinuousClock.now
     #expect(host.menuIcon == .active)
-    let sixtyFiveSeconds = Duration.seconds(65).formatted(.time(pattern: .hourMinuteSecond))
-    #expect(host.menuStatus(server: .connected, now: now + .seconds(65)).session.detail
-            == "工作电脑 · 直连 · 已连接 \(sixtyFiveSeconds)")
+    #expect(host.menuStatus(goService: .connected, now: now + .seconds(65)).session.detail
+            == "工作电脑 · 直连 · 已连接 0:01:05")
     await peer.onPathChange?(.relay)
     #expect(host.menuIcon == .active)
 
     await host.disconnect()
     #expect(host.menuIcon == .idle)
-    #expect(host.menuStatus(server: .connected).session.detail == "空闲 · 已断开（会话已结束）")
+    #expect(host.menuStatus(goService: .connected).session.detail == "空闲 · 已断开（会话已结束）")
 
     try await host.receive(SignalingMessage(.sessionStarted(sessionID: "next", iceServers: [])))
     await peer.onPathChange?(.failed)
     #expect(host.menuIcon == .error)
-    let error = host.menuStatus(server: .connected).session
+    let error = host.menuStatus(goService: .connected).session
     #expect(error.detail == "已断开（网络中断）")
     #expect(error.action == .dismissSessionError)
     host.dismissSessionError()
@@ -116,7 +167,7 @@ import Testing
         makePeer: { _, _ in OfferPeer() }, send: { _ in }
     )
     try await waitFor { host.notificationPermissionStatus == .disabled }
-    let missing = host.menuStatus(server: .connected).permissions
+    let missing = host.menuStatus(goService: .connected).permissions
     #expect(missing.detail == "屏幕录制未授权、辅助功能未授权、通知未授权")
     #expect(missing.action == .openPermissions)
 
@@ -124,8 +175,9 @@ import Testing
     access.accessibilityGranted = true
     notifications.authorization = .authorized
     await host.enableNotifications()
-    try await waitFor { host.menuStatus(server: .connected).permissions.detail == "全部正常" }
-    #expect(host.menuStatus(server: .connected).permissions.action == nil)
+    try await waitFor { host.menuStatus(goService: .connected).permissions.detail == "全部正常" }
+    #expect(host.menuStatus(goService: .connected).permissions.action == nil)
+    #expect(host.notificationPermissionAction == nil)
 }
 
 @Test(.timeLimit(.minutes(1))) @MainActor func hostMenuShowsGoServiceLossAndRecovery() async throws {
@@ -155,26 +207,26 @@ import Testing
     signaling.connect(engine: host, name: "主机", installationID: "h") { sockets.next() }
     var writes = registration.started.stream.makeAsyncIterator()
     let sent = try #require(await writes.next())
-    #expect(host.menuStatus(server: signaling.connectionState).server.detail == "正在连接")
+    #expect(host.menuStatus(goService: signaling.connectionState).goService.detail == "正在连接")
     registration.finish(sent)
     try await waitFor { signaling.connectionState == .connected }
-    #expect(host.menuStatus(server: signaling.connectionState).server.detail == "已连接")
-    #expect(host.menuStatus(server: signaling.connectionState).server.action == nil)
+    #expect(host.menuStatus(goService: signaling.connectionState).goService.detail == "已连接")
+    #expect(host.menuStatus(goService: signaling.connectionState).goService.action == nil)
 
     var retries = backoff.started.stream.makeAsyncIterator()
     initial.incoming.continuation.finish()
     let first = try #require(await retries.next())
-    #expect(host.menuStatus(server: signaling.connectionState).server.detail == "正在重连 · 连接已中断")
-    #expect(host.menuStatus(server: signaling.connectionState).server.action == .retryServer)
+    #expect(host.menuStatus(goService: signaling.connectionState).goService.detail == "正在重连 · 连接已中断")
+    #expect(host.menuStatus(goService: signaling.connectionState).goService.action == .retryGoService)
 
     backoff.finish(first)
     let second = try #require(await retries.next())
-    #expect(host.menuStatus(server: signaling.connectionState).server.detail == "连不上 · \(failure.localizedDescription)")
-    #expect(host.menuStatus(server: signaling.connectionState).server.action == .retryServer)
+    #expect(host.menuStatus(goService: signaling.connectionState).goService.detail == "连不上 · \(failure.localizedDescription)")
+    #expect(host.menuStatus(goService: signaling.connectionState).goService.action == .retryGoService)
 
     backoff.finish(second)
     try await waitFor { signaling.connectionState == .connected }
-    #expect(host.menuStatus(server: signaling.connectionState).server.detail == "已连接")
+    #expect(host.menuStatus(goService: signaling.connectionState).goService.detail == "已连接")
     await signaling.shutdown(engine: host)
 }
 
@@ -2120,16 +2172,22 @@ private final class VideoSink: SharedDisplayVideoSink {
     let access = PermissionAccess(screenRecording: false, accessibility: true)
     let capture = Capture()
     capture.check = { throw DisplayCaptureError.screenRecordingDenied }
-    let host = HostSessionEngine(capture: capture, access: access, makePeer: { _, _ in OfferPeer() }, send: { _ in })
+    let host = HostSessionEngine(
+        capture: capture, notifications: RecordingHostNotifications(), access: access,
+        makePeer: { _, _ in OfferPeer() }, send: { _ in }
+    )
+    try await waitFor { host.notificationPermissionStatus == .enabled }
     #expect(host.permissions.screenRecording == .missing)
     #expect(host.permissions.screenRecordingStatus == .disabled)
-    #expect(host.permissions.summaryStatus == .disabled)
+    #expect(host.menuStatus(goService: .connected).permissions.detail == "屏幕录制未授权")
+    #expect(host.menuStatus(goService: .connected).permissions.action == .openPermissions)
 
     access.screenRecordingGranted = true
     try await waitForPermissions(HostPermissions(screenRecording: .needsRestart, accessibility: true), on: host)
     #expect(host.permissions.screenRecordingStatus == .needsRestart)
     #expect(host.screenRecordingActions == [.restart])
-    #expect(host.permissions.summaryStatus == .disabled)
+    #expect(host.menuStatus(goService: .connected).permissions.detail == "屏幕录制需重启生效")
+    #expect(host.menuStatus(goService: .connected).permissions.action == .openPermissions)
     #expect(host.permissions.requiresGuidance)
 }
 
@@ -2138,10 +2196,16 @@ private final class VideoSink: SharedDisplayVideoSink {
     let result: AccessibilityResetResult = resetSucceeded ? .reset : .commandCopied
     let access = PermissionAccess(screenRecording: true, accessibility: false)
     access.resetResult = result
-    let host = HostSessionEngine(capture: Capture(), access: access, makePeer: { _, _ in OfferPeer() }, send: { _ in })
+    let host = HostSessionEngine(
+        capture: Capture(), notifications: RecordingHostNotifications(), access: access,
+        makePeer: { _, _ in OfferPeer() }, send: { _ in }
+    )
+    try await waitForPermissions(HostPermissions(screenRecording: .available, accessibility: false), on: host)
+    try await waitFor { host.notificationPermissionStatus == .enabled }
     #expect(host.permissions.accessibilityStatus == .disabled)
     #expect(host.accessibilityActions == [.authorize, .resetAccessibility])
-    #expect(host.permissions.summaryStatus == .disabled)
+    #expect(host.menuStatus(goService: .connected).permissions.detail == "辅助功能未授权")
+    #expect(host.menuStatus(goService: .connected).permissions.action == .openPermissions)
 
     host.requestPermission(.accessibility)
     #expect(host.accessibilityActions == [.authorize, .resetAccessibility])
@@ -2156,7 +2220,8 @@ private final class VideoSink: SharedDisplayVideoSink {
     access.accessibilityGranted = true
     try await waitForPermissions(HostPermissions(screenRecording: .available, accessibility: true), on: host)
     #expect(host.permissions.accessibilityStatus == .enabled)
-    #expect(host.permissions.summaryStatus == .enabled)
+    #expect(host.menuStatus(goService: .connected).permissions.detail == "全部正常")
+    #expect(host.menuStatus(goService: .connected).permissions.action == nil)
     #expect(host.accessibilityActions.isEmpty)
 }
 

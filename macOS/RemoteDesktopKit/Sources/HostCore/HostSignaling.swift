@@ -2,7 +2,7 @@ import Foundation
 import Observation
 import RemoteCore
 
-public enum HostServerConnectionState: Equatable {
+public enum HostGoServiceConnectionState: Equatable {
     case connecting, connected
     case reconnecting(reason: String), unavailable(reason: String)
     case accessDenied
@@ -11,9 +11,9 @@ public enum HostServerConnectionState: Equatable {
 }
 
 @MainActor @Observable public final class HostSignaling {
-    public private(set) var connectionState = HostServerConnectionState.connecting
+    public private(set) var connectionState = HostGoServiceConnectionState.connecting
     public var accessKeyError: String? {
-        connectionState == .accessDenied ? HostServerConnectionState.invalidAccessKey : nil
+        connectionState == .accessDenied ? HostGoServiceConnectionState.invalidAccessKey : nil
     }
     @ObservationIgnored public private(set) lazy var accessKey = loadAccessKey()
     private let loadAccessKey: () -> String
