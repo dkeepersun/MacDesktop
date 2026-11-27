@@ -1,5 +1,6 @@
 import Foundation
 import Network
+import Synchronization
 
 public protocol SignalingConnection: AnyObject {
     @MainActor func send(_ message: SignalingMessage) async throws
@@ -37,13 +38,18 @@ private enum SignalingFailure: LocalizedError {
 }
 
 public final class SignalingSocket: SignalingConnection, Sendable {
+    package enum HeartbeatSchedulingPoint: Sendable {
+        case beforeSending
+        case beforeProcessingPong
+    }
+
     private static let replacedInstallationCode = NWProtocolWebSocket.CloseCode.privateCode(4001)
     private static let accessDeniedCode = NWProtocolWebSocket.CloseCode.privateCode(4003)
     private let socket: NWConnection
     private let queue = DispatchQueue(label: "com.dkeepersun.macdesktop.signaling")
     private let heartbeatInterval: Duration
     private let pongTimeout: Duration
-    private let sleepUntilProbe: @MainActor @Sendable (ContinuousClock.Instant) async throws -> Void
+    private let delayHeartbeat: (@MainActor @Sendable (HeartbeatSchedulingPoint) async throws -> Void)?
 
     public convenience init?(serverAddress: String) {
         self.init(serverAddress: serverAddress, heartbeatInterval: .seconds(15), pongTimeout: .seconds(10))
@@ -53,13 +59,11 @@ public final class SignalingSocket: SignalingConnection, Sendable {
         serverAddress: String,
         heartbeatInterval: Duration,
         pongTimeout: Duration,
-        sleepUntilProbe: @escaping @MainActor @Sendable (ContinuousClock.Instant) async throws -> Void = {
-            try await ContinuousClock().sleep(until: $0)
-        }
+        delayHeartbeat: (@MainActor @Sendable (HeartbeatSchedulingPoint) async throws -> Void)? = nil
     ) {
         self.heartbeatInterval = heartbeatInterval
         self.pongTimeout = pongTimeout
-        self.sleepUntilProbe = sleepUntilProbe
+        self.delayHeartbeat = delayHeartbeat
         let address = serverAddress.trimmingCharacters(in: .whitespacesAndNewlines)
         let urlString = address.contains("://") ? address : "http://" + address
         guard var components = URLComponents(string: urlString), let host = components.host, !host.isEmpty
@@ -203,23 +207,35 @@ public final class SignalingSocket: SignalingConnection, Sendable {
         var firstPongDeadline: ContinuousClock.Instant? = firstProbe + pongTimeout
         var confirm = didConfirmRegistration
         while !Task.isCancelled {
-            try await sleepUntilProbe(probeAt)
+            try await clock.sleep(until: probeAt)
+            try await delayHeartbeat?(.beforeSending)
             let pong = AsyncStream.makeStream(of: Bool.self, bufferingPolicy: .bufferingNewest(1))
             let ping = NWProtocolWebSocket.Metadata(opcode: .ping)
+            // Keep the initial deadline. A regular Ping gets its full reply window when sent.
+            let waitUntil = firstPongDeadline ?? (clock.now + pongTimeout)
+            let pongArrivedInTime = Mutex(false)
             ping.setPongHandler(queue) { error in
+                if error == nil {
+                    // Record arrival on the network queue before the main actor consumes the Pong.
+                    let timely = pongArrivedInTime.withLock { arrived in
+                        arrived = clock.now <= waitUntil
+                        return arrived
+                    }
+                    guard timely else { return }
+                }
                 pong.continuation.yield(error == nil)
                 pong.continuation.finish()
             }
-            // Keep the initial deadline. A regular Ping gets its full reply window when sent.
-            let waitUntil = firstPongDeadline ?? (clock.now + pongTimeout)
             let deadline = Task {
                 try await clock.sleep(until: waitUntil)
+                guard !Task.isCancelled, !pongArrivedInTime.withLock({ $0 }) else { return }
                 onTimeout()
                 socket.cancel()
             }
             defer { deadline.cancel() }
             do {
                 try await send(Data(), metadata: ping)
+                try await delayHeartbeat?(.beforeProcessingPong)
                 var replies = pong.stream.makeAsyncIterator()
                 if await replies.next() == true {
                     if !Task.isCancelled { confirm?() }

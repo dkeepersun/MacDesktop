@@ -137,8 +137,10 @@ private enum SignalingSocketScenario: CaseIterable {
     }
 }
 
-@Test(.timeLimit(.minutes(1)))
-@MainActor private func signalingStaysConnectedWhenARegularPingIsDelayed() async throws {
+@Test(.timeLimit(.minutes(1)), arguments: [SignalingSocket.HeartbeatSchedulingPoint.beforeSending, .beforeProcessingPong])
+@MainActor private func signalingStaysConnectedWhenARegularHeartbeatIsDelayed(
+    at delayedPoint: SignalingSocket.HeartbeatSchedulingPoint
+) async throws {
     let (listener, port, connections) = try await listenForSignaling(autoReplyPing: false)
     defer { listener.cancel() }
     var delayNextProbe = false
@@ -146,11 +148,12 @@ private enum SignalingSocketScenario: CaseIterable {
         serverAddress: "127.0.0.1:\(port)",
         heartbeatInterval: .milliseconds(200),
         pongTimeout: .seconds(1),
-        sleepUntilProbe: { scheduled in
-            // Simulate resuming after the old Pong deadline without blocking other tests.
-            let resumeAt = delayNextProbe ? scheduled + .seconds(1.5) : scheduled
-            delayNextProbe = false
-            try await ContinuousClock().sleep(until: resumeAt)
+        delayHeartbeat: { point in
+            if point == delayedPoint, delayNextProbe {
+                delayNextProbe = false
+                // Delay only this connection past the deadline, leaving the peer and other tests running.
+                try await Task.sleep(for: .seconds(1.5))
+            }
         }
     )
     let socket = try #require(configuredSocket)
@@ -172,7 +175,7 @@ private enum SignalingSocketScenario: CaseIterable {
     defer { server.cancel() }
     let watchdog = Task {
         try await Task.sleep(for: .seconds(8))
-        Issue.record("Signaling did not finish the exchange after a delayed Ping")
+        Issue.record("Signaling did not finish the exchange after a delayed heartbeat")
         server.cancel()
     }
     defer { watchdog.cancel() }
