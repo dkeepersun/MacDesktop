@@ -124,7 +124,9 @@ public struct ControllerSessionStatistics: Sendable {
             + ["控制端网络接口：\(localNetworkInterface?.label ?? "—")", "画面延迟"]
             + latencyFields.map { "\($0.label)：\($0.value)" }
             + ["主机画面"]
-            + (hostVideo?.diagnosticLines ?? ["主机网络接口：—", "主机画面采样：—"])
+            + (hostVideo?.diagnosticLines ?? [
+                "主机网络接口：—", "主机画面采样：—", "编码器：\(VideoEncoderAcceleration.unknown.label)",
+            ])
     }
 
     private static func format(_ duration: Duration?) -> String {

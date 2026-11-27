@@ -621,6 +621,7 @@ private func echo(for input: InputMessage) -> InputMessage {
     let expired = try #require(await fixture.controller.sampleStatistics())
     #expect(expired.estimatedLatencyMilliseconds == nil)
     #expect(expired.decodeMilliseconds == 4)
+    #expect(expired.diagnosticsText(inputEchoRTT: nil).contains("编码器：未知"))
 
     try await fixture.connection.deliver(SignalingMessage(.sessionEnded(sessionID: "session-1", reason: .peerEnded)))
     #expect(fixture.controller.sessionStatistics == nil)
