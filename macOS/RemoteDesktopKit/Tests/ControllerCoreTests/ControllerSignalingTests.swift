@@ -2525,6 +2525,177 @@ private func largeCursorImage() throws -> Data {
     #expect(hostChannel.sent.isEmpty)
 }
 
+private enum HostClipboardReadInterruption: CaseIterable, Sendable {
+    case newCopy, disableSync, endSession
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: HostClipboardReadInterruption.allCases)
+@MainActor private func sessionKeepsInputIndependentDuringAnInterruptedClipboardRead(
+    _ interruption: HostClipboardReadInterruption
+) async throws {
+    let board = SlowHostPasteboard()
+    defer { board.release.signal() }
+    let hostClipboard = SystemClipboard(makePasteboard: { board })
+    let controllerClipboard = SessionTestClipboard()
+    controllerClipboard.copy("原有控制端内容")
+    let keyboard = FakeKeyboardTap()
+    let fixture = try await ControllerFixture(keyboard: keyboard, clipboard: controllerClipboard)
+    defer { fixture.connection.finish() }
+    try await fixture.startFocusedSession()
+    let controller = fixture.controller
+
+    var receiver = InputChannelReceiver()
+    var echoed: [InputMessage] = []
+    let hostPeer = BufferedHostPeer { frame in
+        guard case let .input(message) = receiver.receive(frame) else { return }
+        echoed.append(message)
+        fixture.peer.onInput?(.message(message))
+    }
+    fixture.peer.forwardInput = { [weak hostPeer] message in hostPeer?.onInput?(.message(message)) }
+    let hostClock = SessionTransferClock()
+    var keys: [PostedKeyEvent] = []
+    var buttons: [PostedMouseEvent.Kind] = []
+    let host = HostSessionEngine(
+        capture: InputTestCapture(), access: GrantedHostPermissionAccess(),
+        inject: { buttons.append($0.kind); return true }, injectKey: { keys.append($0); return true },
+        clipboard: hostClipboard, transferSleep: hostClock.sleep, makePeer: { _, _ in hostPeer }, send: { _ in }
+    )
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
+    let hostChannel = hostPeer.clipboardChannel
+    let controllerChannel = fixture.peer.clipboardChannel
+    func waitForClipboardSync() async throws {
+        try #require(await waitFor(.seconds(2)) {
+            controllerChannel.deliver(to: hostChannel)
+            #expect(hostChannel.sent.allSatisfy { !$0.isBinary })
+            #expect(hostChannel.controls().allSatisfy { $0.type == .ack })
+            hostChannel.deliver(to: controllerChannel)
+            return controller.clipboardSyncStatus == .enabled
+        })
+    }
+    hostChannel.open()
+    controllerChannel.open()
+    try await waitForClipboardSync()
+
+    board.copyNextSample()
+    try #require(await waitFor(.seconds(2)) {
+        hostClock.tick()
+        return board.isWaiting
+    })
+    let key: PhysicalKey = "KeyA"
+    _ = keyboard.key(key)
+    controller.mouse(.down(.left, 1), at: .zero, in: CGRect(x: 0, y: 0, width: 100, height: 100))
+    try #require(await waitFor(.seconds(1)) { echoed.count == 2 })
+    #expect(echoed == fixture.peer.inputSent.map(echo(for:)))
+    #expect(keys.contains { $0.code == "KeyA" && $0.isDown })
+    #expect(buttons == [.down(.left)])
+    #expect(board.isWaiting)
+    #expect(hostChannel.sent.isEmpty)
+
+    switch interruption {
+    case .newCopy:
+        board.copyNextSample()
+    case .disableSync:
+        controller.setClipboardSyncEnabled(false)
+        controllerChannel.deliver(to: hostChannel)
+        hostChannel.deliver(to: controllerChannel)
+        #expect(controller.clipboardSyncStatus == .disabled)
+    case .endSession:
+        let ended = SignalingMessage(.sessionEnded(sessionID: "session-1", reason: .peerEnded))
+        try await host.receive(ended)
+        try await fixture.connection.deliver(ended)
+        #expect(controller.clipboardSyncStatus == .unavailable)
+        await host.close()
+        #expect(keys.contains { $0.code == "KeyA" && !$0.isDown })
+        #expect(buttons == [.down(.left), .up(.left)])
+    }
+    #expect(board.isWaiting)
+    board.release.signal()
+    switch interruption {
+    case .newCopy:
+        try await hostChannel.waitForTransferEnd(ticking: hostClock)
+        hostChannel.deliver(to: controllerChannel)
+        #expect(controllerClipboard.items == [
+            [.init(.html, Data("<b>后一次复制</b>".utf8)), .init(.plainText, Data("后一次复制".utf8))],
+            [.init(.png, Data([0x89, 0x50, 0x4E, 0x47]))],
+        ])
+        #expect(controllerClipboard.changeCount == 2)
+    case .disableSync:
+        controller.setClipboardSyncEnabled(true)
+        try await waitForClipboardSync()
+    case .endSession:
+        #expect(hostChannel.sent.isEmpty)
+        hostChannel.close()
+        controllerChannel.close()
+        try #require(await controller.requestSession(with: fixture.host))
+        let restarted = SignalingMessage(.sessionStarted(sessionID: "session-2", iceServers: []))
+        try await fixture.connection.deliver(restarted)
+        try await host.receive(restarted)
+        hostChannel.open()
+        controllerChannel.open()
+        try await waitForClipboardSync()
+    }
+    if interruption != .newCopy {
+        #expect(controllerClipboard.text == "原有控制端内容")
+        #expect(controllerClipboard.changeCount == 1)
+    }
+    #expect(board.requestCount == 1)
+    await host.close()
+    #expect(keys.contains { $0.code == "KeyA" && !$0.isDown })
+    #expect(buttons == [.down(.left), .up(.left)])
+}
+
+private final class SlowHostPasteboard: NSObject, SystemPasteboardAccess, NSPasteboardItemDataProvider, Sendable {
+    private struct State {
+        var changeCount = 0
+        var isWaiting = false
+        var requestCount = 0
+    }
+
+    private let state = Mutex(State())
+    let release = DispatchSemaphore(value: 0)
+    var changeCount: Int { state.withLock { $0.changeCount } }
+    var isWaiting: Bool { state.withLock { $0.isWaiting } }
+    var requestCount: Int { state.withLock { $0.requestCount } }
+
+    func copyNextSample() { state.withLock { $0.changeCount += 1 } }
+
+    var pasteboardItems: [NSPasteboardItem]? {
+        switch changeCount {
+        case 0: return []
+        case 1:
+            let item = NSPasteboardItem()
+            item.setDataProvider(self, forTypes: [.string, .html])
+            return [item]
+        default:
+            let first = NSPasteboardItem()
+            first.setString("<b>后一次复制</b>", forType: .html)
+            first.setString("后一次复制", forType: .string)
+            let second = NSPasteboardItem()
+            second.setData(Data([0x89, 0x50, 0x4E, 0x47]), forType: .png)
+            return [first, second]
+        }
+    }
+
+    func pasteboard(_ pasteboard: NSPasteboard?, item: NSPasteboardItem,
+                    provideDataForType type: NSPasteboard.PasteboardType) {
+        #expect(!Thread.isMainThread)
+        let isFirstRequest = state.withLock {
+            $0.requestCount += 1
+            return $0.requestCount == 1
+        }
+        if isFirstRequest {
+            state.withLock { $0.isWaiting = true }
+            let released = release.wait(timeout: .now() + .seconds(5))
+            state.withLock { $0.isWaiting = false }
+            #expect(released == .success)
+        }
+        item.setString("尚未读完的旧复制", forType: type)
+    }
+
+    func clearContents() -> Int { changeCount }
+    func writeObjects(_ objects: [any NSPasteboardWriting]) -> Bool { false }
+}
+
 @Test(.timeLimit(.minutes(1)), arguments: [true, false])
 @MainActor func sessionHandlesInputWhileHostClipboardWritesReceivedImage(closeWhileWaiting: Bool) async throws {
     let began = AsyncStream.makeStream(of: Void.self)
