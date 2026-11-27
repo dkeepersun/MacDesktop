@@ -3,13 +3,18 @@ import Foundation
 @preconcurrency import WebRTC
 
 @MainActor public final class WebRTCSessionFactory {
-    private let factory = RTCPeerConnectionFactory(
-        encoderFactory: SharedDisplayEncoderFactory(),
-        decoderFactory: SharedDisplayDecoderFactory()
-    )
+    private let factory: RTCPeerConnectionFactory
     private let video: WebRTCVideo?
 
-    public init(video: WebRTCVideo? = nil) {
+    public convenience init(video: WebRTCVideo? = nil) {
+        self.init(factory: RTCPeerConnectionFactory(
+            encoderFactory: SharedDisplayEncoderFactory(),
+            decoderFactory: SharedDisplayDecoderFactory()
+        ), video: video)
+    }
+
+    package init(factory: RTCPeerConnectionFactory, video: WebRTCVideo? = nil) {
+        self.factory = factory
         self.video = video
     }
 

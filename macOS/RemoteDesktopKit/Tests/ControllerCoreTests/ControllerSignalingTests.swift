@@ -1747,17 +1747,23 @@ private let smallCursorPNG = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAIAAA
     let connection = FakeSignalingConnection()
     defer { connection.finish() }
     let video = WebRTCVideo()
+    // VideoToolbox can't create an H.264 compression session in the developer sandbox.
+    let factory = RTCPeerConnectionFactory(
+        encoderFactory: LoopbackVideoEncoderFactory(), decoderFactory: LoopbackVideoDecoderFactory()
+    )
     let controller = ControllerSessionEngine(
-        name: "MacBook", installationID: "controller", makePeer: WebRTCSessionFactory(video: video).makePeer,
+        name: "MacBook", installationID: "controller", makePeer: WebRTCSessionFactory(factory: factory, video: video).makePeer,
         accessibilityGranted: { false }, makeConnection: { _ in connection }
     )
     var posted: [PostedMouseEvent] = []
+    let displaySize = CGSize(width: 640, height: 480)
+    let capture = InputTestCapture(size: displaySize)
     let host = HostSessionEngine(
-        capture: InputTestCapture(), access: GrantedHostPermissionAccess(), inject: {
+        capture: capture, access: GrantedHostPermissionAccess(), inject: {
             posted.append($0)
             return true
         },
-        makePeer: WebRTCSessionFactory().makePeer, send: connection.deliver
+        makePeer: WebRTCSessionFactory(factory: factory).makePeer, send: connection.deliver
     )
     connection.forward = { [weak host] message in
         try await host?.receive(message)
@@ -1772,48 +1778,36 @@ private let smallCursorPNG = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAIAAA
     try await connection.deliver(start)
     try await host.receive(start)
 
-    let connectionDeadline = ContinuousClock.now + .seconds(8)
-    while (host.state != .direct || controller.state != .direct), ContinuousClock.now < connectionDeadline {
-        try await Task.sleep(for: .milliseconds(10))
-    }
-    #expect(host.state == .direct)
-    #expect(controller.state == .direct)
+    try #require(await waitFor(.seconds(8)) { host.state == .direct && controller.state == .direct })
 
-    // Feed the session's video model where it receives the remote track, without a Metal view or video encoder.
-    let factory = RTCPeerConnectionFactory()
-    let source = factory.videoSource()
-    let track = factory.videoTrack(with: source, trackId: "synthetic-display")
-    let renderer = HeadlessVideoRenderer()
-    track.add(renderer)
-    video.setTrack(track)
-    defer {
-        video.setTrack(nil)
-        track.remove(renderer)
+    let mouse = SessionMouseInput(controller: controller, video: video)
+    let picture = CGRect(origin: .zero, size: displaySize)
+    let position = CGPoint(x: 160, y: 120)
+    func click(focus: SessionMouseInput.Focus, forwarded: Bool) {
+        #expect(mouse.forward(.down(.left, 1), at: position, in: picture, focus: focus) == forwarded)
+        #expect(mouse.forward(.up(.left, 1), at: position, in: picture, focus: focus) == forwarded)
     }
+
+    mouse.updateFocus(.focused)
     #expect(video.frameAspectRatio == nil)
-    try captureTestFrame(on: source, width: 200, height: 100, timestamp: 1_000_000)
-    let frameDeadline = Task {
-        try await Task.sleep(for: .seconds(3))
-        renderer.frames.continuation.finish()
-    }
-    defer { frameDeadline.cancel() }
-    var frames = renderer.frames.stream.makeAsyncIterator()
-    try #require(await frames.next() == CGSize(width: 200, height: 100))
+    click(focus: .focused, forwarded: false)
 
-    let aspectRatio = try await pictureRatio(on: video, waitingFor: 2)
-    #expect(aspectRatio == 2)
-    if let aspectRatio {
-        let picture = ControllerSessionEngine.pictureRect(in: CGSize(width: 200, height: 100), aspectRatio: aspectRatio)
-        let position = CGPoint(x: 50, y: 50)
-        controller.mouse(.down(.left, 1), at: position, in: picture)
-        controller.mouse(.up(.left, 1), at: position, in: picture)
+    let frame = try makeTestFrame(width: 640, height: 480)
+    _ = try await waitFor(.seconds(8), interval: .milliseconds(33)) {
+        if video.frameAspectRatio != nil { return true }
+        try capture.deliverFrame(frame)
+        return false
     }
+    let expectedRatio: CGFloat = 4.0 / 3.0
+    #expect(video.frameAspectRatio == expectedRatio)
+    #expect(posted.isEmpty)
+    #expect(controller.inputEchoRTT == nil)
+    click(focus: .windowNotKey, forwarded: false)
+    click(focus: .applicationInactive, forwarded: false)
+    click(focus: .focused, forwarded: true)
 
-    let inputDeadline = ContinuousClock.now + .seconds(3)
-    while (posted.count < 2 || controller.inputEchoRTT == nil), ContinuousClock.now < inputDeadline {
-        try await Task.sleep(for: .milliseconds(10))
-    }
-    let sharedDisplayPoint = CGPoint(x: 200, y: 225)
+    _ = try await waitFor(.seconds(3)) { posted.count >= 2 && controller.inputEchoRTT != nil }
+    let sharedDisplayPoint = CGPoint(x: 160, y: 120)
     #expect(posted == [
         PostedMouseEvent(kind: .down(.left), point: sharedDisplayPoint, clickCount: 1),
         PostedMouseEvent(kind: .up(.left), point: sharedDisplayPoint, clickCount: 1),
@@ -1822,7 +1816,18 @@ private let smallCursorPNG = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAIAAA
 
     await controller.disconnect()
     #expect(video.frameAspectRatio == nil)
+    #expect(controller.inputEchoRTT == nil)
+    click(focus: .focused, forwarded: false)
     await host.close()
+    #expect(host.state == .disconnected(.peerEnded))
+}
+
+private final class LoopbackVideoEncoderFactory: RTCDefaultVideoEncoderFactory {
+    override func supportedCodecs() -> [RTCVideoCodecInfo] { RTCVideoEncoderVP8.supportedCodecs() }
+}
+
+private final class LoopbackVideoDecoderFactory: RTCDefaultVideoDecoderFactory {
+    override func supportedCodecs() -> [RTCVideoCodecInfo] { RTCVideoDecoderVP8.supportedCodecs() }
 }
 
 @Test(.timeLimit(.minutes(1))) @MainActor func videoKeepsPictureWhenTheSameTrackIsWrappedAgain() async throws {
@@ -1845,18 +1850,18 @@ private let smallCursorPNG = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAIAAA
 
     video.setTrack(first)
     try captureTestFrame(on: source, width: 200, height: 100, timestamp: 1_000_000)
-    try #require(await pictureRatio(on: video, waitingFor: 2) == 2)
+    try #require(await waitFor(.seconds(1)) { video.frameAspectRatio == 2 })
 
     video.setTrack(refreshed)
     #expect(video.frameAspectRatio == 2)
     try captureTestFrame(on: source, width: 100, height: 200, timestamp: 100_000_000)
-    #expect(try await pictureRatio(on: video, waitingFor: 0.5) == 0.5)
+    #expect(try await waitFor(.seconds(1)) { video.frameAspectRatio == 0.5 })
 
     let replacement = factory.videoTrack(with: source, trackId: "new-display")
     video.setTrack(replacement)
     #expect(video.frameAspectRatio == nil)
     try captureTestFrame(on: source, width: 200, height: 100, timestamp: 200_000_000)
-    #expect(try await pictureRatio(on: video, waitingFor: 2) == 2)
+    #expect(try await waitFor(.seconds(1)) { video.frameAspectRatio == 2 })
 
     video.setTrack(nil)
     #expect(video.frameAspectRatio == nil)
@@ -1864,30 +1869,27 @@ private let smallCursorPNG = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAIAAA
 
 @MainActor private func captureTestFrame(on source: RTCVideoSource, width: Int, height: Int, timestamp: Int64) throws {
     let capturer = RTCVideoCapturer(delegate: source)
-    var buffer: CVPixelBuffer?
-    try #require(CVPixelBufferCreate(nil, width, height, kCVPixelFormatType_32BGRA, nil, &buffer) == kCVReturnSuccess)
     source.capturer(capturer, didCapture: RTCVideoFrame(
-        buffer: RTCCVPixelBuffer(pixelBuffer: try #require(buffer)), rotation: ._0, timeStampNs: timestamp
+        buffer: RTCCVPixelBuffer(pixelBuffer: try makeTestFrame(width: width, height: height)),
+        rotation: ._0, timeStampNs: timestamp
     ))
 }
 
-@MainActor private func pictureRatio(on video: WebRTCVideo, waitingFor ratio: CGFloat) async throws -> CGFloat? {
-    let deadline = ContinuousClock.now + .seconds(1)
-    while video.frameAspectRatio != ratio, ContinuousClock.now < deadline {
-        try await Task.sleep(for: .milliseconds(10))
-    }
-    return video.frameAspectRatio
+private func makeTestFrame(width: Int, height: Int) throws -> CVPixelBuffer {
+    var buffer: CVPixelBuffer?
+    try #require(CVPixelBufferCreate(nil, width, height, kCVPixelFormatType_32BGRA, nil, &buffer) == kCVReturnSuccess)
+    return try #require(buffer)
 }
 
-private final class HeadlessVideoRenderer: NSObject, RTCVideoRenderer {
-    let frames = AsyncStream.makeStream(of: CGSize.self, bufferingPolicy: .bufferingNewest(1))
-
-    func setSize(_ size: CGSize) {}
-
-    func renderFrame(_ frame: RTCVideoFrame?) {
-        guard let frame else { return }
-        frames.continuation.yield(CGSize(width: Int(frame.width), height: Int(frame.height)))
+@MainActor private func waitFor(
+    _ timeout: Duration, interval: Duration = .milliseconds(10), until ready: () throws -> Bool
+) async throws -> Bool {
+    let deadline = ContinuousClock.now + timeout
+    while try !ready() {
+        guard ContinuousClock.now < deadline else { return false }
+        try await Task.sleep(for: interval)
     }
+    return true
 }
 
 @Test(.timeLimit(.minutes(1))) @MainActor func mouseReleasesAndEchoesWhileLargeCursorIsBackpressured() async throws {
@@ -2124,19 +2126,27 @@ private func largeCursorImage() throws -> Data {
 }
 
 @MainActor private final class InputTestCapture: DisplayCapture, CursorSource {
-    var mainDisplay: SharedDisplayConfiguration? = SharedDisplayConfiguration(
-        id: 1, logicalSize: CGSize(width: 800, height: 450), pixelSize: CGSize(width: 800, height: 450)
-    )
+    var mainDisplay: SharedDisplayConfiguration?
     var onDisplayConfigurationChange: (@MainActor () -> Void)?
     func checkScreenRecording() async throws {}
-    let displayBounds: CGRect? = CGRect(x: 0, y: 0, width: 800, height: 450)
+    let displayBounds: CGRect?
     private(set) var sample: ((CursorShape) async -> Void)?
+    private var videoSink: (any SharedDisplayVideoSink)?
+
+    init(size: CGSize = CGSize(width: 800, height: 450)) {
+        mainDisplay = SharedDisplayConfiguration(id: 1, logicalSize: size, pixelSize: size)
+        displayBounds = CGRect(origin: .zero, size: size)
+    }
 
     func start(
         displayID: CGDirectDisplayID, configuration: SharedDisplayVideoConfiguration,
         sendingTo sink: any SharedDisplayVideoSink
-    ) async throws {}
-    func stop() async {}
+    ) async throws { videoSink = sink }
+    func stop() async { videoSink = nil }
+    func deliverFrame(_ buffer: CVPixelBuffer) throws {
+        let sink = try #require(videoSink)
+        sink.capture(buffer, timestampNanoseconds: Int64(DispatchTime.now().uptimeNanoseconds))
+    }
     func start(_ sample: @escaping (CursorShape) async -> Void) { self.sample = sample }
     func stop() { sample = nil }
 }
