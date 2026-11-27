@@ -91,7 +91,7 @@ public enum ControllerMouseEvent {
     private var selectedHostID: String?
     private var lastConnectedHostID: String?
     private var resumeHostID: String?
-    private enum SessionRestore { case requested, ready }
+    private enum SessionRestore: Equatable { case requested, ready, interrupted(hostID: String) }
     private var sessionRestore: SessionRestore?
     public var sessionHostID: String? { state.active ? selectedHostID : nil }
     public var hasRestoredSessionWindowRequest: Bool { sessionRestore == .ready }
@@ -478,9 +478,12 @@ public enum ControllerMouseEvent {
         try await requestSession(with: host, restoring: false)
     }
 
+    private func isHostOnline(_ installationID: String) -> Bool {
+        hosts.contains { $0.installationID == installationID && $0.online }
+    }
+
     private func requestSession(with host: Device, restoring: Bool) async throws -> Bool {
-        guard let socket, host.role == .host, host.online,
-              hosts.contains(where: { $0.installationID == host.installationID && $0.online }) else { return false }
+        guard let socket, host.role == .host, host.online, isHostOnline(host.installationID) else { return false }
         if let selectedHostID {
             guard state.active, selectedHostID == host.installationID else { return false }
             if !restoring { sessionRestore = nil }
@@ -508,6 +511,10 @@ public enum ControllerMouseEvent {
         switch message.payload {
         case let .deviceList(devices):
             hosts = devices.filter { $0.role == .host }
+            if case let .interrupted(hostID) = sessionRestore {
+                sessionRestore = nil
+                if !isHostOnline(hostID) { state = .idle }
+            }
             if let resumeHostID {
                 self.resumeHostID = nil
                 if !state.active, let host = hosts.first(where: { $0.installationID == resumeHostID && $0.online }) {
@@ -575,8 +582,11 @@ public enum ControllerMouseEvent {
                 try await connection.send(SignalingMessage(.sessionEnded(sessionID: id, reason: .networkInterrupted)))
             }
         case let .sessionRejected(reason) where session == nil && selectedHostID != nil:
-            if state.active { state = stateAfterSessionEnd(reason) }
-            clearSession()
+            if state.active {
+                finishSignaledSession(reason)
+            } else {
+                clearSession()
+            }
         case let .offer(id, sdp) where session?.id == id:
             session?.receiveDescription(sdp, type: .offer, send: connection.send) { [weak self] in
                 await self?.end(.networkInterrupted)?.value
@@ -584,8 +594,7 @@ public enum ControllerMouseEvent {
         case let .iceCandidate(id, candidate) where session?.id == id:
             session?.addRemoteCandidate(candidate)
         case let .sessionEnded(id, reason) where session?.id == id:
-            state = stateAfterSessionEnd(reason)
-            clearSession()
+            finishSignaledSession(reason)
         default:
             break
         }
@@ -597,9 +606,17 @@ public enum ControllerMouseEvent {
         return true
     }
 
-    private func stateAfterSessionEnd(_ reason: DisconnectReason) -> SessionState {
-        let lostConnection = reason == .hostDisconnected || reason == .networkInterrupted
-        return sessionRestore != nil && lostConnection ? .idle : .disconnected(reason)
+    private func finishSignaledSession(_ reason: DisconnectReason) {
+        let restoringHostID = sessionRestore == nil ? nil : selectedHostID
+        let hostWentOffline = restoringHostID.map {
+            reason == .hostDisconnected || (reason == .networkInterrupted && !isHostOnline($0))
+        } ?? false
+        state = hostWentOffline ? .idle : .disconnected(reason)
+        clearSession()
+        if let restoringHostID, reason == .networkInterrupted, !hostWentOffline {
+            // A host signaling disconnect sends the session end before the offline device list.
+            sessionRestore = .interrupted(hostID: restoringHostID)
+        }
     }
 
     public func disconnect() async {

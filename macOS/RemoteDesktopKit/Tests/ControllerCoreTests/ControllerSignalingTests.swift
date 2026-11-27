@@ -2702,11 +2702,31 @@ private enum QueuedShutdownRelease: CaseIterable { case echoed, timesOut, channe
     #expect(controller.state == .disconnected(.hostDisconnected))
 }
 
+@Test(.timeLimit(.minutes(1))) @MainActor func onlineHostFailureDuringRestoreReportsTheDisconnectReason() async throws {
+    let fixture = try await ControllerFixture(savedHostID: "mini-1")
+    defer { fixture.connection.finish() }
+    let controller = fixture.controller
+    try await fixture.connection.deliver(SignalingMessage(.sessionStarted(sessionID: "restored", iceServers: [])))
+    try #require(controller.hasRestoredSessionWindowRequest)
+
+    try await fixture.connection.deliver(SignalingMessage(
+        .sessionEnded(sessionID: "restored", reason: .networkInterrupted)
+    ))
+
+    #expect(controller.hosts == [fixture.host])
+    #expect(controller.state == .disconnected(.networkInterrupted))
+    #expect(!controller.takeRestoredSessionWindowRequest())
+    #expect(fixture.peer.closed)
+
+    try await fixture.connection.deliver(SignalingMessage(.deviceList([fixture.host])))
+    #expect(controller.state == .disconnected(.networkInterrupted))
+}
+
 private enum RestoreWindowOpening: CaseIterable { case pending, automatic, manual }
 
 @Test(.timeLimit(.minutes(1)), arguments: RestoreWindowOpening.allCases,
       [DisconnectReason.hostDisconnected, .networkInterrupted])
-@MainActor private func hostDisconnectDuringRestoreReportsAReasonOnlyAfterOpeningWindow(
+@MainActor private func offlineHostDuringRestoreReturnsToTheListWhenOpeningIsPending(
     opening: RestoreWindowOpening, reason: DisconnectReason
 ) async throws {
     let fixture = try await ControllerFixture(resumeHostID: "mini-1")
@@ -2720,6 +2740,7 @@ private enum RestoreWindowOpening: CaseIterable { case pending, automatic, manua
     try await fixture.connection.deliver(SignalingMessage(.sessionEnded(sessionID: "restored", reason: reason)))
     let offlineHost = Device(role: .host, name: fixture.host.name, installationID: fixture.host.installationID, online: false)
     try await fixture.connection.deliver(SignalingMessage(.deviceList([offlineHost])))
+    #expect(controller.hosts == [offlineHost])
     #expect(!controller.takeRestoredSessionWindowRequest())
     #expect(controller.state == (opening == .pending ? .idle : .disconnected(reason)))
     #expect(fixture.peer.closed)
