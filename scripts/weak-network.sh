@@ -192,7 +192,8 @@ fi
 dry_run=no
 if [[ "${1:-}" == --dry-run ]]; then dry_run=yes; shift; fi
 [[ $# == 3 ]] || die "Usage: $0 [--dry-run] {lan-wifi|wan-good|wan-fair|wan-poor} HOST_IP PEER_IP
-       sudo $0 --restore"
+       sudo $0 --restore
+运行期间不要开启其他依赖 PF 的工具"
 
 preset="$1" host="$2" peer="$3"
 case "$preset" in

@@ -27,6 +27,12 @@ class WeakNetworkTest(unittest.TestCase):
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_help_warns_against_other_pf_tools_during_a_session(self):
+        result = subprocess.run(
+            ["bash", "scripts/weak-network.sh", "--help"], cwd=REPO, capture_output=True, text=True, timeout=5,
+        )
+        self.assertIn("运行期间不要开启其他依赖 PF 的工具", result.stderr)
+
     def test_presets_use_scoped_udp_rules(self):
         for preset, bandwidth, delay, loss in (
             ("lan-wifi", "0", "0", "0.02"),

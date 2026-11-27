@@ -1,5 +1,6 @@
 import CoreVideo
 import Foundation
+import Network
 import Synchronization
 @preconcurrency import WebRTC
 
@@ -585,22 +586,37 @@ extension PeerStatistics.CandidatePair {
     package init(
         local: [String: NSObject]?, remote: [String: NSObject]?, roundTripTimeSeconds: Double?,
         localNetworkInterface: VideoNetworkInterface? = nil, availableOutgoingBitrate: Double? = nil,
-        id: String, selectionChangeCount: UInt32?, localSubnets: () -> [LocalInterfaceSubnet] = LocalInterfaceSubnet.active
+        id: String, selectionChangeCount: UInt32?
     ) {
         let localType = (local?["candidateType"] as? String).flatMap(ICECandidateType.init(rawValue:))
         let remoteType = (remote?["candidateType"] as? String).flatMap(ICECandidateType.init(rawValue:))
-        let isSameLAN: Bool
-        if localType == .host, remoteType == .host, local?["vpn"] as? Bool != true,
-           let localAddress = local?["address"] as? String, let remoteAddress = remote?["address"] as? String {
-            isSameLAN = LocalInterfaceSubnet.contains(local: localAddress, remote: remoteAddress, subnets: localSubnets())
-        } else {
-            isSameLAN = false
-        }
+        let isSameLAN = localType == .host && remoteType == .host
+            && Self.isLANAddress(local?["address"] as? String)
+            && Self.isLANAddress(remote?["address"] as? String)
         self.init(
             localType: localType, remoteType: remoteType, roundTripTimeSeconds: roundTripTimeSeconds,
             localNetworkInterface: localNetworkInterface, availableOutgoingBitrate: availableOutgoingBitrate,
             id: id, selectionChangeCount: selectionChangeCount, isSameLAN: isSameLAN
         )
+    }
+
+    private static func isLANAddress(_ address: String?) -> Bool {
+        guard let address else { return false }
+        if let ipv4 = IPv4Address(address) {
+            let bytes = ipv4.rawValue
+            switch bytes[0] {
+            case 10: return true
+            case 172: return (16...31).contains(bytes[1])
+            case 192: return bytes[1] == 168
+            case 169: return bytes[1] == 254
+            default: return false
+            }
+        }
+        guard let ipv6 = IPv6Address(address) else { return false }
+        let bytes = ipv6.rawValue
+        let isUniqueLocal = bytes[0] & 0xfe == 0xfc
+        let isLinkLocal = bytes[0] == 0xfe && bytes[1] & 0xc0 == 0x80
+        return isUniqueLocal || isLinkLocal
     }
 }
 

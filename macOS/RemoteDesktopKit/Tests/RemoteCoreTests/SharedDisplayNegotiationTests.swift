@@ -30,47 +30,60 @@ import Testing
     #expect(sender.parameters.encodings.first?.minBitrateBps == nil)
     #expect(sender.parameters.encodings.first?.scaleResolutionDownBy?.doubleValue == 2)
 
-    let ipv4 = try #require(LocalInterfaceSubnet(address: "192.168.4.10", mask: [255, 255, 254, 0]))
-    let ipv6Mask = [UInt8](repeating: 255, count: 8) + [UInt8](repeating: 0, count: 8)
-    let ipv6 = try #require(LocalInterfaceSubnet(address: "2001:db8:1:2::10", mask: ipv6Mask))
-    let otherInterface = try #require(LocalInterfaceSubnet(address: "2001:db8:1:3::10", mask: ipv6Mask))
-    for (local, remote, expectedLAN) in [
-        ("192.168.4.10", "192.168.5.20", true),
-        ("192.168.4.10", "192.168.6.20", false),
-        ("2001:0db8:1:2::10", "2001:db8:1:2::20", true),
-        ("2001:db8:1:2::10", "2001:db8:1:3::20", false),
-        ("2001:db8:1:2::10", "unavailable.local", false),
-        ("2001:db8:1:2::99", "2001:db8:1:2::20", false),
-    ] {
+    let hostAddresses: [(String, String, Bool)] = [
+        ("192.168.4.10", "192.168.4.20", true),
+        ("192.168.4.10", "192.168.6.20", true),
+        ("10.0.0.1", "172.16.0.1", true),
+        ("172.31.255.254", "169.254.1.1", true),
+        ("fc00::10", "fd00::20", true),
+        ("fe80::10", "febf::20", true),
+        ("2606:4700:1:2::10", "2606:4700:1:2::20", false),
+        ("2001:0db8:1:2::10", "2001:db8:1:2::20", false),
+        ("192.168.4.10", "8.8.8.8", false),
+        ("2606:4700:1:2::10", "fd00::20", false),
+        ("10.0.0.1", "172.15.255.254", false),
+        ("172.32.0.1", "10.0.0.1", false),
+        ("169.253.1.1", "169.254.1.1", false),
+        ("169.254.1.1", "169.255.1.1", false),
+        ("fe7f::10", "fe80::20", false),
+        ("febf::10", "fec0::20", false),
+        ("192.168.4.10", "::ffff:192.168.4.20", false),
+        ("192.168.4.10", "unavailable.local", false),
+    ]
+    for (local, remote, expectedLAN) in hostAddresses {
         let pair = PeerStatistics.CandidatePair(
             local: ["candidateType": "host" as NSString, "address": local as NSString],
             remote: ["candidateType": "host" as NSString, "address": remote as NSString],
             roundTripTimeSeconds: 0.01, availableOutgoingBitrate: 3_200_000,
-            id: "\(local)-\(remote)", selectionChangeCount: 1, localSubnets: { [ipv4, ipv6, otherInterface] }
+            id: "\(local)-\(remote)", selectionChangeCount: 1
         )
         #expect(pair.path == .direct)
         video.update(pair: pair, now: start)
         let expectedFloor: Int? = expectedLAN ? 4_000_000 : nil
         let expectedScale: Double = expectedLAN ? 1 : 2
-        #expect(sender.parameters.encodings.first?.minBitrateBps?.intValue == expectedFloor)
-        #expect(sender.parameters.encodings.first?.scaleResolutionDownBy?.doubleValue == expectedScale)
+        #expect(sender.parameters.encodings.first?.minBitrateBps?.intValue == expectedFloor, "\(local) ↔ \(remote)")
+        #expect(sender.parameters.encodings.first?.scaleResolutionDownBy?.doubleValue == expectedScale, "\(local) ↔ \(remote)")
     }
-    for (remoteType, vpn, subnets) in [
-        ("host", true, [ipv6]),
-        ("relay", false, [ipv6]),
-        ("host", false, [ipv6, ipv6]),
+    for (localType, remoteType, expectedLAN) in [
+        ("srflx", "host", false),
+        ("host", "relay", false),
+        ("host", "host", true),
     ] {
         let pair = PeerStatistics.CandidatePair(
-            local: ["candidateType": "host" as NSString, "address": "2001:db8:1:2::10" as NSString,
-                    "vpn": NSNumber(value: vpn)],
-            remote: ["candidateType": remoteType as NSString, "address": "2001:db8:1:2::20" as NSString],
+            local: ["candidateType": localType as NSString, "address": "10.0.0.1" as NSString,
+                    "vpn": NSNumber(value: true)],
+            remote: ["candidateType": remoteType as NSString, "address": "10.0.0.2" as NSString],
             roundTripTimeSeconds: 0.01, availableOutgoingBitrate: 3_200_000,
-            id: "unconfirmed-subnet", selectionChangeCount: 1, localSubnets: { subnets }
+            id: "\(localType)-\(remoteType)", selectionChangeCount: 1
         )
         video.update(pair: pair, now: start)
-        #expect(sender.parameters.encodings.first?.minBitrateBps == nil)
-        #expect(sender.parameters.encodings.first?.scaleResolutionDownBy?.doubleValue == 2)
+        let expectedFloor: Int? = expectedLAN ? 4_000_000 : nil
+        let expectedScale: Double = expectedLAN ? 1 : 2
+        #expect(sender.parameters.encodings.first?.minBitrateBps?.intValue == expectedFloor, "\(localType) ↔ \(remoteType)")
+        #expect(sender.parameters.encodings.first?.scaleResolutionDownBy?.doubleValue == expectedScale, "\(localType) ↔ \(remoteType)")
     }
+    video.update(pair: nil, now: start)
+    #expect(sender.parameters.encodings.first?.minBitrateBps == nil)
 
     let restricted = PeerStatistics.CandidatePair(localType: .host, remoteType: .relay, roundTripTimeSeconds: 0.15,
                                                   availableOutgoingBitrate: 3_200_000, id: "relay", selectionChangeCount: 1)
@@ -82,7 +95,7 @@ import Testing
         local: ["candidateType": "host" as NSString, "address": "2001:db8:1:2::10" as NSString],
         remote: ["candidateType": "host" as NSString, "address": "2001:db8:1:3::20" as NSString],
         roundTripTimeSeconds: 0.07, availableOutgoingBitrate: 12_000_000,
-        id: "direct", selectionChangeCount: 1, localSubnets: { [ipv6] }
+        id: "direct", selectionChangeCount: 1
     )
     video.update(pair: recovered, now: start + .seconds(2))
     video.update(pair: restricted, now: start + .seconds(3))
