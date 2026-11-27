@@ -1,50 +1,55 @@
-import ApplicationServices
+import AppKit
 import Foundation
-import UniformTypeIdentifiers
 
 @MainActor public final class SystemClipboard: Clipboard {
     package enum WriteSource: Sendable { case local, remote }
+    package typealias PreparedWrite = (WriteSource) -> ClipboardWriteResult
 
     public static let general = SystemClipboard()
 
     private let queue: DispatchQueue
     private let readChange: @Sendable () -> ClipboardChange?
-    private let replaceContents: @Sendable (ClipboardContents, WriteSource) -> ClipboardWriteResult
+    private let prepareContents: @Sendable (ClipboardContents) -> PreparedWrite?
     private let reader: ClipboardReader
     private let writer: ClipboardWriter
 
-    private convenience init() {
+    package convenience init(
+        makePasteboard: @escaping @Sendable () -> any SystemPasteboardAccess = { NSPasteboard.general },
+        setData: @escaping @Sendable (NSPasteboardItem, Data, NSPasteboard.PasteboardType) -> Bool = {
+            $0.setData($1, forType: $2)
+        }
+    ) {
         let queue = DispatchQueue(label: "mac-desktop.clipboard", qos: .utility)
-        let pasteboard = NativePasteboard(queue: queue)
+        let pasteboard = NativePasteboard(queue: queue, makePasteboard: makePasteboard, setData: setData)
         self.init(queue: queue, observeChange: pasteboard.observeChange, loadItems: pasteboard.loadItems,
-                  replaceContents: pasteboard.replaceContents)
+                  prepareContents: pasteboard.prepareContents)
     }
 
     package init(
         queue: DispatchQueue = DispatchQueue(label: "mac-desktop.clipboard", qos: .utility),
         observeChange: @escaping @Sendable () -> ClipboardChange?,
         loadItems: @escaping @Sendable () -> ClipboardReader.LoadedItems,
-        replaceContents: @escaping @Sendable (ClipboardContents, WriteSource) -> ClipboardWriteResult
+        prepareContents: @escaping @Sendable (ClipboardContents) -> PreparedWrite?
     ) {
         self.queue = queue
         readChange = observeChange
-        self.replaceContents = replaceContents
+        self.prepareContents = prepareContents
         reader = ClipboardReader(queue: queue, matchesChangeCount: { expected in
             guard let observed = observeChange() else { return false }
             return observed.count == expected && !observed.isRemoteWrite
         }, loadItems: loadItems)
         writer = ClipboardWriter(queue: queue) { contents, expected, operation in
-            guard let observed = observeChange() else { return .failed }
+            guard let publish = prepareContents(contents), let observed = observeChange() else { return .failed }
             guard observed.count == expected, operation.beginWrite() else { return .changed }
-            return replaceContents(contents, .remote)
+            return publish(.remote)
         }
     }
 
     public func copyText(_ text: String) async -> Bool {
         let contents = [[ClipboardRepresentation(.plainText, Data(text.utf8))]]
         return await withCheckedContinuation { completion in
-            queue.async { [replaceContents] in
-                let result = autoreleasepool { replaceContents(contents, .local) }
+            queue.async { [prepareContents] in
+                let result = autoreleasepool { prepareContents(contents)?(.local) }
                 if case .written = result {
                     completion.resume(returning: true)
                 } else {
@@ -79,92 +84,80 @@ import UniformTypeIdentifiers
     }
 }
 
-// The private Pasteboard Manager connection and generation are confined to the serial queue.
+package protocol SystemPasteboardAccess: AnyObject {
+    var changeCount: Int { get }
+    var pasteboardItems: [NSPasteboardItem]? { get }
+    func clearContents() -> Int
+    func writeObjects(_ objects: [any NSPasteboardWriting]) -> Bool
+}
+
+extension NSPasteboard: SystemPasteboardAccess {}
+
+// The pasteboard connection and its remote-write marker are confined to the serial queue.
 private final class NativePasteboard: @unchecked Sendable {
     private let queue: DispatchQueue
-    private var reference: Pasteboard?
-    private var generation = 0
-    private var isRemoteWrite = false
+    private let makePasteboard: @Sendable () -> any SystemPasteboardAccess
+    private let setData: @Sendable (NSPasteboardItem, Data, NSPasteboard.PasteboardType) -> Bool
+    private lazy var pasteboard = makePasteboard()
+    private var remoteChangeCount: Int?
 
-    init(queue: DispatchQueue) {
+    init(
+        queue: DispatchQueue, makePasteboard: @escaping @Sendable () -> any SystemPasteboardAccess,
+        setData: @escaping @Sendable (NSPasteboardItem, Data, NSPasteboard.PasteboardType) -> Bool
+    ) {
         self.queue = queue
+        self.makePasteboard = makePasteboard
+        self.setData = setData
     }
 
     func observeChange() -> ClipboardChange? {
-        guard let pasteboard = connect() else { return nil }
-        if PasteboardSynchronize(pasteboard).contains(.modified) {
-            generation += 1
-            isRemoteWrite = false
-        }
-        return ClipboardChange(count: generation, isRemoteWrite: isRemoteWrite)
+        dispatchPrecondition(condition: .onQueue(queue))
+        let count = pasteboard.changeCount
+        return ClipboardChange(count: count, isRemoteWrite: remoteChangeCount == count)
     }
 
     func loadItems() -> ClipboardReader.LoadedItems {
-        guard let pasteboard = connect() else { return .unavailable }
-        var count = 0
-        guard PasteboardGetItemCount(pasteboard, &count) == noErr else { return .unavailable }
-        guard count <= ClipboardPayload.maximumItems else { return .tooManyItems }
+        dispatchPrecondition(condition: .onQueue(queue))
+        guard let items = pasteboard.pasteboardItems else { return .unavailable }
+        guard items.count <= ClipboardPayload.maximumItems else { return .tooManyItems }
 
-        var declarations: [(item: PasteboardItemID, types: [String])] = []
-        for index in 0..<count {
-            var itemID: PasteboardItemID?
-            var flavors: CFArray?
-            guard PasteboardGetItemIdentifier(pasteboard, index + 1, &itemID) == noErr, let itemID,
-                  PasteboardCopyItemFlavors(pasteboard, itemID, &flavors) == noErr,
-                  let types = flavors as? [String] else { return .unavailable }
+        var declarations: [(item: NSPasteboardItem, types: [NSPasteboard.PasteboardType])] = []
+        for item in items {
+            let types = item.types
             guard types.count <= ClipboardPayload.maximumFormatsPerItem else { return .tooManyItems }
-            declarations.append((itemID, types))
+            declarations.append((item, types))
         }
-        guard !declarations.contains(where: { $0.types.contains(UTType.fileURL.identifier) }) else { return .items([]) }
+        guard !declarations.contains(where: { $0.types.contains(.fileURL) }) else { return .items([]) }
         return .items(declarations.map { item, types in
             types.compactMap { type in
-                guard let format = ClipboardFormat.allCases.first(where: { $0.pasteboardType.identifier == type }) else {
+                guard let format = ClipboardFormat.allCases.first(where: { $0.pasteboardType == type }) else {
                     return nil
                 }
-                return (format, {
-                    var data: CFData?
-                    guard PasteboardCopyItemFlavorData(pasteboard, item, type as CFString, &data) == noErr else {
-                        return nil
-                    }
-                    return data as Data?
-                })
+                return (format, { item.data(forType: type) })
             }
         })
     }
 
-    func replaceContents(_ contents: ClipboardContents, source: SystemClipboard.WriteSource) -> ClipboardWriteResult {
-        guard !contents.isEmpty, let pasteboard = connect(), PasteboardClear(pasteboard) == noErr else { return .failed }
-        let written = putItems(contents, into: pasteboard)
-        let flags = PasteboardSynchronize(pasteboard)
-        // Another local reference can still belong to this app after replacing our write.
-        let ownsWrite = flags.contains(.clientIsOwner) && !flags.contains(.modified)
-        isRemoteWrite = ownsWrite && source == .remote
-        generation += 1
-        guard ownsWrite else { return .changed }
-        return written ? .written(changeCount: generation) : .failed
-    }
-
-    private func putItems(_ contents: ClipboardContents, into pasteboard: Pasteboard) -> Bool {
-        for (index, representations) in contents.enumerated() {
-            guard let item = PasteboardItemID(bitPattern: index + 1) else { return false }
-            for representation in representations {
-                let type = representation.format.pasteboardType.identifier as CFString
-                guard PasteboardPutItemFlavor(pasteboard, item, type, representation.data as CFData, []) == noErr else {
-                    return false
-                }
-            }
-        }
-        return true
-    }
-
-    private func connect() -> Pasteboard? {
+    func prepareContents(_ contents: ClipboardContents) -> SystemClipboard.PreparedWrite? {
         dispatchPrecondition(condition: .onQueue(queue))
-        if reference == nil {
-            var connection: Pasteboard?
-            guard PasteboardCreate("com.apple.pasteboard.clipboard" as CFString, &connection) == noErr else { return nil }
-            reference = connection
+        guard !contents.isEmpty else { return nil }
+        var items: [NSPasteboardItem] = []
+        for representations in contents {
+            let item = NSPasteboardItem()
+            for representation in representations {
+                guard setData(item, representation.data, representation.format.pasteboardType) else { return nil }
+            }
+            items.append(item)
         }
-        return reference
+        return { [self] source in
+            // writeObjects appends, so take ownership before publishing the complete batch.
+            let count = pasteboard.clearContents()
+            let written = pasteboard.writeObjects(items)
+            guard pasteboard.changeCount == count else { return .changed }
+            guard written else { return .failed }
+            remoteChangeCount = source == .remote ? count : nil
+            return .written(changeCount: count)
+        }
     }
 }
 
@@ -254,9 +247,9 @@ package struct ClipboardReader: Sendable {
 }
 
 private extension ClipboardFormat {
-    var pasteboardType: UTType {
+    var pasteboardType: NSPasteboard.PasteboardType {
         switch self {
-        case .plainText: .utf8PlainText
+        case .plainText: .string
         case .rtf: .rtf
         case .html: .html
         case .png: .png

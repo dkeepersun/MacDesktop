@@ -372,7 +372,7 @@ private enum SystemClipboardInterleaving: CaseIterable, Sendable {
     let system = TestSystemPasteboard()
     defer { system.releaseRead.signal() }
     let clipboard = SystemClipboard(observeChange: system.observeChange, loadItems: system.loadItems,
-                                    replaceContents: system.replaceContents)
+                                    prepareContents: system.prepareContents)
     let pair = ClipboardPair(controllerAdapter: clipboard)
     defer { pair.close() }
     try #require(await pair.waitFor(.seconds(2)) {
@@ -443,7 +443,7 @@ private enum SystemClipboardInterleaving: CaseIterable, Sendable {
     let system = TestSystemPasteboard()
     defer { system.releaseRead.signal() }
     let clipboard = SystemClipboard(observeChange: system.observeChange, loadItems: system.loadItems,
-                                    replaceContents: system.replaceContents)
+                                    prepareContents: system.prepareContents)
     let pair = ClipboardPair(controllerAdapter: clipboard)
     defer { pair.close() }
     try #require(await pair.waitFor(.seconds(2)) {
@@ -1005,14 +1005,16 @@ private final class TestSystemPasteboard: Sendable {
         })
     }
 
-    func replaceContents(_ contents: ClipboardContents, source: SystemClipboard.WriteSource) -> ClipboardWriteResult {
-        duringAccess {
-            state.withLock {
-                $0.count += 1
-                $0.remoteWriteCount = source == .remote ? $0.count : nil
-                $0.contents = contents
-                $0.writtenFormats = Dictionary(uniqueKeysWithValues: (contents.first ?? []).map { ($0.format, $0.data) })
-                return .written(changeCount: $0.count)
+    func prepareContents(_ contents: ClipboardContents) -> SystemClipboard.PreparedWrite? {
+        { [self] source in
+            duringAccess {
+                state.withLock {
+                    $0.count += 1
+                    $0.remoteWriteCount = source == .remote ? $0.count : nil
+                    $0.contents = contents
+                    $0.writtenFormats = Dictionary(uniqueKeysWithValues: (contents.first ?? []).map { ($0.format, $0.data) })
+                    return .written(changeCount: $0.count)
+                }
             }
         }
     }
