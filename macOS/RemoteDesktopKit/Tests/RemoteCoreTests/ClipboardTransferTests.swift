@@ -2,20 +2,18 @@ import Foundation
 import RemoteCore
 import Testing
 
-@Test @MainActor func clipboardTransferCopiesInBothDirectionsWithoutEchoingRemoteWrites() {
+@Test @MainActor func clipboardTransferCopiesInBothDirectionsWithoutEchoingRemoteWrites() throws {
     let pair = ClipboardPair()
     defer { pair.close() }
 
-    pair.hostClipboard.copy("来自主机 🖥")
-    pair.host.checkClipboard()
+    pair.controllerChannel.receive(try pair.collectCopy("来自主机 🖥", from: .host))
     pair.deliver()
     #expect(pair.controllerClipboard.text == "来自主机 🖥")
 
     pair.controller.checkClipboard()
     #expect(pair.controllerChannel.sent.isEmpty)
 
-    pair.controllerClipboard.copy("来自控制端 ⌘")
-    pair.controller.checkClipboard()
+    pair.hostChannel.receive(try pair.collectCopy("来自控制端 ⌘", from: .controller))
     pair.deliver()
     #expect(pair.hostClipboard.text == "来自控制端 ⌘")
 
@@ -49,49 +47,63 @@ import Testing
     #expect(pair.controllerClipboard.text == text)
 }
 
-@Test(arguments: [true, false]) @MainActor func clipboardTransferConvergesWhenBothSidesCopy(
-    hostDeliversFirst: Bool
-) {
+@Test @MainActor func clipboardTransferAccepts20MiBButNotOneByteMore() throws {
     let pair = ClipboardPair()
     defer { pair.close() }
-    pair.hostClipboard.copy("主机同时复制")
-    pair.controllerClipboard.copy("控制端同时复制")
-    pair.host.checkClipboard()
-    pair.controller.checkClipboard()
+    let text = String(repeating: "é", count: 10 * 1024 * 1024)
 
-    if !hostDeliversFirst { pair.controllerChannel.drain(to: pair.hostChannel) }
+    pair.hostClipboard.copy(text + "A")
+    pair.host.checkClipboard()
+    #expect(pair.hostChannel.sent.isEmpty)
+
+    pair.controllerChannel.receive(try pair.collectCopy(text, from: .host))
+    let matches = pair.controllerClipboard.text == text
+    #expect(matches)
+}
+
+@Test(arguments: [true, false]) @MainActor func clipboardTransferConvergesWhenBothSidesCopy(
+    hostDeliversFirst: Bool
+) throws {
+    let pair = ClipboardPair()
+    defer { pair.close() }
+    let hostPackets = try pair.collectCopy("主机同时复制", from: .host)
+    let controllerPackets = try pair.collectCopy("控制端同时复制", from: .controller)
+    if hostDeliversFirst {
+        pair.controllerChannel.receive(hostPackets)
+        pair.hostChannel.receive(controllerPackets)
+    } else {
+        pair.hostChannel.receive(controllerPackets)
+        pair.controllerChannel.receive(hostPackets)
+    }
     pair.deliver()
     #expect(pair.hostClipboard.text == "控制端同时复制")
     #expect(pair.controllerClipboard.text == "控制端同时复制")
 
-    pair.hostClipboard.copy("主机稍后复制")
-    pair.host.checkClipboard()
-    pair.deliver()
+    pair.controllerChannel.receive(try pair.collectCopy("主机稍后复制", from: .host))
     #expect(pair.controllerClipboard.text == "主机稍后复制")
 }
 
 @Test @MainActor func clipboardTransferKeepsLocalCopyMadeBeforeAnOlderTransferFinishes() throws {
     let pair = ClipboardPair()
     defer { pair.close() }
-    pair.controllerClipboard.copy("控制端先复制")
-    pair.controller.checkClipboard()
-    let lastPacket = pair.controllerChannel.sent.popLast()
-    let end = try #require(lastPacket)
-    pair.deliver()
+    var packets = try pair.collectCopy("控制端先复制", from: .controller)
+    let end = packets.removeLast()
+    pair.hostChannel.receive(packets)
 
-    pair.hostClipboard.copy("主机后复制，尚未轮询")
-    pair.hostChannel.onTransfer?(.message(end.data, isBinary: end.isBinary))
-    pair.host.checkClipboard()
-    pair.deliver()
-    #expect(pair.hostClipboard.text == "主机后复制，尚未轮询")
-    #expect(pair.controllerClipboard.text == "主机后复制，尚未轮询")
+    let hostText = "主机后复制，尚未轮询"
+    pair.hostClipboard.copy(hostText)
+    pair.hostChannel.receive([end])
+    let hostPackets = try pair.hostChannel.collectTransfer(from: pair.host, maximumChecks: hostText.utf8.count + 2)
+    pair.controllerChannel.receive(hostPackets)
+    #expect(pair.hostClipboard.text == hostText)
+    #expect(pair.controllerClipboard.text == hostText)
 }
 
 @Test(arguments: [true, false]) @MainActor func clipboardTransferRejectsDuplicateOrOutOfOrderChunks(duplicate: Bool) throws {
     let pair = ClipboardPair()
     defer { pair.close() }
     let text = String(repeating: "abc", count: 30_000)
-    var packets = try pair.collectHostCopy(text)
+    var packets = try pair.collectCopy(text, from: .host)
     let chunkIndices = packets.indices.filter { packets[$0].isBinary }
     let first = try #require(chunkIndices.first)
     if duplicate {
@@ -107,22 +119,20 @@ import Testing
     #expect(control.type == .error)
 
     pair.deliver()
-    pair.controllerChannel.receive(try pair.collectHostCopy("下一次正常传输"))
+    pair.controllerChannel.receive(try pair.collectCopy("下一次正常传输", from: .host))
     #expect(pair.controllerClipboard.text == "下一次正常传输")
 }
 
 @Test @MainActor func clipboardTransferDoesNotResumePartialReceivesAfterChannelClose() throws {
     let pair = ClipboardPair()
     defer { pair.close() }
-    pair.hostClipboard.copy("正在传输的内容")
-    pair.host.checkClipboard()
-    let lastPacket = pair.hostChannel.sent.popLast()
-    let end = try #require(lastPacket)
-    pair.deliver()
+    var packets = try pair.collectCopy("正在传输的内容", from: .host)
+    let end = packets.removeLast()
+    pair.controllerChannel.receive(packets)
     #expect(pair.controllerClipboard.text == nil)
 
     pair.close()
-    pair.controllerChannel.onTransfer?(.message(end.data, isBinary: end.isBinary))
+    pair.controllerChannel.receive([end])
     pair.controllerClipboard.copy("关闭之后")
     pair.controller.checkClipboard()
     #expect(pair.controllerChannel.sent.isEmpty)
@@ -130,63 +140,62 @@ import Testing
     pair.hostChannel.open()
     pair.controllerChannel.open()
     pair.deliver()
-    pair.controllerChannel.onTransfer?(.message(end.data, isBinary: end.isBinary))
+    pair.controllerChannel.receive([end])
     #expect(pair.controllerClipboard.text == "关闭之后")
 }
 
 @Test(arguments: [true, false]) @MainActor func clipboardTransferRejectsMalformedPayload(oversized: Bool) throws {
     let pair = ClipboardPair()
     defer { pair.close() }
-    pair.hostClipboard.copy("A")
-    pair.host.checkClipboard()
-    let index = try #require(pair.hostChannel.sent.firstIndex { $0.isBinary })
+    var packets = try pair.collectCopy("A", from: .host)
+    let index = try #require(packets.firstIndex { $0.isBinary })
     if oversized {
-        pair.hostChannel.sent[index].data.append(Data(repeating: 0, count: 65_536))
+        packets[index].data.append(Data(repeating: 0, count: 65_536))
     } else {
-        let packet = pair.hostChannel.sent[index].data
+        let packet = packets[index].data
         let bytes = packet.dropLast() + Data([0xFF])
-        pair.hostChannel.sent[index].data = bytes
+        packets[index].data = bytes
     }
-    pair.hostChannel.drain(to: pair.controllerChannel)
+    pair.controllerChannel.receive(packets)
     #expect(pair.controllerClipboard.text == nil)
     let response = try #require(pair.controllerChannel.sent.first)
     #expect(try JSONDecoder().decode(TransferControl.self, from: response.data).reason == .invalidContent)
 }
 
-@Test @MainActor func clipboardTransferRetriesARejectedBinarySendInOrder() {
+@Test @MainActor func clipboardTransferRetriesARejectedBinarySendInOrder() throws {
     let pair = ClipboardPair()
     defer { pair.close() }
     pair.hostChannel.rejectNextBinarySend = true
-    pair.hostClipboard.copy("发送重试")
-    pair.host.checkClipboard()
+    let text = "发送重试"
+    pair.hostClipboard.copy(text)
+    for _ in 0..<(text.utf8.count + 2) where pair.hostChannel.rejectNextBinarySend {
+        pair.host.checkClipboard()
+    }
+    try #require(!pair.hostChannel.rejectNextBinarySend)
     pair.deliver()
     #expect(pair.controllerClipboard.text == nil)
 
-    pair.host.checkClipboard()
-    pair.deliver()
-    #expect(pair.controllerClipboard.text == "发送重试")
+    let packets = try pair.hostChannel.collectTransfer(from: pair.host, maximumChecks: text.utf8.count + 2)
+    pair.controllerChannel.receive(packets)
+    #expect(pair.controllerClipboard.text == text)
 }
 
 @Test @MainActor func clipboardTransferRecoversAfterADamagedStart() throws {
     let pair = ClipboardPair()
     defer { pair.close() }
-    pair.hostClipboard.copy("首个报文损坏")
-    pair.host.checkClipboard()
-    try #require(!pair.hostChannel.sent.isEmpty)
-    pair.hostChannel.sent[0] = (Data("{".utf8), isBinary: false)
-    pair.deliver()
+    var packets = try pair.collectCopy("首个报文损坏", from: .host)
+    packets[0] = (Data("{".utf8), isBinary: false)
+    pair.controllerChannel.receive(packets)
     #expect(pair.controllerClipboard.text == nil)
 
-    pair.hostClipboard.copy("下一次复制")
-    pair.host.checkClipboard()
-    pair.deliver()
+    pair.controllerChannel.receive(try pair.collectCopy("下一次复制", from: .host))
     #expect(pair.controllerClipboard.text == "下一次复制")
 }
 
 @Test(arguments: [true, false]) @MainActor func clipboardTransferRecoversAfterAnInvalidEnd(malformedJSON: Bool) throws {
     let pair = ClipboardPair()
     defer { pair.close() }
-    var packets = try pair.collectHostCopy("未收到有效结束报文")
+    var packets = try pair.collectCopy("未收到有效结束报文", from: .host)
     packets.removeLast()
     let invalidEnd = malformedJSON ? Data("{".utf8) :
         try JSONEncoder().encode(TransferControl(.end, id: UUID()))
@@ -194,26 +203,24 @@ import Testing
     pair.controllerChannel.receive(packets)
     #expect(pair.controllerClipboard.text == nil)
 
-    pair.controllerChannel.receive(try pair.collectHostCopy("下一次正常传输"))
+    pair.controllerChannel.receive(try pair.collectCopy("下一次正常传输", from: .host))
     #expect(pair.controllerClipboard.text == "下一次正常传输")
 }
 
-@Test @MainActor func clipboardTransferIgnoresQueuedContentAcrossDisableAndReenable() {
+@Test @MainActor func clipboardTransferIgnoresQueuedContentAcrossDisableAndReenable() throws {
     let pair = ClipboardPair()
     defer { pair.close() }
-    pair.hostClipboard.copy("旧开关下排队的内容")
-    pair.host.checkClipboard()
+    let queued = try pair.collectCopy("旧开关下排队的内容", from: .host)
 
     pair.controller.setEnabled(false)
     pair.controllerClipboard.copy("关闭期间复制的内容")
     pair.controller.setEnabled(true)
+    pair.controllerChannel.receive(queued)
     pair.deliver()
     #expect(pair.controllerClipboard.text == "关闭期间复制的内容")
     #expect(pair.hostClipboard.text == "旧开关下排队的内容")
 
-    pair.hostClipboard.copy("重新开启后的内容")
-    pair.host.checkClipboard()
-    pair.deliver()
+    pair.controllerChannel.receive(try pair.collectCopy("重新开启后的内容", from: .host))
     #expect(pair.controllerClipboard.text == "重新开启后的内容")
 }
 
@@ -271,10 +278,14 @@ func clipboardTransferControlFixtureRoundTrip(_ kind: String) throws {
         }
     }
 
-    func collectHostCopy(_ text: String) throws -> [TransferTestChannel.Packet] {
-        hostClipboard.copy(text)
+    func collectCopy(_ text: String, from role: ClipboardTransfer.Role) throws -> [TransferTestChannel.Packet] {
+        let (clipboard, sender, channel) = switch role {
+        case .host: (hostClipboard, host, hostChannel)
+        case .controller: (controllerClipboard, controller, controllerChannel)
+        }
+        clipboard.copy(text)
         // Even one payload byte per check needs at most this many checks, including start and end.
-        return try hostChannel.collectTransfer(from: host, maximumChecks: text.utf8.count + 2)
+        return try channel.collectTransfer(from: sender, maximumChecks: text.utf8.count + 2)
     }
 
     func close() {
@@ -305,7 +316,7 @@ func clipboardTransferControlFixtureRoundTrip(_ kind: String) throws {
 
     var onTransfer: ((TransferChannelEvent) -> Void)?
     var bufferedAmount: UInt64?
-    var sent: [Packet] = []
+    private(set) var sent: [Packet] = []
     var rejectNextBinarySend = false
 
     func open() {
@@ -330,7 +341,9 @@ func clipboardTransferControlFixtureRoundTrip(_ kind: String) throws {
 
     func collectTransfer(from sender: ClipboardTransfer, maximumChecks: Int) throws -> [Packet] {
         for _ in 0..<maximumChecks {
+            let previousCount = sent.count
             sender.checkClipboard()
+            if sent.count == previousCount { break }
             if let last = sent.last, !last.isBinary,
                let control = try? JSONDecoder().decode(TransferControl.self, from: last.data),
                control.type == .end {

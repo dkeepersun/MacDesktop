@@ -31,7 +31,7 @@ import Testing
     #expect(configuredServers == servers)
     #expect(configuredCodec == .h264)
     #expect(capture.sink === peer.video)
-    #expect(peer.channelLabels == ["input", "transfer"])
+    #expect(peer.channelLabels.sorted() == ["input", "transfer"])
 }
 
 @Test(arguments: [

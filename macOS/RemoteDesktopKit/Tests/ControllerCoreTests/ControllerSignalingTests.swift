@@ -2229,20 +2229,20 @@ private func largeCursorImage() throws -> Data {
     controller.setSessionWindowFocused(false)
     controllerClipboard.copy("切回窗口")
     controller.setSessionWindowFocused(true)
+    #expect(controllerChannel.controls().contains { $0.type == .start })
+    try await controllerChannel.waitForTransferEnd(ticking: controllerClock)
     controllerChannel.deliver(to: hostChannel)
     #expect(hostClipboard.text == "切回窗口")
     hostChannel.deliver(to: controllerChannel)
 
     controllerClipboard.copy("会话期间的本机变化")
-    controllerClock.tick()
-    try #require(await waitFor(.seconds(2)) { !controllerChannel.sent.isEmpty })
+    try await controllerChannel.waitForTransferEnd(ticking: controllerClock)
     controllerChannel.deliver(to: hostChannel)
     #expect(hostClipboard.text == "会话期间的本机变化")
     hostChannel.deliver(to: controllerChannel)
 
     hostClipboard.copy("主机轮询")
-    hostClock.tick()
-    try #require(await waitFor(.seconds(2)) { !hostChannel.sent.isEmpty })
+    try await hostChannel.waitForTransferEnd(ticking: hostClock)
     hostChannel.deliver(to: controllerChannel)
     #expect(controllerClipboard.text == "主机轮询")
     controllerChannel.deliver(to: hostChannel)
@@ -2270,8 +2270,7 @@ private func largeCursorImage() throws -> Data {
     try #require(controllerChannel.controls().contains { $0.type == .clipboardSync && $0.enabled == false })
     // The ordered channel has queued the policy change but has not delivered it to the host.
     hostClipboard.copy("主机尚未收到关闭命令")
-    hostClock.tick()
-    try #require(await waitFor(.seconds(2)) { hostChannel.controls().contains { $0.type == .end } })
+    try await hostChannel.waitForTransferEnd(ticking: hostClock)
     hostChannel.deliver(to: controllerChannel)
     #expect(controllerClipboard.text == "等待缓冲回落")
     let staleAck = try JSONEncoder().encode(initialAck)
@@ -2322,14 +2321,28 @@ private func largeCursorImage() throws -> Data {
     controllerChannel.open()
     controllerChannel.deliver(to: hostChannel)
     hostChannel.deliver(to: controllerChannel)
+    let receiveOnController = try #require(controllerChannel.onTransfer)
+    let receiveOnHost = try #require(hostChannel.onTransfer)
+    hostClipboard.copy("会话结束前排队的主机内容")
+    controllerClipboard.copy("会话结束前排队的控制端内容")
+    try await hostChannel.waitForTransferEnd(ticking: hostClock)
+    try await controllerChannel.waitForTransferEnd(ticking: controllerClock)
+    let queuedByHost = hostChannel.takeMessages()
+    let queuedByController = controllerChannel.takeMessages()
+
     let ended = SignalingMessage(.sessionEnded(sessionID: "session-1", reason: .peerEnded))
     try await fixture.connection.deliver(ended)
     #expect(controller.clipboardSyncStatus == .unavailable)
-    #expect(controllerChannel.onTransfer == nil)
-    #expect(controllerChannel.bufferedAmount != nil)
     await host.close()
-    #expect(hostChannel.onTransfer == nil)
-    #expect(hostChannel.bufferedAmount != nil)
+    queuedByHost.forEach(receiveOnController)
+    queuedByController.forEach(receiveOnHost)
+    controllerClock.tick()
+    hostClock.tick()
+    await Task.yield()
+    #expect(controllerClipboard.text == "会话结束前排队的控制端内容")
+    #expect(hostClipboard.text == "会话结束前排队的主机内容")
+    #expect(controllerChannel.sent.isEmpty)
+    #expect(hostChannel.sent.isEmpty)
 }
 
 @Test(.timeLimit(.minutes(1))) @MainActor func sessionClipboardPreferenceSurvivesControllerRestart() async throws {
@@ -2366,17 +2379,29 @@ private func largeCursorImage() throws -> Data {
 }
 
 @MainActor private final class SessionTransferClock {
-    private let ticks = AsyncStream<Void>.makeStream()
+    private var waiting: AsyncStream<Void>.Continuation?
+    private var tickPending = false
     private(set) var sleeps = 0
 
     func sleep(_: Duration) async throws {
+        try Task.checkCancellation()
         sleeps += 1
-        var iterator = ticks.stream.makeAsyncIterator()
+        if tickPending {
+            tickPending = false
+            return
+        }
+        // Cancelling one poll must not terminate the clock for a later channel.
+        let (stream, continuation) = AsyncStream<Void>.makeStream()
+        waiting = continuation
+        var iterator = stream.makeAsyncIterator()
         guard await iterator.next() != nil else { throw CancellationError() }
     }
 
     func tick() {
-        ticks.continuation.yield()
+        let continuation = waiting
+        waiting = nil
+        if let continuation, case .enqueued = continuation.yield() { return }
+        tickPending = true
     }
 }
 
@@ -2407,11 +2432,23 @@ private func largeCursorImage() throws -> Data {
         }
     }
 
-    func deliver(to other: SessionTransferChannel) {
-        let packets = sent
+    func waitForTransferEnd(ticking clock: SessionTransferClock) async throws {
+        try #require(await waitFor(.seconds(2)) {
+            if controls().contains(where: { $0.type == .end }) { return true }
+            clock.tick()
+            return false
+        })
+    }
+
+    func takeMessages() -> [TransferChannelEvent] {
+        let messages = sent.map { TransferChannelEvent.message($0.0, isBinary: $0.isBinary) }
         sent.removeAll()
-        for (packet, isBinary) in packets {
-            other.onTransfer?(.message(packet, isBinary: isBinary))
+        return messages
+    }
+
+    func deliver(to other: SessionTransferChannel) {
+        for message in takeMessages() {
+            other.onTransfer?(message)
         }
     }
 }
