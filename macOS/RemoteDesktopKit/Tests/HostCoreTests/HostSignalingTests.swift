@@ -87,6 +87,44 @@ import Testing
     #expect(notifications.bodies.isEmpty)
 }
 
+@Test(arguments: [false, true])
+@MainActor func hostShowsAnInputChannelErrorWhileVideoIsStillShared(controlBegan: Bool) async throws {
+    let notifications = RecordingHostNotifications()
+    let capture = Capture()
+    let peer = OfferPeer()
+    let nextPeer = OfferPeer()
+    var peers = [peer, nextPeer]
+    let host = HostSessionEngine(
+        capture: capture, notifications: notifications, access: grantedHostPermissions(),
+        makePeer: { _, _ in peers.removeFirst() }, send: { _ in }
+    )
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "s", iceServers: [], controllerName: "工作电脑")))
+    await peer.onPathChange?(.direct)
+    let input = try #require(peer.onInput)
+    if controlBegan { input(.opened) }
+    input(.closed)
+    input(.opened)
+    await peer.onPathChange?(.relay)
+
+    #expect(host.menuIcon == .error)
+    let row = host.menuStatus(goService: .connected).session
+    #expect(row.detail == "工作电脑 · 输入通道已关闭")
+    #expect(row.action == .showSessionRecovery("画面仍可能在共享。断开会话后，从控制端重新连接。"))
+    try capture.expectFrameDelivered(to: peer.video)
+
+    try await host.receive(SignalingMessage(.sessionEnded(sessionID: "s", reason: .peerEnded)))
+    #expect(host.menuIcon == .idle)
+    #expect(host.menuStatus(goService: .connected).session.detail == "空闲 · 已断开（会话已结束）")
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "next", iceServers: [])))
+    input(.closed)
+    #expect(host.menuIcon == .connecting)
+
+    let signaling = HostSignaling(loadAccessKey: { "" }, persistAccessKey: { _ in false })
+    await signaling.shutdown(engine: host)
+    #expect(notifications.bodies == (controlBegan
+            ? ["控制端 工作电脑 正在查看并控制这台 Mac", "工作电脑 已断开"] : []))
+}
+
 @Test(.timeLimit(.minutes(1)), arguments: [true, false])
 @MainActor func hostSkipsNotificationsUnlessAuthorizedAtEventAndDelivery(authorizedAtDelivery: Bool) async throws {
     let notifications = RecordingHostNotifications()
@@ -137,12 +175,13 @@ import Testing
     #expect(notifications.bodies == expected)
 }
 
-@Test @MainActor func hostCanBeControlledWithoutNotificationPermission() async throws {
+@Test(.timeLimit(.minutes(1))) @MainActor func hostCanBeControlledWithoutNotificationPermission() async throws {
     let notifications = RecordingHostNotifications()
     notifications.authorization = .notDetermined
     let peer = OfferPeer()
+    let keyboard = RecordingKeyboardInjector()
     let host = HostSessionEngine(
-        capture: Capture(), notifications: notifications, access: grantedHostPermissions(),
+        capture: Capture(), notifications: notifications, access: grantedHostPermissions(), injectKey: keyboard.post,
         makePeer: { _, _ in peer }, send: { _ in }
     )
 
@@ -161,6 +200,9 @@ import Testing
     let input = try #require(peer.onInput)
     input(.opened)
     #expect(host.menuIcon == .active)
+    input(.message(InputMessage(1, .keyDown("KeyA"))))
+    #expect(await echoIDs(through: 1, from: peer.echoes.stream) == [1])
+    #expect(keyboard.posted.map(\.code) == ["KeyA"])
     await host.disconnect()
     #expect(host.state == .disconnected(.peerEnded))
 

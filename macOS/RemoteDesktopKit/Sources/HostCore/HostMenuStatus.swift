@@ -79,6 +79,10 @@ extension HostMenuIcon {
             let time = elapsed.formatted(.time(pattern: .hourMinuteSecond).locale(Locale(identifier: "zh-Hans-CN")))
             return .init("\(controller) · \(path)已连接 \(time)")
         case .error:
+            if state.active {
+                return .init("\(controller) · 输入通道已关闭",
+                             action: .showSessionRecovery("画面仍可能在共享。断开会话后，从控制端重新连接。"))
+            }
             let action: HostMenuStatus.Action = switch state {
             case .disconnected(.hostPermissionsMissing), .disconnected(.hostAccessibilityMissing),
                  .disconnected(.hostScreenRecordingMissing): .openPermissions

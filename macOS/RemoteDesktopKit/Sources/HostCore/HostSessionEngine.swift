@@ -66,7 +66,11 @@ public enum DisplayCaptureError: Error {
     public private(set) var state = SessionState.idle
     public private(set) var controllerName: String?
     private var sessionConnectedAt: ContinuousClock.Instant?
-    public var menuIcon: HostMenuIcon { HostMenuIcon(state: state, controlBegan: sessionConnectedAt != nil) }
+    private var inputChannelClosed = false
+    public var menuIcon: HostMenuIcon {
+        if inputChannelClosed, state.active { return .error }
+        return HostMenuIcon(state: state, controlBegan: sessionConnectedAt != nil)
+    }
     public private(set) var permissions: HostPermissions
     private var notificationAuthorization: HostNotificationAuthorization?
     public var notificationPermissionAction: HostNotificationPermissionAction? { notificationAuthorization?.action }
@@ -274,6 +278,7 @@ public enum DisplayCaptureError: Error {
         guard !isShuttingDown else { return nil }
         switch message.payload {
         case let .sessionStarted(id, iceServers, name) where session == nil && admission == nil:
+            inputChannelClosed = false
             state = .connecting
             controllerName = name
             let task = Task {
@@ -698,6 +703,7 @@ public enum DisplayCaptureError: Error {
                 sessionConnected()
             case .closed:
                 logger.notice("WebRTC reported input channel closed")
+                inputChannelClosed = true
                 stopReceivingInput(on: session)
             case .message(let message):
                 logger.debug("Received type=\(message.typeName, privacy: .public) eventID=\(message.eventID, privacy: .public)")
