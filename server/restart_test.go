@@ -91,6 +91,27 @@ func startRegistryProcess(t *testing.T) (string, *bufio.Reader, func()) {
 	return strings.TrimSpace(address), logs, stop
 }
 
+// A directory at the snapshot path blocks the atomic replacement.
+func blockRegistryReplacement(t *testing.T, path string) func() {
+	t.Helper()
+	backup := path + ".bak"
+	if err := os.Rename(path, backup); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	return func() {
+		t.Helper()
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(backup, path); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func TestSignalingPreservesLastSeenOnNormalRestart(t *testing.T) {
 	dir := configureTestRegistry(t)
 	baseURL, _, stop := startRegistryProcess(t)
@@ -148,13 +169,8 @@ func TestSignalingRetriesFailedDisconnectSaveOnShutdown(t *testing.T) {
 	registerPeer(t, controller, typeRegisterController, "controller-1", "MacBook")
 	expectDeviceList(t, controller, device{Role: roleController, InstallationID: "controller-1", Name: "MacBook", Online: true})
 
-	path, backup := filepath.Join(dir, "devices.json"), filepath.Join(dir, "backup.json")
-	if err := os.Rename(path, backup); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Mkdir(path, 0700); err != nil {
-		t.Fatal(err)
-	}
+	path := filepath.Join(dir, "devices.json")
+	restore := blockRegistryReplacement(t, path)
 	beforeDisconnect := time.Now()
 	if err := controller.Close(websocket.StatusNormalClosure, ""); err != nil {
 		t.Fatal(err)
@@ -163,12 +179,7 @@ func TestSignalingRetriesFailedDisconnectSaveOnShutdown(t *testing.T) {
 	if err != nil || !strings.Contains(line, "save last seen time on disconnect") {
 		t.Fatalf("expected a disconnect save failure in the logs, got %q (%v)", line, err)
 	}
-	if err := os.Remove(path); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Rename(backup, path); err != nil {
-		t.Fatal(err)
-	}
+	restore()
 	beforeStop := time.Now()
 	stop()
 
@@ -273,6 +284,7 @@ func TestSignalingPreservesOfflineRetentionAcrossRestart(t *testing.T) {
 
 func TestSignalingRejectsCorruptRegistryAtStartup(t *testing.T) {
 	const valid = `{"role":"host","installationId":"host-1","name":"Mac mini","lastSeen":"2026-01-01T00:00:00Z"}`
+	const invalidTime = `{"role":"host","installationId":"host-2","name":"Another Mac","lastSeen":"2026-01-01T00:00:00+24:00"}`
 	binary := buildGoService(t)
 	for _, test := range []struct {
 		name string
@@ -281,7 +293,41 @@ func TestSignalingRejectsCorruptRegistryAtStartup(t *testing.T) {
 	}{
 		{name: "truncated JSON", data: "[" + valid, want: "decode device registry"},
 		{name: "null file", data: "null", want: "expected a device array"},
-		{name: "incomplete device", data: `[{"role":"host","installationId":"host-1"}]`, want: "invalid device at entry 1"},
+		{
+			name: "missing lastSeen",
+			data: `[{"role":"host","installationId":"host-1","name":"Mac mini"}]`,
+			want: `invalid device at entry 1: field "lastSeen": timestamp is required`,
+		},
+		{
+			name: "invalid role",
+			data: "[" + strings.Replace(valid, `"host"`, `"guest"`, 1) + "]",
+			want: `invalid device at entry 1: field "role": expected "host" or "controller"`,
+		},
+		{
+			name: "blank name",
+			data: "[" + strings.Replace(valid, "Mac mini", " ", 1) + "]",
+			want: `invalid device at entry 1: field "name": must not be blank`,
+		},
+		{
+			name: "blank installation ID",
+			data: "[" + strings.Replace(valid, "host-1", " ", 1) + "]",
+			want: `invalid device at entry 1: field "installationId": must not be blank`,
+		},
+		{
+			name: "out-of-range offset hour",
+			data: "[" + valid + "," + invalidTime + "]",
+			want: `invalid device at entry 2: field "lastSeen": expected an RFC 3339 timestamp`,
+		},
+		{
+			name: "out-of-range offset minute",
+			data: "[" + strings.Replace(valid, "00:00:00Z", "00:00:00+00:60", 1) + "]",
+			want: `invalid device at entry 1: field "lastSeen": expected an RFC 3339 timestamp`,
+		},
+		{
+			name: "invalid date",
+			data: "[" + strings.Replace(valid, "2026-01-01", "2026-02-30", 1) + "]",
+			want: `invalid device at entry 1: field "lastSeen": invalid RFC 3339 timestamp`,
+		},
 		{name: "duplicate device", data: "[" + valid + "," + valid + "]", want: "duplicate device at entry 2"},
 		{name: "invalid UTF-8", data: "[" + strings.Replace(valid, "Mac mini", "Mac \xff", 1) + "]", want: "invalid UTF-8"},
 		{name: "unpaired surrogate", data: "[" + strings.Replace(valid, "host-1", "host-\\uD800", 1) + "]", want: "unpaired UTF-16 surrogate"},
@@ -311,13 +357,41 @@ func TestSignalingRejectsCorruptRegistryAtStartup(t *testing.T) {
 	})
 }
 
-func TestSignalingRestoresDeviceNameWithUnicodeEscapes(t *testing.T) {
+func TestSignalingRestoresAndResavesDeviceWithUnicodeNameAndOffsetTimestamp(t *testing.T) {
 	path := filepath.Join(configureTestRegistry(t), "devices.json")
-	const data = `[{"role":"host","installationId":"host-1","name":"主机 \uD83D\uDE80 \uFFFD \\uD800","lastSeen":"2026-01-01T00:00:00Z"}]`
+	const data = `[{"role":"host","installationId":"host-1","name":"主机 \uD83D\uDE80 \uFFFD \\uD800","lastSeen":"2026-01-01T00:00:00.123456789+05:30"}]`
 	if err := os.WriteFile(path, []byte(data), 0600); err != nil {
 		t.Fatal(err)
 	}
-	expectAdminRow(t, readAdminPage(t, startRegistryTestServer(t)), "主机 🚀 � \\uD800", "主机", "离线")
+	server := startRegistryTestServer(t)
+	restoredHost := device{Role: roleHost, InstallationID: "host-1", Name: "主机 🚀 � \\uD800", Online: false}
+	expectAdminRow(t, readAdminPage(t, server), restoredHost.Name, "主机", "离线")
+	controller := dialPeer(t, server)
+	registerPeer(t, controller, typeRegisterController, "controller-1", "MacBook")
+	expectDeviceList(t, controller, device{Role: roleController, InstallationID: "controller-1", Name: "MacBook", Online: true}, restoredHost)
+
+	resaved, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var records []struct {
+		InstallationID string    `json:"installationId"`
+		Name           string    `json:"name"`
+		LastSeen       time.Time `json:"lastSeen"`
+	}
+	if err := json.Unmarshal(resaved, &records); err != nil {
+		t.Fatal(err)
+	}
+	wantLastSeen := time.Date(2025, time.December, 31, 18, 30, 0, 123456789, time.UTC)
+	for _, record := range records {
+		if record.InstallationID == restoredHost.InstallationID {
+			if record.Name != restoredHost.Name || !record.LastSeen.Equal(wantLastSeen) {
+				t.Fatalf("resaved host name = %q, last seen = %s; want %q at %s", record.Name, record.LastSeen, restoredHost.Name, wantLastSeen)
+			}
+			return
+		}
+	}
+	t.Fatalf("resaved registry is missing host %q", restoredHost.InstallationID)
 }
 
 func TestSignalingSaveFailureKeepsExistingRegistrationAndSession(t *testing.T) {
@@ -328,15 +402,7 @@ func TestSignalingSaveFailureKeepsExistingRegistrationAndSession(t *testing.T) {
 	controllerDevice := device{Role: roleController, InstallationID: "controller-1", Name: "MacBook", Online: true}
 	sessionID := startSession(t, host, controller)
 
-	// Obstruct the atomic rename after the snapshot has been written.
-	path := filepath.Join(dir, "devices.json")
-	backup := filepath.Join(dir, "backup.json")
-	if err := os.Rename(path, backup); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Mkdir(path, 0700); err != nil {
-		t.Fatal(err)
-	}
+	restore := blockRegistryReplacement(t, filepath.Join(dir, "devices.json"))
 	replacement := dialPeer(t, server)
 	registerPeer(t, replacement, typeRegisterHost, hostDevice.InstallationID, "Failed replacement")
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
@@ -349,12 +415,7 @@ func TestSignalingSaveFailureKeepsExistingRegistrationAndSession(t *testing.T) {
 	send(t, host, offer)
 	expect(t, controller, offer)
 
-	if err := os.Remove(path); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Rename(backup, path); err != nil {
-		t.Fatal(err)
-	}
+	restore()
 	replacement = dialPeer(t, server)
 	hostDevice.Name = "Successful replacement"
 	registerPeer(t, replacement, typeRegisterHost, hostDevice.InstallationID, hostDevice.Name)

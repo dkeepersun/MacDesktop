@@ -261,12 +261,18 @@ func (s *signaling) handle(p *peer, message any) error {
 	return nil
 }
 
-func validDeviceRegistrationFields(name, installationID string) bool {
-	return strings.TrimSpace(name) != "" && strings.TrimSpace(installationID) != ""
+func validateDeviceRegistrationFields(name, installationID string) error {
+	if strings.TrimSpace(name) == "" {
+		return errors.New(`field "name": must not be blank`)
+	}
+	if strings.TrimSpace(installationID) == "" {
+		return errors.New(`field "installationId": must not be blank`)
+	}
+	return nil
 }
 
 func (s *signaling) register(p *peer, message *registration) error {
-	if !validDeviceRegistrationFields(message.Name, message.InstallationID) {
+	if err := validateDeviceRegistrationFields(message.Name, message.InstallationID); err != nil {
 		return errInvalidSignalingMessage
 	}
 	role := roleHost

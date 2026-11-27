@@ -9,6 +9,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"time"
@@ -18,6 +19,9 @@ import (
 
 const deviceRegistryFilename = "devices.json"
 
+// time.Parse accepts some values outside RFC 3339, including out-of-range UTC offsets.
+var registryTimestampPattern = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$`)
+
 type savedDevice struct {
 	Role           deviceRole `json:"role"`
 	InstallationID string     `json:"installationId"`
@@ -26,6 +30,7 @@ type savedDevice struct {
 }
 
 func (d *savedDevice) decodeFields(fields map[string]json.RawMessage) error {
+	var lastSeen string
 	for key, value := range fields {
 		var destination any
 		switch key {
@@ -36,7 +41,7 @@ func (d *savedDevice) decodeFields(fields map[string]json.RawMessage) error {
 		case "name":
 			destination = &d.Name
 		case "lastSeen":
-			destination = &d.LastSeen
+			destination = &lastSeen
 		default:
 			return fmt.Errorf("unknown field %q", key)
 		}
@@ -44,6 +49,26 @@ func (d *savedDevice) decodeFields(fields map[string]json.RawMessage) error {
 			return fmt.Errorf("field %q: %w", key, err)
 		}
 	}
+	if d.Role != roleHost && d.Role != roleController {
+		return errors.New(`field "role": expected "host" or "controller"`)
+	}
+	if err := validateDeviceRegistrationFields(d.Name, d.InstallationID); err != nil {
+		return err
+	}
+	if lastSeen == "" {
+		return errors.New(`field "lastSeen": timestamp is required`)
+	}
+	if !registryTimestampPattern.MatchString(lastSeen) {
+		return errors.New(`field "lastSeen": expected an RFC 3339 timestamp with a valid UTC offset`)
+	}
+	parsed, err := time.Parse(time.RFC3339Nano, lastSeen)
+	if err != nil {
+		return fmt.Errorf("field \"lastSeen\": invalid RFC 3339 timestamp: %w", err)
+	}
+	if parsed.IsZero() {
+		return errors.New(`field "lastSeen": zero time cannot represent a registration`)
+	}
+	d.LastSeen = parsed
 	return nil
 }
 
@@ -97,10 +122,6 @@ func (s *signaling) loadDeviceRegistry(dir string) error {
 			return fmt.Errorf("decode device registry %q: invalid device at entry %d: %w", path, index+1, err)
 		}
 		id := deviceID{role: record.Role, installationID: record.InstallationID}
-		if (id.role != roleHost && id.role != roleController) ||
-			!validDeviceRegistrationFields(record.Name, id.installationID) || record.LastSeen.IsZero() {
-			return fmt.Errorf("decode device registry %q: invalid device at entry %d", path, index+1)
-		}
 		if _, exists := s.devices[id]; exists {
 			return fmt.Errorf("decode device registry %q: duplicate device at entry %d", path, index+1)
 		}
