@@ -28,6 +28,25 @@ import Testing
     #expect(sender.parameters.encodings.first?.minBitrateBps == nil)
     #expect(sender.parameters.encodings.first?.scaleResolutionDownBy?.doubleValue == 1)
 
+    func expectBitrateFloor(
+        local: String, remote: String, localType: String = "host", remoteType: String = "host",
+        localVPN: NSNumber? = nil, expectedLAN: Bool
+    ) {
+        var localCandidate: [String: NSObject] = ["candidateType": localType as NSString, "address": local as NSString]
+        localCandidate["vpn"] = localVPN
+        let pair = PeerStatistics.CandidatePair(
+            local: localCandidate,
+            remote: ["candidateType": remoteType as NSString, "address": remote as NSString],
+            roundTripTimeSeconds: 0.01
+        )
+        video.updateBitrateFloor(for: pair)
+        let encoding = sender.parameters.encodings.first
+        let expectedFloor: Int? = expectedLAN ? 4_000_000 : nil
+        let context = "\(localType) \(local) ↔ \(remoteType) \(remote)"
+        #expect(encoding?.minBitrateBps?.intValue == expectedFloor, "\(context)")
+        #expect(encoding?.scaleResolutionDownBy?.doubleValue == 1, "\(context)")
+    }
+
     let hostAddresses: [(String, String, Bool)] = [
         ("192.168.4.10", "192.168.4.20", true),
         ("192.168.4.10", "192.168.6.20", true),
@@ -49,31 +68,17 @@ import Testing
         ("192.168.4.10", "unavailable.local", false),
     ]
     for (local, remote, expectedLAN) in hostAddresses {
-        let pair = PeerStatistics.CandidatePair(
-            local: ["candidateType": "host" as NSString, "address": local as NSString],
-            remote: ["candidateType": "host" as NSString, "address": remote as NSString],
-            roundTripTimeSeconds: 0.01
-        )
-        video.updateBitrateFloor(for: pair)
-        let expectedFloor: Int? = expectedLAN ? 4_000_000 : nil
-        #expect(sender.parameters.encodings.first?.minBitrateBps?.intValue == expectedFloor, "\(local) ↔ \(remote)")
-        #expect(sender.parameters.encodings.first?.scaleResolutionDownBy?.doubleValue == 1, "\(local) ↔ \(remote)")
+        expectBitrateFloor(local: local, remote: remote, expectedLAN: expectedLAN)
     }
     for (localType, remoteType, expectedLAN) in [
         ("srflx", "host", false),
         ("host", "relay", false),
         ("host", "host", true),
     ] {
-        let pair = PeerStatistics.CandidatePair(
-            local: ["candidateType": localType as NSString, "address": "10.0.0.1" as NSString,
-                    "vpn": NSNumber(value: true)],
-            remote: ["candidateType": remoteType as NSString, "address": "10.0.0.2" as NSString],
-            roundTripTimeSeconds: 0.01
+        expectBitrateFloor(
+            local: "10.0.0.1", remote: "10.0.0.2", localType: localType, remoteType: remoteType,
+            localVPN: NSNumber(value: true), expectedLAN: expectedLAN
         )
-        video.updateBitrateFloor(for: pair)
-        let expectedFloor: Int? = expectedLAN ? 4_000_000 : nil
-        #expect(sender.parameters.encodings.first?.minBitrateBps?.intValue == expectedFloor, "\(localType) ↔ \(remoteType)")
-        #expect(sender.parameters.encodings.first?.scaleResolutionDownBy?.doubleValue == 1, "\(localType) ↔ \(remoteType)")
     }
     video.updateBitrateFloor(for: nil)
     #expect(sender.parameters.encodings.first?.minBitrateBps == nil)
