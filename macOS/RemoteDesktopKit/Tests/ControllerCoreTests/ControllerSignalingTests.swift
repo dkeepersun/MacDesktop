@@ -1746,8 +1746,9 @@ private let smallCursorPNG = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAIAAA
 @Test(.timeLimit(.minutes(1))) @MainActor func webRTCLoopbackInjectsClickAndSamplesInputEchoRTTWithoutMetal() async throws {
     let connection = FakeSignalingConnection()
     defer { connection.finish() }
+    let video = WebRTCVideo()
     let controller = ControllerSessionEngine(
-        name: "MacBook", installationID: "controller", makePeer: WebRTCSessionFactory().makePeer,
+        name: "MacBook", installationID: "controller", makePeer: WebRTCSessionFactory(video: video).makePeer,
         accessibilityGranted: { false }, makeConnection: { _ in connection }
     )
     var posted: [PostedMouseEvent] = []
@@ -1778,11 +1779,10 @@ private let smallCursorPNG = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAIAAA
     #expect(host.state == .direct)
     #expect(controller.state == .direct)
 
-    // Drive the video track directly so the input round trip requires neither Metal nor a video encoder.
-    let video = WebRTCVideo()
+    // Feed the session's video model where it receives the remote track, without a Metal view or video encoder.
     let factory = RTCPeerConnectionFactory()
     let source = factory.videoSource()
-    let track = factory.videoTrack(with: source, trackId: "shared-display")
+    let track = factory.videoTrack(with: source, trackId: "synthetic-display")
     let renderer = HeadlessVideoRenderer()
     track.add(renderer)
     video.setTrack(track)
@@ -1800,9 +1800,9 @@ private let smallCursorPNG = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAIAAA
     var frames = renderer.frames.stream.makeAsyncIterator()
     try #require(await frames.next() == CGSize(width: 200, height: 100))
 
-    try await waitForPictureRatio(2, on: video)
-    #expect(video.frameAspectRatio == 2)
-    if let aspectRatio = video.frameAspectRatio {
+    let aspectRatio = try await pictureRatio(on: video, waitingFor: 2)
+    #expect(aspectRatio == 2)
+    if let aspectRatio {
         let picture = ControllerSessionEngine.pictureRect(in: CGSize(width: 200, height: 100), aspectRatio: aspectRatio)
         let position = CGPoint(x: 50, y: 50)
         controller.mouse(.down(.left, 1), at: position, in: picture)
@@ -1821,6 +1821,7 @@ private let smallCursorPNG = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAIAAA
     #expect(controller.inputEchoRTT != nil)
 
     await controller.disconnect()
+    #expect(video.frameAspectRatio == nil)
     await host.close()
 }
 
@@ -1844,21 +1845,18 @@ private let smallCursorPNG = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAIAAA
 
     video.setTrack(first)
     try captureTestFrame(on: source, width: 200, height: 100, timestamp: 1_000_000)
-    try await waitForPictureRatio(2, on: video)
-    try #require(video.frameAspectRatio == 2)
+    try #require(await pictureRatio(on: video, waitingFor: 2) == 2)
 
     video.setTrack(refreshed)
     #expect(video.frameAspectRatio == 2)
     try captureTestFrame(on: source, width: 100, height: 200, timestamp: 100_000_000)
-    try await waitForPictureRatio(0.5, on: video)
-    #expect(video.frameAspectRatio == 0.5)
+    #expect(try await pictureRatio(on: video, waitingFor: 0.5) == 0.5)
 
     let replacement = factory.videoTrack(with: source, trackId: "new-display")
     video.setTrack(replacement)
     #expect(video.frameAspectRatio == nil)
     try captureTestFrame(on: source, width: 200, height: 100, timestamp: 200_000_000)
-    try await waitForPictureRatio(2, on: video)
-    #expect(video.frameAspectRatio == 2)
+    #expect(try await pictureRatio(on: video, waitingFor: 2) == 2)
 
     video.setTrack(nil)
     #expect(video.frameAspectRatio == nil)
@@ -1873,11 +1871,12 @@ private let smallCursorPNG = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAIAAA
     ))
 }
 
-@MainActor private func waitForPictureRatio(_ ratio: CGFloat, on video: WebRTCVideo) async throws {
+@MainActor private func pictureRatio(on video: WebRTCVideo, waitingFor ratio: CGFloat) async throws -> CGFloat? {
     let deadline = ContinuousClock.now + .seconds(1)
     while video.frameAspectRatio != ratio, ContinuousClock.now < deadline {
         try await Task.sleep(for: .milliseconds(10))
     }
+    return video.frameAspectRatio
 }
 
 private final class HeadlessVideoRenderer: NSObject, RTCVideoRenderer {
