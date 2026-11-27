@@ -73,5 +73,16 @@ jobs:
             .build/SourcePackages/artifacts
           key: swiftpm-${{ runner.os }}-${{ runner.arch }}-${{ env.XCODE_VERSION }}-${{ hashFiles('macOS/**/Package.swift', 'macOS/**/Package.resolved', 'macOS/**/*.pbxproj') }}
 
+      - name: Install ShellCheck
+        run: |
+          asset=shellcheck-v0.11.0.darwin.aarch64.tar.xz
+          mkdir -p .cache/shellcheck
+          cd .cache/shellcheck
+          curl --fail --silent --show-error --location \
+            "https://github.com/koalaman/shellcheck/releases/download/v0.11.0/$asset" -o "$asset"
+          printf '%s  %s\n' 56affdd8de5527894dca6dc3d7e0a99a873b0f004d7aabc30ae407d3f48b0a79 "$asset" | shasum -a 256 -c
+          tar -xJf "$asset"
+          printf '%s\n' "$PWD/shellcheck-v0.11.0" >> "$GITHUB_PATH"
+
       - name: Verify
         run: scripts/verify.sh
