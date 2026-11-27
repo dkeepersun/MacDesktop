@@ -46,7 +46,7 @@ public enum DisplayCaptureError: Error {
     public private(set) var permissions: HostPermissions
     public private(set) var requestedScreenRecording = false
     private let access: any HostPermissionAccess
-    private let logger = Logger(subsystem: "com.dkeepersun.macdesktop.host", category: "Input")
+    private let logger = Logger(subsystem: "com.dkeepersun.macdesktop.host", category: "input")
     private let makeCapture: () -> any DisplayCapture
     private let permissionProbe: any DisplayCapture
     private let cursorSource: (any CursorSource)?
@@ -411,6 +411,7 @@ public enum DisplayCaptureError: Error {
     private func stopSession() -> Task<Void, Never>? {
         guard let current = session else { return nil }
         cursorSource?.stop()
+        if inputOpen { logger.notice("Closing input channel during session teardown") }
         stopReceivingInput(on: current)
         let previousInput = inputTask
         let capture = self.capture
@@ -450,10 +451,12 @@ public enum DisplayCaptureError: Error {
             guard let self, let session, self.session === session else { return }
             switch event {
             case .opened:
-                break
+                logger.notice("Input channel opened")
             case .closed:
+                logger.notice("WebRTC reported input channel closed")
                 stopReceivingInput(on: session)
             case .message(let message):
+                logger.debug("Received type=\(message.typeName, privacy: .public) eventID=\(message.eventID, privacy: .public)")
                 enqueueInput(message, on: session)
             }
         }
@@ -481,7 +484,10 @@ public enum DisplayCaptureError: Error {
         inputTask = Task { [weak self, capture] in
             guard let self else { return }
             while inputOpen, let message = queuedInput.popFirst() {
-                if let executed = await apply(message, capture: capture), inputOpen {
+                let executed = await apply(message, capture: capture)
+                let outcome = executed.map { $0 ? "executed" : "not executed" } ?? "no immediate result"
+                logger.debug("Injection result eventID=\(message.eventID, privacy: .public) outcome=\(outcome, privacy: .public)")
+                if let executed, inputOpen {
                     sendInputResult(InputMessage(message.eventID, executed ? .echo : .notExecuted), on: session)
                 }
             }
@@ -504,7 +510,7 @@ public enum DisplayCaptureError: Error {
     }
 
     private func sendInputResult(_ result: InputMessage, on session: SignalingSession) {
-        if pendingInputResults.isEmpty, session.peer.sendInput(result) { return }
+        if pendingInputResults.isEmpty, transmitInputResult(result, on: session.peer) { return }
         guard inputOpen else { return }
         pendingInputResults.append(result)
         if pendingInputResults.count == Self.inputResultQueueLimit {
@@ -532,12 +538,18 @@ public enum DisplayCaptureError: Error {
     private func flushPendingInputResults(on peer: any SessionPeer) {
         var sentCount = 0
         for result in pendingInputResults {
-            let sent = peer.sendInput(result)
+            let sent = transmitInputResult(result, on: peer)
             guard inputOpen else { return }
             if !sent { break }
             sentCount += 1
         }
         if sentCount > 0 { pendingInputResults.removeFirst(sentCount) }
+    }
+
+    private func transmitInputResult(_ result: InputMessage, on peer: any SessionPeer) -> Bool {
+        let sent = peer.sendInput(result)
+        logger.debug("sendInput type=\(result.typeName, privacy: .public) eventID=\(result.eventID, privacy: .public) accepted=\(sent, privacy: .public)")
+        return sent
     }
 
     private func finishInput() async {

@@ -36,6 +36,7 @@ public enum ControllerMouseEvent {
     public func setPointerOverVideo(_ inside: Bool) { pointerOverVideo = inside }
 
     private let logger = Logger(subsystem: "com.dkeepersun.macdesktop.controller", category: "Signaling")
+    private let inputLogger = Logger(subsystem: "com.dkeepersun.macdesktop.controller", category: "input")
     public private(set) var state = SessionState.idle
     public var name: String
     private let installationID: String
@@ -262,9 +263,11 @@ public enum ControllerMouseEvent {
     private func sendInput(_ action: InputMessage.Action) -> Bool {
         guard let peer = session?.peer else { return false }
         let id = nextInputID
+        let message = InputMessage(id, action)
         inputEchoes.beginSend(id, at: now())
-        let sent = peer.sendInput(InputMessage(id, action))
+        let sent = peer.sendInput(message)
         inputEchoes.finishSend(accepted: sent)
+        inputLogger.debug("sendInput type=\(message.typeName, privacy: .public) eventID=\(id, privacy: .public) accepted=\(sent, privacy: .public)")
         guard sent else { return false }
         nextInputID += 1
         return true
@@ -390,15 +393,19 @@ public enum ControllerMouseEvent {
                     switch event {
                     case .opened where inputChannelState == .connecting:
                         inputChannelState = .open
+                        inputLogger.notice("Input channel opened")
                         flushOrderedInput()
                         startKeyboardTap()
                     case .closed:
+                        inputLogger.notice("WebRTC reported input channel closed")
                         clearInput()
                     case .message(let message) where inputChannelState == .open:
                         switch message.action {
                         case .echo:
+                            inputLogger.debug("Received inputEcho eventID=\(message.eventID, privacy: .public)")
                             inputEchoes.receive(message.eventID, at: now())
                         case .notExecuted:
+                            inputLogger.debug("Received inputNotExecuted eventID=\(message.eventID, privacy: .public)")
                             inputEchoes.discardUnexecuted(message.eventID)
                         default:
                             break
@@ -457,6 +464,7 @@ public enum ControllerMouseEvent {
         previousVideoStatistics = nil
         currentCursor = nil
         cursorImages = CursorImages()
+        if inputChannelState != .closed { inputLogger.notice("Closing input channel during session teardown") }
         clearInput()
         session?.peer.onInput = nil
         session?.close()
