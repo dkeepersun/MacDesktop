@@ -433,6 +433,48 @@ func TestSignalingRejectsInvalidJSON(t *testing.T) {
 	assertInvalidSignalingFixtures(t, "../protocol/signaling/invalid-json/answer-*.json", typeAnswer)
 }
 
+func TestSignalingRejectsInvalidUTF8(t *testing.T) {
+	for _, kind := range []messageType{typeOffer, typeAnswer} {
+		pattern := fmt.Sprintf("../protocol/signaling/invalid-utf8/%s.json", kind)
+		assertInvalidSignalingFixtures(t, pattern, kind)
+	}
+}
+
+func TestSignalingRelaysUTF8Negotiation(t *testing.T) {
+	host, controller, id := startSignalingTestSession(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	sendFixture := func(sender *websocket.Conn, name string) {
+		t.Helper()
+		data, err := os.ReadFile(filepath.Join("../protocol/signaling", name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := sender.Write(ctx, websocket.MessageText, withSessionID(t, data, id)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sendFixture(host, "offer-utf8.json")
+	expect(t, controller, sessionDescription{
+		envelope: envelope{Type: typeOffer}, SessionID: id, SDP: "v=0\r\ns=共享显示器🖥�\r\n",
+	})
+	sendFixture(controller, "answer-utf8.json")
+	expect(t, host, sessionDescription{
+		envelope: envelope{Type: typeAnswer}, SessionID: id, SDP: "v=0\r\ns=会话\r\n",
+	})
+
+	mid, index := "画面", 0
+	sendFixture(host, "ice-candidate-utf8.json")
+	expect(t, controller, iceCandidate{
+		envelope: envelope{Type: typeICECandidate}, SessionID: id,
+		Candidate: candidate{
+			Candidate: "candidate:1 1 UDP 2122260223 192.0.2.1 55000 typ host",
+			SDPMid:    &mid, SDPMLineIndex: &index,
+		},
+	})
+}
+
 const maxJSONDepth = 10_000
 
 func startSignalingTestSession(t *testing.T) (*websocket.Conn, *websocket.Conn, string) {
