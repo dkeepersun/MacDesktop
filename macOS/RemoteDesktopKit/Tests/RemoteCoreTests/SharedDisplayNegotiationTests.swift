@@ -31,14 +31,14 @@ import Testing
     #expect(sender.parameters.encodings.first?.scaleResolutionDownBy?.doubleValue == 1)
 
     let restricted = PeerStatistics.CandidatePair(localType: .host, remoteType: .relay, roundTripTimeSeconds: 0.15,
-                                                  availableOutgoingBitrate: 3_200_000, id: "relay")
+                                                  availableOutgoingBitrate: 3_200_000, id: "relay", selectionChangeCount: 1)
     video.update(pair: restricted, now: start + .seconds(1))
     #expect(sender.parameters.encodings.first?.minBitrateBps == nil)
     #expect(sender.parameters.encodings.first?.scaleResolutionDownBy?.doubleValue == 2)
 
     let recovered = PeerStatistics.CandidatePair(localType: .host, remoteType: .serverReflexive,
                                                  roundTripTimeSeconds: 0.07, availableOutgoingBitrate: 12_000_000,
-                                                 id: "direct")
+                                                 id: "direct", selectionChangeCount: 1)
     video.update(pair: recovered, now: start + .seconds(2))
     video.update(pair: restricted, now: start + .seconds(3))
     for second in 4...8 { video.update(pair: recovered, now: start + .seconds(second)) }
@@ -58,7 +58,7 @@ import Testing
     for second in 24...28 { video.update(pair: recovered, now: start + .seconds(second)) }
     let recoveredRelay = PeerStatistics.CandidatePair(localType: .host, remoteType: .relay,
                                                       roundTripTimeSeconds: 0.15, availableOutgoingBitrate: 12_000_000,
-                                                      id: "relay")
+                                                      id: "relay", selectionChangeCount: 2)
     video.update(pair: recoveredRelay, now: start + .seconds(29))
     #expect(sender.parameters.encodings.first?.scaleResolutionDownBy?.doubleValue == 2)
     for second in 30...33 { video.update(pair: recoveredRelay, now: start + .seconds(second)) }
@@ -69,11 +69,24 @@ import Testing
     for second in 35...39 { video.update(pair: recoveredRelay, now: start + .seconds(second)) }
     let alternateRelay = PeerStatistics.CandidatePair(localType: .host, remoteType: .relay,
                                                       roundTripTimeSeconds: 0.15, availableOutgoingBitrate: 12_000_000,
-                                                      id: "alternate-relay")
+                                                      id: "alternate-relay", selectionChangeCount: 3)
     video.update(pair: alternateRelay, now: start + .seconds(40))
     #expect(sender.parameters.encodings.first?.scaleResolutionDownBy?.doubleValue == 1.5)
     for second in 41...45 { video.update(pair: alternateRelay, now: start + .seconds(second)) }
     #expect(sender.parameters.encodings.first?.scaleResolutionDownBy?.doubleValue == 1)
+
+    video.update(pair: restricted, now: start + .seconds(46))
+    for second in 47...51 { video.update(pair: alternateRelay, now: start + .seconds(second)) }
+    // ICE switched away and back between reports, leaving the same sampled candidate-pair ID.
+    let reselectedRelay = PeerStatistics.CandidatePair(localType: .host, remoteType: .relay,
+                                                       roundTripTimeSeconds: 0.15, availableOutgoingBitrate: 12_000_000,
+                                                       id: "alternate-relay", selectionChangeCount: 5)
+    for second in 52...56 {
+        video.update(pair: reselectedRelay, now: start + .seconds(second))
+        #expect(sender.parameters.encodings.first?.scaleResolutionDownBy?.doubleValue == 2)
+    }
+    video.update(pair: reselectedRelay, now: start + .seconds(57))
+    #expect(sender.parameters.encodings.first?.scaleResolutionDownBy?.doubleValue == 1.5)
 }
 
 @Test @MainActor func metalRendererUses60FPSBeforeItHasAScreen() throws {
@@ -172,5 +185,7 @@ import Testing
     if observed == expected && !invalidFingerprint {
         let report = await host.readStatistics()
         #expect(report.selectedCandidatePair?.id?.isEmpty == false)
+        let selectionChangeCount = try #require(report.selectedCandidatePair?.selectionChangeCount)
+        #expect(selectionChangeCount > 0)
     }
 }

@@ -327,15 +327,17 @@ enum WebRTCError: Error {
             )
         }
 
-        let pairID: String?
+        let transport: RTCStatistics?
         if let transportID = (inbound ?? outbound)?.values["transportId"] as? String {
-            pairID = records[transportID]?.values["selectedCandidatePairId"] as? String
+            transport = records[transportID]
         } else {
-            let selected = records.values.compactMap { record in
-                record.type == "transport" ? record.values["selectedCandidatePairId"] as? String : nil
+            let selected = records.values.filter { record in
+                record.type == "transport" && record.values["selectedCandidatePairId"] is String
             }
-            pairID = selected.count == 1 ? selected.first : nil
+            transport = selected.count == 1 ? selected.first : nil
         }
+        let pairID = transport?.values["selectedCandidatePairId"] as? String
+        let selectionChangeCount = transport?.number("selectedCandidatePairChanges").flatMap(UInt32.init(exactly:))
         let pair = pairID.flatMap { records[$0] }.map { pair in
             func candidate(_ key: String) -> RTCStatistics? {
                 (pair.values[key] as? String).flatMap { records[$0] }
@@ -346,7 +348,8 @@ enum WebRTCError: Error {
                 roundTripTimeSeconds: pair.number("currentRoundTripTime"),
                 localNetworkInterface: local.flatMap {
                     localCandidates.networkInterface(for: $0.values, matchingAddress: VideoNetworkInterface.matching)
-                }, availableOutgoingBitrate: pair.number("availableOutgoingBitrate"), id: pair.id
+                }, availableOutgoingBitrate: pair.number("availableOutgoingBitrate"), id: pair.id,
+                selectionChangeCount: selectionChangeCount
             )
         }
         return PeerStatistics(inboundVideo: video, outboundVideo: sentVideo, selectedCandidatePair: pair)

@@ -17,13 +17,6 @@ open_lock() {
     exec 9>"$state.lock"
 }
 
-pf_enable_token() {
-    local output
-    output=$(<"$state/enable")
-    [[ "$output" =~ Token[[:blank:]]*:[[:blank:]]*([0-9]+) ]] || return 1
-    printf '%s\n' "${BASH_REMATCH[1]}"
-}
-
 pf_read() {
     local output
     # Some pfctl show commands print ioctl errors while exiting successfully.
@@ -36,12 +29,11 @@ pf_read() {
     fi
 }
 
-release_pf_reference() {
+disable_pf() {
     local result
-    if result=$(LC_ALL=C /sbin/pfctl -q -X "$1" 2>&1); then return 0; fi
-    # A previous restore may have released the token before deleting state.
+    if result=$(LC_ALL=C /sbin/pfctl -q -d 2>&1); then return 0; fi
     case "$result" in
-        "pfctl: pf: token invalid"|"pfctl: DIOCSTOPREF: No such file or directory") return 0 ;;
+        "pfctl: pf not enabled"|"pfctl: DIOCSTOP: No such file or directory") return 0 ;;
     esac
     printf '%s\n' "$result" >&2
     return 1
@@ -64,29 +56,27 @@ require_inert_pf_ruleset() {
 }
 
 require_pf_can_enable() {
-    local info status states rulesets ruleset disabled=no
+    local info status states rulesets ruleset
     info=$(pf_read -s info) || die "Cannot read PF status."
     read -r status <<< "$info"
     case "$status" in
-        "Status: Enabled"|"Status: Enabled for "*) ;;
-        "Status: Disabled"|"Status: Disabled for "*) disabled=yes ;;
+        "Status: Enabled"|"Status: Enabled for "*) die "PF is already enabled. Refusing to change it." ;;
+        "Status: Disabled"|"Status: Disabled for "*) ;;
         *) die "Cannot determine whether PF is enabled." ;;
     esac
 
     # Enabling PF activates every loaded ruleset. Check the root and all named
     # anchors, since pfctl's NAT and dummynet listings do not recurse.
-    if [[ "$disabled" == yes ]]; then
-        states=$(pf_read -s states) || die "Cannot inspect existing PF states."
-        [[ -z "$states" || "$states" == "STATES:" ]] ||
-            die "PF is disabled and has existing states. Refusing to enable it."
-        require_inert_pf_ruleset
-    fi
+    states=$(pf_read -s states) || die "Cannot inspect existing PF states."
+    [[ -z "$states" || "$states" == "STATES:" ]] ||
+        die "PF is disabled and has existing states. Refusing to enable it."
+    require_inert_pf_ruleset
     rulesets=$(pf_read -v -s Anchors) || die "Cannot list loaded PF anchors."
     while read -r ruleset; do
         [[ -n "$ruleset" ]] || continue
         [[ "$ruleset" != "$anchor" && "$ruleset" != "$anchor/"* ]] ||
             die "The weak-network PF anchor is already in use."
-        if [[ "$disabled" == yes ]]; then require_inert_pf_ruleset -a "$ruleset"; fi
+        require_inert_pf_ruleset -a "$ruleset"
     done <<< "$rulesets"
 }
 
@@ -105,12 +95,9 @@ cleanup() {
             rm "$state/$pipe"
         fi
     done
-    if [[ -f "$state/enable" ]]; then
-        local token
-        if token=$(pf_enable_token); then
-            release_pf_reference "$token" || return 1
-        fi
-        rm "$state/enable"
+    if [[ -f "$state/we-enabled-pf" ]]; then
+        disable_pf || return 1
+        rm "$state/we-enabled-pf"
     fi
     rm -f "$state/running" "$state/rules"
     rmdir "$state"
@@ -241,11 +228,10 @@ for pipe in "$out_pipe" "$in_pipe" "$jitter_pipe"; do
 done
 print_rules > "$state/rules"
 /sbin/pfctl -n -a "$anchor" -f "$state/rules"
+touch "$state/we-enabled-pf"
 configure_pipes
-# Preserve the reference token even when Ctrl+C arrives during pfctl -E.
-(trap '' INT TERM HUP; exec /sbin/pfctl -E) > "$state/enable" 2>&1 || die "$(<"$state/enable")"
-pf_enable_token >/dev/null || die "$(<"$state/enable")"
 touch "$state/anchor"
 /sbin/pfctl -a "$anchor" -f "$state/rules"
+/sbin/pfctl -e
 printf '%s\n' "$preset active for UDP between $host and $peer. Ctrl+C or --restore ends it."
 while [[ -f "$state/running" ]]; do sleep 1; done
