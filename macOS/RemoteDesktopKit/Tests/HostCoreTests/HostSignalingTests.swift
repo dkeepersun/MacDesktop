@@ -110,7 +110,7 @@ private enum SessionPowerEnd: CaseIterable {
     #expect(configuredServers == servers)
     #expect(configuredCodec == .h264)
     #expect(capture.sink === peer.video)
-    #expect(peer.channelLabels == ["input"])
+    #expect(peer.channelLabels.sorted() == ["input", "transfer"])
 }
 
 @Test(arguments: [
@@ -1696,6 +1696,7 @@ private func echoIDs(through end: UInt64, from stream: AsyncStream<InputMessage>
 }
 
 @MainActor private final class OfferPeer: HostSessionPeer {
+    let transferChannel: (any TransferChannel)? = nil
     var acceptsCursor = true
     var shapes: [CursorShape] = []
     func sendCursor(_ shape: CursorShape) -> Bool {
