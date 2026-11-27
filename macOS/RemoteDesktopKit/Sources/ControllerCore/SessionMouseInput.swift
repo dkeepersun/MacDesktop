@@ -23,7 +23,7 @@ import RemoteCore
 
     public func updateFocus(_ focus: Focus) {
         controller.setSessionWindowFocused(focus == .focused)
-        _ = updateForwardingState(focus)
+        _ = updateForwardingState(focus, hasPicture: video.frameAspectRatio != nil)
     }
 
     public func stop() {
@@ -31,17 +31,22 @@ import RemoteCore
         lastState = nil
     }
 
+    /// Returns whether the picture and focus checks admitted the event.
     @discardableResult public func forward(
-        _ event: ControllerMouseEvent, at position: CGPoint, in picture: CGRect, focus: Focus
+        _ event: ControllerMouseEvent, at position: CGPoint, in bounds: CGRect, focus: Focus
     ) -> Bool {
-        guard updateForwardingState(focus) == .enabled else { return false }
+        let aspectRatio = video.frameAspectRatio
+        guard updateForwardingState(focus, hasPicture: aspectRatio != nil) == .enabled, let aspectRatio else { return false }
+        // Metal fits the picture inside the native bounds while SwiftUI updates the view size.
+        let picture = ControllerSessionEngine.pictureRect(in: bounds.size, aspectRatio: aspectRatio)
+            .offsetBy(dx: bounds.minX, dy: bounds.minY)
         controller.mouse(event, at: position, in: picture)
         return true
     }
 
-    private func updateForwardingState(_ focus: Focus) -> ForwardingState {
+    private func updateForwardingState(_ focus: Focus, hasPicture: Bool) -> ForwardingState {
         let state: ForwardingState
-        if video.frameAspectRatio == nil {
+        if !hasPicture {
             state = .noPicture
         } else {
             state = switch focus {

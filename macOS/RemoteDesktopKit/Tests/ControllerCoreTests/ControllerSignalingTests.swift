@@ -5,7 +5,7 @@ import CoreVideo
 import Foundation
 import HostCore
 import Network
-@testable import RemoteCore
+import RemoteCore
 import Testing
 @preconcurrency import WebRTC
 
@@ -1781,16 +1781,16 @@ private let smallCursorPNG = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAIAAA
     try #require(await waitFor(.seconds(8)) { host.state == .direct && controller.state == .direct })
 
     let mouse = SessionMouseInput(controller: controller, video: video)
-    let picture = CGRect(origin: .zero, size: displaySize)
-    let position = CGPoint(x: 160, y: 120)
-    func click(focus: SessionMouseInput.Focus, forwarded: Bool) {
-        #expect(mouse.forward(.down(.left, 1), at: position, in: picture, focus: focus) == forwarded)
-        #expect(mouse.forward(.up(.left, 1), at: position, in: picture, focus: focus) == forwarded)
+    // The native view can still have its pre-frame 16:9 bounds when 4:3 video arrives.
+    let bounds = CGRect(x: 0, y: 0, width: 800, height: 450)
+    func click(at position: CGPoint = CGPoint(x: 250, y: 112.5), focus: SessionMouseInput.Focus, allowed: Bool) {
+        #expect(mouse.forward(.down(.left, 1), at: position, in: bounds, focus: focus) == allowed)
+        #expect(mouse.forward(.up(.left, 1), at: position, in: bounds, focus: focus) == allowed)
     }
 
     mouse.updateFocus(.focused)
     #expect(video.frameAspectRatio == nil)
-    click(focus: .focused, forwarded: false)
+    click(focus: .focused, allowed: false)
 
     let frame = try makeTestFrame(width: 640, height: 480)
     _ = try await waitFor(.seconds(8), interval: .milliseconds(33)) {
@@ -1802,9 +1802,10 @@ private let smallCursorPNG = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAIAAA
     #expect(video.frameAspectRatio == expectedRatio)
     #expect(posted.isEmpty)
     #expect(controller.inputEchoRTT == nil)
-    click(focus: .windowNotKey, forwarded: false)
-    click(focus: .applicationInactive, forwarded: false)
-    click(focus: .focused, forwarded: true)
+    click(focus: .windowNotKey, allowed: false)
+    click(focus: .applicationInactive, allowed: false)
+    click(at: CGPoint(x: 50, y: 112.5), focus: .focused, allowed: true)
+    click(focus: .focused, allowed: true)
 
     _ = try await waitFor(.seconds(3)) { posted.count >= 2 && controller.inputEchoRTT != nil }
     let sharedDisplayPoint = CGPoint(x: 160, y: 120)
@@ -1817,7 +1818,7 @@ private let smallCursorPNG = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAIAAA
     await controller.disconnect()
     #expect(video.frameAspectRatio == nil)
     #expect(controller.inputEchoRTT == nil)
-    click(focus: .focused, forwarded: false)
+    click(focus: .focused, allowed: false)
     await host.close()
     #expect(host.state == .disconnected(.peerEnded))
 }
@@ -1830,49 +1831,44 @@ private final class LoopbackVideoDecoderFactory: RTCDefaultVideoDecoderFactory {
     override func supportedCodecs() -> [RTCVideoCodecInfo] { RTCVideoDecoderVP8.supportedCodecs() }
 }
 
-@Test(.timeLimit(.minutes(1))) @MainActor func videoKeepsPictureWhenTheSameTrackIsWrappedAgain() async throws {
+@Test(.timeLimit(.minutes(1))) @MainActor func videoKeepsPictureWhenTheSameTrackIsNegotiatedAgain() async throws {
     let video = WebRTCVideo()
-    let factory = RTCPeerConnectionFactory()
-    let source = factory.videoSource()
-    let track = factory.videoTrack(with: source, trackId: "shared-display")
-    let configuration = RTCConfiguration()
-    configuration.sdpSemantics = .unifiedPlan
-    let constraints = RTCMediaConstraints(mandatoryConstraints: nil, optionalConstraints: nil)
-    let peer = try #require(factory.peerConnection(with: configuration, constraints: constraints, delegate: nil))
-    defer {
-        video.setTrack(nil)
-        peer.close()
+    let factory = RTCPeerConnectionFactory(
+        encoderFactory: LoopbackVideoEncoderFactory(), decoderFactory: LoopbackVideoDecoderFactory()
+    )
+    let host = try WebRTCSessionFactory(factory: factory).makePeer(iceServers: [], codec: .h264)
+    let controller = try WebRTCSessionFactory(factory: factory, video: video).makePeer(iceServers: [], codec: .h264)
+    defer { host.close(); controller.close() }
+
+    let sink = try host.addSharedDisplayTrack(configuration: .lan)
+    func negotiate() async throws {
+        try await controller.setRemoteDescription(host.makeOffer(), type: .offer)
+        try await host.setRemoteDescription(controller.makeAnswer(), type: .answer)
     }
-    let sender = try #require(peer.add(track, streamIds: ["shared-display"]))
-    let first = try #require(sender.track as? RTCVideoTrack)
-    let refreshed = try #require(sender.track as? RTCVideoTrack)
-    try #require(first !== refreshed && first.trackId == refreshed.trackId)
+    try await negotiate()
+    let hostICE = Task { for await candidate in host.localCandidates { try await controller.addRemoteCandidate(candidate) } }
+    let controllerICE = Task { for await candidate in controller.localCandidates { try await host.addRemoteCandidate(candidate) } }
+    defer { hostICE.cancel(); controllerICE.cancel() }
 
-    video.setTrack(first)
-    try captureTestFrame(on: source, width: 200, height: 100, timestamp: 1_000_000)
-    try #require(await waitFor(.seconds(1)) { video.frameAspectRatio == 2 })
+    func receivePicture(width: Int, height: Int, aspectRatio: CGFloat) async throws -> Bool {
+        let frame = try makeTestFrame(width: width, height: height)
+        return try await waitFor(.seconds(5), interval: .milliseconds(33)) {
+            if video.frameAspectRatio == aspectRatio { return true }
+            sink.capture(frame, timestampNanoseconds: Int64(DispatchTime.now().uptimeNanoseconds))
+            return false
+        }
+    }
 
-    video.setTrack(refreshed)
-    #expect(video.frameAspectRatio == 2)
-    try captureTestFrame(on: source, width: 100, height: 200, timestamp: 100_000_000)
-    #expect(try await waitFor(.seconds(1)) { video.frameAspectRatio == 0.5 })
+    let initialRatio: CGFloat = 4.0 / 3.0
+    try #require(await receivePicture(width: 640, height: 480, aspectRatio: initialRatio))
 
-    let replacement = factory.videoTrack(with: source, trackId: "new-display")
-    video.setTrack(replacement)
+    // WebRTC returns a new Objective-C track wrapper when the adapter reads the receiver again.
+    try await negotiate()
+    #expect(video.frameAspectRatio == initialRatio)
+    #expect(try await receivePicture(width: 480, height: 640, aspectRatio: 0.75))
+
+    controller.close()
     #expect(video.frameAspectRatio == nil)
-    try captureTestFrame(on: source, width: 200, height: 100, timestamp: 200_000_000)
-    #expect(try await waitFor(.seconds(1)) { video.frameAspectRatio == 2 })
-
-    video.setTrack(nil)
-    #expect(video.frameAspectRatio == nil)
-}
-
-@MainActor private func captureTestFrame(on source: RTCVideoSource, width: Int, height: Int, timestamp: Int64) throws {
-    let capturer = RTCVideoCapturer(delegate: source)
-    source.capturer(capturer, didCapture: RTCVideoFrame(
-        buffer: RTCCVPixelBuffer(pixelBuffer: try makeTestFrame(width: width, height: height)),
-        rotation: ._0, timeStampNs: timestamp
-    ))
 }
 
 private func makeTestFrame(width: Int, height: Int) throws -> CVPixelBuffer {
