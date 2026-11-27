@@ -1747,12 +1747,12 @@ private let smallCursorPNG = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAIAAA
     let connection = FakeSignalingConnection()
     defer { connection.finish() }
     let video = WebRTCVideo()
-    // VideoToolbox can't create an H.264 compression session in the developer sandbox.
-    let factory = RTCPeerConnectionFactory(
+    // Use software VP8 so the test can send video frames in the developer sandbox.
+    let vp8Factory = RTCPeerConnectionFactory(
         encoderFactory: LoopbackVideoEncoderFactory(), decoderFactory: LoopbackVideoDecoderFactory()
     )
     let controller = ControllerSessionEngine(
-        name: "MacBook", installationID: "controller", makePeer: WebRTCSessionFactory(factory: factory, video: video).makePeer,
+        name: "MacBook", installationID: "controller", makePeer: WebRTCSessionFactory(factory: vp8Factory, video: video).makePeer,
         accessibilityGranted: { false }, makeConnection: { _ in connection }
     )
     var posted: [PostedMouseEvent] = []
@@ -1763,7 +1763,7 @@ private let smallCursorPNG = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAIAAA
             posted.append($0)
             return true
         },
-        makePeer: WebRTCSessionFactory(factory: factory).makePeer, send: connection.deliver
+        makePeer: WebRTCSessionFactory(factory: vp8Factory).makePeer, send: connection.deliver
     )
     connection.forward = { [weak host] message in
         try await host?.receive(message)
@@ -1783,14 +1783,14 @@ private let smallCursorPNG = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAIAAA
     let mouse = SessionMouseInput(controller: controller, video: video)
     // The native view can still have its pre-frame 16:9 bounds when 4:3 video arrives.
     let bounds = CGRect(x: 0, y: 0, width: 800, height: 450)
-    func click(at position: CGPoint = CGPoint(x: 250, y: 112.5), focus: SessionMouseInput.Focus, allowed: Bool) {
-        #expect(mouse.forward(.down(.left, 1), at: position, in: bounds, focus: focus) == allowed)
-        #expect(mouse.forward(.up(.left, 1), at: position, in: bounds, focus: focus) == allowed)
+    func click(at position: CGPoint = CGPoint(x: 250, y: 112.5), focus: SessionMouseInput.Focus, passesForwardingGuards: Bool) {
+        #expect(mouse.forward(.down(.left, 1), at: position, in: bounds, focus: focus) == passesForwardingGuards)
+        #expect(mouse.forward(.up(.left, 1), at: position, in: bounds, focus: focus) == passesForwardingGuards)
     }
 
     mouse.updateFocus(.focused)
     #expect(video.frameAspectRatio == nil)
-    click(focus: .focused, allowed: false)
+    click(focus: .focused, passesForwardingGuards: false)
 
     let frame = try makeTestFrame(width: 640, height: 480)
     _ = try await waitFor(.seconds(8), interval: .milliseconds(33)) {
@@ -1802,10 +1802,10 @@ private let smallCursorPNG = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAIAAA
     #expect(video.frameAspectRatio == expectedRatio)
     #expect(posted.isEmpty)
     #expect(controller.inputEchoRTT == nil)
-    click(focus: .windowNotKey, allowed: false)
-    click(focus: .applicationInactive, allowed: false)
-    click(at: CGPoint(x: 50, y: 112.5), focus: .focused, allowed: true)
-    click(focus: .focused, allowed: true)
+    click(focus: .windowNotKey, passesForwardingGuards: false)
+    click(focus: .applicationInactive, passesForwardingGuards: false)
+    click(at: CGPoint(x: 50, y: 112.5), focus: .focused, passesForwardingGuards: true)
+    click(focus: .focused, passesForwardingGuards: true)
 
     _ = try await waitFor(.seconds(3)) { posted.count >= 2 && controller.inputEchoRTT != nil }
     let sharedDisplayPoint = CGPoint(x: 160, y: 120)
@@ -1818,7 +1818,7 @@ private let smallCursorPNG = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAIAAA
     await controller.disconnect()
     #expect(video.frameAspectRatio == nil)
     #expect(controller.inputEchoRTT == nil)
-    click(focus: .focused, allowed: false)
+    click(focus: .focused, passesForwardingGuards: false)
     await host.close()
     #expect(host.state == .disconnected(.peerEnded))
 }
@@ -1833,11 +1833,12 @@ private final class LoopbackVideoDecoderFactory: RTCDefaultVideoDecoderFactory {
 
 @Test(.timeLimit(.minutes(1))) @MainActor func videoKeepsPictureWhenTheSameTrackIsNegotiatedAgain() async throws {
     let video = WebRTCVideo()
-    let factory = RTCPeerConnectionFactory(
+    let vp8Factory = RTCPeerConnectionFactory(
         encoderFactory: LoopbackVideoEncoderFactory(), decoderFactory: LoopbackVideoDecoderFactory()
     )
-    let host = try WebRTCSessionFactory(factory: factory).makePeer(iceServers: [], codec: .h264)
-    let controller = try WebRTCSessionFactory(factory: factory, video: video).makePeer(iceServers: [], codec: .h264)
+    // The session API takes the app's H.264 setting. The injected factory negotiates VP8.
+    let host = try WebRTCSessionFactory(factory: vp8Factory).makePeer(iceServers: [], codec: .h264)
+    let controller = try WebRTCSessionFactory(factory: vp8Factory, video: video).makePeer(iceServers: [], codec: .h264)
     defer { host.close(); controller.close() }
 
     let sink = try host.addSharedDisplayTrack(configuration: .lan)

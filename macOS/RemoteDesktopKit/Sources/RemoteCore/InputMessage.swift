@@ -77,7 +77,6 @@ public struct InputMessage: Codable, Equatable, Sendable {
 
     // Only the message type is safe to include in diagnostics.
     package var typeName: String { kind.rawValue }
-    package var isMouseButtonTransition: Bool { kind == .mouseDown || kind == .mouseUp }
 
     private var kind: Kind {
         switch action {

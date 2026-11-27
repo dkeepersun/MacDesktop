@@ -456,8 +456,7 @@ public enum DisplayCaptureError: Error {
                 logger.notice("WebRTC reported input channel closed")
                 stopReceivingInput(on: session)
             case .message(let message):
-                logger.log(level: message.isMouseButtonTransition ? .default : .debug,
-                           "Received type=\(message.typeName, privacy: .public) eventID=\(message.eventID, privacy: .public)")
+                logger.debug("Received type=\(message.typeName, privacy: .public) eventID=\(message.eventID, privacy: .public)")
                 enqueueInput(message, on: session)
             }
         }
@@ -487,8 +486,7 @@ public enum DisplayCaptureError: Error {
             while inputOpen, let message = queuedInput.popFirst() {
                 let executed = await apply(message, capture: capture)
                 let outcome = executed.map { $0 ? "executed" : "not executed" } ?? "no immediate result"
-                logger.log(level: message.isMouseButtonTransition ? .default : .debug,
-                           "Injection result eventID=\(message.eventID, privacy: .public) outcome=\(outcome, privacy: .public)")
+                logger.debug("Injection result eventID=\(message.eventID, privacy: .public) outcome=\(outcome, privacy: .public)")
                 if let executed, inputOpen {
                     sendInputResult(InputMessage(message.eventID, executed ? .echo : .notExecuted), on: session)
                 }

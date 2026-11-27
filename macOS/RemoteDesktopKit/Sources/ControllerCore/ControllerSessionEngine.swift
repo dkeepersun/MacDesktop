@@ -263,8 +263,7 @@ public enum ControllerMouseEvent {
         inputEchoes.beginSend(id, at: now())
         let sent = peer.sendInput(message)
         inputEchoes.finishSend(accepted: sent)
-        inputLogger.log(level: message.isMouseButtonTransition ? .default : .debug,
-                        "sendInput type=\(message.typeName, privacy: .public) eventID=\(id, privacy: .public) accepted=\(sent, privacy: .public)")
+        inputLogger.debug("sendInput type=\(message.typeName, privacy: .public) eventID=\(id, privacy: .public) accepted=\(sent, privacy: .public)")
         guard sent else { return false }
         nextInputID += 1
         return true
