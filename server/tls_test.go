@@ -189,11 +189,8 @@ func assertServiceLog(t *testing.T, logFile *os.File, diagnostics ...string) {
 
 func TestSignalingRejectsInvalidTLSFilesAtStartup(t *testing.T) {
 	cert, key := selfSignedKeyPair(t, 1)
-	binary := filepath.Join(t.TempDir(), "signaling")
-	build := exec.CommandContext(t.Context(), "go", "build", "-o", binary, ".")
-	if output, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("build Go service: %v\n%s", err, output)
-	}
+	binary := buildGoService(t)
+	t.Setenv("MAC_DESKTOP_DATA_DIR", "")
 	t.Setenv("TURN_URLS", "")
 	t.Setenv("TURN_SHARED_SECRET", "")
 
@@ -272,6 +269,16 @@ func TestSignalingRejectsInvalidTLSFilesAtStartup(t *testing.T) {
 				"NotBefore "+period.notBefore.Format(time.RFC3339), "NotAfter "+period.notAfter.Format(time.RFC3339))
 		})
 	}
+}
+
+func buildGoService(t *testing.T) string {
+	t.Helper()
+	binary := filepath.Join(t.TempDir(), "signaling")
+	build := exec.CommandContext(t.Context(), "go", "build", "-o", binary, ".")
+	if output, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build Go service: %v\n%s", err, output)
+	}
+	return binary
 }
 
 func assertStartupFailure(t *testing.T, binary string, diagnostics ...string) {
@@ -421,6 +428,7 @@ func replaceTLSFile(t *testing.T, path string, data []byte) {
 
 func startGoService(t *testing.T) string {
 	t.Helper()
+	t.Setenv("MAC_DESKTOP_DATA_DIR", "")
 	server, err := newSignalingServer(turnConfig{})
 	if err != nil {
 		t.Fatal(err)

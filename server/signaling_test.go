@@ -81,6 +81,19 @@ func expectDeviceList(t *testing.T, connection *websocket.Conn, devices ...devic
 	expect(t, connection, deviceList{envelope: envelope{Type: typeDeviceList}, Devices: devices})
 }
 
+func connectTestDevices(t *testing.T, baseURL string) (*websocket.Conn, *websocket.Conn) {
+	t.Helper()
+	host := dialWebSocketPeer(t, baseURL, nil)
+	controller := dialWebSocketPeer(t, baseURL, nil)
+	controllerDevice := device{Role: roleController, InstallationID: "controller-1", Name: "MacBook", Online: true}
+	hostDevice := device{Role: roleHost, InstallationID: "host-1", Name: "Mac mini", Online: true}
+	registerPeer(t, controller, typeRegisterController, controllerDevice.InstallationID, controllerDevice.Name)
+	expectDeviceList(t, controller, controllerDevice)
+	registerPeer(t, host, typeRegisterHost, hostDevice.InstallationID, hostDevice.Name)
+	expectDeviceList(t, controller, controllerDevice, hostDevice)
+	return host, controller
+}
+
 func requestSession(t *testing.T, controller *websocket.Conn) {
 	t.Helper()
 	send(t, controller, sessionRequest{envelope: envelope{Type: typeSessionRequest}, HostInstallationID: "host-1"})

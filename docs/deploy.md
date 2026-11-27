@@ -157,7 +157,7 @@ sudo bash deploy/install.sh \
 
 安装脚本先检查端口。若发现其他进程占用，脚本报告端口、协议及 `ss` 的进程信息并退出。重复运行允许 Mac Desktop 当前服务占用自己的端口。Go 服务和本部署的 coturn 会重启，现有会话会断开。脚本分别等待最多 30 秒，确认 Go 服务在回环地址返回 HTTPS 响应，且 coturn 已监听 3478/TCP 和 3478/UDP，并在私网 IPv4 的 5349/TCP 上完成可信的 TLS 握手，然后设置开机自启。超时会打印对应服务的状态和近期日志。重启后在线设备会重新登记。
 
-`MAC_DESKTOP_DATA_DIR` 预留给 Go 服务的设备登记持久化，默认且在本部署中使用 `/var/lib/mac-desktop`。systemd 创建此目录，权限为 `0700`，并以 `mac-desktop` 服务账号检查目录可写后启动 Go 服务。设备记录的读取与保存由 [DKS-197](https://linear.app/dksun/issue/DKS-197) 实现。
+Go 服务将设备登记保存到 `MAC_DESKTOP_DATA_DIR`，本部署使用 `/var/lib/mac-desktop`。systemd 以 `0700` 权限创建目录，并以 `mac-desktop` 服务账号检查目录可写后启动服务。重启后，管理台仍列出已登记的设备，设备重连前显示为离线，活动会话列表为空。参见[设备登记备份和恢复](deploy-device-registry.md)。
 
 ## 验证管理台、TURN 和续期
 

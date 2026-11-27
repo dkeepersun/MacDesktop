@@ -14,7 +14,7 @@
 | --- | --- | --- |
 | 主机 | 显示本机状态，采集**共享显示器**的画面，同步光标形状，执行已授权的键鼠操作 | Swift、SwiftUI 菜单栏 App、ScreenCaptureKit、Core Graphics `CGEvent`、stasel/WebRTC |
 | 控制端 | 主机列表、发起会话、显示画面、截获并转发键鼠操作 | Swift、SwiftUI App、`CGEventTap`、stasel/WebRTC |
-| Go 服务 | 设备登记、配对、授权、在线状态、邀请、会话管理与信令，提供管理台 | HTTPS + WebSocket、单实例 Go 服务、SQLite 保存设备、授权和审计事件、`html/template` 渲染管理台 |
+| Go 服务 | 设备登记、配对、授权、在线状态、邀请、会话管理与信令，提供管理台 | HTTPS + WebSocket、单实例 Go 服务、文件保存设备登记、`html/template` 渲染管理台（后续采用 SQLite 保存设备、授权和审计事件） |
 | 访客观看页面（阶段 3） | 被邀请的人免安装观看或临时操作 | TypeScript、`RTCPeerConnection`、`RTCDataChannel` |
 | STUN/TURN | 辅助两端建立直连，无法直连时转发加密流量 | coturn，连接时签发短期 TURN 凭证 |
 
@@ -95,6 +95,8 @@ Go 服务是信令 JSON 的唯一校验点。入站先按 Go 标准库的语法�
 阶段 1 的 Go 服务跑在 Mac mini 本机，控制端和管理台在局域网内用 http 访问，ICE 服务器列表为空。首版上线时把 Go 服务、HTTPS 入口和 coturn 部署到机主现有的公网机器上，App 只内置一个域名入口，其余配置由 Go 服务下发（见 ADR 0003）。Mac mini 主动发起网络连接，家里的路由器无需开放屏幕共享端口。对 TURN 配置短期凭证、配额和流量监控。中继承载实际画面流量，带宽和出站流量是部署时要单独核算的部分。
 
 Go 服务启动时从 `TURN_URLS` 读取逗号分隔的 URI，例如 `turn:relay.example.test:3478?transport=udp,turn:relay.example.test:3478?transport=tcp,turns:relay.example.test:5349?transport=tcp`。`TURN_SHARED_SECRET` 使用 coturn 的 `static-auth-secret`，coturn 须开启 `use-auth-secret`。两个环境变量均为空时，Go 服务下发空的 ICE 服务器列表。只配置其中一个时，Go 服务会报告配置错误并退出。
+
+EC2 部署通过 `MAC_DESKTOP_DATA_DIR` 保存设备登记，以便服务重启后恢复离线设备表。配置、备份和恢复步骤见[设备登记部署文档](deploy-device-registry.md)。
 
 Tailscale + 系统屏幕共享可以保留为个人远程访问的备用方式。自研公网模式通过 WebRTC 和 TURN 建连。Mac mini 上第三方 VPN 的全局隧道、网络过滤、UDP 限制以及 VPN 启停可能影响两种建连路径，将实际在用的 VPN 纳入验收。
 
