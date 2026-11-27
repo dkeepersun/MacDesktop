@@ -87,10 +87,14 @@ public enum ControllerMouseEvent {
     private var accessKey = ""
     private var connectionTask: Task<Void, Never>?
     private var socket: (any SignalingConnection)?
+    private var isShuttingDown = false
     private var selectedHostID: String?
+    private var lastConnectedHostID: String?
     private var resumeHostID: String?
+    private enum SessionRestore: Equatable { case requested, ready, interrupted(hostID: String) }
+    private var sessionRestore: SessionRestore?
     public var sessionHostID: String? { state.active ? selectedHostID : nil }
-    public private(set) var restoredSessionRequested = false
+    public var hasRestoredSessionWindowRequest: Bool { sessionRestore == .ready }
     private var session: SignalingSession?
     @ObservationIgnored private var previousVideoStatistics: PeerStatistics.InboundVideo?
     @ObservationIgnored private var statisticsSamplingGeneration: UInt64 = 0
@@ -103,6 +107,7 @@ public enum ControllerMouseEvent {
     private var releaseRetryDelay: Duration = .milliseconds(50)
     private var localButtons: Set<MouseButton> = []
     private var nextInputID: UInt64 = 1
+    @ObservationIgnored private var shutdownRelease: (eventID: UInt64, completion: AsyncStream<Void>.Continuation)?
     private let now: () -> ContinuousClock.Instant
     @ObservationIgnored private var inputEchoes = InputEchoTracker()
     public var inputEchoRTT: InputEchoRTT? { inputEchoes.summary(at: now()) }
@@ -163,7 +168,7 @@ public enum ControllerMouseEvent {
     }
 
     private func startKeyboardTap() {
-        guard windowFocused, pictureReady, inputChannelState == .open,
+        guard !isShuttingDown, windowFocused, pictureReady, inputChannelState == .open,
               !keyboardCaptureAvailable, accessibilityGranted, !accessibilityResetInProgress,
               orderedInput.first != .releaseAll else { return }
         let started = keyboard.start(
@@ -244,7 +249,7 @@ public enum ControllerMouseEvent {
     }
 
     public func mouse(_ event: ControllerMouseEvent, at position: CGPoint, in picture: CGRect) {
-        guard inputChannelState != .closed, position.x.isFinite, position.y.isFinite,
+        guard !isShuttingDown, inputChannelState != .closed, position.x.isFinite, position.y.isFinite,
               picture.width.isFinite, picture.height.isFinite, picture.width > 0, picture.height > 0,
               picture.minX.isFinite, picture.minY.isFinite else { return }
         if !picture.contains(position) {
@@ -268,7 +273,7 @@ public enum ControllerMouseEvent {
     }
 
     public func releaseInput() {
-        guard inputChannelState != .closed else { return }
+        guard !isShuttingDown, inputChannelState != .closed else { return }
         cancelPendingInput()
         flushOrderedInput()
     }
@@ -370,6 +375,7 @@ public enum ControllerMouseEvent {
 
     private func clearInput() {
         inputChannelState = .closed
+        shutdownRelease?.completion.finish()
         inputEchoes = InputEchoTracker()
         captureSuspended = false
         stopKeyboardTap()
@@ -398,6 +404,7 @@ public enum ControllerMouseEvent {
         keyboardCapturePreferred: Bool = true,
         saveKeyboardCapturePreference: @escaping (Bool) -> Void = { _ in },
         now: @escaping () -> ContinuousClock.Instant = { .now },
+        savedHostID: String? = nil,
         resumeHostID: String? = nil
     ) {
         self.access = access
@@ -410,7 +417,8 @@ public enum ControllerMouseEvent {
         self.keyboardCapturePreferred = keyboardCapturePreferred
         self.saveKeyboardCapturePreference = saveKeyboardCapturePreference
         self.now = now
-        self.resumeHostID = resumeHostID
+        lastConnectedHostID = savedHostID
+        self.resumeHostID = resumeHostID ?? savedHostID
         permissionMonitor = Task { [weak self] in
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .seconds(2)) }
@@ -423,6 +431,7 @@ public enum ControllerMouseEvent {
     deinit { permissionMonitor?.cancel() }
 
     public func connect(to address: String, accessKey: String = "", retryRejectedAccessKey: Bool = false) {
+        guard !isShuttingDown else { return }
         let retrying = retryRejectedAccessKey && accessKeyError != nil
         guard retrying || self.address != address || !self.accessKey.utf8.elementsEqual(accessKey.utf8) else { return }
         self.address = address
@@ -436,7 +445,7 @@ public enum ControllerMouseEvent {
         previous?.cancel()
         connectionTask = Task {
             await previous?.value
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, !isShuttingDown else { return }
             defer {
                 if state.active { state = .disconnected(.networkInterrupted) }
                 clearSession()
@@ -466,11 +475,23 @@ public enum ControllerMouseEvent {
     }
 
     public func requestSession(with host: Device) async throws -> Bool {
-        guard let socket, host.role == .host, host.online,
-              hosts.contains(where: { $0.installationID == host.installationID && $0.online }) else { return false }
-        if let selectedHostID { return state.active && selectedHostID == host.installationID }
+        try await requestSession(with: host, restoring: false)
+    }
+
+    private func onlineHost(withID installationID: String) -> Device? {
+        hosts.first { $0.installationID == installationID && $0.online }
+    }
+
+    private func requestSession(with host: Device, restoring: Bool) async throws -> Bool {
+        guard let socket, host.role == .host, host.online, onlineHost(withID: host.installationID) != nil else { return false }
+        if let selectedHostID {
+            guard state.active, selectedHostID == host.installationID else { return false }
+            if !restoring { sessionRestore = nil }
+            return true
+        }
         state = .connecting
         selectedHostID = host.installationID
+        sessionRestore = restoring ? .requested : nil
         do {
             try await socket.send(SignalingMessage(.sessionRequest(hostInstallationID: host.installationID)))
             return self.socket === socket
@@ -478,6 +499,7 @@ public enum ControllerMouseEvent {
             if self.socket === socket {
                 state = .disconnected(.networkInterrupted)
                 selectedHostID = nil
+                sessionRestore = nil
                 logger.error("控制端会话请求失败：\(error.localizedDescription)")
             }
             throw error
@@ -489,10 +511,14 @@ public enum ControllerMouseEvent {
         switch message.payload {
         case let .deviceList(devices):
             hosts = devices.filter { $0.role == .host }
+            if case let .interrupted(hostID) = sessionRestore, onlineHost(withID: hostID) == nil {
+                sessionRestore = nil
+                state = .idle
+            }
             if let resumeHostID {
                 self.resumeHostID = nil
-                if !state.active, let host = hosts.first(where: { $0.installationID == resumeHostID && $0.online }) {
-                    restoredSessionRequested = (try? await requestSession(with: host)) == true
+                if !state.active, let host = onlineHost(withID: resumeHostID) {
+                    _ = try? await requestSession(with: host, restoring: true)
                 }
             }
         case let .sessionStarted(id, iceServers, _) where selectedHostID != nil && session == nil:
@@ -511,6 +537,7 @@ public enum ControllerMouseEvent {
                     switch event {
                     case .opened where inputChannelState == .connecting:
                         inputChannelState = .open
+                        lastConnectedHostID = selectedHostID
                         inputLogger.notice("Input channel opened")
                         flushOrderedInput()
                         startKeyboardTap()
@@ -522,6 +549,9 @@ public enum ControllerMouseEvent {
                         case .echo:
                             inputLogger.debug("Received inputEcho eventID=\(message.eventID, privacy: .public)")
                             inputEchoes.receive(message.eventID, at: now())
+                            if let shutdownRelease, shutdownRelease.eventID == message.eventID {
+                                shutdownRelease.completion.finish()
+                            }
                         case .notExecuted:
                             inputLogger.debug("Received inputNotExecuted eventID=\(message.eventID, privacy: .public)")
                             inputEchoes.discardUnexecuted(message.eventID)
@@ -537,45 +567,119 @@ public enum ControllerMouseEvent {
                     if let cursor = cursorImages.cursor(for: shape) { currentCursor = cursor }
                 }
                 current.observePath { [weak self, weak current] path in
-                    guard let self, let current, self.session === current else { return }
+                    guard let self, !isShuttingDown, let current, self.session === current else { return }
                     switch path {
                     case .direct: self.state = .direct
                     case .relay: self.state = .relay
                     case .connecting: self.state = .connecting
-                    case .failed: await self.end(.networkInterrupted)
+                    case .failed: await self.end(.networkInterrupted)?.value
                     }
                 }
+                if sessionRestore == .requested { sessionRestore = .ready }
             } catch {
-                clearSession()
-                state = .disconnected(.networkInterrupted)
+                finishSession(.networkInterrupted)
                 try await connection.send(SignalingMessage(.sessionEnded(sessionID: id, reason: .networkInterrupted)))
             }
         case let .sessionRejected(reason) where session == nil && selectedHostID != nil:
-            if state.active { state = .disconnected(reason) }
-            clearSession()
+            if state.active {
+                finishSession(reason)
+            } else {
+                clearSession()
+            }
         case let .offer(id, sdp) where session?.id == id:
             session?.receiveDescription(sdp, type: .offer, send: connection.send) { [weak self] in
-                await self?.end(.networkInterrupted)
+                await self?.end(.networkInterrupted)?.value
             }
         case let .iceCandidate(id, candidate) where session?.id == id:
             session?.addRemoteCandidate(candidate)
         case let .sessionEnded(id, reason) where session?.id == id:
-            state = .disconnected(reason)
-            clearSession()
+            finishSession(reason)
         default:
             break
         }
     }
 
-    public func disconnect() async { await end(.peerEnded) }
+    public func takeRestoredSessionWindowRequest() -> Bool {
+        guard hasRestoredSessionWindowRequest else { return false }
+        sessionRestore = nil
+        return true
+    }
 
-    private func end(_ reason: DisconnectReason) async {
-        guard state.active else { return }
-        state = .disconnected(reason)
-        // While a request is pending, its reply supplies the session ID to end.
-        guard let id = session?.id else { return }
+    private func finishSession(_ reason: DisconnectReason) {
+        let restoringHostID = sessionRestore == nil ? nil : selectedHostID
+        let hostWentOffline = restoringHostID.map {
+            reason == .hostDisconnected || (reason == .networkInterrupted && onlineHost(withID: $0) == nil)
+        } ?? false
+        state = hostWentOffline ? .idle : .disconnected(reason)
         clearSession()
-        try? await socket?.send(SignalingMessage(.sessionEnded(sessionID: id, reason: reason)))
+        if let restoringHostID, reason == .networkInterrupted, !hostWentOffline {
+            // The device list may confirm that the host went offline after either peer reported a failure.
+            sessionRestore = .interrupted(hostID: restoringHostID)
+        }
+    }
+
+    public func disconnect() async {
+        await endUserSession()?.value
+    }
+
+    public func sessionWindowClosed() {
+        _ = endUserSession()
+    }
+
+    private func endUserSession() -> Task<Void, Never>? {
+        resumeHostID = nil
+        lastConnectedHostID = nil
+        return end(.peerEnded)
+    }
+
+    public func shutdown(afterLastWindowClosed: Bool) async -> String? {
+        guard !isShuttingDown else { return nil }
+        isShuttingDown = true
+        let hostToRestore = afterLastWindowClosed ? lastConnectedHostID : nil
+        permissionMonitor?.cancel()
+        let connection = socket
+        socket = nil
+        if state.active { state = .disconnected(.controllerDisconnected) }
+        if inputChannelState == .open { await releaseInputBeforeShutdown() }
+        clearSession()
+        // The Go service ends the session when the controller's WebSocket closes.
+        await connection?.close(with: .goingAway)
+        connectionTask?.cancel()
+        return hostToRestore
+    }
+
+    private func releaseInputBeforeShutdown() async {
+        stopKeyboardTap()
+        let (releaseFinished, completion) = AsyncStream.makeStream(of: Void.self)
+        shutdownRelease = (nextInputID, completion)
+        // A successful send can still be queued in SCTP. Leave time for the host to echo execution.
+        let deadline = ContinuousClock.now + .milliseconds(500)
+        let timeout = Task {
+            do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
+            completion.finish()
+        }
+        clearInputQueue(enqueueRelease: true)
+        flushOrderedInput()
+
+        var waiting = releaseFinished.makeAsyncIterator()
+        _ = await waiting.next()
+        timeout.cancel()
+        shutdownRelease = nil
+    }
+
+    private func end(_ reason: DisconnectReason) -> Task<Void, Never>? {
+        guard state.active else { return nil }
+        // While a request is pending, its reply supplies the session ID to end.
+        guard let id = session?.id else {
+            state = .disconnected(reason)
+            return nil
+        }
+        finishSession(reason)
+        guard let socket else { return nil }
+        return Task { [weak self] in
+            guard self?.socket === socket else { return }
+            try? await socket.send(SignalingMessage(.sessionEnded(sessionID: id, reason: reason)))
+        }
     }
 
     private func clearSession() {
@@ -589,6 +693,7 @@ public enum ControllerMouseEvent {
         session?.close()
         session = nil
         selectedHostID = nil
+        sessionRestore = nil
     }
 }
 
