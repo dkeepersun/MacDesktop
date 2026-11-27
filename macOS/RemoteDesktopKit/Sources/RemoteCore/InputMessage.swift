@@ -57,18 +57,27 @@ public struct InputMessage: Codable, Equatable, Sendable {
         case releaseAll
         case echo
         case notExecuted
+
+        package var changesMouseButtons: Bool {
+            switch self {
+            case .down, .up, .releaseAll: true
+            default: false
+            }
+        }
     }
 
     public let eventID: UInt64
     public let action: Action
+    public let afterButtonEventID: UInt64?
 
-    public init(_ eventID: UInt64, _ action: Action) {
+    public init(_ eventID: UInt64, _ action: Action, afterButtonEventID: UInt64? = nil) {
         self.eventID = eventID
         self.action = action
+        self.afterButtonEventID = afterButtonEventID
     }
 
     private enum Field: String, CodingKey {
-        case eventID, type, button, clickCount, x, y, code, `repeat`, macOSKey
+        case eventID, type, button, clickCount, x, y, code, `repeat`, macOSKey, afterButtonEventID
         case deltaX, deltaY, scrollPhase, momentumPhase
     }
     private enum Kind: String, Codable {
@@ -96,6 +105,11 @@ public struct InputMessage: Codable, Equatable, Sendable {
         let fields = try decoder.container(keyedBy: Field.self)
         let kind = try fields.decode(Kind.self, forKey: .type)
         eventID = try fields.decode(UInt64.self, forKey: .eventID)
+        afterButtonEventID = try fields.decodeIfPresent(UInt64.self, forKey: .afterButtonEventID)
+        if let afterButtonEventID, kind != .mouseMove || afterButtonEventID == 0 || afterButtonEventID >= eventID {
+            throw DecodingError.dataCorruptedError(forKey: .afterButtonEventID, in: fields,
+                                                   debugDescription: "Expected an earlier button event ID on a movement")
+        }
         func coordinate(_ key: Field) throws -> CGFloat {
             let value = try fields.decode(CGFloat.self, forKey: key)
             guard (0...1).contains(value) else {
@@ -160,6 +174,7 @@ public struct InputMessage: Codable, Equatable, Sendable {
         switch action {
         case .move(let point):
             try position(point)
+            try fields.encodeIfPresent(afterButtonEventID, forKey: .afterButtonEventID)
         case let .down(button, count, point), let .up(button, count, point):
             try position(point)
             try fields.encode(button, forKey: .button)

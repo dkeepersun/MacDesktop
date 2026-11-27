@@ -1059,12 +1059,34 @@ private func echo(for input: InputMessage) -> InputMessage {
     #expect(fixture.peer.pointerSent.count == 1)
 }
 
+@Test(.timeLimit(.minutes(1))) @MainActor func openingPointerCarriesOverTheLatestUnsentFallbackMove() async throws {
+    let fixture = try await ControllerFixture()
+    defer { fixture.connection.finish() }
+    try await fixture.startSession(openInput: true, hasPointer: false)
+    let controller = fixture.controller
+    let picture = CGRect(x: 0, y: 0, width: 1, height: 1)
+    let position = CGPoint(x: 0.25, y: 0.25)
+    let scroll = ScrollInput(deltaX: 0, deltaY: 10)
+    fixture.peer.acceptInput = false
+    controller.mouse(.move, at: position, in: picture)
+    controller.mouse(.scroll(scroll), at: position, in: picture)
+    #expect(fixture.peer.inputAttempts == [InputMessage(1, .move(position))])
+
+    fixture.peer.onPointer?(.opened)
+    controller.displayFrame()
+    #expect(fixture.peer.inputSent.isEmpty)
+    #expect(fixture.peer.pointerSent == [InputMessage(3, .move(position))])
+
+    fixture.peer.acceptInput = true
+    controller.displayFrame()
+    #expect(fixture.peer.inputSent == [InputMessage(2, .scroll(scroll, at: position))])
+}
+
 @Test(.timeLimit(.minutes(1))) @MainActor func delayedMouseUpKeepsItsSequenceBeforeLaterHover() async throws {
     let fixture = try await ControllerFixture()
     defer { fixture.connection.finish() }
     try await fixture.startSession(openInput: true)
     let controller = fixture.controller
-    fixture.peer.onPointer?(.opened)
     let picture = CGRect(x: 0, y: 0, width: 1, height: 1)
     let start = CGPoint(x: 0.25, y: 0.25)
     let end = CGPoint(x: 0.5, y: 0.5)
@@ -1074,7 +1096,7 @@ private func echo(for input: InputMessage) -> InputMessage {
     controller.mouse(.up(.left, 1), at: end, in: picture)
     controller.mouse(.move, at: hover, in: picture)
     controller.displayFrame()
-    #expect(fixture.peer.pointerSent == [InputMessage(3, .move(hover))])
+    #expect(fixture.peer.pointerSent == [InputMessage(3, .move(hover), afterButtonEventID: 2)])
 
     fixture.peer.acceptInput = true
     controller.displayFrame()
@@ -1263,7 +1285,7 @@ private func echo(for input: InputMessage) -> InputMessage {
     controller.displayFrame()
     controller.displayFrame()
     #expect(fixture.peer.inputAttempts.map(\.action) == [.releaseAll])
-    #expect(fixture.peer.pointerSent == [InputMessage(4, .move(point))])
+    #expect(fixture.peer.pointerSent == [InputMessage(4, .move(point), afterButtonEventID: 1)])
 
     try await Task.sleep(for: .milliseconds(350))
     #expect(fixture.peer.inputSent.isEmpty)
@@ -1302,8 +1324,8 @@ private func echo(for input: InputMessage) -> InputMessage {
     #expect(fixture.peer.inputAttempts.map(\.action) == [.releaseAll])
 
     fixture.peer.rejectedAction = nil
-    #expect(await fixture.peer.waitForInput(.releaseAll) == InputMessage(1, .releaseAll))
-    #expect(fixture.peer.inputSent == [InputMessage(1, .releaseAll)])
+    #expect(await fixture.peer.waitForInput(.releaseAll) == InputMessage(4, .releaseAll))
+    #expect(fixture.peer.inputSent == [InputMessage(4, .releaseAll)])
 }
 
 @Test(.timeLimit(.minutes(1))) @MainActor func aLateRetryThatSucceedsKeepsCaptureActive() async throws {
@@ -1479,7 +1501,7 @@ private enum InputCancellation: CaseIterable {
     #expect(fixture.peer.inputSent.map(\.action) == [
         .keyDown("ShiftLeft"), .down(.left, 1, start), .keyUp("ShiftLeft"), .up(.left, 1, end),
     ])
-    #expect(fixture.peer.pointerSent == [InputMessage(3, .move(end))])
+    #expect(fixture.peer.pointerSent == [InputMessage(3, .move(end), afterButtonEventID: 2)])
 }
 
 @Test(.timeLimit(.minutes(1))) @MainActor func escapeSendsWithoutWaitingForThePointerFrame() async throws {
@@ -1501,7 +1523,7 @@ private enum InputCancellation: CaseIterable {
     ])
     #expect(fixture.peer.pointerSent.isEmpty)
     fixture.controller.displayFrame()
-    #expect(fixture.peer.pointerSent == [InputMessage(3, .move(end))])
+    #expect(fixture.peer.pointerSent == [InputMessage(3, .move(end), afterButtonEventID: 1)])
 }
 
 @Test(.timeLimit(.minutes(1)), arguments: [false, true])
@@ -1536,7 +1558,7 @@ private enum InputCancellation: CaseIterable {
     #expect(fixture.peer.pointerSent.isEmpty)
     fixture.peer.acceptPointer = true
     controller.displayFrame()
-    #expect(fixture.peer.pointerSent == [InputMessage(4, .move(latest))])
+    #expect(fixture.peer.pointerSent == [InputMessage(4, .move(latest), afterButtonEventID: 1)])
 }
 
 @Test(.timeLimit(.minutes(1)), arguments: [false, true])
@@ -1562,7 +1584,7 @@ private enum InputCancellation: CaseIterable {
     fixture.peer.acceptInput = true
     controller.displayFrame()
     #expect(fixture.peer.inputSent == [InputMessage(1, down), InputMessage(2, up)])
-    #expect(fixture.peer.pointerSent == [InputMessage(3, .move(hover))])
+    #expect(fixture.peer.pointerSent == [InputMessage(3, .move(hover), afterButtonEventID: 2)])
 }
 
 @Test(.timeLimit(.minutes(1)), arguments: [false, true])
@@ -1853,7 +1875,7 @@ private enum InputCancellation: CaseIterable {
     ])
     #expect(fixture.peer.pointerSent == [
         InputMessage(1, .move(CGPoint(x: 0.25, y: 0.25))),
-        InputMessage(3, .move(CGPoint(x: 0.75, y: 0.75))),
+        InputMessage(3, .move(CGPoint(x: 0.75, y: 0.75)), afterButtonEventID: 2),
     ])
 }
 
@@ -1918,7 +1940,7 @@ private enum InputCancellation: CaseIterable {
     ])
     fixture.peer.acceptPointer = true
     controller.displayFrame()
-    #expect(fixture.peer.pointerSent == [InputMessage(4, .move(CGPoint(x: 0.25, y: 0.5)))])
+    #expect(fixture.peer.pointerSent == [InputMessage(4, .move(CGPoint(x: 0.25, y: 0.5)), afterButtonEventID: 2)])
     #expect(fixture.peer.inputSent.count == 3)
 
     fixture.peer.acceptInput = false
@@ -1997,7 +2019,7 @@ private enum InputCancellation: CaseIterable {
     fixture.peer.acceptPointer = true
     fixture.controller.displayFrame()
     #expect(fixture.peer.inputSent == expected)
-    #expect(fixture.peer.pointerSent == (rejectMove ? [] : [InputMessage(2, lastMove)]))
+    #expect(fixture.peer.pointerSent == (rejectMove ? [] : [InputMessage(2, lastMove, afterButtonEventID: 1)]))
 }
 
 @MainActor private final class AnswerPeer: ControllerSessionPeer {

@@ -391,21 +391,23 @@ enum WebRTCError: Error {
     }
 
     nonisolated func dataChannelDidChangeState(_ channel: RTCDataChannel) {
+        let state = channel.readyState
         let event: InputChannelEvent
-        switch channel.readyState {
+        switch state {
         case .open: event = .opened
-        case .closed: event = .closed
+        case .closing, .closed: event = .closed
         default: return
         }
         DispatchQueue.main.async { [weak self] in
             guard let self, !closed else { return }
+            if pointerChannel === channel {
+                onPointer?(event)
+                return
+            }
+            guard state != .closing else { return }
             if rtcTransferChannel === channel {
                 if case .opened = event { onTransfer?(.opened) }
                 if case .closed = event { onTransfer?(.closed) }
-                return
-            }
-            if pointerChannel === channel {
-                onPointer?(event)
                 return
             }
             guard inputChannel === channel else { return }

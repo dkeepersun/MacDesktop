@@ -58,19 +58,20 @@ func TestInputFixturesRoundTrip(t *testing.T) {
 		Value uint16 `json:"value"`
 	}
 	type input struct {
-		Type          string    `json:"type"`
-		ID            uint64    `json:"eventID"`
-		X             *float64  `json:"x,omitempty"`
-		Y             *float64  `json:"y,omitempty"`
-		Button        string    `json:"button,omitempty"`
-		Clicks        int       `json:"clickCount,omitempty"`
-		Code          string    `json:"code,omitempty"`
-		Repeat        *bool     `json:"repeat,omitempty"`
-		MacOSKey      *macOSKey `json:"macOSKey,omitempty"`
-		DeltaX        *float64  `json:"deltaX,omitempty"`
-		DeltaY        *float64  `json:"deltaY,omitempty"`
-		ScrollPhase   *uint32   `json:"scrollPhase,omitempty"`
-		MomentumPhase *uint32   `json:"momentumPhase,omitempty"`
+		Type               string    `json:"type"`
+		ID                 uint64    `json:"eventID"`
+		AfterButtonEventID *uint64   `json:"afterButtonEventID,omitempty"`
+		X                  *float64  `json:"x,omitempty"`
+		Y                  *float64  `json:"y,omitempty"`
+		Button             string    `json:"button,omitempty"`
+		Clicks             int       `json:"clickCount,omitempty"`
+		Code               string    `json:"code,omitempty"`
+		Repeat             *bool     `json:"repeat,omitempty"`
+		MacOSKey           *macOSKey `json:"macOSKey,omitempty"`
+		DeltaX             *float64  `json:"deltaX,omitempty"`
+		DeltaY             *float64  `json:"deltaY,omitempty"`
+		ScrollPhase        *uint32   `json:"scrollPhase,omitempty"`
+		MomentumPhase      *uint32   `json:"momentumPhase,omitempty"`
 	}
 	fixtures := []string{
 		"mouseMove", "mouseDown", "mouseUp", "keyDown", "keyDown-repeat", "keyDown-macOSAuxiliary",
@@ -94,6 +95,10 @@ func TestInputFixturesRoundTrip(t *testing.T) {
 			kind, _, _ := strings.Cut(fixture, "-")
 			if message.Type != kind || message.ID == 0 {
 				t.Fatalf("invalid input envelope: %s", data)
+			}
+			if directory == "pointer" && (message.AfterButtonEventID == nil || *message.AfterButtonEventID == 0 ||
+				*message.AfterButtonEventID >= message.ID) {
+				t.Fatalf("expected an earlier button event ID in the pointer fixture: %s", data)
 			}
 			switch kind {
 			case "mouseMove", "mouseDown", "mouseUp":

@@ -1075,7 +1075,8 @@ private enum SessionPowerEnd: CaseIterable {
     await host.close()
 }
 
-@Test(.timeLimit(.minutes(1))) @MainActor func failedPointerInjectionDoesNotReinstateAnOlderPosition() async throws {
+@Test(.timeLimit(.minutes(1)), arguments: [false, true])
+@MainActor func failedMovementDoesNotReinstateAnOlderPosition(newerOnPointer: Bool) async throws {
     let peer = OfferPeer()
     var attempts: [CGPoint] = []
     let host = HostSessionEngine(capture: Capture(), access: grantedHostPermissions(), inject: {
@@ -1083,14 +1084,17 @@ private enum SessionPowerEnd: CaseIterable {
         return attempts.count > 1
     }, makePeer: { _, _ in peer }, send: { _ in })
     try await host.receive(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
+    let input = try #require(peer.onInput)
     let pointer = try #require(peer.onPointer)
-    pointer(.message(InputMessage(2, .move(.zero))))
+    let newer = newerOnPointer ? pointer : input
+    let older = newerOnPointer ? input : pointer
+    newer(.message(InputMessage(2, .move(.zero))))
     try await waitFor { attempts.count == 1 }
 
-    pointer(.message(InputMessage(1, .move(CGPoint(x: 0.5, y: 0.5)))))
-    let input = try #require(peer.onInput)
+    older(.message(InputMessage(1, .move(CGPoint(x: 0.5, y: 0.5)))))
     input(.message(InputMessage(3, .releaseAll)))
     var replies = peer.echoes.stream.makeAsyncIterator()
+    try #require(await replies.next() == InputMessage(newerOnPointer ? 1 : 2, .notExecuted))
     try #require(await replies.next() == InputMessage(3, .echo))
     #expect(attempts == [CGPoint(x: -400, y: 50)])
     pointer(.message(InputMessage(4, .move(CGPoint(x: 1, y: 1)))))
@@ -1100,17 +1104,24 @@ private enum SessionPowerEnd: CaseIterable {
 }
 
 @Test(.timeLimit(.minutes(1)), arguments: [false, true])
-@MainActor func delayedReleasePreservesTheNewerPointerPosition(retriesRelease: Bool) async throws {
+@MainActor func pointerAfterClickWaitsForTheRelease(retriesRelease: Bool) async throws {
     let peer = OfferPeer()
     let capture = Capture()
     var posted: [PostedMouseEvent] = []
-    var backgroundRetryStarted = false
+    let background = AsyncStream.makeStream(of: Void.self)
+    let resume = AsyncStream.makeStream(of: Void.self)
+    defer { resume.continuation.finish() }
+    var releaseReady = !retriesRelease
     let host = HostSessionEngine(makeCapture: { capture }, permissionProbe: capture, access: grantedHostPermissions(), inject: {
-        if $0.kind == .up(.left), retriesRelease, !backgroundRetryStarted { return false }
+        if $0.kind == .up(.left), !releaseReady { return false }
         posted.append($0)
         return true
-    }, sleepBeforeReleaseRetry: { phase, _ in
-        if case .background = phase { backgroundRetryStarted = true }
+    }, injectKey: { _ in true }, sleepBeforeReleaseRetry: { phase, _ in
+        guard case .background = phase else { return }
+        background.continuation.yield()
+        var wakeup = resume.stream.makeAsyncIterator()
+        _ = await wakeup.next()
+        releaseReady = true
     }, makePeer: { _, _ in peer }, send: { _ in })
     try await host.receive(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
     let input = try #require(peer.onInput)
@@ -1118,14 +1129,30 @@ private enum SessionPowerEnd: CaseIterable {
     var replies = peer.echoes.stream.makeAsyncIterator()
     input(.message(InputMessage(1, .down(.left, 1, .zero))))
     try #require(await replies.next() == InputMessage(1, .echo))
-    pointer(.message(InputMessage(3, .move(CGPoint(x: 0.75, y: 0.75)))))
-    try await waitFor { posted.count == 2 }
-    input(.message(InputMessage(2, .up(.left, 1, CGPoint(x: 0.5, y: 0.5)))))
-    try #require(await replies.next() == InputMessage(2, .echo))
-
-    #expect(backgroundRetryStarted == retriesRelease)
-    #expect(posted.suffix(2) == [
-        PostedMouseEvent(kind: .up(.left), point: CGPoint(x: 0, y: 275), clickCount: 1, finalDragClickCount: 1),
+    let hoverJSON = #"{"type":"mouseMove","eventID":4,"afterButtonEventID":3,"x":0.75,"y":0.75}"#
+    let hover = try JSONDecoder().decode(InputMessage.self, from: Data(hoverJSON.utf8))
+    let release = InputMessage(3, .up(.left, 1, .zero))
+    if retriesRelease {
+        input(.message(release))
+        var waiting = background.stream.makeAsyncIterator()
+        try #require(await waiting.next() != nil)
+        pointer(.message(hover))
+        input(.message(InputMessage(5, .keyDown("KeyA"))))
+        try #require(await replies.next() == InputMessage(5, .echo))
+        #expect(posted.map(\.kind) == [.down(.left)])
+        resume.continuation.yield()
+    } else {
+        pointer(.message(hover))
+        input(.message(InputMessage(2, .keyDown("KeyA"))))
+        try #require(await replies.next() == InputMessage(2, .echo))
+        #expect(posted.map(\.kind) == [.down(.left)])
+        input(.message(release))
+    }
+    try #require(await replies.next() == InputMessage(3, .echo))
+    try await waitFor { posted.count >= 3 }
+    #expect(posted == [
+        PostedMouseEvent(kind: .down(.left), point: CGPoint(x: -400, y: 50), clickCount: 1),
+        PostedMouseEvent(kind: .up(.left), point: CGPoint(x: -400, y: 50), clickCount: 1),
         PostedMouseEvent(kind: .move, point: CGPoint(x: 200, y: 387.5)),
     ])
     await host.close()
@@ -1962,7 +1989,8 @@ private enum ReleaseTrigger: CaseIterable {
     await host.close()
 }
 
-@Test(.timeLimit(.minutes(1))) @MainActor func delayedMouseUpPreservesItsTargetAndOtherHeldInput() async throws {
+@Test(.timeLimit(.minutes(1)), arguments: [false, true])
+@MainActor func delayedMouseUpPreservesItsTargetAndOtherHeldInput(usesPointer: Bool) async throws {
     let peer = OfferPeer()
     var results: [InputMessage] = []
     peer.acceptsEcho = {
@@ -1990,11 +2018,17 @@ private enum ReleaseTrigger: CaseIterable {
     #expect(await echoIDs(through: 3, from: peer.echoes.stream) == [1, 2, 3])
 
     deliver(.message(InputMessage(4, .up(.left, 2, CGPoint(x: 1, y: 1)))))
-    deliver(.message(InputMessage(5, .move(CGPoint(x: 0.5, y: 0.5)))))
+    let center = CGPoint(x: 0.5, y: 0.5)
+    if usesPointer {
+        let pointer = try #require(peer.onPointer)
+        pointer(.message(InputMessage(5, .move(center), afterButtonEventID: 4)))
+    } else {
+        deliver(.message(InputMessage(5, .move(center))))
+    }
     let scroll = ScrollInput(deltaX: -4, deltaY: 8, scrollPhase: CGScrollPhase.changed.rawValue)
     deliver(.message(InputMessage(6, .scroll(scroll, at: CGPoint(x: 0.25, y: 0.5)))))
     deliver(.message(InputMessage(7, .keyDown("KeyA"))))
-    #expect(await echoIDs(through: 7, from: peer.echoes.stream) == [5, 6, 7])
+    #expect(await echoIDs(through: 7, from: peer.echoes.stream) == (usesPointer ? [6, 7] : [5, 6, 7]))
     #expect(mouse.posted.map(\.kind) == [.down(.right), .down(.left), .drag(.right)])
     #expect(mouse.posted.last?.point == CGPoint(x: 0, y: 275))
     #expect(mouse.posted.last?.flags.contains(.maskShift) == true)

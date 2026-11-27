@@ -113,6 +113,7 @@ public enum ControllerMouseEvent {
     private var inputChannelState = InputChannelState.closed
     private var pointerChannelOpen = false
     private var pendingMove: CGPoint?
+    private var lastButtonEventID: UInt64?
     private var orderedInput: ArraySlice<InputMessage> = []
     private var inputRetry: Task<Void, Never>?
     private var inputSendBlockedAt: ContinuousClock.Instant?
@@ -311,7 +312,9 @@ public enum ControllerMouseEvent {
             orderedInput.append(makeInput(.move(pendingMove)))
             self.pendingMove = nil
         }
-        orderedInput.append(makeInput(action))
+        let message = makeInput(action)
+        if action.changesMouseButtons { lastButtonEventID = message.eventID }
+        orderedInput.append(message)
         flushOrderedInput()
     }
 
@@ -370,13 +373,12 @@ public enum ControllerMouseEvent {
         flushOrderedInput()
         guard !isShuttingDown, inputChannelState != .closed, let pendingMove,
               let peer = session?.peer as? any ControllerSessionPeer else { return }
-        let message = InputMessage(nextInputID, .move(pendingMove))
         let sent: Bool
         if pointerChannelOpen {
-            sent = peer.sendPointer(message)
+            sent = peer.sendPointer(InputMessage(nextInputID, .move(pendingMove), afterButtonEventID: lastButtonEventID))
         } else {
             guard inputChannelState == .open, orderedInput.isEmpty, peer.hasInputBufferCapacity else { return }
-            sent = sendInput(message)
+            sent = sendInput(InputMessage(nextInputID, .move(pendingMove)))
         }
         if sent {
             nextInputID += 1
@@ -433,6 +435,7 @@ public enum ControllerMouseEvent {
     private func clearInput() {
         inputChannelState = .closed
         pointerChannelOpen = false
+        lastButtonEventID = nil
         shutdownRelease?.completion.finish()
         inputEchoes = InputEchoTracker()
         captureSuspended = false
@@ -451,7 +454,12 @@ public enum ControllerMouseEvent {
             releaseRetryDelay = .milliseconds(50)
         }
         pendingMove = nil
-        orderedInput = enqueueRelease ? [existingRelease ?? makeInput(.releaseAll)] : []
+        orderedInput = []
+        if enqueueRelease {
+            let release = makeInput(.releaseAll)
+            lastButtonEventID = release.eventID
+            orderedInput.append(release)
+        }
         localButtons.removeAll()
     }
 
@@ -628,6 +636,13 @@ public enum ControllerMouseEvent {
                     switch event {
                     case .opened:
                         pointerChannelOpen = true
+                        if pendingMove == nil,
+                           let latest = orderedInput.last(where: {
+                               if case .move = $0.action { return true }
+                               return $0.action.changesMouseButtons
+                           }), case .move(let point) = latest.action {
+                            pendingMove = point
+                        }
                         orderedInput.removeAll { if case .move = $0.action { true } else { false } }
                     case .closed:
                         pointerChannelOpen = false

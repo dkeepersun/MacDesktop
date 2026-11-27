@@ -46,7 +46,7 @@ func sharedInputFixtureRoundTrips(kind: String) throws {
     let file = protocolFixtureRoot.appending(path: "pointer/mouseMove.json")
     let data = try Data(contentsOf: file)
     let message = try JSONDecoder().decode(InputMessage.self, from: data)
-    #expect(message == InputMessage(1, .move(CGPoint(x: 0.25, y: 1))))
+    #expect(message == InputMessage(4, .move(CGPoint(x: 0.25, y: 1)), afterButtonEventID: 3))
     #expect(try canonicalJSON(JSONEncoder().encode(message)) == canonicalJSON(data))
 }
 
@@ -63,6 +63,9 @@ func sharedInputResultIsRecognizedByTheInputChannel(kind: String, eventID: UInt6
 
 @Test(arguments: [
     #"{"type":"mouseMove","eventID":1,"x":0,"y":1.01}"#,
+    #"{"type":"mouseMove","eventID":2,"afterButtonEventID":2,"x":0,"y":1}"#,
+    #"{"type":"mouseMove","eventID":2,"afterButtonEventID":0,"x":0,"y":1}"#,
+    #"{"type":"keyDown","eventID":2,"afterButtonEventID":1,"code":"KeyA"}"#,
     #"{"type":"mouseDown","eventID":2,"button":"middle","clickCount":1,"x":0,"y":0}"#,
     #"{"type":"mouseUp","eventID":3,"button":"left","clickCount":0,"x":0,"y":0}"#,
     #"{"type":"mouseDown","eventID":2,"button":"left","clickCount":1,"y":0}"#,
