@@ -23,7 +23,7 @@ import Testing
     #expect(pair.hostChannel.sent.isEmpty)
 }
 
-@Test @MainActor func clipboardTransferPausesAtHighWaterAndResumesAtLowWater() {
+@Test @MainActor func clipboardTransferPausesAtHighWaterAndResumesAtLowWater() throws {
     let pair = ClipboardPair()
     defer { pair.close() }
     let text = String(repeating: "传输📋", count: 16_000)
@@ -38,14 +38,14 @@ import Testing
     #expect(pair.hostChannel.sent.isEmpty)
 
     pair.hostChannel.bufferedAmount = 128 * 1024
-    pair.host.checkClipboard()
-    let chunks = pair.hostChannel.sent.filter { $0.isBinary }
+    var packets = try pair.hostChannel.collectTransfer(from: pair.host, maximumChecks: text.utf8.count + 2)
+    let end = packets.removeLast()
+    let chunks = packets.filter { $0.isBinary }
     #expect(chunks.count > 1)
     #expect(chunks.allSatisfy { $0.data.count <= 65_536 })
-    pair.deliver()
+    pair.controllerChannel.receive(packets)
     #expect(pair.controllerClipboard.text == nil)
-    pair.host.checkClipboard()
-    pair.deliver()
+    pair.controllerChannel.receive([end])
     #expect(pair.controllerClipboard.text == text)
 }
 
@@ -91,24 +91,23 @@ import Testing
     let pair = ClipboardPair()
     defer { pair.close() }
     let text = String(repeating: "abc", count: 30_000)
-    pair.hostClipboard.copy(text)
-    pair.host.checkClipboard()
-    let packets = pair.hostChannel.sent
-    try #require(packets.count == 4)
-    let indices = duplicate ? [0, 1, 1, 2, 3] : [0, 2, 1, 3]
-    for index in indices {
-        let packet = packets[index]
-        pair.controllerChannel.onTransfer?(.message(packet.data, isBinary: packet.isBinary))
+    var packets = try pair.collectHostCopy(text)
+    let chunkIndices = packets.indices.filter { packets[$0].isBinary }
+    let first = try #require(chunkIndices.first)
+    if duplicate {
+        packets.insert(packets[first], at: first)
+    } else {
+        let second = try #require(chunkIndices.dropFirst().first)
+        packets.swapAt(first, second)
     }
+    pair.controllerChannel.receive(packets)
     #expect(pair.controllerClipboard.text == nil)
     let response = try #require(pair.controllerChannel.sent.first)
     let control = try JSONDecoder().decode(TransferControl.self, from: response.data)
     #expect(control.type == .error)
 
-    pair.hostChannel.sent.removeAll()
-    pair.hostClipboard.copy("下一次正常传输")
-    pair.host.checkClipboard()
     pair.deliver()
+    pair.controllerChannel.receive(try pair.collectHostCopy("下一次正常传输"))
     #expect(pair.controllerClipboard.text == "下一次正常传输")
 }
 
@@ -184,6 +183,21 @@ import Testing
     #expect(pair.controllerClipboard.text == "下一次复制")
 }
 
+@Test(arguments: [true, false]) @MainActor func clipboardTransferRecoversAfterAnInvalidEnd(malformedJSON: Bool) throws {
+    let pair = ClipboardPair()
+    defer { pair.close() }
+    var packets = try pair.collectHostCopy("未收到有效结束报文")
+    packets.removeLast()
+    let invalidEnd = malformedJSON ? Data("{".utf8) :
+        try JSONEncoder().encode(TransferControl(.end, id: UUID()))
+    packets.append((invalidEnd, isBinary: false))
+    pair.controllerChannel.receive(packets)
+    #expect(pair.controllerClipboard.text == nil)
+
+    pair.controllerChannel.receive(try pair.collectHostCopy("下一次正常传输"))
+    #expect(pair.controllerClipboard.text == "下一次正常传输")
+}
+
 @Test @MainActor func clipboardTransferIgnoresQueuedContentAcrossDisableAndReenable() {
     let pair = ClipboardPair()
     defer { pair.close() }
@@ -257,6 +271,12 @@ func clipboardTransferControlFixtureRoundTrip(_ kind: String) throws {
         }
     }
 
+    func collectHostCopy(_ text: String) throws -> [TransferTestChannel.Packet] {
+        hostClipboard.copy(text)
+        // Even one payload byte per check needs at most this many checks, including start and end.
+        return try hostChannel.collectTransfer(from: host, maximumChecks: text.utf8.count + 2)
+    }
+
     func close() {
         hostChannel.close()
         controllerChannel.close()
@@ -281,9 +301,11 @@ func clipboardTransferControlFixtureRoundTrip(_ kind: String) throws {
 }
 
 @MainActor private final class TransferTestChannel: TransferChannel {
+    typealias Packet = (data: Data, isBinary: Bool)
+
     var onTransfer: ((TransferChannelEvent) -> Void)?
     var bufferedAmount: UInt64?
-    var sent: [(data: Data, isBinary: Bool)] = []
+    var sent: [Packet] = []
     var rejectNextBinarySend = false
 
     func open() {
@@ -306,12 +328,33 @@ func clipboardTransferControlFixtureRoundTrip(_ kind: String) throws {
         return true
     }
 
+    func collectTransfer(from sender: ClipboardTransfer, maximumChecks: Int) throws -> [Packet] {
+        for _ in 0..<maximumChecks {
+            sender.checkClipboard()
+            if let last = sent.last, !last.isBinary,
+               let control = try? JSONDecoder().decode(TransferControl.self, from: last.data),
+               control.type == .end {
+                break
+            }
+        }
+        let last = try #require(sent.last)
+        try #require(!last.isBinary)
+        try #require(JSONDecoder().decode(TransferControl.self, from: last.data).type == .end)
+        let packets = sent
+        sent.removeAll()
+        return packets
+    }
+
+    func receive(_ packets: [Packet]) {
+        for packet in packets {
+            onTransfer?(.message(packet.data, isBinary: packet.isBinary))
+        }
+    }
+
     func drain(to other: TransferTestChannel) {
         let packets = sent
         sent.removeAll()
-        for packet in packets {
-            other.onTransfer?(.message(packet.data, isBinary: packet.isBinary))
-        }
+        other.receive(packets)
     }
 }
 

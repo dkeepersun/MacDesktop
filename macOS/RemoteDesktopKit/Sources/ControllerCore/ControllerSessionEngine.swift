@@ -99,6 +99,7 @@ public enum ControllerMouseEvent {
     private let clipboard: (any ClipboardText)?
     private let transferSleep: TransferSleep
     public private(set) var clipboardSyncEnabled: Bool
+    public private(set) var clipboardSyncStatus: ClipboardSyncStatus = .unavailable
     private let saveClipboardSyncPreference: (Bool) -> Void
     @ObservationIgnored private var previousVideoStatistics: PeerStatistics.InboundVideo?
     @ObservationIgnored private var statisticsSamplingGeneration: UInt64 = 0
@@ -552,7 +553,11 @@ public enum ControllerMouseEvent {
                 let current = SignalingSession(id: id, peer: peer)
                 session = current
                 current.installClipboardTransfer(clipboard: clipboard, role: .controller,
-                                                 enabled: clipboardSyncEnabled, sleep: transferSleep)
+                                                 enabled: clipboardSyncEnabled, sleep: transferSleep) {
+                    [weak self, weak current] status in
+                    guard let self, let current, session === current else { return }
+                    clipboardSyncStatus = status
+                }
                 inputChannelState = .connecting
                 peer.onInput = { [weak self, weak current] event in
                     guard let self, let current, self.session === current else { return }

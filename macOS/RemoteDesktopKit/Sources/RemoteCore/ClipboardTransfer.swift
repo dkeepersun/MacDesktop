@@ -8,6 +8,13 @@ import Foundation
 
 public typealias TransferSleep = @MainActor (Duration) async throws -> Void
 
+public enum ClipboardSyncStatus: Equatable {
+    case unavailable
+    case awaitingHost
+    case enabled
+    case disabled
+}
+
 public enum TransferChannelEvent: Sendable {
     case opened
     case message(Data, isBinary: Bool)
@@ -59,6 +66,7 @@ public enum TransferChannelEvent: Sendable {
     private let channel: any TransferChannel
     private let role: Role
     private let sleep: TransferSleep
+    private let onStatusChange: ((ClipboardSyncStatus) -> Void)?
     private var preferred: Bool
     private var enabled = false
     private var changeCount = 0
@@ -74,12 +82,13 @@ public enum TransferChannelEvent: Sendable {
 
     package init(
         clipboard: any ClipboardText, channel: any TransferChannel, role: Role,
-        enabled: Bool = true, sleep: @escaping TransferSleep
+        enabled: Bool = true, sleep: @escaping TransferSleep, onStatusChange: ((ClipboardSyncStatus) -> Void)? = nil
     ) {
         self.clipboard = clipboard
         self.channel = channel
         self.role = role
         self.sleep = sleep
+        self.onStatusChange = onStatusChange
         preferred = enabled
         channel.onTransfer = { [weak self] event in self?.handle(event) }
         if channel.bufferedAmount != nil { start() }
@@ -162,6 +171,7 @@ public enum TransferChannelEvent: Sendable {
         pendingPolicy = nil
         firstPolicy = true
         resetContent()
+        onStatusChange?(.unavailable)
     }
 
     private func resetContent() {
@@ -177,6 +187,7 @@ public enum TransferChannelEvent: Sendable {
         let id = UUID()
         expectedPolicyAck = id
         pendingPolicy = TransferControl(.clipboardSync, id: id, enabled: preferred)
+        onStatusChange?(.awaitingHost)
         flushPolicy()
     }
 
@@ -187,6 +198,7 @@ public enum TransferChannelEvent: Sendable {
     }
 
     private func receiveControl(_ message: TransferControl) {
+        guard enabled || message.type == .clipboardSync || message.type == .ack else { return }
         let id = message.transferID
         switch message.type {
         case .clipboardSync:
@@ -202,22 +214,14 @@ public enum TransferChannelEvent: Sendable {
             guard role == .controller, id == expectedPolicyAck else { return }
             expectedPolicyAck = nil
             enabled = preferred
+            onStatusChange?(enabled ? .enabled : .disabled)
             checkClipboard()
-        default:
-            guard enabled else { return }
-            receiveContentControl(message)
-        }
-    }
-
-    private func receiveContentControl(_ message: TransferControl) {
-        let id = message.transferID
-        switch message.type {
         case .start:
             if incoming?.id == id {
                 reject(id)
                 return
             }
-            guard incoming == nil, message.contentType == Self.contentType,
+            guard message.contentType == Self.contentType,
                   let count = message.byteCount, (0...Self.maximumClipboardBytes).contains(count),
                   let revision = message.revision, revision > 0 else {
                 _ = send(TransferControl(.error, id: id, reason: .invalidContent))
@@ -225,6 +229,7 @@ public enum TransferChannelEvent: Sendable {
             }
             highestRevision = max(highestRevision, revision)
             let source: Role = role == .controller ? .host : .controller
+            // An ordered start for a new ID supersedes a transfer whose end never arrived.
             incoming = Incoming(id: id, byteCount: count, version: CopyVersion(revision: revision, source: source))
         case .end:
             guard let transfer = incoming, transfer.id == id else { return }
@@ -249,8 +254,6 @@ public enum TransferChannelEvent: Sendable {
             if incoming?.id == id { incoming = nil }
         case .error:
             if outgoing?.id == id { outgoing = nil }
-        case .clipboardSync, .ack:
-            break
         }
     }
 

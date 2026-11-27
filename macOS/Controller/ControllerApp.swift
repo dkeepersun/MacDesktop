@@ -177,10 +177,19 @@ struct ControllerApp: App {
             HStack {
                 Text(controller.accessKeyError ?? controller.state.label)
                 Spacer()
-                Toggle("剪贴板同步", isOn: Binding(
+                Toggle(isOn: Binding(
                     get: { controller.clipboardSyncEnabled },
                     set: { controller.setClipboardSyncEnabled($0) }
-                ))
+                )) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("剪贴板同步")
+                        if let status = clipboardSyncStatusLabel {
+                            Text(status)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
                 .toggleStyle(.switch)
                 Toggle(isOn: $showsStatistics) { Label("统计", systemImage: "chart.bar") }
                     .toggleStyle(.button)
@@ -192,6 +201,17 @@ struct ControllerApp: App {
         }
         .padding(8)
         .background(.bar)
+    }
+
+    private var clipboardSyncStatusLabel: String? {
+        switch controller.clipboardSyncStatus {
+        case .awaitingHost:
+            controller.clipboardSyncEnabled ? "正在开启，等待主机确认" : "正在关闭，等待主机确认"
+        case .unavailable where controller.state.active:
+            "同步通道未连接"
+        default:
+            nil
+        }
     }
 
     private var sessionVideo: some View {
