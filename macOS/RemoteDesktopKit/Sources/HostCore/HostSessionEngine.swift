@@ -39,6 +39,7 @@ public enum DisplayCaptureError: Error {
         case releaseAll
     }
 
+    private static let inputQueueLimit = 256
     private static let inputResultQueueLimit = 256
 
     public private(set) var state = SessionState.idle
@@ -471,6 +472,15 @@ public enum DisplayCaptureError: Error {
             queuedInput.removeLast()
         } else {
             nil
+        }
+        guard queuedInput.count < Self.inputQueueLimit else {
+            // Ending the session clears stale transitions and releases held input.
+            _ = finish(.networkInterrupted, notify: true)
+            return
+        }
+        if queuedInput.startIndex >= Self.inputQueueLimit {
+            // ArraySlice keeps its consumed prefix until the backing array is replaced.
+            queuedInput = Array(queuedInput)[...]
         }
         queuedInput.append(message)
         if let supersededMove {

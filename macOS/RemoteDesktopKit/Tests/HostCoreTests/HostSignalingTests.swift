@@ -861,28 +861,31 @@ private enum ReleaseTrigger: CaseIterable {
     let nextPeer = OfferPeer()
     var peers = [peer, nextPeer]
     let keyboard = RecordingKeyboardInjector()
-    let releaseAttempts = ReleaseAttempts()
     var echoedIDs: [UInt64] = []
+    var rejectedIDs: [UInt64] = []
     peer.acceptsEcho = {
-        echoedIDs.append($0.eventID)
+        if $0.action == .echo { echoedIDs.append($0.eventID) }
+        if $0.action == .notExecuted { rejectedIDs.append($0.eventID) }
         return true
     }
-    let host = HostSessionEngine(capture: Capture(), access: grantedHostPermissions(), injectKey: { event in
-        if !event.isDown { releaseAttempts.record() }
-        return keyboard.post(event)
-    }, makePeer: { _, _ in peers.removeFirst() }, send: { _ in })
+    let host = HostSessionEngine(capture: Capture(), access: grantedHostPermissions(), injectKey: keyboard.post,
+                                 makePeer: { _, _ in peers.removeFirst() }, send: { _ in })
     try await host.receive(SignalingMessage(.sessionStarted(sessionID: "first", iceServers: [])))
     let deliver = try #require(peer.onInput)
     deliver(.message(InputMessage(1, .keyDown("ShiftLeft"))))
     try #require(await echoIDs(through: 1, from: peer.echoes.stream) == [1])
 
     keyboard.permitted = false
-    // More than 256 releases fail with a healthy channel and the same key still held.
-    for id in UInt64(2)...261 {
-        deliver(.message(InputMessage(id, .releaseAll)))
+    // The rejected key-down confirms that every release in its batch has been processed.
+    for batch in [UInt64(2)...9, UInt64(11)...262] {
+        for id in batch {
+            deliver(.message(InputMessage(id, .releaseAll)))
+        }
+        let nextID = batch.upperBound + 1
+        deliver(.message(InputMessage(nextID, .keyDown("KeyB"))))
+        try await waitFor(timeout: .seconds(100)) { rejectedIDs.contains(nextID) || peer.closed }
+        try #require(rejectedIDs.contains(nextID))
     }
-    try await waitFor(timeout: .seconds(100)) { releaseAttempts.sawBackgroundRetry || peer.closed }
-    try #require(releaseAttempts.sawBackgroundRetry)
     try #require(!peer.closed)
     #expect(echoedIDs == [1])
     #expect(keyboard.posted.map(\.isDown) == [true])
@@ -907,9 +910,10 @@ private enum ReleaseTrigger: CaseIterable {
         // The oldest four IDs were evicted. Recovery sends the remaining original IDs in order.
         #expect(echoedIDs.count == 257)
         #expect(echoedIDs.first == 1)
-        #expect(echoedIDs.dropFirst().elementsEqual(6...261))
+        #expect(echoedIDs.dropFirst().elementsEqual([6, 7, 8, 9] + Array(11...262)))
         #expect(!peer.closed)
     }
+    #expect(rejectedIDs == [10, 263])
     await host.close()
 }
 
@@ -1349,16 +1353,113 @@ private enum ReleaseTrigger: CaseIterable {
     await host.close()
 }
 
-@Test(.timeLimit(.minutes(1))) @MainActor func hostCoalescesQueuedMovementAcrossReleaseRetry() async throws {
+@Test(.timeLimit(.minutes(1)), arguments: [false, true], [false, true])
+@MainActor func hostDiscardsQueuedInputOnOverflowOrChannelClose(overflows: Bool, releasesAll: Bool) async throws {
+    let peer = OfferPeer()
+    let nextPeer = OfferPeer()
+    var peers = [peer, nextPeer]
+    let keyboard = RecordingKeyboardInjector()
+    let mouse = RecordingMouseInjector(blockedReleases: [])
+    let rejectedKeyUp = AsyncStream.makeStream(of: Void.self, bufferingPolicy: .bufferingNewest(1))
+    var sent: [SignalingMessage] = []
+    var results: [InputMessage] = []
+    peer.acceptsEcho = {
+        results.append($0)
+        return true
+    }
+    let capture = Capture()
+    let host = HostSessionEngine(
+        capture: capture, access: grantedHostPermissions(), inject: mouse.post, injectKey: { event in
+            let posted = keyboard.post(event)
+            if !posted && !event.isDown { rejectedKeyUp.continuation.yield() }
+            return posted
+        }, makePeer: { _, _ in peers.removeFirst() }, send: { sent.append($0) }
+    )
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "first", iceServers: [])))
+    let deliver = try #require(peer.onInput)
+    deliver(.message(InputMessage(1, .keyDown("ShiftLeft"))))
+    deliver(.message(InputMessage(2, .down(.left, 1, .zero))))
+    try #require(await echoIDs(through: 2, from: peer.echoes.stream) == [1, 2])
+
+    keyboard.permitted = false
+    mouse.blockedReleases.insert(.left)
+    deliver(.message(InputMessage(3, releasesAll ? .releaseAll : .keyUp("ShiftLeft"))))
+    var rejected = rejectedKeyUp.stream.makeAsyncIterator()
+    _ = await rejected.next()
+
+    let transitions: [InputMessage.Action] = [.keyDown("KeyB"), .down(.right, 1, .zero), .releaseAll]
+    for (index, id) in (UInt64(4)...258).enumerated() {
+        deliver(.message(InputMessage(id, transitions[index % transitions.count])))
+    }
+    deliver(.message(InputMessage(259, .move(.zero))))
+    deliver(.message(InputMessage(260, .move(CGPoint(x: 1, y: 1)))))
+    deliver(.message(InputMessage(260, .releaseAll)))
+    deliver(.message(InputMessage(261, .echo)))
+    let expectedResults = [InputMessage(1, .echo), InputMessage(2, .echo), InputMessage(259, .notExecuted)]
+    #expect(results == expectedResults)
+    #expect(!peer.closed)
+    #expect(peer.onInput != nil)
+
+    let overflowEnd = SignalingMessage(.sessionEnded(sessionID: "first", reason: .networkInterrupted))
+    if overflows {
+        deliver(.message(InputMessage(261, .releaseAll)))
+        #expect(peer.closed)
+        #expect(host.state == .disconnected(.networkInterrupted))
+        try await waitFor { capture.sink == nil && sent.contains(overflowEnd) }
+        #expect(keyboard.posted.map(\.isDown) == [true])
+        #expect(mouse.posted.map(\.kind) == [.down(.left)])
+    } else {
+        deliver(.closed)
+        #expect(peer.onInput == nil)
+        keyboard.permitted = true
+        mouse.blockedReleases.removeAll()
+        try await waitFor { mouse.posted.count >= 2 }
+        #expect(keyboard.posted.map(\.code) == ["ShiftLeft", "ShiftLeft"])
+        #expect(keyboard.posted.map(\.isDown) == [true, false])
+        #expect(mouse.posted.map(\.kind) == [.down(.left), .up(.left)])
+        try await host.receive(SignalingMessage(.sessionEnded(sessionID: "first", reason: .controllerDisconnected)))
+        try await waitFor { capture.sink == nil }
+    }
+    #expect(peer.onInput == nil)
+    #expect(capture.sink == nil)
+    #expect(sent.filter { $0.kind == .sessionEnded } == (overflows ? [overflowEnd] : []))
+
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "second", iceServers: [])))
+    let deliverNext = try #require(nextPeer.onInput)
+    deliver(.message(InputMessage(262, .down(.right, 1, .zero))))
+    keyboard.permitted = true
+    mouse.blockedReleases.removeAll()
+    deliverNext(.message(InputMessage(1, .keyDown("KeyA"))))
+    try #require(await echoIDs(through: 1, from: nextPeer.echoes.stream) == [1])
+    #expect(keyboard.posted.map(\.code) == ["ShiftLeft", "ShiftLeft", "KeyA"])
+    #expect(keyboard.posted.map(\.isDown) == [true, false, true])
+    #expect(keyboard.posted.last?.flags == [])
+    #expect(mouse.posted.map(\.kind) == [.down(.left), .up(.left)])
+    #expect(mouse.posted.last?.point == CGPoint(x: -400, y: 50))
+    #expect(results == expectedResults)
+    await host.close()
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func hostDrainsQueuedTransitionsInOrderAfterReleaseRetry() async throws {
+    enum Injection: Equatable {
+        case mouse(PostedMouseEvent.Kind, CGPoint)
+        case key(String, isDown: Bool)
+    }
+
     let peer = OfferPeer()
     let firstReleaseAttempt = AsyncStream.makeStream(of: Void.self)
     var rejectLeftUp = true
+    var injected: [Injection] = []
     let host = HostSessionEngine(capture: Capture(), access: grantedHostPermissions(), inject: { event in
         if event.kind == .up(.left), rejectLeftUp {
             rejectLeftUp = false
             firstReleaseAttempt.continuation.yield()
             return false
         }
+        injected.append(.mouse(event.kind, event.point))
+        return true
+    }, injectKey: { event in
+        injected.append(.key(event.code, isDown: event.isDown))
         return true
     }, makePeer: { _, _ in peer }, send: { _ in })
     try await host.receive(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
@@ -1372,18 +1473,29 @@ private enum ReleaseTrigger: CaseIterable {
     deliver(.message(InputMessage(3, .move(CGPoint(x: 0.1, y: 0.1)))))
     deliver(.message(InputMessage(4, .move(CGPoint(x: 0.2, y: 0.2)))))
     deliver(.message(InputMessage(4, .down(.left, 1, .zero))))
-    deliver(.message(InputMessage(5, .down(.right, 1, .zero))))
-    deliver(.message(InputMessage(6, .move(CGPoint(x: 0.3, y: 0.3)))))
+    deliver(.message(InputMessage(5, .keyDown("ShiftLeft"))))
+    deliver(.message(InputMessage(6, .down(.right, 1, .zero))))
+    deliver(.message(InputMessage(7, .move(CGPoint(x: 0.3, y: 0.3)))))
     deliver(.message(InputMessage(99, .notExecuted)))
-    deliver(.message(InputMessage(7, .move(CGPoint(x: 0.4, y: 0.4)))))
+    deliver(.message(InputMessage(8, .move(CGPoint(x: 1, y: 1)))))
+    deliver(.message(InputMessage(9, .keyUp("ShiftLeft"))))
+    deliver(.message(InputMessage(10, .releaseAll)))
+    deliver(.message(InputMessage(11, .keyDown("KeyA"))))
 
     var results: [InputMessage] = []
     for await result in peer.echoes.stream {
         results.append(result)
-        if result.eventID == 7 { break }
+        if result.eventID == 11 { break }
     }
-    #expect(results.filter { $0.action == .notExecuted }.map(\.eventID) == [3, 6])
-    #expect(results.filter { $0.action == .echo }.map(\.eventID) == [2, 4, 5, 7])
+    #expect(results.filter { $0.action == .notExecuted }.map(\.eventID) == [3, 7])
+    #expect(results.filter { $0.action == .echo }.map(\.eventID) == [2, 4, 5, 6, 8, 9, 10, 11])
+    let origin = CGPoint(x: -400, y: 50)
+    let corner = CGPoint(x: 399, y: 499)
+    #expect(injected == [
+        .mouse(.down(.left), origin), .mouse(.up(.left), origin), .mouse(.move, CGPoint(x: -240, y: 140)),
+        .key("ShiftLeft", isDown: true), .mouse(.down(.right), origin), .mouse(.drag(.right), corner),
+        .key("ShiftLeft", isDown: false), .mouse(.up(.right), corner), .key("KeyA", isDown: true),
+    ])
     await host.close()
 }
 
