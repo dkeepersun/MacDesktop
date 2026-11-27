@@ -62,8 +62,12 @@ struct HostApp: App {
             case .retryGoService: ("重新连接 Go 服务", startup.connect)
             case .openSettings: ("打开主机设置", startup.showSettings)
             case .openPermissions: ("打开权限设置", startup.showPermissions)
-            case .showSessionRecovery(let guidance):
-                ("查看会话恢复方法", { startup.showSessionRecovery(reason: row.detail, guidance: guidance) })
+            case .showSessionRecovery(let guidance, let disconnectSessionID):
+                ("查看会话恢复方法", {
+                    startup.showSessionRecovery(
+                        reason: row.detail, guidance: guidance, disconnectSessionID: disconnectSessionID
+                    )
+                })
             }
             Button(action: perform) { label }
                 .buttonStyle(.plain)
@@ -244,13 +248,16 @@ private final class HostStartup: NSObject, NSApplicationDelegate, NSWindowDelega
         guide?.makeKeyAndOrderFront(nil)
     }
 
-    func showSessionRecovery(reason: String, guidance: String) {
+    func showSessionRecovery(reason: String, guidance: String, disconnectSessionID: String?) {
         let alert = NSAlert()
         alert.messageText = reason
         alert.informativeText = guidance
-        alert.addButton(withTitle: "好")
+        alert.addButton(withTitle: disconnectSessionID == nil ? "好" : "取消")
+        if disconnectSessionID != nil { alert.addButton(withTitle: "断开会话") }
         NSApp.activate(ignoringOtherApps: true)
-        alert.runModal()
+        if alert.runModal() == .alertSecondButtonReturn, let disconnectSessionID {
+            Task { await engine.disconnectInputChannelFailure(sessionID: disconnectSessionID) }
+        }
     }
 
     private func makeWindow(title: String, content: some View) -> NSWindow {

@@ -121,14 +121,12 @@ public enum HostGoServiceConnectionState: Equatable {
             }
             connection = socket
             var registrationWrittenAt: ContinuousClock.Instant?
-            var registrationConfirmed = false
             var failureReason = "连接已中断"
             do {
                 try await engine.runSignaling(on: socket, registration: registration, didWriteRegistration: {
                     registrationWrittenAt = clock.now
                 }, didConfirmRegistration: {
                     guard self.shutdownTask == nil else { return }
-                    registrationConfirmed = true
                     self.connectionState = .connected
                 }, shouldReceive: {
                     guard self.shutdownTask == nil else { return false }
@@ -148,12 +146,16 @@ public enum HostGoServiceConnectionState: Equatable {
             }
             connection = nil
             guard !Task.isCancelled, shutdownTask == nil else { return }
-            connectionState = registrationConfirmed
-                ? .reconnecting(reason: failureReason)
-                : .unavailable(reason: failureReason)
+            connectionState = .reconnecting(reason: failureReason)
             // A registration write alone can precede an immediate server disconnect.
             if let registrationWrittenAt, registrationWrittenAt.duration(to: clock.now) >= .seconds(30) { delay = 1 }
-            do { try await sleep(.seconds(delay)) } catch { return }
+            do {
+                try await sleep(.seconds(delay))
+            } catch {
+                guard !Task.isCancelled, shutdownTask == nil else { return }
+                connectionState = .unavailable(reason: failureReason)
+                return
+            }
             delay = min(delay * 2, 30)
         }
     }

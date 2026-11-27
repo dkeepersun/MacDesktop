@@ -28,6 +28,30 @@ public enum DisplayCaptureError: Error {
     case mainDisplayUnavailable
 }
 
+public enum HostSessionState: Equatable, Sendable {
+    case idle, connecting, direct, relay
+    case inputChannelClosed(sessionID: String)
+    case disconnected(DisconnectReason)
+
+    public var active: Bool {
+        switch self {
+        case .connecting, .direct, .relay, .inputChannelClosed: true
+        case .idle, .disconnected: false
+        }
+    }
+
+    public var label: String {
+        switch self {
+        case .idle: SessionState.idle.label
+        case .connecting: SessionState.connecting.label
+        case .direct: SessionState.direct.label
+        case .relay: SessionState.relay.label
+        case .inputChannelClosed: "输入通道已关闭"
+        case .disconnected(let reason): SessionState.disconnected(reason).label
+        }
+    }
+}
+
 @MainActor public protocol DisplayCapture: AnyObject {
     var displayBounds: CGRect? { get }
     var mainDisplay: SharedDisplayConfiguration? { get }
@@ -63,14 +87,12 @@ public enum DisplayCaptureError: Error {
     private static let inputQueueLimit = 256
     private static let inputResultQueueLimit = 256
 
-    public private(set) var state = SessionState.idle
+    public private(set) var state = HostSessionState.idle
     public private(set) var controllerName: String?
     private var sessionConnectedAt: ContinuousClock.Instant?
-    private var inputChannelClosed = false
-    public var menuIcon: HostMenuIcon {
-        if inputChannelClosed, state.active { return .error }
-        return HostMenuIcon(state: state, controlBegan: sessionConnectedAt != nil)
-    }
+    private var selectedSessionPath: ICEConnectionPath?
+    private var inputChannelReady = false
+    public var menuIcon: HostMenuIcon { state.menuIcon }
     public private(set) var permissions: HostPermissions
     private var notificationAuthorization: HostNotificationAuthorization?
     public var notificationPermissionAction: HostNotificationPermissionAction? { notificationAuthorization?.action }
@@ -278,7 +300,8 @@ public enum DisplayCaptureError: Error {
         guard !isShuttingDown else { return nil }
         switch message.payload {
         case let .sessionStarted(id, iceServers, name) where session == nil && admission == nil:
-            inputChannelClosed = false
+            selectedSessionPath = nil
+            inputChannelReady = false
             state = .connecting
             controllerName = name
             let task = Task {
@@ -330,11 +353,14 @@ public enum DisplayCaptureError: Error {
         current.observePath { [weak self, weak current] path in
             guard let self, let current, self.session === current else { return }
             switch path {
-            case .direct: self.state = .direct
-            case .relay: self.state = .relay
-            case .connecting: self.state = .connecting
-            case .failed: await self.finish(.networkInterrupted, notify: true)?.value
+            case .direct: self.selectedSessionPath = .direct
+            case .relay: self.selectedSessionPath = .relay
+            case .connecting: self.selectedSessionPath = nil
+            case .failed:
+                await self.finish(.networkInterrupted, notify: true)?.value
+                return
             }
+            self.refreshSessionPath()
         }
         let sink = SessionVideoSink(try peer.addSharedDisplayTrack(configuration: videoConfiguration))
         captureSink = sink
@@ -543,12 +569,17 @@ public enum DisplayCaptureError: Error {
 
     public func disconnect() async { await finish(.peerEnded, notify: true)?.value }
 
+    public func disconnectInputChannelFailure(sessionID: String) async {
+        guard state == .inputChannelClosed(sessionID: sessionID) else { return }
+        await disconnect()
+    }
+
     public func menuStatus(goService: HostGoServiceConnectionState, now: ContinuousClock.Instant = .now) -> HostMenuStatus {
         let elapsed = sessionConnectedAt.map { max(.zero, $0.duration(to: now)) } ?? .zero
         return HostMenuStatus(
             goService: goService.menuRow,
             permissions: permissions.menuRow(notification: notificationPermissionStatus),
-            session: menuIcon.sessionRow(state: state, controller: controllerName, elapsed: elapsed)
+            session: state.menuRow(controller: controllerName, elapsed: elapsed)
         )
     }
 
@@ -596,9 +627,20 @@ public enum DisplayCaptureError: Error {
         return captureStop
     }
 
-    private func sessionConnected() {
+    private func refreshSessionPath() {
+        if case .inputChannelClosed = state { return }
+        state = switch inputChannelReady ? selectedSessionPath : nil {
+        case .direct: .direct
+        case .relay: .relay
+        case nil: .connecting
+        }
+    }
+
+    private func inputChannelOpened() {
         guard inputOpen, sessionConnectedAt == nil else { return }
+        inputChannelReady = true
         sessionConnectedAt = .now
+        refreshSessionPath()
         let controller = controllerName.map { "控制端 \($0)" } ?? unknownControllerName
         postSessionNotification("\(controller) 正在查看并控制这台 Mac")
     }
@@ -700,10 +742,11 @@ public enum DisplayCaptureError: Error {
             switch event {
             case .opened:
                 logger.notice("Input channel opened")
-                sessionConnected()
+                inputChannelOpened()
             case .closed:
                 logger.notice("WebRTC reported input channel closed")
-                inputChannelClosed = true
+                inputChannelReady = false
+                state = .inputChannelClosed(sessionID: session.id)
                 stopReceivingInput(on: session)
             case .message(let message):
                 logger.debug("Received type=\(message.typeName, privacy: .public) eventID=\(message.eventID, privacy: .public)")

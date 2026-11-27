@@ -5,21 +5,12 @@ let unknownControllerName = "未知控制端"
 
 public enum HostMenuIcon: Equatable {
     case idle, connecting, active, error
-
-    init(state: SessionState, controlBegan: Bool) {
-        self = switch state {
-        case .idle, .disconnected(.peerEnded), .disconnected(.controllerDisconnected), .disconnected(.hostDisconnected):
-            .idle
-        case .connecting, .direct, .relay: controlBegan ? .active : .connecting
-        case .disconnected: .error
-        }
-    }
 }
 
 public struct HostMenuStatus {
     public enum Action: Equatable {
         case retryGoService, openSettings, openPermissions
-        case showSessionRecovery(String)
+        case showSessionRecovery(String, disconnectSessionID: String? = nil)
     }
 
     public struct Row {
@@ -42,7 +33,7 @@ extension HostGoServiceConnectionState {
         switch self {
         case .connecting: .init("正在连接", action: .retryGoService)
         case .connected: .init("已连接")
-        case .reconnecting(let reason): .init("正在重连 · \(reason)", action: .retryGoService)
+        case .reconnecting(let reason): .init("正在重连 · 上次：\(reason)", action: .retryGoService)
         case .unavailable(let reason): .init("连不上 · \(reason)", action: .retryGoService)
         case .accessDenied: .init("连不上 · \(Self.invalidAccessKey)", action: .openSettings)
         }
@@ -66,34 +57,53 @@ extension HostPermissions {
     }
 }
 
-extension HostMenuIcon {
-    func sessionRow(state: SessionState, controller: String?, elapsed: Duration) -> HostMenuStatus.Row {
+extension HostSessionState {
+    var menuIcon: HostMenuIcon {
+        switch self {
+        case .idle: .idle
+        case .connecting: .connecting
+        case .direct, .relay: .active
+        case .inputChannelClosed: .error
+        case .disconnected(let reason): reason.endedNormally ? .idle : .error
+        }
+    }
+
+    func menuRow(controller: String?, elapsed: Duration) -> HostMenuStatus.Row {
         let controller = controller ?? unknownControllerName
         switch self {
         case .idle:
-            return .init(state == .idle ? "空闲" : "空闲 · \(state.label)")
+            return .init("空闲")
         case .connecting:
             return .init("\(controller) · 连接中")
-        case .active:
-            let path = state == .connecting ? "" : "\(state.label) · "
+        case .direct, .relay:
             let time = elapsed.formatted(.time(pattern: .hourMinuteSecond).locale(Locale(identifier: "zh-Hans-CN")))
-            return .init("\(controller) · \(path)已连接 \(time)")
-        case .error:
-            if state.active {
-                return .init("\(controller) · 输入通道已关闭",
-                             action: .showSessionRecovery("画面仍可能在共享。断开会话后，从控制端重新连接。"))
-            }
-            let action: HostMenuStatus.Action = switch state {
-            case .disconnected(.hostPermissionsMissing), .disconnected(.hostAccessibilityMissing),
-                 .disconnected(.hostScreenRecordingMissing): .openPermissions
-            case .disconnected(.sharedDisplayChanged):
+            return .init("\(controller) · \(label) · 已连接 \(time)")
+        case .inputChannelClosed(let sessionID):
+            return .init("\(controller) · \(label)",
+                         action: .showSessionRecovery("画面仍可能在共享。断开后可从控制端重新连接。",
+                                                      disconnectSessionID: sessionID))
+        case .disconnected(let reason):
+            if reason.endedNormally { return .init("空闲 · \(label)") }
+            let action: HostMenuStatus.Action = switch reason {
+            case .hostPermissionsMissing, .hostAccessibilityMissing, .hostScreenRecordingMissing:
+                .openPermissions
+            case .sharedDisplayChanged:
                 .showSessionRecovery("确认共享显示器可用后，从控制端重新连接。")
-            case .disconnected(.hostBusy):
+            case .hostBusy:
                 .showSessionRecovery("等当前会话结束后，从控制端重新连接。")
             default:
                 .showSessionRecovery("检查主机和控制端的网络连接后，从控制端重新连接。")
             }
-            return .init(state.label, action: action)
+            return .init(label, action: action)
+        }
+    }
+}
+
+private extension DisconnectReason {
+    var endedNormally: Bool {
+        switch self {
+        case .peerEnded, .controllerDisconnected, .hostDisconnected: true
+        default: false
         }
     }
 }

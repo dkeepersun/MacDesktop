@@ -62,6 +62,45 @@ import Testing
     #expect(notifications.bodies == ["工作电脑 已断开"])
 }
 
+@Test @MainActor func hostMenuShowsConnectionInProgressUntilTheSessionPathRecovers() async throws {
+    let notifications = RecordingHostNotifications()
+    let peer = OfferPeer()
+    let host = HostSessionEngine(
+        capture: Capture(), notifications: notifications, access: grantedHostPermissions(),
+        makePeer: { _, _ in peer }, send: { _ in }
+    )
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "s", iceServers: [], controllerName: "工作电脑")))
+    await peer.selectICEPair(.host, .host)
+    let input = try #require(peer.onInput)
+    input(.opened)
+
+    let sampleTime = ContinuousClock.now + .seconds(65)
+    let began = "控制端 工作电脑 正在查看并控制这台 Mac"
+    #expect(host.menuIcon == .active)
+    #expect(host.menuStatus(goService: .connected, now: sampleTime).session.detail == "工作电脑 · 直连 · 已连接 0:01:05")
+    try await waitFor { notifications.bodies == [began] }
+
+    peer.selectedPair = nil
+    await peer.simulateICEInterruption()
+    #expect(host.state == .connecting)
+    #expect(host.menuIcon == .connecting)
+    #expect(host.menuStatus(goService: .connected, now: sampleTime).session.detail == "工作电脑 · 连接中")
+    // Ensure a timer restarted at recovery would show a different elapsed second at the same sample time.
+    try await Task.sleep(for: .seconds(1))
+    #expect(notifications.bodies == [began])
+
+    await peer.selectICEPair(.host, .relay)
+    input(.opened)
+    #expect(host.state == .relay)
+    #expect(host.menuIcon == .active)
+    #expect(host.menuStatus(goService: .connected, now: sampleTime).session.detail == "工作电脑 · 中继 · 已连接 0:01:05")
+
+    try await host.receive(SignalingMessage(.sessionEnded(sessionID: "s", reason: .peerEnded)))
+    let signaling = HostSignaling(loadAccessKey: { "" }, persistAccessKey: { _ in false })
+    await signaling.shutdown(engine: host)
+    #expect(notifications.bodies == [began, "工作电脑 已断开"])
+}
+
 @Test(arguments: [PeerPath.direct, .relay])
 @MainActor func hostDoesNotReportAnActiveSessionWhenTransportFailsAfterICE(path: PeerPath) async throws {
     let notifications = RecordingHostNotifications()
@@ -104,12 +143,14 @@ import Testing
     if controlBegan { input(.opened) }
     input(.closed)
     input(.opened)
+    await peer.onPathChange?(.connecting)
+    #expect(host.menuIcon == .error)
     await peer.onPathChange?(.relay)
 
     #expect(host.menuIcon == .error)
     let row = host.menuStatus(goService: .connected).session
     #expect(row.detail == "工作电脑 · 输入通道已关闭")
-    #expect(row.action == .showSessionRecovery("画面仍可能在共享。断开会话后，从控制端重新连接。"))
+    #expect(row.action == .showSessionRecovery("画面仍可能在共享。断开后可从控制端重新连接。", disconnectSessionID: "s"))
     try capture.expectFrameDelivered(to: peer.video)
 
     try await host.receive(SignalingMessage(.sessionEnded(sessionID: "s", reason: .peerEnded)))
@@ -118,6 +159,11 @@ import Testing
     try await host.receive(SignalingMessage(.sessionStarted(sessionID: "next", iceServers: [])))
     input(.closed)
     #expect(host.menuIcon == .connecting)
+    nextPeer.onInput?(.closed)
+    await host.disconnectInputChannelFailure(sessionID: "s")
+    #expect(host.state == .inputChannelClosed(sessionID: "next"))
+    await host.disconnectInputChannelFailure(sessionID: "next")
+    #expect(host.state == .disconnected(.peerEnded))
 
     let signaling = HostSignaling(loadAccessKey: { "" }, persistAccessKey: { _ in false })
     await signaling.shutdown(engine: host)
@@ -230,8 +276,8 @@ import Testing
     let input = try #require(peer.onInput)
     if inputOpensBeforePath {
         input(.opened)
-        #expect(host.menuIcon == .active)
-        #expect(host.menuStatus(goService: .connected).session.detail == "工作电脑 · 已连接 0:00:00")
+        #expect(host.menuIcon == .connecting)
+        #expect(host.menuStatus(goService: .connected).session.detail == "工作电脑 · 连接中")
         await peer.onPathChange?(.direct)
     } else {
         await peer.onPathChange?(.direct)
@@ -288,6 +334,8 @@ import Testing
     let backoff = SuspendedAdapterCalls()
     let registration = SuspendedAdapterCalls()
     initial.beforeConfirmingRegistration = registration.start
+    recovered.beforeConfirmingRegistration = registration.start
+    recovered.afterReceiving = { throw SignalingExit.replaced }
     let failure = URLError(.cannotConnectToHost)
     unreachable.beforeReturningFromSend = { _ in throw failure }
     var sockets = [initial, unreachable, recovered].makeIterator()
@@ -317,17 +365,25 @@ import Testing
     var retries = backoff.started.stream.makeAsyncIterator()
     initial.incoming.continuation.finish()
     let first = try #require(await retries.next())
-    #expect(host.menuStatus(goService: signaling.connectionState).goService.detail == "正在重连 · 连接已中断")
+    #expect(host.menuStatus(goService: signaling.connectionState).goService.detail == "正在重连 · 上次：连接已中断")
     #expect(host.menuStatus(goService: signaling.connectionState).goService.action == .retryGoService)
 
     backoff.finish(first)
     let second = try #require(await retries.next())
-    #expect(host.menuStatus(goService: signaling.connectionState).goService.detail == "连不上 · \(failure.localizedDescription)")
+    let retrying = "正在重连 · 上次：\(failure.localizedDescription)"
+    #expect(host.menuStatus(goService: signaling.connectionState).goService.detail == retrying)
     #expect(host.menuStatus(goService: signaling.connectionState).goService.action == .retryGoService)
 
     backoff.finish(second)
+    let retryWrite = try #require(await writes.next())
+    #expect(host.menuStatus(goService: signaling.connectionState).goService.detail == retrying)
+    registration.finish(retryWrite)
     try await waitFor { signaling.connectionState == .connected }
     #expect(host.menuStatus(goService: signaling.connectionState).goService.detail == "已连接")
+
+    recovered.incoming.continuation.finish()
+    try await waitFor { signaling.connectionState == .unavailable(reason: "同一主机已从另一处连接") }
+    #expect(host.menuStatus(goService: signaling.connectionState).goService.detail == "连不上 · 同一主机已从另一处连接")
     await signaling.shutdown(engine: host)
 }
 
@@ -792,6 +848,7 @@ private enum SessionPowerEnd: CaseIterable {
     let reportPath = try #require(peer.onPathChange)
 
     #expect(host.state.label == "连接中")
+    peer.onInput?(.opened)
     await peer.selectICEPair(.host, .host)
     #expect(host.state.label == "直连")
     await peer.selectICEPair(.relay, .host)
@@ -824,6 +881,7 @@ private enum SessionPowerEnd: CaseIterable {
     try await host.receive(SignalingMessage(.sessionStarted(sessionID: "s", iceServers: servers)))
     try await host.receive(SignalingMessage(.answer(sessionID: "s", sdp: "remote-answer")))
 
+    peer.onInput?(.opened)
     await peer.selectICEPair(.host, .peerReflexive)
     #expect(host.state.label == "直连")
 
@@ -846,6 +904,7 @@ private enum SessionPowerEnd: CaseIterable {
     let servers = [ICEServer(urls: ["turn:example.test"])]
     try await host.receive(SignalingMessage(.sessionStarted(sessionID: "s", iceServers: servers)))
     try await host.receive(SignalingMessage(.answer(sessionID: "s", sdp: "remote-answer")))
+    peer.onInput?(.opened)
     await peer.selectICEPair(.host, .relay)
     let oldPair = peer.selectedPair
     let currentPair = PeerStatistics.CandidatePair(
@@ -909,6 +968,7 @@ private enum SessionPowerEnd: CaseIterable {
                                  makePeer: { _, _ in peer }, send: { sent.append($0) })
     try await host.receive(SignalingMessage(.sessionStarted(sessionID: "s", iceServers: [])))
     await peer.onPathChange?(.direct)
+    peer.onInput?(.opened)
 
     // macOS reports a configuration change while the main display stays the same.
     let reportChange = try #require(capture.onDisplayConfigurationChange)
@@ -980,6 +1040,7 @@ private enum SessionPowerEnd: CaseIterable {
 
     try await host.receive(SignalingMessage(.sessionStarted(sessionID: "second", iceServers: [])))
     await nextPeer.onPathChange?(.direct)
+    nextPeer.onInput?(.opened)
     reportChange()
     #expect(host.state == .direct)
     #expect(capture.startedDisplayIDs == [1, 2])
@@ -3411,6 +3472,7 @@ private enum ProbeFailure: Error {
     #expect(capture.sink != nil)
     #expect(host.controllerName == "工作电脑")
     await peer.onPathChange?(.direct)
+    peer.onInput?(.opened)
     #expect(host.state == .direct)
     let end = Task { await host.disconnect() }
     var notifications = notifying.stream.makeAsyncIterator()
@@ -3744,6 +3806,7 @@ private enum StalledShutdownStep: CaseIterable {
     try await host.receive(SignalingMessage(.sessionStarted(sessionID: "s", iceServers: [], controllerName: "工作电脑")))
     let reportPath = try #require(peer.onPathChange)
     await reportPath(.direct)
+    peer.onInput?(.opened)
     #expect(host.state == .direct)
 
     // Both the overall connection and ICE can report failure for the same peer.
