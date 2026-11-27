@@ -2,7 +2,7 @@ import Foundation
 
 @MainActor public protocol Clipboard: AnyObject {
     var changeCount: Int { get }
-    func readContents(maximumBytes: Int) -> ClipboardSnapshot
+    func readContents(maximumBytes: Int, completion: @escaping @MainActor (ClipboardSnapshot) -> Void)
     func writeContents(_ contents: ClipboardContents) -> Int?
 }
 
@@ -26,9 +26,10 @@ public struct ClipboardRepresentation: Equatable, Sendable {
 
 public typealias ClipboardContents = [[ClipboardRepresentation]]
 
-public enum ClipboardSnapshot {
+public enum ClipboardSnapshot: Sendable {
     case contents(ClipboardContents)
     case tooLarge
+    case readFailed
 }
 
 public typealias TransferSleep = @MainActor (Duration) async throws -> Void
@@ -70,16 +71,50 @@ public enum TransferChannelEvent: Sendable {
         }
     }
 
+    private struct ClipboardRead {
+        let changeCount: Int
+        let version: CopyVersion?
+        var invalidated = false
+    }
+
     private struct Incoming {
         let id: UUID
         let byteCount: Int
-        let manifestByteCount: Int
         let version: CopyVersion
         let changeCountAtStart: Int
-        var nextSequence: UInt32 = 0
-        var bytes = Data()
+        private var manifestBytesRemaining: Int
+        private var manifest: ClipboardPayload.Manifest?
+        private var bytes = Data()
+        private var nextSequence: UInt64 = 0
 
-        var wireByteCount: Int { byteCount + manifestByteCount }
+        init(id: UUID, byteCount: Int, manifestByteCount: Int, version: CopyVersion, changeCountAtStart: Int) {
+            self.id = id
+            self.byteCount = byteCount
+            self.version = version
+            self.changeCountAtStart = changeCountAtStart
+            manifestBytesRemaining = manifestByteCount
+            if manifestByteCount > 0 { manifest = ClipboardPayload.Manifest(byteCount: byteCount) }
+        }
+
+        mutating func append(_ chunk: TransferChunk) -> Bool {
+            guard UInt64(chunk.sequence) == nextSequence,
+                  chunk.payload.count <= manifestBytesRemaining + byteCount - bytes.count else { return false }
+            let manifestPart = chunk.payload.prefix(manifestBytesRemaining)
+            if !manifestPart.isEmpty {
+                guard manifest?.append(manifestPart) == true else { return false }
+                manifestBytesRemaining -= manifestPart.count
+                if manifestBytesRemaining == 0, manifest?.isComplete != true { return false }
+            }
+            bytes.append(chunk.payload.dropFirst(manifestPart.count))
+            nextSequence += 1
+            return true
+        }
+
+        func contents() -> ClipboardContents? {
+            guard manifestBytesRemaining == 0, bytes.count == byteCount else { return nil }
+            if let manifest { return manifest.contents(from: bytes) }
+            return ClipboardPayload.decodePlainText(bytes)
+        }
     }
 
     private struct Outgoing {
@@ -88,7 +123,7 @@ public enum TransferChannelEvent: Sendable {
         let revision: UInt64
         var started = false
         var offset = 0
-        var nextSequence: UInt32 = 0
+        var nextSequence: UInt64 = 0
 
         var start: TransferControl {
             TransferControl(.start, id: id, contentType: payload.manifestByteCount == nil ? ClipboardFormat.plainText.rawValue : nil,
@@ -107,6 +142,7 @@ public enum TransferChannelEvent: Sendable {
     private var preferred: Bool
     private var enabled = false
     private var changeCount = 0
+    private var clipboardRead: ClipboardRead?
     private var poll: Task<Void, Never>?
     private var pendingPolicy: TransferControl?
     private var pendingOversizeNotices = 0
@@ -160,14 +196,34 @@ public enum TransferChannelEvent: Sendable {
     }
 
     private func captureClipboardChange() {
+        guard clipboardRead == nil else { return }
         let count = clipboard.changeCount
         guard count != changeCount else { return }
-        let snapshot = clipboard.readContents(maximumBytes: ClipboardPayload.maximumBytes)
-        guard count == clipboard.changeCount else { return }
         changeCount = count
         pendingCopy = nil
+
+        // Reserve the revision when the local copy is observed so a remote start cannot
+        // change which copy wins just by arriving before a slow provider finishes.
+        let version: CopyVersion?
+        if highestRevision < .max {
+            highestRevision += 1
+            version = CopyVersion(revision: highestRevision, source: role)
+        } else {
+            version = nil
+        }
+        clipboardRead = ClipboardRead(changeCount: count, version: version)
+        clipboard.readContents(maximumBytes: ClipboardPayload.maximumBytes) { [weak self] snapshot in
+            self?.finishClipboardRead(snapshot)
+        }
+    }
+
+    private func finishClipboardRead(_ snapshot: ClipboardSnapshot) {
+        guard let read = clipboardRead else { return }
+        clipboardRead = nil
+        guard !read.invalidated, enabled, read.changeCount == clipboard.changeCount else { return }
+
         guard case let .contents(items) = snapshot else {
-            reportOversize()
+            if case .tooLarge = snapshot { reportOversize() }
             return
         }
         guard !items.isEmpty else { return }
@@ -180,10 +236,9 @@ public enum TransferChannelEvent: Sendable {
             }
             byteCount += representation.data.count
         }
-        guard highestRevision < .max, let payload = ClipboardPayload(items: items, byteCount: byteCount) else { return }
-        highestRevision += 1
-        clipboardVersion = CopyVersion(revision: highestRevision, source: role)
-        pendingCopy = Outgoing(payload: payload, revision: highestRevision)
+        guard let version = read.version, let payload = ClipboardPayload(items: items, byteCount: byteCount) else { return }
+        clipboardVersion = version
+        pendingCopy = Outgoing(payload: payload, revision: version.revision)
     }
 
     private func reportOversize() {
@@ -242,6 +297,7 @@ public enum TransferChannelEvent: Sendable {
 
     private func resetContent() {
         enabled = false
+        clipboardRead?.invalidated = true
         incoming = nil
         outgoing = nil
         pendingCopy = nil
@@ -296,7 +352,7 @@ public enum TransferChannelEvent: Sendable {
                 return
             }
             guard let count = message.byteCount, (0...ClipboardPayload.maximumBytes).contains(count),
-                  let manifestByteCount = ClipboardPayload.manifestLength(of: message),
+                  let manifestByteCount = ClipboardPayload.manifestLength(of: message, byteCount: count),
                   let revision = message.revision, revision > 0 else {
                 _ = send(TransferControl(.error, id: id, reason: .invalidContent))
                 return
@@ -309,21 +365,23 @@ public enum TransferChannelEvent: Sendable {
                                 changeCountAtStart: changeCount)
         case .end:
             guard let transfer = incoming, transfer.id == id else { return }
-            guard transfer.bytes.count == transfer.wireByteCount,
-                  let contents = ClipboardPayload.decode(transfer.bytes, manifestByteCount: transfer.manifestByteCount) else {
+            guard let contents = transfer.contents() else {
                 reject(id)
                 return
             }
             incoming = nil
             // A copy can arrive after the last poll while this transfer is in flight.
             captureClipboardChange()
-            // Copies too large to send still change the clipboard without creating a new revision.
+            // Even an unsendable copy made after start must keep its local contents.
+            let pendingVersion = clipboardRead.flatMap { $0.invalidated ? nil : $0.version }
+            let localVersion = pendingVersion ?? clipboardVersion
             guard transfer.changeCountAtStart == clipboard.changeCount,
-                  clipboardVersion.map({ $0 < transfer.version }) ?? true else { return }
+                  localVersion.map({ $0 < transfer.version }) ?? true else { return }
             guard let count = clipboard.writeContents(contents) else {
                 _ = send(TransferControl(.error, id: id, reason: .clipboardWriteFailed))
                 return
             }
+            clipboardRead?.invalidated = true
             changeCount = count
             clipboardVersion = transfer.version
             _ = send(TransferControl(.ack, id: id))
@@ -344,14 +402,7 @@ public enum TransferChannelEvent: Sendable {
             return
         }
         guard incoming?.id == chunk.id else { return }
-        guard chunk.sequence == incoming?.nextSequence,
-              let remaining = incoming.map({ $0.wireByteCount - $0.bytes.count }),
-              chunk.payload.count <= remaining else {
-            reject(chunk.id)
-            return
-        }
-        incoming?.bytes.append(chunk.payload)
-        incoming?.nextSequence += 1
+        if incoming?.append(chunk) == false { reject(chunk.id) }
     }
 
     private func reject(_ id: UUID) {
@@ -383,7 +434,7 @@ public enum TransferChannelEvent: Sendable {
                 let bytes = transfer.payload.bytes
                 let end = min(transfer.offset + TransferChunk.maximumPayloadSize, bytes.count)
                 let range = (bytes.startIndex + transfer.offset)..<(bytes.startIndex + end)
-                let chunk = TransferChunk(id: transfer.id, sequence: transfer.nextSequence,
+                let chunk = TransferChunk(id: transfer.id, sequence: UInt32(transfer.nextSequence),
                                           payload: bytes.subdata(in: range))
                 guard channel.sendTransfer(chunk.encode(), isBinary: true) else { return }
                 transfer.offset = end
