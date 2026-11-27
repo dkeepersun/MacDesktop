@@ -1,17 +1,6 @@
 import Foundation
 import Network
 
-public struct InstallationIdentity {
-    public let id: String
-    public let name: String
-
-    public init(name: String? = nil, defaults: UserDefaults = .standard) {
-        self.name = name ?? Host.current().localizedName ?? ProcessInfo.processInfo.hostName
-        id = defaults.string(forKey: "installationID") ?? UUID().uuidString
-        defaults.set(id, forKey: "installationID")
-    }
-}
-
 public protocol SignalingConnection: AnyObject {
     @MainActor func send(_ message: SignalingMessage) async throws
     @MainActor func close(with code: NWProtocolWebSocket.CloseCode.Defined) async
