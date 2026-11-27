@@ -11,6 +11,10 @@
 		BA0000000000000000000003 /* HostCore in Frameworks */ = {isa = PBXBuildFile; productRef = BA000000000000000000001F /* HostCore */; };
 		BA0000000000000000000004 /* ControllerCore in Frameworks */ = {isa = PBXBuildFile; productRef = BA0000000000000000000020 /* ControllerCore */; };
 		BA0000000000000000000021 /* HostWindowLayout.swift in Sources */ = {isa = PBXBuildFile; fileRef = BA0000000000000000000022 /* HostWindowLayout.swift */; };
+		BA0000000000000000000029 /* InfoPlist.strings in Resources */ = {isa = PBXBuildFile; fileRef = BA0000000000000000000025 /* InfoPlist.strings */; };
+		BA000000000000000000002A /* InfoPlist.strings in Resources */ = {isa = PBXBuildFile; fileRef = BA0000000000000000000026 /* InfoPlist.strings */; };
+		BA000000000000000000002D /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = BA000000000000000000002B /* Assets.xcassets */; };
+		BA000000000000000000002E /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = BA000000000000000000002C /* Assets.xcassets */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -19,6 +23,10 @@
 		BA0000000000000000000007 /* Host.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; path = Host.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		BA0000000000000000000008 /* Controller.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; path = Controller.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		BA0000000000000000000022 /* HostWindowLayout.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HostWindowLayout.swift; sourceTree = "<group>"; };
+		BA0000000000000000000027 /* zh-Hans */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = "zh-Hans"; path = "zh-Hans.lproj/InfoPlist.strings"; sourceTree = "<group>"; };
+		BA0000000000000000000028 /* zh-Hans */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = "zh-Hans"; path = "zh-Hans.lproj/InfoPlist.strings"; sourceTree = "<group>"; };
+		BA000000000000000000002B /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		BA000000000000000000002C /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -51,13 +59,19 @@
 			children = (
 				BA0000000000000000000005 /* HostApp.swift */,
 				BA0000000000000000000022 /* HostWindowLayout.swift */,
+				BA0000000000000000000025 /* InfoPlist.strings */,
+				BA000000000000000000002B /* Assets.xcassets */,
 			);
 			path = Host;
 			sourceTree = "<group>";
 		};
 		BA000000000000000000000D /* Controller */ = {
 			isa = PBXGroup;
-			children = (BA0000000000000000000006 /* ControllerApp.swift */,);
+			children = (
+				BA0000000000000000000006 /* ControllerApp.swift */,
+				BA0000000000000000000026 /* InfoPlist.strings */,
+				BA000000000000000000002C /* Assets.xcassets */,
+			);
 			path = Controller;
 			sourceTree = "<group>";
 		};
@@ -79,6 +93,7 @@
 			buildPhases = (
 				BA0000000000000000000012 /* Sources */,
 				BA0000000000000000000009 /* Frameworks */,
+				BA0000000000000000000023 /* Resources */,
 			);
 			buildRules = ();
 			dependencies = ();
@@ -94,6 +109,7 @@
 			buildPhases = (
 				BA0000000000000000000013 /* Sources */,
 				BA000000000000000000000A /* Frameworks */,
+				BA0000000000000000000024 /* Resources */,
 			);
 			buildRules = ();
 			dependencies = ();
@@ -110,9 +126,9 @@
 			isa = PBXProject;
 			buildConfigurationList = BA000000000000000000001A /* Build configuration list for PBXProject "RemoteDesktop" */;
 			compatibilityVersion = "Xcode 14.0";
-			developmentRegion = en;
+			developmentRegion = "zh-Hans";
 			hasScannedForEncodings = 0;
-			knownRegions = (en, Base);
+			knownRegions = ("zh-Hans", Base);
 			mainGroup = BA000000000000000000000B;
 			packageReferences = (BA000000000000000000001E /* XCLocalSwiftPackageReference "RemoteDesktopKit" */,);
 			productRefGroup = BA000000000000000000000E /* Products */;
@@ -124,6 +140,27 @@
 			);
 		};
 /* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		BA0000000000000000000023 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				BA0000000000000000000029 /* InfoPlist.strings in Resources */,
+				BA000000000000000000002D /* Assets.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		BA0000000000000000000024 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				BA000000000000000000002A /* InfoPlist.strings in Resources */,
+				BA000000000000000000002E /* Assets.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
 		BA0000000000000000000012 /* Sources */ = {
@@ -143,11 +180,25 @@
 		};
 /* End PBXSourcesBuildPhase section */
 
+/* Begin PBXVariantGroup section */
+		BA0000000000000000000025 /* InfoPlist.strings */ = {
+			isa = PBXVariantGroup;
+			children = (BA0000000000000000000027 /* zh-Hans */,);
+			name = InfoPlist.strings;
+			sourceTree = "<group>";
+		};
+		BA0000000000000000000026 /* InfoPlist.strings */ = {
+			isa = PBXVariantGroup;
+			children = (BA0000000000000000000028 /* zh-Hans */,);
+			name = InfoPlist.strings;
+			sourceTree = "<group>";
+		};
+/* End PBXVariantGroup section */
+
 /* Begin XCBuildConfiguration section */
 		BA0000000000000000000014 /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
-				INFOPLIST_KEY_CFBundleDisplayName = "主机";
 				INFOPLIST_KEY_LSUIElement = YES;
 				INFOPLIST_FILE = Host/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/../Frameworks";
@@ -158,7 +209,6 @@
 		BA0000000000000000000015 /* Release */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
-				INFOPLIST_KEY_CFBundleDisplayName = "主机";
 				INFOPLIST_KEY_LSUIElement = YES;
 				INFOPLIST_FILE = Host/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/../Frameworks";
@@ -169,7 +219,7 @@
 		BA0000000000000000000016 /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
-				INFOPLIST_KEY_CFBundleDisplayName = "控制端";
+				INFOPLIST_FILE = Controller/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/../Frameworks";
 				PRODUCT_BUNDLE_IDENTIFIER = com.dkeepersun.macdesktop.controller;
 			};
@@ -178,7 +228,7 @@
 		BA0000000000000000000017 /* Release */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
-				INFOPLIST_KEY_CFBundleDisplayName = "控制端";
+				INFOPLIST_FILE = Controller/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/../Frameworks";
 				PRODUCT_BUNDLE_IDENTIFIER = com.dkeepersun.macdesktop.controller;
 			};
@@ -188,6 +238,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ALWAYS_SEARCH_USER_PATHS = NO;
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				BUILT_IN_SERVER_ADDRESS = "http://localhost:8080";
 				CODE_SIGN_IDENTITY = "Apple Development";
 				CODE_SIGN_STYLE = Automatic;
@@ -196,7 +247,6 @@
 				ENABLE_APP_SANDBOX = NO;
 				ENABLE_HARDENED_RUNTIME = YES;
 				GENERATE_INFOPLIST_FILE = YES;
-				INFOPLIST_FILE = LocalNetworking.plist;
 				MACOSX_DEPLOYMENT_TARGET = 15.0;
 				MARKETING_VERSION = 0.1.0;
 				ONLY_ACTIVE_ARCH = YES;
@@ -212,6 +262,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ALWAYS_SEARCH_USER_PATHS = NO;
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				BUILT_IN_SERVER_ADDRESS = "https://desktop.dkeepersun.com:9443";
 				CODE_SIGN_IDENTITY = "Apple Development";
 				CODE_SIGN_STYLE = Automatic;
@@ -220,7 +271,6 @@
 				ENABLE_APP_SANDBOX = NO;
 				ENABLE_HARDENED_RUNTIME = YES;
 				GENERATE_INFOPLIST_FILE = YES;
-				INFOPLIST_FILE = LocalNetworking.plist;
 				MACOSX_DEPLOYMENT_TARGET = 15.0;
 				MARKETING_VERSION = 0.1.0;
 				PRODUCT_NAME = "$(TARGET_NAME)";
