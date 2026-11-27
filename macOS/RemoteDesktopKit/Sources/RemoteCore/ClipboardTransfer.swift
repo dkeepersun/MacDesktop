@@ -1,9 +1,17 @@
 import Foundation
 
-@MainActor public protocol ClipboardText: AnyObject {
+@MainActor public protocol Clipboard: AnyObject {
     var changeCount: Int { get }
-    func readText() -> String?
-    func writeText(_ text: String) -> Int?
+    func readContents() -> [ClipboardFormat: Data]
+    func writeContents(_ contents: [ClipboardFormat: Data]) -> Int?
+}
+
+public enum ClipboardFormat: String, CaseIterable, Codable, Sendable {
+    case plainText = "text/plain"
+    case rtf = "text/rtf"
+    case html = "text/html"
+    case png = "image/png"
+    case tiff = "image/tiff"
 }
 
 public typealias TransferSleep = @MainActor (Duration) async throws -> Void
@@ -13,6 +21,11 @@ public enum ClipboardSyncStatus: Equatable {
     case awaitingHost
     case enabled
     case disabled
+}
+
+package enum ClipboardTransferEvent {
+    case statusChanged(ClipboardSyncStatus)
+    case clipboardTooLarge
 }
 
 public enum TransferChannelEvent: Sendable {
@@ -43,36 +56,61 @@ public enum TransferChannelEvent: Sendable {
     private struct Incoming {
         let id: UUID
         let byteCount: Int
+        let representations: [TransferControl.Representation]
         let version: CopyVersion
         let changeCountAtStart: Int
         var nextSequence: UInt32 = 0
         var bytes = Data()
+
+        func contents() -> [ClipboardFormat: Data]? {
+            guard bytes.count == byteCount else { return nil }
+            var result: [ClipboardFormat: Data] = [:]
+            var offset = 0
+            for representation in representations {
+                let end = offset + representation.byteCount
+                let data = bytes.subdata(in: offset..<end)
+                if representation.format == .plainText, String(data: data, encoding: .utf8) == nil { return nil }
+                result[representation.format] = data
+                offset = end
+            }
+            return result
+        }
     }
 
     private struct Outgoing {
         let id = UUID()
         let bytes: Data
+        let representations: [TransferControl.Representation]
         let revision: UInt64
         var started = false
         var offset = 0
         var nextSequence: UInt32 = 0
+
+        var start: TransferControl {
+            if representations.count == 1, representations[0].format == .plainText {
+                return TransferControl(.start, id: id, contentType: ClipboardFormat.plainText.rawValue,
+                                       byteCount: bytes.count, revision: revision)
+            }
+            return TransferControl(.start, id: id, representations: representations,
+                                   byteCount: bytes.count, revision: revision)
+        }
     }
 
-    private static let contentType = "text/plain"
     private static let maximumClipboardBytes = 20 * 1024 * 1024
     private static let highWater: UInt64 = 512 * 1024
     private static let lowWater: UInt64 = 128 * 1024
 
-    private let clipboard: any ClipboardText
+    private let clipboard: any Clipboard
     private let channel: any TransferChannel
     private let role: Role
     private let sleep: TransferSleep
-    private let onStatusChange: ((ClipboardSyncStatus) -> Void)?
+    private let onEvent: ((ClipboardTransferEvent) -> Void)?
     private var preferred: Bool
     private var enabled = false
     private var changeCount = 0
     private var poll: Task<Void, Never>?
     private var pendingPolicy: TransferControl?
+    private var pendingOversizeNotice: TransferControl?
     private var expectedPolicyAck: UUID?
     private var firstPolicy = true
     private var incoming: Incoming?
@@ -82,14 +120,14 @@ public enum TransferChannelEvent: Sendable {
     private var backpressured = false
 
     package init(
-        clipboard: any ClipboardText, channel: any TransferChannel, role: Role,
-        enabled: Bool = true, sleep: @escaping TransferSleep, onStatusChange: ((ClipboardSyncStatus) -> Void)? = nil
+        clipboard: any Clipboard, channel: any TransferChannel, role: Role,
+        enabled: Bool = true, sleep: @escaping TransferSleep, onEvent: ((ClipboardTransferEvent) -> Void)? = nil
     ) {
         self.clipboard = clipboard
         self.channel = channel
         self.role = role
         self.sleep = sleep
-        self.onStatusChange = onStatusChange
+        self.onEvent = onEvent
         preferred = enabled
         channel.onTransfer = { [weak self] event in self?.handle(event) }
         if channel.bufferedAmount != nil { start() }
@@ -117,19 +155,42 @@ public enum TransferChannelEvent: Sendable {
         guard enabled else { return }
 
         captureClipboardChange()
+        flushOversizeNotice()
         flushContent(buffered: buffered)
     }
 
     private func captureClipboardChange() {
         let count = clipboard.changeCount
-        guard outgoing == nil, count != changeCount else { return }
-        let text = clipboard.readText()
+        guard outgoing == nil, pendingOversizeNotice == nil, count != changeCount else { return }
+        let contents = clipboard.readContents()
         guard count == clipboard.changeCount else { return }
         changeCount = count
-        guard let text, text.utf8.count <= Self.maximumClipboardBytes, highestRevision < .max else { return }
+        guard !contents.isEmpty else { return }
+
+        var byteCount = 0
+        var representations: [TransferControl.Representation] = []
+        for format in ClipboardFormat.allCases {
+            guard let data = contents[format] else { continue }
+            guard data.count <= Self.maximumClipboardBytes - byteCount else {
+                if role == .host {
+                    pendingOversizeNotice = TransferControl(.error, id: UUID(), reason: .clipboardTooLarge)
+                } else {
+                    onEvent?(.clipboardTooLarge)
+                }
+                return
+            }
+            byteCount += data.count
+            representations.append(.init(format: format, byteCount: data.count))
+        }
+        guard highestRevision < .max else { return }
+        var bytes = Data()
+        bytes.reserveCapacity(byteCount)
+        for representation in representations {
+            if let data = contents[representation.format] { bytes.append(data) }
+        }
         highestRevision += 1
         clipboardVersion = CopyVersion(revision: highestRevision, source: role)
-        outgoing = Outgoing(bytes: Data(text.utf8), revision: highestRevision)
+        outgoing = Outgoing(bytes: bytes, representations: representations, revision: highestRevision)
     }
 
     private func handle(_ event: TransferChannelEvent) {
@@ -162,7 +223,7 @@ public enum TransferChannelEvent: Sendable {
     }
 
     private var pollDelay: Duration {
-        outgoing == nil && pendingPolicy == nil ? .milliseconds(100) : .milliseconds(20)
+        outgoing == nil && pendingPolicy == nil && pendingOversizeNotice == nil ? .milliseconds(100) : .milliseconds(20)
     }
 
     private func stop() {
@@ -172,13 +233,14 @@ public enum TransferChannelEvent: Sendable {
         pendingPolicy = nil
         firstPolicy = true
         resetContent()
-        onStatusChange?(.unavailable)
+        onEvent?(.statusChanged(.unavailable))
     }
 
     private func resetContent() {
         enabled = false
         incoming = nil
         outgoing = nil
+        pendingOversizeNotice = nil
         backpressured = false
         highestRevision = 0
         clipboardVersion = nil
@@ -188,7 +250,7 @@ public enum TransferChannelEvent: Sendable {
         let id = UUID()
         expectedPolicyAck = id
         pendingPolicy = TransferControl(.clipboardSync, id: id, enabled: preferred)
-        onStatusChange?(.awaitingHost)
+        onEvent?(.statusChanged(.awaitingHost))
         flushPolicy()
     }
 
@@ -196,6 +258,12 @@ public enum TransferChannelEvent: Sendable {
         guard let policy = pendingPolicy, send(policy) else { return }
         pendingPolicy = nil
         if role == .host { enabled = preferred }
+    }
+
+    private func flushOversizeNotice() {
+        guard let error = pendingOversizeNotice, let buffered = channel.bufferedAmount,
+              buffered < Self.highWater, send(error) else { return }
+        pendingOversizeNotice = nil
     }
 
     private func receiveControl(_ message: TransferControl) {
@@ -215,15 +283,15 @@ public enum TransferChannelEvent: Sendable {
             guard role == .controller, id == expectedPolicyAck else { return }
             expectedPolicyAck = nil
             enabled = preferred
-            onStatusChange?(enabled ? .enabled : .disabled)
+            onEvent?(.statusChanged(enabled ? .enabled : .disabled))
             checkClipboard()
         case .start:
             if incoming?.id == id {
                 reject(id)
                 return
             }
-            guard message.contentType == Self.contentType,
-                  let count = message.byteCount, (0...Self.maximumClipboardBytes).contains(count),
+            guard let count = message.byteCount, (0...Self.maximumClipboardBytes).contains(count),
+                  let representations = Self.clipboardRepresentations(in: message, byteCount: count),
                   let revision = message.revision, revision > 0 else {
                 _ = send(TransferControl(.error, id: id, reason: .invalidContent))
                 return
@@ -231,12 +299,12 @@ public enum TransferChannelEvent: Sendable {
             highestRevision = max(highestRevision, revision)
             let source: Role = role == .controller ? .host : .controller
             // An ordered start for a new ID supersedes a transfer whose end never arrived.
-            incoming = Incoming(id: id, byteCount: count, version: CopyVersion(revision: revision, source: source),
+            incoming = Incoming(id: id, byteCount: count, representations: representations,
+                                version: CopyVersion(revision: revision, source: source),
                                 changeCountAtStart: changeCount)
         case .end:
             guard let transfer = incoming, transfer.id == id else { return }
-            guard transfer.bytes.count == transfer.byteCount,
-                  let text = String(data: transfer.bytes, encoding: .utf8) else {
+            guard let contents = transfer.contents() else {
                 reject(id)
                 return
             }
@@ -246,7 +314,7 @@ public enum TransferChannelEvent: Sendable {
             // Copies too large to send still change the clipboard without creating a new revision.
             guard transfer.changeCountAtStart == clipboard.changeCount,
                   clipboardVersion.map({ $0 < transfer.version }) ?? true else { return }
-            guard let count = clipboard.writeText(text) else {
+            guard let count = clipboard.writeContents(contents) else {
                 _ = send(TransferControl(.error, id: id, reason: .clipboardWriteFailed))
                 return
             }
@@ -256,8 +324,30 @@ public enum TransferChannelEvent: Sendable {
         case .cancel:
             if incoming?.id == id { incoming = nil }
         case .error:
-            if outgoing?.id == id { outgoing = nil }
+            if message.reason == .clipboardTooLarge {
+                if role == .controller { onEvent?(.clipboardTooLarge) }
+            } else if outgoing?.id == id {
+                outgoing = nil
+            }
         }
+    }
+
+    private static func clipboardRepresentations(
+        in message: TransferControl, byteCount: Int
+    ) -> [TransferControl.Representation]? {
+        guard let representations = message.representations else {
+            guard message.contentType == ClipboardFormat.plainText.rawValue else { return nil }
+            return [.init(format: .plainText, byteCount: byteCount)]
+        }
+        guard message.contentType == nil, !representations.isEmpty else { return nil }
+        var formats: Set<ClipboardFormat> = []
+        var remaining = byteCount
+        for representation in representations {
+            guard formats.insert(representation.format).inserted,
+                  (0...remaining).contains(representation.byteCount) else { return nil }
+            remaining -= representation.byteCount
+        }
+        return remaining == 0 ? representations : nil
     }
 
     private func receiveChunk(_ data: Data) {
@@ -286,7 +376,7 @@ public enum TransferChannelEvent: Sendable {
         if backpressured, buffered > Self.lowWater { return }
         backpressured = false
 
-        // Bound work per main-actor turn so input callbacks can run while a large text is queued.
+        // Bound work per main-actor turn so input callbacks can run while a large copy is queued.
         for _ in 0..<4 {
             guard let buffered = channel.bufferedAmount else { return }
             if buffered >= Self.highWater {
@@ -295,8 +385,7 @@ public enum TransferChannelEvent: Sendable {
             }
 
             if !transfer.started {
-                guard send(TransferControl(.start, id: transfer.id, contentType: Self.contentType,
-                                           byteCount: transfer.bytes.count, revision: transfer.revision)) else { return }
+                guard send(transfer.start) else { return }
                 transfer.started = true
             } else if transfer.offset < transfer.bytes.count {
                 let end = min(transfer.offset + TransferChunk.maximumPayloadSize, transfer.bytes.count)

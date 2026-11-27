@@ -67,7 +67,7 @@ public enum DisplayCaptureError: Error {
     private let makeCapture: () -> any DisplayCapture
     private let permissionProbe: any DisplayCapture
     private let cursorSource: (any CursorSource)?
-    private let clipboard: (any ClipboardText)?
+    private let clipboard: (any Clipboard)?
     private let transferSleep: TransferSleep
     private let makePeer: MakeHostPeer
     private let videoConfiguration = SharedDisplayVideoConfiguration.lan
@@ -113,7 +113,7 @@ public enum DisplayCaptureError: Error {
         injectScroll: (@MainActor (PostedScrollEvent) -> Bool)? = nil,
         logInjectionResult: (@MainActor (OSLogType, UInt64, String) -> Void)? = nil,
         cursorSource: (any CursorSource)? = nil,
-        clipboard: (any ClipboardText)? = nil,
+        clipboard: (any Clipboard)? = nil,
         transferSleep: @escaping TransferSleep = { try await Task.sleep(for: $0) },
         makePeer: @escaping MakeHostPeer, send: @escaping SendSignalingMessage
     ) {
@@ -185,7 +185,7 @@ public enum DisplayCaptureError: Error {
         injectScroll: (@MainActor (PostedScrollEvent) -> Bool)? = nil,
         logInjectionResult: (@MainActor (OSLogType, UInt64, String) -> Void)? = nil,
         cursorSource: (any CursorSource)? = nil,
-        clipboard: (any ClipboardText)? = nil,
+        clipboard: (any Clipboard)? = nil,
         transferSleep: @escaping TransferSleep = { try await Task.sleep(for: $0) },
         makePeer: @escaping MakeHostPeer, send: @escaping SendSignalingMessage
     ) {

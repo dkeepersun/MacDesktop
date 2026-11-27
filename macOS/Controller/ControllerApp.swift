@@ -198,6 +198,11 @@ struct ControllerApp: App {
                 Button("断开会话") { Task { await controller.disconnect() } }
                     .disabled(!controller.state.active)
             }
+            if controller.showsClipboardTooLarge {
+                Text("剪贴板内容超过 20 MB，未同步")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
         }
         .padding(8)
         .background(.bar)
@@ -264,7 +269,7 @@ private final class ControllerAppDelegate: NSObject, NSApplicationDelegate {
             keyboardCapturePreferred: defaults.bool(forKey: preferenceKey),
             saveKeyboardCapturePreference: { defaults.set($0, forKey: preferenceKey) },
             savedHostID: savedHostID, resumeHostID: requestedHostID,
-            clipboard: SystemClipboardText(),
+            clipboard: SystemClipboard(),
             clipboardSyncEnabled: defaults.bool(forKey: clipboardPreferenceKey),
             saveClipboardSyncPreference: { defaults.set($0, forKey: clipboardPreferenceKey) }
         )

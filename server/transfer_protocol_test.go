@@ -7,24 +7,39 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
 
 func TestTransferFixturesRoundTrip(t *testing.T) {
+	type representation struct {
+		Format    string `json:"format"`
+		ByteCount int    `json:"byteCount"`
+	}
 	type control struct {
-		Type        string `json:"type"`
-		TransferID  string `json:"transferID"`
-		ContentType string `json:"contentType,omitempty"`
-		ByteCount   *int   `json:"byteCount,omitempty"`
-		Revision    uint64 `json:"revision,omitempty"`
-		Enabled     *bool  `json:"enabled,omitempty"`
-		Reason      string `json:"reason,omitempty"`
+		Type            string           `json:"type"`
+		TransferID      string           `json:"transferID"`
+		ContentType     string           `json:"contentType,omitempty"`
+		Representations []representation `json:"representations,omitempty"`
+		ByteCount       *int             `json:"byteCount,omitempty"`
+		Revision        uint64           `json:"revision,omitempty"`
+		Enabled         *bool            `json:"enabled,omitempty"`
+		Reason          string           `json:"reason,omitempty"`
 	}
 	const id = "01234567-89AB-4CDE-8FAB-0123456789AB"
-	for _, kind := range []string{"start", "end", "cancel", "ack", "error", "clipboardSync"} {
-		t.Run(kind, func(t *testing.T) {
-			original, err := os.ReadFile(filepath.Join("../protocol/transfer", kind+".json"))
+	for _, tc := range []struct{ fixture, kind string }{
+		{"start", "start"},
+		{"start-mixed", "start"},
+		{"end", "end"},
+		{"cancel", "cancel"},
+		{"ack", "ack"},
+		{"error", "error"},
+		{"error-clipboard-too-large", "error"},
+		{"clipboardSync", "clipboardSync"},
+	} {
+		t.Run(tc.fixture, func(t *testing.T) {
+			original, err := os.ReadFile(filepath.Join("../protocol/transfer", tc.fixture+".json"))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -32,14 +47,24 @@ func TestTransferFixturesRoundTrip(t *testing.T) {
 			if err := json.Unmarshal(original, &message); err != nil {
 				t.Fatal(err)
 			}
-			if message.Type != kind || message.TransferID != id {
+			if message.Type != tc.kind || message.TransferID != id {
 				t.Fatalf("invalid transfer envelope: %s", original)
 			}
-			switch kind {
+			switch tc.fixture {
 			case "start":
 				if message.ContentType != "text/plain" || message.ByteCount == nil ||
 					*message.ByteCount != len("你好") || message.Revision != 1 {
 					t.Fatalf("invalid start payload: %s", original)
+				}
+			case "start-mixed":
+				want := []representation{
+					{"text/plain", len("你好")},
+					{"text/html", len("<b>你好</b>")},
+					{"image/png", 5},
+				}
+				if message.ContentType != "" || message.ByteCount == nil || *message.ByteCount != 24 ||
+					message.Revision != 1 || !slices.Equal(message.Representations, want) {
+					t.Fatalf("invalid mixed clipboard start payload: %s", original)
 				}
 			case "clipboardSync":
 				if message.Enabled == nil || *message.Enabled {
@@ -48,6 +73,10 @@ func TestTransferFixturesRoundTrip(t *testing.T) {
 			case "error":
 				if message.Reason != "invalidContent" {
 					t.Fatalf("invalid error payload: %s", original)
+				}
+			case "error-clipboard-too-large":
+				if message.Reason != "clipboardTooLarge" {
+					t.Fatalf("invalid oversized clipboard error payload: %s", original)
 				}
 			}
 			encoded, err := json.Marshal(message)

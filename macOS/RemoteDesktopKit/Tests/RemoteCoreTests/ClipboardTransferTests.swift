@@ -21,30 +21,60 @@ import Testing
     #expect(pair.hostChannel.sent.isEmpty)
 }
 
-@Test @MainActor func clipboardTransferPausesAtHighWaterAndResumesAtLowWater() throws {
+@Test(arguments: [
+    [.rtf: Data(#"{\rtf1\b 粗体}"#.utf8), .html: Data("<b>粗体</b>".utf8)],
+    [.png: Data([0x89, 0x50, 0x4E, 0x47, 0x00]), .tiff: Data([0x49, 0x49, 0x2A, 0x00, 0xFF])],
+    [.plainText: Data("普通文字".utf8), .html: Data("<em>普通文字</em>".utf8), .png: Data([0, 255, 128])],
+] as [[ClipboardFormat: Data]]) @MainActor func clipboardTransferCopiesEveryFormatInBothDirectionsWithoutEcho(
+    contents: [ClipboardFormat: Data]
+) throws {
     let pair = ClipboardPair()
     defer { pair.close() }
-    let text = String(repeating: "传输📋", count: 16_000)
 
-    pair.hostChannel.bufferedAmount = 512 * 1024
-    pair.hostClipboard.copy(text)
+    pair.controllerChannel.receive(try pair.collectCopy(contents, from: .host))
+    pair.deliver()
+    #expect(pair.controllerClipboard.contents == contents)
+    pair.controller.checkClipboard()
+    #expect(pair.controllerChannel.sent.isEmpty)
+
+    pair.hostChannel.receive(try pair.collectCopy(contents, from: .controller))
+    pair.deliver()
+    #expect(pair.hostClipboard.contents == contents)
     pair.host.checkClipboard()
     #expect(pair.hostChannel.sent.isEmpty)
+}
+
+@Test @MainActor func clipboardTransferPausesLargeImagesAtHighWaterAndResumesAtLowWater() throws {
+    let pair = ClipboardPair()
+    defer { pair.close() }
+    let contents: [ClipboardFormat: Data] = [
+        .png: Data(repeating: 0xAB, count: 512 * 1024),
+        .tiff: Data([0x49, 0x49, 0x2A, 0x00, 0xFF]),
+    ]
+
+    pair.hostClipboard.copy(contents)
+    pair.host.checkClipboard()
+    try #require(pair.hostChannel.sent.contains { $0.isBinary })
+    let queued = pair.hostChannel.sent.count
+
+    pair.hostChannel.bufferedAmount = 512 * 1024
+    pair.host.checkClipboard()
+    #expect(pair.hostChannel.sent.count == queued)
 
     pair.hostChannel.bufferedAmount = 256 * 1024
     pair.host.checkClipboard()
-    #expect(pair.hostChannel.sent.isEmpty)
+    #expect(pair.hostChannel.sent.count == queued)
 
     pair.hostChannel.bufferedAmount = 128 * 1024
-    var packets = try pair.hostChannel.collectTransfer(from: pair.host, maximumChecks: text.utf8.count + 2)
+    var packets = try pair.hostChannel.collectTransfer(from: pair.host, maximumChecks: 16)
     let end = packets.removeLast()
     let chunks = packets.filter { $0.isBinary }
     #expect(chunks.count > 1)
     #expect(chunks.allSatisfy { $0.data.count <= 65_536 })
     pair.controllerChannel.receive(packets)
-    #expect(pair.controllerClipboard.text == nil)
+    #expect(pair.controllerClipboard.contents.isEmpty)
     pair.controllerChannel.receive([end])
-    #expect(pair.controllerClipboard.text == text)
+    #expect(pair.controllerClipboard.contents == contents)
 }
 
 @Test @MainActor func clipboardTransferAccepts20MiBButNotOneByteMore() throws {
@@ -54,11 +84,58 @@ import Testing
 
     pair.hostClipboard.copy(text + "A")
     pair.host.checkClipboard()
-    #expect(pair.hostChannel.sent.isEmpty)
+    try #require(pair.hostChannel.sent.count == 1)
+    let packet = try #require(pair.hostChannel.sent.first)
+    #expect(!packet.isBinary)
+    #expect(try JSONDecoder().decode(TransferControl.self, from: packet.data).reason == .clipboardTooLarge)
+    pair.deliver()
 
     pair.controllerChannel.receive(try pair.collectCopy(text, from: .host))
     let matches = pair.controllerClipboard.text == text
     #expect(matches)
+}
+
+@Test(arguments: [true, false]) @MainActor func clipboardTransferLimitsTheWholeCopyAndReportsOnce(
+    fromHost: Bool
+) throws {
+    var notices = 0
+    let pair = ClipboardPair { event in
+        if case .clipboardTooLarge = event { notices += 1 }
+    }
+    defer { pair.close() }
+    let (clipboard, sender, channel, destination) = fromHost
+        ? (pair.hostClipboard, pair.host, pair.hostChannel, pair.controllerClipboard)
+        : (pair.controllerClipboard, pair.controller, pair.controllerChannel, pair.hostClipboard)
+    let exactLimit: [ClipboardFormat: Data] = [
+        .png: Data(repeating: 0xFF, count: 18 * 1024 * 1024),
+        .tiff: Data(repeating: 0xFE, count: 2 * 1024 * 1024),
+    ]
+    let packets = try pair.collectCopy(exactLimit, from: fromHost ? .host : .controller)
+    if fromHost {
+        pair.controllerChannel.receive(packets)
+    } else {
+        pair.hostChannel.receive(packets)
+    }
+    pair.deliver()
+    let arrivedIntact = destination.contents == exactLimit
+    #expect(arrivedIntact)
+    #expect(notices == 0)
+
+    // Each format is below the cap individually, but together they exceed it by one byte.
+    clipboard.copy(exactLimit.merging([.plainText: Data([0x41])]) { _, newer in newer })
+    if fromHost {
+        channel.bufferedAmount = 512 * 1024
+        sender.checkClipboard()
+        #expect(channel.sent.isEmpty)
+        channel.bufferedAmount = 128 * 1024
+    }
+    for _ in 0..<3 { sender.checkClipboard() }
+    #expect(channel.sent.allSatisfy { !$0.isBinary })
+    #expect(channel.sent.count == (fromHost ? 1 : 0))
+    pair.deliver()
+    #expect(notices == 1)
+    let keptPrevious = destination.contents == exactLimit
+    #expect(keptPrevious)
 }
 
 @Test(arguments: [true, false]) @MainActor func clipboardTransferConvergesWhenBothSidesCopy(
@@ -153,13 +230,34 @@ import Testing
     #expect(pair.controllerClipboard.text == "下一次正常传输")
 }
 
+@Test(arguments: [
+    #"[{"format":"text/html","byteCount":1},{"format":"text/html","byteCount":1}]"#,
+    #"[{"format":"text/html","byteCount":-1},{"format":"image/png","byteCount":3}]"#,
+    #"[{"format":"text/html","byteCount":1}]"#,
+    #"[{"format":"image/png","byteCount":9223372036854775807}]"#,
+]) @MainActor func clipboardTransferRejectsInvalidRepresentationManifests(_ manifest: String) throws {
+    let pair = ClipboardPair()
+    defer { pair.close() }
+    let id = UUID()
+    let start = Data("""
+        {"type":"start","transferID":"\(id.uuidString)","representations":\(manifest),"byteCount":2,"revision":1}
+        """.utf8)
+    let chunk = TransferChunk(id: id, sequence: 0, payload: Data([0x41, 0x42]))
+    let end = try JSONEncoder().encode(TransferControl(.end, id: id))
+    pair.controllerChannel.receive([(start, false), (chunk.encode(), true), (end, false)])
+    #expect(pair.controllerClipboard.contents.isEmpty)
+    let response = try #require(pair.controllerChannel.sent.first)
+    #expect(try JSONDecoder().decode(TransferControl.self, from: response.data).reason == .invalidContent)
+}
+
 @Test @MainActor func clipboardTransferDoesNotResumePartialReceivesAfterChannelClose() throws {
     let pair = ClipboardPair()
     defer { pair.close() }
-    var packets = try pair.collectCopy("正在传输的内容", from: .host)
+    let contents: [ClipboardFormat: Data] = [.html: Data("<b>待传输</b>".utf8), .png: Data([0x89, 0x50, 0x4E, 0x47])]
+    var packets = try pair.collectCopy(contents, from: .host)
     let end = packets.removeLast()
     pair.controllerChannel.receive(packets)
-    #expect(pair.controllerClipboard.text == nil)
+    #expect(pair.controllerClipboard.contents.isEmpty)
 
     pair.close()
     pair.controllerChannel.receive([end])
@@ -171,7 +269,7 @@ import Testing
     pair.controllerChannel.open()
     pair.deliver()
     pair.controllerChannel.receive([end])
-    #expect(pair.controllerClipboard.text == "关闭之后")
+    #expect(pair.controllerClipboard.contents == [.plainText: Data("关闭之后".utf8)])
 }
 
 @Test(arguments: [true, false]) @MainActor func clipboardTransferRejectsMalformedPayload(oversized: Bool) throws {
@@ -254,9 +352,18 @@ import Testing
     #expect(pair.controllerClipboard.text == "重新开启后的内容")
 }
 
-@Test(arguments: ["start", "end", "cancel", "ack", "error", "clipboardSync"])
-func clipboardTransferControlFixtureRoundTrip(_ kind: String) throws {
-    let url = protocolFixtureRoot.appending(path: "transfer/\(kind).json")
+@Test(arguments: [
+    ("start", "start"),
+    ("start-mixed", "start"),
+    ("end", "end"),
+    ("cancel", "cancel"),
+    ("ack", "ack"),
+    ("error", "error"),
+    ("error-clipboard-too-large", "error"),
+    ("clipboardSync", "clipboardSync"),
+])
+func clipboardTransferControlFixtureRoundTrip(_ fixture: String, _ kind: String) throws {
+    let url = protocolFixtureRoot.appending(path: "transfer/\(fixture).json")
     let original = try Data(contentsOf: url)
     let decoded = try JSONDecoder().decode(TransferControl.self, from: original)
     #expect(decoded.type.rawValue == kind)
@@ -291,11 +398,11 @@ func clipboardTransferControlFixtureRoundTrip(_ kind: String) throws {
     let host: ClipboardTransfer
     let controller: ClipboardTransfer
 
-    init() {
+    init(onControllerEvent: ((ClipboardTransferEvent) -> Void)? = nil) {
         let sleep: TransferSleep = { _ in try await Task.sleep(for: .seconds(3600)) }
         host = ClipboardTransfer(clipboard: hostClipboard, channel: hostChannel, role: .host, sleep: sleep)
         controller = ClipboardTransfer(clipboard: controllerClipboard, channel: controllerChannel,
-                                       role: .controller, sleep: sleep)
+                                       role: .controller, sleep: sleep, onEvent: onControllerEvent)
         hostChannel.open()
         controllerChannel.open()
         deliver()
@@ -309,13 +416,17 @@ func clipboardTransferControlFixtureRoundTrip(_ kind: String) throws {
     }
 
     func collectCopy(_ text: String, from role: ClipboardTransfer.Role) throws -> [TransferTestChannel.Packet] {
+        try collectCopy([.plainText: Data(text.utf8)], from: role)
+    }
+
+    func collectCopy(_ contents: [ClipboardFormat: Data], from role: ClipboardTransfer.Role) throws -> [TransferTestChannel.Packet] {
         let (clipboard, sender, channel) = switch role {
         case .host: (hostClipboard, host, hostChannel)
         case .controller: (controllerClipboard, controller, controllerChannel)
         }
-        clipboard.copy(text)
-        // Even one payload byte per check needs at most this many checks, including start and end.
-        return try channel.collectTransfer(from: sender, maximumChecks: text.utf8.count + 2)
+        clipboard.copy(contents)
+        let byteCount = contents.values.reduce(0) { $0 + $1.count }
+        return try channel.collectTransfer(from: sender, maximumChecks: byteCount + 2)
     }
 
     func close() {
@@ -324,19 +435,24 @@ func clipboardTransferControlFixtureRoundTrip(_ kind: String) throws {
     }
 }
 
-@MainActor private final class TransferTestClipboard: ClipboardText {
+@MainActor private final class TransferTestClipboard: Clipboard {
     private(set) var changeCount = 0
-    private(set) var text: String?
+    private(set) var contents: [ClipboardFormat: Data] = [:]
+    var text: String? { contents[.plainText].flatMap { String(data: $0, encoding: .utf8) } }
 
-    func readText() -> String? { text }
+    func readContents() -> [ClipboardFormat: Data] { contents }
 
-    func writeText(_ text: String) -> Int? {
-        copy(text)
+    func writeContents(_ contents: [ClipboardFormat: Data]) -> Int? {
+        copy(contents)
         return changeCount
     }
 
     func copy(_ text: String) {
-        self.text = text
+        copy([.plainText: Data(text.utf8)])
+    }
+
+    func copy(_ contents: [ClipboardFormat: Data]) {
+        self.contents = contents
         changeCount += 1
     }
 }

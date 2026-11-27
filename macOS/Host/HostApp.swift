@@ -123,7 +123,7 @@ private final class HostStartup: NSObject, NSApplicationDelegate, NSWindowDelega
         makeCapture: { ScreenCaptureKitDisplay() }, permissionProbe: ScreenCaptureKitDisplay(),
         power: SystemHostPowerManagement(),
         access: SystemHostPermissionAccess(), cursorSource: SystemCursorSource(),
-        clipboard: SystemClipboardText(),
+        clipboard: SystemClipboard(),
         makePeer: WebRTCSessionFactory().makePeer, send: signaling.send
     )
     private var guide: NSWindow?
