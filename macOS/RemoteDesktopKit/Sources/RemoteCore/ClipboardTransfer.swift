@@ -2,17 +2,11 @@ import Foundation
 import Synchronization
 
 @MainActor public protocol Clipboard: AnyObject {
-    var changeCount: Int { get }
-    // An admitted write can defer observation until its system change count is known.
-    var observedChange: ClipboardChange? { get }
+    func observeChange(operation: ClipboardOperation, completion: @escaping @MainActor (ClipboardChange?) -> Void)
     func readContents(at changeCount: Int, maximumBytes: Int, operation: ClipboardOperation,
                       completion: @escaping @MainActor (ClipboardSnapshot) -> Void)
     func writeContents(_ contents: ClipboardContents, at changeCount: Int, operation: ClipboardOperation,
                        completion: @escaping @MainActor (ClipboardWriteResult) -> Void)
-}
-
-public extension Clipboard {
-    var observedChange: ClipboardChange? { ClipboardChange(count: changeCount) }
 }
 
 public struct ClipboardChange: Sendable {
@@ -202,8 +196,9 @@ public enum TransferChannelEvent: Sendable {
     private let onEvent: ((ClipboardTransferEvent) -> Void)?
     private var preferred: Bool
     private var enabled = false
-    private var changeCount = 0
-    private var localChangeCount = 0
+    private var changeCount: Int?
+    private var localCopyGeneration = 0
+    private var clipboardObservation: ClipboardOperation?
     private var clipboardRead: ClipboardRead?
     private var clipboardWrite: ClipboardOperation?
     private var outgoingPreparation: Task<Void, Never>?
@@ -236,6 +231,7 @@ public enum TransferChannelEvent: Sendable {
 
     deinit {
         poll?.cancel()
+        clipboardObservation?.cancel()
         clipboardRead?.operation.cancel()
         clipboardWrite?.cancel()
         outgoingPreparation?.cancel()
@@ -250,8 +246,8 @@ public enum TransferChannelEvent: Sendable {
         guard role == .controller, value != preferred else { return }
         preferred = value
         guard poll != nil else { return }
-        changeCount = clipboard.changeCount
         resetContent()
+        resetClipboardBaseline()
         sendPreference()
     }
 
@@ -260,9 +256,7 @@ public enum TransferChannelEvent: Sendable {
         flushPolicy()
         guard enabled else { return }
 
-        if captureClipboardChange() { return }
-        applyReceivedCopy()
-        flushOutgoing(buffered: buffered)
+        if !observeClipboard() { flushOutgoing(buffered: buffered) }
     }
 
     private func flushOutgoing(buffered: UInt64) {
@@ -271,8 +265,34 @@ public enum TransferChannelEvent: Sendable {
     }
 
     @discardableResult
-    private func captureClipboardChange() -> Bool {
-        guard clipboardRead == nil, clipboardWrite == nil, let observation = clipboard.observedChange else { return false }
+    private func observeClipboard() -> Bool {
+        guard clipboardObservation == nil, clipboardRead == nil, clipboardWrite == nil else { return false }
+        let operation = ClipboardOperation()
+        clipboardObservation = operation
+        clipboard.observeChange(operation: operation) { [weak self] observation in
+            guard let self, clipboardObservation === operation else { return }
+            clipboardObservation = nil
+            if changeCount == nil, let observation {
+                changeCount = observation.count
+            }
+            guard enabled, let buffered = channel.bufferedAmount else { return }
+            if let observation {
+                if captureClipboardChange(observation) { return }
+                applyReceivedCopy(at: observation.count)
+            }
+            flushOutgoing(buffered: buffered)
+        }
+        return true
+    }
+
+    private func resetClipboardBaseline() {
+        clipboardObservation?.cancel()
+        clipboardObservation = nil
+        changeCount = nil
+        observeClipboard()
+    }
+
+    private func captureClipboardChange(_ observation: ClipboardChange) -> Bool {
         let count = observation.count
         guard count != changeCount else { return false }
         if observation.isRemoteWrite {
@@ -280,7 +300,7 @@ public enum TransferChannelEvent: Sendable {
             return false
         }
         changeCount = count
-        localChangeCount = count
+        localCopyGeneration += 1
         pendingCopy = nil
 
         // Reserve the revision when the local copy is observed so a remote start cannot
@@ -302,17 +322,13 @@ public enum TransferChannelEvent: Sendable {
     }
 
     private func finishClipboardRead(_ snapshot: ClipboardSnapshot, operation: ClipboardOperation) {
-        guard let read = clipboardRead, read.operation === operation else { return }
+        guard clipboardRead?.operation === operation else { return }
         if case .tooLarge = snapshot {
             finishLocalCopy(.tooLarge, operation: operation)
             return
         }
         if case .tooManyItems = snapshot {
             finishLocalCopy(.tooManyItems, operation: operation)
-            return
-        }
-        guard read.changeCount == clipboard.changeCount else {
-            finishLocalCopy(.unavailable, operation: operation)
             return
         }
         if ClipboardPayload.needsPreparationOffMain(snapshot) {
@@ -327,11 +343,20 @@ public enum TransferChannelEvent: Sendable {
     }
 
     private func finishLocalCopy(_ preparation: ClipboardPayload.Preparation, operation: ClipboardOperation) {
+        guard clipboardRead?.operation === operation else { return }
+        clipboard.observeChange(operation: operation) { [weak self] observation in
+            self?.publishLocalCopy(preparation, operation: operation, observation: observation)
+        }
+    }
+
+    private func publishLocalCopy(
+        _ preparation: ClipboardPayload.Preparation, operation: ClipboardOperation, observation: ClipboardChange?
+    ) {
         guard let read = clipboardRead, read.operation === operation else { return }
         clipboardRead = nil
         outgoingPreparation = nil
         guard enabled, let buffered = channel.bufferedAmount else { return }
-        let copyIsCurrent = read.changeCount == clipboard.changeCount
+        let copyIsCurrent = read.changeCount == observation?.count
         switch preparation {
         case .tooLarge: reportLimit(.clipboardTooLarge)
         case .tooManyItems: reportLimit(.clipboardTooManyItems)
@@ -343,10 +368,10 @@ public enum TransferChannelEvent: Sendable {
                 clipboardVersion = version
                 pendingCopy = Outgoing(payload: payload, revision: version.revision)
             }
-        } else if captureClipboardChange() {
+        } else if let observation, captureClipboardChange(observation) {
             return
         }
-        applyReceivedCopy()
+        if let observation { applyReceivedCopy(at: observation.count) }
         flushOutgoing(buffered: buffered)
     }
 
@@ -375,8 +400,7 @@ public enum TransferChannelEvent: Sendable {
 
     private func start() {
         guard poll == nil, channel.bufferedAmount != nil else { return }
-        changeCount = clipboard.changeCount
-        localChangeCount = changeCount
+        resetClipboardBaseline()
         poll = Task { [weak self, sleep] in
             while !Task.isCancelled, let delay = self?.pollDelay {
                 do { try await sleep(delay) }
@@ -401,6 +425,8 @@ public enum TransferChannelEvent: Sendable {
         expectedPolicyAck = nil
         pendingPolicy = nil
         firstPolicy = true
+        clipboardObservation?.cancel()
+        clipboardObservation = nil
         resetContent()
         onEvent?(.statusChanged(.unavailable))
     }
@@ -421,7 +447,7 @@ public enum TransferChannelEvent: Sendable {
         backpressured = false
         highestRevision = 0
         clipboardVersion = nil
-        localChangeCount = changeCount
+        localCopyGeneration = 0
     }
 
     private func sendPreference() {
@@ -450,10 +476,11 @@ public enum TransferChannelEvent: Sendable {
         switch message.type {
         case .clipboardSync:
             guard role == .host, let value = message.enabled else { return }
-            if !firstPolicy || !value { changeCount = clipboard.changeCount }
+            let needsBaseline = !firstPolicy || !value
             firstPolicy = false
             preferred = value
             resetContent()
+            if needsBaseline { resetClipboardBaseline() }
             // The ordered acknowledgement follows any content queued under the previous setting.
             pendingPolicy = TransferControl(.ack, id: id)
             checkClipboard()
@@ -479,7 +506,7 @@ public enum TransferChannelEvent: Sendable {
             // An ordered start for a new ID supersedes a transfer whose end never arrived.
             incoming = Incoming(id: id, byteCount: count, manifestByteCount: manifestByteCount,
                                 version: CopyVersion(revision: revision, source: source),
-                                localChangeAtStart: localChangeCount)
+                                localChangeAtStart: localCopyGeneration)
         case .end:
             guard let transfer = incoming, transfer.id == id else { return }
             guard let copy = transfer.assemble() else {
@@ -503,24 +530,23 @@ public enum TransferChannelEvent: Sendable {
     }
 
     private func finishReceivedCopy(_ copy: ReceivedCopy) {
-        // Observe local copies made after the last poll before replacing the delivery slot.
-        captureClipboardChange()
-        guard copy.localChangeAtStart == localChangeCount,
+        guard copy.localChangeAtStart == localCopyGeneration,
               receivedCopy.map({ $0.version < copy.version }) ?? true else { return }
         receivedCopy = copy
-        applyReceivedCopy()
+        // Check for local copies made after the last poll before delivery.
+        observeClipboard()
     }
 
-    private func applyReceivedCopy() {
+    private func applyReceivedCopy(at observedCount: Int) {
         guard clipboardRead == nil, clipboardWrite == nil, let copy = receivedCopy,
-              clipboard.observedChange?.count == changeCount else { return }
+              observedCount == changeCount else { return }
         receivedCopy = nil
         // Even an unsendable local copy made during the transfer keeps its contents.
-        guard copy.localChangeAtStart == localChangeCount,
+        guard copy.localChangeAtStart == localCopyGeneration,
               clipboardVersion.map({ $0 < copy.version }) ?? true else { return }
         let operation = ClipboardOperation()
         clipboardWrite = operation
-        clipboard.writeContents(copy.contents, at: changeCount, operation: operation) { [weak self] result in
+        clipboard.writeContents(copy.contents, at: observedCount, operation: operation) { [weak self] result in
             self?.finishClipboardWrite(result, id: copy.id, version: copy.version, operation: operation)
         }
     }
@@ -537,11 +563,12 @@ public enum TransferChannelEvent: Sendable {
             clipboardVersion = version
             _ = send(TransferControl(.ack, id: id))
         case .changed:
-            captureClipboardChange()
+            observeClipboard()
+            return
         case .failed:
             _ = send(TransferControl(.error, id: id, reason: .clipboardWriteFailed))
         }
-        applyReceivedCopy()
+        if receivedCopy != nil { observeClipboard() }
     }
 
     private func receiveChunk(_ data: Data) {

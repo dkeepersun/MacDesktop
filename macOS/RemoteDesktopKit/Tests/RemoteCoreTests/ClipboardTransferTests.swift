@@ -1,4 +1,4 @@
-import AppKit
+import Foundation
 import RemoteCore
 import Synchronization
 import Testing
@@ -335,18 +335,22 @@ private enum ClipboardReadInterruption: Sendable {
     case newCopy, disableAndReenable, closeAndReopen
 }
 
-@Test(arguments: [true, false]) @MainActor func clipboardTransferKeepsAppKitOnMainDuringAFormerRead(
+@Test(arguments: [true, false]) @MainActor func clipboardTransferSerializesSystemAccessDuringAFormerRead(
     reopensChannel: Bool
 ) async throws {
     let system = TestSystemPasteboard()
     defer { system.releaseRead.signal() }
-    let clipboard = SystemClipboard(changeCount: system.observeCount, loadItems: system.loadItems,
-                                    replaceItems: system.replaceItems)
+    let clipboard = SystemClipboard(observeChange: system.observeChange, loadItems: system.loadItems,
+                                    replaceContents: system.replaceContents)
     let pair = ClipboardPair(controllerAdapter: clipboard)
     defer { pair.close() }
+    try #require(await pair.waitFor(.seconds(2)) { system.didObserve })
     system.copy(Data([0xA1]))
     pair.controller.checkClipboard()
-    try #require(await pair.waitFor(.seconds(2)) { system.isReadBlocked })
+    try #require(await pair.waitFor(.seconds(2)) {
+        pair.controller.checkClipboard()
+        return system.isReadBlocked
+    })
 
     if reopensChannel {
         pair.close()
@@ -364,26 +368,31 @@ private enum ClipboardReadInterruption: Sendable {
 
     let remote: [ClipboardFormat: Data] = [.plainText: Data("新会话状态".utf8), .tiff: Data([0x49, 0x49])]
     pair.controllerChannel.receive(try pair.collectCopy(remote, from: .host))
-    try #require(await pair.waitFor(.seconds(2)) {
-        system.writtenFormats == remote && !pair.controllerChannel.sent.isEmpty
-    })
     #expect(system.isReadBlocked)
-    #expect(system.offMainAccesses.isEmpty)
+    #expect(system.maximumConcurrentAccesses == 1)
+    #expect(system.mainAccessCount == 0)
+    #expect(system.writtenFormats.isEmpty)
+    system.releaseRead.signal()
+    try #require(await pair.waitFor(.seconds(2)) {
+        pair.controller.checkClipboard()
+        return system.writtenFormats == remote && !pair.controllerChannel.sent.isEmpty
+    })
     pair.deliver()
     pair.controller.checkClipboard()
     #expect(pair.controllerChannel.sent.isEmpty)
 
-    system.releaseRead.signal()
     let hostCount = pair.hostClipboard.changeCount
     let freshImage = Data([0xA3])
     system.copy(freshImage)
     pair.controller.checkClipboard()
     try #require(await pair.waitFor(.seconds(2)) {
+        pair.controller.checkClipboard()
         pair.controllerChannel.drain(to: pair.hostChannel)
         return pair.hostClipboard.firstItemContents == [.png: freshImage]
     })
     #expect(pair.hostClipboard.changeCount == hostCount + 1)
-    #expect(system.offMainAccesses.isEmpty)
+    #expect(system.maximumConcurrentAccesses == 1)
+    #expect(system.mainAccessCount == 0)
 }
 
 @Test(arguments: [true, false]) @MainActor func clipboardTransferUsesRemoteCopyWhenPendingLocalReadCannotSync(
@@ -853,16 +862,22 @@ func clipboardTransferControlFixtureRoundTrip(_ fixture: String, _ kind: String)
 private final class TestSystemPasteboard: Sendable {
     private struct State {
         var count = 0
+        var remoteWriteCount: Int?
+        var didObserve = false
         var image = Data()
         var isReadBlocked = false
-        var offMainAccesses: [String] = []
+        var activeAccesses = 0
+        var maximumConcurrentAccesses = 0
+        var mainAccessCount = 0
         var writtenFormats: [ClipboardFormat: Data] = [:]
     }
 
     private let state = Mutex(State())
     let releaseRead = DispatchSemaphore(value: 0)
+    var didObserve: Bool { state.withLock { $0.didObserve } }
     var isReadBlocked: Bool { state.withLock { $0.isReadBlocked } }
-    var offMainAccesses: [String] { state.withLock { $0.offMainAccesses } }
+    var maximumConcurrentAccesses: Int { state.withLock { $0.maximumConcurrentAccesses } }
+    var mainAccessCount: Int { state.withLock { $0.mainAccessCount } }
     var writtenFormats: [ClipboardFormat: Data] { state.withLock { $0.writtenFormats } }
 
     func copy(_ image: Data) {
@@ -872,35 +887,48 @@ private final class TestSystemPasteboard: Sendable {
         }
     }
 
-    func observeCount() -> Int {
-        state.withLock {
-            if !Thread.isMainThread { $0.offMainAccesses.append("changeCount") }
-            return $0.count
+    func observeChange() -> ClipboardChange? {
+        duringAccess {
+            state.withLock {
+                $0.didObserve = true
+                return ClipboardChange(count: $0.count, isRemoteWrite: $0.remoteWriteCount == $0.count)
+            }
         }
     }
 
     func loadItems() -> ClipboardReader.LoadedItems {
-        let image = state.withLock { $0.image }
+        let image = duringAccess { state.withLock { $0.image } }
         return .items([[(format: .png, read: { [self] in
-            if image == Data([0xA1]) {
-                state.withLock { $0.isReadBlocked = true }
-                defer { state.withLock { $0.isReadBlocked = false } }
-                guard releaseRead.wait(timeout: .now() + .seconds(5)) == .success else { return nil }
+            duringAccess {
+                if image == Data([0xA1]) {
+                    state.withLock { $0.isReadBlocked = true }
+                    defer { state.withLock { $0.isReadBlocked = false } }
+                    guard releaseRead.wait(timeout: .now() + .seconds(5)) == .success else { return nil }
+                }
+                return image
             }
-            return image
         })]])
     }
 
-    func replaceItems(_ items: [NSPasteboardItem]) -> (count: Int, written: Bool) {
-        let text = items.first?.string(forType: .string)
-        let tiff = items.first?.data(forType: .tiff)
-        return state.withLock {
-            if !Thread.isMainThread { $0.offMainAccesses.append("write") }
-            $0.count += 1
-            $0.writtenFormats[.plainText] = text.map { Data($0.utf8) }
-            $0.writtenFormats[.tiff] = tiff
-            return ($0.count, true)
+    func replaceContents(_ contents: ClipboardContents) -> ClipboardWriteResult {
+        duringAccess {
+            state.withLock {
+                $0.count += 1
+                $0.remoteWriteCount = $0.count
+                $0.writtenFormats = Dictionary(uniqueKeysWithValues: (contents.first ?? []).map { ($0.format, $0.data) })
+                return .written(changeCount: $0.count)
+            }
         }
+    }
+
+    private func duringAccess<Result>(_ access: () -> Result) -> Result {
+        state.withLock {
+            $0.activeAccesses += 1
+            $0.maximumConcurrentAccesses = max($0.maximumConcurrentAccesses, $0.activeAccesses)
+            if Thread.isMainThread { $0.mainAccessCount += 1 }
+        }
+        defer { state.withLock { $0.activeAccesses -= 1 } }
+        return access()
     }
 }
 
@@ -915,9 +943,8 @@ private final class TestSystemPasteboard: Sendable {
     private var remoteWriteCount: Int?
     private(set) var changeCount = 0
     private(set) var items: ClipboardContents = []
-    var observedChange: ClipboardChange? {
-        guard !hasAdmittedWrite else { return nil }
-        return ClipboardChange(count: changeCount, isRemoteWrite: changeCount == remoteWriteCount)
+    func observeChange(operation: ClipboardOperation, completion: @escaping @MainActor (ClipboardChange?) -> Void) {
+        completion(hasAdmittedWrite ? nil : ClipboardChange(count: changeCount, isRemoteWrite: changeCount == remoteWriteCount))
     }
     var firstItemContents: [ClipboardFormat: Data] {
         Dictionary(uniqueKeysWithValues: items.first?.map { ($0.format, $0.data) } ?? [])

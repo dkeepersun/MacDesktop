@@ -2750,6 +2750,10 @@ private func largeCursorImage() throws -> Data {
         self.writer = writer
     }
 
+    func observeChange(operation: ClipboardOperation, completion: @escaping @MainActor (ClipboardChange?) -> Void) {
+        completion(ClipboardChange(count: changeCount))
+    }
+
     func readContents(at changeCount: Int, maximumBytes: Int, operation: ClipboardOperation,
                       completion: @escaping @MainActor (ClipboardSnapshot) -> Void) {
         if let reader {
