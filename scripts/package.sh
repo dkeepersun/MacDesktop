@@ -3,7 +3,7 @@
 # See docs/release.md.
 set -euo pipefail
 
-repo_root="$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
+repo_root="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 schemes=(Host Controller)
 notary_profile="${NOTARY_PROFILE:-mac-desktop-notary}"
 
