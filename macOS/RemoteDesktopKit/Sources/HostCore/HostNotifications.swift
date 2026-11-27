@@ -25,10 +25,19 @@ public enum HostNotificationPermissionAction: Equatable {
 }
 
 @MainActor public protocol HostNotificationAccess {
-    func authorizationStatus() async -> HostNotificationAuthorization
+    /// Starts the authorization query before returning and reports one result.
+    func readAuthorization(_ completion: @escaping @Sendable (HostNotificationAuthorization) -> Void)
     func requestAuthorization() async
     func openSettings()
     func post(body: String) async
+}
+
+extension HostNotificationAccess {
+    func authorizationStatus() async -> HostNotificationAuthorization {
+        await withCheckedContinuation { continuation in
+            readAuthorization { continuation.resume(returning: $0) }
+        }
+    }
 }
 
 @MainActor public final class SystemHostNotifications: NSObject, HostNotificationAccess, UNUserNotificationCenterDelegate {
@@ -39,13 +48,15 @@ public enum HostNotificationPermissionAction: Equatable {
         center.delegate = self
     }
 
-    public func authorizationStatus() async -> HostNotificationAuthorization {
-        let settings = await center.notificationSettings()
-        return switch settings.authorizationStatus {
-        case .notDetermined: .notDetermined
-        case .authorized, .provisional, .ephemeral: .authorized
-        case .denied: .denied
-        @unknown default: .denied
+    public func readAuthorization(_ completion: @escaping @Sendable (HostNotificationAuthorization) -> Void) {
+        center.getNotificationSettings { @Sendable settings in
+            let status: HostNotificationAuthorization = switch settings.authorizationStatus {
+            case .notDetermined: .notDetermined
+            case .authorized, .provisional, .ephemeral: .authorized
+            case .denied: .denied
+            @unknown default: .denied
+            }
+            completion(status)
         }
     }
 

@@ -552,10 +552,17 @@ public enum DisplayCaptureError: Error {
 
     private func postSessionNotification(_ body: String) {
         guard let notifications else { return }
+        let (eventAuthorization, result) = AsyncStream.makeStream(of: HostNotificationAuthorization.self)
+        notifications.readAuthorization { status in
+            result.yield(status)
+            result.finish()
+        }
         notificationDelivery = Task { [previous = notificationDelivery] in
-            let authorizedAtEvent = await notifications.authorizationStatus() == .authorized
             await previous?.value
-            guard authorizedAtEvent, await notifications.authorizationStatus() == .authorized else { return }
+            var eventStatus = eventAuthorization.makeAsyncIterator()
+            guard await eventStatus.next() == .authorized,
+                  await notifications.authorizationStatus() == .authorized
+            else { return }
             await notifications.post(body: body)
         }
     }

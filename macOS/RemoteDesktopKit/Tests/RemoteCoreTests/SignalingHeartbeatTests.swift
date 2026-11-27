@@ -77,7 +77,7 @@ private enum SignalingSocketScenario: CaseIterable {
         server.cancel()
     }
     defer { watchdog.cancel() }
-    // Receiving a WebSocket message proves the handshake and registration succeeded.
+    // Receiving the frame proves the handshake completed and the registration reached the service.
     let (received, _) = await readFrame(from: server)
     let registration = try JSONDecoder().decode(SignalingMessage.self, from: #require(received))
     #expect(registration.kind == .registerHost)

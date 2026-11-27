@@ -24,7 +24,6 @@ import Testing
     let end = SignalingMessage(.sessionEnded(sessionID: "s", reason: reason))
 
     try await host.receive(start)
-    #expect(notifications.bodies.isEmpty)
     await peer.onPathChange?(.direct)
     try await host.receive(start)
     await peer.onPathChange?(.connecting)
@@ -39,6 +38,39 @@ import Testing
     let signaling = HostSignaling(loadAccessKey: { "" }, persistAccessKey: { _ in false })
     await signaling.shutdown(engine: host)
     #expect(notifications.bodies == ["控制端 工作电脑 正在查看并控制这台 Mac", "工作电脑 已断开"])
+}
+
+@Test @MainActor func hostSkipsNotificationWhenPermissionIsRestoredOnTheSameTurn() async throws {
+    let notifications = RecordingHostNotifications()
+    notifications.authorization = .denied
+    let peer = OfferPeer()
+    let host = HostSessionEngine(
+        capture: Capture(), notifications: notifications, access: grantedHostPermissions(),
+        makePeer: { _, _ in peer }, send: { _ in }
+    )
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "s", iceServers: [], controllerName: "工作电脑")))
+    let connected = try #require(peer.onPathChange)
+    await connected(.direct)
+    notifications.authorization = .authorized
+
+    let signaling = HostSignaling(loadAccessKey: { "" }, persistAccessKey: { _ in false })
+    await signaling.shutdown(engine: host)
+    #expect(notifications.bodies == ["工作电脑 已断开"])
+}
+
+@Test @MainActor func hostDoesNotNotifyWhenSessionEndsBeforeControlBegins() async throws {
+    let notifications = RecordingHostNotifications()
+    let host = HostSessionEngine(
+        capture: Capture(), notifications: notifications, access: grantedHostPermissions(),
+        makePeer: { _, _ in OfferPeer() }, send: { _ in }
+    )
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "s", iceServers: [], controllerName: "工作电脑")))
+    #expect(host.state == .connecting)
+    await host.disconnect()
+
+    let signaling = HostSignaling(loadAccessKey: { "" }, persistAccessKey: { _ in false })
+    await signaling.shutdown(engine: host)
+    #expect(notifications.bodies.isEmpty)
 }
 
 @Test(.timeLimit(.minutes(1)), arguments: [true, false])
@@ -258,7 +290,9 @@ import Testing
     var settingsOpened = 0
     var beforePost: (String) async -> Void = { _ in }
 
-    func authorizationStatus() async -> HostNotificationAuthorization { authorization }
+    func readAuthorization(_ completion: @escaping @Sendable (HostNotificationAuthorization) -> Void) {
+        completion(authorization)
+    }
 
     func requestAuthorization() async {
         requests += 1
