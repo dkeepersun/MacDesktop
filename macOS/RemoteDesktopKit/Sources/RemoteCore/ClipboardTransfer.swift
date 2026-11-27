@@ -44,6 +44,7 @@ public enum TransferChannelEvent: Sendable {
         let id: UUID
         let byteCount: Int
         let version: CopyVersion
+        let changeCountAtStart: Int
         var nextSequence: UInt32 = 0
         var bytes = Data()
     }
@@ -230,7 +231,8 @@ public enum TransferChannelEvent: Sendable {
             highestRevision = max(highestRevision, revision)
             let source: Role = role == .controller ? .host : .controller
             // An ordered start for a new ID supersedes a transfer whose end never arrived.
-            incoming = Incoming(id: id, byteCount: count, version: CopyVersion(revision: revision, source: source))
+            incoming = Incoming(id: id, byteCount: count, version: CopyVersion(revision: revision, source: source),
+                                changeCountAtStart: changeCount)
         case .end:
             guard let transfer = incoming, transfer.id == id else { return }
             guard transfer.bytes.count == transfer.byteCount,
@@ -241,7 +243,8 @@ public enum TransferChannelEvent: Sendable {
             incoming = nil
             // A copy can arrive after the last poll while this transfer is in flight.
             captureClipboardChange()
-            guard changeCount == clipboard.changeCount,
+            // Copies too large to send still change the clipboard without creating a new revision.
+            guard transfer.changeCountAtStart == clipboard.changeCount,
                   clipboardVersion.map({ $0 < transfer.version }) ?? true else { return }
             guard let count = clipboard.writeText(text) else {
                 _ = send(TransferControl(.error, id: id, reason: .clipboardWriteFailed))

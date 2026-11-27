@@ -99,6 +99,36 @@ import Testing
     #expect(pair.controllerClipboard.text == hostText)
 }
 
+@Test(arguments: [true, false]) @MainActor func clipboardTransferKeepsOversizedLocalCopyMadeDuringReceive(
+    checkedBeforeEnd: Bool
+) throws {
+    let pair = ClipboardPair()
+    defer { pair.close() }
+    var packets = try pair.collectCopy("旧传输", from: .host)
+    let end = packets.removeLast()
+    pair.controllerChannel.receive(packets)
+
+    let localText = String(repeating: "é", count: 10 * 1024 * 1024) + "A"
+    pair.controllerClipboard.copy(localText)
+    let localChangeCount = pair.controllerClipboard.changeCount
+    if checkedBeforeEnd { pair.controller.checkClipboard() }
+    pair.controllerChannel.receive([end])
+    pair.controller.checkClipboard()
+
+    let keptLocalText = pair.controllerClipboard.text == localText
+    #expect(keptLocalText)
+    #expect(pair.controllerClipboard.changeCount == localChangeCount)
+    let sentContent = pair.controllerChannel.sent.contains { packet in
+        if packet.isBinary { return true }
+        return (try? JSONDecoder().decode(TransferControl.self, from: packet.data))?.type == .start
+    }
+    #expect(!sentContent)
+
+    pair.controllerChannel.receive(try pair.collectCopy("主机稍后复制", from: .host))
+    let receivedNextCopy = pair.controllerClipboard.text == "主机稍后复制"
+    #expect(receivedNextCopy)
+}
+
 @Test(arguments: [true, false]) @MainActor func clipboardTransferRejectsDuplicateOrOutOfOrderChunks(duplicate: Bool) throws {
     let pair = ClipboardPair()
     defer { pair.close() }
