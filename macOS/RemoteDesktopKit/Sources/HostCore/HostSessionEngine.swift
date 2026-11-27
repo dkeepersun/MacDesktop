@@ -80,6 +80,7 @@ public enum DisplayCaptureError: Error {
     public var accessibilityActions: [PermissionAction] {
         accessibilityRecovery.actions(granted: permissions.accessibility)
     }
+    private let power: (any HostPowerManagement)?
     private let access: any HostPermissionAccess
     private let logger: Logger
     private let permissionLogger = Logger(subsystem: "com.dkeepersun.macdesktop.host", category: "permissions")
@@ -118,6 +119,7 @@ public enum DisplayCaptureError: Error {
     private var highestPostedMouseEventID: UInt64?
     private var scrollRemainder = SIMD2<Double>.zero
     @ObservationIgnored private var permissionMonitor: Task<Void, Never>?
+    @ObservationIgnored private var isShuttingDown = false
     @ObservationIgnored private var screenCheck: Task<Void, Never>?
     @ObservationIgnored private var screenCheckGeneration: UInt64 = 0
     @ObservationIgnored private var captureCheckGeneration: UInt64?
@@ -128,6 +130,7 @@ public enum DisplayCaptureError: Error {
 
     public init(
         makeCapture: @escaping () -> any DisplayCapture, permissionProbe: any DisplayCapture,
+        power: (any HostPowerManagement)? = nil,
         access: any HostPermissionAccess,
         inject: (@MainActor (PostedMouseEvent) -> Bool)? = nil,
         injectKey: (@MainActor (PostedKeyEvent) -> Bool)? = nil,
@@ -137,6 +140,7 @@ public enum DisplayCaptureError: Error {
         cursorSource: (any CursorSource)? = nil,
         makePeer: @escaping MakeHostPeer, send: @escaping SendSignalingMessage
     ) {
+        self.power = power
         self.access = access
         self.makeCapture = makeCapture
         self.permissionProbe = permissionProbe
@@ -160,6 +164,7 @@ public enum DisplayCaptureError: Error {
             screenRecording: access.screenRecordingGranted ? .checking : .missing,
             accessibility: access.accessibilityGranted
         )
+        power?.preventSystemSleep()
         schedulePermissionCheck()
         permissionMonitor = Task { [weak self] in
             while !Task.isCancelled {
@@ -199,7 +204,7 @@ public enum DisplayCaptureError: Error {
     }
 
     public convenience init(
-        capture: any DisplayCapture, access: any HostPermissionAccess,
+        capture: any DisplayCapture, power: (any HostPowerManagement)? = nil, access: any HostPermissionAccess,
         inject: (@MainActor (PostedMouseEvent) -> Bool)? = nil,
         injectKey: (@MainActor (PostedKeyEvent) -> Bool)? = nil,
         injectScroll: (@MainActor (PostedScrollEvent) -> Bool)? = nil,
@@ -208,7 +213,7 @@ public enum DisplayCaptureError: Error {
         cursorSource: (any CursorSource)? = nil,
         makePeer: @escaping MakeHostPeer, send: @escaping SendSignalingMessage
     ) {
-        self.init(makeCapture: { capture }, permissionProbe: capture, access: access,
+        self.init(makeCapture: { capture }, permissionProbe: capture, power: power, access: access,
                   inject: inject, injectKey: injectKey, injectScroll: injectScroll,
                   logInjectionResult: logInjectionResult, logVideoDiagnostics: logVideoDiagnostics,
                   cursorSource: cursorSource, makePeer: makePeer, send: send)
@@ -219,6 +224,7 @@ public enum DisplayCaptureError: Error {
     }
 
     private func handle(_ message: SignalingMessage) -> Task<Void, Error>? {
+        guard !isShuttingDown else { return nil }
         switch message.payload {
         case let .sessionStarted(id, iceServers, name) where session == nil && admission == nil:
             state = .connecting
@@ -266,6 +272,8 @@ public enum DisplayCaptureError: Error {
         let peer = try makePeer(iceServers, videoConfiguration.codec)
         let current = SignalingSession(id: id, peer: peer)
         session = current
+        power?.declareUserActivity()
+        power?.preventDisplaySleep()
         let capture = makeCapture()
         current.observePath { [weak self, weak current] path in
             guard let self, let current, self.session === current else { return }
@@ -481,7 +489,10 @@ public enum DisplayCaptureError: Error {
     }
 
     func endForShutdown() -> Task<Void, Never>? {
+        guard !isShuttingDown else { return cleanupTask }
+        isShuttingDown = true
         _ = finish(.hostDisconnected, notify: true)
+        power?.allowSystemSleep()
         return cleanupTask
     }
 
@@ -530,6 +541,7 @@ public enum DisplayCaptureError: Error {
         captureCheckGeneration = nil
         session = nil
         self.capture = nil
+        power?.allowDisplaySleep()
         let finalStatistics: Task<Void, Never>?
         if let capture, let sampling, let peer = current.peer as? any HostSessionPeer {
             let counts = capture.frameCounts

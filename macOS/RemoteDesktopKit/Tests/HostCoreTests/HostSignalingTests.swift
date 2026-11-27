@@ -45,9 +45,10 @@ import Testing
 @Test(.timeLimit(.minutes(1))) @MainActor func hostSummarizesFinalRTPBeforeTheFirstPeriodicSample() async throws {
     let peer = OfferPeer()
     let capture = Capture()
+    let power = RecordingHostPower()
     var logs: [String] = []
     let host = HostSessionEngine(
-        capture: capture, access: grantedHostPermissions(),
+        capture: capture, power: power, access: grantedHostPermissions(),
         logVideoDiagnostics: { logs.append($0) },
         makePeer: { _, _ in peer }, send: { _ in }
     )
@@ -62,6 +63,7 @@ import Testing
     sink.capture(buffer, timestampNanoseconds: 1)
     peer.beforeFinalStatistics = {
         #expect(!peer.closed)
+        #expect(power.events == [.preventSystemSleep, .declareUserActivity, .preventDisplaySleep, .allowDisplaySleep])
         sink.capture(buffer, timestampNanoseconds: 2)
         #expect(peer.video.frameCount == 1)
     }
@@ -167,6 +169,85 @@ import Testing
     #expect(summary.contains("会话汇总"))
     #expect(summary.contains("静止跳过帧：23"))
     #expect(summary.contains("平均编码耗时：6 ms"))
+}
+
+@Test @MainActor func hostPreventsSystemIdleSleepUntilItQuits() async {
+    let power = RecordingHostPower()
+    let signaling = HostSignaling(loadAccessKey: { "" }, persistAccessKey: { _ in false })
+    let host = HostSessionEngine(
+        capture: Capture(), power: power, access: grantedHostPermissions(),
+        makePeer: { _, _ in OfferPeer() }, send: signaling.send
+    )
+    #expect(power.events == [.preventSystemSleep])
+
+    await host.close()
+    #expect(power.events == [.preventSystemSleep])
+
+    await signaling.shutdown(engine: host)
+    await signaling.shutdown(engine: host)
+    #expect(power.events == [.preventSystemSleep, .allowSystemSleep])
+}
+
+private enum SessionPowerEnd: CaseIterable {
+    case remoteEnd, localEnd, signalingLost, peerFailed, quit
+}
+
+@Test(arguments: SessionPowerEnd.allCases)
+@MainActor private func hostKeepsDisplayAwakeUntilSessionEnds(ending: SessionPowerEnd) async throws {
+    let power = RecordingHostPower()
+    let peer = OfferPeer()
+    let capture = Capture()
+    let connection = HostSignalingConnection()
+    let host = HostSessionEngine(
+        capture: capture, power: power, access: grantedHostPermissions(),
+        makePeer: { _, _ in peer }, send: connection.send
+    )
+    let active: [RecordingHostPower.Event] = [.preventSystemSleep, .declareUserActivity, .preventDisplaySleep]
+    capture.begin = { #expect(power.events == active) }
+    let start = SignalingMessage(.sessionStarted(sessionID: "active", iceServers: []))
+
+    try await host.receive(start)
+    try await host.receive(start)
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "duplicate", iceServers: [])))
+    try await host.receive(SignalingMessage(.sessionEnded(sessionID: "stale", reason: .peerEnded)))
+    #expect(power.events == active)
+
+    switch ending {
+    case .remoteEnd:
+        try await host.receive(SignalingMessage(.sessionEnded(sessionID: "active", reason: .controllerDisconnected)))
+    case .localEnd:
+        await host.disconnect()
+    case .signalingLost:
+        connection.incoming.continuation.finish()
+        try await host.runSignaling(on: connection, name: "Mac mini", installationID: "host")
+    case .peerFailed:
+        await peer.onPathChange?(.failed)
+    case .quit:
+        await HostSignaling(loadAccessKey: { "" }, persistAccessKey: { _ in false }).shutdown(engine: host)
+        try await host.receive(SignalingMessage(.sessionStarted(sessionID: "late", iceServers: [])))
+    }
+
+    var ended = active + [.allowDisplaySleep]
+    if ending == .quit { ended.append(.allowSystemSleep) }
+    #expect(power.events == ended)
+
+    await host.close()
+    #expect(power.events == ended)
+}
+
+@MainActor private final class RecordingHostPower: HostPowerManagement {
+    enum Event: Equatable {
+        case preventSystemSleep, allowSystemSleep
+        case declareUserActivity, preventDisplaySleep, allowDisplaySleep
+    }
+
+    private(set) var events: [Event] = []
+
+    func preventSystemSleep() { events.append(.preventSystemSleep) }
+    func allowSystemSleep() { events.append(.allowSystemSleep) }
+    func declareUserActivity() { events.append(.declareUserActivity) }
+    func preventDisplaySleep() { events.append(.preventDisplaySleep) }
+    func allowDisplaySleep() { events.append(.allowDisplaySleep) }
 }
 
 @Test(.timeLimit(.minutes(1))) @MainActor func hostStartsSharingDisplayAndSendsOffer() async throws {
@@ -3094,6 +3175,7 @@ private enum ProbeFailure: Error {
 
 @Test(.timeLimit(.minutes(1))) @MainActor func remoteEndAllowsNextHostSessionWhileCaptureIsStopping() async throws {
     let first = Capture()
+    let power = RecordingHostPower()
     var captures = [first, Capture()]
     let release = AsyncStream.makeStream(of: Void.self)
     let messages = AsyncStream.makeStream(of: SignalingMessage.self)
@@ -3101,7 +3183,10 @@ private enum ProbeFailure: Error {
     first.beforeStop = {
         for await _ in release.stream { break }
     }
-    let host = HostSessionEngine(makeCapture: { captures.removeFirst() }, permissionProbe: Capture(), access: grantedHostPermissions(), makePeer: { _, _ in OfferPeer() }) {
+    let host = HostSessionEngine(
+        makeCapture: { captures.removeFirst() }, permissionProbe: Capture(),
+        power: power, access: grantedHostPermissions(), makePeer: { _, _ in OfferPeer() }
+    ) {
         messages.continuation.yield($0)
     }
     try await host.receive(SignalingMessage(.sessionStarted(sessionID: "first", iceServers: [])))
@@ -3118,7 +3203,14 @@ private enum ProbeFailure: Error {
     #expect(await sent.next() == SignalingMessage(.offer(sessionID: "second", sdp: "local-offer")))
     #expect(first.sink != nil)
     release.continuation.finish()
+    try await waitFor { first.sink == nil }
+    let overlap: [RecordingHostPower.Event] = [
+        .preventSystemSleep, .declareUserActivity, .preventDisplaySleep, .allowDisplaySleep,
+        .declareUserActivity, .preventDisplaySleep,
+    ]
+    #expect(power.events == overlap)
     await host.close()
+    #expect(power.events == overlap + [.allowDisplaySleep])
 }
 
 @MainActor private final class RetrySocket: SignalingConnection {
