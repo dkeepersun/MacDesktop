@@ -121,7 +121,6 @@ public enum ControllerMouseEvent {
             return true
         }
         if let captured = capturedKeys[key] {
-            if event.beginsAdditionalPress, !keyboardCaptureActive { return false }
             if captured == .forwarded, event.isRepeat {
                 enqueueOrderedInput(.keyDown(key, repeatKey: true))
             }
@@ -177,6 +176,10 @@ public enum ControllerMouseEvent {
 
     private func cancelPendingInput() {
         clearInputQueue(enqueueRelease: true)
+        // The tap consumes the remaining transitions of these native presses.
+        for key in keyboard.cancelCapturedMediaKeys() {
+            capturedKeys.removeValue(forKey: key)
+        }
         // Match local key-ups with their captured key-downs after capture is toggled off.
         capturedKeys = capturedKeys.mapValues { _ in .suppressUntilKeyUp }
     }

@@ -517,6 +517,7 @@ private func echo(for input: InputMessage) -> InputMessage {
 
 @MainActor private final class FakeKeyboardTap: KeyboardEventTap {
     var permitted = true
+    var quartz: QuartzKeyboardEventTap?
     private var receive: (@MainActor (ControllerKeyEvent) -> Bool)?
     private(set) var interrupt: (@MainActor () -> Void)?
 
@@ -531,8 +532,13 @@ private func echo(for input: InputMessage) -> InputMessage {
     }
 
     func stop() {
+        quartz?.stop()
         receive = nil
         interrupt = nil
+    }
+
+    func cancelCapturedMediaKeys() -> Set<PhysicalKey> {
+        quartz?.cancelCapturedMediaKeys() ?? []
     }
 
     func key(_ key: PhysicalKey, down: Bool = true, repeatKey: Bool = false, shortcutModifiers: Bool = false) -> Bool {
@@ -628,6 +634,7 @@ private func echo(for input: InputMessage) -> InputMessage {
     let capturedSender: UInt64 = 0x1_0000_0100
     let localSender: UInt64 = 0x1_0000_0110
     let quartz = QuartzKeyboardEventTap { _ in (0x046D, false) }
+    keyboard.quartz = quartz
     let capturedDown = try auxiliaryKeyEvent(data1: 0x0A00, sender: capturedSender)
     #expect(quartz.handleKeyEvent(capturedDown, receiving: keyboard.emit))
 
@@ -643,6 +650,38 @@ private func echo(for input: InputMessage) -> InputMessage {
         #expect(!quartz.handleKeyEvent(event, receiving: keyboard.emit))
     }
     #expect(fixture.peer.inputSent.map(\.action) == [.keyDown("AudioVolumeUp"), .releaseAll])
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: [false, true])
+@MainActor func aCancelledMediaPressDoesNotHoldTheKeyInTheNextCapture(cancelledReleasesFirst: Bool) async throws {
+    let keyboard = FakeKeyboardTap()
+    let fixture = try await ControllerFixture(keyboard: keyboard)
+    defer { fixture.connection.finish() }
+    try await fixture.startFocusedSession()
+
+    let cancelled: UInt64 = 0x1_0000_0100
+    let current: UInt64 = 0x1_0000_0110
+    let quartz = QuartzKeyboardEventTap { _ in (0x046D, false) }
+    keyboard.quartz = quartz
+    func emit(_ transition: Int, from sender: UInt64) throws {
+        let event = try auxiliaryKeyEvent(data1: transition, sender: sender)
+        #expect(quartz.handleKeyEvent(event, receiving: keyboard.emit))
+    }
+
+    try emit(0x0A00, from: cancelled)
+    fixture.controller.setKeyboardCapture(false)
+    fixture.controller.setKeyboardCapture(true)
+    try emit(0x0A00, from: current)
+    try emit(0x0A01, from: cancelled)
+    if cancelledReleasesFirst { try emit(0x0B00, from: cancelled) }
+    try emit(0x0A01, from: current)
+    try emit(0x0B00, from: current)
+    #expect(fixture.peer.inputSent.map(\.action) == [
+        .keyDown("AudioVolumeUp"), .releaseAll, .keyDown("AudioVolumeUp"),
+        .keyDown("AudioVolumeUp", repeatKey: true), .keyUp("AudioVolumeUp"),
+    ])
+    if !cancelledReleasesFirst { try emit(0x0B00, from: cancelled) }
+    #expect(fixture.peer.inputSent.count == 5)
 }
 
 @MainActor private func expectMediaKeyGesture(
@@ -670,6 +709,7 @@ private func echo(for input: InputMessage) -> InputMessage {
     try await host.receive(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
 
     let quartz = QuartzKeyboardEventTap { (senderVendors[$0], false) }
+    keyboard.quartz = quartz
     for event in events {
         #expect(quartz.handleKeyEvent(event, receiving: keyboard.emit))
     }

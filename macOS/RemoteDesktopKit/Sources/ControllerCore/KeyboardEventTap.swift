@@ -8,7 +8,6 @@ public struct ControllerKeyEvent: Sendable {
     public let isDown: Bool
     public let isRepeat: Bool
     public let hasCaptureShortcutModifiers: Bool
-    var beginsAdditionalPress = false
 
     public init(key: PhysicalKey?, isDown: Bool, isRepeat: Bool, hasCaptureShortcutModifiers: Bool = false) {
         self.key = key
@@ -24,6 +23,11 @@ public struct ControllerKeyEvent: Sendable {
         interrupted: @escaping @MainActor () -> Void
     ) -> Bool
     func stop()
+    func cancelCapturedMediaKeys() -> Set<PhysicalKey>
+}
+
+public extension KeyboardEventTap {
+    func cancelCapturedMediaKeys() -> Set<PhysicalKey> { [] }
 }
 
 @MainActor public final class QuartzKeyboardEventTap: KeyboardEventTap {
@@ -62,11 +66,13 @@ public struct ControllerKeyEvent: Sendable {
     }
 
     private final class HeldMediaPress {
+        enum State { case pending, local, captured, cancelled }
+
         let action: MediaTransition.Action
         let sender: UInt64
         let source: MediaSender
         let key: PhysicalKey
-        var captured = false
+        var state = State.pending
 
         init(action: MediaTransition.Action, sender: UInt64, source: MediaSender, key: PhysicalKey) {
             self.action = action
@@ -127,6 +133,15 @@ public struct ControllerKeyEvent: Sendable {
         heldMediaKeys.removeAll()
     }
 
+    public func cancelCapturedMediaKeys() -> Set<PhysicalKey> {
+        var keys: Set<PhysicalKey> = []
+        for press in heldMediaKeys where press.state == .captured || press.state == .pending {
+            press.state = .cancelled
+            keys.insert(press.key)
+        }
+        return keys
+    }
+
     private static let callback: CGEventTapCallBack = { _, type, event, context in
         guard let context else { return Unmanaged.passUnretained(event) }
         let tap = Unmanaged<QuartzKeyboardEventTap>.fromOpaque(context).takeUnretainedValue()
@@ -168,24 +183,22 @@ public struct ControllerKeyEvent: Sendable {
     private func handleMediaKey(
         _ media: MediaTransition, receiving: @MainActor (ControllerKeyEvent) -> Bool
     ) -> Bool {
-        func receive(_ key: PhysicalKey?, beginsAdditionalPress: Bool = false) -> Bool {
-            var input = ControllerKeyEvent(key: key, isDown: media.isDown, isRepeat: media.isRepeat)
-            input.beginsAdditionalPress = beginsAdditionalPress
-            return receiving(input)
+        func receive(_ key: PhysicalKey?) -> Bool {
+            receiving(ControllerKeyEvent(key: key, isDown: media.isDown, isRepeat: media.isRepeat))
         }
 
         let action = media.action
         let sender = media.sender
         let exact = heldMediaKeys.first { $0.action == action && $0.sender == sender }
         if media.isDown, !media.isRepeat {
-            if let exact { return exact.captured }
+            if let exact { return exact.state != .local }
             let source = mediaSender(sender)
             let key = media.key(for: source)
-            let beginsAdditionalPress = heldMediaKeys.contains { $0.key == key && $0.captured }
             let press = HeldMediaPress(action: action, sender: sender, source: source, key: key)
             heldMediaKeys.append(press)
-            press.captured = receive(key, beginsAdditionalPress: beginsAdditionalPress)
-            return press.captured
+            let captured = receive(key)
+            if press.state == .pending { press.state = captured ? .captured : .local }
+            return captured
         }
 
         func matchesAction(_ press: HeldMediaPress) -> Bool {
@@ -215,21 +228,22 @@ public struct ControllerKeyEvent: Sendable {
         }
 
         if media.isDown {
-            guard matching.isEmpty || matching.contains(where: \.captured) else { return false }
+            if matching.contains(where: { $0.state == .cancelled }) { return true }
+            guard matching.isEmpty || matching.contains(where: { $0.state == .captured }) else { return false }
             let keys = Set(matching.map(\.key))
             return receive(keys.count == 1 ? keys.first : nil)
         }
 
         let released = Set(matching.map(ObjectIdentifier.init))
         heldMediaKeys.removeAll { released.contains(ObjectIdentifier($0)) }
-        let captured = matching.filter(\.captured)
+        let captured = matching.filter { $0.state == .captured }
         var keys = Set(captured.map(\.key))
         // The session holds one entry per code even if several native presses share it.
-        keys.subtract(heldMediaKeys.lazy.filter(\.captured).map(\.key))
+        keys.subtract(heldMediaKeys.lazy.filter { $0.state == .captured }.map(\.key))
         for press in captured where keys.remove(press.key) != nil {
             _ = receive(press.key)
         }
-        return !captured.isEmpty
+        return !captured.isEmpty || matching.contains { $0.state == .cancelled }
     }
 
     nonisolated private static func decodeKeyEvent(for type: CGEventType, _ event: CGEvent) -> NativeKeyEvent? {
