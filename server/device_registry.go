@@ -1,0 +1,117 @@
+package main
+
+import (
+	"cmp"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+)
+
+const deviceRegistryFilename = "devices.json"
+
+type savedDevice struct {
+	Role           deviceRole `json:"role"`
+	InstallationID string     `json:"installationId"`
+	Name           string     `json:"name"`
+	LastSeen       time.Time  `json:"lastSeen"`
+}
+
+func (s *signaling) loadDeviceRegistry(dir string) error {
+	info, err := os.Stat(dir)
+	if err != nil {
+		return fmt.Errorf("open device registry directory: %w", err)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("device registry directory %q is not a directory", dir)
+	}
+	path := filepath.Join(dir, deviceRegistryFilename)
+	info, err = os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		s.registryPath = path
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("open device registry: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("device registry %q must be a regular file", path)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return fmt.Errorf("read device registry: %w", err)
+	}
+	var records []savedDevice
+	if err := json.Unmarshal(data, &records); err != nil {
+		return fmt.Errorf("decode device registry %q: %w", path, err)
+	}
+	if records == nil {
+		return fmt.Errorf("decode device registry %q: expected a device array", path)
+	}
+	for index, record := range records {
+		id := deviceID{role: record.Role, installationID: record.InstallationID}
+		if (id.role != roleHost && id.role != roleController) ||
+			strings.TrimSpace(id.installationID) == "" || strings.TrimSpace(record.Name) == "" || record.LastSeen.IsZero() {
+			return fmt.Errorf("decode device registry %q: invalid device at entry %d", path, index+1)
+		}
+		if _, exists := s.devices[id]; exists {
+			return fmt.Errorf("decode device registry %q: duplicate device at entry %d", path, index+1)
+		}
+		s.devices[id] = &registeredDevice{name: record.Name, lastSeen: record.LastSeen}
+		s.offlineDevices = append(s.offlineDevices, id)
+	}
+	slices.SortFunc(s.offlineDevices, func(left, right deviceID) int {
+		return cmp.Or(
+			s.devices[left].lastSeen.Compare(s.devices[right].lastSeen),
+			cmp.Compare(left.role, right.role),
+			cmp.Compare(left.installationID, right.installationID),
+		)
+	})
+	s.registryPath = path
+	return nil
+}
+
+// The caller holds s.mu, so concurrent registrations cannot overwrite newer data.
+func (s *signaling) saveDeviceRegistry() error {
+	if s.registryPath == "" {
+		return nil
+	}
+	records := make([]savedDevice, 0, len(s.devices))
+	for id, entry := range s.devices {
+		records = append(records, savedDevice{
+			Role: id.role, InstallationID: id.installationID, Name: entry.name, LastSeen: entry.lastSeen,
+		})
+	}
+	dir, err := os.Open(filepath.Dir(s.registryPath))
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+
+	file, err := os.CreateTemp(dir.Name(), ".devices-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(file.Name())
+	writeErr := json.NewEncoder(file).Encode(records)
+	if writeErr == nil {
+		writeErr = file.Sync()
+	}
+	closeErr := file.Close()
+	if err := errors.Join(writeErr, closeErr); err != nil {
+		return err
+	}
+	if err := os.Rename(file.Name(), s.registryPath); err != nil {
+		return err
+	}
+	// The file has been replaced. Keep memory consistent with the visible snapshot.
+	if err := dir.Sync(); err != nil {
+		log.Printf("sync device registry directory: %v", err)
+	}
+	return nil
+}

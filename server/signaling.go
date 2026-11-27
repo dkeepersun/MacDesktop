@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"errors"
 	"log"
 	"net/http"
 	"slices"
@@ -25,9 +26,12 @@ type deviceID struct {
 }
 
 type registeredDevice struct {
-	name string
-	peer *peer
+	name     string
+	lastSeen time.Time
+	peer     *peer
 }
+
+var errInvalidSignalingMessage = errors.New("invalid signaling message")
 
 const (
 	replacedInstallation websocket.StatusCode = 4001
@@ -63,7 +67,8 @@ type signaling struct {
 	accessKeyDigest   *[sha256.Size]byte
 	mu                sync.Mutex
 	devices           map[deviceID]*registeredDevice
-	offlineDevices    []deviceID // oldest disconnect first
+	registryPath      string
+	offlineDevices    []deviceID // oldest last seen after startup, then disconnect order
 	revision          string
 	changed           chan struct{}
 }
@@ -73,18 +78,21 @@ func newSignalingHandler(accessKey string) http.Handler {
 }
 
 func newSignalingHandlerWithHeartbeat(interval, timeout time.Duration) http.Handler {
-	return makeSignalingHandler(turnConfig{}, "", interval, timeout)
+	s := newSignaling(turnConfig{}, "")
+	s.heartbeatInterval = interval
+	s.pongTimeout = timeout
+	return s.handler()
 }
 
 func newSignalingHandlerWithTURN(turn turnConfig, accessKey string) http.Handler {
-	return makeSignalingHandler(turn, accessKey, 15*time.Second, 10*time.Second)
+	return newSignaling(turn, accessKey).handler()
 }
 
-func makeSignalingHandler(turn turnConfig, accessKey string, interval, timeout time.Duration) http.Handler {
+func newSignaling(turn turnConfig, accessKey string) *signaling {
 	s := &signaling{
 		turn:              turn,
-		heartbeatInterval: interval,
-		pongTimeout:       timeout,
+		heartbeatInterval: 15 * time.Second,
+		pongTimeout:       10 * time.Second,
 		devices:           make(map[deviceID]*registeredDevice),
 		revision:          rand.Text(),
 		changed:           make(chan struct{}),
@@ -93,6 +101,10 @@ func makeSignalingHandler(turn turnConfig, accessKey string, interval, timeout t
 		digest := sha256.Sum256([]byte(accessKey))
 		s.accessKeyDigest = &digest
 	}
+	return s
+}
+
+func (s *signaling) handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /ws", s.connect)
 	mux.HandleFunc("GET /{$}", s.requireAdminAccessKey(s.serveAdmin))
@@ -177,36 +189,44 @@ func (s *signaling) connect(w http.ResponseWriter, r *http.Request) {
 			conn.Close(accessDenied, "access denied")
 			return
 		}
-		if !s.handle(p, message) {
-			conn.Close(websocket.StatusPolicyViolation, "invalid signaling message")
+		if err := s.handle(p, message); err != nil {
+			if err == errInvalidSignalingMessage {
+				conn.Close(websocket.StatusPolicyViolation, err.Error())
+			} else {
+				log.Printf("save device registration: %v", err)
+				conn.Close(websocket.StatusInternalError, "could not save device registration")
+			}
 			return
 		}
 	}
 }
 
-func (s *signaling) handle(p *peer, message any) bool {
+func (s *signaling) handle(p *peer, message any) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	if p.id.role == "" {
 		registration, ok := message.(*registration)
-		return ok && s.register(p, registration)
+		if !ok {
+			return errInvalidSignalingMessage
+		}
+		return s.register(p, registration)
 	}
 
 	if current := s.devices[p.id]; current == nil || current.peer != p {
 		// The replacement owns the registration. Only its close handshake should retire this socket.
-		return true
+		return nil
 	}
 	switch message := message.(type) {
 	case *sessionRequest:
 		if p.id.role != roleController || message.HostInstallationID == "" {
-			return false
+			return errInvalidSignalingMessage
 		}
 		s.startSession(p, message.HostInstallationID)
 	case *sessionDescription:
 		if (message.Type == typeOffer && p.id.role != roleHost) ||
 			(message.Type == typeAnswer && p.id.role != roleController) {
-			return false
+			return errInvalidSignalingMessage
 		}
 		message.Authorization = nil
 		p.relay(message.SessionID, message)
@@ -218,10 +238,10 @@ func (s *signaling) handle(p *peer, message any) bool {
 		case reasonPeerEnded, reasonNetworkInterrupted:
 		case reasonSharedDisplayChanged, reasonHostDisconnected, reasonHostScreenRecordingMissing, reasonHostAccessibilityMissing, reasonHostPermissionsMissing:
 			if p.id.role != roleHost {
-				return false
+				return errInvalidSignalingMessage
 			}
 		default:
-			return false
+			return errInvalidSignalingMessage
 		}
 		if current := p.sessions[message.SessionID]; current != nil {
 			message.Authorization = nil
@@ -229,21 +249,31 @@ func (s *signaling) handle(p *peer, message any) bool {
 			s.notifyAdmin()
 		}
 	default:
-		return false
+		return errInvalidSignalingMessage
 	}
-	return true
+	return nil
 }
 
-func (s *signaling) register(p *peer, message *registration) bool {
+func (s *signaling) register(p *peer, message *registration) error {
 	if strings.TrimSpace(message.Name) == "" || strings.TrimSpace(message.InstallationID) == "" {
-		return false
+		return errInvalidSignalingMessage
 	}
 	role := roleHost
 	if message.Type == typeRegisterController {
 		role = roleController
 	}
 	id := deviceID{role: role, installationID: message.InstallationID}
-	if previous := s.devices[id]; previous != nil {
+	previous := s.devices[id]
+	s.devices[id] = &registeredDevice{name: message.Name, lastSeen: time.Now().UTC(), peer: p}
+	if err := s.saveDeviceRegistry(); err != nil {
+		if previous == nil {
+			delete(s.devices, id)
+		} else {
+			s.devices[id] = previous
+		}
+		return err
+	}
+	if previous != nil {
 		if old := previous.peer; old != nil {
 			for _, current := range old.sessions {
 				current.end(old, sessionEnded{envelope: envelope{Type: typeSessionEnded}, SessionID: current.id, Reason: reasonNetworkInterrupted})
@@ -255,10 +285,9 @@ func (s *signaling) register(p *peer, message *registration) bool {
 		})
 	}
 	p.id = id
-	s.devices[id] = &registeredDevice{name: message.Name, peer: p}
 	s.broadcastDevices()
 	s.notifyAdmin()
-	return true
+	return nil
 }
 
 func (s *signaling) startSession(controller *peer, hostInstallationID string) {
@@ -310,11 +339,15 @@ func (s *signaling) disconnect(p *peer, interrupted bool) {
 	if p.id.role == "" || s.devices[p.id] == nil || s.devices[p.id].peer != p {
 		return
 	}
-	s.devices[p.id].peer = nil
+	entry := s.devices[p.id]
+	entry.peer = nil
+	entry.lastSeen = time.Now().UTC()
 	s.offlineDevices = append(s.offlineDevices, p.id)
-	if len(s.offlineDevices) > maxOfflineDevices {
-		delete(s.devices, s.offlineDevices[0])
-		s.offlineDevices = slices.Delete(s.offlineDevices, 0, 1)
+	if excess := len(s.offlineDevices) - maxOfflineDevices; excess > 0 {
+		for _, id := range s.offlineDevices[:excess] {
+			delete(s.devices, id)
+		}
+		s.offlineDevices = slices.Delete(s.offlineDevices, 0, excess)
 	}
 	reason := reasonHostDisconnected
 	if p.id.role == roleController {
@@ -329,6 +362,9 @@ func (s *signaling) disconnect(p *peer, interrupted bool) {
 			SessionID: current.id,
 			Reason:    reason,
 		})
+	}
+	if err := s.saveDeviceRegistry(); err != nil {
+		log.Printf("save last seen time on disconnect: %v", err)
 	}
 	s.broadcastDevices()
 	s.notifyAdmin()

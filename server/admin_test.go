@@ -286,18 +286,42 @@ func TestAdminUpdatesOnDeviceAndSessionChanges(t *testing.T) {
 }
 
 func TestAdminUpdateAfterServiceRestart(t *testing.T) {
-	oldService := httptest.NewServer(newSignalingHandler(""))
-	t.Cleanup(oldService.Close)
+	configureTestRegistry(t)
+	oldService := startRegistryTestServer(t)
+	host, controller := dialPeer(t, oldService), dialPeer(t, oldService)
+	registerPeer(t, controller, typeRegisterController, "controller-1", "MacBook")
+	controllerDevice := device{Role: roleController, InstallationID: "controller-1", Name: "MacBook", Online: true}
+	expectDeviceList(t, controller, controllerDevice)
+	registerPeer(t, host, typeRegisterHost, "host-1", "Mac mini")
+	hostDevice := device{Role: roleHost, InstallationID: "host-1", Name: "Mac mini", Online: true}
+	expectDeviceList(t, controller, controllerDevice, hostDevice)
+	startSession(t, host, controller)
 	oldPage := readAdminPage(t, oldService)
+	expectAdminRow(t, oldPage, "Mac mini", "主机", "在线")
+	expectAdminRow(t, oldPage, "MacBook", "控制端", "在线")
+	if !strings.Contains(oldPage, "<time ") {
+		t.Fatal("admin did not show the active session before restart")
+	}
 
-	newService := httptest.NewServer(newSignalingHandler(""))
-	t.Cleanup(newService.Close)
-	newRevision := readAdminRevision(t, openAdminUpdates(t, newService))
+	newService := startRegistryTestServer(t)
+	stream := openAdminUpdates(t, newService)
+	newRevision := readAdminRevision(t, stream)
+	newPage := readAdminPage(t, newService)
+	expectAdminRow(t, newPage, "Mac mini", "主机", "离线")
+	expectAdminRow(t, newPage, "MacBook", "控制端", "离线")
+	if strings.Contains(newPage, "<time ") || !strings.Contains(newPage, "当前没有会话。") {
+		t.Error("admin did not clear the active session after restart")
+	}
 	// A page and its initial SSE event share a revision unless the state changed.
-	if !strings.Contains(readAdminPage(t, newService), `data-revision="`+newRevision+`"`) {
+	if !strings.Contains(newPage, `data-revision="`+newRevision+`"`) {
 		t.Fatal("the page and the SSE stream of the same service disagree")
 	}
 	if strings.Contains(oldPage, `data-revision="`+newRevision+`"`) {
 		t.Fatal("a browser reconnecting to a restarted service would keep its old page")
 	}
+	returningHost := dialPeer(t, newService)
+	registerPeer(t, returningHost, typeRegisterHost, "host-1", "Mac mini")
+	_, page := expectAdminUpdate(t, newService, stream, newRevision)
+	expectAdminRow(t, page, "Mac mini", "主机", "在线")
+	expectAdminRow(t, page, "MacBook", "控制端", "离线")
 }

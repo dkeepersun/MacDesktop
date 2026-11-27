@@ -33,8 +33,14 @@ func newSignalingServer(turn turnConfig) (*http.Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	signaling := newSignaling(turn, os.Getenv("MAC_DESKTOP_ACCESS_KEY"))
+	if dir := os.Getenv("MAC_DESKTOP_DATA_DIR"); dir != "" {
+		if err := signaling.loadDeviceRegistry(dir); err != nil {
+			return nil, err
+		}
+	}
 	return &http.Server{
-		Handler:           newSignalingHandlerWithTURN(turn, os.Getenv("MAC_DESKTOP_ACCESS_KEY")),
+		Handler:           signaling.handler(),
 		ReadHeaderTimeout: 5 * time.Second,
 		TLSConfig:         tlsConfig,
 	}, nil

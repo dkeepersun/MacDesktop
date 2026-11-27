@@ -1,0 +1,33 @@
+# Go 服务设备登记的持久化与备份
+
+EC2 的 `/etc/mac-desktop/server.env` 设置 `MAC_DESKTOP_DATA_DIR=/var/lib/mac-desktop`，与 `mac-desktop.service` 的 `StateDirectory=mac-desktop` 对应。将该目录放在重启后仍保留的磁盘上，由运行 Go 服务的 `mac-desktop` 用户独占读写。自行部署时先创建并授权目录。未设置 `MAC_DESKTOP_DATA_DIR` 时，本地开发沿用内存设备表。
+
+首次登记后，Go 服务在目录内创建权限为 `0600` 的 `devices.json`，以后以原子替换更新文件。文件保存设备名称、类型、安装 ID 和最后在线时间。最后在线时间在登记和服务观察到断开时更新。若服务意外退出，保留最后一次成功保存的时间。访问密钥由环境文件提供。在线连接与会话由运行中的服务管理。
+
+重启后打开管理台，已登记的设备显示为离线，活动会话列表为空。设备重新连接后恢复在线。登记文件损坏或无法读取时，服务在启动日志中报告文件路径和原因并退出。通过 `journalctl -u mac-desktop.service` 查看错误。
+
+重启时恢复完整的设备表。运行中发生设备断开时，服务最多保留最近的 64 台离线设备，淘汰结果一起保存。刚恢复的离线设备按最后在线时间排序。
+
+## 备份
+
+首次有设备登记后，即可从运行中的服务复制最近一次完整保存的快照。把备份存放在受限目录，并复制到独立磁盘或备份系统，避免与原盘一起丢失。
+
+```sh
+sudo install -d -m 0700 /var/backups/mac-desktop
+sudo install -m 0600 /var/lib/mac-desktop/devices.json \
+  "/var/backups/mac-desktop/devices-$(date -u +%Y%m%dT%H%M%SZ).json"
+```
+
+## 恢复
+
+选定一份备份，替换示例中的源路径。先停止服务，保留一份现有文件供排查，再将备份写入同目录的临时文件并改名。文件必须是普通文件，且服务用户可读写。
+
+```sh
+sudo systemctl stop mac-desktop.service
+sudo install -o mac-desktop -g mac-desktop -m 0600 \
+  /path/to/devices-backup.json /var/lib/mac-desktop/.devices-restore.json
+sudo mv -fT /var/lib/mac-desktop/.devices-restore.json /var/lib/mac-desktop/devices.json
+sudo systemctl start mac-desktop.service
+```
+
+启动后在管理台确认恢复的设备已列出。恢复的登记采用备份时的名称和最后在线时间。
