@@ -666,6 +666,7 @@ public enum ControllerMouseEvent {
         permissionMonitor?.cancel()
         let connection = socket
         socket = nil
+        session?.closeClipboardTransfer()
         if state.active { state = .disconnected(.controllerDisconnected) }
         if inputChannelState == .open { await releaseInputBeforeShutdown() }
         clearSession()

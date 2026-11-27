@@ -2289,17 +2289,19 @@ private func largeCursorImage() throws -> Data {
     #expect(controller.clipboardSyncStatus == .disabled)
     controllerClipboard.copy("控制端关闭后")
     hostClipboard.copy("主机关闭后")
+    let controllerChanges = controllerClipboard.changeCount
+    let hostChanges = hostClipboard.changeCount
     controller.setSessionWindowFocused(false)
     controller.setSessionWindowFocused(true)
-    let controllerSleeps = controllerClock.sleeps
-    let hostSleeps = hostClock.sleeps
-    controllerClock.tick()
-    hostClock.tick()
-    try #require(await waitFor(.seconds(2)) {
-        controllerClock.sleeps > controllerSleeps && hostClock.sleeps > hostSleeps
-    })
+    _ = try await waitFor(.milliseconds(40), interval: .milliseconds(2)) {
+        controllerClock.tick()
+        hostClock.tick()
+        return !controllerChannel.sent.isEmpty || !hostChannel.sent.isEmpty
+    }
     #expect(controllerChannel.sent.isEmpty)
     #expect(hostChannel.sent.isEmpty)
+    #expect(controllerClipboard.changeCount == controllerChanges)
+    #expect(hostClipboard.changeCount == hostChanges)
 
     controller.setClipboardSyncEnabled(true)
     controllerChannel.deliver(to: hostChannel)
@@ -2361,6 +2363,61 @@ private func largeCursorImage() throws -> Data {
     #expect(next.peer.clipboardChannel.controls().first?.enabled == false)
 }
 
+@Test(.timeLimit(.minutes(1)), arguments: [true, false])
+@MainActor func shutdownStopsClipboardSyncWhileWaitingForInputRelease(afterLastWindowClosed: Bool) async throws {
+    let clipboard = SessionTestClipboard()
+    let clock = SessionTransferClock()
+    let fixture = try await ControllerFixture(clipboard: clipboard, transferSleep: clock.sleep)
+    defer { fixture.connection.finish() }
+    try await fixture.startSession(openInput: true)
+    clipboard.copy("关窗前的本机文本")
+    let controllerChannel = fixture.peer.clipboardChannel
+    let hostChannel = SessionTransferChannel()
+    let hostClipboard = SessionTestClipboard()
+    let hostClock = SessionTransferClock()
+    let hostTransfer = ClipboardTransfer(clipboard: hostClipboard, channel: hostChannel, role: .host, sleep: hostClock.sleep)
+    defer { hostTransfer.close() }
+    hostChannel.open()
+    controllerChannel.open()
+    controllerChannel.deliver(to: hostChannel)
+    hostChannel.deliver(to: controllerChannel)
+    try #require(fixture.controller.clipboardSyncStatus == .enabled)
+
+    hostClipboard.copy("主机在途文本")
+    try await hostChannel.waitForTransferEnd(ticking: hostClock)
+    let inFlight = hostChannel.takeMessages()
+    let beforeEnd = inFlight.dropLast()
+    let end = try #require(inFlight.last)
+    for frame in beforeEnd { controllerChannel.onTransfer?(frame) }
+
+    var signalingClosed = false
+    fixture.connection.onClose = { signalingClosed = true }
+    let shutdown = Task { await fixture.controller.shutdown(afterLastWindowClosed: afterLastWindowClosed) }
+    let release = try #require(await fixture.peer.waitForInput(.releaseAll))
+    #expect(fixture.controller.state == .disconnected(.controllerDisconnected))
+
+    let beforeDelivery = clipboard.changeCount
+    controllerChannel.onTransfer?(end)
+    #expect(clipboard.text == "关窗前的本机文本")
+    #expect(clipboard.changeCount == beforeDelivery)
+    #expect(controllerChannel.takeMessages().isEmpty)
+
+    clipboard.copy("关窗期间的本机文本")
+    let sentDuringShutdown = try await waitFor(.milliseconds(40), interval: .milliseconds(2)) {
+        clock.tick()
+        return !controllerChannel.sent.isEmpty
+    }
+    #expect(!sentDuringShutdown)
+    #expect(!fixture.peer.closed)
+    #expect(!signalingClosed)
+    fixture.peer.onInput?(.message(echo(for: release)))
+
+    let hostID = await shutdown.value
+    #expect(hostID == (afterLastWindowClosed ? fixture.host.installationID : nil))
+    #expect(fixture.peer.closed)
+    #expect(signalingClosed)
+}
+
 @MainActor private final class SessionTestClipboard: ClipboardText {
     private(set) var changeCount = 0
     private(set) var text: String?
@@ -2381,11 +2438,9 @@ private func largeCursorImage() throws -> Data {
 @MainActor private final class SessionTransferClock {
     private var waiting: AsyncStream<Void>.Continuation?
     private var tickPending = false
-    private(set) var sleeps = 0
 
     func sleep(_: Duration) async throws {
         try Task.checkCancellation()
-        sleeps += 1
         if tickPending {
             tickPending = false
             return

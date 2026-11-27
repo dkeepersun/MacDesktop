@@ -150,6 +150,11 @@ public typealias SendSignalingMessage = @MainActor (SignalingMessage) async thro
         remoteCandidates.continuation.yield(candidate)
     }
 
+    package func closeClipboardTransfer() {
+        clipboardTransfer?.close()
+        clipboardTransfer = nil
+    }
+
     package func close() {
         guard !closed else { return }
         closed = true
@@ -159,8 +164,7 @@ public typealias SendSignalingMessage = @MainActor (SignalingMessage) async thro
         peer.onPathChange = nil
         candidateSender?.cancel()
         candidateSender = nil
-        clipboardTransfer?.close()
-        clipboardTransfer = nil
+        closeClipboardTransfer()
         peer.close()
     }
 }
