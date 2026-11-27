@@ -62,7 +62,8 @@ struct HostApp: App {
             case .retryGoService: ("重新连接 Go 服务", startup.connect)
             case .openSettings: ("打开主机设置", startup.showSettings)
             case .openPermissions: ("打开权限设置", startup.showPermissions)
-            case .dismissSessionError: ("关闭会话错误提示", startup.engine.dismissSessionError)
+            case .showSessionRecovery(let guidance):
+                ("查看会话恢复方法", { startup.showSessionRecovery(reason: row.detail, guidance: guidance) })
             }
             Button(action: perform) { label }
                 .buttonStyle(.plain)
@@ -241,6 +242,15 @@ private final class HostStartup: NSObject, NSApplicationDelegate, NSWindowDelega
         }
         NSApp.activate(ignoringOtherApps: true)
         guide?.makeKeyAndOrderFront(nil)
+    }
+
+    func showSessionRecovery(reason: String, guidance: String) {
+        let alert = NSAlert()
+        alert.messageText = reason
+        alert.informativeText = guidance
+        alert.addButton(withTitle: "好")
+        NSApp.activate(ignoringOtherApps: true)
+        alert.runModal()
     }
 
     private func makeWindow(title: String, content: some View) -> NSWindow {

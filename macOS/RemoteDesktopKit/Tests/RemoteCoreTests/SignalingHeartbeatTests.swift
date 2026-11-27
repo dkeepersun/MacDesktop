@@ -45,10 +45,9 @@ private enum SignalingSocketScenario: CaseIterable {
 @MainActor private func signalingSocketHandlesHeartbeatAndClose(scenario: SignalingSocketScenario) async throws {
     let (listener, port, connections) = try await listenForSignaling(autoReplyPing: false)
     defer { listener.cancel() }
-    let verifyRegistration = [.registrationConfirmed, .registrationRejected, .accessDenied].contains(scenario)
+    let verifyRegistration = [.registrationConfirmed, .registrationRejected, .replaced, .accessDenied].contains(scenario)
     let socket = try #require(SignalingSocket(serverAddress: "127.0.0.1:\(port)",
-                                              heartbeatInterval: verifyRegistration || scenario == .replaced
-                                                  ? .seconds(15) : .milliseconds(200),
+                                              heartbeatInterval: verifyRegistration ? .seconds(15) : .milliseconds(200),
                                               pongTimeout: verifyRegistration ? .seconds(4) : .milliseconds(200)))
     let confirmations = AsyncStream.makeStream(of: Void.self)
     var confirmed = false
@@ -91,7 +90,6 @@ private enum SignalingSocketScenario: CaseIterable {
         server.send(content: payload, contentContext: context, isComplete: true, completion: .idempotent)
         var events = confirmations.stream.makeAsyncIterator()
         try #require(await events.next() != nil)
-        #expect(confirmed)
         await socket.close(with: .goingAway)
         _ = await run.result
     case .stalled:
@@ -109,6 +107,8 @@ private enum SignalingSocketScenario: CaseIterable {
         #expect(error.localizedDescription == "could not save device registration")
         #expect(!confirmed)
     case .replaced, .accessDenied:
+        let (_, ping) = await readFrame(from: server)
+        try #require(ping?.opcode == .ping)
         let close = NWProtocolWebSocket.Metadata(opcode: .close)
         close.closeCode = .privateCode(scenario == .replaced ? 4001 : 4003)
         let context = NWConnection.ContentContext(identifier: "server-close", metadata: [close])

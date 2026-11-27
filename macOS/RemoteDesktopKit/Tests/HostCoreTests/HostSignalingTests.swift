@@ -26,9 +26,12 @@ import Testing
 
     try await host.receive(start)
     await peer.onPathChange?(.direct)
+    let input = try #require(peer.onInput)
+    input(.opened)
     try await host.receive(start)
     await peer.onPathChange?(.connecting)
     await peer.onPathChange?(.relay)
+    input(.opened)
 
     if reason == .networkInterrupted {
         await peer.onPathChange?(.failed)
@@ -50,8 +53,8 @@ import Testing
         makePeer: { _, _ in peer }, send: { _ in }
     )
     try await host.receive(SignalingMessage(.sessionStarted(sessionID: "s", iceServers: [], controllerName: "工作电脑")))
-    let connected = try #require(peer.onPathChange)
-    await connected(.direct)
+    let input = try #require(peer.onInput)
+    input(.opened)
     notifications.authorization = .authorized
 
     let signaling = HostSignaling(loadAccessKey: { "" }, persistAccessKey: { _ in false })
@@ -59,15 +62,25 @@ import Testing
     #expect(notifications.bodies == ["工作电脑 已断开"])
 }
 
-@Test @MainActor func hostDoesNotNotifyWhenSessionEndsBeforeControlBegins() async throws {
+@Test(arguments: [PeerPath.direct, .relay])
+@MainActor func hostDoesNotReportAnActiveSessionWhenTransportFailsAfterICE(path: PeerPath) async throws {
     let notifications = RecordingHostNotifications()
+    let peer = OfferPeer()
     let host = HostSessionEngine(
         capture: Capture(), notifications: notifications, access: grantedHostPermissions(),
-        makePeer: { _, _ in OfferPeer() }, send: { _ in }
+        makePeer: { _, _ in peer }, send: { _ in }
     )
     try await host.receive(SignalingMessage(.sessionStarted(sessionID: "s", iceServers: [], controllerName: "工作电脑")))
-    #expect(host.state == .connecting)
-    await host.disconnect()
+    let reportPath = try #require(peer.onPathChange)
+    let input = try #require(peer.onInput)
+    await reportPath(path)
+    #expect(host.menuIcon == .connecting)
+    #expect(host.menuStatus(goService: .connected).session.detail == "工作电脑 · 连接中")
+
+    await reportPath(.failed)
+    input(.opened)
+    #expect(host.menuIcon == .error)
+    #expect(host.menuStatus(goService: .connected).session.detail == "已断开（网络中断）")
 
     let signaling = HostSignaling(loadAccessKey: { "" }, persistAccessKey: { _ in false })
     await signaling.shutdown(engine: host)
@@ -92,8 +105,8 @@ import Testing
         try await host.receive(SignalingMessage(.sessionStarted(
             sessionID: controller, iceServers: [], controllerName: controller
         )))
-        let connected = try #require(peer.onPathChange)
-        await connected(.direct)
+        let input = try #require(peer.onInput)
+        input(.opened)
     }
 
     try await connect("A")
@@ -145,7 +158,9 @@ import Testing
 
     try await host.receive(SignalingMessage(.sessionStarted(sessionID: "s", iceServers: [], controllerName: "工作电脑")))
     await peer.onPathChange?(.direct)
-    #expect(host.state == .direct)
+    let input = try #require(peer.onInput)
+    input(.opened)
+    #expect(host.menuIcon == .active)
     await host.disconnect()
     #expect(host.state == .disconnected(.peerEnded))
 
@@ -154,7 +169,8 @@ import Testing
     #expect(notifications.bodies.isEmpty)
 }
 
-@Test @MainActor func hostMenuTracksSessionIconAndElapsedTime() async throws {
+@Test(arguments: [false, true])
+@MainActor func hostMenuTracksSessionIconAndElapsedTime(inputOpensBeforePath: Bool) async throws {
     let peer = OfferPeer()
     let host = HostSessionEngine(
         capture: Capture(), access: grantedHostPermissions(),
@@ -169,13 +185,25 @@ import Testing
     #expect(host.menuIcon == .connecting)
     #expect(host.menuStatus(goService: .connected).session.detail == "工作电脑 · 连接中")
 
-    await peer.onPathChange?(.direct)
+    let input = try #require(peer.onInput)
+    if inputOpensBeforePath {
+        input(.opened)
+        #expect(host.menuIcon == .active)
+        #expect(host.menuStatus(goService: .connected).session.detail == "工作电脑 · 已连接 0:00:00")
+        await peer.onPathChange?(.direct)
+    } else {
+        await peer.onPathChange?(.direct)
+        #expect(host.menuIcon == .connecting)
+        input(.opened)
+    }
     let now = ContinuousClock.now
     #expect(host.menuIcon == .active)
     #expect(host.menuStatus(goService: .connected, now: now + .seconds(65)).session.detail
             == "工作电脑 · 直连 · 已连接 0:01:05")
     await peer.onPathChange?(.relay)
     #expect(host.menuIcon == .active)
+    #expect(host.menuStatus(goService: .connected, now: now + .seconds(66)).session.detail
+            == "工作电脑 · 中继 · 已连接 0:01:06")
 
     await host.disconnect()
     #expect(host.menuIcon == .idle)
@@ -186,9 +214,7 @@ import Testing
     #expect(host.menuIcon == .error)
     let error = host.menuStatus(goService: .connected).session
     #expect(error.detail == "已断开（网络中断）")
-    #expect(error.action == .dismissSessionError)
-    host.dismissSessionError()
-    #expect(host.menuIcon == .idle)
+    #expect(error.action == .showSessionRecovery("检查主机和控制端的网络连接后，从控制端重新连接。"))
 }
 
 @Test @MainActor func hostMenuNamesMissingPermissionsAndLinksToPermissionSettings() async throws {
@@ -276,7 +302,8 @@ import Testing
         if body == "工作电脑 已断开" { try? await Task.sleep(for: .milliseconds(250)) }
     }
     try await host.receive(SignalingMessage(.sessionStarted(sessionID: "s", iceServers: [], controllerName: "工作电脑")))
-    await peer.onPathChange?(.direct)
+    let input = try #require(peer.onInput)
+    input(.opened)
     try await waitFor { notifications.bodies.count == 1 }
     peer.report = PeerStatistics(outboundVideo: .init(
         id: "video", timestampSeconds: 2, framesEncoded: 30, totalEncodeTime: 0.12, bytesSent: 1_000,

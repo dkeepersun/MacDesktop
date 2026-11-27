@@ -1,15 +1,16 @@
 import Foundation
 import RemoteCore
 
+let unknownControllerName = "未知控制端"
+
 public enum HostMenuIcon: Equatable {
     case idle, connecting, active, error
 
-    init(state: SessionState) {
+    init(state: SessionState, controlBegan: Bool) {
         self = switch state {
         case .idle, .disconnected(.peerEnded), .disconnected(.controllerDisconnected), .disconnected(.hostDisconnected):
             .idle
-        case .connecting: .connecting
-        case .direct, .relay: .active
+        case .connecting, .direct, .relay: controlBegan ? .active : .connecting
         case .disconnected: .error
         }
     }
@@ -17,7 +18,8 @@ public enum HostMenuIcon: Equatable {
 
 public struct HostMenuStatus {
     public enum Action: Equatable {
-        case retryGoService, openSettings, openPermissions, dismissSessionError
+        case retryGoService, openSettings, openPermissions
+        case showSessionRecovery(String)
     }
 
     public struct Row {
@@ -64,23 +66,30 @@ extension HostPermissions {
     }
 }
 
-extension SessionState {
-    func hostMenuRow(controller: String?, elapsed: Duration) -> HostMenuStatus.Row {
-        switch HostMenuIcon(state: self) {
+extension HostMenuIcon {
+    func sessionRow(state: SessionState, controller: String?, elapsed: Duration) -> HostMenuStatus.Row {
+        let controller = controller ?? unknownControllerName
+        switch self {
         case .idle:
-            return .init(self == .idle ? "空闲" : "空闲 · \(label)")
+            return .init(state == .idle ? "空闲" : "空闲 · \(state.label)")
         case .connecting:
-            return .init("\(controller ?? "未知控制端") · \(label)")
+            return .init("\(controller) · 连接中")
         case .active:
+            let path = state == .connecting ? "" : "\(state.label) · "
             let time = elapsed.formatted(.time(pattern: .hourMinuteSecond).locale(Locale(identifier: "zh-Hans-CN")))
-            return .init("\(controller ?? "未知控制端") · \(label) · 已连接 \(time)")
+            return .init("\(controller) · \(path)已连接 \(time)")
         case .error:
-            let action: HostMenuStatus.Action = switch self {
+            let action: HostMenuStatus.Action = switch state {
             case .disconnected(.hostPermissionsMissing), .disconnected(.hostAccessibilityMissing),
                  .disconnected(.hostScreenRecordingMissing): .openPermissions
-            default: .dismissSessionError
+            case .disconnected(.sharedDisplayChanged):
+                .showSessionRecovery("确认共享显示器可用后，从控制端重新连接。")
+            case .disconnected(.hostBusy):
+                .showSessionRecovery("等当前会话结束后，从控制端重新连接。")
+            default:
+                .showSessionRecovery("检查主机和控制端的网络连接后，从控制端重新连接。")
             }
-            return .init(label, action: action)
+            return .init(state.label, action: action)
         }
     }
 }

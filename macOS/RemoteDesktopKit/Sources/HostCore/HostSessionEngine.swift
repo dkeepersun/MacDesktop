@@ -66,7 +66,7 @@ public enum DisplayCaptureError: Error {
     public private(set) var state = SessionState.idle
     public private(set) var controllerName: String?
     private var sessionConnectedAt: ContinuousClock.Instant?
-    public var menuIcon: HostMenuIcon { HostMenuIcon(state: state) }
+    public var menuIcon: HostMenuIcon { HostMenuIcon(state: state, controlBegan: sessionConnectedAt != nil) }
     public private(set) var permissions: HostPermissions
     private var notificationAuthorization: HostNotificationAuthorization?
     public var notificationPermissionAction: HostNotificationPermissionAction? { notificationAuthorization?.action }
@@ -325,8 +325,8 @@ public enum DisplayCaptureError: Error {
         current.observePath { [weak self, weak current] path in
             guard let self, let current, self.session === current else { return }
             switch path {
-            case .direct: self.sessionConnected(via: .direct)
-            case .relay: self.sessionConnected(via: .relay)
+            case .direct: self.state = .direct
+            case .relay: self.state = .relay
             case .connecting: self.state = .connecting
             case .failed: await self.finish(.networkInterrupted, notify: true)?.value
             }
@@ -543,13 +543,8 @@ public enum DisplayCaptureError: Error {
         return HostMenuStatus(
             goService: goService.menuRow,
             permissions: permissions.menuRow(notification: notificationPermissionStatus),
-            session: state.hostMenuRow(controller: controllerName, elapsed: elapsed)
+            session: menuIcon.sessionRow(state: state, controller: controllerName, elapsed: elapsed)
         )
-    }
-
-    public func dismissSessionError() {
-        guard menuIcon == .error else { return }
-        state = .idle
     }
 
     public func close() async {
@@ -596,17 +591,16 @@ public enum DisplayCaptureError: Error {
         return captureStop
     }
 
-    private func sessionConnected(via path: SessionState) {
-        state = path
-        guard sessionConnectedAt == nil else { return }
+    private func sessionConnected() {
+        guard inputOpen, sessionConnectedAt == nil else { return }
         sessionConnectedAt = .now
-        let controller = controllerName.map { "控制端 \($0)" } ?? "未知控制端"
+        let controller = controllerName.map { "控制端 \($0)" } ?? unknownControllerName
         postSessionNotification("\(controller) 正在查看并控制这台 Mac")
     }
 
     private func sessionDisconnected(_ reason: DisconnectReason) {
         if sessionConnectedAt != nil {
-            postSessionNotification("\(controllerName ?? "未知控制端") 已断开")
+            postSessionNotification("\(controllerName ?? unknownControllerName) 已断开")
         }
         sessionConnectedAt = nil
         state = .disconnected(reason)
@@ -701,6 +695,7 @@ public enum DisplayCaptureError: Error {
             switch event {
             case .opened:
                 logger.notice("Input channel opened")
+                sessionConnected()
             case .closed:
                 logger.notice("WebRTC reported input channel closed")
                 stopReceivingInput(on: session)
