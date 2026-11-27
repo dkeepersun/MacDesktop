@@ -316,9 +316,6 @@ public enum HostSessionState: Equatable, Sendable {
         cursorSource: (any CursorSource)? = nil,
         clipboard: (any Clipboard)? = nil,
         transferSleep: @escaping TransferSleep = { try await Task.sleep(for: $0) },
-        sleepBeforeReleaseRetry: @escaping @MainActor (ReleaseRetryPhase, Duration) async -> Void = { _, delay in
-            try? await Task.sleep(for: delay)
-        },
         makePeer: @escaping MakeHostPeer, send: @escaping SendSignalingMessage
     ) {
         self.init(makeCapture: { capture }, permissionProbe: capture, power: power,
@@ -326,7 +323,6 @@ public enum HostSessionState: Equatable, Sendable {
                   inject: inject, injectKey: injectKey, injectScroll: injectScroll,
                   logInjectionResult: logInjectionResult, logVideoDiagnostics: logVideoDiagnostics,
                   cursorSource: cursorSource, clipboard: clipboard, transferSleep: transferSleep,
-                  sleepBeforeReleaseRetry: sleepBeforeReleaseRetry,
                   makePeer: makePeer, send: send)
     }
 

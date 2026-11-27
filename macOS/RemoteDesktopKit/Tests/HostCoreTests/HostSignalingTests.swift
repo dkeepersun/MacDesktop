@@ -1618,6 +1618,7 @@ private enum ReleaseTrigger: CaseIterable {
     let nextPeer = OfferPeer()
     var peers = [peer, nextPeer]
     let keyboard = RecordingKeyboardInjector()
+    let capture = Capture()
     var resumeBackgroundRetry: AsyncStream<Void>.Continuation?
     defer {
         keyboard.permitted = true
@@ -1631,7 +1632,8 @@ private enum ReleaseTrigger: CaseIterable {
         return true
     }
     let host = HostSessionEngine(
-        capture: Capture(), access: grantedHostPermissions(), injectKey: keyboard.post,
+        makeCapture: { capture }, permissionProbe: capture,
+        access: grantedHostPermissions(), injectKey: keyboard.post,
         sleepBeforeReleaseRetry: { phase, _ in
             guard !Task.isCancelled else { return }
             switch phase {
@@ -1639,7 +1641,7 @@ private enum ReleaseTrigger: CaseIterable {
                 // A new short retry cancels the previous background retry.
                 resumeBackgroundRetry = nil
             case .background:
-                guard !keyboard.permitted else { return }
+                // A failed recovery must suspend again so the assertion can time out.
                 let (wakeups, resume) = AsyncStream<Void>.makeStream()
                 resumeBackgroundRetry = resume
                 var wakeup = wakeups.makeAsyncIterator()
