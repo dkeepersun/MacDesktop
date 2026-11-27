@@ -284,9 +284,15 @@ private func echo(for input: InputMessage) -> InputMessage {
     now = now.advanced(by: .seconds(1))
     fixture.controller.mouse(.up(.left, 1), at: position, in: picture)
     let up = try #require(fixture.peer.inputSent.last)
-    fixture.controller.mouse(.move, at: position, in: picture)
-    fixture.controller.displayFrame()
+    for _ in 0..<1_025 {
+        fixture.controller.mouse(.move, at: position, in: picture)
+        fixture.controller.displayFrame()
+    }
+    #expect(fixture.peer.pointerSent.count == 1_025)
+    let unacknowledgedMove = try #require(fixture.peer.pointerSent.last)
     now = now.advanced(by: .milliseconds(40))
+    fixture.peer.onInput?(.message(echo(for: unacknowledgedMove)))
+    #expect(fixture.controller.inputEchoRTT?.average == .milliseconds(20))
     fixture.peer.onInput?(.message(echo(for: down)))
     fixture.peer.onInput?(.message(InputMessage(up.eventID, .echo)))
     #expect(fixture.controller.inputEchoRTT?.average == .milliseconds(30))
@@ -312,12 +318,12 @@ private func echo(for input: InputMessage) -> InputMessage {
     fixture.controller.mouse(.up(.left, 1), at: position, in: picture)
     let delayedUp = try #require(fixture.peer.inputSent.last)
     now = now.advanced(by: .milliseconds(100))
-    fixture.controller.mouse(.move, at: position, in: picture)
+    fixture.controller.mouse(.scroll(ScrollInput(deltaX: 0, deltaY: 1)), at: position, in: picture)
     fixture.controller.displayFrame()
-    let move = try #require(fixture.peer.inputSent.last)
+    let scroll = try #require(fixture.peer.inputSent.last)
 
     now = now.advanced(by: .milliseconds(20))
-    receive(.message(echo(for: move)))
+    receive(.message(echo(for: scroll)))
     #expect(fixture.controller.inputEchoRTT?.average == .milliseconds(20))
     now = now.advanced(by: .milliseconds(280))
     receive(.message(echo(for: delayedUp)))
@@ -326,7 +332,7 @@ private func echo(for input: InputMessage) -> InputMessage {
 
     now = now.advanced(by: .milliseconds(50))
     receive(.message(echo(for: delayedUp)))
-    receive(.message(echo(for: move)))
+    receive(.message(echo(for: scroll)))
     #expect(fixture.controller.inputEchoRTT?.average == .milliseconds(210))
     #expect(fixture.controller.inputEchoRTT?.maximum == .milliseconds(400))
 }
@@ -401,7 +407,7 @@ private func echo(for input: InputMessage) -> InputMessage {
 
     // Send beyond the 1,024-entry limit before any send can expire.
     for _ in 0..<1_025 {
-        fixture.controller.mouse(.move, at: position, in: picture)
+        fixture.controller.mouse(.scroll(ScrollInput(deltaX: 0, deltaY: 1)), at: position, in: picture)
         fixture.controller.displayFrame()
         now = now.advanced(by: .milliseconds(4))
     }
@@ -442,7 +448,7 @@ private func echo(for input: InputMessage) -> InputMessage {
         fixture.peer.forwardInput = { receive(.message(InputMessage($0.eventID, .notExecuted))) }
     }
     for _ in 0..<1_025 {
-        fixture.controller.mouse(.move, at: position, in: picture)
+        fixture.controller.mouse(.scroll(ScrollInput(deltaX: 0, deltaY: 1)), at: position, in: picture)
         fixture.controller.displayFrame()
         if !synchronous {
             let failed = try #require(fixture.peer.inputSent.last)
@@ -476,13 +482,13 @@ private func echo(for input: InputMessage) -> InputMessage {
     let receive = try #require(fixture.peer.onInput)
     let picture = CGRect(x: 0, y: 0, width: 100, height: 100)
     let position = CGPoint(x: 20, y: 30)
-    fixture.controller.mouse(.move, at: position, in: picture)
+    fixture.controller.mouse(.scroll(ScrollInput(deltaX: 0, deltaY: 1)), at: position, in: picture)
     fixture.controller.displayFrame()
     let accepted = try #require(fixture.peer.inputSent.last)
 
     now = now.advanced(by: .milliseconds(10))
     fixture.peer.acceptInput = false
-    fixture.controller.mouse(.move, at: position, in: picture)
+    fixture.controller.mouse(.scroll(ScrollInput(deltaX: 0, deltaY: 1)), at: position, in: picture)
     fixture.controller.displayFrame()
     let rejected = try #require(fixture.peer.inputAttempts.last)
     fixture.controller.releaseInput()
@@ -502,7 +508,7 @@ private func echo(for input: InputMessage) -> InputMessage {
     try await fixture.startSession(openInput: true)
     let receive = try #require(fixture.peer.onInput)
     fixture.peer.acceptInput = false
-    fixture.controller.mouse(.move, at: CGPoint(x: 20, y: 30), in: CGRect(x: 0, y: 0, width: 100, height: 100))
+    fixture.controller.mouse(.scroll(ScrollInput(deltaX: 0, deltaY: 1)), at: CGPoint(x: 20, y: 30), in: CGRect(x: 0, y: 0, width: 100, height: 100))
     fixture.controller.displayFrame()
     let rejected = try #require(fixture.peer.inputAttempts.last)
 
@@ -615,13 +621,13 @@ private func echo(for input: InputMessage) -> InputMessage {
     let picture = CGRect(x: 0, y: 0, width: 100, height: 100)
     for offset in 1...3 {
         now += .seconds(1.0 / 60)
-        fixture.controller.mouse(.move, at: CGPoint(x: offset, y: offset), in: picture)
+        fixture.controller.mouse(.scroll(ScrollInput(deltaX: 0, deltaY: 1)), at: CGPoint(x: offset, y: offset), in: picture)
         fixture.controller.displayFrame()
     }
     #expect(fixture.peer.inputSent.count == 3)
-    let lastMove = try #require(fixture.peer.inputSent.last)
+    let lastScroll = try #require(fixture.peer.inputSent.last)
     now += .milliseconds(12)
-    fixture.peer.onInput?(.message(InputMessage(lastMove.eventID, .echo)))
+    fixture.peer.onInput?(.message(InputMessage(lastScroll.eventID, .echo)))
     #expect(fixture.controller.inputEchoRTT?.average == .milliseconds(12))
     fixture.peer.onInput?(.hostVideoDiagnostics(.init(
         captureFramesPerSecond: 57.5, idleFrames: 20,
@@ -1016,6 +1022,41 @@ private func echo(for input: InputMessage) -> InputMessage {
     #expect(fixture.peer.inputSent.map(\.action) == [.keyDown(first), .keyDown(second), .keyUp(first), .keyUp(second)])
 }
 
+@Test(.timeLimit(.minutes(1))) @MainActor func pointerMovesWhileReliableInputIsBlocked() async throws {
+    let keyboard = FakeKeyboardTap()
+    let fixture = try await ControllerFixture(keyboard: keyboard)
+    defer { fixture.connection.finish() }
+    try await fixture.startFocusedSession()
+    let controller = fixture.controller
+    let picture = CGRect(x: 0, y: 0, width: 1, height: 1)
+    let point = CGPoint(x: 0.25, y: 0.25)
+
+    fixture.peer.acceptInput = false
+    #expect(keyboard.key("ShiftLeft"))
+    controller.mouse(.move, at: point, in: picture)
+    controller.displayFrame()
+    #expect(fixture.peer.inputSent.isEmpty)
+    #expect(fixture.peer.pointerSent.map(\.action) == [.move(point)])
+
+    // The pointer datagram is lost. Buttons still carry the press and release positions.
+    fixture.peer.acceptInput = true
+    controller.mouse(.down(.left, 1), at: point, in: picture)
+    let end = CGPoint(x: 0.75, y: 0.75)
+    controller.mouse(.up(.left, 1), at: end, in: picture)
+    #expect(fixture.peer.inputSent.map(\.action) == [
+        .keyDown("ShiftLeft"), .down(.left, 1, point), .up(.left, 1, end),
+    ])
+    #expect(fixture.peer.pointerSent.count == 1)
+
+    controller.mouse(.move, at: end, in: picture)
+    await controller.disconnect()
+    controller.displayFrame()
+    #expect(fixture.peer.closed)
+    #expect(fixture.peer.onInput == nil)
+    #expect(fixture.peer.onPointer == nil)
+    #expect(fixture.peer.pointerSent.count == 1)
+}
+
 @Test(.timeLimit(.minutes(1))) @MainActor func reliableInputBypassesTheMovementCapacityLimit() async throws {
     let keyboard = FakeKeyboardTap()
     let fixture = try await ControllerFixture(keyboard: keyboard)
@@ -1024,7 +1065,7 @@ private func echo(for input: InputMessage) -> InputMessage {
 
     let picture = CGRect(x: 0, y: 0, width: 1, height: 1)
     let point = CGPoint(x: 0.25, y: 0.25)
-    fixture.peer.hasInputBufferCapacity = false
+    fixture.peer.acceptPointer = false
     #expect(keyboard.key("ShiftLeft"))
     fixture.controller.mouse(.down(.left, 1), at: point, in: picture)
     fixture.controller.mouse(.up(.left, 1), at: point, in: picture)
@@ -1049,7 +1090,7 @@ private func echo(for input: InputMessage) -> InputMessage {
     let picture = CGRect(x: 0, y: 0, width: 1, height: 1)
     let point = CGPoint(x: 0.25, y: 0.25)
     fixture.peer.acceptInput = false
-    fixture.peer.hasInputBufferCapacity = false
+    fixture.peer.acceptPointer = false
     fixture.controller.mouse(.down(.left, 1), at: point, in: picture)
     fixture.controller.mouse(.up(.left, 1), at: point, in: picture)
     try await Task.sleep(for: .milliseconds(275))
@@ -1163,6 +1204,7 @@ private func echo(for input: InputMessage) -> InputMessage {
     controller.displayFrame()
     controller.displayFrame()
     #expect(fixture.peer.inputAttempts.map(\.action) == [.releaseAll])
+    #expect(fixture.peer.pointerSent == [InputMessage(1, .move(point))])
 
     try await Task.sleep(for: .milliseconds(350))
     #expect(fixture.peer.inputSent.isEmpty)
@@ -1180,7 +1222,7 @@ private func echo(for input: InputMessage) -> InputMessage {
         #expect(await fixture.peer.waitForInput(.keyUp("KeyA")) == InputMessage(4, .keyUp("KeyA")))
         #expect(controller.keyboardCaptureActive)
         #expect(fixture.peer.inputSent == [
-            InputMessage(1, .releaseAll), InputMessage(2, .move(point)),
+            InputMessage(2, .releaseAll),
             InputMessage(3, .keyDown("KeyA")), InputMessage(4, .keyUp("KeyA")),
         ])
     }
@@ -1358,7 +1400,7 @@ private enum InputCancellation: CaseIterable {
     await host.close()
 }
 
-@Test(.timeLimit(.minutes(1))) @MainActor func draggedMoveKeepsTheModifierHeldWhenItOccurred() async throws {
+@Test(.timeLimit(.minutes(1))) @MainActor func dragMovesUsePointerChannelWhileModifiersStayReliable() async throws {
     let keyboard = FakeKeyboardTap()
     let fixture = try await ControllerFixture(keyboard: keyboard)
     defer { fixture.connection.finish() }
@@ -1371,16 +1413,17 @@ private enum InputCancellation: CaseIterable {
     fixture.controller.mouse(.down(.left, 1), at: start, in: picture)
     fixture.controller.mouse(.move, at: CGPoint(x: 0.5, y: 0.5), in: picture)
     fixture.controller.mouse(.move, at: end, in: picture)
-    #expect(keyboard.key("ShiftLeft", down: false))
     fixture.controller.displayFrame()
+    #expect(keyboard.key("ShiftLeft", down: false))
     fixture.controller.mouse(.up(.left, 1), at: end, in: picture)
 
     #expect(fixture.peer.inputSent.map(\.action) == [
-        .keyDown("ShiftLeft"), .down(.left, 1, start), .move(end), .keyUp("ShiftLeft"), .up(.left, 1, end),
+        .keyDown("ShiftLeft"), .down(.left, 1, start), .keyUp("ShiftLeft"), .up(.left, 1, end),
     ])
+    #expect(fixture.peer.pointerSent == [InputMessage(3, .move(end))])
 }
 
-@Test(.timeLimit(.minutes(1))) @MainActor func escapeFollowsThePendingDragBeforeTheNextFrame() async throws {
+@Test(.timeLimit(.minutes(1))) @MainActor func escapeSendsWithoutWaitingForThePointerFrame() async throws {
     let keyboard = FakeKeyboardTap()
     let fixture = try await ControllerFixture(keyboard: keyboard)
     defer { fixture.connection.finish() }
@@ -1395,13 +1438,15 @@ private enum InputCancellation: CaseIterable {
 
     #expect(fixture.peer.inputSent == [
         InputMessage(1, .down(.left, 1, start)),
-        InputMessage(2, .move(end)),
-        InputMessage(3, .keyDown("Escape")),
+        InputMessage(2, .keyDown("Escape")),
     ])
+    #expect(fixture.peer.pointerSent.isEmpty)
+    fixture.controller.displayFrame()
+    #expect(fixture.peer.pointerSent == [InputMessage(3, .move(end))])
 }
 
 @Test(.timeLimit(.minutes(1)), arguments: [false, true])
-@MainActor func eachModifierTransitionFollowsItsLatestMove(stalled: Bool) async throws {
+@MainActor func modifierTransitionsStayOrderedWhileThePointerBufferIsFull(stalled: Bool) async throws {
     let keyboard = FakeKeyboardTap()
     let fixture = try await ControllerFixture(keyboard: keyboard)
     defer { fixture.connection.finish() }
@@ -1412,9 +1457,10 @@ private enum InputCancellation: CaseIterable {
     let first = CGPoint(x: 0.5, y: 0.5)
     let latest = CGPoint(x: 0.75, y: 0.75)
     controller.mouse(.down(.left, 1), at: start, in: picture)
-    fixture.peer.hasInputBufferCapacity = false
+    fixture.peer.acceptPointer = false
     fixture.peer.acceptInput = !stalled
     controller.mouse(.move, at: first, in: picture)
+    controller.displayFrame()
     #expect(keyboard.key("ShiftLeft"))
     controller.mouse(.move, at: latest, in: picture)
     #expect(keyboard.key("ShiftLeft", down: false))
@@ -1422,16 +1468,20 @@ private enum InputCancellation: CaseIterable {
     if stalled {
         #expect(fixture.peer.inputSent == [InputMessage(1, .down(.left, 1, start))])
         fixture.peer.acceptInput = true
-        #expect(await fixture.peer.waitForInput(.keyUp("ShiftLeft")) == InputMessage(5, .keyUp("ShiftLeft")))
+        #expect(await fixture.peer.waitForInput(.keyUp("ShiftLeft")) == InputMessage(3, .keyUp("ShiftLeft")))
     }
     #expect(fixture.peer.inputSent == [
-        InputMessage(1, .down(.left, 1, start)), InputMessage(2, .move(first)),
-        InputMessage(3, .keyDown("ShiftLeft")), InputMessage(4, .move(latest)), InputMessage(5, .keyUp("ShiftLeft")),
+        InputMessage(1, .down(.left, 1, start)),
+        InputMessage(2, .keyDown("ShiftLeft")), InputMessage(3, .keyUp("ShiftLeft")),
     ])
+    #expect(fixture.peer.pointerSent.isEmpty)
+    fixture.peer.acceptPointer = true
+    controller.displayFrame()
+    #expect(fixture.peer.pointerSent == [InputMessage(4, .move(latest))])
 }
 
 @Test(.timeLimit(.minutes(1)), arguments: [false, true])
-@MainActor func shortDragKeepsItsMoveBeforeReleaseAndLaterHover(stalled: Bool) async throws {
+@MainActor func shortDragReleasesAtTheEndpointBeforeTheNextPointerFrame(stalled: Bool) async throws {
     let fixture = try await ControllerFixture()
     defer { fixture.connection.finish() }
     try await fixture.startSession(openInput: true)
@@ -1448,12 +1498,12 @@ private enum InputCancellation: CaseIterable {
     controller.mouse(.move, at: hover, in: picture)
     let down: InputMessage.Action = .down(.left, 1, start)
     let up: InputMessage.Action = .up(.left, 1, end)
-    let drag: [InputMessage.Action] = [down, .move(end), up]
+    let drag: [InputMessage.Action] = [down, up]
     #expect(fixture.peer.inputSent.map(\.action) == (stalled ? [] : drag))
     fixture.peer.acceptInput = true
     controller.displayFrame()
-    let expected = drag + [.move(hover)]
-    #expect(fixture.peer.inputSent == expected.enumerated().map { InputMessage(UInt64($0.offset + 1), $0.element) })
+    #expect(fixture.peer.inputSent == [InputMessage(1, down), InputMessage(2, up)])
+    #expect(fixture.peer.pointerSent == [InputMessage(3, .move(hover))])
 }
 
 @Test(.timeLimit(.minutes(1)), arguments: [false, true])
@@ -1467,7 +1517,7 @@ private enum InputCancellation: CaseIterable {
     let end = CGPoint(x: 0.5, y: 0.5)
     let hover = CGPoint(x: 0.75, y: 0.75)
     fixture.controller.mouse(.down(.left, 1), at: start, in: picture)
-    fixture.peer.hasInputBufferCapacity = false
+    fixture.peer.acceptPointer = false
     fixture.controller.mouse(.move, at: end, in: picture)
 
     if queuesMouseUp {
@@ -1477,6 +1527,9 @@ private enum InputCancellation: CaseIterable {
         fixture.peer.acceptInput = true
     }
     fixture.controller.setSessionWindowFocused(false)
+    fixture.peer.acceptPointer = true
+    fixture.controller.displayFrame()
+    #expect(fixture.peer.pointerSent.isEmpty)
 
     #expect(fixture.peer.inputSent.map(\.action) == [.down(.left, 1, start), .releaseAll])
 }
@@ -1715,7 +1768,7 @@ private enum InputCancellation: CaseIterable {
     ])
 }
 
-@Test(.timeLimit(.minutes(1))) @MainActor func mouseFramePreservesButtonOrderAndCoalescesEachMoveSegment() async throws {
+@Test(.timeLimit(.minutes(1))) @MainActor func mouseFramesCoalesceMovesAndButtonsKeepTheirOwnPositions() async throws {
     let fixture = try await ControllerFixture()
     defer { fixture.connection.finish() }
     try await fixture.startSession(openInput: true)
@@ -1726,6 +1779,7 @@ private enum InputCancellation: CaseIterable {
     controller.mouse(.move, at: CGPoint(x: 20, y: 80), in: picture)
     controller.mouse(.move, at: CGPoint(x: 50, y: 75), in: picture)
     #expect(fixture.peer.inputSent.isEmpty)
+    controller.displayFrame()
     controller.mouse(.down(.left, 2), at: CGPoint(x: 60, y: 90), in: picture)
     controller.mouse(.move, at: CGPoint(x: 70, y: 100), in: picture)
     controller.mouse(.move, at: CGPoint(x: 150, y: 125), in: picture)
@@ -1735,10 +1789,12 @@ private enum InputCancellation: CaseIterable {
     controller.displayFrame()
 
     #expect(fixture.peer.inputSent == [
-        InputMessage(1, .move(CGPoint(x: 0.25, y: 0.25))),
         InputMessage(2, .down(.left, 2, CGPoint(x: 0.3, y: 0.4))),
-        InputMessage(3, .move(CGPoint(x: 0.75, y: 0.75))),
         InputMessage(4, .up(.left, 2, CGPoint(x: 0.75, y: 0.75))),
+    ])
+    #expect(fixture.peer.pointerSent == [
+        InputMessage(1, .move(CGPoint(x: 0.25, y: 0.25))),
+        InputMessage(3, .move(CGPoint(x: 0.75, y: 0.75))),
     ])
 }
 
@@ -1759,7 +1815,8 @@ private enum InputCancellation: CaseIterable {
     ]
 
     fixture.controller.mouse(.move, at: position, in: picture)
-    fixture.peer.hasInputBufferCapacity = false
+    fixture.peer.acceptPointer = false
+    fixture.controller.displayFrame()
     for scroll in scrolls {
         fixture.controller.mouse(.scroll(scroll), at: CGPoint(x: 25, y: 60), in: picture)
     }
@@ -1769,13 +1826,14 @@ private enum InputCancellation: CaseIterable {
     }
 
     let point = CGPoint(x: 0.5, y: 0.5)
-    let expected = [InputMessage(1, .move(point))] + scrolls.enumerated().map {
-        InputMessage(UInt64($0.offset + 2), .scroll($0.element, at: point))
+    let expected = scrolls.enumerated().map {
+        InputMessage(UInt64($0.offset + 1), .scroll($0.element, at: point))
     }
     #expect(fixture.peer.inputSent == expected)
+    #expect(fixture.peer.pointerSent.isEmpty)
 }
 
-@Test(.timeLimit(.minutes(1))) @MainActor func scrollSendsTheLatestDragFirstEvenWhenTheMoveBufferIsFull() async throws {
+@Test(.timeLimit(.minutes(1))) @MainActor func scrollUsesItsPositionWhileThePointerBufferIsFull() async throws {
     let fixture = try await ControllerFixture()
     defer { fixture.connection.finish() }
     try await fixture.startSession(openInput: true)
@@ -1787,7 +1845,7 @@ private enum InputCancellation: CaseIterable {
 
     controller.mouse(.scroll(scroll), at: start, in: picture)
     controller.mouse(.down(.left, 1), at: start, in: picture)
-    fixture.peer.hasInputBufferCapacity = false
+    fixture.peer.acceptPointer = false
     controller.mouse(.move, at: CGPoint(x: 55, y: 30), in: picture)
     controller.mouse(.move, at: CGPoint(x: 70, y: 60), in: picture)
     controller.displayFrame()
@@ -1797,19 +1855,19 @@ private enum InputCancellation: CaseIterable {
     #expect(fixture.peer.inputSent == [
         InputMessage(1, .scroll(scroll, at: CGPoint(x: 0, y: 0.25))),
         InputMessage(2, .down(.left, 1, CGPoint(x: 0, y: 0.25))),
-        InputMessage(3, .move(CGPoint(x: 0.25, y: 0.5))),
-        InputMessage(4, .scroll(scroll, at: CGPoint(x: 0.5, y: 0.75))),
+        InputMessage(3, .scroll(scroll, at: CGPoint(x: 0.5, y: 0.75))),
     ])
-    fixture.peer.hasInputBufferCapacity = true
+    fixture.peer.acceptPointer = true
     controller.displayFrame()
-    #expect(fixture.peer.inputSent.count == 4)
+    #expect(fixture.peer.pointerSent == [InputMessage(4, .move(CGPoint(x: 0.25, y: 0.5)))])
+    #expect(fixture.peer.inputSent.count == 3)
 
     fixture.peer.acceptInput = false
     controller.mouse(.scroll(scroll), at: start, in: picture)
     fixture.peer.onInput?(.closed)
     fixture.peer.acceptInput = true
     controller.displayFrame()
-    #expect(fixture.peer.inputSent.count == 4)
+    #expect(fixture.peer.inputSent.count == 3)
 }
 
 @Test(.timeLimit(.minutes(1))) @MainActor func retriesOnlyTheRejectedBlackBarReleaseWithoutAFrame() async throws {
@@ -1856,7 +1914,7 @@ private enum InputCancellation: CaseIterable {
 }
 
 @Test(.timeLimit(.minutes(1)), arguments: [false, true])
-@MainActor func blackBarReleasePreservesTheLatestInPictureMove(rejectMove: Bool) async throws {
+@MainActor func blackBarReleaseCarriesClampedCoordinatesWithOrWithoutAPointerMove(rejectMove: Bool) async throws {
     let fixture = try await ControllerFixture()
     defer { fixture.connection.finish() }
     try await fixture.startSession(openInput: true)
@@ -1865,27 +1923,22 @@ private enum InputCancellation: CaseIterable {
     let lastMove: InputMessage.Action = .move(CGPoint(x: 0.75, y: 0.25))
 
     fixture.controller.mouse(.down(.left, 1), at: CGPoint(x: 100, y: 60), in: picture)
-    fixture.peer.hasInputBufferCapacity = false
+    fixture.peer.acceptPointer = false
     fixture.controller.mouse(.move, at: CGPoint(x: 110, y: 40), in: picture)
     fixture.controller.displayFrame()
     #expect(fixture.peer.inputSent == [down])
     fixture.controller.mouse(.move, at: CGPoint(x: 130, y: 30), in: picture)
     fixture.controller.mouse(.move, at: CGPoint(x: 185, y: 20), in: picture)
-    if rejectMove {
-        fixture.peer.hasInputBufferCapacity = true
-        fixture.peer.rejectOnce = lastMove
-    }
+    fixture.peer.acceptPointer = !rejectMove
+    fixture.controller.displayFrame()
     fixture.controller.mouse(.up(.left, 1), at: CGPoint(x: 185, y: 30), in: picture)
-    if rejectMove {
-        #expect(fixture.peer.inputSent == [down])
-        fixture.controller.displayFrame()
-    }
     let up: InputMessage.Action = .up(.left, 1, CGPoint(x: 1, y: 0.25))
-    let expected = [down, InputMessage(2, lastMove), InputMessage(3, up)]
+    let expected = [down, InputMessage(rejectMove ? 2 : 3, up)]
     #expect(fixture.peer.inputSent == expected)
-    fixture.peer.hasInputBufferCapacity = true
+    fixture.peer.acceptPointer = true
     fixture.controller.displayFrame()
     #expect(fixture.peer.inputSent == expected)
+    #expect(fixture.peer.pointerSent == (rejectMove ? [] : [InputMessage(2, lastMove)]))
 }
 
 @MainActor private final class AnswerPeer: ControllerSessionPeer {
@@ -1903,7 +1956,7 @@ private enum InputCancellation: CaseIterable {
     }
     let localCandidates = AsyncStream<ICECandidate> { $0.finish() }
     var onInput: ((InputChannelEvent) -> Void)?
-    var hasInputBufferCapacity = true
+    var onPointer: ((InputChannelEvent) -> Void)?
     var report = PeerStatistics()
     var onReadStatistics: (() async -> PeerStatistics)?
     var acceptInput = true
@@ -1913,6 +1966,14 @@ private enum InputCancellation: CaseIterable {
     private let inputMessages = AsyncStream.makeStream(of: InputMessage.self)
     private(set) var inputSent: [InputMessage] = []
     private(set) var inputAttempts: [InputMessage] = []
+    var acceptPointer = true
+    private(set) var pointerSent: [InputMessage] = []
+
+    func sendPointer(_ message: InputMessage) -> Bool {
+        guard acceptPointer, !closed else { return false }
+        pointerSent.append(message)
+        return true
+    }
 
     func readStatistics() async -> PeerStatistics {
         if let onReadStatistics { return await onReadStatistics() }
@@ -2066,7 +2127,7 @@ private let smallCursorPNG = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAIAAA
     #expect(channelOpen)
 }
 
-@Test(.timeLimit(.minutes(1))) @MainActor func webRTCLoopbackInjectsClickAndSamplesInputEchoRTTWithoutMetal() async throws {
+@Test(.timeLimit(.minutes(1))) @MainActor func webRTCLoopbackInjectsPointerAndClickWithReliableEcho() async throws {
     let connection = FakeSignalingConnection()
     defer { connection.finish() }
     let video = WebRTCVideo()
@@ -2130,14 +2191,21 @@ private let smallCursorPNG = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAIAAA
     #expect(try await waitFor(.seconds(3)) { controller.keyboardCaptureActive })
     #expect(posted.isEmpty)
     #expect(controller.inputEchoRTT == nil)
+    #expect(mouse.forward(.move, at: CGPoint(x: 400, y: 225), in: bounds, focus: .focused))
+    try #require(await waitFor(.seconds(3)) {
+        controller.displayFrame()
+        return posted.count == 1
+    })
+    #expect(controller.inputEchoRTT == nil)
     click(focus: .windowNotKey, passesForwardingGuards: false)
     click(focus: .applicationInactive, passesForwardingGuards: false)
     click(at: CGPoint(x: 50, y: 112.5), focus: .focused, passesForwardingGuards: true)
     click(focus: .focused, passesForwardingGuards: true)
 
-    _ = try await waitFor(.seconds(3)) { posted.count >= 2 && controller.inputEchoRTT != nil }
+    _ = try await waitFor(.seconds(3)) { posted.count >= 3 && controller.inputEchoRTT != nil }
     let sharedDisplayPoint = CGPoint(x: 160, y: 120)
     #expect(posted == [
+        PostedMouseEvent(kind: .move, point: CGPoint(x: 320, y: 240)),
         PostedMouseEvent(kind: .down(.left), point: sharedDisplayPoint, clickCount: 1),
         PostedMouseEvent(kind: .up(.left), point: sharedDisplayPoint, clickCount: 1),
     ])
@@ -3130,7 +3198,7 @@ private final class SlowHostPasteboard: NSObject, SystemPasteboardAccess, NSPast
     var onPathChange: PeerPathHandler?
     let localCandidates = AsyncStream<ICECandidate> { $0.finish() }
     var onInput: ((InputChannelEvent) -> Void)?
-    let hasInputBufferCapacity = true
+    var onPointer: ((InputChannelEvent) -> Void)?
     var acceptsInput: () -> Bool = { true }
     let backpressure = AsyncStream.makeStream(of: Void.self, bufferingPolicy: .bufferingNewest(1))
     private let receive: (Data) -> Void

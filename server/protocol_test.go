@@ -79,7 +79,11 @@ func TestInputFixturesRoundTrip(t *testing.T) {
 	}
 	for _, fixture := range fixtures {
 		t.Run(fixture, func(t *testing.T) {
-			data, err := os.ReadFile(filepath.Join("../protocol/input", fixture+".json"))
+			directory := "input"
+			if fixture == "mouseMove" {
+				directory = "pointer"
+			}
+			data, err := os.ReadFile(filepath.Join("../protocol", directory, fixture+".json"))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -90,6 +94,12 @@ func TestInputFixturesRoundTrip(t *testing.T) {
 			kind, _, _ := strings.Cut(fixture, "-")
 			if message.Type != kind || message.ID == 0 {
 				t.Fatalf("invalid input envelope: %s", data)
+			}
+			switch kind {
+			case "mouseMove", "mouseDown", "mouseUp":
+				if message.X == nil || message.Y == nil || *message.X < 0 || *message.X > 1 || *message.Y < 0 || *message.Y > 1 {
+					t.Fatalf("expected normalized mouse coordinates: %s", data)
+				}
 			}
 			encoded, err := json.Marshal(message)
 			if err != nil {

@@ -281,9 +281,11 @@ public enum ControllerMouseEvent {
             pendingMove = point
         case .down(let button, let count):
             guard count > 0, localButtons.insert(button).inserted else { return }
+            pendingMove = nil
             enqueueOrderedInput(.down(button, count, point))
         case .up(let button, let count):
             guard localButtons.remove(button) != nil else { return }
+            pendingMove = nil
             enqueueOrderedInput(.up(button, max(1, count), point))
         case .scroll(let scroll):
             guard scroll.deltaX.isFinite, scroll.deltaY.isFinite else { return }
@@ -304,10 +306,6 @@ public enum ControllerMouseEvent {
     }
 
     private func enqueueOrderedInput(_ action: InputMessage.Action) {
-        if let pendingMove {
-            orderedInput.append(.move(pendingMove))
-            self.pendingMove = nil
-        }
         orderedInput.append(action)
         flushOrderedInput()
     }
@@ -359,9 +357,12 @@ public enum ControllerMouseEvent {
 
     public func displayFrame() {
         flushOrderedInput()
-        guard inputChannelState == .open, orderedInput.isEmpty, let pendingMove,
-              session?.peer.hasInputBufferCapacity == true else { return }
-        if sendInput(.move(pendingMove)) { self.pendingMove = nil }
+        guard !isShuttingDown, inputChannelState != .closed, let pendingMove,
+              let peer = session?.peer as? any ControllerSessionPeer else { return }
+        if peer.sendPointer(InputMessage(nextInputID, .move(pendingMove))) {
+            nextInputID += 1
+            self.pendingMove = nil
+        }
     }
 
     public func sampleStatistics() async -> ControllerSessionStatistics? {
@@ -605,6 +606,10 @@ public enum ControllerMouseEvent {
                     }
                 }
                 inputChannelState = .connecting
+                peer.onPointer = { [weak self, weak current] event in
+                    guard let self, let current, self.session === current else { return }
+                    if case .closed = event { pendingMove = nil }
+                }
                 peer.onInput = { [weak self, weak current] event in
                     guard let self, let current, self.session === current else { return }
                     switch event {
@@ -772,6 +777,7 @@ public enum ControllerMouseEvent {
         if inputChannelState != .closed { inputLogger.notice("Closing input channel during session teardown") }
         clearInput()
         session?.peer.onInput = nil
+        session?.peer.onPointer = nil
         session?.close()
         session = nil
         selectedHostID = nil

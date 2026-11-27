@@ -706,7 +706,7 @@ private enum SessionPowerEnd: CaseIterable {
     #expect(configuredServers == servers)
     #expect(configuredCodec == .h264)
     try capture.expectFrameDelivered(to: peer.video)
-    #expect(peer.channelLabels.sorted() == ["input", "transfer"])
+    #expect(peer.channelLabels.sorted() == ["input", "pointer", "transfer"])
 }
 
 @Test(.timeLimit(.minutes(1))) @MainActor func hostSendsOnlyTheLatestSnapshotAfterQueuedInputResults() async throws {
@@ -1075,6 +1075,64 @@ private enum SessionPowerEnd: CaseIterable {
     await host.close()
 }
 
+@Test(.timeLimit(.minutes(1))) @MainActor func hostAppliesLatestPointerMoveWithoutDiscardingInterleavedInput() async throws {
+    let peer = OfferPeer()
+    var mouse: [PostedMouseEvent] = []
+    var keys: [PostedKeyEvent] = []
+    let host = HostSessionEngine(capture: Capture(), access: grantedHostPermissions(), inject: {
+        mouse.append($0)
+        return true
+    }, injectKey: {
+        keys.append($0)
+        return true
+    }, makePeer: { _, _ in peer }, send: { _ in })
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
+    let input = try #require(peer.onInput)
+    let pointer = try #require(peer.onPointer)
+    var echoes = peer.echoes.stream.makeAsyncIterator()
+    let center = CGPoint(x: 0.5, y: 0.5)
+    let end = CGPoint(x: 0.75, y: 0.25)
+
+    pointer(.message(InputMessage(3, .move(.zero))))
+    try await waitFor { mouse.count == 1 }
+    pointer(.message(InputMessage(2, .move(center))))
+    pointer(.message(InputMessage(3, .move(center))))
+    input(.message(InputMessage(1, .keyDown("ShiftLeft"))))
+    input(.message(InputMessage(4, .down(.left, 1, center))))
+    input(.message(InputMessage(9, .keyUp("ShiftLeft"))))
+    for eventID in [UInt64(1), 4, 9] {
+        #expect(await echoes.next() == InputMessage(eventID, .echo))
+    }
+    #expect(keys.map(\.isDown) == [true, false])
+    #expect(mouse.map(\.kind) == [.move, .down(.left)])
+
+    pointer(.message(InputMessage(7, .move(CGPoint(x: 1, y: 1)))))
+    try await waitFor { mouse.count == 3 }
+    input(.message(InputMessage(11, .up(.left, 1, end))))
+    #expect(await echoes.next() == InputMessage(11, .echo))
+    pointer(.message(InputMessage(10, .move(center))))
+    pointer(.message(InputMessage(14, .keyDown("KeyA"))))
+    input(.message(InputMessage(12, .releaseAll)))
+    #expect(await echoes.next() == InputMessage(12, .echo))
+
+    #expect(mouse.map(\.kind) == [.move, .down(.left), .drag(.left), .up(.left)])
+    #expect(mouse.map(\.point) == [
+        CGPoint(x: -400, y: 50), CGPoint(x: 0, y: 275), CGPoint(x: 399, y: 499), CGPoint(x: 200, y: 162.5),
+    ])
+    #expect(mouse.map(\.clickCount) == [0, 1, 1, 1])
+    #expect(mouse.map(\.finalDragClickCount) == [nil, nil, nil, 1])
+    #expect(mouse.map { $0.flags.contains(.maskShift) } == [false, true, false, false])
+    #expect(keys.map(\.isDown) == [true, false])
+
+    pointer(.message(InputMessage(15, .move(.zero))))
+    await host.close()
+    #expect(peer.closed)
+    #expect(peer.onInput == nil)
+    #expect(peer.onPointer == nil)
+    pointer(.message(InputMessage(16, .move(.zero))))
+    #expect(mouse.count == 4)
+}
+
 @Test(.timeLimit(.minutes(1))) @MainActor func hostPostsSharedDisplayMouseEventsAndEchoesTheirIDs() async throws {
     let peer = OfferPeer()
     var posted: [PostedMouseEvent] = []
@@ -1102,7 +1160,7 @@ private enum SessionPowerEnd: CaseIterable {
         PostedMouseEvent(kind: .move, point: CGPoint(x: -400, y: 50)),
         PostedMouseEvent(kind: .down(.left), point: centerOnDisplay, clickCount: 2),
         PostedMouseEvent(kind: .drag(.left), point: CGPoint(x: 399, y: 499), clickCount: 2),
-        PostedMouseEvent(kind: .up(.left), point: centerOnDisplay, clickCount: 2),
+        PostedMouseEvent(kind: .up(.left), point: centerOnDisplay, clickCount: 2, finalDragClickCount: 2),
         PostedMouseEvent(kind: .down(.right), point: centerOnDisplay, clickCount: 1),
         PostedMouseEvent(kind: .down(.left), point: centerOnDisplay, clickCount: 1),
         PostedMouseEvent(kind: .up(.left), point: centerOnDisplay, clickCount: 1),
@@ -1891,7 +1949,7 @@ private enum ReleaseTrigger: CaseIterable {
     try await waitFor { mouse.posted.count >= 4 }
     #expect(Array(mouse.posted.dropFirst(2)) == [
         PostedMouseEvent(kind: .up(.right), point: CGPoint(x: -400, y: 50), clickCount: 1),
-        PostedMouseEvent(kind: .up(.left), point: CGPoint(x: 399, y: 499), clickCount: 1),
+        PostedMouseEvent(kind: .up(.left), point: CGPoint(x: 399, y: 499), clickCount: 1, finalDragClickCount: 1),
     ])
     await host.close()
 }
@@ -2424,6 +2482,7 @@ private func echoIDs(through end: UInt64, from stream: AsyncStream<InputMessage>
     }
     let localCandidates: AsyncStream<ICECandidate>
     var onInput: ((InputChannelEvent) -> Void)?
+    var onPointer: ((InputChannelEvent) -> Void)?
     var hasInputBufferCapacity = true
     let echoes = AsyncStream.makeStream(of: InputMessage.self)
     var acceptsEcho: (InputMessage) -> Bool = { _ in true }
