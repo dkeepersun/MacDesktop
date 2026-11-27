@@ -9,6 +9,7 @@ struct ControllerApp: App {
     @State private var controller: ControllerSessionEngine
     @State private var accessKey = ControllerAccessKey.load()
     @State private var showsStatistics = false
+    private static let resumeHostArgument = "--resume-host"
     private let serverAddress = ServerAddress.resolve()
     private let video: WebRTCVideo
 
@@ -19,10 +20,15 @@ struct ControllerApp: App {
         let defaults = UserDefaults.standard
         let preferenceKey = "keyboardCapturePreferred"
         defaults.register(defaults: [preferenceKey: true])
+        let arguments = ProcessInfo.processInfo.arguments
+        let resumeHostID = arguments.firstIndex(of: Self.resumeHostArgument).flatMap {
+            arguments.dropFirst($0 + 1).first
+        }
         let controller = ControllerSessionEngine(
             name: identity.name, installationID: identity.id, makePeer: WebRTCSessionFactory(video: video).makePeer,
             keyboardCapturePreferred: defaults.bool(forKey: preferenceKey),
-            saveKeyboardCapturePreference: { defaults.set($0, forKey: preferenceKey) }
+            saveKeyboardCapturePreference: { defaults.set($0, forKey: preferenceKey) },
+            resumeHostID: resumeHostID
         )
         video.onPictureReadyChanged = { [weak controller] ready in controller?.setSessionPictureReady(ready) }
         _controller = State(initialValue: controller)
@@ -51,11 +57,8 @@ struct ControllerApp: App {
                 }
             }
             .safeAreaInset(edge: .top, alignment: .leading) {
-                HStack {
-                    accessibilityStatus
-                    if !controller.accessibilityGranted { accessibilityButton }
-                }
-                .padding()
+                permissionRows(inSessionToolbar: false)
+                    .padding()
             }
             .safeAreaInset(edge: .bottom) {
                 if let error = controller.accessKeyError {
@@ -67,6 +70,9 @@ struct ControllerApp: App {
             .frame(minWidth: 360, minHeight: 300)
             .onAppear {
                 controller.connect(to: serverAddress, accessKey: accessKey)
+            }
+            .onChange(of: controller.restoredSessionRequested) { _, requested in
+                if requested { openWindow(id: "session") }
             }
         }
 
@@ -122,51 +128,72 @@ struct ControllerApp: App {
         }
     }
 
-    private var accessibilityStatus: some View {
-        Text(controller.accessibilityGranted ? "辅助功能已授权" : "辅助功能未授权")
-            .foregroundStyle(.secondary)
-    }
-
-    private var accessibilityButton: some View {
-        Button {
-            controller.requestAccessibility()
-        } label: {
-            Label("授权辅助功能", systemImage: "accessibility")
-                .labelStyle(.titleAndIcon)
-        }
-        .buttonStyle(.borderedProminent)
-    }
-
-    private var sessionToolbar: some View {
-        VStack(spacing: 8) {
-            HStack {
-                Group {
-                    if controller.accessibilityGranted {
+    private func permissionRows(inSessionToolbar: Bool) -> some View {
+        let forwardingLabel = controller.keyboardCaptureActive ? "转发中" : "转发已关闭"
+        return VStack(alignment: .leading, spacing: 6) {
+            PermissionRow("辅助功能", status: controller.accessibilityStatus) {
+                HStack(spacing: 6) {
+                    ForEach(controller.accessibilityActions, id: \.self) { action in
+                        if action == .authorize {
+                            if !inSessionToolbar { authorizeAccessibility(action.label) }
+                        } else {
+                            Button(action.label) {
+                                Task { await controller.resetAccessibility() }
+                            }
+                            .accessibilityLabel("重置并重新授权辅助功能")
+                        }
+                    }
+                }
+                .disabled(controller.accessibilityResetInProgress)
+            }
+            PermissionRow("键盘截获", status: controller.keyboardCaptureStatus) {
+                if inSessionToolbar && !controller.accessibilityGranted {
+                    authorizeAccessibility("授权辅助功能")
+                } else if controller.keyboardCaptureNeedsRestart {
+                    Button(PermissionAction.restart.label + "控制端") {
+                        let arguments = controller.sessionHostID.map { [Self.resumeHostArgument, $0] } ?? []
+                        AppRelaunch.restart(arguments: arguments)
+                    }
+                    .disabled(controller.accessibilityResetInProgress)
+                } else if inSessionToolbar {
+                    HStack(spacing: 6) {
+                        Text("⌃⌥⌘⎋")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .accessibilityHidden(true)
                         Button {
                             controller.setKeyboardCapture(!controller.keyboardCaptureActive)
                         } label: {
-                            Label(controller.keyboardCaptureActive ? "键盘捕获已开启" : "键盘捕获已关闭",
-                                  systemImage: controller.keyboardCaptureActive ? "keyboard.fill" : "keyboard")
+                            Label(forwardingLabel, systemImage: controller.keyboardCaptureActive ? "keyboard.fill" : "keyboard")
                                 .labelStyle(.titleAndIcon)
                         }
                         .buttonStyle(.borderedProminent)
                         .disabled(!controller.keyboardCaptureAvailable)
-                    } else {
-                        accessibilityButton
+                        .help("切换键盘转发")
+                        .accessibilityHint("也可使用 Control + Option + Command + Esc 切换键盘转发")
                     }
+                } else if controller.keyboardCaptureAvailable {
+                    Text(forwardingLabel).foregroundStyle(.secondary)
                 }
-                .fixedSize(horizontal: true, vertical: false)
-                Spacer()
-                VStack(alignment: .trailing, spacing: 2) {
-                    accessibilityStatus
-                    if controller.keyboardCaptureAvailable {
-                        Text("⌃⌥⌘⎋ 切换")
-                            .foregroundStyle(.secondary)
-                            .accessibilityLabel("使用 Control + Option + Command + Esc 切换键盘捕获")
-                    }
-                }
-                .font(.caption)
             }
+            if let message = controller.accessibilityResetResult?.message {
+                Text(message)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func authorizeAccessibility(_ title: String) -> some View {
+        Button(title) { controller.requestAccessibility() }
+            .buttonStyle(.borderedProminent)
+            .accessibilityLabel("授权辅助功能")
+            .disabled(controller.accessibilityResetInProgress)
+    }
+
+    private var sessionToolbar: some View {
+        VStack(spacing: 8) {
+            permissionRows(inSessionToolbar: true)
             HStack {
                 Text(controller.accessKeyError ?? controller.state.label)
                 Spacer()

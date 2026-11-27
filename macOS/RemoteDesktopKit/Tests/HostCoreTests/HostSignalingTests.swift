@@ -1805,6 +1805,8 @@ private final class VideoSink: SharedDisplayVideoSink {
     var onRequest: (PrivacySettings) -> Void = { _ in }
     private(set) var requested: [PrivacySettings] = []
     private(set) var destinations: [String] = []
+    var resetResult = AccessibilityResetResult.reset
+    private(set) var resets = 0
 
     init(screenRecording: Bool, accessibility: Bool) {
         screenRecordingGranted = screenRecording
@@ -1819,6 +1821,11 @@ private final class VideoSink: SharedDisplayVideoSink {
     func openSettings(_ url: URL) {
         destinations.append(url.absoluteString)
     }
+
+    func resetAccessibility() async -> AccessibilityResetResult {
+        resets += 1
+        return resetResult
+    }
 }
 
 @Test @MainActor func hostChecksNewScreenGrantWithoutAnOpenView() async throws {
@@ -1827,10 +1834,42 @@ private final class VideoSink: SharedDisplayVideoSink {
     capture.check = { throw DisplayCaptureError.screenRecordingDenied }
     let host = HostSessionEngine(capture: capture, access: access, makePeer: { _, _ in OfferPeer() }, send: { _ in })
     #expect(host.permissions.screenRecording == .missing)
+    #expect(host.permissions.screenRecordingStatus == .disabled)
+    #expect(host.permissions.summaryStatus == .disabled)
 
     access.screenRecordingGranted = true
     try await waitForPermissions(HostPermissions(screenRecording: .needsRestart, accessibility: true), on: host)
+    #expect(host.permissions.screenRecordingStatus == .needsRestart)
+    #expect(host.screenRecordingActions == [.restart])
+    #expect(host.permissions.summaryStatus == .disabled)
     #expect(host.permissions.requiresGuidance)
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: [true, false])
+@MainActor func hostRecoversAccessibilityFromThePermissionRow(resetSucceeded: Bool) async throws {
+    let result: AccessibilityResetResult = resetSucceeded ? .reset : .commandCopied
+    let access = PermissionAccess(screenRecording: true, accessibility: false)
+    access.resetResult = result
+    let host = HostSessionEngine(capture: Capture(), access: access, makePeer: { _, _ in OfferPeer() }, send: { _ in })
+    #expect(host.permissions.accessibilityStatus == .disabled)
+    #expect(host.accessibilityActions == [.authorize, .resetAccessibility])
+    #expect(host.permissions.summaryStatus == .disabled)
+
+    host.requestPermission(.accessibility)
+    #expect(host.accessibilityActions == [.authorize, .resetAccessibility])
+    host.requestPermission(.accessibility)
+    #expect(access.requested == [.accessibility, .accessibility])
+    await host.resetAccessibility()
+    #expect(access.resets == 1)
+    #expect(host.accessibilityResetResult == result)
+    #expect(access.destinations == Array(repeating: PrivacySettings.accessibility.url.absoluteString, count: 3))
+    #expect(access.requested == Array(repeating: .accessibility, count: resetSucceeded ? 3 : 2))
+
+    access.accessibilityGranted = true
+    try await waitForPermissions(HostPermissions(screenRecording: .available, accessibility: true), on: host)
+    #expect(host.permissions.accessibilityStatus == .enabled)
+    #expect(host.permissions.summaryStatus == .enabled)
+    #expect(host.accessibilityActions.isEmpty)
 }
 
 @Test @MainActor func hostRequestsMissingPermissionsAndRefreshesAfterRequest() {
@@ -1846,7 +1885,7 @@ private final class VideoSink: SharedDisplayVideoSink {
 
     #expect(access.requested == [.screenRecording, .accessibility])
     #expect(host.permissions.accessibility)
-    #expect(host.requestedScreenRecording)
+    #expect(host.screenRecordingActions == [.authorize, .restart])
 }
 
 @Test @MainActor func hostOpensTheRequestedPrivacySettingsPage() {

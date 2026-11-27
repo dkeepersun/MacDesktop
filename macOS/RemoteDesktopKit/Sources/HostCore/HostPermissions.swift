@@ -14,6 +14,21 @@ public struct HostPermissions: Equatable {
         self.accessibility = accessibility
     }
 
+    public var screenRecordingStatus: PermissionStatus {
+        switch screenRecording {
+        case .missing: .disabled
+        case .checking: .checking
+        case .needsRestart: .needsRestart
+        case .available: .enabled
+        }
+    }
+
+    public var accessibilityStatus: PermissionStatus { accessibility ? .enabled : .disabled }
+
+    public var summaryStatus: PermissionStatus {
+        requiresGuidance ? .disabled : screenRecordingStatus
+    }
+
     public var requiresGuidance: Bool {
         unavailablePermissionReason() != nil
     }
@@ -33,6 +48,7 @@ public struct HostPermissions: Equatable {
     var screenRecordingGranted: Bool { get }
     var accessibilityGranted: Bool { get }
     func requestAuthorization(_ permission: PrivacySettings)
+    func resetAccessibility() async -> AccessibilityResetResult
     func openSettings(_ url: URL)
 }
 
@@ -55,4 +71,6 @@ public struct HostPermissions: Equatable {
     public func openSettings(_ url: URL) {
         NSWorkspace.shared.open(url)
     }
+
+    public func resetAccessibility() async -> AccessibilityResetResult { await AccessibilityReset.run() }
 }

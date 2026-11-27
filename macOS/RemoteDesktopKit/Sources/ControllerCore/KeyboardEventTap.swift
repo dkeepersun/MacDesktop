@@ -15,10 +15,14 @@ public struct ControllerKeyEvent: Sendable {
     }
 }
 
+public enum KeyboardEventTapInterruption: String, CaseIterable, Sendable {
+    case tapDisabledByTimeout, tapDisabledByUserInput
+}
+
 @MainActor public protocol KeyboardEventTap: AnyObject {
     func start(
         receiving: @escaping @MainActor (ControllerKeyEvent) -> Bool,
-        interrupted: @escaping @MainActor () -> Void
+        interrupted: @escaping @MainActor (KeyboardEventTapInterruption) -> Void
     ) -> Bool
     func stop()
 }
@@ -27,7 +31,7 @@ public struct ControllerKeyEvent: Sendable {
     private var port: CFMachPort?
     private var source: CFRunLoopSource?
     private var receive: (@MainActor (ControllerKeyEvent) -> Bool)?
-    private var interrupt: (@MainActor () -> Void)?
+    private var interrupt: (@MainActor (KeyboardEventTapInterruption) -> Void)?
 
     public init() {}
 
@@ -35,7 +39,7 @@ public struct ControllerKeyEvent: Sendable {
 
     public func start(
         receiving: @escaping @MainActor (ControllerKeyEvent) -> Bool,
-        interrupted: @escaping @MainActor () -> Void
+        interrupted: @escaping @MainActor (KeyboardEventTapInterruption) -> Void
     ) -> Bool {
         let mediaMask = CGEventMask(1) << KeyboardMediaEvent.eventType
         let mask = [CGEventType.keyDown, .keyUp, .flagsChanged].reduce(mediaMask) {
@@ -72,7 +76,9 @@ public struct ControllerKeyEvent: Sendable {
         let tap = Unmanaged<QuartzKeyboardEventTap>.fromOpaque(context).takeUnretainedValue()
         // The tap's source is installed on the main run loop.
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            MainActor.assumeIsolated { tap.interrupt?() }
+            let reason: KeyboardEventTapInterruption = type == .tapDisabledByTimeout
+                ? .tapDisabledByTimeout : .tapDisabledByUserInput
+            MainActor.assumeIsolated { tap.interrupt?(reason) }
             return Unmanaged.passUnretained(event)
         }
         guard let input = keyEvent(for: type, event) else { return Unmanaged.passUnretained(event) }
