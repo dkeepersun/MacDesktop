@@ -33,9 +33,10 @@ public extension KeyboardEventTap {
 @MainActor public final class QuartzKeyboardEventTap: KeyboardEventTap {
     // Quartz's undocumented HID sender field contains an IORegistry entry ID when available.
     nonisolated private static let hidSenderField = CGEventField(rawValue: 87)
-    nonisolated private static let virtualMediaCodes: Set<String> = [
-        "F7", "F8", "F9", "F10", "F11", "F12",
-        "AudioVolumeUp", "AudioVolumeDown", "AudioVolumeMute",
+    // The Apple top-row position identifies the action across auxiliary and virtual formats.
+    nonisolated private static let virtualMediaActions: [PhysicalKey: PhysicalKey] = [
+        "F7": "F7", "F8": "F8", "F9": "F9", "F10": "F10", "F11": "F11", "F12": "F12",
+        "AudioVolumeMute": "F10", "AudioVolumeDown": "F11", "AudioVolumeUp": "F12",
     ]
 
     private enum NativeKeyEvent: Sendable {
@@ -43,67 +44,23 @@ public extension KeyboardEventTap {
         case media(MediaTransition)
     }
 
-    private enum MediaSender { case appleOrBuiltIn, nonAppleExternal, unknown }
-
     private struct MediaTransition: Sendable {
-        enum Action: Equatable, Sendable {
-            case auxiliary(type: UInt16, alias: UInt16?, fallback: PhysicalKey, dedicated: PhysicalKey)
-            case virtual(PhysicalKey)
-
-            func key(for source: MediaSender) -> PhysicalKey {
-                switch self {
-                case let .auxiliary(_, _, fallback, dedicated): source == .nonAppleExternal ? dedicated : fallback
-                case let .virtual(key): key
-                }
-            }
-
-            func isTrackAlias(of other: Self) -> Bool {
-                guard case let .auxiliary(_, alias, _, _) = self,
-                      case let .auxiliary(type, _, _, _) = other else { return false }
-                return alias == type
-            }
-
-            func matches(_ other: Self, source: MediaSender) -> Bool {
-                if self == other || isTrackAlias(of: other) || key(for: source) == other.key(for: source) {
-                    return true
-                }
-                // A known layout can have separate function and volume keys on the same sender.
-                guard source == .unknown else { return false }
-                switch (self, other) {
-                case let (.auxiliary(_, _, _, dedicated), .virtual(key)),
-                     let (.virtual(key), .auxiliary(_, _, _, dedicated)):
-                    return key == dedicated
-                default:
-                    return false
-                }
-            }
-        }
-
-        let action: Action
+        let action: PhysicalKey
+        let dedicatedKey: PhysicalKey?
         let sender: UInt64
         let isDown: Bool
         let isRepeat: Bool
     }
 
-    private final class HeldMediaPress {
-        enum State { case pending, local, captured, cancelled }
-
-        let action: MediaTransition.Action
-        let sender: UInt64
-        let source: MediaSender
-        let key: PhysicalKey
-        var state = State.pending
-
-        init(action: MediaTransition.Action, sender: UInt64, source: MediaSender, key: PhysicalKey) {
-            self.action = action
-            self.sender = sender
-            self.source = source
-            self.key = key
-        }
+    private enum MediaPress {
+        case pending(PhysicalKey)
+        case captured(PhysicalKey)
+        case local
+        case cancelled
     }
 
     private let lookupSender: (UInt64) -> (vendorID: Int?, builtIn: Bool)
-    private var heldMediaKeys: [HeldMediaPress] = []
+    private var heldMediaKeys: [PhysicalKey: MediaPress] = [:]
     private var port: CFMachPort?
     private var source: CFRunLoopSource?
     private var receive: (@MainActor (ControllerKeyEvent) -> Bool)?
@@ -155,9 +112,14 @@ public extension KeyboardEventTap {
 
     public func cancelCapturedMediaKeys() -> Set<PhysicalKey> {
         var keys: Set<PhysicalKey> = []
-        for press in heldMediaKeys where press.state == .captured || press.state == .pending {
-            press.state = .cancelled
-            keys.insert(press.key)
+        for (action, press) in heldMediaKeys {
+            switch press {
+            case .pending(let key), .captured(let key):
+                heldMediaKeys[action] = .cancelled
+                keys.insert(key)
+            case .local, .cancelled:
+                break
+            }
         }
         return keys
     }
@@ -203,61 +165,40 @@ public extension KeyboardEventTap {
     private func handleMediaKey(
         _ media: MediaTransition, receiving: @MainActor (ControllerKeyEvent) -> Bool
     ) -> Bool {
-        func receive(_ key: PhysicalKey?) -> Bool {
-            receiving(ControllerKeyEvent(key: key, isDown: media.isDown, isRepeat: media.isRepeat))
-        }
-
         let action = media.action
-        let sender = media.sender
-        let exact = heldMediaKeys.first { $0.action == action && $0.sender == sender }
+        let press = heldMediaKeys[action]
         if media.isDown, !media.isRepeat {
-            if let exact { return exact.state != .local }
-            let source = mediaSender(sender)
-            let key = action.key(for: source)
-            let press = HeldMediaPress(action: action, sender: sender, source: source, key: key)
-            heldMediaKeys.append(press)
-            let captured = receive(key)
-            if press.state == .pending { press.state = captured ? .captured : .local }
+            switch press {
+            case .pending?, .captured?: return true
+            case .local?: return false
+            case .cancelled?, nil: break
+            }
+
+            let key: PhysicalKey
+            if let dedicated = media.dedicatedKey, usesDedicatedMediaKeys(media.sender) {
+                key = dedicated
+            } else {
+                key = action
+            }
+            heldMediaKeys[action] = .pending(key)
+            let captured = receiving(ControllerKeyEvent(key: key, isDown: true, isRepeat: false))
+            // A cancellation during the callback can already have ended capture of this press.
+            if case .pending? = heldMediaKeys[action] {
+                heldMediaKeys[action] = captured ? .captured(key) : .local
+            }
             return captured
         }
 
-        func pressFromSender() -> HeldMediaPress? {
-            let sameSender = heldMediaKeys.lazy.filter { $0.sender == sender }
-            return exact ?? sameSender.first { $0.action.isTrackAlias(of: action) }
-                ?? sameSender.first { $0.key == action.key(for: $0.source) }
-                ?? sameSender.first { $0.action.matches(action, source: $0.source) }
+        if !media.isDown { heldMediaKeys.removeValue(forKey: action) }
+        switch press {
+        case .captured(let key):
+            _ = receiving(ControllerKeyEvent(key: key, isDown: media.isDown, isRepeat: media.isRepeat))
+            return true
+        case .cancelled:
+            return true
+        case .pending, .local, nil:
+            return false
         }
-
-        let matching: [HeldMediaPress]
-        if sender != 0, let press = pressFromSender() {
-            matching = [press]
-        } else {
-            // A missing sender ID allows fallback. An unreadable vendor leaves the ID intact.
-            matching = heldMediaKeys.filter {
-                (sender == 0 || $0.sender == 0) && $0.action.matches(action, source: $0.source)
-            }
-        }
-
-        // Match a local down with local repeats and an up when the sender is ambiguous.
-        let hasLocalPress = matching.contains { $0.state == .local }
-        if media.isDown {
-            if hasLocalPress { return false }
-            if matching.contains(where: { $0.state == .cancelled }) { return true }
-            guard matching.isEmpty || matching.contains(where: { $0.state == .captured }) else { return false }
-            let keys = Set(matching.map(\.key))
-            return receive(keys.count == 1 ? keys.first : nil)
-        }
-
-        let released = Set(matching.map(ObjectIdentifier.init))
-        heldMediaKeys.removeAll { released.contains(ObjectIdentifier($0)) }
-        let captured = matching.filter { $0.state == .captured }
-        var keys = Set(captured.map(\.key))
-        // The session holds one entry per code even if several native presses share it.
-        keys.subtract(heldMediaKeys.lazy.filter { $0.state == .captured }.map(\.key))
-        for press in captured where keys.remove(press.key) != nil {
-            _ = receive(press.key)
-        }
-        return !hasLocalPress && (!captured.isEmpty || matching.contains { $0.state == .cancelled })
     }
 
     nonisolated private static func decodeKeyEvent(for type: CGEventType, _ event: CGEvent) -> NativeKeyEvent? {
@@ -267,16 +208,15 @@ public extension KeyboardEventTap {
             guard let dedicated = media.dedicatedKey, dedicated != fallback else {
                 return .key(ControllerKeyEvent(key: fallback, isDown: media.isDown, isRepeat: media.isRepeat))
             }
-            let action = MediaTransition.Action.auxiliary(type: media.keyType, alias: media.trackAlias,
-                                                          fallback: fallback, dedicated: dedicated)
-            return .media(MediaTransition(action: action, sender: hidSender(of: event),
+            return .media(MediaTransition(action: fallback, dedicatedKey: dedicated, sender: hidSender(of: event),
                                           isDown: media.isDown, isRepeat: media.isRepeat))
         }
 
         guard let input = virtualKeyEvent(for: type, event) else { return nil }
-        if let key = input.key, virtualMediaCodes.contains(key.code) {
-            return .media(MediaTransition(action: .virtual(key), sender: hidSender(of: event),
-                                          isDown: input.isDown, isRepeat: input.isRepeat))
+        if let key = input.key, let action = virtualMediaActions[key] {
+            return .media(MediaTransition(action: action, dedicatedKey: action == key ? nil : key,
+                                          sender: hidSender(of: event), isDown: input.isDown,
+                                          isRepeat: input.isRepeat))
         }
         return .key(input)
     }
@@ -311,13 +251,14 @@ public extension KeyboardEventTap {
         }
     }
 
-    private func mediaSender(_ sender: UInt64) -> MediaSender {
-        guard sender != 0 else { return .unknown }
+    private func usesDedicatedMediaKeys(_ sender: UInt64) -> Bool {
+        guard sender != 0 else { return false }
         let properties = lookupSender(sender)
-        if properties.builtIn { return .appleOrBuiltIn }
-        guard let vendorID = properties.vendorID, (1...0xFFFF).contains(vendorID) else { return .unknown }
+        guard !properties.builtIn, let vendorID = properties.vendorID, (1...0xFFFF).contains(vendorID) else {
+            return false
+        }
         // Apple USB and Bluetooth vendor IDs identify the vendor. Layouts can vary by model.
-        return vendorID == 0x05AC || vendorID == 0x004C ? .appleOrBuiltIn : .nonAppleExternal
+        return vendorID != 0x05AC && vendorID != 0x004C
     }
 
     private static func hidSenderProperties(_ sender: UInt64) -> (vendorID: Int?, builtIn: Bool) {

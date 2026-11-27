@@ -52,7 +52,7 @@ package struct KeyboardMediaEvent: Sendable {
             ?? PhysicalKey(macOSKey: .init(.auxiliary, keyType))
     }
 
-    package var trackAlias: UInt16? {
+    private var trackAlias: UInt16? {
         switch Int32(keyType) {
         case NX_KEYTYPE_NEXT: UInt16(NX_KEYTYPE_FAST)
         case NX_KEYTYPE_FAST: UInt16(NX_KEYTYPE_NEXT)
