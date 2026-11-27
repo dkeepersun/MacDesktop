@@ -33,6 +33,12 @@ enum HostLoginItemStatus {
 }
 
 @MainActor @Observable public final class HostLoginItemSettings {
+    public struct ApprovalPrompt {
+        public let message = "需要在系统设置中允许"
+        public let buttonTitle = "打开登录项设置…"
+        public let openSettings: @MainActor () -> Void
+    }
+
     private static let initializedKey = "hostLoginItemInitialized"
     private let logger = Logger(subsystem: "com.dkeepersun.macdesktop.host", category: "login-item")
     private let access: any HostLoginItemAccess
@@ -40,7 +46,10 @@ enum HostLoginItemStatus {
     private var status: HostLoginItemStatus
 
     public var isEnabled: Bool { status == .enabled }
-    public var approvalMessage: String? { status == .requiresApproval ? "需要在系统设置中允许" : nil }
+    public var approvalPrompt: ApprovalPrompt? {
+        guard status == .requiresApproval else { return nil }
+        return ApprovalPrompt(openSettings: access.openSettings)
+    }
     public private(set) var updateFailed = false
 
     public convenience init() {
@@ -58,7 +67,6 @@ enum HostLoginItemStatus {
             refresh()
             return
         }
-        defaults.set(true, forKey: Self.initializedKey)
         setEnabled(true)
     }
 
@@ -82,10 +90,12 @@ enum HostLoginItemStatus {
 
     public func refresh() {
         let current = access.status
+        if current == .enabled || current == .requiresApproval,
+           !defaults.bool(forKey: Self.initializedKey) {
+            defaults.set(true, forKey: Self.initializedKey)
+        }
         guard status != current else { return }
         status = current
         updateFailed = false
     }
-
-    public func openSystemSettings() { access.openSettings() }
 }

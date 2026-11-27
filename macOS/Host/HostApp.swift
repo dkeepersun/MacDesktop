@@ -41,6 +41,7 @@ private struct HostSettings: View {
     let reconnect: () -> Void
 
     var body: some View {
+        let approval = loginItem.approvalPrompt
         Form {
             SecureField("访问密钥", text: $accessKey)
             if let error = signaling.accessKeyError {
@@ -53,11 +54,11 @@ private struct HostSettings: View {
                 saveFailed = !signaling.saveAccessKey(accessKey, reconnect: reconnect)
             }
             Toggle("开机自动启动", isOn: Binding(get: { loginItem.isEnabled }, set: loginItem.setEnabled))
-                .disabled(loginItem.approvalMessage != nil)
-            if let message = loginItem.approvalMessage {
+                .disabled(approval != nil)
+            if let approval {
                 HStack {
-                    Text(message).foregroundStyle(.secondary)
-                    Button("打开登录项设置…", action: loginItem.openSystemSettings)
+                    Text(approval.message).foregroundStyle(.secondary)
+                    Button(approval.buttonTitle, action: approval.openSettings)
                 }
             }
             if loginItem.updateFailed {
