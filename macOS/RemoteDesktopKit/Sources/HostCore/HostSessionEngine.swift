@@ -323,7 +323,9 @@ public enum DisplayCaptureError: Error {
                 guard !Task.isCancelled, let current, self?.session === current else { return }
                 let report = await peer.readStatistics()
                 guard !Task.isCancelled, let self, self.session === current,
-                      let sample = videoSampling?.sample(report, counts: capture.frameCounts, at: clock.now)
+                      let sample = videoSampling?.sample(
+                        report, encoderAcceleration: peer.encoderAcceleration, counts: capture.frameCounts, at: clock.now
+                      )
                 else { return }
                 logVideoDiagnostics((["主机画面采样"] + sample.diagnosticLines).joined(separator: " | "))
                 if inputOpen, pendingInputResults.isEmpty, peer.hasInputBufferCapacity {
@@ -526,13 +528,15 @@ public enum DisplayCaptureError: Error {
         session = nil
         self.capture = nil
         let finalStatistics: Task<Void, Never>?
-        if let capture, let sampling {
+        if let capture, let sampling, let peer = current.peer as? any HostSessionPeer {
             let counts = capture.frameCounts
             let endedAt = ContinuousClock.now
             let finalReport = current.close(readFinalHostStatistics: true)
             finalStatistics = Task { [logVideoDiagnostics] in
                 let report = await finalReport?.value
-                let summary = sampling.summary(finalReport: report, counts: counts, at: endedAt)
+                let summary = sampling.summary(
+                    finalReport: report, encoderAcceleration: peer.encoderAcceleration, counts: counts, at: endedAt
+                )
                 let title = report?.outboundVideo == nil ? "主机画面会话汇总（RTP 为最近可用采样）" : "主机画面会话汇总"
                 logVideoDiagnostics(([title] + summary.diagnosticLines).joined(separator: " | "))
             }

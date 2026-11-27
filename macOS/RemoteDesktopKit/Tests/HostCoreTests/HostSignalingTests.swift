@@ -13,6 +13,35 @@ import Testing
     #expect(message.payload == .registerHost(name: "Mac mini", installationID: "host-1"))
 }
 
+@Test(arguments: [
+    ("(RTCVideoEncoderH264.mm:736): Compression session created with hw accl enabled\n" as String?,
+     VideoEncoderAcceleration.hardware, "硬件"),
+    ("(RTCVideoEncoderH264.mm:738): Compression session created with hw accl disabled\n", .software, "软件"),
+    (nil, .unknown, "未知"),
+])
+@MainActor func hostReportsVideoToolboxAccelerationFromTheEncoderLog(
+    encoderLine: String?, acceleration: VideoEncoderAcceleration, label: String
+) async throws {
+    let notices = Mutex<[String]>([])
+    let encoderLog = VideoEncoderLog { line in notices.withLock { $0.append(line) } }
+    let peer = OfferPeer()
+    peer.encoderLog = encoderLog
+    var logs: [String] = []
+    let host = HostSessionEngine(
+        capture: Capture(), access: grantedHostPermissions(), logVideoDiagnostics: { logs.append($0) },
+        makePeer: { _, _ in peer }, send: { _ in }
+    )
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "encoder-status", iceServers: [])))
+
+    encoderLog.receive("(ice.cc:10): Unrelated WebRTC Info log")
+    if let encoderLine { encoderLog.receive(encoderLine) }
+    await host.close()
+
+    #expect(peer.encoderAcceleration == acceleration)
+    #expect(try #require(logs.last).contains("编码器：\(label)"))
+    #expect(notices.withLock { $0.count } == (encoderLine == nil ? 0 : 1))
+}
+
 @Test(.timeLimit(.minutes(1))) @MainActor func hostSummarizesFinalRTPBeforeTheFirstPeriodicSample() async throws {
     let peer = OfferPeer()
     let capture = Capture()
@@ -44,7 +73,7 @@ import Testing
     #expect(summary.contains("会话汇总"))
     #expect(summary.contains("静止跳过帧：5"))
     #expect(summary.contains("平均编码耗时：4 ms"))
-    #expect(summary.contains("编码器：VideoToolbox"))
+    #expect(summary.contains("编码器实现：VideoToolbox"))
 }
 
 @Test(.timeLimit(.minutes(1))) @MainActor func hostClosesWhileAnAdmittedFrameIsStillInTheCaptureAdapter() async throws {
@@ -77,6 +106,7 @@ import Testing
 
 @Test(.timeLimit(.minutes(1))) @MainActor func hostLogsAndSendsVideoDiagnosticsWhenTheSessionIsActive() async throws {
     let peer = OfferPeer()
+    peer.encoderLog = VideoEncoderLog { _ in }
     let capture = Capture()
     let log = AsyncStream.makeStream(of: String.self)
     defer { log.continuation.finish() }
@@ -98,6 +128,7 @@ import Testing
     #expect(peer.videoDiagnostics.isEmpty)
 
     peer.hasInputBufferCapacity = true
+    peer.encoderLog?.receive("Compression session created with hw accl enabled")
     peer.report = PeerStatistics(
         outboundVideo: .init(
             id: "video", timestampSeconds: 10, framesSent: 250,
@@ -123,6 +154,7 @@ import Testing
     #expect(sent.qualityLimitationReason == "cpu")
     #expect(sent.qualityLimitationDurationsSeconds == ["cpu": 1.25, "none": 3.75])
     #expect(sent.powerEfficientEncoder == true)
+    #expect(sent.encoderAcceleration == .hardware)
     #expect(sent.networkInterface == .wifi)
 
     peer.report = PeerStatistics()
@@ -1740,6 +1772,8 @@ private func echoIDs(through end: UInt64, from stream: AsyncStream<InputMessage>
 
 @MainActor private final class OfferPeer: HostSessionPeer {
     var report = PeerStatistics()
+    var encoderLog: VideoEncoderLog?
+    var encoderAcceleration: VideoEncoderAcceleration { encoderLog?.acceleration ?? .unknown }
     var videoDiagnostics: [HostVideoDiagnostics] = []
     func readStatistics() async -> PeerStatistics { report }
     func sendVideoDiagnostics(_ sample: HostVideoDiagnostics) {

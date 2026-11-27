@@ -178,6 +178,7 @@ func TestRejectsMalformedHostVideoDiagnostics(t *testing.T) {
 		"format character in duration key":            `{"type":"hostVideoDiagnostics","idleFrames":0,"qualityLimitationDurationsSeconds":{"cp\u202eu":1}}`,
 		"control character in encoder implementation": `{"type":"hostVideoDiagnostics","idleFrames":0,"encoderImplementation":"unsafe\nline"}`,
 		"unknown network interface":                   `{"type":"hostVideoDiagnostics","idleFrames":0,"networkInterface":"cellular"}`,
+		"invalid encoder acceleration":                `{"type":"hostVideoDiagnostics","idleFrames":0,"encoderAcceleration":"unsupported"}`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			if _, err := decodeHostVideoDiagnostics([]byte(input)); err == nil {
@@ -198,6 +199,7 @@ type hostVideoDiagnostics struct {
 	QualityLimitationReason           *string              `json:"qualityLimitationReason,omitempty"`
 	QualityLimitationDurationsSeconds *map[string]*float64 `json:"qualityLimitationDurationsSeconds,omitempty"`
 	EncoderImplementation             *string              `json:"encoderImplementation,omitempty"`
+	EncoderAcceleration               *string              `json:"encoderAcceleration,omitempty"`
 	PowerEfficientEncoder             *bool                `json:"powerEfficientEncoder,omitempty"`
 	NetworkInterface                  *string              `json:"networkInterface,omitempty"`
 }
@@ -236,6 +238,13 @@ func decodeHostVideoDiagnostics(input []byte) (hostVideoDiagnostics, error) {
 	}
 	if iface := message.NetworkInterface; iface != nil && *iface != "wifi" && *iface != "ethernet" {
 		return message, errors.New("unknown video network interface")
+	}
+	if acceleration := message.EncoderAcceleration; acceleration != nil {
+		switch *acceleration {
+		case "hardware", "software", "unknown":
+		default:
+			return message, errors.New("invalid encoder acceleration")
+		}
 	}
 	return message, nil
 }

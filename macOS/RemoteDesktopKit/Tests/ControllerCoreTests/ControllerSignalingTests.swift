@@ -567,7 +567,7 @@ private func echo(for input: InputMessage) -> InputMessage {
     fixture.peer.onInput?(.hostVideoDiagnostics(.init(
         captureFramesPerSecond: 57.5, idleFrames: 20,
         outbound: .init(id: "send", timestampSeconds: 5, framesEncoded: 50, totalEncodeTime: 0.3),
-        networkInterface: .wifi
+        networkInterface: .wifi, encoderAcceleration: .hardware
     )))
     let pair = PeerStatistics.CandidatePair(
         localType: .host, remoteType: .host, roundTripTimeSeconds: 0.024, localNetworkInterface: .ethernet
@@ -599,6 +599,7 @@ private func echo(for input: InputMessage) -> InputMessage {
     #expect(statistics.jitterBufferMilliseconds == 8)
     #expect(statistics.decodeMilliseconds == 4)
     #expect(statistics.processingMilliseconds == 20)
+    #expect(statistics.videoLatencyFields.contains { $0.label == "编码器" && $0.value == "硬件" })
     #expect(abs((statistics.estimatedLatencyMilliseconds ?? 0) - 63.333333) < 0.000001)
     let estimate = "估算单程延迟：\(63.33.formatted()) ms"
     #expect(message.contains(estimate))
@@ -607,7 +608,7 @@ private func echo(for input: InputMessage) -> InputMessage {
         estimate, "渲染一帧估算：\(33.33.formatted()) ms",
         "主机网络接口：Wi-Fi", "控制端网络接口：有线", "连接路径：直连",
         "采集帧率：\(57.5.formatted()) fps", "静止跳过帧：20", "平均编码耗时：6 ms",
-        "累计丢帧：7", "卡顿次数：2", "卡顿总时长：\(0.75.formatted()) s", "解码器：VideoToolbox",
+        "累计丢帧：7", "卡顿次数：2", "卡顿总时长：\(0.75.formatted()) s", "解码器：VideoToolbox", "编码器：硬件",
     ] {
         #expect(text.contains(line))
     }

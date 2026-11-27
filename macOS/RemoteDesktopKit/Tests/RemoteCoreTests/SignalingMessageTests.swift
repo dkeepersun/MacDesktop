@@ -94,11 +94,13 @@ func rejectsMalformedInput(json: String) {
 }
 
 @Test(arguments: [
-    ("hostVideoDiagnostics", 6.0 as Double?, VideoNetworkInterface.wifi),
-    ("hostVideoDiagnostics-no-encoded-frames", nil, .ethernet),
+    ("hostVideoDiagnostics", 6.0 as Double?, VideoNetworkInterface.wifi,
+     VideoEncoderAcceleration.hardware as VideoEncoderAcceleration?),
+    ("hostVideoDiagnostics-no-encoded-frames", nil, .ethernet, nil),
 ])
 func hostVideoDiagnosticsFixtureRoundTripsThroughTheInputChannel(
-    name: String, encodeMilliseconds: Double?, networkInterface: VideoNetworkInterface
+    name: String, encodeMilliseconds: Double?, networkInterface: VideoNetworkInterface,
+    encoderAcceleration: VideoEncoderAcceleration?
 ) throws {
     let data = try Data(contentsOf: protocolFixtureRoot.appending(path: "input/\(name).json"))
     var receiver = InputChannelReceiver()
@@ -108,6 +110,7 @@ func hostVideoDiagnosticsFixtureRoundTripsThroughTheInputChannel(
     }
     #expect(sample.encodeMilliseconds == encodeMilliseconds)
     #expect(sample.networkInterface == networkInterface)
+    #expect(sample.encoderAcceleration == encoderAcceleration)
     #expect(try canonicalJSON(JSONEncoder().encode(sample)) == canonicalJSON(data))
 }
 
@@ -120,6 +123,7 @@ func hostVideoDiagnosticsFixtureRoundTripsThroughTheInputChannel(
     #"{"type":"hostVideoDiagnostics","idleFrames":0,"qualityLimitationDurationsSeconds":{"cp\u202eu":1}}"#,
     #"{"type":"hostVideoDiagnostics","idleFrames":0,"encoderImplementation":"unsafe\nline"}"#,
     #"{"type":"hostVideoDiagnostics","idleFrames":0,"networkInterface":"cellular"}"#,
+    #"{"type":"hostVideoDiagnostics","idleFrames":0,"encoderAcceleration":"unsupported"}"#,
 ])
 func inputChannelRejectsMalformedHostVideoDiagnostics(_ json: String) {
     var receiver = InputChannelReceiver()

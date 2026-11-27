@@ -33,7 +33,8 @@ struct HostVideoSampling {
     }
 
     mutating func sample(
-        _ report: PeerStatistics, counts: CaptureFrameCounts, at time: ContinuousClock.Instant
+        _ report: PeerStatistics, encoderAcceleration: VideoEncoderAcceleration,
+        counts: CaptureFrameCounts, at time: ContinuousClock.Instant
     ) -> HostVideoDiagnostics {
         let reading = CaptureReading(time: time, counts: counts)
         let outbound = report.outboundVideo
@@ -52,7 +53,7 @@ struct HostVideoSampling {
             reading, since: previous, video: outbound,
             sendFramesPerSecond: outbound?.framesPerSecond ?? rate(\.framesSent),
             bitrate: rate(\.bytesSent).map { $0 * 8 },
-            network: network
+            network: network, encoderAcceleration: encoderAcceleration
         )
         previous = reading
         if let outbound { lastVideo = (outbound, time) }
@@ -61,7 +62,8 @@ struct HostVideoSampling {
     }
 
     func summary(
-        finalReport: PeerStatistics?, counts: CaptureFrameCounts, at time: ContinuousClock.Instant
+        finalReport: PeerStatistics?, encoderAcceleration: VideoEncoderAcceleration,
+        counts: CaptureFrameCounts, at time: ContinuousClock.Instant
     ) -> HostVideoDiagnostics {
         let reading = CaptureReading(time: time, counts: counts)
         let video = finalReport?.outboundVideo ?? lastVideo?.report
@@ -71,13 +73,15 @@ struct HostVideoSampling {
             reading, since: start, video: video,
             sendFramesPerSecond: Self.perSecond(video?.framesSent, over: seconds),
             bitrate: Self.perSecond(video?.bytesSent, over: seconds).map { $0 * 8 },
-            network: finalReport?.selectedCandidatePair?.localNetworkInterface ?? lastNetworkInterface
+            network: finalReport?.selectedCandidatePair?.localNetworkInterface ?? lastNetworkInterface,
+            encoderAcceleration: encoderAcceleration
         )
     }
 
     private static func snapshot(
         _ reading: CaptureReading, since baseline: CaptureReading, video: PeerStatistics.OutboundVideo?,
-        sendFramesPerSecond: Double?, bitrate: Double?, network: VideoNetworkInterface?
+        sendFramesPerSecond: Double?, bitrate: Double?, network: VideoNetworkInterface?,
+        encoderAcceleration: VideoEncoderAcceleration
     ) -> HostVideoDiagnostics {
         let counts = reading.counts
         let delivered = counts.delivered - min(counts.delivered, baseline.counts.delivered)
@@ -85,7 +89,7 @@ struct HostVideoSampling {
             captureFramesPerSecond: perSecond(Double(delivered), over: baseline.seconds(until: reading.time)),
             idleFrames: counts.idle - min(counts.idle, baseline.counts.idle),
             outbound: video, sendFramesPerSecond: sendFramesPerSecond, bitrateBitsPerSecond: bitrate,
-            networkInterface: network
+            networkInterface: network, encoderAcceleration: encoderAcceleration
         )
     }
 

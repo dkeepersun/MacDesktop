@@ -108,7 +108,7 @@ private final class HostStartup: NSObject, NSApplicationDelegate {
     lazy var engine = HostSessionEngine(
         makeCapture: { ScreenCaptureKitDisplay() }, permissionProbe: ScreenCaptureKitDisplay(),
         access: SystemHostPermissionAccess(), cursorSource: SystemCursorSource(),
-        makePeer: WebRTCSessionFactory().makePeer, send: signaling.send
+        makePeer: WebRTCSessionFactory.monitoringHostEncoder().makePeer, send: signaling.send
     )
     private var guide: NSWindow?
     private var settings: NSWindow?

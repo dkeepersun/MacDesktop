@@ -61,12 +61,17 @@ public protocol SharedDisplayVideoSink: AnyObject, Sendable {
 }
 
 @MainActor public protocol HostSessionPeer: SessionPeer {
+    var encoderAcceleration: VideoEncoderAcceleration { get }
     func addSharedDisplayTrack(configuration: SharedDisplayVideoConfiguration) throws -> any SharedDisplayVideoSink
     func createDataChannel(label: String) throws
     func makeOffer() async throws -> String
     func sendCursor(_ shape: CursorShape) async -> Bool
     func sendVideoDiagnostics(_ sample: HostVideoDiagnostics)
     func closeWithFinalStatistics() -> Task<PeerStatistics?, Never>
+}
+
+public extension HostSessionPeer {
+    var encoderAcceleration: VideoEncoderAcceleration { .unknown }
 }
 
 @MainActor public protocol ControllerSessionPeer: SessionPeer {

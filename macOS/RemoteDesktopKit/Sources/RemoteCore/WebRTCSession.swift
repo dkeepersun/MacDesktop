@@ -3,7 +3,7 @@ import Foundation
 @preconcurrency import WebRTC
 
 @MainActor public final class WebRTCSessionFactory {
-    private let factory: RTCPeerConnectionFactory
+    private let factory: RTCPeerConnectionFactory?
     private let video: WebRTCVideo?
 
     public convenience init(video: WebRTCVideo? = nil) {
@@ -13,15 +13,25 @@ import Foundation
         ), video: video)
     }
 
-    package init(factory: RTCPeerConnectionFactory, video: WebRTCVideo? = nil) {
+    package init(factory: RTCPeerConnectionFactory?, video: WebRTCVideo? = nil) {
         self.factory = factory
         self.video = video
     }
 
+    public static func monitoringHostEncoder() -> WebRTCSessionFactory {
+        _ = VideoEncoderLog.callbackLogger
+        return WebRTCSessionFactory(factory: nil)
+    }
+
     public func makePeer(iceServers: [ICEServer], codec: VideoCodec) throws -> any HostSessionPeer & ControllerSessionPeer {
+        let encoderLog = factory == nil ? VideoEncoderLog() : nil
+        let factory = self.factory ?? RTCPeerConnectionFactory(
+            encoderFactory: SharedDisplayEncoderFactory(encoderLog: encoderLog),
+            decoderFactory: SharedDisplayDecoderFactory()
+        )
         switch codec {
         case .h264:
-            try WebRTCPeer(factory: factory, iceServers: iceServers, video: video)
+            return try WebRTCPeer(factory: factory, iceServers: iceServers, video: video, encoderLog: encoderLog)
         }
     }
 }
@@ -38,6 +48,18 @@ private func sharedDisplayCodecs() -> [RTCVideoCodecInfo] {
 }
 
 private final class SharedDisplayEncoderFactory: RTCVideoEncoderFactoryH264 {
+    private let encoderLog: VideoEncoderLog?
+
+    init(encoderLog: VideoEncoderLog? = nil) {
+        self.encoderLog = encoderLog
+        super.init()
+    }
+
+    override func createEncoder(_ info: RTCVideoCodecInfo) -> (any RTCVideoEncoder)? {
+        guard let encoderLog else { return super.createEncoder(info) }
+        return ObservedH264Encoder(codecInfo: info, log: encoderLog)
+    }
+
     override func supportedCodecs() -> [RTCVideoCodecInfo] { sharedDisplayCodecs() }
 }
 
@@ -111,13 +133,16 @@ private enum WebRTCError: Error {
     private let factory: RTCPeerConnectionFactory
     private let connection: RTCPeerConnection
     private let video: WebRTCVideo?
+    private let encoderLog: VideoEncoderLog?
+    var encoderAcceleration: VideoEncoderAcceleration { encoderLog?.acceleration ?? .unknown }
     private var inputChannel: RTCDataChannel?
     private var receiver = InputChannelReceiver()
     var onCursor: ((CursorShape) -> Void)?
     var onInput: ((InputChannelEvent) -> Void)?
     private var closed = false
 
-    init(factory: RTCPeerConnectionFactory, iceServers: [ICEServer], video: WebRTCVideo?) throws {
+    init(factory: RTCPeerConnectionFactory, iceServers: [ICEServer], video: WebRTCVideo?,
+         encoderLog: VideoEncoderLog?) throws {
         let configuration = RTCConfiguration()
         configuration.sdpSemantics = .unifiedPlan
         configuration.iceServers = iceServers.map {
@@ -131,6 +156,7 @@ private enum WebRTCError: Error {
         self.connection = connection
         self.factory = factory
         self.video = video
+        self.encoderLog = encoderLog
         (localCandidates, candidateOutput) = AsyncStream.makeStream()
         super.init()
         connection.delegate = self

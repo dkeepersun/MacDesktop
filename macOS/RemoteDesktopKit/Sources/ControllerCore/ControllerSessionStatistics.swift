@@ -95,6 +95,10 @@ public struct ControllerSessionStatistics: Sendable {
     }
 
     public var videoLatencyFields: [(label: String, value: String)] {
+        latencyFields + [("编码器", (hostVideo?.encoderAcceleration ?? .unknown).label)]
+    }
+
+    private var latencyFields: [(label: String, value: String)] {
         [
             ("估算单程延迟", diagnosticValue(estimatedLatencyMilliseconds, unit: "ms")),
             ("主机编码", diagnosticValue(hostVideo?.encodeMilliseconds, unit: "ms")),
@@ -118,7 +122,7 @@ public struct ControllerSessionStatistics: Sendable {
         ["控制端会话诊断"]
             + connectionFields(inputEchoRTT: inputEchoRTT).map { "\($0.label)：\($0.value)" }
             + ["控制端网络接口：\(localNetworkInterface?.label ?? "—")", "画面延迟"]
-            + videoLatencyFields.map { "\($0.label)：\($0.value)" }
+            + latencyFields.map { "\($0.label)：\($0.value)" }
             + ["主机画面"]
             + (hostVideo?.diagnosticLines ?? ["主机网络接口：—", "主机画面采样：—"])
     }

@@ -9,6 +9,7 @@
   "qualityLimitationReason": "cpu",
   "qualityLimitationDurationsSeconds": {"cpu": 1.25, "none": 3.75},
   "encoderImplementation": "VideoToolbox",
+  "encoderAcceleration": "hardware",
   "powerEfficientEncoder": true,
   "networkInterface": "wifi"
 }
