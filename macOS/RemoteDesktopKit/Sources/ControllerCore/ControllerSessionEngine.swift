@@ -97,7 +97,6 @@ public enum ControllerMouseEvent {
     public var hasRestoredSessionWindowRequest: Bool { sessionRestore == .ready }
     private var session: SignalingSession?
     @ObservationIgnored private var previousVideoStatistics: PeerStatistics.InboundVideo?
-    @ObservationIgnored private var statisticsSamplingGeneration: UInt64 = 0
     @ObservationIgnored private var statisticsTask: Task<Void, Never>?
     @ObservationIgnored private var hostVideoSample: (sample: HostVideoDiagnostics, receivedAt: ContinuousClock.Instant)?
     @ObservationIgnored private var renderIntervalSeconds: Double?
@@ -353,16 +352,10 @@ public enum ControllerMouseEvent {
         if sendInput(.move(pendingMove)) { self.pendingMove = nil }
     }
 
-    public func resetStatisticsSampling() {
-        previousVideoStatistics = nil
-        statisticsSamplingGeneration &+= 1
-    }
-
     public func sampleStatistics() async -> ControllerSessionStatistics? {
         guard let session, let peer = session.peer as? any ControllerSessionPeer else { return nil }
-        let generation = statisticsSamplingGeneration
         let report = await peer.readStatistics()
-        guard !Task.isCancelled, self.session === session, statisticsSamplingGeneration == generation else { return nil }
+        guard !Task.isCancelled, self.session === session else { return nil }
         let hostVideo = hostVideoSample.flatMap {
             now() - $0.receivedAt < videoDiagnosticsInterval * 2 ? $0.sample : nil
         }
@@ -731,7 +724,7 @@ public enum ControllerMouseEvent {
         pictureReady = false
         statisticsTask?.cancel()
         statisticsTask = nil
-        resetStatisticsSampling()
+        previousVideoStatistics = nil
         sessionStatistics = nil
         renderIntervalSeconds = nil
         currentCursor = nil

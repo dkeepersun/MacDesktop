@@ -32,12 +32,13 @@ public struct HostVideoDiagnostics: Codable, Sendable {
 
     package init(
         captureFramesPerSecond: Double? = nil, idleFrames: UInt64 = 0,
-        outbound: PeerStatistics.OutboundVideo? = nil, bitrateBitsPerSecond: Double? = nil,
+        outbound: PeerStatistics.OutboundVideo? = nil, sendFramesPerSecond: Double? = nil,
+        bitrateBitsPerSecond: Double? = nil,
         networkInterface: VideoNetworkInterface? = nil
     ) {
         self.captureFramesPerSecond = captureFramesPerSecond
         self.idleFrames = idleFrames
-        sendFramesPerSecond = outbound?.framesPerSecond
+        self.sendFramesPerSecond = sendFramesPerSecond ?? outbound?.framesPerSecond
         encodeMilliseconds = averageMilliseconds(outbound?.totalEncodeTime, count: outbound?.framesEncoded)
         targetBitrateBitsPerSecond = outbound?.targetBitrate
         self.bitrateBitsPerSecond = bitrateBitsPerSecond

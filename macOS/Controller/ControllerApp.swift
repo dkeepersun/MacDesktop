@@ -66,7 +66,7 @@ struct ControllerApp: App {
                 } else {
                     GeometryReader { geometry in
                         let showsPanel = showsStatistics && controller.state.active
-                        let compact = geometry.size.width < 520 || geometry.size.height < 280
+                        let compact = geometry.size.width < 520 || geometry.size.height < 360
                         let panelWidth: CGFloat = 208
 
                         sessionVideo

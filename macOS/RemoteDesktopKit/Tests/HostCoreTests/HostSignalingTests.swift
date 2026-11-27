@@ -12,6 +12,33 @@ import Testing
     #expect(message.payload == .registerHost(name: "Mac mini", installationID: "host-1"))
 }
 
+@Test(.timeLimit(.minutes(1))) @MainActor func hostSummarizesFinalRTPBeforeTheFirstPeriodicSample() async throws {
+    let peer = OfferPeer()
+    peer.finalStatisticsDelay = .milliseconds(30)
+    let capture = Capture()
+    var logs: [String] = []
+    let host = HostSessionEngine(
+        capture: capture, access: grantedHostPermissions(),
+        logVideoDiagnostics: { logs.append($0) },
+        makePeer: { _, _ in peer }, send: { _ in }
+    )
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "short-session", iceServers: [])))
+    peer.report = PeerStatistics(outboundVideo: .init(
+        id: "video", timestampSeconds: 2, framesEncoded: 30, totalEncodeTime: 0.12, bytesSent: 1_000,
+        encoderImplementation: "VideoToolbox"
+    ))
+    capture.frameCounts = .init(delivered: 30, idle: 5)
+    await host.close()
+
+    let summary = try #require(logs.last)
+    #expect(peer.closed)
+    #expect(peer.videoDiagnostics.isEmpty)
+    #expect(summary.contains("会话汇总"))
+    #expect(summary.contains("静止跳过帧：5"))
+    #expect(summary.contains("平均编码耗时：4 ms"))
+    #expect(summary.contains("编码器：VideoToolbox"))
+}
+
 @Test(.timeLimit(.minutes(1))) @MainActor func hostLogsAndSendsVideoDiagnosticsWhenTheSessionIsActive() async throws {
     let peer = OfferPeer()
     let capture = Capture()
@@ -22,18 +49,20 @@ import Testing
         logVideoDiagnostics: { log.continuation.yield($0) },
         makePeer: { _, _ in peer }, send: { _ in }
     )
+    peer.hasInputBufferCapacity = false
     peer.report = PeerStatistics(outboundVideo: .init(
-        id: "video", timestampSeconds: 5, framesEncoded: 0, totalEncodeTime: 0, bytesSent: 1_000
+        id: "video", timestampSeconds: 5, framesSent: 0, framesEncoded: 0, totalEncodeTime: 0, bytesSent: 1_000
     ))
     try await host.receive(SignalingMessage(.sessionStarted(sessionID: "diagnostics", iceServers: [])))
     var messages = log.stream.makeAsyncIterator()
     let empty = try #require(await messages.next())
     #expect(empty.contains("平均编码耗时：—"))
-    #expect(peer.videoDiagnostics.last?.encodeMilliseconds == nil)
+    #expect(peer.videoDiagnostics.isEmpty)
 
+    peer.hasInputBufferCapacity = true
     peer.report = PeerStatistics(
         outboundVideo: .init(
-            id: "video", timestampSeconds: 10, framesPerSecond: 50,
+            id: "video", timestampSeconds: 10, framesSent: 250,
             framesEncoded: 250, totalEncodeTime: 1.5, bytesSent: 1_251_000,
             targetBitrate: 3_000_000, qualityLimitationReason: "cpu",
             qualityLimitationDurations: ["cpu": 1.25, "none": 3.75],
@@ -58,11 +87,13 @@ import Testing
     #expect(sent.powerEfficientEncoder == true)
     #expect(sent.networkInterface == .wifi)
 
+    peer.report = PeerStatistics()
     capture.frameCounts = .init(delivered: 260, idle: 23)
     await host.close()
     let summary = try #require(await messages.next())
     #expect(summary.contains("会话汇总"))
     #expect(summary.contains("静止跳过帧：23"))
+    #expect(summary.contains("平均编码耗时：6 ms"))
 }
 
 @Test(.timeLimit(.minutes(1))) @MainActor func hostStartsSharingDisplayAndSendsOffer() async throws {
@@ -1676,6 +1707,19 @@ private func echoIDs(through end: UInt64, from stream: AsyncStream<InputMessage>
     func sendVideoDiagnostics(_ sample: HostVideoDiagnostics) {
         videoDiagnostics.append(sample)
     }
+    var finalStatisticsDelay: Duration?
+    func close(readingFinalStatistics receive: @escaping @MainActor (PeerStatistics?) -> Void) -> Task<Void, Never>? {
+        let final = report
+        close()
+        guard let finalStatisticsDelay else {
+            receive(final)
+            return nil
+        }
+        return Task {
+            try? await Task.sleep(for: finalStatisticsDelay)
+            receive(final)
+        }
+    }
 
     var acceptsCursor = true
     var shapes: [CursorShape] = []
@@ -1700,7 +1744,7 @@ private func echoIDs(through end: UInt64, from stream: AsyncStream<InputMessage>
     }
     let localCandidates: AsyncStream<ICECandidate>
     var onInput: ((InputChannelEvent) -> Void)?
-    let hasInputBufferCapacity = true
+    var hasInputBufferCapacity = true
     let echoes = AsyncStream.makeStream(of: InputMessage.self)
     var acceptsEcho: (InputMessage) -> Bool = { _ in true }
     var rejectEchoOnce: UInt64?

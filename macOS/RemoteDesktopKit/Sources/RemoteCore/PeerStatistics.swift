@@ -31,6 +31,7 @@ public struct PeerStatistics: Sendable {
         public let id: String
         public let timestampSeconds: Double
         public let framesPerSecond: Double?
+        public let framesSent: Double?
         public let framesEncoded: Double?
         public let totalEncodeTime: Double?
         public let bytesSent: Double?
@@ -42,6 +43,7 @@ public struct PeerStatistics: Sendable {
 
         public init(
             id: String, timestampSeconds: Double, framesPerSecond: Double? = nil,
+            framesSent: Double? = nil,
             framesEncoded: Double? = nil, totalEncodeTime: Double? = nil, bytesSent: Double? = nil,
             targetBitrate: Double? = nil, qualityLimitationReason: String? = nil,
             qualityLimitationDurations: [String: Double]? = nil, encoderImplementation: String? = nil,
@@ -50,6 +52,7 @@ public struct PeerStatistics: Sendable {
             self.id = id
             self.timestampSeconds = timestampSeconds
             self.framesPerSecond = framesPerSecond
+            self.framesSent = framesSent
             self.framesEncoded = framesEncoded
             self.totalEncodeTime = totalEncodeTime
             self.bytesSent = bytesSent

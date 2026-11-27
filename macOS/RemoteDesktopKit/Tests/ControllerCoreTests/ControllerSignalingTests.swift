@@ -544,7 +544,8 @@ private func echo(for input: InputMessage) -> InputMessage {
 @Test(.timeLimit(.minutes(1))) @MainActor func controllerLogsAndCopiesVideoLatencyWithoutOpeningStatistics() async throws {
     let log = AsyncStream.makeStream(of: String.self)
     defer { log.continuation.finish() }
-    let fixture = try await ControllerFixture(logVideoDiagnostics: { log.continuation.yield($0) })
+    var now = ContinuousClock.now
+    let fixture = try await ControllerFixture(now: { now }, logVideoDiagnostics: { log.continuation.yield($0) })
     defer { fixture.connection.finish() }
     try await fixture.startSession(openInput: true)
     fixture.controller.displayFrame(renderIntervalSeconds: 0.020)
@@ -593,11 +594,16 @@ private func echo(for input: InputMessage) -> InputMessage {
     ] {
         #expect(text.contains(line))
     }
+    now += .seconds(10)
+    let expired = try #require(await fixture.controller.sampleStatistics())
+    #expect(expired.estimatedLatencyMilliseconds == nil)
+    #expect(expired.decodeMilliseconds == 4)
+
     try await fixture.connection.deliver(SignalingMessage(.sessionEnded(sessionID: "session-1", reason: .peerEnded)))
     #expect(fixture.controller.sessionStatistics == nil)
 }
 
-@Test(.timeLimit(.minutes(1))) @MainActor func reopeningStatisticsStartsFreshAndDiscardsTheOldRead() async throws {
+@Test(.timeLimit(.minutes(1))) @MainActor func reconnectingStartsFreshAndDiscardsStatisticsFromTheClosedSession() async throws {
     let fixture = try await ControllerFixture()
     defer { fixture.connection.finish() }
     try await fixture.startSession()
@@ -624,7 +630,10 @@ private func echo(for input: InputMessage) -> InputMessage {
     _ = await requests.next()
 
     fixture.peer.onReadStatistics = nil
-    fixture.controller.resetStatisticsSampling()
+    try await fixture.connection.deliver(SignalingMessage(.sessionEnded(sessionID: "session-1", reason: .peerEnded)))
+    #expect(fixture.controller.sessionStatistics == nil)
+    try #require(await fixture.controller.requestSession(with: fixture.host))
+    try await fixture.connection.deliver(SignalingMessage(.sessionStarted(sessionID: "session-2", iceServers: [])))
     fixture.peer.report = report(at: 60, bytes: 500_000)
     let reopened = try #require(await fixture.controller.sampleStatistics())
     #expect(reopened.bitrateBitsPerSecond == nil)
@@ -2295,6 +2304,11 @@ private func largeCursorImage() throws -> Data {
 @MainActor private final class BufferedHostPeer: HostSessionPeer {
     func readStatistics() async -> PeerStatistics { PeerStatistics() }
     func sendVideoDiagnostics(_ sample: HostVideoDiagnostics) {}
+    func close(readingFinalStatistics receive: @escaping @MainActor (PeerStatistics?) -> Void) -> Task<Void, Never>? {
+        close()
+        receive(nil)
+        return nil
+    }
     var onPathChange: PeerPathHandler?
     let localCandidates = AsyncStream<ICECandidate> { $0.finish() }
     var onInput: ((InputChannelEvent) -> Void)?

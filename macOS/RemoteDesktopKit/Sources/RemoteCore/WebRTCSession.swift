@@ -182,11 +182,19 @@ private enum WebRTCError: Error {
     }
 
     func readStatistics() async -> PeerStatistics {
-        await withCheckedContinuation { continuation in
-            connection.statistics { @Sendable report in
-                continuation.resume(returning: Self.statistics(from: report))
-            }
+        var reports = statisticsResponse().stream.makeAsyncIterator()
+        return await reports.next() ?? PeerStatistics()
+    }
+
+    private func statisticsResponse() -> (
+        stream: AsyncStream<PeerStatistics>, continuation: AsyncStream<PeerStatistics>.Continuation
+    ) {
+        let response = AsyncStream.makeStream(of: PeerStatistics.self, bufferingPolicy: .bufferingNewest(1))
+        connection.statistics { @Sendable report in
+            response.continuation.yield(Self.statistics(from: report))
+            response.continuation.finish()
         }
+        return response
     }
 
     private func readFreshSelectedPair() async -> PeerStatistics.CandidatePair? {
@@ -226,6 +234,7 @@ private enum WebRTCError: Error {
             PeerStatistics.OutboundVideo(
                 id: video.id, timestampSeconds: video.timestamp_us / 1_000_000,
                 framesPerSecond: video.number("framesPerSecond"),
+                framesSent: video.number("framesSent"),
                 framesEncoded: video.number("framesEncoded"), totalEncodeTime: video.number("totalEncodeTime"),
                 bytesSent: video.number("bytesSent"), targetBitrate: video.number("targetBitrate"),
                 qualityLimitationReason: video.values["qualityLimitationReason"] as? String,
@@ -331,7 +340,17 @@ private enum WebRTCError: Error {
         }
     }
 
-    func close() {
+    func close() { _ = close(finalStatistics: nil) }
+
+    func close(readingFinalStatistics receive: @escaping @MainActor (PeerStatistics?) -> Void) -> Task<Void, Never>? {
+        close(finalStatistics: receive)
+    }
+
+    private func close(finalStatistics receive: (@MainActor (PeerStatistics?) -> Void)?) -> Task<Void, Never>? {
+        guard !closed else {
+            receive?(nil)
+            return nil
+        }
         closed = true
         iceDisconnectionCheck?.cancel()
         iceDisconnectionCheck = nil
@@ -346,7 +365,25 @@ private enum WebRTCError: Error {
         inputChannel?.delegate = nil
         inputChannel?.close()
         inputChannel = nil
-        connection.close()
+        guard let receive else {
+            connection.close()
+            return nil
+        }
+
+        // The input channel is closed. Keep the native RTP stream alive briefly for its final report.
+        let response = statisticsResponse()
+        return Task {
+            let timeout = Task {
+                do { try await Task.sleep(for: .milliseconds(100)) }
+                catch { return }
+                response.continuation.finish()
+            }
+            var reports = response.stream.makeAsyncIterator()
+            let finalReport = await reports.next()
+            timeout.cancel()
+            connection.close()
+            receive(finalReport)
+        }
     }
 
     nonisolated func peerConnection(_ connection: RTCPeerConnection, didGenerate candidate: RTCIceCandidate) {

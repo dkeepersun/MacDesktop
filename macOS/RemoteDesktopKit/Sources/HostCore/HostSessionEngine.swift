@@ -298,8 +298,9 @@ public enum DisplayCaptureError: Error {
             while !Task.isCancelled {
                 do { try await clock.sleep(until: deadline) }
                 catch { return }
+                guard !Task.isCancelled, let current, self?.session === current else { return }
                 let report = await peer.readStatistics()
-                guard !Task.isCancelled, let self, let current, self.session === current,
+                guard !Task.isCancelled, let self, self.session === current,
                       let sample = videoSampling?.sample(report, counts: capture.frameCounts, at: clock.now)
                 else { return }
                 logVideoDiagnostics((["主机画面采样"] + sample.diagnosticLines).joined(separator: " | "))
@@ -491,10 +492,7 @@ public enum DisplayCaptureError: Error {
         let capture = self.capture
         videoSamplingTask?.cancel()
         videoSamplingTask = nil
-        if let capture, let summary = videoSampling?.summary(counts: capture.frameCounts, at: .now) {
-            logVideoDiagnostics((["主机画面会话汇总（RTP 为最后一次采样）"] + summary.diagnosticLines)
-                .joined(separator: " | "))
-        }
+        let sampling = videoSampling
         videoSampling = nil
         capture?.onDisplayConfigurationChange = nil
         let startup = captureStartup
@@ -503,9 +501,20 @@ public enum DisplayCaptureError: Error {
         captureCheckGeneration = nil
         session = nil
         self.capture = nil
-        current.close()
+        let finalStatistics: Task<Void, Never>?
+        if let capture, let sampling {
+            let counts = capture.frameCounts
+            let endedAt = ContinuousClock.now
+            finalStatistics = current.close { [logVideoDiagnostics] report in
+                let summary = sampling.summary(finalReport: report, counts: counts, at: endedAt)
+                let title = report?.outboundVideo == nil ? "主机画面会话汇总（RTP 为最近可用采样）" : "主机画面会话汇总"
+                logVideoDiagnostics(([title] + summary.diagnosticLines).joined(separator: " | "))
+            }
+        } else {
+            finalStatistics = current.close()
+        }
 
-        guard let capture else { return nil }
+        guard let capture else { return finalStatistics }
         let key = ObjectIdentifier(capture)
         let stop = Task {
             await previousInput?.value
@@ -515,12 +524,16 @@ public enum DisplayCaptureError: Error {
             captureCleanup[key] = nil
         }
         captureCleanup[key] = stop
+        let finished = Task {
+            await stop.value
+            await finalStatistics?.value
+        }
         let previousCleanup = cleanupTask
         cleanupTask = Task {
-            await stop.value
+            await finished.value
             await previousCleanup?.value
         }
-        return stop
+        return finished
     }
 
     private func startInput(for session: SignalingSession) {

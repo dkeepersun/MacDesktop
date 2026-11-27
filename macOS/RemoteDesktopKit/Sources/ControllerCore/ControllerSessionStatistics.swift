@@ -11,7 +11,7 @@ public struct ControllerSessionStatistics: Sendable {
     public let decodeMilliseconds: Double?
     public let processingMilliseconds: Double?
     public let estimatedLatencyMilliseconds: Double?
-    private let renderMilliseconds: Double?
+    private let renderIntervalMilliseconds: Double?
     private let framesDropped: Double?
     private let freezeCount: Double?
     private let totalFreezesDuration: Double?
@@ -37,10 +37,10 @@ public struct ControllerSessionStatistics: Sendable {
         freezeCount = video?.freezeCount
         totalFreezesDuration = video?.totalFreezesDuration
         decoderImplementation = video?.decoderImplementation
-        renderMilliseconds = renderIntervalSeconds.map { $0 * 1_000 }
+        renderIntervalMilliseconds = renderIntervalSeconds.map { $0 * 1_000 }
 
         if let encode = hostVideo?.encodeMilliseconds, let rtt = roundTripTimeMilliseconds,
-           let jitter = jitterBufferMilliseconds, let decode = decodeMilliseconds, let render = renderMilliseconds {
+           let jitter = jitterBufferMilliseconds, let decode = decodeMilliseconds, let render = renderIntervalMilliseconds {
             // Processing already spans buffering and decoding.
             let estimate = encode + rtt / 2 + jitter + decode + render
             estimatedLatencyMilliseconds = estimate.isFinite ? estimate : nil
@@ -99,7 +99,7 @@ public struct ControllerSessionStatistics: Sendable {
             ("抖动缓冲", diagnosticValue(jitterBufferMilliseconds, unit: "ms")),
             ("解码", diagnosticValue(decodeMilliseconds, unit: "ms")),
             ("处理", diagnosticValue(processingMilliseconds, unit: "ms")),
-            ("渲染一帧估算", diagnosticValue(renderMilliseconds, unit: "ms")),
+            ("渲染一帧估算", diagnosticValue(renderIntervalMilliseconds, unit: "ms")),
             ("累计丢帧", diagnosticValue(framesDropped)),
             ("卡顿次数", diagnosticValue(freezeCount)),
             ("卡顿总时长", diagnosticValue(totalFreezesDuration, unit: "s")),
