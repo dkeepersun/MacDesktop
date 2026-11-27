@@ -1,0 +1,10 @@
+[Unit]
+Description=Renew the Mac Desktop certificate
+
+[Timer]
+OnCalendar=*-*-* 03:00:00 Asia/Seoul
+RandomizedDelaySec=1h
+Persistent=true
+
+[Install]
+WantedBy=timers.target
