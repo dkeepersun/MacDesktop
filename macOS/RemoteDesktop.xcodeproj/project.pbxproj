@@ -211,7 +211,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ALWAYS_SEARCH_USER_PATHS = NO;
-				BUILT_IN_SERVER_ADDRESS = "https://gamehub.systems:9443";
+				BUILT_IN_SERVER_ADDRESS = "https://desktop.dkeepersun.com:9443";
 				CODE_SIGN_IDENTITY = "Apple Development";
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;

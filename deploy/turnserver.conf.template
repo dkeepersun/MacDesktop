@@ -4,6 +4,8 @@ realm=@TURN_REALM@
 fingerprint
 
 listening-ip=@TURN_PRIVATE_IP@
+# Certificate publication checks a TLS handshake on the loopback listener.
+listening-ip=127.0.0.1
 relay-ip=@TURN_PRIVATE_IP@
 external-ip=@TURN_PUBLIC_IP@/@TURN_PRIVATE_IP@
 listening-port=3478
@@ -18,6 +20,8 @@ pkey=/etc/mac-desktop/tls/current/privkey.pem
 
 cli=0
 no-multicast-peers
+# Coturn maps this instance's public relay addresses back to its private IPv4.
+allowed-peer-ip=@TURN_PRIVATE_IP@
 denied-peer-ip=0.0.0.0-0.255.255.255
 denied-peer-ip=10.0.0.0-10.255.255.255
 denied-peer-ip=100.64.0.0-100.127.255.255

@@ -42,7 +42,8 @@ test_deploy() (
     cd "$repo_root" &&
         shellcheck deploy/install.sh deploy/publish-certificate.sh &&
         bash deploy/install.sh --dry-run &&
-        bash deploy/publish-certificate.sh --dry-run
+        bash deploy/publish-certificate.sh --dry-run &&
+        python3 scripts/test_deploy.py
 )
 
 test_swift() (

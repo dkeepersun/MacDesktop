@@ -2,7 +2,7 @@
 
 ## 前提
 
-- H1 确认 `gamehub.systems` 的 A 记录已公开解析到 EC2 公网 IPv4 `15.165.83.13`，并准备支持 DNS-01 的 DNS 服务商。若使用 Cloudflare，将这条记录设为「仅 DNS」，让设备直接连接 EC2。[H1（DKS-153）](https://linear.app/dksun/issue/DKS-153)
+- H1 确认 Route 53 的 `dkeepersun.com` 公有托管区中，`desktop.dkeepersun.com` 的 A 记录已公开解析到 EC2 公网 IPv4 `15.165.83.13`。[H1（DKS-153）](https://linear.app/dksun/issue/DKS-153)
 - [H2（DKS-154）](https://linear.app/dksun/issue/DKS-154) 确认 Amazon Linux 2023 实例、公网 IP、实例私网 IPv4 和下表的安全组放行。若机器还有防火墙规则，由 H2 确认同一组端口的可达性。
 
 | 入站端口 | 用途 |
@@ -12,7 +12,7 @@
 | 5349/TCP | TURN over TLS |
 | 61000–61099/UDP | coturn 按需分配的中继端口 |
 
-`9443` 避开 xray 的 `443/TCP` 和 `8443/TCP`。OpenVPN 继续使用 `1194/UDP`。`80/TCP` 未开放，`443/TCP` 已由 xray 使用，因此使用 DNS-01，通过 DNS TXT 记录验证域名。Go 服务的默认公开地址为 `https://gamehub.systems:9443`。coturn 以 EC2 网卡私网 IPv4 绑定监听和中继地址，并将弹性公网 IPv4 通告给设备。
+`9443` 避开 xray 的 `443/TCP` 和 `8443/TCP`。OpenVPN 继续使用 `1194/UDP`。`80/TCP` 未开放，`443/TCP` 已由 xray 使用，因此使用 DNS-01，通过 DNS TXT 记录验证域名。Go 服务的默认公开地址为 `https://desktop.dkeepersun.com:9443`。coturn 以 EC2 网卡私网 IPv4 绑定监听和中继地址，并将弹性公网 IPv4 通告给设备。
 
 SSH 的 `22/TCP` 对公网开放。建议关闭 SSH 密码登录，只允许密钥登录。如果 root 密码已泄露，立即更换。SSH 设置由机主管理。
 
@@ -78,8 +78,61 @@ sudo install -m 0600 /dev/null /etc/mac-desktop/acme.env
 sudoedit /etc/mac-desktop/deploy.env /etc/mac-desktop/acme.env
 ```
 
-- `deploy.env` 使用无引号、无空格的 `KEY=value`。在私密终端分别运行两次 `openssl rand -hex 32`，把结果填入 `MAC_DESKTOP_ACCESS_KEY` 和 `TURN_SHARED_SECRET`。安装脚本从同一个文件生成 coturn 的 `static-auth-secret`。示例已填好 `TURN_REALM`、`TURN_URLS` 和 `TURN_PUBLIC_IP`。用 H2 确认的 EC2 网卡私网 IPv4 替换 `TURN_PRIVATE_IP`，安装脚本会生成 `external-ip=15.165.83.13/<私网 IPv4>`。保留示例中的证书路径。若 H2 选用了其他 Go HTTPS 端口，同步修改 `MAC_DESKTOP_PORT`、安全组和下文的访问地址。
-- `acme.env` 使用 systemd `EnvironmentFile` 语法。填写 ACME 注册邮箱、DNS 服务商代号和该服务商要求的凭证变量。Cloudflare 示例中的 token 仅授权 H1 域名所在区域，需具备 Zone Read 和 DNS Edit。若 H1 使用其他服务商，按 [lego DNS 提供商文档](https://go-acme.github.io/lego/dns/) 替换服务商代号及对应变量。
+- `deploy.env` 使用无引号、无空格的 `KEY=value`。在私密终端分别运行两次 `openssl rand -hex 32`，把结果填入 `MAC_DESKTOP_ACCESS_KEY` 和 `TURN_SHARED_SECRET`。安装脚本用同一个 TURN 密钥生成 coturn 的 `static-auth-secret`。示例已填好 `TURN_REALM`、`TURN_URLS` 和 `TURN_PUBLIC_IP`。脚本从 `ip -4 route get 15.165.83.13` 的 `src` 字段读取 EC2 网卡私网 IPv4，并生成 `external-ip=15.165.83.13/<私网 IPv4>`。旧配置若包含 `TURN_PRIVATE_IP`，可以删掉该行，或确保它与探测结果一致。保留示例中的证书路径。若 H2 选用了其他 Go HTTPS 端口，同步修改 `MAC_DESKTOP_PORT`、安全组和下文的访问地址。
+- `acme.env` 使用 systemd `EnvironmentFile` 语法。按下节配置 Route 53 凭证，再执行安装。
+
+### Route 53 DNS-01
+
+首选为 EC2 配置 IAM 实例角色，让 lego 通过 AWS SDK 的默认凭证链获取短期凭证。将下面的策略加到实例角色，其中 `HOSTED_ZONE_ID` 替换成 `dkeepersun.com` 公有托管区的实际 ID。修改权限限于 `_acme-challenge.desktop.dkeepersun.com` 的 TXT 记录。若已有实例角色，保留该角色的既有权限。[lego Route 53 配置](https://go-acme.github.io/lego/dns/route53/) · [Route 53 记录权限](https://docs.aws.amazon.com/Route53/latest/DeveloperGuide/resource-record-sets-permissions.html)
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": "route53:ChangeResourceRecordSets",
+      "Resource": "arn:aws:route53:::hostedzone/HOSTED_ZONE_ID",
+      "Condition": {
+        "ForAllValues:StringEquals": {
+          "route53:ChangeResourceRecordSetsNormalizedRecordNames": "_acme-challenge.desktop.dkeepersun.com",
+          "route53:ChangeResourceRecordSetsRecordTypes": "TXT"
+        }
+      }
+    },
+    {
+      "Effect": "Allow",
+      "Action": "route53:ListResourceRecordSets",
+      "Resource": "arn:aws:route53:::hostedzone/HOSTED_ZONE_ID"
+    },
+    {
+      "Effect": "Allow",
+      "Action": "route53:GetChange",
+      "Resource": "arn:aws:route53:::change/*"
+    },
+    {
+      "Effect": "Allow",
+      "Action": "route53:ListHostedZonesByName",
+      "Resource": "*"
+    }
+  ]
+}
+```
+
+在 EC2 的 `/etc/mac-desktop/acme.env` 中填入实际邮箱和托管区 ID。签发单元用 `--domains ${TURN_REALM}` 请求 `desktop.dkeepersun.com` 的证书。
+
+```dotenv
+ACME_EMAIL=owner@example.invalid
+ACME_DNS_PROVIDER=route53
+AWS_REGION=ap-northeast-2
+AWS_HOSTED_ZONE_ID=HOSTED_ZONE_ID
+```
+
+如果无法使用实例角色，可用附有同一策略的 IAM 用户密钥。只在 EC2 的 `acme.env` 中追加 `AWS_ACCESS_KEY_ID` 和 `AWS_SECRET_ACCESS_KEY` 实际值。
+
+### 其他 DNS 服务商
+
+若 DNS 切换到其他服务商，按对应的 lego 文档更换服务商代号及凭证变量。以 Cloudflare 为例，在本机 `acme.env` 中使用以下内容，令牌仅授权相应域名区域的 Zone Read 和 DNS Edit，A 记录设为「仅 DNS」。[lego DNS 提供商](https://go-acme.github.io/lego/dns/)
 
 ```dotenv
 ACME_EMAIL=owner@example.invalid
@@ -88,6 +141,8 @@ CLOUDFLARE_DNS_API_TOKEN=<在EC2本机填入实际token>
 ```
 
 密钥、DNS 凭证、ACME 账户与证书私钥保存在 EC2 的本机配置和状态目录里。配置文件归 root 所有，权限为 `0600`。coturn 的渲染配置仅 root 与 coturn 服务账号可读，两个服务账号通过 `mac-desktop-tls` 组读取发布后的证书和私钥。
+
+### 执行安装
 
 在仓库根目录先查看 dry-run，然后执行安装。
 
@@ -100,7 +155,7 @@ sudo bash deploy/install.sh \
   /etc/mac-desktop/deploy.env
 ```
 
-安装脚本先检查端口。若发现其他进程占用，脚本报告端口、协议及 `ss` 的进程信息并退出。重复运行允许 Mac Desktop 当前服务占用自己的端口。安装完成时，Go 服务和本部署的 coturn 会重启并设为开机自启，现有会话会断开。当前版本的设备和会话状态保存在内存里，服务重启后在线设备会重新登记。
+安装脚本先检查端口。若发现其他进程占用，脚本报告端口、协议及 `ss` 的进程信息并退出。重复运行允许 Mac Desktop 当前服务占用自己的端口。Go 服务和本部署的 coturn 会重启，现有会话会断开。脚本分别等待最多 30 秒，确认 Go 服务在回环地址返回 HTTPS 响应，且 coturn 已监听 3478/TCP 和 3478/UDP，并在私网 IPv4 的 5349/TCP 上完成可信的 TLS 握手，然后设置开机自启。超时会打印对应服务的状态和近期日志。重启后在线设备会重新登记。
 
 `MAC_DESKTOP_DATA_DIR` 预留给 Go 服务的设备登记持久化，默认且在本部署中使用 `/var/lib/mac-desktop`。systemd 创建此目录，权限为 `0700`，并以 `mac-desktop` 服务账号检查目录可写后启动 Go 服务。设备记录的读取与保存由 [DKS-197](https://linear.app/dksun/issue/DKS-197) 实现。
 
@@ -118,7 +173,7 @@ sudo journalctl -u mac-desktop.service -u mac-desktop-turn.service \
 从 EC2 以外的网络访问管理台。第一条 `curl` 应返回 HTTP `401` 和 `WWW-Authenticate: Basic`。第二条会提示输入密码，输入 `MAC_DESKTOP_ACCESS_KEY` 后应返回 HTTP `200` 和带有「管理台」的 HTML。浏览器也可用任意用户名和同一把访问密钥登录。
 
 ```bash
-domain=gamehub.systems
+domain=desktop.dkeepersun.com
 curl -sS -D - -o /dev/null "https://$domain:9443/"
 curl -fsS --user operator "https://$domain:9443/" | grep '<title>管理台'
 ```
@@ -142,10 +197,10 @@ print(password)
 PY
 ```
 
-在受控的外网测试机上运行 `turnutils_peer -L 0.0.0.0 -p 3480`，保证它的公网 IPv4 可以接收来自 EC2 的 UDP 3480。用测试机的公网 IPv4 作为 `peer_ip`，可从同一台测试机另开终端运行以下命令。这样测试会经过实际的公网中继端口。
+准备一台受控的外网测试机，安装包含 `turnutils_peer` 和 `turnutils_uclient` 的 coturn 工具包。在 Amazon Linux 2023 上也可按前面的构建步骤生成这两个工具。运行 `turnutils_peer -L 0.0.0.0 -p 3480`，确认测试机的公网 IPv4 可接收来自 EC2 的 UDP 3480。用该 IPv4 作为 `peer_ip`，从同一台测试机另开终端运行以下命令，验证实际的公网中继端口。
 
 ```bash
-domain=gamehub.systems
+domain=desktop.dkeepersun.com
 peer_ip=198.51.100.20
 read -r -p 'TURN 测试用户名: ' turn_user
 read -r -s -p 'TURN 测试密码: ' turn_password
@@ -156,14 +211,17 @@ turnutils_uclient -c -n 10 -e "$peer_ip" -r 3480 -t -p 3478 \
   -u "$turn_user" -w "$turn_password" "$domain"
 turnutils_uclient -c -n 10 -e "$peer_ip" -r 3480 -t -S -p 5349 \
   -u "$turn_user" -w "$turn_password" "$domain"
+turnutils_uclient -y -n 10 -p 3478 -u "$turn_user" -w "$turn_password" "$domain"
 unset turn_user turn_password
 openssl s_client -brief -verify_return_error -verify_hostname "$domain" \
   -connect "$domain:5349" -servername "$domain" </dev/null
 ```
 
-三个 TURN 命令应分配中继地址并收到回包，汇总应显示发送和接收包数相同。TLS 检查应验证域名和证书链成功。测试结束后停止 `turnutils_peer`。
+前三个 TURN 命令用外网 echo peer 覆盖 UDP、TCP 和 TLS。第四条用 `-y` 让两个客户端通过同一个 coturn 的中继地址互发。各命令应分配中继地址且发送、接收包数相同。TLS 检查应验证域名和证书链成功。测试结束后停止 `turnutils_peer`。
 
-每日定时器以随机延迟运行，关机错过的任务在下次开机后补跑。lego 首次签发或续期成功后，钩子验证证书链、域名和密钥，成对切换 `/etc/mac-desktop/tls/current`。续期失败时继续使用先前发布的证书。Go 服务在新握手时热加载，已有 WSS 会话继续运行。证书变更时，systemd 向 coturn 发送 `SIGUSR2` 更新 TLS 上下文，已有中继分配继续工作。若发送信号失败，钩子恢复上一个证书对并返回错误，定时任务会重试发布。
+H4 验收时，在主机和控制端的临时测试构建中，将 `macOS/RemoteDesktopKit/Sources/RemoteCore/WebRTCSession.swift` 的 `RTCConfiguration.iceTransportPolicy` 设为 `.relay`。让两台设备分别在不同网络连接同一个 coturn，确认会话显示「中继」且画面和键鼠可用。测试结束后恢复默认策略。[DKS-158](https://linear.app/dksun/issue/DKS-158)
+
+定时器每天首尔时间 03:00 后随机延迟最多一小时运行。关机错过的任务在下次开机后补跑。lego 首签或续期成功后，钩子验证证书链、域名和密钥，成对切换 `/etc/mac-desktop/tls/current`。签发或证书校验失败时继续使用先前发布的证书。Go 服务在新握手时热加载，已有 WSS 连接继续运行。钩子通过 `127.0.0.1:5349` 的新 TLS 握手比较 coturn 提供的证书与发布文件的 SHA-256 指纹。指纹不符或握手失败时，钩子重启 coturn 后复查。coturn 重启会断开当时的中继会话。若复查仍失败，日志会记录错误，定时器下次运行时继续核对。
 
 ```bash
 sudo systemctl start mac-desktop-certificate.service
@@ -171,7 +229,7 @@ sudo journalctl -u mac-desktop-certificate.service -n 40 --no-pager
 sudo openssl x509 -in /etc/mac-desktop/tls/current/fullchain.pem -noout -serial -dates
 ```
 
-命令会检查续期是否到期。验证实际续期时，保持一条经 TURN 中继的会话，并记录两个服务的 `MainPID`。续期后确认会话连续、两个 PID 均保持一致。使用 `openssl s_client -connect "$domain:5349" -servername "$domain" </dev/null | openssl x509 -noout -serial` 查看 coturn 对新握手返回的证书序列号，再用端口 `9443` 验证 Go 服务。两者应与发布文件里的序列号一致。H3 记录部署和管理台结果，H4 记录跨网 TURN 与 App 实测结果。
+命令会检查续期是否到期。验证实际续期时，保持一条经 TURN 中继的会话，并记录 Go 服务的 `MainPID`。续期后确认 Go 服务 PID 保持一致，若 coturn 重启则验证中继会话能重新建立。使用 `openssl s_client -connect "$domain:5349" -servername "$domain" </dev/null | openssl x509 -noout -serial` 查看 coturn 对新握手返回的证书序列号，再用端口 `9443` 验证 Go 服务。两者应与发布文件里的序列号一致。H3 记录部署和管理台结果，H4 记录跨网 TURN 与 App 实测结果。
 
 ## H3 部署记录
 
@@ -208,10 +266,10 @@ sudo systemctl enable --now mac-desktop.service mac-desktop-turn.service mac-des
 
 ## 为主机和控制端配置内置入口
 
-管理台和 TURN 验证通过后，在 `macOS/RemoteDesktop.xcodeproj/project.pbxproj` 的项目级 `Release` 配置中，将 `BUILT_IN_SERVER_ADDRESS` 设为 `https://gamehub.systems:9443`。如果 H2 选用了其他 Go HTTPS 端口，这里同步更新。主机和控制端的 Release 构建共用这一个设置。Debug 沿用 `http://localhost:8080`。
+在 `macOS/RemoteDesktop.xcodeproj/project.pbxproj` 的项目级 `Release` 配置中，`BUILT_IN_SERVER_ADDRESS` 已设为 `https://desktop.dkeepersun.com:9443`。如果 H2 选用了其他 Go HTTPS 端口，在这里同步更新。主机和控制端的 Release 构建共用这一个设置。Debug 沿用 `http://localhost:8080`。
 
 以 Release 配置重建并安装两端，清除测试机已有的 `serverAddress` 开发覆盖及启动参数。分别在主机和控制端的设置中填写访问密钥，确认两个设备在管理台上线，再按 [DKS-158](https://linear.app/dksun/issue/DKS-158) 验证跨网会话。
 
 ## 仓库内验证
 
-在开发机安装 [ShellCheck](https://github.com/koalaman/shellcheck/releases)。从仓库根目录运行 `scripts/verify.sh`。部署检查会运行 ShellCheck 和两个脚本的 dry-run，预览仅输出操作，无需 root、systemd 或 DNS 凭证。
+在开发机安装 ShellCheck。从仓库根目录运行 `scripts/verify.sh`。部署检查会运行 ShellCheck、两个脚本的 dry-run 和部署入口回归。回归在临时目录模拟 Linux 服务和网络命令。检查无需 root、systemd 或 DNS 凭证。[ShellCheck](https://github.com/koalaman/shellcheck/releases)

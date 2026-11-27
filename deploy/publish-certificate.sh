@@ -11,7 +11,8 @@ if [[ $# == 1 && $1 == --dry-run ]]; then
 Stage the ACME certificate chain and private key with root:mac-desktop-tls permissions.
 Validate the chain, DNS hostname, and matching private key.
 Publish the pair through /etc/mac-desktop/tls/current if the certificate changed.
-Request a certificate reload from the running coturn service. Go reloads it on the next TLS handshake.
+Check the certificate coturn serves on 127.0.0.1:5349, restarting coturn only if needed.
+Go reloads the certificate on the next TLS handshake.
 EOF
     exit 0
 fi
@@ -34,43 +35,44 @@ else
     previous=
 fi
 
-if cmp -s -- "$1" "$current/fullchain.pem" && cmp -s -- "$2" "$current/privkey.pem"; then
+if ! cmp -s -- "$1" "$current/fullchain.pem" || ! cmp -s -- "$2" "$current/privkey.pem"; then
+    stage=$(mktemp -d "$tls/version.XXXXXXXX")
+    trap 'rm -rf -- "$stage"' EXIT
+    install -m 0640 -o root -g mac-desktop-tls -- "$1" "$stage/fullchain.pem"
+    install -m 0640 -o root -g mac-desktop-tls -- "$2" "$stage/privkey.pem"
+    openssl verify -purpose sslserver -verify_hostname "$3" -untrusted "$stage/fullchain.pem" "$stage/fullchain.pem"
+    cert_pubkey=$(openssl x509 -in "$stage/fullchain.pem" -pubkey -noout)
+    key_pubkey=$(openssl pkey -in "$stage/privkey.pem" -passin pass: -pubout)
+    [[ $cert_pubkey == "$key_pubkey" ]] || fail 'private key does not match the certificate'
+
+    chgrp mac-desktop-tls "$stage"
+    chmod 0750 "$stage"
+    ln -s -- "${stage##*/}" "$stage/link"
+    mv -fT -- "$stage/link" "$current"
+    trap - EXIT
+    if [[ -n $previous ]]; then
+        rm -rf -- "${tls:?}/$previous"
+    fi
+fi
+
+# On first install, the installer starts coturn after publication.
+turn_unit=mac-desktop-turn.service
+if ! systemctl is-active --quiet "$turn_unit" && ! systemctl is-enabled --quiet "$turn_unit"; then
     exit 0
 fi
 
-stage=$(mktemp -d "$tls/version.XXXXXXXX")
-keep=no
-cleanup() {
-    if [[ $keep == no ]]; then
-        rm -rf -- "$stage"
-    fi
+expected=$(openssl x509 -in "$current/fullchain.pem" -sha256 -fingerprint -noout)
+coturn_has_certificate() {
+    local handshake served
+    handshake=$(timeout 3s openssl s_client -connect 127.0.0.1:5349 -servername "$1" </dev/null 2>/dev/null) &&
+        served=$(openssl x509 -sha256 -fingerprint -noout 2>/dev/null <<< "$handshake") &&
+        [[ $served == "$expected" ]]
 }
-trap cleanup EXIT
-install -m 0640 -o root -g mac-desktop-tls -- "$1" "$stage/fullchain.pem"
-install -m 0640 -o root -g mac-desktop-tls -- "$2" "$stage/privkey.pem"
-openssl verify -purpose sslserver -verify_hostname "$3" -untrusted "$stage/fullchain.pem" "$stage/fullchain.pem"
-cert_pubkey=$(openssl x509 -in "$stage/fullchain.pem" -pubkey -noout)
-key_pubkey=$(openssl pkey -in "$stage/privkey.pem" -passin pass: -pubout)
-[[ $cert_pubkey == "$key_pubkey" ]] || fail 'private key does not match the certificate'
 
-chgrp mac-desktop-tls "$stage"
-chmod 0750 "$stage"
-ln -s -- "${stage##*/}" "$stage/link"
-mv -fT -- "$stage/link" "$current"
-keep=yes
-
-# A stopped coturn service will read the published pair when it starts.
-if systemctl is-active --quiet mac-desktop-turn.service && ! systemctl reload mac-desktop-turn.service; then
-    if [[ -n $previous ]]; then
-        ln -s -- "$previous" "$stage/link"
-        mv -fT -- "$stage/link" "$current"
-    else
-        rm -- "$current"
-    fi
-    keep=no
-    fail 'could not signal coturn to reload. Publication will retry at the next run.'
-fi
-
-if [[ -n $previous ]]; then
-    rm -rf -- "${tls:?}/$previous"
+if ! coturn_has_certificate "$3"; then
+    printf 'publish-certificate: restarting coturn to load the published certificate\n' >&2
+    systemctl restart "$turn_unit" ||
+        fail 'coturn restart failed. The timer will retry certificate verification.'
+    coturn_has_certificate "$3" ||
+        fail 'coturn did not serve the published certificate after restart. The timer will retry.'
 fi
