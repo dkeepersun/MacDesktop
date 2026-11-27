@@ -3,6 +3,7 @@ import CoreVideo
 import Foundation
 @testable import HostCore
 import Network
+import OSLog
 import RemoteCore
 import Testing
 
@@ -1040,14 +1041,24 @@ private enum ReleaseTrigger: CaseIterable {
 
 @Test(.timeLimit(.minutes(1))) @MainActor func delayedMouseUpPreservesItsTargetAndOtherHeldInput() async throws {
     let peer = OfferPeer()
+    var results: [InputMessage] = []
+    peer.acceptsEcho = {
+        results.append($0)
+        return true
+    }
     let keyboard = RecordingKeyboardInjector()
     let mouse = RecordingMouseInjector(blockedReleases: [.left])
     var postedScrolls: [PostedScrollEvent] = []
-    let host = HostSessionEngine(capture: Capture(), access: grantedHostPermissions(), inject: mouse.post,
-                                 injectKey: keyboard.post, injectScroll: { event in
-                                     postedScrolls.append(event)
-                                     return true
-                                 }, makePeer: { _, _ in peer }, send: { _ in })
+    var releaseLogs: [(level: OSLogType, outcome: String)] = []
+    let host = HostSessionEngine(
+        capture: Capture(), access: grantedHostPermissions(), inject: mouse.post,
+        injectKey: keyboard.post, injectScroll: { event in
+            postedScrolls.append(event)
+            return true
+        }, logInjectionResult: { level, eventID, outcome in
+            if eventID == 4 { releaseLogs.append((level, outcome)) }
+        }, makePeer: { _, _ in peer }, send: { _ in }
+    )
     try await host.receive(SignalingMessage(.sessionStarted(sessionID: "first", iceServers: [])))
     let deliver = try #require(peer.onInput)
     deliver(.message(InputMessage(1, .keyDown("ShiftLeft"))))
@@ -1082,12 +1093,15 @@ private enum ReleaseTrigger: CaseIterable {
     #expect(keyboard.posted.map(\.isDown) == [true, true])
 
     deliver(.message(InputMessage(8, .releaseAll)))
-    #expect(await echoIDs(through: 8, from: peer.echoes.stream) == [8])
+    #expect(await echoIDs(through: 8, from: peer.echoes.stream) == [4, 8])
     #expect(mouse.posted.last == PostedMouseEvent(
         kind: .up(.right), point: CGPoint(x: 0, y: 275), clickCount: 1
     ))
     #expect(keyboard.posted.map(\.isDown) == [true, true, false, false])
     await host.close()
+    #expect(results.filter { $0.eventID == 4 } == [InputMessage(4, .echo)])
+    #expect(releaseLogs.map(\.outcome) == ["no immediate result", "executed (background)"])
+    #expect(releaseLogs.map(\.level) == [.debug, .debug])
 }
 
 @Test(.timeLimit(.minutes(1)), arguments: [false, true])
@@ -1217,6 +1231,11 @@ private enum ReleaseTrigger: CaseIterable {
     deliver(.message(InputMessage(6, .keyDown("KeyA"))))
     try #require(await echoIDs(through: 6, from: peer.echoes.stream) == [1, 2, 3, 6])
     try #require(releases.isEmpty)
+    var lateResults: [InputMessage] = []
+    peer.acceptsEcho = {
+        lateResults.append($0)
+        return true
+    }
 
     mouse.blockedReleases.removeAll()
     try await waitFor { mouse.posted.count == 4 && releases.contains(.shift) }
@@ -1228,6 +1247,7 @@ private enum ReleaseTrigger: CaseIterable {
         kind: .up(.right), point: CGPoint(x: 399, y: 499), clickCount: 1
     ))
     await host.close()
+    #expect(lateResults.isEmpty)
 }
 
 @Test(.timeLimit(.minutes(1))) @MainActor func hostReportsUnexecutedInputsBeforeTheNextSuccessfulEcho() async throws {

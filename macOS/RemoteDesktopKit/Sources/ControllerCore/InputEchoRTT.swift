@@ -1,3 +1,5 @@
+import RemoteCore
+
 public struct InputEchoRTT {
     public static let windowSeconds = 5
 
@@ -9,6 +11,7 @@ struct InputEchoTracker {
     private struct PendingSend {
         let id: UInt64
         let sentAt: ContinuousClock.Instant
+        let mayEchoOutOfOrder: Bool
     }
 
     private struct Sample {
@@ -28,9 +31,10 @@ struct InputEchoTracker {
     private var pending: ArraySlice<PendingSend> = []
     private var samples: ArraySlice<Sample> = []
 
-    mutating func beginSend(_ id: UInt64, at now: ContinuousClock.Instant) {
+    mutating func beginSend(_ message: InputMessage, at now: ContinuousClock.Instant) {
         discardExpiredSends(at: now)
-        sending = (PendingSend(id: id, sentAt: now), nil)
+        let mayEchoOutOfOrder = if case .up = message.action { true } else { false }
+        sending = (PendingSend(id: message.eventID, sentAt: now, mayEchoOutOfOrder: mayEchoOutOfOrder), nil)
     }
 
     mutating func finishSend(accepted: Bool) {
@@ -67,8 +71,13 @@ struct InputEchoTracker {
         guard let newest = pending.last, id <= newest.id,
               let index = pending.firstIndex(where: { $0.id >= id }), pending[index].id == id else { return }
         let sent = pending[index]
-        // A successful echo retains the legacy behavior of retiring skipped IDs.
-        pending.removeFirst(index - pending.startIndex + 1)
+        if index == pending.startIndex {
+            pending.removeFirst()
+        } else {
+            // A deferred mouse-up may succeed after the host echoes newer input.
+            let earlierMouseUps = pending[..<index].filter(\.mayEchoOutOfOrder)
+            pending.replaceSubrange(pending.startIndex...index, with: earlierMouseUps)
+        }
         let rtt = sent.sentAt.duration(to: now)
         guard rtt >= .zero else { return }
         while let oldest = samples.first, oldest.receivedAt.duration(to: now) > Self.window {
