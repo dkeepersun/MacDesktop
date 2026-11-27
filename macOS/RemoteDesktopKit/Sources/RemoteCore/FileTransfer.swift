@@ -21,6 +21,8 @@ package enum FileTransferEvent {
     // The sender waits for the disk acknowledgement after every window.
     private static let window = 32
     private static let framesPerTurn = 4
+    private static let pendingTerminalLimit = 32
+    private static let peerReplyTimeout: Duration = .seconds(60)
 
     private final class Progress {
         let id: UUID
@@ -55,15 +57,15 @@ package enum FileTransferEvent {
         let reader: FileTransferReader
         var started = false
         var sentEnd = false
+        var replyDeadline: ContinuousClock.Instant?
         var cancelRequested = false
-        var backpressured = false
         var loaded: FileTransferReader.Batch?
         var nextInBatch = 0
         var sequence = 0
         var operation: Task<Void, Never>?
 
         init(selection: FileSelection, revision: UInt64, now: ContinuousClock.Instant) {
-            progress = Progress(id: UUID(), receiving: false, name: selection.entries.first?.name ?? "",
+            progress = Progress(id: UUID(), receiving: false, name: selection.firstName ?? "",
                                 total: selection.byteCount, startedAt: now)
             self.revision = revision
             manifestBytes = selection.manifest.count
@@ -90,30 +92,35 @@ package enum FileTransferEvent {
         }
     }
 
-    private let channel: any TransferChannel
+    private let sender: TransferSender
     private let configuration: FileTransferConfiguration
     private let onStart: (UUID, UInt64) -> Void
     private let onFiles: (UUID, [URL]) -> Void
     private let onDiscard: (UUID) -> Bool
+    private let onRejectedStart: (UUID, TransferControl.Failure) -> Void
     private let onEvent: (FileTransferEvent) -> Void
     private let now: () -> ContinuousClock.Instant
     private var preparation: Task<Void, Never>?
     private var outgoing: Outgoing?
     private var pendingSelection: (selection: FileSelection, revision: UInt64)?
     private var incoming: Incoming?
-    private var replies: [TransferControl] = []
+    // UUIDs are unique for the life of the channel, including across clipboard preference changes.
+    private var knownFileIDs: Set<UUID> = []
+    private var pendingTerminals: [TransferControl] = []
     private var isFlushing = false
 
-    init(channel: any TransferChannel, configuration: FileTransferConfiguration,
+    init(sender: TransferSender, configuration: FileTransferConfiguration,
          now: @escaping () -> ContinuousClock.Instant,
          onStart: @escaping (UUID, UInt64) -> Void, onFiles: @escaping (UUID, [URL]) -> Void,
-         onDiscard: @escaping (UUID) -> Bool, onEvent: @escaping (FileTransferEvent) -> Void) {
-        self.channel = channel
+         onDiscard: @escaping (UUID) -> Bool, onRejectedStart: @escaping (UUID, TransferControl.Failure) -> Void,
+         onEvent: @escaping (FileTransferEvent) -> Void) {
+        self.sender = sender
         self.configuration = configuration
         self.now = now
         self.onStart = onStart
         self.onFiles = onFiles
         self.onDiscard = onDiscard
+        self.onRejectedStart = onRejectedStart
         self.onEvent = onEvent
     }
 
@@ -121,7 +128,7 @@ package enum FileTransferEvent {
         preparation?.cancel()
     }
 
-    var needsPolling: Bool { outgoing != nil || incoming?.creditPending == true || !replies.isEmpty }
+    var needsPolling: Bool { outgoing != nil || incoming?.creditPending == true || !pendingTerminals.isEmpty }
 
     func discardUnstartedSelection() {
         preparation?.cancel()
@@ -153,7 +160,7 @@ package enum FileTransferEvent {
                 guard let self, !Task.isCancelled else { return }
                 preparation = nil
                 if selection.skippedLinks > 0 { onEvent(.skippedLinks(selection.skippedLinks)) }
-                guard !selection.entries.isEmpty else { return }
+                guard selection.firstName != nil else { return }
                 if let outgoing, outgoing.sentEnd {
                     pendingSelection = (selection, revision)
                 } else {
@@ -184,7 +191,7 @@ package enum FileTransferEvent {
         if let incoming {
             finishIncoming(incoming, event: .cancelled(incoming.progress.id), respectingClipboardCommit: false)
         }
-        replies.removeAll()
+        pendingTerminals.removeAll()
     }
 
     func cancel(id: UUID) {
@@ -195,9 +202,9 @@ package enum FileTransferEvent {
                 outgoing.cancelRequested = true
                 queueReply(TransferControl(.cancel, id: id))
             } else {
-                let started = outgoing.started
+                if outgoing.started { pendingTerminals.append(TransferControl(.cancel, id: id)) }
                 finishOutgoing(outgoing, event: .cancelled(id))
-                if started { queueReply(TransferControl(.cancel, id: id)) }
+                flush()
             }
         } else if let incoming, incoming.progress.id == id {
             cancelIncoming(incoming)
@@ -235,7 +242,7 @@ package enum FileTransferEvent {
             }
         default: break
         }
-        return false
+        return knownFileIDs.contains(id)
     }
 
     private func receiveStart(_ control: TransferControl) {
@@ -244,26 +251,35 @@ package enum FileTransferEvent {
             reject(incoming, reason: .invalidContent)
             return
         }
+        guard !knownFileIDs.contains(id) else { return }
         guard control.contentType == nil, let revision = control.revision, revision > 0,
               let manifestBytes = control.manifestByteCount, (1...FileManifest.maximumManifestBytes).contains(manifestBytes),
               let total = control.byteCount, (0...(FileManifest.maximumWireBytes - manifestBytes)).contains(total) else {
-            queueReply(TransferControl(.error, id: id, reason: .invalidContent))
+            onRejectedStart(id, .invalidContent)
             onEvent(.failed(id, .invalidContent))
             return
         }
+        // Reserve space by refusing new work. An admitted transfer always keeps its terminal reply.
+        guard pendingTerminals.count < Self.pendingTerminalLimit else {
+            onRejectedStart(id, .fileTransferFailed)
+            return
+        }
         if let incoming, !reject(incoming, reason: .invalidContent) {
-            queueReply(TransferControl(.error, id: id, reason: .invalidContent))
+            onRejectedStart(id, .invalidContent)
             return
         }
         let transfer = Incoming(id: id, byteCount: total, manifestBytes: manifestBytes,
                                 folder: configuration.receivingFolder, now: now())
+        knownFileIDs.insert(id)
         incoming = transfer
         onStart(id, revision)
         onEvent(.progress(transfer.progress.snapshot(at: now())))
     }
 
     func receive(_ chunk: TransferChunk) -> Bool {
-        guard let transfer = incoming, transfer.progress.id == chunk.id else { return false }
+        guard let transfer = incoming, transfer.progress.id == chunk.id else {
+            return knownFileIDs.contains(chunk.id)
+        }
         let remaining = transfer.wireBytes - transfer.receivedBytes
         guard transfer.operation == nil, !transfer.creditPending, remaining > 0,
               Int(chunk.sequence) == transfer.sequence,
@@ -323,14 +339,17 @@ package enum FileTransferEvent {
         }
     }
 
-    func finishClipboardDelivery(id: UUID, failure: TransferControl.Failure? = nil) {
+    func finishClipboardDelivery(id: UUID, result: ClipboardWriteResult) {
         guard let incoming, incoming.progress.id == id, incoming.finishing, incoming.operation == nil else { return }
-        if let failure {
-            reject(incoming, reason: failure)
-        } else {
+        switch result {
+        case .written:
             self.incoming = nil
             queueReply(TransferControl(.ack, id: id))
             onEvent(.completed(id))
+        case .changed:
+            cancelIncoming(incoming)
+        case .failed:
+            reject(incoming, reason: .clipboardWriteFailed)
         }
     }
 
@@ -378,6 +397,7 @@ package enum FileTransferEvent {
               control.nextSequence == transfer.sequence else { return }
         transfer.loaded = nil
         transfer.nextInBatch = 0
+        transfer.replyDeadline = nil
         report(transfer.progress, name: batch.fileName, bytes: batch.fileBytes)
         flush()
     }
@@ -396,22 +416,27 @@ package enum FileTransferEvent {
     }
 
     private func queueReply(_ control: TransferControl) {
-        if replies.count < 32 { replies.append(control) }
+        pendingTerminals.append(control)
         flush()
     }
 
     func flush() {
-        guard !isFlushing, channel.bufferedAmount != nil else { return }
+        guard !isFlushing else { return }
         isFlushing = true
         defer { isFlushing = false }
-        while let control = replies.first {
-            guard send(control) else { return }
-            replies.removeFirst()
+        if let outgoing, let deadline = outgoing.replyDeadline, now() >= deadline {
+            let id = outgoing.progress.id
+            if !outgoing.cancelRequested { pendingTerminals.append(TransferControl(.cancel, id: id)) }
+            finishOutgoing(outgoing, event: .failed(id, .fileTransferFailed))
+        }
+        while let control = pendingTerminals.first {
+            guard sender.send(control) else { return }
+            pendingTerminals.removeFirst()
         }
         if let incoming, incoming.creditPending {
             incoming.creditPending = false
             let credit = TransferControl(.fileProgress, id: incoming.progress.id, nextSequence: incoming.sequence)
-            guard send(credit) else {
+            guard sender.send(credit) else {
                 incoming.creditPending = true
                 return
             }
@@ -420,26 +445,32 @@ package enum FileTransferEvent {
     }
 
     private func flushOutgoing(_ transfer: Outgoing) {
-        guard let buffered = channel.bufferedAmount,
-              !transfer.sentEnd, transfer.operation == nil else { return }
-        if transfer.backpressured, buffered > ClipboardTransfer.lowWater { return }
-        transfer.backpressured = false
+        guard !transfer.sentEnd, transfer.operation == nil, sender.hasCapacity else { return }
 
         if !transfer.started {
-            guard hasCapacity(transfer) else { return }
             let start = TransferControl(.fileStart, id: transfer.progress.id, byteCount: transfer.progress.total,
                                         manifestByteCount: transfer.manifestBytes, revision: transfer.revision)
-            transfer.started = send(start)
-            guard transfer.started else { return }
+            transfer.started = true
+            knownFileIDs.insert(start.transferID)
+            guard sender.send(start) else {
+                transfer.started = false
+                knownFileIDs.remove(start.transferID)
+                return
+            }
+            guard outgoing === transfer else { return }
         }
 
         if let batch = transfer.loaded {
             for _ in 0..<Self.framesPerTurn {
-                guard outgoing === transfer, transfer.nextInBatch < batch.packets.count, hasCapacity(transfer) else { return }
+                guard outgoing === transfer, transfer.nextInBatch < batch.packets.count else { return }
                 let index = transfer.nextInBatch
                 transfer.nextInBatch += 1
                 transfer.sequence += 1
-                guard channel.sendTransfer(batch.packets[index], isBinary: true) else {
+                if transfer.nextInBatch == batch.packets.count {
+                    transfer.replyDeadline = now() + Self.peerReplyTimeout
+                }
+                guard sender.sendChunk(batch.packets[index]) else {
+                    transfer.replyDeadline = nil
                     transfer.nextInBatch -= 1
                     transfer.sequence -= 1
                     return
@@ -449,20 +480,16 @@ package enum FileTransferEvent {
             let wireSize = transfer.manifestBytes + transfer.progress.total
             let totalFrames = (wireSize + TransferChunk.maximumPayloadSize - 1) / TransferChunk.maximumPayloadSize
             if transfer.sequence == totalFrames {
-                guard hasCapacity(transfer) else { return }
                 transfer.sentEnd = true
-                if !send(TransferControl(.end, id: transfer.progress.id)) { transfer.sentEnd = false }
-            } else if hasCapacity(transfer) {
+                transfer.replyDeadline = now() + Self.peerReplyTimeout
+                if !sender.send(TransferControl(.end, id: transfer.progress.id)) {
+                    transfer.sentEnd = false
+                    transfer.replyDeadline = nil
+                }
+            } else if sender.hasCapacity {
                 readWindow(transfer)
             }
         }
-    }
-
-    private func hasCapacity(_ transfer: Outgoing) -> Bool {
-        guard let buffered = channel.bufferedAmount else { return false }
-        if buffered < ClipboardTransfer.highWater { return true }
-        transfer.backpressured = true
-        return false
     }
 
     private func readWindow(_ transfer: Outgoing) {
@@ -477,14 +504,10 @@ package enum FileTransferEvent {
                 flush()
             } catch {
                 guard let self, let transfer, outgoing === transfer else { return }
+                pendingTerminals.append(TransferControl(.error, id: id, reason: .fileTransferFailed))
                 finishOutgoing(transfer, event: .failed(id, .fileTransferFailed))
-                queueReply(TransferControl(.error, id: id, reason: .fileTransferFailed))
+                flush()
             }
         }
-    }
-
-    private func send(_ control: TransferControl) -> Bool {
-        guard let data = try? JSONEncoder().encode(control) else { return false }
-        return channel.sendTransfer(data, isBinary: false)
     }
 }

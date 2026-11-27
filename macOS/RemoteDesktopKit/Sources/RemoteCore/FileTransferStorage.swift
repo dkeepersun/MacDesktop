@@ -20,7 +20,7 @@ public struct LocalReceivingFolder: FileReceivingFolder {
         self.directory = directory
     }
 
-    public static var downloads: Self {
+    public static var standard: Self {
         Self(directory: URL.downloadsDirectory.appendingPathComponent("远程桌面", isDirectory: true))
     }
 
@@ -159,39 +159,145 @@ struct FileManifest: Sendable {
         self.entries = entries
     }
 
-    private static func validComponent(_ name: String) -> Bool {
+    fileprivate static func validComponent(_ name: String) -> Bool {
         !name.isEmpty && name != "." && name != ".." && !name.utf8.contains(0) && !name.utf8.contains(47)
     }
 }
 
+fileprivate struct SourceIdentity: Equatable, Sendable {
+    let device: dev_t
+    let inode: ino_t
+    let generation: UInt32
+
+    init(_ info: stat) {
+        device = info.st_dev
+        inode = info.st_ino
+        generation = info.st_gen
+    }
+}
+
+private func sourceMetadata(_ descriptor: Int32) throws -> stat {
+    var info = stat()
+    guard fstat(descriptor, &info) == 0 else { throw fileSystemError() }
+    return info
+}
+
+private final class SourceDirectory {
+    enum AccessError: Error { case symbolicLink }
+
+    private let descriptor: Int32
+
+    private init(_ descriptor: Int32) throws {
+        guard descriptor >= 0 else { throw fileSystemError() }
+        self.descriptor = descriptor
+    }
+
+    deinit { close(descriptor) }
+
+    var identity: SourceIdentity { get throws { try SourceIdentity(sourceMetadata(descriptor)) } }
+
+    // Resolve absolute parents one component at a time. O_NOFOLLOW only protects the last component.
+    static func open(components: [String]) throws -> SourceDirectory {
+        var directory = try SourceDirectory(Darwin.open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC))
+        for component in components {
+            try Task.checkCancellation()
+            let info = try directory.metadata(for: component)
+            if info.st_mode & S_IFMT == S_IFLNK { throw AccessError.symbolicLink }
+            directory = try directory.openDirectory(component, matching: SourceIdentity(info))
+        }
+        return directory
+    }
+
+    func metadata(for name: String) throws -> stat {
+        var info = stat()
+        guard fstatat(descriptor, name, &info, AT_SYMLINK_NOFOLLOW) == 0 else { throw fileSystemError() }
+        return info
+    }
+
+    func openDirectory(_ name: String, matching identity: SourceIdentity) throws -> SourceDirectory {
+        let directory = try SourceDirectory(openat(descriptor, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC))
+        guard try directory.identity == identity else { throw FileTransferFault.sourceChanged }
+        return directory
+    }
+
+    func names() throws -> [String] {
+        let iterator = openat(descriptor, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard iterator >= 0 else { throw fileSystemError() }
+        guard let stream = fdopendir(iterator) else {
+            let error = fileSystemError()
+            close(iterator)
+            throw error
+        }
+        defer { closedir(stream) }
+        var names: [String] = []
+        while true {
+            try Task.checkCancellation()
+            errno = 0
+            guard let entry = readdir(stream) else {
+                if errno != 0 { throw fileSystemError() }
+                return names.sorted()
+            }
+            let length = Int(entry.pointee.d_namlen)
+            guard let name = withUnsafeBytes(of: &entry.pointee.d_name, {
+                String(bytes: $0.prefix(length), encoding: .utf8)
+            }) else { throw FileTransferFault.sourceChanged }
+            if name != ".", name != ".." { names.append(name) }
+        }
+    }
+
+    func openFile(_ name: String, matching identity: SourceIdentity, size: Int) throws -> FileHandle {
+        let file = openat(descriptor, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard file >= 0 else { throw fileSystemError() }
+        let handle = FileHandle(fileDescriptor: file, closeOnDealloc: true)
+        let info = try sourceMetadata(file)
+        guard info.st_mode & S_IFMT == S_IFREG, info.st_size == size, SourceIdentity(info) == identity else {
+            throw FileTransferFault.sourceChanged
+        }
+        return handle
+    }
+}
+
 struct FileSelection: Sendable {
+    fileprivate struct Root: Sendable {
+        let parentComponents: [String]
+        let parentIdentity: SourceIdentity
+    }
+
+    fileprivate struct SourceEntry: Sendable {
+        let manifest: FileManifest.Entry
+        let identity: SourceIdentity
+        let ancestors: [SourceIdentity]
+    }
+
     let manifest: Data
-    let entries: [FileManifest.Entry]
-    let selectedRoots: [URL]
+    fileprivate let entries: [SourceEntry]
+    fileprivate let roots: [Root]
     let byteCount: Int
     let skippedLinks: Int
     let confirmation: LargeFileConfirmation?
+    var firstName: String? { entries.first?.manifest.name }
 
     init(urls: [URL]) throws {
-        var entries: [FileManifest.Entry] = []
+        var entries: [SourceEntry] = []
         var manifest = Data([0x5B])
         let encoder = JSONEncoder()
-        var roots: [URL] = []
+        var roots: [Root] = []
         var total = 0
         var links = 0
         var largeFileCount = 0
         var largest: FileManifest.Entry?
 
-        func scan(_ url: URL, root: Int, path: [String]) throws {
+        func scan(in parent: SourceDirectory, root: Int, path: [String], ancestors: [SourceIdentity]) throws {
             try Task.checkCancellation()
-            var info = stat()
-            guard lstat(url.path, &info) == 0 else { throw fileSystemError() }
+            guard let name = path.last else { throw FileTransferFault.sourceChanged }
+            let info = try parent.metadata(for: name)
             let type = info.st_mode & S_IFMT
             if type == S_IFLNK {
                 links += 1
                 return
             }
             guard type == S_IFREG || type == S_IFDIR else { throw FileTransferFault.sourceChanged }
+            let identity = SourceIdentity(info)
             let size = type == S_IFREG ? Int(info.st_size) : nil
             let entry = FileManifest.Entry(root: root, path: path, byteCount: size)
             let encoded = try encoder.encode(entry)
@@ -200,7 +306,7 @@ struct FileSelection: Sendable {
             }
             if !entries.isEmpty { manifest.append(0x2C) }
             manifest.append(encoded)
-            entries.append(entry)
+            entries.append(SourceEntry(manifest: entry, identity: identity, ancestors: ancestors))
             if let size {
                 guard (0...(FileManifest.maximumWireBytes - total)).contains(size) else {
                     throw FileTransferFault.sourceChanged
@@ -211,16 +317,33 @@ struct FileSelection: Sendable {
                     if size > (largest?.byteCount ?? 0) { largest = entry }
                 }
             } else {
-                for name in try FileManager.default.contentsOfDirectory(atPath: url.path).sorted() {
-                    try scan(url.appendingPathComponent(name), root: root, path: path + [name])
+                let directory = try parent.openDirectory(name, matching: identity)
+                for child in try directory.names() {
+                    try scan(in: directory, root: root, path: path + [child], ancestors: ancestors + [identity])
                 }
             }
         }
 
         for url in urls {
+            let path = url.path
+            let components = path.split(separator: "/").map(String.init)
+            guard url.isFileURL, path.hasPrefix("/"), let name = components.last,
+                  components.allSatisfy(FileManifest.validComponent) else {
+                throw FileTransferFault.sourceChanged
+            }
+            let parentComponents = Array(components.dropLast())
+            let parent: SourceDirectory
+            do {
+                parent = try SourceDirectory.open(components: parentComponents)
+            } catch SourceDirectory.AccessError.symbolicLink {
+                links += 1
+                continue
+            }
             let previous = entries.count
-            try scan(url, root: roots.count, path: [url.lastPathComponent])
-            if entries.count > previous { roots.append(url) }
+            try scan(in: parent, root: roots.count, path: [name], ancestors: [])
+            if entries.count > previous {
+                roots.append(Root(parentComponents: parentComponents, parentIdentity: try parent.identity))
+            }
         }
         manifest.append(0x5D)
         guard manifest.count <= FileManifest.maximumWireBytes - total else {
@@ -228,7 +351,7 @@ struct FileSelection: Sendable {
         }
         self.manifest = manifest
         self.entries = entries
-        selectedRoots = roots
+        self.roots = roots
         byteCount = total
         skippedLinks = links
         confirmation = largest.map {
@@ -254,7 +377,7 @@ actor FileTransferReader {
 
     init(selection: FileSelection) {
         self.selection = selection
-        currentName = selection.entries.first?.name ?? ""
+        currentName = selection.firstName ?? ""
     }
 
     func readBatch(id: UUID, startingAt sequence: Int, limit: Int) throws -> Batch {
@@ -296,26 +419,17 @@ actor FileTransferReader {
 
     private func openNextFile() throws {
         while entryIndex < selection.entries.count {
-            let entry = selection.entries[entryIndex]
+            let source = selection.entries[entryIndex]
+            let entry = source.manifest
             entryIndex += 1
             guard let size = entry.byteCount, size > 0 else { continue }
-            let parent = selection.selectedRoots[entry.root].deletingLastPathComponent()
-            var descriptor = open(parent.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
-            guard descriptor >= 0 else { throw fileSystemError() }
-            defer { if descriptor >= 0 { close(descriptor) } }
-            for (index, component) in entry.path.enumerated() {
-                let mode = index == entry.path.count - 1 ? O_NONBLOCK : O_DIRECTORY
-                let next = openat(descriptor, component, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | mode)
-                guard next >= 0 else { throw fileSystemError() }
-                close(descriptor)
-                descriptor = next
+            let root = selection.roots[entry.root]
+            var directory = try SourceDirectory.open(components: root.parentComponents)
+            guard try directory.identity == root.parentIdentity else { throw FileTransferFault.sourceChanged }
+            for (component, identity) in zip(entry.path.dropLast(), source.ancestors) {
+                directory = try directory.openDirectory(component, matching: identity)
             }
-            var info = stat()
-            guard fstat(descriptor, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_size == size else {
-                throw FileTransferFault.sourceChanged
-            }
-            file = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
-            descriptor = -1
+            file = try directory.openFile(entry.name, matching: source.identity, size: size)
             remainingInFile = size
             currentName = entry.name
             return

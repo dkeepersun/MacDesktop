@@ -896,7 +896,7 @@ private enum SystemClipboardInterleaving: CaseIterable, Sendable {
     #expect(try Data(contentsOf: published[1]) == contents)
     #expect(try String(contentsOf: files.destination.appendingPathComponent("文档.txt"), encoding: .utf8) == "原来的文档")
     #expect(try FileManager.default.contentsOfDirectory(atPath: existingDirectory.path) == ["现有.txt"])
-    #expect(files.staging.isEmpty)
+    #expect(files.receivedNames == ["资料", "资料 (2)", "文档.txt", "文档 (2).txt"])
     #expect(pair.skippedLinks == [2])
     #expect(pair.completedFiles.count == 2)
     for bytes in [pair.sentFileBytes, pair.receivedFileBytes] {
@@ -940,7 +940,7 @@ private enum SystemClipboardInterleaving: CaseIterable, Sendable {
     #expect(prompts.first?.fileName == "large.bin")
     #expect(prompts.first?.byteCount == threshold + 1)
     #expect(pair.hostChannel.sent.isEmpty)
-    #expect(files.staging.isEmpty)
+    #expect(files.receivedNames == [])
     decision.continuation.yield(approve)
     if approve {
         try #require(await pair.waitFor { pair.hostChannel.controls.first?.type == .fileStart })
@@ -953,6 +953,40 @@ private enum SystemClipboardInterleaving: CaseIterable, Sendable {
         }
         #expect(pair.hostChannel.sent.isEmpty)
     }
+}
+
+@Test @MainActor func finderCopyStopsIfASourceAncestorBecomesALink() async throws {
+    let files = try TransferDirectories()
+    defer { files.remove() }
+    let original = files.source.appendingPathComponent("nested", isDirectory: true)
+    let moved = files.root.appendingPathComponent("moved-source", isDirectory: true)
+    let size = 2 * 1024 * 1024 * 1024 + 1
+    try FileManager.default.createDirectory(at: original, withIntermediateDirectories: false)
+    let source = try files.sparseFile(named: "nested/large.bin", size: size)
+    let decision = AsyncStream.makeStream(of: Bool.self)
+    defer { decision.continuation.finish() }
+    var awaitingApproval = false
+    let configuration = FileTransferConfiguration(receivingFolder: LocalReceivingFolder(directory: files.destination)) { _ in
+        awaitingApproval = true
+        var wait = decision.stream.makeAsyncIterator()
+        return await wait.next() ?? false
+    }
+    let pair = ClipboardPair(fileConfiguration: configuration)
+    defer { pair.close() }
+    pair.hostClipboard.copyFiles([source])
+    pair.host.checkClipboard()
+    try #require(await pair.waitFor { awaitingApproval })
+    try FileManager.default.moveItem(at: original, to: moved)
+    try FileManager.default.createSymbolicLink(at: original, withDestinationURL: moved)
+    decision.continuation.yield(true)
+
+    try #require(await pair.waitFor {
+        !pair.fileFailures.isEmpty || pair.hostChannel.sent.contains { $0.isBinary }
+    })
+    #expect(pair.fileFailures == [.fileTransferFailed])
+    #expect(!pair.hostChannel.sent.contains { $0.isBinary })
+    #expect(pair.controllerClipboard.items.isEmpty)
+    #expect(try FileManager.default.contentsOfDirectory(atPath: files.destination.path).isEmpty)
 }
 
 private enum InterruptedFileTransfer: CaseIterable {
@@ -971,7 +1005,9 @@ private enum InterruptedFileTransfer: CaseIterable {
     pair.host.checkClipboard()
     try #require(await pair.waitFor { pair.hostChannel.controls.first?.type == .fileStart })
     let id = try #require(pair.hostChannel.controls.first?.transferID)
-    try #require(await pair.driveFileTransfers { !files.staging.isEmpty && pair.receivedFileBytes.count >= 2 })
+    try #require(await pair.driveFileTransfers {
+        files.receivedNames?.isEmpty == false && pair.receivedFileBytes.count >= 2
+    })
     #expect(pair.controllerClipboard.items.isEmpty)
     switch interruption {
     case .senderCancel:
@@ -990,10 +1026,9 @@ private enum InterruptedFileTransfer: CaseIterable {
                                   payload: Data(repeating: 0, count: TransferChunk.maximumPayloadSize))
         pair.controllerChannel.receive([(chunk.encode(), true), (chunk.encode(), true)])
     }
-    try #require(await pair.driveFileTransfers { files.staging.isEmpty })
+    try #require(await pair.driveFileTransfers { files.receivedNames == [] })
     #expect(pair.controllerClipboard.items.isEmpty)
     #expect(pair.completedFiles.isEmpty)
-    #expect(try FileManager.default.contentsOfDirectory(atPath: files.destination.path).isEmpty)
     switch interruption {
     case .outOfOrder, .duplicate:
         #expect(pair.fileFailures == [.invalidContent, .invalidContent])
@@ -1047,8 +1082,106 @@ private enum InterruptedFileTransfer: CaseIterable {
     #expect(pair.sentFileProgress.last?.remainingSeconds == 0)
 }
 
+@Test(arguments: [false, true]) @MainActor func fileControlRepliesWaitForLowWaterAndSurviveRejectedStarts(
+    cancel: Bool
+) async throws {
+    let files = try TransferDirectories()
+    defer { files.remove() }
+    let source = try files.sparseFile(named: "first.bin", size: 10)
+    let next = try files.sparseFile(named: "next.bin", size: 20)
+    let pair = ClipboardPair(fileConfiguration: files.configuration)
+    defer { pair.close() }
+    pair.controllerClipboard.deferNextWrite = true
+    pair.controllerChannel.bufferedAmount = 512 * 1024
+    pair.hostClipboard.copyFiles([source])
+    pair.host.checkClipboard()
+    try #require(await pair.waitFor {
+        pair.host.checkClipboard()
+        pair.hostChannel.drain(to: pair.controllerChannel)
+        return pair.receivedFileBytes.last == 10
+    })
+    let id = try #require(pair.sentFileProgress.first?.id)
+    #expect(pair.controllerChannel.sent.isEmpty)
+    pair.controllerChannel.bufferedAmount = 256 * 1024
+    pair.controller.checkClipboard()
+    #expect(pair.controllerChannel.sent.isEmpty)
+    pair.controllerChannel.bufferedAmount = 128 * 1024
+    pair.controller.checkClipboard()
+    #expect(pair.controllerChannel.controls.contains { $0.type == .fileProgress && $0.transferID == id })
+    try #require(await pair.driveFileTransfers { pair.controllerClipboard.hasDeferredWrite })
+
+    pair.controllerChannel.bufferedAmount = 512 * 1024
+    pair.controllerChannel.rejectSends = true
+    for _ in 0..<64 {
+        let invalid = TransferControl(.fileStart, id: UUID(), byteCount: -1, manifestByteCount: 1, revision: 2)
+        pair.controllerChannel.receive([(try JSONEncoder().encode(invalid), false)])
+    }
+    if cancel {
+        pair.controller.cancelFileTransfer(id)
+    }
+    pair.controllerClipboard.completeDeferredWrite()
+    #expect(pair.controllerChannel.sent.isEmpty)
+
+    pair.controllerChannel.rejectSends = false
+    pair.controllerChannel.bufferedAmount = 256 * 1024
+    pair.controller.checkClipboard()
+    #expect(pair.controllerChannel.sent.isEmpty)
+    pair.controllerChannel.bufferedAmount = 128 * 1024
+    try #require(await pair.driveFileTransfers {
+        (cancel ? pair.cancelledFiles : pair.completedFiles).filter { $0 == id }.count == 2
+    })
+    #expect((cancel ? pair.completedFiles : pair.cancelledFiles).isEmpty)
+
+    pair.hostClipboard.copyFiles([next])
+    let nextURL = files.destination.appendingPathComponent("next.bin")
+    try #require(await pair.driveFileTransfers {
+        pair.controllerClipboard.items == [[.init(.fileURL, Data(nextURL.absoluteString.utf8))]]
+    })
+    #expect(try Data(contentsOf: nextURL).count == 20)
+}
+
+@Test @MainActor func finderCopyRecoversWhenThePreviousCompletionReplyDoesNotArrive() async throws {
+    let files = try TransferDirectories()
+    defer { files.remove() }
+    let first = try files.sparseFile(named: "first.bin", size: 10)
+    let next = try files.sparseFile(named: "next.bin", size: 20)
+    let link = files.source.appendingPathComponent("link")
+    try FileManager.default.createSymbolicLink(at: link, withDestinationURL: next)
+    var now = ContinuousClock.now
+    let pair = ClipboardPair(fileConfiguration: files.configuration, fileNow: { now })
+    defer { pair.close() }
+    pair.controllerClipboard.deferNextWrite = true
+    pair.hostClipboard.copyFiles([first])
+    try #require(await pair.driveFileTransfers { pair.controllerClipboard.hasDeferredWrite })
+
+    let id = try #require(pair.sentFileProgress.first?.id)
+    pair.controllerClipboard.completeDeferredWrite()
+    let delayedReply = pair.controllerChannel.sent
+    #expect(pair.controllerChannel.controls.contains { $0.type == .ack && $0.transferID == id })
+    pair.controllerChannel.drain(to: TransferTestChannel())
+    #expect(pair.completedFiles == [id])
+
+    pair.hostClipboard.copyFiles([next, link])
+    pair.host.checkClipboard()
+    try #require(await pair.waitFor { pair.skippedLinks == [1] })
+    #expect(pair.hostChannel.sent.isEmpty)
+    now = now.advanced(by: .seconds(90))
+    pair.host.checkClipboard()
+    try #require(pair.fileFailures == [.fileTransferFailed])
+
+    let nextURL = files.destination.appendingPathComponent("next.bin")
+    try #require(await pair.driveFileTransfers {
+        pair.controllerClipboard.items == [[.init(.fileURL, Data(nextURL.absoluteString.utf8))]]
+    })
+    #expect(try Data(contentsOf: nextURL).count == 20)
+    pair.hostChannel.receive(delayedReply)
+    #expect(pair.completedFiles.filter { $0 == id } == [id])
+    #expect(pair.fileFailures == [.fileTransferFailed])
+}
+
 private enum FileClipboardDelivery: CaseIterable {
-    case written, writeFailure, receiverCancelled, senderCancelled, senderCancelAfterAdmission, receiverCancelAfterAdmission
+    case written, writeFailure, newerCopyDuringWrite, receiverCancelled, senderCancelled
+    case senderCancelAfterAdmission, receiverCancelAfterAdmission
 
     var admitsBeforeCancel: Bool {
         self == .senderCancelAfterAdmission || self == .receiverCancelAfterAdmission
@@ -1077,6 +1210,7 @@ private enum FileClipboardDelivery: CaseIterable {
     switch delivery {
     case .senderCancelled, .senderCancelAfterAdmission: pair.host.cancelFileTransfer(id)
     case .receiverCancelled, .receiverCancelAfterAdmission: pair.controller.cancelFileTransfer(id)
+    case .newerCopyDuringWrite: pair.controllerClipboard.copy("newer local copy")
     case .written, .writeFailure: break
     }
     pair.deliver()
@@ -1094,8 +1228,34 @@ private enum FileClipboardDelivery: CaseIterable {
         #expect(pair.completedFiles.isEmpty)
         #expect(pair.cancelledFiles == [id, id])
         #expect(pair.controllerClipboard.items.isEmpty)
+    case .newerCopyDuringWrite:
+        #expect(pair.completedFiles.isEmpty)
+        #expect(pair.cancelledFiles == [id, id])
+        #expect(pair.controllerClipboard.text == "newer local copy")
     }
-    #expect(files.staging.isEmpty)
+    #expect(files.receivedNames == ["sample.bin"])
+}
+
+@Test @MainActor func finderCopyPreservesANewerLocalCopyMadeWhileReceiving() async throws {
+    let files = try TransferDirectories()
+    defer { files.remove() }
+    let source = try files.sparseFile(named: "sample.bin", size: 10)
+    let pair = ClipboardPair(fileConfiguration: files.configuration)
+    defer { pair.close() }
+    pair.hostClipboard.copyFiles([source])
+    pair.host.checkClipboard()
+    try #require(await pair.waitFor {
+        pair.hostChannel.drain(to: pair.controllerChannel)
+        return !pair.receivedFileBytes.isEmpty
+    })
+
+    pair.controllerClipboard.copy("newer local copy")
+    pair.controller.checkClipboard()
+    let id = try #require(pair.sentFileProgress.first?.id)
+    try #require(await pair.driveFileTransfers { pair.cancelledFiles == [id, id] })
+    #expect(pair.completedFiles.isEmpty)
+    #expect(pair.controllerClipboard.text == "newer local copy")
+    #expect(files.receivedNames == ["sample.bin"])
 }
 
 @Test @MainActor func oversizedFileManifestIsRejectedBeforeCreditingTheSender() throws {
@@ -1107,10 +1267,10 @@ private enum FileClipboardDelivery: CaseIterable {
     let start = TransferControl(.fileStart, id: id, byteCount: 0, manifestByteCount: 16 * 1024 * 1024 + 1, revision: 1)
     pair.controllerChannel.receive([(try JSONEncoder().encode(start), false)])
     #expect(pair.controllerChannel.controls.first?.reason == .invalidContent)
-    #expect(files.staging.isEmpty)
+    #expect(files.receivedNames == [])
 }
 
-@Test @MainActor func clipboardLimitsQueuedErrorsAndDrainsThemInBatches() throws {
+@Test @MainActor func clipboardRecoversAfterBackpressuredErrors() throws {
     let pair = ClipboardPair()
     defer { pair.close() }
     pair.controllerChannel.bufferedAmount = 512 * 1024
@@ -1119,12 +1279,12 @@ private enum FileClipboardDelivery: CaseIterable {
         pair.controllerChannel.receive([(try JSONEncoder().encode(invalid), false)])
     }
     #expect(pair.controllerChannel.sent.isEmpty)
-    pair.controllerChannel.bufferedAmount = 0
+    pair.controllerChannel.bufferedAmount = 128 * 1024
+    pair.controllerClipboard.copy("next clipboard copy")
     pair.controller.checkClipboard()
-    #expect(pair.controllerChannel.controls.count == 4)
-    for _ in 0..<10 { pair.controller.checkClipboard() }
-    #expect(pair.controllerChannel.controls.count == 32)
-    #expect(pair.controllerChannel.controls.allSatisfy { $0.reason == .invalidContent })
+    #expect(pair.controllerChannel.controls.contains { $0.reason == .invalidContent })
+    pair.deliver()
+    #expect(pair.hostClipboard.text == "next clipboard copy")
 }
 
 @Test @MainActor func folderCopyAcceptsALargeManifestAndRenamesConflictingChildren() async throws {
@@ -1201,12 +1361,11 @@ private enum FileClipboardDelivery: CaseIterable {
     pair.host.checkClipboard()
 
     try #require(await pair.driveFileTransfers {
-        pair.fileFailures.count == 2 && files.staging.isEmpty
+        pair.fileFailures.count == 2 && files.receivedNames == []
     })
     #expect(pair.fileFailures == [.fileTransferFailed, .fileTransferFailed])
     #expect(pair.completedFiles.isEmpty)
     #expect(pair.controllerClipboard.items.isEmpty)
-    #expect(try FileManager.default.contentsOfDirectory(atPath: files.destination.path).isEmpty)
 }
 
 private struct FailingReceivingFolder: FileReceivingFolder {
@@ -1232,7 +1391,7 @@ private struct FailingReceivingFolder: FileReceivingFolder {
     let chunk = TransferChunk(id: id, sequence: 0, payload: manifest)
     pair.controllerChannel.receive([(try JSONEncoder().encode(start), false), (chunk.encode(), true)])
     try #require(await pair.waitFor { pair.controllerChannel.controls.first?.reason == .invalidContent })
-    #expect(files.staging.isEmpty)
+    #expect(files.receivedNames == [])
     #expect(pair.controllerClipboard.items.isEmpty)
     #expect(!FileManager.default.fileExists(atPath: files.root.appendingPathComponent("outside").path))
 }
@@ -1254,10 +1413,8 @@ private struct TransferDirectories {
         FileTransferConfiguration(receivingFolder: LocalReceivingFolder(directory: destination))
     }
 
-    var staging: [String] {
-        (try? FileManager.default.contentsOfDirectory(atPath: destination.path))?.filter {
-            $0.hasPrefix(".transfer-")
-        } ?? []
+    var receivedNames: Set<String>? {
+        try? Set(FileManager.default.contentsOfDirectory(atPath: destination.path))
     }
 
     func sparseFile(named name: String, size: Int) throws -> URL {
@@ -1314,6 +1471,45 @@ func clipboardTransferControlFixtureRoundTrip(_ fixture: String, _ kind: String)
     let end = try JSONEncoder().encode(TransferControl(.end, id: control.transferID))
     pair.controllerChannel.receive([(start, false), (chunk.encode(), true), (end, false)])
     #expect(pair.controllerClipboard.items == [[.init(.html, html), .init(.plainText, text)], [.init(.png, png)]])
+}
+
+@Test @MainActor func finderCopyReceivesSharedFileManifestFixtureOnce() async throws {
+    let files = try TransferDirectories()
+    defer { files.remove() }
+    let pair = ClipboardPair(fileConfiguration: files.configuration)
+    defer { pair.close() }
+
+    let directory = protocolFixtureRoot.appending(path: "transfer")
+    let start = try Data(contentsOf: directory.appending(path: "file-start.json"))
+    let control = try JSONDecoder().decode(TransferControl.self, from: start)
+    let manifest = try String(contentsOf: directory.appending(path: "file-manifest.json"), encoding: .utf8)
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+    let note = Data("你好".utf8)
+    let chunk = TransferChunk(id: control.transferID, sequence: 0, payload: Data(manifest.utf8) + note)
+    let end = try Data(contentsOf: directory.appending(path: "end.json"))
+    pair.controllerChannel.receive([(start, false), (chunk.encode(), true)])
+    try #require(await pair.waitFor {
+        pair.controllerChannel.controls.contains { $0.type == .fileProgress && $0.nextSequence == 1 }
+    })
+    pair.controllerChannel.receive([(end, false)])
+    try #require(await pair.waitFor { pair.completedFiles == [control.transferID] })
+
+    let folder = files.destination.appendingPathComponent("资料", isDirectory: true)
+    let empty = files.destination.appendingPathComponent("empty.txt")
+    #expect(try Data(contentsOf: folder.appendingPathComponent("note.txt")) == note)
+    #expect(try Data(contentsOf: empty).isEmpty)
+    #expect(pair.controllerClipboard.items == [folder, empty].map {
+        [.init(.fileURL, Data($0.absoluteString.utf8))]
+    })
+
+    let receivedBytes = pair.receivedFileBytes
+    pair.controllerChannel.receive([(chunk.encode(), true), (end, false), (start, false), (chunk.encode(), true), (end, false)])
+    #expect(pair.receivedFileBytes == receivedBytes)
+    #expect(pair.completedFiles == [control.transferID])
+    #expect(pair.cancelledFiles.isEmpty)
+    #expect(pair.fileFailures.isEmpty)
+    #expect(pair.controllerChannel.controls.map(\.type) == [.fileProgress, .ack])
+    #expect(files.receivedNames == ["资料", "empty.txt"])
 }
 
 @Test func clipboardTransferBinaryFixtureRoundTrip() throws {
@@ -1661,6 +1857,7 @@ private final class TestSystemPasteboard: Sendable {
     var onTransfer: ((TransferChannelEvent) -> Void)?
     var bufferedAmount: UInt64?
     private(set) var sent: [Packet] = []
+    var rejectSends = false
     var rejectNextBinarySend = false
     var rejectNextErrorSend = false
 
@@ -1675,7 +1872,7 @@ private final class TestSystemPasteboard: Sendable {
     }
 
     func sendTransfer(_ data: Data, isBinary: Bool) -> Bool {
-        guard bufferedAmount != nil else { return false }
+        guard bufferedAmount != nil, !rejectSends else { return false }
         if isBinary, rejectNextBinarySend {
             rejectNextBinarySend = false
             return false
