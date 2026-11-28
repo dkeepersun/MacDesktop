@@ -32,7 +32,7 @@ private func canonicalJSON(_ data: Data) throws -> Data {
 }
 
 @Test(arguments: [
-    "mouseMove", "mouseDown", "mouseUp", "keyDown", "keyDown-repeat", "keyDown-macOSAuxiliary",
+    "mouseMove", "mouseDown", "mouseUp", "mouseUp-finalDragModifiers", "keyDown", "keyDown-repeat", "keyDown-macOSAuxiliary",
     "keyUp", "keyUp-macOSVirtual", "releaseAll", "inputEcho", "inputNotExecuted",
     "scroll-trackpad", "scroll-momentum", "scroll-wheel",
 ])
@@ -71,6 +71,7 @@ func sharedInputResultIsRecognizedByTheInputChannel(kind: String, eventID: UInt6
     #"{"type":"keyDown","eventID":2,"modifierFlags":0,"code":"KeyA"}"#,
     #"{"type":"mouseMove","eventID":2,"modifierFlags":-1,"x":0,"y":1}"#,
     #"{"type":"mouseMove","eventID":2,"modifierFlags":9223372036854775808,"x":0,"y":1}"#,
+    #"{"type":"mouseMove","eventID":2,"finalDragModifierFlags":0,"x":0,"y":1}"#,
     #"{"type":"mouseDown","eventID":2,"button":"middle","clickCount":1,"x":0,"y":0}"#,
     #"{"type":"mouseUp","eventID":3,"button":"left","clickCount":0,"x":0,"y":0}"#,
     #"{"type":"mouseDown","eventID":2,"button":"left","clickCount":1,"y":0}"#,

@@ -15,14 +15,16 @@ public struct PostedMouseEvent: Equatable {
     public let clickCount: Int
     public let flags: CGEventFlags
     public let finalDragClickCount: Int?
+    public let finalDragModifierFlags: CGEventFlags?
 
     public init(kind: Kind, point: CGPoint, clickCount: Int = 0, flags: CGEventFlags = [],
-                finalDragClickCount: Int? = nil) {
+                finalDragClickCount: Int? = nil, finalDragModifierFlags: CGEventFlags? = nil) {
         self.kind = kind
         self.point = point
         self.clickCount = clickCount
         self.flags = flags
         self.finalDragClickCount = finalDragClickCount
+        self.finalDragModifierFlags = finalDragModifierFlags
     }
 }
 
@@ -71,18 +73,19 @@ public typealias QuartzMouseInjector = QuartzInputInjector
         case .drag(.left): (.leftMouseDragged, .left)
         case .drag(.right): (.rightMouseDragged, .right)
         }
-        func makeEvent(_ type: CGEventType, clickCount: Int) -> CGEvent? {
+        func makeEvent(_ type: CGEventType, clickCount: Int, flags: CGEventFlags) -> CGEvent? {
             guard let event = CGEvent(mouseEventSource: nil, mouseType: type,
                                       mouseCursorPosition: input.point, mouseButton: button) else { return nil }
-            event.flags = event.flags.subtracting(KeyboardModifier.allFlags).union(input.flags)
+            event.flags = event.flags.subtracting(KeyboardModifier.allFlags).union(flags)
             event.setIntegerValueField(.mouseEventClickState, value: Int64(clickCount))
             return event
         }
-        guard let event = makeEvent(type, clickCount: input.clickCount) else { return false }
+        guard let event = makeEvent(type, clickCount: input.clickCount, flags: input.flags) else { return false }
         if case .up = input.kind, let finalDragClickCount = input.finalDragClickCount {
             // A view can update its position on mouseDragged and just end the gesture on mouseUp.
             let dragType: CGEventType = button == .left ? .leftMouseDragged : .rightMouseDragged
-            guard let drag = makeEvent(dragType, clickCount: finalDragClickCount) else { return false }
+            guard let drag = makeEvent(dragType, clickCount: finalDragClickCount,
+                                       flags: input.finalDragModifierFlags ?? input.flags) else { return false }
             drag.post(tap: .cghidEventTap)
         }
         event.post(tap: .cghidEventTap)

@@ -121,6 +121,7 @@ public enum ControllerMouseEvent {
     private var inputSendBlockedAt: ContinuousClock.Instant?
     private var releaseRetryDelay: Duration = .milliseconds(50)
     private var localButtons: Set<MouseButton> = []
+    private var dragEndpoints: [MouseButton: (point: CGPoint, flags: CGEventFlags)] = [:]
     private var nextInputID: UInt64 = 1
     @ObservationIgnored private var shutdownRelease: (eventID: UInt64, completion: AsyncStream<Void>.Continuation)?
     private let now: () -> ContinuousClock.Instant
@@ -282,14 +283,9 @@ public enum ControllerMouseEvent {
                             y: min(1, max(0, (position.y - picture.minY) / picture.height)))
         switch event {
         case .move:
-            let flags: CGEventFlags? = if localButtons.isEmpty {
-                nil
-            } else {
-                capturedKeys.reduce(into: CGEventFlags()) { flags, captured in
-                    if captured.value == .forwarded, let modifier = KeyboardModifier.matching(captured.key) {
-                        flags.formUnion(modifier.flags)
-                    }
-                }
+            let flags = localButtons.isEmpty ? nil : capturedModifierFlags()
+            if let flags {
+                for button in localButtons { dragEndpoints[button] = (point, flags) }
             }
             pendingMove = (point, flags)
         case .down(let button, let count):
@@ -299,10 +295,22 @@ public enum ControllerMouseEvent {
         case .up(let button, let count):
             guard localButtons.remove(button) != nil else { return }
             if pointerChannelOpen { pendingMove = nil }
-            enqueueOrderedInput(.up(button, max(1, count), point))
+            let lastDrag = dragEndpoints.removeValue(forKey: button)
+            let finalDragFlags = lastDrag.flatMap { drag in
+                drag.point == point && drag.flags != capturedModifierFlags() ? drag.flags : nil
+            }
+            enqueueOrderedInput(.up(button, max(1, count), point), finalDragFlags: finalDragFlags)
         case .scroll(let scroll):
             guard scroll.deltaX.isFinite, scroll.deltaY.isFinite else { return }
             enqueueOrderedInput(.scroll(scroll, at: point))
+        }
+    }
+
+    private func capturedModifierFlags() -> CGEventFlags {
+        capturedKeys.reduce(into: CGEventFlags()) { flags, captured in
+            if captured.value == .forwarded, let modifier = KeyboardModifier.matching(captured.key) {
+                flags.formUnion(modifier.flags)
+            }
         }
     }
 
@@ -318,14 +326,21 @@ public enum ControllerMouseEvent {
         capturedKeys = capturedKeys.mapValues { _ in .suppressUntilKeyUp }
     }
 
-    private func enqueueOrderedInput(_ action: InputMessage.Action) {
+    private func enqueueOrderedInput(_ action: InputMessage.Action, finalDragFlags: CGEventFlags? = nil) {
         if !pointerChannelOpen, let pendingMove {
             // Keep the flags in case the queued move is promoted to pointer before it is sent.
             orderedInput.append(InputMessage(nextInputID, move: pendingMove.point, modifierFlags: pendingMove.modifierFlags))
             nextInputID += 1
             self.pendingMove = nil
         }
-        let message = makeInput(action)
+        let message: InputMessage
+        if let finalDragFlags, case let .up(button, count, point) = action {
+            message = InputMessage(nextInputID, mouseUp: button, clickCount: count, at: point,
+                                   finalDragModifierFlags: finalDragFlags)
+            nextInputID += 1
+        } else {
+            message = makeInput(action)
+        }
         if action.changesMouseButtons { lastButtonEventID = message.eventID }
         orderedInput.append(message)
         flushOrderedInput()
@@ -498,6 +513,7 @@ public enum ControllerMouseEvent {
             orderedInput.append(release)
         }
         localButtons.removeAll()
+        dragEndpoints.removeAll()
     }
 
     public init(

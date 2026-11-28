@@ -1158,6 +1158,33 @@ private enum SessionPowerEnd: CaseIterable {
     await host.close()
 }
 
+@Test(.timeLimit(.minutes(1))) @MainActor func pendingPointerHoverDoesNotEraseReliableFallbackDrag() async throws {
+    let peer = OfferPeer()
+    var posted: [PostedMouseEvent] = []
+    let host = HostSessionEngine(capture: Capture(), access: grantedHostPermissions(), inject: {
+        posted.append($0)
+        return true
+    }, makePeer: { _, _ in peer }, send: { _ in })
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
+    let input = try #require(peer.onInput)
+    let pointer = try #require(peer.onPointer)
+    var replies = peer.echoes.stream.makeAsyncIterator()
+    input(.message(InputMessage(1, .down(.left, 1, .zero))))
+    try #require(await replies.next() == InputMessage(1, .echo))
+
+    pointer(.message(InputMessage(4, move: CGPoint(x: 0.75, y: 0.75), afterButtonEventID: 3)))
+    input(.message(InputMessage(2, .move(CGPoint(x: 0.5, y: 0.5)))))
+    input(.message(InputMessage(3, .up(.left, 1, .zero))))
+    #expect(await replies.next() == InputMessage(2, .echo))
+    #expect(await replies.next() == InputMessage(3, .echo))
+    try await waitFor { posted.last?.kind == .move }
+    #expect(posted.map(\.kind) == [.down(.left), .drag(.left), .up(.left), .move])
+    #expect(posted.map(\.point) == [
+        CGPoint(x: -400, y: 50), CGPoint(x: 0, y: 275), CGPoint(x: -400, y: 50), CGPoint(x: 200, y: 387.5),
+    ])
+    await host.close()
+}
+
 @Test(.timeLimit(.minutes(1))) @MainActor func anotherButtonDoesNotReplaceTheDragEndpoint() async throws {
     let peer = OfferPeer()
     var posted: [PostedMouseEvent] = []

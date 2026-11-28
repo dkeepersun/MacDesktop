@@ -1171,6 +1171,44 @@ private func echo(for input: InputMessage) -> InputMessage {
     await host.close()
 }
 
+@Test(.timeLimit(.minutes(1))) @MainActor func queuedClickDoesNotFreezeHoverOnTheHost() async throws {
+    let fixture = try await ControllerFixture()
+    defer { fixture.connection.finish() }
+    try await fixture.startSession(openInput: true)
+
+    let hostPeer = BufferedHostPeer { _ in }
+    var posted: [PostedMouseEvent] = []
+    let host = HostSessionEngine(capture: InputTestCapture(), access: GrantedHostPermissionAccess(), inject: {
+        posted.append($0)
+        return true
+    }, makePeer: { _, _ in hostPeer }, send: { _ in })
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
+    let controller = fixture.controller
+    let picture = CGRect(x: 0, y: 0, width: 1, height: 1)
+    controller.mouse(.down(.left, 1), at: .zero, in: picture)
+    controller.mouse(.up(.left, 1), at: .zero, in: picture)
+    controller.mouse(.move, at: CGPoint(x: 0.5, y: 0.5), in: picture)
+    controller.displayFrame()
+    let move = try #require(fixture.peer.pointerSent.last)
+    hostPeer.onPointer?(.message(move))
+
+    try #require(try await waitFor(.seconds(1)) { !posted.isEmpty })
+    let hover = PostedMouseEvent(kind: .move, point: CGPoint(x: 400, y: 225))
+    #expect(posted == [hover])
+    // The reliable stream has accepted both buttons but has not delivered them yet.
+    #expect(fixture.peer.inputSent.map(\.action) == [.down(.left, 1, .zero), .up(.left, 1, .zero)])
+    let receiveInput = try #require(hostPeer.onInput)
+    for input in fixture.peer.inputSent { receiveInput(.message(input)) }
+    try #require(try await waitFor(.seconds(1)) { posted.count >= 4 })
+    #expect(posted == [
+        hover,
+        PostedMouseEvent(kind: .down(.left), point: .zero, clickCount: 1),
+        PostedMouseEvent(kind: .up(.left), point: .zero, clickCount: 1),
+        hover,
+    ])
+    await host.close()
+}
+
 @Test(.timeLimit(.minutes(1))) @MainActor func reliableInputBypassesTheMovementCapacityLimit() async throws {
     let keyboard = FakeKeyboardTap()
     let fixture = try await ControllerFixture(keyboard: keyboard)
@@ -1555,6 +1593,50 @@ private enum InputCancellation: CaseIterable {
     #expect(posted.last?.kind == .drag(.left))
     #expect(posted.last?.point == CGPoint(x: 400, y: 225))
     #expect(posted.last?.flags.contains(.maskShift) == true)
+    await host.close()
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: [false, true])
+@MainActor func mouseUpPreservesModifiersForTheMissedDragEndpoint(sendsPointerBeforeRelease: Bool) async throws {
+    let keyboard = FakeKeyboardTap()
+    let fixture = try await ControllerFixture(keyboard: keyboard)
+    defer { fixture.connection.finish() }
+    try await fixture.startFocusedSession()
+
+    let hostPeer = BufferedHostPeer { _ in }
+    var posted: [PostedMouseEvent] = []
+    let host = HostSessionEngine(capture: InputTestCapture(), access: GrantedHostPermissionAccess(), inject: {
+        posted.append($0)
+        return true
+    }, injectKey: { _ in true }, makePeer: { _, _ in hostPeer }, send: { _ in })
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
+
+    let controller = fixture.controller
+    let picture = CGRect(x: 0, y: 0, width: 1, height: 1)
+    let endpoint = CGPoint(x: 0.5, y: 0.5)
+    #expect(keyboard.key("ShiftLeft"))
+    controller.mouse(.down(.left, 1), at: .zero, in: picture)
+    controller.mouse(.move, at: endpoint, in: picture)
+    if sendsPointerBeforeRelease { controller.displayFrame() }
+    #expect(keyboard.key("ShiftLeft", down: false))
+    controller.mouse(.up(.left, 1), at: endpoint, in: picture)
+
+    let up = try #require(fixture.peer.inputSent.last)
+    #expect(up.action == .up(.left, 1, endpoint))
+    let wire = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(up)) as? [String: Any])
+    #expect(wire["finalDragModifierFlags"] as? UInt64 == 0x20002)
+    let receiveInput = try #require(hostPeer.onInput)
+    for input in fixture.peer.inputSent {
+        let packet = try JSONEncoder().encode(input)
+        receiveInput(.message(try JSONDecoder().decode(InputMessage.self, from: packet)))
+    }
+    try #require(try await waitFor(.seconds(1)) { posted.count == 2 })
+    let released = try #require(posted.last)
+    #expect(released.kind == .up(.left))
+    #expect(released.point == CGPoint(x: 400, y: 225))
+    #expect(!released.flags.contains(.maskShift))
+    #expect(released.finalDragClickCount == 1)
+    #expect(released.finalDragModifierFlags?.contains(.maskShift) == true)
     await host.close()
 }
 

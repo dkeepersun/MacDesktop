@@ -58,24 +58,26 @@ func TestInputFixturesRoundTrip(t *testing.T) {
 		Value uint16 `json:"value"`
 	}
 	type input struct {
-		Type               string    `json:"type"`
-		ID                 uint64    `json:"eventID"`
-		AfterButtonEventID *uint64   `json:"afterButtonEventID,omitempty"`
-		ModifierFlags      *uint64   `json:"modifierFlags,omitempty"`
-		X                  *float64  `json:"x,omitempty"`
-		Y                  *float64  `json:"y,omitempty"`
-		Button             string    `json:"button,omitempty"`
-		Clicks             int       `json:"clickCount,omitempty"`
-		Code               string    `json:"code,omitempty"`
-		Repeat             *bool     `json:"repeat,omitempty"`
-		MacOSKey           *macOSKey `json:"macOSKey,omitempty"`
-		DeltaX             *float64  `json:"deltaX,omitempty"`
-		DeltaY             *float64  `json:"deltaY,omitempty"`
-		ScrollPhase        *uint32   `json:"scrollPhase,omitempty"`
-		MomentumPhase      *uint32   `json:"momentumPhase,omitempty"`
+		Type                   string    `json:"type"`
+		ID                     uint64    `json:"eventID"`
+		AfterButtonEventID     *uint64   `json:"afterButtonEventID,omitempty"`
+		ModifierFlags          *uint64   `json:"modifierFlags,omitempty"`
+		FinalDragModifierFlags *uint64   `json:"finalDragModifierFlags,omitempty"`
+		X                      *float64  `json:"x,omitempty"`
+		Y                      *float64  `json:"y,omitempty"`
+		Button                 string    `json:"button,omitempty"`
+		Clicks                 int       `json:"clickCount,omitempty"`
+		Code                   string    `json:"code,omitempty"`
+		Repeat                 *bool     `json:"repeat,omitempty"`
+		MacOSKey               *macOSKey `json:"macOSKey,omitempty"`
+		DeltaX                 *float64  `json:"deltaX,omitempty"`
+		DeltaY                 *float64  `json:"deltaY,omitempty"`
+		ScrollPhase            *uint32   `json:"scrollPhase,omitempty"`
+		MomentumPhase          *uint32   `json:"momentumPhase,omitempty"`
 	}
 	fixtures := []string{
-		"input/mouseMove", "input/mouseDown", "input/mouseUp", "input/keyDown", "input/keyDown-repeat",
+		"input/mouseMove", "input/mouseDown", "input/mouseUp", "input/mouseUp-finalDragModifiers",
+		"input/keyDown", "input/keyDown-repeat",
 		"input/keyDown-macOSAuxiliary", "input/keyUp", "input/keyUp-macOSVirtual", "input/releaseAll",
 		"input/inputEcho", "input/inputNotExecuted", "input/scroll-trackpad", "input/scroll-momentum",
 		"input/scroll-wheel", "pointer/mouseMove",
@@ -105,6 +107,13 @@ func TestInputFixturesRoundTrip(t *testing.T) {
 				}
 			} else if message.AfterButtonEventID != nil || message.ModifierFlags != nil {
 				t.Fatalf("unexpected pointer metadata in a reliable input fixture: %s", data)
+			}
+			if name == "mouseUp-finalDragModifiers" {
+				if message.FinalDragModifierFlags == nil || *message.FinalDragModifierFlags != 0x20002 {
+					t.Fatalf("expected left Shift flags for the drag endpoint: %s", data)
+				}
+			} else if message.FinalDragModifierFlags != nil {
+				t.Fatalf("unexpected drag endpoint metadata: %s", data)
 			}
 			switch kind {
 			case "mouseMove", "mouseDown", "mouseUp":

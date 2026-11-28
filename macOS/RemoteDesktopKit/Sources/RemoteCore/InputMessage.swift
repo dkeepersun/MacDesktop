@@ -71,25 +71,36 @@ public struct InputMessage: Codable, Equatable, Sendable {
     public let action: Action
     public let afterButtonEventID: UInt64?
     public let modifierFlags: CGEventFlags?
+    public let finalDragModifierFlags: CGEventFlags?
 
     public init(_ eventID: UInt64, _ action: Action) {
-        self.eventID = eventID
-        self.action = action
-        afterButtonEventID = nil
-        modifierFlags = nil
+        self.init(eventID, action, afterButtonEventID: nil, modifierFlags: nil, finalDragModifierFlags: nil)
     }
 
     public init(_ eventID: UInt64, move point: CGPoint, afterButtonEventID: UInt64? = nil,
                 modifierFlags: CGEventFlags? = nil) {
+        self.init(eventID, .move(point), afterButtonEventID: afterButtonEventID,
+                  modifierFlags: modifierFlags, finalDragModifierFlags: nil)
+    }
+
+    package init(_ eventID: UInt64, mouseUp button: MouseButton, clickCount: Int, at point: CGPoint,
+                 finalDragModifierFlags: CGEventFlags) {
+        self.init(eventID, .up(button, clickCount, point), afterButtonEventID: nil,
+                  modifierFlags: nil, finalDragModifierFlags: finalDragModifierFlags)
+    }
+
+    private init(_ eventID: UInt64, _ action: Action, afterButtonEventID: UInt64?,
+                 modifierFlags: CGEventFlags?, finalDragModifierFlags: CGEventFlags?) {
         self.eventID = eventID
-        action = .move(point)
+        self.action = action
         self.afterButtonEventID = afterButtonEventID
         self.modifierFlags = modifierFlags
+        self.finalDragModifierFlags = finalDragModifierFlags
     }
 
     private enum Field: String, CodingKey {
         case eventID, type, button, clickCount, x, y, code, `repeat`, macOSKey, afterButtonEventID
-        case modifierFlags
+        case modifierFlags, finalDragModifierFlags
         case deltaX, deltaY, scrollPhase, momentumPhase
     }
     private enum Kind: String, Codable {
@@ -122,11 +133,17 @@ public struct InputMessage: Codable, Equatable, Sendable {
             throw DecodingError.dataCorruptedError(forKey: .afterButtonEventID, in: fields,
                                                    debugDescription: "Expected an earlier button event ID on a movement")
         }
-        modifierFlags = try fields.decodeIfPresent(UInt64.self, forKey: .modifierFlags).map(CGEventFlags.init(rawValue:))
-        if let modifierFlags, kind != .mouseMove || !modifierFlags.isSubset(of: KeyboardModifier.allFlags) {
-            throw DecodingError.dataCorruptedError(forKey: .modifierFlags, in: fields,
-                                                   debugDescription: "Expected keyboard modifier flags on a movement")
+        func decodeFlags(_ field: Field, for expectedKind: Kind) throws -> CGEventFlags? {
+            guard let value = try fields.decodeIfPresent(UInt64.self, forKey: field) else { return nil }
+            let flags = CGEventFlags(rawValue: value)
+            guard kind == expectedKind, flags.isSubset(of: KeyboardModifier.allFlags) else {
+                throw DecodingError.dataCorruptedError(forKey: field, in: fields,
+                                                       debugDescription: "Unexpected keyboard modifier flags")
+            }
+            return flags
         }
+        modifierFlags = try decodeFlags(.modifierFlags, for: .mouseMove)
+        finalDragModifierFlags = try decodeFlags(.finalDragModifierFlags, for: .mouseUp)
         func coordinate(_ key: Field) throws -> CGFloat {
             let value = try fields.decode(CGFloat.self, forKey: key)
             guard (0...1).contains(value) else {
@@ -197,6 +214,7 @@ public struct InputMessage: Codable, Equatable, Sendable {
             try position(point)
             try fields.encode(button, forKey: .button)
             try fields.encode(count, forKey: .clickCount)
+            try fields.encodeIfPresent(finalDragModifierFlags?.rawValue, forKey: .finalDragModifierFlags)
         case let .scroll(scroll, point):
             try fields.encode(scroll.deltaX, forKey: .deltaX)
             try fields.encode(scroll.deltaY, forKey: .deltaY)
