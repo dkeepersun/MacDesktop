@@ -80,6 +80,7 @@ public extension HostSessionPeer {
 
 @MainActor public protocol ControllerSessionPeer: SessionPeer {
     var onCursor: ((CursorShape) -> Void)? { get set }
+    var isPointerChannelOpen: Bool { get }
     func sendPointer(_ message: InputMessage) -> Bool
 }
 

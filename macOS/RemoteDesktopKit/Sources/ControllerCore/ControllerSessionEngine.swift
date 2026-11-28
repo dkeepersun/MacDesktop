@@ -5,6 +5,7 @@ import RemoteCore
 
 public enum ControllerMouseEvent {
     case move
+    case drag
     case down(MouseButton, Int)
     case up(MouseButton, Int)
     case scroll(ScrollInput)
@@ -111,7 +112,11 @@ public enum ControllerMouseEvent {
     public private(set) var sessionStatistics: ControllerSessionStatistics?
     private enum InputChannelState { case connecting, open, closed }
     private var inputChannelState = InputChannelState.closed
-    private var pointerChannelOpen = false
+    private var openPointerPeer: (any ControllerSessionPeer)? {
+        guard inputChannelState != .closed, let peer = session?.peer as? any ControllerSessionPeer,
+              peer.isPointerChannelOpen else { return nil }
+        return peer
+    }
     private var pendingMove: (point: CGPoint, hoverFlags: CGEventFlags?)?
     private var nextHoverID: UInt64 = 1
     private var orderedInput: ArraySlice<InputMessage.Action> = []
@@ -281,9 +286,11 @@ public enum ControllerMouseEvent {
         switch event {
         case .move:
             pendingMove = (point, localButtons.isEmpty ? capturedModifierFlags() : nil)
+        case .drag:
+            pendingMove = (point, nil)
         case .down(let button, let count):
             guard count > 0, localButtons.insert(button).inserted else { return }
-            if pointerChannelOpen, pendingMove?.hoverFlags != nil { pendingMove = nil }
+            if pendingMove?.hoverFlags != nil, openPointerPeer != nil { pendingMove = nil }
             enqueueOrderedInput(.down(button, count, point))
         case .up(let button, let count):
             guard localButtons.remove(button) != nil else { return }
@@ -315,7 +322,7 @@ public enum ControllerMouseEvent {
     }
 
     private func enqueueOrderedInput(_ action: InputMessage.Action) {
-        if let pendingMove, !pointerChannelOpen || pendingMove.hoverFlags == nil {
+        if let pendingMove, pendingMove.hoverFlags == nil || openPointerPeer == nil {
             orderedInput.append(.move(pendingMove.point))
             self.pendingMove = nil
         }
@@ -369,8 +376,7 @@ public enum ControllerMouseEvent {
     }
 
     public func displayFrame() {
-        if pointerChannelOpen, let pendingMove, let flags = pendingMove.hoverFlags,
-           let peer = session?.peer as? any ControllerSessionPeer {
+        if let pendingMove, let flags = pendingMove.hoverFlags, let peer = openPointerPeer {
             if peer.sendPointer(InputMessage(nextHoverID, hoverAt: pendingMove.point, modifierFlags: flags)) {
                 nextHoverID += 1
                 self.pendingMove = nil
@@ -436,7 +442,6 @@ public enum ControllerMouseEvent {
 
     private func clearInput() {
         inputChannelState = .closed
-        pointerChannelOpen = false
         shutdownRelease?.completion.finish()
         inputEchoes = InputEchoTracker()
         captureSuspended = false
@@ -626,14 +631,6 @@ public enum ControllerMouseEvent {
                     }
                 }
                 inputChannelState = .connecting
-                peer.onPointer = { [weak self, weak current] event in
-                    guard let self, let current, self.session === current, inputChannelState != .closed else { return }
-                    switch event {
-                    case .opened: pointerChannelOpen = true
-                    case .closed: pointerChannelOpen = false
-                    case .message, .hostVideoDiagnostics: break
-                    }
-                }
                 peer.onInput = { [weak self, weak current] event in
                     guard let self, let current, self.session === current else { return }
                     switch event {
@@ -801,7 +798,6 @@ public enum ControllerMouseEvent {
         if inputChannelState != .closed { inputLogger.notice("Closing input channel during session teardown") }
         clearInput()
         session?.peer.onInput = nil
-        session?.peer.onPointer = nil
         session?.close()
         session = nil
         selectedHostID = nil

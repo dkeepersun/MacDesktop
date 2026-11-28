@@ -239,6 +239,8 @@ enum WebRTCError: Error {
         return inputChannel.bufferedAmount <= Self.movementBufferLimit
     }
 
+    var isPointerChannelOpen: Bool { pointerChannel?.readyState == .open }
+
     func sendPointer(_ message: InputMessage) -> Bool {
         guard case .move = message.action, message.modifierFlags != nil,
               let pointerChannel, pointerChannel.readyState == .open,

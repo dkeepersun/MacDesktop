@@ -221,7 +221,7 @@ import Testing
         try #require(await controller.requestSession(with: host))
         try await connection.deliver(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
         if openInput { peer.onInput?(.opened) }
-        if hasPointer { peer.onPointer?(.opened) }
+        peer.isPointerChannelOpen = hasPointer
     }
 
     func startFocusedSession(hasPointer: Bool = false) async throws {
@@ -240,7 +240,6 @@ private func echo(for input: InputMessage) -> InputMessage {
     let fixture = try await ControllerFixture()
     defer { fixture.connection.finish() }
     try await fixture.startSession(openInput: true)
-    let pointer = try #require(fixture.peer.onPointer)
     let controller = fixture.controller
     let picture = CGRect(x: 0, y: 0, width: 1, height: 1)
     let first = CGPoint(x: 0.25, y: 0.25)
@@ -252,7 +251,7 @@ private func echo(for input: InputMessage) -> InputMessage {
     #expect(fixture.peer.inputSent == [InputMessage(1, .move(first))])
     #expect(fixture.peer.pointerSent.isEmpty)
 
-    pointer(.opened)
+    fixture.peer.isPointerChannelOpen = true
     controller.mouse(.move, at: first, in: picture)
     controller.mouse(.move, at: middle, in: picture)
     controller.displayFrame()
@@ -264,14 +263,13 @@ private func echo(for input: InputMessage) -> InputMessage {
     controller.displayFrame()
     #expect(fixture.peer.inputSent.count == 1)
     #expect(fixture.peer.pointerSent.count == 1)
-    pointer(.closed)
+    fixture.peer.isPointerChannelOpen = false
     controller.displayFrame()
     #expect(fixture.peer.inputSent == [InputMessage(1, .move(first)), InputMessage(2, .move(last))])
 
     await controller.disconnect()
     #expect(fixture.peer.closed)
     #expect(fixture.peer.onInput == nil)
-    #expect(fixture.peer.onPointer == nil)
 }
 
 @Test(.timeLimit(.minutes(1))) @MainActor func dragAndModifierTransitionsUseReliableInputInOrder() async throws {
@@ -304,6 +302,30 @@ private func echo(for input: InputMessage) -> InputMessage {
     controller.mouse(.move, at: start, in: picture)
     controller.displayFrame()
     #expect(fixture.peer.pointerSent == [InputMessage(1, hoverAt: start, modifierFlags: [])])
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func physicalDragStaysReliableWhenCancellationClearsForwardedButtons() async throws {
+    let keyboard = FakeKeyboardTap()
+    let fixture = try await ControllerFixture(keyboard: keyboard)
+    defer { fixture.connection.finish() }
+    try await fixture.startFocusedSession(hasPointer: true)
+    let controller = fixture.controller
+    let picture = CGRect(x: 0, y: 0, width: 1, height: 1)
+    let end = CGPoint(x: 0.5, y: 0.5)
+    controller.mouse(.down(.left, 1), at: .zero, in: picture)
+    fixture.peer.acceptInput = false
+    #expect(keyboard.key("KeyA"))
+    try #require(try await waitFor(.seconds(2)) {
+        fixture.peer.inputAttempts.contains { $0.action == .releaseAll }
+    })
+
+    controller.mouse(.drag, at: end, in: picture)
+    controller.displayFrame()
+    #expect(fixture.peer.pointerSent.isEmpty)
+    fixture.peer.acceptInput = true
+    try #require(await fixture.peer.waitForInput(.releaseAll) != nil)
+    controller.displayFrame()
+    #expect(fixture.peer.inputSent.map(\.action) == [.down(.left, 1, .zero), .releaseAll, .move(end)])
 }
 
 @Test(.timeLimit(.minutes(1))) @MainActor func hoverKeepsItsModifiersWhileReliableInputIsBlocked() async throws {
@@ -2035,11 +2057,12 @@ private enum InputCancellation: CaseIterable {
     let localCandidates = AsyncStream<ICECandidate> { $0.finish() }
     var onInput: ((InputChannelEvent) -> Void)?
     var onPointer: ((InputChannelEvent) -> Void)?
+    var isPointerChannelOpen = false
     var acceptPointer = true
     private(set) var pointerSent: [InputMessage] = []
 
     func sendPointer(_ message: InputMessage) -> Bool {
-        guard acceptPointer, !closed else { return false }
+        guard isPointerChannelOpen, acceptPointer, !closed else { return false }
         pointerSent.append(message)
         return true
     }
@@ -2281,7 +2304,7 @@ private let smallCursorPNG = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAIAAA
     click(focus: .focused, passesForwardingGuards: true)
 
     #expect(mouse.forward(.down(.left, 1), at: CGPoint(x: 250, y: 112.5), in: bounds, focus: .focused))
-    #expect(mouse.forward(.move, at: hover, in: bounds, focus: .focused))
+    #expect(mouse.forward(.drag, at: hover, in: bounds, focus: .focused))
     #expect(mouse.forward(.up(.left, 1), at: hover, in: bounds, focus: .focused))
     try #require(try await waitFor(.seconds(3)) { posted.count >= 6 && controller.inputEchoRTT != nil })
     let sharedDisplayPoint = CGPoint(x: 160, y: 120)
