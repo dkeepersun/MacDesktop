@@ -197,7 +197,8 @@ import Testing
         hostOnline: Bool = true,
         renderIntervalSeconds: @escaping @MainActor () -> Double? = { nil },
         logVideoDiagnostics: (@MainActor (String) -> Void)? = nil,
-        clipboard: (any Clipboard)? = nil, transferSleep: @escaping TransferSleep = { try await Task.sleep(for: $0) },
+        clipboard: (any Clipboard)? = nil, fileTransfers: FileTransferConfiguration? = nil,
+        transferSleep: @escaping TransferSleep = { try await Task.sleep(for: $0) },
         clipboardSyncEnabled: Bool = true, saveClipboardSyncPreference: @escaping (Bool) -> Void = { _ in }
     ) async throws {
         host = Device(role: .host, name: "Mac mini", installationID: "mini-1", online: hostOnline)
@@ -209,7 +210,7 @@ import Testing
             saveKeyboardCapturePreference: saveKeyboardCapturePreference, now: now,
             savedHostID: savedHostID, resumeHostID: resumeHostID,
             renderIntervalSeconds: renderIntervalSeconds, logVideoDiagnostics: logVideoDiagnostics,
-            clipboard: clipboard, transferSleep: transferSleep,
+            clipboard: clipboard, fileTransfers: fileTransfers, transferSleep: transferSleep,
             clipboardSyncEnabled: clipboardSyncEnabled, saveClipboardSyncPreference: saveClipboardSyncPreference
         )
         controller.connect(to: "server")
@@ -2807,6 +2808,254 @@ private func largeCursorImage() throws -> Data {
     #expect(hostChannel.sent.isEmpty)
 }
 
+@Test(.timeLimit(.minutes(1)), arguments: [true, false])
+@MainActor func fileCopyKeepsSessionInputIndependentAndDisconnectClearsItsPresentation(fromHost: Bool) async throws {
+    let directory = URL(fileURLWithPath: #filePath)
+        .appending(path: "../../../../../.cache/file-transfer-tests/\(UUID())")
+        .standardizedFileURL
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let sample = directory.appendingPathComponent("sample.bin")
+    try Data(repeating: 7, count: 1024 * 1024).write(to: sample)
+    let files = FileTransferConfiguration(
+        receivingFolder: LocalReceivingFolder(
+            directory: directory.appendingPathComponent("receiving-folder", isDirectory: true), owner: .controller
+        )
+    )
+    let controllerClipboard = SessionTestClipboard()
+    let hostClipboard = SessionTestClipboard()
+    let controllerClock = SessionTransferClock()
+    let hostClock = SessionTransferClock()
+    let keyboard = FakeKeyboardTap()
+    let fixture = try await ControllerFixture(keyboard: keyboard, clipboard: controllerClipboard,
+                                              fileTransfers: files, transferSleep: controllerClock.sleep)
+    defer { fixture.connection.finish() }
+    try await fixture.startFocusedSession()
+    let controller = fixture.controller
+    let hostPeer = BufferedHostPeer { _ in }
+    var postedKeys: [PostedKeyEvent] = []
+    var postedMouse: [PostedMouseEvent] = []
+    let host = HostSessionEngine(
+        capture: InputTestCapture(), access: GrantedHostPermissionAccess(),
+        inject: { postedMouse.append($0); return true }, injectKey: { postedKeys.append($0); return true },
+        clipboard: hostClipboard, fileTransfers: files,
+        transferSleep: hostClock.sleep, makePeer: { _, _ in hostPeer }, send: { _ in }
+    )
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
+    fixture.peer.forwardInput = { [weak hostPeer] in hostPeer?.onInput?(.message($0)) }
+
+    let hostChannel = hostPeer.clipboardChannel
+    let controllerChannel = fixture.peer.clipboardChannel
+    fixture.peer.isPointerChannelOpen = hostPeer.channelLabels.contains(SessionDataChannelLabel.pointer.rawValue)
+    let receiveHover = try #require(hostPeer.onPointer)
+    hostChannel.open()
+    controllerChannel.open()
+    controllerChannel.deliver(to: hostChannel)
+    hostChannel.deliver(to: controllerChannel)
+    try #require(controller.clipboardSyncStatus == .enabled)
+
+    let sender = fromHost ? hostChannel : controllerChannel
+    let receiver = fromHost ? controllerChannel : hostChannel
+    let source = fromHost ? hostClipboard : controllerClipboard
+    let target = fromHost ? controllerClipboard : hostClipboard
+    let senderClock = fromHost ? hostClock : controllerClock
+    source.copy([.fileURL: Data(sample.absoluteString.utf8)])
+    try #require(await waitFor(.seconds(2)) {
+        senderClock.tick()
+        return sender.sent.contains { $0.isBinary }
+    })
+    sender.bufferedAmount = 512 * 1024
+    sender.deliver(to: receiver)
+    #expect(host.transferPresentation.activeFiles.first?.receiving == !fromHost)
+    #expect(controller.transferPresentation.activeFiles.first?.receiving == fromHost)
+
+    let picture = CGRect(x: 0, y: 0, width: 100, height: 100)
+    let hover = CGPoint(x: 50, y: 50)
+    controller.mouse(.move, at: hover, in: picture)
+    controller.displayFrame()
+    #expect(fixture.peer.pointerSent == [InputMessage(1, hoverAt: CGPoint(x: 0.5, y: 0.5), modifierFlags: [])])
+    receiveHover(.message(try #require(fixture.peer.pointerSent.last)))
+    #expect(postedMouse == [PostedMouseEvent(kind: .move, point: CGPoint(x: 400, y: 225))])
+
+    let key: PhysicalKey = "KeyA"
+    _ = keyboard.key(key)
+    controller.mouse(.down(.left, 1), at: .zero, in: picture)
+    #expect(fixture.peer.inputSent.contains { $0.action == .keyDown(key) })
+    #expect(fixture.peer.inputSent.contains { $0.action == .down(.left, 1, .zero) })
+    try #require(await waitFor(.seconds(2)) {
+        postedKeys.contains { $0.code == "KeyA" && $0.isDown } &&
+            postedMouse.contains { $0.kind == .down(.left) }
+    })
+    #expect(target.items.isEmpty)
+
+    let invalid = TransferControl(.start, id: UUID(), contentType: "text/plain", byteCount: -1, revision: 2)
+    receiver.onTransfer?(.message(try JSONEncoder().encode(invalid), isBinary: false))
+    receiver.deliver(to: sender)
+    #expect(controller.clipboardNotice == "剪贴板内容无效，未同步")
+    #expect(host.transferPresentation.notice == "剪贴板内容无效，未同步")
+
+    let ended = SignalingMessage(.sessionEnded(sessionID: "session-1", reason: .peerEnded))
+    try await host.receive(ended)
+    try await fixture.connection.deliver(ended)
+    #expect(host.transferPresentation.activeFiles.isEmpty)
+    #expect(controller.transferPresentation.activeFiles.isEmpty)
+    #expect(host.transferPresentation.notice == nil)
+    #expect(controller.clipboardNotice == nil)
+    #expect(postedKeys.contains { $0.code == "KeyA" && !$0.isDown })
+    #expect(postedMouse.contains { $0.kind == .up(.left) })
+    await host.close()
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: [Device.Role.host, .controller])
+@MainActor func appAndSessionStartupDiscardOnlyTheirStaleTransfers(role: Device.Role) async throws {
+    let directory = URL(fileURLWithPath: #filePath)
+        .appending(path: "../../../../../.cache/file-transfer-tests/\(UUID())")
+        .standardizedFileURL
+    defer { try? FileManager.default.removeItem(at: directory) }
+    func makeStaleDirectory(for role: Device.Role) throws -> URL {
+        let previousApp = LocalReceivingFolder(directory: directory, owner: role)
+        let url = try previousApp.makeStagingDirectory()
+        try Data([1]).write(to: url.appendingPathComponent("partial.bin"))
+        return url
+    }
+    let startupStale = try makeStaleDirectory(for: role)
+    let otherAppStale = try makeStaleDirectory(for: role == .host ? .controller : .host)
+    let prefix = ".远程桌面-传输中-\(role.rawValue)-"
+    let interrupted = directory.appendingPathComponent(prefix + UUID().uuidString, isDirectory: true)
+    try FileManager.default.createDirectory(at: interrupted, withIntermediateDirectories: false)
+    let userFolder = directory.appendingPathComponent(prefix + "个人资料", isDirectory: true)
+    try FileManager.default.createDirectory(at: userFolder, withIntermediateDirectories: false)
+    let finished = directory.appendingPathComponent(prefix + UUID().uuidString)
+    try Data([2]).write(to: finished)
+    let finishedFolder = directory.appendingPathComponent(".transfer-\(role.rawValue)-\(UUID())", isDirectory: true)
+    try FileManager.default.createDirectory(at: finishedFolder, withIntermediateDirectories: false)
+    let finishedChild = finishedFolder.appendingPathComponent("complete.bin")
+    try Data([3]).write(to: finishedChild)
+    let link = directory.appendingPathComponent(prefix + UUID().uuidString)
+    try FileManager.default.createSymbolicLink(at: link, withDestinationURL: otherAppStale)
+    let folder = LocalReceivingFolder(directory: directory, owner: role)
+    let files = FileTransferConfiguration(receivingFolder: folder)
+    let fixture = try await ControllerFixture(clipboard: SessionTestClipboard(), fileTransfers: role == .controller ? files : nil)
+    defer { fixture.connection.finish() }
+    let peer = BufferedHostPeer { _ in }
+    let host = HostSessionEngine(
+        capture: InputTestCapture(), access: GrantedHostPermissionAccess(), inject: { _ in true },
+        clipboard: SessionTestClipboard(), fileTransfers: role == .host ? files : nil,
+        makePeer: { _, _ in peer }, send: { _ in }
+    )
+    #expect(try await waitFor(.seconds(2)) { !FileManager.default.fileExists(atPath: startupStale.path) })
+    #expect(try await waitFor(.seconds(2)) { !FileManager.default.fileExists(atPath: interrupted.path) })
+
+    let sessionStale = try makeStaleDirectory(for: role)
+    let sessionInterrupted = directory.appendingPathComponent(prefix + UUID().uuidString, isDirectory: true)
+    try FileManager.default.createDirectory(at: sessionInterrupted, withIntermediateDirectories: false)
+    let otherInstance = LocalReceivingFolder(directory: directory, owner: role)
+    let active = try otherInstance.makeStagingDirectory()
+    defer { otherInstance.discard(active) }
+    let activeChild = active.appendingPathComponent("in-flight.bin")
+    try Data([4]).write(to: activeChild)
+    if role == .controller {
+        try await fixture.startSession()
+    } else {
+        try await host.receive(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
+    }
+    #expect(try await waitFor(.seconds(2)) { !FileManager.default.fileExists(atPath: sessionStale.path) })
+    #expect(try await waitFor(.seconds(2)) { !FileManager.default.fileExists(atPath: sessionInterrupted.path) })
+    #expect(try Data(contentsOf: activeChild) == Data([4]))
+    #expect(try Data(contentsOf: finished) == Data([2]))
+    #expect(try Data(contentsOf: finishedChild) == Data([3]))
+    #expect(try FileManager.default.contentsOfDirectory(atPath: userFolder.path).isEmpty)
+    #expect(try Data(contentsOf: otherAppStale.appendingPathComponent("partial.bin")) == Data([1]))
+    #expect(try FileManager.default.destinationOfSymbolicLink(atPath: link.path) == otherAppStale.path)
+    await host.close()
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: [true, false], [true, false])
+@MainActor func shutdownDoesNotWaitForAnInterruptedFileWrite(receivingOnHost: Bool, disconnectFirst: Bool) async throws {
+    let directory = URL(fileURLWithPath: #filePath)
+        .appending(path: "../../../../../.cache/file-transfer-tests/\(UUID())")
+        .standardizedFileURL
+    let folder = BlockingReceivingFolder(directory: directory, owner: receivingOnHost ? .host : .controller)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    defer { folder.resumeWrite() }
+    let files = FileTransferConfiguration(receivingFolder: folder)
+    let fixture = try await ControllerFixture(clipboard: SessionTestClipboard(), fileTransfers: files)
+    defer { fixture.connection.finish() }
+    try await fixture.startSession()
+    let signaling = HostSignaling()
+    let peer = BufferedHostPeer { _ in }
+    let host = HostSessionEngine(
+        capture: InputTestCapture(), access: GrantedHostPermissionAccess(), inject: { _ in true },
+        clipboard: SessionTestClipboard(), fileTransfers: files, makePeer: { _, _ in peer }, send: { _ in }
+    )
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
+
+    let hostChannel = peer.clipboardChannel
+    let controllerChannel = fixture.peer.clipboardChannel
+    hostChannel.open()
+    controllerChannel.open()
+    controllerChannel.deliver(to: hostChannel)
+    hostChannel.deliver(to: controllerChannel)
+    try #require(fixture.controller.clipboardSyncStatus == .enabled)
+    let receiver = receivingOnHost ? hostChannel : controllerChannel
+
+    let id = UUID()
+    let manifest = Data(#"[{"root":0,"path":["sample.bin"],"byteCount":1}]"#.utf8)
+    let start = TransferControl(.fileStart, id: id, byteCount: 1, manifestByteCount: manifest.count, revision: 1)
+    let chunk = TransferChunk(kind: .file, id: id, sequence: 0, payload: manifest + Data([7]))
+    receiver.onTransfer?(.message(try JSONEncoder().encode(start), isBinary: false))
+    receiver.onTransfer?(.message(chunk.encode(), isBinary: true))
+    try #require(await waitFor(.seconds(2)) {
+        (try? FileManager.default.contentsOfDirectory(atPath: directory.path).count) == 1
+    })
+
+    if disconnectFirst {
+        let ended = SignalingMessage(.sessionEnded(sessionID: "session-1", reason: .peerEnded))
+        if receivingOnHost { try await host.receive(ended) }
+        else { try await fixture.connection.deliver(ended) }
+        #expect(receiver.onTransfer == nil)
+    }
+
+    var didShutDown = false
+    let shutdown = Task {
+        if receivingOnHost { await signaling.shutdown(engine: host) }
+        else { _ = await fixture.controller.shutdown(afterLastWindowClosed: false) }
+        didShutDown = true
+    }
+    try #require(await waitFor(.seconds(2)) { receiver.onTransfer == nil })
+    // Hold the write beyond the host's one-second signaling shutdown budget.
+    let returnedWhileWriting = try await waitFor(.milliseconds(1200)) { didShutDown }
+    #expect(returnedWhileWriting)
+    folder.resumeWrite()
+    await shutdown.value
+    #expect(try await waitFor(.seconds(2)) {
+        try FileManager.default.contentsOfDirectory(atPath: directory.path).isEmpty
+    })
+    await host.close()
+}
+
+private final class BlockingReceivingFolder: FileReceivingFolder {
+    private let folder: LocalReceivingFolder
+    private let writeGate = DispatchSemaphore(value: 0)
+
+    init(directory: URL, owner: Device.Role) {
+        folder = LocalReceivingFolder(directory: directory, owner: owner)
+    }
+
+    func makeStagingDirectory() throws -> URL {
+        let staging = try folder.makeStagingDirectory()
+        _ = writeGate.wait(timeout: .now() + .seconds(8))
+        return staging
+    }
+
+    func resumeWrite() { writeGate.signal() }
+    func publish(_ roots: [StagedFile], from staging: URL) throws -> [URL] {
+        try folder.publish(roots, from: staging)
+    }
+    func discard(_ staging: URL) { folder.discard(staging) }
+    func discardStaleTransfers() { folder.discardStaleTransfers() }
+}
+
 private enum HostClipboardReadInterruption: CaseIterable, Sendable {
     case newCopy, disableSync, endSession
 }
@@ -3061,7 +3310,8 @@ private final class SlowHostPasteboard: NSObject, SystemPasteboardAccess, NSPast
     host.checkClipboard()
     try #require(await waitFor(.seconds(2)) { source.completedReads == 1 })
     host.checkClipboard()
-    #expect(hostChannel.sent.isEmpty)
+    #expect(hostChannel.sent.count == 1)
+    #expect(hostChannel.controls().first?.reason == .invalidContent)
     hostChannel.deliver(to: controllerChannel)
     #expect(destination.text == "保留目标剪贴板")
 }

@@ -23,14 +23,27 @@ func TestTransferFixturesRoundTrip(t *testing.T) {
 		ContentType       string `json:"contentType,omitempty"`
 		ManifestByteCount int    `json:"manifestByteCount,omitempty"`
 		ByteCount         *int   `json:"byteCount,omitempty"`
+		NextSequence      *int   `json:"nextSequence,omitempty"`
 		Revision          uint64 `json:"revision,omitempty"`
 		Enabled           *bool  `json:"enabled,omitempty"`
 		Reason            string `json:"reason,omitempty"`
+	}
+	type fileEntry struct {
+		Root      int      `json:"root"`
+		Path      []string `json:"path"`
+		ByteCount *int     `json:"byteCount,omitempty"`
 	}
 	const id = "01234567-89AB-4CDE-8FAB-0123456789AB"
 	for _, tc := range []struct{ fixture, kind string }{
 		{"start", "start"},
 		{"start-mixed", "start"},
+		{"file-start", "fileStart"},
+		{"file-progress", "fileProgress"},
+		{"file-end", "fileEnd"},
+		{"file-cancel", "fileCancel"},
+		{"file-ack", "fileAck"},
+		{"error-file-transfer-failed", "fileError"},
+		{"error-source-changed", "fileError"},
 		{"end", "end"},
 		{"cancel", "cancel"},
 		{"ack", "ack"},
@@ -81,6 +94,42 @@ func TestTransferFixturesRoundTrip(t *testing.T) {
 					t.Fatal(err)
 				}
 				assertSameJSON(t, manifestJSON, encoded)
+			case "file-start":
+				manifestJSON, err := os.ReadFile("../protocol/transfer/file-manifest.json")
+				if err != nil {
+					t.Fatal(err)
+				}
+				manifestJSON = bytes.TrimSpace(manifestJSON)
+				var entries []fileEntry
+				if err := json.Unmarshal(manifestJSON, &entries); err != nil {
+					t.Fatal(err)
+				}
+				if message.ContentType != "" || message.ByteCount == nil || *message.ByteCount != 6 ||
+					message.ManifestByteCount != len(manifestJSON) || message.Revision != 2 || len(entries) != 3 ||
+					entries[0].Root != 0 || !slices.Equal(entries[0].Path, []string{"资料"}) || entries[0].ByteCount != nil ||
+					entries[1].Root != 0 || !slices.Equal(entries[1].Path, []string{"资料", "note.txt"}) ||
+					entries[1].ByteCount == nil || *entries[1].ByteCount != 6 ||
+					entries[2].Root != 1 || !slices.Equal(entries[2].Path, []string{"empty.txt"}) ||
+					entries[2].ByteCount == nil || *entries[2].ByteCount != 0 {
+					t.Fatalf("invalid file start or manifest: %s %s", original, manifestJSON)
+				}
+				encoded, err := json.Marshal(entries)
+				if err != nil {
+					t.Fatal(err)
+				}
+				assertSameJSON(t, manifestJSON, encoded)
+			case "file-progress":
+				if message.NextSequence == nil || *message.NextSequence != 1 {
+					t.Fatalf("invalid file acknowledgement: %s", original)
+				}
+			case "error-file-transfer-failed":
+				if message.Reason != "fileTransferFailed" {
+					t.Fatalf("invalid file error payload: %s", original)
+				}
+			case "error-source-changed":
+				if message.Reason != "sourceChanged" {
+					t.Fatalf("invalid source-change error payload: %s", original)
+				}
 			case "clipboardSync":
 				if message.Enabled == nil || *message.Enabled {
 					t.Fatalf("invalid clipboardSync payload: %s", original)
@@ -106,28 +155,43 @@ func TestTransferFixturesRoundTrip(t *testing.T) {
 		})
 	}
 
-	t.Run("binary chunk", func(t *testing.T) {
-		const headerSize = 20
-		original, err := os.ReadFile("../protocol/transfer/chunk.hex")
-		if err != nil {
-			t.Fatal(err)
-		}
-		packet, err := hex.DecodeString(strings.TrimSpace(string(original)))
-		if err != nil || len(packet) <= headerSize || len(packet) > 64*1024 {
-			t.Fatalf("invalid binary chunk: %x (%v)", packet, err)
-		}
+	fileManifest, err := os.ReadFile("../protocol/transfer/file-manifest.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		fixture string
+		kind    byte
+		payload []byte
+	}{
+		{"chunk", 1, []byte("你好")},
+		{"file-chunk", 2, append(bytes.TrimSpace(fileManifest), "你好"...)},
+	} {
+		t.Run(tc.fixture, func(t *testing.T) {
+			const headerSize = 21
+			original, err := os.ReadFile(filepath.Join("../protocol/transfer", tc.fixture+".hex"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			packet, err := hex.DecodeString(strings.TrimSpace(string(original)))
+			if err != nil || len(packet) <= headerSize || len(packet) > 64*1024 {
+				t.Fatalf("invalid binary chunk: %x (%v)", packet, err)
+			}
 
-		transferID := [16]byte(packet[:16])
-		sequence := binary.BigEndian.Uint32(packet[16:headerSize])
-		payload := packet[headerSize:]
-		if hex.EncodeToString(transferID[:]) != strings.ToLower(strings.ReplaceAll(id, "-", "")) ||
-			sequence != 0 || string(payload) != "你好" {
-			t.Fatalf("invalid chunk fields: %x", packet)
-		}
-		encoded := binary.BigEndian.AppendUint32(transferID[:], sequence)
-		encoded = append(encoded, payload...)
-		if !bytes.Equal(encoded, packet) {
-			t.Fatalf("round trip changed %x to %x", packet, encoded)
-		}
-	})
+			transferID := [16]byte(packet[1:17])
+			sequence := binary.BigEndian.Uint32(packet[17:headerSize])
+			payload := packet[headerSize:]
+			if packet[0] != tc.kind ||
+				hex.EncodeToString(transferID[:]) != strings.ToLower(strings.ReplaceAll(id, "-", "")) ||
+				sequence != 0 || !bytes.Equal(payload, tc.payload) {
+				t.Fatalf("invalid chunk fields: %x", packet)
+			}
+			encoded := append([]byte{tc.kind}, transferID[:]...)
+			encoded = binary.BigEndian.AppendUint32(encoded, sequence)
+			encoded = append(encoded, payload...)
+			if !bytes.Equal(encoded, packet) {
+				t.Fatalf("round trip changed %x to %x", packet, encoded)
+			}
+		})
+	}
 }

@@ -155,7 +155,9 @@ public enum HostSessionState: Equatable, Sendable {
     private let makeCapture: () -> any DisplayCapture
     private let permissionProbe: any DisplayCapture
     private let cursorSource: (any CursorSource)?
+    public let transferPresentation: TransferPresentation
     private let clipboard: (any Clipboard)?
+    private let fileTransfers: FileTransferConfiguration?
     private let transferSleep: TransferSleep
     private let makePeer: MakeHostPeer
     private let videoConfiguration = SharedDisplayVideoConfiguration.lan
@@ -210,6 +212,7 @@ public enum HostSessionState: Equatable, Sendable {
         logVideoDiagnostics: (@MainActor (String) -> Void)? = nil,
         cursorSource: (any CursorSource)? = nil,
         clipboard: (any Clipboard)? = nil,
+        fileTransfers: FileTransferConfiguration? = nil,
         transferSleep: @escaping TransferSleep = { try await Task.sleep(for: $0) },
         sleepBeforeReleaseRetry: @escaping @MainActor (ReleaseRetryPhase, Duration) async -> Void = { _, delay in
             try? await Task.sleep(for: delay)
@@ -222,7 +225,9 @@ public enum HostSessionState: Equatable, Sendable {
         self.makeCapture = makeCapture
         self.permissionProbe = permissionProbe
         self.cursorSource = cursorSource
+        transferPresentation = TransferPresentation(sleep: transferSleep)
         self.clipboard = clipboard
+        self.fileTransfers = fileTransfers
         self.transferSleep = transferSleep
         self.sleepBeforeReleaseRetry = sleepBeforeReleaseRetry
         self.makePeer = makePeer
@@ -245,6 +250,7 @@ public enum HostSessionState: Equatable, Sendable {
             accessibility: access.accessibilityGranted
         )
         power?.preventSystemSleep()
+        fileTransfers?.scheduleStagingCleanup()
         schedulePermissionCheck()
         scheduleNotificationPermissionCheck()
         permissionMonitor = Task { [weak self] in
@@ -316,6 +322,7 @@ public enum HostSessionState: Equatable, Sendable {
         logVideoDiagnostics: (@MainActor (String) -> Void)? = nil,
         cursorSource: (any CursorSource)? = nil,
         clipboard: (any Clipboard)? = nil,
+        fileTransfers: FileTransferConfiguration? = nil,
         transferSleep: @escaping TransferSleep = { try await Task.sleep(for: $0) },
         makePeer: @escaping MakeHostPeer, send: @escaping SendSignalingMessage
     ) {
@@ -323,8 +330,12 @@ public enum HostSessionState: Equatable, Sendable {
                   notifications: notifications, access: access,
                   inject: inject, injectKey: injectKey, injectScroll: injectScroll,
                   logInjectionResult: logInjectionResult, logVideoDiagnostics: logVideoDiagnostics,
-                  cursorSource: cursorSource, clipboard: clipboard, transferSleep: transferSleep,
+                  cursorSource: cursorSource, clipboard: clipboard, fileTransfers: fileTransfers, transferSleep: transferSleep,
                   makePeer: makePeer, send: send)
+    }
+
+    public func cancelFileTransfer(_ id: UUID) {
+        session?.clipboardTransfer?.cancelFileTransfer(id)
     }
 
     public func receive(_ message: SignalingMessage) async throws {
@@ -405,7 +416,11 @@ public enum HostSessionState: Equatable, Sendable {
         } catch {
             logger.notice("无法创建 pointer 通道，移动将使用 input。错误 \(String(describing: error), privacy: .public)")
         }
-        current.installClipboardTransfer(clipboard: clipboard, role: .host, sleep: transferSleep)
+        current.installClipboardTransfer(clipboard: clipboard, role: .host, sleep: transferSleep, files: fileTransfers) {
+            [weak self, weak current] event in
+            guard let self, let current, session === current else { return }
+            transferPresentation.receive(event)
+        }
         try peer.createDataChannel(label: SessionDataChannelLabel.transfer.rawValue)
         let previousInput = inputTask
         let previousStop = captureCleanup[ObjectIdentifier(capture)]
@@ -735,6 +750,7 @@ public enum HostSessionState: Equatable, Sendable {
         startup?.cancel()
         captureStartup = nil
         captureCheckGeneration = nil
+        transferPresentation.reset()
         session = nil
         self.capture = nil
         power?.allowDisplaySleep()

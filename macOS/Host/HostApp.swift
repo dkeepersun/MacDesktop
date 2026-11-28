@@ -21,6 +21,12 @@ struct HostApp: App {
                         }
                     }
                     Divider()
+                    FileTransferRows(presentation: startup.engine.transferPresentation,
+                                     cancel: startup.engine.cancelFileTransfer)
+                        .frame(maxWidth: 360, alignment: .leading)
+                    if let notice = startup.engine.transferPresentation.notice {
+                        Text(verbatim: notice).foregroundStyle(.secondary)
+                    }
                     HostPermissionRows(engine: startup.engine)
                     Divider()
                     Button("断开会话") { Task { await startup.engine.disconnect() } }
@@ -201,6 +207,8 @@ private final class HostStartup: NSObject, NSApplicationDelegate, NSWindowDelega
         notifications: SystemHostNotifications(),
         access: SystemHostPermissionAccess(), cursorSource: SystemCursorSource(),
         clipboard: SystemClipboard.general,
+        fileTransfers: FileTransferConfiguration(receivingFolder: LocalReceivingFolder.standard(for: .host),
+                                                 confirmLargeFiles: FileTransferConfirmation.ask),
         makePeer: WebRTCSessionFactory.monitoringHostEncoder().makePeer, send: signaling.send
     )
     private var guide: NSWindow?

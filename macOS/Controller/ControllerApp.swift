@@ -198,6 +198,7 @@ struct ControllerApp: App {
                 Button("断开会话") { Task { await controller.disconnect() } }
                     .disabled(!controller.state.active)
             }
+            FileTransferRows(presentation: controller.transferPresentation, cancel: controller.cancelFileTransfer)
             if let notice = controller.clipboardNotice {
                 Text(verbatim: notice)
                     .font(.caption)
@@ -271,6 +272,8 @@ private final class ControllerAppDelegate: NSObject, NSApplicationDelegate {
             savedHostID: savedHostID, resumeHostID: requestedHostID,
             renderIntervalSeconds: { video.renderIntervalSeconds },
             clipboard: SystemClipboard.general,
+            fileTransfers: FileTransferConfiguration(receivingFolder: LocalReceivingFolder.standard(for: .controller),
+                                                     confirmLargeFiles: FileTransferConfirmation.ask),
             clipboardSyncEnabled: defaults.bool(forKey: clipboardPreferenceKey),
             saveClipboardSyncPreference: { defaults.set($0, forKey: clipboardPreferenceKey) }
         )

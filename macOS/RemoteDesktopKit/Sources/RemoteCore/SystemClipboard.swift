@@ -119,15 +119,17 @@ private final class NativePasteboard: @unchecked Sendable {
     func loadItems() -> ClipboardReader.LoadedItems {
         dispatchPrecondition(condition: .onQueue(queue))
         guard let items = pasteboard.pasteboardItems else { return .unavailable }
-        guard items.count <= ClipboardPayload.maximumItems else { return .tooManyItems }
-
-        var declarations: [(item: NSPasteboardItem, types: [NSPasteboard.PasteboardType])] = []
-        for item in items {
-            let types = item.types
-            guard types.count <= ClipboardPayload.maximumFormatsPerItem else { return .tooManyItems }
-            declarations.append((item, types))
+        let declarations = items.map { (item: $0, types: $0.types) }
+        let files = declarations.filter { $0.types.contains(.fileURL) }
+        if !files.isEmpty {
+            return .items(files.map { item, _ in
+                [(.fileURL, { item.data(forType: .fileURL) })]
+            })
         }
-        guard !declarations.contains(where: { $0.types.contains(.fileURL) }) else { return .items([]) }
+        guard items.count <= ClipboardPayload.maximumItems,
+              declarations.allSatisfy({ $0.types.count <= ClipboardPayload.maximumFormatsPerItem }) else {
+            return .tooManyItems
+        }
         return .items(declarations.map { item, types in
             types.compactMap { type in
                 guard let format = ClipboardFormat.allCases.first(where: { $0.pasteboardType == type }) else {
@@ -237,9 +239,11 @@ package struct ClipboardReader: Sendable {
                 guard !operation.isCancelled, matchesChangeCount(expectedCount),
                       let data = entry.read() else { return .readFailed }
                 // Stop requesting representations once the total exceeds the limit.
-                guard data.count <= remaining else { return .tooLarge }
+                if entry.format != .fileURL {
+                    guard data.count <= remaining else { return .tooLarge }
+                    remaining -= data.count
+                }
                 if entry.format == .plainText, String(data: data, encoding: .utf8) == nil { return .readFailed }
-                remaining -= data.count
                 representations.append(ClipboardRepresentation(entry.format, data))
             }
             if !representations.isEmpty { contents.append(representations) }
@@ -256,6 +260,7 @@ private extension ClipboardFormat {
         case .html: .html
         case .png: .png
         case .tiff: .tiff
+        case .fileURL: .fileURL
         }
     }
 }
