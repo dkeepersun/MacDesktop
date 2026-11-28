@@ -65,7 +65,7 @@ type session struct {
 	resumable  bool
 	answered   bool
 	inputReady bool
-	inputCheck *inputReadinessCheck
+	inputCheck *deviceID
 }
 
 func (s *session) other(id deviceID) deviceID {

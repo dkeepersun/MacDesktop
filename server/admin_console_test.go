@@ -390,7 +390,7 @@ func TestRemovingADeviceInTheConsoleClosesItsConnectionAndRevokesItsCredential(t
 	expectDeviceList(t, controller, device{Role: roleController, InstallationID: "controller-1", Name: "MacBook", Online: true})
 }
 
-func TestDeviceRemovalClosesTheRevokedDeviceWhenTheRegistryCannotBeWritten(t *testing.T) {
+func TestDeviceRemovalLeavesCredentialAndSessionIntactWhenTheRegistryCannotBeWritten(t *testing.T) {
 	console := newConsoleTest(t)
 	dir := t.TempDir()
 	if err := console.signaling.loadDeviceRegistry(dir); err != nil {
@@ -409,8 +409,17 @@ func TestDeviceRemovalClosesTheRevokedDeviceWhenTheRegistryCannotBeWritten(t *te
 	if _, page := console.get(owner, "/"); !strings.Contains(page, "没能移除设备") {
 		t.Fatal("the console did not report the registry write failure")
 	}
+	if _, valid := console.store.authenticate(credential); !valid {
+		t.Fatal("registry failure committed a partial credential revocation")
+	}
+	answer := sessionDescription{envelope: envelope{Type: typeAnswer}, SessionID: id, SDP: "retained"}
+	send(t, controller, answer)
+	expect(t, host, answer)
+
+	restore()
+	console.post(owner, "/admin/devices/remove", form)
 	if _, valid := console.store.authenticate(credential); valid {
-		t.Fatal("the device credential should already be revoked")
+		t.Fatal("the successful retry did not revoke the credential")
 	}
 	expect(t, controller, sessionEnded{envelope: envelope{Type: typeSessionEnded}, SessionID: id, Reason: reasonHostDisconnected})
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
@@ -418,9 +427,6 @@ func TestDeviceRemovalClosesTheRevokedDeviceWhenTheRegistryCannotBeWritten(t *te
 	if _, _, err := host.Read(ctx); websocket.CloseStatus(err) != deviceRemoved {
 		t.Fatalf("expected the revoked host to be closed with %d, got %v", deviceRemoved, err)
 	}
-
-	restore()
-	console.post(owner, "/admin/devices/remove", form)
 	reloaded := newSignaling(turnConfig{}, "")
 	if err := reloaded.loadDeviceRegistry(dir); err != nil {
 		t.Fatal(err)

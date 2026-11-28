@@ -114,20 +114,16 @@ func TestSignalingRecoveryKeepsEstablishedSession(t *testing.T) {
 }
 
 func TestUnconfirmedSessionStillEndsOnSocketLoss(t *testing.T) {
-	for _, test := range []struct {
-		name     string
-		answered bool
-		replies  bool
-	}{
-		{name: "before answer"},
-		{name: "after answer", answered: true, replies: true},
-		{name: "probe timeout", answered: true},
-	} {
-		t.Run(test.name, func(t *testing.T) { testUnconfirmedSessionSocketLoss(t, test.answered, test.replies) })
+	for _, answered := range []bool{false, true} {
+		name := "before answer"
+		if answered {
+			name = "after answer"
+		}
+		t.Run(name, func(t *testing.T) { testUnconfirmedSessionSocketLoss(t, answered) })
 	}
 }
 
-func testUnconfirmedSessionSocketLoss(t *testing.T, answered, replies bool) {
+func testUnconfirmedSessionSocketLoss(t *testing.T, answered bool) {
 	t.Helper()
 	server := httptest.NewServer(newSignalingHandler(""))
 	t.Cleanup(server.Close)
@@ -145,10 +141,8 @@ func testUnconfirmedSessionSocketLoss(t *testing.T, answered, replies bool) {
 	controller.CloseNow()
 	if answered {
 		expect(t, host, inputChannelProbe{envelope: envelope{Type: typeInputChannelProbe}, SessionID: id})
-		if replies {
-			closed := false
-			send(t, host, inputChannelReady{envelope: envelope{Type: typeInputChannelReady}, SessionID: id, Open: &closed})
-		}
+		closed := false
+		send(t, host, inputChannelReady{envelope: envelope{Type: typeInputChannelReady}, SessionID: id, Open: &closed})
 	}
 	expect(t, host, interruptedSession(id))
 	controller = dialPeer(t, server)
@@ -172,9 +166,9 @@ func TestOpenInputSurvivesLossBeforeTheControllerConfirmation(t *testing.T) {
 	controller.CloseNow()
 
 	expect(t, host, map[string]any{"type": "inputChannelProbe", "sessionId": id})
-	send(t, host, map[string]any{"type": "inputChannelReady", "sessionId": id})
-	// Keep signaling detached past the probe deadline to prove the host's reply retained the route.
+	// The surviving socket may stall while the P2P input remains usable.
 	time.Sleep(1100 * time.Millisecond)
+	send(t, host, map[string]any{"type": "inputChannelReady", "sessionId": id})
 	controller = dialPeer(t, server)
 	registerResumable(t, controller, typeRegisterController, "controller-1", "MacBook", id, "host-1")
 	receive[deviceList](t, controller)
@@ -342,7 +336,9 @@ func TestSharedDisplayChangeSurvivesEmptyRegistrationAfterServiceRestart(t *test
 	for list := receive[deviceList](t, controller); len(list.Devices) != 2; list = receive[deviceList](t, controller) {
 	}
 	expect(t, host, interruptedSession(id))
-	startSession(t, host, controller)
+	retryID := startSession(t, host, controller)
+	send(t, controller, interruptedSession(retryID))
+	expect(t, host, interruptedSession(retryID))
 
 	ended := sessionEnded{envelope: envelope{Type: typeSessionEnded}, SessionID: id, Reason: reasonSharedDisplayChanged}
 	send(t, host, ended)

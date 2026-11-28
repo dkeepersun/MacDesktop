@@ -121,36 +121,24 @@ func (s *signaling) addSession(current *session) {
 }
 
 func (s *signaling) removeSession(current *session) {
-	current.cancelInputCheck()
 	delete(s.devices[current.host].sessions, current.id)
 	delete(s.devices[current.controller].sessions, current.id)
-}
-
-type inputReadinessCheck struct {
-	recipient deviceID
-	timer     *time.Timer
-}
-
-func (current *session) cancelInputCheck() {
-	if check := current.inputCheck; check != nil {
-		check.timer.Stop()
-		current.inputCheck = nil
-	}
 }
 
 func (s *signaling) confirmInputReady(current *session) {
 	if !current.inputReady {
 		current.inputReady = true
-		current.cancelInputCheck()
+		current.inputCheck = nil
 		s.clearPreviousEnds(current)
 	}
 }
 
 func (s *signaling) receiveInputReadiness(current *session, sender deviceID, open *bool) {
-	answeringCheck := current.inputCheck != nil && current.inputCheck.recipient == sender
+	answeringCheck := current.inputCheck != nil && *current.inputCheck == sender
 	if open != nil && !*open {
 		if answeringCheck {
-			s.endUnconfirmedSession(current, sender)
+			s.endSession(current, current.other(sender), interruptedSession(current.id))
+			s.notifyAdmin()
 		}
 		return
 	}
@@ -173,25 +161,11 @@ func (s *signaling) checkInputAfterDisconnect(current *session, disconnected dev
 		s.removeSession(current)
 		return true
 	}
-	// The local input channel can open before its confirmation reaches Go.
-	// Ask the surviving socket before retiring the route, with a bounded wait.
-	const inputCheckTimeout = time.Second
-	check := &inputReadinessCheck{recipient: other}
-	check.timer = time.AfterFunc(inputCheckTimeout, func() {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		if !s.stopping && current.inputCheck == check {
-			s.endUnconfirmedSession(current, other)
-		}
-	})
-	current.inputCheck = check
+	// The channel can open before confirmation reaches Go. Let the surviving
+	// socket report its state or disconnect through the normal heartbeat.
+	current.inputCheck = &other
 	counterpart.send(inputChannelProbe{envelope: envelope{Type: typeInputChannelProbe}, SessionID: current.id})
 	return true
-}
-
-func (s *signaling) endUnconfirmedSession(current *session, reporting deviceID) {
-	s.endSession(current, current.other(reporting), interruptedSession(current.id))
-	s.notifyAdmin()
 }
 
 // Keep provisional ends while retrying. The original reason can still stop
@@ -218,8 +192,14 @@ func (s *signaling) endSession(current *session, sender deviceID, message sessio
 	s.removeSession(current)
 	other := current.other(sender)
 	if current.resumable {
-		s.recordSessionEnd(sender, other, message)
-	} else if counterpart := s.devices[other].peer; counterpart != nil {
+		previous := s.devices[sender].endReports[other]
+		// An unopened retry may fail before the original explicit reason arrives.
+		if current.inputReady || message.Reason != reasonNetworkInterrupted || previous.Reason != reasonNetworkInterrupted {
+			s.recordSessionEnd(sender, other, message)
+			return
+		}
+	}
+	if counterpart := s.devices[other].peer; counterpart != nil {
 		counterpart.deliverSessionEnd(sender, message)
 	}
 }

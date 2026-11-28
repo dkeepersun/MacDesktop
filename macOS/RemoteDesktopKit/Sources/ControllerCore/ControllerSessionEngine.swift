@@ -126,6 +126,7 @@ enum MouseInputDropReason: String {
         var path: SessionState?
     }
     private var reconnection: Reconnection?
+    @ObservationIgnored private var priorSessionIDsUntilInput: Set<String> = []
     public var reconnectStartedAt: ContinuousClock.Instant? { reconnection?.startedAt }
     private var activeReconnectDeadline: ContinuousClock.Instant? {
         guard let deadline = reconnection?.attemptDeadline, now() < deadline else { return nil }
@@ -250,6 +251,7 @@ enum MouseInputDropReason: String {
             if let reconnection {
                 guard session != nil, activeReconnectDeadline != nil else { return }
                 reconnectInputResetPending = true
+                if inputChannelState != .open { priorSessionIDsUntilInput = reconnection.sessionIDs }
                 markSessionEstablished()
                 stopReconnecting()
                 state = reconnection.path ?? .connecting
@@ -984,7 +986,9 @@ enum MouseInputDropReason: String {
         let elapsed = establishedAt.duration(to: triggeredAt)
         logSessionReconnect("Session reconnect reason=\(reason.rawValue) elapsed=\(elapsed)")
         if !alreadyReconnecting {
-            reconnection = Reconnection(startedAt: startedAt, sessionEstablishedAt: establishedAt)
+            reconnection = Reconnection(
+                startedAt: startedAt, sessionEstablishedAt: establishedAt, sessionIDs: priorSessionIDsUntilInput
+            )
         }
         if let id = session?.id {
             reconnection?.sessionIDs.insert(id)
@@ -1187,6 +1191,7 @@ enum MouseInputDropReason: String {
                     switch event {
                     case .opened where inputChannelState == .connecting:
                         inputChannelState = .open
+                        priorSessionIDsUntilInput.removeAll()
                         if reconnection == nil { markSessionEstablished() }
                         inputLogger.notice("Input channel opened")
                         if confirmInputChannel {
@@ -1271,6 +1276,11 @@ enum MouseInputDropReason: String {
         case let .inputChannelProbe(id):
             let open = session?.id == id && inputChannelState == .open
             try await connection.send(SignalingMessage(.inputChannelReady(sessionID: id, open: open)))
+        case let .sessionEnded(id, reason) where priorSessionIDsUntilInput.contains(id) && session?.id != id:
+            // A restored picture can precede input. Still honor a definitive end of the old session.
+            if reason != .networkInterrupted && reason != .networkPathChanged {
+                _ = endReconnect(reason)
+            }
         case let .sessionEnded(id, reason) where session?.id == id || reconnection?.sessionIDs.contains(id) == true:
             if id == reconnection?.sessionIDToEnd { reconnection?.sessionIDToEnd = nil }
             if reason == .networkInterrupted || reason == .networkPathChanged {
@@ -1480,6 +1490,7 @@ enum MouseInputDropReason: String {
         isNetworkUnstable = false
         sessionEstablishedAt = nil
         reconnection?.path = nil
+        priorSessionIDsUntilInput.removeAll()
         reconnectInputResetPending = false
         pictureReady = false
         statisticsTask?.cancel()

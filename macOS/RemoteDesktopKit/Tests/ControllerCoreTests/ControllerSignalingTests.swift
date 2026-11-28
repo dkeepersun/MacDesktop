@@ -5616,7 +5616,8 @@ private final class InputTestVideoSink: SharedDisplayVideoSink {
     try #require(await waitFor(.seconds(1)) { fixture.connection.requestedHosts.count == 3 })
 }
 
-@Test(.timeLimit(.minutes(1))) @MainActor func firstFrameRestoresTheSessionBeforeInputOpens() async throws {
+@Test(.timeLimit(.minutes(1)), arguments: [false, true])
+@MainActor func firstFrameRestoresTheSessionBeforeInputOpens(lateDisplayChange: Bool) async throws {
     let clock = ReconnectClock()
     let connection = FakeSignalingConnection()
     let original = AnswerPeer()
@@ -5650,6 +5651,16 @@ private final class InputTestVideoSink: SharedDisplayVideoSink {
     #expect(controller.state == .direct)
     #expect(controller.reconnectStartedAt == nil)
 
+    if lateDisplayChange {
+        try await connection.deliver(SignalingMessage(.sessionEnded(sessionID: "original", reason: .sharedDisplayChanged)))
+        #expect(controller.state == .disconnected(.sharedDisplayChanged))
+        #expect(replacement.closed)
+        let end = SignalingMessage(.sessionEnded(sessionID: "replacement", reason: .peerEnded))
+        try #require(await waitFor(.seconds(1)) { connection.sent.last == end })
+        #expect(connection.requestedHosts.count == 2)
+        return
+    }
+
     let picture = CGRect(x: 0, y: 0, width: 1, height: 1)
     let point = CGPoint(x: 0.5, y: 0.5)
     clock.advance(to: .milliseconds(3_100))
@@ -5662,6 +5673,7 @@ private final class InputTestVideoSink: SharedDisplayVideoSink {
     #expect(replacement.pointerSent.isEmpty)
 
     replacement.onInput?(.opened)
+    try await connection.deliver(SignalingMessage(.sessionEnded(sessionID: "original", reason: .sharedDisplayChanged)))
     #expect(keyboard.key("KeyB"))
     #expect(replacement.inputSent.map(\.action) == [.releaseAll, .keyDown("KeyB")])
     #expect(!replacement.closed)
