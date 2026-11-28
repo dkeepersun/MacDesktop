@@ -165,6 +165,7 @@ enum WebRTCError: Error {
     private let encoderLog: VideoEncoderLog?
     private let recoveryLog: FlexFECRecoveryLog?
     private var sharedDisplaySender: SharedDisplaySender?
+    private let videoTransport = VideoTransport()
     private var videoBitrateFloorTask: Task<Void, Never>?
     var encoderAcceleration: VideoEncoderAcceleration { encoderLog?.acceleration ?? .unknown }
     private var inputChannel: RTCDataChannel?
@@ -208,7 +209,7 @@ enum WebRTCError: Error {
         else { throw WebRTCError.trackCreationFailed }
 
         sharedDisplaySender = try SharedDisplaySender(sender: sender, configuration: configuration)
-        return WebRTCSharedDisplayTrack(source: source)
+        return WebRTCSharedDisplayTrack(source: source, transport: videoTransport)
     }
 
     func createDataChannel(label: String) throws {
@@ -461,7 +462,10 @@ enum WebRTCError: Error {
 
     func makeOffer() async throws -> String {
         let constraints = RTCMediaConstraints(mandatoryConstraints: nil, optionalConstraints: nil)
-        let offer = try await connection.offer(for: constraints)
+        let generatedOffer = try await connection.offer(for: constraints)
+        let offer = sharedDisplaySender.map {
+            RTCSessionDescription(type: .offer, sdp: $0.sdpWithStartBitrate(generatedOffer.sdp))
+        } ?? generatedOffer
         try await connection.setLocalDescription(offer)
         return offer.sdp
     }
@@ -474,6 +478,8 @@ enum WebRTCError: Error {
     }
 
     func setRemoteDescription(_ sdp: String, type: SessionDescriptionType) async throws {
+        // libwebrtc reads the sending codec's bitrate hint from the remote description.
+        let sdp = type == .answer ? (sharedDisplaySender?.sdpWithStartBitrate(sdp) ?? sdp) : sdp
         try await connection.setRemoteDescription(RTCSessionDescription(type: type == .offer ? .offer : .answer, sdp: sdp))
         guard !closed else { return }
         if let video {
@@ -512,6 +518,7 @@ enum WebRTCError: Error {
         closed = true
         networkMonitor?.cancel()
         networkMonitor = nil
+        videoTransport.update(.closed)
         recoveryLog?.stop()
         videoBitrateFloorTask?.cancel()
         videoBitrateFloorTask = nil
@@ -642,6 +649,7 @@ enum WebRTCError: Error {
     }
 
     nonisolated func peerConnection(_ connection: RTCPeerConnection, didChange state: RTCPeerConnectionState) {
+        videoTransport.update(state)
         if state == .failed { reportFailure(.failed) }
     }
 
@@ -708,20 +716,45 @@ extension PeerStatistics.CandidatePair {
     }
 }
 
+private final class VideoTransport: Sendable {
+    private let state = Mutex(RTCPeerConnectionState.new)
+
+    var isConnected: Bool { state.withLock { $0 == .connected } }
+
+    func update(_ nextState: RTCPeerConnectionState) {
+        state.withLock { state in
+            if state != .closed { state = nextState }
+        }
+    }
+}
+
 // The source and capturer stay immutable and receive frames on a single capture queue.
 private final class WebRTCSharedDisplayTrack: SharedDisplayVideoSink, @unchecked Sendable {
     private let source: RTCVideoSource
     private let capturer: RTCVideoCapturer
+    private let transport: VideoTransport
+    private let lastTimestamp = Mutex<Int64?>(nil)
 
-    init(source: RTCVideoSource) {
+    init(source: RTCVideoSource, transport: VideoTransport) {
         self.source = source
         capturer = RTCVideoCapturer(delegate: source)
+        self.transport = transport
     }
 
-    func capture(_ buffer: CVPixelBuffer, timestampNanoseconds: Int64) {
-        let frame = RTCVideoFrame(
-            buffer: RTCCVPixelBuffer(pixelBuffer: buffer), rotation: ._0, timeStampNs: timestampNanoseconds
-        )
+    func capture(
+        _ buffer: CVPixelBuffer, timestampNanoseconds: Int64, onEncoded: (@Sendable () -> Void)?
+    ) -> Bool {
+        guard transport.isConnected else { return false }
+        // The native source truncates these timestamps to microseconds.
+        let timestamp = lastTimestamp.withLock { lastTimestamp in
+            let next = max(timestampNanoseconds, lastTimestamp.map { $0 + 1_000 } ?? timestampNanoseconds)
+            lastTimestamp = next
+            return next
+        }
+        let rtcBuffer = onEncoded.map { RefreshVideoBuffer(pixelBuffer: buffer, onEncoded: $0) }
+            ?? RTCCVPixelBuffer(pixelBuffer: buffer)
+        let frame = RTCVideoFrame(buffer: rtcBuffer, rotation: ._0, timeStampNs: timestamp)
         source.capturer(capturer, didCapture: frame)
+        return true
     }
 }

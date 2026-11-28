@@ -1,10 +1,12 @@
+import CoreVideo
 import Foundation
 import MetalKit
 import RemoteCore
+import Synchronization
 import Testing
 @preconcurrency import WebRTC
 
-@Test @MainActor func senderUsesNativeFrameratePreferenceAndOnlySetsAFloorForPrivateHostPairs() throws {
+@Test @MainActor func senderPreservesResolutionAndOnlySetsAFloorForPrivateHostPairs() throws {
     WebRTCSessionFactory.initializeWebRTC()
     let factory = RTCPeerConnectionFactory()
     let configuration = RTCConfiguration()
@@ -17,7 +19,7 @@ import Testing
     let sender = try #require(connection.add(track, streamIds: ["shared-display"]))
     let video = try SharedDisplaySender(sender: sender, configuration: .lan)
 
-    #expect(sender.parameters.degradationPreference?.intValue == RTCDegradationPreference.maintainFramerate.rawValue)
+    #expect(sender.parameters.degradationPreference?.intValue == RTCDegradationPreference.maintainResolution.rawValue)
     #expect(sender.parameters.encodings.first?.networkPriority == .high)
     #expect(sender.parameters.encodings.first?.bitratePriority == 4)
     #expect(sender.parameters.encodings.first?.minBitrateBps == nil)
@@ -130,12 +132,83 @@ import Testing
             let rtxPayload = rtx.dropFirst("a=fmtp:".count).prefix { $0 != " " }
             #expect(lines.contains("a=rtpmap:\(rtxPayload) rtx/90000"[...]))
             let format = try #require(lines.first { $0.hasPrefix("a=fmtp:\(payload) ") })
+            if description == "offer" {
+                #expect(format.split(separator: ";").contains("x-google-start-bitrate=4000"))
+            }
             let key = try #require(format.range(of: "profile-level-id="))
             profiles.append(format[key.upperBound...].prefix { $0.isHexDigit })
         }
         #expect(profiles == ["640c2a", "42e02a"], "\(description) profiles in payload preference order")
     }
     #expect(offer.split(whereSeparator: \.isNewline).contains { $0.hasPrefix("a=ssrc-group:FEC-FR ") })
+}
+
+@Test @MainActor func hostAppliesFourMegabitStartBitrateWhenControllerOmitsIt() async throws {
+    WebRTCSessionFactory.initializeWebRTC()
+    let nativeFactory = RecordingPeerConnectionFactory(
+        encoderFactory: RTCVideoEncoderFactoryH264(), decoderFactory: RTCVideoDecoderFactoryH264()
+    )
+    let host = try WebRTCSessionFactory(factory: nativeFactory).makePeer(iceServers: [], codec: .h264)
+    let controller = try WebRTCSessionFactory().makePeer(iceServers: [], codec: .h264)
+    defer { host.close(); controller.close() }
+    _ = try host.addSharedDisplayTrack(configuration: .lan)
+    try host.createDataChannel(label: "input")
+
+    let offer = try await host.makeOffer()
+    try await controller.setRemoteDescription(offer, type: .offer)
+    // An older controller can omit the hint in its answer.
+    let answer = try await controller.makeAnswer().replacingOccurrences(of: ";x-google-start-bitrate=4000", with: "")
+    #expect(!answer.contains("x-google-start-bitrate"))
+    try await host.setRemoteDescription(answer, type: .answer)
+    let appliedAnswer = try #require(nativeFactory.connection?.remoteDescription?.sdp)
+    #expect(appliedAnswer.split(whereSeparator: \.isNewline).contains {
+        $0.hasPrefix("a=fmtp:") && $0.split(separator: ";").contains("x-google-start-bitrate=4000")
+    })
+}
+
+private final class RecordingPeerConnectionFactory: RTCPeerConnectionFactory {
+    private(set) var connection: RTCPeerConnection?
+
+    override func peerConnection(
+        with configuration: RTCConfiguration, constraints: RTCMediaConstraints,
+        delegate: (any RTCPeerConnectionDelegate)?
+    ) -> RTCPeerConnection? {
+        let connection = super.peerConnection(with: configuration, constraints: constraints, delegate: delegate)
+        self.connection = connection
+        return connection
+    }
+}
+
+@Test(
+    .timeLimit(.minutes(1)),
+    .enabled(if: ProcessInfo.processInfo.environment["CODEX_SANDBOX"] != "seatbelt",
+             "VideoToolbox cannot create a compression session in the Codex sandbox")
+)
+@MainActor func loopbackConfirmsRefreshThroughTheHostH264Encoder() async throws {
+    let host = try WebRTCSessionFactory.monitoringHostEncoder().makePeer(iceServers: [], codec: .h264)
+    let controller = try WebRTCSessionFactory().makePeer(iceServers: [], codec: .h264)
+    defer { host.close(); controller.close() }
+    let sink = try host.addSharedDisplayTrack(configuration: .lan)
+    try await controller.setRemoteDescription(host.makeOffer(), type: .offer)
+    try await host.setRemoteDescription(controller.makeAnswer(), type: .answer)
+    let hostICE = Task { for await candidate in host.localCandidates { try await controller.addRemoteCandidate(candidate) } }
+    let controllerICE = Task { for await candidate in controller.localCandidates { try await host.addRemoteCandidate(candidate) } }
+    defer { hostICE.cancel(); controllerICE.cancel() }
+
+    var frame: CVPixelBuffer?
+    try #require(CVPixelBufferCreate(
+        nil, 1920, 1080, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, nil, &frame
+    ) == kCVReturnSuccess)
+    let buffer = try #require(frame)
+    let encoded = Mutex(false)
+    let deadline = ContinuousClock.now + .seconds(8)
+    while !encoded.withLock({ $0 }), ContinuousClock.now < deadline {
+        sink.capture(buffer, timestampNanoseconds: Int64(DispatchTime.now().uptimeNanoseconds)) {
+            encoded.withLock { $0 = true }
+        }
+        try await Task.sleep(for: .milliseconds(100))
+    }
+    #expect(encoded.withLock { $0 })
 }
 
 @Test(.timeLimit(.minutes(1)), arguments: [false, true])
