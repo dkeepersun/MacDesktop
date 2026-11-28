@@ -1086,6 +1086,95 @@ private enum SystemClipboardInterleaving: CaseIterable, Sendable {
     #expect(pair.controllerClipboard.items == [[.init(.fileURL, Data(received.absoluteString.utf8))]])
 }
 
+@Test(arguments: [false, true]) @MainActor func finderCopyFinishesIfTheSourceParentIsReplaced(
+    copyingFolder: Bool
+) async throws {
+    let files = try TransferDirectories()
+    defer { files.remove() }
+    let manager = FileManager.default
+    let parent = files.source.appendingPathComponent("folder", isDirectory: true)
+    let source = parent.appendingPathComponent("document.txt")
+    let contents = Data("源文件未修改".utf8)
+    try manager.createDirectory(at: parent, withIntermediateDirectories: false)
+    try contents.write(to: source)
+    let selected = copyingFolder ? parent : source
+    var original = stat()
+    try #require(lstat(source.path, &original) == 0)
+
+    let pair = ClipboardPair(fileConfiguration: files.configuration)
+    defer { pair.close() }
+    pair.hostClipboard.copyFiles([selected])
+    try #require(await pair.waitFor {
+        pair.host.checkClipboard()
+        pair.hostChannel.drain(to: pair.controllerChannel)
+        pair.controller.checkClipboard()
+        return pair.controllerChannel.controls.contains { $0.type == .fileProgress }
+    })
+    try #require(pair.receivedFileBytes.last == contents.count)
+    #expect(pair.controllerClipboard.items.isEmpty)
+
+    let moved = files.root.appendingPathComponent("old-folder", isDirectory: true)
+    try manager.moveItem(at: parent, to: moved)
+    try manager.createDirectory(at: parent, withIntermediateDirectories: false)
+    try manager.moveItem(at: moved.appendingPathComponent(source.lastPathComponent), to: source)
+    var restored = stat()
+    try #require(lstat(source.path, &restored) == 0)
+    #expect(restored.st_ino == original.st_ino)
+    #expect(restored.st_size == original.st_size)
+    #expect(restored.st_mtimespec.tv_sec == original.st_mtimespec.tv_sec)
+    #expect(restored.st_mtimespec.tv_nsec == original.st_mtimespec.tv_nsec)
+    if copyingFolder {
+        // The replacement permits lookup by name but cannot be listed.
+        try #require(chmod(parent.path, 0o100) == 0)
+    }
+    defer { if copyingFolder { _ = chmod(parent.path, 0o700) } }
+
+    try #require(await pair.driveFileTransfers { pair.completedFiles.count == 2 || !pair.fileFailures.isEmpty })
+    try #require(pair.fileFailures.isEmpty)
+    let received = files.destination.appendingPathComponent(selected.lastPathComponent, isDirectory: copyingFolder)
+    let receivedFile = copyingFolder ? received.appendingPathComponent(source.lastPathComponent) : received
+    #expect(try Data(contentsOf: receivedFile) == contents)
+    #expect(files.receivedNames == [selected.lastPathComponent])
+    #expect(pair.controllerClipboard.items == [[.init(.fileURL, Data(received.absoluteString.utf8))]])
+}
+
+@Test(arguments: [false, true]) @MainActor func finderCopyRejectsALinkDuringFinalSourceCheck(
+    replacingParent: Bool
+) async throws {
+    let files = try TransferDirectories()
+    defer { files.remove() }
+    let manager = FileManager.default
+    let parent = files.source.appendingPathComponent("folder", isDirectory: true)
+    let source = parent.appendingPathComponent("document.txt")
+    let contents = Data("原文件".utf8)
+    try manager.createDirectory(at: parent, withIntermediateDirectories: false)
+    try contents.write(to: source)
+
+    let pair = ClipboardPair(fileConfiguration: files.configuration)
+    defer { pair.close() }
+    pair.hostClipboard.copyFiles([source])
+    try #require(await pair.waitFor {
+        pair.host.checkClipboard()
+        pair.hostChannel.drain(to: pair.controllerChannel)
+        pair.controller.checkClipboard()
+        return pair.controllerChannel.controls.contains { $0.type == .fileProgress }
+    })
+    try #require(pair.receivedFileBytes.last == contents.count)
+    #expect(files.receivedNames?.isEmpty == false)
+
+    let replaced = replacingParent ? parent : source
+    let moved = files.root.appendingPathComponent("moved-source", isDirectory: replacingParent)
+    try manager.moveItem(at: replaced, to: moved)
+    try manager.createSymbolicLink(at: replaced, withDestinationURL: moved)
+
+    try #require(await pair.driveFileTransfers {
+        (pair.fileFailures.count == 2 && files.receivedNames == []) || !pair.completedFiles.isEmpty
+    })
+    #expect(pair.fileFailures == [.sourceChanged, .sourceChanged])
+    #expect(pair.completedFiles.isEmpty)
+    #expect(pair.controllerClipboard.items.isEmpty)
+}
+
 private enum SourceEdit: CaseIterable {
     case modificationTime, size, inode
 }

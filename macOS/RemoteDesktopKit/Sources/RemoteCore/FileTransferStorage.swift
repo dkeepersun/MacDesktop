@@ -289,7 +289,7 @@ private struct SourceFileVersion {
     }
 
     func matches(_ info: stat) -> Bool {
-        info.st_ino == inode && info.st_size == size &&
+        info.st_mode & S_IFMT == S_IFREG && info.st_ino == inode && info.st_size == size &&
             info.st_mtimespec.tv_sec == modificationTime.tv_sec &&
             info.st_mtimespec.tv_nsec == modificationTime.tv_nsec
     }
@@ -321,6 +321,16 @@ private final class SourceDirectory {
         return directory
     }
 
+    static func openForMetadata(components: [String]) throws -> SourceDirectory {
+        // Access for searching suffices to look up the current file without listing any directory.
+        var directory = try SourceDirectory(Darwin.open("/", O_EXEC | O_DIRECTORY | O_CLOEXEC))
+        for component in components {
+            try Task.checkCancellation()
+            directory = try directory.openDirectory(component, access: O_EXEC)
+        }
+        return directory
+    }
+
     func metadata(for name: String) throws -> stat {
         var info = stat()
         guard fstatat(descriptor, name, &info, AT_SYMLINK_NOFOLLOW) == 0 else { throw fileSystemError() }
@@ -328,9 +338,13 @@ private final class SourceDirectory {
     }
 
     func openDirectory(_ name: String, matching identity: SourceIdentity) throws -> SourceDirectory {
-        let directory = try SourceDirectory(openat(descriptor, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC))
+        let directory = try openDirectory(name, access: O_RDONLY)
         guard try directory.identity == identity else { throw FileTransferFault.sourceChanged }
         return directory
+    }
+
+    private func openDirectory(_ name: String, access: Int32) throws -> SourceDirectory {
+        try SourceDirectory(openat(descriptor, name, access | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC))
     }
 
     func names() throws -> [String] {
@@ -511,7 +525,7 @@ actor FileTransferReader {
             offset += length
         }
         // Check trailing empty files along with the files completed by this batch.
-        if offset == wireBytes { try openNextFile() }
+        if offset == wireBytes { try advanceToNextNonemptyFile() }
         return Batch(packets: packets, fileName: currentName, fileBytes: fileBytes)
     }
 
@@ -521,7 +535,7 @@ actor FileTransferReader {
         manifestOffset = manifestEnd
         while data.count < length {
             try Task.checkCancellation()
-            if remainingInFile == 0 { try openNextFile() }
+            if remainingInFile == 0 { try advanceToNextNonemptyFile() }
             let requested = min(remainingInFile, length - data.count)
             guard let file, let bytes = try file.handle.read(upToCount: requested), !bytes.isEmpty else {
                 throw FileTransferFault.sourceChanged
@@ -538,7 +552,7 @@ actor FileTransferReader {
         return data
     }
 
-    private func openNextFile() throws {
+    private func advanceToNextNonemptyFile() throws {
         while entryIndex < selection.entries.count {
             let index = entryIndex
             let source = selection.entries[index]
@@ -568,13 +582,13 @@ actor FileTransferReader {
 
     private func verifySource(_ check: SourceCheck) throws {
         let source = selection.entries[check.entryIndex]
+        let root = selection.roots[source.manifest.root]
         do {
-            let directory = try sourceDirectory(for: source)
+            let components = root.parentComponents + source.manifest.path.dropLast()
+            let directory = try SourceDirectory.openForMetadata(components: components)
             guard try check.version.matches(directory.metadata(for: source.manifest.name)) else {
                 throw FileTransferFault.sourceChanged
             }
-        } catch SourceDirectory.AccessError.symbolicLink {
-            throw FileTransferFault.sourceChanged
         } catch let error as POSIXError where error.code == .ENOENT || error.code == .ENOTDIR || error.code == .ELOOP {
             throw FileTransferFault.sourceChanged
         }
