@@ -31,7 +31,7 @@ agent:
   # Each workspace runs its own xcodebuild; keep concurrency low on a single Mac mini.
   # Tickets that edit the same files are serialized with Linear blocked-by relations,
   # so the tickets that run in parallel stay independent.
-  max_concurrent_agents: 4
+  max_concurrent_agents: 3
   max_turns: 20
 codex:
   # Same model and effort as the reviewer, so the first version already covers the edge
