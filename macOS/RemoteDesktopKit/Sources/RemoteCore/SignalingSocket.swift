@@ -3,7 +3,9 @@ import Network
 
 public protocol SignalingConnection: AnyObject {
     @MainActor func send(_ message: SignalingMessage) async throws
+    /// Wait for the peer's close reply or force the connection closed after one second.
     @MainActor func close(with code: NWProtocolWebSocket.CloseCode.Defined) async
+    @MainActor func abort()
     @MainActor func run(
         registering register: @MainActor () async throws -> Void,
         receiving receive: @MainActor (SignalingMessage) async throws -> Void
@@ -24,6 +26,10 @@ public final class SignalingSocket: SignalingConnection, Sendable {
     private let queue = DispatchQueue(label: "com.dkeepersun.macdesktop.signaling")
     private let heartbeatInterval: Duration
     private let pongTimeout: Duration
+    private let closeReplies = AsyncStream.makeStream(
+        of: NWProtocolWebSocket.CloseCode.self, bufferingPolicy: .bufferingNewest(1)
+    )
+    @MainActor private var closeTask: Task<Void, Never>?
 
     public convenience init?(serverAddress: String) {
         self.init(serverAddress: serverAddress, heartbeatInterval: .seconds(15), pongTimeout: .seconds(10))
@@ -63,17 +69,34 @@ public final class SignalingSocket: SignalingConnection, Sendable {
     }
 
     public func close(with code: NWProtocolWebSocket.CloseCode.Defined) async {
+        if closeTask == nil {
+            closeTask = Task { await finishClose(with: code) }
+        }
+        await closeTask?.value
+    }
+
+    @MainActor private func finishClose(with code: NWProtocolWebSocket.CloseCode.Defined) async {
         let frame = NWProtocolWebSocket.Metadata(opcode: .close)
-        frame.closeCode = .protocolCode(code)
+        let expectedReply = NWProtocolWebSocket.CloseCode.protocolCode(code)
+        frame.closeCode = expectedReply
+        // ControllerSessionEngine.discardConnection separately bounds waiting for its reader to exit.
         let deadline = Task {
             try await Task.sleep(for: .seconds(1))
-            socket.cancel()
+            abort()
         }
         defer {
             deadline.cancel()
-            socket.cancel()
+            abort()
         }
-        try? await send(Data(), metadata: frame)
+        // Local write completion cannot confirm that the Go service handled the preceding frames.
+        let context = NWConnection.ContentContext(identifier: "signaling-close", metadata: [frame])
+        socket.send(content: Data(), contentContext: context, isComplete: true, completion: .contentProcessed { _ in })
+        for await reply in closeReplies.stream where reply == expectedReply { return }
+    }
+
+    public func abort() {
+        closeReplies.continuation.finish()
+        socket.cancel()
     }
 
     @MainActor public func run(
@@ -100,10 +123,11 @@ public final class SignalingSocket: SignalingConnection, Sendable {
 
     private func receiveFrame() async throws -> Data? {
         try await withCheckedThrowingContinuation { continuation in
-            socket.receiveMessage { data, context, _, error in
+            socket.receiveMessage { [closeReplies] data, context, _, error in
                 let metadata = context?.protocolMetadata(definition: NWProtocolWebSocket.definition)
                     as? NWProtocolWebSocket.Metadata
                 if let metadata, metadata.opcode == .close {
+                    closeReplies.continuation.yield(metadata.closeCode)
                     if metadata.closeCode == Self.replacedInstallationCode {
                         continuation.resume(throwing: SignalingExit.replaced)
                     } else if metadata.closeCode == Self.accessDeniedCode {

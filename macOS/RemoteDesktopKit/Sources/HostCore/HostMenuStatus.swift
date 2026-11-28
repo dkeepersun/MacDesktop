@@ -10,7 +10,7 @@ public enum HostMenuIcon: Equatable {
 public struct HostMenuStatus {
     public enum Action: Equatable {
         case retryGoService, openSettings, openPermissions
-        case showSessionRecovery(String, disconnectSessionID: String? = nil)
+        case showSessionRecovery(String, disconnectInstallationID: String? = nil)
     }
 
     public struct Row {
@@ -78,10 +78,10 @@ extension HostSessionState {
         case .direct, .relay:
             let time = elapsed.formatted(.time(pattern: .hourMinuteSecond).locale(Locale(identifier: "zh-Hans-CN")))
             return .init("\(controller) · \(label) · 已连接 \(time)")
-        case .inputChannelClosed(let sessionID):
+        case .inputChannelClosed(let installationID):
             return .init("\(controller) · \(label)",
                          action: .showSessionRecovery("画面仍可能在共享。断开后可从控制端重新连接。",
-                                                      disconnectSessionID: sessionID))
+                                                      disconnectInstallationID: installationID))
         case .disconnected(let reason):
             if reason.endedNormally { return .init("空闲 · \(label)") }
             let action: HostMenuStatus.Action = switch reason {
@@ -102,7 +102,7 @@ extension HostSessionState {
 private extension DisconnectReason {
     var endedNormally: Bool {
         switch self {
-        case .peerEnded, .controllerDisconnected, .hostDisconnected: true
+        case .peerEnded, .controllerDisconnected, .hostDisconnected, .hostEndedSession: true
         default: false
         }
     }

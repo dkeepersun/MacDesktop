@@ -1,0 +1,5 @@
+{
+  "type": "sessionRequest",
+  "hostInstallationId": "host-1",
+  "reconnecting": true
+}

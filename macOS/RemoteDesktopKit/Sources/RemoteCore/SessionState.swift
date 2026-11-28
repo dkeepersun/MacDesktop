@@ -1,13 +1,14 @@
 public enum SessionState: Equatable, Sendable {
     case idle
     case connecting
+    case reconnecting
     case direct
     case relay
     case disconnected(DisconnectReason)
 
     public var active: Bool {
         switch self {
-        case .connecting, .direct, .relay: true
+        case .connecting, .reconnecting, .direct, .relay: true
         case .idle, .disconnected: false
         }
     }
@@ -16,6 +17,7 @@ public enum SessionState: Equatable, Sendable {
         switch self {
         case .idle: "无会话"
         case .connecting: "连接中"
+        case .reconnecting: "正在重新连接…"
         case .direct: "直连"
         case .relay: "中继"
         case .disconnected(let reason):
@@ -23,6 +25,7 @@ public enum SessionState: Equatable, Sendable {
             case .peerEnded: "已断开（会话已结束）"
             case .controllerDisconnected: "已断开（控制端断开）"
             case .hostDisconnected: "已断开（主机断开）"
+            case .hostEndedSession: "主机已断开会话"
             case .networkInterrupted: "已断开（网络中断）"
             case .sharedDisplayChanged: "已断开（共享显示器已变化）"
             case .hostBusy: "已断开（主机已有会话）"

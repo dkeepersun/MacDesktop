@@ -395,6 +395,69 @@ func TestHostReportsMissingPermissionsAndRemainsAvailable(t *testing.T) {
 	expect(t, controller, offer)
 }
 
+func TestHostCanRefuseARequestFromARecentlyDisconnectedController(t *testing.T) {
+	server := httptest.NewServer(newSignalingHandler(""))
+	t.Cleanup(server.Close)
+	host, controller := connectTestDevices(t, server.URL)
+	original := startSession(t, host, controller)
+	interruption := sessionEnded{
+		envelope: envelope{Type: typeSessionEnded}, SessionID: original, Reason: reasonNetworkInterrupted,
+	}
+	send(t, controller, interruption)
+	expect(t, host, interruption)
+	send(t, host, sessionEnded{
+		envelope: envelope{Type: typeSessionEnded}, SessionID: original, Reason: reasonPeerEnded,
+	})
+
+	requestSession(t, controller)
+	started := receive[sessionStarted](t, controller)
+	if started.Type != typeSessionStarted || started.SessionID == "" || started.SessionID == original {
+		t.Fatalf("expected a replacement session: %#v", started)
+	}
+	hostStart := receive[map[string]any](t, host)
+	if hostStart["controllerInstallationId"] != "controller-1" {
+		t.Errorf("host needs the controller installation ID: %#v", hostStart)
+	}
+	ended := map[string]string{
+		"type": "sessionEnded", "sessionId": started.SessionID, "reason": "hostEndedSession",
+	}
+	send(t, host, ended)
+	expect(t, controller, ended)
+	startSession(t, host, controller)
+}
+
+func TestReconnectRequestMarksOnlyTheReplacementSession(t *testing.T) {
+	server := httptest.NewServer(newSignalingHandler(""))
+	t.Cleanup(server.Close)
+	host, controller := connectTestDevices(t, server.URL)
+	original := startSession(t, host, controller)
+	ended := sessionEnded{
+		envelope: envelope{Type: typeSessionEnded}, SessionID: original, Reason: reasonNetworkInterrupted,
+	}
+	send(t, controller, ended)
+	expect(t, host, ended)
+
+	send(t, controller, map[string]any{
+		"type": typeSessionRequest, "hostInstallationId": "host-1", "reconnecting": true,
+	})
+	hostStart := receive[map[string]any](t, host)
+	controllerStart := receive[sessionStarted](t, controller)
+	if hostStart["reconnecting"] != true {
+		t.Fatalf("expected an automatic replacement to be marked: %#v", hostStart)
+	}
+	if !controllerStart.Reconnecting || controllerStart.SessionID != hostStart["sessionId"] {
+		t.Fatalf("expected both peers to receive the marked session: %#v", controllerStart)
+	}
+
+	ended.SessionID = controllerStart.SessionID
+	send(t, controller, ended)
+	expect(t, host, ended)
+	requestSession(t, controller)
+	if fresh := receive[map[string]any](t, host); fresh["reconnecting"] != nil {
+		t.Fatalf("expected a fresh request from the same installation to be unmarked: %#v", fresh)
+	}
+}
+
 func TestSignalingRejectsMissingOrNullNegotiationFields(t *testing.T) {
 	cases := []struct {
 		name   string
@@ -619,6 +682,7 @@ func TestSignalingRejectsDisallowedSessionEndReasons(t *testing.T) {
 		{roleController, "hostAccessibilityMissing"},
 		{roleController, "hostPermissionsMissing"},
 		{roleController, reasonHostDisconnected},
+		{roleController, reasonHostEndedSession},
 		{roleController, reasonControllerDisconnected},
 		{roleController, "unknownReason"},
 		{roleController, ""},

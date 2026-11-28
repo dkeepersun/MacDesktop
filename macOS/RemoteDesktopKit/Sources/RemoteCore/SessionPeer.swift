@@ -78,8 +78,11 @@ public extension HostSessionPeer {
     var encoderAcceleration: VideoEncoderAcceleration { .unknown }
 }
 
+public enum ICEConnectivityChange: Equatable, Sendable { case disconnected, restored }
+
 @MainActor public protocol ControllerSessionPeer: SessionPeer {
     var onCursor: ((CursorShape) -> Void)? { get set }
+    var onICEConnectivityChange: ((ICEConnectivityChange) -> Void)? { get set }
     var isPointerChannelOpen: Bool { get }
     func sendPointer(_ message: InputMessage) -> Bool
 }

@@ -1,0 +1,7 @@
+{
+  "type": "sessionStarted",
+  "sessionId": "session-1",
+  "iceServers": [],
+  "controllerName": "MacBook",
+  "controllerInstallationId": "controller-1"
+}

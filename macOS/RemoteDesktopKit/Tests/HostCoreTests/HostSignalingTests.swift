@@ -143,7 +143,9 @@ import Testing
         capture: capture, notifications: notifications, access: grantedHostPermissions(),
         makePeer: { _, _ in peers.removeFirst() }, send: { _ in }
     )
-    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "s", iceServers: [], controllerName: "工作电脑")))
+    try await host.receive(SignalingMessage(.sessionStarted(
+        sessionID: "s", iceServers: [], controllerName: "工作电脑", controllerInstallationID: "controller-1"
+    )))
     await peer.onPathChange?(.direct)
     let input = try #require(peer.onInput)
     if controlBegan { input(.opened) }
@@ -156,19 +158,23 @@ import Testing
     #expect(host.menuIcon == .error)
     let row = host.menuStatus(goService: .connected).session
     #expect(row.detail == "工作电脑 · 输入通道已关闭")
-    #expect(row.action == .showSessionRecovery("画面仍可能在共享。断开后可从控制端重新连接。", disconnectSessionID: "s"))
+    #expect(row.action == .showSessionRecovery(
+        "画面仍可能在共享。断开后可从控制端重新连接。", disconnectInstallationID: "controller-1"
+    ))
     try capture.expectFrameDelivered(to: peer.video)
 
     try await host.receive(SignalingMessage(.sessionEnded(sessionID: "s", reason: .peerEnded)))
     #expect(host.menuIcon == .idle)
     #expect(host.menuStatus(goService: .connected).session.detail == "空闲 · 已断开（会话已结束）")
-    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "next", iceServers: [])))
+    try await host.receive(SignalingMessage(.sessionStarted(
+        sessionID: "next", iceServers: [], controllerInstallationID: "controller-2"
+    )))
     input(.closed)
     #expect(host.menuIcon == .connecting)
     nextPeer.onInput?(.closed)
-    await host.disconnectInputChannelFailure(sessionID: "s")
-    #expect(host.state == .inputChannelClosed(sessionID: "next"))
-    await host.disconnectInputChannelFailure(sessionID: "next")
+    await host.disconnectController(installationID: "controller-1")
+    #expect(host.state == .inputChannelClosed(installationID: "controller-2"))
+    await host.disconnectController(installationID: "controller-2")
     #expect(host.state == .disconnected(.peerEnded))
 
     let signaling = HostSignaling(loadAccessKey: { "" }, persistAccessKey: { _ in false })
@@ -3495,6 +3501,8 @@ private enum ProbeFailure: Error {
         incoming.continuation.finish()
     }
 
+    func abort() { incoming.continuation.finish() }
+
     func run(
         registering register: @MainActor () async throws -> Void,
         receiving receive: @MainActor (SignalingMessage) async throws -> Void
@@ -3736,44 +3744,369 @@ private enum ProbeFailure: Error {
     #expect(sent == [SignalingMessage(.sessionEnded(sessionID: "s", reason: .networkInterrupted))])
 }
 
-@Test(.timeLimit(.minutes(1))) @MainActor func remoteEndAllowsNextHostSessionWhileCaptureIsStopping() async throws {
-    let first = Capture()
-    let power = RecordingHostPower()
-    var captures = [first, Capture()]
-    let release = AsyncStream.makeStream(of: Void.self)
-    let messages = AsyncStream.makeStream(of: SignalingMessage.self)
-    defer { release.continuation.finish() }
-    first.beforeStop = {
-        for await _ in release.stream { break }
+@Test(.timeLimit(.minutes(1)), arguments: [0, 61])
+@MainActor func manuallyDisconnectedControllerIsRefusedForTenSeconds(confirmationDelay: Int) async throws {
+    let start = ContinuousClock.now
+    var time = start
+    var messages: [SignalingMessage] = []
+    let host = HostSessionEngine(
+        makeCapture: { Capture() }, permissionProbe: Capture(), access: grantedHostPermissions(),
+        now: { time }, makePeer: { _, _ in OfferPeer() }, send: { messages.append($0) }
+    )
+    func request(_ id: String, from controller: String = "controller-1") async throws {
+        try await host.receive(SignalingMessage(.sessionStarted(
+            sessionID: id, iceServers: [], controllerName: "MacBook", controllerInstallationID: controller
+        )))
+    }
+
+    try await request("original")
+    try await host.receive(SignalingMessage(.sessionEnded(sessionID: "original", reason: .networkInterrupted)))
+    try #require(host.canDisconnectSession)
+    let originalInstallation = try #require(host.menuDisconnectControllerInstallationID)
+    #expect(originalInstallation == "controller-1")
+    time = start + .seconds(confirmationDelay)
+    #expect(host.canDisconnectSession == (confirmationDelay < 60))
+    let confirmedAt = time
+    host.disconnectFromMenu(installationID: originalInstallation)
+    #expect(!host.canDisconnectSession)
+
+    try await request("retry")
+    try #require(messages.last?.payload == .sessionEnded(sessionID: "retry", reason: .hostEndedSession))
+    try await request("other", from: "controller-2")
+    #expect(messages.last?.payload == .offer(sessionID: "other", sdp: "local-offer"))
+    try await host.receive(SignalingMessage(.sessionEnded(sessionID: "other", reason: .controllerDisconnected)))
+    time = confirmedAt + .seconds(10) - .milliseconds(1)
+    try await request("before-expiry")
+    #expect(messages.last?.payload == .sessionEnded(sessionID: "before-expiry", reason: .hostEndedSession))
+    try #require(host.canDisconnectSession)
+    host.disconnectFromMenu(installationID: host.menuDisconnectControllerInstallationID)
+    try await request("retry-other", from: "controller-2")
+    #expect(messages.last?.payload == .sessionEnded(sessionID: "retry-other", reason: .hostEndedSession))
+    time = confirmedAt + .seconds(10)
+    try await request("after-expiry")
+    #expect(messages.last?.payload == .offer(sessionID: "after-expiry", sdp: "local-offer"))
+    try await host.receive(SignalingMessage(.sessionEnded(sessionID: "after-expiry", reason: .networkInterrupted)))
+    time = confirmedAt + .seconds(69)
+    #expect(host.canDisconnectSession)
+    time = confirmedAt + .seconds(70)
+    #expect(!host.canDisconnectSession)
+    await host.close()
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: [nil, 0, 61] as [Int?])
+@MainActor func disconnectingFromInputChannelErrorPreventsAutomaticReconnect(
+    secondsAfterInterruption: Int?
+) async throws {
+    var time = ContinuousClock.now
+    let first = OfferPeer()
+    var peersCreated = 0
+    var messages: [SignalingMessage.Payload] = []
+    let host = HostSessionEngine(
+        makeCapture: { Capture() }, permissionProbe: Capture(), access: grantedHostPermissions(),
+        now: { time }, makePeer: { _, _ in
+            peersCreated += 1
+            return peersCreated == 1 ? first : OfferPeer()
+        }, send: { messages.append($0.payload) }
+    )
+    try await host.receive(SignalingMessage(.sessionStarted(
+        sessionID: "original", iceServers: [], controllerInstallationID: "controller-1"
+    )))
+    first.onInput?(.closed)
+    let action = host.menuStatus(goService: .connected).session.action
+    guard case let .showSessionRecovery(_, installationID?) = action else {
+        Issue.record("Expected the input failure dialog to identify the controller installation")
+        return
+    }
+    if let secondsAfterInterruption {
+        try await host.receive(SignalingMessage(.sessionEnded(sessionID: "original", reason: .networkInterrupted)))
+        time += .seconds(secondsAfterInterruption)
+        if secondsAfterInterruption == 61 {
+            #expect(!host.canDisconnectSession)
+        }
+    }
+    await host.disconnectController(installationID: installationID)
+    if secondsAfterInterruption == nil {
+        #expect(messages.last == .sessionEnded(sessionID: "original", reason: .peerEnded))
+    }
+
+    try await host.receive(SignalingMessage(.sessionStarted(
+        sessionID: "retry", iceServers: [], controllerInstallationID: "controller-1", reconnecting: true
+    )))
+
+    #expect(messages.last == .sessionEnded(sessionID: "retry", reason: .hostEndedSession))
+    #expect(peersCreated == 1)
+    await host.close()
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: [(1, 0, true), (2, 0, true), (1, 62, true), (1, 62, false)])
+@MainActor func inputFailureDialogDisconnectsTheSameInstallationAcrossSessions(
+    replacements: Int, firstReplacementDelay: Int, reconnecting: Bool
+) async throws {
+    let start = ContinuousClock.now
+    var time = start
+    var peers: [OfferPeer] = []
+    var messages: [SignalingMessage.Payload] = []
+    let host = HostSessionEngine(
+        makeCapture: { Capture() }, permissionProbe: Capture(), access: grantedHostPermissions(),
+        now: { time }, makePeer: { _, _ in
+            let peer = OfferPeer()
+            peers.append(peer)
+            return peer
+        }, send: { messages.append($0.payload) }
+    )
+    func request(_ id: String, reconnecting: Bool = true) async throws {
+        try await host.receive(SignalingMessage(.sessionStarted(
+            sessionID: id, iceServers: [], controllerInstallationID: "controller-1", reconnecting: reconnecting
+        )))
+    }
+
+    try await request("original", reconnecting: false)
+    peers.first?.onInput?(.closed)
+    let action = host.menuStatus(goService: .connected).session.action
+    guard case let .showSessionRecovery(_, installationID?) = action else {
+        Issue.record("Expected the input failure dialog to offer a disconnect action")
+        return
+    }
+    #expect(installationID == "controller-1")
+    var currentID = "original"
+    for index in 1...replacements {
+        try await host.receive(SignalingMessage(.sessionEnded(sessionID: currentID, reason: .networkInterrupted)))
+        if index == 1 {
+            // At host second 62, a controller that detected the interruption four seconds later
+            // can still be inside its 60-second reconnect budget.
+            time = start + .seconds(firstReplacementDelay)
+            #expect(host.canDisconnectSession == (firstReplacementDelay < 60))
+        }
+        currentID = "replacement-\(index)"
+        try await request(currentID, reconnecting: reconnecting)
+        try #require(messages.last == .offer(sessionID: currentID, sdp: "local-offer"))
+    }
+    let replacement = try #require(peers.last)
+
+    let confirmedAt = time
+    await host.disconnectController(installationID: installationID)
+
+    #expect(replacement.closed)
+    #expect(messages.last == .sessionEnded(sessionID: currentID, reason: .peerEnded))
+    time = confirmedAt + .seconds(10) - .milliseconds(1)
+    try await request("retry")
+    #expect(messages.last == .sessionEnded(sessionID: "retry", reason: .hostEndedSession))
+    #expect(peers.count == replacements + 1)
+    time = confirmedAt + .seconds(10)
+    try await request("after-expiry")
+    #expect(messages.last == .offer(sessionID: "after-expiry", sdp: "local-offer"))
+    await host.close()
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: [false, true], [false, true])
+@MainActor func disconnectLeavesAnotherInstallationOpen(fromMenu: Bool, reconnecting: Bool) async throws {
+    let original = OfferPeer()
+    let next = OfferPeer()
+    var peers = [original, next, OfferPeer()]
+    var messages: [SignalingMessage.Payload] = []
+    let host = HostSessionEngine(
+        capture: Capture(), access: grantedHostPermissions(),
+        makePeer: { _, _ in peers.removeFirst() }, send: { messages.append($0.payload) }
+    )
+    try await host.receive(SignalingMessage(.sessionStarted(
+        sessionID: "original", iceServers: [], controllerInstallationID: "controller-1"
+    )))
+    original.onInput?(.closed)
+    let action = host.menuStatus(goService: .connected).session.action
+    guard case let .showSessionRecovery(_, dialogInstallationID?) = action else {
+        Issue.record("Expected the input failure dialog to identify the controller installation")
+        return
+    }
+    try await host.receive(SignalingMessage(.sessionEnded(sessionID: "original", reason: .controllerDisconnected)))
+    let menuInstallationID = try #require(host.menuDisconnectControllerInstallationID)
+    try await host.receive(SignalingMessage(.sessionStarted(
+        sessionID: "next", iceServers: [], controllerInstallationID: "controller-2", reconnecting: reconnecting
+    )))
+    try #require(messages.last == .offer(sessionID: "next", sdp: "local-offer"))
+
+    if fromMenu {
+        host.disconnectFromMenu(installationID: menuInstallationID)
+    } else {
+        await host.disconnectController(installationID: dialogInstallationID)
+    }
+
+    #expect(!next.closed)
+    #expect(messages.last == .offer(sessionID: "next", sdp: "local-offer"))
+    try await host.receive(SignalingMessage(.sessionEnded(sessionID: "next", reason: .peerEnded)))
+    try await host.receive(SignalingMessage(.sessionStarted(
+        sessionID: "retry", iceServers: [], controllerInstallationID: "controller-1", reconnecting: true
+    )))
+    #expect(messages.last == .sessionEnded(sessionID: "retry", reason: .hostEndedSession))
+    await host.close()
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: ["controller-1", "controller-2"])
+@MainActor func freshIdleSessionDoesNotCancelOldInputRelease(nextInstallationID: String) async throws {
+    let capture = Capture()
+    let keyboard = RecordingKeyboardInjector()
+    let original = OfferPeer()
+    let other = OfferPeer()
+    var peers = [original, other]
+    var backgroundRetryStarted = false
+    let recovery = AsyncStream.makeStream(of: Void.self)
+    defer {
+        keyboard.permitted = true
+        recovery.continuation.finish()
     }
     let host = HostSessionEngine(
-        makeCapture: { captures.removeFirst() }, permissionProbe: Capture(),
-        power: power, access: grantedHostPermissions(), makePeer: { _, _ in OfferPeer() }
-    ) {
-        messages.continuation.yield($0)
-    }
-    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "first", iceServers: [])))
-    var sent = messages.stream.makeAsyncIterator()
-    try #require(await sent.next()?.kind == .offer)
+        makeCapture: { capture }, permissionProbe: capture, access: grantedHostPermissions(),
+        injectKey: keyboard.post, sleepBeforeReleaseRetry: { phase, _ in
+            if case .background = phase {
+                backgroundRetryStarted = true
+                var wakeup = recovery.stream.makeAsyncIterator()
+                _ = await wakeup.next()
+            }
+        }, makePeer: { _, _ in peers.removeFirst() }, send: { _ in }
+    )
+    try await host.receive(SignalingMessage(.sessionStarted(
+        sessionID: "original", iceServers: [], controllerInstallationID: "controller-1"
+    )))
+    original.onInput?(.message(InputMessage(1, .keyDown("ShiftLeft"))))
+    try #require(await echoIDs(through: 1, from: original.echoes.stream) == [1])
+    keyboard.permitted = false
+    try await host.receive(SignalingMessage(.sessionEnded(sessionID: "original", reason: .networkInterrupted)))
+    try await waitFor { backgroundRetryStarted }
+    try #require(backgroundRetryStarted)
 
-    let deadline = Task {
-        try await Task.sleep(for: .seconds(2))
-        release.continuation.finish()
+    try await host.receive(SignalingMessage(.sessionStarted(
+        sessionID: "fresh", iceServers: [], controllerInstallationID: nextInstallationID
+    )))
+    try #require(other.onInput != nil)
+    keyboard.permitted = true
+    recovery.continuation.finish()
+    try await waitFor(timeout: .seconds(1)) { keyboard.posted.count == 2 }
+    #expect(keyboard.posted.map(\.isDown) == [true, false])
+    await host.close()
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func replacementReleaseAllTakesOverFromBackgroundRetry() async throws {
+    let capture = Capture()
+    let keyboard = RecordingKeyboardInjector()
+    let mouse = RecordingMouseInjector(blockedReleases: [.left])
+    let original = OfferPeer()
+    let replacement = OfferPeer()
+    var peers = [original, replacement]
+    var waitingForBackgroundRelease = false
+    var cancelledBackgroundRelease = false
+    let recovery = AsyncStream.makeStream(of: Void.self)
+    defer {
+        keyboard.permitted = true
+        mouse.blockedReleases.removeAll()
+        recovery.continuation.finish()
     }
-    defer { deadline.cancel() }
+    let host = HostSessionEngine(
+        makeCapture: { capture }, permissionProbe: capture, access: grantedHostPermissions(),
+        inject: mouse.post, injectKey: keyboard.post,
+        sleepBeforeReleaseRetry: { phase, _ in
+            if phase == .background {
+                waitingForBackgroundRelease = true
+                var recovery = recovery.stream.makeAsyncIterator()
+                _ = await recovery.next()
+                cancelledBackgroundRelease = Task.isCancelled
+            }
+        }, makePeer: { _, _ in peers.removeFirst() }, send: { _ in }
+    )
+    try await host.receive(SignalingMessage(.sessionStarted(
+        sessionID: "original", iceServers: [], controllerInstallationID: "controller-1"
+    )))
+    original.onInput?(.message(InputMessage(1, .keyDown("ShiftLeft"))))
+    original.onInput?(.message(InputMessage(2, .down(.left, 1, .zero))))
+    try #require(await echoIDs(through: 2, from: original.echoes.stream) == [1, 2])
+
+    keyboard.permitted = false
+    try await host.receive(SignalingMessage(.sessionEnded(sessionID: "original", reason: .networkInterrupted)))
+    try await waitFor { waitingForBackgroundRelease && capture.sink == nil }
+    try #require(waitingForBackgroundRelease && capture.sink == nil)
+    try #require(original.closed)
+
+    let next = Task {
+        try await host.receive(SignalingMessage(.sessionStarted(
+            sessionID: "replacement", iceServers: [], controllerInstallationID: "controller-1", reconnecting: true
+        )))
+    }
+    defer { next.cancel() }
+    try await waitFor(timeout: .milliseconds(500)) { replacement.onInput != nil && cancelledBackgroundRelease }
+    #expect(replacement.onInput != nil)
+    #expect(cancelledBackgroundRelease)
+    #expect(keyboard.posted.map(\.isDown) == [true])
+    #expect(mouse.posted.map(\.kind) == [.down(.left)])
+
+    keyboard.permitted = true
+    mouse.blockedReleases.removeAll()
+    if replacement.onInput == nil { recovery.continuation.finish() }
+    try await next.value
+    replacement.onInput?(.message(InputMessage(1, .releaseAll)))
+    try #require(await echoIDs(through: 1, from: replacement.echoes.stream) == [1])
+    #expect(keyboard.posted.map(\.isDown) == [true, false])
+    #expect(mouse.posted.map(\.kind) == [.down(.left), .up(.left)])
+    await host.close()
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func sameControllerWaitsForOldSessionCleanupBeforeStartingAgain() async throws {
+    let first = Capture()
+    let power = RecordingHostPower()
+    let access = grantedHostPermissions()
+    let keyboard = RecordingKeyboardInjector()
+    let firstPeer = OfferPeer()
+    let secondPeer = OfferPeer()
+    var peers = [firstPeer, secondPeer]
+    var captures = [first, Capture()]
+    let stopping = SuspendedAdapterCalls()
+    var messages: [SignalingMessage] = []
+    defer { stopping.finishPending() }
+    first.beforeStop = { try? await stopping.start() }
+    let host = HostSessionEngine(
+        makeCapture: { captures.removeFirst() }, permissionProbe: Capture(),
+        power: power, access: access, injectKey: keyboard.post, makePeer: { _, _ in
+            if peers.count == 1 {
+                #expect(first.sink == nil)
+                #expect(keyboard.posted.map(\.isDown) == [true, false])
+            }
+            return peers.removeFirst()
+        }, send: { messages.append($0) }
+    )
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "first", iceServers: [], controllerName: "MacBook", controllerInstallationID: "controller-1")))
+    firstPeer.onInput?(.message(InputMessage(1, .keyDown("MetaLeft"))))
+    #expect(await echoIDs(through: 1, from: firstPeer.echoes.stream) == [1])
+
     try await host.receive(SignalingMessage(.sessionEnded(sessionID: "first", reason: .controllerDisconnected)))
-    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "second", iceServers: [])))
-    #expect(await sent.next() == SignalingMessage(.offer(sessionID: "second", sdp: "local-offer")))
+    var stops = stopping.started.stream.makeAsyncIterator()
+    let stop = try #require(await stops.next())
+    #expect(keyboard.posted.map(\.isDown) == [true, false])
+
+    var requested = false
+    access.onAccessibilityCheck = { requested = true }
+    let next = Task {
+        try await host.receive(SignalingMessage(.sessionStarted(
+            sessionID: "second", iceServers: [], controllerName: "MacBook",
+            controllerInstallationID: "controller-1", reconnecting: true
+        )))
+    }
+    defer { next.cancel() }
+    try await waitFor { requested }
     #expect(first.sink != nil)
-    release.continuation.finish()
-    try await waitFor { first.sink == nil }
-    let overlap: [RecordingHostPower.Event] = [
+    #expect(peers.count == 1)
+    #expect(messages.map(\.payload) == [.offer(sessionID: "first", sdp: "local-offer")])
+    stopping.finish(stop)
+    try await next.value
+    #expect(first.sink == nil)
+    #expect(peers.isEmpty)
+    #expect(messages.map(\.payload) == [
+        .offer(sessionID: "first", sdp: "local-offer"),
+        .offer(sessionID: "second", sdp: "local-offer"),
+    ])
+    let changes: [RecordingHostPower.Event] = [
         .preventSystemSleep, .declareUserActivity, .preventDisplaySleep, .allowDisplaySleep,
         .declareUserActivity, .preventDisplaySleep,
     ]
-    #expect(power.events == overlap)
+    #expect(power.events == changes)
     await host.close()
-    #expect(power.events == overlap + [.allowDisplaySleep])
+    #expect(power.events == changes + [.allowDisplaySleep])
 }
 
 @MainActor private final class RetrySocket: SignalingConnection {
@@ -3781,6 +4114,7 @@ private enum ProbeFailure: Error {
     var sent = [SignalingMessage]()
     func send(_ message: SignalingMessage) async throws { sent.append(message) }
     func close(with code: NWProtocolWebSocket.CloseCode.Defined) async {}
+    func abort() {}
     func run(registering register: @MainActor () async throws -> Void,
              receiving receive: @MainActor (SignalingMessage) async throws -> Void) async throws {
         attempts += 1
@@ -3870,6 +4204,8 @@ private enum StalledShutdownStep: CaseIterable {
         if stall == .closing { await withCheckedContinuation { resume = $0 } }
         closed.continuation.finish()
     }
+
+    func abort() { closed.continuation.finish() }
 
     func run(registering register: @MainActor () async throws -> Void,
              receiving receive: @MainActor (SignalingMessage) async throws -> Void) async throws {
