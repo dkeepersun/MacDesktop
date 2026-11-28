@@ -2021,7 +2021,7 @@ private enum ReleaseTrigger: CaseIterable {
     let center = CGPoint(x: 0.5, y: 0.5)
     if usesPointer {
         let pointer = try #require(peer.onPointer)
-        pointer(.message(InputMessage(5, .move(center), afterButtonEventID: 4)))
+        pointer(.message(InputMessage(5, move: center, afterButtonEventID: 4)))
     } else {
         deliver(.message(InputMessage(5, .move(center))))
     }
@@ -2043,9 +2043,14 @@ private enum ReleaseTrigger: CaseIterable {
 
     mouse.blockedReleases.removeAll()
     try await waitFor { mouse.posted.contains { $0.kind == .up(.left) } }
-    #expect(mouse.posted.map(\.kind) == [.down(.right), .down(.left), .drag(.right), .up(.left)])
-    #expect(mouse.posted.last?.point == CGPoint(x: 399, y: 499))
-    #expect(mouse.posted.last?.clickCount == 2)
+    #expect(mouse.posted.map(\.kind) == [.down(.right), .down(.left), .drag(.right), .up(.left), .drag(.right)])
+    let leftUp = try #require(mouse.posted.first { $0.kind == .up(.left) })
+    #expect(leftUp.point == CGPoint(x: 399, y: 499))
+    #expect(leftUp.clickCount == 2)
+    #expect(leftUp.finalDragClickCount == 1)
+    #expect(leftUp.flags.contains(.maskShift))
+    #expect(mouse.posted.last?.point == CGPoint(x: 0, y: 275))
+    #expect(mouse.posted.last?.clickCount == 1)
     #expect(mouse.posted.last?.flags.contains(.maskShift) == true)
     #expect(keyboard.posted.map(\.isDown) == [true, true])
 

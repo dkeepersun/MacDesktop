@@ -61,6 +61,7 @@ func TestInputFixturesRoundTrip(t *testing.T) {
 		Type               string    `json:"type"`
 		ID                 uint64    `json:"eventID"`
 		AfterButtonEventID *uint64   `json:"afterButtonEventID,omitempty"`
+		ModifierFlags      *uint64   `json:"modifierFlags,omitempty"`
 		X                  *float64  `json:"x,omitempty"`
 		Y                  *float64  `json:"y,omitempty"`
 		Button             string    `json:"button,omitempty"`
@@ -74,17 +75,15 @@ func TestInputFixturesRoundTrip(t *testing.T) {
 		MomentumPhase      *uint32   `json:"momentumPhase,omitempty"`
 	}
 	fixtures := []string{
-		"mouseMove", "mouseDown", "mouseUp", "keyDown", "keyDown-repeat", "keyDown-macOSAuxiliary",
-		"keyUp", "keyUp-macOSVirtual", "releaseAll", "inputEcho", "inputNotExecuted",
-		"scroll-trackpad", "scroll-momentum", "scroll-wheel",
+		"input/mouseMove", "input/mouseDown", "input/mouseUp", "input/keyDown", "input/keyDown-repeat",
+		"input/keyDown-macOSAuxiliary", "input/keyUp", "input/keyUp-macOSVirtual", "input/releaseAll",
+		"input/inputEcho", "input/inputNotExecuted", "input/scroll-trackpad", "input/scroll-momentum",
+		"input/scroll-wheel", "pointer/mouseMove",
 	}
 	for _, fixture := range fixtures {
 		t.Run(fixture, func(t *testing.T) {
-			directory := "input"
-			if fixture == "mouseMove" {
-				directory = "pointer"
-			}
-			data, err := os.ReadFile(filepath.Join("../protocol", directory, fixture+".json"))
+			directory, name, _ := strings.Cut(fixture, "/")
+			data, err := os.ReadFile(filepath.Join("../protocol", fixture+".json"))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -92,13 +91,20 @@ func TestInputFixturesRoundTrip(t *testing.T) {
 			if err := json.Unmarshal(data, &message); err != nil {
 				t.Fatal(err)
 			}
-			kind, _, _ := strings.Cut(fixture, "-")
+			kind, _, _ := strings.Cut(name, "-")
 			if message.Type != kind || message.ID == 0 {
 				t.Fatalf("invalid input envelope: %s", data)
 			}
-			if directory == "pointer" && (message.AfterButtonEventID == nil || *message.AfterButtonEventID == 0 ||
-				*message.AfterButtonEventID >= message.ID) {
-				t.Fatalf("expected an earlier button event ID in the pointer fixture: %s", data)
+			if directory == "pointer" {
+				if message.AfterButtonEventID == nil || *message.AfterButtonEventID == 0 || *message.AfterButtonEventID >= message.ID {
+					t.Fatalf("expected an earlier button event ID in the pointer fixture: %s", data)
+				}
+				// Quartz's Shift flag and left Shift device bit.
+				if message.ModifierFlags == nil || *message.ModifierFlags != 0x20002 {
+					t.Fatalf("expected left Shift flags in the pointer fixture: %s", data)
+				}
+			} else if message.AfterButtonEventID != nil || message.ModifierFlags != nil {
+				t.Fatalf("unexpected pointer metadata in a reliable input fixture: %s", data)
 			}
 			switch kind {
 			case "mouseMove", "mouseDown", "mouseUp":

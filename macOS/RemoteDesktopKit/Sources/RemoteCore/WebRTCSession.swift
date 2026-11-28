@@ -202,18 +202,18 @@ enum WebRTCError: Error {
     }
 
     func createDataChannel(label: String) throws {
-        guard label == inputChannelLabel || label == pointerChannelLabel || label == transferChannelLabel else {
+        guard let kind = SessionDataChannelLabel(rawValue: label) else {
             throw WebRTCError.channelCreationFailed
         }
         let configuration = RTCDataChannelConfiguration()
-        configuration.isOrdered = label != pointerChannelLabel
-        if label == pointerChannelLabel { configuration.maxRetransmits = 0 }
+        configuration.isOrdered = kind != .pointer
+        if kind == .pointer { configuration.maxRetransmits = 0 }
         guard let channel = connection.dataChannel(forLabel: label, configuration: configuration)
         else { throw WebRTCError.channelCreationFailed }
-        switch label {
-        case pointerChannelLabel: pointerChannel = channel
-        case transferChannelLabel: rtcTransferChannel = channel
-        default: inputChannel = channel
+        switch kind {
+        case .input: inputChannel = channel
+        case .pointer: pointerChannel = channel
+        case .transfer: rtcTransferChannel = channel
         }
         channel.delegate = self
     }
@@ -532,26 +532,24 @@ enum WebRTCError: Error {
     }
 
     nonisolated func peerConnection(_ connection: RTCPeerConnection, didOpen dataChannel: RTCDataChannel) {
-        let label = dataChannel.label
-        guard label == inputChannelLabel || label == pointerChannelLabel || label == transferChannelLabel else { return }
+        guard let kind = SessionDataChannelLabel(rawValue: dataChannel.label) else { return }
         // Enqueue adoption before any receive or close callback from the delegate.
         DispatchQueue.main.async { [weak self] in
             guard let self, !closed else { return }
-            if label == pointerChannelLabel {
+            switch kind {
+            case .input:
+                guard inputChannel == nil else { return }
+                inputChannel = dataChannel
+                dataChannelDidChangeState(dataChannel)
+            case .pointer:
                 guard pointerChannel == nil else { return }
                 pointerChannel = dataChannel
                 dataChannelDidChangeState(dataChannel)
-                return
-            }
-            if label == transferChannelLabel {
+            case .transfer:
                 guard rtcTransferChannel == nil else { return }
                 rtcTransferChannel = dataChannel
                 if dataChannel.readyState == .open { onTransfer?(.opened) }
-                return
             }
-            guard inputChannel == nil else { return }
-            inputChannel = dataChannel
-            dataChannelDidChangeState(dataChannel)
         }
         dataChannel.delegate = self
     }

@@ -1223,8 +1223,8 @@ private final class TestSystemPasteboard: Sendable {
         if case let .message(message) = $0, message == input { events.continuation.yield(.input) }
     }
 
-    try host.createDataChannel(label: inputChannelLabel)
-    try host.createDataChannel(label: transferChannelLabel)
+    try host.createDataChannel(label: SessionDataChannelLabel.input.rawValue)
+    try host.createDataChannel(label: SessionDataChannelLabel.transfer.rawValue)
     try await controller.setRemoteDescription(host.makeOffer(), type: .offer)
     try await host.setRemoteDescription(controller.makeAnswer(), type: .answer)
     let hostICE = Task { for await candidate in host.localCandidates { try await controller.addRemoteCandidate(candidate) } }

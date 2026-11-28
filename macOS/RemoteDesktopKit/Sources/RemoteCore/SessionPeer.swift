@@ -1,9 +1,9 @@
 import CoreVideo
 import Foundation
 
-package let inputChannelLabel = "input"
-package let pointerChannelLabel = "pointer"
-package let transferChannelLabel = "transfer"
+package enum SessionDataChannelLabel: String, Sendable {
+    case input, pointer, transfer
+}
 
 public enum InputChannelEvent: Sendable {
     case opened

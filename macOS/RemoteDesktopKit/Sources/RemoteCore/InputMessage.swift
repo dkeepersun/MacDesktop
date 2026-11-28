@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 
 public enum MouseButton: String, Codable, Sendable { case left, right }
@@ -69,15 +70,26 @@ public struct InputMessage: Codable, Equatable, Sendable {
     public let eventID: UInt64
     public let action: Action
     public let afterButtonEventID: UInt64?
+    public let modifierFlags: CGEventFlags?
 
-    public init(_ eventID: UInt64, _ action: Action, afterButtonEventID: UInt64? = nil) {
+    public init(_ eventID: UInt64, _ action: Action) {
         self.eventID = eventID
         self.action = action
+        afterButtonEventID = nil
+        modifierFlags = nil
+    }
+
+    public init(_ eventID: UInt64, move point: CGPoint, afterButtonEventID: UInt64? = nil,
+                modifierFlags: CGEventFlags? = nil) {
+        self.eventID = eventID
+        action = .move(point)
         self.afterButtonEventID = afterButtonEventID
+        self.modifierFlags = modifierFlags
     }
 
     private enum Field: String, CodingKey {
         case eventID, type, button, clickCount, x, y, code, `repeat`, macOSKey, afterButtonEventID
+        case modifierFlags
         case deltaX, deltaY, scrollPhase, momentumPhase
     }
     private enum Kind: String, Codable {
@@ -109,6 +121,11 @@ public struct InputMessage: Codable, Equatable, Sendable {
         if let afterButtonEventID, kind != .mouseMove || afterButtonEventID == 0 || afterButtonEventID >= eventID {
             throw DecodingError.dataCorruptedError(forKey: .afterButtonEventID, in: fields,
                                                    debugDescription: "Expected an earlier button event ID on a movement")
+        }
+        modifierFlags = try fields.decodeIfPresent(UInt64.self, forKey: .modifierFlags).map(CGEventFlags.init(rawValue:))
+        if let modifierFlags, kind != .mouseMove || !modifierFlags.isSubset(of: KeyboardModifier.allFlags) {
+            throw DecodingError.dataCorruptedError(forKey: .modifierFlags, in: fields,
+                                                   debugDescription: "Expected keyboard modifier flags on a movement")
         }
         func coordinate(_ key: Field) throws -> CGFloat {
             let value = try fields.decode(CGFloat.self, forKey: key)
@@ -175,6 +192,7 @@ public struct InputMessage: Codable, Equatable, Sendable {
         case .move(let point):
             try position(point)
             try fields.encodeIfPresent(afterButtonEventID, forKey: .afterButtonEventID)
+            try fields.encodeIfPresent(modifierFlags?.rawValue, forKey: .modifierFlags)
         case let .down(button, count, point), let .up(button, count, point):
             try position(point)
             try fields.encode(button, forKey: .button)
