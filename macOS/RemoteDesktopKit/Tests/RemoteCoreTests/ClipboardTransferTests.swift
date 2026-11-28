@@ -914,7 +914,10 @@ private enum SystemClipboardInterleaving: CaseIterable, Sendable {
     defer { files.remove() }
     let threshold = 2 * 1024 * 1024 * 1024
     let exact = try files.sparseFile(named: "exact.bin", size: threshold)
-    let large = try files.sparseFile(named: "large.bin", size: threshold + 1)
+    let folder = files.source.appendingPathComponent("folder", isDirectory: true)
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+    let large = try files.sparseFile(named: "folder/large.bin", size: threshold + 1)
+    try FileManager.default.createSymbolicLink(at: folder.appendingPathComponent("link"), withDestinationURL: large)
     let decision = AsyncStream.makeStream(of: Bool.self)
     defer { decision.continuation.finish() }
     var prompts: [LargeFileConfirmation] = []
@@ -934,7 +937,7 @@ private enum SystemClipboardInterleaving: CaseIterable, Sendable {
     pair.host.cancelFileTransfer(first.transferID)
     pair.deliver()
 
-    pair.hostClipboard.copyFiles([large])
+    pair.hostClipboard.copyFiles([folder])
     pair.host.checkClipboard()
     try #require(await pair.waitFor { prompts.count == 1 })
     #expect(prompts.first?.fileName == "large.bin")
@@ -942,15 +945,11 @@ private enum SystemClipboardInterleaving: CaseIterable, Sendable {
     #expect(pair.hostChannel.sent.isEmpty)
     #expect(files.receivedNames == [])
     decision.continuation.yield(approve)
+    try #require(await pair.waitFor(.seconds(2)) { pair.skippedLinks == [1] })
     if approve {
         try #require(await pair.waitFor { pair.hostChannel.controls.first?.type == .fileStart })
         #expect(pair.hostChannel.controls.first?.byteCount == threshold + 1)
     } else {
-        decision.continuation.finish()
-        for _ in 0..<10 {
-            await Task.yield()
-            pair.host.checkClipboard()
-        }
         #expect(pair.hostChannel.sent.isEmpty)
     }
 }
@@ -1332,6 +1331,26 @@ private enum FileClipboardDelivery: CaseIterable {
     let errors = pair.controllerChannel.controls.filter { $0.type == .error }
     #expect(errors.map(\.transferID) == [fileID])
     #expect(errors.map(\.reason) == [.invalidContent])
+    #expect(files.receivedNames == [])
+}
+
+@Test @MainActor func fileStartCannotTakeOverAnAcceptedClipboardCopy() throws {
+    let files = try TransferDirectories()
+    defer { files.remove() }
+    let pair = ClipboardPair(fileConfiguration: files.configuration)
+    defer { pair.close() }
+
+    let clipboard = try pair.collectCopy("original clipboard copy", from: .host)
+    let first = try #require(clipboard.first)
+    let id = try JSONDecoder().decode(TransferControl.self, from: first.data).transferID
+    let collision = TransferControl(.fileStart, id: id, byteCount: 0, manifestByteCount: 1, revision: 2)
+    pair.controllerChannel.receive([first, (try JSONEncoder().encode(collision), false)])
+    pair.controllerChannel.receive(Array(clipboard.dropFirst()))
+
+    #expect(pair.controllerClipboard.text == "original clipboard copy")
+    #expect(pair.controllerChannel.controls.map(\.type) == [.ack])
+    #expect(pair.controllerChannel.controls.map(\.transferID) == [id])
+    #expect(pair.receivedFileBytes.isEmpty)
     #expect(files.receivedNames == [])
 }
 

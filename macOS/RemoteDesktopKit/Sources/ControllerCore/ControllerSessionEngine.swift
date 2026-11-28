@@ -98,6 +98,7 @@ public enum ControllerMouseEvent {
     private var session: SignalingSession?
     private let clipboard: (any Clipboard)?
     private let fileTransfers: FileTransferConfiguration?
+    private let fileTransferCleanup = FileTransferCleanup()
     private let transferSleep: TransferSleep
     public private(set) var clipboardSyncEnabled: Bool
     public private(set) var clipboardSyncStatus: ClipboardSyncStatus = .unavailable
@@ -598,7 +599,8 @@ public enum ControllerMouseEvent {
                 let current = SignalingSession(id: id, peer: peer)
                 session = current
                 current.installClipboardTransfer(clipboard: clipboard, role: .controller,
-                                                 enabled: clipboardSyncEnabled, sleep: transferSleep, files: fileTransfers) {
+                                                 enabled: clipboardSyncEnabled, sleep: transferSleep,
+                                                 files: fileTransfers, fileCleanup: fileTransferCleanup) {
                     [weak self, weak current] event in
                     guard let self, let current, session === current else { return }
                     if case let .statusChanged(status) = event { clipboardSyncStatus = status }
@@ -724,6 +726,7 @@ public enum ControllerMouseEvent {
         // The Go service ends the session when the controller's WebSocket closes.
         await connection?.close(with: .goingAway)
         connectionTask?.cancel()
+        await fileTransferCleanup.waitForCompletion()
         return hostToRestore
     }
 

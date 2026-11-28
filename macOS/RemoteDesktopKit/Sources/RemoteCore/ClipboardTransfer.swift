@@ -253,6 +253,7 @@ public enum TransferChannelEvent: Sendable {
     package init(
         clipboard: any Clipboard, channel: any TransferChannel, role: Role,
         enabled: Bool = true, sleep: @escaping TransferSleep, files configuration: FileTransferConfiguration? = nil,
+        fileCleanup: FileTransferCleanup = FileTransferCleanup(),
         fileNow: @escaping () -> ContinuousClock.Instant = { .now },
         onEvent: ((ClipboardTransferEvent) -> Void)? = nil
     ) {
@@ -265,7 +266,8 @@ public enum TransferChannelEvent: Sendable {
         self.onEvent = onEvent
         preferred = enabled
         if let configuration {
-            files = FileTransfer(sender: sender, configuration: configuration, now: fileNow) { [weak self] id, revision in
+            files = FileTransfer(sender: sender, configuration: configuration, cleanup: fileCleanup, now: fileNow) {
+                [weak self] id, revision in
                 self?.recordFileStart(id: id, revision: revision)
             } onFiles: { [weak self] id, urls in
                 self?.finishReceivedFiles(id: id, urls: urls)
@@ -563,8 +565,10 @@ public enum TransferChannelEvent: Sendable {
 
     private func receiveControl(_ message: TransferControl) {
         guard enabled || message.type == .clipboardSync || message.type == .ack else { return }
-        if enabled, files?.receive(message) == true { return }
         let id = message.transferID
+        // Both start types share the chunk and terminal packet IDs. Keep the admitted copy.
+        if message.type == .fileStart, incoming?.id == id { return }
+        if enabled, files?.receive(message) == true { return }
         switch message.type {
         case .fileStart:
             reportFailure(.fileTransferFailed, id: id)

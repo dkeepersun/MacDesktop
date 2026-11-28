@@ -17,6 +17,26 @@ package enum FileTransferEvent {
     case skippedLinks(Int)
 }
 
+@MainActor package final class FileTransferCleanup {
+    private var pending: [UUID: Task<Void, Never>] = [:]
+
+    package init() {}
+
+    func discard(_ writer: FileTransferWriter) {
+        let id = UUID()
+        pending[id] = Task {
+            await writer.discard()
+            pending[id] = nil
+        }
+    }
+
+    package func waitForCompletion() async {
+        while let task = pending.values.first {
+            await task.value
+        }
+    }
+}
+
 @MainActor final class FileTransfer {
     // The sender waits for the disk acknowledgement after every window.
     private static let window = 32
@@ -94,6 +114,7 @@ package enum FileTransferEvent {
 
     private let sender: TransferSender
     private let configuration: FileTransferConfiguration
+    private let cleanup: FileTransferCleanup
     private let onStart: (UUID, UInt64) -> Void
     private let onFiles: (UUID, [URL]) -> Void
     private let onDiscard: (UUID) -> Bool
@@ -109,13 +130,14 @@ package enum FileTransferEvent {
     private var pendingTerminals: [TransferControl] = []
     private var isFlushing = false
 
-    init(sender: TransferSender, configuration: FileTransferConfiguration,
+    init(sender: TransferSender, configuration: FileTransferConfiguration, cleanup: FileTransferCleanup,
          now: @escaping () -> ContinuousClock.Instant,
          onStart: @escaping (UUID, UInt64) -> Void, onFiles: @escaping (UUID, [URL]) -> Void,
          onDiscard: @escaping (UUID) -> Bool, onRejectedStart: @escaping (UUID, TransferControl.Failure) -> Void,
          onEvent: @escaping (FileTransferEvent) -> Void) {
         self.sender = sender
         self.configuration = configuration
+        self.cleanup = cleanup
         self.now = now
         self.onStart = onStart
         self.onFiles = onFiles
@@ -149,18 +171,15 @@ package enum FileTransferEvent {
                     scan.cancel()
                 }
                 guard !Task.isCancelled else { return }
-                if let request = selection.confirmation {
-                    let approved = await confirm(request)
-                    guard !Task.isCancelled else { return }
-                    if !approved {
-                        self?.preparation = nil
-                        return
-                    }
+                let approved = if let request = selection.confirmation {
+                    await confirm(request)
+                } else {
+                    true
                 }
                 guard let self, !Task.isCancelled else { return }
                 preparation = nil
                 if selection.skippedLinks > 0 { onEvent(.skippedLinks(selection.skippedLinks)) }
-                guard selection.firstName != nil else { return }
+                guard approved, selection.firstName != nil else { return }
                 if let outgoing, outgoing.sentEnd {
                     pendingSelection = (selection, revision)
                 } else {
@@ -376,7 +395,7 @@ package enum FileTransferEvent {
         guard discarded || !respectingClipboardCommit else { return false }
         incoming = nil
         transfer.operation?.cancel()
-        Task { [writer = transfer.writer] in await writer.discard() }
+        cleanup.discard(transfer.writer)
         if discarded { onEvent(event) }
         return true
     }

@@ -2621,6 +2621,89 @@ private func largeCursorImage() throws -> Data {
     await host.close()
 }
 
+@Test(.timeLimit(.minutes(1)), arguments: [true, false], [true, false])
+@MainActor func shutdownWaitsForAnInterruptedFileWrite(receivingOnHost: Bool, disconnectFirst: Bool) async throws {
+    let directory = URL(fileURLWithPath: #filePath)
+        .appending(path: "../../../../../.cache/file-transfer-tests/\(UUID())")
+        .standardizedFileURL
+    let folder = BlockingReceivingFolder(directory: directory)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    defer { folder.resumeWrite() }
+    let files = FileTransferConfiguration(receivingFolder: folder)
+    let fixture = try await ControllerFixture(clipboard: SessionTestClipboard(), fileTransfers: files)
+    defer { fixture.connection.finish() }
+    try await fixture.startSession()
+    let signaling = HostSignaling()
+    let peer = BufferedHostPeer { _ in }
+    let host = HostSessionEngine(
+        capture: InputTestCapture(), access: GrantedHostPermissionAccess(), inject: { _ in true },
+        clipboard: SessionTestClipboard(), fileTransfers: files, makePeer: { _, _ in peer }, send: { _ in }
+    )
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
+
+    let hostChannel = peer.clipboardChannel
+    let controllerChannel = fixture.peer.clipboardChannel
+    hostChannel.open()
+    controllerChannel.open()
+    controllerChannel.deliver(to: hostChannel)
+    hostChannel.deliver(to: controllerChannel)
+    try #require(fixture.controller.clipboardSyncStatus == .enabled)
+    let receiver = receivingOnHost ? hostChannel : controllerChannel
+
+    let id = UUID()
+    let manifest = Data(#"[{"root":0,"path":["sample.bin"],"byteCount":1}]"#.utf8)
+    let start = TransferControl(.fileStart, id: id, byteCount: 1, manifestByteCount: manifest.count, revision: 1)
+    let chunk = TransferChunk(id: id, sequence: 0, payload: manifest + Data([7]))
+    receiver.onTransfer?(.message(try JSONEncoder().encode(start), isBinary: false))
+    receiver.onTransfer?(.message(chunk.encode(), isBinary: true))
+    try #require(await waitFor(.seconds(2)) {
+        (try? FileManager.default.contentsOfDirectory(atPath: directory.path).count) == 1
+    })
+
+    if disconnectFirst {
+        let ended = SignalingMessage(.sessionEnded(sessionID: "session-1", reason: .peerEnded))
+        if receivingOnHost { try await host.receive(ended) }
+        else { try await fixture.connection.deliver(ended) }
+        #expect(receiver.onTransfer == nil)
+    }
+
+    var didShutDown = false
+    let shutdown = Task {
+        if receivingOnHost { await signaling.shutdown(engine: host) }
+        else { _ = await fixture.controller.shutdown(afterLastWindowClosed: false) }
+        didShutDown = true
+    }
+    try #require(await waitFor(.seconds(2)) { receiver.onTransfer == nil })
+    // Hold the write beyond the host's one-second signaling shutdown budget.
+    let returnedWhileWriting = try await waitFor(.milliseconds(1200)) { didShutDown }
+    #expect(!returnedWhileWriting)
+    folder.resumeWrite()
+    await shutdown.value
+    #expect(try FileManager.default.contentsOfDirectory(atPath: directory.path).isEmpty)
+    await host.close()
+}
+
+private final class BlockingReceivingFolder: FileReceivingFolder {
+    private let folder: LocalReceivingFolder
+    private let writeGate = DispatchSemaphore(value: 0)
+
+    init(directory: URL) {
+        folder = LocalReceivingFolder(directory: directory)
+    }
+
+    func makeStagingDirectory() throws -> URL {
+        let staging = try folder.makeStagingDirectory()
+        _ = writeGate.wait(timeout: .now() + .seconds(8))
+        return staging
+    }
+
+    func resumeWrite() { writeGate.signal() }
+    func publish(_ roots: [StagedFile], from staging: URL) throws -> [URL] {
+        try folder.publish(roots, from: staging)
+    }
+    func discard(_ staging: URL) { folder.discard(staging) }
+}
+
 private enum HostClipboardReadInterruption: CaseIterable, Sendable {
     case newCopy, disableSync, endSession
 }

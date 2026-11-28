@@ -87,6 +87,8 @@ public enum HostGoServiceConnectionState: Equatable {
                 if let connection {
                     await completeShutdownStep { await connection.close(with: .goingAway) }
                 }
+                // File cleanup must finish even if the signaling shutdown times out.
+                await engine.fileTransferCleanup.waitForCompletion()
             }
         }
         await shutdownTask?.value
