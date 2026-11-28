@@ -3006,6 +3006,11 @@ private let smallCursorPNG = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAIAAA
 @Test(.timeLimit(.minutes(1))) @MainActor func webRTCLoopbackInjectsHoverAndReliableDragWithoutMetal() async throws {
     let connection = FakeSignalingConnection()
     defer { connection.finish() }
+    let destination = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: false)
+    defer { try? FileManager.default.removeItem(at: destination) }
+    let controllerLog = RollingDebugLog(directory: destination.appending(path: "controller"))
+    let hostLog = RollingDebugLog(directory: destination.appending(path: "host"))
     let video = WebRTCVideo()
     // Use software VP8 so the test can send video frames in the developer sandbox.
     WebRTCSessionFactory.initializeWebRTC()
@@ -3017,7 +3022,8 @@ private let smallCursorPNG = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAIAAA
     let keyboard = FakeKeyboardTap()
     let controller = ControllerSessionEngine(
         name: "MacBook", installationID: "controller", makePeer: { _, _ in controllerPeer },
-        access: FakeControllerPermissionAccess(), makeConnection: { _ in connection }, keyboard: keyboard
+        access: FakeControllerPermissionAccess(), makeConnection: { _ in connection }, keyboard: keyboard,
+        diagnosticDebugLog: controllerLog
     )
     video.onPictureReadyChanged = { [weak controller] ready in controller?.setSessionPictureReady(ready) }
     var posted: [PostedMouseEvent] = []
@@ -3028,7 +3034,7 @@ private let smallCursorPNG = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAIAAA
             posted.append($0)
             return true
         },
-        makePeer: { _, _ in hostPeer }, send: connection.deliver
+        diagnosticDebugLog: hostLog, makePeer: { _, _ in hostPeer }, send: connection.deliver
     )
     connection.forward = { [weak host] message in
         try await host?.receive(message)
@@ -3078,15 +3084,11 @@ private let smallCursorPNG = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAIAAA
     #expect(posted.isEmpty)
     #expect(controller.inputEchoRTT == nil)
 
-    let destination = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
-    try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: false)
-    defer { try? FileManager.default.removeItem(at: destination) }
     let entered = AsyncStream.makeStream(of: Bool.self)
     let release = DispatchSemaphore(value: 0)
     defer { release.signal() }
     let logReaderTimedOut = Mutex(false)
-    let log = RollingDebugLog(directory: destination.appending(path: "logs"))
-    let exporter = DiagnosticExporter(role: .controller, debugLog: log) { _, _ in
+    let exporter = DiagnosticExporter(role: .controller, debugLog: controllerLog) { _, _ in
         entered.continuation.yield(!Thread.isMainThread)
         entered.continuation.finish()
         if release.wait(timeout: .now() + .seconds(12)) == .timedOut {
@@ -3138,6 +3140,10 @@ private let smallCursorPNG = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAIAAA
         try capture.deliverFrame(nextFrame)
         return false
     })
+    let controllerMessages = String(decoding: try await controllerLog.snapshot(), as: UTF8.self)
+    let hostMessages = String(decoding: try await hostLog.snapshot(), as: UTF8.self)
+    #expect(controllerMessages.contains("sendInput type=mouseDown eventID="))
+    #expect(hostMessages.contains("Received type=mouseDown eventID="))
     release.signal()
     #expect(!logReaderTimedOut.withLock { $0 })
     var archiveOutput = output.stream.makeAsyncIterator()

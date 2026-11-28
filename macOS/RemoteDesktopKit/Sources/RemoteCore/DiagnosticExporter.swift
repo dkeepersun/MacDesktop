@@ -16,7 +16,7 @@ package enum DiagnosticLogRead: Sendable {
 }
 
 public final class DiagnosticExporter: Sendable {
-    private struct PreviousRun: Codable {
+    private struct SavedDiagnostics: Codable {
         var sessionStatistics: String?
         var logEntries: [DiagnosticLogEntry] = []
     }
@@ -26,7 +26,8 @@ public final class DiagnosticExporter: Sendable {
     public let debugLog: RollingDebugLog
     private let now: @Sendable () -> Date
     private let readUnifiedLog: @Sendable (String, Date) throws -> DiagnosticLogRead
-    private let savedRunURL: URL
+    private let checkpointURL: URL
+    private let checkpointInterval: Duration
     private let queue = DispatchQueue(label: "diagnostic-export", qos: .utility)
     @MainActor private var pendingExport: Task<Void, Never>?
     @MainActor private var periodicCheckpoint: Task<Void, Never>?
@@ -40,13 +41,15 @@ public final class DiagnosticExporter: Sendable {
 
     package init(
         role: Device.Role, debugLog: RollingDebugLog, now: @escaping @Sendable () -> Date = { .now },
+        checkpointInterval: Duration = .seconds(60),
         readUnifiedLog: @escaping @Sendable (String, Date) throws -> DiagnosticLogRead
     ) {
         appName = role == .host ? "主机" : "控制端"
         subsystem = Self.subsystem(for: role)
         self.debugLog = debugLog
-        savedRunURL = debugLog.directory.appending(path: "previous-run.json")
+        checkpointURL = debugLog.directory.appending(path: "previous-run.json")
         self.now = now
+        self.checkpointInterval = checkpointInterval
         self.readUnifiedLog = readUnifiedLog
     }
 
@@ -93,9 +96,9 @@ public final class DiagnosticExporter: Sendable {
         snapshot: @escaping @MainActor () -> (sessionStatistics: String?, accessKey: String)?
     ) {
         guard !isClosing, periodicCheckpoint == nil else { return }
-        periodicCheckpoint = Task { [weak self] in
+        periodicCheckpoint = Task { [weak self, checkpointInterval] in
             while !Task.isCancelled {
-                do { try await Task.sleep(for: .seconds(60)) } catch { return }
+                do { try await Task.sleep(for: checkpointInterval) } catch { return }
                 guard let self, let snapshot = snapshot() else { return }
                 await self.checkpoint(sessionStatistics: snapshot.sessionStatistics, accessKey: snapshot.accessKey)
             }
@@ -115,16 +118,16 @@ public final class DiagnosticExporter: Sendable {
         await checkpoint(sessionStatistics: sessionStatistics, accessKey: accessKey)
     }
 
-    package func checkpoint(sessionStatistics: String?, accessKey: String) async {
+    private func checkpoint(sessionStatistics: String?, accessKey: String) async {
         await withCheckedContinuation { continuation in
             queue.async {
-                self.savePreviousRun(sessionStatistics: sessionStatistics, accessKey: accessKey)
+                self.saveCheckpoint(sessionStatistics: sessionStatistics, accessKey: accessKey)
                 continuation.resume()
             }
         }
     }
 
-    package func writeArchive(
+    private func writeArchive(
         to directory: URL?, version: String, build: String, sessionStatistics: String?,
         permissions: [String], serverAddress: String, accessKey: String
     ) async throws -> URL {
@@ -133,8 +136,8 @@ public final class DiagnosticExporter: Sendable {
             queue.async {
                 continuation.resume(with: Result {
                     let date = self.now()
-                    let savedRun = self.previousRun()
-                    let logs = self.recentLogs(through: date, saved: savedRun.logEntries, accessKey: accessKey)
+                    let saved = self.loadCheckpoint()
+                    let logs = self.recentLogs(through: date, saved: saved.logEntries, accessKey: accessKey)
                     let metadata = [
                         "App：\(self.appName)",
                         "App 版本：\(version)",
@@ -143,11 +146,12 @@ public final class DiagnosticExporter: Sendable {
                         "macOS：\(ProcessInfo.processInfo.operatingSystemVersionString)",
                         "机型：\(Self.hardwareModel())",
                         "Go 服务地址：\(Self.serverOrigin(serverAddress) ?? "未知")",
+                        "异常退出后，从上次运行恢复的诊断数据最多可能缺少退出前约 1 分钟的记录。",
                     ] + permissions
                     let files = [
                         "app.txt": Self.sanitizeLines(metadata.joined(separator: "\n") + "\n", accessKey: accessKey),
                         "session.txt": Self.sanitizeLines(
-                            (sessionStatistics ?? savedRun.sessionStatistics ?? "暂无会话统计。") + "\n", accessKey: accessKey
+                            (sessionStatistics ?? saved.sessionStatistics ?? "暂无会话统计。") + "\n", accessKey: accessKey
                         ),
                         "unified.log": logs.note + logs.entries.map {
                             "\($0.date.ISO8601Format()) \($0.level) \($0.category) \($0.message)\n"
@@ -172,20 +176,29 @@ public final class DiagnosticExporter: Sendable {
         "com.dkeepersun.macdesktop.\(role.rawValue)"
     }
 
-    private func previousRun() -> PreviousRun {
-        (try? JSONDecoder().decode(PreviousRun.self, from: Data(contentsOf: savedRunURL))) ?? PreviousRun()
+    private func loadCheckpoint() -> SavedDiagnostics {
+        (try? JSONDecoder().decode(SavedDiagnostics.self, from: Data(contentsOf: checkpointURL))) ?? SavedDiagnostics()
     }
 
-    private func savePreviousRun(sessionStatistics: String?, accessKey: String) {
-        var savedRun = previousRun()
+    private func saveCheckpoint(sessionStatistics: String?, accessKey: String) {
+        var saved = loadCheckpoint()
         if let sessionStatistics {
-            savedRun.sessionStatistics = Self.sanitizeLines(sessionStatistics, accessKey: accessKey)
+            saved.sessionStatistics = Self.sanitizeLines(sessionStatistics, accessKey: accessKey)
         }
-        let logs = recentLogs(through: now(), saved: savedRun.logEntries, accessKey: accessKey)
+        let logs = recentLogs(through: now(), saved: saved.logEntries, accessKey: accessKey)
         // Input debug messages are kept in the rolling log even if the app cannot exit cleanly.
-        savedRun.logEntries = logs.entries.filter { $0.level != "debug" }
-        guard let data = try? JSONEncoder().encode(savedRun) else { return }
-        try? data.write(to: savedRunURL, options: .atomic)
+        saved.logEntries = logs.entries.filter { $0.level != "debug" }
+        do {
+            try FileManager.default.createDirectory(
+                at: checkpointURL.deletingLastPathComponent(), withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+            try JSONEncoder().encode(saved).write(to: checkpointURL, options: .atomic)
+        } catch {
+            let logger = Logger(subsystem: subsystem, category: "Diagnostics")
+            let failure = error as NSError
+            logger.error("Failed to save diagnostic checkpoint (\(failure.domain, privacy: .public):\(failure.code))")
+        }
     }
 
     private func recentLogs(
@@ -207,12 +220,12 @@ public final class DiagnosticExporter: Sendable {
         }
         var seen: Set<DiagnosticLogEntry> = []
         return (note, entries.compactMap { entry in
-            guard entry.subsystem == subsystem, (since...date).contains(entry.date),
-                  let category = Self.sanitize(entry.category, accessKey: accessKey),
-                  let message = Self.sanitize(entry.message, accessKey: accessKey)
-            else { return nil }
-            let sanitized = DiagnosticLogEntry(date: entry.date, subsystem: subsystem, category: category,
-                                               level: entry.level, message: message)
+            guard entry.subsystem == subsystem, (since...date).contains(entry.date) else { return nil }
+            let sanitized = DiagnosticLogEntry(
+                date: entry.date, subsystem: subsystem,
+                category: Self.sanitize(entry.category, accessKey: accessKey), level: entry.level,
+                message: Self.sanitize(entry.message, accessKey: accessKey)
+            )
             return seen.insert(sanitized).inserted ? sanitized : nil
         }.sorted { $0.date < $1.date })
     }
@@ -242,14 +255,18 @@ public final class DiagnosticExporter: Sendable {
         pattern: #"(?i)(?:(?:access[ _-]*key|api[ _-]*key|(?:device[ _-]*)?credential|password|token|authorization|访问密钥|设备凭证|密码)["']?\s*[:：=]|\bbearer\s+|://[^/\s@]+@)"#
     )
 
-    private static func sanitize(_ text: String, accessKey: String) -> String? {
-        guard sensitiveFields.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) == nil else { return nil }
-        return accessKey.isEmpty ? text : text.replacingOccurrences(of: accessKey, with: "[已隐藏]")
+    private static func sanitize(_ text: String, accessKey: String) -> String {
+        // Mask the whole message when a credential field could span multiple lines.
+        if sensitiveFields.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil {
+            return "[已隐藏]"
+        }
+        guard accessKey.count >= 16 else { return text }
+        return text.replacingOccurrences(of: accessKey, with: "[已隐藏]")
     }
 
     private static func sanitizeLines(_ text: String, accessKey: String) -> String {
         text.split(separator: "\n", omittingEmptySubsequences: false)
-            .compactMap { sanitize(String($0), accessKey: accessKey) }.joined(separator: "\n")
+            .map { sanitize(String($0), accessKey: accessKey) }.joined(separator: "\n")
     }
 
     private static func serverOrigin(_ address: String) -> String? {

@@ -8,7 +8,7 @@ import Testing
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
     defer { try? FileManager.default.removeItem(at: directory) }
     let now = Date(timeIntervalSince1970: 1_750_000_000)
-    let accessKey = "test-access-key-321"
+    let accessKey = "access-key-12345"
     let credential = "test-device-credential-654"
     let password = "test-password-987"
     let subsystem = "com.dkeepersun.macdesktop.controller"
@@ -79,6 +79,7 @@ import Testing
     #expect(model.dropFirst("机型：".count).contains("Mac"))
     #expect(metadata.contains("辅助功能：已开启"))
     #expect(metadata.contains("Go 服务地址：https://example.test:9443\n"))
+    #expect(metadata.contains("异常退出后，从上次运行恢复的诊断数据最多可能缺少退出前约 1 分钟的记录。"))
     #expect(try read("session.txt") == "输入回显 RTT：14 ms\n")
     let unified = try read("unified.log")
     #expect(unified.contains("info Signaling connected"))
@@ -91,14 +92,31 @@ import Testing
     }
 }
 
-@Test func exportIncludesTheLatestSessionAndRecentLogsAfterRelaunch() async throws {
+@Test @MainActor func exportRestoresSessionAndRecentLogsFromPeriodicCheckpointAfterRelaunch() async throws {
     let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
     defer { try? FileManager.default.removeItem(at: directory) }
     let cache = directory.appending(path: "cache")
     let start = Date(timeIntervalSince1970: 1_750_000_000)
     let subsystem = "com.dkeepersun.macdesktop.host"
-    let previous = DiagnosticExporter(role: .host, debugLog: RollingDebugLog(directory: cache), now: { start }) {
+    let flushAllowed = DispatchSemaphore(value: 0)
+    let firstFlush = Mutex(true)
+    let previousLog = RollingDebugLog(directory: cache) {
+        // Hold the rolling writer before its first directory access.
+        let shouldWait = firstFlush.withLock { pending in
+            let wasPending = pending
+            pending = false
+            return wasPending
+        }
+        if shouldWait {
+            _ = flushAllowed.wait(timeout: .now() + .seconds(10))
+        }
+        return start
+    }
+    defer { flushAllowed.signal() }
+    let previous = DiagnosticExporter(
+        role: .host, debugLog: previousLog, now: { start }, checkpointInterval: .milliseconds(10)
+    ) {
         _, _ in .currentProcess([
             .init(date: start, subsystem: subsystem, category: "Signaling", level: "info", message: "prior connection"),
             .init(date: start.addingTimeInterval(-1_600), subsystem: subsystem, category: "input",
@@ -106,9 +124,27 @@ import Testing
             .init(date: start, subsystem: subsystem, category: "Signaling", level: "info", message: "credential: fake-secret"),
         ])
     }
-    // Simulate the previous process disappearing after a background checkpoint.
-    await previous.checkpoint(sessionStatistics: "主机画面会话汇总\n平均编码耗时：6 ms", accessKey: "")
-    await previous.checkpoint(sessionStatistics: nil, accessKey: "")
+    var checkpointCount = 0
+    previous.startCheckpointing {
+        checkpointCount += 1
+        switch checkpointCount {
+        case 1:
+            #expect(!FileManager.default.fileExists(atPath: cache.path))
+            return ("主机画面会话汇总\n平均编码耗时：6 ms", "")
+        case 2:
+            return (nil, "")
+        default:
+            return nil
+        }
+    }
+    let deadline = ContinuousClock.now + .seconds(5)
+    while checkpointCount < 3, ContinuousClock.now < deadline {
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    try #require(checkpointCount == 3)
+    // Relaunch without the final checkpoint performed by normal termination.
+    flushAllowed.signal()
+    await previousLog.persist()
 
     let relaunched = DiagnosticExporter(
         role: .host, debugLog: RollingDebugLog(directory: cache), now: { start.addingTimeInterval(300) }
@@ -118,11 +154,57 @@ import Testing
                   level: "info", message: "current connection"),
         ])
     }
-    let archive = try await relaunched.writeArchive(
-        to: directory, version: "1.0", build: "1", sessionStatistics: nil,
-        permissions: [], serverAddress: "localhost", accessKey: ""
-    )
-    func readFromArchive(_ name: String) throws -> String {
+    let archive: URL = try await withCheckedThrowingContinuation { continuation in
+        relaunched.startExport(
+            to: directory, version: "1.0", build: "1", sessionStatistics: nil,
+            permissions: [], serverAddress: "localhost", accessKey: ""
+        ) { continuation.resume(with: $0) }
+    }
+    let session = try await readArchiveFile("session.txt", in: archive)
+    #expect(session == "主机画面会话汇总\n平均编码耗时：6 ms\n")
+    let logs = try await readArchiveFile("unified.log", in: archive)
+    #expect(logs.components(separatedBy: "prior connection").count == 2)
+    #expect(logs.contains("current connection"))
+    #expect(!logs.contains("expired since relaunch"))
+    #expect(!logs.contains("fake-secret"))
+}
+
+@Test @MainActor func shortAccessKeyLeavesVersionsStatisticsAndInputIDsIntact() async throws {
+    let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let now = Date(timeIntervalSince1970: 1_750_000_000)
+    let log = RollingDebugLog(directory: directory.appending(path: "cache"), now: { now })
+    log.record("sendInput type=mouseDown eventID=10 accepted=true")
+    let exporter = DiagnosticExporter(role: .controller, debugLog: log, now: { now }) { subsystem, _ in
+        .currentProcess([
+            .init(date: now, subsystem: subsystem, category: "input", level: "debug", message: "inputEcho eventID=10"),
+            .init(date: now, subsystem: subsystem, category: "Signaling", level: "info", message: "accessKey=0"),
+        ])
+    }
+    let statistics = "输入回显 RTT：10 ms\n丢包：0"
+    let archive: URL = try await withCheckedThrowingContinuation { continuation in
+        exporter.startExport(
+            to: directory, version: "0.1.0", build: "10", sessionStatistics: statistics,
+            permissions: [], serverAddress: "https://127.0.0.1:9000", accessKey: "0"
+        ) { continuation.resume(with: $0) }
+    }
+    let metadata = try await readArchiveFile("app.txt", in: archive)
+    #expect(metadata.contains("App 版本：0.1.0\n"))
+    #expect(metadata.contains("构建号：10\n"))
+    #expect(metadata.contains("协议版本：0\n"))
+    #expect(metadata.contains("Go 服务地址：https://127.0.0.1:9000\n"))
+    let session = try await readArchiveFile("session.txt", in: archive)
+    #expect(session == statistics + "\n")
+    let unified = try await readArchiveFile("unified.log", in: archive)
+    #expect(unified.contains("inputEcho eventID=10"))
+    #expect(!unified.contains("accessKey=0"))
+    let debug = try await readArchiveFile("debug-input.log", in: archive)
+    #expect(debug.contains("mouseDown eventID=10"))
+}
+
+private func readArchiveFile(_ name: String, in archive: URL) async throws -> String {
+    try await Task.detached {
         let unzip = Process()
         let stdout = Pipe()
         unzip.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
@@ -133,13 +215,7 @@ import Testing
         unzip.waitUntilExit()
         try #require(unzip.terminationStatus == 0)
         return String(decoding: output, as: UTF8.self)
-    }
-    #expect(try readFromArchive("session.txt") == "主机画面会话汇总\n平均编码耗时：6 ms\n")
-    let logs = try readFromArchive("unified.log")
-    #expect(logs.components(separatedBy: "prior connection").count == 2)
-    #expect(logs.contains("current connection"))
-    #expect(!logs.contains("expired since relaunch"))
-    #expect(!logs.contains("fake-secret"))
+    }.value
 }
 
 @Test @MainActor func failedExportDoesNotPresentAnErrorWhileQuitting() async {
