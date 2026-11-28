@@ -8,6 +8,7 @@ import Network
 import RemoteCore
 import Security
 import Synchronization
+import SwiftUI
 import Testing
 @preconcurrency import WebRTC
 
@@ -338,6 +339,219 @@ private enum PreviousAddressState: CaseIterable {
     }
     await #expect(throws: expected) { try await result.value }
     #expect(probe.aborted == (expected != .invalidAddress))
+}
+
+@MainActor private final class FocusedSessionTestWindow: NSWindow {
+    override var isKeyWindow: Bool { true }
+}
+
+private struct TestSessionVideoSurface: NSViewRepresentable {
+    // Keep the native view layer under the mouse surface without requiring Metal in the sandbox.
+    func makeNSView(context: Context) -> NSView { NSView() }
+    func updateNSView(_ nsView: NSView, context: Context) {}
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: SessionZoom.allCases)
+@MainActor private func sessionWindowForwardsPictureClickToHost(zoom: SessionZoom) async throws {
+    let clock = ReconnectClock()
+    let fixture = try await ControllerFixture(
+        keyboardCapturePreferred: false, now: { clock.now }, sleepUntil: clock.sleep
+    )
+    defer {
+        fixture.peer.onICEConnectivityChange?(.restored)
+        fixture.connection.finish()
+    }
+    try await fixture.startSession(openInput: true)
+    let video = WebRTCVideo()
+    video.onPictureReadyChanged = { fixture.controller.setSessionPictureReady($0) }
+    // Supply a decoded picture through the adapter while the session fixture records input.
+    WebRTCSessionFactory.initializeWebRTC()
+    let vp8Factory = RTCPeerConnectionFactory(
+        encoderFactory: LoopbackVideoEncoderFactory(), decoderFactory: LoopbackVideoDecoderFactory()
+    )
+    let sender = try WebRTCSessionFactory(factory: vp8Factory).makePeer(iceServers: [], codec: .h264)
+    defer { sender.close() }
+    let receiver = try WebRTCSessionFactory(factory: vp8Factory, video: video).makePeer(iceServers: [], codec: .h264)
+    defer { receiver.close() }
+    let sink = try sender.addSharedDisplayTrack(configuration: .lan)
+    try await receiver.setRemoteDescription(sender.makeOffer(), type: .offer)
+    try await sender.setRemoteDescription(receiver.makeAnswer(), type: .answer)
+    let senderICE = Task { for await candidate in sender.localCandidates { try await receiver.addRemoteCandidate(candidate) } }
+    let receiverICE = Task { for await candidate in receiver.localCandidates { try await sender.addRemoteCandidate(candidate) } }
+    defer { senderICE.cancel(); receiverICE.cancel() }
+
+    let frame = try makeTestFrame(width: 800, height: 600)
+    try #require(await waitFor(.seconds(8), interval: .milliseconds(33)) {
+        if video.frameSize == CGSize(width: 800, height: 600) { return true }
+        sink.capture(frame, timestampNanoseconds: Int64(DispatchTime.now().uptimeNanoseconds))
+        return false
+    })
+    if zoom == .fit {
+        fixture.peer.onICEConnectivityChange?(.disconnected)
+        try #require(fixture.controller.isNetworkUnstable)
+    }
+
+    _ = NSApplication.shared
+    let window = FocusedSessionTestWindow(contentRect: CGRect(x: 0, y: 0, width: 480, height: 300),
+                                            styleMask: [.titled], backing: .buffered, defer: false)
+    window.isReleasedWhenClosed = false
+    defer { window.contentView = nil; window.close() }
+    let hosting = NSHostingView(rootView: SessionFileDropView(controller: fixture.controller) {
+        SessionView(
+            controller: fixture.controller, video: video, isApplicationActive: { true },
+            zoom: zoom, toolbarVisible: zoom == .original
+        ) {
+            TestSessionVideoSurface()
+        } permissions: {
+            EmptyView()
+        }
+        .environment(\.displayScale, 1)
+    })
+    hosting.sizingOptions = []
+    window.contentView = hosting
+    window.setContentSize(CGSize(width: 480, height: 300))
+    window.makeKeyAndOrderFront(nil)
+    hosting.layoutSubtreeIfNeeded()
+
+    let position: CGPoint
+    let point: CGPoint
+    let dragEnd: CGPoint
+    let releasedPoint: CGPoint
+    switch zoom {
+    case .fit:
+        position = CGPoint(x: 140, y: 75)
+        point = CGPoint(x: 0.25, y: 0.75)
+        dragEnd = CGPoint(x: 20, y: 150)
+        releasedPoint = CGPoint(x: 0, y: 0.5)
+    case .original:
+        let scroll = try #require(findScrollView(in: hosting))
+        let offset = CGPoint(x: 80, y: 120)
+        scroll.contentView.scroll(to: offset)
+        scroll.reflectScrolledClipView(scroll.contentView)
+        try #require(scroll.documentVisibleRect.origin == offset)
+        position = CGPoint(x: 120, y: 195)
+        point = CGPoint(x: 0.25, y: 0.375)
+        dragEnd = CGPoint(x: 197, y: 280)
+        releasedPoint = CGPoint(x: 277.0 / 800, y: 140.0 / 600)
+    }
+    func send(_ type: NSEvent.EventType, at position: CGPoint, count: Int = 1) throws {
+        let event = try #require(NSEvent.mouseEvent(with: type, location: position, modifierFlags: [],
+                                                   timestamp: ProcessInfo.processInfo.systemUptime,
+                                                   windowNumber: window.windowNumber, context: nil,
+                                                   eventNumber: 1, clickCount: count, pressure: 1))
+        window.sendEvent(event)
+    }
+
+    var pictureClicksBeforeMainSequence: [InputMessage.Action] = []
+    if zoom == .original {
+        // The center of the toolbar's clipboard button and the connection quality button.
+        let qualityButton = CGPoint(x: 460, y: 280)
+        #expect(fixture.controller.clipboardSyncEnabled)
+        try send(.leftMouseDown, at: dragEnd)
+        try send(.leftMouseUp, at: dragEnd)
+        #expect(!fixture.controller.clipboardSyncEnabled)
+        #expect(fixture.peer.inputSent.isEmpty)
+
+        // This part of the picture is covered only while the statistics overlay is shown.
+        let statisticsPosition = CGPoint(x: 398, y: 250)
+        try send(.leftMouseDown, at: statisticsPosition)
+        try send(.leftMouseUp, at: statisticsPosition)
+        let statisticsPoint = CGPoint(x: 478.0 / 800, y: 170.0 / 600)
+        pictureClicksBeforeMainSequence = [.down(.left, 1, statisticsPoint), .up(.left, 1, statisticsPoint)]
+        #expect(fixture.peer.inputSent.map(\.action) == pictureClicksBeforeMainSequence)
+        try send(.leftMouseDown, at: qualityButton)
+        try send(.leftMouseUp, at: qualityButton)
+        hosting.layoutSubtreeIfNeeded()
+        try send(.leftMouseDown, at: statisticsPosition)
+        try send(.leftMouseUp, at: statisticsPosition)
+        #expect(fixture.peer.inputSent.map(\.action) == pictureClicksBeforeMainSequence)
+    } else {
+        try send(.leftMouseDown, at: dragEnd)
+        try send(.leftMouseUp, at: dragEnd)
+        #expect(fixture.peer.inputSent.isEmpty)
+    }
+
+    try send(.leftMouseDown, at: position)
+    try send(.leftMouseUp, at: position)
+    try send(.leftMouseDown, at: position, count: 2)
+    try send(.leftMouseUp, at: position, count: 2)
+    try send(.rightMouseDown, at: position)
+    try send(.rightMouseUp, at: position)
+    try send(.leftMouseDown, at: position)
+    try send(.leftMouseDragged, at: position)
+    try send(.leftMouseUp, at: dragEnd)
+    #expect(fixture.peer.inputSent.map(\.action) == pictureClicksBeforeMainSequence + [
+        .down(.left, 1, point), .up(.left, 1, point),
+        .down(.left, 2, point), .up(.left, 2, point),
+        .down(.right, 1, point), .up(.right, 1, point),
+        .down(.left, 1, point), .move(point), .up(.left, 1, releasedPoint),
+    ])
+}
+
+@MainActor private func findScrollView(in view: NSView) -> NSScrollView? {
+    if let scroll = view as? NSScrollView { return scroll }
+    return view.subviews.lazy.compactMap(findScrollView(in:)).first
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func mouseButtonDropsLogOncePerConsecutiveReason() async throws {
+    let directory = try makeFileTransferTestDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let files = FileTransferConfiguration(receivingFolder: LocalReceivingFolder(directory: directory, owner: .controller))
+    let fixture = try await ControllerFixture(clipboard: SessionTestClipboard(), fileTransfers: files)
+    defer { fixture.connection.finish() }
+    try await fixture.startSession(openInput: true)
+    fixture.peer.clipboardChannel.open()
+
+    var loggedReasons: [String] = []
+    var aspectRatio: CGFloat?
+    let mouse = SessionMouseInput(controller: fixture.controller, frameAspectRatio: { aspectRatio }) {
+        loggedReasons.append($0)
+    }
+    let bounds = CGRect(x: 0, y: 0, width: 200, height: 200)
+    let inside = CGPoint(x: 100, y: 100)
+    let blackBar = CGPoint(x: 100, y: 25)
+
+    func click(at point: CGPoint = CGPoint(x: 100, y: 100), focus: SessionMouseInput.Focus = .focused,
+               local: Bool = false) {
+        mouse.forward(.down(.left, 1), at: point, in: bounds, focus: focus, blocksForwarding: local)
+        mouse.forward(.up(.left, 1), at: point, in: bounds, focus: focus, blocksForwarding: local)
+    }
+
+    click()
+    click()
+    aspectRatio = 2
+    click(focus: .windowNotKey)
+    click(focus: .applicationInactive)
+    click(local: true)
+    mouse.forward(.move, at: inside, in: bounds, focus: .focused, blocksForwarding: true)
+    click(local: true)
+    click(at: blackBar)
+    try #require(fixture.controller.beginFileDrag())
+    click()
+    click()
+    fixture.controller.cancelFileDrag()
+    #expect(fixture.peer.inputSent.isEmpty)
+
+    click(local: true)
+    click()
+    click(local: true)
+
+    let visibleRect = CGRect(x: 0, y: 0, width: 80, height: 200)
+    mouse.observeClick(.down(.right, 1), at: inside, in: bounds, focus: .focused,
+                       blocksForwarding: false, visibleRect: visibleRect)
+    mouse.observeClick(.up(.right, 1), at: inside, in: bounds, focus: .focused,
+                       blocksForwarding: false, visibleRect: visibleRect)
+    #expect(fixture.peer.inputSent.count == 2)
+
+    mouse.forward(.down(.left, 1), at: inside, in: bounds, focus: .focused)
+    mouse.observeClick(.up(.left, 1), at: blackBar, in: bounds, focus: .focused,
+                       blocksForwarding: true, visibleRect: visibleRect)
+    mouse.forward(.up(.left, 1), at: blackBar, in: bounds, focus: .focused, blocksForwarding: true)
+    #expect(fixture.peer.inputSent.count == 4)
+    #expect(loggedReasons == [
+        "noPicture", "windowNotKey", "applicationInactive", "localControl", "outsidePicture",
+        "fileDrag", "localControl", "localControl", "outsidePicture",
+    ])
 }
 
 @Test(.timeLimit(.minutes(1)), arguments: [false, true], [false, true])

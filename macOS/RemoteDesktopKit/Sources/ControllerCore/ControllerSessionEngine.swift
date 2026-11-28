@@ -11,6 +11,11 @@ public enum ControllerMouseEvent {
     case scroll(ScrollInput)
 }
 
+enum MouseInputDropReason: String {
+    case noPicture, windowNotKey, applicationInactive, localControl, outsidePicture, fileDrag
+    case inputUnavailable, invalidClickCount, duplicateDown, unmatchedUp
+}
+
 @MainActor @Observable public final class ControllerSessionEngine {
     private static let hostHistoryKey = "controllerHostHistory"
     private let hostHistoryDefaults: UserDefaults?
@@ -435,12 +440,41 @@ public enum ControllerMouseEvent {
     public func mouse(
         _ event: ControllerMouseEvent, at position: CGPoint, in picture: CGRect, blocksForwarding: Bool = false
     ) {
-        guard !isFileDragTargeted, !isShuttingDown, !inputSuspendedForReconnect, inputChannelState != .closed,
-              position.x.isFinite, position.y.isFinite,
+        _ = receiveMouse(event, at: position, in: picture, visibleRect: nil, blocksForwarding: blocksForwarding)
+    }
+
+    func mouseRejection(
+        _ event: ControllerMouseEvent, at position: CGPoint, in picture: CGRect, visibleRect: CGRect?,
+        blocksForwarding: Bool
+    ) -> MouseInputDropReason? {
+        if isFileDragTargeted { return .fileDrag }
+        guard !isShuttingDown, !inputSuspendedForReconnect, inputChannelState != .closed else { return .inputUnavailable }
+        guard position.x.isFinite, position.y.isFinite,
               picture.width.isFinite, picture.height.isFinite, picture.width > 0, picture.height > 0,
-              picture.minX.isFinite, picture.minY.isFinite else { return }
-        if blocksForwarding || !picture.contains(position) {
-            guard case .up(let button, _) = event, localButtons.contains(button) else { return }
+              picture.minX.isFinite, picture.minY.isFinite else { return .outsidePicture }
+        // A release must follow a forwarded press even if the pointer left the picture.
+        if case .up(let button, _) = event, localButtons.contains(button) { return nil }
+        if blocksForwarding { return .localControl }
+        guard picture.contains(position), visibleRect?.contains(position) != false else { return .outsidePicture }
+
+        switch event {
+        case .down(let button, let count):
+            if count <= 0 { return .invalidClickCount }
+            return localButtons.contains(button) ? .duplicateDown : nil
+        case .up:
+            return .unmatchedUp
+        default:
+            return nil
+        }
+    }
+
+    func receiveMouse(
+        _ event: ControllerMouseEvent, at position: CGPoint, in picture: CGRect, visibleRect: CGRect?,
+        blocksForwarding: Bool
+    ) -> MouseInputDropReason? {
+        if let reason = mouseRejection(event, at: position, in: picture, visibleRect: visibleRect,
+                                       blocksForwarding: blocksForwarding) {
+            return reason
         }
         let point = CGPoint(x: min(1, max(0, (position.x - picture.minX) / picture.width)),
                             y: min(1, max(0, (position.y - picture.minY) / picture.height)))
@@ -450,16 +484,18 @@ public enum ControllerMouseEvent {
         case .drag:
             pendingMove = (point, nil)
         case .down(let button, let count):
-            guard count > 0, localButtons.insert(button).inserted else { return }
+            localButtons.insert(button)
             if pendingMove?.hoverFlags != nil, openPointerPeer != nil { pendingMove = nil }
             enqueueOrderedInput(.down(button, count, point))
         case .up(let button, let count):
-            guard localButtons.remove(button) != nil else { return }
+            localButtons.remove(button)
             enqueueOrderedInput(.up(button, max(1, count), point))
         case .scroll(let scroll):
-            guard scroll.deltaX.isFinite, scroll.deltaY.isFinite else { return }
-            enqueueOrderedInput(.scroll(scroll, at: point))
+            if scroll.deltaX.isFinite, scroll.deltaY.isFinite {
+                enqueueOrderedInput(.scroll(scroll, at: point))
+            }
         }
+        return nil
     }
 
     private func capturedModifierFlags() -> CGEventFlags {
