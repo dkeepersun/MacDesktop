@@ -160,6 +160,8 @@ public enum TransferChannelEvent: Sendable {
         let localChangeAtStart: Int
         let contents: ClipboardContents
         var isFile = false
+
+        var clipboardID: UUID? { isFile ? nil : id }
     }
 
     private struct Incoming {
@@ -233,7 +235,7 @@ public enum TransferChannelEvent: Sendable {
     private var localCopyGeneration = 0
     private var clipboardObservation: ClipboardOperation?
     private var clipboardRead: ClipboardRead?
-    private var clipboardWrite: (operation: ClipboardOperation, fileID: UUID?)?
+    private var clipboardWrite: (operation: ClipboardOperation, copy: ReceivedCopy)?
     private var outgoingPreparation: Task<Void, Never>?
     private var poll: Task<Void, Never>?
     private var pendingPolicy: TransferControl?
@@ -563,11 +565,16 @@ public enum TransferChannelEvent: Sendable {
         pendingClipboardAck = nil
     }
 
+    private func ownsIncomingClipboardID(_ id: UUID) -> Bool {
+        incoming?.id == id || receivedCopy?.clipboardID == id ||
+            clipboardWrite?.copy.clipboardID == id || pendingClipboardAck == id
+    }
+
     private func receiveControl(_ message: TransferControl) {
         guard enabled || message.type == .clipboardSync || message.type == .ack else { return }
         let id = message.transferID
         // Both start types share the chunk and terminal packet IDs. Keep the admitted copy.
-        if message.type == .fileStart, incoming?.id == id { return }
+        if message.type == .fileStart, ownsIncomingClipboardID(id) { return }
         if enabled, files?.receive(message) == true { return }
         switch message.type {
         case .fileStart:
@@ -646,7 +653,7 @@ public enum TransferChannelEvent: Sendable {
     }
 
     private func discardReceivedFiles(id: UUID) -> Bool {
-        if let write = clipboardWrite, write.fileID == id {
+        if let write = clipboardWrite, write.copy.isFile, write.copy.id == id {
             guard write.operation.cancel() else { return false }
             clipboardWrite = nil
         }
@@ -681,7 +688,7 @@ public enum TransferChannelEvent: Sendable {
             return
         }
         let operation = ClipboardOperation()
-        clipboardWrite = (operation, copy.isFile ? copy.id : nil)
+        clipboardWrite = (operation, copy)
         clipboard.writeContents(copy.contents, at: observedCount, operation: operation) { [weak self] result in
             self?.finishClipboardWrite(result, copy: copy, operation: operation)
         }

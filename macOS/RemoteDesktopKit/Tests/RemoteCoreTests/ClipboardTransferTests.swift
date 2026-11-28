@@ -1334,7 +1334,12 @@ private enum FileClipboardDelivery: CaseIterable {
     #expect(files.receivedNames == [])
 }
 
-@Test @MainActor func fileStartCannotTakeOverAnAcceptedClipboardCopy() throws {
+private enum ClipboardCopyPhase: CaseIterable, Sendable {
+    case receiving, waitingToWrite, writing, acknowledging
+}
+
+@Test(arguments: ClipboardCopyPhase.allCases)
+@MainActor private func fileStartCannotTakeOverAnAcceptedClipboardCopy(phase: ClipboardCopyPhase) throws {
     let files = try TransferDirectories()
     defer { files.remove() }
     let pair = ClipboardPair(fileConfiguration: files.configuration)
@@ -1344,8 +1349,22 @@ private enum FileClipboardDelivery: CaseIterable {
     let first = try #require(clipboard.first)
     let id = try JSONDecoder().decode(TransferControl.self, from: first.data).transferID
     let collision = TransferControl(.fileStart, id: id, byteCount: 0, manifestByteCount: 1, revision: 2)
-    pair.controllerChannel.receive([first, (try JSONEncoder().encode(collision), false)])
-    pair.controllerChannel.receive(Array(clipboard.dropFirst()))
+    switch phase {
+    case .receiving: break
+    case .waitingToWrite: pair.controllerClipboard.deferNextObservation = true
+    case .writing: pair.controllerClipboard.deferNextWrite = true
+    case .acknowledging: pair.controllerChannel.bufferedAmount = 512 * 1024
+    }
+    let frameCount = phase == .receiving ? 1 : clipboard.count
+    pair.controllerChannel.receive(Array(clipboard.prefix(frameCount)))
+    #expect(pair.controllerClipboard.text == (phase == .acknowledging ? "original clipboard copy" : nil))
+    #expect(pair.controllerChannel.sent.isEmpty)
+    pair.controllerChannel.receive([(try JSONEncoder().encode(collision), false)])
+    pair.controllerChannel.receive(Array(clipboard.dropFirst(frameCount)))
+    pair.controllerClipboard.completeDeferredObservation()
+    pair.controllerClipboard.completeDeferredWrite()
+    pair.controllerChannel.bufferedAmount = 128 * 1024
+    pair.controller.checkClipboard()
 
     #expect(pair.controllerClipboard.text == "original clipboard copy")
     #expect(pair.controllerChannel.controls.map(\.type) == [.ack])
