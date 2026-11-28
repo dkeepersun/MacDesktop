@@ -392,7 +392,7 @@ private struct SessionStatisticsOverlay: View {
                     ScrollView { metricGrid(statistics) }
                 }
                 Button(copied ? "已复制诊断信息" : "复制诊断信息") {
-                    let text = statistics.diagnosticsText(inputEchoRTT: controller.inputEchoRTT)
+                    guard let text = controller.sessionDiagnosticsText else { return }
                     Task { copied = await SystemClipboard.general.copyText(text) }
                 }
             } else {

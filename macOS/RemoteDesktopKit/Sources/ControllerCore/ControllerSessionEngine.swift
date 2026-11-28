@@ -96,13 +96,14 @@ enum MouseInputDropReason: String {
 
     private let logger = Logger(subsystem: "com.dkeepersun.macdesktop.controller", category: "Signaling")
     private let inputLogger = Logger(subsystem: "com.dkeepersun.macdesktop.controller", category: "input")
+    private let diagnosticDebugLog: RollingDebugLog?
     public private(set) var state = SessionState.idle
     public var name: String
     private let installationID: String
     private let makePeer: MakeControllerPeer
     private let makeConnection: (String) -> (any SignalingConnection)?
     private var address: String?
-    private var accessKey = ""
+    @ObservationIgnored public private(set) var accessKey = ""
     private var connectionTask: Task<Void, Never>?
     @ObservationIgnored private var closingConnection: Task<Void, Never>?
     @ObservationIgnored private var lastReplacementAt: ContinuousClock.Instant?
@@ -153,6 +154,12 @@ enum MouseInputDropReason: String {
     private let renderIntervalSeconds: @MainActor () -> Double?
     private let logVideoDiagnostics: @MainActor (String) -> Void
     public private(set) var sessionStatistics: ControllerSessionStatistics?
+    private var lastSessionDiagnosticsText: String?
+    private var inputEchoRTTAtChannelClose: InputEchoRTT?
+    public var sessionDiagnosticsText: String? {
+        sessionStatistics?.diagnosticsText(inputEchoRTT: inputEchoRTT ?? inputEchoRTTAtChannelClose)
+            ?? (session == nil ? lastSessionDiagnosticsText : "本次会话暂无统计。")
+    }
     private enum InputChannelState { case connecting, open, closed }
     private var inputChannelState = InputChannelState.closed
     private var reconnectInputResetPending = false
@@ -640,7 +647,8 @@ enum MouseInputDropReason: String {
         inputEchoes.beginSend(message, at: now())
         let sent = peer.sendInput(message)
         inputEchoes.finishSend(accepted: sent)
-        inputLogger.debug("sendInput type=\(message.typeName, privacy: .public) eventID=\(id, privacy: .public) accepted=\(sent, privacy: .public)")
+        logInputDebug("sendInput type=\(message.typeName) eventID=\(id) accepted=\(sent)",
+                      logger: inputLogger, rollingLog: diagnosticDebugLog)
         guard sent else { return false }
         nextInputID += 1
         return true
@@ -684,6 +692,7 @@ enum MouseInputDropReason: String {
         resumeHostID: String? = nil,
         renderIntervalSeconds: @escaping @MainActor () -> Double? = { nil },
         logVideoDiagnostics: (@MainActor (String) -> Void)? = nil,
+        diagnosticDebugLog: RollingDebugLog? = nil,
         clipboard: (any Clipboard)? = nil,
         fileTransfers: FileTransferConfiguration? = nil,
         transferSleep: @escaping TransferSleep = { try await Task.sleep(for: $0) },
@@ -708,6 +717,7 @@ enum MouseInputDropReason: String {
         self.now = now
         self.sleepUntil = sleepUntil
         self.renderIntervalSeconds = renderIntervalSeconds
+        self.diagnosticDebugLog = diagnosticDebugLog
         let videoLogger = Logger(subsystem: "com.dkeepersun.macdesktop.controller", category: "video")
         self.logVideoDiagnostics = logVideoDiagnostics ?? { message in
             videoLogger.notice("\(message, privacy: .public)")
@@ -1148,19 +1158,22 @@ enum MouseInputDropReason: String {
                     case .closed:
                         inputLogger.notice("WebRTC reported input channel closed")
                         hostVideoSample = nil
+                        inputEchoRTTAtChannelClose = inputEchoRTT ?? inputEchoRTTAtChannelClose
                         clearInput()
                     case .hostVideoDiagnostics(let sample) where inputChannelState == .open:
                         hostVideoSample = (sample, now())
                     case .message(let message) where inputChannelState == .open:
                         switch message.action {
                         case .echo:
-                            inputLogger.debug("Received inputEcho eventID=\(message.eventID, privacy: .public)")
+                            logInputDebug("Received inputEcho eventID=\(message.eventID)",
+                                          logger: inputLogger, rollingLog: diagnosticDebugLog)
                             inputEchoes.receive(message.eventID, at: now())
                             if let shutdownRelease, shutdownRelease.eventID == message.eventID {
                                 shutdownRelease.completion.finish()
                             }
                         case .notExecuted:
-                            inputLogger.debug("Received inputNotExecuted eventID=\(message.eventID, privacy: .public)")
+                            logInputDebug("Received inputNotExecuted eventID=\(message.eventID)",
+                                          logger: inputLogger, rollingLog: diagnosticDebugLog)
                             inputEchoes.discardUnexecuted(message.eventID)
                         default:
                             break
@@ -1406,7 +1419,9 @@ enum MouseInputDropReason: String {
         statisticsTask?.cancel()
         statisticsTask = nil
         previousVideoStatistics = nil
+        if session != nil { lastSessionDiagnosticsText = sessionDiagnosticsText }
         sessionStatistics = nil
+        inputEchoRTTAtChannelClose = nil
         hostVideoSample = nil
         currentCursor = nil
         cursorImages = CursorImages()
