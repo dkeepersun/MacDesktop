@@ -74,6 +74,7 @@ func newSignalingServer(turn turnConfig) (*signalingServer, error) {
 	}
 	handler := http.NewServeMux()
 	handler.Handle("/api/accounts/", newAccountsHandler(accounts))
+	newAdminConsole(signaling, accounts).register(handler)
 	handler.Handle("/", signaling.handler())
 	return &signalingServer{
 		Server: &http.Server{
