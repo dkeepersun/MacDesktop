@@ -49,16 +49,33 @@ func (s *signaling) dropDevice(id deviceID) bool {
 	if entry == nil {
 		return false
 	}
+	reason := reasonHostDisconnected
+	if id.role == roleController {
+		reason = reasonControllerDisconnected
+	}
+	for _, current := range entry.sessions {
+		s.endSession(current, id, sessionEnded{envelope: envelope{Type: typeSessionEnded}, SessionID: current.id, Reason: reason})
+	}
+	for otherID, ended := range entry.endReports {
+		if other := s.devices[otherID]; other != nil && other.peer == nil {
+			// The sender is about to leave the registry, so retain its report on the recipient.
+			if other.removedPeerEnds == nil {
+				other.removedPeerEnds = make(map[deviceID]sessionEnded)
+			}
+			other.removedPeerEnds[id] = ended
+		}
+	}
 	delete(s.devices, id)
+	for otherID, other := range s.devices {
+		delete(other.endReports, id)
+		if p := other.peer; p != nil && p.resume != nil && p.resume.other(otherID) == id {
+			p.deliverSessionEnd(id, sessionEnded{
+				envelope: envelope{Type: typeSessionEnded}, SessionID: p.resume.SessionID, Reason: reason,
+			})
+		}
+	}
 	s.offlineDevices = slices.DeleteFunc(s.offlineDevices, func(offline deviceID) bool { return offline == id })
 	if p := entry.peer; p != nil {
-		reason := reasonHostDisconnected
-		if id.role == roleController {
-			reason = reasonControllerDisconnected
-		}
-		for _, current := range p.sessions {
-			current.end(p, sessionEnded{envelope: envelope{Type: typeSessionEnded}, SessionID: current.id, Reason: reason})
-		}
 		// The connection's own disconnect finds the device gone and leaves the registry alone.
 		go p.conn.Close(deviceRemoved, "device removed by the owner")
 	}

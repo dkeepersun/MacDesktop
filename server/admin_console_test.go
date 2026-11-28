@@ -389,6 +389,64 @@ func TestRemovingADeviceInTheConsoleClosesItsConnectionAndRevokesItsCredential(t
 	expectDeviceList(t, controller, device{Role: roleController, InstallationID: "controller-1", Name: "MacBook", Online: true})
 }
 
+func TestConsoleRemovalEndsAResumableSessionAcrossSignalingLoss(t *testing.T) {
+	c := newConsoleTest(t)
+	owner := c.signInOwner()
+	hostDevice := device{Role: roleHost, InstallationID: "host-1", Name: "Mac mini", Online: true}
+	controllerDevice := device{Role: roleController, InstallationID: "controller-1", Name: "MacBook", Online: true}
+	host, controller, id := startResumableSession(t, c.server, hostDevice, controllerDevice)
+	observer := dialPeer(t, c.server)
+	observerDevice := device{Role: roleController, InstallationID: "controller-2", Name: "Observer", Online: true}
+	registerPeer(t, observer, typeRegisterController, observerDevice.InstallationID, observerDevice.Name)
+	expectDeviceList(t, observer, controllerDevice, observerDevice, hostDevice)
+
+	host.CloseNow()
+	hostDevice.Online = false
+	expectDeviceList(t, observer, controllerDevice, observerDevice, hostDevice)
+	controller.CloseNow()
+	controllerDevice.Online = false
+	expectDeviceList(t, observer, controllerDevice, observerDevice, hostDevice)
+
+	response, _ := c.post(owner, "/admin/devices/remove", url.Values{"role": {"host"}, "installationId": {"host-1"}})
+	if response.StatusCode != http.StatusSeeOther {
+		t.Fatalf("device removal returned %s", response.Status)
+	}
+	expectDeviceList(t, observer, controllerDevice, observerDevice)
+
+	controllerDevice.Online = true
+	// A replacement socket can still claim the session if its predecessor missed the end.
+	for range 2 {
+		restored := dialPeer(t, c.server)
+		registerResumable(t, restored, typeRegisterController, controllerDevice.InstallationID, controllerDevice.Name, id, hostDevice.InstallationID)
+		expect(t, restored, sessionEnded{envelope: envelope{Type: typeSessionEnded}, SessionID: id, Reason: reasonHostDisconnected})
+		expectDeviceList(t, restored, controllerDevice, observerDevice)
+	}
+}
+
+func TestConsoleRemovalRejectsAWaitingSessionResume(t *testing.T) {
+	c := newConsoleTest(t)
+	owner := c.signInOwner()
+	host := dialPeer(t, c.server)
+	controller := dialPeer(t, c.server)
+	hostDevice := device{Role: roleHost, InstallationID: "host-1", Name: "Mac mini", Online: true}
+	controllerDevice := device{Role: roleController, InstallationID: "controller-1", Name: "MacBook", Online: true}
+	registerResumable(t, controller, typeRegisterController, controllerDevice.InstallationID, controllerDevice.Name, "", "")
+	expectDeviceList(t, controller, controllerDevice)
+	registerResumable(t, host, typeRegisterHost, hostDevice.InstallationID, hostDevice.Name, "", "")
+	expectDeviceList(t, controller, controllerDevice, hostDevice)
+	host.CloseNow()
+	hostDevice.Online = false
+	expectDeviceList(t, controller, controllerDevice, hostDevice)
+
+	restored := dialPeer(t, c.server)
+	registerResumable(t, restored, typeRegisterController, controllerDevice.InstallationID, controllerDevice.Name, "retained", hostDevice.InstallationID)
+	expectDeviceList(t, restored, controllerDevice, hostDevice)
+	c.post(owner, "/admin/devices/remove", url.Values{"role": {"host"}, "installationId": {"host-1"}})
+
+	expect(t, restored, sessionEnded{envelope: envelope{Type: typeSessionEnded}, SessionID: "retained", Reason: reasonHostDisconnected})
+	expectDeviceList(t, restored, controllerDevice)
+}
+
 func TestConsoleGroupsDevicesByAccount(t *testing.T) {
 	c := newConsoleTest(t)
 	owner := c.signInOwner()

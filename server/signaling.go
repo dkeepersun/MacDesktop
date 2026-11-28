@@ -27,11 +27,12 @@ type deviceID struct {
 }
 
 type registeredDevice struct {
-	name       string
-	lastSeen   time.Time
-	peer       *peer
-	sessions   map[string]*session
-	endReports map[deviceID]sessionEnded
+	name            string
+	lastSeen        time.Time
+	peer            *peer
+	sessions        map[string]*session
+	endReports      map[deviceID]sessionEnded
+	removedPeerEnds map[deviceID]sessionEnded
 }
 
 var errInvalidSignalingMessage = errors.New("invalid signaling message")
@@ -349,6 +350,13 @@ func (s *signaling) register(p *peer, message *registration) error {
 		s.offlineDevices = slices.DeleteFunc(s.offlineDevices, func(offlineID deviceID) bool {
 			return offlineID == id
 		})
+		entry.removedPeerEnds = previous.removedPeerEnds
+		for senderID, message := range entry.removedPeerEnds {
+			if !p.claims(message.SessionID, senderID) {
+				delete(entry.removedPeerEnds, senderID)
+			}
+			p.deliverSessionEnd(senderID, message)
+		}
 	}
 	if resume != nil && resume.EndReason != nil {
 		s.recordSessionEnd(id, resume.other(id), sessionEnded{
