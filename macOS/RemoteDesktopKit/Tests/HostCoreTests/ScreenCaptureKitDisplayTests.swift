@@ -231,11 +231,11 @@ private func smallTextPage(dark: Bool) throws -> CVPixelBuffer {
     output.receiveScreenSample(try screenSample(.complete, at: CMTime(value: 1, timescale: 1), pixel: 42))
 
     sink.encoderPaused.withLock { $0 = true }
-    for _ in 0..<3 {
+    for _ in 0..<5 {
         clock.advance(by: .milliseconds(90))
         output.receiveScreenSample(idle)
     }
-    #expect(sink.timestamps.count == 4)
+    #expect(sink.timestamps.count == 6)
     #expect(sink.encodedPixels == [42])
 
     sink.encoderPaused.withLock { $0 = false }
@@ -245,12 +245,12 @@ private func smallTextPage(dark: Bool) throws -> CVPixelBuffer {
 
     clock.advance(by: .milliseconds(1))
     output.receiveScreenSample(idle)
-    #expect(sink.timestamps.last == 2_270_000_000)
+    #expect(sink.timestamps.last == 2_450_000_000)
     #expect(sink.encodedPixels == [42, 42])
 
     clock.advance(by: .seconds(10))
     output.receiveScreenSample(idle)
-    #expect(sink.timestamps.count == 5)
+    #expect(sink.timestamps.count == 7)
 }
 
 @Test @MainActor func screenCaptureRequestsAKeyFrameUsingTheLastStaticImageAfterInterruption() throws {
@@ -259,22 +259,22 @@ private func smallTextPage(dark: Bool) throws -> CVPixelBuffer {
     let output = ScreenCaptureKitDisplay().makeStreamOutput(sendingTo: sink, now: clock.now)
     let idle = try screenSample(.idle, at: .invalid)
     output.receiveScreenSample(try screenSample(.complete, at: CMTime(value: 1, timescale: 1), pixel: 42))
-    for _ in 0..<3 {
+    for _ in 0..<5 {
         clock.advance(by: .milliseconds(90))
         output.receiveScreenSample(idle)
     }
 
     clock.advance(by: .seconds(30))
     output.receiveScreenSample(idle)
-    #expect(sink.timestamps.count == 4)
+    #expect(sink.timestamps.count == 6)
     #expect(sink.keyFrameTimestamps.isEmpty)
 
     output.refreshAfterInterruption()
     output.queue.sync {}
-    #expect(sink.timestamps.count == 5)
-    #expect(sink.keyFrameTimestamps == [31_270_000_000])
+    #expect(sink.timestamps.count == 7)
+    #expect(sink.keyFrameTimestamps == [31_450_000_000])
     #expect(sink.latestPixel == 42)
-    #expect(sink.refinementAges.last == .milliseconds(30_270))
+    #expect(sink.refinementAges.last == .milliseconds(30_450))
 }
 
 @Test @MainActor func screenCaptureRecoversUsingTheNewImageIfTheOldOneCouldNotBeSent() throws {
@@ -328,14 +328,15 @@ private func smallTextPage(dark: Bool) throws -> CVPixelBuffer {
     #expect(sink.timestamps == [3_000_000_000])
     clock.advance(by: .milliseconds(1))
     output.receiveScreenSample(idle)
-    for _ in 0..<2 {
+    for _ in 0..<4 {
         clock.advance(by: .milliseconds(90))
         output.receiveScreenSample(idle)
     }
     clock.advance(by: .seconds(2))
     output.receiveScreenSample(idle)
-    #expect(sink.timestamps == [3_000_000_000, 3_090_000_000, 3_180_000_000, 3_270_000_000])
-    #expect(sink.encodedPixels == [42, 42, 42, 42])
+    #expect(sink.timestamps == [3_000_000_000, 3_090_000_000, 3_180_000_000, 3_270_000_000,
+                                3_360_000_000, 3_450_000_000])
+    #expect(sink.encodedPixels == [42, 42, 42, 42, 42, 42])
 }
 
 @Test(arguments: [SCFrameStatus.blank, .suspended])

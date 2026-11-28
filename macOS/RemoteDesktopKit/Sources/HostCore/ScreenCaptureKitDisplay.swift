@@ -129,6 +129,7 @@ private final class DisplayFrameCounter: Sendable {
 final class DisplayStreamOutput: NSObject, SCStreamOutput, @unchecked Sendable {
     private static let refinementInterval = Duration.milliseconds(90)
     private static let refinementCount = 3
+    private static let startupRefinementCount = 5
 
     private final class RefreshCompletion: Sendable {
         let encoded = Mutex(false)
@@ -139,6 +140,7 @@ final class DisplayStreamOutput: NSObject, SCStreamOutput, @unchecked Sendable {
         let capturedAt: ContinuousClock.Instant
         var lastSubmission: ContinuousClock.Instant
         var submitted: Bool
+        var refinementLimit: Int
         var refresh: RefreshCompletion?
         var refinementAttempts = 0
     }
@@ -151,6 +153,7 @@ final class DisplayStreamOutput: NSObject, SCStreamOutput, @unchecked Sendable {
     private var pendingFrame: PendingFrame?
     private var recovery: RefreshCompletion?
     private var lastTimestamp: Int64?
+    private var hasSubmittedFrame = false
 
     fileprivate init(
         sink: (any SharedDisplayVideoSink)?, counts: DisplayFrameCounter? = nil,
@@ -171,6 +174,7 @@ final class DisplayStreamOutput: NSObject, SCStreamOutput, @unchecked Sendable {
             guard let self, let sink else { return }
             recovery = RefreshCompletion()
             pendingFrame?.refinementAttempts = 0
+            pendingFrame?.refinementLimit = Self.refinementCount
             pendingFrame?.refresh = nil
             refreshIfIdle(sendingTo: sink, immediately: true)
         }
@@ -210,19 +214,22 @@ final class DisplayStreamOutput: NSObject, SCStreamOutput, @unchecked Sendable {
         }
         let submitted = sink.capture(buffer, timestampNanoseconds: nextTimestamp,
                                      options: .init(forceKeyFrame: recovery != nil, onEncoded: onEncoded))
-        pendingFrame = PendingFrame(buffer: buffer, capturedAt: sampledAt, lastSubmission: sampledAt, submitted: submitted)
+        let refinementLimit = hasSubmittedFrame ? Self.refinementCount : Self.startupRefinementCount
+        if submitted { hasSubmittedFrame = true }
+        pendingFrame = PendingFrame(buffer: buffer, capturedAt: sampledAt, lastSubmission: sampledAt,
+                                    submitted: submitted, refinementLimit: refinementLimit)
     }
 
     private func refreshIfIdle(sendingTo sink: any SharedDisplayVideoSink, immediately: Bool = false) {
         guard var pendingFrame, let lastTimestamp else { return }
         let encoded = pendingFrame.refresh?.encoded.withLock { $0 } == true
-        if pendingFrame.refinementAttempts >= Self.refinementCount, encoded { return }
+        if pendingFrame.refinementAttempts >= pendingFrame.refinementLimit, encoded { return }
 
         let sampledAt = now()
         let idleTime = pendingFrame.lastSubmission.duration(to: sampledAt)
         if pendingFrame.submitted, !immediately {
             // Back off if WebRTC suspended the encoder and discarded the refinement burst.
-            let interval: Duration = pendingFrame.refinementAttempts < Self.refinementCount
+            let interval: Duration = pendingFrame.refinementAttempts < pendingFrame.refinementLimit
                 ? Self.refinementInterval : .seconds(1)
             guard idleTime >= interval else { return }
         }
@@ -246,9 +253,10 @@ final class DisplayStreamOutput: NSObject, SCStreamOutput, @unchecked Sendable {
         )) else { return }
         self.lastTimestamp = timestamp
         pendingFrame.lastSubmission = sampledAt
-        if onEncoded != nil, pendingFrame.refinementAttempts < Self.refinementCount {
+        if onEncoded != nil, pendingFrame.refinementAttempts < pendingFrame.refinementLimit {
             pendingFrame.refinementAttempts += 1
         }
+        hasSubmittedFrame = true
         pendingFrame.submitted = true
         self.pendingFrame = pendingFrame
     }
