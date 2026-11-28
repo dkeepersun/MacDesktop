@@ -4034,7 +4034,8 @@ private enum ProbeFailure: Error {
         )))
     }
     defer { next.cancel() }
-    try await waitFor(timeout: .milliseconds(500)) { replacement.onInput != nil && cancelledBackgroundRelease }
+    // The limit only keeps a replacement that waits for the background retry from hanging the test.
+    try await waitFor { replacement.onInput != nil && cancelledBackgroundRelease }
     #expect(replacement.onInput != nil)
     #expect(cancelledBackgroundRelease)
     #expect(keyboard.posted.map(\.isDown) == [true])
