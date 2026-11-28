@@ -565,12 +565,22 @@ public enum TransferChannelEvent: Sendable {
         guard enabled || message.type == .clipboardSync || message.type == .ack else { return }
         let id = message.transferID
         switch message.type {
-        case .fileStart, .fileProgress, .fileEnd, .fileCancel, .fileAck, .fileError:
+        case .fileStart:
             if let files {
-                files.receive(message)
-            } else if message.type == .fileStart {
+                files.receiveStart(message)
+            } else {
                 reportFailure(.fileTransferFailed, id: id, kind: .fileError)
             }
+        case .fileProgress:
+            files?.receiveCredit(message)
+        case .fileEnd:
+            files?.receiveEnd(id: id)
+        case .fileAck:
+            files?.receiveAck(id: id)
+        case .fileCancel:
+            files?.receiveTermination(id: id, failure: nil)
+        case .fileError:
+            files?.receiveTermination(id: id, failure: message.reason ?? .fileTransferFailed)
         case .clipboardSync:
             guard role == .host, let value = message.enabled else { return }
             let needsBaseline = !firstPolicy || !value
@@ -623,7 +633,7 @@ public enum TransferChannelEvent: Sendable {
             case .invalidContent, .clipboardWriteFailed, .fileTransferFailed:
                 if outgoing?.id == id { outgoing = nil }
                 if let reason = message.reason { onEvent?(.failure(reason)) }
-            case nil: break
+            case .sourceChanged, nil: break
             }
         }
     }

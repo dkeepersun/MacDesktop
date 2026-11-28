@@ -274,34 +274,32 @@ private func sourceMetadata(_ descriptor: Int32) throws -> stat {
     return info
 }
 
-private func openSourceSnapshot(_ source: Int32, at sourceURL: URL, size: Int) throws -> FileHandle {
-    let manager = FileManager.default
-    // A copy-on-write clone needs a temporary directory on the source volume.
-    let directory = try manager.url(for: .itemReplacementDirectory, in: .userDomainMask,
-                                    appropriateFor: sourceURL, create: true)
-    defer { try? manager.removeItem(at: directory) }
-    let path = directory.appendingPathComponent("snapshot").path
-    try Task.checkCancellation()
-    guard fclonefileat(source, AT_FDCWD, path, UInt32(CLONE_NOOWNERCOPY)) == 0 else { throw fileSystemError() }
+private struct SourceFileCheck {
+    let path: String
+    let inode: ino_t
+    let size: off_t
+    let modificationTime: timespec
 
-    var info = stat()
-    guard lstat(path, &info) == 0 else { throw fileSystemError() }
-    // The clone can inherit Finder's Locked flag or be readable only through the source's ACL.
-    let protectionFlags = UInt32(UF_IMMUTABLE | UF_APPEND)
-    if info.st_flags & protectionFlags != 0 {
-        guard lchflags(path, info.st_flags & ~protectionFlags) == 0 else { throw fileSystemError() }
+    init(path: String, info: stat) {
+        self.path = path
+        inode = info.st_ino
+        size = info.st_size
+        modificationTime = info.st_mtimespec
     }
-    if info.st_mode & S_IRUSR == 0 {
-        guard chmod(path, S_IRUSR) == 0 else { throw fileSystemError() }
-    }
-    guard info.st_size == size else { throw FileTransferFault.sourceChanged }
 
-    let descriptor = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
-    guard descriptor >= 0 else { throw fileSystemError() }
-    let snapshot = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
-    // Only the read handle survives across batches, including on cancel or process exit.
-    guard unlink(path) == 0 else { throw fileSystemError() }
-    return snapshot
+    func verify() throws {
+        var info = stat()
+        guard lstat(path, &info) == 0 else {
+            let error = fileSystemError()
+            if error.code == .ENOENT || error.code == .ENOTDIR { throw FileTransferFault.sourceChanged }
+            throw error
+        }
+        guard info.st_ino == inode, info.st_size == size,
+              info.st_mtimespec.tv_sec == modificationTime.tv_sec,
+              info.st_mtimespec.tv_nsec == modificationTime.tv_nsec else {
+            throw FileTransferFault.sourceChanged
+        }
+    }
 }
 
 private final class SourceDirectory {
@@ -367,15 +365,16 @@ private final class SourceDirectory {
         }
     }
 
-    func snapshot(_ name: String, matching identity: SourceIdentity, size: Int, at url: URL) throws -> FileHandle {
+    func openFile(_ name: String, matching identity: SourceIdentity, size: Int, at path: String)
+        throws -> (handle: FileHandle, check: SourceFileCheck) {
         let file = openat(descriptor, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         guard file >= 0 else { throw fileSystemError() }
-        defer { close(file) }
+        let handle = FileHandle(fileDescriptor: file, closeOnDealloc: true)
         let info = try sourceMetadata(file)
         guard info.st_mode & S_IFMT == S_IFREG, info.st_size == size, SourceIdentity(info) == identity else {
             throw FileTransferFault.sourceChanged
         }
-        return try openSourceSnapshot(file, at: url, size: size)
+        return (handle, SourceFileCheck(path: path, info: info))
     }
 }
 
@@ -492,7 +491,8 @@ actor FileTransferReader {
     private let selection: FileSelection
     private var manifestOffset = 0
     private var entryIndex = 0
-    private var file: FileHandle?
+    private var file: (handle: FileHandle, check: SourceFileCheck)?
+    private var completedFiles: [SourceFileCheck] = []
     private var remainingInFile = 0
     private var fileBytes = 0
     private var currentName: String
@@ -502,9 +502,16 @@ actor FileTransferReader {
         currentName = selection.firstName ?? ""
     }
 
-    func readBatch(id: UUID, startingAt sequence: Int, limit: Int) throws -> Batch {
+    func readBatch(id: UUID, startingAt sequence: Int, limit: Int) throws -> Batch? {
+        // The previous batch has been acknowledged. Verify files whose last bytes it sent.
+        for file in completedFiles {
+            try Task.checkCancellation()
+            try file.verify()
+        }
+        completedFiles.removeAll(keepingCapacity: true)
         let wireBytes = selection.manifest.count + selection.byteCount
         var offset = manifestOffset + fileBytes
+        guard offset < wireBytes else { return nil }
         var packets: [Data] = []
         while packets.count < limit, offset < wireBytes {
             try Task.checkCancellation()
@@ -514,6 +521,8 @@ actor FileTransferReader {
             packets.append(chunk.encode())
             offset += length
         }
+        // Check trailing empty files along with the files completed by this batch.
+        if offset == wireBytes { try openNextFile() }
         return Batch(packets: packets, fileName: currentName, fileBytes: fileBytes)
     }
 
@@ -525,14 +534,15 @@ actor FileTransferReader {
             try Task.checkCancellation()
             if remainingInFile == 0 { try openNextFile() }
             let requested = min(remainingInFile, length - data.count)
-            guard let file, let bytes = try file.read(upToCount: requested), !bytes.isEmpty else {
+            guard let file, let bytes = try file.handle.read(upToCount: requested), !bytes.isEmpty else {
                 throw FileTransferFault.sourceChanged
             }
             data.append(bytes)
             fileBytes += bytes.count
             remainingInFile -= bytes.count
             if remainingInFile == 0 {
-                try file.close()
+                try file.handle.close()
+                completedFiles.append(file.check)
                 self.file = nil
             }
         }
@@ -544,7 +554,8 @@ actor FileTransferReader {
             let source = selection.entries[entryIndex]
             let entry = source.manifest
             entryIndex += 1
-            guard let size = entry.byteCount, size > 0 else { continue }
+            try Task.checkCancellation()
+            guard let size = entry.byteCount else { continue }
             let root = selection.roots[entry.root]
             var directory = try SourceDirectory.open(components: root.parentComponents)
             guard try directory.identity == root.parentIdentity else { throw FileTransferFault.sourceChanged }
@@ -552,12 +563,17 @@ actor FileTransferReader {
                 directory = try directory.openDirectory(component, matching: identity)
             }
             let path = "/" + (root.parentComponents + entry.path).joined(separator: "/")
-            file = try directory.snapshot(entry.name, matching: source.identity, size: size, at: URL(filePath: path))
+            let opened = try directory.openFile(entry.name, matching: source.identity, size: size, at: path)
+            if size == 0 {
+                try opened.handle.close()
+                completedFiles.append(opened.check)
+                continue
+            }
+            file = opened
             remainingInFile = size
             currentName = entry.name
             return
         }
-        throw FileTransferFault.sourceChanged
     }
 }
 

@@ -43,6 +43,7 @@ func TestTransferFixturesRoundTrip(t *testing.T) {
 		{"file-cancel", "fileCancel"},
 		{"file-ack", "fileAck"},
 		{"error-file-transfer-failed", "fileError"},
+		{"error-source-changed", "fileError"},
 		{"end", "end"},
 		{"cancel", "cancel"},
 		{"ack", "ack"},
@@ -124,6 +125,10 @@ func TestTransferFixturesRoundTrip(t *testing.T) {
 			case "error-file-transfer-failed":
 				if message.Reason != "fileTransferFailed" {
 					t.Fatalf("invalid file error payload: %s", original)
+				}
+			case "error-source-changed":
+				if message.Reason != "sourceChanged" {
+					t.Fatalf("invalid source-change error payload: %s", original)
 				}
 			case "clipboardSync":
 				if message.Enabled == nil || *message.Enabled {

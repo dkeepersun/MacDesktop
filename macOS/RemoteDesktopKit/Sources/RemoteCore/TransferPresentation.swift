@@ -47,6 +47,7 @@ import Observation
             switch reason {
             case .invalidContent: show("文件传输内容无效")
             case .clipboardWriteFailed: show("无法写入剪贴板")
+            case .sourceChanged: show("文件在传输过程中被修改，已取消")
             default: show("文件传输失败")
             }
         case let .skippedLinks(count):

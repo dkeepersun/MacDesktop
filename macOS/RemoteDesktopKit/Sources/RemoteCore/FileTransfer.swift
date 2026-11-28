@@ -56,6 +56,7 @@ package enum FileTransferEvent {
         let manifestBytes: Int
         let reader: FileTransferReader
         var started = false
+        var readyToEnd = false
         var sentEnd = false
         var replyDeadline: ContinuousClock.Instant?
         var cancelRequested = false
@@ -208,35 +209,26 @@ package enum FileTransferEvent {
         }
     }
 
-    func receive(_ control: TransferControl) {
-        let id = control.transferID
-        switch control.type {
-        case .fileStart:
-            receiveStart(control)
-        case .fileProgress:
-            receiveCredit(control)
-        case .fileEnd:
-            if let incoming, incoming.progress.id == id { receiveEnd(incoming) }
-        case .fileAck:
-            if let outgoing, outgoing.progress.id == id, outgoing.sentEnd {
-                finishOutgoing(outgoing, event: .completed(id))
-            }
-        case .fileCancel, .fileError:
-            let reason = control.reason ?? .fileTransferFailed
-            if let incoming, incoming.progress.id == id {
-                if control.type == .fileCancel {
-                    cancelIncoming(incoming)
-                } else {
-                    finishIncoming(incoming, event: .failed(id, reason))
-                }
-            } else if let outgoing, outgoing.progress.id == id {
-                finishOutgoing(outgoing, event: control.type == .fileCancel ? .cancelled(id) : .failed(id, reason))
-            }
-        default: break
+    func receiveAck(id: UUID) {
+        if let outgoing, outgoing.progress.id == id, outgoing.sentEnd {
+            finishOutgoing(outgoing, event: .completed(id))
         }
     }
 
-    private func receiveStart(_ control: TransferControl) {
+    func receiveTermination(id: UUID, failure: TransferControl.Failure?) {
+        if let incoming, incoming.progress.id == id {
+            if let failure {
+                finishIncoming(incoming, event: .failed(id, failure))
+            } else {
+                cancelIncoming(incoming)
+            }
+        } else if let outgoing, outgoing.progress.id == id {
+            let event = failure.map { FileTransferEvent.failed(id, $0) } ?? .cancelled(id)
+            finishOutgoing(outgoing, event: event)
+        }
+    }
+
+    func receiveStart(_ control: TransferControl) {
         let id = control.transferID
         if let incoming, incoming.progress.id == id {
             reject(incoming, reason: .invalidContent)
@@ -306,8 +298,8 @@ package enum FileTransferEvent {
         }
     }
 
-    private func receiveEnd(_ transfer: Incoming) {
-        guard !transfer.finishing else { return }
+    func receiveEnd(id: UUID) {
+        guard let transfer = incoming, transfer.progress.id == id, !transfer.finishing else { return }
         guard transfer.operation == nil, !transfer.creditPending,
               transfer.receivedBytes == transfer.wireBytes else {
             reject(transfer, reason: .invalidContent)
@@ -379,7 +371,7 @@ package enum FileTransferEvent {
         }
     }
 
-    private func receiveCredit(_ control: TransferControl) {
+    func receiveCredit(_ control: TransferControl) {
         guard let transfer = outgoing, transfer.progress.id == control.transferID,
               let batch = transfer.loaded, transfer.nextInBatch == batch.packets.count,
               control.nextSequence == transfer.sequence else { return }
@@ -400,6 +392,7 @@ package enum FileTransferEvent {
 
     private func reason(for error: any Error) -> TransferControl.Failure {
         if case FileTransferFault.invalidContent = error { return .invalidContent }
+        if case FileTransferFault.sourceChanged = error { return .sourceChanged }
         return .fileTransferFailed
     }
 
@@ -464,19 +457,15 @@ package enum FileTransferEvent {
                     return
                 }
             }
-        } else {
-            let wireSize = transfer.manifestBytes + transfer.progress.total
-            let totalFrames = (wireSize + TransferChunk.maximumPayloadSize - 1) / TransferChunk.maximumPayloadSize
-            if transfer.sequence == totalFrames {
-                transfer.sentEnd = true
-                transfer.replyDeadline = now() + Self.peerReplyTimeout
-                if !sender.send(TransferControl(.fileEnd, id: transfer.progress.id)) {
-                    transfer.sentEnd = false
-                    transfer.replyDeadline = nil
-                }
-            } else if sender.hasCapacity {
-                readWindow(transfer)
+        } else if transfer.readyToEnd {
+            transfer.sentEnd = true
+            transfer.replyDeadline = now() + Self.peerReplyTimeout
+            if !sender.send(TransferControl(.fileEnd, id: transfer.progress.id)) {
+                transfer.sentEnd = false
+                transfer.replyDeadline = nil
             }
+        } else if sender.hasCapacity {
+            readWindow(transfer)
         }
     }
 
@@ -489,11 +478,13 @@ package enum FileTransferEvent {
                 guard let self, let transfer, outgoing === transfer else { return }
                 transfer.operation = nil
                 transfer.loaded = batch
+                transfer.readyToEnd = batch == nil
                 flush()
             } catch {
                 guard let self, let transfer, outgoing === transfer else { return }
-                pendingTerminals.append(TransferControl(.fileError, id: id, reason: .fileTransferFailed))
-                finishOutgoing(transfer, event: .failed(id, .fileTransferFailed))
+                let failure = reason(for: error)
+                pendingTerminals.append(TransferControl(.fileError, id: id, reason: failure))
+                finishOutgoing(transfer, event: .failed(id, failure))
                 flush()
             }
         }

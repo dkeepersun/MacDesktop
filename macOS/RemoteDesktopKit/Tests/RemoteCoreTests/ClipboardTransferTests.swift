@@ -1028,10 +1028,10 @@ private enum SystemClipboardInterleaving: CaseIterable, Sendable {
     let error = try #require(pair.hostChannel.controls.first)
     #expect(error.type == .fileError)
     #expect(error.transferID == id)
-    #expect(error.reason == .fileTransferFailed)
+    #expect(error.reason == .sourceChanged)
     pair.hostChannel.drain(to: pair.controllerChannel)
     try #require(await pair.waitFor { files.receivedNames == [] })
-    #expect(pair.fileFailures == [.fileTransferFailed, .fileTransferFailed])
+    #expect(pair.fileFailures == [.sourceChanged, .sourceChanged])
     #expect(pair.completedFiles.isEmpty)
     #expect(!pair.controllerChannel.controls.contains { $0.type == .fileAck })
     #expect(pair.controllerClipboard.items == clipboardBefore)
@@ -1049,46 +1049,99 @@ private enum SystemClipboardInterleaving: CaseIterable, Sendable {
     })
 }
 
-@Test @MainActor func finderCopyKeepsACompleteVersionAcrossSharedMappingEdits() async throws {
+private enum SourceEdit: CaseIterable {
+    case modificationTime, size, inode
+}
+
+@Test(arguments: SourceEdit.allCases) @MainActor private func finderCopyDiscardsStagingWhenSourceChanges(
+    _ edit: SourceEdit
+) async throws {
     let files = try TransferDirectories()
     defer { files.remove() }
-    let source = files.source.appendingPathComponent("mapped.bin")
+    let source = files.source.appendingPathComponent("edited.bin")
     let original = Data(repeating: 0x41, count: 3 * 1024 * 1024)
-    var beforeMapping = original
-    beforeMapping[0] = 0x44
-    beforeMapping[original.count - 1] = 0x44
-    try beforeMapping.write(to: source)
-    let writer = try FileHandle(forUpdating: source)
-    defer { try? writer.close() }
-    let mapping = try #require(mmap(nil, original.count, PROT_READ | PROT_WRITE, MAP_SHARED, writer.fileDescriptor, 0))
-    try #require(mapping != MAP_FAILED)
-    defer { munmap(mapping, original.count) }
-    let bytes = mapping.assumingMemoryBound(to: UInt8.self)
-    // Dirty both pages before the sender opens the file. Later writes through this mapping can leave stat unchanged.
-    bytes[0] = 0x41
-    bytes[original.count - 1] = 0x41
-
-    let pair = ClipboardPair(fileConfiguration: files.configuration)
+    let manager = FileManager.default
+    let initialDate = Date(timeIntervalSince1970: 1_700_000_000)
+    try original.write(to: source)
+    try manager.setAttributes([.modificationDate: initialDate], ofItemAtPath: source.path)
+    let hostPresentation = TransferPresentation { _ in try await Task.sleep(for: .seconds(3600)) }
+    let controllerPresentation = TransferPresentation { _ in try await Task.sleep(for: .seconds(3600)) }
+    let pair = ClipboardPair(fileConfiguration: files.configuration, onFileEvent: { role, fileEvent in
+        let presentation = role == .host ? hostPresentation : controllerPresentation
+        presentation.receive(.file(fileEvent))
+    })
     defer { pair.close() }
+    pair.controllerChannel.receive(try pair.collectCopy("保留此内容", from: .host))
+    pair.deliver()
+    let clipboardBefore = pair.controllerClipboard.items
+    let changeCount = pair.controllerClipboard.changeCount
     pair.hostClipboard.copyFiles([source])
+
+    // Hold the first credit for an in-flight edit, or the last credit to exercise the pre-publish check.
+    let editBeforeLastBatch = edit == .modificationTime
     try #require(await pair.waitFor {
         pair.host.checkClipboard()
         pair.hostChannel.drain(to: pair.controllerChannel)
         pair.controller.checkClipboard()
-        return pair.controllerChannel.controls.contains { $0.type == .fileProgress }
+        if (editBeforeLastBatch || pair.receivedFileBytes.last == original.count),
+           pair.controllerChannel.controls.contains(where: { $0.type == .fileProgress }) { return true }
+        pair.controllerChannel.drain(to: pair.hostChannel)
+        return false
     })
-    // The source changes from AA to BA to BC while the sender waits for the batch credit.
-    bytes[0] = 0x42
-    bytes[original.count - 1] = 0x43
+    let id = try #require(pair.controllerChannel.controls.first { $0.type == .fileProgress }?.transferID)
+    if editBeforeLastBatch { #expect(pair.receivedFileBytes.last ?? 0 < original.count) }
+    #expect(files.receivedNames?.isEmpty == false)
+    #expect(pair.controllerClipboard.items == clipboardBefore)
 
-    try #require(await pair.driveFileTransfers { pair.completedFiles.count == 2 || !pair.fileFailures.isEmpty })
-    #expect(pair.fileFailures.isEmpty)
-    let received = files.destination.appendingPathComponent("mapped.bin")
-    let contents = try Data(contentsOf: received)
-    #expect(contents.first == 0x41)
-    #expect(contents.last == 0x41)
-    #expect(contents == original)
-    #expect(files.receivedNames == ["mapped.bin"])
+    var replacement = original
+    replacement[0] = 0x42
+    switch edit {
+    case .modificationTime:
+        try replacement.write(to: source)
+        try manager.setAttributes([.modificationDate: initialDate.addingTimeInterval(1)], ofItemAtPath: source.path)
+    case .size:
+        replacement.append(0x43)
+        try replacement.write(to: source)
+        try manager.setAttributes([.modificationDate: initialDate], ofItemAtPath: source.path)
+    case .inode:
+        let sibling = files.source.appendingPathComponent("replacement.bin")
+        try replacement.write(to: sibling)
+        try manager.setAttributes([.modificationDate: initialDate], ofItemAtPath: sibling.path)
+        try manager.removeItem(at: source)
+        try manager.moveItem(at: sibling, to: source)
+    }
+
+    pair.controllerChannel.drain(to: pair.hostChannel)
+    try #require(await pair.waitFor {
+        pair.host.checkClipboard()
+        if !pair.hostChannel.controls.isEmpty { return true }
+        pair.hostChannel.drain(to: pair.controllerChannel)
+        pair.controller.checkClipboard()
+        pair.controllerChannel.drain(to: pair.hostChannel)
+        return !pair.hostChannel.controls.isEmpty
+    })
+    let terminal = try #require(pair.hostChannel.controls.first)
+    try #require(terminal.type == .fileError)
+    #expect(terminal.transferID == id)
+    #expect(terminal.reason == .sourceChanged)
+    pair.hostChannel.drain(to: pair.controllerChannel)
+    try #require(await pair.waitFor { files.receivedNames == [] })
+    #expect(pair.fileFailures == [.sourceChanged, .sourceChanged])
+    #expect(pair.completedFiles.isEmpty)
+    #expect(pair.cancelledFiles.isEmpty)
+    #expect(!pair.controllerChannel.controls.contains { $0.type == .fileAck })
+    #expect(pair.controllerClipboard.items == clipboardBefore)
+    #expect(pair.controllerClipboard.changeCount == changeCount)
+    #expect(hostPresentation.activeFiles.isEmpty)
+    #expect(controllerPresentation.activeFiles.isEmpty)
+    #expect(hostPresentation.notice == "文件在传输过程中被修改，已取消")
+    #expect(controllerPresentation.notice == "文件在传输过程中被修改，已取消")
+
+    pair.hostClipboard.copyFiles([source])
+    try #require(await pair.driveFileTransfers { pair.completedFiles.count == 2 })
+    let received = files.destination.appendingPathComponent("edited.bin")
+    #expect(try Data(contentsOf: received) == replacement)
+    #expect(files.receivedNames == ["edited.bin"])
     #expect(pair.controllerClipboard.items == [[.init(.fileURL, Data(received.absoluteString.utf8))]])
 }
 
@@ -1693,6 +1746,7 @@ private struct TransferDirectories {
     ("file-cancel", "fileCancel"),
     ("file-ack", "fileAck"),
     ("error-file-transfer-failed", "fileError"),
+    ("error-source-changed", "fileError"),
     ("end", "end"),
     ("cancel", "cancel"),
     ("ack", "ack"),
@@ -1706,6 +1760,7 @@ func clipboardTransferControlFixtureRoundTrip(_ fixture: String, _ kind: String)
     let original = try Data(contentsOf: url)
     let decoded = try JSONDecoder().decode(TransferControl.self, from: original)
     #expect(decoded.type.rawValue == kind)
+    if fixture == "error-source-changed" { #expect(decoded.reason == .sourceChanged) }
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.sortedKeys]
     let canonical = try JSONSerialization.data(withJSONObject: JSONSerialization.jsonObject(with: original),
@@ -1848,13 +1903,17 @@ func transferBinaryFixtureRoundTrip(fixture: String) throws {
 
     init(
         controllerAdapter: (any Clipboard)? = nil, fileConfiguration: FileTransferConfiguration? = nil,
-        fileNow: @escaping () -> ContinuousClock.Instant = { .now }
+        fileNow: @escaping () -> ContinuousClock.Instant = { .now },
+        onFileEvent: ((ClipboardTransfer.Role, FileTransferEvent) -> Void)? = nil
     ) {
         let sleep: TransferSleep = { _ in try await Task.sleep(for: .seconds(3600)) }
         host = ClipboardTransfer(clipboard: hostClipboard, channel: hostChannel, role: .host,
                                  sleep: sleep, files: fileConfiguration, fileNow: fileNow) { [events] event in
             if case let .failure(reason) = event { events.hostFailures.append(reason) }
-            if case let .file(fileEvent) = event { events.files.append(fileEvent) }
+            if case let .file(fileEvent) = event {
+                events.files.append(fileEvent)
+                onFileEvent?(.host, fileEvent)
+            }
         }
         controller = ClipboardTransfer(clipboard: controllerAdapter ?? controllerClipboard, channel: controllerChannel,
                                        role: .controller, sleep: sleep, files: fileConfiguration, fileNow: fileNow
@@ -1866,7 +1925,9 @@ func transferBinaryFixtureRoundTrip(fixture: String) throws {
                 events.onSyncStatus?(status)
             case .clipboardTooManyItems: break
             case let .failure(reason): events.controllerFailures.append(reason)
-            case let .file(fileEvent): events.files.append(fileEvent)
+            case let .file(fileEvent):
+                events.files.append(fileEvent)
+                onFileEvent?(.controller, fileEvent)
             }
         }
         hostChannel.open()

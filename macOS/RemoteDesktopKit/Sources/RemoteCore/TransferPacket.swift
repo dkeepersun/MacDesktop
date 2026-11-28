@@ -8,6 +8,7 @@ package struct TransferControl: Codable {
 
     package enum Failure: String, Codable {
         case invalidContent, clipboardWriteFailed, clipboardTooLarge, clipboardTooManyItems, fileTransferFailed
+        case sourceChanged
     }
 
     package var type: Kind
