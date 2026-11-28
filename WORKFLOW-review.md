@@ -28,6 +28,8 @@ agent:
   max_concurrent_agents: 2
   max_turns: 10
 codex:
+  # Codex app-server handshake can exceed the 5 s default when the Mac mini is under heavy build load.
+  read_timeout_ms: 60000
   # Uses the Codex CLI's default model.
   command: codex --config shell_environment_policy.inherit=all --config model_reasoning_effort=xhigh app-server
   approval_policy: never
