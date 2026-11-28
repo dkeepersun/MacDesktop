@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -27,13 +28,15 @@ type deviceID struct {
 }
 
 type registeredDevice struct {
-	name     string
-	lastSeen time.Time
-	peer     *peer
+	name            string
+	lastSeen        time.Time
+	peer            *peer
+	connectionOrder uint64
 }
 
 var errInvalidSignalingMessage = errors.New("invalid signaling message")
 var errSignalingStopped = errors.New("signaling stopped")
+var errRegistrationSuperseded = errors.New("newer connection already registered")
 
 const (
 	replacedInstallation websocket.StatusCode = 4001
@@ -41,11 +44,12 @@ const (
 )
 
 type peer struct {
-	conn     *websocket.Conn
-	id       deviceID
-	sessions map[string]*session
-	outbox   chan any
-	cancel   context.CancelFunc
+	conn            *websocket.Conn
+	connectionOrder uint64
+	id              deviceID
+	sessions        map[string]*session
+	outbox          chan any
+	cancel          context.CancelFunc
 }
 
 type session struct {
@@ -63,17 +67,18 @@ func (s *session) other(p *peer) *peer {
 }
 
 type signaling struct {
-	turn              turnConfig
-	heartbeatInterval time.Duration
-	pongTimeout       time.Duration
-	accessKeyDigest   *[sha256.Size]byte
-	mu                sync.Mutex
-	devices           map[deviceID]*registeredDevice
-	registryPath      string
-	offlineDevices    []deviceID // oldest disconnect first
-	stopping          bool
-	revision          string
-	changed           chan struct{}
+	turn                turnConfig
+	heartbeatInterval   time.Duration
+	pongTimeout         time.Duration
+	accessKeyDigest     *[sha256.Size]byte
+	nextConnectionOrder atomic.Uint64
+	mu                  sync.Mutex
+	devices             map[deviceID]*registeredDevice
+	registryPath        string
+	offlineDevices      []deviceID // oldest disconnect first
+	stopping            bool
+	revision            string
+	changed             chan struct{}
 }
 
 func newSignalingHandler(accessKey string) http.Handler {
@@ -124,6 +129,8 @@ func (s *signaling) acceptsAccessKey(key string) bool {
 }
 
 func (s *signaling) connect(w http.ResponseWriter, r *http.Request) {
+	// Take the order before Accept replies. Registration frames can arrive out of order across sockets.
+	connectionOrder := s.nextConnectionOrder.Add(1)
 	conn, err := websocket.Accept(w, r, nil)
 	if err != nil {
 		return
@@ -134,10 +141,11 @@ func (s *signaling) connect(w http.ResponseWriter, r *http.Request) {
 	// The HTTP request has been hijacked. The reader and writer own this connection.
 	ctx, cancel := context.WithCancel(context.Background())
 	p := &peer{
-		conn:     conn,
-		sessions: make(map[string]*session),
-		outbox:   make(chan any, 32),
-		cancel:   cancel,
+		conn:            conn,
+		connectionOrder: connectionOrder,
+		sessions:        make(map[string]*session),
+		outbox:          make(chan any, 32),
+		cancel:          cancel,
 	}
 	writerDone := make(chan struct{})
 	go func() {
@@ -195,6 +203,8 @@ func (s *signaling) connect(w http.ResponseWriter, r *http.Request) {
 		if err := s.handle(p, message); err != nil {
 			switch err {
 			case errSignalingStopped:
+			case errRegistrationSuperseded:
+				conn.Close(replacedInstallation, err.Error())
 			case errInvalidSignalingMessage:
 				conn.Close(websocket.StatusPolicyViolation, err.Error())
 			default:
@@ -283,7 +293,12 @@ func (s *signaling) register(p *peer, message *registration) error {
 	}
 	id := deviceID{role: role, installationID: message.InstallationID}
 	previous := s.devices[id]
-	s.devices[id] = &registeredDevice{name: message.Name, lastSeen: time.Now().UTC(), peer: p}
+	if previous != nil && previous.connectionOrder > p.connectionOrder {
+		return errRegistrationSuperseded
+	}
+	s.devices[id] = &registeredDevice{
+		name: message.Name, lastSeen: time.Now().UTC(), peer: p, connectionOrder: p.connectionOrder,
+	}
 	if err := s.saveDeviceRegistry(); err != nil {
 		if previous == nil {
 			delete(s.devices, id)
