@@ -115,21 +115,23 @@ public enum HostSessionState: Equatable, Sendable {
 
     private static let inputQueueLimit = 256
     private static let inputResultQueueLimit = 256
+    private static let interruptedSessionMenuDuration: Duration = .seconds(60)
 
     public private(set) var state = HostSessionState.idle
     public private(set) var controllerName: String?
     private var controllerInstallationID: String?
-    private var interruptedController: (id: String, expiresAt: ContinuousClock.Instant)?
+    private var interruptedController: (installationID: String, menuDisconnectExpiresAt: ContinuousClock.Instant)?
     private var inputFailureSessionIDs: Set<String> = []
     private var recentlyDisconnectedControllers: [String: ContinuousClock.Instant] = [:]
     private var sessionTiming: SessionTiming?
     private var selectedSessionPath: ICEConnectionPath?
     private var inputChannelReady = false
     public var menuIcon: HostMenuIcon { state.menuIcon }
-    public var canDisconnectSession: Bool { state.active || interruptedControllerID != nil }
-    private var interruptedControllerID: String? {
-        guard let interruptedController, now() < interruptedController.expiresAt else { return nil }
-        return interruptedController.id
+    public var canDisconnectSession: Bool { state.active || menuDisconnectControllerID != nil }
+    private var menuDisconnectControllerID: String? {
+        if let controllerInstallationID { return controllerInstallationID }
+        guard let interruptedController, now() < interruptedController.menuDisconnectExpiresAt else { return nil }
+        return interruptedController.installationID
     }
     public private(set) var permissions: HostPermissions
     private var notificationAuthorization: HostNotificationAuthorization?
@@ -367,7 +369,8 @@ public enum HostSessionState: Equatable, Sendable {
             selectedSessionPath = nil
             inputChannelReady = false
             state = .connecting
-            let replacingInterruptedSession = reconnecting && installationID != nil && installationID == interruptedControllerID
+            let replacingInterruptedSession = reconnecting && installationID != nil
+                && installationID == interruptedController?.installationID
             if !replacingInterruptedSession { inputFailureSessionIDs.removeAll() }
             controllerName = name
             controllerInstallationID = installationID
@@ -652,12 +655,17 @@ public enum HostSessionState: Equatable, Sendable {
         try result.get()
     }
 
-    public func disconnect() async { await disconnectManually()?.value }
+    public func disconnect() async {
+        await disconnectManually(controllerID: menuDisconnectControllerID)?.value
+    }
 
-    public func disconnectFromMenu() { _ = disconnectManually() }
+    public func disconnectFromMenu() {
+        _ = disconnectManually(controllerID: menuDisconnectControllerID)
+    }
 
-    private func disconnectManually() -> Task<Void, Never>? {
-        if let id = controllerInstallationID ?? interruptedControllerID {
+    private func disconnectManually(controllerID: String?) -> Task<Void, Never>? {
+        guard state.active || controllerID != nil else { return nil }
+        if let id = controllerID {
             let time = now()
             recentlyDisconnectedControllers = recentlyDisconnectedControllers.filter { time < $0.value }
             recentlyDisconnectedControllers[id] = time + .seconds(10)
@@ -669,8 +677,8 @@ public enum HostSessionState: Equatable, Sendable {
 
     public func disconnectInputChannelFailure(sessionID: String) async {
         // A dialog can stay open while the same controller reconnects.
-        guard canDisconnectSession, inputFailureSessionIDs.contains(sessionID) else { return }
-        await disconnectManually()?.value
+        guard inputFailureSessionIDs.contains(sessionID) else { return }
+        await disconnectManually(controllerID: controllerInstallationID ?? interruptedController?.installationID)?.value
     }
 
     public func menuStatus(goService: HostGoServiceConnectionState, now: ContinuousClock.Instant = .now) -> HostMenuStatus {
@@ -756,8 +764,7 @@ public enum HostSessionState: Equatable, Sendable {
         controllerName = nil
         switch reason {
         case .networkInterrupted, .controllerDisconnected:
-            // Keep the action available through the controller's reconnect window.
-            interruptedController = controllerInstallationID.map { ($0, now() + .seconds(60)) }
+            interruptedController = controllerInstallationID.map { ($0, now() + Self.interruptedSessionMenuDuration) }
         default:
             interruptedController = nil
             inputFailureSessionIDs.removeAll()

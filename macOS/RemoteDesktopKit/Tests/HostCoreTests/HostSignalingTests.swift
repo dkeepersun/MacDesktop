@@ -3781,14 +3781,17 @@ private enum ProbeFailure: Error {
     await host.close()
 }
 
-@Test(.timeLimit(.minutes(1)), arguments: [false, true])
-@MainActor func disconnectingFromInputChannelErrorPreventsAutomaticReconnect(networkEndsFirst: Bool) async throws {
+@Test(.timeLimit(.minutes(1)), arguments: [nil, 0, 61] as [Int?])
+@MainActor func disconnectingFromInputChannelErrorPreventsAutomaticReconnect(
+    secondsAfterInterruption: Int?
+) async throws {
+    var time = ContinuousClock.now
     let first = OfferPeer()
     var peersCreated = 0
     var messages: [SignalingMessage.Payload] = []
     let host = HostSessionEngine(
-        capture: Capture(), access: grantedHostPermissions(),
-        makePeer: { _, _ in
+        makeCapture: { Capture() }, permissionProbe: Capture(), access: grantedHostPermissions(),
+        now: { time }, makePeer: { _, _ in
             peersCreated += 1
             return peersCreated == 1 ? first : OfferPeer()
         }, send: { messages.append($0.payload) }
@@ -3798,16 +3801,20 @@ private enum ProbeFailure: Error {
     )))
     first.onInput?(.closed)
     try #require(host.state == .inputChannelClosed(sessionID: "original"))
-    if networkEndsFirst {
+    if let secondsAfterInterruption {
         try await host.receive(SignalingMessage(.sessionEnded(sessionID: "original", reason: .networkInterrupted)))
+        time += .seconds(secondsAfterInterruption)
+        if secondsAfterInterruption == 61 {
+            #expect(!host.canDisconnectSession)
+        }
     }
     await host.disconnectInputChannelFailure(sessionID: "original")
-    if !networkEndsFirst {
+    if secondsAfterInterruption == nil {
         #expect(messages.last == .sessionEnded(sessionID: "original", reason: .peerEnded))
     }
 
     try await host.receive(SignalingMessage(.sessionStarted(
-        sessionID: "retry", iceServers: [], controllerInstallationID: "controller-1"
+        sessionID: "retry", iceServers: [], controllerInstallationID: "controller-1", reconnecting: true
     )))
 
     #expect(messages.last == .sessionEnded(sessionID: "retry", reason: .hostEndedSession))
@@ -3815,8 +3822,10 @@ private enum ProbeFailure: Error {
     await host.close()
 }
 
-@Test(.timeLimit(.minutes(1)), arguments: [1, 2])
-@MainActor func inputFailureDialogDisconnectsAnAutomaticallyReplacedSession(replacements: Int) async throws {
+@Test(.timeLimit(.minutes(1)), arguments: [(1, 0), (2, 0), (1, 62)])
+@MainActor func inputFailureDialogDisconnectsAnAutomaticallyReplacedSession(
+    replacements: Int, firstReconnectDelay: Int
+) async throws {
     let start = ContinuousClock.now
     var time = start
     var peers: [OfferPeer] = []
@@ -3842,25 +3851,36 @@ private enum ProbeFailure: Error {
         Issue.record("Expected the input failure dialog to offer a disconnect action")
         return
     }
-    time = start + .seconds(2)
     var currentID = "original"
     for index in 1...replacements {
         try await host.receive(SignalingMessage(.sessionEnded(sessionID: currentID, reason: .networkInterrupted)))
+        if index == 1 {
+            // At host second 62, a controller that detected the interruption four seconds later
+            // can still be inside its 60-second reconnect budget.
+            time = start + .seconds(firstReconnectDelay)
+            let menuEnabled = firstReconnectDelay < 60
+            #expect(host.canDisconnectSession == menuEnabled)
+            if !menuEnabled {
+                // The menu can still be displaying its previous state between timer updates.
+                host.disconnectFromMenu()
+            }
+        }
         currentID = "replacement-\(index)"
         try await request(currentID)
         try #require(messages.last == .offer(sessionID: currentID, sdp: "local-offer"))
     }
     let replacement = try #require(peers.last)
 
+    let confirmedAt = time
     await host.disconnectInputChannelFailure(sessionID: dialogSessionID)
 
     #expect(replacement.closed)
     #expect(messages.last == .sessionEnded(sessionID: currentID, reason: .peerEnded))
-    time = start + .seconds(12) - .milliseconds(1)
+    time = confirmedAt + .seconds(10) - .milliseconds(1)
     try await request("retry")
     #expect(messages.last == .sessionEnded(sessionID: "retry", reason: .hostEndedSession))
     #expect(peers.count == replacements + 1)
-    time = start + .seconds(12)
+    time = confirmedAt + .seconds(10)
     try await request("after-expiry")
     #expect(messages.last == .offer(sessionID: "after-expiry", sdp: "local-offer"))
     await host.close()
