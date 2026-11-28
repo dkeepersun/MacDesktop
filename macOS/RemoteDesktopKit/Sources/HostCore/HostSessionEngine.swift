@@ -30,7 +30,7 @@ public enum DisplayCaptureError: Error {
 
 public enum HostSessionState: Equatable, Sendable {
     case idle, connecting, direct, relay
-    case inputChannelClosed(sessionID: String)
+    case inputChannelClosed(installationID: String?)
     case disconnected(DisconnectReason)
 
     public var active: Bool {
@@ -84,6 +84,17 @@ public enum HostSessionState: Equatable, Sendable {
         case allInput
     }
 
+    private enum InputReleaseRetry {
+        case background(mode: ReleaseRetryMode, task: Task<Void, Never>)
+        case awaitingReplacementRelease(mode: ReleaseRetryMode)
+
+        var mode: ReleaseRetryMode {
+            switch self {
+            case let .background(mode, _), let .awaitingReplacementRelease(mode): mode
+            }
+        }
+    }
+
     private enum ReleaseEchoCompletion {
         case keyUp(PhysicalKey)
         case releaseAll
@@ -121,17 +132,16 @@ public enum HostSessionState: Equatable, Sendable {
     public private(set) var controllerName: String?
     private var controllerInstallationID: String?
     private var interruptedController: (installationID: String, menuDisconnectExpiresAt: ContinuousClock.Instant)?
-    private var inputFailureSessionIDs: Set<String> = []
     private var recentlyDisconnectedControllers: [String: ContinuousClock.Instant] = [:]
     private var sessionTiming: SessionTiming?
     private var selectedSessionPath: ICEConnectionPath?
     private var inputChannelReady = false
     public var menuIcon: HostMenuIcon { state.menuIcon }
-    public var canDisconnectSession: Bool { state.active || menuDisconnectControllerID != nil }
-    private var menuDisconnectControllerID: String? {
-        if let controllerInstallationID { return controllerInstallationID }
-        guard let interruptedController, now() < interruptedController.menuDisconnectExpiresAt else { return nil }
-        return interruptedController.installationID
+    public var canDisconnectSession: Bool {
+        state.active || interruptedController.map { now() < $0.menuDisconnectExpiresAt } == true
+    }
+    public var menuDisconnectControllerInstallationID: String? {
+        controllerInstallationID ?? interruptedController?.installationID
     }
     public private(set) var permissions: HostPermissions
     private var notificationAuthorization: HostNotificationAuthorization?
@@ -197,7 +207,7 @@ public enum HostSessionState: Equatable, Sendable {
     private var pressed: [(button: MouseButton, clickCount: Int)] = []
     private var pressedKeys: [PhysicalKey] = []
     private var pendingMouseReleases: [MouseRelease] = []
-    private var inputReleaseRetry: (mode: ReleaseRetryMode, task: Task<Void, Never>?)?
+    private var inputReleaseRetry: InputReleaseRetry?
     private var deferredReleaseEchoes: ArraySlice<(eventID: UInt64, completion: ReleaseEchoCompletion)> = []
     private var lastPoint = CGPoint.zero
     private var highestPostedMouseEventID: UInt64?
@@ -371,7 +381,6 @@ public enum HostSessionState: Equatable, Sendable {
             state = .connecting
             let replacingInterruptedSession = reconnecting && installationID != nil
                 && installationID == interruptedController?.installationID
-            if !replacingInterruptedSession { inputFailureSessionIDs.removeAll() }
             controllerName = name
             controllerInstallationID = installationID
             interruptedController = nil
@@ -462,10 +471,9 @@ public enum HostSessionState: Equatable, Sendable {
             _ = self?.checkSharedDisplay(sharedDisplay, for: current)
         }
         startCursorSync(for: current, peer: peer)
-        if replacingInterruptedSession {
-            // Keep the release requirement for the reconnecting controller's first input.
-            inputReleaseRetry?.task?.cancel()
-            inputReleaseRetry?.task = nil
+        if replacingInterruptedSession, case let .background(mode, task) = inputReleaseRetry {
+            task.cancel()
+            inputReleaseRetry = .awaitingReplacementRelease(mode: mode)
         }
         startInput(for: current)
         videoSampling = HostVideoSampling(at: .now, counts: capture.frameCounts)
@@ -656,29 +664,26 @@ public enum HostSessionState: Equatable, Sendable {
     }
 
     public func disconnect() async {
-        await disconnectManually(controllerID: menuDisconnectControllerID)?.value
+        await disconnectManually(installationID: menuDisconnectControllerInstallationID)?.value
     }
 
-    public func disconnectFromMenu() {
-        _ = disconnectManually(controllerID: menuDisconnectControllerID)
+    public func disconnectFromMenu(installationID: String?) {
+        _ = disconnectManually(installationID: installationID)
     }
 
-    private func disconnectManually(controllerID: String?) -> Task<Void, Never>? {
-        guard state.active || controllerID != nil else { return nil }
-        if let id = controllerID {
+    public func disconnectController(installationID: String) async {
+        await disconnectManually(installationID: installationID)?.value
+    }
+
+    private func disconnectManually(installationID: String?) -> Task<Void, Never>? {
+        if let installationID {
             let time = now()
             recentlyDisconnectedControllers = recentlyDisconnectedControllers.filter { time < $0.value }
-            recentlyDisconnectedControllers[id] = time + .seconds(10)
+            recentlyDisconnectedControllers[installationID] = time + .seconds(10)
+            if interruptedController?.installationID == installationID { interruptedController = nil }
         }
-        interruptedController = nil
-        inputFailureSessionIDs.removeAll()
+        guard state.active, controllerInstallationID == installationID else { return nil }
         return finish(.peerEnded, notify: true)
-    }
-
-    public func disconnectInputChannelFailure(sessionID: String) async {
-        // A dialog can stay open while the same controller reconnects.
-        guard inputFailureSessionIDs.contains(sessionID) else { return }
-        await disconnectManually(controllerID: controllerInstallationID ?? interruptedController?.installationID)?.value
     }
 
     public func menuStatus(goService: HostGoServiceConnectionState, now: ContinuousClock.Instant = .now) -> HostMenuStatus {
@@ -767,7 +772,6 @@ public enum HostSessionState: Equatable, Sendable {
             interruptedController = controllerInstallationID.map { ($0, now() + Self.interruptedSessionMenuDuration) }
         default:
             interruptedController = nil
-            inputFailureSessionIDs.removeAll()
         }
         controllerInstallationID = nil
     }
@@ -864,8 +868,7 @@ public enum HostSessionState: Equatable, Sendable {
             case .closed:
                 logger.notice("WebRTC reported input channel closed")
                 inputChannelReady = false
-                inputFailureSessionIDs.insert(session.id)
-                state = .inputChannelClosed(sessionID: session.id)
+                state = .inputChannelClosed(installationID: controllerInstallationID)
                 stopReceivingInput(on: session)
             case .message(let message):
                 logger.debug("Received type=\(message.typeName, privacy: .public) eventID=\(message.eventID, privacy: .public)")
@@ -1049,7 +1052,7 @@ public enum HostSessionState: Equatable, Sendable {
 
     private func updateReleaseRetry(_ mode: ReleaseRetryMode?) {
         guard inputReleaseRetry?.mode != mode else { return }
-        inputReleaseRetry?.task?.cancel()
+        if case let .background(_, task) = inputReleaseRetry { task.cancel() }
         guard let mode else {
             inputReleaseRetry = nil
             return
@@ -1065,7 +1068,7 @@ public enum HostSessionState: Equatable, Sendable {
                 }
             }
         }
-        inputReleaseRetry = (mode, task)
+        inputReleaseRetry = .background(mode: mode, task: task)
     }
 
     // A deferred release is still pending after the short retry.

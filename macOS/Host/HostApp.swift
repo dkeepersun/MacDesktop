@@ -30,8 +30,10 @@ struct HostApp: App {
                     HostPermissionRows(engine: startup.engine)
                     Divider()
                     TimelineView(.periodic(from: .now, by: 1)) { _ in
-                        Button("断开会话") { startup.engine.disconnectFromMenu() }
-                            .disabled(!startup.engine.canDisconnectSession)
+                        if startup.engine.canDisconnectSession {
+                            let installationID = startup.engine.menuDisconnectControllerInstallationID
+                            Button("断开会话") { startup.engine.disconnectFromMenu(installationID: installationID) }
+                        }
                     }
                     Button("设置…") { startup.showSettings() }
                     Button("退出主机") { NSApp.terminate(nil) }
@@ -70,10 +72,10 @@ struct HostApp: App {
             case .retryGoService: ("重新连接 Go 服务", startup.connect)
             case .openSettings: ("打开主机设置", startup.showSettings)
             case .openPermissions: ("打开权限设置", startup.showPermissions)
-            case .showSessionRecovery(let guidance, let disconnectSessionID):
+            case .showSessionRecovery(let guidance, let disconnectInstallationID):
                 ("查看会话恢复方法", {
                     startup.showSessionRecovery(
-                        reason: row.detail, guidance: guidance, disconnectSessionID: disconnectSessionID
+                        reason: row.detail, guidance: guidance, disconnectInstallationID: disconnectInstallationID
                     )
                 })
             }
@@ -258,15 +260,15 @@ private final class HostStartup: NSObject, NSApplicationDelegate, NSWindowDelega
         guide?.makeKeyAndOrderFront(nil)
     }
 
-    func showSessionRecovery(reason: String, guidance: String, disconnectSessionID: String?) {
+    func showSessionRecovery(reason: String, guidance: String, disconnectInstallationID: String?) {
         let alert = NSAlert()
         alert.messageText = reason
         alert.informativeText = guidance
-        alert.addButton(withTitle: disconnectSessionID == nil ? "好" : "取消")
-        if disconnectSessionID != nil { alert.addButton(withTitle: "断开会话") }
+        alert.addButton(withTitle: disconnectInstallationID == nil ? "好" : "取消")
+        if disconnectInstallationID != nil { alert.addButton(withTitle: "断开会话") }
         NSApp.activate(ignoringOtherApps: true)
-        if alert.runModal() == .alertSecondButtonReturn, let disconnectSessionID {
-            Task { await engine.disconnectInputChannelFailure(sessionID: disconnectSessionID) }
+        if alert.runModal() == .alertSecondButtonReturn, let disconnectInstallationID {
+            Task { await engine.disconnectController(installationID: disconnectInstallationID) }
         }
     }
 

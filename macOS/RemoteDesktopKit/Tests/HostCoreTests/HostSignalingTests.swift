@@ -143,7 +143,9 @@ import Testing
         capture: capture, notifications: notifications, access: grantedHostPermissions(),
         makePeer: { _, _ in peers.removeFirst() }, send: { _ in }
     )
-    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "s", iceServers: [], controllerName: "工作电脑")))
+    try await host.receive(SignalingMessage(.sessionStarted(
+        sessionID: "s", iceServers: [], controllerName: "工作电脑", controllerInstallationID: "controller-1"
+    )))
     await peer.onPathChange?(.direct)
     let input = try #require(peer.onInput)
     if controlBegan { input(.opened) }
@@ -156,19 +158,23 @@ import Testing
     #expect(host.menuIcon == .error)
     let row = host.menuStatus(goService: .connected).session
     #expect(row.detail == "工作电脑 · 输入通道已关闭")
-    #expect(row.action == .showSessionRecovery("画面仍可能在共享。断开后可从控制端重新连接。", disconnectSessionID: "s"))
+    #expect(row.action == .showSessionRecovery(
+        "画面仍可能在共享。断开后可从控制端重新连接。", disconnectInstallationID: "controller-1"
+    ))
     try capture.expectFrameDelivered(to: peer.video)
 
     try await host.receive(SignalingMessage(.sessionEnded(sessionID: "s", reason: .peerEnded)))
     #expect(host.menuIcon == .idle)
     #expect(host.menuStatus(goService: .connected).session.detail == "空闲 · 已断开（会话已结束）")
-    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "next", iceServers: [])))
+    try await host.receive(SignalingMessage(.sessionStarted(
+        sessionID: "next", iceServers: [], controllerInstallationID: "controller-2"
+    )))
     input(.closed)
     #expect(host.menuIcon == .connecting)
     nextPeer.onInput?(.closed)
-    await host.disconnectInputChannelFailure(sessionID: "s")
-    #expect(host.state == .inputChannelClosed(sessionID: "next"))
-    await host.disconnectInputChannelFailure(sessionID: "next")
+    await host.disconnectController(installationID: "controller-1")
+    #expect(host.state == .inputChannelClosed(installationID: "controller-2"))
+    await host.disconnectController(installationID: "controller-2")
     #expect(host.state == .disconnected(.peerEnded))
 
     let signaling = HostSignaling(loadAccessKey: { "" }, persistAccessKey: { _ in false })
@@ -3738,7 +3744,8 @@ private enum ProbeFailure: Error {
     #expect(sent == [SignalingMessage(.sessionEnded(sessionID: "s", reason: .networkInterrupted))])
 }
 
-@Test(.timeLimit(.minutes(1))) @MainActor func manuallyDisconnectedControllerIsRefusedForTenSeconds() async throws {
+@Test(.timeLimit(.minutes(1)), arguments: [0, 61])
+@MainActor func manuallyDisconnectedControllerIsRefusedForTenSeconds(confirmationDelay: Int) async throws {
     let start = ContinuousClock.now
     var time = start
     var messages: [SignalingMessage] = []
@@ -3755,7 +3762,12 @@ private enum ProbeFailure: Error {
     try await request("original")
     try await host.receive(SignalingMessage(.sessionEnded(sessionID: "original", reason: .networkInterrupted)))
     try #require(host.canDisconnectSession)
-    host.disconnectFromMenu()
+    let originalInstallation = try #require(host.menuDisconnectControllerInstallationID)
+    #expect(originalInstallation == "controller-1")
+    time = start + .seconds(confirmationDelay)
+    #expect(host.canDisconnectSession == (confirmationDelay < 60))
+    let confirmedAt = time
+    host.disconnectFromMenu(installationID: originalInstallation)
     #expect(!host.canDisconnectSession)
 
     try await request("retry")
@@ -3763,20 +3775,20 @@ private enum ProbeFailure: Error {
     try await request("other", from: "controller-2")
     #expect(messages.last?.payload == .offer(sessionID: "other", sdp: "local-offer"))
     try await host.receive(SignalingMessage(.sessionEnded(sessionID: "other", reason: .controllerDisconnected)))
-    time = start + .seconds(10) - .milliseconds(1)
+    time = confirmedAt + .seconds(10) - .milliseconds(1)
     try await request("before-expiry")
     #expect(messages.last?.payload == .sessionEnded(sessionID: "before-expiry", reason: .hostEndedSession))
     try #require(host.canDisconnectSession)
-    host.disconnectFromMenu()
+    host.disconnectFromMenu(installationID: host.menuDisconnectControllerInstallationID)
     try await request("retry-other", from: "controller-2")
     #expect(messages.last?.payload == .sessionEnded(sessionID: "retry-other", reason: .hostEndedSession))
-    time = start + .seconds(10)
+    time = confirmedAt + .seconds(10)
     try await request("after-expiry")
     #expect(messages.last?.payload == .offer(sessionID: "after-expiry", sdp: "local-offer"))
     try await host.receive(SignalingMessage(.sessionEnded(sessionID: "after-expiry", reason: .networkInterrupted)))
-    time = start + .seconds(69)
+    time = confirmedAt + .seconds(69)
     #expect(host.canDisconnectSession)
-    time = start + .seconds(70)
+    time = confirmedAt + .seconds(70)
     #expect(!host.canDisconnectSession)
     await host.close()
 }
@@ -3800,7 +3812,11 @@ private enum ProbeFailure: Error {
         sessionID: "original", iceServers: [], controllerInstallationID: "controller-1"
     )))
     first.onInput?(.closed)
-    try #require(host.state == .inputChannelClosed(sessionID: "original"))
+    let action = host.menuStatus(goService: .connected).session.action
+    guard case let .showSessionRecovery(_, installationID?) = action else {
+        Issue.record("Expected the input failure dialog to identify the controller installation")
+        return
+    }
     if let secondsAfterInterruption {
         try await host.receive(SignalingMessage(.sessionEnded(sessionID: "original", reason: .networkInterrupted)))
         time += .seconds(secondsAfterInterruption)
@@ -3808,7 +3824,7 @@ private enum ProbeFailure: Error {
             #expect(!host.canDisconnectSession)
         }
     }
-    await host.disconnectInputChannelFailure(sessionID: "original")
+    await host.disconnectController(installationID: installationID)
     if secondsAfterInterruption == nil {
         #expect(messages.last == .sessionEnded(sessionID: "original", reason: .peerEnded))
     }
@@ -3822,9 +3838,9 @@ private enum ProbeFailure: Error {
     await host.close()
 }
 
-@Test(.timeLimit(.minutes(1)), arguments: [(1, 0), (2, 0), (1, 62)])
-@MainActor func inputFailureDialogDisconnectsAnAutomaticallyReplacedSession(
-    replacements: Int, firstReconnectDelay: Int
+@Test(.timeLimit(.minutes(1)), arguments: [(1, 0, true), (2, 0, true), (1, 62, true), (1, 62, false)])
+@MainActor func inputFailureDialogDisconnectsTheSameInstallationAcrossSessions(
+    replacements: Int, firstReplacementDelay: Int, reconnecting: Bool
 ) async throws {
     let start = ContinuousClock.now
     var time = start
@@ -3847,32 +3863,28 @@ private enum ProbeFailure: Error {
     try await request("original", reconnecting: false)
     peers.first?.onInput?(.closed)
     let action = host.menuStatus(goService: .connected).session.action
-    guard case let .showSessionRecovery(_, dialogSessionID?) = action else {
+    guard case let .showSessionRecovery(_, installationID?) = action else {
         Issue.record("Expected the input failure dialog to offer a disconnect action")
         return
     }
+    #expect(installationID == "controller-1")
     var currentID = "original"
     for index in 1...replacements {
         try await host.receive(SignalingMessage(.sessionEnded(sessionID: currentID, reason: .networkInterrupted)))
         if index == 1 {
             // At host second 62, a controller that detected the interruption four seconds later
             // can still be inside its 60-second reconnect budget.
-            time = start + .seconds(firstReconnectDelay)
-            let menuEnabled = firstReconnectDelay < 60
-            #expect(host.canDisconnectSession == menuEnabled)
-            if !menuEnabled {
-                // The menu can still be displaying its previous state between timer updates.
-                host.disconnectFromMenu()
-            }
+            time = start + .seconds(firstReplacementDelay)
+            #expect(host.canDisconnectSession == (firstReplacementDelay < 60))
         }
         currentID = "replacement-\(index)"
-        try await request(currentID)
+        try await request(currentID, reconnecting: reconnecting)
         try #require(messages.last == .offer(sessionID: currentID, sdp: "local-offer"))
     }
     let replacement = try #require(peers.last)
 
     let confirmedAt = time
-    await host.disconnectInputChannelFailure(sessionID: dialogSessionID)
+    await host.disconnectController(installationID: installationID)
 
     #expect(replacement.closed)
     #expect(messages.last == .sessionEnded(sessionID: currentID, reason: .peerEnded))
@@ -3886,11 +3898,11 @@ private enum ProbeFailure: Error {
     await host.close()
 }
 
-@Test(.timeLimit(.minutes(1)), arguments: [("controller-1", false), ("controller-2", true)])
-@MainActor func inputFailureDialogLeavesAnUnrelatedSessionOpen(installationID: String, reconnecting: Bool) async throws {
+@Test(.timeLimit(.minutes(1)), arguments: [false, true], [false, true])
+@MainActor func disconnectLeavesAnotherInstallationOpen(fromMenu: Bool, reconnecting: Bool) async throws {
     let original = OfferPeer()
     let next = OfferPeer()
-    var peers = [original, next]
+    var peers = [original, next, OfferPeer()]
     var messages: [SignalingMessage.Payload] = []
     let host = HostSessionEngine(
         capture: Capture(), access: grantedHostPermissions(),
@@ -3900,17 +3912,31 @@ private enum ProbeFailure: Error {
         sessionID: "original", iceServers: [], controllerInstallationID: "controller-1"
     )))
     original.onInput?(.closed)
-    try #require(host.state == .inputChannelClosed(sessionID: "original"))
+    let action = host.menuStatus(goService: .connected).session.action
+    guard case let .showSessionRecovery(_, dialogInstallationID?) = action else {
+        Issue.record("Expected the input failure dialog to identify the controller installation")
+        return
+    }
     try await host.receive(SignalingMessage(.sessionEnded(sessionID: "original", reason: .controllerDisconnected)))
+    let menuInstallationID = try #require(host.menuDisconnectControllerInstallationID)
     try await host.receive(SignalingMessage(.sessionStarted(
-        sessionID: "next", iceServers: [], controllerInstallationID: installationID, reconnecting: reconnecting
+        sessionID: "next", iceServers: [], controllerInstallationID: "controller-2", reconnecting: reconnecting
     )))
     try #require(messages.last == .offer(sessionID: "next", sdp: "local-offer"))
 
-    await host.disconnectInputChannelFailure(sessionID: "original")
+    if fromMenu {
+        host.disconnectFromMenu(installationID: menuInstallationID)
+    } else {
+        await host.disconnectController(installationID: dialogInstallationID)
+    }
 
     #expect(!next.closed)
     #expect(messages.last == .offer(sessionID: "next", sdp: "local-offer"))
+    try await host.receive(SignalingMessage(.sessionEnded(sessionID: "next", reason: .peerEnded)))
+    try await host.receive(SignalingMessage(.sessionStarted(
+        sessionID: "retry", iceServers: [], controllerInstallationID: "controller-1", reconnecting: true
+    )))
+    #expect(messages.last == .sessionEnded(sessionID: "retry", reason: .hostEndedSession))
     await host.close()
 }
 
