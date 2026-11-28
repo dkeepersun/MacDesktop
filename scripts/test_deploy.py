@@ -801,8 +801,10 @@ class DeployBundleTest(unittest.TestCase):
         self.assertTrue(calls[1].startswith("ssh -t ec2-user@desktop.dkeepersun.com "), calls)
         remote = calls[1].split(" ", 3)[3]
         self.assertTrue(remote.startswith(f"set -e; sha256sum -c '{bundle.name}.sha256'; "), remote)
-        self.assertIn(f"tar -xzf '{bundle.name}'", remote)
-        self.assertTrue(remote.endswith("sudo bash mac-desktop-deploy/install.sh"), remote)
+        self.assertIn(f"tar -xzf '{bundle.name}' -C mac-desktop-bundle", remote)
+        # An older manual deployment in ~/mac-desktop-deploy must survive.
+        self.assertNotIn("rm -rf mac-desktop-deploy", remote)
+        self.assertTrue(remote.endswith("sudo bash mac-desktop-bundle/mac-desktop-deploy/install.sh"), remote)
         self.assertEqual(len(calls), 2)
 
     def test_deploy_requires_the_bundle_checksum(self):

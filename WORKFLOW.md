@@ -34,6 +34,8 @@ agent:
   max_concurrent_agents: 3
   max_turns: 20
 codex:
+  # Codex app-server handshake can exceed the 5 s default when the Mac mini is under heavy build load.
+  read_timeout_ms: 60000
   # Same model and effort as the reviewer, so the first version already covers the edge
   # cases the reviewer checks; the fast service tier makes up for the xhigh latency.
   command: codex --config shell_environment_policy.inherit=all --config model=gpt-6.2-sol --config model_reasoning_effort=xhigh --config service_tier=fast app-server

@@ -18,8 +18,9 @@ Usage: scripts/build-deploy-bundle.sh [--output DIR]
 
 Builds mac-desktop-deploy-<version>-linux-amd64.tar.gz (default DIR: .cache/deploy).
 Copy it to EC2, then run there:
-  tar -xzf mac-desktop-deploy-<version>-linux-amd64.tar.gz
-  sudo bash mac-desktop-deploy/install.sh
+  mkdir mac-desktop-bundle
+  tar -xzf mac-desktop-deploy-<version>-linux-amd64.tar.gz -C mac-desktop-bundle
+  sudo bash mac-desktop-bundle/mac-desktop-deploy/install.sh
 scripts/deploy-ec2.sh does both steps over SSH.
 EOF
         exit 0

@@ -29,8 +29,8 @@ scripts/deploy-ec2.sh ec2-user@desktop.dkeepersun.com
 脚本依次完成以下几步，SSH 使用本机的配置和密钥：
 
 1. `scripts/build-deploy-bundle.sh` 用当前检出构建部署包 `.cache/deploy/mac-desktop-deploy-<版本>-linux-amd64.tar.gz`，旁边生成同名 `.sha256`。包里有 `linux/amd64` 的 Go 服务（t3.medium 是 `x86_64`）、`deploy/` 下的安装脚本和 systemd 单元，以及记录提交的 `VERSION`。
-2. 用 `scp` 把部署包和 `.sha256` 复制到 EC2，先核对校验和，再解压到 `~/mac-desktop-deploy`，替换上一次的目录。
-3. 在 EC2 上执行 `sudo bash mac-desktop-deploy/install.sh`。
+2. 用 `scp` 把部署包和 `.sha256` 复制到 EC2，先核对校验和，再解压到 `~/mac-desktop-bundle`，替换上一次的部署包。早先手动部署用的 `~/mac-desktop-deploy` 等目录不会被动到。
+3. 在 EC2 上执行 `sudo bash mac-desktop-bundle/mac-desktop-deploy/install.sh`。
 
 ### 首次运行：生成配置，填写 DNS-01 设置
 
@@ -56,13 +56,18 @@ sudo grep '^MAC_DESKTOP_ACCESS_KEY=' /etc/mac-desktop/deploy.env
 
 第一次完整安装时，脚本（`deploy/fetch-dependencies.sh`）下载 [lego v5.7.0](https://github.com/go-acme/lego/releases/tag/v5.7.0) 和 coturn 4.19.2 的源码，先核对 SHA-256，再用 `dnf` 安装编译依赖并构建 `turnserver`，需要几分钟。校验不通过时脚本停止，不安装这个依赖，也不改动 Mac Desktop 的服务和文件。结果缓存在 `/var/cache/mac-desktop`，以后升级直接复用。编译依赖是系统级的软件包，在下面的备份之前安装，回滚不会卸载它们。coturn 编译时须找到 `libsystemd`，以便通知 systemd 服务已就绪。lego 支持 Cloudflare 和 Route 53 等多家 DNS 服务商，用同一条 `run` 命令完成首签和续期，这里使用其默认的完整证书链，定时任务交由 systemd。
 
+### 从早先的手动部署升级
+
+按旧版文档用四参数 `install.sh` 部署过的 EC2，直接执行上面的一条命令即可升级：已有的 `deploy.env` 和 `acme.env` 原样保留，`acme.env` 里不能有空白项；第一次升级时 coturn 会按固定版本重新编译一次到 `/var/cache/mac-desktop`；升级前照常备份。原来的部署工作目录（例如 `/root/mac-desktop-deploy`）不再使用，确认升级成功后可以自行删除。
+
 ### 不经 Mac 脚本的安装
 
 也可以手动完成同样的步骤：在 Mac 上执行 `scripts/build-deploy-bundle.sh`，把输出的部署包复制到 EC2，然后在 EC2 上执行：
 
 ```bash
-tar -xzf mac-desktop-deploy-<版本>-linux-amd64.tar.gz
-sudo bash mac-desktop-deploy/install.sh
+mkdir mac-desktop-bundle
+tar -xzf mac-desktop-deploy-<版本>-linux-amd64.tar.gz -C mac-desktop-bundle
+sudo bash mac-desktop-bundle/mac-desktop-deploy/install.sh
 ```
 
 需要自己指定二进制和环境文件时，仍可使用 `sudo bash deploy/install.sh GO_BINARY TURN_BINARY LEGO_BINARY ENV_FILE`。这种用法不生成配置，也不下载依赖，`/etc/mac-desktop` 和 `acme.env` 须事先准备好。
