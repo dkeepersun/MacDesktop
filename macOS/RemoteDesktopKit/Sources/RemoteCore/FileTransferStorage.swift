@@ -206,6 +206,26 @@ struct FileManifest: Sendable {
         let root: Int
         let path: [String]
         let byteCount: Int?
+        let executable: Bool?
+
+        private enum CodingKeys: String, CodingKey {
+            case root, path, byteCount, executable
+        }
+
+        init(root: Int, path: [String], byteCount: Int?, executable: Bool?) {
+            self.root = root
+            self.path = path
+            self.byteCount = byteCount
+            self.executable = executable
+        }
+
+        init(from decoder: any Decoder) throws {
+            let values = try decoder.container(keyedBy: CodingKeys.self)
+            root = try values.decode(Int.self, forKey: .root)
+            path = try values.decode([String].self, forKey: .path)
+            byteCount = try values.decodeIfPresent(Int.self, forKey: .byteCount)
+            executable = values.contains(.executable) ? try values.decode(Bool.self, forKey: .executable) : nil
+        }
 
         var name: String { path.last ?? "" }
         var pathKey: [Data] { path.map { Data($0.utf8) } }
@@ -244,6 +264,7 @@ struct FileManifest: Sendable {
                 guard (0...remaining).contains(size) else { throw FileTransferFault.invalidContent }
                 remaining -= size
             } else {
+                guard entry.executable == nil else { throw FileTransferFault.invalidContent }
                 directories.insert(path)
             }
         }
@@ -421,7 +442,8 @@ struct FileSelection: Sendable {
             guard type == S_IFREG || type == S_IFDIR else { throw FileTransferFault.sourceChanged }
             let identity = SourceIdentity(info)
             let size = type == S_IFREG ? Int(info.st_size) : nil
-            let entry = FileManifest.Entry(root: root, path: path, byteCount: size)
+            let executable = size != nil && info.st_mode & S_IXUSR != 0 ? true : nil
+            let entry = FileManifest.Entry(root: root, path: path, byteCount: size, executable: executable)
             let encoded = try encoder.encode(entry)
             guard encoded.count <= FileManifest.maximumManifestBytes - manifest.count - 2 else {
                 throw FileTransferFault.sourceChanged
@@ -714,7 +736,7 @@ actor FileTransferWriter {
             }
 
             let isDirectory = entry.byteCount == nil
-            let (url, file) = try makeEntry(named: entry.name, isDirectory: isDirectory, in: parent)
+            let (url, file) = try makeEntry(entry, in: parent)
             if path.count == 1 {
                 roots.append(StagedFile(url: url, name: entry.name, isDirectory: isDirectory))
             }
@@ -733,13 +755,15 @@ actor FileTransferWriter {
         }
     }
 
-    private func makeEntry(named name: String, isDirectory: Bool, in parent: URL) throws -> (URL, FileHandle?) {
-        try placeWithoutReplacing(name, isDirectory: isDirectory, in: parent) { url in
+    private func makeEntry(_ entry: FileManifest.Entry, in parent: URL) throws -> (URL, FileHandle?) {
+        let isDirectory = entry.byteCount == nil
+        return try placeWithoutReplacing(entry.name, isDirectory: isDirectory, in: parent) { url in
             if isDirectory {
                 guard mkdir(url.path, 0o755) == 0 else { throw fileSystemError() }
                 return (url, nil)
             }
-            let fd = open(url.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o644)
+            let mode: mode_t = 0o644 | (entry.executable == true ? S_IXUSR : 0)
+            let fd = open(url.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode)
             guard fd >= 0 else { throw fileSystemError() }
             return (url, FileHandle(fileDescriptor: fd, closeOnDealloc: true))
         }

@@ -30,10 +30,16 @@ func TestTransferFixturesRoundTrip(t *testing.T) {
 		Reason            string `json:"reason,omitempty"`
 	}
 	type fileEntry struct {
-		Root      int      `json:"root"`
-		Path      []string `json:"path"`
-		ByteCount *int     `json:"byteCount,omitempty"`
+		Root       int      `json:"root"`
+		Path       []string `json:"path"`
+		ByteCount  *int     `json:"byteCount,omitempty"`
+		Executable *bool    `json:"executable,omitempty"`
 	}
+	fileManifest, err := os.ReadFile("../protocol/transfer/file-manifest.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fileManifest = bytes.TrimSpace(fileManifest)
 	const id = "01234567-89AB-4CDE-8FAB-0123456789AB"
 	for _, tc := range []struct{ fixture, kind string }{
 		{"start", "start"},
@@ -97,33 +103,31 @@ func TestTransferFixturesRoundTrip(t *testing.T) {
 				}
 				assertSameJSON(t, manifestJSON, encoded)
 			case "file-start":
-				manifestJSON, err := os.ReadFile("../protocol/transfer/file-manifest.json")
-				if err != nil {
-					t.Fatal(err)
-				}
-				manifestJSON = bytes.TrimSpace(manifestJSON)
 				var entries []fileEntry
-				if err := json.Unmarshal(manifestJSON, &entries); err != nil {
+				if err := json.Unmarshal(fileManifest, &entries); err != nil {
 					t.Fatal(err)
 				}
 				if message.ContentType != "" || message.ByteCount == nil || *message.ByteCount != 6 ||
-					message.ManifestByteCount != len(manifestJSON) || message.Revision != 2 || len(entries) != 3 ||
+					message.ManifestByteCount != len(fileManifest) || message.Revision != 2 || len(entries) != 3 ||
 					entries[0].Root != 0 || !slices.Equal(entries[0].Path, []string{"资料"}) || entries[0].ByteCount != nil ||
+					entries[0].Executable != nil ||
 					entries[1].Root != 0 || !slices.Equal(entries[1].Path, []string{"资料", "note.txt"}) ||
 					entries[1].ByteCount == nil || *entries[1].ByteCount != 6 ||
-					entries[2].Root != 1 || !slices.Equal(entries[2].Path, []string{"empty.txt"}) ||
-					entries[2].ByteCount == nil || *entries[2].ByteCount != 0 {
-					t.Fatalf("invalid file start or manifest: %s %s", original, manifestJSON)
+					entries[1].Executable == nil || *entries[1].Executable ||
+					entries[2].Root != 1 || !slices.Equal(entries[2].Path, []string{"empty.sh"}) ||
+					entries[2].ByteCount == nil || *entries[2].ByteCount != 0 ||
+					entries[2].Executable == nil || !*entries[2].Executable {
+					t.Fatalf("invalid file start or manifest: %s %s", original, fileManifest)
 				}
 				encoded, err := json.Marshal(entries)
 				if err != nil {
 					t.Fatal(err)
 				}
-				assertSameJSON(t, manifestJSON, encoded)
+				assertSameJSON(t, fileManifest, encoded)
 			case "file-drop-start":
 				if message.Destination != "finder" || message.Revision != 0 ||
 					message.ContentType != "" || message.ByteCount == nil || *message.ByteCount != 6 ||
-					message.ManifestByteCount != 130 {
+					message.ManifestByteCount != len(fileManifest) {
 					t.Fatalf("invalid file drop start: %s", original)
 				}
 			case "file-progress":
@@ -163,17 +167,13 @@ func TestTransferFixturesRoundTrip(t *testing.T) {
 		})
 	}
 
-	fileManifest, err := os.ReadFile("../protocol/transfer/file-manifest.json")
-	if err != nil {
-		t.Fatal(err)
-	}
 	for _, tc := range []struct {
 		fixture string
 		kind    byte
 		payload []byte
 	}{
 		{"chunk", 1, []byte("你好")},
-		{"file-chunk", 2, append(bytes.TrimSpace(fileManifest), "你好"...)},
+		{"file-chunk", 2, append(fileManifest, "你好"...)},
 	} {
 		t.Run(tc.fixture, func(t *testing.T) {
 			const headerSize = 21

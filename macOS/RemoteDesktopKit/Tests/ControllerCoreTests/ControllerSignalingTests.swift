@@ -3418,6 +3418,75 @@ private func writeSparseFile(at url: URL, byteCount: Int) throws {
 }
 
 @Test(.timeLimit(.minutes(1)), arguments: [Device.Role.host, .controller])
+@MainActor func finderCopyPreservesOnlyOwnerExecution(from role: Device.Role) async throws {
+    let directory = try makeFileTransferTestDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let script = directory.appending(path: "run.sh")
+    let note = directory.appending(path: "note.txt")
+    let scriptBytes = Data("#!/bin/sh\nexit 0\n".utf8)
+    let noteBytes = Data("hello".utf8)
+    try scriptBytes.write(to: script)
+    try noteBytes.write(to: note)
+    let manager = FileManager.default
+    let localMode = try #require(manager.attributesOfItem(atPath: note.path)[.posixPermissions] as? Int)
+    try manager.setAttributes([.posixPermissions: 0o7755], ofItemAtPath: script.path)
+    try manager.setAttributes([.posixPermissions: 0o655], ofItemAtPath: note.path)
+
+    let hostFolder = directory.appending(path: "host", directoryHint: .isDirectory)
+    let controllerFolder = directory.appending(path: "controller", directoryHint: .isDirectory)
+    let hostClipboard = SessionTestClipboard()
+    let controllerClipboard = SessionTestClipboard()
+    let hostClock = SessionTransferClock()
+    let controllerClock = SessionTransferClock()
+    let fixture = try await ControllerFixture(
+        clipboard: controllerClipboard,
+        fileTransfers: FileTransferConfiguration(
+            receivingFolder: LocalReceivingFolder(directory: controllerFolder, owner: .controller)
+        ),
+        transferSleep: controllerClock.sleep
+    )
+    defer { fixture.connection.finish() }
+    try await fixture.startSession()
+    let hostPeer = BufferedHostPeer { _ in }
+    let host = HostSessionEngine(
+        capture: InputTestCapture(), access: GrantedHostPermissionAccess(), inject: { _ in true },
+        clipboard: hostClipboard,
+        fileTransfers: FileTransferConfiguration(receivingFolder: LocalReceivingFolder(directory: hostFolder, owner: .host)),
+        transferSleep: hostClock.sleep, makePeer: { _, _ in hostPeer }, send: { _ in }
+    )
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
+    let hostChannel = hostPeer.clipboardChannel
+    let controllerChannel = fixture.peer.clipboardChannel
+    hostChannel.open()
+    controllerChannel.open()
+    controllerChannel.deliver(to: hostChannel)
+    hostChannel.deliver(to: controllerChannel)
+    try #require(fixture.controller.clipboardSyncStatus == .enabled)
+
+    let (source, target, destination) = role == .host
+        ? (hostClipboard, controllerClipboard, controllerFolder)
+        : (controllerClipboard, hostClipboard, hostFolder)
+    source.copy([script, note].map { [.init(.fileURL, Data($0.absoluteString.utf8))] })
+    let received = [script, note].map { destination.appending(path: $0.lastPathComponent) }
+    let expectedClipboard = received.map { [ClipboardRepresentation(.fileURL, Data($0.absoluteString.utf8))] }
+    try #require(await waitFor(.seconds(5)) {
+        hostClock.tick()
+        controllerClock.tick()
+        hostChannel.deliver(to: controllerChannel)
+        controllerChannel.deliver(to: hostChannel)
+        return target.items == expectedClipboard
+    })
+
+    let scriptMode = try #require(manager.attributesOfItem(atPath: received[0].path)[.posixPermissions] as? Int)
+    let noteMode = try #require(manager.attributesOfItem(atPath: received[1].path)[.posixPermissions] as? Int)
+    #expect(noteMode == (localMode & 0o644))
+    #expect(scriptMode == (noteMode | 0o100))
+    #expect(try Data(contentsOf: received[0]) == scriptBytes)
+    #expect(try Data(contentsOf: received[1]) == noteBytes)
+    await host.close()
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: [Device.Role.host, .controller])
 @MainActor func appAndSessionStartupDiscardOnlyTheirStaleTransfers(role: Device.Role) async throws {
     let directory = URL(fileURLWithPath: #filePath)
         .appending(path: "../../../../../.cache/file-transfer-tests/\(UUID())")
