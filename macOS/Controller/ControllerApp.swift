@@ -10,7 +10,6 @@ struct ControllerApp: App {
     @State private var accessKey = ControllerAccessKey.load()
     @State private var serverAddressOverride = ServerAddress.override()
     @State private var showsPermissions = false
-    @State private var showsStatistics = false
 
     private var controller: ControllerSessionEngine { appDelegate.controller }
     private var video: WebRTCVideo { appDelegate.video }
@@ -46,33 +45,8 @@ struct ControllerApp: App {
 
         Window("会话", id: "session") {
             SessionFileDropView(controller: controller) {
-                VStack(spacing: 0) {
-                    sessionToolbar
-                    if let error = controller.hostPermissionError {
-                        ContentUnavailableView("无法开始会话", systemImage: "lock", description: Text(error))
-                    } else {
-                        GeometryReader { geometry in
-                            let showsPanel = showsStatistics && controller.state.active
-                            let compact = geometry.size.width < 520 || geometry.size.height < 360
-                            let panelWidth: CGFloat = 208
-
-                            sessionVideo
-                                .padding(.trailing, showsPanel && compact ? panelWidth : 0)
-                                .overlay(alignment: .topTrailing) {
-                                    if showsPanel {
-                                        SessionStatisticsOverlay(controller: controller)
-                                            .padding(8)
-                                            .frame(width: panelWidth, alignment: .trailing)
-                                            .frame(maxHeight: geometry.size.height, alignment: .top)
-                                    }
-                                }
-                        }
-                        .overlay {
-                            if let startedAt = controller.reconnectStartedAt {
-                                reconnectOverlay(startedAt: startedAt)
-                            }
-                        }
-                    }
+                SessionView(controller: controller, video: video) {
+                    permissionRows(inSessionToolbar: true)
                 }
             }
             .overlay {
@@ -86,11 +60,8 @@ struct ControllerApp: App {
                     .allowsHitTesting(false)
                 }
             }
-            .frame(minWidth: 320, minHeight: showsStatistics ? 224 : 180)
+            .frame(minWidth: 320, minHeight: 180)
             .windowFullScreenBehavior(.enabled)
-            .onChange(of: controller.state.active) {
-                if !controller.state.active { showsStatistics = false }
-            }
             .onChange(of: controller.state) { previous, current in
                 if previous == .reconnecting, !current.active, !appDelegate.isTerminating,
                    let window = appDelegate.sessionWindow {
@@ -98,7 +69,6 @@ struct ControllerApp: App {
                     window.close()
                 }
             }
-            .onDisappear { showsStatistics = false }
             .background(SessionWindowReference { appDelegate.sessionWindow = $0 }.allowsHitTesting(false))
         }
         .defaultSize(width: 960, height: 540)
@@ -311,89 +281,299 @@ struct ControllerApp: App {
             .accessibilityLabel("授权辅助功能")
             .disabled(controller.accessibilityResetInProgress)
     }
+}
 
-    private var sessionToolbar: some View {
-        VStack(spacing: 8) {
-            permissionRows(inSessionToolbar: true)
-            HStack {
-                Text(controller.accessKeyError ?? controller.state.label)
-                Spacer()
-                Toggle(isOn: Binding(
-                    get: { controller.clipboardSyncEnabled },
-                    set: { controller.setClipboardSyncEnabled($0) }
-                )) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("剪贴板同步")
-                        if let status = clipboardSyncStatusLabel {
-                            Text(status)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
+private struct SessionView<Permissions: View>: View {
+    let controller: ControllerSessionEngine
+    let video: WebRTCVideo
+    @ViewBuilder let permissions: () -> Permissions
+
+    private enum Zoom: String, CaseIterable {
+        case fit = "适应窗口"
+        case original = "原始大小"
+    }
+
+    private static var revealHeight: CGFloat { 8 }
+    private static var hideDelay: Duration { .seconds(2) }
+
+    @Environment(\.displayScale) private var displayScale
+    @State private var localControls = NSHashTable<NSView>.weakObjects()
+    @State private var zoom = Zoom.fit
+    @State private var pointerAtTop = false
+    @State private var pointerOverToolbar = false
+    @State private var toolbarVisible = false
+    @State private var showsKeyboardPermissions = false
+    @State private var showsStatistics = false
+
+    private var keepsToolbarVisible: Bool {
+        pointerAtTop || pointerOverToolbar || showsKeyboardPermissions
+    }
+
+    var body: some View {
+        GeometryReader { geometry in
+            videoViewport(geometry.size)
+                .overlay { sessionMessage }
+                .overlay(alignment: .bottomLeading) { transferStatus }
+                .overlay(alignment: .topTrailing) {
+                    if controller.state.active { statisticsControls }
+                }
+                .overlay(alignment: .top) {
+                    if controller.state.active && toolbarVisible { toolbar }
+                }
+                .onContinuousHover { phase in
+                    switch phase {
+                    case let .active(point):
+                        pointerAtTop = point.y >= 0 && point.y < Self.revealHeight
+                    case .ended:
+                        pointerAtTop = false
                     }
                 }
-                .toggleStyle(.switch)
-                Toggle(isOn: $showsStatistics) { Label("统计", systemImage: "chart.bar") }
-                    .toggleStyle(.button)
-                    .disabled(!controller.state.active)
-                    .help("统计最近 \(InputEchoRTT.windowSeconds) 秒内收到的输入回显，显示往返延迟的平均值和最大值")
-                Button("断开会话") { Task { await controller.disconnect() } }
-                    .disabled(!controller.state.active)
-            }
-            FileTransferRows(presentation: controller.transferPresentation, cancel: controller.cancelFileTransfer)
-            if let notice = controller.clipboardNotice {
-                Text(verbatim: notice)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+        }
+        .task(id: keepsToolbarVisible) {
+            if keepsToolbarVisible {
+                toolbarVisible = true
+            } else if toolbarVisible {
+                do { try await Task.sleep(for: Self.hideDelay) } catch { return }
+                guard !Task.isCancelled else { return }
+                toolbarVisible = false
             }
         }
-        .padding(8)
-        .background(.bar)
-    }
-
-    private var clipboardSyncStatusLabel: String? {
-        switch controller.clipboardSyncStatus {
-        case .awaitingHost:
-            controller.clipboardSyncEnabled ? "正在开启，等待主机确认" : "正在关闭，等待主机确认"
-        case .unavailable where controller.state.active:
-            "同步通道未连接"
-        default:
-            nil
+        .onChange(of: controller.state.active) {
+            if !controller.state.active {
+                showsStatistics = false
+                showsKeyboardPermissions = false
+                pointerOverToolbar = false
+                toolbarVisible = pointerAtTop
+                zoom = .fit
+            }
         }
     }
 
-    private func reconnectOverlay(startedAt: ContinuousClock.Instant) -> some View {
-        VStack(spacing: 12) {
-            Text(SessionState.reconnecting.label)
-                .font(.headline)
-            TimelineView(.periodic(from: .now, by: 1)) { _ in
-                let elapsed = startedAt.duration(to: .now).components.seconds
-                Text("已尝试 \(elapsed) 秒")
-                    .monospacedDigit()
-            }
-            Button("取消") { Task { await controller.disconnect() } }
-                .buttonStyle(.bordered)
+    private func videoViewport(_ viewport: CGSize) -> some View {
+        let size: CGSize
+        if zoom == .original, let frame = video.frameSize {
+            size = CGSize(width: frame.width / displayScale, height: frame.height / displayScale)
+        } else {
+            size = ControllerSessionEngine.pictureRect(in: viewport, aspectRatio: video.aspectRatio).size
         }
-        .foregroundStyle(.white)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(.black.opacity(0.62))
-    }
-
-    private var sessionVideo: some View {
-        GeometryReader { geometry in
-            let picture = ControllerSessionEngine.pictureRect(in: geometry.size, aspectRatio: video.aspectRatio)
+        let allowsLocalPan = size.width > viewport.width || size.height > viewport.height
+        return ScrollView([.horizontal, .vertical]) {
             WebRTCVideoView(video: video)
-                .frame(width: picture.width, height: picture.height)
+                .frame(width: size.width, height: size.height)
                 .overlay {
                     SessionMouseView(
                         controller: controller, video: video, cursor: controller.videoCursor,
-                        frameAspectRatio: video.frameAspectRatio
+                        frameAspectRatio: video.frameAspectRatio, allowsLocalPan: allowsLocalPan, localControls: localControls
                     )
                     .onHover(perform: controller.setPointerOverVideo)
                     .onDisappear { controller.setPointerOverVideo(false) }
                 }
-                .position(x: picture.midX, y: picture.midY)
+                .frame(width: max(size.width, viewport.width), height: max(size.height, viewport.height))
         }
+        .scrollBounceBehavior(.basedOnSize, axes: [.horizontal, .vertical])
+        .scrollIndicators(allowsLocalPan ? .visible : .hidden)
         .background(.black)
+    }
+
+    @ViewBuilder private var sessionMessage: some View {
+        if let error = controller.hostPermissionError {
+            ContentUnavailableView("无法开始会话", systemImage: "lock", description: Text(error))
+                .foregroundStyle(.white)
+        } else if let startedAt = controller.reconnectStartedAt {
+            VStack(spacing: 12) {
+                Text(SessionState.reconnecting.label).font(.headline)
+                TimelineView(.periodic(from: .now, by: 1)) { _ in
+                    let elapsed = startedAt.duration(to: .now).components.seconds
+                    Text("已尝试 \(elapsed) 秒").monospacedDigit()
+                }
+                Button("取消") { Task { await controller.disconnect() } }
+                    .buttonStyle(.bordered)
+            }
+            .foregroundStyle(.white)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(.black.opacity(0.62))
+        } else if video.frameSize == nil || !controller.state.active {
+            Text(controller.accessKeyError ?? controller.state.label)
+                .foregroundStyle(.white)
+                .allowsHitTesting(false)
+        }
+    }
+
+    private var toolbar: some View {
+        HStack(spacing: 3) {
+            keyboardControl
+            clipboardControl
+            Menu {
+                ForEach(SessionShortcut.allCases, id: \.self) { shortcut in
+                    Button(shortcut.title) { controller.sendShortcut(shortcut) }
+                        .disabled(!controller.canSendShortcut(shortcut))
+                }
+            } label: {
+                controlLabel("快捷键", "command")
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .disabled(!controller.canSendShortcuts)
+            .help(controller.canSendShortcuts ? "向主机发送快捷键" : "输入通道尚未连接")
+
+            Menu {
+                Picker("画面缩放", selection: $zoom) {
+                    ForEach(Zoom.allCases, id: \.self) { mode in
+                        Text(mode.rawValue).tag(mode)
+                    }
+                }
+            } label: {
+                controlLabel("画面缩放", "arrow.up.left.and.arrow.down.right")
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .help("画面缩放：\(zoom.rawValue)。原始大小超出窗口时，拖动滚动条或按住 ⌥ 滚动查看。")
+
+            Button { showsStatistics.toggle() } label: {
+                controlLabel("统计", showsStatistics ? "chart.bar.fill" : "chart.bar")
+            }
+            .help(statisticsHelp)
+
+            Button { Task { await controller.disconnect() } } label: {
+                controlLabel("断开会话", "power")
+            }
+            .help("断开会话")
+        }
+        .buttonStyle(.borderless)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .background(.regularMaterial, in: Capsule())
+        .background(controlRegion)
+        .contentShape(Rectangle())
+        .onHover { pointerOverToolbar = $0 }
+        .padding(.top, 4)
+    }
+
+    private var controlRegion: some View {
+        SessionControlRegion(controls: localControls).allowsHitTesting(false)
+    }
+
+    private func controlLabel(_ title: String, _ icon: String) -> some View {
+        Label(title, systemImage: icon)
+            .labelStyle(.iconOnly)
+            .frame(width: 26, height: 26)
+            .contentShape(Rectangle())
+    }
+
+    private var keyboardControl: some View {
+        let state = controller.sessionKeyboardControl
+        let (icon, color, status, help) = switch state {
+        case .authorizationRequired:
+            ("lock.shield", Color.red, "辅助功能未授权", "点击授权辅助功能，右键查看权限与恢复操作")
+        case .resetting:
+            ("arrow.clockwise", Color.secondary, "正在重置辅助功能", "正在重置辅助功能")
+        case .waiting:
+            ("clock", Color.secondary, "等待键盘截获", "等待键盘截获，点击查看权限状态")
+        case .captureFailed:
+            ("exclamationmark.triangle", Color.red, "键盘截获失败", "键盘截获失败，点击查看权限与恢复操作")
+        case .forwarding:
+            ("keyboard.fill", Color.green, "键盘转发中", "键盘转发中，按 ⌃⌥⌘⎋ 切换")
+        case .forwardingOff:
+            ("keyboard", Color.secondary, "键盘转发已关闭", "键盘转发已关闭，按 ⌃⌥⌘⎋ 切换")
+        }
+        return Button {
+            controller.activateSessionKeyboardControl { showsKeyboardPermissions.toggle() }
+        } label: {
+            controlLabel(state == .authorizationRequired ? "授权辅助功能" : "键盘捕获", icon)
+                .foregroundStyle(color)
+        }
+        .disabled(state == .resetting)
+        .accessibilityValue(status)
+        .help(help)
+        .contextMenu {
+            Button("查看键盘截获和辅助功能") { showsKeyboardPermissions = true }
+        }
+        .popover(isPresented: $showsKeyboardPermissions, arrowEdge: .bottom) {
+            permissions().padding(12)
+        }
+    }
+
+    private var clipboardControl: some View {
+        let enabled = controller.clipboardSyncEnabled
+        let status = switch controller.clipboardSyncStatus {
+        case .awaitingHost: enabled ? "正在开启，等待主机确认" : "正在关闭，等待主机确认"
+        case .unavailable: "同步通道未连接"
+        default: enabled ? "已开启" : "已关闭"
+        }
+        return Button { controller.setClipboardSyncEnabled(!enabled) } label: {
+            controlLabel("剪贴板同步", enabled ? "clipboard.fill" : "clipboard")
+                .foregroundStyle(enabled ? Color.accentColor : .primary)
+        }
+        .accessibilityValue(status)
+        .help("剪贴板同步：\(status)")
+    }
+
+    private var statisticsHelp: String {
+        "统计最近 \(InputEchoRTT.windowSeconds) 秒内收到的输入回显，显示往返延迟的平均值和最大值"
+    }
+
+    private var statisticsControls: some View {
+        let (color, quality) = switch controller.sessionStatistics?.connectionQuality {
+        case .good: (Color.green, "良好")
+        case .fair: (Color.yellow, "一般")
+        case .poor: (Color.red, "较差")
+        case nil: (Color.yellow, "等待统计")
+        }
+        return VStack(alignment: .trailing, spacing: 8) {
+            Button { showsStatistics.toggle() } label: {
+                Circle()
+                    .fill(color)
+                    .frame(width: 8, height: 8)
+                    .frame(width: 24, height: 24)
+                    .background(.regularMaterial, in: Circle())
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .background(controlRegion)
+            .accessibilityLabel("连接质量")
+            .accessibilityValue(quality)
+            .help("\(controller.state.label) · 连接质量：\(quality) · 点击查看统计")
+
+            if showsStatistics {
+                SessionStatisticsOverlay(controller: controller)
+                    .frame(width: 200)
+                    .background(controlRegion)
+            }
+        }
+        .padding(8)
+    }
+
+    @ViewBuilder private var transferStatus: some View {
+        if !controller.transferPresentation.activeFiles.isEmpty || controller.clipboardNotice != nil {
+            VStack(alignment: .leading, spacing: 6) {
+                FileTransferRows(presentation: controller.transferPresentation, cancel: controller.cancelFileTransfer)
+                if let notice = controller.clipboardNotice {
+                    Text(verbatim: notice)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .padding(8)
+            .frame(maxWidth: 300, alignment: .leading)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
+            .background(controlRegion)
+            .padding(8)
+        }
+    }
+}
+
+private extension SessionShortcut {
+    var title: String {
+        let action = switch self {
+        case .appSwitcher: "切换 App"
+        case .spotlight: "聚焦搜索"
+        case .inputSource: "切换输入法"
+        case .forceQuit: "强制退出"
+        case .lockScreen: "锁屏"
+        case .captureScreen: "截取整个画面"
+        case .captureSelection: "截取所选区域"
+        }
+        return "\(action)（\(keyCombinationLabel)）"
     }
 }
 
@@ -646,15 +826,32 @@ private struct SessionStatisticsOverlay: View {
     }
 }
 
+private struct SessionControlRegion: NSViewRepresentable {
+    let controls: NSHashTable<NSView>
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        controls.add(view)
+        return view
+    }
+
+    func updateNSView(_ view: NSView, context: Context) {}
+}
+
 private struct SessionMouseView: NSViewRepresentable {
     let controller: ControllerSessionEngine
     let video: WebRTCVideo
     let cursor: NSCursor?
     let frameAspectRatio: CGFloat?
+    let allowsLocalPan: Bool
+    let localControls: NSHashTable<NSView>
 
-    func makeNSView(context: Context) -> MouseSurface { MouseSurface(controller: controller, video: video) }
+    func makeNSView(context: Context) -> MouseSurface {
+        MouseSurface(controller: controller, video: video, localControls: localControls)
+    }
     func updateNSView(_ view: MouseSurface, context: Context) {
         view.updatePicture(cursor: frameAspectRatio == nil ? nil : cursor)
+        view.allowsLocalPan = allowsLocalPan
     }
     static func dismantleNSView(_ view: MouseSurface, coordinator: ()) { view.stop() }
 }
@@ -664,6 +861,8 @@ private final class MouseSurface: NSView {
     private let input: SessionMouseInput
     private var frameLink: CADisplayLink?
     private var cursor: NSCursor?
+    private let localControls: NSHashTable<NSView>
+    var allowsLocalPan = false
     private var focus: SessionMouseInput.Focus {
         guard window?.isKeyWindow == true else { return .windowNotKey }
         return NSApp.isActive ? .focused : .applicationInactive
@@ -671,9 +870,10 @@ private final class MouseSurface: NSView {
 
     override var isFlipped: Bool { true }
 
-    init(controller: ControllerSessionEngine, video: WebRTCVideo) {
+    init(controller: ControllerSessionEngine, video: WebRTCVideo, localControls: NSHashTable<NSView>) {
         self.controller = controller
-        input = SessionMouseInput(controller: controller, video: video)
+        self.localControls = localControls
+        input = SessionMouseInput(controller: controller, frameAspectRatio: { video.frameAspectRatio })
         super.init(frame: .zero)
         addTrackingArea(NSTrackingArea(rect: .zero, options: [.activeInKeyWindow, .inVisibleRect, .mouseMoved],
                                        owner: self, userInfo: nil))
@@ -730,7 +930,20 @@ private final class MouseSurface: NSView {
     }
 
     private func forward(_ action: ControllerMouseEvent, _ event: NSEvent) {
-        input.forward(action, at: convert(event.locationInWindow, from: nil), in: bounds, focus: focus)
+        let location = event.locationInWindow
+        let position = convert(location, from: nil)
+        let blocked = blocksForwarding(at: position, locationInWindow: location)
+        if case .move = action, focus == .focused {
+            (blocked ? NSCursor.arrow : cursor ?? .arrow).set()
+        }
+        input.forward(action, at: position, in: bounds, focus: focus, blocksForwarding: blocked)
+    }
+
+    private func blocksForwarding(at position: CGPoint, locationInWindow: CGPoint) -> Bool {
+        // AppKit tracking areas also report moves beneath SwiftUI overlays.
+        !visibleRect.contains(position) || localControls.allObjects.contains { control in
+            control.window === window && control.visibleRect.contains(control.convert(locationInWindow, from: nil))
+        }
     }
 
     override func mouseMoved(with event: NSEvent) { forward(.move, event) }
@@ -742,7 +955,13 @@ private final class MouseSurface: NSView {
     override func rightMouseUp(with event: NSEvent) { forward(.up(.right, event.clickCount), event) }
 
     override func scrollWheel(with event: NSEvent) {
-        if let scroll = ControllerMouseEvent(scrollWheel: event) { forward(scroll, event) }
+        let location = event.locationInWindow
+        let position = convert(location, from: nil)
+        input.scrollWheel(event, at: position, in: bounds, focus: focus,
+                          blocksForwarding: blocksForwarding(at: position, locationInWindow: location),
+                          allowsLocalPan: allowsLocalPan) {
+            super.scrollWheel(with: $0)
+        }
     }
 }
 

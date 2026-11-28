@@ -649,6 +649,94 @@ private func echo(for input: InputMessage) -> InputMessage {
     InputMessage(input.eventID, .echo)
 }
 
+@Test(.timeLimit(.minutes(1)), arguments: [false, true])
+@MainActor func sessionShortcutsSendPairedInputRegardlessOfKeyboardCapture(capturesKeyboard: Bool) async throws {
+    let fixture = try await ControllerFixture(keyboardCapturePreferred: capturesKeyboard)
+    defer { fixture.connection.finish() }
+    try await fixture.startFocusedSession()
+    let controller = fixture.controller
+    #expect(controller.keyboardCaptureActive == capturesKeyboard)
+    let chords: [(SessionShortcut, [PhysicalKey])] = [
+        (.appSwitcher, ["MetaLeft", "Tab"]),
+        (.spotlight, ["MetaLeft", "Space"]),
+        (.inputSource, ["ControlLeft", "Space"]),
+        (.forceQuit, ["MetaLeft", "AltLeft", "Escape"]),
+        (.lockScreen, ["ControlLeft", "MetaLeft", "KeyQ"]),
+        (.captureScreen, ["MetaLeft", "ShiftLeft", "Digit3"]),
+        (.captureSelection, ["MetaLeft", "ShiftLeft", "Digit4"]),
+    ]
+    #expect(Set(SessionShortcut.allCases) == Set(chords.map(\.0)))
+    var expected: [InputMessage.Action] = []
+    for (shortcut, keys) in chords {
+        controller.sendShortcut(shortcut)
+        expected.append(contentsOf: keys.map { .keyDown($0) })
+        expected.append(contentsOf: keys.reversed().map { .keyUp($0) })
+    }
+    #expect(fixture.peer.inputSent == expected.enumerated().map { InputMessage(UInt64($0.offset + 1), $0.element) })
+    #expect(fixture.peer.pointerSent.isEmpty)
+    #expect(controller.keyboardCaptureActive == capturesKeyboard)
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: [false, true], [false, true])
+@MainActor func appSwitcherReleasesCommandBeforeRestoringThePhysicallyHeldKeys(
+    holdsRightCommand: Bool, backedUp: Bool
+) async throws {
+    let keyboard = FakeKeyboardTap()
+    let fixture = try await ControllerFixture(keyboard: keyboard)
+    defer { fixture.connection.finish() }
+    try await fixture.startFocusedSession()
+    #expect(keyboard.key("MetaLeft"))
+    if holdsRightCommand { #expect(keyboard.key("MetaRight")) }
+    fixture.peer.acceptInput = !backedUp
+
+    fixture.controller.sendShortcut(.appSwitcher)
+    let heldKeyCount = holdsRightCommand ? 2 : 1
+    if backedUp { #expect(fixture.peer.inputSent.count == heldKeyCount) }
+    if holdsRightCommand { #expect(keyboard.key("MetaRight", down: false)) }
+    #expect(keyboard.key("MetaLeft", down: false))
+    fixture.peer.acceptInput = true
+    fixture.controller.displayFrame()
+
+    let chord: [InputMessage.Action] = [
+        .keyDown("MetaLeft"), .keyDown("Tab"), .keyUp("Tab"), .keyUp("MetaLeft"),
+    ]
+    let expected: [InputMessage.Action] = holdsRightCommand ? [
+        .keyDown("MetaLeft"), .keyDown("MetaRight"),
+        .keyUp("MetaLeft"), .keyUp("MetaRight"),
+    ] + chord + [
+        .keyDown("MetaRight"), .keyDown("MetaLeft"),
+        .keyUp("MetaRight"), .keyUp("MetaLeft"),
+    ] : [.keyDown("MetaLeft"), .keyUp("MetaLeft")] + chord + [.keyDown("MetaLeft"), .keyUp("MetaLeft")]
+    #expect(fixture.peer.inputSent == expected.enumerated().map { InputMessage(UInt64($0.offset + 1), $0.element) })
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func sessionShortcutRestoresHeldModifiersAfterTheChord() async throws {
+    let keyboard = FakeKeyboardTap()
+    let fixture = try await ControllerFixture(keyboard: keyboard)
+    defer { fixture.connection.finish() }
+    try await fixture.startFocusedSession()
+    #expect(keyboard.key("ControlLeft"))
+    #expect(keyboard.key("AltLeft"))
+
+    fixture.controller.sendShortcut(.inputSource)
+    #expect(keyboard.key("AltLeft", down: false))
+    #expect(keyboard.key("ControlLeft", down: false))
+
+    #expect(fixture.peer.inputSent.map(\.action) == [
+        .keyDown("ControlLeft"), .keyDown("AltLeft"),
+        .keyUp("AltLeft"), .keyUp("ControlLeft"),
+        .keyDown("ControlLeft"), .keyDown("Space"), .keyUp("Space"), .keyUp("ControlLeft"),
+        .keyDown("ControlLeft"), .keyDown("AltLeft"),
+        .keyUp("AltLeft"), .keyUp("ControlLeft"),
+    ])
+
+    #expect(fixture.controller.canSendShortcut(.inputSource))
+    #expect(keyboard.key("Space"))
+    #expect(!fixture.controller.canSendShortcut(.inputSource))
+    #expect(keyboard.key("Space", down: false))
+    #expect(fixture.controller.canSendShortcut(.inputSource))
+}
+
 @Test(.timeLimit(.minutes(1))) @MainActor func hoverUsesPointerOnlyWhileItIsOpen() async throws {
     let fixture = try await ControllerFixture()
     defer { fixture.connection.finish() }
@@ -1204,6 +1292,38 @@ private func echo(for input: InputMessage) -> InputMessage {
     })
 }
 
+private let qualitySamples: [(Double?, Double?, Double?, ControllerSessionStatistics.ConnectionQuality)] = [
+    (59, 0, 30, .good),
+    (60, 0, 30, .fair), (59, 1, 30, .fair), (59, 0, 29, .fair),
+    (200, 0, 30, .fair), (59, 5, 30, .fair), (59, 0, 10, .fair),
+    (201, 0, 30, .poor), (59, 6, 30, .poor), (59, 0, 9, .poor),
+    (nil, 0, 30, .fair), (59, nil, 30, .fair), (59, 0, nil, .fair),
+    (201, nil, nil, .poor), (59, 0, .nan, .fair),
+]
+
+@Test(.timeLimit(.minutes(1)), arguments: qualitySamples)
+@MainActor func connectionQualityUsesSampledRTTLossAndFrameRate(
+    rtt: Double?, lost: Double?, fps: Double?, expected: ControllerSessionStatistics.ConnectionQuality
+) async throws {
+    let fixture = try await ControllerFixture()
+    defer { fixture.connection.finish() }
+    try await fixture.startSession()
+
+    fixture.peer.report = PeerStatistics(inboundVideo: .init(
+        id: "video", timestampSeconds: 1, framesPerSecond: nil, framesDecoded: nil, bytesReceived: nil,
+        packetsReceived: 0, packetsLost: 0
+    ))
+    _ = await fixture.controller.sampleStatistics()
+    fixture.peer.report = PeerStatistics(
+        inboundVideo: .init(id: "video", timestampSeconds: 2, framesPerSecond: fps, framesDecoded: nil, bytesReceived: nil,
+                            packetsReceived: lost.map { 100 - $0 }, packetsLost: lost),
+        selectedCandidatePair: .init(localType: .host, remoteType: .host,
+                                     roundTripTimeSeconds: rtt.map { $0 / 1_000 })
+    )
+    let statistics = try #require(await fixture.controller.sampleStatistics())
+    #expect(statistics.connectionQuality == expected)
+}
+
 @Test(.timeLimit(.minutes(1))) @MainActor func copiedDiagnosticsIdentifyTheInterfacesOfTheSelectedLocalTURNAllocations() async throws {
     let fixture = try await ControllerFixture()
     defer { fixture.connection.finish() }
@@ -1438,6 +1558,47 @@ private func echo(for input: InputMessage) -> InputMessage {
         onReset?()
         return resetResult
     }
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func sessionKeyboardControlAuthorizesAndReflectsTheTapResult() async throws {
+    let access = FakeControllerPermissionAccess(granted: false)
+    let keyboard = FakeKeyboardTap()
+    keyboard.permitted = false
+    let fixture = try await ControllerFixture(keyboard: keyboard, access: access)
+    defer { fixture.connection.finish() }
+    try await fixture.startFocusedSession()
+    let controller = fixture.controller
+    var permissionsOpened = 0
+    let showPermissions = { permissionsOpened += 1 }
+
+    #expect(controller.sessionKeyboardControl == .authorizationRequired)
+    controller.activateSessionKeyboardControl(showPermissions: showPermissions)
+    #expect(access.authorizationRequests == 1)
+    #expect(access.settingsURLs == [PrivacySettings.accessibility.url])
+    #expect(permissionsOpened == 0)
+
+    access.accessibilityGranted = true
+    controller.setSessionWindowFocused(false)
+    controller.setSessionWindowFocused(true)
+    #expect(controller.sessionKeyboardControl == .captureFailed)
+    #expect(controller.accessibilityActions.contains(.resetAccessibility))
+    controller.activateSessionKeyboardControl(showPermissions: showPermissions)
+    #expect(permissionsOpened == 1)
+    #expect(access.authorizationRequests == 1)
+
+    keyboard.permitted = true
+    controller.setSessionWindowFocused(false)
+    controller.setSessionWindowFocused(true)
+    #expect(controller.sessionKeyboardControl == .forwarding)
+    controller.activateSessionKeyboardControl(showPermissions: showPermissions)
+    #expect(controller.sessionKeyboardControl == .forwardingOff)
+    #expect(!keyboard.key("KeyA"))
+    #expect(permissionsOpened == 1)
+    controller.activateSessionKeyboardControl(showPermissions: showPermissions)
+    #expect(controller.sessionKeyboardControl == .forwarding)
+
+    controller.setSessionWindowFocused(false)
+    #expect(controller.sessionKeyboardControl == .waiting)
 }
 
 @Test(.timeLimit(.minutes(1))) @MainActor func capturesAndForwardsPhysicalKeysOnlyInTheFocusedSession() async throws {
@@ -2463,6 +2624,98 @@ private enum InputCancellation: CaseIterable {
     #expect(fixture.peer.inputSent.count == 4)
 }
 
+@Test(.timeLimit(.minutes(1))) @MainActor func sessionControlsKeepClicksAndScrollLocalWithCaptureOn() async throws {
+    let fixture = try await ControllerFixture()
+    defer { fixture.connection.finish() }
+    try await fixture.startFocusedSession(hasPointer: true)
+    let controller = fixture.controller
+    #expect(controller.keyboardCaptureActive)
+    let picture = CGRect(x: 0, y: 0, width: 200, height: 100)
+    let toolbar = CGPoint(x: 100, y: 10)
+    let video = CGPoint(x: 100, y: 50)
+    for button in [MouseButton.left, .right] {
+        controller.mouse(.down(button, 1), at: toolbar, in: picture, blocksForwarding: true)
+        controller.mouse(.up(button, 1), at: toolbar, in: picture, blocksForwarding: true)
+    }
+    controller.mouse(.move, at: toolbar, in: picture, blocksForwarding: true)
+    controller.mouse(.scroll(.init(deltaX: 0, deltaY: 10)), at: toolbar, in: picture, blocksForwarding: true)
+    controller.displayFrame()
+    #expect(fixture.peer.inputSent.isEmpty)
+    #expect(fixture.peer.pointerSent.isEmpty)
+
+    controller.mouse(.down(.left, 1), at: video, in: picture)
+    controller.mouse(.drag, at: toolbar, in: picture, blocksForwarding: true)
+    controller.mouse(.up(.left, 1), at: toolbar, in: picture, blocksForwarding: true)
+    controller.displayFrame()
+    #expect(fixture.peer.inputSent.map(\.action) == [
+        .down(.left, 1, CGPoint(x: 0.5, y: 0.5)),
+        .up(.left, 1, CGPoint(x: 0.5, y: 0.1)),
+    ])
+    #expect(controller.keyboardCaptureActive)
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: [false, true], [false, true])
+@MainActor func sessionScrollWheelSendsWholeGesturesToOneDestination(
+    optionAtContact: Bool, pictureOverflows: Bool
+) async throws {
+    let fixture = try await ControllerFixture()
+    defer { fixture.connection.finish() }
+    try await fixture.startSession(openInput: true)
+    let mouse = SessionMouseInput(controller: fixture.controller, frameAspectRatio: { 2 })
+    let bounds = CGRect(x: 0, y: 0, width: 200, height: 100)
+    let point = CGPoint(x: 0.5, y: 0.5)
+    var localEvents: [NSEvent] = []
+
+    func scroll(_ delta: Int32, phase: CGScrollPhase? = nil, momentum: CGMomentumScrollPhase? = nil,
+                option: Bool, allowsLocalPan: Bool? = nil, blocksForwarding: Bool = false) throws -> NSEvent {
+        let quartz = try #require(CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1,
+                                          wheel1: delta, wheel2: 0, wheel3: 0))
+        quartz.flags = option ? .maskAlternate : []
+        quartz.setIntegerValueField(.scrollWheelEventScrollPhase, value: Int64(phase?.rawValue ?? 0))
+        quartz.setIntegerValueField(.scrollWheelEventMomentumPhase, value: Int64(momentum?.rawValue ?? 0))
+        let event = try #require(NSEvent(cgEvent: quartz))
+        mouse.scrollWheel(event, at: CGPoint(x: 100, y: 50), in: bounds, focus: .focused,
+                          blocksForwarding: blocksForwarding, allowsLocalPan: allowsLocalPan ?? pictureOverflows) {
+            localEvents.append($0)
+        }
+        return event
+    }
+
+    let gesture = try [
+        scroll(0, phase: .mayBegin, option: optionAtContact),
+        scroll(1, phase: .began, option: !optionAtContact),
+        scroll(3, phase: .changed, option: !optionAtContact),
+        scroll(0, phase: .ended, option: !optionAtContact),
+        scroll(2, momentum: .begin, option: !optionAtContact),
+        scroll(4, momentum: .continuous, option: !optionAtContact),
+        scroll(0, momentum: .end, option: !optionAtContact),
+    ]
+    let localWheel = try scroll(10, option: true, allowsLocalPan: true)
+    _ = try scroll(15, option: true, allowsLocalPan: false)
+    _ = try scroll(20, option: false)
+    _ = try scroll(30, option: false, blocksForwarding: true)
+    let pansLocally = optionAtContact && pictureOverflows
+    let localGesture = pansLocally ? gesture : []
+    #expect(localEvents.map(ObjectIdentifier.init) == (localGesture + [localWheel]).map(ObjectIdentifier.init))
+
+    let hostGesture: [ScrollInput] = [
+        .init(deltaX: 0, deltaY: 0, scrollPhase: CGScrollPhase.mayBegin.rawValue),
+        .init(deltaX: 0, deltaY: 1, scrollPhase: CGScrollPhase.began.rawValue),
+        .init(deltaX: 0, deltaY: 3, scrollPhase: CGScrollPhase.changed.rawValue),
+        .init(deltaX: 0, deltaY: 0, scrollPhase: CGScrollPhase.ended.rawValue),
+        .init(deltaX: 0, deltaY: 2, momentumPhase: CGMomentumScrollPhase.begin.rawValue),
+        .init(deltaX: 0, deltaY: 4, momentumPhase: CGMomentumScrollPhase.continuous.rawValue),
+        .init(deltaX: 0, deltaY: 0, momentumPhase: CGMomentumScrollPhase.end.rawValue),
+    ]
+    let expected = (pansLocally ? [] : hostGesture) + [
+        .init(deltaX: 0, deltaY: 15),
+        .init(deltaX: 0, deltaY: 20),
+    ]
+    #expect(fixture.peer.inputSent == expected.enumerated().map {
+        InputMessage(UInt64($0.offset + 1), .scroll($0.element, at: point))
+    })
+}
+
 @Test(.timeLimit(.minutes(1))) @MainActor func retriesOnlyTheRejectedBlackBarReleaseWithoutAFrame() async throws {
     let fixture = try await ControllerFixture()
     defer { fixture.connection.finish() }
@@ -2777,7 +3030,7 @@ private let smallCursorPNG = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAIAAA
         receivePointer(event)
     }
 
-    let mouse = SessionMouseInput(controller: controller, video: video)
+    let mouse = SessionMouseInput(controller: controller, frameAspectRatio: { video.frameAspectRatio })
     // The native view can still have its pre-frame 16:9 bounds when 4:3 video arrives.
     let bounds = CGRect(x: 0, y: 0, width: 800, height: 450)
     func click(at position: CGPoint = CGPoint(x: 250, y: 112.5), focus: SessionMouseInput.Focus, passesForwardingGuards: Bool) {
@@ -2798,6 +3051,7 @@ private let smallCursorPNG = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAIAAA
     }
     let expectedRatio: CGFloat = 4.0 / 3.0
     #expect(video.frameAspectRatio == expectedRatio)
+    #expect(video.frameSize == CGSize(width: 640, height: 480))
     #expect(try await waitFor(.seconds(3)) { controller.keyboardCaptureActive })
     #expect(posted.isEmpty)
     #expect(controller.inputEchoRTT == nil)
