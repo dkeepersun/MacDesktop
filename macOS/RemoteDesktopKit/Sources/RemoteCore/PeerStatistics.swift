@@ -27,6 +27,24 @@ public enum ICEConnectionPath: Sendable {
 }
 
 public struct PeerStatistics: Sendable {
+    public struct DecodedVideoQuality: Sendable {
+        public let qp: Int
+        public let averageQP: Double
+        public let clarityDuration: Duration?
+        package let measuredFrom: ContinuousClock.Instant?
+
+        public init(qp: Int, averageQP: Double, clarityDuration: Duration?) {
+            self.init(qp: qp, averageQP: averageQP, clarityDuration: clarityDuration, measuredFrom: nil)
+        }
+
+        package init(qp: Int, averageQP: Double, clarityDuration: Duration?, measuredFrom: ContinuousClock.Instant?) {
+            self.qp = qp
+            self.averageQP = averageQP
+            self.clarityDuration = clarityDuration
+            self.measuredFrom = measuredFrom
+        }
+    }
+
     public struct OutboundVideo: Sendable {
         public let id: String
         public let timestampSeconds: Double
@@ -173,13 +191,15 @@ public struct PeerStatistics: Sendable {
     public let inboundVideo: InboundVideo?
     public let outboundVideo: OutboundVideo?
     public let selectedCandidatePair: CandidatePair?
+    public let decodedVideoQuality: DecodedVideoQuality?
 
     public init(
         inboundVideo: InboundVideo? = nil, outboundVideo: OutboundVideo? = nil,
-        selectedCandidatePair: CandidatePair? = nil
+        selectedCandidatePair: CandidatePair? = nil, decodedVideoQuality: DecodedVideoQuality? = nil
     ) {
         self.inboundVideo = inboundVideo
         self.outboundVideo = outboundVideo
         self.selectedCandidatePair = selectedCandidatePair
+        self.decodedVideoQuality = decodedVideoQuality
     }
 }

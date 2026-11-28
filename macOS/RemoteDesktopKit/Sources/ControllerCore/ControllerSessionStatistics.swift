@@ -34,6 +34,7 @@ public struct ControllerSessionStatistics: Sendable {
     private let freezeCount: Double?
     private let totalFreezesDuration: Double?
     private let decoderImplementation: String?
+    private let decodedVideoQuality: PeerStatistics.DecodedVideoQuality?
     private let hostVideo: HostVideoDiagnostics?
     private let localNetworkInterface: VideoNetworkInterface?
 
@@ -68,6 +69,7 @@ public struct ControllerSessionStatistics: Sendable {
         path = pair?.path
         localNetworkInterface = pair?.localNetworkInterface
         self.hostVideo = hostVideo
+        decodedVideoQuality = report.decodedVideoQuality
 
         let video = report.inboundVideo
         jitterBufferMilliseconds = averageMilliseconds(video?.jitterBufferDelay, count: video?.jitterBufferEmittedCount)
@@ -172,6 +174,8 @@ public struct ControllerSessionStatistics: Sendable {
             ("抖动缓冲", diagnosticValue(jitterBufferMilliseconds, unit: milliseconds)),
             ("抖动缓冲目标", diagnosticValue(jitterBufferTargetMilliseconds, unit: milliseconds)),
             ("解码", diagnosticValue(decodeMilliseconds, unit: milliseconds)),
+            ("解码帧 QP", diagnosticValue(decodedVideoQuality.map { Double($0.qp) })),
+            ("画面清晰用时", Self.format(decodedVideoQuality?.clarityDuration, unit: milliseconds)),
             ("处理", diagnosticValue(processingMilliseconds, unit: milliseconds)),
             ("渲染一帧估算", diagnosticValue(renderIntervalMilliseconds, unit: milliseconds)),
             ("累计丢帧", diagnosticValue(framesDropped)),

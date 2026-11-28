@@ -16,6 +16,7 @@ import Synchronization
     }()
     private let factory: RTCPeerConnectionFactory?
     private let video: WebRTCVideo?
+    private let monitorEncoder: Bool
 
     package static func initializeWebRTC() {
         _ = initializeFieldTrials
@@ -23,32 +24,32 @@ import Synchronization
 
     public convenience init(video: WebRTCVideo? = nil) {
         Self.initializeWebRTC()
-        self.init(factory: RTCPeerConnectionFactory(
-            encoderFactory: SharedDisplayEncoderFactory(),
-            decoderFactory: SharedDisplayDecoderFactory()
-        ), video: video)
+        self.init(factory: nil, video: video)
     }
 
-    package init(factory: RTCPeerConnectionFactory?, video: WebRTCVideo? = nil) {
+    package init(factory: RTCPeerConnectionFactory?, video: WebRTCVideo? = nil, monitorEncoder: Bool = false) {
         self.factory = factory
         self.video = video
+        self.monitorEncoder = monitorEncoder
     }
 
     public static func monitoringHostEncoder() -> WebRTCSessionFactory {
         initializeWebRTC()
         _ = VideoEncoderLog.callbackLogger
-        return WebRTCSessionFactory(factory: nil)
+        return WebRTCSessionFactory(factory: nil, monitorEncoder: true)
     }
 
     public func makePeer(iceServers: [ICEServer], codec: VideoCodec) throws -> any HostSessionPeer & ControllerSessionPeer {
-        let encoderLog = factory == nil ? VideoEncoderLog() : nil
+        let encoderLog = monitorEncoder ? VideoEncoderLog() : nil
+        let decodedQuality = H264VideoQuality()
         let factory = self.factory ?? RTCPeerConnectionFactory(
             encoderFactory: SharedDisplayEncoderFactory(encoderLog: encoderLog),
-            decoderFactory: SharedDisplayDecoderFactory()
+            decoderFactory: SharedDisplayDecoderFactory(quality: decodedQuality)
         )
         switch codec {
         case .h264:
-            return try WebRTCPeer(factory: factory, iceServers: iceServers, video: video, encoderLog: encoderLog)
+            return try WebRTCPeer(factory: factory, iceServers: iceServers, video: video, encoderLog: encoderLog,
+                                  decodedQuality: decodedQuality)
         }
     }
 }
@@ -81,7 +82,17 @@ private final class SharedDisplayEncoderFactory: RTCVideoEncoderFactoryH264 {
 }
 
 private final class SharedDisplayDecoderFactory: RTCVideoDecoderFactoryH264 {
+    private let quality: H264VideoQuality
+
+    init(quality: H264VideoQuality) {
+        self.quality = quality
+        super.init()
+    }
+
     override func supportedCodecs() -> [RTCVideoCodecInfo] { sharedDisplayCodecs() }
+    override func createDecoder(_ info: RTCVideoCodecInfo) -> (any RTCVideoDecoder)? {
+        ObservedH264Decoder(quality: quality)
+    }
 }
 
 enum WebRTCError: Error {
@@ -155,6 +166,7 @@ enum WebRTCError: Error {
     private let video: WebRTCVideo?
     private let encoderLog: VideoEncoderLog?
     private let recoveryLog: FlexFECRecoveryLog?
+    private let decodedQuality: H264VideoQuality
     private var sharedDisplaySender: SharedDisplaySender?
     private let videoTransport = VideoTransport()
     private var videoBitrateFloorTask: Task<Void, Never>?
@@ -171,7 +183,7 @@ enum WebRTCError: Error {
     private var closed = false
 
     init(factory: RTCPeerConnectionFactory, iceServers: [ICEServer], video: WebRTCVideo?,
-         encoderLog: VideoEncoderLog?) throws {
+         encoderLog: VideoEncoderLog?, decodedQuality: H264VideoQuality) throws {
         let configuration = RTCConfiguration()
         configuration.sdpSemantics = .unifiedPlan
         configuration.enableDscp = true
@@ -187,6 +199,7 @@ enum WebRTCError: Error {
         self.factory = factory
         self.video = video
         self.encoderLog = encoderLog
+        self.decodedQuality = decodedQuality
         self.recoveryLog = video == nil ? nil : FlexFECRecoveryLog()
         (localCandidates, candidateOutput) = AsyncStream.makeStream()
         super.init()
@@ -266,11 +279,11 @@ enum WebRTCError: Error {
         stream: AsyncStream<PeerStatistics>, continuation: AsyncStream<PeerStatistics>.Continuation
     ) {
         let response = AsyncStream.makeStream(of: PeerStatistics.self, bufferingPolicy: .bufferingNewest(1))
-        connection.statistics { @Sendable [weak self, recoveryLog, encoderLog] report in
+        connection.statistics { @Sendable [weak self, recoveryLog, encoderLog, decodedQuality] report in
             let candidates = self?.candidateInterfaces.withLock { $0 } ?? LocalICECandidates()
             response.continuation.yield(Self.statistics(
                 from: report, localCandidates: candidates, recoveryLog: recoveryLog,
-                largestKeyFrameBytes: encoderLog?.largestKeyFrameBytes
+                largestKeyFrameBytes: encoderLog?.largestKeyFrameBytes, decodedQuality: decodedQuality.snapshot
             ))
             response.continuation.finish()
         }
@@ -290,7 +303,7 @@ enum WebRTCError: Error {
 
     private nonisolated static func statistics(
         from report: RTCStatisticsReport, localCandidates: LocalICECandidates,
-        recoveryLog: FlexFECRecoveryLog?, largestKeyFrameBytes: Int?
+        recoveryLog: FlexFECRecoveryLog?, largestKeyFrameBytes: Int?, decodedQuality: PeerStatistics.DecodedVideoQuality?
     ) -> PeerStatistics {
         let records = report.statistics
         let inbound = records.values.first {
@@ -365,7 +378,8 @@ enum WebRTCError: Error {
                 }
             )
         }
-        return PeerStatistics(inboundVideo: video, outboundVideo: sentVideo, selectedCandidatePair: pair)
+        return PeerStatistics(inboundVideo: video, outboundVideo: sentVideo, selectedCandidatePair: pair,
+                              decodedVideoQuality: decodedQuality)
     }
 
     nonisolated func dataChannel(_ channel: RTCDataChannel, didReceiveMessageWith buffer: RTCDataBuffer) {
@@ -576,7 +590,7 @@ enum WebRTCError: Error {
 
     @objc(peerConnection:didChangeStandardizedIceConnectionState:)
     nonisolated func peerConnection(_ connection: RTCPeerConnection, didChangeStandardizedIceConnectionState state: RTCIceConnectionState) {
-        Task { @MainActor [weak self] in
+        DispatchQueue.main.async { [weak self] in
             guard let self, !closed else { return }
             iceDisconnectionCheck?.cancel()
             iceDisconnectionCheck = nil
@@ -598,6 +612,11 @@ enum WebRTCError: Error {
 
     nonisolated func peerConnection(_ connection: RTCPeerConnection, didChange state: RTCPeerConnectionState) {
         videoTransport.update(state)
+        if state == .connected {
+            decodedQuality.connected()
+        } else {
+            decodedQuality.disconnected()
+        }
         if state == .failed { reportFailure() }
     }
 
@@ -690,7 +709,7 @@ private final class WebRTCSharedDisplayTrack: SharedDisplayVideoSink, @unchecked
     }
 
     func capture(
-        _ buffer: CVPixelBuffer, timestampNanoseconds: Int64, onEncoded: (@Sendable () -> Void)?
+        _ buffer: CVPixelBuffer, timestampNanoseconds: Int64, options: SharedDisplayFrameOptions
     ) -> Bool {
         guard transport.isConnected else { return false }
         // The native source truncates these timestamps to microseconds.
@@ -699,8 +718,9 @@ private final class WebRTCSharedDisplayTrack: SharedDisplayVideoSink, @unchecked
             lastTimestamp = next
             return next
         }
-        let rtcBuffer = onEncoded.map { RefreshVideoBuffer(pixelBuffer: buffer, onEncoded: $0) }
-            ?? RTCCVPixelBuffer(pixelBuffer: buffer)
+        let rtcBuffer = options.forceKeyFrame || options.onEncoded != nil || options.refinementAge > .zero
+            ? SharedDisplayVideoBuffer(pixelBuffer: buffer, options: options)
+            : RTCCVPixelBuffer(pixelBuffer: buffer)
         let frame = RTCVideoFrame(buffer: rtcBuffer, rotation: ._0, timeStampNs: timestamp)
         source.capturer(capturer, didCapture: frame)
         return true

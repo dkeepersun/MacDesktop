@@ -854,6 +854,47 @@ private enum SessionPowerEnd: CaseIterable {
     #expect(peer.steps.last == "close")
 }
 
+@Test @MainActor func hostRequestsTheStaticDisplayAgainOnlyAfterICERecovers() async throws {
+    let peer = OfferPeer()
+    let capture = Capture()
+    let host = HostSessionEngine(capture: capture, access: grantedHostPermissions(),
+                                 makePeer: { _, _ in peer }, send: { _ in })
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "s", iceServers: [])))
+    let pixels = try testVideoBuffer()
+    let sink = try #require(capture.sink)
+    var time: Int64 = 0
+    capture.onStaticRefresh = { sink.capture(pixels, timestampNanoseconds: time) }
+
+    peer.onICEConnectivityChange?(.restored)
+    #expect(peer.video.frameCount == 0)
+    sink.capture(pixels, timestampNanoseconds: time)
+    peer.video.dropsVideo.withLock { $0 = true }
+    time += 300_000_000
+    let encoded = Mutex(false)
+    sink.capture(pixels, timestampNanoseconds: time) { encoded.withLock { $0 = true } }
+    #expect(encoded.withLock { $0 })
+    #expect(peer.video.frameCount == 2)
+    #expect(peer.video.receivedFrameCount == 1)
+
+    peer.onICEConnectivityChange?(.disconnected)
+    #expect(peer.video.frameCount == 2)
+    peer.video.dropsVideo.withLock { $0 = false }
+    time += 100_000_000
+    let recoveredAt = time
+    peer.onICEConnectivityChange?(.restored)
+    let receivedAt = try #require(peer.video.latestReceivedTimestamp)
+    #expect(receivedAt >= recoveredAt && receivedAt - recoveredAt < 1_000_000_000)
+    #expect(peer.video.receivedFrameCount == 2)
+    peer.onICEConnectivityChange?(.restored)
+    #expect(peer.video.frameCount == 3)
+
+    let oldCallback = peer.onICEConnectivityChange
+    await host.close()
+    oldCallback?(.disconnected)
+    oldCallback?(.restored)
+    #expect(peer.video.frameCount == 3)
+}
+
 @Test @MainActor func hostReportsTheSelectedICEPathAndPreservesTheDisconnectReason() async throws {
     let peer = OfferPeer()
     let host = HostSessionEngine(capture: Capture(), access: grantedHostPermissions(),
@@ -2527,6 +2568,7 @@ private func echoIDs(through end: UInt64, from stream: AsyncStream<InputMessage>
     let localCandidates: AsyncStream<ICECandidate>
     var onInput: ((InputChannelEvent) -> Void)?
     var onPointer: ((InputChannelEvent) -> Void)?
+    var onICEConnectivityChange: ((ICEConnectivityChange) -> Void)?
     var hasInputBufferCapacity = true
     let echoes = AsyncStream.makeStream(of: InputMessage.self)
     var acceptsEcho: (InputMessage) -> Bool = { _ in true }
@@ -2609,17 +2651,27 @@ private final class VideoSink: SharedDisplayVideoSink {
     private let beforeCapture: @Sendable () -> Void
     private let frames = Mutex(0)
     var frameCount: Int { frames.withLock { $0 } }
+    let dropsVideo = Mutex(false)
+    private let received = Mutex<(count: Int, lastTimestamp: Int64?)>((0, nil))
+    var receivedFrameCount: Int { received.withLock { $0.count } }
+    var latestReceivedTimestamp: Int64? { received.withLock { $0.lastTimestamp } }
 
     init(beforeCapture: @escaping @Sendable () -> Void = {}) {
         self.beforeCapture = beforeCapture
     }
 
     func capture(
-        _ buffer: CVPixelBuffer, timestampNanoseconds: Int64, onEncoded: (@Sendable () -> Void)?
+        _ buffer: CVPixelBuffer, timestampNanoseconds: Int64, options: SharedDisplayFrameOptions
     ) -> Bool {
         beforeCapture()
         frames.withLock { $0 += 1 }
-        onEncoded?()
+        options.onEncoded?()
+        if !dropsVideo.withLock({ $0 }) {
+            received.withLock {
+                $0.count += 1
+                $0.lastTimestamp = timestampNanoseconds
+            }
+        }
         return true
     }
 }
@@ -2641,6 +2693,8 @@ private func testVideoBuffer() throws -> CVPixelBuffer {
     var begin: @MainActor () async throws -> Void = {}
     var startError: Error?
     var sink: (any SharedDisplayVideoSink)?
+    var onStaticRefresh: (() -> Void)?
+    func refreshStaticFrame() { onStaticRefresh?() }
     private(set) var outputSize: CGSize?
     private(set) var videoConfiguration: SharedDisplayVideoConfiguration?
     private(set) var startedDisplayIDs: [CGDirectDisplayID] = []
@@ -4338,6 +4392,8 @@ private enum StalledShutdownStep: CaseIterable {
         }
         started = true
     }
+
+    func refreshStaticFrame() {}
 
     func stop() async {
         if started { stoppedAfterStart.continuation.yield() }

@@ -1496,6 +1496,22 @@ private func echo(for input: InputMessage) -> InputMessage {
     })
 }
 
+@Test @MainActor func sessionStatisticsShowDecodedQualityWhenAvailable() async throws {
+    let fixture = try await ControllerFixture()
+    defer { fixture.connection.finish() }
+    try await fixture.startSession(openInput: true)
+    let missing = try #require(await fixture.controller.sampleStatistics())
+    #expect(missing.videoLatencyFields.contains { $0.label == "解码帧 QP" && $0.value == "—" })
+    #expect(missing.videoLatencyFields.contains { $0.label == "画面清晰用时" && $0.value == "—" })
+
+    fixture.peer.report = PeerStatistics(
+        decodedVideoQuality: .init(qp: 22, averageQP: 24.5, clarityDuration: .milliseconds(145))
+    )
+    let measured = try #require(await fixture.controller.sampleStatistics())
+    #expect(measured.videoLatencyFields.contains { $0.label == "解码帧 QP" && $0.value == 22.formatted() })
+    #expect(measured.videoLatencyFields.contains { $0.label == "画面清晰用时" && $0.value == "\(145.formatted()) 毫秒" })
+}
+
 private let qualitySamples: [(Double?, Double?, Double?, ControllerSessionStatistics.ConnectionQuality)] = [
     (59, 0, 30, .good),
     (60, 0, 30, .fair), (59, 1, 30, .fair), (59, 0, 29, .fair),
@@ -5194,6 +5210,7 @@ private final class SlowHostPasteboard: NSObject, SystemPasteboardAccess, NSPast
 }
 
 @MainActor private final class BufferedHostPeer: HostSessionPeer {
+    var onICEConnectivityChange: ((ICEConnectivityChange) -> Void)?
     let clipboardChannel = SessionTransferChannel()
     var transferChannel: (any TransferChannel)? { clipboardChannel }
     func readStatistics() async -> PeerStatistics { PeerStatistics() }
@@ -5281,6 +5298,7 @@ private final class SlowHostPasteboard: NSObject, SystemPasteboardAccess, NSPast
         displayID: CGDirectDisplayID, configuration: SharedDisplayVideoConfiguration,
         sendingTo sink: any SharedDisplayVideoSink
     ) async throws { videoSink = sink }
+    func refreshStaticFrame() {}
     func stop() async { videoSink = nil }
     func deliverFrame(_ buffer: CVPixelBuffer) throws {
         let sink = try #require(videoSink)
@@ -5292,7 +5310,7 @@ private final class SlowHostPasteboard: NSObject, SystemPasteboardAccess, NSPast
 
 private final class InputTestVideoSink: SharedDisplayVideoSink {
     func capture(
-        _ buffer: CVPixelBuffer, timestampNanoseconds: Int64, onEncoded: (@Sendable () -> Void)?
+        _ buffer: CVPixelBuffer, timestampNanoseconds: Int64, options: SharedDisplayFrameOptions
     ) -> Bool { true }
 }
 

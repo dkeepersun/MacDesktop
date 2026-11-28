@@ -65,11 +65,11 @@ package final class VideoEncoderLog: Sendable {
 }
 
 // The native source keeps the buffer for full-resolution frames and translates their timestamps.
-final class RefreshVideoBuffer: RTCCVPixelBuffer {
-    let onEncoded: @Sendable () -> Void
+final class SharedDisplayVideoBuffer: RTCCVPixelBuffer {
+    let options: SharedDisplayFrameOptions
 
-    init(pixelBuffer: CVPixelBuffer, onEncoded: @escaping @Sendable () -> Void) {
-        self.onEncoded = onEncoded
+    init(pixelBuffer: CVPixelBuffer, options: SharedDisplayFrameOptions) {
+        self.options = options
         let width = Int32(CVPixelBufferGetWidth(pixelBuffer))
         let height = Int32(CVPixelBufferGetHeight(pixelBuffer))
         super.init(pixelBuffer: pixelBuffer, adaptedWidth: width, adaptedHeight: height,
@@ -78,8 +78,13 @@ final class RefreshVideoBuffer: RTCCVPixelBuffer {
 }
 
 final class ObservedH264Encoder: RTCVideoEncoderH264 {
+    private struct PendingFrame {
+        let timestamp: UInt32
+        let options: SharedDisplayFrameOptions
+    }
+
     private let log: VideoEncoderLog
-    private let pendingRefresh = Mutex<(timestamp: UInt32, onEncoded: @Sendable () -> Void)?>(nil)
+    private let pendingFrames = Mutex<[PendingFrame]>([])
 
     init(codecInfo: RTCVideoCodecInfo, log: VideoEncoderLog) {
         self.log = log
@@ -97,14 +102,15 @@ final class ObservedH264Encoder: RTCVideoEncoderH264 {
         }
         super.setCallback { [log, weak self] frame, info in
             if frame.frameType == .videoFrameKey { log.recordKeyFrame(bytes: frame.buffer.count) }
+            let options = self?.pendingFrames.withLock { pending -> SharedDisplayFrameOptions? in
+                guard let index = pending.firstIndex(where: { $0.timestamp == frame.timeStamp }) else { return nil }
+                return pending.remove(at: index).options
+            }
+            frame.buffer = H264FrameQP.attaching(frame.qp.intValue, refinementAge: options?.refinementAge ?? .zero,
+                                                 to: frame.buffer)
             let accepted = callback(frame, info)
-            if accepted {
-                let onEncoded = self?.pendingRefresh.withLock { refresh -> (@Sendable () -> Void)? in
-                    guard let pending = refresh, pending.timestamp == frame.timeStamp else { return nil }
-                    refresh = nil
-                    return pending.onEncoded
-                }
-                onEncoded?()
+            if accepted, let options, !options.forceKeyFrame || frame.frameType == .videoFrameKey {
+                options.onEncoded?()
             }
             return accepted
         }
@@ -112,9 +118,15 @@ final class ObservedH264Encoder: RTCVideoEncoderH264 {
 
     override func encode(_ frame: RTCVideoFrame, codecSpecificInfo info: (any RTCCodecSpecificInfo)?,
                          frameTypes: [NSNumber]) -> Int {
-        if let buffer = frame.buffer as? RefreshVideoBuffer {
-            pendingRefresh.withLock { $0 = (UInt32(bitPattern: frame.timeStamp), buffer.onEncoded) }
+        let options = (frame.buffer as? SharedDisplayVideoBuffer)?.options
+        if let options {
+            pendingFrames.withLock {
+                if $0.count == 16 { $0.removeFirst() }
+                $0.append(.init(timestamp: UInt32(bitPattern: frame.timeStamp), options: options))
+            }
         }
+        let frameTypes = options?.forceKeyFrame == true
+            ? [NSNumber(value: RTCFrameType.videoFrameKey.rawValue)] : frameTypes
         return log.capturing { super.encode(frame, codecSpecificInfo: info, frameTypes: frameTypes) }
     }
 }
