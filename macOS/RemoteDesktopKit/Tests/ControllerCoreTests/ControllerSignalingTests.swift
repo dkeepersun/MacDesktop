@@ -5744,6 +5744,42 @@ private final class InputTestVideoSink: SharedDisplayVideoSink {
     #expect(restored.sent.last?.payload == .sessionEnded(sessionID: "original", reason: .peerEnded))
 }
 
+@Test(.timeLimit(.minutes(1))) @MainActor func removingTheControllerEndsThePeerBeforeSignalingRetries() async throws {
+    let clock = ReconnectClock()
+    let original = FakeSignalingConnection()
+    let restored = FakeSignalingConnection()
+    let peer = AnswerPeer()
+    var connections = [original, restored].makeIterator()
+    let host = Device(role: .host, name: "Mac mini", installationID: "mini-1", online: true)
+    let list = SignalingMessage(.deviceList([host]))
+    let controller = ControllerSessionEngine(
+        name: "MacBook", installationID: "install-1", makePeer: { _, _ in peer },
+        makeConnection: { _ in connections.next() }, now: { clock.now }, sleepUntil: clock.sleep
+    )
+    defer {
+        original.finish()
+        restored.finish()
+    }
+
+    controller.connect(to: "server")
+    try await original.waitForRegistration()
+    try await original.deliver(list)
+    try #require(await controller.requestSession(with: host))
+    try await original.deliver(SignalingMessage(.sessionStarted(sessionID: "removed", iceServers: [])))
+    peer.onInput?(.opened)
+    await peer.onPathChange?(.direct)
+    original.finish(throwing: .deviceRemoved)
+
+    try #require(await waitFor(.seconds(1)) { peer.closed })
+    #expect(controller.state == .disconnected(.controllerDisconnected))
+    #expect(controller.serverStatus == .reconnecting)
+    clock.advance(to: 1)
+    try await restored.waitForRegistration()
+    #expect(restored.sent.first?.sessionResume == SessionResume())
+    try await restored.deliver(list)
+    #expect(restored.requestedHosts.isEmpty)
+}
+
 @Test(.timeLimit(.minutes(1)), arguments: [true, false])
 @MainActor func mediaFailureDuringSignalingRecoveryRestoresSessionOrStopsOnAccessDenied(accessDenied: Bool) async throws {
     let clock = ReconnectClock()

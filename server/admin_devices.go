@@ -53,25 +53,27 @@ func (s *signaling) dropDevice(id deviceID) bool {
 	if id.role == roleController {
 		reason = reasonControllerDisconnected
 	}
+	end := func(sessionID string) sessionEnded {
+		return sessionEnded{envelope: envelope{Type: typeSessionEnded}, SessionID: sessionID, Reason: reason}
+	}
 	for _, current := range entry.sessions {
-		s.endSession(current, id, sessionEnded{envelope: envelope{Type: typeSessionEnded}, SessionID: current.id, Reason: reason})
+		s.endSession(current, id, end(current.id))
+	}
+	if p := entry.peer; p != nil && p.resume != nil {
+		s.recordSessionEnd(id, p.resume.other(id), end(p.resume.SessionID))
 	}
 	for otherID, ended := range entry.endReports {
-		if other := s.devices[otherID]; other != nil && other.peer == nil {
-			// The sender is about to leave the registry, so retain its report on the recipient.
-			if other.removedPeerEnds == nil {
-				other.removedPeerEnds = make(map[deviceID]sessionEnded)
-			}
-			other.removedPeerEnds[id] = ended
+		if other := s.devices[otherID]; other != nil {
+			other.rememberRemovedPeerEnd(id, ended)
 		}
 	}
 	delete(s.devices, id)
 	for otherID, other := range s.devices {
 		delete(other.endReports, id)
 		if p := other.peer; p != nil && p.resume != nil && p.resume.other(otherID) == id {
-			p.deliverSessionEnd(id, sessionEnded{
-				envelope: envelope{Type: typeSessionEnded}, SessionID: p.resume.SessionID, Reason: reason,
-			})
+			ended := end(p.resume.SessionID)
+			other.rememberRemovedPeerEnd(id, ended)
+			p.deliverSessionEnd(id, ended)
 		}
 	}
 	s.offlineDevices = slices.DeleteFunc(s.offlineDevices, func(offline deviceID) bool { return offline == id })
@@ -85,4 +87,12 @@ func (s *signaling) dropDevice(id deviceID) bool {
 	s.broadcastDevices()
 	s.notifyAdmin()
 	return true
+}
+
+// Removing the sender must not drop the notice when the recipient replaces its socket.
+func (entry *registeredDevice) rememberRemovedPeerEnd(sender deviceID, ended sessionEnded) {
+	if entry.removedPeerEnds == nil {
+		entry.removedPeerEnds = make(map[deviceID]sessionEnded)
+	}
+	entry.removedPeerEnds[sender] = ended
 }

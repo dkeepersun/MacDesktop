@@ -693,18 +693,24 @@ public enum HostSessionState: Equatable, Sendable {
             task.cancel()
         }
         reader = nil
+        let outcome = sendError.map { Result<Void, any Error>.failure($0) } ?? result
+        if case .failure(let error) = outcome, let exit = error as? SignalingExit {
+            let wasAwaitingEndReason = sessionAwaitingEndReasonID != nil
+            sessionAwaitingEndReasonID = nil
+            if exit == .deviceRemoved {
+                pendingSessionEnd = nil
+                if wasAwaitingEndReason { sessionDisconnected(.hostDisconnected) }
+                _ = finish(.hostDisconnected, notify: false)
+            } else {
+                _ = finish(.networkInterrupted, notify: false)
+            }
+            throw exit
+        }
         if Task.isCancelled { sessionAwaitingEndReasonID = nil }
         if !inputChannelReady || Task.isCancelled {
             _ = finish(.networkInterrupted, notify: false, awaitRemoteEnd: !Task.isCancelled)
         }
-        do {
-            if let sendError { throw sendError }
-            try result.get()
-        } catch let exit as SignalingExit {
-            sessionAwaitingEndReasonID = nil
-            _ = finish(.networkInterrupted, notify: false)
-            throw exit
-        }
+        try outcome.get()
     }
 
     public func disconnect() async {

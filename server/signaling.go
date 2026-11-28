@@ -352,9 +352,6 @@ func (s *signaling) register(p *peer, message *registration) error {
 		})
 		entry.removedPeerEnds = previous.removedPeerEnds
 		for senderID, message := range entry.removedPeerEnds {
-			if !p.claims(message.SessionID, senderID) {
-				delete(entry.removedPeerEnds, senderID)
-			}
 			p.deliverSessionEnd(senderID, message)
 		}
 	}
@@ -399,10 +396,13 @@ func (s *signaling) startSession(controller *peer, hostInstallationID string, re
 		resumable: host.supportsResume && controller.supportsResume,
 	}
 	s.addSession(current)
+	controllerDevice := s.devices[controller.id]
 	delete(device.endReports, controller.id)
-	delete(s.devices[controller.id].endReports, host.id)
+	delete(device.removedPeerEnds, controller.id)
+	delete(controllerDevice.endReports, host.id)
+	delete(controllerDevice.removedPeerEnds, host.id)
 	started := sessionStarted{
-		ControllerName:           s.devices[controller.id].name,
+		ControllerName:           controllerDevice.name,
 		ControllerInstallationID: controller.id.installationID,
 		Reconnecting:             reconnecting,
 		envelope:                 envelope{Type: typeSessionStarted},

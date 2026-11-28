@@ -881,9 +881,10 @@ public enum ControllerMouseEvent {
             }
             let wasReady = signalingReady
             let shouldRetry = failure != .accessDenied
+            let shouldRecoverSession = shouldRetry && failure != .deviceRemoved
             serverStatus = wasReady && shouldRetry ? .reconnecting : .failed(failure)
             let retryAt = now() + .seconds(wasReady ? 1 : 8)
-            if shouldRetry, inputChannelState == .open {
+            if shouldRecoverSession, inputChannelState == .open {
                 if wasReady {
                     logger.notice("Signaling reconnect reason=signalingLost with input channel open")
                 }
@@ -891,14 +892,21 @@ public enum ControllerMouseEvent {
                 startConnection(address: address, accessKey: accessKey, retryAt: retryAt)
                 return
             }
-            if shouldRetry, beginReconnect(.signalingLost) {
+            if shouldRecoverSession, beginReconnect(.signalingLost) {
                 discardConnection()
                 return
             }
             clearSignaling()
+            if failure == .deviceRemoved {
+                pendingSessionEnd = nil
+                resumeHostID = nil
+                lastConnectedHostID = nil
+            }
             if reconnectStartedAt != nil { lastConnectedHostID = nil }
             stopReconnecting()
-            if state.active { state = .disconnected(.networkInterrupted) }
+            if state.active {
+                state = .disconnected(failure == .deviceRemoved ? .controllerDisconnected : .networkInterrupted)
+            }
             clearSession()
             if shouldRetry {
                 startConnection(address: address, accessKey: accessKey, retryAt: retryAt)

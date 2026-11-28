@@ -3647,6 +3647,47 @@ private enum ProbeFailure: Error {
     await signaling.shutdown(engine: host)
 }
 
+private enum HostRemovalOrder: CaseIterable { case removalFirst, inputClosesFirst, peerFailsFirst }
+
+@Test(.timeLimit(.minutes(1)), arguments: HostRemovalOrder.allCases)
+@MainActor private func removingTheHostReleasesInputAndClosesItsPeer(order: HostRemovalOrder) async throws {
+    let socket = HostSignalingConnection()
+    let peer = OfferPeer()
+    let capture = Capture()
+    var keys: [Bool] = []
+    let host = HostSessionEngine(
+        capture: capture, access: grantedHostPermissions(),
+        injectKey: { keys.append($0.isDown); return true },
+        makePeer: { _, _ in peer }, send: socket.send
+    )
+    let connection = Task {
+        try await host.runSignaling(on: socket, name: "mini", installationID: "host-1")
+    }
+    defer { socket.incoming.continuation.finish() }
+    socket.incoming.continuation.yield(SignalingMessage(.sessionStarted(
+        sessionID: "removed", iceServers: [], controllerInstallationID: "controller-1"
+    )))
+    try await waitFor { socket.sent.last?.kind == .offer }
+    try #require(socket.sent.last?.kind == .offer)
+    peer.onInput?(.opened)
+    await peer.onPathChange?(.direct)
+    peer.onInput?(.message(InputMessage(1, .keyDown("KeyA"))))
+    try await waitFor { keys == [true] }
+    try #require(keys == [true])
+
+    switch order {
+    case .removalFirst: break
+    case .inputClosesFirst: peer.onInput?(.closed)
+    case .peerFailsFirst: await peer.onPathChange?(.failed)
+    }
+    socket.afterReceiving = { throw SignalingExit.deviceRemoved }
+    socket.incoming.continuation.finish()
+    await #expect(throws: SignalingExit.deviceRemoved) { try await connection.value }
+    try await waitFor { peer.closed && capture.sink == nil && keys == [true, false] }
+    #expect(peer.closed && capture.sink == nil && keys == [true, false])
+    #expect(host.state == .disconnected(.hostDisconnected))
+}
+
 @Test(.timeLimit(.minutes(1)), arguments: [false, true])
 @MainActor func hostRecognizesEndDeliveredAfterInputAndSignalingClose(replacementStartsFirst: Bool) async throws {
     let original = HostSignalingConnection()

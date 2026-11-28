@@ -11,7 +11,7 @@ public enum ServerConnectionStatus: Equatable {
 
 public enum ServerConnectionFailure: LocalizedError, Equatable {
     case invalidAddress, addressResolution, certificate, accessDenied
-    case connectionRefused, timeout, interrupted, replaced
+    case connectionRefused, timeout, interrupted, replaced, deviceRemoved
     case other(String)
 
     public var errorDescription: String? {
@@ -24,6 +24,7 @@ public enum ServerConnectionFailure: LocalizedError, Equatable {
         case .timeout: "连接超时"
         case .interrupted: "网络连接已中断"
         case .replaced: "控制端已在另一处连接"
+        case .deviceRemoved: "设备已被机主移除"
         case let .other(reason): reason
         }
     }
@@ -32,6 +33,7 @@ public enum ServerConnectionFailure: LocalizedError, Equatable {
         switch error as? SignalingExit {
         case .accessDenied: self = .accessDenied
         case .replaced: self = .replaced
+        case .deviceRemoved: self = .deviceRemoved
         case nil:
             switch error as? NWError {
             case .dns: self = .addressResolution

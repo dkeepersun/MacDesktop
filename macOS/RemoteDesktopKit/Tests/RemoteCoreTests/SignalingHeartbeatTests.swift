@@ -36,14 +36,14 @@ private func listenForSignaling(autoReplyPing: Bool) async throws
 }
 
 private enum SignalingSocketScenario: CaseIterable {
-    case stalled, replaced, accessDenied, goingAway, cancelled
+    case stalled, replaced, accessDenied, deviceRemoved, goingAway, cancelled
 }
 
 @Test(.timeLimit(.minutes(1)), arguments: SignalingSocketScenario.allCases)
 @MainActor private func signalingSocketHandlesHeartbeatAndClose(scenario: SignalingSocketScenario) async throws {
     let (listener, port, connections) = try await listenForSignaling(autoReplyPing: false)
     defer { listener.cancel() }
-    let serverCloses = scenario == .replaced || scenario == .accessDenied
+    let serverCloses = scenario == .replaced || scenario == .accessDenied || scenario == .deviceRemoved
     let socket = try #require(SignalingSocket(serverAddress: "127.0.0.1:\(port)",
                                               heartbeatInterval: serverCloses ? .seconds(15) : .milliseconds(200),
                                               pongTimeout: .milliseconds(200)))
@@ -71,12 +71,16 @@ private enum SignalingSocketScenario: CaseIterable {
         let (_, ping) = await readFrame(from: server)
         try #require(ping?.opcode == .ping)
         await #expect(throws: (any Error).self) { try await run.value }
-    case .replaced, .accessDenied:
+    case .replaced, .accessDenied, .deviceRemoved:
         let close = NWProtocolWebSocket.Metadata(opcode: .close)
-        close.closeCode = .privateCode(scenario == .replaced ? 4001 : 4003)
+        let (code, expected): (UInt16, SignalingExit) = switch scenario {
+        case .replaced: (4001, .replaced)
+        case .accessDenied: (4003, .accessDenied)
+        default: (4005, .deviceRemoved)
+        }
+        close.closeCode = .privateCode(code)
         let context = NWConnection.ContentContext(identifier: "server-close", metadata: [close])
         server.send(content: Data(), contentContext: context, isComplete: true, completion: .idempotent)
-        let expected: SignalingExit = scenario == .replaced ? .replaced : .accessDenied
         await #expect(throws: expected) { try await run.value }
     case .goingAway, .cancelled:
         // A second ping demonstrates that the first pong kept the connection alive.

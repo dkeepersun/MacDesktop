@@ -18,7 +18,7 @@ public extension SignalingConnection {
     }
 }
 
-public enum SignalingExit: Error, Equatable { case replaced, accessDenied }
+public enum SignalingExit: Error, Equatable { case replaced, accessDenied, deviceRemoved }
 
 package struct SignalingCloseError: LocalizedError {
     let reason: String
@@ -29,6 +29,7 @@ package struct SignalingCloseError: LocalizedError {
 public final class SignalingSocket: SignalingConnection, Sendable {
     private static let replacedInstallationCode = NWProtocolWebSocket.CloseCode.privateCode(4001)
     private static let accessDeniedCode = NWProtocolWebSocket.CloseCode.privateCode(4003)
+    private static let deviceRemovedCode = NWProtocolWebSocket.CloseCode.privateCode(4005)
     private let socket: NWConnection
     private let queue = DispatchQueue(label: "com.dkeepersun.macdesktop.signaling")
     private let heartbeatInterval: Duration
@@ -147,6 +148,8 @@ public final class SignalingSocket: SignalingConnection, Sendable {
                         continuation.resume(throwing: SignalingExit.replaced)
                     } else if metadata.closeCode == Self.accessDeniedCode {
                         continuation.resume(throwing: SignalingExit.accessDenied)
+                    } else if metadata.closeCode == Self.deviceRemovedCode {
+                        continuation.resume(throwing: SignalingExit.deviceRemoved)
                     } else if let data, let reason = String(data: data, encoding: .utf8), !reason.isEmpty {
                         continuation.resume(throwing: SignalingCloseError(reason: reason, code: metadata.closeCode))
                     } else if metadata.closeCode == .protocolCode(.internalServerError) {
