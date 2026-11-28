@@ -650,6 +650,7 @@ public enum ControllerMouseEvent {
         previous?.cancel()
         guard let previous, let previousSocket else { return }
 
+        // SignalingSocket.finishClose bounds the handshake. This deadline also bounds waiting for the reader to exit.
         let deadline = now() + .seconds(1)
         closingConnection = Task { [sleepUntil] in
             let (closed, completion) = AsyncStream<Void>.makeStream()
@@ -672,10 +673,10 @@ public enum ControllerMouseEvent {
         }
     }
 
-    private func clearSignaling() {
+    private func clearSignaling(keepingHosts: Bool = false) {
         socket = nil
         signalingReady = false
-        hosts = []
+        if !keepingHosts { hosts = [] }
         cancelReconnectRequest()
     }
 
@@ -717,8 +718,15 @@ public enum ControllerMouseEvent {
             }
 
             guard !Task.isCancelled, socket === connection else { return }
-            if exit == nil, beginReconnect() {
-                discardConnection()
+            let replacedDuringReconnect = exit == .replaced && reconnection != nil
+            if exit == nil || replacedDuringReconnect, beginReconnect() {
+                if replacedDuringReconnect {
+                    // The Go service already closed the socket. The existing timer starts the next attempt.
+                    connectionTask = nil
+                    clearSignaling(keepingHosts: true)
+                } else {
+                    discardConnection()
+                }
                 return
             }
             clearSignaling()

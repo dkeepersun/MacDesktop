@@ -79,6 +79,7 @@ public final class SignalingSocket: SignalingConnection, Sendable {
         let frame = NWProtocolWebSocket.Metadata(opcode: .close)
         let expectedReply = NWProtocolWebSocket.CloseCode.protocolCode(code)
         frame.closeCode = expectedReply
+        // ControllerSessionEngine.discardConnection separately bounds waiting for its reader to exit.
         let deadline = Task {
             try await Task.sleep(for: .seconds(1))
             abort()

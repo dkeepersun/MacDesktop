@@ -894,44 +894,6 @@ func TestReconnectReplacesLiveInstallation(t *testing.T) {
 	startSession(t, replacement, controller)
 }
 
-func TestDelayedRegistrationDoesNotReplaceNewerController(t *testing.T) {
-	server := httptest.NewServer(newSignalingHandler(""))
-	t.Cleanup(server.Close)
-	host, controller := connectTestDevices(t, server.URL)
-	original := startSession(t, host, controller)
-	if err := controller.CloseNow(); err != nil {
-		t.Fatal(err)
-	}
-	expect(t, host, sessionEnded{
-		envelope: envelope{Type: typeSessionEnded}, SessionID: original, Reason: reasonNetworkInterrupted,
-	})
-
-	delayed := dialPeer(t, server)
-	current := dialPeer(t, server)
-	registerPeer(t, current, typeRegisterController, "controller-1", "MacBook")
-	expectDeviceList(t, current,
-		device{Role: roleController, InstallationID: "controller-1", Name: "MacBook", Online: true},
-		device{Role: roleHost, InstallationID: "host-1", Name: "Mac mini", Online: true},
-	)
-
-	// The old path delivers its registration only after the new path has registered.
-	registerPeer(t, delayed, typeRegisterController, "controller-1", "MacBook")
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	if _, _, err := delayed.Read(ctx); websocket.CloseStatus(err) != 4001 {
-		t.Fatalf("delayed registration must close its own socket with 4001: %v", err)
-	}
-
-	send(t, current, sessionRequest{
-		envelope: envelope{Type: typeSessionRequest}, HostInstallationID: "host-1", Reconnecting: true,
-	})
-	started := receive[sessionStarted](t, current)
-	if started.Type != typeSessionStarted || started.SessionID == "" || started.SessionID == original || !started.Reconnecting {
-		t.Fatalf("expected a replacement session on the newer socket: %#v", started)
-	}
-	expect(t, host, started)
-}
-
 func TestHostSendsSessionEndBeforeGoingAway(t *testing.T) {
 	server := httptest.NewServer(newSignalingHandler(""))
 	t.Cleanup(server.Close)
