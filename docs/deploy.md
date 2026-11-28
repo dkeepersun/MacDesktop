@@ -164,12 +164,18 @@ sudo journalctl -u mac-desktop.service -u mac-desktop-turn.service \
   -u mac-desktop-certificate.service -n 80 --no-pager
 ```
 
-从 EC2 以外的网络访问管理台。第一条 `curl` 应返回 HTTP `401` 和 `WWW-Authenticate: Basic`。第二条会提示输入密码，输入 `MAC_DESKTOP_ACCESS_KEY` 后应返回 HTTP `200` 和带有「管理台」的 HTML。浏览器也可用任意用户名和同一把访问密钥登录。
+从 EC2 以外的网络用浏览器打开 `https://desktop.dkeepersun.com:9443/`。管理台用**机主**账号登录（DKS-262），不再用访问密钥：
+
+- 还没有账号时显示「创建机主账号」。机主设置码在 EC2 上用 `sudo cat /var/lib/mac-desktop/owner-setup-code` 查看，填好邮箱、密码和设置码后直接登录。设置码用过即删除。
+- 已有机主时显示登录表单。只有机主账号能登录，同一邮箱从同一地址连续输错 5 次后要等 15 分钟。
+- 登录后可以按账号查看设备、移除设备（立即断开）、生成和作废邀请码、给别的账号重置密码、修改自己的密码。浏览器会话 12 小时后过期。
+
+不登录时，下面的命令应返回 HTTP `200` 和只含登录或创建表单的「管理台」页面，`/events` 应返回 `401`：
 
 ```bash
 domain=desktop.dkeepersun.com
-curl -sS -D - -o /dev/null "https://$domain:9443/"
-curl -fsS --user operator "https://$domain:9443/" | grep '<title>管理台'
+curl -fsS "https://$domain:9443/" | grep -E 'action="/admin/(login|setup)"'
+curl -sS -o /dev/null -w '%{http_code}\n' "https://$domain:9443/events"
 ```
 
 在 EC2 上生成一组有效期 10 分钟的测试凭证。用户名采用「过期时间戳:标识」，密码采用 Base64 编码的 HMAC-SHA1，与 Go 服务签发的 TURN 凭证格式一致。把生成的两行用于外网测试。
@@ -252,7 +258,7 @@ scripts/deploy-ec2.sh --rollback ec2-user@desktop.dkeepersun.com
 
 在 `macOS/RemoteDesktop.xcodeproj/project.pbxproj` 的项目级 `Release` 配置中，`BUILT_IN_SERVER_ADDRESS` 已设为 `https://desktop.dkeepersun.com:9443`。如果 H2 选用了其他 Go HTTPS 端口，在这里同步更新。主机和控制端的 Release 构建共用这一个设置。Debug 沿用 `http://localhost:8080`。
 
-以 Release 配置重建并安装两端，清除测试机已有的 `serverAddress` 开发覆盖及启动参数。分别在主机和控制端的设置中填写访问密钥，确认两个设备在管理台上线，再按 [DKS-158](https://linear.app/dksun/issue/DKS-158) 验证跨网会话。
+以 Release 配置重建并安装两端，清除测试机已有的 `serverAddress` 开发覆盖及启动参数。分别在主机和控制端的设置中填写访问密钥，用机主账号登录管理台，确认两个设备上线（在「未关联账号」下，直到 App 改用账号登录），再按 [DKS-158](https://linear.app/dksun/issue/DKS-158) 验证跨网会话。
 
 ## 仓库内验证
 
