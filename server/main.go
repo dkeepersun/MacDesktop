@@ -54,6 +54,7 @@ func main() {
 type signalingServer struct {
 	*http.Server
 	signaling *signaling
+	accounts  *accountStore
 }
 
 func newSignalingServer(turn turnConfig) (*signalingServer, error) {
@@ -62,18 +63,28 @@ func newSignalingServer(turn turnConfig) (*signalingServer, error) {
 		return nil, err
 	}
 	signaling := newSignaling(turn, os.Getenv("MAC_DESKTOP_ACCESS_KEY"))
+	accounts := newMemoryAccountStore()
+	accounts.setupCode = os.Getenv("MAC_DESKTOP_ACCESS_KEY")
 	if dir := os.Getenv("MAC_DESKTOP_DATA_DIR"); dir != "" {
 		if err := signaling.loadDeviceRegistry(dir); err != nil {
 			return nil, err
 		}
+		if accounts, err = openAccountStore(dir); err != nil {
+			return nil, err
+		}
 	}
+	handler := http.NewServeMux()
+	handler.Handle("/api/accounts/", newAccountsHandler(accounts))
+	newAdminConsole(signaling, accounts).register(handler)
+	handler.Handle("/", signaling.handler())
 	return &signalingServer{
 		Server: &http.Server{
-			Handler:           signaling.handler(),
+			Handler:           handler,
 			ReadHeaderTimeout: 5 * time.Second,
 			TLSConfig:         tlsConfig,
 		},
 		signaling: signaling,
+		accounts:  accounts,
 	}, nil
 }
 
