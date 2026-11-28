@@ -354,7 +354,9 @@ public enum ControllerMouseEvent {
             inputSendBlockedAt = blockedAt
             if blockedAt.duration(to: now) >= .milliseconds(250) {
                 captureSuspended = true
+                let pendingHover = pendingMove?.hoverFlags != nil && openPointerPeer != nil ? pendingMove : nil
                 cancelPendingInput()
+                pendingMove = pendingHover
                 continue
             }
             scheduleInputRetry(after: .milliseconds(50))

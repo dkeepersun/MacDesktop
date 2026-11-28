@@ -272,6 +272,50 @@ private func echo(for input: InputMessage) -> InputMessage {
     #expect(fixture.peer.onInput == nil)
 }
 
+@Test(.timeLimit(.minutes(1))) @MainActor func hoverFallsBackToInputWhenTheHostCannotCreatePointer() async throws {
+    let fixture = try await ControllerFixture()
+    defer { fixture.connection.finish() }
+    try await fixture.startSession()
+
+    let hostPeer = BufferedHostPeer { frame in
+        if let message = try? JSONDecoder().decode(InputMessage.self, from: frame) {
+            fixture.peer.onInput?(.message(message))
+        }
+    }
+    hostPeer.rejectPointerCreation = true
+    var sent: [SignalingMessage] = []
+    var posted: [PostedMouseEvent] = []
+    let host = HostSessionEngine(capture: InputTestCapture(), access: GrantedHostPermissionAccess(), inject: {
+        posted.append($0)
+        return true
+    }, makePeer: { _, _ in hostPeer }, send: { message in
+        sent.append(message)
+        try await fixture.connection.deliver(message)
+    })
+    fixture.connection.forward = { [weak host] message in try await host?.receive(message) }
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
+    try #require(sent == [SignalingMessage(.offer(sessionID: "session-1", sdp: "local-offer"))])
+    try #require(hostPeer.channelLabels.contains(SessionDataChannelLabel.input.rawValue))
+    fixture.peer.isPointerChannelOpen = hostPeer.channelLabels.contains(SessionDataChannelLabel.pointer.rawValue)
+    let receiveInput = try #require(hostPeer.onInput)
+    fixture.peer.forwardInput = { receiveInput(.message($0)) }
+    await hostPeer.onPathChange?(.direct)
+    await fixture.peer.onPathChange?(.direct)
+    receiveInput(.opened)
+    fixture.peer.onInput?(.opened)
+    #expect(host.state == .direct)
+    #expect(fixture.controller.state == .direct)
+
+    let point = CGPoint(x: 0.5, y: 0.5)
+    fixture.controller.mouse(.move, at: point, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+    fixture.controller.displayFrame()
+    #expect(fixture.peer.pointerSent.isEmpty)
+    #expect(fixture.peer.inputSent == [InputMessage(1, .move(point))])
+    try #require(try await waitFor(.seconds(2)) { fixture.controller.inputEchoRTT != nil })
+    #expect(posted == [PostedMouseEvent(kind: .move, point: CGPoint(x: 400, y: 225))])
+    await host.close()
+}
+
 @Test(.timeLimit(.minutes(1))) @MainActor func dragAndModifierTransitionsUseReliableInputInOrder() async throws {
     let keyboard = FakeKeyboardTap()
     let fixture = try await ControllerFixture(keyboard: keyboard)
@@ -356,10 +400,10 @@ private func echo(for input: InputMessage) -> InputMessage {
     #expect(posted.map(\.point) == [CGPoint(x: 200, y: 225)])
     #expect(posted.last?.flags.contains(.maskShift) == true)
 
+    controller.mouse(.move, at: CGPoint(x: 0.5, y: 0.5), in: picture)
     try #require(try await waitFor(.seconds(2)) {
         fixture.peer.inputAttempts.contains { $0.action == .releaseAll }
     })
-    controller.mouse(.move, at: CGPoint(x: 0.5, y: 0.5), in: picture)
     controller.displayFrame()
     receiveHover(.message(try #require(fixture.peer.pointerSent.last)))
     #expect(fixture.peer.inputSent.isEmpty)
@@ -2238,9 +2282,11 @@ private let smallCursorPNG = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAIAAA
     let vp8Factory = RTCPeerConnectionFactory(
         encoderFactory: LoopbackVideoEncoderFactory(), decoderFactory: LoopbackVideoDecoderFactory()
     )
+    let controllerPeer = try WebRTCSessionFactory(factory: vp8Factory, video: video).makePeer(iceServers: [], codec: .h264)
+    let hostPeer = try WebRTCSessionFactory(factory: vp8Factory).makePeer(iceServers: [], codec: .h264)
     let keyboard = FakeKeyboardTap()
     let controller = ControllerSessionEngine(
-        name: "MacBook", installationID: "controller", makePeer: WebRTCSessionFactory(factory: vp8Factory, video: video).makePeer,
+        name: "MacBook", installationID: "controller", makePeer: { _, _ in controllerPeer },
         access: FakeControllerPermissionAccess(), makeConnection: { _ in connection }, keyboard: keyboard
     )
     video.onPictureReadyChanged = { [weak controller] ready in controller?.setSessionPictureReady(ready) }
@@ -2252,7 +2298,7 @@ private let smallCursorPNG = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAIAAA
             posted.append($0)
             return true
         },
-        makePeer: WebRTCSessionFactory(factory: vp8Factory).makePeer, send: connection.deliver
+        makePeer: { _, _ in hostPeer }, send: connection.deliver
     )
     connection.forward = { [weak host] message in
         try await host?.receive(message)
@@ -2268,6 +2314,13 @@ private let smallCursorPNG = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAIAAA
     try await host.receive(start)
 
     try #require(await waitFor(.seconds(8)) { host.state == .direct && controller.state == .direct })
+    try #require(await waitFor(.seconds(3)) { hostPeer.isPointerChannelOpen && controllerPeer.isPointerChannelOpen })
+    var receivedHovers: [InputMessage] = []
+    let receivePointer = try #require(hostPeer.onPointer)
+    hostPeer.onPointer = { event in
+        if case .message(let message) = event { receivedHovers.append(message) }
+        receivePointer(event)
+    }
 
     let mouse = SessionMouseInput(controller: controller, video: video)
     // The native view can still have its pre-frame 16:9 bounds when 4:3 video arrives.
@@ -2317,14 +2370,17 @@ private let smallCursorPNG = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAIAAA
         PostedMouseEvent(kind: .drag(.left), point: hoverPoint, clickCount: 1),
         PostedMouseEvent(kind: .up(.left), point: hoverPoint, clickCount: 1),
     ])
+    #expect(receivedHovers == [InputMessage(1, hoverAt: CGPoint(x: 0.375, y: 0.5), modifierFlags: [])])
     #expect(controller.inputEchoRTT != nil)
 
     await controller.disconnect()
+    #expect(!controllerPeer.isPointerChannelOpen && !controllerPeer.hasInputBufferCapacity)
     #expect(video.frameAspectRatio == nil)
     #expect(!controller.keyboardCaptureActive)
     #expect(controller.inputEchoRTT == nil)
     click(focus: .focused, passesForwardingGuards: false)
     await host.close()
+    #expect(!hostPeer.isPointerChannelOpen && !hostPeer.hasInputBufferCapacity)
     #expect(host.state == .disconnected(.peerEnded))
 }
 
@@ -3308,6 +3364,8 @@ private final class SlowHostPasteboard: NSObject, SystemPasteboardAccess, NSPast
     var onInput: ((InputChannelEvent) -> Void)?
     var onPointer: ((InputChannelEvent) -> Void)?
     let hasInputBufferCapacity = true
+    var rejectPointerCreation = false
+    private(set) var channelLabels: [String] = []
     var acceptsInput: () -> Bool = { true }
     let backpressure = AsyncStream.makeStream(of: Void.self, bufferingPolicy: .bufferingNewest(1))
     private let receive: (Data) -> Void
@@ -3345,7 +3403,12 @@ private final class SlowHostPasteboard: NSObject, SystemPasteboardAccess, NSPast
     func addSharedDisplayTrack(configuration: SharedDisplayVideoConfiguration) throws -> any SharedDisplayVideoSink {
         InputTestVideoSink()
     }
-    func createDataChannel(label: String) throws {}
+    func createDataChannel(label: String) throws {
+        if rejectPointerCreation, label == SessionDataChannelLabel.pointer.rawValue {
+            throw CocoaError(.featureUnsupported)
+        }
+        channelLabels.append(label)
+    }
     func makeOffer() async throws -> String { "local-offer" }
     func makeAnswer() async throws -> String { "local-answer" }
     func setRemoteDescription(_ sdp: String, type: SessionDescriptionType) async throws {}

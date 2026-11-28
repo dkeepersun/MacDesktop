@@ -400,7 +400,11 @@ public enum HostSessionState: Equatable, Sendable {
         let sink = SessionVideoSink(try peer.addSharedDisplayTrack(configuration: videoConfiguration))
         captureSink = sink
         try peer.createDataChannel(label: SessionDataChannelLabel.input.rawValue)
-        try peer.createDataChannel(label: SessionDataChannelLabel.pointer.rawValue)
+        do {
+            try peer.createDataChannel(label: SessionDataChannelLabel.pointer.rawValue)
+        } catch {
+            logger.notice("无法创建 pointer 通道，移动将使用 input。错误 \(String(describing: error), privacy: .public)")
+        }
         current.installClipboardTransfer(clipboard: clipboard, role: .host, sleep: transferSleep)
         try peer.createDataChannel(label: SessionDataChannelLabel.transfer.rawValue)
         let previousInput = inputTask
@@ -805,7 +809,7 @@ public enum HostSessionState: Equatable, Sendable {
             guard let self, let session, self.session === session, inputOpen else { return }
             switch event {
             case .message(let message):
-                guard case .move(let point) = message.action, let flags = message.modifierFlags,
+                guard pressed.isEmpty, case .move(let point) = message.action, let flags = message.modifierFlags,
                       lastHoverID.map({ message.eventID > $0 }) ?? true,
                       let location = displayLocation(for: point, capture: capture),
                       inject(PostedMouseEvent(kind: .move, point: location, flags: flags)) else { return }

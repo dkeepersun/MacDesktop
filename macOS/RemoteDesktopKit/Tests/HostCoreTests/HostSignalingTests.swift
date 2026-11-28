@@ -1113,6 +1113,38 @@ private enum SessionPowerEnd: CaseIterable {
     #expect(posted.count == 4)
 }
 
+@Test(.timeLimit(.minutes(1)), arguments: [MouseButton.left, .right])
+@MainActor func hostDiscardsLateHoverWhileAMouseButtonIsHeld(button: MouseButton) async throws {
+    let peer = OfferPeer()
+    var posted: [PostedMouseEvent] = []
+    let host = HostSessionEngine(capture: Capture(), access: grantedHostPermissions(), inject: { event in
+        posted.append(event)
+        return true
+    }, makePeer: { _, _ in peer }, send: { _ in })
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
+    let input = try #require(peer.onInput)
+    let pointer = try #require(peer.onPointer)
+    let hover = InputMessage(1, hoverAt: CGPoint(x: 0.5, y: 0.5), modifierFlags: [])
+    let downPoint = CGPoint(x: -400, y: 50)
+    let hoverPoint = CGPoint(x: 0, y: 275)
+
+    input(.message(InputMessage(2, .down(button, 1, .zero))))
+    #expect(await echoIDs(through: 2, from: peer.echoes.stream) == [2])
+    pointer(.message(hover))
+    input(.message(InputMessage(3, .releaseAll)))
+    #expect(await echoIDs(through: 3, from: peer.echoes.stream) == [3])
+
+    let expected = [
+        PostedMouseEvent(kind: .down(button), point: downPoint, clickCount: 1),
+        PostedMouseEvent(kind: .up(button), point: downPoint, clickCount: 1),
+    ]
+    #expect(posted == expected)
+
+    pointer(.message(InputMessage(2, hoverAt: CGPoint(x: 0.5, y: 0.5), modifierFlags: [])))
+    #expect(posted == expected + [PostedMouseEvent(kind: .move, point: hoverPoint)])
+    await host.close()
+}
+
 @Test(.timeLimit(.minutes(1))) @MainActor func hostPostsSharedDisplayMouseEventsAndEchoesTheirIDs() async throws {
     let peer = OfferPeer()
     var posted: [PostedMouseEvent] = []
