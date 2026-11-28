@@ -191,6 +191,10 @@ struct ControllerApp: App {
 
     private func hostCard(_ host: Device, at date: Date) -> some View {
         let activity = controller.hostActivity(for: host)
+        let serverReady = switch controller.serverStatus {
+        case .connected: true
+        case .reconnecting, .failed: false
+        }
         return HStack(spacing: 12) {
             Image(systemName: "desktopcomputer")
                 .font(.system(size: 19, weight: .medium))
@@ -225,7 +229,7 @@ struct ControllerApp: App {
                 }
             }
             .buttonStyle(.borderedProminent)
-            .disabled(!host.online || controller.state == .reconnecting ||
+            .disabled(!serverReady || !host.online || controller.state == .reconnecting ||
                       (controller.state.active && controller.sessionHostID != host.installationID))
             .accessibilityLabel("连接 \(host.name)")
         }

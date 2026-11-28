@@ -96,17 +96,20 @@ private enum PreviousAddressState: CaseIterable {
 @Test(.timeLimit(.minutes(1)), arguments: PreviousAddressState.allCases)
 @MainActor private func changingServerAddressWaitsForAManualConnection(previousState: PreviousAddressState) async throws {
     let first = FakeSignalingConnection()
+    let firstRetry = FakeSignalingConnection()
     let second = FakeSignalingConnection()
     let reopened = FakeSignalingConnection()
+    var oldConnections = [first, firstRetry].makeIterator()
     let peer = AnswerPeer()
     let host = Device(role: .host, name: "Mac mini", installationID: "mini-1", online: true)
     let controller = ControllerSessionEngine(
         name: "MacBook", installationID: "install-1", makePeer: { _, _ in peer },
-        makeConnection: { $0 == "first" ? first : second },
+        makeConnection: { $0 == "first" ? oldConnections.next() : second },
         savedHostID: previousState == .establishedSession ? nil : host.installationID
     )
     defer {
         first.finish()
+        firstRetry.finish()
         second.finish()
         reopened.finish()
     }
@@ -122,7 +125,7 @@ private enum PreviousAddressState: CaseIterable {
         break
     case .replacedBeforeRestoring:
         first.finish(throwing: .replaced)
-        try #require(await waitFor(.seconds(1)) { controller.serverStatus == .failed(.replaced) })
+        try #require(await waitFor(.seconds(1)) { !firstRetry.sent.isEmpty })
     }
 
     controller.connect(to: "second")
@@ -147,14 +150,7 @@ private enum PreviousAddressState: CaseIterable {
     #expect(reopened.requestedHosts == [host.installationID])
 }
 
-private enum AddressChangeRegistration: CaseIterable {
-    case unconfirmed, cleanClose, confirmed, delayedReplacement
-}
-
-@Test(.timeLimit(.minutes(1)), arguments: AddressChangeRegistration.allCases)
-@MainActor private func changingServerAddressRecoversFromALateRegistration(
-    previousRegistration: AddressChangeRegistration
-) async throws {
+@Test(.timeLimit(.minutes(1))) @MainActor func changingServerAddressRecoversFromALateRegistration() async throws {
     let clock = ReconnectClock()
     let oldAddress = FakeSignalingConnection()
     let closeReply = AsyncStream<Void>.makeStream()
@@ -185,44 +181,31 @@ private enum AddressChangeRegistration: CaseIterable {
 
     controller.connect(to: "old")
     try await oldAddress.waitForRegistration()
-    if previousRegistration == .confirmed {
-        try await oldAddress.deliver(SignalingMessage(.deviceList([])))
-    }
     controller.connect(to: "new")
     try #require(await waitFor(.seconds(1)) { waitingForClose })
     #expect(newAddress.sent.isEmpty)
-    if previousRegistration == .cleanClose {
-        closeReply.continuation.finish()
-    } else {
-        clock.advance(to: 1)
-    }
+    clock.advance(to: 1)
     try await newAddress.waitForRegistration()
-    #expect(oldAddress.aborted == (previousRegistration != .cleanClose))
+    #expect(oldAddress.aborted)
     try await newAddress.deliver(list)
     #expect(controller.serverStatus == .connected("new"))
     #expect(controller.hosts == [host])
     #expect(newAddress.requestedHosts.isEmpty)
 
-    let replacementTime = previousRegistration == .delayedReplacement ? 30 : 1
-    clock.advance(to: replacementTime)
-    // For an unconfirmed registration, simulate the Go service handling the old registration last.
+    clock.advance(to: 30)
+    // The Go service handles the old address's registration after the new address's.
     newAddress.finish(throwing: .replaced)
-    if previousRegistration == .cleanClose || previousRegistration == .confirmed {
-        try #require(await waitFor(.seconds(1)) { controller.serverStatus == .failed(.replaced) })
-        #expect(controller.hosts.isEmpty)
-        #expect(retry.sent.isEmpty)
-        return
-    }
-    try #require(await waitFor(.seconds(1)) { newAddress.ended && controller.serverStatus == .reconnecting })
-    clock.advance(to: replacementTime + 1)
-    try await retry.waitForRegistration()
+    try #require(await waitFor(.seconds(1)) { !retry.sent.isEmpty })
+    #expect(controller.serverStatus == .reconnecting)
+    #expect(controller.hosts == [host])
+    #expect(try await controller.requestSession(with: host) == false)
+    #expect(retry.requestedHosts.isEmpty)
     try await retry.deliver(list)
     #expect(controller.serverStatus == .connected("new"))
     #expect(controller.hosts == [host])
     #expect(retry.requestedHosts.isEmpty)
-
-    retry.finish(throwing: .replaced)
-    try #require(await waitFor(.seconds(1)) { controller.serverStatus == .failed(.replaced) })
+    try #require(await controller.requestSession(with: host))
+    #expect(retry.requestedHosts == [host.installationID])
 }
 
 @Test(.timeLimit(.minutes(1)), arguments: [
@@ -5342,23 +5325,61 @@ private final class InputTestVideoSink: SharedDisplayVideoSink {
     }
 }
 
-@Test(.timeLimit(.minutes(1)), arguments: [true, false])
-@MainActor func signalingReplacementOutsideReconnectKeepsTerminalBehavior(hasSession: Bool) async throws {
+@Test(.timeLimit(.minutes(1)), arguments: [true, false], [9, 10])
+@MainActor func signalingReplacementStopsOnlyIfItRepeatsWithinTenSeconds(
+    hasSession: Bool, repeatedAt: Int
+) async throws {
     let clock = ReconnectClock()
-    let fixture = try await ControllerFixture(now: { clock.now }, sleepUntil: clock.sleep)
-    defer { fixture.connection.finish() }
-    if hasSession { try await fixture.startSession(openInput: true) }
+    let original = FakeSignalingConnection()
+    let retry = FakeSignalingConnection()
+    let laterRetry = FakeSignalingConnection()
+    let connections = [original, retry, laterRetry]
+    var upcoming = connections.makeIterator()
+    let peer = AnswerPeer()
+    let host = Device(role: .host, name: "Mac mini", installationID: "mini-1", online: true)
+    let list = SignalingMessage(.deviceList([host]))
+    let controller = ControllerSessionEngine(
+        name: "MacBook", installationID: "install-1", makePeer: { _, _ in peer },
+        makeConnection: { _ in upcoming.next() }, now: { clock.now }, sleepUntil: clock.sleep
+    )
+    defer { for connection in connections { connection.finish() } }
 
-    fixture.connection.finish(throwing: .replaced)
-    try #require(await waitFor(.seconds(1)) { fixture.controller.hosts.isEmpty })
-    #expect(fixture.controller.state == (hasSession ? .disconnected(.networkInterrupted) : .idle))
-    #expect(fixture.controller.sessionHostID == nil)
-    #expect(fixture.controller.reconnectStartedAt == nil)
-    #expect(fixture.peer.closed == hasSession)
+    controller.connect(to: "server")
+    try await original.waitForRegistration()
+    try await original.deliver(list)
+    if hasSession {
+        try #require(await controller.requestSession(with: host))
+        try await original.deliver(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
+        peer.onInput?(.opened)
+    }
 
+    original.finish(throwing: .replaced)
+    try #require(await waitFor(.seconds(1)) { !retry.sent.isEmpty })
+    #expect(controller.serverStatus == .reconnecting)
+    #expect(controller.hosts == [host])
+    #expect(controller.state == (hasSession ? .disconnected(.networkInterrupted) : .idle))
+    #expect(controller.sessionHostID == nil)
+    #expect(controller.reconnectStartedAt == nil)
+    #expect(peer.closed == hasSession)
+    try await retry.deliver(list)
+    #expect(controller.serverStatus == .connected("server"))
+    #expect(retry.requestedHosts.isEmpty)
+
+    clock.advance(to: repeatedAt)
+    retry.finish(throwing: .replaced)
+    if repeatedAt == 10 {
+        try #require(await waitFor(.seconds(1)) { !laterRetry.sent.isEmpty })
+        try await laterRetry.deliver(list)
+        #expect(controller.serverStatus == .connected("server"))
+        #expect(laterRetry.requestedHosts.isEmpty)
+        laterRetry.finish(throwing: .replaced)
+    }
+    try #require(await waitFor(.seconds(1)) { controller.serverStatus == .failed(.replaced) })
+    #expect(ServerConnectionFailure.replaced.localizedDescription == "控制端已在另一处连接")
     clock.advance(to: 60)
     await Task.yield()
-    #expect(fixture.connection.sent.filter { $0.kind == .registerController }.count == 1)
+    #expect(controller.serverStatus == .failed(.replaced))
+    if repeatedAt == 9 { #expect(laterRetry.sent.isEmpty) }
 }
 
 @Test(.timeLimit(.minutes(1)), arguments: [true, false])
