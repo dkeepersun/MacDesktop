@@ -125,6 +125,9 @@ package enum FileTransferEvent {
     private var preparation: (task: Task<Void, Never>, delivery: Delivery)?
     private var outgoing: Outgoing?
     private var pendingSelection: (selection: FileSelection, delivery: Delivery)?
+    private var queuedDrops: [[URL]] = []
+    private var queuedClipboardSelection: (urls: [URL], revision: UInt64)?
+    private var waitingForClipboardPolicy = false
     private var incoming: Incoming?
     // File transfer UUIDs stay unique across clipboard preference changes.
     private var knownFileIDs: Set<UUID> = []
@@ -150,23 +153,44 @@ package enum FileTransferEvent {
         preparation?.task.cancel()
     }
 
-    var needsPolling: Bool { outgoing != nil || incoming?.creditPending == true || !pendingTerminals.isEmpty }
+    var needsPolling: Bool {
+        outgoing != nil || !queuedDrops.isEmpty || queuedClipboardSelection != nil ||
+            incoming?.creditPending == true || !pendingTerminals.isEmpty
+    }
 
-    func discardUnstartedSelection(clipboardOnly: Bool = false) {
-        if let preparation, !clipboardOnly || preparation.delivery.isClipboard {
+    func discardUnstartedClipboardSelection() {
+        queuedClipboardSelection = nil
+        cancelUnstartedClipboardWork()
+    }
+
+    private func cancelUnstartedClipboardWork() {
+        if let preparation, preparation.delivery.isClipboard {
             preparation.task.cancel()
             self.preparation = nil
         }
-        if let pendingSelection, !clipboardOnly || pendingSelection.delivery.isClipboard {
+        if let pendingSelection, pendingSelection.delivery.isClipboard {
             self.pendingSelection = nil
         }
-        if let outgoing, !outgoing.started, !clipboardOnly || outgoing.delivery.isClipboard {
+        if let outgoing, !outgoing.started, outgoing.delivery.isClipboard {
             cancel(id: outgoing.progress.id)
         }
     }
 
     func startSelection(_ urls: [URL], delivery: Delivery) {
-        discardUnstartedSelection()
+        // An explicit drop that the window already accepted keeps its place.
+        if preparation?.delivery.isClipboard == false || outgoing?.delivery.isClipboard == false ||
+            pendingSelection?.delivery.isClipboard == false || !queuedDrops.isEmpty {
+            switch delivery {
+            case .finder: queuedDrops.append(urls)
+            case let .clipboard(revision): queuedClipboardSelection = (urls, revision)
+            }
+            return
+        }
+        prepareSelection(urls, delivery: delivery)
+    }
+
+    private func prepareSelection(_ urls: [URL], delivery: Delivery) {
+        cancelUnstartedClipboardWork()
         let confirm = configuration.confirm
         let task = Task { [weak self] in
             let scan = Task.detached(priority: .utility) { try FileSelection(urls: urls) }
@@ -213,6 +237,9 @@ package enum FileTransferEvent {
         preparation?.task.cancel()
         preparation = nil
         pendingSelection = nil
+        queuedDrops = []
+        queuedClipboardSelection = nil
+        waitingForClipboardPolicy = false
         if let outgoing { finishOutgoing(outgoing, event: .cancelled(outgoing.progress.id)) }
         if let incoming {
             finishIncoming(incoming, event: .cancelled(incoming.progress.id), respectingClipboardCommit: false)
@@ -220,14 +247,20 @@ package enum FileTransferEvent {
         pendingTerminals.removeAll()
     }
 
-    func resetClipboardTransfers() {
-        discardUnstartedSelection(clipboardOnly: true)
+    func resetClipboardTransfers(awaitingPolicyAck: Bool) {
+        discardUnstartedClipboardSelection()
         if let outgoing, outgoing.delivery.isClipboard {
+            // The host can still be committing the previous clipboard write.
+            if awaitingPolicyAck, outgoing.sentEnd { waitingForClipboardPolicy = true }
             finishOutgoing(outgoing, event: .cancelled(outgoing.progress.id))
         }
         if let incoming, incoming.delivery.isClipboard {
             finishIncoming(incoming, event: .cancelled(incoming.progress.id), respectingClipboardCommit: false)
         }
+    }
+
+    func clipboardPolicyAcknowledged() {
+        waitingForClipboardPolicy = false
     }
 
     func cancel(id: UUID) {
@@ -470,7 +503,17 @@ package enum FileTransferEvent {
                 return
             }
         }
-        if let outgoing { flushOutgoing(outgoing) }
+        guard !waitingForClipboardPolicy else { return }
+        if let outgoing {
+            flushOutgoing(outgoing)
+        } else if preparation == nil {
+            if !queuedDrops.isEmpty {
+                prepareSelection(queuedDrops.removeFirst(), delivery: .finder)
+            } else if let queuedClipboardSelection {
+                self.queuedClipboardSelection = nil
+                prepareSelection(queuedClipboardSelection.urls, delivery: .clipboard(queuedClipboardSelection.revision))
+            }
+        }
     }
 
     private func flushOutgoing(_ transfer: Outgoing) {

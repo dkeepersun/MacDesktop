@@ -370,7 +370,7 @@ public enum TransferChannelEvent: Sendable {
         changeCount = count
         localCopyGeneration += 1
         pendingCopy = nil
-        files?.discardUnstartedSelection(clipboardOnly: true)
+        files?.discardUnstartedClipboardSelection()
 
         // Reserve the revision when the local copy is observed so a remote start cannot
         // change which copy wins just by arriving before a slow provider finishes.
@@ -513,7 +513,7 @@ public enum TransferChannelEvent: Sendable {
 
     private func resetClipboardContent() {
         enabled = false
-        files?.resetClipboardTransfers()
+        files?.resetClipboardTransfers(awaitingPolicyAck: role == .controller)
         incomingFileCopy = nil
         clipboardRead?.operation.cancel()
         clipboardRead = nil
@@ -611,6 +611,7 @@ public enum TransferChannelEvent: Sendable {
         case .ack:
             guard role == .controller, id == expectedPolicyAck else { return }
             expectedPolicyAck = nil
+            files?.clipboardPolicyAcknowledged()
             enabled = preferred
             onEvent?(.statusChanged(enabled ? .enabled : .disabled))
             checkClipboard()

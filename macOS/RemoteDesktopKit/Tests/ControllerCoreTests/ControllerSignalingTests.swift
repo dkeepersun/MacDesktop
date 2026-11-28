@@ -2887,6 +2887,116 @@ private func largeCursorImage() throws -> Data {
     #expect(controller.clipboardSyncStatus == .disabled)
 }
 
+@Test(.timeLimit(.minutes(1))) @MainActor func queuedDropFollowsTheClipboardPolicyThatRetiresThePreviousCopy() async throws {
+    let directory = URL(fileURLWithPath: #filePath)
+        .appending(path: "../../../../../.cache/file-transfer-tests/\(UUID())")
+        .standardizedFileURL
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let sample = directory.appendingPathComponent("sample.txt")
+    let link = directory.appendingPathComponent("link")
+    try Data([1]).write(to: sample)
+    try FileManager.default.createSymbolicLink(at: link, withDestinationURL: sample)
+
+    let clipboard = SessionTestClipboard()
+    let files = FileTransferConfiguration(receivingFolder: LocalReceivingFolder(directory: directory, owner: .controller))
+    let fixture = try await ControllerFixture(clipboard: clipboard, fileTransfers: files)
+    defer { fixture.connection.finish() }
+    try await fixture.startSession()
+    let controller = fixture.controller
+    let channel = fixture.peer.clipboardChannel
+    let encoder = JSONEncoder()
+    func receive(_ control: TransferControl) throws {
+        channel.onTransfer?(.message(try encoder.encode(control), isBinary: false))
+    }
+    channel.open()
+    let initialPolicy = try #require(channel.controls().first)
+    try receive(TransferControl(.ack, id: initialPolicy.transferID))
+    clipboard.copy([.fileURL: Data(sample.absoluteString.utf8)])
+    try #require(await waitFor(.seconds(2)) { channel.sent.contains { $0.isBinary } })
+    let copy = try #require(channel.controls().first(where: { $0.type == .fileStart }))
+    try receive(TransferControl(.fileProgress, id: copy.transferID, nextSequence: 1))
+    try #require(await waitFor(.seconds(2)) { channel.controls().contains { $0.type == .fileEnd } })
+
+    try #require(controller.beginFileDrag())
+    try #require(controller.dropFiles([sample, link]))
+    try #require(await waitFor(.seconds(2)) { controller.clipboardNotice == "已跳过 1 个符号链接" })
+    _ = channel.takeMessages()
+    controller.setClipboardSyncEnabled(false)
+    try receive(TransferControl(.ack, id: initialPolicy.transferID))
+    controller.setSessionWindowFocused(true)
+    #expect(channel.controls().map(\.type) == [.clipboardSync])
+    let newPolicy = try #require(channel.controls().first(where: { $0.type == .clipboardSync }))
+    try receive(TransferControl(.ack, id: newPolicy.transferID))
+    try #require(await waitFor(.seconds(2)) { channel.controls().contains { $0.destination == .finder } })
+    #expect(channel.controls().map(\.type) == [.clipboardSync, .fileStart])
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func laterSelectionsWaitForAnAcceptedFileDrop() async throws {
+    let directory = URL(fileURLWithPath: #filePath)
+        .appending(path: "../../../../../.cache/file-transfer-tests/\(UUID())")
+        .standardizedFileURL
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let first = directory.appendingPathComponent("first.txt")
+    let second = directory.appendingPathComponent("second.txt")
+    let copied = directory.appendingPathComponent("copied.txt")
+    try Data([1]).write(to: first)
+    try Data([2, 3]).write(to: second)
+    try Data([4, 5, 6]).write(to: copied)
+
+    let clipboard = SessionTestClipboard()
+    let files = FileTransferConfiguration(receivingFolder: LocalReceivingFolder(directory: directory, owner: .controller))
+    let fixture = try await ControllerFixture(clipboard: clipboard, fileTransfers: files)
+    defer { fixture.connection.finish() }
+    try await fixture.startSession()
+    let controller = fixture.controller
+    let channel = fixture.peer.clipboardChannel
+    let encoder = JSONEncoder()
+    func receive(_ control: TransferControl) throws {
+        channel.onTransfer?(.message(try encoder.encode(control), isBinary: false))
+    }
+    func finishTransfer(_ id: UUID) async throws {
+        try #require(await waitFor(.seconds(2)) {
+            channel.sent.contains { data, isBinary in isBinary && TransferChunk(packet: data)?.id == id }
+        })
+        try receive(TransferControl(.fileProgress, id: id, nextSequence: 1))
+        try #require(await waitFor(.seconds(2)) {
+            channel.controls().contains { $0.type == .fileEnd && $0.transferID == id }
+        })
+        try receive(TransferControl(.fileAck, id: id))
+    }
+    channel.open()
+    let policy = try #require(channel.controls().first)
+    try receive(TransferControl(.ack, id: policy.transferID))
+    channel.bufferedAmount = 512 * 1024
+
+    try #require(controller.beginFileDrag())
+    try #require(controller.dropFiles([first]))
+    try #require(await waitFor(.seconds(2)) { !controller.transferPresentation.activeFiles.isEmpty })
+    let firstID = try #require(controller.transferPresentation.activeFiles.first?.id)
+    clipboard.copy([.fileURL: Data(copied.absoluteString.utf8)])
+    controller.setSessionWindowFocused(true)
+    #expect(controller.transferPresentation.activeFiles.map(\.id) == [firstID])
+    try #require(controller.beginFileDrag())
+    try #require(controller.dropFiles([second]))
+    #expect(controller.transferPresentation.activeFiles.map(\.id) == [firstID])
+
+    channel.bufferedAmount = 0
+    try await finishTransfer(firstID)
+    try #require(await waitFor(.seconds(2)) {
+        channel.controls().filter { $0.type == .fileStart }.count == 2
+    })
+    let secondStart = try #require(channel.controls().last(where: { $0.type == .fileStart }))
+    try await finishTransfer(secondStart.transferID)
+    try #require(await waitFor(.seconds(2)) {
+        channel.controls().filter { $0.type == .fileStart }.count == 3
+    })
+    let starts = channel.controls().filter { $0.type == .fileStart }
+    #expect(starts.map(\.destination) == [.finder, .finder, nil])
+    #expect(starts.map(\.byteCount) == [1, 2, 3])
+}
+
 @Test(.timeLimit(.minutes(1)), arguments: [true, false])
 @MainActor func hostRevealsPublishedDropRootsOnce(clipboardSyncEnabled: Bool) async throws {
     let directory = URL(fileURLWithPath: #filePath)
