@@ -960,26 +960,6 @@ private func echo(for input: InputMessage) -> InputMessage {
     try #require(try await waitFor(.seconds(2)) { echoed == [echo(for: key)] })
     #expect(fixture.controller.inputEchoRTT?.average == .zero)
 
-    let entered = AsyncStream.makeStream(of: Void.self)
-    let release = DispatchSemaphore(value: 0)
-    let logReaderTimedOut = Mutex(false)
-    let exporter = DiagnosticExporter(role: .controller, debugLog: controllerLog) { _, _ in
-        entered.continuation.finish()
-        if release.wait(timeout: .now() + .seconds(5)) == .timedOut {
-            logReaderTimedOut.withLock { $0 = true }
-        }
-        return .system([])
-    }
-    let export = Task {
-        try await exporter.writeArchive(
-            to: directory, version: "1.0", build: "1",
-            sessionStatistics: fixture.controller.sessionDiagnosticsText,
-            permissions: [], serverAddress: "localhost", accessKey: ""
-        )
-    }
-    var enteredLogReader = entered.stream.makeAsyncIterator()
-    _ = await enteredLogReader.next()
-
     fixture.peer.forwardInput = { receiveInput(.message($0)) }
     #expect(keyboard.key("KeyB"))
     let click = CGPoint(x: 0.5, y: 0.5)
@@ -996,14 +976,6 @@ private func echo(for input: InputMessage) -> InputMessage {
         PostedMouseEvent(kind: .down(.left), point: clickLocation, clickCount: 1),
         PostedMouseEvent(kind: .up(.left), point: clickLocation, clickCount: 1),
     ])
-    fixture.controller.mouse(.move, at: click, in: picture)
-    fixture.controller.displayFrame()
-    #expect(fixture.peer.pointerSent.count == 1_026)
-    release.signal()
-    let archive = try await export.value
-    #expect(!logReaderTimedOut.withLock { $0 })
-    #expect(FileManager.default.fileExists(atPath: archive.path))
-
     let hostMessages = String(decoding: try await hostLog.snapshot(), as: UTF8.self)
     let controllerMessages = String(decoding: try await controllerLog.snapshot(), as: UTF8.self)
     #expect(hostMessages.contains("Received type=mouseDown eventID=3"))
@@ -1515,6 +1487,12 @@ private let qualitySamples: [(Double?, Double?, Double?, ControllerSessionStatis
     try await fixture.connection.deliver(SignalingMessage(.sessionEnded(sessionID: "session-1", reason: .peerEnded)))
     #expect(fixture.controller.sessionStatistics == nil)
     #expect(fixture.controller.sessionDiagnosticsText == exported)
+
+    try #require(await fixture.controller.requestSession(with: fixture.host))
+    try await fixture.connection.deliver(SignalingMessage(.sessionStarted(sessionID: "session-2", iceServers: [])))
+    #expect(fixture.controller.sessionDiagnosticsText == "本次会话暂无统计。")
+    try await fixture.connection.deliver(SignalingMessage(.sessionEnded(sessionID: "session-2", reason: .peerEnded)))
+    #expect(fixture.controller.sessionDiagnosticsText == "本次会话暂无统计。")
 }
 
 @Test(.timeLimit(.minutes(1))) @MainActor func reconnectingStartsFreshAndDiscardsStatisticsFromTheClosedSession() async throws {
@@ -3099,6 +3077,34 @@ private let smallCursorPNG = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAIAAA
     #expect(try await waitFor(.seconds(3)) { controller.keyboardCaptureActive })
     #expect(posted.isEmpty)
     #expect(controller.inputEchoRTT == nil)
+
+    let destination = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: false)
+    defer { try? FileManager.default.removeItem(at: destination) }
+    let entered = AsyncStream.makeStream(of: Bool.self)
+    let release = DispatchSemaphore(value: 0)
+    defer { release.signal() }
+    let logReaderTimedOut = Mutex(false)
+    let log = RollingDebugLog(directory: destination.appending(path: "logs"))
+    let exporter = DiagnosticExporter(role: .controller, debugLog: log) { _, _ in
+        entered.continuation.yield(!Thread.isMainThread)
+        entered.continuation.finish()
+        if release.wait(timeout: .now() + .seconds(12)) == .timedOut {
+            logReaderTimedOut.withLock { $0 = true }
+        }
+        return .system([])
+    }
+    let output = AsyncStream.makeStream(of: Result<URL, any Error>.self)
+    exporter.startExport(
+        to: destination, version: "1.0", build: "1", sessionStatistics: controller.sessionDiagnosticsText,
+        permissions: [], serverAddress: "loopback", accessKey: ""
+    ) { result in
+        output.continuation.yield(result)
+        output.continuation.finish()
+    }
+    var readerStarted = entered.stream.makeAsyncIterator()
+    try #require(await readerStarted.next() == true)
+
     click(focus: .windowNotKey, passesForwardingGuards: false)
     click(focus: .applicationInactive, passesForwardingGuards: false)
     click(at: CGPoint(x: 50, y: 112.5), focus: .focused, passesForwardingGuards: true)
@@ -3125,6 +3131,18 @@ private let smallCursorPNG = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAIAAA
     ])
     #expect(receivedHovers == [InputMessage(1, hoverAt: CGPoint(x: 0.375, y: 0.5), modifierFlags: [])])
     #expect(controller.inputEchoRTT != nil)
+
+    let nextFrame = try makeTestFrame(width: 480, height: 640)
+    try #require(try await waitFor(.seconds(5), interval: .milliseconds(33)) {
+        if video.frameAspectRatio == 0.75 { return true }
+        try capture.deliverFrame(nextFrame)
+        return false
+    })
+    release.signal()
+    #expect(!logReaderTimedOut.withLock { $0 })
+    var archiveOutput = output.stream.makeAsyncIterator()
+    let archive = try #require(await archiveOutput.next()).get()
+    #expect(FileManager.default.fileExists(atPath: archive.path))
 
     await controller.disconnect()
     #expect(!controllerPeer.isPointerChannelOpen && !controllerPeer.hasInputBufferCapacity)

@@ -452,6 +452,7 @@ public enum HostSessionState: Equatable, Sendable {
         let peer = try makePeer(iceServers, videoConfiguration.codec)
         let current = SignalingSession(id: id, peer: peer)
         session = current
+        sessionDiagnosticsLines = ["本次会话暂无统计。"]
         power?.declareUserActivity()
         power?.preventDisplaySleep()
         let capture = makeCapture()

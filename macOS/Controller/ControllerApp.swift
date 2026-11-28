@@ -675,6 +675,7 @@ private final class ControllerAppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         guard !isTerminating else { return false }
         termination = .closingLastWindow
+        diagnostics.startClosing()
         // AppKit's termination run loop can block main-actor cleanup started from the main queue.
         Task {
             await prepareToTerminate(afterLastWindowClosed: true)
@@ -701,6 +702,7 @@ private final class ControllerAppDelegate: NSObject, NSApplicationDelegate {
         case .running: break
         }
         termination = .quitting
+        diagnostics.startClosing()
         Task {
             await prepareToTerminate(afterLastWindowClosed: false)
             sender.reply(toApplicationShouldTerminate: true)

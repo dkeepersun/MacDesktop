@@ -153,7 +153,7 @@ public enum ControllerMouseEvent {
     private var inputEchoRTTAtChannelClose: InputEchoRTT?
     public var sessionDiagnosticsText: String? {
         sessionStatistics?.diagnosticsText(inputEchoRTT: inputEchoRTT ?? inputEchoRTTAtChannelClose)
-            ?? lastSessionDiagnosticsText
+            ?? (session == nil ? lastSessionDiagnosticsText : "本次会话暂无统计。")
     }
     private enum InputChannelState { case connecting, open, closed }
     private var inputChannelState = InputChannelState.closed
@@ -1383,7 +1383,7 @@ public enum ControllerMouseEvent {
         statisticsTask?.cancel()
         statisticsTask = nil
         previousVideoStatistics = nil
-        if sessionStatistics != nil { lastSessionDiagnosticsText = sessionDiagnosticsText }
+        if session != nil { lastSessionDiagnosticsText = sessionDiagnosticsText }
         sessionStatistics = nil
         inputEchoRTTAtChannelClose = nil
         hostVideoSample = nil

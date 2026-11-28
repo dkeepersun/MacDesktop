@@ -84,7 +84,7 @@ public final class DiagnosticExporter: Sendable {
                     permissions: permissions, serverAddress: serverAddress, accessKey: accessKey
                 )))
             } catch {
-                completion(.failure(error))
+                if !isClosing { completion(.failure(error)) }
             }
         }
     }
@@ -102,9 +102,13 @@ public final class DiagnosticExporter: Sendable {
         }
     }
 
-    @MainActor public func finishPendingWork(sessionStatistics: String? = nil, accessKey: String = "") async {
+    @MainActor public func startClosing() {
         isClosing = true
         periodicCheckpoint?.cancel()
+    }
+
+    @MainActor public func finishPendingWork(sessionStatistics: String? = nil, accessKey: String = "") async {
+        startClosing()
         await periodicCheckpoint?.value
         await pendingExport?.value
         await debugLog.persist()

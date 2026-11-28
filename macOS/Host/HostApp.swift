@@ -334,6 +334,7 @@ private final class HostStartup: NSObject, NSApplicationDelegate, NSWindowDelega
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard !isTerminating else { return .terminateLater }
         isTerminating = true
+        diagnostics.startClosing()
         Task {
             await signaling.shutdown(engine: engine)
             await diagnostics.finishPendingWork(sessionStatistics: engine.sessionDiagnosticsText, accessKey: signaling.accessKey)

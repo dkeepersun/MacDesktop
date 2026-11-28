@@ -141,3 +141,18 @@ import Testing
     #expect(!logs.contains("expired since relaunch"))
     #expect(!logs.contains("fake-secret"))
 }
+
+@Test @MainActor func failedExportDoesNotPresentAnErrorWhileQuitting() async {
+    let cache = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: cache) }
+    let exporter = DiagnosticExporter(role: .host, debugLog: RollingDebugLog(directory: cache)) { _, _ in .system([]) }
+    var errorPresented = false
+    exporter.startExport(
+        to: cache.appending(path: "missing-desktop"), version: "1.0", build: "1",
+        sessionStatistics: nil, permissions: [], serverAddress: "localhost", accessKey: ""
+    ) { result in
+        if case .failure = result { errorPresented = true }
+    }
+    await exporter.finishPendingWork()
+    #expect(!errorPresented)
+}
