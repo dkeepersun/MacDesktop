@@ -1,10 +1,51 @@
 # 打包发布主机和控制端
 
+在有 Go、Xcode 和项目 Apple Development 签名身份的 Mac 上，从仓库根目录运行发布脚本。
+
+```bash
+scripts/release.sh
+```
+
+脚本用现有 Release 配置构建和签名两个 App，并校验包含 WebRTC.framework 在内的完整签名。当前团队为 `Z55NXGS5PM`。使用完整的 Git checkout。发布时修改 Xcode 工程的 `MARKETING_VERSION`，两个 App 共用该版本，构建号自动取 Git 提交计数。「关于主机」在主机菜单栏面板里，「关于控制端」在控制端的 App 菜单里。两个面板会显示版本号和构建号。
+
+```text
+dist/releases/<版本>/
+  Host-<版本>.dmg
+  Controller-<版本>.dmg
+  mac-desktop-server
+  install-macos-server.sh
+  uninstall-macos-server.sh
+  SHA256SUMS
+```
+
+双击 DMG，在访达窗口把左侧的 App 拖到右侧的「应用程序」。首次启动后按 App 的指引授权。验证权限保留时，用相同签名身份的新版覆盖安装到同一个位置。当前版本沿用 Apple Development 签名。经浏览器下载后，Gatekeeper 可能阻止打开未公证的 App。
+
+在产物目录运行 `shasum -a 256 -c SHA256SUMS` 可校验下载完整性。脚本会拒绝覆盖已有的同版本目录。CI 运行 `scripts/verify.sh --release-ci`，用临时目录内的 ad hoc 签名构建检查两份 DMG 的挂载内容、签名、版本、App 启动和 Go 服务安装生命周期。
+
+## 可选的 Mac mini Go 服务
+
+用于局域网和本地开发。正式的 Go 服务和 coturn 部署在 EC2，参见 [部署文档](deploy.md)。
+
+把通用 macOS 二进制和两个脚本放在同一目录，再登录 Mac mini 上需要运行 Go 服务的账号进行安装。
+
+```bash
+./install-macos-server.sh
+launchctl print "gui/$(id -u)/com.dkeepersun.macdesktop.server"
+```
+
+安装脚本也可以接受二进制的路径，例如 `./install-macos-server.sh /path/to/mac-desktop-server`。全新安装默认监听 TCP 8080，沿用 Go 服务的本地开发配置。此配置使用内存设备表，适用于可信局域网。把开发用 App 的地址指向 Mac mini 的局域网地址，例如 `http://192.168.1.23:8080`。主机可用启动参数 `-serverAddress` 覆盖地址，控制端可在设置中保存地址。
+
+脚本将二进制放进 `~/Library/Application Support/mac-desktop-server/`，通过当前账号的 `com.dkeepersun.macdesktop.server` LaunchAgent 在登录时启动并保持运行。标准输出和错误写到 `~/Library/Logs/mac-desktop-server.log`。
+
+升级时用新版二进制再次执行安装脚本。脚本会替换二进制并重启现有 LaunchAgent，保留已有的启动参数和环境变量。如果新版无法开始监听，脚本会恢复旧版本。卸载时执行 `./uninstall-macos-server.sh`，两个脚本保持在同一目录。卸载会停止并移除 LaunchAgent 和二进制，保留日志和已配置的数据目录。
+
+## Developer ID 签名和公证（付费团队）
+
 `scripts/package.sh` 把主机和控制端分别打成 DMG。DMG 用 Developer ID 签名，经过 Apple 公证并装订公证票据。用户下载后双击 DMG，把 App 拖进「应用程序」就能打开，不会出现「无法验证开发者」的提示，也不需要自己签名。
 
 服务器端（Go 服务和 coturn）跑在 Linux 上，不需要 Apple 签名，部署方法见 [deploy.md](deploy.md)。
 
-## 产物
+### 产物
 
 ```text
 dist/<版本>/MacDesktop-Host-<版本>.dmg        主机，装在被控的 Mac 上
@@ -14,7 +55,7 @@ dist/<版本>/SHA256SUMS
 
 版本号取自 Xcode 工程的 `MARKETING_VERSION`。两个 App 版本必须一致。`dist/` 不进 Git。
 
-## 一次性准备
+### 一次性准备
 
 以下几步只能由机主在 Apple 的网站和 Xcode 里完成。
 
@@ -28,7 +69,7 @@ xcrun notarytool store-credentials mac-desktop-notary --apple-id <你的 Apple I
 
 如果要用别的配置名，运行脚本时设置 `NOTARY_PROFILE=<配置名>`。
 
-## 发布一个版本
+### 发布一个版本
 
 1. 在 Xcode 工程中把项目级的 `MARKETING_VERSION` 改成新版本号，同时把 `CURRENT_PROJECT_VERSION` 加一。脚本不会覆盖 `dist/` 下已经存在的同版本 DMG。
 2. 在仓库根目录、Codex 沙盒以外运行：
@@ -52,7 +93,7 @@ scripts/package.sh
 scripts/package.sh --dry-run
 ```
 
-## 本机试打包
+### 本机试打包
 
 没有 Developer ID 证书时，可以先用开发证书把整套流程跑一遍：
 
@@ -62,7 +103,7 @@ scripts/package.sh --development
 
 产物在 `dist/<版本>-dev/`，用 Apple Development 签名，不提交公证。这种 DMG 只能用来检查打包流程，发到别的 Mac 下载后会被 Gatekeeper 拦下。
 
-## 安装后用户仍要做的事
+### 安装后用户仍要做的事
 
 签名和公证解决的是「能不能打开」。屏幕录制、辅助功能和本地网络这些系统权限，任何安装包都无法预先授予，用户首次启动时仍要授权一次：
 

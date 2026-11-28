@@ -1,6 +1,7 @@
 """Check the resources macOS reads from a built app bundle."""
 
 import plistlib
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -18,6 +19,10 @@ def check_app_bundle(app: Path) -> None:
         raise ValueError("CFBundleLocalizations must declare zh-Hans")
     if info.get("CFBundleDisplayName") != name:
         raise ValueError(f"CFBundleDisplayName in Info.plist must be {name}")
+    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", info.get("CFBundleShortVersionString", "")):
+        raise ValueError("CFBundleShortVersionString must be a three-part release version")
+    if not re.fullmatch(r"[1-9][0-9]*", info.get("CFBundleVersion", "")):
+        raise ValueError("CFBundleVersion must be a positive build number")
 
     strings_path = contents / "Resources/zh-Hans.lproj/InfoPlist.strings"
     strings = plistlib.loads(subprocess.check_output([

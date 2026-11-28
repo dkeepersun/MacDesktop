@@ -36,6 +36,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+          fetch-depth: 0
 
       - uses: actions/setup-go@v7
         with:
@@ -85,4 +86,4 @@ jobs:
           printf '%s\n' "$PWD/shellcheck-v0.11.0" >> "$GITHUB_PATH"
 
       - name: Verify
-        run: scripts/verify.sh
+        run: scripts/verify.sh --release-ci
