@@ -46,8 +46,16 @@ public enum SessionDescriptionType: Sendable {
 }
 
 public protocol SharedDisplayVideoSink: AnyObject, Sendable {
-    /// Returns whether the connected transport accepted the frame for encoding.
-    @discardableResult func capture(_ buffer: CVPixelBuffer, timestampNanoseconds: Int64) -> Bool
+    /// Returns whether the transport accepted the frame. The optional callback runs when the encoder produces it.
+    @discardableResult func capture(
+        _ buffer: CVPixelBuffer, timestampNanoseconds: Int64, onEncoded: (@Sendable () -> Void)?
+    ) -> Bool
+}
+
+public extension SharedDisplayVideoSink {
+    @discardableResult func capture(_ buffer: CVPixelBuffer, timestampNanoseconds: Int64) -> Bool {
+        capture(buffer, timestampNanoseconds: timestampNanoseconds, onEncoded: nil)
+    }
 }
 
 @MainActor public protocol SessionPeer: AnyObject {

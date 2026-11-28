@@ -1,3 +1,4 @@
+import CoreVideo
 import Foundation
 import OSLog
 import Synchronization
@@ -63,8 +64,22 @@ package final class VideoEncoderLog: Sendable {
     }()
 }
 
+// The native source keeps the buffer for full-resolution frames and translates their timestamps.
+final class RefreshVideoBuffer: RTCCVPixelBuffer {
+    let onEncoded: @Sendable () -> Void
+
+    init(pixelBuffer: CVPixelBuffer, onEncoded: @escaping @Sendable () -> Void) {
+        self.onEncoded = onEncoded
+        let width = Int32(CVPixelBufferGetWidth(pixelBuffer))
+        let height = Int32(CVPixelBufferGetHeight(pixelBuffer))
+        super.init(pixelBuffer: pixelBuffer, adaptedWidth: width, adaptedHeight: height,
+                   cropWidth: width, cropHeight: height, cropX: 0, cropY: 0)
+    }
+}
+
 final class ObservedH264Encoder: RTCVideoEncoderH264 {
     private let log: VideoEncoderLog
+    private let pendingRefresh = Mutex<(timestamp: UInt32, onEncoded: @Sendable () -> Void)?>(nil)
 
     init(codecInfo: RTCVideoCodecInfo, log: VideoEncoderLog) {
         self.log = log
@@ -80,14 +95,26 @@ final class ObservedH264Encoder: RTCVideoEncoderH264 {
             super.setCallback(nil)
             return
         }
-        super.setCallback { [log] frame, info in
+        super.setCallback { [log, weak self] frame, info in
             if frame.frameType == .videoFrameKey { log.recordKeyFrame(bytes: frame.buffer.count) }
-            return callback(frame, info)
+            let accepted = callback(frame, info)
+            if accepted {
+                let onEncoded = self?.pendingRefresh.withLock { refresh -> (@Sendable () -> Void)? in
+                    guard let pending = refresh, pending.timestamp == frame.timeStamp else { return nil }
+                    refresh = nil
+                    return pending.onEncoded
+                }
+                onEncoded?()
+            }
+            return accepted
         }
     }
 
     override func encode(_ frame: RTCVideoFrame, codecSpecificInfo info: (any RTCCodecSpecificInfo)?,
                          frameTypes: [NSNumber]) -> Int {
-        log.capturing { super.encode(frame, codecSpecificInfo: info, frameTypes: frameTypes) }
+        if let buffer = frame.buffer as? RefreshVideoBuffer {
+            pendingRefresh.withLock { $0 = (UInt32(bitPattern: frame.timeStamp), buffer.onEncoded) }
+        }
+        return log.capturing { super.encode(frame, codecSpecificInfo: info, frameTypes: frameTypes) }
     }
 }

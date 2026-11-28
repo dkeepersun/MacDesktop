@@ -122,12 +122,23 @@ private final class DisplayFrameCounter: Sendable {
 }
 
 final class DisplayStreamOutput: NSObject, SCStreamOutput {
+    private final class RefreshCompletion: Sendable {
+        let encoded = Mutex(false)
+    }
+
+    private struct PendingFrame {
+        let buffer: CVPixelBuffer
+        var sampledAt: ContinuousClock.Instant
+        var submitted: Bool
+        var refresh: RefreshCompletion?
+    }
+
     let queue = DispatchQueue(label: "com.dkeepersun.macdesktop.display-capture")
     private let sink: (any SharedDisplayVideoSink)?
     private let counts: DisplayFrameCounter?
     private let now: @Sendable () -> ContinuousClock.Instant
     // Pending pixels and timestamps stay on the serial capture queue.
-    private var pendingFrame: (buffer: CVPixelBuffer, sampledAt: ContinuousClock.Instant, submitted: Bool)?
+    private var pendingFrame: PendingFrame?
     private var lastTimestamp: Int64?
 
     fileprivate init(
@@ -163,25 +174,38 @@ final class DisplayStreamOutput: NSObject, SCStreamOutput {
         counts?.recordDeliveredFrame()
         guard isComplete else { return }
         let timestamp = CMTimeConvertScale(sample.presentationTimeStamp, timescale: 1_000_000_000, method: .default)
-        // Keep timestamps increasing at WebRTC's microsecond precision even if a sample was queued before a refresh.
-        let nextTimestamp = max(timestamp.value, lastTimestamp.map { $0 + 1_000 } ?? timestamp.value)
+        // A sample queued before a refresh can arrive with an older presentation time.
+        let nextTimestamp = max(timestamp.value, lastTimestamp.map { $0 + 1 } ?? timestamp.value)
         lastTimestamp = nextTimestamp
         let sampledAt = now()
         let submitted = sink.capture(buffer, timestampNanoseconds: nextTimestamp)
-        pendingFrame = (buffer, sampledAt, submitted)
+        pendingFrame = PendingFrame(buffer: buffer, sampledAt: sampledAt, submitted: submitted)
     }
 
     private func refreshIfIdle(sendingTo sink: any SharedDisplayVideoSink) {
-        guard let pendingFrame, let lastTimestamp else { return }
+        guard var pendingFrame, let lastTimestamp else { return }
+        if pendingFrame.refresh?.encoded.withLock({ $0 }) == true {
+            self.pendingFrame = nil
+            return
+        }
         let sampledAt = now()
         let idleTime = pendingFrame.sampledAt.duration(to: sampledAt)
         guard !pendingFrame.submitted || idleTime >= .seconds(1) else { return }
         let elapsed = idleTime.components
         let nanoseconds = elapsed.seconds * 1_000_000_000 + elapsed.attoseconds / 1_000_000_000
-        let timestamp = lastTimestamp + max(1_000, nanoseconds)
-        guard sink.capture(pendingFrame.buffer, timestampNanoseconds: timestamp) else { return }
+        let timestamp = lastTimestamp + max(1, nanoseconds)
+        // A frame captured before connection still needs its first submission before we request a refresh.
+        if pendingFrame.submitted, pendingFrame.refresh == nil {
+            pendingFrame.refresh = RefreshCompletion()
+            self.pendingFrame = pendingFrame
+        }
+        let onEncoded = pendingFrame.refresh.map { refresh in
+            { @Sendable in refresh.encoded.withLock { $0 = true } }
+        }
+        guard sink.capture(pendingFrame.buffer, timestampNanoseconds: timestamp, onEncoded: onEncoded) else { return }
         self.lastTimestamp = timestamp
-        // If capture preceded connection, this is the first picture. Keep it for one refresh.
-        self.pendingFrame = pendingFrame.submitted ? nil : (pendingFrame.buffer, sampledAt, true)
+        pendingFrame.sampledAt = sampledAt
+        pendingFrame.submitted = true
+        self.pendingFrame = pendingFrame
     }
 }

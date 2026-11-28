@@ -681,6 +681,7 @@ private final class WebRTCSharedDisplayTrack: SharedDisplayVideoSink, @unchecked
     private let source: RTCVideoSource
     private let capturer: RTCVideoCapturer
     private let transport: VideoTransport
+    private let lastTimestamp = Mutex<Int64?>(nil)
 
     init(source: RTCVideoSource, transport: VideoTransport) {
         self.source = source
@@ -688,11 +689,19 @@ private final class WebRTCSharedDisplayTrack: SharedDisplayVideoSink, @unchecked
         self.transport = transport
     }
 
-    func capture(_ buffer: CVPixelBuffer, timestampNanoseconds: Int64) -> Bool {
+    func capture(
+        _ buffer: CVPixelBuffer, timestampNanoseconds: Int64, onEncoded: (@Sendable () -> Void)?
+    ) -> Bool {
         guard transport.isConnected else { return false }
-        let frame = RTCVideoFrame(
-            buffer: RTCCVPixelBuffer(pixelBuffer: buffer), rotation: ._0, timeStampNs: timestampNanoseconds
-        )
+        // The native source truncates these timestamps to microseconds.
+        let timestamp = lastTimestamp.withLock { lastTimestamp in
+            let next = max(timestampNanoseconds, lastTimestamp.map { $0 + 1_000 } ?? timestampNanoseconds)
+            lastTimestamp = next
+            return next
+        }
+        let rtcBuffer = onEncoded.map { RefreshVideoBuffer(pixelBuffer: buffer, onEncoded: $0) }
+            ?? RTCCVPixelBuffer(pixelBuffer: buffer)
+        let frame = RTCVideoFrame(buffer: rtcBuffer, rotation: ._0, timeStampNs: timestamp)
         source.capturer(capturer, didCapture: frame)
         return true
     }

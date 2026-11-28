@@ -60,6 +60,34 @@ import Testing
     #expect(capture.frameCounts.delivered == 2)
 }
 
+@Test @MainActor func screenCaptureRetriesTheLatestStaticFrameAfterTheEncoderRecovers() throws {
+    let clock = CaptureClock()
+    let sink = RecordingVideoSink()
+    let output = ScreenCaptureKitDisplay().makeStreamOutput(sendingTo: sink, now: clock.now)
+    let idle = try screenSample(.idle, at: .invalid)
+    output.receiveScreenSample(try screenSample(.complete, at: CMTime(value: 1, timescale: 1), pixel: 42))
+
+    sink.encoderPaused.withLock { $0 = true }
+    clock.advance(by: .seconds(1))
+    output.receiveScreenSample(idle)
+    #expect(sink.timestamps == [1_000_000_000, 2_000_000_000])
+    #expect(sink.encodedPixels == [42])
+
+    sink.encoderPaused.withLock { $0 = false }
+    clock.advance(by: .milliseconds(999))
+    output.receiveScreenSample(idle)
+    #expect(sink.encodedPixels == [42])
+
+    clock.advance(by: .milliseconds(1))
+    output.receiveScreenSample(idle)
+    #expect(sink.timestamps == [1_000_000_000, 2_000_000_000, 3_000_000_000])
+    #expect(sink.encodedPixels == [42, 42])
+
+    clock.advance(by: .seconds(10))
+    output.receiveScreenSample(idle)
+    #expect(sink.timestamps.count == 3)
+}
+
 @Test @MainActor func screenCaptureRefreshesTheFirstFrameWhenTheDisplayWasAlreadyStaticAtConnection() throws {
     let clock = CaptureClock()
     let sink = RecordingVideoSink()
@@ -104,7 +132,7 @@ import Testing
     output.receiveScreenSample(try screenSample(.complete, at: CMTime(value: 3, timescale: 1)))
     #expect(sink.timestamps.dropLast() == [1_000_000_000, 2_000_000_000, 3_000_000_000])
     let nextFrame = try #require(sink.timestamps.last)
-    #expect(nextFrame / 1_000 > 3_000_000)
+    #expect(nextFrame > 3_000_000_000)
 }
 
 private final class CaptureClock: Sendable {
@@ -144,16 +172,25 @@ private func screenSample(_ status: SCFrameStatus, at timestamp: CMTime, pixel: 
 
 private final class RecordingVideoSink: SharedDisplayVideoSink {
     let acceptsFrames = Mutex(true)
+    let encoderPaused = Mutex(false)
     private let received = Mutex<[(timestamp: Int64, pixel: UInt8?)]>([])
+    private let encoded = Mutex<[UInt8?]>([])
     var timestamps: [Int64] { received.withLock { $0.map(\.timestamp) } }
     var latestPixel: UInt8? { received.withLock { $0.last?.pixel } }
+    var encodedPixels: [UInt8?] { encoded.withLock { $0 } }
 
-    func capture(_ buffer: CVPixelBuffer, timestampNanoseconds: Int64) -> Bool {
+    func capture(
+        _ buffer: CVPixelBuffer, timestampNanoseconds: Int64, onEncoded: (@Sendable () -> Void)?
+    ) -> Bool {
         guard acceptsFrames.withLock({ $0 }) else { return false }
         guard CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else { return false }
         let pixel = CVPixelBufferGetBaseAddress(buffer)?.load(as: UInt8.self)
         CVPixelBufferUnlockBaseAddress(buffer, .readOnly)
         received.withLock { $0.append((timestampNanoseconds, pixel)) }
+        if !encoderPaused.withLock({ $0 }) {
+            encoded.withLock { $0.append(pixel) }
+            onEncoded?()
+        }
         return true
     }
 }

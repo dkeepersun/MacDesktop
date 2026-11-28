@@ -2614,9 +2614,12 @@ private final class VideoSink: SharedDisplayVideoSink {
         self.beforeCapture = beforeCapture
     }
 
-    func capture(_ buffer: CVPixelBuffer, timestampNanoseconds: Int64) -> Bool {
+    func capture(
+        _ buffer: CVPixelBuffer, timestampNanoseconds: Int64, onEncoded: (@Sendable () -> Void)?
+    ) -> Bool {
         beforeCapture()
         frames.withLock { $0 += 1 }
+        onEncoded?()
         return true
     }
 }

@@ -1,6 +1,8 @@
+import CoreVideo
 import Foundation
 import MetalKit
 import RemoteCore
+import Synchronization
 import Testing
 @preconcurrency import WebRTC
 
@@ -175,6 +177,38 @@ private final class RecordingPeerConnectionFactory: RTCPeerConnectionFactory {
         self.connection = connection
         return connection
     }
+}
+
+@Test(
+    .timeLimit(.minutes(1)),
+    .enabled(if: ProcessInfo.processInfo.environment["CODEX_SANDBOX"] != "seatbelt",
+             "VideoToolbox cannot create a compression session in the Codex sandbox")
+)
+@MainActor func loopbackConfirmsRefreshThroughTheHostH264Encoder() async throws {
+    let host = try WebRTCSessionFactory.monitoringHostEncoder().makePeer(iceServers: [], codec: .h264)
+    let controller = try WebRTCSessionFactory().makePeer(iceServers: [], codec: .h264)
+    defer { host.close(); controller.close() }
+    let sink = try host.addSharedDisplayTrack(configuration: .lan)
+    try await controller.setRemoteDescription(host.makeOffer(), type: .offer)
+    try await host.setRemoteDescription(controller.makeAnswer(), type: .answer)
+    let hostICE = Task { for await candidate in host.localCandidates { try await controller.addRemoteCandidate(candidate) } }
+    let controllerICE = Task { for await candidate in controller.localCandidates { try await host.addRemoteCandidate(candidate) } }
+    defer { hostICE.cancel(); controllerICE.cancel() }
+
+    var frame: CVPixelBuffer?
+    try #require(CVPixelBufferCreate(
+        nil, 1920, 1080, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, nil, &frame
+    ) == kCVReturnSuccess)
+    let buffer = try #require(frame)
+    let encoded = Mutex(false)
+    let deadline = ContinuousClock.now + .seconds(8)
+    while !encoded.withLock({ $0 }), ContinuousClock.now < deadline {
+        sink.capture(buffer, timestampNanoseconds: Int64(DispatchTime.now().uptimeNanoseconds)) {
+            encoded.withLock { $0 = true }
+        }
+        try await Task.sleep(for: .milliseconds(100))
+    }
+    #expect(encoded.withLock { $0 })
 }
 
 @Test(.timeLimit(.minutes(1)), arguments: [false, true])
