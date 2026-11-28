@@ -3815,6 +3815,85 @@ private enum ProbeFailure: Error {
     await host.close()
 }
 
+@Test(.timeLimit(.minutes(1)), arguments: [1, 2])
+@MainActor func inputFailureDialogDisconnectsAnAutomaticallyReplacedSession(replacements: Int) async throws {
+    let start = ContinuousClock.now
+    var time = start
+    var peers: [OfferPeer] = []
+    var messages: [SignalingMessage.Payload] = []
+    let host = HostSessionEngine(
+        makeCapture: { Capture() }, permissionProbe: Capture(), access: grantedHostPermissions(),
+        now: { time }, makePeer: { _, _ in
+            let peer = OfferPeer()
+            peers.append(peer)
+            return peer
+        }, send: { messages.append($0.payload) }
+    )
+    func request(_ id: String, reconnecting: Bool = true) async throws {
+        try await host.receive(SignalingMessage(.sessionStarted(
+            sessionID: id, iceServers: [], controllerInstallationID: "controller-1", reconnecting: reconnecting
+        )))
+    }
+
+    try await request("original", reconnecting: false)
+    peers.first?.onInput?(.closed)
+    let action = host.menuStatus(goService: .connected).session.action
+    guard case let .showSessionRecovery(_, dialogSessionID?) = action else {
+        Issue.record("Expected the input failure dialog to offer a disconnect action")
+        return
+    }
+    time = start + .seconds(2)
+    var currentID = "original"
+    for index in 1...replacements {
+        try await host.receive(SignalingMessage(.sessionEnded(sessionID: currentID, reason: .networkInterrupted)))
+        currentID = "replacement-\(index)"
+        try await request(currentID)
+        try #require(messages.last == .offer(sessionID: currentID, sdp: "local-offer"))
+    }
+    let replacement = try #require(peers.last)
+
+    await host.disconnectInputChannelFailure(sessionID: dialogSessionID)
+
+    #expect(replacement.closed)
+    #expect(messages.last == .sessionEnded(sessionID: currentID, reason: .peerEnded))
+    time = start + .seconds(12) - .milliseconds(1)
+    try await request("retry")
+    #expect(messages.last == .sessionEnded(sessionID: "retry", reason: .hostEndedSession))
+    #expect(peers.count == replacements + 1)
+    time = start + .seconds(12)
+    try await request("after-expiry")
+    #expect(messages.last == .offer(sessionID: "after-expiry", sdp: "local-offer"))
+    await host.close()
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: [("controller-1", false), ("controller-2", true)])
+@MainActor func inputFailureDialogLeavesAnUnrelatedSessionOpen(installationID: String, reconnecting: Bool) async throws {
+    let original = OfferPeer()
+    let next = OfferPeer()
+    var peers = [original, next]
+    var messages: [SignalingMessage.Payload] = []
+    let host = HostSessionEngine(
+        capture: Capture(), access: grantedHostPermissions(),
+        makePeer: { _, _ in peers.removeFirst() }, send: { messages.append($0.payload) }
+    )
+    try await host.receive(SignalingMessage(.sessionStarted(
+        sessionID: "original", iceServers: [], controllerInstallationID: "controller-1"
+    )))
+    original.onInput?(.closed)
+    try #require(host.state == .inputChannelClosed(sessionID: "original"))
+    try await host.receive(SignalingMessage(.sessionEnded(sessionID: "original", reason: .controllerDisconnected)))
+    try await host.receive(SignalingMessage(.sessionStarted(
+        sessionID: "next", iceServers: [], controllerInstallationID: installationID, reconnecting: reconnecting
+    )))
+    try #require(messages.last == .offer(sessionID: "next", sdp: "local-offer"))
+
+    await host.disconnectInputChannelFailure(sessionID: "original")
+
+    #expect(!next.closed)
+    #expect(messages.last == .offer(sessionID: "next", sdp: "local-offer"))
+    await host.close()
+}
+
 @Test(.timeLimit(.minutes(1)), arguments: ["controller-1", "controller-2"])
 @MainActor func freshIdleSessionDoesNotCancelOldInputRelease(nextInstallationID: String) async throws {
     let capture = Capture()

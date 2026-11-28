@@ -119,7 +119,8 @@ public enum HostSessionState: Equatable, Sendable {
     public private(set) var state = HostSessionState.idle
     public private(set) var controllerName: String?
     private var controllerInstallationID: String?
-    private var interruptedController: (id: String, sessionID: String, expiresAt: ContinuousClock.Instant)?
+    private var interruptedController: (id: String, expiresAt: ContinuousClock.Instant)?
+    private var inputFailureSessionIDs: Set<String> = []
     private var recentlyDisconnectedControllers: [String: ContinuousClock.Instant] = [:]
     private var sessionTiming: SessionTiming?
     private var selectedSessionPath: ICEConnectionPath?
@@ -367,6 +368,7 @@ public enum HostSessionState: Equatable, Sendable {
             inputChannelReady = false
             state = .connecting
             let replacingInterruptedSession = reconnecting && installationID != nil && installationID == interruptedControllerID
+            if !replacingInterruptedSession { inputFailureSessionIDs.removeAll() }
             controllerName = name
             controllerInstallationID = installationID
             interruptedController = nil
@@ -603,7 +605,7 @@ public enum HostSessionState: Equatable, Sendable {
     }
 
     private func reportEnd(id: String, reason: DisconnectReason, after cleanup: Task<Void, Never>?) async throws {
-        sessionDisconnected(reason, sessionID: id)
+        sessionDisconnected(reason)
         await cleanup?.value
         guard !Task.isCancelled else { return }
         // The service can accept the next session before this write returns.
@@ -661,12 +663,13 @@ public enum HostSessionState: Equatable, Sendable {
             recentlyDisconnectedControllers[id] = time + .seconds(10)
         }
         interruptedController = nil
+        inputFailureSessionIDs.removeAll()
         return finish(.peerEnded, notify: true)
     }
 
     public func disconnectInputChannelFailure(sessionID: String) async {
-        let interrupted = interruptedControllerID != nil && interruptedController?.sessionID == sessionID
-        guard state == .inputChannelClosed(sessionID: sessionID) || interrupted else { return }
+        // A dialog can stay open while the same controller reconnects.
+        guard canDisconnectSession, inputFailureSessionIDs.contains(sessionID) else { return }
         await disconnectManually()?.value
     }
 
@@ -705,7 +708,7 @@ public enum HostSessionState: Equatable, Sendable {
         admission = nil
         permissionWait?.updates.finish()
         permissionWait = nil
-        sessionDisconnected(reason, sessionID: id)
+        sessionDisconnected(reason)
         let previousCleanup = cleanupTask
         let captureStop = stopSession()
         if notify {
@@ -744,7 +747,7 @@ public enum HostSessionState: Equatable, Sendable {
         postSessionNotification("\(controller) 正在查看并控制这台 Mac")
     }
 
-    private func sessionDisconnected(_ reason: DisconnectReason, sessionID: String) {
+    private func sessionDisconnected(_ reason: DisconnectReason) {
         if sessionTiming != nil {
             postSessionNotification("\(controllerName ?? unknownControllerName) 已断开")
         }
@@ -754,9 +757,10 @@ public enum HostSessionState: Equatable, Sendable {
         switch reason {
         case .networkInterrupted, .controllerDisconnected:
             // Keep the action available through the controller's reconnect window.
-            interruptedController = controllerInstallationID.map { ($0, sessionID, now() + .seconds(60)) }
+            interruptedController = controllerInstallationID.map { ($0, now() + .seconds(60)) }
         default:
             interruptedController = nil
+            inputFailureSessionIDs.removeAll()
         }
         controllerInstallationID = nil
     }
@@ -853,6 +857,7 @@ public enum HostSessionState: Equatable, Sendable {
             case .closed:
                 logger.notice("WebRTC reported input channel closed")
                 inputChannelReady = false
+                inputFailureSessionIDs.insert(session.id)
                 state = .inputChannelClosed(sessionID: session.id)
                 stopReceivingInput(on: session)
             case .message(let message):
