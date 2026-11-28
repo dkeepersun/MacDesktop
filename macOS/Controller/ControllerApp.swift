@@ -25,7 +25,7 @@ struct ControllerApp: App {
                             }
                         }
                     }
-                    .disabled(!host.online)
+                    .disabled(!host.online || controller.state == .reconnecting)
                     Spacer()
                     Text(host.online ? "在线" : "离线")
                         .foregroundStyle(.secondary)
@@ -80,12 +80,23 @@ struct ControllerApp: App {
                                 }
                             }
                     }
+                    .overlay {
+                        if let startedAt = controller.reconnectStartedAt {
+                            reconnectOverlay(startedAt: startedAt)
+                        }
+                    }
                 }
             }
             .frame(minWidth: 320, minHeight: showsStatistics ? 224 : 180)
             .windowFullScreenBehavior(.enabled)
             .onChange(of: controller.state.active) {
                 if !controller.state.active { showsStatistics = false }
+            }
+            .onChange(of: controller.state) { previous, current in
+                if previous == .reconnecting, !current.active, !appDelegate.isTerminating {
+                    openWindow(id: "controller")
+                    appDelegate.sessionWindow?.close()
+                }
             }
             .onDisappear { showsStatistics = false }
             .background(SessionWindowReference { appDelegate.sessionWindow = $0 }.allowsHitTesting(false))
@@ -217,6 +228,23 @@ struct ControllerApp: App {
         default:
             nil
         }
+    }
+
+    private func reconnectOverlay(startedAt: ContinuousClock.Instant) -> some View {
+        VStack(spacing: 12) {
+            Text("正在重新连接…")
+                .font(.headline)
+            TimelineView(.periodic(from: .now, by: 1)) { _ in
+                let elapsed = startedAt.duration(to: .now).components.seconds
+                Text("已尝试 \(elapsed) 秒")
+                    .monospacedDigit()
+            }
+            Button("取消") { Task { await controller.disconnect() } }
+                .buttonStyle(.bordered)
+        }
+        .foregroundStyle(.white)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(.black.opacity(0.62))
     }
 
     private var sessionVideo: some View {

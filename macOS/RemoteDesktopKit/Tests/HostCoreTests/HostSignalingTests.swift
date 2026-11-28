@@ -3736,44 +3736,65 @@ private enum ProbeFailure: Error {
     #expect(sent == [SignalingMessage(.sessionEnded(sessionID: "s", reason: .networkInterrupted))])
 }
 
-@Test(.timeLimit(.minutes(1))) @MainActor func remoteEndAllowsNextHostSessionWhileCaptureIsStopping() async throws {
+@Test(.timeLimit(.minutes(1))) @MainActor func sameControllerWaitsForOldSessionCleanupBeforeStartingAgain() async throws {
     let first = Capture()
     let power = RecordingHostPower()
+    let access = grantedHostPermissions()
+    let keyboard = RecordingKeyboardInjector()
+    let firstPeer = OfferPeer()
+    let secondPeer = OfferPeer()
+    var peers = [firstPeer, secondPeer]
     var captures = [first, Capture()]
-    let release = AsyncStream.makeStream(of: Void.self)
-    let messages = AsyncStream.makeStream(of: SignalingMessage.self)
-    defer { release.continuation.finish() }
-    first.beforeStop = {
-        for await _ in release.stream { break }
-    }
+    let stopping = SuspendedAdapterCalls()
+    var messages: [SignalingMessage] = []
+    defer { stopping.finishPending() }
+    first.beforeStop = { try? await stopping.start() }
     let host = HostSessionEngine(
         makeCapture: { captures.removeFirst() }, permissionProbe: Capture(),
-        power: power, access: grantedHostPermissions(), makePeer: { _, _ in OfferPeer() }
-    ) {
-        messages.continuation.yield($0)
-    }
-    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "first", iceServers: [])))
-    var sent = messages.stream.makeAsyncIterator()
-    try #require(await sent.next()?.kind == .offer)
+        power: power, access: access, injectKey: keyboard.post, makePeer: { _, _ in
+            if peers.count == 1 {
+                #expect(first.sink == nil)
+                #expect(keyboard.posted.map(\.isDown) == [true, false])
+            }
+            return peers.removeFirst()
+        }, send: { messages.append($0) }
+    )
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "first", iceServers: [], controllerName: "MacBook")))
+    firstPeer.onInput?(.message(InputMessage(1, .keyDown("MetaLeft"))))
+    #expect(await echoIDs(through: 1, from: firstPeer.echoes.stream) == [1])
 
-    let deadline = Task {
-        try await Task.sleep(for: .seconds(2))
-        release.continuation.finish()
-    }
-    defer { deadline.cancel() }
     try await host.receive(SignalingMessage(.sessionEnded(sessionID: "first", reason: .controllerDisconnected)))
-    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "second", iceServers: [])))
-    #expect(await sent.next() == SignalingMessage(.offer(sessionID: "second", sdp: "local-offer")))
+    var stops = stopping.started.stream.makeAsyncIterator()
+    let stop = try #require(await stops.next())
+    #expect(keyboard.posted.map(\.isDown) == [true, false])
+
+    var requested = false
+    access.onAccessibilityCheck = { requested = true }
+    let next = Task {
+        try await host.receive(SignalingMessage(.sessionStarted(
+            sessionID: "second", iceServers: [], controllerName: "MacBook"
+        )))
+    }
+    defer { next.cancel() }
+    try await waitFor { requested }
     #expect(first.sink != nil)
-    release.continuation.finish()
-    try await waitFor { first.sink == nil }
-    let overlap: [RecordingHostPower.Event] = [
+    #expect(peers.count == 1)
+    #expect(messages.map(\.payload) == [.offer(sessionID: "first", sdp: "local-offer")])
+    stopping.finish(stop)
+    try await next.value
+    #expect(first.sink == nil)
+    #expect(peers.isEmpty)
+    #expect(messages.map(\.payload) == [
+        .offer(sessionID: "first", sdp: "local-offer"),
+        .offer(sessionID: "second", sdp: "local-offer"),
+    ])
+    let changes: [RecordingHostPower.Event] = [
         .preventSystemSleep, .declareUserActivity, .preventDisplaySleep, .allowDisplaySleep,
         .declareUserActivity, .preventDisplaySleep,
     ]
-    #expect(power.events == overlap)
+    #expect(power.events == changes)
     await host.close()
-    #expect(power.events == overlap + [.allowDisplaySleep])
+    #expect(power.events == changes + [.allowDisplaySleep])
 }
 
 @MainActor private final class RetrySocket: SignalingConnection {

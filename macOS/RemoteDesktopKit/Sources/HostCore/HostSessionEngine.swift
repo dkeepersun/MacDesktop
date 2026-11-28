@@ -179,7 +179,7 @@ public enum HostSessionState: Equatable, Sendable {
     @ObservationIgnored private var pendingVideoDiagnostics: HostVideoDiagnostics?
     private var inputSendRetry: Task<Void, Never>?
     private var cleanupTask: Task<Void, Never>?
-    private var captureCleanup: [ObjectIdentifier: Task<Void, Never>] = [:]
+    private var sessionCleanup: Task<Void, Never>?
     private var pressed: [(button: MouseButton, clickCount: Int)] = []
     private var pressedKeys: [PhysicalKey] = []
     private var pendingMouseReleases: [MouseRelease] = []
@@ -373,6 +373,14 @@ public enum HostSessionState: Equatable, Sendable {
     private func startSession(id: String, iceServers: [ICEServer]) async throws {
         try Task.checkCancellation()
         schedulePermissionCheck()
+        if let sessionCleanup {
+            // The Go service sends the old end before the new start. Finish local cleanup
+            // before creating a fresh peer, even when its capture adapter is different.
+            await sessionCleanup.value
+            try Task.checkCancellation()
+            self.sessionCleanup = nil
+            schedulePermissionCheck()
+        }
         if shouldWaitForScreenCheck {
             guard await waitForScreenCheck(sessionID: id) else { return }
         }
@@ -407,14 +415,6 @@ public enum HostSessionState: Equatable, Sendable {
         }
         current.installClipboardTransfer(clipboard: clipboard, role: .host, sleep: transferSleep)
         try peer.createDataChannel(label: SessionDataChannelLabel.transfer.rawValue)
-        let previousInput = inputTask
-        let previousStop = captureCleanup[ObjectIdentifier(capture)]
-        await previousInput?.value
-        await previousStop?.value
-        guard session === current, !Task.isCancelled else { return }
-        if previousInput != nil || previousStop != nil {
-            guard try await canContinueStarting(current) else { return }
-        }
         guard let sharedDisplay = capture.mainDisplay else { throw DisplayCaptureError.mainDisplayUnavailable }
         self.capture = capture
         capture.onDisplayConfigurationChange = { [weak self, weak current] in
@@ -760,19 +760,14 @@ public enum HostSessionState: Equatable, Sendable {
         }
 
         guard let capture else { return finalStatistics }
-        let key = ObjectIdentifier(capture)
-        let stop = Task {
+        let finished = Task {
             await previousInput?.value
             // The adapter can complete startup after cancellation.
             _ = await startup?.result
             await capture.stop()
-            captureCleanup[key] = nil
-        }
-        captureCleanup[key] = stop
-        let finished = Task {
-            await stop.value
             await finalStatistics?.value
         }
+        sessionCleanup = finished
         let previousCleanup = cleanupTask
         cleanupTask = Task {
             await finished.value

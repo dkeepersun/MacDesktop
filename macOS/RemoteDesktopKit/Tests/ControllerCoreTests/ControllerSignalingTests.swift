@@ -194,6 +194,9 @@ import Testing
         keyboardCapturePreferred: Bool = true, saveKeyboardCapturePreference: @escaping (Bool) -> Void = { _ in },
         now: @escaping () -> ContinuousClock.Instant = { .now }, savedHostID: String? = nil,
         resumeHostID: String? = nil,
+        sleepUntil: @escaping @MainActor (ContinuousClock.Instant) async throws -> Void = {
+            try await ContinuousClock().sleep(until: $0)
+        },
         hostOnline: Bool = true,
         renderIntervalSeconds: @escaping @MainActor () -> Double? = { nil },
         logVideoDiagnostics: (@MainActor (String) -> Void)? = nil,
@@ -207,7 +210,7 @@ import Testing
             makeConnection: { [connection] _ in connection }, keyboard: keyboard ?? FakeKeyboardTap(),
             keyboardCapturePreferred: keyboardCapturePreferred,
             saveKeyboardCapturePreference: saveKeyboardCapturePreference, now: now,
-            savedHostID: savedHostID, resumeHostID: resumeHostID,
+            sleepUntil: sleepUntil, savedHostID: savedHostID, resumeHostID: resumeHostID,
             renderIntervalSeconds: renderIntervalSeconds, logVideoDiagnostics: logVideoDiagnostics,
             clipboard: clipboard, transferSleep: transferSleep,
             clipboardSyncEnabled: clipboardSyncEnabled, saveClipboardSyncPreference: saveClipboardSyncPreference
@@ -2130,6 +2133,7 @@ private enum InputCancellation: CaseIterable {
     let clipboardChannel = SessionTransferChannel()
     var transferChannel: (any TransferChannel)? { clipboardChannel }
     var onCursor: ((CursorShape) -> Void)?
+    var onICEConnectionInterrupted: ((Bool) -> Void)?
     var steps: [String] = []
     let closure = AsyncStream.makeStream(of: Void.self)
     private(set) var closed = false
@@ -3646,6 +3650,259 @@ private final class InputTestVideoSink: SharedDisplayVideoSink {
     await reportPath(.connecting)
     #expect(fixture.controller.state.label == "已断开（共享显示器已变化）")
     #expect(fixture.peer.closed)
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func establishedSessionStaysOpenWhenWebRTCFails() async throws {
+    let fixture = try await ControllerFixture()
+    defer { fixture.connection.finish() }
+    try await fixture.startSession(openInput: true)
+    await fixture.peer.onPathChange?(.direct)
+    await fixture.peer.onPathChange?(.failed)
+
+    #expect(fixture.controller.state.active)
+    #expect(fixture.controller.state.label == "正在重新连接…")
+    #expect(fixture.controller.sessionHostID == fixture.host.installationID)
+    #expect(fixture.peer.closed)
+}
+
+@MainActor private final class ReconnectClock {
+    private let origin = ContinuousClock.now
+    private var elapsed = Duration.zero
+    private var waiting: [(ContinuousClock.Instant, AsyncStream<Void>.Continuation)] = []
+    var now: ContinuousClock.Instant { origin + elapsed }
+
+    func sleep(until deadline: ContinuousClock.Instant) async throws {
+        try Task.checkCancellation()
+        if now >= deadline { return }
+        let (stream, continuation) = AsyncStream<Void>.makeStream()
+        waiting.append((deadline, continuation))
+        var iterator = stream.makeAsyncIterator()
+        _ = await iterator.next()
+        try Task.checkCancellation()
+    }
+
+    func advance(to seconds: Int) {
+        elapsed = .seconds(seconds)
+        let ready = waiting.filter { $0.0 <= now }
+        waiting.removeAll { $0.0 <= now }
+        for (_, continuation) in ready { continuation.finish() }
+    }
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func reconnectUsesCappedBackoffAndStopsAtSixtySeconds() async throws {
+    let clock = ReconnectClock()
+    let fixture = try await ControllerFixture(now: { clock.now }, sleepUntil: clock.sleep)
+    defer { fixture.connection.finish() }
+    try await fixture.startSession(openInput: true)
+    await fixture.peer.onPathChange?(.failed)
+    #expect(fixture.controller.state == .reconnecting)
+
+    let request = SignalingMessage(.sessionRequest(hostInstallationID: fixture.host.installationID))
+    var count = 1
+    for time in [1, 3, 7, 15, 23, 31, 39, 47, 55] {
+        clock.advance(to: time - 1)
+        await Task.yield()
+        #expect(fixture.connection.sent.filter { $0 == request }.count == count)
+        clock.advance(to: time)
+        count += 1
+        try #require(await waitFor(.seconds(1)) {
+            fixture.connection.sent.filter { $0 == request }.count == count
+        })
+        try await fixture.connection.deliver(SignalingMessage(.sessionRejected(reason: .hostDisconnected)))
+    }
+
+    clock.advance(to: 59)
+    await Task.yield()
+    #expect(fixture.controller.state == .reconnecting)
+    clock.advance(to: 60)
+    try #require(await waitFor(.seconds(1)) { !fixture.controller.state.active })
+    #expect(fixture.controller.state == .disconnected(.networkInterrupted))
+    #expect(fixture.controller.sessionHostID == nil)
+    #expect(fixture.connection.sent.filter { $0 == request }.count == 10)
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: [true, false])
+@MainActor func signalingReconnectRestoresSessionOrStopsOnAccessDenied(accessDenied: Bool) async throws {
+    let clock = ReconnectClock()
+    let original = FakeSignalingConnection()
+    let replacement = FakeSignalingConnection()
+    let oldPeer = AnswerPeer()
+    let newPeer = AnswerPeer()
+    let keyboard = FakeKeyboardTap()
+    var connections = [original, replacement]
+    var peers = [oldPeer, newPeer]
+    let controller = ControllerSessionEngine(
+        name: "MacBook", installationID: "install-1", makePeer: { _, _ in peers.removeFirst() },
+        access: FakeControllerPermissionAccess(),
+        makeConnection: { _ in connections.isEmpty ? nil : connections.removeFirst() }, keyboard: keyboard,
+        now: { clock.now }, sleepUntil: clock.sleep
+    )
+    let host = Device(role: .host, name: "Mac mini", installationID: "mini-1", online: true)
+    defer {
+        original.finish()
+        replacement.finish()
+    }
+    controller.connect(to: "server", accessKey: "test-key")
+    try await original.waitForRegistration()
+    try await original.deliver(SignalingMessage(.deviceList([host])))
+    try #require(await controller.requestSession(with: host))
+    try await original.deliver(SignalingMessage(.sessionStarted(sessionID: "old", iceServers: [])))
+    controller.setSessionWindowFocused(true)
+    controller.setSessionPictureReady(true)
+    oldPeer.onInput?(.opened)
+    try #require(controller.keyboardCaptureActive)
+    controller.setKeyboardCapture(false)
+    controller.setClipboardSyncEnabled(false)
+    original.finish()
+    try #require(await waitFor(.seconds(1)) { controller.state == .reconnecting })
+    #expect(oldPeer.closed)
+    #expect(!keyboard.key("KeyA"))
+
+    clock.advance(to: 1)
+    try await replacement.waitForRegistration()
+    #expect(replacement.sent == [ControllerSignaling.registration(
+        name: "MacBook", installationID: "install-1", accessKey: "test-key"
+    )])
+    if accessDenied {
+        replacement.finish(throwing: .accessDenied)
+        try #require(await waitFor(.seconds(1)) { controller.accessKeyError != nil })
+        #expect(!controller.state.active)
+        clock.advance(to: 60)
+        await Task.yield()
+        #expect(replacement.sent.count == 1)
+        return
+    }
+
+    try await replacement.deliver(SignalingMessage(.deviceList([host])))
+    let request = SignalingMessage(.sessionRequest(hostInstallationID: host.installationID))
+    try #require(await waitFor(.seconds(1)) { replacement.sent.last == request })
+    try await replacement.deliver(SignalingMessage(.sessionStarted(sessionID: "new", iceServers: [])))
+    newPeer.isPointerChannelOpen = true
+    let picture = CGRect(x: 0, y: 0, width: 1, height: 1)
+    let point = CGPoint(x: 0.5, y: 0.5)
+    controller.mouse(.move, at: point, in: picture)
+    controller.mouse(.down(.left, 1), at: point, in: picture)
+    controller.displayFrame()
+    controller.releaseInput()
+    #expect(newPeer.inputAttempts.isEmpty)
+    #expect(newPeer.pointerSent.isEmpty)
+
+    newPeer.rejectedAction = .releaseAll
+    newPeer.onInput?(.opened)
+    await newPeer.onPathChange?(.relay)
+    #expect(newPeer.inputAttempts.isEmpty)
+    controller.setSessionPictureReady(true)
+    #expect(newPeer.inputAttempts.map(\.action) == [.releaseAll])
+    #expect(controller.state == .reconnecting)
+    controller.mouse(.move, at: point, in: picture)
+    controller.displayFrame()
+    #expect(newPeer.pointerSent.isEmpty)
+    newPeer.rejectedAction = nil
+    try #require(await waitFor(.seconds(1)) { controller.state == .relay })
+    #expect(controller.sessionHostID == host.installationID)
+    #expect(controller.keyboardCaptureAvailable)
+    #expect(!controller.keyboardCaptureActive)
+    #expect(!controller.clipboardSyncEnabled)
+    controller.mouse(.up(.left, 1), at: point, in: picture)
+    controller.mouse(.down(.left, 1), at: point, in: picture)
+    #expect(newPeer.inputSent.map(\.action) == [.releaseAll, .down(.left, 1, point)])
+    #expect(newPeer.pointerSent.isEmpty)
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func aBriefICEDisconnectionRecoversBeforeRetrying() async throws {
+    let clock = ReconnectClock()
+    let fixture = try await ControllerFixture(now: { clock.now }, sleepUntil: clock.sleep)
+    defer { fixture.connection.finish() }
+    try await fixture.startSession(openInput: true)
+    await fixture.peer.onPathChange?(.direct)
+    let iceInterrupted = try #require(fixture.peer.onICEConnectionInterrupted)
+
+    iceInterrupted(true)
+    clock.advance(to: 2)
+    await Task.yield()
+    #expect(fixture.controller.state == .direct)
+    iceInterrupted(false)
+    clock.advance(to: 3)
+    await Task.yield()
+    #expect(fixture.controller.state == .direct)
+    #expect(!fixture.peer.closed)
+
+    iceInterrupted(true)
+    clock.advance(to: 5)
+    await Task.yield()
+    #expect(fixture.controller.state == .direct)
+    clock.advance(to: 6)
+    try #require(await waitFor(.seconds(1)) { fixture.controller.state == .reconnecting })
+    #expect(fixture.peer.closed)
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: [true, false])
+@MainActor func userDisconnectAndWindowCloseCancelReconnect(closeWindow: Bool) async throws {
+    let clock = ReconnectClock()
+    let fixture = try await ControllerFixture(now: { clock.now }, sleepUntil: clock.sleep)
+    defer { fixture.connection.finish() }
+    try await fixture.startSession(openInput: true)
+    await fixture.peer.onPathChange?(.failed)
+    try #require(fixture.controller.state == .reconnecting)
+    if closeWindow {
+        fixture.controller.sessionWindowClosed()
+    } else {
+        await fixture.controller.disconnect()
+    }
+    clock.advance(to: 60)
+    await Task.yield()
+    #expect(fixture.controller.state == .disconnected(.peerEnded))
+    #expect(fixture.connection.sent.filter { $0.kind == .sessionRequest }.count == 1)
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: [DisconnectReason.hostBusy, .hostPermissionsMissing])
+@MainActor func hostRefusalStopsReconnect(reason: DisconnectReason) async throws {
+    let clock = ReconnectClock()
+    let fixture = try await ControllerFixture(now: { clock.now }, sleepUntil: clock.sleep)
+    defer { fixture.connection.finish() }
+    try await fixture.startSession(openInput: true)
+    await fixture.peer.onPathChange?(.failed)
+    clock.advance(to: 1)
+    try #require(await waitFor(.seconds(1)) {
+        fixture.connection.sent.filter { $0.kind == .sessionRequest }.count == 2
+    })
+    if reason == .hostBusy {
+        try await fixture.connection.deliver(SignalingMessage(.sessionRejected(reason: reason)))
+    } else {
+        try await fixture.connection.deliver(SignalingMessage(.sessionStarted(sessionID: "retry", iceServers: [])))
+        try await fixture.connection.deliver(SignalingMessage(.sessionEnded(sessionID: "retry", reason: reason)))
+    }
+    clock.advance(to: 60)
+    await Task.yield()
+    #expect(fixture.controller.state == .disconnected(reason))
+    #expect(fixture.connection.sent.filter { $0.kind == .sessionRequest }.count == 2)
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func stalledReconnectRequestDoesNotExtendTheDeadline() async throws {
+    let clock = ReconnectClock()
+    let fixture = try await ControllerFixture(now: { clock.now }, sleepUntil: clock.sleep)
+    let hold = AsyncStream.makeStream(of: Void.self)
+    defer {
+        hold.continuation.finish()
+        fixture.connection.finish()
+    }
+    try await fixture.startSession(openInput: true)
+    fixture.connection.forward = { message in
+        guard message.kind == .sessionRequest else { return }
+        for await _ in hold.stream { break }
+    }
+    await fixture.peer.onPathChange?(.failed)
+    clock.advance(to: 1)
+    try #require(await waitFor(.seconds(1)) {
+        fixture.connection.sent.filter { $0.kind == .sessionRequest }.count == 2
+    })
+    clock.advance(to: 60)
+    try #require(await waitFor(.seconds(1)) { !fixture.controller.state.active })
+    #expect(fixture.controller.state == .disconnected(.networkInterrupted))
+    #expect(fixture.controller.sessionHostID == nil)
+    clock.advance(to: 90)
+    await Task.yield()
+    #expect(fixture.connection.sent.filter { $0.kind == .sessionRequest }.count == 2)
 }
 
 @Test(.timeLimit(.minutes(1))) @MainActor func duplicateWebRTCFailuresEndControllerSessionOnce() async throws {
