@@ -362,6 +362,11 @@ private enum PreviousAddressState: CaseIterable {
     }
 }
 
+@MainActor private final class SessionWindowTestApplicationDelegate: NSObject, NSApplicationDelegate {
+    // Keep queued application quit requests from ending the SwiftPM test host.
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply { .terminateCancel }
+}
+
 private struct TestSessionVideoSurface: NSViewRepresentable {
     // Keep the native view layer under the mouse surface without requiring Metal in the sandbox.
     func makeNSView(context: Context) -> NSView { NSView() }
@@ -410,8 +415,12 @@ private struct TestSessionVideoSurface: NSViewRepresentable {
         let suiteName = "SessionWindowTests.\(UUID())"
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
-        let window = FocusedSessionTestWindow(contentRect: CGRect(x: 0, y: 0, width: 480, height: 300),
-                                              controller: fixture.controller, defaults: defaults)
+        let windowRect = CGRect(x: 0, y: 0, width: 480, height: 300)
+        let window: SessionWindow = if layout == .fullScreen && NSScreen.main != nil {
+            SessionWindow(contentRect: windowRect, controller: fixture.controller, defaults: defaults)
+        } else {
+            FocusedSessionTestWindow(contentRect: windowRect, controller: fixture.controller, defaults: defaults)
+        }
         defer { window.contentView = nil; window.close() }
         let zoom = layout.windowedZoom
         window.presentation.zoom = zoom
@@ -713,20 +722,28 @@ private struct TestSessionVideoSurface: NSViewRepresentable {
     let originalFrame = window.frame
     let screen = window.screen
     let originalActivation = NSApp.activationPolicy()
+    let originalDelegate = NSApp.delegate
+    let testDelegate = SessionWindowTestApplicationDelegate()
     defer {
         if NSApp.activationPolicy() != originalActivation { _ = NSApp.setActivationPolicy(originalActivation) }
+        NSApp.delegate = originalDelegate
+        withExtendedLifetime(testDelegate) {}
     }
     let screenSize: CGSize
     let autoHide: NSApplication.PresentationOptions = [.autoHideDock, .autoHideMenuBar]
     window.presentation.showsStatistics = true
     if let screen {
+        NSApp.delegate = testDelegate
         if originalActivation != .regular { try #require(NSApp.setActivationPolicy(.regular)) }
-        if !NSApp.isRunning { NSApp.finishLaunching() }
         NSApp.activate()
         window.makeKeyAndOrderFront(nil)
+        try #require(await waitFor(.seconds(5)) {
+            dispatchAppKitWindowEvents()
+            return NSApp.isActive && window.isKeyWindow
+        })
         try sendKey("f", code: 0x03, to: window)
         try #require(await waitFor(.seconds(7)) {
-            dispatchAppKitEvents()
+            dispatchAppKitWindowEvents()
             return window.styleMask.contains(.fullScreen) && window.frame == screen.frame &&
                 NSApp.currentSystemPresentationOptions.contains(autoHide)
         })
@@ -792,10 +809,11 @@ private struct TestSessionVideoSurface: NSViewRepresentable {
     if screen != nil {
         try sendKey("f", code: 0x03, to: window)
         try #require(await waitFor(.seconds(7)) {
-            dispatchAppKitEvents()
+            dispatchAppKitWindowEvents()
             return !window.styleMask.contains(.fullScreen) && window.frame == originalFrame &&
                 !window.presentation.isFullScreen
         })
+        print("SessionWindowTests: native full-screen entry, input and exit completed.")
     } else {
         window.windowDidExitFullScreen(Notification(name: NSWindow.didExitFullScreenNotification, object: window))
         window.styleMask.insert(.resizable)
@@ -804,8 +822,8 @@ private struct TestSessionVideoSurface: NSViewRepresentable {
     #expect(window.presentation.effectiveZoom == .original)
 }
 
-@MainActor private func dispatchAppKitEvents() {
-    while let event = NSApp.nextEvent(matching: .any, until: .distantPast, inMode: .default, dequeue: true) {
+@MainActor private func dispatchAppKitWindowEvents() {
+    while let event = NSApp.nextEvent(matching: .appKitDefined, until: .distantPast, inMode: .default, dequeue: true) {
         NSApp.sendEvent(event)
     }
 }
