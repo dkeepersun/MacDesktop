@@ -60,6 +60,7 @@ func TestInputFixturesRoundTrip(t *testing.T) {
 	type input struct {
 		Type          string    `json:"type"`
 		ID            uint64    `json:"eventID"`
+		ModifierFlags *uint64   `json:"modifierFlags,omitempty"`
 		X             *float64  `json:"x,omitempty"`
 		Y             *float64  `json:"y,omitempty"`
 		Button        string    `json:"button,omitempty"`
@@ -73,13 +74,15 @@ func TestInputFixturesRoundTrip(t *testing.T) {
 		MomentumPhase *uint32   `json:"momentumPhase,omitempty"`
 	}
 	fixtures := []string{
-		"mouseMove", "mouseDown", "mouseUp", "keyDown", "keyDown-repeat", "keyDown-macOSAuxiliary",
-		"keyUp", "keyUp-macOSVirtual", "releaseAll", "inputEcho", "inputNotExecuted",
-		"scroll-trackpad", "scroll-momentum", "scroll-wheel",
+		"input/mouseMove", "input/mouseDown", "input/mouseUp", "input/keyDown", "input/keyDown-repeat",
+		"input/keyDown-macOSAuxiliary", "input/keyUp", "input/keyUp-macOSVirtual", "input/releaseAll",
+		"input/inputEcho", "input/inputNotExecuted", "input/scroll-trackpad", "input/scroll-momentum",
+		"input/scroll-wheel", "pointer/mouseMove",
 	}
 	for _, fixture := range fixtures {
 		t.Run(fixture, func(t *testing.T) {
-			data, err := os.ReadFile(filepath.Join("../protocol/input", fixture+".json"))
+			channel, name, _ := strings.Cut(fixture, "/")
+			data, err := os.ReadFile(filepath.Join("../protocol", fixture+".json"))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -87,9 +90,23 @@ func TestInputFixturesRoundTrip(t *testing.T) {
 			if err := json.Unmarshal(data, &message); err != nil {
 				t.Fatal(err)
 			}
-			kind, _, _ := strings.Cut(fixture, "-")
+			kind, _, _ := strings.Cut(name, "-")
 			if message.Type != kind || message.ID == 0 {
 				t.Fatalf("invalid input envelope: %s", data)
+			}
+			if channel == "pointer" {
+				// Quartz's Shift flag and left Shift device bit.
+				if kind != "mouseMove" || message.ModifierFlags == nil || *message.ModifierFlags != 0x20002 {
+					t.Fatalf("expected a hover with left Shift flags: %s", data)
+				}
+			} else if message.ModifierFlags != nil {
+				t.Fatalf("unexpected hover modifier snapshot in input fixture: %s", data)
+			}
+			switch kind {
+			case "mouseMove", "mouseDown", "mouseUp":
+				if message.X == nil || message.Y == nil || *message.X < 0 || *message.X > 1 || *message.Y < 0 || *message.Y > 1 {
+					t.Fatalf("expected normalized mouse coordinates: %s", data)
+				}
 			}
 			encoded, err := json.Marshal(message)
 			if err != nil {

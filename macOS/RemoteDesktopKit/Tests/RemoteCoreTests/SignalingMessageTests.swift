@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 import RemoteCore
 import Testing
@@ -42,6 +43,15 @@ func sharedInputFixtureRoundTrips(kind: String) throws {
     #expect(try canonicalJSON(JSONEncoder().encode(message)) == canonicalJSON(data))
 }
 
+@Test func sharedPointerHoverFixtureRoundTrips() throws {
+    let file = protocolFixtureRoot.appending(path: "pointer/mouseMove.json")
+    let data = try Data(contentsOf: file)
+    let message = try JSONDecoder().decode(InputMessage.self, from: data)
+    #expect(message == InputMessage(4, hoverAt: CGPoint(x: 0.25, y: 1),
+                                    modifierFlags: CGEventFlags(rawValue: 0x20002)))
+    #expect(try canonicalJSON(JSONEncoder().encode(message)) == canonicalJSON(data))
+}
+
 @Test(arguments: [("inputEcho", 4, InputMessage.Action.echo), ("inputNotExecuted", 5, .notExecuted)])
 func sharedInputResultIsRecognizedByTheInputChannel(kind: String, eventID: UInt64, action: InputMessage.Action) throws {
     let data = try Data(contentsOf: protocolFixtureRoot.appending(path: "input/\(kind).json"))
@@ -55,6 +65,9 @@ func sharedInputResultIsRecognizedByTheInputChannel(kind: String, eventID: UInt6
 
 @Test(arguments: [
     #"{"type":"mouseMove","eventID":1,"x":0,"y":1.01}"#,
+    #"{"type":"mouseMove","eventID":1,"modifierFlags":-1,"x":0,"y":1}"#,
+    #"{"type":"mouseMove","eventID":1,"modifierFlags":9223372036854775808,"x":0,"y":1}"#,
+    #"{"type":"keyDown","eventID":1,"modifierFlags":0,"code":"KeyA"}"#,
     #"{"type":"mouseDown","eventID":2,"button":"middle","clickCount":1,"x":0,"y":0}"#,
     #"{"type":"mouseUp","eventID":3,"button":"left","clickCount":0,"x":0,"y":0}"#,
     #"{"type":"inputEcho","eventID":-1}"#,

@@ -5,6 +5,7 @@ import RemoteCore
 
 public enum ControllerMouseEvent {
     case move
+    case drag
     case down(MouseButton, Int)
     case up(MouseButton, Int)
     case scroll(ScrollInput)
@@ -111,7 +112,13 @@ public enum ControllerMouseEvent {
     public private(set) var sessionStatistics: ControllerSessionStatistics?
     private enum InputChannelState { case connecting, open, closed }
     private var inputChannelState = InputChannelState.closed
-    private var pendingMove: CGPoint?
+    private var openPointerPeer: (any ControllerSessionPeer)? {
+        guard inputChannelState != .closed, let peer = session?.peer as? any ControllerSessionPeer,
+              peer.isPointerChannelOpen else { return nil }
+        return peer
+    }
+    private var pendingMove: (point: CGPoint, hoverFlags: CGEventFlags?)?
+    private var nextHoverID: UInt64 = 1
     private var orderedInput: ArraySlice<InputMessage.Action> = []
     private var inputRetry: Task<Void, Never>?
     private var inputSendBlockedAt: ContinuousClock.Instant?
@@ -278,9 +285,12 @@ public enum ControllerMouseEvent {
                             y: min(1, max(0, (position.y - picture.minY) / picture.height)))
         switch event {
         case .move:
-            pendingMove = point
+            pendingMove = (point, localButtons.isEmpty ? capturedModifierFlags() : nil)
+        case .drag:
+            pendingMove = (point, nil)
         case .down(let button, let count):
             guard count > 0, localButtons.insert(button).inserted else { return }
+            if pendingMove?.hoverFlags != nil, openPointerPeer != nil { pendingMove = nil }
             enqueueOrderedInput(.down(button, count, point))
         case .up(let button, let count):
             guard localButtons.remove(button) != nil else { return }
@@ -288,6 +298,14 @@ public enum ControllerMouseEvent {
         case .scroll(let scroll):
             guard scroll.deltaX.isFinite, scroll.deltaY.isFinite else { return }
             enqueueOrderedInput(.scroll(scroll, at: point))
+        }
+    }
+
+    private func capturedModifierFlags() -> CGEventFlags {
+        capturedKeys.reduce(into: CGEventFlags()) { flags, captured in
+            if captured.value == .forwarded, let modifier = KeyboardModifier.matching(captured.key) {
+                flags.formUnion(modifier.flags)
+            }
         }
     }
 
@@ -304,8 +322,8 @@ public enum ControllerMouseEvent {
     }
 
     private func enqueueOrderedInput(_ action: InputMessage.Action) {
-        if let pendingMove {
-            orderedInput.append(.move(pendingMove))
+        if let pendingMove, pendingMove.hoverFlags == nil || openPointerPeer == nil {
+            orderedInput.append(.move(pendingMove.point))
             self.pendingMove = nil
         }
         orderedInput.append(action)
@@ -336,7 +354,9 @@ public enum ControllerMouseEvent {
             inputSendBlockedAt = blockedAt
             if blockedAt.duration(to: now) >= .milliseconds(250) {
                 captureSuspended = true
+                let pendingHover = pendingMove?.hoverFlags != nil && openPointerPeer != nil ? pendingMove : nil
                 cancelPendingInput()
+                pendingMove = pendingHover
                 continue
             }
             scheduleInputRetry(after: .milliseconds(50))
@@ -358,10 +378,18 @@ public enum ControllerMouseEvent {
     }
 
     public func displayFrame() {
+        if let pendingMove, let flags = pendingMove.hoverFlags, let peer = openPointerPeer {
+            if peer.sendPointer(InputMessage(nextHoverID, hoverAt: pendingMove.point, modifierFlags: flags)) {
+                nextHoverID += 1
+                self.pendingMove = nil
+            }
+            flushOrderedInput()
+            return
+        }
         flushOrderedInput()
         guard inputChannelState == .open, orderedInput.isEmpty, let pendingMove,
               session?.peer.hasInputBufferCapacity == true else { return }
-        if sendInput(.move(pendingMove)) { self.pendingMove = nil }
+        if sendInput(.move(pendingMove.point)) { self.pendingMove = nil }
     }
 
     public func sampleStatistics() async -> ControllerSessionStatistics? {
