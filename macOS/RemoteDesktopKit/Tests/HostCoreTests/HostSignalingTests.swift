@@ -592,6 +592,7 @@ import Testing
     let sent = try #require(peer.videoDiagnostics.last)
     #expect(sampled.contains("VideoToolbox"))
     #expect(sampled.contains("最大关键帧：44032 B"))
+    #expect(host.sessionDiagnosticsText?.contains("最大关键帧：44032 B") == true)
     #expect(sent.captureFramesPerSecond.map { $0 > 0 } == true)
     #expect(sent.idleFrames == 20)
     #expect(sent.sendFramesPerSecond == 50)
@@ -610,6 +611,7 @@ import Testing
     let summary = try #require(await messages.next())
     #expect(summary.contains("会话汇总"))
     #expect(summary.contains("静止跳过帧：23"))
+    #expect(host.sessionDiagnosticsText?.contains("静止跳过帧：23") == true)
     #expect(summary.contains("平均编码耗时：6 ms"))
     #expect(summary.contains("最大关键帧：44032 B"))
 }
