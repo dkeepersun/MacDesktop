@@ -59,27 +59,40 @@ struct ControllerApp: App {
         }
 
         Window("会话", id: "session") {
-            VStack(spacing: 0) {
-                sessionToolbar
-                if let error = controller.hostPermissionError {
-                    ContentUnavailableView("无法开始会话", systemImage: "lock", description: Text(error))
-                } else {
-                    GeometryReader { geometry in
-                        let showsPanel = showsStatistics && controller.state.active
-                        let compact = geometry.size.width < 520 || geometry.size.height < 360
-                        let panelWidth: CGFloat = 208
+            SessionFileDropView(controller: controller) {
+                VStack(spacing: 0) {
+                    sessionToolbar
+                    if let error = controller.hostPermissionError {
+                        ContentUnavailableView("无法开始会话", systemImage: "lock", description: Text(error))
+                    } else {
+                        GeometryReader { geometry in
+                            let showsPanel = showsStatistics && controller.state.active
+                            let compact = geometry.size.width < 520 || geometry.size.height < 360
+                            let panelWidth: CGFloat = 208
 
-                        sessionVideo
-                            .padding(.trailing, showsPanel && compact ? panelWidth : 0)
-                            .overlay(alignment: .topTrailing) {
-                                if showsPanel {
-                                    SessionStatisticsOverlay(controller: controller)
-                                        .padding(8)
-                                        .frame(width: panelWidth, alignment: .trailing)
-                                        .frame(maxHeight: geometry.size.height, alignment: .top)
+                            sessionVideo
+                                .padding(.trailing, showsPanel && compact ? panelWidth : 0)
+                                .overlay(alignment: .topTrailing) {
+                                    if showsPanel {
+                                        SessionStatisticsOverlay(controller: controller)
+                                            .padding(8)
+                                            .frame(width: panelWidth, alignment: .trailing)
+                                            .frame(maxHeight: geometry.size.height, alignment: .top)
+                                    }
                                 }
-                            }
+                        }
                     }
+                }
+            }
+            .overlay {
+                if let drag = controller.fileDrag {
+                    ZStack {
+                        Color.black.opacity(0.5)
+                        Label(drag == .copy ? "松手传到主机" : "仅支持复制", systemImage: "arrow.down.document")
+                            .font(.title2.weight(.semibold))
+                            .foregroundStyle(.white)
+                    }
+                    .allowsHitTesting(false)
                 }
             }
             .frame(minWidth: 320, minHeight: showsStatistics ? 224 : 180)
@@ -350,6 +363,84 @@ private struct SessionWindowReference: NSViewRepresentable {
             super.viewDidMoveToWindow()
             if let window { register(window) }
         }
+    }
+}
+
+private struct SessionFileDropView<Content: View>: NSViewRepresentable {
+    let controller: ControllerSessionEngine
+    @ViewBuilder let content: Content
+
+    func makeNSView(context: Context) -> FileDropSurface<Content> {
+        FileDropSurface(rootView: content, controller: controller)
+    }
+
+    func updateNSView(_ view: FileDropSurface<Content>, context: Context) {
+        view.hostingView.rootView = content
+    }
+}
+
+private final class FileDropSurface<Content: View>: NSView {
+    let hostingView: NSHostingView<Content>
+    private let controller: ControllerSessionEngine
+    private var dragSequence: Int?
+    private let readingOptions: [NSPasteboard.ReadingOptionKey: Any] = [.urlReadingFileURLsOnly: true]
+
+    init(rootView: Content, controller: ControllerSessionEngine) {
+        self.controller = controller
+        hostingView = NSHostingView(rootView: rootView)
+        super.init(frame: .zero)
+        hostingView.sizingOptions = []
+        hostingView.frame = bounds
+        hostingView.autoresizingMask = [.width, .height]
+        addSubview(hostingView)
+        registerForDraggedTypes([.fileURL])
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation {
+        let allowsCopy = sender.draggingSourceOperationMask.contains(.copy)
+        guard sender.draggingPasteboard.canReadObject(forClasses: [NSURL.self], options: readingOptions),
+              controller.beginFileDrag(allowsCopy: allowsCopy) else { return [] }
+        dragSequence = sender.draggingSequenceNumber
+        return allowsCopy ? .copy : []
+    }
+
+    override func draggingUpdated(_ sender: any NSDraggingInfo) -> NSDragOperation {
+        guard dragSequence == sender.draggingSequenceNumber,
+              controller.updateFileDrag(allowsCopy: sender.draggingSourceOperationMask.contains(.copy)) else { return [] }
+        return .copy
+    }
+
+    override func draggingExited(_ sender: (any NSDraggingInfo)?) {
+        if sender == nil || dragSequence == sender?.draggingSequenceNumber { clearDrag() }
+    }
+
+    override func draggingEnded(_ sender: any NSDraggingInfo) {
+        if dragSequence == sender.draggingSequenceNumber { clearDrag() }
+    }
+
+    override func prepareForDragOperation(_ sender: any NSDraggingInfo) -> Bool {
+        draggingUpdated(sender) == .copy
+    }
+
+    override func performDragOperation(_ sender: any NSDraggingInfo) -> Bool {
+        guard draggingUpdated(sender) == .copy else { return false }
+        defer { clearDrag() }
+        guard let urls = sender.draggingPasteboard.readObjects(forClasses: [NSURL.self],
+                                                               options: readingOptions) as? [URL] else { return false }
+        return controller.dropFiles(urls)
+    }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if window !== newWindow { clearDrag() }
+        super.viewWillMove(toWindow: newWindow)
+    }
+
+    private func clearDrag() {
+        guard dragSequence != nil else { return }
+        dragSequence = nil
+        controller.cancelFileDrag()
     }
 }
 

@@ -15,6 +15,7 @@ package enum FileTransferEvent {
     case cancelled(UUID)
     case failed(UUID, TransferControl.Failure)
     case skippedLinks(Int)
+    case receivedDrop([URL])
 }
 
 @MainActor final class FileTransfer {
@@ -23,6 +24,24 @@ package enum FileTransferEvent {
     private static let framesPerTurn = 4
     private static let pendingTerminalLimit = 32
     private static let peerReplyTimeout: Duration = .seconds(60)
+
+    enum Delivery {
+        case clipboard(UInt64)
+        case finder
+
+        init?(start: TransferControl) {
+            switch (start.destination, start.revision) {
+            case (.finder?, nil): self = .finder
+            case (nil, let revision?) where revision > 0: self = .clipboard(revision)
+            default: return nil
+            }
+        }
+
+        var isClipboard: Bool {
+            if case .clipboard = self { return true }
+            return false
+        }
+    }
 
     private final class Progress {
         let id: UUID
@@ -52,7 +71,7 @@ package enum FileTransferEvent {
 
     private final class Outgoing {
         let progress: Progress
-        let revision: UInt64
+        let delivery: Delivery
         let manifestBytes: Int
         let reader: FileTransferReader
         var started = false
@@ -65,10 +84,10 @@ package enum FileTransferEvent {
         var sequence = 0
         var operation: Task<Void, Never>?
 
-        init(selection: FileSelection, revision: UInt64, now: ContinuousClock.Instant) {
-            progress = Progress(id: UUID(), receiving: false, name: selection.firstName ?? "",
+        init(id: UUID, selection: FileSelection, delivery: Delivery, now: ContinuousClock.Instant) {
+            progress = Progress(id: id, receiving: false, name: selection.firstName ?? "",
                                 total: selection.byteCount, startedAt: now)
-            self.revision = revision
+            self.delivery = delivery
             manifestBytes = selection.manifest.count
             reader = FileTransferReader(selection: selection)
         }
@@ -76,6 +95,7 @@ package enum FileTransferEvent {
 
     private final class Incoming {
         let progress: Progress
+        let delivery: Delivery
         let wireBytes: Int
         let writer: FileTransferWriter
         var sequence = 0
@@ -85,9 +105,10 @@ package enum FileTransferEvent {
         var finishing = false
         var operation: Task<Void, Never>?
 
-        init(id: UUID, byteCount: Int, manifestBytes: Int, folder: any FileReceivingFolder,
+        init(id: UUID, byteCount: Int, manifestBytes: Int, delivery: Delivery, folder: any FileReceivingFolder,
              now: ContinuousClock.Instant) {
             progress = Progress(id: id, receiving: true, name: "", total: byteCount, startedAt: now)
+            self.delivery = delivery
             wireBytes = byteCount + manifestBytes
             writer = FileTransferWriter(folder: folder, manifestByteCount: manifestBytes, byteCount: byteCount)
         }
@@ -97,13 +118,16 @@ package enum FileTransferEvent {
     private let configuration: FileTransferConfiguration
     private let onStart: (UUID, UInt64) -> Void
     private let onFiles: (UUID, [URL]) -> Void
-    private let onDiscard: (UUID) -> Bool
+    private let onDiscard: (UUID, Bool) -> Bool
     private let onRejectedStart: (UUID, TransferControl.Failure) -> Void
     private let onEvent: (FileTransferEvent) -> Void
     private let now: () -> ContinuousClock.Instant
-    private var preparation: Task<Void, Never>?
+    private var preparation: (id: UUID, task: Task<Void, Never>, delivery: Delivery)?
     private var outgoing: Outgoing?
-    private var pendingSelection: (selection: FileSelection, revision: UInt64)?
+    private var pendingSelection: (id: UUID, selection: FileSelection, delivery: Delivery)?
+    private var queuedDrops: [[URL]] = []
+    private var queuedClipboardSelection: (id: UUID, urls: [URL], revision: UInt64)?
+    private var waitingForClipboardPolicy = false
     private var incoming: Incoming?
     // File transfer UUIDs stay unique across clipboard preference changes.
     private var knownFileIDs: Set<UUID> = []
@@ -113,7 +137,7 @@ package enum FileTransferEvent {
     init(sender: TransferSender, configuration: FileTransferConfiguration,
          now: @escaping () -> ContinuousClock.Instant,
          onStart: @escaping (UUID, UInt64) -> Void, onFiles: @escaping (UUID, [URL]) -> Void,
-         onDiscard: @escaping (UUID) -> Bool, onRejectedStart: @escaping (UUID, TransferControl.Failure) -> Void,
+         onDiscard: @escaping (UUID, Bool) -> Bool, onRejectedStart: @escaping (UUID, TransferControl.Failure) -> Void,
          onEvent: @escaping (FileTransferEvent) -> Void) {
         self.sender = sender
         self.configuration = configuration
@@ -126,22 +150,61 @@ package enum FileTransferEvent {
     }
 
     deinit {
-        preparation?.cancel()
+        preparation?.task.cancel()
     }
 
-    var needsPolling: Bool { outgoing != nil || incoming?.creditPending == true || !pendingTerminals.isEmpty }
-
-    func discardUnstartedSelection() {
-        preparation?.cancel()
-        preparation = nil
-        pendingSelection = nil
-        if let outgoing, !outgoing.started { cancel(id: outgoing.progress.id) }
+    var needsPolling: Bool {
+        outgoing != nil || !queuedDrops.isEmpty || queuedClipboardSelection != nil ||
+            incoming?.creditPending == true || !pendingTerminals.isEmpty
     }
 
-    func startSelection(_ urls: [URL], revision: UInt64) {
-        discardUnstartedSelection()
+    func discardUnstartedClipboardSelection() {
+        queuedClipboardSelection = nil
+        cancelUnstartedClipboardWork()
+    }
+
+    private func cancelUnstartedClipboardWork() {
+        discardClipboardPreparation()
+        if let outgoing, !outgoing.started, outgoing.delivery.isClipboard {
+            cancel(id: outgoing.progress.id)
+        }
+    }
+
+    @discardableResult
+    private func discardClipboardPreparation() -> [UUID] {
+        var discarded: [UUID] = []
+        if let preparation, preparation.delivery.isClipboard {
+            self.preparation = nil
+            preparation.task.cancel()
+            discarded.append(preparation.id)
+        }
+        if let pendingSelection, pendingSelection.delivery.isClipboard {
+            self.pendingSelection = nil
+            discarded.append(pendingSelection.id)
+        }
+        return discarded
+    }
+
+    func startSelection(_ urls: [URL], delivery: Delivery) {
+        switch delivery {
+        case .finder:
+            queuedDrops.append(urls)
+            flush()
+        case let .clipboard(revision):
+            // An explicit drop that the window already accepted keeps its place.
+            if preparation?.delivery.isClipboard == false || outgoing?.delivery.isClipboard == false ||
+                !queuedDrops.isEmpty {
+                queuedClipboardSelection = (UUID(), urls, revision)
+            } else {
+                cancelUnstartedClipboardWork()
+                prepareSelection(urls, delivery: delivery)
+            }
+        }
+    }
+
+    private func prepareSelection(_ urls: [URL], delivery: Delivery, id: UUID = UUID()) {
         let confirm = configuration.confirm
-        preparation = Task { [weak self] in
+        let task = Task { [weak self] in
             let scan = Task.detached(priority: .utility) { try FileSelection(urls: urls) }
             do {
                 let selection = try await withTaskCancellationHandler {
@@ -156,40 +219,73 @@ package enum FileTransferEvent {
                     true
                 }
                 guard let self, !Task.isCancelled else { return }
-                preparation = nil
                 if selection.skippedLinks > 0 { onEvent(.skippedLinks(selection.skippedLinks)) }
-                guard approved, selection.firstName != nil else { return }
-                if let outgoing, outgoing.sentEnd {
-                    pendingSelection = (selection, revision)
+                guard !Task.isCancelled else { return }
+                guard approved, selection.firstName != nil else {
+                    preparation = nil
+                    return
+                }
+                if let outgoing, !outgoing.sentEnd {
+                    // Cancelling flushes the queue. Keep the slot reserved until the replacement is installed.
+                    cancel(id: outgoing.progress.id)
+                    guard !Task.isCancelled else { return }
+                }
+                preparation = nil
+                if outgoing != nil {
+                    pendingSelection = (id, selection, delivery)
                 } else {
-                    if let outgoing { cancel(id: outgoing.progress.id) }
-                    beginSending(selection, revision: revision)
+                    beginSending(selection, delivery: delivery, id: id)
                 }
             } catch {
                 guard let self, !Task.isCancelled else { return }
                 preparation = nil
-                onEvent(.failed(UUID(), .fileTransferFailed))
+                onEvent(.failed(id, .fileTransferFailed))
             }
         }
+        preparation = (id, task, delivery)
     }
 
-    private func beginSending(_ selection: FileSelection, revision: UInt64) {
+    private func beginSending(_ selection: FileSelection, delivery: Delivery, id: UUID) {
         let startedAt = now()
-        let transfer = Outgoing(selection: selection, revision: revision, now: startedAt)
+        let transfer = Outgoing(id: id, selection: selection, delivery: delivery, now: startedAt)
         outgoing = transfer
         onEvent(.progress(transfer.progress.snapshot(at: startedAt)))
         flush()
     }
 
     func stop() {
-        preparation?.cancel()
+        preparation?.task.cancel()
         preparation = nil
         pendingSelection = nil
+        queuedDrops = []
+        queuedClipboardSelection = nil
+        waitingForClipboardPolicy = false
         if let outgoing { finishOutgoing(outgoing, event: .cancelled(outgoing.progress.id)) }
         if let incoming {
             finishIncoming(incoming, event: .cancelled(incoming.progress.id), respectingClipboardCommit: false)
         }
         pendingTerminals.removeAll()
+    }
+
+    func resetClipboardTransfers(awaitingPolicyAck: Bool) {
+        var discarded = discardClipboardPreparation()
+        if let queuedClipboardSelection {
+            self.queuedClipboardSelection = nil
+            discarded.append(queuedClipboardSelection.id)
+        }
+        if let outgoing, outgoing.delivery.isClipboard {
+            // Once fileStart was sent, the host must retire that transfer before another starts.
+            if awaitingPolicyAck, outgoing.started { waitingForClipboardPolicy = true }
+            finishOutgoing(outgoing, event: .cancelled(outgoing.progress.id))
+        }
+        if let incoming, incoming.delivery.isClipboard {
+            finishIncoming(incoming, event: .cancelled(incoming.progress.id), respectingClipboardCommit: false)
+        }
+        for id in discarded { onEvent(.cancelled(id)) }
+    }
+
+    func clipboardPolicyAcknowledged() {
+        waitingForClipboardPolicy = false
     }
 
     func cancel(id: UUID) {
@@ -235,7 +331,7 @@ package enum FileTransferEvent {
             return
         }
         guard !knownFileIDs.contains(id) else { return }
-        guard control.contentType == nil, let revision = control.revision, revision > 0,
+        guard control.contentType == nil, let delivery = Delivery(start: control),
               let manifestBytes = control.manifestByteCount, (1...FileManifest.maximumManifestBytes).contains(manifestBytes),
               let total = control.byteCount, (0...(FileManifest.maximumWireBytes - manifestBytes)).contains(total) else {
             onRejectedStart(id, .invalidContent)
@@ -251,11 +347,11 @@ package enum FileTransferEvent {
             onRejectedStart(id, .invalidContent)
             return
         }
-        let transfer = Incoming(id: id, byteCount: total, manifestBytes: manifestBytes,
+        let transfer = Incoming(id: id, byteCount: total, manifestBytes: manifestBytes, delivery: delivery,
                                 folder: configuration.receivingFolder, now: now())
         knownFileIDs.insert(id)
         incoming = transfer
-        onStart(id, revision)
+        if case let .clipboard(revision) = delivery { onStart(id, revision) }
         onEvent(.progress(transfer.progress.snapshot(at: now())))
     }
 
@@ -311,7 +407,13 @@ package enum FileTransferEvent {
                 let urls = try await writer.publish()
                 guard let self, let transfer, incoming === transfer else { return }
                 transfer.operation = nil
-                onFiles(transfer.progress.id, urls)
+                switch transfer.delivery {
+                case .clipboard:
+                    onFiles(id, urls)
+                case .finder:
+                    completeIncoming(id: id)
+                    onEvent(.receivedDrop(urls))
+                }
             } catch {
                 guard let self, let transfer, incoming === transfer else { return }
                 reject(transfer, reason: reason(for: error))
@@ -323,14 +425,18 @@ package enum FileTransferEvent {
         guard let incoming, incoming.progress.id == id, incoming.finishing, incoming.operation == nil else { return }
         switch result {
         case .written:
-            self.incoming = nil
-            queueReply(TransferControl(.fileAck, id: id))
-            onEvent(.completed(id))
+            completeIncoming(id: id)
         case .changed:
             cancelIncoming(incoming)
         case .failed:
             reject(incoming, reason: .clipboardWriteFailed)
         }
+    }
+
+    private func completeIncoming(id: UUID) {
+        incoming = nil
+        queueReply(TransferControl(.fileAck, id: id))
+        onEvent(.completed(id))
     }
 
     @discardableResult
@@ -352,12 +458,13 @@ package enum FileTransferEvent {
     private func finishIncoming(
         _ transfer: Incoming, event: FileTransferEvent, respectingClipboardCommit: Bool = true
     ) -> Bool {
-        let discarded = onDiscard(transfer.progress.id)
-        guard discarded || !respectingClipboardCommit else { return false }
+        guard !transfer.delivery.isClipboard || onDiscard(transfer.progress.id, respectingClipboardCommit) else {
+            return false
+        }
         incoming = nil
         transfer.operation?.cancel()
         Task { [writer = transfer.writer] in await writer.discard() }
-        if discarded { onEvent(event) }
+        onEvent(event)
         return true
     }
 
@@ -367,7 +474,7 @@ package enum FileTransferEvent {
         onEvent(event)
         if let pendingSelection {
             self.pendingSelection = nil
-            beginSending(pendingSelection.selection, revision: pendingSelection.revision)
+            beginSending(pendingSelection.selection, delivery: pendingSelection.delivery, id: pendingSelection.id)
         }
     }
 
@@ -422,15 +529,30 @@ package enum FileTransferEvent {
                 return
             }
         }
-        if let outgoing { flushOutgoing(outgoing) }
+        guard !waitingForClipboardPolicy else { return }
+        if let outgoing {
+            flushOutgoing(outgoing)
+        } else if preparation == nil {
+            if !queuedDrops.isEmpty {
+                prepareSelection(queuedDrops.removeFirst(), delivery: .finder)
+            } else if let queuedClipboardSelection {
+                self.queuedClipboardSelection = nil
+                prepareSelection(queuedClipboardSelection.urls, delivery: .clipboard(queuedClipboardSelection.revision),
+                                 id: queuedClipboardSelection.id)
+            }
+        }
     }
 
     private func flushOutgoing(_ transfer: Outgoing) {
         guard !transfer.sentEnd, transfer.operation == nil, sender.hasCapacity else { return }
 
         if !transfer.started {
-            let start = TransferControl(.fileStart, id: transfer.progress.id, byteCount: transfer.progress.total,
-                                        manifestByteCount: transfer.manifestBytes, revision: transfer.revision)
+            var start = TransferControl(.fileStart, id: transfer.progress.id, byteCount: transfer.progress.total,
+                                        manifestByteCount: transfer.manifestBytes)
+            switch transfer.delivery {
+            case let .clipboard(revision): start.revision = revision
+            case .finder: start.destination = .finder
+            }
             transfer.started = true
             knownFileIDs.insert(start.transferID)
             guard sender.send(start) else {

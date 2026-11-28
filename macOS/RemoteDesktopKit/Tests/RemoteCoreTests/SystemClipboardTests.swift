@@ -113,6 +113,42 @@ private enum WriteInterruption: CaseIterable {
     }
 }
 
+@Test(.timeLimit(.minutes(1)))
+@MainActor func systemClipboardCanInvalidateAnAdmittedWriteBeforePublication() async {
+    let original: ClipboardContents = [[.init(.plainText, Data("原有内容".utf8))]]
+    let incoming: ClipboardContents = [[.init(.fileURL, Data("file:///tmp/received.txt".utf8))]]
+    let board = RecordingPasteboard(contents: original)
+    let operation = ClipboardOperation()
+    let admitted = AsyncStream.makeStream(of: Void.self)
+    defer { admitted.continuation.finish() }
+    let release = DispatchSemaphore(value: 0)
+    let clipboard = SystemClipboard(observeChange: { ClipboardChange(count: board.changeCount) },
+                                    loadItems: { .items([]) }) { contents in
+        { _, claimCommit in
+            admitted.continuation.yield()
+            guard release.wait(timeout: .now() + .seconds(5)) == .success else { return .failed }
+            guard claimCommit() else { return .changed }
+            board.replaceFromOtherApp(contents)
+            return .written(changeCount: board.changeCount)
+        }
+    }
+
+    let writeTask = Task { await write(incoming, to: clipboard, operation: operation) }
+    var admissions = admitted.stream.makeAsyncIterator()
+    await admissions.next()
+    #expect(!operation.cancel())
+    #expect(operation.cancel(respectingAdmission: false))
+    release.signal()
+    let result = await writeTask.value
+
+    guard case .changed = result else {
+        Issue.record("Expected an invalidated write")
+        return
+    }
+    #expect(board.visibleContents == original)
+    #expect(board.changeCount == 1)
+}
+
 private final class RecordingPasteboard: SystemPasteboardAccess, Sendable {
     private struct State {
         var count = 1

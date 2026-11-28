@@ -16,7 +16,8 @@ import Observation
     package func receive(_ event: ClipboardTransferEvent) {
         switch event {
         case .statusChanged(.enabled): break
-        case .statusChanged: reset()
+        case .statusChanged(.unavailable): reset()
+        case .statusChanged: clearNotice()
         case .clipboardTooLarge: show("剪贴板内容超过 20 MB，未同步")
         case .clipboardTooManyItems: show("剪贴板项目过多，未同步")
         case .failure(.invalidContent): show("剪贴板内容无效，未同步")
@@ -52,6 +53,8 @@ import Observation
             }
         case let .skippedLinks(count):
             show("已跳过 \(count) 个符号链接")
+        case .receivedDrop:
+            break
         }
     }
 
