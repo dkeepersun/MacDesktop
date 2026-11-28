@@ -935,7 +935,7 @@ public enum ControllerMouseEvent {
             session?.addRemoteCandidate(candidate)
         case let .sessionEnded(id, reason) where session?.id == id || reconnection?.sessionIDs.contains(id) == true:
             if id == reconnection?.sessionIDToEnd { reconnection?.sessionIDToEnd = nil }
-            if reason == .networkInterrupted || (reconnectStartedAt != nil && reason == .hostDisconnected) {
+            if reason == .networkInterrupted {
                 if session?.id == id, !beginReconnect() { finishSession(reason) }
             } else if reconnectStartedAt != nil {
                 if session?.id == id { clearPeer() }

@@ -876,8 +876,16 @@ func TestOlderControllerRegistrationCannotReplaceNewerAttempt(t *testing.T) {
 }
 
 func TestHostDisconnectWinsRaceWithSessionRetry(t *testing.T) {
-	for _, retryAlreadyStarted := range []bool{false, true} {
-		t.Run(fmt.Sprint(retryAlreadyStarted), func(t *testing.T) {
+	for _, scenario := range []struct {
+		name                string
+		reason              disconnectReason
+		retryAlreadyStarted bool
+	}{
+		{name: "before retry", reason: reasonPeerEnded},
+		{name: "after retry", reason: reasonPeerEnded, retryAlreadyStarted: true},
+		{name: "host quit after retry", reason: reasonHostDisconnected, retryAlreadyStarted: true},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
 			server := httptest.NewServer(newSignalingHandler(""))
 			t.Cleanup(server.Close)
 			host, controller := connectTestDevices(t, server.URL)
@@ -894,18 +902,18 @@ func TestHostDisconnectWinsRaceWithSessionRetry(t *testing.T) {
 			expect(t, host, interruption)
 
 			targetID := original.SessionID
-			if retryAlreadyStarted {
+			if scenario.retryAlreadyStarted {
 				send(t, controller, request)
 				replacement := receive[sessionStarted](t, controller)
 				expect(t, host, replacement)
 				targetID = replacement.SessionID
 			}
 			send(t, host, sessionEnded{
-				envelope: envelope{Type: typeSessionEnded}, SessionID: original.SessionID, Reason: reasonPeerEnded,
+				envelope: envelope{Type: typeSessionEnded}, SessionID: original.SessionID, Reason: scenario.reason,
 			})
-			ended := sessionEnded{envelope: envelope{Type: typeSessionEnded}, SessionID: targetID, Reason: reasonPeerEnded}
+			ended := sessionEnded{envelope: envelope{Type: typeSessionEnded}, SessionID: targetID, Reason: scenario.reason}
 			expect(t, controller, ended)
-			if retryAlreadyStarted {
+			if scenario.retryAlreadyStarted {
 				expect(t, host, ended)
 			}
 			send(t, controller, request)
@@ -915,7 +923,16 @@ func TestHostDisconnectWinsRaceWithSessionRetry(t *testing.T) {
 	}
 }
 
-func TestHostDisconnectWhileControllerOfflineStopsTheRetry(t *testing.T) {
+func TestHostQuitWhileControllerOfflineStopsTheRetryAfterRelaunch(t *testing.T) {
+	for _, sendsSessionEnd := range []bool{true, false} {
+		t.Run(fmt.Sprintf("sends session end %t", sendsSessionEnd), func(t *testing.T) {
+			testHostQuitWhileControllerOffline(t, sendsSessionEnd)
+		})
+	}
+}
+
+func testHostQuitWhileControllerOffline(t *testing.T, sendsSessionEnd bool) {
+	t.Helper()
 	server := httptest.NewServer(newSignalingHandler(""))
 	t.Cleanup(server.Close)
 	host, controller := connectTestDevices(t, server.URL)
@@ -928,17 +945,32 @@ func TestHostDisconnectWhileControllerOfflineStopsTheRetry(t *testing.T) {
 	if err := controller.CloseNow(); err != nil {
 		t.Fatal(err)
 	}
-	expect(t, host, sessionEnd(original.SessionID, reasonNetworkInterrupted))
-	send(t, host, sessionEnd(original.SessionID, reasonPeerEnded))
+	expect(t, host, sessionEnded{
+		envelope: envelope{Type: typeSessionEnded}, SessionID: original.SessionID, Reason: reasonNetworkInterrupted,
+	})
+	if sendsSessionEnd {
+		send(t, host, sessionEnded{
+			envelope: envelope{Type: typeSessionEnded}, SessionID: original.SessionID, Reason: reasonHostDisconnected,
+		})
+	}
 	if err := host.Close(websocket.StatusGoingAway, ""); err != nil {
 		t.Fatal(err)
 	}
 
 	controller = dialPeer(t, server)
 	registerPeer(t, controller, typeRegisterController, "controller-1", "MacBook")
+	for {
+		list := receive[deviceList](t, controller)
+		if slices.ContainsFunc(list.Devices, func(device device) bool { return device.Role == roleHost && !device.Online }) {
+			break
+		}
+	}
+	host = dialPeer(t, server)
+	registerPeer(t, host, typeRegisterHost, "host-1", "Mac mini")
 	receive[deviceList](t, controller)
 	send(t, controller, request)
 	expect(t, controller, sessionRejected{envelope: envelope{Type: typeSessionRejected}, Reason: reasonPeerEnded})
+	startSession(t, host, controller)
 }
 
 func TestEmptyCloseFramePreservesRoleReason(t *testing.T) {

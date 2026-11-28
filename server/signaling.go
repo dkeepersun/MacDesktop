@@ -274,9 +274,12 @@ func (s *signaling) handle(p *peer, message any) error {
 			return errInvalidSignalingMessage
 		}
 		if current := p.sessions[message.SessionID]; current != nil {
+			if message.Reason != reasonNetworkInterrupted {
+				s.endIntent(current.intent, message.Reason)
+			}
 			s.endSession(current, p, message.Reason)
 			s.notifyAdmin()
-		} else if p.id.role == roleHost && stopsReconnect(message.Reason) {
+		} else if p.id.role == roleHost && message.Reason != reasonNetworkInterrupted {
 			s.endRetiredHostSession(p, message.SessionID, message.Reason)
 		}
 	default:
@@ -351,6 +354,10 @@ func (s *signaling) startSession(controller *peer, request *sessionRequest) {
 	device := s.devices[hostID]
 	rejected := sessionRejected{envelope: envelope{Type: typeSessionRejected}}
 	if reason, ended := s.endedIntents[intent]; ended {
+		// In a request rejection, hostDisconnected means the host is temporarily offline.
+		if reason == reasonHostDisconnected {
+			reason = reasonPeerEnded
+		}
 		rejected.Reason = reason
 		controller.send(rejected)
 		return
@@ -388,31 +395,23 @@ func (p *peer) relay(sessionID string, message any) {
 	}
 }
 
-func stopsReconnect(reason disconnectReason) bool {
-	return reason != reasonNetworkInterrupted && reason != reasonHostDisconnected && reason != reasonControllerDisconnected
-}
-
 func (s *signaling) endSession(current *session, sender *peer, reason disconnectReason) {
 	delete(current.host.sessions, current.id)
 	delete(current.controller.sessions, current.id)
-	if current.intent.id != "" {
-		if stopsReconnect(reason) {
-			s.endIntent(current.intent, reason)
-		} else {
-			id := current.id
-			s.retiredSessions[id] = retiredSession{host: current.host, intent: current.intent}
-			time.AfterFunc(reconnectHistoryLifetime, func() {
-				s.mu.Lock()
-				defer s.mu.Unlock()
-				delete(s.retiredSessions, id)
-			})
-		}
+	if current.intent.id != "" && s.endedIntents[current.intent] == "" {
+		id := current.id
+		s.retiredSessions[id] = retiredSession{host: current.host, intent: current.intent}
+		time.AfterFunc(reconnectHistoryLifetime, func() {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			delete(s.retiredSessions, id)
+		})
 	}
 	current.other(sender).send(sessionEnd(current.id, reason))
 }
 
 func (s *signaling) endIntent(intent sessionIntent, reason disconnectReason) {
-	if _, ended := s.endedIntents[intent]; ended {
+	if intent.id == "" || s.endedIntents[intent] != "" {
 		return
 	}
 	s.endedIntents[intent] = reason
@@ -474,7 +473,18 @@ func (s *signaling) disconnect(p *peer, interrupted bool) {
 		reason = reasonNetworkInterrupted
 	}
 	for _, current := range p.sessions {
+		if reason == reasonHostDisconnected {
+			s.endIntent(current.intent, reason)
+		}
 		s.endSession(current, p, reason)
+	}
+	if reason == reasonHostDisconnected {
+		// The host may quit after local cleanup has already cleared the last session ID.
+		for id, retired := range s.retiredSessions {
+			if retired.host == p {
+				s.endRetiredHostSession(p, id, reason)
+			}
+		}
 	}
 	if err := s.saveDeviceRegistry(); err != nil {
 		log.Printf("save last seen time on disconnect: %v", err)

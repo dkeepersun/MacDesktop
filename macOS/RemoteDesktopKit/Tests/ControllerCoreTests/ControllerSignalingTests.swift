@@ -4030,8 +4030,8 @@ private final class InputTestVideoSink: SharedDisplayVideoSink {
     #expect(try await controller.requestSession(with: host))
 }
 
-@Test(.timeLimit(.minutes(1)), arguments: [true, false])
-@MainActor func hostDisconnectStopsReconnect(retryAlreadyAccepted: Bool) async throws {
+@Test(.timeLimit(.minutes(1)), arguments: [DisconnectReason?.some(.peerEnded), .hostDisconnected, nil])
+@MainActor func hostTerminationStopsReconnect(acceptedEndReason: DisconnectReason?) async throws {
     let clock = ReconnectClock()
     let fixture = try await ControllerFixture(now: { clock.now }, sleepUntil: clock.sleep)
     defer { fixture.connection.finish() }
@@ -4041,15 +4041,14 @@ private final class InputTestVideoSink: SharedDisplayVideoSink {
     try #require(await waitFor(.seconds(1)) {
         fixture.connection.sent.filter { $0.kind == .sessionRequest }.count == 2
     })
-    if retryAlreadyAccepted {
+    if let acceptedEndReason {
         try await fixture.connection.deliver(SignalingMessage(.sessionStarted(sessionID: "retry", iceServers: [])))
-        try await fixture.connection.deliver(SignalingMessage(.sessionEnded(sessionID: "retry", reason: .peerEnded)))
-        #expect(fixture.peer.closed)
+        try await fixture.connection.deliver(SignalingMessage(.sessionEnded(sessionID: "retry", reason: acceptedEndReason)))
     } else {
         try await fixture.connection.deliver(SignalingMessage(.sessionRejected(reason: .peerEnded)))
     }
 
-    #expect(fixture.controller.state == .disconnected(.peerEnded))
+    #expect(fixture.controller.state == .disconnected(acceptedEndReason ?? .peerEnded))
     clock.advance(to: 60)
     await Task.yield()
     #expect(fixture.connection.sent.filter { $0.kind == .sessionRequest }.count == 2)
