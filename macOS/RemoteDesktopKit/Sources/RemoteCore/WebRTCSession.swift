@@ -140,7 +140,7 @@ enum WebRTCError: Error {
     private static let movementBufferLimit: UInt64 = 1024
 
     private let pathMonitor = ICEPathMonitor()
-    var onICEConnectionInterrupted: ((Bool) -> Void)?
+    var onICEConnectivityChange: ((ICEConnectivityChange) -> Void)?
     private var iceDisconnectionCheck: Task<Void, Never>?
     private var remoteRelayCheck: Task<Void, Never>?
     var onPathChange: PeerPathHandler? {
@@ -484,7 +484,7 @@ enum WebRTCError: Error {
         sharedDisplaySender = nil
         iceDisconnectionCheck?.cancel()
         iceDisconnectionCheck = nil
-        onICEConnectionInterrupted = nil
+        onICEConnectivityChange = nil
         remoteRelayCheck?.cancel()
         remoteRelayCheck = nil
         pathMonitor.close()
@@ -574,10 +574,10 @@ enum WebRTCError: Error {
             iceDisconnectionCheck?.cancel()
             iceDisconnectionCheck = nil
             if state == .connected || state == .completed {
-                onICEConnectionInterrupted?(false)
+                onICEConnectivityChange?(.restored)
             }
             guard state == .disconnected else { return }
-            onICEConnectionInterrupted?(true)
+            onICEConnectivityChange?(.disconnected)
             // WebRTC reports a newly selected pair, but does not report clearing it.
             iceDisconnectionCheck = Task { [weak self] in
                 while !Task.isCancelled, let self {

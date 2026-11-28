@@ -853,6 +853,94 @@ func TestHostSendsSessionEndBeforeGoingAway(t *testing.T) {
 		device{Role: roleHost, InstallationID: "host-1", Name: "Mini"})
 }
 
+func TestOlderControllerRegistrationCannotReplaceNewerAttempt(t *testing.T) {
+	server := httptest.NewServer(newSignalingHandler(""))
+	t.Cleanup(server.Close)
+	host, _ := connectTestDevices(t, server.URL)
+	older, newer := dialPeer(t, server), dialPeer(t, server)
+	register := func(socket *websocket.Conn, sequence uint64) {
+		send(t, socket, map[string]any{
+			"type": "registerController", "name": "MacBook", "installationId": "controller-1",
+			"registrationOrder": map[string]any{"instanceId": "same-engine", "sequence": sequence},
+		})
+	}
+	register(newer, 3)
+	receive[deviceList](t, newer)
+	register(older, 2)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if _, _, err := older.Read(ctx); websocket.CloseStatus(err) != replacedInstallation {
+		t.Fatalf("older registration must close with 4001: %v", err)
+	}
+	startSession(t, host, newer)
+}
+
+func TestHostDisconnectWinsRaceWithSessionRetry(t *testing.T) {
+	for _, retryAlreadyStarted := range []bool{false, true} {
+		t.Run(fmt.Sprint(retryAlreadyStarted), func(t *testing.T) {
+			server := httptest.NewServer(newSignalingHandler(""))
+			t.Cleanup(server.Close)
+			host, controller := connectTestDevices(t, server.URL)
+			request := map[string]string{
+				"type": "sessionRequest", "hostInstallationId": "host-1", "sessionIntentId": "same-intent",
+			}
+			send(t, controller, request)
+			original := receive[sessionStarted](t, controller)
+			expect(t, host, original)
+			interruption := sessionEnded{
+				envelope: envelope{Type: typeSessionEnded}, SessionID: original.SessionID, Reason: reasonNetworkInterrupted,
+			}
+			send(t, controller, interruption)
+			expect(t, host, interruption)
+
+			targetID := original.SessionID
+			if retryAlreadyStarted {
+				send(t, controller, request)
+				replacement := receive[sessionStarted](t, controller)
+				expect(t, host, replacement)
+				targetID = replacement.SessionID
+			}
+			send(t, host, sessionEnded{
+				envelope: envelope{Type: typeSessionEnded}, SessionID: original.SessionID, Reason: reasonPeerEnded,
+			})
+			ended := sessionEnded{envelope: envelope{Type: typeSessionEnded}, SessionID: targetID, Reason: reasonPeerEnded}
+			expect(t, controller, ended)
+			if retryAlreadyStarted {
+				expect(t, host, ended)
+			}
+			send(t, controller, request)
+			expect(t, controller, sessionRejected{envelope: envelope{Type: typeSessionRejected}, Reason: reasonPeerEnded})
+			startSession(t, host, controller)
+		})
+	}
+}
+
+func TestHostDisconnectWhileControllerOfflineStopsTheRetry(t *testing.T) {
+	server := httptest.NewServer(newSignalingHandler(""))
+	t.Cleanup(server.Close)
+	host, controller := connectTestDevices(t, server.URL)
+	request := map[string]string{
+		"type": "sessionRequest", "hostInstallationId": "host-1", "sessionIntentId": "same-intent",
+	}
+	send(t, controller, request)
+	original := receive[sessionStarted](t, controller)
+	expect(t, host, original)
+	if err := controller.CloseNow(); err != nil {
+		t.Fatal(err)
+	}
+	expect(t, host, sessionEnd(original.SessionID, reasonNetworkInterrupted))
+	send(t, host, sessionEnd(original.SessionID, reasonPeerEnded))
+	if err := host.Close(websocket.StatusGoingAway, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	controller = dialPeer(t, server)
+	registerPeer(t, controller, typeRegisterController, "controller-1", "MacBook")
+	receive[deviceList](t, controller)
+	send(t, controller, request)
+	expect(t, controller, sessionRejected{envelope: envelope{Type: typeSessionRejected}, Reason: reasonPeerEnded})
+}
+
 func TestEmptyCloseFramePreservesRoleReason(t *testing.T) {
 	for _, role := range []deviceRole{roleHost, roleController} {
 		t.Run(string(role), func(t *testing.T) {

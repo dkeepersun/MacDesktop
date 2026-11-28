@@ -65,9 +65,15 @@ type envelope struct {
 
 type registration struct {
 	envelope
-	Name           string `json:"name"`
-	InstallationID string `json:"installationId"`
-	AccessKey      string `json:"accessKey,omitempty"`
+	Name              string             `json:"name"`
+	InstallationID    string             `json:"installationId"`
+	AccessKey         string             `json:"accessKey,omitempty"`
+	RegistrationOrder *registrationOrder `json:"registrationOrder,omitempty"`
+}
+
+type registrationOrder struct {
+	InstanceID string `json:"instanceId"`
+	Sequence   uint64 `json:"sequence"`
 }
 
 type device struct {
@@ -85,6 +91,7 @@ type deviceList struct {
 type sessionRequest struct {
 	envelope
 	HostInstallationID string `json:"hostInstallationId"`
+	SessionIntentID    string `json:"sessionIntentId,omitempty"`
 }
 
 type iceServer struct {
