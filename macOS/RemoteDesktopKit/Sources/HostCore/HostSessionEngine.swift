@@ -179,6 +179,7 @@ public enum HostSessionState: Equatable, Sendable {
     public let transferPresentation: TransferPresentation
     private let clipboard: (any Clipboard)?
     private let fileTransfers: FileTransferConfiguration?
+    private let revealDroppedFiles: @MainActor ([URL]) -> Void
     private let transferSleep: TransferSleep
     private let makePeer: MakeHostPeer
     private let videoConfiguration = SharedDisplayVideoConfiguration.lan
@@ -235,6 +236,7 @@ public enum HostSessionState: Equatable, Sendable {
         cursorSource: (any CursorSource)? = nil,
         clipboard: (any Clipboard)? = nil,
         fileTransfers: FileTransferConfiguration? = nil,
+        revealDroppedFiles: @escaping @MainActor ([URL]) -> Void = { _ in },
         transferSleep: @escaping TransferSleep = { try await Task.sleep(for: $0) },
         sleepBeforeReleaseRetry: @escaping @MainActor (ReleaseRetryPhase, Duration) async -> Void = { _, delay in
             try? await Task.sleep(for: delay)
@@ -251,6 +253,7 @@ public enum HostSessionState: Equatable, Sendable {
         transferPresentation = TransferPresentation(sleep: transferSleep)
         self.clipboard = clipboard
         self.fileTransfers = fileTransfers
+        self.revealDroppedFiles = revealDroppedFiles
         self.transferSleep = transferSleep
         self.sleepBeforeReleaseRetry = sleepBeforeReleaseRetry
         self.now = now
@@ -347,6 +350,7 @@ public enum HostSessionState: Equatable, Sendable {
         cursorSource: (any CursorSource)? = nil,
         clipboard: (any Clipboard)? = nil,
         fileTransfers: FileTransferConfiguration? = nil,
+        revealDroppedFiles: @escaping @MainActor ([URL]) -> Void = { _ in },
         transferSleep: @escaping TransferSleep = { try await Task.sleep(for: $0) },
         makePeer: @escaping MakeHostPeer, send: @escaping SendSignalingMessage
     ) {
@@ -354,7 +358,8 @@ public enum HostSessionState: Equatable, Sendable {
                   notifications: notifications, access: access,
                   inject: inject, injectKey: injectKey, injectScroll: injectScroll,
                   logInjectionResult: logInjectionResult, logVideoDiagnostics: logVideoDiagnostics,
-                  cursorSource: cursorSource, clipboard: clipboard, fileTransfers: fileTransfers, transferSleep: transferSleep,
+                  cursorSource: cursorSource, clipboard: clipboard, fileTransfers: fileTransfers,
+                  revealDroppedFiles: revealDroppedFiles, transferSleep: transferSleep,
                   makePeer: makePeer, send: send)
     }
 
@@ -461,6 +466,7 @@ public enum HostSessionState: Equatable, Sendable {
         current.installClipboardTransfer(clipboard: clipboard, role: .host, sleep: transferSleep, files: fileTransfers) {
             [weak self, weak current] event in
             guard let self, let current, session === current else { return }
+            if case let .file(.receivedDrop(urls)) = event { revealDroppedFiles(urls) }
             transferPresentation.receive(event)
         }
         try peer.createDataChannel(label: SessionDataChannelLabel.transfer.rawValue)

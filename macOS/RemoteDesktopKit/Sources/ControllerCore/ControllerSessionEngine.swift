@@ -226,6 +226,53 @@ public enum ControllerMouseEvent {
         session?.clipboardTransfer?.cancelFileTransfer(id)
     }
 
+    public enum FileDrag: Equatable {
+        case copy, copyUnavailable
+
+        fileprivate init(allowsCopy: Bool) {
+            self = allowsCopy ? .copy : .copyUnavailable
+        }
+    }
+
+    public private(set) var fileDrag: FileDrag?
+    public var isFileDragTargeted: Bool { fileDrag != nil }
+
+    public func beginFileDrag(allowsCopy: Bool = true) -> Bool {
+        guard !isShuttingDown, session?.clipboardTransfer?.canSendFileDrop == true else { return false }
+        let wasTargeted = isFileDragTargeted
+        fileDrag = FileDrag(allowsCopy: allowsCopy)
+        guard !wasTargeted else { return true }
+        pendingMove = nil
+        // A queued mouse-up may be the only release for a down the host already received.
+        if !localButtons.isEmpty || orderedInput.contains(where: { action in
+            switch action {
+            case .move, .down, .up, .scroll: true
+            default: false
+            }
+        }) {
+            releaseInput()
+        }
+        return true
+    }
+
+    public func updateFileDrag(allowsCopy: Bool) -> Bool {
+        guard isFileDragTargeted else { return false }
+        let operation = FileDrag(allowsCopy: allowsCopy)
+        if fileDrag != operation { fileDrag = operation }
+        return allowsCopy
+    }
+
+    public func cancelFileDrag() {
+        fileDrag = nil
+    }
+
+    public func dropFiles(_ urls: [URL]) -> Bool {
+        guard let fileDrag else { return false }
+        cancelFileDrag()
+        guard fileDrag == .copy else { return false }
+        return session?.clipboardTransfer?.sendFileDrop(urls) == true
+    }
+
     public func setClipboardSyncEnabled(_ enabled: Bool) {
         guard enabled != clipboardSyncEnabled else { return }
         clipboardSyncEnabled = enabled
@@ -290,6 +337,7 @@ public enum ControllerMouseEvent {
             }
             return true
         }
+        if key.code == "Escape", isFileDragTargeted { return false }
         if let captured = capturedKeys[key] {
             if captured == .forwarded, event.isRepeat {
                 enqueueOrderedInput(.keyDown(key, repeatKey: true))
@@ -315,7 +363,8 @@ public enum ControllerMouseEvent {
     }
 
     public func mouse(_ event: ControllerMouseEvent, at position: CGPoint, in picture: CGRect) {
-        guard !isShuttingDown, !inputSuspendedForReconnect, inputChannelState != .closed, position.x.isFinite, position.y.isFinite,
+        guard !isFileDragTargeted, !isShuttingDown, !inputSuspendedForReconnect, inputChannelState != .closed,
+              position.x.isFinite, position.y.isFinite,
               picture.width.isFinite, picture.height.isFinite, picture.width > 0, picture.height > 0,
               picture.minX.isFinite, picture.minY.isFinite else { return }
         if !picture.contains(position) {
@@ -880,7 +929,10 @@ public enum ControllerMouseEvent {
                                                  enabled: clipboardSyncEnabled, sleep: transferSleep, files: fileTransfers) {
                     [weak self, weak current] event in
                     guard let self, let current, session === current else { return }
-                    if case let .statusChanged(status) = event { clipboardSyncStatus = status }
+                    if case let .statusChanged(status) = event {
+                        clipboardSyncStatus = status
+                        if status == .unavailable { cancelFileDrag() }
+                    }
                     transferPresentation.receive(event)
                 }
                 inputChannelState = .connecting
@@ -1118,6 +1170,7 @@ public enum ControllerMouseEvent {
     }
 
     private func clearPeer() {
+        cancelFileDrag()
         iceDisconnection?.cancel()
         iceDisconnection = nil
         sessionEstablished = false

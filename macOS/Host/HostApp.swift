@@ -213,6 +213,7 @@ private final class HostStartup: NSObject, NSApplicationDelegate, NSWindowDelega
         clipboard: SystemClipboard.general,
         fileTransfers: FileTransferConfiguration(receivingFolder: LocalReceivingFolder.standard(for: .host),
                                                  confirmLargeFiles: FileTransferConfirmation.ask),
+        revealDroppedFiles: { NSWorkspace.shared.activateFileViewerSelecting($0) },
         makePeer: WebRTCSessionFactory.monitoringHostEncoder().makePeer, send: signaling.send
     )
     private var guide: NSWindow?
