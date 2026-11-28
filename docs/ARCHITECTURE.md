@@ -75,6 +75,24 @@ ScreenCaptureKit、`CGEvent`、`CGEventTap` 和 WebRTC 都包在适配器接口�
 
 > 2026-11-29：首个可分发版本改用账号模型，见 ADR 0004。同一账号下的设备互相信任，不再逐台配对批准；下表中「自己的 MacBook」一行以 ADR 0004 为准，访客邀请仍是以后的工作。
 
+### 账号接口（DKS-261）
+
+Go 服务在 `/api/accounts/` 下提供两个 JSON 接口，请求和响应样例在 `protocol/accounts/`，Go 测试和以后的 Swift 测试共用：
+
+| 接口 | 请求 | 成功 |
+| --- | --- | --- |
+| `POST /api/accounts/register` | `email`、`password`，以及除第一个账号外必填的 `inviteCode` | `201`，返回 `account` |
+| `POST /api/accounts/login` | `email`、`password`、`device`（`role`、`installationId`、`name`） | `200`，返回 `account` 和 `deviceCredential` |
+
+- 第一个注册的账号是**机主**，不需要邀请码。之后注册要消耗一个有效的一次性**邀请码**，默认 7 天过期。邀请码由管理台生成（D-07）。
+- 邮箱作为登录名，去掉首尾空白后按小写比较。密码 8 到 72 字节，用 bcrypt 保存。
+- 登录成功签发**设备凭证**。同一类型、同一安装 ID 再次登录时，旧凭证作废。
+- 失败用 `{"error": "<代码>"}` 表示：`invalidRequest`、`invalidEmail`、`weakPassword`、`invalidDevice`（`400`），`inviteRequired`、`inviteInvalid`（`403`），`emailTaken`（`409`），`invalidCredentials`（`401`），`tooManyAttempts`（`429`，带 `Retry-After`）。
+- 15 分钟内同一账号登录失败 5 次，或同一 IP 失败 20 次（登录密码错误和邀请码错误都算），之后的请求返回 `429`，直到窗口内的失败次数降下来。只有已存在的账号才按账号计数。
+- 移除设备时该设备的凭证立即作废。重置密码时，该账号所有控制端的凭证作废，主机的凭证保留，免得无人值守的 Mac mini 掉线。
+- 账号、邀请码和设备凭证保存在数据目录的 `accounts.json`（权限 `0600`，原子替换）。邀请码和设备凭证只存 SHA-256 摘要。没有设置 `MAC_DESKTOP_DATA_DIR` 时只保存在内存里。文件损坏时 Go 服务启动报错并退出。
+- 设备凭证用于 WebSocket 登记、按账号隔离主机列表和会话，是 DKS-261 的第二步，在 DKS-252、DKS-257 之后接入。在那之前访问密钥照常使用。
+
 | 使用方式 | 创建授权 | 主机执行 |
 | --- | --- | --- |
 | 自己的 MacBook | 登录机主账号后在控制端配对，由机主批准。重装控制端后需重新配对 | 已批准的控制端可在用户会话在线时连接。机主可撤销控制端授权 |
