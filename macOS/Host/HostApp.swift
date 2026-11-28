@@ -35,6 +35,7 @@ struct HostApp: App {
                             Button("断开会话") { startup.engine.disconnectFromMenu(installationID: installationID) }
                         }
                     }
+                    Button("导出诊断信息…", action: startup.exportDiagnostics)
                     Button("设置…") { startup.showSettings() }
                     Button("关于主机") {
                         NSApp.activate(ignoringOtherApps: true)
@@ -212,6 +213,7 @@ private struct HostPermissionRows: View {
 @MainActor
 private final class HostStartup: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let signaling = HostSignaling()
+    private let diagnostics = DiagnosticExporter(role: .host)
     private let loginItem = HostLoginItemSettings()
     private lazy var identity = InstallationIdentity(name: UserDefaults.standard.string(forKey: "hostName"))
     private lazy var serverAddress = ServerAddress.resolve()
@@ -227,7 +229,8 @@ private final class HostStartup: NSObject, NSApplicationDelegate, NSWindowDelega
         makeCapture: { ScreenCaptureKitDisplay() }, permissionProbe: ScreenCaptureKitDisplay(),
         power: SystemHostPowerManagement(),
         notifications: SystemHostNotifications(),
-        access: SystemHostPermissionAccess(), cursorSource: SystemCursorSource(),
+        access: SystemHostPermissionAccess(), diagnosticDebugLog: diagnostics.debugLog,
+        cursorSource: SystemCursorSource(),
         clipboard: SystemClipboard.general,
         fileTransfers: fileTransfers,
         revealDroppedFiles: { NSWorkspace.shared.activateFileViewerSelecting($0) },
@@ -236,6 +239,21 @@ private final class HostStartup: NSObject, NSApplicationDelegate, NSWindowDelega
     private var guide: NSWindow?
     private var settings: NSWindow?
     private var loginItemStatusTask: Task<Void, Never>?
+    private var isTerminating = false
+
+    func exportDiagnostics() {
+        guard !isTerminating else { return }
+        let permissions = engine.permissions
+        diagnostics.exportToDesktop(
+            sessionStatistics: engine.sessionDiagnosticsText,
+            permissions: [
+                "屏幕录制：\(permissions.screenRecordingStatus.label)",
+                "辅助功能：\(permissions.accessibilityStatus.label)",
+                "通知：\(engine.notificationPermissionStatus.label)",
+            ],
+            serverAddress: serverAddress, accessKey: signaling.accessKey
+        )
+    }
 
     func showSettings() {
         if settings == nil {
@@ -304,6 +322,10 @@ private final class HostStartup: NSObject, NSApplicationDelegate, NSWindowDelega
         showGuideWhenPermissionStatusIsKnown()
         loginItem.registerOnFirstLaunch()
         connect()
+        diagnostics.startCheckpointing { [weak self] in
+            guard let self else { return nil }
+            return (engine.sessionDiagnosticsText, signaling.accessKey)
+        }
 #endif
     }
 
@@ -329,8 +351,12 @@ private final class HostStartup: NSObject, NSApplicationDelegate, NSWindowDelega
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard !isTerminating else { return .terminateLater }
+        isTerminating = true
+        diagnostics.startClosing()
         Task {
             await signaling.shutdown(engine: engine)
+            await diagnostics.finishPendingWork(sessionStatistics: engine.sessionDiagnosticsText, accessKey: signaling.accessKey)
             sender.reply(toApplicationShouldTerminate: true)
         }
         return .terminateLater
