@@ -78,6 +78,8 @@ final class SharedDisplayVideoBuffer: RTCCVPixelBuffer {
 }
 
 final class ObservedH264Encoder: RTCVideoEncoderH264 {
+    private static let refinementFrameRate: UInt32 = 12
+
     private struct PendingFrame {
         let timestamp: UInt32
         let options: SharedDisplayFrameOptions
@@ -85,6 +87,12 @@ final class ObservedH264Encoder: RTCVideoEncoderH264 {
 
     private let log: VideoEncoderLog
     private let pendingFrames = Mutex<[PendingFrame]>([])
+    // WebRTC applies encoder settings and submits frames on the encoder queue.
+    private var targetBitrateKbit: UInt32 = 0
+    private var targetFrameRate: UInt32 = 0
+    private var appliedFrameRate: UInt32 = 0
+    private var isSparse = false
+    private var previousTimestamp: Int64?
 
     init(codecInfo: RTCVideoCodecInfo, log: VideoEncoderLog) {
         self.log = log
@@ -92,7 +100,23 @@ final class ObservedH264Encoder: RTCVideoEncoderH264 {
     }
 
     override func startEncode(with settings: RTCVideoEncoderSettings, numberOfCores: Int32) -> Int {
-        log.capturing { super.startEncode(with: settings, numberOfCores: numberOfCores) }
+        targetBitrateKbit = settings.startBitrate
+        targetFrameRate = settings.maxFramerate
+        appliedFrameRate = targetFrameRate
+        previousTimestamp = nil
+        isSparse = false
+        return log.capturing { super.startEncode(with: settings, numberOfCores: numberOfCores) }
+    }
+
+    private var effectiveFrameRate: UInt32 {
+        isSparse ? min(targetFrameRate, Self.refinementFrameRate) : targetFrameRate
+    }
+
+    override func setBitrate(_ bitrateKbit: UInt32, framerate: UInt32) -> Int32 {
+        targetBitrateKbit = bitrateKbit
+        targetFrameRate = framerate
+        appliedFrameRate = effectiveFrameRate
+        return super.setBitrate(bitrateKbit, framerate: appliedFrameRate)
     }
 
     override func setCallback(_ callback: RTCVideoEncoderCallback?) {
@@ -119,6 +143,18 @@ final class ObservedH264Encoder: RTCVideoEncoderH264 {
     override func encode(_ frame: RTCVideoFrame, codecSpecificInfo info: (any RTCCodecSpecificInfo)?,
                          frameTypes: [NSNumber]) -> Int {
         let options = (frame.buffer as? SharedDisplayVideoBuffer)?.options
+        let timestamp = frame.timeStampNs
+        let refinementInterval = 1_000_000_000 / Int64(Self.refinementFrameRate)
+        let gap = previousTimestamp.map { timestamp - $0 }
+        previousTimestamp = timestamp
+        isSparse = gap.map { $0 >= refinementInterval } ?? true
+        if let options, options.refinementAge > .zero { isSparse = true }
+        // Give isolated updates the per-frame budget of the refinement cadence while keeping WebRTC's bitrate target.
+        // The next closely spaced capture restores the negotiated frame rate.
+        if appliedFrameRate != effectiveFrameRate {
+            appliedFrameRate = effectiveFrameRate
+            _ = super.setBitrate(targetBitrateKbit, framerate: appliedFrameRate)
+        }
         if let options {
             pendingFrames.withLock {
                 if $0.count == 16 { $0.removeFirst() }
