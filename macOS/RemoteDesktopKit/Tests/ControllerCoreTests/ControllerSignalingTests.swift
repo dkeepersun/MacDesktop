@@ -677,30 +677,36 @@ private func echo(for input: InputMessage) -> InputMessage {
     #expect(controller.keyboardCaptureActive == capturesKeyboard)
 }
 
-@Test(.timeLimit(.minutes(1)), arguments: [false, true])
-@MainActor func appSwitcherReleasesCommandBeforeRestoringThePhysicallyHeldKey(backedUp: Bool) async throws {
+@Test(.timeLimit(.minutes(1)), arguments: [false, true], [false, true])
+@MainActor func appSwitcherReleasesCommandBeforeRestoringThePhysicallyHeldKeys(
+    holdsRightCommand: Bool, backedUp: Bool
+) async throws {
     let keyboard = FakeKeyboardTap()
     let fixture = try await ControllerFixture(keyboard: keyboard)
     defer { fixture.connection.finish() }
     try await fixture.startFocusedSession()
     #expect(keyboard.key("MetaLeft"))
-    #expect(keyboard.key("MetaRight"))
+    if holdsRightCommand { #expect(keyboard.key("MetaRight")) }
     fixture.peer.acceptInput = !backedUp
 
     fixture.controller.sendShortcut(.appSwitcher)
-    if backedUp { #expect(fixture.peer.inputSent.count == 2) }
-    #expect(keyboard.key("MetaRight", down: false))
+    let heldKeyCount = holdsRightCommand ? 2 : 1
+    if backedUp { #expect(fixture.peer.inputSent.count == heldKeyCount) }
+    if holdsRightCommand { #expect(keyboard.key("MetaRight", down: false)) }
     #expect(keyboard.key("MetaLeft", down: false))
     fixture.peer.acceptInput = true
     fixture.controller.displayFrame()
 
-    let expected: [InputMessage.Action] = [
+    let chord: [InputMessage.Action] = [
+        .keyDown("MetaLeft"), .keyDown("Tab"), .keyUp("Tab"), .keyUp("MetaLeft"),
+    ]
+    let expected: [InputMessage.Action] = holdsRightCommand ? [
         .keyDown("MetaLeft"), .keyDown("MetaRight"),
         .keyUp("MetaLeft"), .keyUp("MetaRight"),
-        .keyDown("MetaLeft"), .keyDown("Tab"), .keyUp("Tab"), .keyUp("MetaLeft"),
+    ] + chord + [
         .keyDown("MetaRight"), .keyDown("MetaLeft"),
         .keyUp("MetaRight"), .keyUp("MetaLeft"),
-    ]
+    ] : [.keyDown("MetaLeft"), .keyUp("MetaLeft")] + chord + [.keyDown("MetaLeft"), .keyUp("MetaLeft")]
     #expect(fixture.peer.inputSent == expected.enumerated().map { InputMessage(UInt64($0.offset + 1), $0.element) })
 }
 
@@ -1575,6 +1581,7 @@ private let qualitySamples: [(Double?, Double?, Double?, ControllerSessionStatis
     controller.setSessionWindowFocused(false)
     controller.setSessionWindowFocused(true)
     #expect(controller.sessionKeyboardControl == .captureFailed)
+    #expect(controller.accessibilityActions.contains(.resetAccessibility))
     controller.activateSessionKeyboardControl(showPermissions: showPermissions)
     #expect(permissionsOpened == 1)
     #expect(access.authorizationRequests == 1)
@@ -2647,8 +2654,10 @@ private enum InputCancellation: CaseIterable {
     #expect(controller.keyboardCaptureActive)
 }
 
-@Test(.timeLimit(.minutes(1)), arguments: [false, true])
-@MainActor func sessionScrollWheelSendsWholeGesturesToOneDestination(startsLocally: Bool) async throws {
+@Test(.timeLimit(.minutes(1)), arguments: [false, true], [false, true])
+@MainActor func sessionScrollWheelSendsWholeGesturesToOneDestination(
+    optionAtContact: Bool, pictureOverflows: Bool
+) async throws {
     let fixture = try await ControllerFixture()
     defer { fixture.connection.finish() }
     try await fixture.startSession(openInput: true)
@@ -2658,7 +2667,7 @@ private enum InputCancellation: CaseIterable {
     var localEvents: [NSEvent] = []
 
     func scroll(_ delta: Int32, phase: CGScrollPhase? = nil, momentum: CGMomentumScrollPhase? = nil,
-                option: Bool, allowsLocalPan: Bool = true, blocksForwarding: Bool = false) throws -> NSEvent {
+                option: Bool, allowsLocalPan: Bool? = nil, blocksForwarding: Bool = false) throws -> NSEvent {
         let quartz = try #require(CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1,
                                           wheel1: delta, wheel2: 0, wheel3: 0))
         quartz.flags = option ? .maskAlternate : []
@@ -2666,26 +2675,27 @@ private enum InputCancellation: CaseIterable {
         quartz.setIntegerValueField(.scrollWheelEventMomentumPhase, value: Int64(momentum?.rawValue ?? 0))
         let event = try #require(NSEvent(cgEvent: quartz))
         mouse.scrollWheel(event, at: CGPoint(x: 100, y: 50), in: bounds, focus: .focused,
-                          blocksForwarding: blocksForwarding, allowsLocalPan: allowsLocalPan) {
+                          blocksForwarding: blocksForwarding, allowsLocalPan: allowsLocalPan ?? pictureOverflows) {
             localEvents.append($0)
         }
         return event
     }
 
     let gesture = try [
-        scroll(0, phase: .mayBegin, option: startsLocally),
-        scroll(1, phase: .began, option: !startsLocally),
-        scroll(3, phase: .changed, option: !startsLocally),
-        scroll(0, phase: .ended, option: !startsLocally),
-        scroll(2, momentum: .begin, option: !startsLocally),
-        scroll(4, momentum: .continuous, option: !startsLocally),
-        scroll(0, momentum: .end, option: !startsLocally),
+        scroll(0, phase: .mayBegin, option: optionAtContact),
+        scroll(1, phase: .began, option: !optionAtContact),
+        scroll(3, phase: .changed, option: !optionAtContact),
+        scroll(0, phase: .ended, option: !optionAtContact),
+        scroll(2, momentum: .begin, option: !optionAtContact),
+        scroll(4, momentum: .continuous, option: !optionAtContact),
+        scroll(0, momentum: .end, option: !optionAtContact),
     ]
-    let localWheel = try scroll(10, option: true)
+    let localWheel = try scroll(10, option: true, allowsLocalPan: true)
     _ = try scroll(15, option: true, allowsLocalPan: false)
     _ = try scroll(20, option: false)
     _ = try scroll(30, option: false, blocksForwarding: true)
-    let localGesture = startsLocally ? gesture : []
+    let pansLocally = optionAtContact && pictureOverflows
+    let localGesture = pansLocally ? gesture : []
     #expect(localEvents.map(ObjectIdentifier.init) == (localGesture + [localWheel]).map(ObjectIdentifier.init))
 
     let hostGesture: [ScrollInput] = [
@@ -2697,7 +2707,7 @@ private enum InputCancellation: CaseIterable {
         .init(deltaX: 0, deltaY: 4, momentumPhase: CGMomentumScrollPhase.continuous.rawValue),
         .init(deltaX: 0, deltaY: 0, momentumPhase: CGMomentumScrollPhase.end.rawValue),
     ]
-    let expected = (startsLocally ? [] : hostGesture) + [
+    let expected = (pansLocally ? [] : hostGesture) + [
         .init(deltaX: 0, deltaY: 15),
         .init(deltaX: 0, deltaY: 20),
     ]
