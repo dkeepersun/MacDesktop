@@ -459,6 +459,76 @@ func TestConsoleRemovalRejectsAWaitingSessionResume(t *testing.T) {
 	}
 }
 
+func TestConsoleRemovalPreventsSessionRecoveryAcrossRestart(t *testing.T) {
+	for _, removed := range []deviceRole{roleHost, roleController} {
+		for _, restartFirst := range []bool{false, true} {
+			order := "remove then restart"
+			if restartFirst {
+				order = "restart then remove"
+			}
+			t.Run(string(removed)+"/"+order, func(t *testing.T) {
+				testConsoleRemovalAcrossRestart(t, removed, restartFirst)
+			})
+		}
+	}
+}
+
+func testConsoleRemovalAcrossRestart(t *testing.T, removed deviceRole, restartFirst bool) {
+	t.Helper()
+	dir := t.TempDir()
+	boot := func() (*consoleTest, *http.Client) {
+		console := newConsoleTest(t)
+		if err := console.signaling.loadDeviceRegistry(dir); err != nil {
+			t.Fatal(err)
+		}
+		return console, console.signInOwner()
+	}
+	hostDevice := device{Role: roleHost, InstallationID: "host-1", Name: "Mac mini", Online: true}
+	controllerDevice := device{Role: roleController, InstallationID: "controller-1", Name: "MacBook", Online: true}
+	console, owner := boot()
+	host, controller, id := startResumableSession(t, console.server, hostDevice, controllerDevice)
+	if restartFirst {
+		if err := console.signaling.saveDeviceRegistryOnShutdown(); err != nil {
+			t.Fatal(err)
+		}
+		host.CloseNow()
+		controller.CloseNow()
+		console.server.Close()
+		console, owner = boot()
+	}
+	installationID := hostDevice.InstallationID
+	if removed == roleController {
+		installationID = controllerDevice.InstallationID
+	}
+	console.post(owner, "/admin/devices/remove", url.Values{"role": {string(removed)}, "installationId": {installationID}})
+	if _, page := console.get(owner, "/"); !strings.Contains(page, "设备已移除") {
+		t.Fatal("the admin console did not confirm device removal")
+	}
+	if !restartFirst {
+		if err := console.signaling.saveDeviceRegistryOnShutdown(); err != nil {
+			t.Fatal(err)
+		}
+		host.CloseNow()
+		controller.CloseNow()
+		console.server.Close()
+		console, _ = boot()
+	}
+
+	host, controller = dialPeer(t, console.server), dialPeer(t, console.server)
+	registerResumable(t, controller, typeRegisterController, controllerDevice.InstallationID, controllerDevice.Name, id, hostDevice.InstallationID)
+	expect(t, controller, interruptedSession(id))
+	receive[deviceList](t, controller)
+	registerResumable(t, host, typeRegisterHost, hostDevice.InstallationID, hostDevice.Name, id, controllerDevice.InstallationID)
+	expectDeviceList(t, controller, controllerDevice, hostDevice)
+	expect(t, host, interruptedSession(id))
+	if next := startSession(t, host, controller); next == id {
+		t.Fatal("the removed session was reused")
+	}
+	if err := console.signaling.saveDeviceRegistryOnShutdown(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func consoleRemovalRejectsAWaitingSessionResume(t *testing.T, removed deviceRole) {
 	t.Helper()
 	c := newConsoleTest(t)

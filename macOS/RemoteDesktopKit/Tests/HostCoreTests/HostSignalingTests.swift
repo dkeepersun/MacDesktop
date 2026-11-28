@@ -3631,7 +3631,8 @@ private enum ProbeFailure: Error {
     try await waitFor { !retries.isEmpty }
     #expect(retries == [.seconds(1)])
     #expect(host.state == .direct)
-    #expect(capture.sink != nil)
+    try capture.expectFrameDelivered(to: peer.video)
+    #expect(capture.startCount == 1)
     peer.onInput?(.message(InputMessage(1, .keyDown("KeyA"))))
     try await waitFor { keys == [true] }
     if endsWhileOffline { await host.disconnect() }

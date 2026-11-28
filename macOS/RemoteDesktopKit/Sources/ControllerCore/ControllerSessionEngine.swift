@@ -850,6 +850,8 @@ public enum ControllerMouseEvent {
             var failure = ServerConnectionFailure.interrupted
             do {
                 try await connection.run(registering: {
+                    guard self.socket === connection else { throw CancellationError() }
+                    try Task.checkCancellation()
                     let resume: SessionResume
                     if self.inputChannelState == .open, let session = self.session, let hostID = self.selectedHostID {
                         let elapsed = self.sessionEstablishedAt?.duration(to: self.now()).components.seconds ?? 0
@@ -1113,7 +1115,7 @@ public enum ControllerMouseEvent {
                     _ = try? await requestSession(with: host, restoring: true)
                 }
             }
-        case let .sessionStarted(id, iceServers, _, _, _) where selectedHostID != nil && session == nil:
+        case let .sessionStarted(id, iceServers, _, _, _, confirmInputChannel) where selectedHostID != nil && session == nil:
             guard state.active else {
                 clearSession()
                 try await connection.send(SignalingMessage(.sessionEnded(sessionID: id, reason: .peerEnded)))
@@ -1151,6 +1153,13 @@ public enum ControllerMouseEvent {
                         inputChannelState = .open
                         if reconnection == nil { markSessionEstablished() }
                         inputLogger.notice("Input channel opened")
+                        if confirmInputChannel {
+                            Task { [weak self, weak current] in
+                                guard let self, let current, session === current, socket === connection,
+                                      inputChannelState == .open else { return }
+                                try? await connection.send(SignalingMessage(.inputChannelReady(sessionID: id)))
+                            }
+                        }
                         flushOrderedInput()
                         startKeyboardTap()
                     case .closed:

@@ -5706,8 +5706,15 @@ private final class InputTestVideoSink: SharedDisplayVideoSink {
     try await original.waitForRegistration()
     try await original.deliver(list)
     try #require(await controller.requestSession(with: host))
-    try await original.deliver(SignalingMessage(.sessionStarted(sessionID: "original", iceServers: [])))
+    try await original.deliver(SignalingMessage(.sessionStarted(
+        sessionID: "original", iceServers: [], confirmInputChannel: true
+    )))
+    let inputReady = SignalingMessage(.inputChannelReady(sessionID: "original"))
+    #expect(!original.sent.contains(inputReady))
     peer.onInput?(.opened)
+    peer.onInput?(.opened)
+    try #require(await waitFor(.seconds(1)) { original.sent.last == inputReady })
+    #expect(original.sent.filter { $0 == inputReady }.count == 1)
     await peer.onPathChange?(.direct)
     original.finish()
     try #require(await waitFor(.seconds(1)) { controller.serverStatus == .reconnecting })
@@ -5744,6 +5751,51 @@ private final class InputTestVideoSink: SharedDisplayVideoSink {
     #expect(restored.requestedHosts.isEmpty)
     await controller.disconnect()
     #expect(restored.sent.last?.payload == .sessionEnded(sessionID: "original", reason: .peerEnded))
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: [false, true])
+@MainActor func lateSharedDisplayChangeEndsTheInterruptedSession(peerFailed: Bool) async throws {
+    let clock = ReconnectClock()
+    let original = FakeSignalingConnection()
+    let restored = FakeSignalingConnection()
+    let peer = AnswerPeer()
+    var connections = [original, restored].makeIterator()
+    let host = Device(role: .host, name: "Mac mini", installationID: "mini-1", online: true)
+    let list = SignalingMessage(.deviceList([host]))
+    let controller = ControllerSessionEngine(
+        name: "MacBook", installationID: "install-1", makePeer: { _, _ in peer },
+        makeConnection: { _ in connections.next() }, now: { clock.now }, sleepUntil: clock.sleep
+    )
+    defer {
+        original.finish()
+        restored.finish()
+    }
+
+    controller.connect(to: "server")
+    try await original.waitForRegistration()
+    try await original.deliver(list)
+    try #require(await controller.requestSession(with: host))
+    try await original.deliver(SignalingMessage(.sessionStarted(sessionID: "original", iceServers: [])))
+    peer.onInput?(.opened)
+    await peer.onPathChange?(.direct)
+    original.finish()
+    try #require(await waitFor(.seconds(1)) { controller.serverStatus == .reconnecting })
+    peer.onInput?(.closed)
+    clock.advance(to: 1)
+    try await restored.waitForRegistration()
+    #expect(restored.sent.first?.sessionResume == SessionResume())
+    try await restored.deliver(list)
+
+    if peerFailed {
+        await peer.onPathChange?(.failed)
+        #expect(controller.state == .reconnecting)
+    }
+    try await restored.deliver(SignalingMessage(.sessionEnded(sessionID: "original", reason: .sharedDisplayChanged)))
+    #expect(controller.state == .disconnected(.sharedDisplayChanged))
+    #expect(peer.closed)
+    clock.advance(to: 60)
+    await Task.yield()
+    #expect(restored.requestedHosts.isEmpty)
 }
 
 @Test(.timeLimit(.minutes(1))) @MainActor func removingTheControllerEndsThePeerBeforeSignalingRetries() async throws {

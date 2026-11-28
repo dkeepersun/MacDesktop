@@ -103,6 +103,7 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
         case deviceList
         case sessionRequest
         case sessionStarted
+        case inputChannelReady
         case sessionRejected
         case offer
         case answer
@@ -118,8 +119,9 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
         case sessionRequest(hostInstallationID: String, reconnecting: Bool = false)
         case sessionStarted(
             sessionID: String, iceServers: [ICEServer], controllerName: String? = nil,
-            controllerInstallationID: String? = nil, reconnecting: Bool = false
+            controllerInstallationID: String? = nil, reconnecting: Bool = false, confirmInputChannel: Bool = false
         )
+        case inputChannelReady(sessionID: String)
         case sessionRejected(reason: DisconnectReason)
         case offer(sessionID: String, sdp: String)
         case answer(sessionID: String, sdp: String)
@@ -134,6 +136,7 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
             case .deviceList: .deviceList
             case .sessionRequest: .sessionRequest
             case .sessionStarted: .sessionStarted
+            case .inputChannelReady: .inputChannelReady
             case .sessionRejected: .sessionRejected
             case .offer: .offer
             case .answer: .answer
@@ -156,7 +159,7 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case type, authorization, name, devices, iceServers, reason, sdp, candidate
-        case controllerName, accessKey, reconnecting, sessionResume
+        case controllerName, accessKey, reconnecting, sessionResume, confirmInputChannel
         case installationID = "installationId"
         case hostInstallationID = "hostInstallationId"
         case controllerInstallationID = "controllerInstallationId"
@@ -199,8 +202,11 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
                 iceServers: try fields.decode([ICEServer].self, forKey: .iceServers),
                 controllerName: try fields.decodeIfPresent(String.self, forKey: .controllerName),
                 controllerInstallationID: try fields.decodeIfPresent(String.self, forKey: .controllerInstallationID),
-                reconnecting: try fields.decodeIfPresent(Bool.self, forKey: .reconnecting) ?? false
+                reconnecting: try fields.decodeIfPresent(Bool.self, forKey: .reconnecting) ?? false,
+                confirmInputChannel: try fields.decodeIfPresent(Bool.self, forKey: .confirmInputChannel) ?? false
             )
+        case .inputChannelReady:
+            payload = .inputChannelReady(sessionID: try fields.decode(String.self, forKey: .sessionID))
         case .sessionRejected:
             payload = .sessionRejected(reason: try fields.decode(DisconnectReason.self, forKey: .reason))
         case .offer:
@@ -243,12 +249,16 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
         case let .sessionRequest(hostInstallationID, reconnecting):
             try fields.encode(hostInstallationID, forKey: .hostInstallationID)
             if reconnecting { try fields.encode(true, forKey: .reconnecting) }
-        case let .sessionStarted(sessionID, iceServers, controllerName, controllerInstallationID, reconnecting):
+        case let .sessionStarted(sessionID, iceServers, controllerName, controllerInstallationID, reconnecting,
+                                 confirmInputChannel):
             try fields.encodeIfPresent(controllerName, forKey: .controllerName)
             try fields.encodeIfPresent(controllerInstallationID, forKey: .controllerInstallationID)
             try fields.encode(sessionID, forKey: .sessionID)
             try fields.encode(iceServers, forKey: .iceServers)
             if reconnecting { try fields.encode(true, forKey: .reconnecting) }
+            if confirmInputChannel { try fields.encode(true, forKey: .confirmInputChannel) }
+        case let .inputChannelReady(sessionID):
+            try fields.encode(sessionID, forKey: .sessionID)
         case let .sessionRejected(reason):
             try fields.encode(reason, forKey: .reason)
         case let .offer(sessionID, sdp), let .answer(sessionID, sdp):

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"net/http/httptest"
 	"regexp"
 	"strings"
@@ -31,6 +32,9 @@ func startResumableSession(t *testing.T, server *httptest.Server, hostDevice, co
 	answer := sessionDescription{envelope: envelope{Type: typeAnswer}, SessionID: id, SDP: "answer"}
 	send(t, controller, answer)
 	expect(t, host, answer)
+	send(t, controller, inputChannelReady{envelope: envelope{Type: typeInputChannelReady}, SessionID: id})
+	requestSession(t, controller)
+	expect(t, controller, sessionRejected{envelope: envelope{Type: typeSessionRejected}, Reason: reasonHostBusy})
 	return host, controller, id
 }
 
@@ -41,27 +45,43 @@ func TestSignalingRecoveryKeepsEstablishedSession(t *testing.T) {
 			name = "service restart"
 		}
 		t.Run(name, func(t *testing.T) {
-			server := httptest.NewServer(newSignalingHandler(""))
-			t.Cleanup(server.Close)
+			dir := t.TempDir()
+			boot := func() (*signaling, *httptest.Server) {
+				service := newSignaling(turnConfig{}, "")
+				if restart {
+					if err := service.loadDeviceRegistry(dir); err != nil {
+						t.Fatal(err)
+					}
+				}
+				server := httptest.NewServer(service.handler())
+				t.Cleanup(func() {
+					server.Close()
+				})
+				return service, server
+			}
+			service, server := boot()
 			hostDevice := device{Role: roleHost, InstallationID: "host-1", Name: "Mac mini", Online: true}
 			controllerDevice := device{Role: roleController, InstallationID: "controller-1", Name: "MacBook", Online: true}
 			host, controller, id := startResumableSession(t, server, hostDevice, controllerDevice)
+			offline := hostDevice
+			offline.Online = false
+			if restart {
+				if err := service.saveDeviceRegistryOnShutdown(); err != nil {
+					t.Fatal(err)
+				}
+			}
 			host.CloseNow()
 			if restart {
 				controller.CloseNow()
-				server = httptest.NewServer(newSignalingHandler(""))
-				t.Cleanup(server.Close)
+				server.Close()
+				service, server = boot()
 				controller = dialPeer(t, server)
 				send(t, controller, map[string]any{
 					"type": typeRegisterController, "name": "MacBook", "installationId": "controller-1",
 					"sessionResume": map[string]any{"sessionId": id, "peerInstallationId": "host-1", "elapsedSeconds": 120},
 				})
-				expectDeviceList(t, controller, controllerDevice)
-			} else {
-				offline := hostDevice
-				offline.Online = false
-				expectDeviceList(t, controller, controllerDevice, offline)
 			}
+			expectDeviceList(t, controller, controllerDevice, offline)
 			host = dialPeer(t, server)
 			send(t, host, map[string]any{
 				"type": typeRegisterHost, "name": "Mac mini", "installationId": "host-1",
@@ -84,11 +104,25 @@ func TestSignalingRecoveryKeepsEstablishedSession(t *testing.T) {
 			if newID == id {
 				t.Fatal("ended session ID was reused")
 			}
+			if err := service.saveDeviceRegistryOnShutdown(); err != nil {
+				t.Fatal(err)
+			}
 		})
 	}
 }
 
 func TestUnconfirmedSessionStillEndsOnSocketLoss(t *testing.T) {
+	for _, answered := range []bool{false, true} {
+		name := "before answer"
+		if answered {
+			name = "after answer"
+		}
+		t.Run(name, func(t *testing.T) { testUnconfirmedSessionSocketLoss(t, answered) })
+	}
+}
+
+func testUnconfirmedSessionSocketLoss(t *testing.T, answered bool) {
+	t.Helper()
 	server := httptest.NewServer(newSignalingHandler(""))
 	t.Cleanup(server.Close)
 	host, controller := dialPeer(t, server), dialPeer(t, server)
@@ -97,8 +131,56 @@ func TestUnconfirmedSessionStillEndsOnSocketLoss(t *testing.T) {
 	registerResumable(t, host, typeRegisterHost, "host-1", "Mac mini", "", "")
 	receive[deviceList](t, controller)
 	id := startSession(t, host, controller)
-	host.CloseNow()
-	expect(t, controller, sessionEnded{envelope: envelope{Type: typeSessionEnded}, SessionID: id, Reason: reasonNetworkInterrupted})
+	if answered {
+		answer := sessionDescription{envelope: envelope{Type: typeAnswer}, SessionID: id, SDP: "answer"}
+		send(t, controller, answer)
+		expect(t, host, answer)
+	}
+	controller.CloseNow()
+	expect(t, host, interruptedSession(id))
+	controller = dialPeer(t, server)
+	registerResumable(t, controller, typeRegisterController, "controller-1", "MacBook", "", "")
+	receive[deviceList](t, controller)
+	startSession(t, host, controller)
+}
+
+func TestDelayedRegistrationCannotReplaceRecoveredSignaling(t *testing.T) {
+	server := httptest.NewServer(newSignalingHandler(""))
+	t.Cleanup(server.Close)
+	hostDevice := device{Role: roleHost, InstallationID: "host-1", Name: "Mac mini", Online: true}
+	controllerDevice := device{Role: roleController, InstallationID: "controller-1", Name: "MacBook", Online: true}
+	host, original, id := startResumableSession(t, server, hostDevice, controllerDevice)
+	original.CloseNow()
+
+	delayed := dialPeer(t, server)
+	current := dialPeer(t, server)
+	registerResumable(t, current, typeRegisterController, "controller-1", "MacBook", id, "host-1")
+	expectDeviceList(t, current, controllerDevice, hostDevice)
+	registerResumable(t, delayed, typeRegisterController, "controller-1", "MacBook", id, "host-1")
+	expectReplacementClose(t, delayed)
+
+	// The current socket still owns the original session and can end it.
+	ended := sessionEnded{envelope: envelope{Type: typeSessionEnded}, SessionID: id, Reason: reasonPeerEnded}
+	send(t, current, ended)
+	expect(t, host, ended)
+	nextID := startSession(t, host, current)
+
+	// A genuinely newer installation connection still replaces the current one.
+	duplicate := dialPeer(t, server)
+	registerResumable(t, duplicate, typeRegisterController, "controller-1", "MacBook", "", "")
+	expectDeviceList(t, duplicate, controllerDevice, hostDevice)
+	expectReplacementClose(t, current)
+	expect(t, host, interruptedSession(nextID))
+}
+
+func expectReplacementClose(t *testing.T, socket *websocket.Conn) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	_, data, err := socket.Read(ctx)
+	if code := websocket.CloseStatus(err); code != replacedInstallation {
+		t.Fatalf("wanted close %d, got %d (%v; message %s)", replacedInstallation, code, err, data)
+	}
 }
 
 func TestEndWhileSignalingDetachedIsDeliveredOnRegistration(t *testing.T) {
@@ -146,6 +228,32 @@ func TestExplicitEndCanFollowTheOtherPeersInterruption(t *testing.T) {
 	answer := sessionDescription{envelope: envelope{Type: typeAnswer}, SessionID: nextID, SDP: "next answer"}
 	send(t, controller, answer)
 	expect(t, host, answer)
+}
+
+func TestSharedDisplayChangeCanFollowTheControllersEmptyRegistration(t *testing.T) {
+	server := httptest.NewServer(newSignalingHandler(""))
+	t.Cleanup(server.Close)
+	hostDevice := device{Role: roleHost, InstallationID: "host-1", Name: "Mac mini", Online: true}
+	controllerDevice := device{Role: roleController, InstallationID: "controller-1", Name: "MacBook", Online: true}
+	host, controller, id := startResumableSession(t, server, hostDevice, controllerDevice)
+	controller.CloseNow()
+
+	// WebRTC closes before the controller re-registers, so it no longer claims
+	// an open channel. The host's explicit reason is still in flight.
+	controller = dialPeer(t, server)
+	registerResumable(t, controller, typeRegisterController, "controller-1", "MacBook", "", "")
+	expect(t, host, interruptedSession(id))
+	expectDeviceList(t, controller, controllerDevice, hostDevice)
+
+	ended := sessionEnded{envelope: envelope{Type: typeSessionEnded}, SessionID: id, Reason: reasonSharedDisplayChanged}
+	send(t, host, ended)
+	expect(t, controller, ended)
+	send(t, host, ended)
+	nextID := startSession(t, host, controller)
+	send(t, host, ended)
+	offer := sessionDescription{envelope: envelope{Type: typeOffer}, SessionID: nextID, SDP: "next offer"}
+	send(t, host, offer)
+	expect(t, controller, offer)
 }
 
 func TestFreshServiceRejectsUncorroboratedSession(t *testing.T) {

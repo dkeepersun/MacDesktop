@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -29,6 +30,8 @@ type deviceID struct {
 type registeredDevice struct {
 	name            string
 	lastSeen        time.Time
+	resumeKey       string
+	connectionOrder uint64
 	peer            *peer
 	sessions        map[string]*session
 	endReports      map[deviceID]sessionEnded
@@ -37,6 +40,7 @@ type registeredDevice struct {
 
 var errInvalidSignalingMessage = errors.New("invalid signaling message")
 var errSignalingStopped = errors.New("signaling stopped")
+var errStaleRegistration = errors.New("newer connection already registered")
 
 const (
 	replacedInstallation websocket.StatusCode = 4001
@@ -44,12 +48,13 @@ const (
 )
 
 type peer struct {
-	conn           *websocket.Conn
-	id             deviceID
-	supportsResume bool
-	resume         *sessionResume
-	outbox         chan any
-	cancel         context.CancelFunc
+	conn            *websocket.Conn
+	connectionOrder uint64
+	id              deviceID
+	supportsResume  bool
+	resume          *sessionResume
+	outbox          chan any
+	cancel          context.CancelFunc
 }
 
 type session struct {
@@ -58,7 +63,7 @@ type session struct {
 	controller deviceID
 	startedAt  time.Time
 	resumable  bool
-	answered   bool
+	inputReady bool
 }
 
 func (s *session) other(id deviceID) deviceID {
@@ -73,6 +78,7 @@ type signaling struct {
 	heartbeatInterval time.Duration
 	pongTimeout       time.Duration
 	accessKeyDigest   *[sha256.Size]byte
+	connectionOrder   atomic.Uint64
 	mu                sync.Mutex
 	devices           map[deviceID]*registeredDevice
 	registryPath      string
@@ -130,6 +136,8 @@ func (s *signaling) acceptsAccessKey(key string) bool {
 }
 
 func (s *signaling) connect(w http.ResponseWriter, r *http.Request) {
+	// An earlier socket may deliver its registration after a replacement has arrived.
+	order := s.connectionOrder.Add(1)
 	conn, err := websocket.Accept(w, r, nil)
 	if err != nil {
 		return
@@ -140,9 +148,10 @@ func (s *signaling) connect(w http.ResponseWriter, r *http.Request) {
 	// The HTTP request has been hijacked. The reader and writer own this connection.
 	ctx, cancel := context.WithCancel(context.Background())
 	p := &peer{
-		conn:   conn,
-		outbox: make(chan any, 32),
-		cancel: cancel,
+		conn:            conn,
+		connectionOrder: order,
+		outbox:          make(chan any, 32),
+		cancel:          cancel,
 	}
 	writerDone := make(chan struct{})
 	go func() {
@@ -200,6 +209,8 @@ func (s *signaling) connect(w http.ResponseWriter, r *http.Request) {
 		if err := s.handle(p, message); err != nil {
 			switch err {
 			case errSignalingStopped:
+			case errStaleRegistration:
+				conn.Close(replacedInstallation, err.Error())
 			case errInvalidSignalingMessage:
 				conn.Close(websocket.StatusPolicyViolation, err.Error())
 			default:
@@ -244,10 +255,14 @@ func (s *signaling) handle(p *peer, message any) error {
 		}
 		message.Authorization = nil
 		if current := entry.sessions[message.SessionID]; current != nil {
-			if message.Type == typeAnswer {
-				current.answered = true
-			}
 			s.relay(current, p.id, message)
+		}
+	case *inputChannelReady:
+		if p.id.role != roleController || message.SessionID == "" {
+			return errInvalidSignalingMessage
+		}
+		if current := entry.sessions[message.SessionID]; current != nil && current.resumable {
+			current.inputReady = true
 		}
 	case *iceCandidate:
 		message.Authorization = nil
@@ -266,8 +281,8 @@ func (s *signaling) handle(p *peer, message any) error {
 			other := p.resume.other(p.id)
 			p.resume = nil
 			s.recordSessionEnd(p.id, other, *message)
-		} else if message.Reason == reasonPeerEnded {
-			s.recordLatePeerEnd(p.id, *message)
+		} else if message.Reason != reasonNetworkInterrupted {
+			s.recordLateEnd(p.id, *message)
 		}
 	default:
 		return errInvalidSignalingMessage
@@ -307,14 +322,22 @@ func (s *signaling) register(p *peer, message *registration) error {
 	}
 	id := deviceID{role: role, installationID: message.InstallationID}
 	previous := s.devices[id]
+	if previous != nil && previous.connectionOrder > p.connectionOrder {
+		return errStaleRegistration
+	}
 	entry := &registeredDevice{
-		name: message.Name, lastSeen: time.Now().UTC(), peer: p, sessions: make(map[string]*session),
+		name: message.Name, lastSeen: time.Now().UTC(), peer: p,
+		connectionOrder: p.connectionOrder, sessions: make(map[string]*session),
 	}
 	if previous != nil {
 		if previous.sessions != nil {
 			entry.sessions = previous.sessions
 		}
 		entry.endReports = previous.endReports
+		entry.resumeKey = previous.resumeKey
+	}
+	if s.registryPath != "" && entry.resumeKey == "" {
+		entry.resumeKey = rand.Text()
 	}
 	s.devices[id] = entry
 	if err := s.writeDeviceRegistry(true); err != nil {
@@ -336,7 +359,7 @@ func (s *signaling) register(p *peer, message *registration) error {
 				s.removeSession(current)
 				continue
 			}
-			if current.resumable && current.answered {
+			if current.resumable && current.inputReady {
 				p.resume = nil
 				continue
 			}
@@ -364,6 +387,10 @@ func (s *signaling) register(p *peer, message *registration) error {
 		if message, ok := device.endReports[id]; ok {
 			p.deliverSessionEnd(senderID, message)
 		}
+	}
+	if p.resume != nil && s.registryPath != "" && !s.validResumeID(p.resume.SessionID, id, p.resume.other(id)) {
+		p.send(interruptedSession(p.resume.SessionID))
+		p.resume = nil
 	}
 	s.reconcileSessionResume(p)
 	for _, device := range s.devices {
@@ -395,6 +422,9 @@ func (s *signaling) startSession(controller *peer, hostInstallationID string, re
 		id: rand.Text(), host: host.id, controller: controller.id, startedAt: time.Now(),
 		resumable: host.supportsResume && controller.supportsResume,
 	}
+	if current.resumable && s.registryPath != "" {
+		current.id += "." + s.resumeIDTag(current.id, host.id, controller.id)
+	}
 	s.addSession(current)
 	controllerDevice := s.devices[controller.id]
 	delete(device.endReports, controller.id)
@@ -405,6 +435,7 @@ func (s *signaling) startSession(controller *peer, hostInstallationID string, re
 		ControllerName:           controllerDevice.name,
 		ControllerInstallationID: controller.id.installationID,
 		Reconnecting:             reconnecting,
+		ConfirmInputChannel:      current.resumable,
 		envelope:                 envelope{Type: typeSessionStarted},
 		SessionID:                current.id,
 	}
@@ -434,7 +465,7 @@ func (s *signaling) disconnect(p *peer, interrupted bool) {
 		reason = reasonNetworkInterrupted
 	}
 	for _, current := range entry.sessions {
-		if interrupted && current.resumable && current.answered {
+		if interrupted && current.resumable && current.inputReady {
 			continue
 		}
 		s.endSession(current, p.id, sessionEnded{

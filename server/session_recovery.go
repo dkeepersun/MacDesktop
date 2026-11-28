@@ -1,6 +1,36 @@
 package main
 
-import "time"
+import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/base64"
+	"strings"
+	"time"
+)
+
+// Bind IDs to the two durable registrations, so removing either device
+// invalidates its old sessions even if it re-registers after a restart.
+func (s *signaling) resumeIDTag(id string, host, controller deviceID) string {
+	hostEntry, controllerEntry := s.devices[host], s.devices[controller]
+	if hostEntry == nil || controllerEntry == nil || hostEntry.resumeKey == "" || controllerEntry.resumeKey == "" {
+		return ""
+	}
+	mac := hmac.New(sha256.New, []byte(hostEntry.resumeKey))
+	mac.Write([]byte(controllerEntry.resumeKey + ":" + id))
+	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+}
+
+func (s *signaling) validResumeID(id string, first, second deviceID) bool {
+	nonce, tag, ok := strings.Cut(id, ".")
+	if !ok || nonce == "" || tag == "" {
+		return false
+	}
+	host, controller := first, second
+	if host.role != roleHost {
+		host, controller = second, first
+	}
+	return hmac.Equal([]byte(tag), []byte(s.resumeIDTag(nonce, host, controller)))
+}
 
 func validEndReason(role deviceRole, reason disconnectReason) bool {
 	switch reason {
@@ -80,7 +110,7 @@ func (s *signaling) reconcileSessionResume(p *peer) {
 	other.peer.resume = nil
 	s.addSession(&session{
 		id: id, host: hostID, controller: controllerID, startedAt: startedAt,
-		resumable: true, answered: true,
+		resumable: true, inputReady: true,
 	})
 }
 
@@ -123,7 +153,7 @@ func (s *signaling) recordSessionEnd(sender, other deviceID, message sessionEnde
 	}
 }
 
-func (s *signaling) recordLatePeerEnd(sender deviceID, message sessionEnded) {
+func (s *signaling) recordLateEnd(sender deviceID, message sessionEnded) {
 	for otherID, other := range s.devices {
 		previous, ok := other.endReports[sender]
 		if !ok || previous.SessionID != message.SessionID || previous.Reason != reasonNetworkInterrupted {

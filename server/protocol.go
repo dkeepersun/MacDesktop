@@ -15,6 +15,7 @@ const (
 	typeDeviceList             messageType = "deviceList"
 	typeSessionRequest         messageType = "sessionRequest"
 	typeSessionStarted         messageType = "sessionStarted"
+	typeInputChannelReady      messageType = "inputChannelReady"
 	typeSessionRejected        messageType = "sessionRejected"
 	typeOffer                  messageType = "offer"
 	typeAnswer                 messageType = "answer"
@@ -113,6 +114,12 @@ type sessionStarted struct {
 	ControllerName           string      `json:"controllerName,omitempty"`
 	ControllerInstallationID string      `json:"controllerInstallationId,omitempty"`
 	Reconnecting             bool        `json:"reconnecting,omitempty"`
+	ConfirmInputChannel      bool        `json:"confirmInputChannel,omitempty"`
+}
+
+type inputChannelReady struct {
+	envelope
+	SessionID string `json:"sessionId"`
 }
 
 type sessionRejected struct {
@@ -180,6 +187,8 @@ func decodeMessage(data []byte) (any, error) {
 		message = new(sessionRequest)
 	case typeSessionStarted:
 		message = new(sessionStarted)
+	case typeInputChannelReady:
+		message = new(inputChannelReady)
 	case typeSessionRejected:
 		message = new(sessionRejected)
 	case typeOffer, typeAnswer, typeICECandidate:

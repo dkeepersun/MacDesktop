@@ -385,7 +385,7 @@ public enum HostSessionState: Equatable, Sendable {
     private func handle(_ message: SignalingMessage) -> Task<Void, Error>? {
         guard !isShuttingDown else { return nil }
         switch message.payload {
-        case let .sessionStarted(id, iceServers, name, installationID, reconnecting)
+        case let .sessionStarted(id, iceServers, name, installationID, reconnecting, _)
             where session == nil && admission == nil:
             if let installationID, let expiresAt = recentlyDisconnectedControllers[installationID], now() < expiresAt {
                 return Task { [send] in

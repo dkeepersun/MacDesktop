@@ -1,7 +1,6 @@
 package main
 
 import (
-	"log"
 	"slices"
 	"sort"
 	"time"
@@ -42,12 +41,20 @@ func (s *signaling) registeredDevices() []registeredDeviceSnapshot {
 
 // dropDevice removes a device from the registry, ends its sessions and closes its connection.
 // It reports whether the device was registered.
-func (s *signaling) dropDevice(id deviceID) bool {
+func (s *signaling) dropDevice(id deviceID) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	entry := s.devices[id]
 	if entry == nil {
-		return false
+		return false, nil
+	}
+	// Commit removal of the registration and its resume key before ending its
+	// live routes. Keep the entry available while notifying the other devices.
+	delete(s.devices, id)
+	err := s.writeDeviceRegistry(true)
+	s.devices[id] = entry
+	if err != nil {
+		return false, err
 	}
 	reason := reasonHostDisconnected
 	if id.role == roleController {
@@ -81,12 +88,9 @@ func (s *signaling) dropDevice(id deviceID) bool {
 		// The connection's own disconnect finds the device gone and leaves the registry alone.
 		go p.conn.Close(deviceRemoved, "device removed by the owner")
 	}
-	if err := s.writeDeviceRegistry(true); err != nil {
-		log.Printf("save device registry after removing a device: %v", err)
-	}
 	s.broadcastDevices()
 	s.notifyAdmin()
-	return true
+	return true, nil
 }
 
 // Removing the sender must not drop the notice when the recipient replaces its socket.
