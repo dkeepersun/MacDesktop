@@ -3647,6 +3647,88 @@ private enum ProbeFailure: Error {
     await signaling.shutdown(engine: host)
 }
 
+@Test(.timeLimit(.minutes(1)), arguments: [false, true])
+@MainActor func hostRecognizesEndDeliveredAfterInputAndSignalingClose(replacementStartsFirst: Bool) async throws {
+    let original = HostSignalingConnection()
+    let restored = HostSignalingConnection()
+    var sockets = [original, restored].makeIterator()
+    let retry = AsyncStream<Void>.makeStream()
+    let signaling = HostSignaling(loadAccessKey: { "" }, persistAccessKey: { _ in false }, sleep: { _ in
+        var waiting = retry.stream.makeAsyncIterator()
+        _ = await waiting.next()
+    })
+    let peer = OfferPeer()
+    let replacement = OfferPeer()
+    var peers = [peer, replacement].makeIterator()
+    let capture = Capture()
+    var keys: [Bool] = []
+    var logs: [String] = []
+    let host = HostSessionEngine(
+        capture: capture, access: grantedHostPermissions(),
+        injectKey: { keys.append($0.isDown); return true },
+        logSessionEnd: { logs.append($0) },
+        makePeer: { _, _ in
+            let next = peers.next()
+            return try #require(next)
+        }, send: signaling.send
+    )
+    defer {
+        retry.continuation.finish()
+        original.incoming.continuation.finish()
+        restored.incoming.continuation.finish()
+    }
+    signaling.connect(engine: host, name: "mini", installationID: "host-1") { sockets.next() }
+    original.incoming.continuation.yield(SignalingMessage(.sessionStarted(
+        sessionID: "original", iceServers: [], controllerInstallationID: "controller-1"
+    )))
+    try await waitFor { original.sent.last?.kind == .offer }
+    peer.onInput?(.opened)
+    await peer.onPathChange?(.direct)
+    peer.onInput?(.message(InputMessage(1, .keyDown("KeyA"))))
+    try await waitFor { keys == [true] }
+
+    peer.onInput?(.closed)
+    try await waitFor { keys == [true, false] }
+    try #require(keys == [true, false])
+    original.incoming.continuation.finish()
+    try await waitFor { host.state == .disconnected(.networkInterrupted) && capture.sink == nil }
+    #expect(capture.sink == nil)
+
+    retry.continuation.yield(())
+    try await waitFor { restored.sent.first?.kind == .registerHost }
+    #expect(restored.sent.first?.sessionResume == SessionResume())
+    let otherEnd = SignalingMessage(.sessionEnded(sessionID: "unrelated", reason: .peerEnded))
+    restored.incoming.continuation.yield(otherEnd)
+    try await waitFor { restored.delivered.contains(otherEnd) }
+    #expect(host.state == .disconnected(.networkInterrupted))
+    if replacementStartsFirst {
+        restored.incoming.continuation.yield(SignalingMessage(.sessionStarted(
+            sessionID: "replacement", iceServers: [], controllerInstallationID: "controller-2"
+        )))
+        try await waitFor { restored.sent.last?.kind == .offer }
+        replacement.onInput?(.opened)
+        await replacement.onPathChange?(.direct)
+    }
+
+    let end = SignalingMessage(.sessionEnded(sessionID: "original", reason: .peerEnded))
+    restored.incoming.continuation.yield(end)
+    restored.incoming.continuation.yield(end)
+    try await waitFor { restored.delivered.filter { $0 == end }.count == 2 }
+    try #require(restored.delivered.filter { $0 == end }.count == 2)
+    if replacementStartsFirst {
+        #expect(host.state == .direct)
+        #expect(capture.sink != nil)
+        #expect(logs.isEmpty)
+    } else {
+        #expect(host.state == .disconnected(.peerEnded))
+        #expect(host.menuIcon == .idle)
+        #expect(!host.canDisconnectSession)
+        #expect(logs == ["Input channel end classification=normal reason=peerEnded"])
+    }
+    #expect(keys == [true, false])
+    await signaling.shutdown(engine: host)
+}
+
 @Test @MainActor func hostRetriesWithBackoffAndRegistersOnRecovery() async throws {
     let socket = RetrySocket()
     var delays = [Duration]()
@@ -4295,6 +4377,30 @@ private enum StalledShutdownStep: CaseIterable {
         #expect(host.state == .disconnected(reason))
         #expect(peer.steps.last == "close")
     }
+}
+
+@Test(arguments: [false, true])
+@MainActor func hostLogsGracefulControllerExitAsNormal(peerFailsBeforeSignaledEnd: Bool) async throws {
+    let peer = OfferPeer()
+    var logs: [String] = []
+    let host = HostSessionEngine(
+        capture: Capture(), access: grantedHostPermissions(), logSessionEnd: { logs.append($0) },
+        makePeer: { _, _ in peer }, send: { _ in }
+    )
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "s", iceServers: [])))
+    peer.onInput?(.opened)
+    await peer.onPathChange?(.direct)
+    peer.onInput?(.closed)
+
+    if peerFailsBeforeSignaledEnd { await peer.onPathChange?(.failed) }
+
+    // The Go service reports a controller's goingAway close as controllerDisconnected.
+    try await host.receive(SignalingMessage(.sessionEnded(sessionID: "s", reason: .controllerDisconnected)))
+
+    #expect(host.state == .disconnected(.controllerDisconnected))
+    #expect(host.menuIcon == .idle)
+    #expect(logs == ["Input channel end classification=normal reason=controllerDisconnected"])
+    await host.close()
 }
 
 @Test @MainActor func duplicateWebRTCFailuresEndHostSessionOnce() async throws {

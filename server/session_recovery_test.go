@@ -20,6 +20,20 @@ func registerResumable(t *testing.T, socket *websocket.Conn, kind messageType, i
 	send(t, socket, map[string]any{"type": kind, "name": name, "installationId": id, "sessionResume": resume})
 }
 
+func startResumableSession(t *testing.T, server *httptest.Server, hostDevice, controllerDevice device) (*websocket.Conn, *websocket.Conn, string) {
+	t.Helper()
+	host, controller := dialPeer(t, server), dialPeer(t, server)
+	registerResumable(t, controller, typeRegisterController, controllerDevice.InstallationID, controllerDevice.Name, "", "")
+	expectDeviceList(t, controller, controllerDevice)
+	registerResumable(t, host, typeRegisterHost, hostDevice.InstallationID, hostDevice.Name, "", "")
+	expectDeviceList(t, controller, controllerDevice, hostDevice)
+	id := startSession(t, host, controller)
+	answer := sessionDescription{envelope: envelope{Type: typeAnswer}, SessionID: id, SDP: "answer"}
+	send(t, controller, answer)
+	expect(t, host, answer)
+	return host, controller, id
+}
+
 func TestSignalingRecoveryKeepsEstablishedSession(t *testing.T) {
 	for _, restart := range []bool{false, true} {
 		name := "socket loss"
@@ -29,18 +43,9 @@ func TestSignalingRecoveryKeepsEstablishedSession(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			server := httptest.NewServer(newSignalingHandler(""))
 			t.Cleanup(server.Close)
-			host, controller := dialPeer(t, server), dialPeer(t, server)
-			registerResumable(t, controller, typeRegisterController, "controller-1", "MacBook", "", "")
-			receive[deviceList](t, controller)
-			registerResumable(t, host, typeRegisterHost, "host-1", "Mac mini", "", "")
-			receive[deviceList](t, controller)
-			id := startSession(t, host, controller)
-			answer := sessionDescription{envelope: envelope{Type: typeAnswer}, SessionID: id, SDP: "answer"}
-			send(t, controller, answer)
-			expect(t, host, answer)
-
 			hostDevice := device{Role: roleHost, InstallationID: "host-1", Name: "Mac mini", Online: true}
 			controllerDevice := device{Role: roleController, InstallationID: "controller-1", Name: "MacBook", Online: true}
+			host, controller, id := startResumableSession(t, server, hostDevice, controllerDevice)
 			host.CloseNow()
 			if restart {
 				controller.CloseNow()
@@ -67,7 +72,7 @@ func TestSignalingRecoveryKeepsEstablishedSession(t *testing.T) {
 			expectAdminRow(t, page, hostDevice.Name, "主机", "在线")
 			expectAdminRow(t, page, controllerDevice.Name, "控制端", "在线")
 			if restart && !regexp.MustCompile(`data-elapsed="12[0-5]"`).MatchString(page) {
-				t.Fatal("management console lost the session's elapsed time on restart")
+				t.Fatal("admin console lost the session's elapsed time on restart")
 			}
 
 			requestSession(t, controller)
@@ -99,17 +104,9 @@ func TestUnconfirmedSessionStillEndsOnSocketLoss(t *testing.T) {
 func TestEndWhileSignalingDetachedIsDeliveredOnRegistration(t *testing.T) {
 	server := httptest.NewServer(newSignalingHandler(""))
 	t.Cleanup(server.Close)
-	host, controller := dialPeer(t, server), dialPeer(t, server)
 	hostDevice := device{Role: roleHost, InstallationID: "host-1", Name: "Mac mini", Online: true}
 	controllerDevice := device{Role: roleController, InstallationID: "controller-1", Name: "MacBook", Online: true}
-	registerResumable(t, controller, typeRegisterController, "controller-1", "MacBook", "", "")
-	expectDeviceList(t, controller, controllerDevice)
-	registerResumable(t, host, typeRegisterHost, "host-1", "Mac mini", "", "")
-	expectDeviceList(t, controller, controllerDevice, hostDevice)
-	id := startSession(t, host, controller)
-	answer := sessionDescription{envelope: envelope{Type: typeAnswer}, SessionID: id, SDP: "answer"}
-	send(t, controller, answer)
-	expect(t, host, answer)
+	host, controller, id := startResumableSession(t, server, hostDevice, controllerDevice)
 	host.CloseNow()
 	offline := hostDevice
 	offline.Online = false
@@ -152,17 +149,9 @@ func TestHostCanEndSessionWhileItsOwnSignalingIsOffline(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			server := httptest.NewServer(newSignalingHandler(""))
 			t.Cleanup(server.Close)
-			host, controller := dialPeer(t, server), dialPeer(t, server)
 			hostDevice := device{Role: roleHost, InstallationID: "host-1", Name: "Mac mini", Online: true}
 			controllerDevice := device{Role: roleController, InstallationID: "controller-1", Name: "MacBook", Online: true}
-			registerResumable(t, controller, typeRegisterController, "controller-1", "MacBook", "", "")
-			expectDeviceList(t, controller, controllerDevice)
-			registerResumable(t, host, typeRegisterHost, "host-1", "Mac mini", "", "")
-			expectDeviceList(t, controller, controllerDevice, hostDevice)
-			id := startSession(t, host, controller)
-			answer := sessionDescription{envelope: envelope{Type: typeAnswer}, SessionID: id, SDP: "answer"}
-			send(t, controller, answer)
-			expect(t, host, answer)
+			host, controller, id := startResumableSession(t, server, hostDevice, controllerDevice)
 			host.CloseNow()
 			if restart {
 				controller.CloseNow()

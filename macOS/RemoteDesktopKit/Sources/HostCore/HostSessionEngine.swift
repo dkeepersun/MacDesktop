@@ -135,6 +135,7 @@ public enum HostSessionState: Equatable, Sendable {
     private var recentlyDisconnectedControllers: [String: ContinuousClock.Instant] = [:]
     private var sessionTiming: SessionTiming?
     private var pendingSessionEnd: SessionResume?
+    private var sessionAwaitingEndReasonID: String?
     private var selectedSessionPath: ICEConnectionPath?
     private var inputChannelReady = false
     public var menuIcon: HostMenuIcon { state.menuIcon }
@@ -174,6 +175,7 @@ public enum HostSessionState: Equatable, Sendable {
     private let permissionLogger = Logger(subsystem: "com.dkeepersun.macdesktop.host", category: "permissions")
     private let logInjectionResult: @MainActor (OSLogType, UInt64, String) -> Void
     private let logVideoDiagnostics: @MainActor (String) -> Void
+    private let logSessionEnd: @MainActor (String) -> Void
     private let makeCapture: () -> any DisplayCapture
     private let permissionProbe: any DisplayCapture
     private let cursorSource: (any CursorSource)?
@@ -234,6 +236,7 @@ public enum HostSessionState: Equatable, Sendable {
         injectScroll: (@MainActor (PostedScrollEvent) -> Bool)? = nil,
         logInjectionResult: (@MainActor (OSLogType, UInt64, String) -> Void)? = nil,
         logVideoDiagnostics: (@MainActor (String) -> Void)? = nil,
+        logSessionEnd: (@MainActor (String) -> Void)? = nil,
         cursorSource: (any CursorSource)? = nil,
         clipboard: (any Clipboard)? = nil,
         fileTransfers: FileTransferConfiguration? = nil,
@@ -268,6 +271,9 @@ public enum HostSessionState: Equatable, Sendable {
         let videoLogger = Logger(subsystem: "com.dkeepersun.macdesktop.host", category: "video")
         self.logVideoDiagnostics = logVideoDiagnostics ?? { message in
             videoLogger.notice("\(message, privacy: .public)")
+        }
+        self.logSessionEnd = logSessionEnd ?? { message in
+            logger.notice("\(message, privacy: .public)")
         }
         let quartz = QuartzInputInjector()
         self.inject = inject ?? quartz.post
@@ -348,6 +354,7 @@ public enum HostSessionState: Equatable, Sendable {
         injectScroll: (@MainActor (PostedScrollEvent) -> Bool)? = nil,
         logInjectionResult: (@MainActor (OSLogType, UInt64, String) -> Void)? = nil,
         logVideoDiagnostics: (@MainActor (String) -> Void)? = nil,
+        logSessionEnd: (@MainActor (String) -> Void)? = nil,
         cursorSource: (any CursorSource)? = nil,
         clipboard: (any Clipboard)? = nil,
         fileTransfers: FileTransferConfiguration? = nil,
@@ -359,6 +366,7 @@ public enum HostSessionState: Equatable, Sendable {
                   notifications: notifications, access: access,
                   inject: inject, injectKey: injectKey, injectScroll: injectScroll,
                   logInjectionResult: logInjectionResult, logVideoDiagnostics: logVideoDiagnostics,
+                  logSessionEnd: logSessionEnd,
                   cursorSource: cursorSource, clipboard: clipboard, fileTransfers: fileTransfers,
                   revealDroppedFiles: revealDroppedFiles, transferSleep: transferSleep,
                   makePeer: makePeer, send: send)
@@ -383,6 +391,7 @@ public enum HostSessionState: Equatable, Sendable {
                 }
             }
             pendingSessionEnd = nil
+            sessionAwaitingEndReasonID = nil
             selectedSessionPath = nil
             inputChannelReady = false
             state = .connecting
@@ -408,14 +417,14 @@ public enum HostSessionState: Equatable, Sendable {
             return task
         case let .sessionEnded(id, reason) where session?.id == id || admission?.id == id:
             if sessionTiming != nil {
-                let closure = switch reason {
-                case .peerEnded: "normal"
-                case .networkInterrupted, .networkPathChanged: "interrupted"
-                default: "unconfirmed"
-                }
-                logger.notice("Input channel end classification=\(closure, privacy: .public) reason=\(reason.rawValue, privacy: .public)")
+                logInputChannelEnd(reason)
             }
             _ = finish(reason, notify: false)
+        case let .sessionEnded(id, reason) where sessionAwaitingEndReasonID == id:
+            sessionAwaitingEndReasonID = nil
+            if pendingSessionEnd?.sessionID == id { pendingSessionEnd = nil }
+            logInputChannelEnd(reason)
+            sessionDisconnected(reason)
         case let .answer(id, sdp) where session?.id == id:
             let current = session
             current?.receiveDescription(sdp, type: .answer, send: send) { [weak self, weak current] in
@@ -461,7 +470,8 @@ public enum HostSessionState: Equatable, Sendable {
             case .connecting: self.selectedSessionPath = nil
             case .failed, .iceFailed, .networkPathChanged:
                 self.logger.notice("Session interrupted reason=\(path.rawValue, privacy: .public)")
-                await self.finish(path == .networkPathChanged ? .networkPathChanged : .networkInterrupted, notify: true)?.value
+                let reason: DisconnectReason = path == .networkPathChanged ? .networkPathChanged : .networkInterrupted
+                await self.finish(reason, notify: true, awaitRemoteEnd: reason == .networkInterrupted)?.value
                 return
             }
             self.refreshSessionPath()
@@ -683,13 +693,15 @@ public enum HostSessionState: Equatable, Sendable {
             task.cancel()
         }
         reader = nil
+        if Task.isCancelled { sessionAwaitingEndReasonID = nil }
         if !inputChannelReady || Task.isCancelled {
-            _ = finish(.networkInterrupted, notify: false)
+            _ = finish(.networkInterrupted, notify: false, awaitRemoteEnd: !Task.isCancelled)
         }
         do {
             if let sendError { throw sendError }
             try result.get()
         } catch let exit as SignalingExit {
+            sessionAwaitingEndReasonID = nil
             _ = finish(.networkInterrupted, notify: false)
             throw exit
         }
@@ -728,6 +740,7 @@ public enum HostSessionState: Equatable, Sendable {
     }
 
     public func close() async {
+        sessionAwaitingEndReasonID = nil
         _ = finish(.networkInterrupted, notify: false)
         await cleanupTask?.value
     }
@@ -747,8 +760,10 @@ public enum HostSessionState: Equatable, Sendable {
         return cleanupTask
     }
 
-    private func finish(_ reason: DisconnectReason, notify: Bool) -> Task<Void, Never>? {
+    private func finish(_ reason: DisconnectReason, notify: Bool, awaitRemoteEnd: Bool = false) -> Task<Void, Never>? {
         guard let id = session?.id ?? admission?.id else { return nil }
+        // The Go service may deliver the remote end after local media and input cleanup.
+        if awaitRemoteEnd, sessionTiming != nil { sessionAwaitingEndReasonID = id }
         admission?.task.cancel()
         admission = nil
         permissionWait?.updates.finish()
@@ -804,11 +819,22 @@ public enum HostSessionState: Equatable, Sendable {
         controllerName = nil
         switch reason {
         case .networkInterrupted, .networkPathChanged, .controllerDisconnected:
-            interruptedController = controllerInstallationID.map { ($0, now() + Self.interruptedSessionMenuDuration) }
+            if let controllerInstallationID {
+                interruptedController = (controllerInstallationID, now() + Self.interruptedSessionMenuDuration)
+            }
         default:
             interruptedController = nil
         }
         controllerInstallationID = nil
+    }
+
+    private func logInputChannelEnd(_ reason: DisconnectReason) {
+        let classification = switch reason {
+        case _ where reason.endedNormally: "normal"
+        case .networkInterrupted, .networkPathChanged: "interrupted"
+        default: "unconfirmed"
+        }
+        logSessionEnd("Input channel end classification=\(classification) reason=\(reason.rawValue)")
     }
 
     private func postSessionNotification(_ body: String) {
