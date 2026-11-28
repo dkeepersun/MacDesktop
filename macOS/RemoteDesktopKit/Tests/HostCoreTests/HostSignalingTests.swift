@@ -505,7 +505,7 @@ import Testing
     peer.beforeFinalStatistics = {
         #expect(!peer.closed)
         #expect(power.events == [.preventSystemSleep, .declareUserActivity, .preventDisplaySleep, .allowDisplaySleep])
-        sink.capture(buffer, timestampNanoseconds: 2)
+        #expect(!sink.capture(buffer, timestampNanoseconds: 2))
         #expect(peer.video.frameCount == 1)
     }
     await host.close()
@@ -544,7 +544,7 @@ import Testing
     #expect(peer.closed)
     #expect(!stalled.withLock { $0 })
     release.signal()
-    try await frame.value
+    #expect(try await frame.value)
 }
 
 @Test(.timeLimit(.minutes(1))) @MainActor func hostLogsAndSendsVideoDiagnosticsWhenTheSessionIsActive() async throws {
@@ -822,7 +822,7 @@ private enum SessionPowerEnd: CaseIterable {
     #expect(capture.videoConfiguration?.framesPerSecond == 60)
     #expect(peer.videoConfiguration?.framesPerSecond == 60)
     #expect(peer.videoConfiguration?.maximumBitrateBitsPerSecond == 15_000_000)
-    #expect(peer.videoConfiguration?.degradationPreference == .maintainFramerate)
+    #expect(peer.videoConfiguration?.degradationPreference == .maintainResolution)
 }
 
 @Test @MainActor func hostQueuesEarlyICEUntilAnswerAndIgnoresOtherSessions() async throws {
@@ -2616,9 +2616,13 @@ private final class VideoSink: SharedDisplayVideoSink {
         self.beforeCapture = beforeCapture
     }
 
-    func capture(_ buffer: CVPixelBuffer, timestampNanoseconds: Int64) {
+    func capture(
+        _ buffer: CVPixelBuffer, timestampNanoseconds: Int64, onEncoded: (@Sendable () -> Void)?
+    ) -> Bool {
         beforeCapture()
         frames.withLock { $0 += 1 }
+        onEncoded?()
+        return true
     }
 }
 
