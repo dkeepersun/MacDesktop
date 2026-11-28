@@ -46,6 +46,8 @@ sudoedit /etc/mac-desktop/acme.env
 
 `deploy.env` 使用无引号、无空格的 `KEY=value`。脚本从 `ip -4 route get <TURN_PUBLIC_IP>` 的 `src` 字段读取 EC2 网卡私网 IPv4，并生成 `external-ip=<公网 IPv4>/<私网 IPv4>`。旧配置若包含 `TURN_PRIVATE_IP`，可以删掉该行，或确保它与探测结果一致。保留示例中的证书路径。`acme.env` 使用 systemd `EnvironmentFile` 语法。
 
+账号功能上线后，第一次注册机主账号需要 Go 服务生成的机主设置码：`sudo cat /var/lib/mac-desktop/owner-setup-code`。注册成功后这个文件自动删除。
+
 主机和控制端需要的访问密钥在 EC2 上这样查看：
 
 ```bash
