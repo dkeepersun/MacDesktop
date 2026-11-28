@@ -232,7 +232,7 @@ struct ControllerApp: App {
 
     private func reconnectOverlay(startedAt: ContinuousClock.Instant) -> some View {
         VStack(spacing: 12) {
-            Text("正在重新连接…")
+            Text(SessionState.reconnecting.label)
                 .font(.headline)
             TimelineView(.periodic(from: .now, by: 1)) { _ in
                 let elapsed = startedAt.duration(to: .now).components.seconds
