@@ -74,10 +74,12 @@ type registration struct {
 	SessionResume  *sessionResume `json:"sessionResume,omitempty"`
 }
 
-// An empty object opts in. Both fields identify an input channel that is still open.
+// An empty object opts in. A report identifies an open or recently ended session.
 type sessionResume struct {
-	SessionID          string `json:"sessionId,omitempty"`
-	PeerInstallationID string `json:"peerInstallationId,omitempty"`
+	SessionID          string            `json:"sessionId,omitempty"`
+	PeerInstallationID string            `json:"peerInstallationId,omitempty"`
+	ElapsedSeconds     *int64            `json:"elapsedSeconds,omitempty"`
+	EndReason          *disconnectReason `json:"endReason,omitempty"`
 }
 
 type device struct {

@@ -120,7 +120,11 @@ enum WebRTCError: Error {
     package func refreshAfterRemoteRelayCandidate(
         readSelectedPair: () async -> PeerStatistics.CandidatePair?
     ) async {
-        while !closed, !Task.isCancelled, path != .failed {
+        while !closed, !Task.isCancelled {
+            switch path {
+            case .failed, .iceFailed, .networkPathChanged: return
+            case .direct, .relay, .connecting: break
+            }
             let previousRevision = revision
             let pair = await readSelectedPair()
             guard !closed, !Task.isCancelled else { return }

@@ -101,7 +101,7 @@ public enum HostSessionState: Equatable, Sendable {
     }
 
     private struct SessionTiming {
-        private let startedAt: ContinuousClock.Instant
+        let startedAt: ContinuousClock.Instant
         private var pausedAt: ContinuousClock.Instant?
         private var pausedDuration: Duration = .zero
 
@@ -134,6 +134,7 @@ public enum HostSessionState: Equatable, Sendable {
     private var interruptedController: (installationID: String, menuDisconnectExpiresAt: ContinuousClock.Instant)?
     private var recentlyDisconnectedControllers: [String: ContinuousClock.Instant] = [:]
     private var sessionTiming: SessionTiming?
+    private var pendingSessionEnd: SessionResume?
     private var selectedSessionPath: ICEConnectionPath?
     private var inputChannelReady = false
     public var menuIcon: HostMenuIcon { state.menuIcon }
@@ -381,6 +382,7 @@ public enum HostSessionState: Equatable, Sendable {
                     try await send(SignalingMessage(.sessionEnded(sessionID: id, reason: .hostEndedSession)))
                 }
             }
+            pendingSessionEnd = nil
             selectedSessionPath = nil
             inputChannelReady = false
             state = .connecting
@@ -652,14 +654,15 @@ public enum HostSessionState: Equatable, Sendable {
         var reader: Task<Void, Error>?
         let task = Task {
             try await connection.run(registering: {
-                let message: SignalingMessage
+                let resume: SessionResume?
                 if self.inputChannelReady, let session = self.session, let peerID = self.controllerInstallationID {
-                    message = SignalingMessage(registration.payload, authorization: registration.authorization,
-                                               sessionResume: SessionResume(sessionID: session.id, peerInstallationID: peerID))
+                    let elapsed = self.sessionTiming?.startedAt.duration(to: .now).components.seconds ?? 0
+                    resume = SessionResume(sessionID: session.id, peerInstallationID: peerID, elapsedSeconds: elapsed)
                 } else {
-                    message = registration
+                    resume = self.pendingSessionEnd ?? registration.sessionResume
                 }
-                try await connection.send(message)
+                try await connection.send(SignalingMessage(registration.payload, authorization: registration.authorization,
+                                                            sessionResume: resume))
                 didRegister()
             }, receiving: { message in
                 guard !Task.isCancelled, shouldReceive(), let admission = self.handle(message) else { return }
@@ -750,6 +753,9 @@ public enum HostSessionState: Equatable, Sendable {
         admission = nil
         permissionWait?.updates.finish()
         permissionWait = nil
+        if notify, let controllerInstallationID {
+            pendingSessionEnd = SessionResume(sessionID: id, peerInstallationID: controllerInstallationID, endReason: reason)
+        }
         sessionDisconnected(reason)
         let previousCleanup = cleanupTask
         let captureStop = stopSession()

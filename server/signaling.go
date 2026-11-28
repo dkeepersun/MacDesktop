@@ -27,11 +27,11 @@ type deviceID struct {
 }
 
 type registeredDevice struct {
-	name     string
-	lastSeen time.Time
-	peer     *peer
-	sessions map[string]*session
-	lastEnd  *sessionEnded
+	name       string
+	lastSeen   time.Time
+	peer       *peer
+	sessions   map[string]*session
+	endReports map[deviceID]sessionEnded
 }
 
 var errInvalidSignalingMessage = errors.New("invalid signaling message")
@@ -254,14 +254,7 @@ func (s *signaling) handle(p *peer, message any) error {
 			s.relay(current, p.id, message)
 		}
 	case *sessionEnded:
-		switch message.Reason {
-		case reasonPeerEnded, reasonNetworkInterrupted:
-		case reasonSharedDisplayChanged, reasonHostDisconnected, reasonHostEndedSession, reasonNetworkPathChanged,
-			reasonHostScreenRecordingMissing, reasonHostAccessibilityMissing, reasonHostPermissionsMissing:
-			if p.id.role != roleHost {
-				return errInvalidSignalingMessage
-			}
-		default:
+		if !validEndReason(p.id.role, message.Reason) {
 			return errInvalidSignalingMessage
 		}
 		message.Authorization = nil
@@ -269,8 +262,9 @@ func (s *signaling) handle(p *peer, message any) error {
 			s.endSession(current, p.id, *message)
 			s.notifyAdmin()
 		} else if p.resume != nil && p.resume.SessionID == message.SessionID {
+			other := p.resume.other(p.id)
 			p.resume = nil
-			entry.lastEnd = message
+			s.recordSessionEnd(p.id, other, *message)
 		}
 	default:
 		return errInvalidSignalingMessage
@@ -300,13 +294,13 @@ func (s *signaling) register(p *peer, message *registration) error {
 		p.send(deviceList{envelope: envelope{Type: typeDeviceList}, Devices: []device{}})
 		return nil
 	}
-	if resume := message.SessionResume; resume != nil &&
-		((resume.SessionID == "") != (resume.PeerInstallationID == "")) {
-		return errInvalidSignalingMessage
-	}
 	role := roleHost
 	if message.Type == typeRegisterController {
 		role = roleController
+	}
+	resume := message.SessionResume
+	if resume != nil && !resume.valid(role) {
+		return errInvalidSignalingMessage
 	}
 	id := deviceID{role: role, installationID: message.InstallationID}
 	previous := s.devices[id]
@@ -317,7 +311,7 @@ func (s *signaling) register(p *peer, message *registration) error {
 		if previous.sessions != nil {
 			entry.sessions = previous.sessions
 		}
-		entry.lastEnd = previous.lastEnd
+		entry.endReports = previous.endReports
 	}
 	s.devices[id] = entry
 	if err := s.writeDeviceRegistry(true); err != nil {
@@ -329,14 +323,20 @@ func (s *signaling) register(p *peer, message *registration) error {
 		return err
 	}
 	p.id = id
-	p.supportsResume = message.SessionResume != nil
-	if resume := message.SessionResume; resume != nil && resume.SessionID != "" {
+	p.supportsResume = resume != nil
+	if resume != nil && resume.SessionID != "" && resume.EndReason == nil {
 		p.resume = resume
 	}
 	for _, current := range entry.sessions {
-		if current.resumable && current.answered && p.claims(current.id, current.other(id)) {
-			p.resume = nil
-			continue
+		if resume != nil && resume.SessionID == current.id && resume.other(id) == current.other(id) {
+			if resume.EndReason != nil {
+				s.removeSession(current)
+				continue
+			}
+			if current.resumable && current.answered {
+				p.resume = nil
+				continue
+			}
 		}
 		s.endSession(current, id, interruptedSession(current.id))
 	}
@@ -348,9 +348,19 @@ func (s *signaling) register(p *peer, message *registration) error {
 			return offlineID == id
 		})
 	}
+	if resume != nil && resume.EndReason != nil {
+		s.recordSessionEnd(id, resume.other(id), sessionEnded{
+			envelope: envelope{Type: typeSessionEnded}, SessionID: resume.SessionID, Reason: *resume.EndReason,
+		})
+	}
+	for senderID, device := range s.devices {
+		if message, ok := device.endReports[id]; ok {
+			p.deliverSessionEnd(senderID, message)
+		}
+	}
 	s.reconcileSessionResume(p)
 	for _, device := range s.devices {
-		if waiting := device.peer; waiting != nil && waiting.resume != nil && waiting.resumePeer() == id {
+		if waiting := device.peer; waiting != nil && waiting.resume != nil && waiting.resume.other(waiting.id) == id {
 			s.reconcileSessionResume(waiting)
 		}
 	}
@@ -379,6 +389,8 @@ func (s *signaling) startSession(controller *peer, hostInstallationID string, re
 		resumable: host.supportsResume && controller.supportsResume,
 	}
 	s.addSession(current)
+	delete(device.endReports, controller.id)
+	delete(s.devices[controller.id].endReports, host.id)
 	started := sessionStarted{
 		ControllerName:           s.devices[controller.id].name,
 		ControllerInstallationID: controller.id.installationID,
@@ -426,6 +438,9 @@ func (s *signaling) disconnect(p *peer, interrupted bool) {
 				s.removeSession(current)
 			}
 			delete(s.devices, id)
+			for _, device := range s.devices {
+				delete(device.endReports, id)
+			}
 		}
 		s.offlineDevices = slices.Delete(s.offlineDevices, 0, excess)
 	}

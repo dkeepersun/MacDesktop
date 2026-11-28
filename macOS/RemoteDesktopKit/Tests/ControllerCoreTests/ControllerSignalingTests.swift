@@ -2390,7 +2390,9 @@ private enum InputCancellation: CaseIterable {
 @Test(.timeLimit(.minutes(1))) @MainActor func controllerRegistersWithInstallationIDAndName() async throws {
     let fixture = try await ControllerFixture()
     defer { fixture.connection.finish() }
-    #expect(fixture.connection.sent == [ControllerSignaling.registration(name: "MacBook", installationID: "install-1")])
+    #expect(fixture.connection.sent == [
+        SignalingMessage(.registerController(name: "MacBook", installationID: "install-1"), sessionResume: .init()),
+    ])
 }
 
 @Test(.timeLimit(.minutes(1))) @MainActor func controllerListsOnlineAndOfflineHosts() async throws {
@@ -5679,7 +5681,8 @@ private final class InputTestVideoSink: SharedDisplayVideoSink {
     if repeatedAt == 9 { #expect(laterRetry.sent.isEmpty) }
 }
 
-@Test(.timeLimit(.minutes(1))) @MainActor func signalingLossPreservesTheOpenPeerAndItsSessionID() async throws {
+@Test(.timeLimit(.minutes(1)), arguments: [false, true])
+@MainActor func signalingLossPreservesTheOpenPeerAndItsSessionID(endsWhileOffline: Bool) async throws {
     let clock = ReconnectClock()
     let original = FakeSignalingConnection()
     let restored = FakeSignalingConnection()
@@ -5711,14 +5714,27 @@ private final class InputTestVideoSink: SharedDisplayVideoSink {
     let point = CGPoint(x: 0.5, y: 0.5)
     controller.mouse(.down(.left, 1), at: point, in: picture)
     #expect(peer.inputSent.map(\.action) == [.down(.left, 1, point)])
+    if endsWhileOffline {
+        await controller.disconnect()
+        #expect(controller.state == .disconnected(.peerEnded))
+        #expect(peer.closed)
+    }
 
     clock.advance(to: .milliseconds(999))
     await Task.yield()
     #expect(restored.sent.isEmpty)
     clock.advance(to: 1)
     try await restored.waitForRegistration()
-    #expect(restored.sent.first?.sessionResume == SessionResume(sessionID: "original", peerInstallationID: "mini-1"))
+    let recovery = try #require(restored.sent.first?.sessionResume)
+    #expect(recovery.sessionID == "original")
+    #expect(recovery.peerInstallationID == "mini-1")
     try await restored.deliver(list)
+    if endsWhileOffline {
+        #expect(recovery.endReason == .peerEnded)
+        #expect(restored.requestedHosts.isEmpty)
+        return
+    }
+    #expect(recovery.elapsedSeconds == 1)
     #expect(controller.serverStatus == .connected("server"))
     #expect(controller.state == .direct)
     #expect(!peer.closed)

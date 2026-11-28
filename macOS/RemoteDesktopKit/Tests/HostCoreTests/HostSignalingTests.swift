@@ -3590,7 +3590,8 @@ private enum ProbeFailure: Error {
     #expect(host.state == .disconnected(.peerEnded))
 }
 
-@Test(.timeLimit(.minutes(1))) @MainActor func hostKeepsCaptureAndReleasesInputOnExplicitEndAfterSignalingRecovery() async throws {
+@Test(.timeLimit(.minutes(1)), arguments: [false, true])
+@MainActor func hostPreservesCaptureAndHandlesExplicitEndDuringSignalingRecovery(endsWhileOffline: Bool) async throws {
     let original = HostSignalingConnection()
     let restored = HostSignalingConnection()
     var sockets = [original, restored].makeIterator()
@@ -3629,11 +3630,19 @@ private enum ProbeFailure: Error {
     #expect(capture.sink != nil)
     peer.onInput?(.message(InputMessage(1, .keyDown("KeyA"))))
     try await waitFor { keys == [true] }
+    if endsWhileOffline { await host.disconnect() }
 
     retry.continuation.yield(())
     try await waitFor { restored.sent.first?.kind == .registerHost }
-    #expect(restored.sent.first?.sessionResume == SessionResume(sessionID: "original", peerInstallationID: "controller-1"))
-    restored.incoming.continuation.yield(SignalingMessage(.sessionEnded(sessionID: "original", reason: .peerEnded)))
+    let recovery = try #require(restored.sent.first?.sessionResume)
+    #expect(recovery.sessionID == "original")
+    #expect(recovery.peerInstallationID == "controller-1")
+    if endsWhileOffline {
+        #expect(recovery.endReason == .peerEnded)
+    } else {
+        #expect(recovery.elapsedSeconds != nil)
+        restored.incoming.continuation.yield(SignalingMessage(.sessionEnded(sessionID: "original", reason: .peerEnded)))
+    }
     try await waitFor { host.state == .disconnected(.peerEnded) && capture.sink == nil && keys == [true, false] }
     await signaling.shutdown(engine: host)
 }
@@ -3649,7 +3658,7 @@ private enum ProbeFailure: Error {
     signaling.connect(engine: engine, name: "mini", installationID: "h") { socket }
     try await waitFor { delays.count == 4 }
     #expect(delays == [.seconds(1), .seconds(2), .seconds(4), .seconds(1)])
-    let registration = HostSignaling.registration(name: "mini", installationID: "h")
+    let registration = SignalingMessage(.registerHost(name: "mini", installationID: "h"), sessionResume: .init())
     #expect(socket.sent == [registration, registration, registration])
     #expect(engine.state == .disconnected(.networkInterrupted))
     #expect(engine.menuStatus(goService: signaling.connectionState).goService.detail == "连不上 · 连接已中断")

@@ -63,21 +63,35 @@ public struct ICECandidate: Codable, Equatable, Sendable {
 public struct SessionResume: Codable, Equatable, Sendable {
     public let sessionID: String?
     public let peerInstallationID: String?
+    public let elapsedSeconds: Int64?
+    public let endReason: DisconnectReason?
 
     // An empty object advertises support without claiming an existing session.
     public init() {
         sessionID = nil
         peerInstallationID = nil
+        elapsedSeconds = nil
+        endReason = nil
     }
 
-    public init(sessionID: String, peerInstallationID: String) {
+    public init(sessionID: String, peerInstallationID: String, elapsedSeconds: Int64) {
         self.sessionID = sessionID
         self.peerInstallationID = peerInstallationID
+        self.elapsedSeconds = elapsedSeconds
+        endReason = nil
+    }
+
+    public init(sessionID: String, peerInstallationID: String, endReason: DisconnectReason) {
+        self.sessionID = sessionID
+        self.peerInstallationID = peerInstallationID
+        elapsedSeconds = nil
+        self.endReason = endReason
     }
 
     private enum CodingKeys: String, CodingKey {
         case sessionID = "sessionId"
         case peerInstallationID = "peerInstallationId"
+        case elapsedSeconds, endReason
     }
 }
 

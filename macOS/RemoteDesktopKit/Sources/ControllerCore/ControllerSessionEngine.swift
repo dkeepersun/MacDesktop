@@ -105,6 +105,7 @@ public enum ControllerMouseEvent {
     private var signalingReady = false
     private var isShuttingDown = false
     private var sessionEstablishedAt: ContinuousClock.Instant?
+    private var pendingSessionEnd: SessionResume?
     private enum ReconnectReason: String {
         case signalingLost, signalingReplaced, remoteSessionInterrupted, negotiationFailed
         case iceDisconnectedTimeout, iceFailed, peerFailed, networkPathChanged
@@ -768,6 +769,7 @@ public enum ControllerMouseEvent {
         if addressChanged, self.address != nil {
             resumeHostID = nil
             lastConnectedHostID = nil
+            pendingSessionEnd = nil
         }
         self.address = address
         self.accessKey = accessKey
@@ -850,9 +852,10 @@ public enum ControllerMouseEvent {
                 try await connection.run(registering: {
                     let resume: SessionResume
                     if self.inputChannelState == .open, let session = self.session, let hostID = self.selectedHostID {
-                        resume = SessionResume(sessionID: session.id, peerInstallationID: hostID)
+                        let elapsed = self.sessionEstablishedAt?.duration(to: self.now()).components.seconds ?? 0
+                        resume = SessionResume(sessionID: session.id, peerInstallationID: hostID, elapsedSeconds: elapsed)
                     } else {
-                        resume = SessionResume()
+                        resume = self.pendingSessionEnd ?? SessionResume()
                     }
                     try await connection.send(ControllerSignaling.registration(
                         name: self.name, installationID: self.installationID,
@@ -1121,6 +1124,7 @@ public enum ControllerMouseEvent {
                 let peer = try makePeer(iceServers, .h264)
                 let current = SignalingSession(id: id, peer: peer)
                 session = current
+                pendingSessionEnd = nil
                 current.installClipboardTransfer(clipboard: clipboard, role: .controller,
                                                  enabled: clipboardSyncEnabled, sleep: transferSleep, files: fileTransfers) {
                     [weak self, weak current] event in
@@ -1328,7 +1332,12 @@ public enum ControllerMouseEvent {
     private func endUserSession() -> Task<Void, Never>? {
         resumeHostID = nil
         lastConnectedHostID = nil
-        if reconnectStartedAt != nil { return endReconnect(.peerEnded) }
+        if reconnectStartedAt != nil {
+            if let id = session?.id ?? reconnection?.sessionIDToEnd {
+                rememberUserEnd(id)
+            }
+            return endReconnect(.peerEnded)
+        }
         return end(.peerEnded)
     }
 
@@ -1379,8 +1388,14 @@ public enum ControllerMouseEvent {
             state = .disconnected(reason)
             return nil
         }
+        if reason == .peerEnded { rememberUserEnd(id) }
         finishSession(reason)
         return notifyEnd(id: id, reason: reason)
+    }
+
+    private func rememberUserEnd(_ id: String) {
+        guard let selectedHostID else { return }
+        pendingSessionEnd = SessionResume(sessionID: id, peerInstallationID: selectedHostID, endReason: .peerEnded)
     }
 
     private func notifyEnd(id: String, reason: DisconnectReason) -> Task<Void, Never>? {
