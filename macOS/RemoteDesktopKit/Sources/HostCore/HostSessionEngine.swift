@@ -346,20 +346,20 @@ public enum HostSessionState: Equatable, Sendable {
         guard !isShuttingDown else { return nil }
         switch message.payload {
         case let .sessionStarted(id, iceServers, name, installationID) where session == nil && admission == nil:
+            if let installationID, let expiresAt = recentlyDisconnectedControllers[installationID], now() < expiresAt {
+                return Task { [send] in
+                    try await send(SignalingMessage(.sessionEnded(sessionID: id, reason: .hostEndedSession)))
+                }
+            }
             selectedSessionPath = nil
             inputChannelReady = false
             state = .connecting
             controllerName = name
             controllerInstallationID = installationID
             interruptedController = nil
-            let refuse = installationID.flatMap { recentlyDisconnectedControllers[$0] }.map { now() < $0 } ?? false
             let task = Task {
                 do {
-                    if refuse {
-                        try await reportEnd(id: id, reason: .hostEndedSession, after: nil)
-                    } else {
-                        try await startSession(id: id, iceServers: iceServers)
-                    }
+                    try await startSession(id: id, iceServers: iceServers)
                 } catch {
                     guard admission?.id == id, !Task.isCancelled else { throw error }
                     if session != nil {
