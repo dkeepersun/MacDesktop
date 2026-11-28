@@ -2,6 +2,8 @@
 
 EC2 的 `/etc/mac-desktop/server.env` 设置 `MAC_DESKTOP_DATA_DIR=/var/lib/mac-desktop`，与 `mac-desktop.service` 的 `StateDirectory=mac-desktop` 对应。将该目录放在重启后仍保留的磁盘上，由运行 Go 服务的 `mac-desktop` 用户独占读写。自行部署时先创建并授权目录。未设置 `MAC_DESKTOP_DATA_DIR` 时，本地开发沿用内存设备表。
 
+同一目录里还有账号数据 `accounts.json`（账号、邀请码和设备凭证，见 `docs/ARCHITECTURE.md`「账号接口」），备份和恢复时与 `devices.json` 一起处理。`scripts/deploy-ec2.sh` 升级前的自动备份已经包含整个目录。
+
 首次登记后，Go 服务在目录内创建权限为 `0600` 的 `devices.json`，以后以原子替换更新文件。文件保存设备名称、类型、安装 ID 和最后在线时间。最后在线时间在登记、服务观察到断开，以及收到 SIGTERM 或 SIGINT 正常停止时更新。正常停止会保存仍在线设备的停机时间，意外退出则保留最后一次成功保存的时间。访问密钥由环境文件提供。在线连接与会话由运行中的服务管理。
 
 重启后打开管理台，已登记的设备显示为离线，活动会话列表为空。设备重新连接后恢复在线。登记文件损坏或无法读取时，服务在启动日志中报告文件路径和原因并退出。通过 `journalctl -u mac-desktop.service` 查看错误。

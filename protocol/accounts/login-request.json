@@ -1,0 +1,9 @@
+{
+  "email": "Friend@Example.com",
+  "password": "correct horse battery",
+  "device": {
+    "role": "controller",
+    "installationId": "controller-1",
+    "name": "MacBook Air"
+  }
+}
