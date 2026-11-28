@@ -14,9 +14,10 @@ public protocol SignalingConnection: AnyObject {
 
 public enum SignalingExit: Error, Equatable { case replaced, accessDenied }
 
-private struct SignalingCloseError: LocalizedError {
+package struct SignalingCloseError: LocalizedError {
     let reason: String
-    var errorDescription: String? { reason }
+    package let code: NWProtocolWebSocket.CloseCode
+    package var errorDescription: String? { reason }
 }
 
 public final class SignalingSocket: SignalingConnection, Sendable {
@@ -38,25 +39,8 @@ public final class SignalingSocket: SignalingConnection, Sendable {
     package init?(serverAddress: String, heartbeatInterval: Duration, pongTimeout: Duration) {
         self.heartbeatInterval = heartbeatInterval
         self.pongTimeout = pongTimeout
-        let address = serverAddress.trimmingCharacters(in: .whitespacesAndNewlines)
-        let urlString = address.contains("://") ? address : "http://" + address
-        guard var components = URLComponents(string: urlString), let host = components.host, !host.isEmpty
-        else { return nil }
-
-        let parameters: NWParameters
-        switch components.scheme?.lowercased() {
-        case "http", "ws":
-            components.scheme = "ws"
-            parameters = .tcp
-        case "https", "wss":
-            components.scheme = "wss"
-            parameters = .tls
-        default: return nil
-        }
-        components.path = "/ws"
-        components.query = nil
-        components.fragment = nil
-        guard let url = components.url else { return nil }
+        guard let url = ServerAddress.webSocketURL(for: serverAddress) else { return nil }
+        let parameters: NWParameters = url.scheme == "wss" ? .tls : .tcp
 
         let webSocket = NWProtocolWebSocket.Options()
         webSocket.autoReplyPing = true
@@ -103,13 +87,30 @@ public final class SignalingSocket: SignalingConnection, Sendable {
         registering register: @MainActor () async throws -> Void,
         receiving receive: @MainActor (SignalingMessage) async throws -> Void
     ) async throws {
+        let readiness = AsyncThrowingStream<Void, any Error>.makeStream()
+        socket.stateUpdateHandler = { state in
+            switch state {
+            case .ready:
+                readiness.continuation.yield()
+                readiness.continuation.finish()
+            case .waiting(let error), .failed(let error):
+                readiness.continuation.finish(throwing: error)
+            case .cancelled:
+                readiness.continuation.finish(throwing: CancellationError())
+            default:
+                break
+            }
+        }
         socket.start(queue: queue)
         try await withTaskCancellationHandler {
             let heartbeat = Task { try await monitorHeartbeat() }
             defer {
                 heartbeat.cancel()
+                socket.stateUpdateHandler = nil
                 socket.cancel()
             }
+            var states = readiness.stream.makeAsyncIterator()
+            guard try await states.next() != nil else { throw CancellationError() }
             try await register()
             while true {
                 if let data = try await receiveFrame() {
@@ -133,9 +134,11 @@ public final class SignalingSocket: SignalingConnection, Sendable {
                     } else if metadata.closeCode == Self.accessDeniedCode {
                         continuation.resume(throwing: SignalingExit.accessDenied)
                     } else if let data, let reason = String(data: data, encoding: .utf8), !reason.isEmpty {
-                        continuation.resume(throwing: SignalingCloseError(reason: reason))
+                        continuation.resume(throwing: SignalingCloseError(reason: reason, code: metadata.closeCode))
                     } else if metadata.closeCode == .protocolCode(.internalServerError) {
-                        continuation.resume(throwing: SignalingCloseError(reason: "Go 服务内部错误"))
+                        continuation.resume(throwing: SignalingCloseError(reason: "Go 服务内部错误", code: metadata.closeCode))
+                    } else if metadata.closeCode == .protocolCode(.policyViolation) {
+                        continuation.resume(throwing: SignalingCloseError(reason: "Go 服务拒绝信令", code: metadata.closeCode))
                     } else {
                         continuation.resume(throwing: CancellationError())
                     }

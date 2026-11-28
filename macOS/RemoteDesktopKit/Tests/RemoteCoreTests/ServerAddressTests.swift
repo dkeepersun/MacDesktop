@@ -14,8 +14,25 @@ import Testing
     let defaults = try #require(UserDefaults(suiteName: suiteName))
     defer { defaults.removePersistentDomain(forName: suiteName) }
     defaults.set("192.168.1.10:8080", forKey: "serverAddress")
+    #expect(ServerAddress.override(defaults: defaults) == "192.168.1.10:8080")
     #expect(ServerAddress.resolve(defaults: defaults, builtInAddress: "https://remote.example:9443") ==
             "192.168.1.10:8080")
+    ServerAddress.saveOverride(" https://new.example:9443 ", replacing: "192.168.1.10:8080", defaults: defaults)
+    #expect(defaults.string(forKey: "serverAddress") == "https://new.example:9443")
+    ServerAddress.saveOverride(" \n ", replacing: "https://new.example:9443", defaults: defaults)
+    #expect(defaults.string(forKey: "serverAddress") == nil)
+    #expect(ServerAddress.resolve(defaults: defaults, builtInAddress: "https://remote.example:9443") ==
+            "https://remote.example:9443")
+}
+
+@Test private func savingOtherSettingsDoesNotPersistALaunchAddress() throws {
+    let suiteName = UUID().uuidString
+    let defaults = try #require(UserDefaults(suiteName: suiteName))
+    defer { defaults.removePersistentDomain(forName: suiteName) }
+    defaults.set("https://saved.example", forKey: "serverAddress")
+    let launchAddress = "http://localhost:8080"
+    ServerAddress.saveOverride(launchAddress, replacing: launchAddress, defaults: defaults)
+    #expect(defaults.string(forKey: "serverAddress") == "https://saved.example")
 }
 
 @Test(.timeLimit(.minutes(1)))

@@ -12,8 +12,20 @@ public enum ControllerMouseEvent {
 }
 
 @MainActor @Observable public final class ControllerSessionEngine {
+    private static let hostHistoryKey = "controllerHostHistory"
+    private let hostHistoryDefaults: UserDefaults?
+    private let wallClock: () -> Date
+    private var hostHistory: [String: ControllerHostActivity]
+
     public private(set) var hosts: [Device] = []
-    public private(set) var accessKeyError: String?
+    public func hostActivity(for host: Device) -> ControllerHostActivity {
+        hostHistory[host.installationID, default: ControllerHostActivity()]
+    }
+
+    public private(set) var serverStatus = ServerConnectionStatus.reconnecting
+    public var accessKeyError: String? {
+        serverStatus == .failed(.accessDenied) ? ServerConnectionFailure.accessDenied.localizedDescription : nil
+    }
     public var hostPermissionError: String? {
         guard case let .disconnected(reason) = state else { return nil }
         return switch reason {
@@ -90,7 +102,6 @@ public enum ControllerMouseEvent {
     @ObservationIgnored private var closingConnection: Task<Void, Never>?
     private var socket: (any SignalingConnection)?
     private var signalingReady = false
-    private var restoringHostList = false
     private var isShuttingDown = false
     private var sessionEstablished = false
     private struct Reconnection {
@@ -112,6 +123,7 @@ public enum ControllerMouseEvent {
     @ObservationIgnored private var reconnectTimer: Task<Void, Never>?
     @ObservationIgnored private var reconnectSend: Task<Void, Never>?
     private static let reconnectLimit: Duration = .seconds(60)
+    private static let registrationLimit: Duration = .seconds(8)
     private var selectedHostID: String?
     private var lastConnectedHostID: String?
     private var resumeHostID: String?
@@ -584,7 +596,8 @@ public enum ControllerMouseEvent {
         fileTransfers: FileTransferConfiguration? = nil,
         transferSleep: @escaping TransferSleep = { try await Task.sleep(for: $0) },
         clipboardSyncEnabled: Bool = true,
-        saveClipboardSyncPreference: @escaping (Bool) -> Void = { _ in }
+        saveClipboardSyncPreference: @escaping (Bool) -> Void = { _ in },
+        hostHistoryDefaults: UserDefaults? = nil, wallClock: @escaping () -> Date = { .now }
     ) {
         self.access = access
         accessibilityGranted = access.accessibilityGranted
@@ -592,6 +605,11 @@ public enum ControllerMouseEvent {
         self.installationID = installationID
         self.makePeer = makePeer
         self.makeConnection = makeConnection
+        self.hostHistoryDefaults = hostHistoryDefaults
+        self.wallClock = wallClock
+        hostHistory = hostHistoryDefaults?.data(forKey: Self.hostHistoryKey).flatMap {
+            try? JSONDecoder().decode([String: ControllerHostActivity].self, from: $0)
+        } ?? [:]
         self.keyboard = keyboard
         self.keyboardCapturePreferred = keyboardCapturePreferred
         self.saveKeyboardCapturePreference = saveKeyboardCapturePreference
@@ -627,14 +645,56 @@ public enum ControllerMouseEvent {
         reconnectSend?.cancel()
     }
 
+    public func testConnection(to address: String, name: String, accessKey: String) async throws {
+        try Task.checkCancellation()
+        guard let connection = makeConnection(address) else { throw ServerConnectionFailure.invalidAddress }
+
+        let registration = SignalingMessage(.registerControllerTest(
+            name: name, installationID: installationID, accessKey: accessKey.isEmpty ? nil : accessKey
+        ))
+        let outcomes = AsyncStream<Result<Void, ServerConnectionFailure>>.makeStream(bufferingPolicy: .bufferingOldest(1))
+        let deadline = now() + Self.registrationLimit
+        let timeout = Task { [sleepUntil] in
+            try await sleepUntil(deadline)
+            outcomes.continuation.yield(.failure(.timeout))
+        }
+        let probe = Task {
+            do {
+                try await connection.run(registering: {
+                    try await connection.send(registration)
+                }, receiving: { message in
+                    if message.kind == .deviceList { outcomes.continuation.yield(.success(())) }
+                })
+                outcomes.continuation.yield(.failure(.interrupted))
+            } catch {
+                let failure: ServerConnectionFailure
+                if (error as? SignalingCloseError)?.code == .protocolCode(.policyViolation) {
+                    failure = .other("Go 服务拒绝测试登记，请确认 Go 服务支持连接测试")
+                } else {
+                    failure = ServerConnectionFailure(error)
+                }
+                outcomes.continuation.yield(.failure(failure))
+            }
+        }
+        defer {
+            outcomes.continuation.finish()
+            timeout.cancel()
+            probe.cancel()
+            connection.abort()
+        }
+        var results = outcomes.stream.makeAsyncIterator()
+        guard let result = await results.next() else { throw CancellationError() }
+        try Task.checkCancellation()
+        try result.get()
+    }
+
     public func connect(to address: String, accessKey: String = "", retryRejectedAccessKey: Bool = false) {
         guard !isShuttingDown else { return }
         let retrying = retryRejectedAccessKey && accessKeyError != nil
         guard retrying || self.address != address || !self.accessKey.utf8.elementsEqual(accessKey.utf8) else { return }
         self.address = address
         self.accessKey = accessKey
-        accessKeyError = nil
-        restoringHostList = false
+        serverStatus = .reconnecting
         stopReconnecting()
         if state.active { state = .disconnected(.controllerDisconnected) }
         clearSession()
@@ -674,6 +734,7 @@ public enum ControllerMouseEvent {
     }
 
     private func clearSignaling(keepingHosts: Bool = false) {
+        if case .connected = serverStatus { serverStatus = .reconnecting }
         socket = nil
         signalingReady = false
         if !keepingHosts { hosts = [] }
@@ -691,15 +752,22 @@ public enum ControllerMouseEvent {
             }
             guard let self, !Task.isCancelled, !isShuttingDown else { return }
             if reconnection != nil, activeReconnectDeadline == nil { return }
+            serverStatus = .reconnecting
             guard let connection = makeConnection(address) else {
-                if reconnectStartedAt == nil {
-                    restoringHostList = false
-                    self.address = nil
-                }
+                serverStatus = .failed(.invalidAddress)
+                if reconnectStartedAt == nil { self.address = nil }
                 return
             }
             socket = connection
-            var exit: SignalingExit?
+            var registrationTimedOut = false
+            let deadline = now() + Self.registrationLimit
+            let registrationTimeout = Task { [weak self, sleepUntil] in
+                try await sleepUntil(deadline)
+                guard let self, !Task.isCancelled, socket === connection, !signalingReady else { return }
+                registrationTimedOut = true
+                connection.abort()
+            }
+            var failure = ServerConnectionFailure.interrupted
             do {
                 try await connection.run(registering: {
                     try await connection.send(ControllerSignaling.registration(
@@ -707,19 +775,24 @@ public enum ControllerMouseEvent {
                         accessKey: accessKey.isEmpty ? nil : accessKey
                     ))
                 }, receiving: { message in
+                    if message.kind == .deviceList { registrationTimeout.cancel() }
                     try await self.receive(message, from: connection)
                 })
-            } catch let reason as SignalingExit {
-                exit = reason
             } catch {
+                failure = ServerConnectionFailure(error)
                 if !Task.isCancelled {
-                    logger.error("控制端信令失败：\(error.localizedDescription)")
+                    logger.error("控制端信令失败：\(failure.localizedDescription)")
                 }
             }
+            registrationTimeout.cancel()
 
             guard !Task.isCancelled, socket === connection else { return }
-            let replacedDuringReconnect = exit == .replaced && reconnection != nil
-            if exit == nil || replacedDuringReconnect, beginReconnect() {
+            if registrationTimedOut { failure = .timeout }
+            let wasReady = signalingReady
+            let replacedDuringReconnect = failure == .replaced && reconnection != nil
+            let shouldRetry = failure != .accessDenied && failure != .replaced
+            serverStatus = (wasReady && shouldRetry) || replacedDuringReconnect ? .reconnecting : .failed(failure)
+            if shouldRetry || replacedDuringReconnect, beginReconnect() {
                 if replacedDuringReconnect {
                     // The Go service already closed the socket. The existing timer starts the next attempt.
                     connectionTask = nil
@@ -730,17 +803,15 @@ public enum ControllerMouseEvent {
                 return
             }
             clearSignaling()
-            if exit == .accessDenied { accessKeyError = "访问密钥无效" }
-            if exit == nil, restoringHostList {
-                startConnection(address: address, accessKey: accessKey, retryAt: now() + .seconds(8))
-                return
-            }
-            restoringHostList = false
             if reconnectStartedAt != nil { lastConnectedHostID = nil }
             stopReconnecting()
             if state.active { state = .disconnected(.networkInterrupted) }
             clearSession()
-            if exit != .accessDenied { self.address = nil }
+            if shouldRetry {
+                startConnection(address: address, accessKey: accessKey, retryAt: now() + .seconds(wasReady ? 1 : 8))
+            } else if failure == .replaced {
+                self.address = nil
+            }
         }
     }
 
@@ -843,9 +914,9 @@ public enum ControllerMouseEvent {
         finishReconnect(reason)
         // Keep the host list usable after the session budget ends. Registration here is
         // independent of session requests, including when an unknown reply requires a new socket.
-        restoringHostList = pendingRequest || reason == .peerEnded || reason == .networkInterrupted
+        let shouldRestoreHostList = pendingRequest || reason == .peerEnded || reason == .networkInterrupted
         if pendingRequest || socket == nil { discardConnection() }
-        if restoringHostList, socket == nil, let address {
+        if shouldRestoreHostList, socket == nil, let address {
             startConnection(address: address, accessKey: accessKey)
         }
         let endReason: DisconnectReason = reason == .networkInterrupted ? .networkInterrupted : .peerEnded
@@ -875,7 +946,6 @@ public enum ControllerMouseEvent {
             if !restoring { sessionRestore = nil }
             return true
         }
-        restoringHostList = false
         state = .connecting
         selectedHostID = host.installationID
         sessionRestore = restoring ? .requested : nil
@@ -899,8 +969,10 @@ public enum ControllerMouseEvent {
         case let .deviceList(devices):
             let firstList = !signalingReady
             signalingReady = true
-            restoringHostList = false
-            hosts = devices.filter { $0.role == .host }
+            if firstList, let address {
+                serverStatus = .connected(ServerAddress.webSocketURL(for: address)?.host() ?? address)
+            }
+            updateHosts(from: devices, firstList: firstList)
             if firstList, let selectedHostID, reconnectStartedAt != nil {
                 sendReconnectRequest(to: selectedHostID, on: connection)
             }
@@ -1069,8 +1141,30 @@ public enum ControllerMouseEvent {
     }
 
     private func markSessionEstablished() {
+        guard !sessionEstablished else { return }
         sessionEstablished = true
         lastConnectedHostID = selectedHostID
+        if let selectedHostID {
+            hostHistory[selectedHostID, default: ControllerHostActivity()].lastConnected = wallClock()
+            saveHostHistory()
+        }
+    }
+
+    private func saveHostHistory() {
+        hostHistoryDefaults?.set(try? JSONEncoder().encode(hostHistory), forKey: Self.hostHistoryKey)
+    }
+
+    private func updateHosts(from devices: [Device], firstList: Bool) {
+        // An online host is known to remain online until this connection reports a change.
+        let previous = firstList ? [] : hosts
+        hosts = devices.filter { $0.role == .host }
+        let observed = Set((previous + hosts).lazy.filter(\.online).map(\.installationID))
+        guard !observed.isEmpty else { return }
+        let observedAt = wallClock()
+        for id in observed {
+            hostHistory[id, default: ControllerHostActivity()].lastSeenOnline = observedAt
+        }
+        saveHostHistory()
     }
 
     public func takeRestoredSessionWindowRequest() -> Bool {
@@ -1117,7 +1211,6 @@ public enum ControllerMouseEvent {
         isShuttingDown = true
         let wasReconnecting = reconnectStartedAt != nil
         let hostToRestore = afterLastWindowClosed && !wasReconnecting ? lastConnectedHostID : nil
-        restoringHostList = false
         stopReconnecting()
         permissionMonitor?.cancel()
         let connection = socket

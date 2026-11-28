@@ -3,12 +3,14 @@ import Network
 import RemoteCore
 import Testing
 
-private func listenForSignaling(autoReplyPing: Bool) async throws
+private func listenForSignaling(autoReplyPing: Bool, upgradesWebSocket: Bool = true) async throws
     -> (listener: NWListener, port: UInt16, connections: AsyncStream<NWConnection>) {
     let parameters = NWParameters.tcp
-    let ws = NWProtocolWebSocket.Options()
-    ws.autoReplyPing = autoReplyPing
-    parameters.defaultProtocolStack.applicationProtocols.insert(ws, at: 0)
+    if upgradesWebSocket {
+        let ws = NWProtocolWebSocket.Options()
+        ws.autoReplyPing = autoReplyPing
+        parameters.defaultProtocolStack.applicationProtocols.insert(ws, at: 0)
+    }
     parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
     let listener = try NWListener(using: parameters)
     let ports = AsyncThrowingStream.makeStream(of: UInt16.self)
@@ -37,6 +39,32 @@ private func listenForSignaling(autoReplyPing: Bool) async throws
 
 private enum SignalingSocketScenario: CaseIterable {
     case stalled, replaced, accessDenied, goingAway, cancelled
+}
+
+@Test(.timeLimit(.minutes(1)))
+@MainActor private func signalingSocketTimesOutWhenTheWebSocketUpgradeStalls() async throws {
+    let (listener, port, connections) = try await listenForSignaling(autoReplyPing: false, upgradesWebSocket: false)
+    defer { listener.cancel() }
+    let socket = try #require(SignalingSocket(serverAddress: "127.0.0.1:\(port)",
+                                              heartbeatInterval: .milliseconds(200), pongTimeout: .milliseconds(200)))
+    let finished = AsyncStream.makeStream(of: Bool.self, bufferingPolicy: .bufferingOldest(1))
+    let run = Task {
+        defer { finished.continuation.yield(true) }
+        try await socket.run(registering: { Issue.record("Registered before the WebSocket upgrade") }, receiving: { _ in })
+    }
+    defer { run.cancel() }
+    var accepted = connections.makeAsyncIterator()
+    let server = try #require(await accepted.next())
+    defer { server.cancel() }
+    let watchdog = Task {
+        try await Task.sleep(for: .seconds(2))
+        finished.continuation.yield(false)
+        socket.abort()
+    }
+    defer { watchdog.cancel() }
+    var result = finished.stream.makeAsyncIterator()
+    #expect(await result.next() == true)
+    await #expect(throws: (any Error).self) { try await run.value }
 }
 
 @Test(.timeLimit(.minutes(1)), arguments: SignalingSocketScenario.allCases)

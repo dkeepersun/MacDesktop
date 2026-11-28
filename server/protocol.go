@@ -9,16 +9,17 @@ import (
 type messageType string
 
 const (
-	typeRegisterHost       messageType = "registerHost"
-	typeRegisterController messageType = "registerController"
-	typeDeviceList         messageType = "deviceList"
-	typeSessionRequest     messageType = "sessionRequest"
-	typeSessionStarted     messageType = "sessionStarted"
-	typeSessionRejected    messageType = "sessionRejected"
-	typeOffer              messageType = "offer"
-	typeAnswer             messageType = "answer"
-	typeICECandidate       messageType = "iceCandidate"
-	typeSessionEnded       messageType = "sessionEnded"
+	typeRegisterHost           messageType = "registerHost"
+	typeRegisterController     messageType = "registerController"
+	typeRegisterControllerTest messageType = "registerControllerTest"
+	typeDeviceList             messageType = "deviceList"
+	typeSessionRequest         messageType = "sessionRequest"
+	typeSessionStarted         messageType = "sessionStarted"
+	typeSessionRejected        messageType = "sessionRejected"
+	typeOffer                  messageType = "offer"
+	typeAnswer                 messageType = "answer"
+	typeICECandidate           messageType = "iceCandidate"
+	typeSessionEnded           messageType = "sessionEnded"
 )
 
 type disconnectReason string
@@ -161,7 +162,7 @@ func decodeMessage(data []byte) (any, error) {
 
 	var message any
 	switch header.Type {
-	case typeRegisterHost, typeRegisterController:
+	case typeRegisterHost, typeRegisterController, typeRegisterControllerTest:
 		message = new(registration)
 	case typeDeviceList:
 		message = new(deviceList)

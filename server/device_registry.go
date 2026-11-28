@@ -177,16 +177,25 @@ func (s *signaling) saveDeviceRegistryOnShutdown() error {
 		}
 	}
 	// A failed disconnect save can leave changes even when every device is offline.
-	if err := s.saveDeviceRegistry(); err != nil {
+	if err := s.writeDeviceRegistry(true); err != nil {
 		return fmt.Errorf("save device registry %q on shutdown: %w", s.registryPath, err)
 	}
 	return nil
 }
 
 // The caller holds s.mu, so concurrent registrations cannot overwrite newer data.
-func (s *signaling) saveDeviceRegistry() error {
+func (s *signaling) writeDeviceRegistry(publish bool) error {
 	if s.registryPath == "" {
 		return nil
+	}
+	if !publish {
+		info, err := os.Lstat(s.registryPath)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		if info != nil && !info.Mode().IsRegular() {
+			return fmt.Errorf("device registry %q must be a regular file", s.registryPath)
+		}
 	}
 	records := make([]savedDevice, 0, len(s.devices))
 	// A restart makes the previously connected devices offline after the existing queue.
@@ -222,6 +231,9 @@ func (s *signaling) saveDeviceRegistry() error {
 	closeErr := file.Close()
 	if err := errors.Join(writeErr, closeErr); err != nil {
 		return err
+	}
+	if !publish {
+		return nil
 	}
 	if err := os.Rename(file.Name(), s.registryPath); err != nil {
 		return err
