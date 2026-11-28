@@ -1281,6 +1281,7 @@ private enum InterruptedFileTransfer: CaseIterable {
     let files = try TransferDirectories()
     defer { files.remove() }
     let source = try files.sparseFile(named: "sample.bin", size: 6 * 1024 * 1024)
+    try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: source.path)
     let pair = ClipboardPair(fileConfiguration: files.configuration)
     defer { pair.close() }
     pair.hostClipboard.copyFiles([source])
@@ -1725,7 +1726,7 @@ private enum FileClipboardDelivery: CaseIterable {
     try #require(await pair.waitFor { pair.completedFiles == [id] })
 
     let folder = files.destination.appendingPathComponent("资料", isDirectory: true)
-    let empty = files.destination.appendingPathComponent("empty.txt")
+    let empty = files.destination.appendingPathComponent("empty.sh")
     #expect(try Data(contentsOf: folder.appendingPathComponent("note.txt")) == Data("你好".utf8))
     #expect(try Data(contentsOf: empty).isEmpty)
     #expect(pair.controllerClipboard.items == [folder, empty].map {
@@ -1909,6 +1910,36 @@ private struct FailingReceivingFolder: FileReceivingFolder {
     #expect(!FileManager.default.fileExists(atPath: files.root.appendingPathComponent("outside").path))
 }
 
+@Test(arguments: [
+    #"{"root":1,"path":["directory"],"executable":true}"#,
+    #"{"root":1,"path":["directory"],"executable":false}"#,
+    #"{"root":1,"path":["file"],"byteCount":0,"executable":null}"#,
+    #"{"root":1,"path":["file"],"byteCount":0,"executable":"true"}"#,
+])
+@MainActor func finderCopyRejectsInvalidExecutableFieldsBeforeStaging(entry: String) async throws {
+    let files = try TransferDirectories()
+    defer { files.remove() }
+    let occupied = files.destination.appending(path: "occupied")
+    try Data().write(to: occupied)
+    let configuration = FileTransferConfiguration(
+        receivingFolder: LocalReceivingFolder(directory: occupied, owner: .controller)
+    )
+    let pair = ClipboardPair(fileConfiguration: configuration)
+    defer { pair.close() }
+
+    let id = UUID()
+    let first = #"{"root":0,"path":["script"],"byteCount":0,"executable":true}"#
+    let manifest = Data("[\(first),\(entry)]".utf8)
+    let start = TransferControl(.fileStart, id: id, byteCount: 0, manifestByteCount: manifest.count, revision: 1)
+    let chunk = TransferChunk(kind: .file, id: id, sequence: 0, payload: manifest)
+    pair.controllerChannel.receive([(try JSONEncoder().encode(start), false), (chunk.encode(), true)])
+
+    try #require(await pair.waitFor { !pair.controllerChannel.controls.isEmpty })
+    // Attempting to start staging in the occupied path would report fileTransferFailed.
+    #expect(pair.controllerChannel.controls.map(\.reason) == [.invalidContent])
+    #expect(pair.controllerClipboard.items.isEmpty)
+}
+
 private struct TransferDirectories {
     let root: URL
     let source: URL
@@ -2016,9 +2047,15 @@ func clipboardTransferControlFixtureRoundTrip(_ fixture: String, _ kind: String)
     try #require(await pair.waitFor { pair.completedFiles == [control.transferID] })
 
     let folder = files.destination.appendingPathComponent("资料", isDirectory: true)
-    let empty = files.destination.appendingPathComponent("empty.txt")
-    #expect(try Data(contentsOf: folder.appendingPathComponent("note.txt")) == note)
+    let empty = files.destination.appendingPathComponent("empty.sh")
+    let receivedNote = folder.appendingPathComponent("note.txt")
+    #expect(try Data(contentsOf: receivedNote) == note)
     #expect(try Data(contentsOf: empty).isEmpty)
+    let manager = FileManager.default
+    let noteMode = try #require(manager.attributesOfItem(atPath: receivedNote.path)[.posixPermissions] as? Int)
+    let emptyMode = try #require(manager.attributesOfItem(atPath: empty.path)[.posixPermissions] as? Int)
+    #expect(noteMode & 0o7111 == 0)
+    #expect(emptyMode == (noteMode | 0o100))
     #expect(pair.controllerClipboard.items == [folder, empty].map {
         [.init(.fileURL, Data($0.absoluteString.utf8))]
     })
@@ -2030,7 +2067,31 @@ func clipboardTransferControlFixtureRoundTrip(_ fixture: String, _ kind: String)
     #expect(pair.cancelledFiles.isEmpty)
     #expect(pair.fileFailures.isEmpty)
     #expect(pair.controllerChannel.controls.map(\.type) == [.fileProgress, .fileAck])
-    #expect(files.receivedNames == ["资料", "empty.txt"])
+    #expect(files.receivedNames == ["资料", "empty.sh"])
+}
+
+@Test @MainActor func finderCopyFromLegacyManifestKeepsFilesNonExecutable() async throws {
+    let files = try TransferDirectories()
+    defer { files.remove() }
+    let pair = ClipboardPair(fileConfiguration: files.configuration)
+    defer { pair.close() }
+    let id = UUID()
+    let contents = Data("hello".utf8)
+    let manifest = Data(#"[{"root":0,"path":["legacy.txt"],"byteCount":5}]"#.utf8)
+    let start = TransferControl(.fileStart, id: id, byteCount: contents.count, manifestByteCount: manifest.count, revision: 1)
+    let encoder = JSONEncoder()
+    let chunk = TransferChunk(kind: .file, id: id, sequence: 0, payload: manifest + contents)
+    pair.controllerChannel.receive([(try encoder.encode(start), false), (chunk.encode(), true)])
+    try #require(await pair.waitFor { pair.controllerChannel.controls.first?.type == .fileProgress })
+    let end = TransferControl(.fileEnd, id: id)
+    pair.controllerChannel.receive([(try encoder.encode(end), false)])
+    try #require(await pair.waitFor { pair.completedFiles == [id] })
+
+    let received = files.destination.appending(path: "legacy.txt")
+    let mode = try #require(FileManager.default.attributesOfItem(atPath: received.path)[.posixPermissions] as? Int)
+    #expect(mode & 0o7111 == 0)
+    #expect(try Data(contentsOf: received) == contents)
+    #expect(pair.controllerClipboard.items == [[.init(.fileURL, Data(received.absoluteString.utf8))]])
 }
 
 private func transferChunkFixture(named name: String) throws -> Data {
