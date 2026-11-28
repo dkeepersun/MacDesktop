@@ -119,11 +119,17 @@ public enum HostSessionState: Equatable, Sendable {
     public private(set) var state = HostSessionState.idle
     public private(set) var controllerName: String?
     private var controllerInstallationID: String?
+    private var interruptedController: (id: String, expiresAt: ContinuousClock.Instant)?
     private var recentlyDisconnectedControllers: [String: ContinuousClock.Instant] = [:]
     private var sessionTiming: SessionTiming?
     private var selectedSessionPath: ICEConnectionPath?
     private var inputChannelReady = false
     public var menuIcon: HostMenuIcon { state.menuIcon }
+    public var canDisconnectSession: Bool { state.active || interruptedControllerID != nil }
+    private var interruptedControllerID: String? {
+        guard let interruptedController, now() < interruptedController.expiresAt else { return nil }
+        return interruptedController.id
+    }
     public private(set) var permissions: HostPermissions
     private var notificationAuthorization: HostNotificationAuthorization?
     public var notificationPermissionAction: HostNotificationPermissionAction? { notificationAuthorization?.action }
@@ -345,6 +351,7 @@ public enum HostSessionState: Equatable, Sendable {
             state = .connecting
             controllerName = name
             controllerInstallationID = installationID
+            interruptedController = nil
             let refuse = installationID.flatMap { recentlyDisconnectedControllers[$0] }.map { now() < $0 } ?? false
             let task = Task {
                 do {
@@ -626,12 +633,12 @@ public enum HostSessionState: Equatable, Sendable {
     public func disconnectFromMenu() { _ = disconnectManually() }
 
     private func disconnectManually() -> Task<Void, Never>? {
-        if let controllerInstallationID {
+        if let id = controllerInstallationID ?? interruptedControllerID {
             let time = now()
             recentlyDisconnectedControllers = recentlyDisconnectedControllers.filter { time < $0.value }
-            recentlyDisconnectedControllers[controllerInstallationID] = time + .seconds(10)
-            self.controllerInstallationID = nil
+            recentlyDisconnectedControllers[id] = time + .seconds(10)
         }
+        interruptedController = nil
         return finish(.peerEnded, notify: true)
     }
 
@@ -721,10 +728,14 @@ public enum HostSessionState: Equatable, Sendable {
         sessionTiming = nil
         state = .disconnected(reason)
         controllerName = nil
-        // A menu click can follow the network interruption that already tore down the peer.
-        if reason != .networkInterrupted && reason != .controllerDisconnected {
-            controllerInstallationID = nil
+        switch reason {
+        case .networkInterrupted, .controllerDisconnected:
+            // Keep the action available through the controller's reconnect window.
+            interruptedController = controllerInstallationID.map { ($0, now() + .seconds(60)) }
+        default:
+            interruptedController = nil
         }
+        controllerInstallationID = nil
     }
 
     private func postSessionNotification(_ body: String) {

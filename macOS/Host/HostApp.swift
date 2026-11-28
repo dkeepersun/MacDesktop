@@ -23,8 +23,10 @@ struct HostApp: App {
                     Divider()
                     HostPermissionRows(engine: startup.engine)
                     Divider()
-                    Button("断开会话") { startup.engine.disconnectFromMenu() }
-                        .disabled(!startup.engine.state.active)
+                    TimelineView(.periodic(from: .now, by: 1)) { _ in
+                        Button("断开会话") { startup.engine.disconnectFromMenu() }
+                            .disabled(!startup.engine.canDisconnectSession)
+                    }
                     Button("设置…") { startup.showSettings() }
                     Button("退出主机") { NSApp.terminate(nil) }
                 }

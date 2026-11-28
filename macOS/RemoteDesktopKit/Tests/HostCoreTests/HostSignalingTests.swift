@@ -3754,7 +3754,9 @@ private enum ProbeFailure: Error {
 
     try await request("original")
     try await host.receive(SignalingMessage(.sessionEnded(sessionID: "original", reason: .networkInterrupted)))
-    await host.disconnect()
+    try #require(host.canDisconnectSession)
+    host.disconnectFromMenu()
+    #expect(!host.canDisconnectSession)
 
     try await request("retry")
     try #require(messages.last?.payload == .sessionEnded(sessionID: "retry", reason: .hostEndedSession))
@@ -3767,6 +3769,11 @@ private enum ProbeFailure: Error {
     time = start + .seconds(10)
     try await request("after-expiry")
     #expect(messages.last?.payload == .offer(sessionID: "after-expiry", sdp: "local-offer"))
+    try await host.receive(SignalingMessage(.sessionEnded(sessionID: "after-expiry", reason: .networkInterrupted)))
+    time = start + .seconds(69)
+    #expect(host.canDisconnectSession)
+    time = start + .seconds(70)
+    #expect(!host.canDisconnectSession)
     await host.close()
 }
 
