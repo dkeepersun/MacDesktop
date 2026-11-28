@@ -210,13 +210,21 @@ package enum FileTransferEvent {
                     true
                 }
                 guard let self, !Task.isCancelled else { return }
-                preparation = nil
                 if selection.skippedLinks > 0 { onEvent(.skippedLinks(selection.skippedLinks)) }
-                guard approved, selection.firstName != nil else { return }
-                if let outgoing, outgoing.sentEnd {
+                guard !Task.isCancelled else { return }
+                guard approved, selection.firstName != nil else {
+                    preparation = nil
+                    return
+                }
+                if let outgoing, !outgoing.sentEnd {
+                    // Cancelling flushes the queue. Keep the slot reserved until the replacement is installed.
+                    cancel(id: outgoing.progress.id)
+                    guard !Task.isCancelled else { return }
+                }
+                preparation = nil
+                if outgoing != nil {
                     pendingSelection = (selection, delivery)
                 } else {
-                    if let outgoing { cancel(id: outgoing.progress.id) }
                     beginSending(selection, delivery: delivery)
                 }
             } catch {
