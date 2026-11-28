@@ -419,17 +419,58 @@ private func echo(for input: InputMessage) -> InputMessage {
     let fixture = try await ControllerFixture(keyboard: keyboard, now: { now })
     defer { fixture.connection.finish() }
     try await fixture.startFocusedSession(hasPointer: true)
+
+    var echoed: [InputMessage] = []
+    let hostPeer = BufferedHostPeer { frame in
+        guard let reply = try? JSONDecoder().decode(InputMessage.self, from: frame) else { return }
+        echoed.append(reply)
+        fixture.peer.onInput?(.message(reply))
+    }
+    var pressedKeys: [String] = []
+    var posted: [PostedMouseEvent] = []
+    let host = HostSessionEngine(
+        capture: InputTestCapture(), access: GrantedHostPermissionAccess(), inject: {
+            posted.append($0)
+            return true
+        }, injectKey: {
+            if $0.isDown { pressedKeys.append($0.code) }
+            return true
+        }, makePeer: { _, _ in hostPeer }, send: { _ in }
+    )
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
+    let receiveInput = try #require(hostPeer.onInput)
+
     #expect(keyboard.key("KeyA"))
     let key = try #require(fixture.peer.inputSent.last)
     let picture = CGRect(x: 0, y: 0, width: 1, height: 1)
+    // Withhold every pointer packet and delay the first reliable packet's delivery.
     for _ in 0..<1_025 {
         fixture.controller.mouse(.move, at: .zero, in: picture)
         fixture.controller.displayFrame()
     }
     #expect(fixture.peer.pointerSent.count == 1_025)
     #expect(fixture.peer.inputSent == [key])
-    fixture.peer.onInput?(.message(echo(for: key)))
+    receiveInput(.message(key))
+    try #require(try await waitFor(.seconds(2)) { echoed == [echo(for: key)] })
     #expect(fixture.controller.inputEchoRTT?.average == .zero)
+
+    fixture.peer.forwardInput = { receiveInput(.message($0)) }
+    #expect(keyboard.key("KeyB"))
+    let click = CGPoint(x: 0.5, y: 0.5)
+    fixture.controller.mouse(.down(.left, 1), at: click, in: picture)
+    fixture.controller.mouse(.up(.left, 1), at: click, in: picture)
+    #expect(fixture.peer.inputSent.map(\.action) == [
+        .keyDown("KeyA"), .keyDown("KeyB"), .down(.left, 1, click), .up(.left, 1, click),
+    ])
+    try #require(try await waitFor(.seconds(2)) { echoed.count == 4 })
+    #expect(echoed == fixture.peer.inputSent.map(echo(for:)))
+    #expect(pressedKeys == ["KeyA", "KeyB"])
+    let clickLocation = CGPoint(x: 400, y: 225)
+    #expect(posted == [
+        PostedMouseEvent(kind: .down(.left), point: clickLocation, clickCount: 1),
+        PostedMouseEvent(kind: .up(.left), point: clickLocation, clickCount: 1),
+    ])
+    await host.close()
 }
 
 @Test @MainActor func clicksFollowThePictureWhenEnteringAndLeavingFullScreen() async throws {
