@@ -177,20 +177,23 @@ package enum FileTransferEvent {
     }
 
     func startSelection(_ urls: [URL], delivery: Delivery) {
-        // An explicit drop that the window already accepted keeps its place.
-        if preparation?.delivery.isClipboard == false || outgoing?.delivery.isClipboard == false ||
-            pendingSelection?.delivery.isClipboard == false || !queuedDrops.isEmpty {
-            switch delivery {
-            case .finder: queuedDrops.append(urls)
-            case let .clipboard(revision): queuedClipboardSelection = (urls, revision)
+        switch delivery {
+        case .finder:
+            queuedDrops.append(urls)
+            flush()
+        case let .clipboard(revision):
+            // An explicit drop that the window already accepted keeps its place.
+            if preparation?.delivery.isClipboard == false || outgoing?.delivery.isClipboard == false ||
+                !queuedDrops.isEmpty {
+                queuedClipboardSelection = (urls, revision)
+            } else {
+                cancelUnstartedClipboardWork()
+                prepareSelection(urls, delivery: delivery)
             }
-            return
         }
-        prepareSelection(urls, delivery: delivery)
     }
 
     private func prepareSelection(_ urls: [URL], delivery: Delivery) {
-        cancelUnstartedClipboardWork()
         let confirm = configuration.confirm
         let task = Task { [weak self] in
             let scan = Task.detached(priority: .utility) { try FileSelection(urls: urls) }
@@ -250,8 +253,8 @@ package enum FileTransferEvent {
     func resetClipboardTransfers(awaitingPolicyAck: Bool) {
         discardUnstartedClipboardSelection()
         if let outgoing, outgoing.delivery.isClipboard {
-            // The host can still be committing the previous clipboard write.
-            if awaitingPolicyAck, outgoing.sentEnd { waitingForClipboardPolicy = true }
+            // Once fileStart was sent, the host must retire that transfer before another starts.
+            if awaitingPolicyAck, outgoing.started { waitingForClipboardPolicy = true }
             finishOutgoing(outgoing, event: .cancelled(outgoing.progress.id))
         }
         if let incoming, incoming.delivery.isClipboard {
