@@ -690,8 +690,17 @@ public enum ControllerMouseEvent {
 
     public func connect(to address: String, accessKey: String = "", retryRejectedAccessKey: Bool = false) {
         guard !isShuttingDown else { return }
-        let retrying = retryRejectedAccessKey && accessKeyError != nil
-        guard retrying || self.address != address || !self.accessKey.utf8.elementsEqual(accessKey.utf8) else { return }
+        let retrying = switch serverStatus {
+        case .failed(.invalidAddress), .failed(.replaced): reconnectStartedAt == nil
+        case .failed(.accessDenied): retryRejectedAccessKey
+        default: false
+        }
+        let addressChanged = self.address != address
+        guard retrying || addressChanged || !self.accessKey.utf8.elementsEqual(accessKey.utf8) else { return }
+        if addressChanged, self.address != nil {
+            resumeHostID = nil
+            lastConnectedHostID = nil
+        }
         self.address = address
         self.accessKey = accessKey
         serverStatus = .reconnecting
@@ -735,6 +744,7 @@ public enum ControllerMouseEvent {
 
     private func clearSignaling(keepingHosts: Bool = false) {
         if case .connected = serverStatus { serverStatus = .reconnecting }
+        if signalingReady { recordOnlineHosts(in: hosts) }
         socket = nil
         signalingReady = false
         if !keepingHosts { hosts = [] }
@@ -755,7 +765,6 @@ public enum ControllerMouseEvent {
             serverStatus = .reconnecting
             guard let connection = makeConnection(address) else {
                 serverStatus = .failed(.invalidAddress)
-                if reconnectStartedAt == nil { self.address = nil }
                 return
             }
             socket = connection
@@ -809,8 +818,6 @@ public enum ControllerMouseEvent {
             clearSession()
             if shouldRetry {
                 startConnection(address: address, accessKey: accessKey, retryAt: now() + .seconds(wasReady ? 1 : 8))
-            } else if failure == .replaced {
-                self.address = nil
             }
         }
     }
@@ -1158,7 +1165,11 @@ public enum ControllerMouseEvent {
         // An online host is known to remain online until this connection reports a change.
         let previous = firstList ? [] : hosts
         hosts = devices.filter { $0.role == .host }
-        let observed = Set((previous + hosts).lazy.filter(\.online).map(\.installationID))
+        recordOnlineHosts(in: previous + hosts)
+    }
+
+    private func recordOnlineHosts(in hosts: [Device]) {
+        let observed = Set(hosts.lazy.filter(\.online).map(\.installationID))
         guard !observed.isEmpty else { return }
         let observedAt = wallClock()
         for id in observed {
@@ -1213,6 +1224,7 @@ public enum ControllerMouseEvent {
         let hostToRestore = afterLastWindowClosed && !wasReconnecting ? lastConnectedHostID : nil
         stopReconnecting()
         permissionMonitor?.cancel()
+        if signalingReady { recordOnlineHosts(in: hosts) }
         let connection = socket
         socket = nil
         session?.closeClipboardTransfer()

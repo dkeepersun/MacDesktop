@@ -13,7 +13,7 @@ Go 服务不放进主机 App：账号要关联多台设备，需要一个所有�
 
 ## Consequences
 
-- 控制端设置里的「Go 服务地址」输入框从界面上去掉。Release 版本连内置地址；开发时用 `defaults write`（或启动参数）覆盖 `serverAddress`，指向本机或局域网里的 Go 服务，阶段 1 的本机开发方式保留，但不提供给用户自托管。
+- （此条已由下方 DKS-228 修订取代）控制端设置里的「Go 服务地址」输入框从界面上去掉。Release 版本连内置地址；开发时用 `defaults write`（或启动参数）覆盖 `serverAddress`，指向本机或局域网里的 Go 服务，阶段 1 的本机开发方式保留，但不提供给用户自托管。
 - 上线前要先完成三件事：在 AWS 控制台确认实例的 CPU credit 模式，并查清 2026 年 10 月底到 11 月 21 日 CPU 持续 80–98% 的来源；从中国大陆家宽和手机热点实测到首尔的延迟、丢包和抖动；给域名的 DNS 记录指向的地址做好稳定性安排（弹性 IP 或在换 IP 时更新 DNS）。实测不能接受时迁到东京或香港，App 不用改。
 - 调研依据：`research/ip-tls-without-domain` 和 `research/ec2-go-coturn-cost` 两个分支上的调研文档。
 

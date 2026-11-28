@@ -89,6 +89,64 @@ import Testing
     #expect(controller.hosts == [host])
 }
 
+private enum PreviousAddressState: CaseIterable {
+    case establishedSession, waitingToRestore, replacedBeforeRestoring
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: PreviousAddressState.allCases)
+@MainActor private func changingServerAddressWaitsForAManualConnection(previousState: PreviousAddressState) async throws {
+    let first = FakeSignalingConnection()
+    let second = FakeSignalingConnection()
+    let reopened = FakeSignalingConnection()
+    let peer = AnswerPeer()
+    let host = Device(role: .host, name: "Mac mini", installationID: "mini-1", online: true)
+    let controller = ControllerSessionEngine(
+        name: "MacBook", installationID: "install-1", makePeer: { _, _ in peer },
+        makeConnection: { $0 == "first" ? first : second },
+        savedHostID: previousState == .establishedSession ? nil : host.installationID
+    )
+    defer {
+        first.finish()
+        second.finish()
+        reopened.finish()
+    }
+    controller.connect(to: "first")
+    try await first.waitForRegistration()
+    switch previousState {
+    case .establishedSession:
+        try await first.deliver(SignalingMessage(.deviceList([host])))
+        try #require(await controller.requestSession(with: host))
+        try await first.deliver(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
+        controller.setSessionPictureReady(true)
+    case .waitingToRestore:
+        break
+    case .replacedBeforeRestoring:
+        first.finish(throwing: .replaced)
+        try #require(await waitFor(.seconds(1)) { controller.serverStatus == .failed(.replaced) })
+    }
+
+    controller.connect(to: "second")
+    try await second.waitForRegistration()
+    try await second.deliver(SignalingMessage(.deviceList([host])))
+    #expect(controller.serverStatus == .connected("second"))
+    #expect(second.requestedHosts.isEmpty)
+    if previousState == .establishedSession { #expect(peer.closed) }
+
+    controller.sessionWindowClosed(isLastWindow: true)
+    let savedHost = await controller.shutdown(afterLastWindowClosed: true)
+    #expect(savedHost == nil)
+    let newController = ControllerSessionEngine(
+        name: "MacBook", installationID: "install-1", makePeer: { _, _ in AnswerPeer() },
+        makeConnection: { _ in reopened }, savedHostID: savedHost
+    )
+    newController.connect(to: "second")
+    try await reopened.waitForRegistration()
+    try await reopened.deliver(SignalingMessage(.deviceList([host])))
+    #expect(reopened.requestedHosts.isEmpty)
+    try #require(await newController.requestSession(with: host))
+    #expect(reopened.requestedHosts == [host.installationID])
+}
+
 @Test(.timeLimit(.minutes(1)), arguments: [
     (NWError.dns(-65538) as any Error, ServerConnectionFailure.addressResolution),
     (NWError.tls(-9812) as any Error, .certificate),
@@ -105,6 +163,30 @@ import Testing
     connection.finish(throwing: error)
     try #require(await waitFor(.seconds(1)) { controller.serverStatus == .failed(expected) })
     #expect(controller.hosts.isEmpty)
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func serverStatusTimesOutWhenTheWebSocketUpgradeStalls() async throws {
+    let upgradeAttempts = AsyncStream.makeStream(of: Void.self)
+    let connection = FakeSignalingConnection(upgradesWebSocket: false) {
+        upgradeAttempts.continuation.yield()
+    }
+    defer { connection.finish() }
+    let clock = ReconnectClock()
+    let controller = ControllerSessionEngine(
+        name: "MacBook", installationID: "install-1", makePeer: { _, _ in AnswerPeer() },
+        makeConnection: { _ in connection }, now: { clock.now }, sleepUntil: clock.sleep
+    )
+
+    controller.connect(to: "server")
+    var attempts = upgradeAttempts.stream.makeAsyncIterator()
+    try #require(await attempts.next() != nil)
+    #expect(controller.serverStatus == .reconnecting)
+    clock.advance(to: 8)
+    try #require(await waitFor(.seconds(1)) { controller.serverStatus == .failed(.timeout) })
+    if case let .failed(reason) = controller.serverStatus {
+        #expect(reason.localizedDescription == "连接超时")
+    }
+    #expect(connection.sent.isEmpty)
 }
 
 @Test(.timeLimit(.minutes(1))) @MainActor func connectionTestWaitsForRegistrationWithoutReplacingTheLiveSocket() async throws {
@@ -260,6 +342,54 @@ import Testing
     #expect(activity.lastConnected == connectedAt)
 }
 
+@Test(.timeLimit(.minutes(1)), arguments: [false, true])
+@MainActor func reopeningShowsTheLastOnlineObservation(afterSignalingLoss: Bool) async throws {
+    let suiteName = UUID().uuidString
+    let defaults = try #require(UserDefaults(suiteName: suiteName))
+    defer { defaults.removePersistentDomain(forName: suiteName) }
+    let first = FakeSignalingConnection()
+    let reopened = FakeSignalingConnection()
+    let clock = ReconnectClock()
+    let listedAt = Date(timeIntervalSince1970: 1_000)
+    var date = listedAt
+    func makeController(connection: FakeSignalingConnection) -> ControllerSessionEngine {
+        ControllerSessionEngine(
+            name: "MacBook", installationID: "install-1", makePeer: { _, _ in AnswerPeer() },
+            makeConnection: { _ in connection }, now: { clock.now }, sleepUntil: clock.sleep,
+            hostHistoryDefaults: defaults, wallClock: { date }
+        )
+    }
+    defer {
+        first.finish()
+        reopened.finish()
+    }
+    let online = Device(role: .host, name: "Mac mini", installationID: "mini-1", online: true)
+    let offline = Device(role: .host, name: "Mac mini", installationID: "mini-1", online: false)
+    let controller = makeController(connection: first)
+    controller.connect(to: "server")
+    try await first.waitForRegistration()
+    try await first.deliver(SignalingMessage(.deviceList([online])))
+
+    let lastObservedAt = listedAt.addingTimeInterval(2 * 60 * 60)
+    date = lastObservedAt
+    if afterSignalingLoss {
+        first.finish()
+        try #require(await waitFor(.seconds(1)) { controller.hosts.isEmpty })
+        date = lastObservedAt.addingTimeInterval(60)
+    }
+    _ = await controller.shutdown(afterLastWindowClosed: false)
+
+    date = lastObservedAt.addingTimeInterval(5 * 60)
+    let newController = makeController(connection: reopened)
+    newController.connect(to: "server")
+    try await reopened.waitForRegistration()
+    try await reopened.deliver(SignalingMessage(.deviceList([offline])))
+    let host = try #require(newController.hosts.first)
+    let activity = newController.hostActivity(for: host)
+    #expect(activity.lastSeenOnline == lastObservedAt)
+    #expect(activity.statusLabel(online: host.online, at: date) == "离线 · 上次在线 5 分钟前")
+}
+
 @MainActor private final class FakeSignalingConnection: SignalingConnection {
     private struct Delivery {
         let message: SignalingMessage
@@ -277,9 +407,11 @@ import Testing
     var onClose: (() -> Void)?
     var waitForCloseReply: (() async -> Void)?
 
+    private let upgradesWebSocket: Bool
     private let onRun: @MainActor () -> Void
 
-    init(onRun: @escaping @MainActor () -> Void = {}) {
+    init(upgradesWebSocket: Bool = true, onRun: @escaping @MainActor () -> Void = {}) {
+        self.upgradesWebSocket = upgradesWebSocket
         self.onRun = onRun
     }
 
@@ -310,8 +442,10 @@ import Testing
             ended = true
             registered.continuation.finish()
         }
-        try await register()
-        registered.continuation.yield()
+        if upgradesWebSocket {
+            try await register()
+            registered.continuation.yield()
+        }
         for await delivery in incoming.stream {
             do {
                 try await receive(delivery.message)
