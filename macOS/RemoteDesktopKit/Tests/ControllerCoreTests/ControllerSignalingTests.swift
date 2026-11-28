@@ -6109,6 +6109,15 @@ private enum ShutdownReleaseDelivery: CaseIterable { case immediate, rejected }
 
 private enum QueuedShutdownRelease: CaseIterable { case echoed, timesOut, channelCloses }
 
+/// Resumes on a later turn of the main queue. A sleeping task wakes through the cooperative thread pool,
+/// which a loaded machine can starve past the engine's real-clock deadlines; the main queue keeps this
+/// wait ordered before any deadline that expires later.
+@MainActor private func mainQueueTurn(afterMilliseconds delay: Int = 0) async {
+    await withCheckedContinuation { continuation in
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(delay)) { continuation.resume() }
+    }
+}
+
 @Test(.timeLimit(.minutes(1)), arguments: QueuedShutdownRelease.allCases)
 @MainActor private func quittingWaitsForTheQueuedRelease(outcome: QueuedShutdownRelease) async throws {
     let fixture = try await ControllerFixture()
@@ -6116,17 +6125,21 @@ private enum QueuedShutdownRelease: CaseIterable { case echoed, timesOut, channe
     try await fixture.startSession(openInput: true)
     var signalingClosed = false
     fixture.connection.onClose = { signalingClosed = true }
+    var queuedRelease: InputMessage?
+    fixture.peer.forwardInput = { if $0.action == .releaseAll { queuedRelease = $0 } }
     let started = ContinuousClock.now
     let shutdown = Task { await fixture.controller.shutdown(afterLastWindowClosed: true) }
 
-    let release = try #require(await fixture.peer.waitForInput(.releaseAll))
+    // Shutdown queues the release before its first suspension, within its 500 ms wait for the echo.
+    await mainQueueTurn()
+    let release = try #require(queuedRelease)
     #expect(!fixture.peer.closed)
     #expect(!signalingClosed)
     switch outcome {
     case .echoed:
         fixture.peer.onInput?(.message(InputMessage(release.eventID + 1, .echo)))
         fixture.peer.onInput?(.message(InputMessage(release.eventID, .notExecuted)))
-        try await Task.sleep(for: .milliseconds(25))
+        await mainQueueTurn(afterMilliseconds: 25)
         #expect(!fixture.peer.closed)
         fixture.peer.onInput?(.message(echo(for: release)))
     case .timesOut:
