@@ -16,6 +16,10 @@ GO_LISTENER = "LISTEN 0 4096 *:9443 *:* users:((\"server\",pid=42,fd=3))"
 TURN_TCP = "LISTEN 0 1024 10.0.0.10:3478 0.0.0.0:* users:((\"turnserver\",pid=43,fd=3))"
 TURN_UDP = "UNCONN 0 0 10.0.0.10:3478 0.0.0.0:* users:((\"turnserver\",pid=43,fd=4))"
 RELAY_SOCKET = "UNCONN 0 0 10.0.0.10:{port} 0.0.0.0:* users:((\"{process}\",pid={pid},fd=9))"
+# Each simulated pfctl or dnctl call starts a Python interpreter, about 25 of them
+# before PF is enabled, so a loaded machine takes seconds. Wait on the simulation's
+# result with a generous upper bound instead of assuming how fast it runs.
+SIMULATED_PF_LIMIT = 60
 
 
 class WeakNetworkTest(unittest.TestCase):
@@ -106,13 +110,16 @@ class WeakNetworkTest(unittest.TestCase):
                     process.wait(timeout=5)
 
     def wait_for_pf_marker(self, root, marker, process):
-        deadline = time.monotonic() + 5
+        deadline = time.monotonic() + SIMULATED_PF_LIMIT
         while not (root / marker).exists() and process.poll() is None and time.monotonic() < deadline:
             time.sleep(0.02)
-        self.assertTrue((root / marker).exists(), f"mock PF did not reach {marker}")
+        if not (root / marker).exists():
+            exited = "" if process.poll() is None else f", exited {process.returncode}: {process.stderr.read()}"
+            self.fail(f"mock PF did not reach {marker}{exited}")
 
     def restore_session(self, command, env, root):
-        restored = subprocess.run([*command, "--restore"], env=env, capture_output=True, text=True, timeout=8)
+        restored = subprocess.run([*command, "--restore"], env=env, capture_output=True, text=True,
+                                  timeout=SIMULATED_PF_LIMIT)
         self.assertEqual(restored.returncode, 0, restored.stderr)
         for path in ("state", "loaded", "pf-enabled", "42870", "42871"):
             self.assertFalse((root / path).exists(), path)
@@ -125,7 +132,7 @@ class WeakNetworkTest(unittest.TestCase):
         with self.run_simulated_session(command, env) as process:
             self.wait_for_pf_marker(root, "pf-enabled", process)
             self.restore_session(command, env, root)
-            output, errors = process.communicate(timeout=8)
+            output, errors = process.communicate(timeout=SIMULATED_PF_LIMIT)
             self.assertEqual(process.returncode, 0, errors)
             self.assertIn("wan-fair active for UDP", output)
 
@@ -134,7 +141,8 @@ class WeakNetworkTest(unittest.TestCase):
             root = Path(temporary)
             command, env = self.simulated_session(root, "empty")
             (root / "state").mkdir()
-            restored = subprocess.run([*command, "--restore"], env=env, capture_output=True, text=True, timeout=8)
+            restored = subprocess.run([*command, "--restore"], env=env, capture_output=True, text=True,
+                                      timeout=SIMULATED_PF_LIMIT)
             self.assertEqual(restored.returncode, 0, restored.stderr)
             self.assertFalse((root / "state").exists())
             self.assertFalse((root / "calls").exists())
@@ -170,13 +178,14 @@ class WeakNetworkTest(unittest.TestCase):
             state.mkdir()
             (state / "we-enabled-pf").touch()
             (root / "pf-enabled").touch()
-            restored = subprocess.run([*command, "--restore"], env=env, capture_output=True, text=True, timeout=8)
+            restored = subprocess.run([*command, "--restore"], env=env, capture_output=True, text=True,
+                                      timeout=SIMULATED_PF_LIMIT)
             self.assertNotEqual(restored.returncode, 0)
             self.assertIn("DIOCSTOP: Input/output error", restored.stderr)
             self.assertTrue((state / "we-enabled-pf").is_file())
             self.assertTrue((root / "pf-enabled").is_file())
             restored = subprocess.run([*command, "--restore"], env={**env, "TEST_STOP": "restore"},
-                                      capture_output=True, text=True, timeout=8)
+                                      capture_output=True, text=True, timeout=SIMULATED_PF_LIMIT)
             self.assertEqual(restored.returncode, 0, restored.stderr)
             self.assertFalse(state.exists())
             self.assertFalse((root / "pf-enabled").exists())
@@ -198,7 +207,7 @@ class WeakNetworkTest(unittest.TestCase):
                 command, env = self.simulated_session(root, "load-error", pf_profile=profile)
                 result = subprocess.run(
                     [*command, "wan-fair", "192.0.2.1", "192.0.2.2"], env=env,
-                    capture_output=True, text=True, timeout=8,
+                    capture_output=True, text=True, timeout=SIMULATED_PF_LIMIT,
                 )
                 self.assertNotEqual(result.returncode, 0)
                 self.assertTrue((root / "calls").exists(), result.stderr)
@@ -238,7 +247,7 @@ class WeakNetworkTest(unittest.TestCase):
                             self.restore_abandoned_session_twice(command, env, root)
                         else:
                             self.restore_session(command, env, root)
-                    _, errors = process.communicate(timeout=8)
+                    _, errors = process.communicate(timeout=SIMULATED_PF_LIMIT)
                     expected_exit = {"interrupt": 130, "restore": 0, "load-error": 1,
                                      "enable-interrupt": 130, "killed": -signal.SIGKILL}
                     self.assertEqual(process.returncode, expected_exit[stop], errors)
