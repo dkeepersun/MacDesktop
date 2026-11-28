@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"slices"
@@ -27,6 +29,8 @@ import (
 
 const (
 	accountStoreFilename  = "accounts.json"
+	ownerSetupFilename    = "owner-setup-code"
+	maxStoredPasswordCost = 16
 	defaultInviteLifetime = 7 * 24 * time.Hour
 	defaultPasswordCost   = 12
 	minPasswordLength     = 8
@@ -44,6 +48,7 @@ var (
 	errInviteInvalid      = errors.New("invite code is invalid, used or expired")
 	errInvalidCredentials = errors.New("wrong email or password")
 	errInvalidDevice      = errors.New("invalid device")
+	errDeviceInUse        = errors.New("this installation is signed in to another account")
 	errUnknownAccount     = errors.New("unknown account")
 )
 
@@ -127,7 +132,11 @@ type accountStore struct {
 	now          func() time.Time
 	passwordCost int
 	data         accountData
+	// While there is no account, registering the owner needs the code in this file, so nobody
+	// on the internet can claim the owner account first. Empty for an in-memory store.
+	setupCodePath string
 	// Compared against when the email is unknown, so a login takes as long either way.
+	dummyOnce sync.Once
 	dummyHash []byte
 }
 
@@ -149,7 +158,7 @@ func openAccountStore(dir string) (*accountStore, error) {
 	info, err = os.Lstat(path)
 	if errors.Is(err, os.ErrNotExist) {
 		s.path = path
-		return s, nil
+		return s, s.prepareOwnerSetup(dir)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("open account store: %w", err)
@@ -167,7 +176,37 @@ func openAccountStore(dir string) (*accountStore, error) {
 	}
 	s.data = data
 	s.path = path
-	return s, nil
+	return s, s.prepareOwnerSetup(dir)
+}
+
+// prepareOwnerSetup writes a one-time owner setup code while no account exists yet.
+// An existing code is kept, so restarting the service does not change it.
+func (s *accountStore) prepareOwnerSetup(dir string) error {
+	path := filepath.Join(dir, ownerSetupFilename)
+	if len(s.data.Accounts) > 0 {
+		_ = os.Remove(path)
+		return nil
+	}
+	s.setupCodePath = path
+	if code, err := readOwnerSetupCode(path); err == nil && code != "" {
+		return nil
+	}
+	if err := writeFileAtomically(path, []byte(rand.Text()+"\n")); err != nil {
+		return fmt.Errorf("write owner setup code: %w", err)
+	}
+	return nil
+}
+
+func readOwnerSetupCode(path string) (string, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return "", err
+	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("%s must be a regular file", path)
+	}
+	raw, err := os.ReadFile(path)
+	return strings.TrimSpace(string(raw)), err
 }
 
 func decodeAccountData(raw []byte) (accountData, error) {
@@ -196,7 +235,8 @@ func decodeAccountData(raw []byte) (accountData, error) {
 		if email, err := normalizeEmail(a.Email); err != nil || email != a.Email || emails[email] {
 			return data, fmt.Errorf("account %d: invalid or duplicate email", i+1)
 		}
-		if _, err := bcrypt.Cost([]byte(a.PasswordHash)); err != nil {
+		if cost, err := bcrypt.Cost([]byte(a.PasswordHash)); err != nil || cost > maxStoredPasswordCost ||
+			len(a.PasswordHash) != 60 {
 			return data, fmt.Errorf("account %d: invalid password hash", i+1)
 		}
 		if a.CreatedAt.IsZero() {
@@ -211,10 +251,13 @@ func decodeAccountData(raw []byte) (accountData, error) {
 	if len(data.Accounts) > 0 && owners != 1 {
 		return data, fmt.Errorf("expected exactly one owner account, found %d", owners)
 	}
+	invites := make(map[string]bool)
 	for i, invite := range data.Invites {
-		if !validDigest(invite.CodeDigest) || invite.ExpiresAt.IsZero() || invite.CreatedAt.IsZero() {
-			return data, fmt.Errorf("invite %d: invalid digest or timestamps", i+1)
+		if !validDigest(invite.CodeDigest) || invites[invite.CodeDigest] || invite.CreatedAt.IsZero() ||
+			!invite.ExpiresAt.After(invite.CreatedAt) {
+			return data, fmt.Errorf("invite %d: invalid or duplicate digest, or invalid timestamps", i+1)
 		}
+		invites[invite.CodeDigest] = true
 	}
 	credentials := make(map[string]bool)
 	installations := make(map[deviceID]bool)
@@ -290,22 +333,36 @@ func (s *accountStore) save(data accountData) error {
 	if err != nil {
 		return err
 	}
-	file, err := os.CreateTemp(filepath.Dir(s.path), ".accounts-*.json")
-	if err != nil {
-		return fmt.Errorf("save account store: %w", err)
-	}
-	temporary := file.Name()
-	defer os.Remove(temporary)
-	_, writeErr := file.Write(append(encoded, '\n'))
-	syncErr := file.Sync()
-	closeErr := file.Close()
-	if err := errors.Join(writeErr, syncErr, closeErr, os.Chmod(temporary, 0o600)); err != nil {
-		return fmt.Errorf("save account store: %w", err)
-	}
-	if err := os.Rename(temporary, s.path); err != nil {
+	if err := writeFileAtomically(s.path, append(encoded, '\n')); err != nil {
 		return fmt.Errorf("save account store: %w", err)
 	}
 	return nil
+}
+
+// writeFileAtomically replaces path with a 0600 file holding contents, durably.
+func writeFileAtomically(path string, contents []byte) error {
+	dir := filepath.Dir(path)
+	file, err := os.CreateTemp(dir, "."+filepath.Base(path)+"-*")
+	if err != nil {
+		return err
+	}
+	temporary := file.Name()
+	defer os.Remove(temporary)
+	_, writeErr := file.Write(contents)
+	chmodErr := file.Chmod(0o600)
+	syncErr := file.Sync()
+	closeErr := file.Close()
+	if err := errors.Join(writeErr, chmodErr, syncErr, closeErr); err != nil {
+		return err
+	}
+	if err := os.Rename(temporary, path); err != nil {
+		return err
+	}
+	directory, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	return errors.Join(directory.Sync(), directory.Close())
 }
 
 func (s *accountStore) hashPassword(password string) (string, error) {
@@ -313,8 +370,8 @@ func (s *accountStore) hashPassword(password string) (string, error) {
 	return string(hash), err
 }
 
-// register creates an account. The first account becomes the owner and needs no invite code;
-// every later one consumes a valid invite code.
+// register creates an account. The first account becomes the owner; it needs the owner setup
+// code when the store has one. Every later account consumes a valid invite code.
 func (s *accountStore) register(email, password, inviteCode string) (accountView, error) {
 	email, err := normalizeEmail(email)
 	if err != nil {
@@ -323,7 +380,14 @@ func (s *accountStore) register(email, password, inviteCode string) (accountView
 	if !validPassword(password) {
 		return accountView{}, errWeakPassword
 	}
-	// Hash outside the lock: bcrypt is deliberately slow.
+	// Check the code before anything else: without one, a caller learns nothing about which
+	// emails exist and cannot make the service compute bcrypt hashes.
+	s.mu.Lock()
+	_, _, err = s.authorizeRegistration(s.data, inviteCode)
+	s.mu.Unlock()
+	if err != nil {
+		return accountView{}, err
+	}
 	hash, err := s.hashPassword(password)
 	if err != nil {
 		return accountView{}, err
@@ -333,21 +397,17 @@ func (s *accountStore) register(email, password, inviteCode string) (accountView
 	defer s.mu.Unlock()
 	var created storedAccount
 	err = s.update(func(data *accountData) error {
+		// Another registration may have used the code while the password was being hashed.
+		owner, invite, err := s.authorizeRegistration(*data, inviteCode)
+		if err != nil {
+			return err
+		}
 		if slices.ContainsFunc(data.Accounts, func(a storedAccount) bool { return a.Email == email }) {
 			return errEmailTaken
 		}
 		now := s.now().UTC()
-		owner := len(data.Accounts) == 0
-		if !owner {
-			if inviteCode == "" {
-				return errInviteRequired
-			}
-			code := digest(inviteCode)
-			index := slices.IndexFunc(data.Invites, func(i storedInvite) bool { return i.CodeDigest == code })
-			if index < 0 || !now.Before(data.Invites[index].ExpiresAt) {
-				return errInviteInvalid
-			}
-			data.Invites = slices.Delete(data.Invites, index, index+1)
+		if invite >= 0 {
+			data.Invites = slices.Delete(data.Invites, invite, invite+1)
 		}
 		data.Invites = slices.DeleteFunc(data.Invites, func(i storedInvite) bool { return !now.Before(i.ExpiresAt) })
 		created = storedAccount{ID: rand.Text(), Email: email, PasswordHash: hash, Owner: owner, CreatedAt: now}
@@ -357,7 +417,41 @@ func (s *accountStore) register(email, password, inviteCode string) (accountView
 	if err != nil {
 		return accountView{}, err
 	}
+	if created.Owner && s.setupCodePath != "" {
+		if err := os.Remove(s.setupCodePath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			log.Printf("remove owner setup code: %v", err)
+		}
+		s.setupCodePath = ""
+	}
 	return created.view(), nil
+}
+
+// authorizeRegistration checks the code for a new account against data. It reports whether
+// the account becomes the owner and which invite it consumes (-1 for none). The caller holds s.mu.
+func (s *accountStore) authorizeRegistration(data accountData, code string) (owner bool, invite int, err error) {
+	if len(data.Accounts) == 0 {
+		if s.setupCodePath == "" {
+			return true, -1, nil
+		}
+		if code == "" {
+			return false, -1, errInviteRequired
+		}
+		expected, err := readOwnerSetupCode(s.setupCodePath)
+		if err != nil || expected == "" || subtle.ConstantTimeCompare([]byte(expected), []byte(code)) != 1 {
+			return false, -1, errInviteInvalid
+		}
+		return true, -1, nil
+	}
+	if code == "" {
+		return false, -1, errInviteRequired
+	}
+	key := digest(code)
+	now := s.now()
+	index := slices.IndexFunc(data.Invites, func(i storedInvite) bool { return i.CodeDigest == key })
+	if index < 0 || !now.Before(data.Invites[index].ExpiresAt) {
+		return false, -1, errInviteInvalid
+	}
+	return false, index, nil
 }
 
 // login checks the password and issues a new device credential for this installation,
@@ -367,17 +461,19 @@ func (s *accountStore) login(email, password string, device deviceInfo) (string,
 		return "", accountView{}, err
 	}
 	email, emailErr := normalizeEmail(email)
+	// bcrypt only looks at the first 72 bytes; registration never accepts a longer password.
+	if len(password) > maxPasswordBytes {
+		return "", accountView{}, errInvalidCredentials
+	}
+	s.dummyOnce.Do(func() {
+		s.dummyHash, _ = bcrypt.GenerateFromPassword([]byte("unknown account"), s.passwordCost)
+	})
 
 	s.mu.Lock()
 	index := slices.IndexFunc(s.data.Accounts, func(a storedAccount) bool { return a.Email == email })
-	var hash []byte
+	hash := s.dummyHash
 	if emailErr == nil && index >= 0 {
 		hash = []byte(s.data.Accounts[index].PasswordHash)
-	} else {
-		if s.dummyHash == nil {
-			s.dummyHash, _ = bcrypt.GenerateFromPassword([]byte("unknown account"), s.passwordCost)
-		}
-		hash = s.dummyHash
 	}
 	s.mu.Unlock()
 
@@ -396,6 +492,13 @@ func (s *accountStore) login(email, password string, device deviceInfo) (string,
 			return errInvalidCredentials
 		}
 		account = data.Accounts[index]
+		// An installation ID is visible to other devices; it must not let one account take
+		// over another account's device. Remove the device in the admin console first.
+		if slices.ContainsFunc(data.Devices, func(d storedDeviceCredential) bool {
+			return d.Role == device.Role && d.InstallationID == device.InstallationID && d.AccountID != account.ID
+		}) {
+			return errDeviceInUse
+		}
 		data.Devices = slices.DeleteFunc(data.Devices, func(d storedDeviceCredential) bool {
 			return d.Role == device.Role && d.InstallationID == device.InstallationID
 		})
@@ -521,14 +624,4 @@ func (s *accountStore) accounts() []accountView {
 		views[i] = a.view()
 	}
 	return views
-}
-
-func (s *accountStore) hasAccount(email string) bool {
-	email, err := normalizeEmail(email)
-	if err != nil {
-		return false
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return slices.ContainsFunc(s.data.Accounts, func(a storedAccount) bool { return a.Email == email })
 }
