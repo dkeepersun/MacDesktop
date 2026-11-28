@@ -96,6 +96,9 @@ public struct SessionResume: Codable, Equatable, Sendable {
 }
 
 public struct SignalingMessage: Codable, Equatable, Sendable {
+    // DKS-257 defines unversioned registration as protocol 0.
+    package static let currentProtocolVersion = 0
+
     public enum Kind: String, Codable, CaseIterable, Sendable {
         case registerHost
         case registerController
