@@ -990,6 +990,50 @@ private enum SystemClipboardInterleaving: CaseIterable, Sendable {
     #expect(try FileManager.default.contentsOfDirectory(atPath: files.destination.path).isEmpty)
 }
 
+@Test @MainActor func finderCopyRejectsAnInPlaceSourceEditBetweenBatchesAndCanRetry() async throws {
+    let files = try TransferDirectories()
+    defer { files.remove() }
+    let source = files.source.appendingPathComponent("editing.bin")
+    let original = Data(repeating: 0x41, count: 3 * 1024 * 1024)
+    try original.write(to: source)
+    let pair = ClipboardPair(fileConfiguration: files.configuration)
+    defer { pair.close() }
+    pair.hostClipboard.copyFiles([source])
+
+    // Hold the receiver's first credit so the second batch cannot be read yet.
+    try #require(await pair.waitFor {
+        pair.host.checkClipboard()
+        pair.hostChannel.drain(to: pair.controllerChannel)
+        pair.controller.checkClipboard()
+        return pair.controllerChannel.controls.contains { $0.type == .fileProgress }
+    })
+    let id = try #require(pair.controllerChannel.controls.first { $0.type == .fileProgress }?.transferID)
+    let writer = try FileHandle(forWritingTo: source)
+    defer { try? writer.close() }
+    try writer.write(contentsOf: Data([0x42]))
+    try writer.seek(toOffset: UInt64(original.count - 1))
+    try writer.write(contentsOf: Data([0x43]))
+    try writer.close()
+
+    try #require(await pair.driveFileTransfers {
+        pair.completedFiles.contains(id) || (pair.fileFailures.count == 2 && files.receivedNames == [])
+    })
+    #expect(pair.fileFailures == [.fileTransferFailed, .fileTransferFailed])
+    #expect(pair.completedFiles.isEmpty)
+    #expect(pair.controllerClipboard.changeCount == 0)
+    try #require(files.receivedNames == [])
+
+    pair.hostClipboard.copyFiles([source])
+    try #require(await pair.driveFileTransfers { pair.completedFiles.count == 2 })
+    let received = files.destination.appendingPathComponent("editing.bin")
+    var edited = original
+    edited[0] = 0x42
+    edited[edited.count - 1] = 0x43
+    #expect(try Data(contentsOf: received) == edited)
+    #expect(files.receivedNames == ["editing.bin"])
+    #expect(pair.controllerClipboard.items == [[.init(.fileURL, Data(received.absoluteString.utf8))]])
+}
+
 private enum InterruptedFileTransfer: CaseIterable {
     case senderCancel, receiverCancel, disconnect, disable, outOfOrder, duplicate
 }

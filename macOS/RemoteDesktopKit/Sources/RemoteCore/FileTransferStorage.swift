@@ -274,6 +274,22 @@ private func sourceMetadata(_ descriptor: Int32) throws -> stat {
     return info
 }
 
+private struct SourceFile {
+    let handle: FileHandle
+    let metadataAtOpen: stat
+
+    func checkUnchanged() throws {
+        let info = try sourceMetadata(handle.fileDescriptor)
+        guard info.st_size == metadataAtOpen.st_size,
+              info.st_mtimespec.tv_sec == metadataAtOpen.st_mtimespec.tv_sec,
+              info.st_mtimespec.tv_nsec == metadataAtOpen.st_mtimespec.tv_nsec,
+              info.st_ctimespec.tv_sec == metadataAtOpen.st_ctimespec.tv_sec,
+              info.st_ctimespec.tv_nsec == metadataAtOpen.st_ctimespec.tv_nsec else {
+            throw FileTransferFault.sourceChanged
+        }
+    }
+}
+
 private final class SourceDirectory {
     enum AccessError: Error { case symbolicLink }
 
@@ -337,7 +353,7 @@ private final class SourceDirectory {
         }
     }
 
-    func openFile(_ name: String, matching identity: SourceIdentity, size: Int) throws -> FileHandle {
+    func openFile(_ name: String, matching identity: SourceIdentity, size: Int) throws -> SourceFile {
         let file = openat(descriptor, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         guard file >= 0 else { throw fileSystemError() }
         let handle = FileHandle(fileDescriptor: file, closeOnDealloc: true)
@@ -345,7 +361,7 @@ private final class SourceDirectory {
         guard info.st_mode & S_IFMT == S_IFREG, info.st_size == size, SourceIdentity(info) == identity else {
             throw FileTransferFault.sourceChanged
         }
-        return handle
+        return SourceFile(handle: handle, metadataAtOpen: info)
     }
 }
 
@@ -462,7 +478,7 @@ actor FileTransferReader {
     private let selection: FileSelection
     private var manifestOffset = 0
     private var entryIndex = 0
-    private var file: FileHandle?
+    private var file: SourceFile?
     private var remainingInFile = 0
     private var fileBytes = 0
     private var currentName: String
@@ -484,6 +500,8 @@ actor FileTransferReader {
             packets.append(chunk.encode())
             offset += length
         }
+        // Only hand off the batch after checking any file that continues into the next batch.
+        try file?.checkUnchanged()
         return Batch(packets: packets, fileName: currentName, fileBytes: fileBytes)
     }
 
@@ -495,15 +513,16 @@ actor FileTransferReader {
             try Task.checkCancellation()
             if remainingInFile == 0 { try openNextFile() }
             let requested = min(remainingInFile, length - data.count)
-            guard let bytes = try file?.read(upToCount: requested), !bytes.isEmpty else {
+            guard let file, let bytes = try file.handle.read(upToCount: requested), !bytes.isEmpty else {
                 throw FileTransferFault.sourceChanged
             }
             data.append(bytes)
             fileBytes += bytes.count
             remainingInFile -= bytes.count
             if remainingInFile == 0 {
-                try file?.close()
-                file = nil
+                try file.checkUnchanged()
+                try file.handle.close()
+                self.file = nil
             }
         }
         return data
