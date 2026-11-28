@@ -483,6 +483,13 @@ private enum PreviousAddressState: CaseIterable {
     let activity = newController.hostActivity(for: host)
     #expect(activity.lastSeenOnline == lastObservedAt)
     #expect(activity.statusLabel(online: host.online, at: date) == "离线 · 上次在线 5 分钟前")
+
+    date = lastObservedAt.addingTimeInterval(86_399)
+    #expect(activity.statusLabel(online: host.online, at: date) == "离线 · 上次在线 23 小时前")
+    date = lastObservedAt.addingTimeInterval(86_400)
+    #expect(activity.statusLabel(online: host.online, at: date) == "离线 · 上次在线 1 天前")
+    date = lastObservedAt.addingTimeInterval(3 * 86_400)
+    #expect(activity.statusLabel(online: host.online, at: date) == "离线 · 上次在线 3 天前")
 }
 
 @MainActor private final class FakeSignalingConnection: SignalingConnection {

@@ -14,7 +14,7 @@ public struct ControllerHostActivity: Codable {
         case ..<60: age = "不到 1 分钟前"
         case ..<3_600: age = "\(Int(elapsed / 60)) 分钟前"
         case ..<86_400: age = "\(Int(elapsed / 3_600)) 小时前"
-        default: age = lastSeenOnline.formatted(date: .abbreviated, time: .shortened)
+        default: age = "\(Int(elapsed / 86_400)) 天前"
         }
         return "离线 · 上次在线 \(age)"
     }
