@@ -119,7 +119,7 @@ public enum HostSessionState: Equatable, Sendable {
     public private(set) var state = HostSessionState.idle
     public private(set) var controllerName: String?
     private var controllerInstallationID: String?
-    private var interruptedController: (id: String, expiresAt: ContinuousClock.Instant)?
+    private var interruptedController: (id: String, sessionID: String, expiresAt: ContinuousClock.Instant)?
     private var recentlyDisconnectedControllers: [String: ContinuousClock.Instant] = [:]
     private var sessionTiming: SessionTiming?
     private var selectedSessionPath: ICEConnectionPath?
@@ -192,7 +192,7 @@ public enum HostSessionState: Equatable, Sendable {
     private var pressed: [(button: MouseButton, clickCount: Int)] = []
     private var pressedKeys: [PhysicalKey] = []
     private var pendingMouseReleases: [MouseRelease] = []
-    private var inputReleaseRetry: (mode: ReleaseRetryMode, task: Task<Void, Never>)?
+    private var inputReleaseRetry: (mode: ReleaseRetryMode, task: Task<Void, Never>?)?
     private var deferredReleaseEchoes: ArraySlice<(eventID: UInt64, completion: ReleaseEchoCompletion)> = []
     private var lastPoint = CGPoint.zero
     private var highestPostedMouseEventID: UInt64?
@@ -354,12 +354,13 @@ public enum HostSessionState: Equatable, Sendable {
             selectedSessionPath = nil
             inputChannelReady = false
             state = .connecting
+            let replacingInterruptedSession = installationID != nil && installationID == interruptedControllerID
             controllerName = name
             controllerInstallationID = installationID
             interruptedController = nil
             let task = Task {
                 do {
-                    try await startSession(id: id, iceServers: iceServers)
+                    try await startSession(id: id, iceServers: iceServers, replacingInterruptedSession: replacingInterruptedSession)
                 } catch {
                     guard admission?.id == id, !Task.isCancelled else { throw error }
                     if session != nil {
@@ -388,7 +389,7 @@ public enum HostSessionState: Equatable, Sendable {
         return nil
     }
 
-    private func startSession(id: String, iceServers: [ICEServer]) async throws {
+    private func startSession(id: String, iceServers: [ICEServer], replacingInterruptedSession: Bool) async throws {
         try Task.checkCancellation()
         schedulePermissionCheck()
         if let sessionCleanup {
@@ -440,6 +441,11 @@ public enum HostSessionState: Equatable, Sendable {
             _ = self?.checkSharedDisplay(sharedDisplay, for: current)
         }
         startCursorSync(for: current, peer: peer)
+        if replacingInterruptedSession {
+            // Keep the release requirement for the reconnecting controller's first input.
+            inputReleaseRetry?.task?.cancel()
+            inputReleaseRetry?.task = nil
+        }
         startInput(for: current)
         videoSampling = HostVideoSampling(at: .now, counts: capture.frameCounts)
         guard try await startCapture(capture, sharing: sharedDisplay, for: current, sendingTo: sink) else { return }
@@ -581,7 +587,7 @@ public enum HostSessionState: Equatable, Sendable {
     }
 
     private func reportEnd(id: String, reason: DisconnectReason, after cleanup: Task<Void, Never>?) async throws {
-        sessionDisconnected(reason)
+        sessionDisconnected(reason, sessionID: id)
         await cleanup?.value
         guard !Task.isCancelled else { return }
         // The service can accept the next session before this write returns.
@@ -643,8 +649,9 @@ public enum HostSessionState: Equatable, Sendable {
     }
 
     public func disconnectInputChannelFailure(sessionID: String) async {
-        guard state == .inputChannelClosed(sessionID: sessionID) else { return }
-        await finish(.peerEnded, notify: true)?.value
+        let interrupted = interruptedControllerID != nil && interruptedController?.sessionID == sessionID
+        guard state == .inputChannelClosed(sessionID: sessionID) || interrupted else { return }
+        await disconnectManually()?.value
     }
 
     public func menuStatus(goService: HostGoServiceConnectionState, now: ContinuousClock.Instant = .now) -> HostMenuStatus {
@@ -682,7 +689,7 @@ public enum HostSessionState: Equatable, Sendable {
         admission = nil
         permissionWait?.updates.finish()
         permissionWait = nil
-        sessionDisconnected(reason)
+        sessionDisconnected(reason, sessionID: id)
         let previousCleanup = cleanupTask
         let captureStop = stopSession()
         if notify {
@@ -721,7 +728,7 @@ public enum HostSessionState: Equatable, Sendable {
         postSessionNotification("\(controller) 正在查看并控制这台 Mac")
     }
 
-    private func sessionDisconnected(_ reason: DisconnectReason) {
+    private func sessionDisconnected(_ reason: DisconnectReason, sessionID: String) {
         if sessionTiming != nil {
             postSessionNotification("\(controllerName ?? unknownControllerName) 已断开")
         }
@@ -731,7 +738,7 @@ public enum HostSessionState: Equatable, Sendable {
         switch reason {
         case .networkInterrupted, .controllerDisconnected:
             // Keep the action available through the controller's reconnect window.
-            interruptedController = controllerInstallationID.map { ($0, now() + .seconds(60)) }
+            interruptedController = controllerInstallationID.map { ($0, sessionID, now() + .seconds(60)) }
         default:
             interruptedController = nil
         }
@@ -1013,7 +1020,7 @@ public enum HostSessionState: Equatable, Sendable {
 
     private func updateReleaseRetry(_ mode: ReleaseRetryMode?) {
         guard inputReleaseRetry?.mode != mode else { return }
-        inputReleaseRetry?.task.cancel()
+        inputReleaseRetry?.task?.cancel()
         guard let mode else {
             inputReleaseRetry = nil
             return

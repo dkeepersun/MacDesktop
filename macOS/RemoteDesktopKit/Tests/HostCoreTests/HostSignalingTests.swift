@@ -3781,6 +3781,146 @@ private enum ProbeFailure: Error {
     await host.close()
 }
 
+@Test(.timeLimit(.minutes(1)), arguments: [false, true])
+@MainActor func disconnectingFromInputChannelErrorPreventsAutomaticReconnect(networkEndsFirst: Bool) async throws {
+    let first = OfferPeer()
+    var peersCreated = 0
+    var messages: [SignalingMessage.Payload] = []
+    let host = HostSessionEngine(
+        capture: Capture(), access: grantedHostPermissions(),
+        makePeer: { _, _ in
+            peersCreated += 1
+            return peersCreated == 1 ? first : OfferPeer()
+        }, send: { messages.append($0.payload) }
+    )
+    try await host.receive(SignalingMessage(.sessionStarted(
+        sessionID: "original", iceServers: [], controllerInstallationID: "controller-1"
+    )))
+    first.onInput?(.closed)
+    try #require(host.state == .inputChannelClosed(sessionID: "original"))
+    if networkEndsFirst {
+        try await host.receive(SignalingMessage(.sessionEnded(sessionID: "original", reason: .networkInterrupted)))
+    }
+    await host.disconnectInputChannelFailure(sessionID: "original")
+    if !networkEndsFirst {
+        #expect(messages.last == .sessionEnded(sessionID: "original", reason: .peerEnded))
+    }
+
+    try await host.receive(SignalingMessage(.sessionStarted(
+        sessionID: "retry", iceServers: [], controllerInstallationID: "controller-1"
+    )))
+
+    #expect(messages.last == .sessionEnded(sessionID: "retry", reason: .hostEndedSession))
+    #expect(peersCreated == 1)
+    await host.close()
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func idleSessionFromAnotherControllerDoesNotCancelOldInputRelease() async throws {
+    let capture = Capture()
+    let keyboard = RecordingKeyboardInjector()
+    let original = OfferPeer()
+    let other = OfferPeer()
+    var peers = [original, other]
+    var backgroundRetryStarted = false
+    let recovery = AsyncStream.makeStream(of: Void.self)
+    defer {
+        keyboard.permitted = true
+        recovery.continuation.finish()
+    }
+    let host = HostSessionEngine(
+        makeCapture: { capture }, permissionProbe: capture, access: grantedHostPermissions(),
+        injectKey: keyboard.post, sleepBeforeReleaseRetry: { phase, _ in
+            if case .background = phase {
+                backgroundRetryStarted = true
+                var wakeup = recovery.stream.makeAsyncIterator()
+                _ = await wakeup.next()
+            }
+        }, makePeer: { _, _ in peers.removeFirst() }, send: { _ in }
+    )
+    try await host.receive(SignalingMessage(.sessionStarted(
+        sessionID: "original", iceServers: [], controllerInstallationID: "controller-1"
+    )))
+    original.onInput?(.message(InputMessage(1, .keyDown("ShiftLeft"))))
+    try #require(await echoIDs(through: 1, from: original.echoes.stream) == [1])
+    keyboard.permitted = false
+    try await host.receive(SignalingMessage(.sessionEnded(sessionID: "original", reason: .networkInterrupted)))
+    try await waitFor { backgroundRetryStarted }
+    try #require(backgroundRetryStarted)
+
+    try await host.receive(SignalingMessage(.sessionStarted(
+        sessionID: "other", iceServers: [], controllerInstallationID: "controller-2"
+    )))
+    try #require(other.onInput != nil)
+    keyboard.permitted = true
+    recovery.continuation.finish()
+    try await waitFor(timeout: .seconds(1)) { keyboard.posted.count == 2 }
+    #expect(keyboard.posted.map(\.isDown) == [true, false])
+    await host.close()
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func replacementReleaseAllTakesOverFromBackgroundRetry() async throws {
+    let capture = Capture()
+    let keyboard = RecordingKeyboardInjector()
+    let mouse = RecordingMouseInjector(blockedReleases: [.left])
+    let original = OfferPeer()
+    let replacement = OfferPeer()
+    var peers = [original, replacement]
+    var waitingForBackgroundRelease = false
+    var cancelledBackgroundRelease = false
+    let recovery = AsyncStream.makeStream(of: Void.self)
+    defer {
+        keyboard.permitted = true
+        mouse.blockedReleases.removeAll()
+        recovery.continuation.finish()
+    }
+    let host = HostSessionEngine(
+        makeCapture: { capture }, permissionProbe: capture, access: grantedHostPermissions(),
+        inject: mouse.post, injectKey: keyboard.post,
+        sleepBeforeReleaseRetry: { phase, _ in
+            if phase == .background {
+                waitingForBackgroundRelease = true
+                var recovery = recovery.stream.makeAsyncIterator()
+                _ = await recovery.next()
+                cancelledBackgroundRelease = Task.isCancelled
+            }
+        }, makePeer: { _, _ in peers.removeFirst() }, send: { _ in }
+    )
+    try await host.receive(SignalingMessage(.sessionStarted(
+        sessionID: "original", iceServers: [], controllerInstallationID: "controller-1"
+    )))
+    original.onInput?(.message(InputMessage(1, .keyDown("ShiftLeft"))))
+    original.onInput?(.message(InputMessage(2, .down(.left, 1, .zero))))
+    try #require(await echoIDs(through: 2, from: original.echoes.stream) == [1, 2])
+
+    keyboard.permitted = false
+    try await host.receive(SignalingMessage(.sessionEnded(sessionID: "original", reason: .networkInterrupted)))
+    try await waitFor { waitingForBackgroundRelease && capture.sink == nil }
+    try #require(waitingForBackgroundRelease && capture.sink == nil)
+    try #require(original.closed)
+
+    let next = Task {
+        try await host.receive(SignalingMessage(.sessionStarted(
+            sessionID: "replacement", iceServers: [], controllerInstallationID: "controller-1"
+        )))
+    }
+    defer { next.cancel() }
+    try await waitFor(timeout: .milliseconds(500)) { replacement.onInput != nil && cancelledBackgroundRelease }
+    #expect(replacement.onInput != nil)
+    #expect(cancelledBackgroundRelease)
+    #expect(keyboard.posted.map(\.isDown) == [true])
+    #expect(mouse.posted.map(\.kind) == [.down(.left)])
+
+    keyboard.permitted = true
+    mouse.blockedReleases.removeAll()
+    if replacement.onInput == nil { recovery.continuation.finish() }
+    try await next.value
+    replacement.onInput?(.message(InputMessage(1, .releaseAll)))
+    try #require(await echoIDs(through: 1, from: replacement.echoes.stream) == [1])
+    #expect(keyboard.posted.map(\.isDown) == [true, false])
+    #expect(mouse.posted.map(\.kind) == [.down(.left), .up(.left)])
+    await host.close()
+}
+
 @Test(.timeLimit(.minutes(1))) @MainActor func sameControllerWaitsForOldSessionCleanupBeforeStartingAgain() async throws {
     let first = Capture()
     let power = RecordingHostPower()
@@ -3804,7 +3944,7 @@ private enum ProbeFailure: Error {
             return peers.removeFirst()
         }, send: { messages.append($0) }
     )
-    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "first", iceServers: [], controllerName: "MacBook")))
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "first", iceServers: [], controllerName: "MacBook", controllerInstallationID: "controller-1")))
     firstPeer.onInput?(.message(InputMessage(1, .keyDown("MetaLeft"))))
     #expect(await echoIDs(through: 1, from: firstPeer.echoes.stream) == [1])
 
@@ -3817,7 +3957,7 @@ private enum ProbeFailure: Error {
     access.onAccessibilityCheck = { requested = true }
     let next = Task {
         try await host.receive(SignalingMessage(.sessionStarted(
-            sessionID: "second", iceServers: [], controllerName: "MacBook"
+            sessionID: "second", iceServers: [], controllerName: "MacBook", controllerInstallationID: "controller-1"
         )))
     }
     defer { next.cancel() }

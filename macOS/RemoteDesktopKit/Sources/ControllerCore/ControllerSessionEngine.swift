@@ -103,6 +103,10 @@ public enum ControllerMouseEvent {
     }
     private var reconnection: Reconnection?
     public var reconnectStartedAt: ContinuousClock.Instant? { reconnection?.startedAt }
+    private var activeReconnectDeadline: ContinuousClock.Instant? {
+        guard let deadline = reconnection?.attemptDeadline, now() < deadline else { return nil }
+        return deadline
+    }
     private let sleepUntil: @MainActor (ContinuousClock.Instant) async throws -> Void
     @ObservationIgnored private var iceDisconnection: Task<Void, Never>?
     @ObservationIgnored private var reconnectTimer: Task<Void, Never>?
@@ -131,6 +135,8 @@ public enum ControllerMouseEvent {
     public private(set) var sessionStatistics: ControllerSessionStatistics?
     private enum InputChannelState { case connecting, open, closed }
     private var inputChannelState = InputChannelState.closed
+    private var reconnectInputResetPending = false
+    private var inputSuspendedForReconnect: Bool { reconnection != nil || reconnectInputResetPending }
     private var openPointerPeer: (any ControllerSessionPeer)? {
         guard inputChannelState != .closed, let peer = session?.peer as? any ControllerSessionPeer,
               peer.isPointerChannelOpen else { return nil }
@@ -189,7 +195,12 @@ public enum ControllerMouseEvent {
         guard pictureReady != ready else { return }
         pictureReady = ready
         if ready {
-            if reconnection != nil {
+            if let reconnection {
+                guard session != nil, activeReconnectDeadline != nil else { return }
+                reconnectInputResetPending = true
+                markSessionEstablished()
+                stopReconnecting()
+                state = reconnection.path ?? .connecting
                 flushOrderedInput()
             } else if session != nil {
                 markSessionEstablished()
@@ -218,7 +229,7 @@ public enum ControllerMouseEvent {
     }
 
     private func startKeyboardTap() {
-        guard !isShuttingDown, reconnectStartedAt == nil, windowFocused, pictureReady, inputChannelState == .open,
+        guard !isShuttingDown, !inputSuspendedForReconnect, windowFocused, pictureReady, inputChannelState == .open,
               !keyboardCaptureAvailable, accessibilityGranted, !accessibilityResetInProgress,
               orderedInput.first != .releaseAll else { return }
         let started = keyboard.start(
@@ -299,7 +310,7 @@ public enum ControllerMouseEvent {
     }
 
     public func mouse(_ event: ControllerMouseEvent, at position: CGPoint, in picture: CGRect) {
-        guard !isShuttingDown, reconnectStartedAt == nil, inputChannelState != .closed, position.x.isFinite, position.y.isFinite,
+        guard !isShuttingDown, !inputSuspendedForReconnect, inputChannelState != .closed, position.x.isFinite, position.y.isFinite,
               picture.width.isFinite, picture.height.isFinite, picture.width > 0, picture.height > 0,
               picture.minX.isFinite, picture.minY.isFinite else { return }
         if !picture.contains(position) {
@@ -334,7 +345,7 @@ public enum ControllerMouseEvent {
     }
 
     public func releaseInput() {
-        guard !isShuttingDown, reconnectStartedAt == nil, inputChannelState != .closed else { return }
+        guard !isShuttingDown, !inputSuspendedForReconnect, inputChannelState != .closed else { return }
         cancelPendingInput()
         flushOrderedInput()
     }
@@ -355,10 +366,9 @@ public enum ControllerMouseEvent {
     }
 
     private func flushOrderedInput() {
-        guard inputChannelState == .open else { return }
-        if let reconnection {
-            guard let deadline = reconnection.attemptDeadline, now() < deadline,
-                  reconnection.path != nil, iceDisconnection == nil, pictureReady else { return }
+        guard reconnection == nil, inputChannelState == .open else { return }
+        if reconnectInputResetPending {
+            guard iceDisconnection == nil, pictureReady else { return }
             if orderedInput.isEmpty { orderedInput = [.releaseAll] }
         }
         while let action = orderedInput.first {
@@ -370,11 +380,7 @@ public enum ControllerMouseEvent {
                 inputSendBlockedAt = nil
                 orderedInput.removeFirst()
                 if action == .releaseAll {
-                    if let path = reconnection?.path {
-                        markSessionEstablished()
-                        stopReconnecting()
-                        state = path
-                    }
+                    reconnectInputResetPending = false
                     startKeyboardTap()
                 }
                 continue
@@ -414,7 +420,7 @@ public enum ControllerMouseEvent {
     }
 
     public func displayFrame() {
-        if reconnectStartedAt != nil {
+        if inputSuspendedForReconnect {
             flushOrderedInput()
             return
         }
@@ -625,9 +631,7 @@ public enum ControllerMouseEvent {
                 catch { return }
             }
             guard let self, !Task.isCancelled, !isShuttingDown else { return }
-            if let reconnection {
-                guard let deadline = reconnection.attemptDeadline, now() < deadline else { return }
-            }
+            if reconnection != nil, activeReconnectDeadline == nil { return }
             guard let connection = makeConnection(address) else {
                 if reconnectStartedAt == nil {
                     restoringHostList = false
@@ -727,7 +731,7 @@ public enum ControllerMouseEvent {
     }
 
     private func sendReconnectRequest(to hostID: String, on connection: any SignalingConnection) {
-        guard let reconnection, let deadline = reconnection.attemptDeadline, now() < deadline,
+        guard let reconnection, let deadline = activeReconnectDeadline,
               reconnectSend == nil, !reconnection.awaitingSessionReply, session == nil else { return }
         reconnectSend = Task { [weak self] in
             guard let self, !Task.isCancelled, socket === connection else { return }
@@ -737,7 +741,7 @@ public enum ControllerMouseEvent {
                     guard !Task.isCancelled, socket === connection else { return }
                     self.reconnection?.sessionIDToEnd = nil
                 }
-                guard now() < deadline else {
+                guard activeReconnectDeadline == deadline else {
                     reconnectSend = nil
                     return
                 }
@@ -849,7 +853,7 @@ public enum ControllerMouseEvent {
                 guard attempt.awaitingSessionReply else { return }
                 reconnection?.awaitingSessionReply = false
                 reconnection?.sessionIDs.insert(id)
-                guard let deadline = attempt.attemptDeadline, now() < deadline else {
+                guard activeReconnectDeadline != nil else {
                     reconnection?.sessionIDToEnd = id
                     return
                 }
@@ -969,7 +973,7 @@ public enum ControllerMouseEvent {
         if event == .restored {
             iceDisconnection?.cancel()
             iceDisconnection = nil
-            if reconnectStartedAt != nil { flushOrderedInput() }
+            if reconnectInputResetPending { flushOrderedInput() }
             return
         }
         guard iceDisconnection == nil else { return }
@@ -991,8 +995,7 @@ public enum ControllerMouseEvent {
 
     private func setPeerState(_ newState: SessionState) {
         if reconnection != nil {
-            reconnection?.path = newState == .connecting ? nil : newState
-            flushOrderedInput()
+            reconnection?.path = newState
         } else {
             state = newState
         }
@@ -1106,6 +1109,7 @@ public enum ControllerMouseEvent {
         iceDisconnection = nil
         sessionEstablished = false
         reconnection?.path = nil
+        reconnectInputResetPending = false
         pictureReady = false
         statisticsTask?.cancel()
         statisticsTask = nil

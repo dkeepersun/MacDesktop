@@ -3713,7 +3713,11 @@ private final class InputTestVideoSink: SharedDisplayVideoSink {
     }
 
     func advance(to seconds: Int, wakeWaiters: Bool = true) {
-        elapsed = .seconds(seconds)
+        advance(to: .seconds(seconds), wakeWaiters: wakeWaiters)
+    }
+
+    func advance(to time: Duration, wakeWaiters: Bool = true) {
+        elapsed = time
         guard wakeWaiters else { return }
         let ready = waiting.filter { $0.0 <= now }
         waiting.removeAll { $0.0 <= now }
@@ -3803,6 +3807,59 @@ private final class InputTestVideoSink: SharedDisplayVideoSink {
 
     clock.advance(to: 3)
     try #require(await waitFor(.seconds(1)) { fixture.connection.requestedHosts.count == 3 })
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func firstFrameRestoresTheSessionBeforeInputOpens() async throws {
+    let clock = ReconnectClock()
+    let connection = FakeSignalingConnection()
+    let original = AnswerPeer()
+    let replacement = AnswerPeer()
+    var peers = [original, replacement]
+    let keyboard = FakeKeyboardTap()
+    let host = Device(role: .host, name: "Mac mini", installationID: "mini-1", online: true)
+    let controller = ControllerSessionEngine(
+        name: "MacBook", installationID: "install-1", makePeer: { _, _ in peers.removeFirst() },
+        access: FakeControllerPermissionAccess(), makeConnection: { _ in connection }, keyboard: keyboard,
+        now: { clock.now }, sleepUntil: clock.sleep
+    )
+    defer { connection.finish() }
+    controller.connect(to: "server")
+    try await connection.waitForRegistration()
+    try await connection.deliver(SignalingMessage(.deviceList([host])))
+    try #require(await controller.requestSession(with: host))
+    try await connection.deliver(SignalingMessage(.sessionStarted(sessionID: "original", iceServers: [])))
+    controller.setSessionWindowFocused(true)
+    controller.setSessionPictureReady(true)
+    original.onInput?(.opened)
+    await original.onPathChange?(.failed)
+    clock.advance(to: 1)
+    try #require(await waitFor(.seconds(1)) { connection.requestedHosts.count == 2 })
+
+    try await connection.deliver(SignalingMessage(.sessionStarted(sessionID: "replacement", iceServers: [])))
+    await replacement.onPathChange?(.direct)
+    replacement.isPointerChannelOpen = true
+    clock.advance(to: .milliseconds(2_900))
+    controller.setSessionPictureReady(true)
+    #expect(controller.state == .direct)
+    #expect(controller.reconnectStartedAt == nil)
+
+    let picture = CGRect(x: 0, y: 0, width: 1, height: 1)
+    let point = CGPoint(x: 0.5, y: 0.5)
+    clock.advance(to: .milliseconds(3_100))
+    try await connection.deliver(SignalingMessage(.deviceList([host])))
+    controller.mouse(.move, at: point, in: picture)
+    controller.mouse(.down(.left, 1), at: point, in: picture)
+    controller.displayFrame()
+    #expect(!keyboard.key("KeyA"))
+    #expect(replacement.inputSent.isEmpty)
+    #expect(replacement.pointerSent.isEmpty)
+
+    replacement.onInput?(.opened)
+    #expect(keyboard.key("KeyB"))
+    #expect(replacement.inputSent.map(\.action) == [.releaseAll, .keyDown("KeyB")])
+    #expect(!replacement.closed)
+    #expect(controller.sessionHostID == host.installationID)
+    #expect(connection.requestedHosts.count == 2)
 }
 
 @Test(.timeLimit(.minutes(1)), arguments: [true, false])
@@ -3932,12 +3989,13 @@ private final class InputTestVideoSink: SharedDisplayVideoSink {
     #expect(newPeer.inputAttempts.isEmpty)
     controller.setSessionPictureReady(true)
     #expect(newPeer.inputAttempts.map(\.action) == [.releaseAll])
-    #expect(controller.state == .reconnecting)
+    #expect(controller.state == .relay)
+    #expect(!controller.keyboardCaptureAvailable)
     controller.mouse(.move, at: point, in: picture)
     controller.displayFrame()
     #expect(newPeer.pointerSent.isEmpty)
     newPeer.rejectedAction = nil
-    try #require(await waitFor(.seconds(1)) { controller.state == .relay })
+    try #require(await waitFor(.seconds(1)) { controller.keyboardCaptureAvailable })
     #expect(controller.sessionHostID == host.installationID)
     #expect(controller.keyboardCaptureAvailable)
     #expect(!controller.keyboardCaptureActive)
