@@ -1271,6 +1271,34 @@ private enum FileClipboardDelivery: CaseIterable {
     #expect(files.receivedNames == [])
 }
 
+@Test(arguments: [UInt64.max - 1, UInt64.max]) @MainActor func clipboardStillSynchronizesAfterAnOutOfRangeFileRevision(
+    revision: UInt64
+) throws {
+    let files = try TransferDirectories()
+    defer { files.remove() }
+    let pair = ClipboardPair(fileConfiguration: files.configuration)
+    defer { pair.close() }
+    let id = UUID()
+    let encoder = JSONEncoder()
+    let start = TransferControl(.fileStart, id: id, byteCount: 0, manifestByteCount: 1, revision: revision)
+    let cancel = TransferControl(.fileCancel, id: id)
+    pair.controllerChannel.receive([(try encoder.encode(start), false), (try encoder.encode(cancel), false)])
+    #expect(pair.receivedFileBytes.isEmpty)
+    #expect(pair.controllerChannel.controls.contains {
+        $0.type == .fileError && $0.transferID == id && $0.reason == .invalidContent
+    })
+    pair.deliver()
+
+    pair.controllerClipboard.copy("第一次正常复制")
+    pair.controller.checkClipboard()
+    pair.deliver()
+    #expect(pair.hostClipboard.text == "第一次正常复制")
+    pair.hostClipboard.copy("反方向的下一次复制")
+    pair.host.checkClipboard()
+    pair.deliver()
+    #expect(pair.controllerClipboard.text == "反方向的下一次复制")
+}
+
 @Test @MainActor func clipboardRecoversAfterBackpressuredErrors() throws {
     let pair = ClipboardPair()
     defer { pair.close() }
@@ -1286,6 +1314,42 @@ private enum FileClipboardDelivery: CaseIterable {
     #expect(pair.controllerChannel.controls.contains { $0.reason == .invalidContent })
     pair.deliver()
     #expect(pair.hostClipboard.text == "next clipboard copy")
+}
+
+@Test(arguments: [false, true]) @MainActor func admittedClipboardFailureSurvivesRejectedFileStarts(
+    writeFails: Bool
+) throws {
+    let files = try TransferDirectories()
+    defer { files.remove() }
+    let pair = ClipboardPair(fileConfiguration: files.configuration)
+    defer { pair.close() }
+    let packets = try pair.collectCopy("不能交付的复制", from: .host)
+    let start = try #require(packets.first)
+    let end = try #require(packets.last)
+    let id = try JSONDecoder().decode(TransferControl.self, from: start.data).transferID
+    let reason: TransferControl.Failure = writeFails ? .clipboardWriteFailed : .invalidContent
+
+    pair.controllerChannel.bufferedAmount = 512 * 1024
+    pair.controllerClipboard.failNextWrite = writeFails
+    pair.controllerChannel.receive(writeFails ? packets : [start, end])
+    #expect(pair.controllerFailures == [reason])
+
+    let encoder = JSONEncoder()
+    for _ in 0..<64 {
+        let invalid = TransferControl(.fileStart, id: UUID(), byteCount: -1, manifestByteCount: 1, revision: 2)
+        pair.controllerChannel.receive([(try encoder.encode(invalid), false)])
+    }
+    #expect(pair.controllerChannel.sent.isEmpty)
+    pair.controllerChannel.bufferedAmount = 128 * 1024
+    pair.controller.checkClipboard()
+    #expect(pair.controllerChannel.controls.contains { $0.type == .error && $0.transferID == id && $0.reason == reason })
+    pair.deliver()
+    #expect(pair.hostFailures == [reason])
+
+    pair.hostClipboard.copy("恢复后的复制")
+    pair.host.checkClipboard()
+    pair.deliver()
+    #expect(pair.controllerClipboard.text == "恢复后的复制")
 }
 
 @Test @MainActor func clipboardAcknowledgesSuccessfulWritesAfterBackpressure() throws {
@@ -1506,6 +1570,93 @@ private enum FileClipboardDelivery: CaseIterable {
     }
 }
 
+private enum StagingMove: CaseIterable, Sendable {
+    case beforeWriting, beforePublishing, beforeCancelling
+}
+
+@Test(arguments: StagingMove.allCases)
+@MainActor private func finderTransferKeepsUsingTheStagingDirectoryAfterItMoves(_ move: StagingMove) async throws {
+    let files = try TransferDirectories()
+    defer { files.remove() }
+    let receiver = RelocatingReceivingFolder(directory: files.destination, moveBeforeWriting: move == .beforeWriting)
+    let pair = ClipboardPair(fileConfiguration: FileTransferConfiguration(receivingFolder: receiver))
+    defer { pair.close() }
+
+    let id = UUID()
+    let encoder = JSONEncoder()
+    let contents = Data([4, 5, 6])
+    let manifest = Data(#"[{"root":0,"path":["folder"]},{"root":0,"path":["folder","sample.bin"],"byteCount":3}]"#.utf8)
+    let start = TransferControl(.fileStart, id: id, byteCount: contents.count, manifestByteCount: manifest.count, revision: 1)
+    let chunk = TransferChunk(kind: .file, id: id, sequence: 0, payload: manifest + contents)
+    pair.controllerChannel.receive([(try encoder.encode(start), false), (chunk.encode(), true)])
+    try #require(await pair.waitFor {
+        pair.controllerChannel.controls.contains { $0.type == .fileProgress && $0.transferID == id }
+    })
+
+    let replacement: URL
+    if move == .beforeWriting {
+        let existing = try #require(files.receivedNames?.first { $0 != receiver.relocated.lastPathComponent })
+        replacement = files.destination.appendingPathComponent(existing, isDirectory: true)
+    } else {
+        let existing = try #require(files.receivedNames?.first)
+        replacement = files.destination.appendingPathComponent(existing, isDirectory: true)
+        try receiver.moveStaging(from: replacement)
+    }
+    let end = TransferControl(move == .beforeCancelling ? .fileCancel : .fileEnd, id: id)
+    pair.controllerChannel.receive([(try encoder.encode(end), false)])
+    try #require(await pair.waitFor {
+        pair.cancelledFiles.contains(id) || pair.completedFiles.contains(id) || !pair.fileFailures.isEmpty
+    })
+    let manager = FileManager.default
+    let published = files.destination.appendingPathComponent("folder", isDirectory: true)
+    let replacementChild = replacement.appendingPathComponent("existing.bin")
+    #expect(try Data(contentsOf: replacementChild) == Data([7, 8, 9]))
+    #expect(try manager.contentsOfDirectory(atPath: replacement.path) == ["existing.bin"])
+
+    if move == .beforeCancelling {
+        #expect(pair.cancelledFiles == [id])
+        #expect(pair.controllerClipboard.items.isEmpty)
+        #expect(!manager.fileExists(atPath: published.path))
+    } else {
+        #expect(pair.completedFiles == [id])
+        #expect(try Data(contentsOf: published.appendingPathComponent("sample.bin")) == contents)
+        #expect(pair.controllerClipboard.items == [[.init(.fileURL, Data(published.absoluteString.utf8))]])
+    }
+    #expect(await pair.waitFor { !manager.fileExists(atPath: receiver.relocated.path) })
+}
+
+private struct RelocatingReceivingFolder: FileReceivingFolder {
+    private let folder: LocalReceivingFolder
+    private let moveBeforeWriting: Bool
+    let relocated: URL
+
+    init(directory: URL, moveBeforeWriting: Bool) {
+        folder = LocalReceivingFolder(directory: directory, owner: .controller)
+        self.moveBeforeWriting = moveBeforeWriting
+        relocated = directory.appendingPathComponent("renamed-staging", isDirectory: true)
+    }
+
+    func makeStagingDirectory() throws -> FileStagingDirectory {
+        let staging = try folder.makeStagingDirectory()
+        if moveBeforeWriting { try moveStaging(from: staging.url) }
+        return staging
+    }
+
+    func moveStaging(from staging: URL) throws {
+        let manager = FileManager.default
+        try manager.moveItem(at: staging, to: relocated)
+        try manager.createDirectory(at: staging, withIntermediateDirectories: false)
+        try Data([7, 8, 9]).write(to: staging.appendingPathComponent("existing.bin"))
+    }
+
+    func publish(_ roots: [StagedFile], from staging: FileStagingDirectory) throws -> [URL] {
+        try folder.publish(roots, from: staging)
+    }
+
+    func discard(_ staging: FileStagingDirectory) { folder.discard(staging) }
+    func discardStaleTransfers() { folder.discardStaleTransfers() }
+}
+
 private struct FailingReceivingFolder: FileReceivingFolder {
     private let receivingFolder: LocalReceivingFolder
 
@@ -1516,13 +1667,13 @@ private struct FailingReceivingFolder: FileReceivingFolder {
         self.afterFirstMove = afterFirstMove
     }
 
-    func makeStagingDirectory() throws -> URL { try receivingFolder.makeStagingDirectory() }
-    func publish(_ roots: [StagedFile], from staging: URL) throws -> [URL] {
+    func makeStagingDirectory() throws -> FileStagingDirectory { try receivingFolder.makeStagingDirectory() }
+    func publish(_ roots: [StagedFile], from staging: FileStagingDirectory) throws -> [URL] {
         guard afterFirstMove, let last = roots.last else { throw CocoaError(.fileWriteNoPermission) }
         try FileManager.default.removeItem(at: last.url)
         return try receivingFolder.publish(roots, from: staging)
     }
-    func discard(_ staging: URL) { receivingFolder.discard(staging) }
+    func discard(_ staging: FileStagingDirectory) { receivingFolder.discard(staging) }
     func discardStaleTransfers() { receivingFolder.discardStaleTransfers() }
 }
 

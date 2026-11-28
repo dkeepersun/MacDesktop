@@ -94,6 +94,7 @@ package enum FileTransferEvent {
 
     private let sender: TransferSender
     private let configuration: FileTransferConfiguration
+    private let acceptsRevision: (UInt64) -> Bool
     private let onStart: (UUID, UInt64) -> Void
     private let onFiles: (UUID, [URL]) -> Void
     private let onDiscard: (UUID) -> Bool
@@ -111,12 +112,14 @@ package enum FileTransferEvent {
 
     init(sender: TransferSender, configuration: FileTransferConfiguration,
          now: @escaping () -> ContinuousClock.Instant,
+         acceptsRevision: @escaping (UInt64) -> Bool,
          onStart: @escaping (UUID, UInt64) -> Void, onFiles: @escaping (UUID, [URL]) -> Void,
          onDiscard: @escaping (UUID) -> Bool, onRejectedStart: @escaping (UUID, TransferControl.Failure) -> Void,
          onEvent: @escaping (FileTransferEvent) -> Void) {
         self.sender = sender
         self.configuration = configuration
         self.now = now
+        self.acceptsRevision = acceptsRevision
         self.onStart = onStart
         self.onFiles = onFiles
         self.onDiscard = onDiscard
@@ -243,7 +246,7 @@ package enum FileTransferEvent {
             return
         }
         guard !knownFileIDs.contains(id) else { return }
-        guard control.contentType == nil, let revision = control.revision, revision > 0,
+        guard control.contentType == nil, let revision = control.revision, acceptsRevision(revision),
               let manifestBytes = control.manifestByteCount, (1...FileManifest.maximumManifestBytes).contains(manifestBytes),
               let total = control.byteCount, (0...(FileManifest.maximumWireBytes - manifestBytes)).contains(total) else {
             onRejectedStart(id, .invalidContent)
