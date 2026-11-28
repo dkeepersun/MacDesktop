@@ -35,6 +35,10 @@ private func listenForSignaling(autoReplyPing: Bool) async throws
     }
 }
 
+/// Only keeps a frame read that never completes from hanging the test; a loaded machine can delay each main-actor
+/// receive and Network.framework callback by seconds, so the limit stays well inside the one-minute test limit.
+private let signalingExchangeLimit: Duration = .seconds(30)
+
 private enum SignalingSocketScenario: CaseIterable {
     case stalled, replaced, accessDenied, goingAway, cancelled
 }
@@ -57,7 +61,7 @@ private enum SignalingSocketScenario: CaseIterable {
     let server = try #require(await accepted.next())
     defer { server.cancel() }
     let watchdog = Task {
-        try await Task.sleep(for: .seconds(4))
+        try await Task.sleep(for: signalingExchangeLimit)
         Issue.record("Signaling did not finish the \(scenario) exchange before the test deadline")
         server.cancel()
     }
@@ -129,7 +133,7 @@ private enum SignalingSocketScenario: CaseIterable {
     let server = try #require(await accepted.next())
     defer { server.cancel() }
     let watchdog = Task {
-        try await Task.sleep(for: .seconds(4))
+        try await Task.sleep(for: signalingExchangeLimit)
         Issue.record("Signaling did not finish the UTF-8 exchange for \(role) before the test deadline")
         server.cancel()
     }
