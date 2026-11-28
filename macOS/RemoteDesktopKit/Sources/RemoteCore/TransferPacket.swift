@@ -3,10 +3,12 @@ import Foundation
 package struct TransferControl: Codable {
     package enum Kind: String, Codable {
         case start, end, cancel, ack, error, clipboardSync
+        case fileStart, fileProgress, fileEnd, fileCancel, fileAck, fileError
     }
 
     package enum Failure: String, Codable {
-        case invalidContent, clipboardWriteFailed, clipboardTooLarge, clipboardTooManyItems
+        case invalidContent, clipboardWriteFailed, clipboardTooLarge, clipboardTooManyItems, fileTransferFailed
+        case sourceChanged
     }
 
     package var type: Kind
@@ -17,10 +19,11 @@ package struct TransferControl: Codable {
     package var revision: UInt64?
     package var enabled: Bool?
     package var reason: Failure?
+    package var nextSequence: Int?
 
     package init(
         _ type: Kind, id: UUID, contentType: String? = nil, byteCount: Int? = nil, manifestByteCount: Int? = nil,
-        revision: UInt64? = nil, enabled: Bool? = nil, reason: Failure? = nil
+        revision: UInt64? = nil, enabled: Bool? = nil, reason: Failure? = nil, nextSequence: Int? = nil
     ) {
         self.type = type
         transferID = id
@@ -30,35 +33,52 @@ package struct TransferControl: Codable {
         self.revision = revision
         self.enabled = enabled
         self.reason = reason
+        self.nextSequence = nextSequence
     }
 }
 
 package struct TransferChunk {
-    private static let headerSize = 20
+    package enum Kind: UInt8 {
+        case clipboard = 1
+        case file = 2
+    }
+
+    private static let sequenceOffset = 17
+    private static let headerSize = sequenceOffset + MemoryLayout<UInt32>.size
     package static let maximumPacketSize = 64 * 1024
     package static let maximumPayloadSize = maximumPacketSize - headerSize
 
+    package let kind: Kind
     package let id: UUID
     package let sequence: UInt32
     package let payload: Data
 
-    package init(id: UUID, sequence: UInt32, payload: Data) {
+    package init(kind: Kind = .clipboard, id: UUID, sequence: UInt32, payload: Data) {
+        self.kind = kind
         self.id = id
         self.sequence = sequence
         self.payload = payload
     }
 
     package init?(packet: Data) {
-        guard packet.count > Self.headerSize, packet.count <= Self.maximumPacketSize else { return nil }
-        let (bytes, sequence) = packet.withUnsafeBytes {
-            ($0.loadUnaligned(as: uuid_t.self), $0.loadUnaligned(fromByteOffset: 16, as: UInt32.self))
+        guard packet.count > Self.headerSize, packet.count <= Self.maximumPacketSize,
+              let (kind, id) = Self.identity(in: packet) else { return nil }
+        let sequence = packet.withUnsafeBytes {
+            $0.loadUnaligned(fromByteOffset: Self.sequenceOffset, as: UInt32.self)
         }
-        self.init(id: UUID(uuid: bytes), sequence: UInt32(bigEndian: sequence),
+        self.init(kind: kind, id: id, sequence: UInt32(bigEndian: sequence),
                   payload: packet.dropFirst(Self.headerSize))
     }
 
+    static func identity(in packet: Data) -> (kind: Kind, id: UUID)? {
+        guard packet.count >= sequenceOffset, let tag = packet.first, let kind = Kind(rawValue: tag) else { return nil }
+        let id = packet.withUnsafeBytes { UUID(uuid: $0.loadUnaligned(fromByteOffset: 1, as: uuid_t.self)) }
+        return (kind, id)
+    }
+
     package func encode() -> Data {
-        var packet = withUnsafeBytes(of: id.uuid) { Data($0) }
+        var packet = Data([kind.rawValue])
+        withUnsafeBytes(of: id.uuid) { packet.append(contentsOf: $0) }
         withUnsafeBytes(of: sequence.bigEndian) { packet.append(contentsOf: $0) }
         packet.append(payload)
         return packet
