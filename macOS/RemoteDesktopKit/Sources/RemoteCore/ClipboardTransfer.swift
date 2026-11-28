@@ -298,7 +298,7 @@ public enum TransferChannelEvent: Sendable {
         guard role == .controller, value != preferred else { return }
         preferred = value
         guard poll != nil else { return }
-        resetContent()
+        resetClipboardContent()
         pendingPolicy = nil
         resetClipboardBaseline()
         sendPreference()
@@ -308,14 +308,24 @@ public enum TransferChannelEvent: Sendable {
         files?.cancel(id: id)
     }
 
+    package var canSendFileDrop: Bool {
+        role == .controller && files != nil && poll != nil && channel.bufferedAmount != nil
+    }
+
+    package func sendFileDrop(_ urls: [URL]) -> Bool {
+        guard canSendFileDrop, !urls.isEmpty, urls.allSatisfy(\.isFileURL), let files else { return false }
+        files.startSelection(urls, delivery: .finder)
+        return true
+    }
+
     package func checkClipboard() {
         guard poll != nil, channel.bufferedAmount != nil else { return }
         flushPolicy()
+        files?.flush()
+        flushErrors()
         guard enabled || changeCount == nil else { return }
         if enabled {
-            files?.flush()
             flushClipboardAck()
-            flushErrors()
         }
 
         if !observeClipboard(), enabled { flushContent() }
@@ -360,7 +370,7 @@ public enum TransferChannelEvent: Sendable {
         changeCount = count
         localCopyGeneration += 1
         pendingCopy = nil
-        files?.discardUnstartedSelection()
+        files?.discardUnstartedSelection(clipboardOnly: true)
 
         // Reserve the revision when the local copy is observed so a remote start cannot
         // change which copy wins just by arriving before a slow provider finishes.
@@ -427,7 +437,7 @@ public enum TransferChannelEvent: Sendable {
         case let .files(urls) where copyIsCurrent:
             if let version = read.version, let files {
                 clipboardVersion = version
-                files.startSelection(urls, revision: version.revision)
+                files.startSelection(urls, delivery: .clipboard(version.revision))
             }
         case .invalidContent where copyIsCurrent:
             reportFailure(.invalidContent, id: UUID())
@@ -455,7 +465,7 @@ public enum TransferChannelEvent: Sendable {
         case let .message(data, isBinary):
             guard poll != nil, channel.bufferedAmount != nil else { return }
             if isBinary {
-                if enabled { receiveChunk(data) }
+                receiveChunk(data)
             } else if data.count <= TransferChunk.maximumPacketSize, !data.contains(0),
                       String(data: data, encoding: .utf8) != nil,
                       let control = try? JSONDecoder().decode(TransferControl.self, from: data) {
@@ -494,14 +504,16 @@ public enum TransferChannelEvent: Sendable {
         firstPolicy = true
         clipboardObservation?.cancel()
         clipboardObservation = nil
-        resetContent()
+        files?.stop()
+        resetClipboardContent()
+        pendingErrors.removeAll()
         sender.reset()
         onEvent?(.statusChanged(.unavailable))
     }
 
-    private func resetContent() {
+    private func resetClipboardContent() {
         enabled = false
-        files?.stop()
+        files?.resetClipboardTransfers()
         incomingFileCopy = nil
         clipboardRead?.operation.cancel()
         clipboardRead = nil
@@ -514,7 +526,7 @@ public enum TransferChannelEvent: Sendable {
         outgoing = nil
         pendingCopy = nil
         pendingClipboardAck = nil
-        pendingErrors.removeAll()
+        pendingErrors.removeAll { !$0.type.isFileControl }
         highestRevision = 0
         clipboardVersion = nil
         localCopyGeneration = 0
@@ -562,10 +574,15 @@ public enum TransferChannelEvent: Sendable {
     }
 
     private func receiveControl(_ message: TransferControl) {
-        guard enabled || message.type == .clipboardSync || message.type == .ack else { return }
+        guard enabled || message.type.isFileControl || message.type == .clipboardSync || message.type == .ack else { return }
         let id = message.transferID
         switch message.type {
         case .fileStart:
+            if message.destination == .finder {
+                guard role == .host else { return }
+            } else {
+                guard enabled else { return }
+            }
             if let files {
                 files.receiveStart(message)
             } else {
@@ -586,7 +603,7 @@ public enum TransferChannelEvent: Sendable {
             let needsBaseline = !firstPolicy || !value
             firstPolicy = false
             preferred = value
-            resetContent()
+            resetClipboardContent()
             // The ordered acknowledgement follows any content queued under the previous setting.
             pendingPolicy = TransferControl(.ack, id: id)
             if needsBaseline { resetClipboardBaseline() }
@@ -729,14 +746,14 @@ public enum TransferChannelEvent: Sendable {
             guard let (kind, id) = TransferChunk.identity(in: data) else { return }
             switch kind {
             case .file: files?.rejectMalformedChunk(id: id)
-            case .clipboard: if incoming?.id == id { reject(id) }
+            case .clipboard: if enabled, incoming?.id == id { reject(id) }
             }
             return
         }
         switch chunk.kind {
         case .file: files?.receive(chunk)
         case .clipboard:
-            guard incoming?.id == chunk.id else { return }
+            guard enabled, incoming?.id == chunk.id else { return }
             if incoming?.append(chunk) == false { reject(chunk.id) }
         }
     }

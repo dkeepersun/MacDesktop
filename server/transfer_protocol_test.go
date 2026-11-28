@@ -25,6 +25,7 @@ func TestTransferFixturesRoundTrip(t *testing.T) {
 		ByteCount         *int   `json:"byteCount,omitempty"`
 		NextSequence      *int   `json:"nextSequence,omitempty"`
 		Revision          uint64 `json:"revision,omitempty"`
+		Destination       string `json:"destination,omitempty"`
 		Enabled           *bool  `json:"enabled,omitempty"`
 		Reason            string `json:"reason,omitempty"`
 	}
@@ -38,6 +39,7 @@ func TestTransferFixturesRoundTrip(t *testing.T) {
 		{"start", "start"},
 		{"start-mixed", "start"},
 		{"file-start", "fileStart"},
+		{"file-drop-start", "fileStart"},
 		{"file-progress", "fileProgress"},
 		{"file-end", "fileEnd"},
 		{"file-cancel", "fileCancel"},
@@ -118,6 +120,12 @@ func TestTransferFixturesRoundTrip(t *testing.T) {
 					t.Fatal(err)
 				}
 				assertSameJSON(t, manifestJSON, encoded)
+			case "file-drop-start":
+				if message.Destination != "finder" || message.Revision != 0 ||
+					message.ContentType != "" || message.ByteCount == nil || *message.ByteCount != 6 ||
+					message.ManifestByteCount != 130 {
+					t.Fatalf("invalid file drop start: %s", original)
+				}
 			case "file-progress":
 				if message.NextSequence == nil || *message.NextSequence != 1 {
 					t.Fatalf("invalid file acknowledgement: %s", original)

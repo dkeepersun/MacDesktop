@@ -4,11 +4,22 @@ package struct TransferControl: Codable {
     package enum Kind: String, Codable {
         case start, end, cancel, ack, error, clipboardSync
         case fileStart, fileProgress, fileEnd, fileCancel, fileAck, fileError
+
+        var isFileControl: Bool {
+            switch self {
+            case .fileStart, .fileProgress, .fileEnd, .fileCancel, .fileAck, .fileError: true
+            default: false
+            }
+        }
     }
 
     package enum Failure: String, Codable {
         case invalidContent, clipboardWriteFailed, clipboardTooLarge, clipboardTooManyItems, fileTransferFailed
         case sourceChanged
+    }
+
+    package enum FileDestination: String, Codable {
+        case finder
     }
 
     package var type: Kind
@@ -17,13 +28,15 @@ package struct TransferControl: Codable {
     package var manifestByteCount: Int?
     package var byteCount: Int?
     package var revision: UInt64?
+    package var destination: FileDestination?
     package var enabled: Bool?
     package var reason: Failure?
     package var nextSequence: Int?
 
     package init(
         _ type: Kind, id: UUID, contentType: String? = nil, byteCount: Int? = nil, manifestByteCount: Int? = nil,
-        revision: UInt64? = nil, enabled: Bool? = nil, reason: Failure? = nil, nextSequence: Int? = nil
+        revision: UInt64? = nil, destination: FileDestination? = nil,
+        enabled: Bool? = nil, reason: Failure? = nil, nextSequence: Int? = nil
     ) {
         self.type = type
         transferID = id
@@ -31,6 +44,7 @@ package struct TransferControl: Codable {
         self.byteCount = byteCount
         self.manifestByteCount = manifestByteCount
         self.revision = revision
+        self.destination = destination
         self.enabled = enabled
         self.reason = reason
         self.nextSequence = nextSequence

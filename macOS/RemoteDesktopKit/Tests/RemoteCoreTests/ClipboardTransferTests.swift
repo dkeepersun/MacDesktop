@@ -1867,6 +1867,7 @@ private struct TransferDirectories {
     ("start", "start"),
     ("start-mixed", "start"),
     ("file-start", "fileStart"),
+    ("file-drop-start", "fileStart"),
     ("file-progress", "fileProgress"),
     ("file-end", "fileEnd"),
     ("file-cancel", "fileCancel"),
@@ -1886,6 +1887,10 @@ func clipboardTransferControlFixtureRoundTrip(_ fixture: String, _ kind: String)
     let original = try Data(contentsOf: url)
     let decoded = try JSONDecoder().decode(TransferControl.self, from: original)
     #expect(decoded.type.rawValue == kind)
+    if fixture == "file-drop-start" {
+        #expect(decoded.destination == .finder)
+        #expect(decoded.revision == nil)
+    }
     if fixture == "error-source-changed" { #expect(decoded.reason == .sourceChanged) }
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.sortedKeys]
