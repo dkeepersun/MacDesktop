@@ -112,6 +112,8 @@ class SessionWindow: NSWindow, NSWindowDelegate {
 
     func windowWillEnterFullScreen(_ notification: Notification) {
         transitioningFullScreen = true
+        presentation.showsKeyboardPermissions = false
+        presentation.showsStatistics = false
         presentation.fullScreenTopInset = max(28, screen?.safeAreaInsets.top ?? 0)
     }
 
@@ -292,14 +294,11 @@ struct SessionWindowBackground: NSViewRepresentable {
         private var hold: Task<Void, Never>?
 
         override var mouseDownCanMoveWindow: Bool { false }
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
         override func mouseDown(with event: NSEvent) {
             clearPress()
             guard let window, !window.styleMask.contains(.fullScreen) else { return }
-            if event.clickCount > 1 {
-                window.toggleFullScreen(nil)
-                return
-            }
             press = event
             hold = Task { [weak self, weak window] in
                 do { try await Task.sleep(for: .milliseconds(500)) } catch { return }

@@ -36,15 +36,21 @@ struct SessionCommands: Commands {
             Divider()
 
             Button(presentation?.showsToolbar == false ? "显示工具栏" : "隐藏工具栏") { window?.perform(.toolbar) }
-                .keyboardShortcut("t", modifiers: [.control, .command])
+                .keyboardShortcut(SessionLocalShortcut.toolbar.menuShortcut)
                 .disabled(window == nil)
             Button(presentation?.isFullScreen == true ? "退出全屏" : "全屏") { window?.perform(.fullScreen) }
-                .keyboardShortcut("f", modifiers: [.control, .command])
+                .keyboardShortcut(SessionLocalShortcut.fullScreen.menuShortcut)
                 .disabled(window == nil)
             Button("断开会话") { window?.perform(.disconnect) }
-                .keyboardShortcut("x", modifiers: [.control, .command])
+                .keyboardShortcut(SessionLocalShortcut.disconnect.menuShortcut)
                 .disabled(!active)
         }
+    }
+}
+
+private extension SessionLocalShortcut {
+    var menuShortcut: KeyboardShortcut {
+        KeyboardShortcut(KeyEquivalent(Character(rawValue)), modifiers: [.control, .command])
     }
 }
 
@@ -61,6 +67,37 @@ private func sessionZoomPicker(_ presentation: SessionPresentation) -> some View
     Picker("画面缩放", selection: Binding(get: { presentation.effectiveZoom }, set: { presentation.zoom = $0 })) {
         ForEach(SessionZoom.allCases, id: \.self) { mode in
             Text(mode.rawValue).tag(mode)
+        }
+    }
+}
+
+struct SessionWindowContent<Video: View, Permissions: View>: View {
+    let controller: ControllerSessionEngine
+    let video: WebRTCVideo
+    let presentation: SessionPresentation
+    var isApplicationActive: () -> Bool = { NSApp.isActive }
+    let reconnectEnded: () -> Void
+    @ViewBuilder let videoContent: () -> Video
+    @ViewBuilder let permissions: () -> Permissions
+
+    var body: some View {
+        SessionFileDropView(controller: controller) {
+            SessionView(controller: controller, video: video, presentation: presentation,
+                        isApplicationActive: isApplicationActive, videoContent: videoContent, permissions: permissions)
+        }
+        .overlay {
+            if let drag = controller.fileDrag {
+                ZStack {
+                    Color.black.opacity(0.5)
+                    Label(drag == .copy ? "松手传到主机" : "仅支持复制", systemImage: "arrow.down.document")
+                        .font(.title2.weight(.semibold))
+                        .foregroundStyle(.white)
+                }
+                .allowsHitTesting(false)
+            }
+        }
+        .onChange(of: controller.state) { previous, current in
+            if previous == .reconnecting, !current.active { reconnectEnded() }
         }
     }
 }
@@ -97,6 +134,7 @@ struct SessionView<Video: View, Permissions: View>: View {
                             .frame(width: 200)
                             .background(controlRegion)
                             .padding(8)
+                            .padding(.top, presentation.fullScreenTopInset ?? 0)
                     }
                 }
                 .overlay {

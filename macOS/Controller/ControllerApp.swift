@@ -49,7 +49,11 @@ struct ControllerApp: App {
 
         Settings {
             ControllerSettings(
-                name: controller.name, accessKey: accessKey, serverAddress: serverAddressOverride, controller: controller
+                name: controller.name, accessKey: accessKey, serverAddress: serverAddressOverride, controller: controller,
+                toolbarDefaultChanged: { visible in
+                    SessionPresentation.setToolbarDefault(visible)
+                    appDelegate.sessionWindow?.presentation.showsToolbar = visible
+                }
             ) { name, newAccessKey, newAddress in
                 if !accessKey.utf8.elementsEqual(newAccessKey.utf8) {
                     guard ControllerAccessKey.save(newAccessKey) else { return false }
@@ -84,29 +88,17 @@ struct ControllerApp: App {
             }
         }
         window.installContent(
-            SessionFileDropView(controller: controller) {
-                SessionView(controller: controller, video: video, presentation: presentation) {
-                    WebRTCVideoView(video: video)
-                } permissions: {
-                    permissionRows(inSessionToolbar: true)
-                }
-            }
-            .overlay {
-                if let drag = controller.fileDrag {
-                    ZStack {
-                        Color.black.opacity(0.5)
-                        Label(drag == .copy ? "松手传到主机" : "仅支持复制", systemImage: "arrow.down.document")
-                            .font(.title2.weight(.semibold))
-                            .foregroundStyle(.white)
-                    }
-                    .allowsHitTesting(false)
-                }
-            }
-            .onChange(of: controller.state) { [weak window] previous, current in
-                if previous == .reconnecting, !current.active, !appDelegate.isTerminating {
+            SessionWindowContent(
+                controller: controller, video: video, presentation: presentation,
+                reconnectEnded: { [weak window] in
+                    guard !appDelegate.isTerminating else { return }
                     openWindow(id: "controller")
                     window?.close()
                 }
+            ) {
+                WebRTCVideoView(video: video)
+            } permissions: {
+                permissionRows(inSessionToolbar: true)
             }
         )
         appDelegate.sessionWindow = window
@@ -405,6 +397,7 @@ private struct ControllerSettings: View {
     @State private var testResult: Result<Void, any Error>? = nil
     @State private var testTask: Task<Void, Never>? = nil
     let controller: ControllerSessionEngine
+    let toolbarDefaultChanged: (Bool) -> Void
     let save: (String, String, String) -> Bool
 
     private var trimmedName: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -437,10 +430,7 @@ private struct ControllerSettings: View {
             Section("会话默认设置") {
                 Toggle("剪贴板同步", isOn: Binding(get: { controller.clipboardSyncEnabled },
                                                  set: controller.setClipboardSyncEnabled))
-                Toggle("显示工具栏", isOn: Binding(get: { showsToolbarByDefault }, set: { visible in
-                    SessionPresentation.setToolbarDefault(visible)
-                    showsToolbarByDefault = visible
-                }))
+                Toggle("显示工具栏", isOn: Binding(get: { showsToolbarByDefault }, set: toolbarDefaultChanged))
             }
             HStack {
                 Button("保存") {

@@ -342,12 +342,23 @@ private enum PreviousAddressState: CaseIterable {
 }
 
 @MainActor private final class FocusedSessionTestWindow: SessionWindow {
+    var onToggleFullScreen: (() -> Void)?
+    var onMoveWindow: (() -> Void)?
+
     override var isKeyWindow: Bool { true }
 
     override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
         // Keep the test window's logical size when Seatbelt has no display.
         guard screen != nil else { return frameRect }
         return super.constrainFrameRect(frameRect, to: screen)
+    }
+
+    override func toggleFullScreen(_ sender: Any?) {
+        if let onToggleFullScreen { onToggleFullScreen() } else { super.toggleFullScreen(sender) }
+    }
+
+    override func performDrag(with event: NSEvent) {
+        if let onMoveWindow { onMoveWindow() } else { super.performDrag(with: event) }
     }
 }
 
@@ -359,8 +370,14 @@ private struct TestSessionVideoSurface: NSViewRepresentable {
 
 @Suite(.serialized)
 @MainActor private struct SessionWindowTests {
-    @Test(.timeLimit(.minutes(1)), arguments: [SessionZoom.fit, .original, nil])
-    func sessionWindowForwardsPictureClickToHost(zoom: SessionZoom?) async throws {
+    enum Layout: CaseIterable {
+        case windowedFit, windowedOriginal, fullScreen
+
+        var windowedZoom: SessionZoom { self == .windowedFit ? .fit : .original }
+    }
+
+    @Test(.timeLimit(.minutes(1)), arguments: Layout.allCases)
+    func sessionWindowForwardsPictureClickToHost(layout: Layout) async throws {
         let fixture = try await ControllerFixture(keyboardCapturePreferred: false)
         defer { fixture.connection.finish() }
         try await fixture.startSession(openInput: true)
@@ -396,18 +413,15 @@ private struct TestSessionVideoSurface: NSViewRepresentable {
         let window = FocusedSessionTestWindow(contentRect: CGRect(x: 0, y: 0, width: 480, height: 300),
                                               controller: fixture.controller, defaults: defaults)
         defer { window.contentView = nil; window.close() }
-        window.presentation.zoom = zoom ?? .original
-        window.installContent(SessionFileDropView(controller: fixture.controller) {
-            SessionView(
-                controller: fixture.controller, video: video, presentation: window.presentation,
-                isApplicationActive: { true }
-            ) {
+        let zoom = layout.windowedZoom
+        window.presentation.zoom = zoom
+        window.installContent(
+            SessionWindowContent(controller: fixture.controller, video: video, presentation: window.presentation,
+                                 isApplicationActive: { true }, reconnectEnded: {}) {
                 TestSessionVideoSurface()
-            } permissions: {
-                EmptyView()
-            }
+            } permissions: { EmptyView() }
             .environment(\.displayScale, 1)
-        })
+        )
         let hosting = try #require(window.contentView)
         if NSScreen.main != nil { window.center() }
         window.makeKeyAndOrderFront(nil)
@@ -420,7 +434,7 @@ private struct TestSessionVideoSurface: NSViewRepresentable {
         #expect(window.standardWindowButton(.closeButton)?.isHidden == true)
         try #require(hosting.bounds.size == CGSize(width: 480, height: 300))
         #expect(hosting.bounds.size == window.frame.size)
-        guard let zoom else {
+        if layout == .fullScreen {
             try await checkFullScreen(window, peer: fixture.peer)
             return
         }
@@ -502,6 +516,78 @@ private struct TestSessionVideoSurface: NSViewRepresentable {
             .down(.right, 1, point), .up(.right, 1, point),
             .down(.left, 1, point), .move(point), .up(.left, 1, releasedPoint),
         ])
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func aReconnectThatEndsReturnsToTheControllerList() async throws {
+        let clock = ReconnectClock()
+        let fixture = try await ControllerFixture(now: { clock.now }, sleepUntil: clock.sleep)
+        defer { fixture.connection.finish() }
+        try await fixture.startSession(openInput: true)
+        _ = NSApplication.shared
+        let window = FocusedSessionTestWindow(contentRect: CGRect(x: 0, y: 0, width: 480, height: 300),
+                                              controller: fixture.controller)
+        defer { window.contentView = nil; window.close() }
+        var returnedToList = 0
+        window.installContent(SessionWindowContent(controller: fixture.controller, video: WebRTCVideo(),
+                                                   presentation: window.presentation, isApplicationActive: { true },
+                                                   reconnectEnded: { returnedToList += 1 }) {
+            TestSessionVideoSurface()
+        } permissions: {
+            EmptyView()
+        })
+        window.makeKeyAndOrderFront(nil)
+        window.contentView?.layoutSubtreeIfNeeded()
+
+        await fixture.peer.onPathChange?(.failed)
+        try #require(fixture.controller.state == .reconnecting)
+        window.contentView?.layoutSubtreeIfNeeded()
+        await Task.yield()
+        await fixture.controller.disconnect()
+        try #require(await waitFor(.seconds(2)) {
+            window.contentView?.layoutSubtreeIfNeeded()
+            return returnedToList == 1
+        })
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func holdingOutsideThePictureEntersFullScreenAndDraggingMovesTheWindow() async throws {
+        let fixture = try await ControllerFixture()
+        defer { fixture.connection.finish() }
+        _ = NSApplication.shared
+        let window = FocusedSessionTestWindow(contentRect: CGRect(x: 0, y: 0, width: 480, height: 300),
+                                              controller: fixture.controller)
+        defer { window.contentView = nil; window.close() }
+        var fullScreenRequests = 0
+        var moves = 0
+        window.onToggleFullScreen = { fullScreenRequests += 1 }
+        window.onMoveWindow = { moves += 1 }
+        window.installContent(ScrollView([.horizontal, .vertical]) {
+            TestSessionVideoSurface().frame(width: 400, height: 300)
+                .frame(width: 480, height: 300)
+                .background { SessionWindowBackground() }
+        })
+        window.makeKeyAndOrderFront(nil)
+        window.setContentSize(CGSize(width: 480, height: 300))
+        window.contentView?.layoutSubtreeIfNeeded()
+
+        let blank = CGPoint(x: 20, y: 150)
+        try sendMouse(.leftMouseDown, to: window, at: blank)
+        try sendMouse(.leftMouseUp, to: window, at: blank)
+        try await Task.sleep(for: .milliseconds(550))
+        #expect(fullScreenRequests == 0)
+
+        let moved = CGPoint(x: 25, y: 150)
+        try sendMouse(.leftMouseDown, to: window, at: blank)
+        try sendMouse(.leftMouseDragged, to: window, at: moved)
+        try sendMouse(.leftMouseUp, to: window, at: moved)
+        #expect(moves == 1)
+        try await Task.sleep(for: .milliseconds(550))
+        #expect(fullScreenRequests == 0)
+
+        try sendMouse(.leftMouseDown, to: window, at: blank)
+        try #require(await waitFor(.seconds(2)) { fullScreenRequests == 1 })
+        try sendMouse(.leftMouseUp, to: window, at: blank)
     }
 
     @Test(.timeLimit(.minutes(1)))
@@ -632,6 +718,7 @@ private struct TestSessionVideoSurface: NSViewRepresentable {
     }
     let screenSize: CGSize
     let autoHide: NSApplication.PresentationOptions = [.autoHideDock, .autoHideMenuBar]
+    window.presentation.showsStatistics = true
     if let screen {
         if originalActivation != .regular { try #require(NSApp.setActivationPolicy(.regular)) }
         if !NSApp.isRunning { NSApp.finishLaunching() }
@@ -659,6 +746,7 @@ private struct TestSessionVideoSurface: NSViewRepresentable {
         window.styleMask.remove(.resizable)
         window.setContentSize(screenSize)
     }
+    #expect(!window.presentation.showsStatistics)
     let content = try #require(window.contentView)
     try #require(await waitFor(.seconds(2)) {
         content.layoutSubtreeIfNeeded()
