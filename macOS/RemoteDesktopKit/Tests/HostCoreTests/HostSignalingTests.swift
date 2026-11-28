@@ -2408,23 +2408,23 @@ private enum ReleaseTrigger: CaseIterable {
     await first.value
 }
 
-private func echoIDs(through end: UInt64, from stream: AsyncStream<InputMessage>) async -> [UInt64] {
-    await withTaskGroup(of: [UInt64].self) { group in
-        group.addTask {
-            var received: [UInt64] = []
-            for await message in stream where message.action == .echo {
-                received.append(message.eventID)
-                if message.eventID == end { break }
-            }
-            return received
+@MainActor private func echoIDs(through end: UInt64, from stream: AsyncStream<InputMessage>) async -> [UInt64] {
+    // The peer yields echoes on the main actor; reading there keeps the wait off the cooperative thread pool.
+    let reader = Task {
+        var received: [UInt64] = []
+        for await message in stream where message.action == .echo {
+            received.append(message.eventID)
+            if message.eventID == end { break }
         }
-        group.addTask {
-            try? await Task.sleep(for: .seconds(2))
-            return []
-        }
-        defer { group.cancelAll() }
-        return await group.next() ?? []
+        return received
     }
+    // Only keeps a missing echo from hanging the test; a loaded machine can delay a present one by seconds.
+    let limit = Task {
+        try await Task.sleep(for: .seconds(30))
+        reader.cancel()
+    }
+    defer { limit.cancel() }
+    return await reader.value
 }
 
 @MainActor private final class RecordingKeyboardInjector {
