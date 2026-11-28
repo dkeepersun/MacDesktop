@@ -23,6 +23,10 @@ Read by the reviewer instance (`WORKFLOW-review.md`) for every ticket in `AI Rev
    - **Blocking**: a correctness bug, a security problem, a spec requirement that is missing or wrong, a hard violation of a documented standard, a failing or self-reported check, or missing gate evidence.
    - **Follow-up**: real but outside this ticket's scope. Create a separate Linear issue in `Backlog` (same project, parent `DKS-95`, label `ready-for-agent`, clear acceptance criteria, `related` link to this ticket).
    - **Note**: a judgement call (code smell, naming). List it in the comment; it does not block.
+4. Threat model and scope. Both ends of a session are the owner's own Macs. The peer is authenticated by the access key and talks over DTLS. Judge findings against that model:
+   - Not blocking: inputs that only a malicious or buggy peer would send (out-of-range counters, crafted manifests, floods of rejected messages), and races that need another local process to rename or delete this app's own temporary files. Mention them as a Note at most. Do not file follow-ups for them.
+   - Blocking as usual: crashes, data loss, stuck input or sessions, and wrong behavior under normal use, including network loss, reordering, congestion, and quitting at any moment.
+   - When a ticket carries a `## 人工裁定` that fixes a design choice, review the change against that ruling. Do not re-raise the ruled behavior as a blocking finding.
 
 ## 4. Decide
 
