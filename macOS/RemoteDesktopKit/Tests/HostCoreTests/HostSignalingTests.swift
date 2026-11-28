@@ -3497,7 +3497,7 @@ private enum ProbeFailure: Error {
         try await beforeReturningFromSend(message)
     }
 
-    func close(with code: NWProtocolWebSocket.CloseCode.Defined) async {
+    func close(with code: NWProtocolWebSocket.CloseCode.Defined, finalMessage _: SignalingMessage?) async {
         incoming.continuation.finish()
     }
 
@@ -4252,7 +4252,7 @@ private enum ProbeFailure: Error {
     var attempts = 0
     var sent = [SignalingMessage]()
     func send(_ message: SignalingMessage) async throws { sent.append(message) }
-    func close(with code: NWProtocolWebSocket.CloseCode.Defined) async {}
+    func close(with code: NWProtocolWebSocket.CloseCode.Defined, finalMessage _: SignalingMessage?) async {}
     func abort() {}
     func run(registering register: @MainActor () async throws -> Void,
              receiving receive: @MainActor (SignalingMessage) async throws -> Void) async throws {
@@ -4338,7 +4338,7 @@ private enum StalledShutdownStep: CaseIterable {
         }
     }
 
-    func close(with code: NWProtocolWebSocket.CloseCode.Defined) async {
+    func close(with code: NWProtocolWebSocket.CloseCode.Defined, finalMessage _: SignalingMessage?) async {
         events.append(.close(code))
         if stall == .closing { await withCheckedContinuation { resume = $0 } }
         closed.continuation.finish()

@@ -125,6 +125,29 @@ func TestEndWhileSignalingDetachedIsDeliveredOnRegistration(t *testing.T) {
 	startSession(t, host, controller)
 }
 
+func TestExplicitEndCanFollowTheOtherPeersInterruption(t *testing.T) {
+	server := httptest.NewServer(newSignalingHandler(""))
+	t.Cleanup(server.Close)
+	hostDevice := device{Role: roleHost, InstallationID: "host-1", Name: "Mac mini", Online: true}
+	controllerDevice := device{Role: roleController, InstallationID: "controller-1", Name: "MacBook", Online: true}
+	host, controller, id := startResumableSession(t, server, hostDevice, controllerDevice)
+
+	interrupted := sessionEnded{envelope: envelope{Type: typeSessionEnded}, SessionID: id, Reason: reasonNetworkInterrupted}
+	ended := sessionEnded{envelope: envelope{Type: typeSessionEnded}, SessionID: id, Reason: reasonPeerEnded}
+	send(t, host, interrupted)
+	expect(t, controller, interrupted)
+	send(t, controller, ended)
+	expect(t, host, ended)
+
+	// A duplicate on the same socket must not add a second notification.
+	send(t, controller, ended)
+	nextID := startSession(t, host, controller)
+	send(t, controller, ended)
+	answer := sessionDescription{envelope: envelope{Type: typeAnswer}, SessionID: nextID, SDP: "next answer"}
+	send(t, controller, answer)
+	expect(t, host, answer)
+}
+
 func TestFreshServiceRejectsUncorroboratedSession(t *testing.T) {
 	server := httptest.NewServer(newSignalingHandler(""))
 	t.Cleanup(server.Close)

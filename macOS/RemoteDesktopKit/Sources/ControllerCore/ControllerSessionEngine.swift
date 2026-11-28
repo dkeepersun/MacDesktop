@@ -1350,14 +1350,19 @@ public enum ControllerMouseEvent {
         permissionMonitor?.cancel()
         if signalingReady { recordOnlineHosts(in: hosts) }
         let connection = socket
+        let finalMessage: SignalingMessage?
+        if let session, sessionEstablishedAt != nil {
+            finalMessage = SignalingMessage(.sessionEnded(sessionID: session.id, reason: .peerEnded))
+        } else {
+            finalMessage = nil
+        }
         socket = nil
         session?.closeClipboardTransfer()
         transferPresentation.reset()
         if state.active { state = .disconnected(.controllerDisconnected) }
         if !wasReconnecting, inputChannelState == .open { await releaseInputBeforeShutdown() }
         clearSession()
-        // The Go service ends the session when the controller's WebSocket closes.
-        await connection?.close(with: .goingAway)
+        await connection?.close(with: .goingAway, finalMessage: finalMessage)
         connectionTask?.cancel()
         return hostToRestore
     }

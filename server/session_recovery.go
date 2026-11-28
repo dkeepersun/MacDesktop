@@ -123,6 +123,19 @@ func (s *signaling) recordSessionEnd(sender, other deviceID, message sessionEnde
 	}
 }
 
+func (s *signaling) recordLatePeerEnd(sender deviceID, message sessionEnded) {
+	for otherID, other := range s.devices {
+		previous, ok := other.endReports[sender]
+		if !ok || previous.SessionID != message.SessionID || previous.Reason != reasonNetworkInterrupted {
+			continue
+		}
+		// The interrupted route was removed, but the peer pair still identifies this end.
+		delete(other.endReports, sender)
+		s.recordSessionEnd(sender, otherID, message)
+		return
+	}
+}
+
 func (p *peer) deliverSessionEnd(sender deviceID, message sessionEnded) {
 	if p.claims(message.SessionID, sender) {
 		p.resume = nil

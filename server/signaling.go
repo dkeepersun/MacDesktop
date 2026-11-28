@@ -265,6 +265,8 @@ func (s *signaling) handle(p *peer, message any) error {
 			other := p.resume.other(p.id)
 			p.resume = nil
 			s.recordSessionEnd(p.id, other, *message)
+		} else if message.Reason == reasonPeerEnded {
+			s.recordLatePeerEnd(p.id, *message)
 		}
 	default:
 		return errInvalidSignalingMessage

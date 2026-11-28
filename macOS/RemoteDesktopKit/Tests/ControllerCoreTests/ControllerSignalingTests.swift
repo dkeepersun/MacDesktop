@@ -524,7 +524,8 @@ private enum PreviousAddressState: CaseIterable {
         try await forward?(message)
     }
 
-    func close(with code: NWProtocolWebSocket.CloseCode.Defined) async {
+    func close(with code: NWProtocolWebSocket.CloseCode.Defined, finalMessage: SignalingMessage?) async {
+        if let finalMessage { try? await send(finalMessage) }
         onClose?()
         finish()
         await waitForCloseReply?()
@@ -6093,9 +6094,10 @@ private enum ShutdownReleaseDelivery: CaseIterable { case immediate, rejected }
         peer?.onInput?(.message(echo(for: message)))
     }
     var signalingClosed = false
-    fixture.connection.onClose = { [peer = fixture.peer] in
+    fixture.connection.onClose = { [peer = fixture.peer, weak connection = fixture.connection] in
         #expect(peer.closed)
         #expect(peer.inputAttempts.contains { $0.action == .releaseAll })
+        #expect(connection?.sent.last?.payload == .sessionEnded(sessionID: "session-1", reason: .peerEnded))
         signalingClosed = true
     }
 
