@@ -58,33 +58,30 @@ func TestInputFixturesRoundTrip(t *testing.T) {
 		Value uint16 `json:"value"`
 	}
 	type input struct {
-		Type                   string    `json:"type"`
-		ID                     uint64    `json:"eventID"`
-		AfterButtonEventID     *uint64   `json:"afterButtonEventID,omitempty"`
-		ModifierFlags          *uint64   `json:"modifierFlags,omitempty"`
-		FinalDragModifierFlags *uint64   `json:"finalDragModifierFlags,omitempty"`
-		X                      *float64  `json:"x,omitempty"`
-		Y                      *float64  `json:"y,omitempty"`
-		Button                 string    `json:"button,omitempty"`
-		Clicks                 int       `json:"clickCount,omitempty"`
-		Code                   string    `json:"code,omitempty"`
-		Repeat                 *bool     `json:"repeat,omitempty"`
-		MacOSKey               *macOSKey `json:"macOSKey,omitempty"`
-		DeltaX                 *float64  `json:"deltaX,omitempty"`
-		DeltaY                 *float64  `json:"deltaY,omitempty"`
-		ScrollPhase            *uint32   `json:"scrollPhase,omitempty"`
-		MomentumPhase          *uint32   `json:"momentumPhase,omitempty"`
+		Type          string    `json:"type"`
+		ID            uint64    `json:"eventID"`
+		ModifierFlags *uint64   `json:"modifierFlags,omitempty"`
+		X             *float64  `json:"x,omitempty"`
+		Y             *float64  `json:"y,omitempty"`
+		Button        string    `json:"button,omitempty"`
+		Clicks        int       `json:"clickCount,omitempty"`
+		Code          string    `json:"code,omitempty"`
+		Repeat        *bool     `json:"repeat,omitempty"`
+		MacOSKey      *macOSKey `json:"macOSKey,omitempty"`
+		DeltaX        *float64  `json:"deltaX,omitempty"`
+		DeltaY        *float64  `json:"deltaY,omitempty"`
+		ScrollPhase   *uint32   `json:"scrollPhase,omitempty"`
+		MomentumPhase *uint32   `json:"momentumPhase,omitempty"`
 	}
 	fixtures := []string{
-		"input/mouseMove", "input/mouseDown", "input/mouseUp", "input/mouseUp-finalDragModifiers",
-		"input/keyDown", "input/keyDown-repeat",
+		"input/mouseMove", "input/mouseDown", "input/mouseUp", "input/keyDown", "input/keyDown-repeat",
 		"input/keyDown-macOSAuxiliary", "input/keyUp", "input/keyUp-macOSVirtual", "input/releaseAll",
 		"input/inputEcho", "input/inputNotExecuted", "input/scroll-trackpad", "input/scroll-momentum",
 		"input/scroll-wheel", "pointer/mouseMove",
 	}
 	for _, fixture := range fixtures {
 		t.Run(fixture, func(t *testing.T) {
-			directory, name, _ := strings.Cut(fixture, "/")
+			channel, name, _ := strings.Cut(fixture, "/")
 			data, err := os.ReadFile(filepath.Join("../protocol", fixture+".json"))
 			if err != nil {
 				t.Fatal(err)
@@ -97,23 +94,13 @@ func TestInputFixturesRoundTrip(t *testing.T) {
 			if message.Type != kind || message.ID == 0 {
 				t.Fatalf("invalid input envelope: %s", data)
 			}
-			if directory == "pointer" {
-				if message.AfterButtonEventID == nil || *message.AfterButtonEventID == 0 || *message.AfterButtonEventID >= message.ID {
-					t.Fatalf("expected an earlier button event ID in the pointer fixture: %s", data)
-				}
+			if channel == "pointer" {
 				// Quartz's Shift flag and left Shift device bit.
-				if message.ModifierFlags == nil || *message.ModifierFlags != 0x20002 {
-					t.Fatalf("expected left Shift flags in the pointer fixture: %s", data)
+				if kind != "mouseMove" || message.ModifierFlags == nil || *message.ModifierFlags != 0x20002 {
+					t.Fatalf("expected a hover with left Shift flags: %s", data)
 				}
-			} else if message.AfterButtonEventID != nil || message.ModifierFlags != nil {
-				t.Fatalf("unexpected pointer metadata in a reliable input fixture: %s", data)
-			}
-			if name == "mouseUp-finalDragModifiers" {
-				if message.FinalDragModifierFlags == nil || *message.FinalDragModifierFlags != 0x20002 {
-					t.Fatalf("expected left Shift flags for the drag endpoint: %s", data)
-				}
-			} else if message.FinalDragModifierFlags != nil {
-				t.Fatalf("unexpected drag endpoint metadata: %s", data)
+			} else if message.ModifierFlags != nil {
+				t.Fatalf("unexpected hover modifier snapshot in input fixture: %s", data)
 			}
 			switch kind {
 			case "mouseMove", "mouseDown", "mouseUp":

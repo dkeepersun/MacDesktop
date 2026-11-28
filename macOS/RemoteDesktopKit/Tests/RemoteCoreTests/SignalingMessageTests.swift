@@ -32,7 +32,7 @@ private func canonicalJSON(_ data: Data) throws -> Data {
 }
 
 @Test(arguments: [
-    "mouseMove", "mouseDown", "mouseUp", "mouseUp-finalDragModifiers", "keyDown", "keyDown-repeat", "keyDown-macOSAuxiliary",
+    "mouseMove", "mouseDown", "mouseUp", "keyDown", "keyDown-repeat", "keyDown-macOSAuxiliary",
     "keyUp", "keyUp-macOSVirtual", "releaseAll", "inputEcho", "inputNotExecuted",
     "scroll-trackpad", "scroll-momentum", "scroll-wheel",
 ])
@@ -43,11 +43,11 @@ func sharedInputFixtureRoundTrips(kind: String) throws {
     #expect(try canonicalJSON(JSONEncoder().encode(message)) == canonicalJSON(data))
 }
 
-@Test func sharedPointerMoveFixtureRoundTrips() throws {
+@Test func sharedPointerHoverFixtureRoundTrips() throws {
     let file = protocolFixtureRoot.appending(path: "pointer/mouseMove.json")
     let data = try Data(contentsOf: file)
     let message = try JSONDecoder().decode(InputMessage.self, from: data)
-    #expect(message == InputMessage(4, move: CGPoint(x: 0.25, y: 1), afterButtonEventID: 3,
+    #expect(message == InputMessage(4, hoverAt: CGPoint(x: 0.25, y: 1),
                                     modifierFlags: CGEventFlags(rawValue: 0x20002)))
     #expect(try canonicalJSON(JSONEncoder().encode(message)) == canonicalJSON(data))
 }
@@ -65,17 +65,11 @@ func sharedInputResultIsRecognizedByTheInputChannel(kind: String, eventID: UInt6
 
 @Test(arguments: [
     #"{"type":"mouseMove","eventID":1,"x":0,"y":1.01}"#,
-    #"{"type":"mouseMove","eventID":2,"afterButtonEventID":2,"x":0,"y":1}"#,
-    #"{"type":"mouseMove","eventID":2,"afterButtonEventID":0,"x":0,"y":1}"#,
-    #"{"type":"keyDown","eventID":2,"afterButtonEventID":1,"code":"KeyA"}"#,
-    #"{"type":"keyDown","eventID":2,"modifierFlags":0,"code":"KeyA"}"#,
-    #"{"type":"mouseMove","eventID":2,"modifierFlags":-1,"x":0,"y":1}"#,
-    #"{"type":"mouseMove","eventID":2,"modifierFlags":9223372036854775808,"x":0,"y":1}"#,
-    #"{"type":"mouseMove","eventID":2,"finalDragModifierFlags":0,"x":0,"y":1}"#,
+    #"{"type":"mouseMove","eventID":1,"modifierFlags":-1,"x":0,"y":1}"#,
+    #"{"type":"mouseMove","eventID":1,"modifierFlags":9223372036854775808,"x":0,"y":1}"#,
+    #"{"type":"keyDown","eventID":1,"modifierFlags":0,"code":"KeyA"}"#,
     #"{"type":"mouseDown","eventID":2,"button":"middle","clickCount":1,"x":0,"y":0}"#,
     #"{"type":"mouseUp","eventID":3,"button":"left","clickCount":0,"x":0,"y":0}"#,
-    #"{"type":"mouseDown","eventID":2,"button":"left","clickCount":1,"y":0}"#,
-    #"{"type":"mouseUp","eventID":3,"button":"left","clickCount":1,"x":0}"#,
     #"{"type":"inputEcho","eventID":-1}"#,
     #"{"type":"inputNotExecuted","eventID":-1}"#,
     #"{"type":"inputNotExecuted"}"#,

@@ -71,19 +71,12 @@ public enum HostSessionState: Equatable, Sendable {
         case background
     }
 
-    private struct PressedMouseButton {
-        let button: MouseButton
-        let clickCount: Int
-        var point: CGPoint
-    }
-
     private struct MouseRelease {
         let eventID: UInt64
         let button: MouseButton
         let clickCount: Int
         let point: CGPoint
         let flags: CGEventFlags
-        let finalDragFlags: CGEventFlags?
     }
 
     private enum ReleaseRetryMode: Equatable {
@@ -180,25 +173,20 @@ public enum HostSessionState: Equatable, Sendable {
     private var inputTask: Task<Void, Never>?
     private var inputOpen = false
     private var queuedInput: ArraySlice<InputMessage> = []
-    private var pendingPointerMove: InputMessage?
-    private var earlyHoverID: UInt64?
-    private var latestReceivedPointerID: UInt64?
-    private var latestReceivedReliableMoveID: UInt64?
-    private var latestAttemptedPointerID: UInt64?
-    private var lastProcessedButtonID: UInt64?
     private var lastInputID: UInt64?
-    private var lastReleaseAllID: UInt64?
+    private var lastHoverID: UInt64?
     private var pendingInputResults: [InputMessage] = []
     @ObservationIgnored private var pendingVideoDiagnostics: HostVideoDiagnostics?
     private var inputSendRetry: Task<Void, Never>?
     private var cleanupTask: Task<Void, Never>?
     private var captureCleanup: [ObjectIdentifier: Task<Void, Never>] = [:]
-    private var pressed: [PressedMouseButton] = []
+    private var pressed: [(button: MouseButton, clickCount: Int)] = []
     private var pressedKeys: [PhysicalKey] = []
     private var pendingMouseReleases: [MouseRelease] = []
     private var inputReleaseRetry: (mode: ReleaseRetryMode, task: Task<Void, Never>)?
     private var deferredReleaseEchoes: ArraySlice<(eventID: UInt64, completion: ReleaseEchoCompletion)> = []
-    private var lastMousePosition: (eventID: UInt64?, point: CGPoint, moveFlags: CGEventFlags?) = (nil, .zero, nil)
+    private var lastPoint = CGPoint.zero
+    private var highestPostedMouseEventID: UInt64?
     private var scrollRemainder = SIMD2<Double>.zero
     @ObservationIgnored private var permissionMonitor: Task<Void, Never>?
     @ObservationIgnored private var isShuttingDown = false
@@ -792,13 +780,8 @@ public enum HostSessionState: Equatable, Sendable {
     private func startInput(for session: SignalingSession) {
         inputOpen = true
         lastInputID = nil
-        earlyHoverID = nil
-        lastReleaseAllID = nil
-        latestReceivedPointerID = nil
-        latestReceivedReliableMoveID = nil
-        latestAttemptedPointerID = nil
-        lastProcessedButtonID = nil
-        lastMousePosition = (nil, lastMousePosition.point, nil)
+        lastHoverID = nil
+        highestPostedMouseEventID = nil
         scrollRemainder = .zero
         session.peer.onInput = { [weak self, weak session] event in
             guard let self, let session, self.session === session else { return }
@@ -822,14 +805,13 @@ public enum HostSessionState: Equatable, Sendable {
             guard let self, let session, self.session === session, inputOpen else { return }
             switch event {
             case .message(let message):
-                guard case .move = message.action,
-                      latestReceivedPointerID.map({ message.eventID > $0 }) ?? true,
-                      latestReceivedReliableMoveID.map({ message.eventID > $0 }) ?? true else { return }
-                latestReceivedPointerID = message.eventID
-                pendingPointerMove = message
-                drainInput(on: session)
+                guard case .move(let point) = message.action, let flags = message.modifierFlags,
+                      lastHoverID.map({ message.eventID > $0 }) ?? true,
+                      let location = displayLocation(for: point, capture: capture),
+                      inject(PostedMouseEvent(kind: .move, point: location, flags: flags)) else { return }
+                lastHoverID = message.eventID
             case .closed:
-                pendingPointerMove = nil
+                session.peer.onPointer = nil
             case .opened, .hostVideoDiagnostics:
                 break
             }
@@ -837,15 +819,9 @@ public enum HostSessionState: Equatable, Sendable {
     }
 
     private func enqueueInput(_ message: InputMessage, on session: SignalingSession) {
-        guard inputOpen, message.action != .echo, message.action != .notExecuted,
+        guard inputOpen, message.modifierFlags == nil, message.action != .echo, message.action != .notExecuted,
               lastInputID.map({ message.eventID > $0 }) ?? true else { return }
         lastInputID = message.eventID
-        if case .move = message.action {
-            latestReceivedReliableMoveID = message.eventID
-            if let pendingPointerMove, pendingPointerMove.eventID <= message.eventID {
-                self.pendingPointerMove = nil
-            }
-        }
         // During an injection retry the last move still positions the next button transition.
         let supersededMove: InputMessage? = if case .move = message.action, case .move? = queuedInput.last?.action {
             queuedInput.removeLast()
@@ -872,20 +848,8 @@ public enum HostSessionState: Equatable, Sendable {
         guard inputTask == nil else { return }
         inputTask = Task { [weak self, capture] in
             guard let self else { return }
-            while inputOpen {
-                if let move = pendingPointerMove, canApplyPointerMove(move),
-                   queuedInput.first.map({ move.eventID < $0.eventID }) ?? true {
-                    pendingPointerMove = nil
-                    latestAttemptedPointerID = move.eventID
-                    _ = await apply(move, capture: capture)
-                    continue
-                }
-                guard let message = queuedInput.popFirst() else {
-                    if showPendingHover(capture: capture) { continue }
-                    break
-                }
+            while inputOpen, let message = queuedInput.popFirst() {
                 let executed = await apply(message, capture: capture)
-                if message.action.changesMouseButtons { lastProcessedButtonID = message.eventID }
                 let outcome = executed.map { $0 ? "executed" : "not executed" } ?? "no immediate result"
                 logInjectionResult(.debug, message.eventID, outcome)
                 if let executed, inputOpen {
@@ -898,33 +862,13 @@ public enum HostSessionState: Equatable, Sendable {
         }
     }
 
-    private func canApplyPointerMove(_ move: InputMessage) -> Bool {
-        guard let dependency = move.afterButtonEventID else { return true }
-        // An unordered move may arrive before the press or release that determines its gesture.
-        guard lastProcessedButtonID.map({ $0 >= dependency }) == true,
-              inputReleaseRetry?.mode != .allInput else { return false }
-        return !pendingMouseReleases.contains { $0.eventID <= dependency }
-            || pressed.contains { !isMouseReleasePending($0.button) }
-    }
-
-    private func showPendingHover(capture: (any DisplayCapture)?) -> Bool {
-        guard let move = pendingPointerMove, move.modifierFlags == nil, pressed.isEmpty,
-              earlyHoverID != move.eventID, isNewerMousePosition(move.eventID),
-              case .move(let point) = move.action,
-              let location = displayLocation(for: point, capture: capture) else { return false }
-        // Keep the hover pending so the reliable gesture can run in order and restore this position afterward.
-        earlyHoverID = move.eventID
-        _ = inject(PostedMouseEvent(kind: .move, point: location, flags: modifierFlags()))
-        return true
-    }
-
     private func stopReceivingInput(on session: SignalingSession) {
         guard inputOpen else { return }
         inputOpen = false
         session.peer.onInput = nil
         session.peer.onPointer = nil
+        lastHoverID = nil
         queuedInput = []
-        pendingPointerMove = nil
         inputSendRetry?.cancel()
         inputSendRetry = nil
         pendingInputResults = []
@@ -1042,12 +986,10 @@ public enum HostSessionState: Equatable, Sendable {
             while !Task.isCancelled {
                 await sleepBeforeReleaseRetry(.background, .milliseconds(250))
                 guard !Task.isCancelled, let self else { return }
-                let released = retryInputRelease(mode)
-                if released { inputReleaseRetry = nil }
-                if let session, let move = pendingPointerMove, canApplyPointerMove(move) {
-                    drainInput(on: session)
+                if retryInputRelease(mode) {
+                    inputReleaseRetry = nil
+                    return
                 }
-                if released { return }
             }
         }
         inputReleaseRetry = (mode, task)
@@ -1066,7 +1008,6 @@ public enum HostSessionState: Equatable, Sendable {
         case .echo, .notExecuted:
             return nil
         case .releaseAll:
-            lastReleaseAllID = eventID
             scrollRemainder = .zero
             return await releaseHeldInput(eventID: eventID) ? true : nil
         case let .keyDown(key, repeatKey):
@@ -1083,25 +1024,26 @@ public enum HostSessionState: Equatable, Sendable {
             updateReleaseRetry(.allInput)
             return nil
         case .move(let point):
-            // Button positions and release-all supersede movement from either channel.
-            guard isNewerMousePosition(eventID),
-                  latestAttemptedPointerID.map({ eventID >= $0 }) ?? true,
-                  let location = displayLocation(for: point, capture: capture),
-                  postMove(at: location, eventID: eventID, flags: message.modifierFlags) else { return false }
+            if let held = pressed.last(where: { !isMouseReleasePending($0.button) }) {
+                return post(.drag(held.button), at: point, eventID: eventID,
+                            clickCount: held.clickCount, capture: capture)
+            }
+            guard pendingMouseReleases.isEmpty else { return false }
+            return post(.move, at: point, eventID: eventID, capture: capture)
         case let .scroll(scroll, point):
             let location = point.flatMap { displayLocation(for: $0, capture: capture) }
             guard point == nil || location != nil else { return false }
             return postScroll(scroll, at: location)
         case let .down(button, count, point):
             guard !pressed.contains(where: { $0.button == button }),
-                  let location = displayLocation(for: point, capture: capture),
-                  post(.down(button), at: location, eventID: eventID, clickCount: count) else { return false }
-            pressed.append(PressedMouseButton(button: button, clickCount: count, point: location))
+                  post(.down(button), at: point, eventID: eventID,
+                       clickCount: count, capture: capture) else { return false }
+            pressed.append((button, count))
         case let .up(button, count, point):
             guard pressed.contains(where: { $0.button == button }),
                   !isMouseReleasePending(button) else { return false }
             let release = MouseRelease(eventID: eventID, button: button, clickCount: count,
-                                       point: point, flags: modifierFlags(), finalDragFlags: message.finalDragModifierFlags)
+                                       point: point, flags: modifierFlags())
             if await retryRelease(whileInputOpen: true, { releaseMouse(release, capture: capture) }) {
                 return true
             }
@@ -1114,45 +1056,19 @@ public enum HostSessionState: Equatable, Sendable {
         return true
     }
 
-    private func isNewerMousePosition(_ eventID: UInt64) -> Bool {
-        (lastMousePosition.eventID.map { eventID > $0 } ?? true)
-            && (lastReleaseAllID.map { eventID > $0 } ?? true)
-    }
-
     private func post(
-        _ kind: PostedMouseEvent.Kind, at location: CGPoint, eventID: UInt64, clickCount: Int = 0,
-        flags: CGEventFlags? = nil, finalDragFlags: CGEventFlags? = nil
+        _ kind: PostedMouseEvent.Kind, at point: CGPoint, eventID: UInt64, clickCount: Int = 0,
+        flags: CGEventFlags? = nil, capture: (any DisplayCapture)?
     ) -> Bool {
-        let finishingDrag: Int? = if case .up(let button) = kind,
-                                     let held = pressed.last(where: { $0.button == button }), held.point != location {
-            held.clickCount
-        } else {
-            nil
-        }
-        let event = PostedMouseEvent(kind: kind, point: location, clickCount: clickCount,
-                                     flags: flags ?? modifierFlags(), finalDragClickCount: finishingDrag,
-                                     finalDragModifierFlags: finishingDrag == nil ? nil : finalDragFlags)
-        guard inject(event) else { return false }
-        if case .drag(let button) = kind, let index = pressed.lastIndex(where: { $0.button == button }) {
-            pressed[index].point = location
-        }
+        guard let location = displayLocation(for: point, capture: capture) else { return false }
+        guard inject(PostedMouseEvent(kind: kind, point: location, clickCount: clickCount,
+                                      flags: flags ?? modifierFlags())) else { return false }
         // A delayed mouse-up can post after a newer drag.
-        if lastMousePosition.eventID.map({ $0 < eventID }) ?? true {
-            let moveFlags: CGEventFlags? = switch kind {
-            case .drag, .move: event.flags
-            case .down, .up: nil
-            }
-            lastMousePosition = (eventID, location, moveFlags)
+        if highestPostedMouseEventID.map({ $0 < eventID }) ?? true {
+            highestPostedMouseEventID = eventID
+            lastPoint = location
         }
         return true
-    }
-
-    private func postMove(at location: CGPoint, eventID: UInt64, flags: CGEventFlags?) -> Bool {
-        if let held = pressed.last(where: { !isMouseReleasePending($0.button) }) {
-            return post(.drag(held.button), at: location, eventID: eventID, clickCount: held.clickCount, flags: flags)
-        }
-        guard pendingMouseReleases.isEmpty else { return false }
-        return post(.move, at: location, eventID: eventID, flags: flags)
     }
 
     private func displayLocation(for point: CGPoint, capture: (any DisplayCapture)?) -> CGPoint? {
@@ -1216,16 +1132,9 @@ public enum HostSessionState: Equatable, Sendable {
     }
 
     private func releaseMouse(_ release: MouseRelease, capture: (any DisplayCapture)?) -> Bool {
-        guard let location = displayLocation(for: release.point, capture: capture),
-              post(.up(release.button), at: location, eventID: release.eventID, clickCount: release.clickCount,
-                   flags: release.flags, finalDragFlags: release.finalDragFlags) else { return false }
+        guard post(.up(release.button), at: release.point, eventID: release.eventID, clickCount: release.clickCount,
+                   flags: release.flags, capture: capture) else { return false }
         pressed.removeAll { $0.button == release.button }
-        pendingMouseReleases.removeAll { $0.button == release.button }
-        if inputOpen, let latestID = lastMousePosition.eventID, release.eventID < latestID,
-           let moveFlags = lastMousePosition.moveFlags, location != lastMousePosition.point {
-            // The release had to use its own coordinates. Resume the newer movement at its position.
-            _ = postMove(at: lastMousePosition.point, eventID: latestID, flags: moveFlags)
-        }
         return true
     }
 
@@ -1248,6 +1157,7 @@ public enum HostSessionState: Equatable, Sendable {
         for release in pendingMouseReleases {
             guard inputOpen, let session else { return false }
             if releaseMouse(release, capture: capture) {
+                pendingMouseReleases.removeAll { $0.button == release.button }
                 logInjectionResult(.debug, release.eventID, "executed (background)")
                 if inputOpen {
                     sendInputResult(InputMessage(release.eventID, .echo), on: session)
@@ -1264,7 +1174,7 @@ public enum HostSessionState: Equatable, Sendable {
         // Releasing a button with a held modifier can commit a different drag action.
         if modifierFlags().isEmpty {
             for held in pressed.reversed() {
-                if inject(PostedMouseEvent(kind: .up(held.button), point: lastMousePosition.point, clickCount: held.clickCount)) {
+                if inject(PostedMouseEvent(kind: .up(held.button), point: lastPoint, clickCount: held.clickCount)) {
                     pressed.removeAll { $0.button == held.button }
                 }
             }
