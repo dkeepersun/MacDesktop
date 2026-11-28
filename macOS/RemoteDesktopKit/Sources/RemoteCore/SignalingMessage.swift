@@ -104,6 +104,7 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
         case sessionRequest
         case sessionStarted
         case inputChannelReady
+        case inputChannelProbe
         case sessionRejected
         case offer
         case answer
@@ -121,7 +122,8 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
             sessionID: String, iceServers: [ICEServer], controllerName: String? = nil,
             controllerInstallationID: String? = nil, reconnecting: Bool = false, confirmInputChannel: Bool = false
         )
-        case inputChannelReady(sessionID: String)
+        case inputChannelReady(sessionID: String, open: Bool = true)
+        case inputChannelProbe(sessionID: String)
         case sessionRejected(reason: DisconnectReason)
         case offer(sessionID: String, sdp: String)
         case answer(sessionID: String, sdp: String)
@@ -137,6 +139,7 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
             case .sessionRequest: .sessionRequest
             case .sessionStarted: .sessionStarted
             case .inputChannelReady: .inputChannelReady
+            case .inputChannelProbe: .inputChannelProbe
             case .sessionRejected: .sessionRejected
             case .offer: .offer
             case .answer: .answer
@@ -159,7 +162,7 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case type, authorization, name, devices, iceServers, reason, sdp, candidate
-        case controllerName, accessKey, reconnecting, sessionResume, confirmInputChannel
+        case controllerName, accessKey, reconnecting, sessionResume, confirmInputChannel, open
         case installationID = "installationId"
         case hostInstallationID = "hostInstallationId"
         case controllerInstallationID = "controllerInstallationId"
@@ -206,7 +209,12 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
                 confirmInputChannel: try fields.decodeIfPresent(Bool.self, forKey: .confirmInputChannel) ?? false
             )
         case .inputChannelReady:
-            payload = .inputChannelReady(sessionID: try fields.decode(String.self, forKey: .sessionID))
+            payload = .inputChannelReady(
+                sessionID: try fields.decode(String.self, forKey: .sessionID),
+                open: try fields.decodeIfPresent(Bool.self, forKey: .open) ?? true
+            )
+        case .inputChannelProbe:
+            payload = .inputChannelProbe(sessionID: try fields.decode(String.self, forKey: .sessionID))
         case .sessionRejected:
             payload = .sessionRejected(reason: try fields.decode(DisconnectReason.self, forKey: .reason))
         case .offer:
@@ -257,7 +265,10 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
             try fields.encode(iceServers, forKey: .iceServers)
             if reconnecting { try fields.encode(true, forKey: .reconnecting) }
             if confirmInputChannel { try fields.encode(true, forKey: .confirmInputChannel) }
-        case let .inputChannelReady(sessionID):
+        case let .inputChannelReady(sessionID, open):
+            try fields.encode(sessionID, forKey: .sessionID)
+            if !open { try fields.encode(false, forKey: .open) }
+        case let .inputChannelProbe(sessionID):
             try fields.encode(sessionID, forKey: .sessionID)
         case let .sessionRejected(reason):
             try fields.encode(reason, forKey: .reason)

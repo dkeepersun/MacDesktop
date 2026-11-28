@@ -2,8 +2,10 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"net/http/httptest"
 	"regexp"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -112,16 +114,20 @@ func TestSignalingRecoveryKeepsEstablishedSession(t *testing.T) {
 }
 
 func TestUnconfirmedSessionStillEndsOnSocketLoss(t *testing.T) {
-	for _, answered := range []bool{false, true} {
-		name := "before answer"
-		if answered {
-			name = "after answer"
-		}
-		t.Run(name, func(t *testing.T) { testUnconfirmedSessionSocketLoss(t, answered) })
+	for _, test := range []struct {
+		name     string
+		answered bool
+		replies  bool
+	}{
+		{name: "before answer"},
+		{name: "after answer", answered: true, replies: true},
+		{name: "probe timeout", answered: true},
+	} {
+		t.Run(test.name, func(t *testing.T) { testUnconfirmedSessionSocketLoss(t, test.answered, test.replies) })
 	}
 }
 
-func testUnconfirmedSessionSocketLoss(t *testing.T, answered bool) {
+func testUnconfirmedSessionSocketLoss(t *testing.T, answered, replies bool) {
 	t.Helper()
 	server := httptest.NewServer(newSignalingHandler(""))
 	t.Cleanup(server.Close)
@@ -137,11 +143,46 @@ func testUnconfirmedSessionSocketLoss(t *testing.T, answered bool) {
 		expect(t, host, answer)
 	}
 	controller.CloseNow()
+	if answered {
+		expect(t, host, inputChannelProbe{envelope: envelope{Type: typeInputChannelProbe}, SessionID: id})
+		if replies {
+			closed := false
+			send(t, host, inputChannelReady{envelope: envelope{Type: typeInputChannelReady}, SessionID: id, Open: &closed})
+		}
+	}
 	expect(t, host, interruptedSession(id))
 	controller = dialPeer(t, server)
 	registerResumable(t, controller, typeRegisterController, "controller-1", "MacBook", "", "")
 	receive[deviceList](t, controller)
 	startSession(t, host, controller)
+}
+
+func TestOpenInputSurvivesLossBeforeTheControllerConfirmation(t *testing.T) {
+	server := httptest.NewServer(newSignalingHandler(""))
+	t.Cleanup(server.Close)
+	host, controller := dialPeer(t, server), dialPeer(t, server)
+	registerResumable(t, controller, typeRegisterController, "controller-1", "MacBook", "", "")
+	receive[deviceList](t, controller)
+	registerResumable(t, host, typeRegisterHost, "host-1", "Mac mini", "", "")
+	receive[deviceList](t, controller)
+	id := startSession(t, host, controller)
+	answer := sessionDescription{envelope: envelope{Type: typeAnswer}, SessionID: id, SDP: "answer"}
+	send(t, controller, answer)
+	expect(t, host, answer)
+	controller.CloseNow()
+
+	expect(t, host, map[string]any{"type": "inputChannelProbe", "sessionId": id})
+	send(t, host, map[string]any{"type": "inputChannelReady", "sessionId": id})
+	// Keep signaling detached past the probe deadline to prove the host's reply retained the route.
+	time.Sleep(1100 * time.Millisecond)
+	controller = dialPeer(t, server)
+	registerResumable(t, controller, typeRegisterController, "controller-1", "MacBook", id, "host-1")
+	receive[deviceList](t, controller)
+	requestSession(t, controller)
+	expect(t, controller, sessionRejected{envelope: envelope{Type: typeSessionRejected}, Reason: reasonHostBusy})
+	ended := sessionEnded{envelope: envelope{Type: typeSessionEnded}, SessionID: id, Reason: reasonPeerEnded}
+	send(t, controller, ended)
+	expect(t, host, ended)
 }
 
 func TestDelayedRegistrationCannotReplaceRecoveredSignaling(t *testing.T) {
@@ -171,6 +212,41 @@ func TestDelayedRegistrationCannotReplaceRecoveredSignaling(t *testing.T) {
 	expectDeviceList(t, duplicate, controllerDevice, hostDevice)
 	expectReplacementClose(t, current)
 	expect(t, host, interruptedSession(nextID))
+}
+
+func TestRegistrationDeliversAllRetainedSessionEnds(t *testing.T) {
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+	server := httptest.NewServer(newSignalingHandler(""))
+	t.Cleanup(server.Close)
+	host := dialPeer(t, server)
+	registerResumable(t, host, typeRegisterHost, "host-1", "Mac mini", "", "")
+	want := make(map[string]bool)
+	const count = 40
+	for i := range count {
+		id := fmt.Sprintf("session-%d", i)
+		controller := dialPeer(t, server)
+		send(t, controller, map[string]any{
+			"type": typeRegisterController, "name": "MacBook", "installationId": fmt.Sprintf("controller-%d", i),
+			"sessionResume": map[string]any{"sessionId": id, "peerInstallationId": "host-1", "endReason": reasonPeerEnded},
+		})
+		expect(t, host, sessionEnded{envelope: envelope{Type: typeSessionEnded}, SessionID: id, Reason: reasonPeerEnded})
+		receive[deviceList](t, controller)
+		controller.CloseNow()
+		want[id] = true
+	}
+	host = dialPeer(t, server)
+	registerResumable(t, host, typeRegisterHost, "host-1", "Mac mini", "", "")
+	for range count {
+		message := receive[sessionEnded](t, host)
+		if !want[message.SessionID] || message.Reason != reasonPeerEnded {
+			t.Fatalf("unexpected session end: %+v", message)
+		}
+		delete(want, message.SessionID)
+	}
+	controller := dialPeer(t, server)
+	registerResumable(t, controller, typeRegisterController, "returning-controller", "MacBook", "", "")
+	receive[deviceList](t, controller)
+	startSession(t, host, controller)
 }
 
 func expectReplacementClose(t *testing.T, socket *websocket.Conn) {
@@ -254,6 +330,23 @@ func TestSharedDisplayChangeCanFollowTheControllersEmptyRegistration(t *testing.
 	offer := sessionDescription{envelope: envelope{Type: typeOffer}, SessionID: nextID, SDP: "next offer"}
 	send(t, host, offer)
 	expect(t, controller, offer)
+}
+
+func TestSharedDisplayChangeSurvivesEmptyRegistrationAfterServiceRestart(t *testing.T) {
+	server := httptest.NewServer(newSignalingHandler(""))
+	t.Cleanup(server.Close)
+	host, controller := dialPeer(t, server), dialPeer(t, server)
+	const id = "open-before-restart"
+	registerResumable(t, host, typeRegisterHost, "host-1", "Mac mini", id, "controller-1")
+	registerResumable(t, controller, typeRegisterController, "controller-1", "MacBook", "", "")
+	for list := receive[deviceList](t, controller); len(list.Devices) != 2; list = receive[deviceList](t, controller) {
+	}
+	expect(t, host, interruptedSession(id))
+	startSession(t, host, controller)
+
+	ended := sessionEnded{envelope: envelope{Type: typeSessionEnded}, SessionID: id, Reason: reasonSharedDisplayChanged}
+	send(t, host, ended)
+	expect(t, controller, ended)
 }
 
 func TestFreshServiceRejectsUncorroboratedSession(t *testing.T) {

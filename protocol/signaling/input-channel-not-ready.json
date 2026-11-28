@@ -1,0 +1,5 @@
+{
+  "type": "inputChannelReady",
+  "sessionId": "session-1",
+  "open": false
+}

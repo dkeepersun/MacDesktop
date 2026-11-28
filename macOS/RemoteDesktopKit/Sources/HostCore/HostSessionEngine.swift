@@ -417,6 +417,11 @@ public enum HostSessionState: Equatable, Sendable {
             }
             admission = (id, task)
             return task
+        case let .inputChannelProbe(id):
+            let open = session?.id == id && inputChannelReady
+            return Task { [send] in
+                try await send(SignalingMessage(.inputChannelReady(sessionID: id, open: open)))
+            }
         case let .sessionEnded(id, reason) where session?.id == id || admission?.id == id:
             if sessionTiming != nil {
                 logInputChannelEnd(reason)

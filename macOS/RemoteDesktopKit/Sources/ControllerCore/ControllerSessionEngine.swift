@@ -1268,6 +1268,9 @@ enum MouseInputDropReason: String {
             }
         case let .iceCandidate(id, candidate) where session?.id == id:
             session?.addRemoteCandidate(candidate)
+        case let .inputChannelProbe(id):
+            let open = session?.id == id && inputChannelState == .open
+            try await connection.send(SignalingMessage(.inputChannelReady(sessionID: id, open: open)))
         case let .sessionEnded(id, reason) where session?.id == id || reconnection?.sessionIDs.contains(id) == true:
             if id == reconnection?.sessionIDToEnd { reconnection?.sessionIDToEnd = nil }
             if reason == .networkInterrupted || reason == .networkPathChanged {

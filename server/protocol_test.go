@@ -22,6 +22,7 @@ func TestSignalingFixturesRoundTrip(t *testing.T) {
 		typeRegisterControllerTest: false,
 		typeSessionRequest:         false, typeSessionStarted: false, typeSessionRejected: false,
 		typeOffer: false, typeAnswer: false, typeICECandidate: false, typeSessionEnded: false, typeInputChannelReady: false,
+		typeInputChannelProbe: false,
 	}
 	for _, fixture := range fixtures {
 		t.Run(filepath.Base(fixture), func(t *testing.T) {

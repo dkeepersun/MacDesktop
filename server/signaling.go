@@ -63,7 +63,9 @@ type session struct {
 	controller deviceID
 	startedAt  time.Time
 	resumable  bool
+	answered   bool
 	inputReady bool
+	inputCheck *inputReadinessCheck
 }
 
 func (s *session) other(id deviceID) deviceID {
@@ -159,6 +161,11 @@ func (s *signaling) connect(w http.ResponseWriter, r *http.Request) {
 		defer cancel()
 		ticker := time.NewTicker(s.heartbeatInterval)
 		defer ticker.Stop()
+		write := func(message any) error {
+			writeCtx, stop := context.WithTimeout(ctx, 5*time.Second)
+			defer stop()
+			return wsjson.Write(writeCtx, conn, message)
+		}
 		for {
 			select {
 			case <-ctx.Done():
@@ -171,10 +178,13 @@ func (s *signaling) connect(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 			case message := <-p.outbox:
-				writeCtx, stop := context.WithTimeout(ctx, 5*time.Second)
-				err := wsjson.Write(writeCtx, conn, message)
-				stop()
-				if err != nil {
+				if ends, ok := message.([]sessionEnded); ok {
+					for _, ended := range ends {
+						if write(ended) != nil {
+							return
+						}
+					}
+				} else if write(message) != nil {
 					return
 				}
 			}
@@ -255,14 +265,17 @@ func (s *signaling) handle(p *peer, message any) error {
 		}
 		message.Authorization = nil
 		if current := entry.sessions[message.SessionID]; current != nil {
+			if message.Type == typeAnswer {
+				current.answered = true
+			}
 			s.relay(current, p.id, message)
 		}
 	case *inputChannelReady:
-		if p.id.role != roleController || message.SessionID == "" {
+		if message.SessionID == "" {
 			return errInvalidSignalingMessage
 		}
 		if current := entry.sessions[message.SessionID]; current != nil && current.resumable {
-			current.inputReady = true
+			s.receiveInputReadiness(current, p.id, message.Open)
 		}
 	case *iceCandidate:
 		message.Authorization = nil
@@ -359,13 +372,15 @@ func (s *signaling) register(p *peer, message *registration) error {
 				s.removeSession(current)
 				continue
 			}
-			if current.resumable && current.inputReady {
+			if current.resumable && (current.inputReady || current.answered) {
+				s.confirmInputReady(current)
 				p.resume = nil
 				continue
 			}
 		}
 		s.endSession(current, id, interruptedSession(current.id))
 	}
+	var endNotices []sessionEnded
 	if previous != nil {
 		if old := previous.peer; old != nil {
 			go old.conn.Close(replacedInstallation, "installation reconnected")
@@ -375,7 +390,7 @@ func (s *signaling) register(p *peer, message *registration) error {
 		})
 		entry.removedPeerEnds = previous.removedPeerEnds
 		for senderID, message := range entry.removedPeerEnds {
-			p.deliverSessionEnd(senderID, message)
+			endNotices = append(endNotices, p.prepareSessionEnd(senderID, message))
 		}
 	}
 	if resume != nil && resume.EndReason != nil {
@@ -385,8 +400,12 @@ func (s *signaling) register(p *peer, message *registration) error {
 	}
 	for senderID, device := range s.devices {
 		if message, ok := device.endReports[id]; ok {
-			p.deliverSessionEnd(senderID, message)
+			endNotices = append(endNotices, p.prepareSessionEnd(senderID, message))
 		}
+	}
+	if len(endNotices) != 0 {
+		// Queue registration replay together, even when the writer is busy.
+		p.send(endNotices)
 	}
 	if p.resume != nil && s.registryPath != "" && !s.validResumeID(p.resume.SessionID, id, p.resume.other(id)) {
 		p.send(interruptedSession(p.resume.SessionID))
@@ -427,10 +446,7 @@ func (s *signaling) startSession(controller *peer, hostInstallationID string, re
 	}
 	s.addSession(current)
 	controllerDevice := s.devices[controller.id]
-	delete(device.endReports, controller.id)
-	delete(device.removedPeerEnds, controller.id)
-	delete(controllerDevice.endReports, host.id)
-	delete(controllerDevice.removedPeerEnds, host.id)
+	s.clearPreviousEnds(current)
 	started := sessionStarted{
 		ControllerName:           controllerDevice.name,
 		ControllerInstallationID: controller.id.installationID,
@@ -465,7 +481,7 @@ func (s *signaling) disconnect(p *peer, interrupted bool) {
 		reason = reasonNetworkInterrupted
 	}
 	for _, current := range entry.sessions {
-		if interrupted && current.resumable && current.inputReady {
+		if interrupted && current.resumable && s.checkInputAfterDisconnect(current, p.id) {
 			continue
 		}
 		s.endSession(current, p.id, sessionEnded{

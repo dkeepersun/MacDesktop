@@ -16,6 +16,7 @@ const (
 	typeSessionRequest         messageType = "sessionRequest"
 	typeSessionStarted         messageType = "sessionStarted"
 	typeInputChannelReady      messageType = "inputChannelReady"
+	typeInputChannelProbe      messageType = "inputChannelProbe"
 	typeSessionRejected        messageType = "sessionRejected"
 	typeOffer                  messageType = "offer"
 	typeAnswer                 messageType = "answer"
@@ -120,6 +121,12 @@ type sessionStarted struct {
 type inputChannelReady struct {
 	envelope
 	SessionID string `json:"sessionId"`
+	Open      *bool  `json:"open,omitempty"`
+}
+
+type inputChannelProbe struct {
+	envelope
+	SessionID string `json:"sessionId"`
 }
 
 type sessionRejected struct {
@@ -189,6 +196,8 @@ func decodeMessage(data []byte) (any, error) {
 		message = new(sessionStarted)
 	case typeInputChannelReady:
 		message = new(inputChannelReady)
+	case typeInputChannelProbe:
+		message = new(inputChannelProbe)
 	case typeSessionRejected:
 		message = new(sessionRejected)
 	case typeOffer, typeAnswer, typeICECandidate:

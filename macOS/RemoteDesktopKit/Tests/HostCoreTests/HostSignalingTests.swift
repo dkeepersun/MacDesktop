@@ -3624,8 +3624,13 @@ private enum ProbeFailure: Error {
         sessionID: "original", iceServers: [], controllerInstallationID: "controller-1"
     )))
     try await waitFor { original.sent.last?.kind == .offer }
+    let probe = SignalingMessage(.inputChannelProbe(sessionID: "original"))
+    original.incoming.continuation.yield(probe)
+    try await waitFor { original.sent.last == SignalingMessage(.inputChannelReady(sessionID: "original", open: false)) }
     peer.onInput?(.opened)
     await peer.onPathChange?(.direct)
+    original.incoming.continuation.yield(probe)
+    try await waitFor { original.sent.last == SignalingMessage(.inputChannelReady(sessionID: "original")) }
     original.incoming.continuation.finish()
 
     try await waitFor { !retries.isEmpty }

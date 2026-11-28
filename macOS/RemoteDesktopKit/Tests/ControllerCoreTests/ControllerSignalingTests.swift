@@ -5963,6 +5963,8 @@ private final class InputTestVideoSink: SharedDisplayVideoSink {
     #expect(controller.state == .direct)
     #expect(!peer.closed)
     #expect(restored.requestedHosts.isEmpty)
+    try await restored.deliver(SignalingMessage(.inputChannelProbe(sessionID: "original")))
+    #expect(restored.sent.last == inputReady)
     await controller.disconnect()
     #expect(restored.sent.last?.payload == .sessionEnded(sessionID: "original", reason: .peerEnded))
 }

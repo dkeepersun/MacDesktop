@@ -41,19 +41,20 @@ func (s *signaling) registeredDevices() []registeredDeviceSnapshot {
 
 // dropDevice removes a device from the registry, ends its sessions and closes its connection.
 // It reports whether the device was registered.
-func (s *signaling) dropDevice(id deviceID) (bool, error) {
+func (s *signaling) dropDevice(id deviceID, credentialRevoked bool) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	entry := s.devices[id]
 	if entry == nil {
-		return false, nil
+		// A previous attempt may have closed a revoked device while storage was down.
+		return false, s.writeDeviceRegistry(true)
 	}
 	// Commit removal of the registration and its resume key before ending its
 	// live routes. Keep the entry available while notifying the other devices.
 	delete(s.devices, id)
 	err := s.writeDeviceRegistry(true)
 	s.devices[id] = entry
-	if err != nil {
+	if err != nil && !credentialRevoked {
 		return false, err
 	}
 	reason := reasonHostDisconnected
@@ -90,7 +91,7 @@ func (s *signaling) dropDevice(id deviceID) (bool, error) {
 	}
 	s.broadcastDevices()
 	s.notifyAdmin()
-	return true, nil
+	return true, err
 }
 
 // Removing the sender must not drop the notice when the recipient replaces its socket.

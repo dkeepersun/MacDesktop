@@ -562,7 +562,7 @@ func (c *adminConsole) removeDevice(_ http.ResponseWriter, r *http.Request, _ st
 		c.setNotice(session, "没能移除设备，请重试。", nil)
 		return
 	}
-	dropped, err := c.signaling.dropDevice(deviceID{role: role, installationID: installationID})
+	dropped, err := c.signaling.dropDevice(deviceID{role: role, installationID: installationID}, revoked)
 	if err != nil {
 		log.Printf("save device registry after removing a device: %v", err)
 		c.setNotice(session, "没能移除设备，请重试。", nil)

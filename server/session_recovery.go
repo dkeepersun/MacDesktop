@@ -100,7 +100,8 @@ func (s *signaling) reconcileSessionResume(p *peer) {
 		hostID, controllerID = otherID, p.id
 	}
 	if !other.peer.claims(id, p.id) || len(s.devices[hostID].sessions) != 0 {
-		p.send(interruptedSession(id))
+		// Keep the pair so a more specific reason can follow the interrupted claim.
+		s.recordSessionEnd(otherID, p.id, interruptedSession(id))
 		return
 	}
 	// Allow for the registration delay between the two reports and use the later estimate.
@@ -120,8 +121,91 @@ func (s *signaling) addSession(current *session) {
 }
 
 func (s *signaling) removeSession(current *session) {
+	current.cancelInputCheck()
 	delete(s.devices[current.host].sessions, current.id)
 	delete(s.devices[current.controller].sessions, current.id)
+}
+
+type inputReadinessCheck struct {
+	recipient deviceID
+	timer     *time.Timer
+}
+
+func (current *session) cancelInputCheck() {
+	if check := current.inputCheck; check != nil {
+		check.timer.Stop()
+		current.inputCheck = nil
+	}
+}
+
+func (s *signaling) confirmInputReady(current *session) {
+	if !current.inputReady {
+		current.inputReady = true
+		current.cancelInputCheck()
+		s.clearPreviousEnds(current)
+	}
+}
+
+func (s *signaling) receiveInputReadiness(current *session, sender deviceID, open *bool) {
+	answeringCheck := current.inputCheck != nil && current.inputCheck.recipient == sender
+	if open != nil && !*open {
+		if answeringCheck {
+			s.endUnconfirmedSession(current, sender)
+		}
+		return
+	}
+	if sender.role == roleController || answeringCheck {
+		s.confirmInputReady(current)
+	}
+}
+
+func (s *signaling) checkInputAfterDisconnect(current *session, disconnected deviceID) bool {
+	if current.inputReady {
+		return true
+	}
+	if !current.answered {
+		return false
+	}
+	other := current.other(disconnected)
+	counterpart := s.devices[other].peer
+	if counterpart == nil {
+		// Returning peers can reestablish routing with matching open-channel claims.
+		s.removeSession(current)
+		return true
+	}
+	// The local input channel can open before its confirmation reaches Go.
+	// Ask the surviving socket before retiring the route, with a bounded wait.
+	const inputCheckTimeout = time.Second
+	check := &inputReadinessCheck{recipient: other}
+	check.timer = time.AfterFunc(inputCheckTimeout, func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if !s.stopping && current.inputCheck == check {
+			s.endUnconfirmedSession(current, other)
+		}
+	})
+	current.inputCheck = check
+	counterpart.send(inputChannelProbe{envelope: envelope{Type: typeInputChannelProbe}, SessionID: current.id})
+	return true
+}
+
+func (s *signaling) endUnconfirmedSession(current *session, reporting deviceID) {
+	s.endSession(current, current.other(reporting), interruptedSession(current.id))
+	s.notifyAdmin()
+}
+
+// Keep provisional ends while retrying. The original reason can still stop
+// the retry until the replacement input channel opens.
+func (s *signaling) clearPreviousEnds(current *session) {
+	host, controller := s.devices[current.host], s.devices[current.controller]
+	if !current.resumable || current.inputReady || host.endReports[current.controller].Reason != reasonNetworkInterrupted {
+		delete(host.endReports, current.controller)
+	}
+	if !current.resumable || current.inputReady || controller.endReports[current.host].Reason != reasonNetworkInterrupted {
+		delete(controller.endReports, current.host)
+	}
+	delete(host.removedPeerEnds, current.controller)
+	delete(controller.removedPeerEnds, current.host)
 }
 
 func (s *signaling) relay(current *session, sender deviceID, message any) {
@@ -167,11 +251,15 @@ func (s *signaling) recordLateEnd(sender deviceID, message sessionEnded) {
 }
 
 func (p *peer) deliverSessionEnd(sender deviceID, message sessionEnded) {
+	p.send(p.prepareSessionEnd(sender, message))
+}
+
+func (p *peer) prepareSessionEnd(sender deviceID, message sessionEnded) sessionEnded {
 	if p.claims(message.SessionID, sender) {
 		p.resume = nil
 	}
 	if message.Reason == reasonNetworkPathChanged && !p.supportsResume {
 		message.Reason = reasonNetworkInterrupted
 	}
-	p.send(message)
+	return message
 }
