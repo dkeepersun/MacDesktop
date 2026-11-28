@@ -1,6 +1,7 @@
 public enum DisconnectReason: String, Codable, Sendable {
     case peerEnded
     case hostDisconnected
+    case hostEndedSession
     case controllerDisconnected
     case networkInterrupted
     case sharedDisplayChanged
@@ -59,21 +60,6 @@ public struct ICECandidate: Codable, Equatable, Sendable {
 }
 
 public struct SignalingMessage: Codable, Equatable, Sendable {
-    public struct RegistrationOrder: Codable, Equatable, Sendable {
-        public let instanceID: String
-        public let sequence: UInt64
-
-        public init(instanceID: String, sequence: UInt64) {
-            self.instanceID = instanceID
-            self.sequence = sequence
-        }
-
-        private enum CodingKeys: String, CodingKey {
-            case instanceID = "instanceId"
-            case sequence
-        }
-    }
-
     public enum Kind: String, Codable, CaseIterable, Sendable {
         case registerHost
         case registerController
@@ -89,12 +75,13 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
 
     public enum Payload: Equatable, Sendable {
         case registerHost(name: String, installationID: String, accessKey: String? = nil)
-        case registerController(
-            name: String, installationID: String, accessKey: String? = nil, registrationOrder: RegistrationOrder? = nil
-        )
+        case registerController(name: String, installationID: String, accessKey: String? = nil)
         case deviceList([Device])
-        case sessionRequest(hostInstallationID: String, sessionIntentID: String? = nil)
-        case sessionStarted(sessionID: String, iceServers: [ICEServer], controllerName: String? = nil)
+        case sessionRequest(hostInstallationID: String)
+        case sessionStarted(
+            sessionID: String, iceServers: [ICEServer], controllerName: String? = nil,
+            controllerInstallationID: String? = nil
+        )
         case sessionRejected(reason: DisconnectReason)
         case offer(sessionID: String, sdp: String)
         case answer(sessionID: String, sdp: String)
@@ -128,10 +115,10 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case type, authorization, name, devices, iceServers, reason, sdp, candidate
-        case controllerName, accessKey, registrationOrder
+        case controllerName, accessKey
         case installationID = "installationId"
         case hostInstallationID = "hostInstallationId"
-        case sessionIntentID = "sessionIntentId"
+        case controllerInstallationID = "controllerInstallationId"
         case sessionID = "sessionId"
     }
 
@@ -149,21 +136,18 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
             payload = .registerController(
                 name: try fields.decode(String.self, forKey: .name),
                 installationID: try fields.decode(String.self, forKey: .installationID),
-                accessKey: try fields.decodeIfPresent(String.self, forKey: .accessKey),
-                registrationOrder: try fields.decodeIfPresent(RegistrationOrder.self, forKey: .registrationOrder)
+                accessKey: try fields.decodeIfPresent(String.self, forKey: .accessKey)
             )
         case .deviceList:
             payload = .deviceList(try fields.decode([Device].self, forKey: .devices))
         case .sessionRequest:
-            payload = .sessionRequest(
-                hostInstallationID: try fields.decode(String.self, forKey: .hostInstallationID),
-                sessionIntentID: try fields.decodeIfPresent(String.self, forKey: .sessionIntentID)
-            )
+            payload = .sessionRequest(hostInstallationID: try fields.decode(String.self, forKey: .hostInstallationID))
         case .sessionStarted:
             payload = .sessionStarted(
                 sessionID: try fields.decode(String.self, forKey: .sessionID),
                 iceServers: try fields.decode([ICEServer].self, forKey: .iceServers),
-                controllerName: try fields.decodeIfPresent(String.self, forKey: .controllerName)
+                controllerName: try fields.decodeIfPresent(String.self, forKey: .controllerName),
+                controllerInstallationID: try fields.decodeIfPresent(String.self, forKey: .controllerInstallationID)
             )
         case .sessionRejected:
             payload = .sessionRejected(reason: try fields.decode(DisconnectReason.self, forKey: .reason))
@@ -195,22 +179,17 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
         try fields.encode(kind, forKey: .type)
         try fields.encodeIfPresent(authorization, forKey: .authorization)
         switch payload {
-        case let .registerHost(name, installationID, accessKey):
+        case let .registerHost(name, installationID, accessKey), let .registerController(name, installationID, accessKey):
             try fields.encode(name, forKey: .name)
             try fields.encode(installationID, forKey: .installationID)
             try fields.encodeIfPresent(accessKey, forKey: .accessKey)
-        case let .registerController(name, installationID, accessKey, registrationOrder):
-            try fields.encode(name, forKey: .name)
-            try fields.encode(installationID, forKey: .installationID)
-            try fields.encodeIfPresent(accessKey, forKey: .accessKey)
-            try fields.encodeIfPresent(registrationOrder, forKey: .registrationOrder)
         case let .deviceList(devices):
             try fields.encode(devices, forKey: .devices)
-        case let .sessionRequest(hostInstallationID, sessionIntentID):
+        case let .sessionRequest(hostInstallationID):
             try fields.encode(hostInstallationID, forKey: .hostInstallationID)
-            try fields.encodeIfPresent(sessionIntentID, forKey: .sessionIntentID)
-        case let .sessionStarted(sessionID, iceServers, controllerName):
+        case let .sessionStarted(sessionID, iceServers, controllerName, controllerInstallationID):
             try fields.encodeIfPresent(controllerName, forKey: .controllerName)
+            try fields.encodeIfPresent(controllerInstallationID, forKey: .controllerInstallationID)
             try fields.encode(sessionID, forKey: .sessionID)
             try fields.encode(iceServers, forKey: .iceServers)
         case let .sessionRejected(reason):

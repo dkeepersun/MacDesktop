@@ -1,9 +1,0 @@
-{
-  "type": "registerController",
-  "name": "MacBook",
-  "installationId": "controller-1",
-  "registrationOrder": {
-    "instanceId": "D1AEC192-A823-4AE7-8F62-8861E126AF61",
-    "sequence": 3
-  }
-}

@@ -118,6 +118,8 @@ public enum HostSessionState: Equatable, Sendable {
 
     public private(set) var state = HostSessionState.idle
     public private(set) var controllerName: String?
+    private var controllerInstallationID: String?
+    private var recentlyDisconnectedControllers: [String: ContinuousClock.Instant] = [:]
     private var sessionTiming: SessionTiming?
     private var selectedSessionPath: ICEConnectionPath?
     private var inputChannelReady = false
@@ -164,6 +166,7 @@ public enum HostSessionState: Equatable, Sendable {
     private let injectKey: @MainActor (PostedKeyEvent) -> Bool
     private let injectScroll: @MainActor (PostedScrollEvent) -> Bool
     private let sleepBeforeReleaseRetry: @MainActor (ReleaseRetryPhase, Duration) async -> Void
+    private let now: @MainActor () -> ContinuousClock.Instant
     private var capture: (any DisplayCapture)?
     @ObservationIgnored private var captureSink: SessionVideoSink?
     private var session: SignalingSession?
@@ -214,6 +217,7 @@ public enum HostSessionState: Equatable, Sendable {
         sleepBeforeReleaseRetry: @escaping @MainActor (ReleaseRetryPhase, Duration) async -> Void = { _, delay in
             try? await Task.sleep(for: delay)
         },
+        now: @escaping @MainActor () -> ContinuousClock.Instant = { .now },
         makePeer: @escaping MakeHostPeer, send: @escaping SendSignalingMessage
     ) {
         self.power = power
@@ -225,6 +229,7 @@ public enum HostSessionState: Equatable, Sendable {
         self.clipboard = clipboard
         self.transferSleep = transferSleep
         self.sleepBeforeReleaseRetry = sleepBeforeReleaseRetry
+        self.now = now
         self.makePeer = makePeer
         self.send = send
         let logger = Logger(subsystem: "com.dkeepersun.macdesktop.host", category: "input")
@@ -334,14 +339,20 @@ public enum HostSessionState: Equatable, Sendable {
     private func handle(_ message: SignalingMessage) -> Task<Void, Error>? {
         guard !isShuttingDown else { return nil }
         switch message.payload {
-        case let .sessionStarted(id, iceServers, name) where session == nil && admission == nil:
+        case let .sessionStarted(id, iceServers, name, installationID) where session == nil && admission == nil:
             selectedSessionPath = nil
             inputChannelReady = false
             state = .connecting
             controllerName = name
+            controllerInstallationID = installationID
+            let refuse = installationID.flatMap { recentlyDisconnectedControllers[$0] }.map { now() < $0 } ?? false
             let task = Task {
                 do {
-                    try await startSession(id: id, iceServers: iceServers)
+                    if refuse {
+                        try await reportEnd(id: id, reason: .hostEndedSession, after: nil)
+                    } else {
+                        try await startSession(id: id, iceServers: iceServers)
+                    }
                 } catch {
                     guard admission?.id == id, !Task.isCancelled else { throw error }
                     if session != nil {
@@ -610,11 +621,23 @@ public enum HostSessionState: Equatable, Sendable {
         try result.get()
     }
 
-    public func disconnect() async { await finish(.peerEnded, notify: true)?.value }
+    public func disconnect() async { await disconnectManually()?.value }
+
+    public func disconnectFromMenu() { _ = disconnectManually() }
+
+    private func disconnectManually() -> Task<Void, Never>? {
+        if let controllerInstallationID {
+            let time = now()
+            recentlyDisconnectedControllers = recentlyDisconnectedControllers.filter { time < $0.value }
+            recentlyDisconnectedControllers[controllerInstallationID] = time + .seconds(10)
+            self.controllerInstallationID = nil
+        }
+        return finish(.peerEnded, notify: true)
+    }
 
     public func disconnectInputChannelFailure(sessionID: String) async {
         guard state == .inputChannelClosed(sessionID: sessionID) else { return }
-        await disconnect()
+        await finish(.peerEnded, notify: true)?.value
     }
 
     public func menuStatus(goService: HostGoServiceConnectionState, now: ContinuousClock.Instant = .now) -> HostMenuStatus {
@@ -698,6 +721,10 @@ public enum HostSessionState: Equatable, Sendable {
         sessionTiming = nil
         state = .disconnected(reason)
         controllerName = nil
+        // A menu click can follow the network interruption that already tore down the peer.
+        if reason != .networkInterrupted && reason != .controllerDisconnected {
+            controllerInstallationID = nil
+        }
     }
 
     private func postSessionNotification(_ body: String) {

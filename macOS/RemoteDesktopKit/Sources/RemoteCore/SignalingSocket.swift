@@ -4,6 +4,7 @@ import Network
 public protocol SignalingConnection: AnyObject {
     @MainActor func send(_ message: SignalingMessage) async throws
     @MainActor func close(with code: NWProtocolWebSocket.CloseCode.Defined) async
+    @MainActor func abort()
     @MainActor func run(
         registering register: @MainActor () async throws -> Void,
         receiving receive: @MainActor (SignalingMessage) async throws -> Void
@@ -75,6 +76,8 @@ public final class SignalingSocket: SignalingConnection, Sendable {
         }
         try? await send(Data(), metadata: frame)
     }
+
+    public func abort() { socket.cancel() }
 
     @MainActor public func run(
         registering register: @MainActor () async throws -> Void,

@@ -102,7 +102,7 @@ extension HostSessionState {
 private extension DisconnectReason {
     var endedNormally: Bool {
         switch self {
-        case .peerEnded, .controllerDisconnected, .hostDisconnected: true
+        case .peerEnded, .controllerDisconnected, .hostDisconnected, .hostEndedSession: true
         default: false
         }
     }

@@ -3495,6 +3495,8 @@ private enum ProbeFailure: Error {
         incoming.continuation.finish()
     }
 
+    func abort() { incoming.continuation.finish() }
+
     func run(
         registering register: @MainActor () async throws -> Void,
         receiving receive: @MainActor (SignalingMessage) async throws -> Void
@@ -3736,6 +3738,38 @@ private enum ProbeFailure: Error {
     #expect(sent == [SignalingMessage(.sessionEnded(sessionID: "s", reason: .networkInterrupted))])
 }
 
+@Test(.timeLimit(.minutes(1))) @MainActor func manuallyDisconnectedControllerIsRefusedForTenSeconds() async throws {
+    let start = ContinuousClock.now
+    var time = start
+    var messages: [SignalingMessage] = []
+    let host = HostSessionEngine(
+        makeCapture: { Capture() }, permissionProbe: Capture(), access: grantedHostPermissions(),
+        now: { time }, makePeer: { _, _ in OfferPeer() }, send: { messages.append($0) }
+    )
+    func request(_ id: String, from controller: String = "controller-1") async throws {
+        try await host.receive(SignalingMessage(.sessionStarted(
+            sessionID: id, iceServers: [], controllerName: "MacBook", controllerInstallationID: controller
+        )))
+    }
+
+    try await request("original")
+    try await host.receive(SignalingMessage(.sessionEnded(sessionID: "original", reason: .networkInterrupted)))
+    await host.disconnect()
+
+    try await request("retry")
+    try #require(messages.last?.payload == .sessionEnded(sessionID: "retry", reason: .hostEndedSession))
+    try await request("other", from: "controller-2")
+    #expect(messages.last?.payload == .offer(sessionID: "other", sdp: "local-offer"))
+    try await host.receive(SignalingMessage(.sessionEnded(sessionID: "other", reason: .controllerDisconnected)))
+    time = start + .seconds(10) - .milliseconds(1)
+    try await request("before-expiry")
+    #expect(messages.last?.payload == .sessionEnded(sessionID: "before-expiry", reason: .hostEndedSession))
+    time = start + .seconds(10)
+    try await request("after-expiry")
+    #expect(messages.last?.payload == .offer(sessionID: "after-expiry", sdp: "local-offer"))
+    await host.close()
+}
+
 @Test(.timeLimit(.minutes(1))) @MainActor func sameControllerWaitsForOldSessionCleanupBeforeStartingAgain() async throws {
     let first = Capture()
     let power = RecordingHostPower()
@@ -3802,6 +3836,7 @@ private enum ProbeFailure: Error {
     var sent = [SignalingMessage]()
     func send(_ message: SignalingMessage) async throws { sent.append(message) }
     func close(with code: NWProtocolWebSocket.CloseCode.Defined) async {}
+    func abort() {}
     func run(registering register: @MainActor () async throws -> Void,
              receiving receive: @MainActor (SignalingMessage) async throws -> Void) async throws {
         attempts += 1
@@ -3891,6 +3926,8 @@ private enum StalledShutdownStep: CaseIterable {
         if stall == .closing { await withCheckedContinuation { resume = $0 } }
         closed.continuation.finish()
     }
+
+    func abort() { closed.continuation.finish() }
 
     func run(registering register: @MainActor () async throws -> Void,
              receiving receive: @MainActor (SignalingMessage) async throws -> Void) async throws {

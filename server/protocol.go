@@ -26,6 +26,7 @@ type disconnectReason string
 const (
 	reasonPeerEnded                  disconnectReason = "peerEnded"
 	reasonHostDisconnected           disconnectReason = "hostDisconnected"
+	reasonHostEndedSession           disconnectReason = "hostEndedSession"
 	reasonControllerDisconnected     disconnectReason = "controllerDisconnected"
 	reasonNetworkInterrupted         disconnectReason = "networkInterrupted"
 	reasonSharedDisplayChanged       disconnectReason = "sharedDisplayChanged"
@@ -41,7 +42,7 @@ func (reason *disconnectReason) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	switch candidate := disconnectReason(value); candidate {
-	case reasonPeerEnded, reasonHostDisconnected, reasonControllerDisconnected,
+	case reasonPeerEnded, reasonHostDisconnected, reasonHostEndedSession, reasonControllerDisconnected,
 		reasonNetworkInterrupted, reasonSharedDisplayChanged, reasonHostBusy,
 		reasonHostPermissionsMissing, reasonHostScreenRecordingMissing, reasonHostAccessibilityMissing:
 		*reason = candidate
@@ -65,15 +66,9 @@ type envelope struct {
 
 type registration struct {
 	envelope
-	Name              string             `json:"name"`
-	InstallationID    string             `json:"installationId"`
-	AccessKey         string             `json:"accessKey,omitempty"`
-	RegistrationOrder *registrationOrder `json:"registrationOrder,omitempty"`
-}
-
-type registrationOrder struct {
-	InstanceID string `json:"instanceId"`
-	Sequence   uint64 `json:"sequence"`
+	Name           string `json:"name"`
+	InstallationID string `json:"installationId"`
+	AccessKey      string `json:"accessKey,omitempty"`
 }
 
 type device struct {
@@ -91,7 +86,6 @@ type deviceList struct {
 type sessionRequest struct {
 	envelope
 	HostInstallationID string `json:"hostInstallationId"`
-	SessionIntentID    string `json:"sessionIntentId,omitempty"`
 }
 
 type iceServer struct {
@@ -102,9 +96,10 @@ type iceServer struct {
 
 type sessionStarted struct {
 	envelope
-	SessionID      string      `json:"sessionId"`
-	ICEServers     []iceServer `json:"iceServers"`
-	ControllerName string      `json:"controllerName,omitempty"`
+	SessionID                string      `json:"sessionId"`
+	ICEServers               []iceServer `json:"iceServers"`
+	ControllerName           string      `json:"controllerName,omitempty"`
+	ControllerInstallationID string      `json:"controllerInstallationId,omitempty"`
 }
 
 type sessionRejected struct {

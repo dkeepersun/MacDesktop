@@ -395,6 +395,37 @@ func TestHostReportsMissingPermissionsAndRemainsAvailable(t *testing.T) {
 	expect(t, controller, offer)
 }
 
+func TestHostCanRefuseARequestFromARecentlyDisconnectedController(t *testing.T) {
+	server := httptest.NewServer(newSignalingHandler(""))
+	t.Cleanup(server.Close)
+	host, controller := connectTestDevices(t, server.URL)
+	original := startSession(t, host, controller)
+	interruption := sessionEnded{
+		envelope: envelope{Type: typeSessionEnded}, SessionID: original, Reason: reasonNetworkInterrupted,
+	}
+	send(t, controller, interruption)
+	expect(t, host, interruption)
+	send(t, host, sessionEnded{
+		envelope: envelope{Type: typeSessionEnded}, SessionID: original, Reason: reasonPeerEnded,
+	})
+
+	requestSession(t, controller)
+	started := receive[sessionStarted](t, controller)
+	if started.Type != typeSessionStarted || started.SessionID == "" || started.SessionID == original {
+		t.Fatalf("expected a replacement session: %#v", started)
+	}
+	hostStart := receive[map[string]any](t, host)
+	if hostStart["controllerInstallationId"] != "controller-1" {
+		t.Errorf("host needs the controller installation ID: %#v", hostStart)
+	}
+	ended := map[string]string{
+		"type": "sessionEnded", "sessionId": started.SessionID, "reason": "hostEndedSession",
+	}
+	send(t, host, ended)
+	expect(t, controller, ended)
+	startSession(t, host, controller)
+}
+
 func TestSignalingRejectsMissingOrNullNegotiationFields(t *testing.T) {
 	cases := []struct {
 		name   string
@@ -619,6 +650,7 @@ func TestSignalingRejectsDisallowedSessionEndReasons(t *testing.T) {
 		{roleController, "hostAccessibilityMissing"},
 		{roleController, "hostPermissionsMissing"},
 		{roleController, reasonHostDisconnected},
+		{roleController, reasonHostEndedSession},
 		{roleController, reasonControllerDisconnected},
 		{roleController, "unknownReason"},
 		{roleController, ""},
@@ -851,162 +883,6 @@ func TestHostSendsSessionEndBeforeGoingAway(t *testing.T) {
 	// Closing the socket after sessionEnded must only publish the offline state.
 	expectDeviceList(t, controller, device{Role: roleController, InstallationID: "c", Name: "MacBook", Online: true},
 		device{Role: roleHost, InstallationID: "host-1", Name: "Mini"})
-}
-
-func TestOlderControllerRegistrationCannotReplaceNewerAttempt(t *testing.T) {
-	server := httptest.NewServer(newSignalingHandler(""))
-	t.Cleanup(server.Close)
-	host, _ := connectTestDevices(t, server.URL)
-	older, newer := dialPeer(t, server), dialPeer(t, server)
-	register := func(socket *websocket.Conn, sequence uint64) {
-		send(t, socket, map[string]any{
-			"type": "registerController", "name": "MacBook", "installationId": "controller-1",
-			"registrationOrder": map[string]any{"instanceId": "same-engine", "sequence": sequence},
-		})
-	}
-	register(newer, 3)
-	receive[deviceList](t, newer)
-	register(older, 2)
-	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
-	defer cancel()
-	if _, _, err := older.Read(ctx); websocket.CloseStatus(err) != replacedInstallation {
-		t.Fatalf("older registration must close with 4001: %v", err)
-	}
-	startSession(t, host, newer)
-}
-
-func TestHostDisconnectWinsRaceWithSessionRetry(t *testing.T) {
-	for _, scenario := range []struct {
-		name                string
-		reason              disconnectReason
-		retryAlreadyStarted bool
-	}{
-		{name: "before retry", reason: reasonPeerEnded},
-		{name: "after retry", reason: reasonPeerEnded, retryAlreadyStarted: true},
-		{name: "host quit after retry", reason: reasonHostDisconnected, retryAlreadyStarted: true},
-	} {
-		t.Run(scenario.name, func(t *testing.T) {
-			server := httptest.NewServer(newSignalingHandler(""))
-			t.Cleanup(server.Close)
-			host, controller := connectTestDevices(t, server.URL)
-			request := map[string]string{
-				"type": "sessionRequest", "hostInstallationId": "host-1", "sessionIntentId": "same-intent",
-			}
-			send(t, controller, request)
-			original := receive[sessionStarted](t, controller)
-			expect(t, host, original)
-			interruption := sessionEnded{
-				envelope: envelope{Type: typeSessionEnded}, SessionID: original.SessionID, Reason: reasonNetworkInterrupted,
-			}
-			send(t, controller, interruption)
-			expect(t, host, interruption)
-
-			targetID := original.SessionID
-			if scenario.retryAlreadyStarted {
-				send(t, controller, request)
-				replacement := receive[sessionStarted](t, controller)
-				expect(t, host, replacement)
-				targetID = replacement.SessionID
-			}
-			send(t, host, sessionEnded{
-				envelope: envelope{Type: typeSessionEnded}, SessionID: original.SessionID, Reason: scenario.reason,
-			})
-			ended := sessionEnded{envelope: envelope{Type: typeSessionEnded}, SessionID: targetID, Reason: scenario.reason}
-			expect(t, controller, ended)
-			if scenario.retryAlreadyStarted {
-				expect(t, host, ended)
-			}
-			send(t, controller, request)
-			expect(t, controller, sessionRejected{envelope: envelope{Type: typeSessionRejected}, Reason: reasonPeerEnded})
-			startSession(t, host, controller)
-		})
-	}
-}
-
-func TestHostQuitWhileControllerOfflineStopsTheRetryAfterRelaunch(t *testing.T) {
-	for _, sendsSessionEnd := range []bool{true, false} {
-		t.Run(fmt.Sprintf("sends session end %t", sendsSessionEnd), func(t *testing.T) {
-			testHostQuitWhileControllerOffline(t, sendsSessionEnd)
-		})
-	}
-}
-
-func testHostQuitWhileControllerOffline(t *testing.T, sendsSessionEnd bool) {
-	t.Helper()
-	server := httptest.NewServer(newSignalingHandler(""))
-	t.Cleanup(server.Close)
-	host, controller := connectTestDevices(t, server.URL)
-	request := map[string]string{
-		"type": "sessionRequest", "hostInstallationId": "host-1", "sessionIntentId": "same-intent",
-	}
-	send(t, controller, request)
-	original := receive[sessionStarted](t, controller)
-	expect(t, host, original)
-	if err := controller.CloseNow(); err != nil {
-		t.Fatal(err)
-	}
-	expect(t, host, sessionEnded{
-		envelope: envelope{Type: typeSessionEnded}, SessionID: original.SessionID, Reason: reasonNetworkInterrupted,
-	})
-	if sendsSessionEnd {
-		send(t, host, sessionEnded{
-			envelope: envelope{Type: typeSessionEnded}, SessionID: original.SessionID, Reason: reasonHostDisconnected,
-		})
-	}
-	if err := host.Close(websocket.StatusGoingAway, ""); err != nil {
-		t.Fatal(err)
-	}
-
-	controller = dialPeer(t, server)
-	registerPeer(t, controller, typeRegisterController, "controller-1", "MacBook")
-	for {
-		list := receive[deviceList](t, controller)
-		if slices.ContainsFunc(list.Devices, func(device device) bool { return device.Role == roleHost && !device.Online }) {
-			break
-		}
-	}
-	host = dialPeer(t, server)
-	registerPeer(t, host, typeRegisterHost, "host-1", "Mac mini")
-	receive[deviceList](t, controller)
-	send(t, controller, request)
-	expect(t, controller, sessionRejected{envelope: envelope{Type: typeSessionRejected}, Reason: reasonPeerEnded})
-	startSession(t, host, controller)
-}
-
-func TestOldHostCloseWinsAfterReplacementHostRegisters(t *testing.T) {
-	server := httptest.NewServer(newSignalingHandler(""))
-	t.Cleanup(server.Close)
-	oldHost, controller := connectTestDevices(t, server.URL)
-	request := sessionRequest{
-		envelope: envelope{Type: typeSessionRequest}, HostInstallationID: "host-1", SessionIntentID: "same-intent",
-	}
-	send(t, controller, request)
-	original := receive[sessionStarted](t, controller)
-	expect(t, oldHost, original)
-	interruption := sessionEnded{
-		envelope: envelope{Type: typeSessionEnded}, SessionID: original.SessionID, Reason: reasonNetworkInterrupted,
-	}
-	send(t, controller, interruption)
-	expect(t, oldHost, interruption)
-
-	host := dialPeer(t, server)
-	registerPeer(t, host, typeRegisterHost, "host-1", "Relaunched host")
-	receive[deviceList](t, controller)
-	send(t, controller, request)
-	replacement := receive[sessionStarted](t, controller)
-	expect(t, host, replacement)
-	if err := oldHost.Close(websocket.StatusGoingAway, ""); err != nil && websocket.CloseStatus(err) != replacedInstallation {
-		t.Fatal(err)
-	}
-
-	ended := sessionEnded{
-		envelope: envelope{Type: typeSessionEnded}, SessionID: replacement.SessionID, Reason: reasonHostDisconnected,
-	}
-	expect(t, controller, ended)
-	expect(t, host, ended)
-	send(t, controller, request)
-	expect(t, controller, sessionRejected{envelope: envelope{Type: typeSessionRejected}, Reason: reasonPeerEnded})
-	startSession(t, host, controller)
 }
 
 func TestEmptyCloseFramePreservesRoleReason(t *testing.T) {
