@@ -50,6 +50,7 @@ var (
 	errInvalidDevice      = errors.New("invalid device")
 	errDeviceInUse        = errors.New("this installation is signed in to another account")
 	errUnknownAccount     = errors.New("unknown account")
+	errNotOwner           = errors.New("only the owner account can sign in to the admin console")
 )
 
 type storedAccount struct {
@@ -61,6 +62,7 @@ type storedAccount struct {
 }
 
 type storedInvite struct {
+	ID         string    `json:"id"`
 	CodeDigest string    `json:"codeDigest"`
 	CreatedAt  time.Time `json:"createdAt"`
 	ExpiresAt  time.Time `json:"expiresAt"`
@@ -135,13 +137,20 @@ type accountStore struct {
 	// While there is no account, registering the owner needs the code in this file, so nobody
 	// on the internet can claim the owner account first. Empty for an in-memory store.
 	setupCodePath string
+	// Without a data directory there is no setup code file; the access key, when configured,
+	// takes its place so the owner account cannot be claimed by whoever arrives first.
+	setupCode string
+	// Shared by the account API and the admin console, so each limit counts every attempt.
+	failures *failureLimiter
 	// Compared against when the email is unknown, so a login takes as long either way.
 	dummyOnce sync.Once
 	dummyHash []byte
 }
 
 func newMemoryAccountStore() *accountStore {
-	return &accountStore{now: time.Now, passwordCost: defaultPasswordCost}
+	s := &accountStore{now: time.Now, passwordCost: defaultPasswordCost}
+	s.failures = newFailureLimiter(func() time.Time { return s.now() })
+	return s
 }
 
 // openAccountStore loads accounts.json from dir, or starts empty when the file does not exist yet.
@@ -253,10 +262,11 @@ func decodeAccountData(raw []byte) (accountData, error) {
 	}
 	invites := make(map[string]bool)
 	for i, invite := range data.Invites {
-		if !validDigest(invite.CodeDigest) || invites[invite.CodeDigest] || invite.CreatedAt.IsZero() ||
-			!invite.ExpiresAt.After(invite.CreatedAt) {
-			return data, fmt.Errorf("invite %d: invalid or duplicate digest, or invalid timestamps", i+1)
+		if invite.ID == "" || invites[invite.ID] || !validDigest(invite.CodeDigest) || invites[invite.CodeDigest] ||
+			invite.CreatedAt.IsZero() || !invite.ExpiresAt.After(invite.CreatedAt) {
+			return data, fmt.Errorf("invite %d: missing or duplicate id or digest, or invalid timestamps", i+1)
 		}
+		invites[invite.ID] = true
 		invites[invite.CodeDigest] = true
 	}
 	credentials := make(map[string]bool)
@@ -430,14 +440,20 @@ func (s *accountStore) register(email, password, inviteCode string) (accountView
 // the account becomes the owner and which invite it consumes (-1 for none). The caller holds s.mu.
 func (s *accountStore) authorizeRegistration(data accountData, code string) (owner bool, invite int, err error) {
 	if len(data.Accounts) == 0 {
-		if s.setupCodePath == "" {
-			return true, -1, nil
+		expected := s.setupCode
+		if s.setupCodePath != "" {
+			var err error
+			if expected, err = readOwnerSetupCode(s.setupCodePath); err != nil || expected == "" {
+				return false, -1, errInviteInvalid
+			}
+		}
+		if expected == "" {
+			return true, -1, nil // local development: no data directory and no access key
 		}
 		if code == "" {
 			return false, -1, errInviteRequired
 		}
-		expected, err := readOwnerSetupCode(s.setupCodePath)
-		if err != nil || expected == "" || subtle.ConstantTimeCompare([]byte(expected), []byte(code)) != 1 {
+		if subtle.ConstantTimeCompare([]byte(expected), []byte(code)) != 1 {
 			return false, -1, errInviteInvalid
 		}
 		return true, -1, nil
@@ -460,35 +476,19 @@ func (s *accountStore) login(email, password string, device deviceInfo) (string,
 	if err := device.validate(); err != nil {
 		return "", accountView{}, err
 	}
-	email, emailErr := normalizeEmail(email)
-	// bcrypt only looks at the first 72 bytes; registration never accepts a longer password.
-	if len(password) > maxPasswordBytes {
-		return "", accountView{}, errInvalidCredentials
-	}
-	s.dummyOnce.Do(func() {
-		s.dummyHash, _ = bcrypt.GenerateFromPassword([]byte("unknown account"), s.passwordCost)
-	})
-
-	s.mu.Lock()
-	index := slices.IndexFunc(s.data.Accounts, func(a storedAccount) bool { return a.Email == email })
-	hash := s.dummyHash
-	if emailErr == nil && index >= 0 {
-		hash = []byte(s.data.Accounts[index].PasswordHash)
-	}
-	s.mu.Unlock()
-
-	if bcrypt.CompareHashAndPassword(hash, []byte(password)) != nil || emailErr != nil || index < 0 {
-		return "", accountView{}, errInvalidCredentials
+	checked, err := s.checkPassword(email, password)
+	if err != nil {
+		return "", accountView{}, err
 	}
 
 	credential := rand.Text() + rand.Text()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var account storedAccount
-	err := s.update(func(data *accountData) error {
+	err = s.update(func(data *accountData) error {
 		// The account may have changed while the password was being checked.
-		index := slices.IndexFunc(data.Accounts, func(a storedAccount) bool { return a.Email == email })
-		if index < 0 || data.Accounts[index].PasswordHash != string(hash) {
+		index := slices.IndexFunc(data.Accounts, func(a storedAccount) bool { return a.ID == checked.ID })
+		if index < 0 || data.Accounts[index].PasswordHash != checked.PasswordHash {
 			return errInvalidCredentials
 		}
 		account = data.Accounts[index]
@@ -516,6 +516,46 @@ func (s *accountStore) login(email, password string, device deviceInfo) (string,
 		return "", accountView{}, err
 	}
 	return credential, account.view(), nil
+}
+
+// checkPassword verifies an email and password and returns the account as it was checked.
+// An unknown email is compared against a dummy hash, so it takes as long as a wrong password.
+func (s *accountStore) checkPassword(email, password string) (storedAccount, error) {
+	email, emailErr := normalizeEmail(email)
+	// bcrypt only looks at the first 72 bytes; registration never accepts a longer password.
+	if len(password) > maxPasswordBytes {
+		return storedAccount{}, errInvalidCredentials
+	}
+	s.dummyOnce.Do(func() {
+		s.dummyHash, _ = bcrypt.GenerateFromPassword([]byte("unknown account"), s.passwordCost)
+	})
+
+	s.mu.Lock()
+	index := slices.IndexFunc(s.data.Accounts, func(a storedAccount) bool { return a.Email == email })
+	var account storedAccount
+	hash := s.dummyHash
+	if emailErr == nil && index >= 0 {
+		account = s.data.Accounts[index]
+		hash = []byte(account.PasswordHash)
+	}
+	s.mu.Unlock()
+
+	if bcrypt.CompareHashAndPassword(hash, []byte(password)) != nil || emailErr != nil || index < 0 {
+		return storedAccount{}, errInvalidCredentials
+	}
+	return account, nil
+}
+
+// verifyOwner checks the owner's email and password for the admin console.
+func (s *accountStore) verifyOwner(email, password string) (accountView, error) {
+	account, err := s.checkPassword(email, password)
+	if err != nil {
+		return accountView{}, err
+	}
+	if !account.Owner {
+		return accountView{}, errNotOwner
+	}
+	return account.view(), nil
 }
 
 // authenticate looks up the device a credential was issued to.
@@ -553,7 +593,7 @@ func (s *accountStore) createInvite(lifetime time.Duration) (string, time.Time, 
 	expires := now.Add(lifetime)
 	err := s.update(func(data *accountData) error {
 		data.Invites = slices.DeleteFunc(data.Invites, func(i storedInvite) bool { return !now.Before(i.ExpiresAt) })
-		data.Invites = append(data.Invites, storedInvite{CodeDigest: digest(code), CreatedAt: now, ExpiresAt: expires})
+		data.Invites = append(data.Invites, storedInvite{ID: rand.Text(), CodeDigest: digest(code), CreatedAt: now, ExpiresAt: expires})
 		return nil
 	})
 	if err != nil {
@@ -624,4 +664,116 @@ func (s *accountStore) accounts() []accountView {
 		views[i] = a.view()
 	}
 	return views
+}
+
+// account returns one account by ID.
+func (s *accountStore) account(id string) (accountView, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	index := slices.IndexFunc(s.data.Accounts, func(a storedAccount) bool { return a.ID == id })
+	if index < 0 {
+		return accountView{}, false
+	}
+	return s.data.Accounts[index].view(), true
+}
+
+// hasAccounts reports whether any account exists, that is, whether the owner has registered.
+func (s *accountStore) hasAccounts() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.data.Accounts) > 0
+}
+
+type inviteView struct {
+	ID        string
+	CreatedAt time.Time
+	ExpiresAt time.Time
+}
+
+// pendingInvites lists invites that can still be used, newest first. Codes are not stored.
+func (s *accountStore) pendingInvites() []inviteView {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.now()
+	var invites []inviteView
+	for _, invite := range slices.Backward(s.data.Invites) {
+		if now.Before(invite.ExpiresAt) {
+			invites = append(invites, inviteView{ID: invite.ID, CreatedAt: invite.CreatedAt, ExpiresAt: invite.ExpiresAt})
+		}
+	}
+	return invites
+}
+
+// revokeInvite deletes an unused invite. It reports whether the invite existed.
+func (s *accountStore) revokeInvite(id string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	revoked := false
+	err := s.update(func(data *accountData) error {
+		before := len(data.Invites)
+		data.Invites = slices.DeleteFunc(data.Invites, func(i storedInvite) bool { return i.ID == id })
+		revoked = len(data.Invites) < before
+		return nil
+	})
+	return revoked, err
+}
+
+// changePassword replaces an account's password after checking the current one and revokes
+// the account's controller credentials. Host credentials stay valid (see resetPassword).
+func (s *accountStore) changePassword(accountID, current, replacement string) error {
+	account, ok := s.account(accountID)
+	if !ok {
+		return errUnknownAccount
+	}
+	if _, err := s.checkPassword(account.Email, current); err != nil {
+		return err
+	}
+	if !validPassword(replacement) {
+		return errWeakPassword
+	}
+	hash, err := s.hashPassword(replacement)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.update(func(data *accountData) error {
+		index := slices.IndexFunc(data.Accounts, func(a storedAccount) bool { return a.ID == accountID })
+		if index < 0 {
+			return errUnknownAccount
+		}
+		data.Accounts[index].PasswordHash = hash
+		// Like a reset: whoever signed in a controller with the old password is signed out.
+		data.Devices = slices.DeleteFunc(data.Devices, func(d storedDeviceCredential) bool {
+			return d.AccountID == accountID && d.Role == roleController
+		})
+		return nil
+	})
+}
+
+// resetToTemporaryPassword gives an account a new random password, shown once to the owner,
+// and revokes the account's controller credentials (see resetPassword).
+func (s *accountStore) resetToTemporaryPassword(accountID string) (string, error) {
+	password := rand.Text()
+	return password, s.resetPassword(accountID, password)
+}
+
+type credentialedDevice struct {
+	AccountID      string
+	Role           deviceRole
+	InstallationID string
+	Name           string
+	IssuedAt       time.Time
+}
+
+// credentialedDevices lists every device holding a credential, for the admin console.
+func (s *accountStore) credentialedDevices() []credentialedDevice {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	devices := make([]credentialedDevice, len(s.data.Devices))
+	for i, d := range s.data.Devices {
+		devices[i] = credentialedDevice{AccountID: d.AccountID, Role: d.Role, InstallationID: d.InstallationID,
+			Name: d.Name, IssuedAt: d.IssuedAt}
+	}
+	return devices
 }
