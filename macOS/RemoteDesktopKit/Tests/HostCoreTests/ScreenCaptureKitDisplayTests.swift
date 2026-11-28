@@ -52,9 +52,10 @@ import Testing
         since start: ContinuousClock.Instant, budget: Duration, after baseline: Double,
         previousMeasurement: ContinuousClock.Instant? = nil
     ) async throws {
-        let deadline = start + budget
+        // Reading WebRTC statistics can lag the actual decoder callback.
+        let observationDeadline = start + budget + .milliseconds(300)
         var previous = baseline
-        while ContinuousClock.now < deadline {
+        while ContinuousClock.now < observationDeadline {
             output.receiveScreenSample(idle)
             let report = await controller.readStatistics()
             if let video = report.inboundVideo, let frames = video.framesDecoded, frames > previous,
@@ -64,11 +65,17 @@ import Testing
                 if quality.averageQP < 28,
                    let measuredFrom = quality.measuredFrom, measuredFrom != previousMeasurement,
                    let measuredDuration = quality.clarityDuration {
-                    #expect(elapsed <= budget)
+                    let decodedAt = measuredFrom + measuredDuration
+                    let wallTimeToDecode = max(.zero, start.duration(to: decodedAt))
+                    if let previousMeasurement {
+                        #expect(measuredFrom > previousMeasurement)
+                        #expect(decodedAt >= start)
+                    }
+                    #expect(wallTimeToDecode <= budget)
                     #expect(measuredDuration >= .zero && measuredDuration <= budget)
                     #expect(video.frameWidth == 1920)
                     #expect(video.frameHeight == 1080)
-                    print("DKS-268 time to clarity measured by receiver=\(measuredDuration)")
+                    print("DKS-268 time to clarity measured by receiver=\(measuredDuration), observed capture-to-decode=\(wallTimeToDecode)")
                     return
                 }
                 previous = frames

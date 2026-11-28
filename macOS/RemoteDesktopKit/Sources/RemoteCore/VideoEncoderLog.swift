@@ -78,6 +78,7 @@ final class SharedDisplayVideoBuffer: RTCCVPixelBuffer {
 }
 
 final class ObservedH264Encoder: RTCVideoEncoderH264 {
+    private static let startupFrameRate: UInt32 = 6
     private static let refinementFrameRate: UInt32 = 12
 
     private struct PendingFrame {
@@ -91,7 +92,8 @@ final class ObservedH264Encoder: RTCVideoEncoderH264 {
     private var targetBitrateKbit: UInt32 = 0
     private var targetFrameRate: UInt32 = 0
     private var appliedFrameRate: UInt32 = 0
-    private var isSparse = false
+    private var sparseFrameRateLimit: UInt32?
+    private var firstTimestamp: Int64?
     private var previousTimestamp: Int64?
 
     init(codecInfo: RTCVideoCodecInfo, log: VideoEncoderLog) {
@@ -104,12 +106,13 @@ final class ObservedH264Encoder: RTCVideoEncoderH264 {
         targetFrameRate = settings.maxFramerate
         appliedFrameRate = targetFrameRate
         previousTimestamp = nil
-        isSparse = false
+        firstTimestamp = nil
+        sparseFrameRateLimit = nil
         return log.capturing { super.startEncode(with: settings, numberOfCores: numberOfCores) }
     }
 
     private var effectiveFrameRate: UInt32 {
-        isSparse ? min(targetFrameRate, Self.refinementFrameRate) : targetFrameRate
+        min(targetFrameRate, sparseFrameRateLimit ?? targetFrameRate)
     }
 
     override func setBitrate(_ bitrateKbit: UInt32, framerate: UInt32) -> Int32 {
@@ -146,11 +149,19 @@ final class ObservedH264Encoder: RTCVideoEncoderH264 {
         let timestamp = frame.timeStampNs
         let refinementInterval = 1_000_000_000 / Int64(Self.refinementFrameRate)
         let gap = previousTimestamp.map { timestamp - $0 }
+        let firstTimestamp = self.firstTimestamp ?? timestamp
+        self.firstTimestamp = firstTimestamp
         previousTimestamp = timestamp
-        isSparse = gap.map { $0 >= refinementInterval } ?? true
-        if let options, options.refinementAge > .zero { isSparse = true }
-        // Give isolated updates the per-frame budget of the refinement cadence while keeping WebRTC's bitrate target.
-        // The next closely spaced capture restores the negotiated frame rate.
+        let isolated = gap.map { $0 >= refinementInterval } ?? true
+        let refining = (options?.refinementAge ?? .zero) > .zero
+        let starting = timestamp - firstTimestamp < 1_000_000_000
+        if isolated || refining {
+            sparseFrameRateLimit = starting ? Self.startupFrameRate : Self.refinementFrameRate
+        } else {
+            sparseFrameRateLimit = nil
+        }
+        // Give sparse updates a larger per-frame budget at WebRTC's bitrate target.
+        // The next closely spaced capture restores WebRTC's requested frame rate.
         if appliedFrameRate != effectiveFrameRate {
             appliedFrameRate = effectiveFrameRate
             _ = super.setBitrate(targetBitrateKbit, framerate: appliedFrameRate)
