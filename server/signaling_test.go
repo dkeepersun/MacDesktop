@@ -973,6 +973,42 @@ func testHostQuitWhileControllerOffline(t *testing.T, sendsSessionEnd bool) {
 	startSession(t, host, controller)
 }
 
+func TestOldHostCloseWinsAfterReplacementHostRegisters(t *testing.T) {
+	server := httptest.NewServer(newSignalingHandler(""))
+	t.Cleanup(server.Close)
+	oldHost, controller := connectTestDevices(t, server.URL)
+	request := sessionRequest{
+		envelope: envelope{Type: typeSessionRequest}, HostInstallationID: "host-1", SessionIntentID: "same-intent",
+	}
+	send(t, controller, request)
+	original := receive[sessionStarted](t, controller)
+	expect(t, oldHost, original)
+	interruption := sessionEnded{
+		envelope: envelope{Type: typeSessionEnded}, SessionID: original.SessionID, Reason: reasonNetworkInterrupted,
+	}
+	send(t, controller, interruption)
+	expect(t, oldHost, interruption)
+
+	host := dialPeer(t, server)
+	registerPeer(t, host, typeRegisterHost, "host-1", "Relaunched host")
+	receive[deviceList](t, controller)
+	send(t, controller, request)
+	replacement := receive[sessionStarted](t, controller)
+	expect(t, host, replacement)
+	if err := oldHost.Close(websocket.StatusGoingAway, ""); err != nil && websocket.CloseStatus(err) != replacedInstallation {
+		t.Fatal(err)
+	}
+
+	ended := sessionEnded{
+		envelope: envelope{Type: typeSessionEnded}, SessionID: replacement.SessionID, Reason: reasonHostDisconnected,
+	}
+	expect(t, controller, ended)
+	expect(t, host, ended)
+	send(t, controller, request)
+	expect(t, controller, sessionRejected{envelope: envelope{Type: typeSessionRejected}, Reason: reasonPeerEnded})
+	startSession(t, host, controller)
+}
+
 func TestEmptyCloseFramePreservesRoleReason(t *testing.T) {
 	for _, role := range []deviceRole{roleHost, roleController} {
 		t.Run(string(role), func(t *testing.T) {

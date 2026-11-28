@@ -431,12 +431,15 @@ func (s *signaling) endRetiredHostSession(host *peer, id string, reason disconne
 		return
 	}
 	s.endIntent(retired.intent, reason)
-	for _, current := range host.sessions {
-		if current.intent == retired.intent {
-			s.endSession(current, host, reason)
-			host.send(sessionEnd(current.id, reason))
-			s.notifyAdmin()
-			return
+	if registered := s.devices[retired.intent.host]; registered != nil && registered.peer != nil {
+		activeHost := registered.peer
+		for _, current := range activeHost.sessions {
+			if current.intent == retired.intent {
+				s.endSession(current, activeHost, reason)
+				activeHost.send(sessionEnd(current.id, reason))
+				s.notifyAdmin()
+				return
+			}
 		}
 	}
 	if controller := s.devices[retired.intent.controller]; controller != nil && controller.peer != nil {
@@ -452,10 +455,23 @@ func (s *signaling) disconnect(p *peer, interrupted bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if s.stopping || p.id.role == "" || s.devices[p.id] == nil || s.devices[p.id].peer != p {
+	if s.stopping || p.id.role == "" {
 		return
 	}
+	if !interrupted && p.id.role == roleHost {
+		// The old host may finish its close handshake after the replacement registers.
+		defer func() {
+			for id, retired := range s.retiredSessions {
+				if retired.host == p {
+					s.endRetiredHostSession(p, id, reasonHostDisconnected)
+				}
+			}
+		}()
+	}
 	entry := s.devices[p.id]
+	if entry == nil || entry.peer != p {
+		return
+	}
 	entry.peer = nil
 	entry.lastSeen = time.Now().UTC()
 	s.offlineDevices = append(s.offlineDevices, p.id)
@@ -477,14 +493,6 @@ func (s *signaling) disconnect(p *peer, interrupted bool) {
 			s.endIntent(current.intent, reason)
 		}
 		s.endSession(current, p, reason)
-	}
-	if reason == reasonHostDisconnected {
-		// The host may quit after local cleanup has already cleared the last session ID.
-		for id, retired := range s.retiredSessions {
-			if retired.host == p {
-				s.endRetiredHostSession(p, id, reason)
-			}
-		}
 	}
 	if err := s.saveDeviceRegistry(); err != nil {
 		log.Printf("save last seen time on disconnect: %v", err)
