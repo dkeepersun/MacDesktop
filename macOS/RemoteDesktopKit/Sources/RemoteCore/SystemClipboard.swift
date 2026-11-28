@@ -40,7 +40,7 @@ import Foundation
         }, loadItems: loadItems)
         writer = ClipboardWriter(queue: queue) { contents, expected, operation in
             guard let publish = prepareContents(contents), let observed = observeChange() else { return .failed }
-            guard observed.count == expected, operation.beginWrite() else { return .changed }
+            guard observed.count == expected, operation.beginWrite(), !operation.isCancelled else { return .changed }
             return publish(.remote)
         }
     }

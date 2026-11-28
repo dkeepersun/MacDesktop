@@ -3285,6 +3285,40 @@ private func writeSparseFile(at url: URL, byteCount: Int) throws {
     #expect(!controller.dropFiles([URL(fileURLWithPath: #filePath)]))
 }
 
+@Test(.timeLimit(.minutes(1)))
+@MainActor func targetedFileDragUpdatesCopyAvailabilityWithoutLeavingTheWindow() async throws {
+    let directory = try makeFileTransferTestDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let source = directory.appendingPathComponent("sample.bin")
+    try Data([1]).write(to: source)
+    let files = FileTransferConfiguration(receivingFolder: LocalReceivingFolder(directory: directory, owner: .controller))
+    let fixture = try await ControllerFixture(clipboard: SessionTestClipboard(), fileTransfers: files)
+    defer { fixture.connection.finish() }
+    try await fixture.startSession()
+    let controller = fixture.controller
+    let channel = fixture.peer.clipboardChannel
+    channel.open()
+    _ = channel.takeMessages()
+
+    try #require(controller.beginFileDrag(allowsCopy: false))
+    #expect(controller.fileDrag == .copyUnavailable)
+    #expect(controller.updateFileDrag(allowsCopy: true))
+    #expect(controller.fileDrag == .copy)
+    #expect(!controller.updateFileDrag(allowsCopy: false))
+    #expect(controller.fileDrag == .copyUnavailable)
+    #expect(controller.isFileDragTargeted)
+    #expect(!controller.dropFiles([source]))
+    #expect(controller.fileDrag == nil)
+    #expect(!controller.updateFileDrag(allowsCopy: true))
+    #expect(channel.controls().isEmpty)
+
+    try #require(controller.beginFileDrag(allowsCopy: false))
+    #expect(controller.updateFileDrag(allowsCopy: true))
+    #expect(controller.dropFiles([source]))
+    #expect(controller.fileDrag == nil)
+    try #require(await waitFor(.seconds(2)) { channel.controls().contains { $0.destination == .finder } })
+}
+
 @Test(.timeLimit(.minutes(1)), arguments: [true, false])
 @MainActor func fileCopyKeepsSessionInputIndependentAndDisconnectClearsItsPresentation(fromHost: Bool) async throws {
     let directory = URL(fileURLWithPath: #filePath)

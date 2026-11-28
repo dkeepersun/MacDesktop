@@ -1540,6 +1540,85 @@ private enum FileClipboardDelivery: CaseIterable {
     #expect(files.receivedNames == ["sample.bin"])
 }
 
+@Test @MainActor func disablingClipboardSyncCancelsAnAdmittedFileWriteAndPreservesTheDrop() async throws {
+    let files = try TransferDirectories()
+    defer { files.remove() }
+    let copy = try files.sparseFile(named: "copy.bin", size: 10)
+    let drop = try files.sparseFile(named: "drop.bin", size: 20)
+    let presentation = TransferPresentation { _ in try await Task.sleep(for: .seconds(3600)) }
+    let pair = ClipboardPair(fileConfiguration: files.configuration, onFileEvent: { role, event in
+        if role == .controller { presentation.receive(.file(event)) }
+    })
+    defer { pair.close() }
+
+    pair.controllerClipboard.deferNextAdmittedWrite = true
+    pair.hostClipboard.copyFiles([copy])
+    try #require(await pair.driveFileTransfers { pair.controllerClipboard.hasDeferredWrite })
+    let copyID = try #require(presentation.activeFiles.first?.id)
+    let clipboardBefore = pair.controllerClipboard.items
+    let changeCount = pair.controllerClipboard.changeCount
+
+    try #require(pair.controller.sendFileDrop([drop]))
+    try #require(await pair.waitFor { pair.controllerChannel.controls.contains { $0.destination == .finder } })
+    let dropID = try #require(pair.controllerChannel.controls.first { $0.destination == .finder }?.transferID)
+    #expect(presentation.activeFiles.map(\.id) == [copyID, dropID])
+
+    pair.controller.setEnabled(false)
+    #expect(pair.cancelledFiles == [copyID])
+    #expect(presentation.activeFiles.map(\.id) == [dropID])
+    pair.deliver()
+    #expect(pair.syncStatus == .disabled)
+
+    pair.controllerClipboard.completeDeferredWrite()
+    pair.deliver()
+    #expect(pair.cancelledFiles == [copyID, copyID])
+    #expect(pair.completedFiles.isEmpty)
+    #expect(presentation.activeFiles.map(\.id) == [dropID])
+    #expect(pair.controllerClipboard.items == clipboardBefore)
+    #expect(pair.controllerClipboard.changeCount == changeCount)
+
+    try #require(await pair.driveFileTransfers { pair.completedFiles == [dropID, dropID] })
+    #expect(presentation.activeFiles.isEmpty)
+    #expect(files.receivedNames == ["copy.bin", "drop.bin"])
+}
+
+@Test @MainActor func disablingClipboardSyncCancelsAFileCopyAwaitingApproval() async throws {
+    let files = try TransferDirectories()
+    defer { files.remove() }
+    let copy = try files.sparseFile(named: "large.bin", size: 2 * 1024 * 1024 * 1024 + 1)
+    let drop = try files.sparseFile(named: "drop.bin", size: 20)
+    let decision = AsyncStream.makeStream(of: Bool.self)
+    defer { decision.continuation.finish() }
+    var awaitingApproval = false
+    var approvalCancelled = false
+    let configuration = FileTransferConfiguration(receivingFolder: files.configuration.receivingFolder) { _ in
+        awaitingApproval = true
+        var replies = decision.stream.makeAsyncIterator()
+        let approved = await replies.next() ?? false
+        approvalCancelled = Task.isCancelled
+        return approved
+    }
+    let pair = ClipboardPair(fileConfiguration: configuration)
+    defer { pair.close() }
+    pair.controllerClipboard.copyFiles([copy])
+    pair.controller.checkClipboard()
+    try #require(await pair.waitFor { awaitingApproval })
+    try #require(pair.controller.sendFileDrop([drop]))
+    #expect(pair.controllerChannel.controls.isEmpty)
+
+    pair.controller.setEnabled(false)
+    #expect(pair.cancelledFiles.count == 1)
+    try #require(await pair.waitFor { approvalCancelled })
+    decision.continuation.yield(true)
+    try #require(await pair.driveFileTransfers { pair.completedFiles.count == 2 })
+    #expect(pair.cancelledFiles.count == 1)
+    let dropID = try #require(pair.sentFileProgress.first?.id)
+    #expect(pair.completedFiles == [dropID, dropID])
+    #expect(pair.cancelledFiles != [dropID])
+    #expect(pair.hostClipboard.items.isEmpty)
+    #expect(files.receivedNames == ["drop.bin"])
+}
+
 @Test @MainActor func oversizedFileManifestIsRejectedBeforeCreditingTheSender() throws {
     let files = try TransferDirectories()
     defer { files.remove() }
@@ -2268,6 +2347,10 @@ private final class TestSystemPasteboard: Sendable {
             let commit = { [weak self] in
                 guard let self else { return }
                 self.hasAdmittedWrite = false
+                guard !operation.isCancelled else {
+                    completion(.changed)
+                    return
+                }
                 self.copy(contents)
                 self.remoteWriteCount = self.changeCount
                 completion(.written(changeCount: self.changeCount))

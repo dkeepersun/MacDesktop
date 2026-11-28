@@ -85,10 +85,10 @@ struct ControllerApp: App {
                 }
             }
             .overlay {
-                if controller.isFileDragTargeted {
+                if let drag = controller.fileDrag {
                     ZStack {
                         Color.black.opacity(0.5)
-                        Label("松手传到主机", systemImage: "arrow.down.document")
+                        Label(drag == .copy ? "松手传到主机" : "仅支持复制", systemImage: "arrow.down.document")
                             .font(.title2.weight(.semibold))
                             .foregroundStyle(.white)
                     }
@@ -399,16 +399,16 @@ private final class FileDropSurface<Content: View>: NSView {
     required init?(coder: NSCoder) { nil }
 
     override func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation {
-        guard sender.draggingSourceOperationMask.contains(.copy),
-              sender.draggingPasteboard.canReadObject(forClasses: [NSURL.self], options: readingOptions),
-              controller.beginFileDrag() else { return [] }
+        let allowsCopy = sender.draggingSourceOperationMask.contains(.copy)
+        guard sender.draggingPasteboard.canReadObject(forClasses: [NSURL.self], options: readingOptions),
+              controller.beginFileDrag(allowsCopy: allowsCopy) else { return [] }
         dragSequence = sender.draggingSequenceNumber
-        return .copy
+        return allowsCopy ? .copy : []
     }
 
     override func draggingUpdated(_ sender: any NSDraggingInfo) -> NSDragOperation {
-        guard dragSequence == sender.draggingSequenceNumber, controller.isFileDragTargeted,
-              sender.draggingSourceOperationMask.contains(.copy) else { return [] }
+        guard dragSequence == sender.draggingSequenceNumber,
+              controller.updateFileDrag(allowsCopy: sender.draggingSourceOperationMask.contains(.copy)) else { return [] }
         return .copy
     }
 

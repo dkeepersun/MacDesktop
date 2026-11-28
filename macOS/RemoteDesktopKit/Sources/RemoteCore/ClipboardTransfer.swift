@@ -34,9 +34,9 @@ public final class ClipboardOperation: Sendable {
         }
     }
 
-    @discardableResult package func cancel() -> Bool {
+    @discardableResult package func cancel(respectingWrite: Bool = true) -> Bool {
         state.withLock {
-            guard $0 != .writing else { return false }
+            guard !respectingWrite || $0 != .writing else { return false }
             $0 = .cancelled
             return true
         }
@@ -269,8 +269,8 @@ public enum TransferChannelEvent: Sendable {
                 self?.recordFileStart(id: id, revision: revision)
             } onFiles: { [weak self] id, urls in
                 self?.finishReceivedFiles(id: id, urls: urls)
-            } onDiscard: { [weak self] id in
-                self?.discardReceivedFiles(id: id) ?? true
+            } onDiscard: { [weak self] id, respectingClipboardCommit in
+                self?.discardReceivedFiles(id: id, respectingClipboardCommit: respectingClipboardCommit) ?? true
             } onRejectedStart: { [weak self] id, reason in
                 self?.queueError(reason, id: id, kind: .fileError)
             } onEvent: { event in
@@ -670,9 +670,9 @@ public enum TransferChannelEvent: Sendable {
                                         contents: contents, isFile: true))
     }
 
-    private func discardReceivedFiles(id: UUID) -> Bool {
+    private func discardReceivedFiles(id: UUID, respectingClipboardCommit: Bool) -> Bool {
         if let write = clipboardWrite, write.fileID == id {
-            guard write.operation.cancel() else { return false }
+            guard write.operation.cancel(respectingWrite: respectingClipboardCommit) else { return false }
             clipboardWrite = nil
         }
         if incomingFileCopy?.id == id { incomingFileCopy = nil }

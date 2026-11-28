@@ -191,12 +191,22 @@ public enum ControllerMouseEvent {
         session?.clipboardTransfer?.cancelFileTransfer(id)
     }
 
-    public private(set) var isFileDragTargeted = false
+    public enum FileDrag: Equatable {
+        case copy, copyUnavailable
 
-    public func beginFileDrag() -> Bool {
+        fileprivate init(allowsCopy: Bool) {
+            self = allowsCopy ? .copy : .copyUnavailable
+        }
+    }
+
+    public private(set) var fileDrag: FileDrag?
+    public var isFileDragTargeted: Bool { fileDrag != nil }
+
+    public func beginFileDrag(allowsCopy: Bool = true) -> Bool {
         guard !isShuttingDown, session?.clipboardTransfer?.canSendFileDrop == true else { return false }
-        guard !isFileDragTargeted else { return true }
-        isFileDragTargeted = true
+        let wasTargeted = isFileDragTargeted
+        fileDrag = FileDrag(allowsCopy: allowsCopy)
+        guard !wasTargeted else { return true }
         pendingMove = nil
         // A queued mouse-up may be the only release for a down the host already received.
         if !localButtons.isEmpty || orderedInput.contains(where: { action in
@@ -210,13 +220,21 @@ public enum ControllerMouseEvent {
         return true
     }
 
+    public func updateFileDrag(allowsCopy: Bool) -> Bool {
+        guard isFileDragTargeted else { return false }
+        let operation = FileDrag(allowsCopy: allowsCopy)
+        if fileDrag != operation { fileDrag = operation }
+        return allowsCopy
+    }
+
     public func cancelFileDrag() {
-        isFileDragTargeted = false
+        fileDrag = nil
     }
 
     public func dropFiles(_ urls: [URL]) -> Bool {
-        guard isFileDragTargeted else { return false }
+        guard let fileDrag else { return false }
         cancelFileDrag()
+        guard fileDrag == .copy else { return false }
         return session?.clipboardTransfer?.sendFileDrop(urls) == true
     }
 
