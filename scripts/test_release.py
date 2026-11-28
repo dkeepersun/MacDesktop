@@ -28,7 +28,7 @@ class ReleaseTest(unittest.TestCase):
         tool = commands / "tool"
         tool.write_text(f"#!{sys.executable}\n" + TOOLS)
         tool.chmod(0o755)
-        for name in ("xcodebuild", "git", "codesign", "go", "hdiutil", "xcrun"):
+        for name in ("xcodebuild", "git", "codesign", "go", "hdiutil", "stat", "xcrun"):
             (commands / name).symlink_to(tool)
         self.env = {**os.environ, "PATH": f"{commands}:{os.environ['PATH']}",
                     "CODEX_SANDBOX": "", "TEST_ROOT": str(self.root)}
@@ -82,12 +82,30 @@ class ReleaseTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("sandbox", result.stderr)
 
+    def test_images_exclude_finder_metadata_added_to_app_resources(self):
+        result = self.release()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        for app in ("Host", "Controller"):
+            bundle = self.root / f"{app}-volume/{app}.app/Contents"
+            resource = bundle / "Frameworks/WebRTC.framework/Versions/A/Resources/PrivacyInfo.xcprivacy"
+            attributes = subprocess.check_output(["xattr", resource], text=True)
+            self.assertNotIn("com.apple.FinderInfo", attributes.splitlines())
+
+    def test_interrupt_after_attach_detaches_the_image(self):
+        result = self.release(TEST_INTERRUPT_ATTACH="1")
+        self.assertEqual(result.returncode, 143, result.stdout + result.stderr)
+        self.assertTrue((self.root / "Host-volume/Host.app").is_dir())
+        self.assertFalse((self.root / "mounted-volume").exists())
+        self.assertEqual(list((self.root / "dist/releases").iterdir()), [])
+
 
 TOOLS = r"""
 import os
 from pathlib import Path
 import plistlib
 import shutil
+import signal
+import subprocess
 import sys
 
 tool = Path(sys.argv[0]).name
@@ -111,6 +129,9 @@ elif tool == "xcodebuild":
                        for item in args), args
     app = Path(option("-derivedDataPath")) / f"Build/Products/Release/{scheme}.app/Contents"
     app.mkdir(parents=True)
+    resources = app / "Frameworks/WebRTC.framework/Versions/A/Resources"
+    resources.mkdir(parents=True)
+    (resources / "PrivacyInfo.xcprivacy").touch()
     version = os.getenv("TEST_CONTROLLER_VERSION", "2.3.4") if scheme == "Controller" else "2.3.4"
     build = next(item.split("=", 1)[1] for item in args if item.startswith("CURRENT_PROJECT_VERSION="))
     assert build == "42", build
@@ -128,13 +149,34 @@ elif tool == "go":
 elif tool == "xcrun":
     assert args == ["lipo", "-create", *args[2:4], "-output", args[-1]], args
     shutil.copy2(args[2], args[-1])
+elif tool == "stat":
+    mounted = Path(args[-1]).name == "mount" and (root / "mounted-volume").exists()
+    print(2 if mounted else 1)
 elif tool == "hdiutil":
     if args[0] == "makehybrid":
         source = Path(args[-1])
         app = next(source.glob("*.app"))
         assert option("-hfs-openfolder") == str(source), args
-        shutil.copytree(source, root / f"{app.stem}-volume", symlinks=True)
-        Path(option("-o")).touch()
+        volume = root / f"{app.stem}-volume"
+        shutil.copytree(source, volume, symlinks=True)
+        resources = volume / app.name / "Contents/Frameworks/WebRTC.framework/Versions/A/Resources"
+        subprocess.run(["xattr", "-wx", "com.apple.FinderInfo", "5445585474747874" + "00" * 24,
+                        resources / "PrivacyInfo.xcprivacy"], check=True)
+        Path(option("-o")).write_text(str(volume))
+    elif args[0] == "attach":
+        volume = Path(Path(args[-1]).read_text())
+        mount = Path(option("-mountpoint"))
+        mount.rmdir()
+        volume.rename(mount)
+        (root / "mounted-volume").write_text(str(volume))
+        if "TEST_INTERRUPT_ATTACH" in os.environ:
+            os.kill(os.getppid(), signal.SIGTERM)
+    elif args[0] == "detach":
+        mount = Path(args[-1])
+        path = root / "mounted-volume"
+        mount.rename(path.read_text())
+        mount.mkdir()
+        path.unlink()
     else:
         assert args[0] == "convert", args
         shutil.copy(args[1], option("-o"))

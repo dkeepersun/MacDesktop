@@ -26,9 +26,23 @@ build=$(git -C "$repo_root" rev-list --count HEAD)
 [[ $build =~ ^[1-9][0-9]*$ ]] || fail "invalid Git build number: $build"
 mkdir -p "$repo_root/.build" "$repo_root/.cache/xcode-home" "$out_root"
 work=$(mktemp -d "$repo_root/.build/release.XXXXXXXX")
-trap 'rm -rf "$work"' EXIT
-mkdir "$work/artifacts"
 artifacts="$work/artifacts"
+image_mount="$work/mount"
+mkdir "$artifacts" "$image_mount"
+
+cleanup() {
+    local image_device work_device
+    # Inspect the live mount even when attach was interrupted before returning.
+    image_device=$(stat -f %d "$image_mount") || return
+    work_device=$(stat -f %d "$work") || return
+    if [[ $image_device != "$work_device" ]]; then
+        hdiutil detach -quiet "$image_mount" || hdiutil detach -quiet -force "$image_mount" || return
+    fi
+    rm -rf "$work"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 version=
 for app in Host Controller; do
@@ -51,7 +65,6 @@ for app in Host Controller; do
         "CURRENT_PROJECT_VERSION=$build" ${signing[@]+"${signing[@]}"} -quiet build
 
     bundle="$work/DerivedData/Build/Products/Release/$app.app"
-    codesign --verify --deep --strict --verbose=2 "$bundle"
     plist="$bundle/Contents/Info.plist"
     app_version=$(plutil -extract CFBundleShortVersionString raw -o - "$plist")
     app_build=$(plutil -extract CFBundleVersion raw -o - "$plist")
@@ -70,9 +83,15 @@ for app in Host Controller; do
     ln -s /Applications "$staging/Applications"
     cp "$repo_root/scripts/dmg-background.png" "$staging/.background/background.png"
     python3 "$repo_root/scripts/dmg_layout.py" "$staging" "$app.app" "$volume"
+    image="$work/$app.dmg"
     hdiutil makehybrid -quiet -hfs -hfs-volume-name "$volume" -hfs-openfolder "$staging" \
-        -o "$work/$app.dmg" "$staging"
-    hdiutil convert "$work/$app.dmg" -quiet -format UDZO -o "$artifacts/$app-$version.dmg"
+        -o "$image" "$staging"
+    hdiutil attach -quiet -readwrite -nobrowse -noautoopen -mountpoint "$image_mount" "$image"
+    # makehybrid sets legacy Finder types on bundle resources. Strict signatures reject them.
+    xattr -rs -d com.apple.FinderInfo "$image_mount/$app.app"
+    codesign --verify --deep --strict --verbose=2 "$image_mount/$app.app"
+    hdiutil detach -quiet "$image_mount"
+    hdiutil convert "$image" -quiet -format UDZO -o "$artifacts/$app-$version.dmg"
 done
 
 printf '\n==> Build macOS Go service (arm64 and amd64)\n'
