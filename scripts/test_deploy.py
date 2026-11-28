@@ -471,26 +471,95 @@ class DeploymentTest(unittest.TestCase):
             self.assertEqual(backup.extractfile(old_server).read(), b"server")
 
     def test_keeps_the_five_most_recent_backups(self):
+        created = []
         for _ in range(8):
             result = self.install()
             self.assertEqual(result.returncode, 0, result.stderr)
-        archives = self.backup_archives()
-        self.assertEqual(len(archives), 5)
+            created += [line.rsplit(" ", 1)[1] for line in result.stderr.splitlines()
+                        if "backed up the current installation to" in line]
+        self.assertEqual(len(created), 7)
+        self.assertEqual([str(a) for a in self.backup_archives()], created[-5:])
 
     def test_rollback_restores_the_most_recent_backup(self):
+        tls = self.config / "tls"
+        (tls / "version.old").mkdir(parents=True)
+        (tls / "version.old/privkey.pem").write_text("old key")
+        (tls / "current").symlink_to("version.old")
         self.assertEqual(self.install().returncode, 0)
-        (self.inputs / "server").write_text("broken server")
+        (self.inputs / "server").write_text("server 2")
         self.assertEqual(self.install().returncode, 0)
-        self.assertEqual((self.installed / "server").read_text(), "broken server")
+        self.state.mkdir(parents=True)
+        (self.state / "devices.json").write_text("devices at server 2")
+        (self.inputs / "server").write_text("broken server 3")
+        self.assertEqual(self.install().returncode, 0)
+        # A renewal after the last backup switched the certificate.
+        (tls / "version.new").mkdir()
+        (tls / "current").unlink()
+        (tls / "current").symlink_to("version.new")
+        (self.state / "devices.json").write_text("devices at server 3")
 
-        result = self.install_bundle("--rollback")
+        result = self.install_bundle("--rollback", TEST_TURN_ACTIVE="1")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual((self.installed / "server").read_text(), "server")
+        self.assertEqual((self.installed / "server").read_text(), "server 2")
+        self.assertEqual((self.state / "devices.json").read_text(), "devices at server 2")
+        self.assertEqual(os.readlink(tls / "current"), "version.old")
+        self.assertFalse((tls / "version.new").exists())
+        self.assertFalse((self.installed / ".upgrade-in-progress").exists())
+        with tarfile.open(self.backups / "pre-rollback.tar.gz") as replaced:
+            server = next(m for m in replaced.getmembers() if m.name.endswith("lib/mac-desktop/server"))
+            self.assertEqual(replaced.extractfile(server).read(), b"broken server 3")
         calls = self.systemctl_calls()
         self.assertIn("stop mac-desktop-certificate.timer mac-desktop-certificate.service "
                       "mac-desktop.service mac-desktop-turn.service", calls)
-        self.assertEqual(calls[-1], "enable --now mac-desktop.service mac-desktop-turn.service "
-                                    "mac-desktop-certificate.timer")
+        self.assertIn("enable --now mac-desktop.service mac-desktop-turn.service "
+                      "mac-desktop-certificate.timer", calls)
+        self.assertEqual(calls[-1], "is-active --quiet mac-desktop-turn.service")
+
+    def test_retrying_a_failed_upgrade_keeps_the_last_good_backup(self):
+        self.assertEqual(self.install().returncode, 0)
+        (self.inputs / "server").write_text("broken server")
+        failed = self.install(TEST_GO_READY="0")
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertIn(f"sudo bash {self.installed}/install.sh --rollback", failed.stderr)
+        retried = self.install(TEST_GO_READY="0")
+        self.assertNotEqual(retried.returncode, 0)
+        self.assertIn("the previous install did not finish; keeping the existing backups", retried.stderr)
+        self.assertEqual(len(self.backup_archives()), 1)
+
+        result = self.install_bundle("--rollback", TEST_TURN_ACTIVE="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.installed / "server").read_text(), "server")
+        # The next upgrade after the rollback backs up again.
+        self.assertEqual(self.install().returncode, 0)
+        self.assertEqual(len(self.backup_archives()), 2)
+
+    def test_rollback_refuses_an_unreadable_backup_before_stopping_services(self):
+        self.assertEqual(self.install().returncode, 0)
+        self.assertEqual(self.install().returncode, 0)
+        (self.root / "systemctl.log").unlink()
+        broken = self.backups / "mac-desktop-99991231T235959Z-00.tar.gz"
+        broken.write_bytes(b"truncated")
+        result = self.install_bundle("--rollback", TEST_TURN_ACTIVE="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("is not a readable backup; nothing was changed", result.stderr)
+        self.assertEqual(self.systemctl_calls(), [])
+
+    def test_failed_backup_stops_the_upgrade_before_any_change(self):
+        self.assertEqual(self.install().returncode, 0)
+        (self.root / "systemctl.log").unlink()
+        failing = self.root / "failing-tar"
+        failing.mkdir()
+        (failing / "tar").write_text("#!/bin/sh\nexit 2\n")
+        (failing / "tar").chmod(0o755)
+        (self.inputs / "server").write_text("new server")
+        result = self.install(PATH=f"{failing}:{self.environment['PATH']}")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("could not back up the current installation", result.stderr)
+        self.assertEqual(list(self.backups.iterdir()), [])
+        self.assertEqual((self.installed / "server").read_text(), "server")
+        self.assertFalse((self.installed / ".upgrade-in-progress").exists())
+        self.assertFalse(any(call.split()[0] in ("restart", "stop", "start", "enable", "daemon-reload")
+                             for call in self.systemctl_calls()))
 
     def test_rollback_without_backups_changes_nothing(self):
         result = self.install_bundle("--rollback")
@@ -527,6 +596,8 @@ class DeploymentTest(unittest.TestCase):
         self.assertEqual((self.installed / "server").read_text(), "server from bundle")
         self.assertEqual((self.installed / "turnserver").read_text(), "cached turnserver")
         self.assertEqual((self.installed / "lego").read_text(), "cached lego")
+        self.assertTrue((self.installed / "install.sh").exists())
+        self.assertFalse((self.installed / ".upgrade-in-progress").exists())
         server_env = (self.config / "server.env").read_text()
         self.assertIn(f"MAC_DESKTOP_ACCESS_KEY={settings['MAC_DESKTOP_ACCESS_KEY']}\n", server_env)
 
@@ -688,8 +759,13 @@ class DeployBundleTest(unittest.TestCase):
         self.assertEqual(digest, hashlib.sha256(archive.read_bytes()).hexdigest())
         with tarfile.open(archive) as bundle:
             names = set(bundle.getnames())
-            for source in (REPO / "deploy").iterdir():
-                self.assertIn(f"mac-desktop-deploy/{source.name}", names)
+            sources = list((REPO / "deploy").iterdir())
+            self.assertEqual(names, {"mac-desktop-deploy", "mac-desktop-deploy/bin", "mac-desktop-deploy/VERSION",
+                                     "mac-desktop-deploy/bin/mac-desktop",
+                                     *(f"mac-desktop-deploy/{source.name}" for source in sources)})
+            self.assertEqual({(m.uid, m.gid) for m in bundle.getmembers()}, {(0, 0)})
+            self.assertFalse(any(m.pax_headers for m in bundle.getmembers()))
+            for source in sources:
                 member = bundle.getmember(f"mac-desktop-deploy/{source.name}")
                 self.assertEqual(member.mode & 0o111, source.stat().st_mode & 0o111, source.name)
             version = bundle.extractfile("mac-desktop-deploy/VERSION").read().decode().strip()
@@ -718,20 +794,30 @@ class DeployBundleTest(unittest.TestCase):
     def test_deploy_copies_the_bundle_and_runs_install_over_ssh(self):
         bundle = self.root / "mac-desktop-deploy-0123456789ab-linux-amd64.tar.gz"
         bundle.write_text("bundle")
+        Path(f"{bundle}.sha256").write_text(f"digest  {bundle.name}\n")
         result, calls = self.deploy("--bundle", str(bundle), "ec2-user@desktop.dkeepersun.com")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(calls[0], f"scp -q {bundle} ec2-user@desktop.dkeepersun.com:{bundle.name}")
+        self.assertEqual(calls[0], f"scp -q {bundle} {bundle}.sha256 ec2-user@desktop.dkeepersun.com:")
         self.assertTrue(calls[1].startswith("ssh -t ec2-user@desktop.dkeepersun.com "), calls)
         remote = calls[1].split(" ", 3)[3]
+        self.assertTrue(remote.startswith(f"set -e; sha256sum -c '{bundle.name}.sha256'; "), remote)
         self.assertIn(f"tar -xzf '{bundle.name}'", remote)
         self.assertTrue(remote.endswith("sudo bash mac-desktop-deploy/install.sh"), remote)
         self.assertEqual(len(calls), 2)
 
-    def test_rollback_runs_install_rollback_over_ssh(self):
+    def test_deploy_requires_the_bundle_checksum(self):
+        bundle = self.root / "mac-desktop-deploy-0123456789ab-linux-amd64.tar.gz"
+        bundle.write_text("bundle")
+        result, calls = self.deploy("--bundle", str(bundle), "ec2-user@desktop.dkeepersun.com")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("no checksum", result.stderr)
+        self.assertEqual(calls, [])
+
+    def test_rollback_runs_the_installed_script_over_ssh(self):
         result, calls = self.deploy("--rollback", "ec2-user@desktop.dkeepersun.com")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(calls, ["ssh -t ec2-user@desktop.dkeepersun.com "
-                                 "sudo bash mac-desktop-deploy/install.sh --rollback"])
+                                 "sudo bash /usr/local/lib/mac-desktop/install.sh --rollback"])
 
     def test_deploy_rejects_files_that_are_not_bundles(self):
         other = self.root / "notes; rm -rf ~.tar.gz"

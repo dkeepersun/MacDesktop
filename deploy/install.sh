@@ -39,9 +39,40 @@ trust_roots=/etc/pki/tls/certs/ca-bundle.crt
 acme_env="$config_dir/acme.env"
 keep_backups=5
 
+in_progress="$install_dir/.upgrade-in-progress"
+
+# Archive the installation's configuration (with local secrets), programs, units, and data
+# directories. Archives stay root-only. Lock files are left out so a restore cannot replace
+# a lock another run holds.
+archive_installation() {
+    local archive=$1 path paths=() tar_options=(--exclude '*.lock') status=0
+    install -d -m 0700 "$backup_dir"
+    for path in "$config_dir" "$install_dir" "$state_dir" "$acme_state_dir" \
+                /etc/systemd/system/mac-desktop*.service /etc/systemd/system/mac-desktop-certificate.timer; do
+        if [[ -e $path ]]; then
+            paths+=("$path")
+        fi
+    done
+    # The running service may rewrite its data files while they are archived. GNU tar reports that
+    # with exit status 1; each file is still archived whole because the service replaces files atomically.
+    if tar --version 2>/dev/null | grep -q 'GNU tar'; then
+        tar_options+=(--warning=no-file-changed)
+        tar "${tar_options[@]}" -czPf "$archive.partial" "${paths[@]}" || status=$?
+        (( status != 1 )) || status=0
+    else
+        tar "${tar_options[@]}" -czPf "$archive.partial" "${paths[@]}" || status=$?
+    fi
+    if (( status != 0 )); then
+        rm -f -- "$archive.partial"
+        fail "could not back up the current installation to $backup_dir"
+    fi
+    mv -fT "$archive.partial" "$archive"
+}
+
 if [[ ${1:-} == --rollback ]]; then
     [[ $# -le 2 ]] || fail "$usage"
     [[ $(uname -s) == Linux && $(id -u) == 0 ]] || fail 'rollback requires root on Linux with systemd'
+    umask 077
     if [[ $# == 2 ]]; then
         backup=$2
     else
@@ -49,14 +80,33 @@ if [[ ${1:-} == --rollback ]]; then
         backup=${backups[${#backups[@]} - 1]}
     fi
     [[ -f $backup ]] || fail "no backup to restore in $backup_dir"
+    tar -tzf "$backup" >/dev/null 2>&1 || fail "$backup is not a readable backup; nothing was changed"
     exec 9>"$config_dir/.install.lock"
     flock -x 9
+    # Keep what is being replaced, in case the rollback itself has to be undone.
+    archive_installation "$backup_dir/pre-rollback.tar.gz"
+    units=(mac-desktop.service mac-desktop-turn.service mac-desktop-certificate.timer)
     systemctl stop mac-desktop-certificate.timer mac-desktop-certificate.service \
         mac-desktop.service mac-desktop-turn.service
+    # If the restore stops halfway, bring the services back rather than leave them down.
+    trap 'systemctl enable --now "${units[@]}" >/dev/null 2>&1 || true' EXIT
     tar -xpPzf "$backup"
+    rm -f -- "$in_progress"
+    # A certificate renewed after the backup leaves a version directory nothing points to.
+    current=$(readlink -- "$config_dir/tls/current" 2>/dev/null || true)
+    for version in "$config_dir"/tls/version.*; do
+        if [[ -d $version && ${version##*/} != "$current" ]]; then
+            rm -rf -- "$version"
+        fi
+    done
     systemctl daemon-reload
-    systemctl enable --now mac-desktop.service mac-desktop-turn.service mac-desktop-certificate.timer
-    printf 'install: restored %s\n' "$backup" >&2
+    systemctl enable --now "${units[@]}"
+    trap - EXIT
+    for unit in mac-desktop.service mac-desktop-turn.service; do
+        systemctl is-active --quiet "$unit" ||
+            fail "$unit is not running after restoring $backup; see journalctl -u $unit"
+    done
+    printf 'install: restored %s (the replaced state is in %s)\n' "$backup" "$backup_dir/pre-rollback.tar.gz" >&2
     exit 0
 fi
 
@@ -259,34 +309,21 @@ for binary in "$go_binary" "$turn_binary" "$lego_binary"; do
     [[ -f $binary && -x $binary ]] || fail "provide an executable Linux binary at $binary"
 done
 
-# Snapshot an existing installation before anything changes, so a failed upgrade can be undone
-# with --rollback. Backups contain the local secrets and stay root-only.
+# Back up an existing installation before it changes, so a failed upgrade can be undone with
+# --rollback. A run that stopped partway leaves the marker behind; retrying it must not replace
+# the last good backup with the half-installed state, so it takes no new backup.
 backup_installation() {
     [[ -e $install_dir/server ]] || return 0
-    local stamp archive n=0 path paths=() backups excess
-    install -d -m 0700 "$backup_dir"
+    if [[ -e $in_progress ]]; then
+        printf 'install: the previous install did not finish; keeping the existing backups\n' >&2
+        return 0
+    fi
+    local stamp archive n=0 backups excess
     stamp=$(date -u +%Y%m%dT%H%M%SZ)
     while archive=$(printf '%s/mac-desktop-%s-%02d.tar.gz' "$backup_dir" "$stamp" "$n") && [[ -e $archive ]]; do
         n=$((n + 1))
     done
-    for path in "$config_dir" "$install_dir" "$state_dir" "$acme_state_dir" \
-                /etc/systemd/system/mac-desktop*.service /etc/systemd/system/mac-desktop-certificate.timer; do
-        if [[ -e $path ]]; then
-            paths+=("$path")
-        fi
-    done
-    # The running service may rewrite its data files while they are archived. GNU tar reports that
-    # with exit status 1; each file is still archived whole because the service replaces files atomically.
-    local tar_options=() status=0
-    if tar --version 2>/dev/null | grep -q 'GNU tar'; then
-        tar_options=(--warning=no-file-changed)
-    fi
-    tar ${tar_options[@]+"${tar_options[@]}"} -czPf "$archive.partial" "${paths[@]}" || status=$?
-    if (( status != 0 )) && ! (( status == 1 && ${#tar_options[@]} )); then
-        rm -f -- "$archive.partial"
-        fail "could not back up the current installation to $backup_dir"
-    fi
-    mv -fT "$archive.partial" "$archive"
+    archive_installation "$archive"
     printf 'install: backed up the current installation to %s\n' "$archive" >&2
     backups=("$backup_dir"/mac-desktop-*.tar.gz)
     excess=$(( ${#backups[@]} - keep_backups ))
@@ -303,6 +340,7 @@ for user in mac-desktop mac-desktop-turn; do
 done
 
 install -d -m 0755 "$install_dir"
+: > "$in_progress"
 install -d -m 0750 -o root -g mac-desktop-tls "$config_dir/tls"
 config_stage=$(mktemp -d "$config_dir/.install.XXXXXXXX")
 trap 'rm -rf -- "$config_stage" "${binary_stage:-}"' EXIT
@@ -325,10 +363,12 @@ install -m 0755 -o root -g root "$go_binary" "$binary_stage/server"
 install -m 0755 -o root -g root "$turn_binary" "$binary_stage/turnserver"
 install -m 0755 -o root -g root "$lego_binary" "$binary_stage/lego"
 install -m 0755 -o root -g root "$deploy_dir/publish-certificate.sh" "$binary_stage/publish-certificate"
+# Keep this script next to the programs so --rollback works without a deploy bundle.
+install -m 0755 -o root -g root "$deploy_dir/install.sh" "$binary_stage/install.sh"
 
 mv -fT "$config_stage/server.env" "$config_dir/server.env"
 mv -fT "$config_stage/turnserver.conf" "$config_dir/turnserver.conf"
-for binary in server turnserver lego publish-certificate; do
+for binary in server turnserver lego publish-certificate install.sh; do
     mv -fT "$binary_stage/$binary" "$install_dir/$binary"
 done
 install -m 0644 -o root -g root "$deploy_dir"/mac-desktop*.service "$deploy_dir"/mac-desktop-certificate.timer /etc/systemd/system/
@@ -352,7 +392,7 @@ startup_failed() {
     local unit=$1
     systemctl status --no-pager "$unit" >&2 || true
     journalctl -u "$unit" -n 30 --no-pager >&2 || true
-    fail "$unit did not become ready"
+    fail "$unit did not become ready. After an upgrade, restore the previous installation with: sudo bash $install_dir/install.sh --rollback"
 }
 
 restart_and_wait() {
@@ -375,3 +415,7 @@ restart_and_wait mac-desktop.service go_ready
 restart_and_wait mac-desktop-turn.service turn_ready
 systemctl enable mac-desktop.service mac-desktop-turn.service
 systemctl enable --now mac-desktop-certificate.timer
+if [[ -f $deploy_dir/VERSION ]]; then
+    install -m 0644 -o root -g root "$deploy_dir/VERSION" "$install_dir/VERSION"
+fi
+rm -f -- "$in_progress"

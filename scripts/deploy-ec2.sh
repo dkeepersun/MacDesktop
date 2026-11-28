@@ -49,7 +49,7 @@ done
 
 if [[ $rollback == yes ]]; then
     [[ -z $bundle ]] || fail '--rollback does not take --bundle'
-    exec ssh -t "$target" 'sudo bash mac-desktop-deploy/install.sh --rollback'
+    exec ssh -t "$target" 'sudo bash /usr/local/lib/mac-desktop/install.sh --rollback'
 fi
 
 if [[ -z $bundle ]]; then
@@ -60,6 +60,8 @@ name=$(basename -- "$bundle")
 [[ $name =~ ^mac-desktop-deploy-[A-Za-z0-9.-]+-linux-amd64\.tar\.gz$ ]] ||
     fail "$name is not a bundle built by scripts/build-deploy-bundle.sh"
 
-scp -q "$bundle" "$target:$name"
-# The bundle unpacks into ~/mac-desktop-deploy, replacing the previous one.
-ssh -t "$target" "set -e; rm -rf mac-desktop-deploy; tar -xzf '$name'; rm -f '$name'; sudo bash mac-desktop-deploy/install.sh"
+[[ -f $bundle.sha256 ]] || fail "no checksum at $bundle.sha256"
+
+scp -q "$bundle" "$bundle.sha256" "$target:"
+# Check the copy, then unpack into ~/mac-desktop-deploy, replacing the previous one.
+ssh -t "$target" "set -e; sha256sum -c '$name.sha256'; rm -rf mac-desktop-deploy; tar -xzf '$name'; rm -f '$name' '$name.sha256'; sudo bash mac-desktop-deploy/install.sh"

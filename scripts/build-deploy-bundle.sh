@@ -39,7 +39,8 @@ trap 'rm -rf -- "$stage"' EXIT
 bundle="$stage/mac-desktop-deploy"
 mkdir -p "$bundle/bin" "$output"
 
-cp -p "$repo_root"/deploy/* "$bundle/"
+# Plain copies: keep the modes but not macOS extended attributes such as com.apple.provenance.
+cp "$repo_root"/deploy/* "$bundle/"
 printf '%s\n' "$version" > "$bundle/VERSION"
 (
     cd "$repo_root/server"
@@ -51,7 +52,14 @@ printf '%s\n' "$version" > "$bundle/VERSION"
 ) >&2 || fail 'go build failed'
 
 archive="$output/$name.tar.gz"
-tar -C "$stage" -czf "$archive.partial" mac-desktop-deploy
+# Leave out macOS metadata (AppleDouble ._ files, xattrs) that GNU tar on EC2 would warn about,
+# and record root ownership instead of the builder's account.
+if tar --version 2>/dev/null | grep -q bsdtar; then
+    tar_options=(--no-xattrs --no-mac-metadata --uid 0 --gid 0 --uname root --gname root)
+else
+    tar_options=(--no-xattrs --owner=0 --group=0 --numeric-owner)
+fi
+COPYFILE_DISABLE=1 tar "${tar_options[@]}" -C "$stage" -czf "$archive.partial" mac-desktop-deploy
 mv -f "$archive.partial" "$archive"
 if command -v sha256sum >/dev/null; then
     (cd "$output" && sha256sum "$name.tar.gz") > "$archive.sha256"

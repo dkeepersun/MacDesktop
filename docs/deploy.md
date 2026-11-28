@@ -29,7 +29,7 @@ scripts/deploy-ec2.sh ec2-user@desktop.dkeepersun.com
 脚本依次完成以下几步，SSH 使用本机的配置和密钥：
 
 1. `scripts/build-deploy-bundle.sh` 用当前检出构建部署包 `.cache/deploy/mac-desktop-deploy-<版本>-linux-amd64.tar.gz`，旁边生成同名 `.sha256`。包里有 `linux/amd64` 的 Go 服务（t3.medium 是 `x86_64`）、`deploy/` 下的安装脚本和 systemd 单元，以及记录提交的 `VERSION`。
-2. 用 `scp` 把部署包复制到 EC2，解压到 `~/mac-desktop-deploy`，替换上一次的目录。
+2. 用 `scp` 把部署包和 `.sha256` 复制到 EC2，先核对校验和，再解压到 `~/mac-desktop-deploy`，替换上一次的目录。
 3. 在 EC2 上执行 `sudo bash mac-desktop-deploy/install.sh`。
 
 ### 首次运行：生成配置，填写 DNS-01 设置
@@ -54,7 +54,7 @@ sudo grep '^MAC_DESKTOP_ACCESS_KEY=' /etc/mac-desktop/deploy.env
 
 ### coturn 和 lego
 
-第一次完整安装时，脚本（`deploy/fetch-dependencies.sh`）下载 [lego v5.7.0](https://github.com/go-acme/lego/releases/tag/v5.7.0) 和 coturn 4.19.2 的源码，先核对 SHA-256，再用 `dnf` 安装编译依赖并构建 `turnserver`，需要几分钟。校验不通过时脚本停止，不安装任何东西。结果缓存在 `/var/cache/mac-desktop`，以后升级直接复用。coturn 编译时须找到 `libsystemd`，以便通知 systemd 服务已就绪。lego 支持 Cloudflare 和 Route 53 等多家 DNS 服务商，用同一条 `run` 命令完成首签和续期，这里使用其默认的完整证书链，定时任务交由 systemd。
+第一次完整安装时，脚本（`deploy/fetch-dependencies.sh`）下载 [lego v5.7.0](https://github.com/go-acme/lego/releases/tag/v5.7.0) 和 coturn 4.19.2 的源码，先核对 SHA-256，再用 `dnf` 安装编译依赖并构建 `turnserver`，需要几分钟。校验不通过时脚本停止，不安装这个依赖，也不改动 Mac Desktop 的服务和文件。结果缓存在 `/var/cache/mac-desktop`，以后升级直接复用。编译依赖是系统级的软件包，在下面的备份之前安装，回滚不会卸载它们。coturn 编译时须找到 `libsystemd`，以便通知 systemd 服务已就绪。lego 支持 Cloudflare 和 Route 53 等多家 DNS 服务商，用同一条 `run` 命令完成首签和续期，这里使用其默认的完整证书链，定时任务交由 systemd。
 
 ### 不经 Mac 脚本的安装
 
@@ -138,7 +138,9 @@ bash deploy/install.sh --dry-run
 
 安装脚本先检查端口。若发现其他进程占用，脚本报告端口、协议及 `ss` 的进程信息并退出，现有服务和文件保持原样，也不生成备份。重复运行允许 Mac Desktop 当前服务占用自己的端口。端口不会改到 xray 的 `443/TCP`、`8443/TCP` 和 OpenVPN 的 `1194/UDP`。
 
-升级已有安装时，脚本在改动任何文件之前把当前安装备份到 `/var/backups/mac-desktop/mac-desktop-<UTC 时间>-<序号>.tar.gz`，只保留最近 5 份。备份包含 `/etc/mac-desktop`（含本机密钥和证书）、`/usr/local/lib/mac-desktop` 的程序、Mac Desktop 的 systemd 单元，以及数据目录 `/var/lib/mac-desktop` 和 ACME 状态目录 `/var/lib/mac-desktop-acme`。备份目录和文件只有 root 能读。
+升级已有安装时，脚本在改动 Mac Desktop 的任何文件之前把当前安装备份到 `/var/backups/mac-desktop/mac-desktop-<UTC 时间>-<序号>.tar.gz`，只保留最近 5 份。备份失败时安装停止，不做任何改动。备份包含 `/etc/mac-desktop`（含本机密钥和证书）、`/usr/local/lib/mac-desktop` 的程序、Mac Desktop 的 systemd 单元，以及数据目录 `/var/lib/mac-desktop` 和 ACME 状态目录 `/var/lib/mac-desktop-acme`。备份目录和文件只有 root 能读，其中也包含已经更换过的旧密钥。
+
+安装中途失败后再次执行同一条命令，脚本不会再做备份，以免用半新半旧的状态挤掉上一份正常的备份。服务没能启动时，错误信息会给出回滚命令。安装在远端执行，SSH 断线会让它停在半途；遇到这种情况，重新执行同一条命令，或者回滚。
 
 随后 Go 服务和本部署的 coturn 会重启，现有会话会断开。脚本分别等待最多 30 秒，确认 Go 服务在回环地址返回 HTTPS 响应，且 coturn 已监听 3478/TCP 和 3478/UDP，并在私网 IPv4 的 5349/TCP 上完成可信的 TLS 握手，然后设置开机自启。超时会打印对应服务的状态和近期日志。重启后在线设备会重新登记。
 
@@ -233,7 +235,9 @@ sudo openssl x509 -in /etc/mac-desktop/tls/current/fullchain.pem -noout -serial 
 scripts/deploy-ec2.sh --rollback ec2-user@desktop.dkeepersun.com
 ```
 
-它在 EC2 上执行 `sudo bash mac-desktop-deploy/install.sh --rollback`：停掉证书定时器、正在执行的续期和两个服务，恢复最近一份备份，重读单元，再启动服务和定时器。要恢复更早的一份，在 EC2 上执行 `sudo ls /var/backups/mac-desktop` 选定文件，再执行 `sudo bash mac-desktop-deploy/install.sh --rollback /var/backups/mac-desktop/<文件名>`。恢复会覆盖备份里有的文件，不会删除之后新增的文件。回滚之后检查服务状态和日志（见上一节）。
+它在 EC2 上执行安装时留在程序目录里的 `sudo bash /usr/local/lib/mac-desktop/install.sh --rollback`，不依赖部署包。脚本先检查备份能否读取，读不了就什么都不改；然后把当前状态另存为 `/var/backups/mac-desktop/pre-rollback.tar.gz`，停掉证书定时器、正在执行的续期和两个服务，恢复最近一份备份，删掉备份之后续期产生、已不再使用的证书目录，重读单元，再启动服务和定时器，并确认两个服务在运行。要恢复更早的一份，在 EC2 上执行 `sudo ls /var/backups/mac-desktop` 选定文件，再执行 `sudo bash /usr/local/lib/mac-desktop/install.sh --rollback /var/backups/mac-desktop/<文件名>`。
+
+回滚会把数据目录 `/var/lib/mac-desktop` 和 ACME 状态一起退回备份时的样子：备份之后新登记的设备和账号数据会被旧文件覆盖，之后新增的文件不会删除。需要找回被覆盖的数据时，从 `pre-rollback.tar.gz` 里取。回滚之后检查服务状态和日志（见上一节）。
 
 首次部署没有备份可以恢复。要撤掉首次部署，先停掉服务和定时器，再用 `sudo systemctl disable mac-desktop-certificate.timer mac-desktop.service mac-desktop-turn.service` 移除开机自启。可保留本机文件供重试。以上命令只操作 Mac Desktop 单元和文件，xray 与 OpenVPN 继续运行，原防火墙规则照常生效。
 
@@ -245,4 +249,4 @@ scripts/deploy-ec2.sh --rollback ec2-user@desktop.dkeepersun.com
 
 ## 仓库内验证
 
-在开发机安装 ShellCheck。从仓库根目录运行 `scripts/verify.sh`。部署检查会运行 ShellCheck、两个脚本的 dry-run 和部署入口回归。回归在临时目录模拟 Linux 服务和网络命令，覆盖首次运行生成配置、用部署包安装、升级保留数据目录并生成备份、只保留 5 份备份、回滚、依赖校验失败和端口冲突，并实际构建一次部署包检查其中的 Linux 程序。检查无需 root、systemd 或 DNS 凭证。[ShellCheck](https://github.com/koalaman/shellcheck/releases)
+在开发机安装 ShellCheck。从仓库根目录运行 `scripts/verify.sh`。部署检查会运行 ShellCheck、两个脚本的 dry-run 和部署入口回归。回归在临时目录模拟 Linux 服务和网络命令，覆盖首次运行生成配置、用部署包安装、升级保留数据目录并生成备份、只保留最近 5 份备份、失败重试不覆盖备份、备份失败、回滚（含数据目录和证书软链接）、依赖校验失败和端口冲突，并实际构建一次部署包，检查其中的文件清单和 Linux 程序。回归在 macOS 上运行，coturn 的实际下载和编译、GNU tar 的分支要在 EC2 上首次部署时验证。检查无需 root、systemd 或 DNS 凭证。[ShellCheck](https://github.com/koalaman/shellcheck/releases)
