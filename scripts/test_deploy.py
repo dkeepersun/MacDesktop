@@ -807,7 +807,8 @@ class DeployBundleTest(unittest.TestCase):
         result, calls = self.deploy("--bundle", str(bundle), "ec2-user@desktop.dkeepersun.com")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(calls[0], f"scp -q {bundle} {bundle}.sha256 ec2-user@desktop.dkeepersun.com:")
-        self.assertTrue(calls[1].startswith("ssh -t ec2-user@desktop.dkeepersun.com "), calls)
+        # The test has no terminal on stdin, so no remote terminal is requested.
+        self.assertTrue(calls[1].startswith("ssh -T ec2-user@desktop.dkeepersun.com "), calls)
         remote = calls[1].split(" ", 3)[3]
         self.assertTrue(remote.startswith(f"set -e; sha256sum -c '{bundle.name}.sha256'; "), remote)
         self.assertIn(f"tar -xzf '{bundle.name}' -C mac-desktop-bundle", remote)
@@ -827,7 +828,7 @@ class DeployBundleTest(unittest.TestCase):
     def test_rollback_runs_the_installed_script_over_ssh(self):
         result, calls = self.deploy("--rollback", "ec2-user@desktop.dkeepersun.com")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(calls, ["ssh -t ec2-user@desktop.dkeepersun.com "
+        self.assertEqual(calls, ["ssh -T ec2-user@desktop.dkeepersun.com "
                                  "sudo bash /usr/local/lib/mac-desktop/install.sh --rollback"])
 
     def test_deploy_rejects_files_that_are_not_bundles(self):
