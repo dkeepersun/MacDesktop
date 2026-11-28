@@ -12,10 +12,12 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"math/big"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -35,17 +37,56 @@ func TestSignalingServesHTTPSAndWSS(t *testing.T) {
 	baseURL := "https://" + startGoService(t)
 	client := trustedHTTPClient(t, nil, cert)
 
-	t.Run("HTTPS admin requires the configured access key", func(t *testing.T) {
+	t.Run("HTTPS admin asks for the owner account and sets a secure cookie", func(t *testing.T) {
 		response, err := client.Get(baseURL + "/")
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer response.Body.Close()
-		if response.StatusCode != http.StatusUnauthorized ||
-			!strings.HasPrefix(response.Header.Get("WWW-Authenticate"), `Basic realm="`) {
-			t.Fatalf("unauthenticated HTTPS admin returned %s without the expected Basic challenge", response.Status)
+		body, _ := io.ReadAll(response.Body)
+		response.Body.Close()
+		if response.StatusCode != http.StatusOK || !strings.Contains(string(body), "创建机主账号") {
+			t.Fatalf("unauthenticated HTTPS admin returned %s without the owner setup form", response.Status)
 		}
-		assertAdminOK(t, client, baseURL)
+		// Without a data directory, the access key is the owner setup code.
+		form := url.Values{"email": {"owner@example.com"}, "password": {"owner password"}, "setupCode": {"wrong"}}
+		request, _ := http.NewRequest(http.MethodPost, baseURL+"/admin/setup", strings.NewReader(form.Encode()))
+		request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		request.Header.Set("Origin", baseURL)
+		response, err = client.Do(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		response.Body.Close()
+		if response.StatusCode != http.StatusBadRequest {
+			t.Fatalf("owner setup with a wrong code: %s", response.Status)
+		}
+		form.Set("setupCode", accessKey)
+		request, _ = http.NewRequest(http.MethodPost, baseURL+"/admin/setup", strings.NewReader(form.Encode()))
+		request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		request.Header.Set("Origin", baseURL)
+		noRedirect := *client
+		noRedirect.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		response, err = noRedirect.Do(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		response.Body.Close()
+		cookies := response.Cookies()
+		if response.StatusCode != http.StatusSeeOther || len(cookies) != 1 || !cookies[0].Secure ||
+			!cookies[0].HttpOnly || cookies[0].SameSite != http.SameSiteStrictMode {
+			t.Fatalf("owner setup over HTTPS: %s, cookies %+v", response.Status, cookies)
+		}
+		signedIn, _ := http.NewRequest(http.MethodGet, baseURL+"/", nil)
+		signedIn.AddCookie(cookies[0])
+		response, err = client.Do(signedIn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ = io.ReadAll(response.Body)
+		response.Body.Close()
+		if !strings.Contains(string(body), `action="/admin/logout"`) {
+			t.Fatal("the owner's HTTPS session does not open the console")
+		}
 	})
 	t.Run("WSS rejects registration without an access key", func(t *testing.T) {
 		rejected := dialWebSocketPeer(t, baseURL, client)

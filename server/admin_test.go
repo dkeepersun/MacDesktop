@@ -8,10 +8,15 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/http/cookiejar"
 	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -101,11 +106,68 @@ func TestAdminRequiresAccessKey(t *testing.T) {
 	}
 }
 
-func readAdminPage(t *testing.T, server *httptest.Server) string {
+// Test owner account used when a test reaches the account-based admin console of the full Go service.
+const (
+	testOwnerEmail    = "owner@example.com"
+	testOwnerPassword = "owner password"
+)
+
+var adminClients sync.Map // *httptest.Server → *http.Client signed in to its admin console
+
+// adminClient returns a client for the server's admin console. For the full Go service it
+// creates the owner account (with the setup code from MAC_DESKTOP_DATA_DIR) or signs in.
+// The bare signaling handler still uses the access-key gate and needs no sign-in.
+func adminClient(t *testing.T, server *httptest.Server) *http.Client {
 	t.Helper()
+	if client, ok := adminClients.Load(server); ok {
+		return client.(*http.Client)
+	}
+	jar, _ := cookiejar.New(nil)
 	client := *server.Client()
 	client.Timeout = 5 * time.Second
+	client.Jar = jar
 	response, err := client.Get(server.URL + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(response.Body)
+	response.Body.Close()
+	form := url.Values{"email": {testOwnerEmail}, "password": {testOwnerPassword}}
+	action := ""
+	switch {
+	case strings.Contains(string(body), `action="/admin/setup"`):
+		action = "/admin/setup"
+		if dir := os.Getenv("MAC_DESKTOP_DATA_DIR"); dir != "" {
+			code, err := readOwnerSetupCode(filepath.Join(dir, ownerSetupFilename))
+			if err != nil {
+				t.Fatal(err)
+			}
+			form.Set("setupCode", code)
+		}
+	case strings.Contains(string(body), `action="/admin/login"`):
+		action = "/admin/login"
+	}
+	if action != "" {
+		request, _ := http.NewRequest(http.MethodPost, server.URL+action, strings.NewReader(form.Encode()))
+		request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		request.Header.Set("Origin", server.URL)
+		response, err := client.Do(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		response.Body.Close()
+		if response.StatusCode != http.StatusOK {
+			t.Fatalf("admin %s returned %s", action, response.Status)
+		}
+	}
+	adminClients.Store(server, &client)
+	t.Cleanup(func() { adminClients.Delete(server) })
+	return &client
+}
+
+func readAdminPage(t *testing.T, server *httptest.Server) string {
+	t.Helper()
+	response, err := adminClient(t, server).Get(server.URL + "/")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -127,7 +189,8 @@ func expectAdminRow(t *testing.T, page string, cells ...string) {
 	for _, cell := range cells {
 		pattern.WriteString(`<td\b[^>]*>\s*` + regexp.QuoteMeta(cell) + `\s*</td>\s*`)
 	}
-	pattern.WriteString(`</tr>`)
+	// The account console adds columns after these (last seen, actions).
+	pattern.WriteString(`(?:<td\b[^>]*>(?:[^<]|<(?:/?(?:form|input|button|span)\b)[^>]*>)*</td>\s*)*</tr>`)
 	if !regexp.MustCompile(pattern.String()).MatchString(page) {
 		t.Errorf("admin page is missing row %q", cells)
 	}
@@ -190,7 +253,7 @@ func openAdminUpdates(t *testing.T, server *httptest.Server) *bufio.Reader {
 	if err != nil {
 		t.Fatal(err)
 	}
-	response, err := server.Client().Do(request)
+	response, err := adminClient(t, server).Do(request)
 	if err != nil {
 		t.Fatal(err)
 	}

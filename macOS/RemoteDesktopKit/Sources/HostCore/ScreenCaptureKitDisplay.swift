@@ -64,8 +64,11 @@ import Synchronization
         capture = (stream, output, bounds)
     }
 
-    func makeStreamOutput(sendingTo sink: any SharedDisplayVideoSink) -> DisplayStreamOutput {
-        DisplayStreamOutput(sink: sink, counts: counts)
+    func makeStreamOutput(
+        sendingTo sink: any SharedDisplayVideoSink,
+        now: @escaping @Sendable () -> ContinuousClock.Instant = { .now }
+    ) -> DisplayStreamOutput {
+        DisplayStreamOutput(sink: sink, counts: counts, now: now)
     }
 
     public func checkScreenRecording() async throws {
@@ -119,13 +122,32 @@ private final class DisplayFrameCounter: Sendable {
 }
 
 final class DisplayStreamOutput: NSObject, SCStreamOutput {
+    private final class RefreshCompletion: Sendable {
+        let encoded = Mutex(false)
+    }
+
+    private struct PendingFrame {
+        let buffer: CVPixelBuffer
+        var sampledAt: ContinuousClock.Instant
+        var submitted: Bool
+        var refresh: RefreshCompletion?
+    }
+
     let queue = DispatchQueue(label: "com.dkeepersun.macdesktop.display-capture")
     private let sink: (any SharedDisplayVideoSink)?
     private let counts: DisplayFrameCounter?
+    private let now: @Sendable () -> ContinuousClock.Instant
+    // Pending pixels and timestamps stay on the serial capture queue.
+    private var pendingFrame: PendingFrame?
+    private var lastTimestamp: Int64?
 
-    fileprivate init(sink: (any SharedDisplayVideoSink)?, counts: DisplayFrameCounter? = nil) {
+    fileprivate init(
+        sink: (any SharedDisplayVideoSink)?, counts: DisplayFrameCounter? = nil,
+        now: @escaping @Sendable () -> ContinuousClock.Instant = { .now }
+    ) {
         self.sink = sink
         self.counts = counts
+        self.now = now
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sample: CMSampleBuffer, of type: SCStreamOutputType) {
@@ -141,15 +163,47 @@ final class DisplayStreamOutput: NSObject, SCStreamOutput {
         else { return }
         if status == SCFrameStatus.idle.rawValue {
             counts?.recordIdleFrame()
+            refreshIfIdle(sendingTo: sink)
             return
         }
-        let isComplete = status == SCFrameStatus.complete.rawValue
-        guard isComplete || status == SCFrameStatus.started.rawValue, let buffer = sample.imageBuffer,
-              sample.presentationTimeStamp.isNumeric else { return }
+        pendingFrame = nil
+        guard status == SCFrameStatus.complete.rawValue || status == SCFrameStatus.started.rawValue,
+              let buffer = sample.imageBuffer, sample.presentationTimeStamp.isNumeric else { return }
 
         counts?.recordDeliveredFrame()
-        guard isComplete else { return }
         let timestamp = CMTimeConvertScale(sample.presentationTimeStamp, timescale: 1_000_000_000, method: .default)
-        sink.capture(buffer, timestampNanoseconds: timestamp.value)
+        // A sample queued before a refresh can arrive with an older presentation time.
+        let nextTimestamp = max(timestamp.value, lastTimestamp.map { $0 + 1 } ?? timestamp.value)
+        lastTimestamp = nextTimestamp
+        let sampledAt = now()
+        let submitted = sink.capture(buffer, timestampNanoseconds: nextTimestamp)
+        pendingFrame = PendingFrame(buffer: buffer, sampledAt: sampledAt, submitted: submitted)
+    }
+
+    private func refreshIfIdle(sendingTo sink: any SharedDisplayVideoSink) {
+        guard var pendingFrame, let lastTimestamp else { return }
+        if pendingFrame.refresh?.encoded.withLock({ $0 }) == true {
+            self.pendingFrame = nil
+            return
+        }
+        let sampledAt = now()
+        let idleTime = pendingFrame.sampledAt.duration(to: sampledAt)
+        guard !pendingFrame.submitted || idleTime >= .seconds(1) else { return }
+        let elapsed = idleTime.components
+        let nanoseconds = elapsed.seconds * 1_000_000_000 + elapsed.attoseconds / 1_000_000_000
+        let timestamp = lastTimestamp + max(1, nanoseconds)
+        // A frame captured before connection still needs its first submission before we request a refresh.
+        if pendingFrame.submitted, pendingFrame.refresh == nil {
+            pendingFrame.refresh = RefreshCompletion()
+            self.pendingFrame = pendingFrame
+        }
+        let onEncoded = pendingFrame.refresh.map { refresh in
+            { @Sendable in refresh.encoded.withLock { $0 = true } }
+        }
+        guard sink.capture(pendingFrame.buffer, timestampNanoseconds: timestamp, onEncoded: onEncoded) else { return }
+        self.lastTimestamp = timestamp
+        pendingFrame.sampledAt = sampledAt
+        pendingFrame.submitted = true
+        self.pendingFrame = pendingFrame
     }
 }
