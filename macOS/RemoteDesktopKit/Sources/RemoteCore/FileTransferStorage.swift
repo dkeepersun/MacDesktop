@@ -274,31 +274,24 @@ private func sourceMetadata(_ descriptor: Int32) throws -> stat {
     return info
 }
 
-private struct SourceFileCheck {
-    let path: String
+private struct SourceFileVersion {
     let inode: ino_t
     let size: off_t
     let modificationTime: timespec
 
-    init(path: String, info: stat) {
-        self.path = path
+    init(_ info: stat, matching identity: SourceIdentity, size: Int) throws {
+        guard info.st_mode & S_IFMT == S_IFREG, info.st_size == size, SourceIdentity(info) == identity else {
+            throw FileTransferFault.sourceChanged
+        }
         inode = info.st_ino
-        size = info.st_size
+        self.size = info.st_size
         modificationTime = info.st_mtimespec
     }
 
-    func verify() throws {
-        var info = stat()
-        guard lstat(path, &info) == 0 else {
-            let error = fileSystemError()
-            if error.code == .ENOENT || error.code == .ENOTDIR { throw FileTransferFault.sourceChanged }
-            throw error
-        }
-        guard info.st_ino == inode, info.st_size == size,
-              info.st_mtimespec.tv_sec == modificationTime.tv_sec,
-              info.st_mtimespec.tv_nsec == modificationTime.tv_nsec else {
-            throw FileTransferFault.sourceChanged
-        }
+    func matches(_ info: stat) -> Bool {
+        info.st_ino == inode && info.st_size == size &&
+            info.st_mtimespec.tv_sec == modificationTime.tv_sec &&
+            info.st_mtimespec.tv_nsec == modificationTime.tv_nsec
     }
 }
 
@@ -365,16 +358,10 @@ private final class SourceDirectory {
         }
     }
 
-    func openFile(_ name: String, matching identity: SourceIdentity, size: Int, at path: String)
-        throws -> (handle: FileHandle, check: SourceFileCheck) {
+    func openFile(_ name: String) throws -> FileHandle {
         let file = openat(descriptor, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         guard file >= 0 else { throw fileSystemError() }
-        let handle = FileHandle(fileDescriptor: file, closeOnDealloc: true)
-        let info = try sourceMetadata(file)
-        guard info.st_mode & S_IFMT == S_IFREG, info.st_size == size, SourceIdentity(info) == identity else {
-            throw FileTransferFault.sourceChanged
-        }
-        return (handle, SourceFileCheck(path: path, info: info))
+        return FileHandle(fileDescriptor: file, closeOnDealloc: true)
     }
 }
 
@@ -488,11 +475,13 @@ actor FileTransferReader {
         let fileBytes: Int
     }
 
+    private typealias SourceCheck = (entryIndex: Int, version: SourceFileVersion)
+
     private let selection: FileSelection
     private var manifestOffset = 0
     private var entryIndex = 0
-    private var file: (handle: FileHandle, check: SourceFileCheck)?
-    private var completedFiles: [SourceFileCheck] = []
+    private var file: (handle: FileHandle, check: SourceCheck)?
+    private var pendingSourceChecks: [SourceCheck] = []
     private var remainingInFile = 0
     private var fileBytes = 0
     private var currentName: String
@@ -504,11 +493,11 @@ actor FileTransferReader {
 
     func readBatch(id: UUID, startingAt sequence: Int, limit: Int) throws -> Batch? {
         // The previous batch has been acknowledged. Verify files whose last bytes it sent.
-        for file in completedFiles {
+        for check in pendingSourceChecks {
             try Task.checkCancellation()
-            try file.verify()
+            try verifySource(check)
         }
-        completedFiles.removeAll(keepingCapacity: true)
+        pendingSourceChecks.removeAll(keepingCapacity: true)
         let wireBytes = selection.manifest.count + selection.byteCount
         var offset = manifestOffset + fileBytes
         guard offset < wireBytes else { return nil }
@@ -542,7 +531,7 @@ actor FileTransferReader {
             remainingInFile -= bytes.count
             if remainingInFile == 0 {
                 try file.handle.close()
-                completedFiles.append(file.check)
+                pendingSourceChecks.append(file.check)
                 self.file = nil
             }
         }
@@ -551,29 +540,54 @@ actor FileTransferReader {
 
     private func openNextFile() throws {
         while entryIndex < selection.entries.count {
-            let source = selection.entries[entryIndex]
+            let index = entryIndex
+            let source = selection.entries[index]
             let entry = source.manifest
             entryIndex += 1
             try Task.checkCancellation()
             guard let size = entry.byteCount else { continue }
-            let root = selection.roots[entry.root]
-            var directory = try SourceDirectory.open(components: root.parentComponents)
-            guard try directory.identity == root.parentIdentity else { throw FileTransferFault.sourceChanged }
-            for (component, identity) in zip(entry.path.dropLast(), source.ancestors) {
-                directory = try directory.openDirectory(component, matching: identity)
+            let directory = try sourceDirectory(for: source)
+            let handle = size == 0 ? nil : try directory.openFile(entry.name)
+            let info = if let handle {
+                try sourceMetadata(handle.fileDescriptor)
+            } else {
+                try directory.metadata(for: entry.name)
             }
-            let path = "/" + (root.parentComponents + entry.path).joined(separator: "/")
-            let opened = try directory.openFile(entry.name, matching: source.identity, size: size, at: path)
-            if size == 0 {
-                try opened.handle.close()
-                completedFiles.append(opened.check)
+            let version = try SourceFileVersion(info, matching: source.identity, size: size)
+            let check = (index, version)
+            guard let handle else {
+                pendingSourceChecks.append(check)
                 continue
             }
-            file = opened
+            file = (handle, check)
             remainingInFile = size
             currentName = entry.name
             return
         }
+    }
+
+    private func verifySource(_ check: SourceCheck) throws {
+        let source = selection.entries[check.entryIndex]
+        do {
+            let directory = try sourceDirectory(for: source)
+            guard try check.version.matches(directory.metadata(for: source.manifest.name)) else {
+                throw FileTransferFault.sourceChanged
+            }
+        } catch SourceDirectory.AccessError.symbolicLink {
+            throw FileTransferFault.sourceChanged
+        } catch let error as POSIXError where error.code == .ENOENT || error.code == .ENOTDIR || error.code == .ELOOP {
+            throw FileTransferFault.sourceChanged
+        }
+    }
+
+    private func sourceDirectory(for source: FileSelection.SourceEntry) throws -> SourceDirectory {
+        let root = selection.roots[source.manifest.root]
+        var directory = try SourceDirectory.open(components: root.parentComponents)
+        guard try directory.identity == root.parentIdentity else { throw FileTransferFault.sourceChanged }
+        for (component, identity) in zip(source.manifest.path.dropLast(), source.ancestors) {
+            directory = try directory.openDirectory(component, matching: identity)
+        }
+        return directory
     }
 }
 

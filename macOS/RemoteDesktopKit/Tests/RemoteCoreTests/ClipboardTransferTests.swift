@@ -865,7 +865,9 @@ private enum SystemClipboardInterleaving: CaseIterable, Sendable {
     try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
     let note = Data("目录里的文件".utf8)
     try note.write(to: nested.appendingPathComponent("笔记.txt"))
-    try Data().write(to: sourceDirectory.appendingPathComponent("空.txt"))
+    let empty = sourceDirectory.appendingPathComponent("空.txt")
+    try Data().write(to: empty)
+    try #require(chmod(empty.path, 0) == 0)
     let document = files.source.appendingPathComponent("文档.txt")
     let contents = Data(repeating: 0xCD, count: 2_300_000)
     try contents.write(to: document)
@@ -885,8 +887,9 @@ private enum SystemClipboardInterleaving: CaseIterable, Sendable {
     direction.sender.checkClipboard()
     #expect(direction.destination.items.isEmpty)
     try #require(await pair.driveFileTransfers {
-        direction.destination.items.count == 2
+        direction.destination.items.count == 2 || !pair.fileFailures.isEmpty
     })
+    try #require(pair.fileFailures.isEmpty)
 
     let published = [files.destination.appendingPathComponent("资料 (2)", isDirectory: true),
                      files.destination.appendingPathComponent("文档 (2).txt")]
@@ -1047,6 +1050,40 @@ private enum SystemClipboardInterleaving: CaseIterable, Sendable {
     #expect(pair.controllerClipboard.items == [receivedFirst, receivedSecond].map {
         [.init(.fileURL, Data($0.absoluteString.utf8))]
     })
+}
+
+@Test @MainActor func finderCopyVerifiesFilesUnderALongSourcePrefix() async throws {
+    let files = try TransferDirectories()
+    defer { files.remove() }
+    var parent = files.source
+    let prefixLength = Int(PATH_MAX) - 150
+    while parent.path.utf8.count < prefixLength {
+        let length = min(200, prefixLength - parent.path.utf8.count)
+        parent.appendPathComponent(String(repeating: "a", count: length), isDirectory: true)
+    }
+    let source = parent.appendingPathComponent("folder", isDirectory: true)
+    try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
+    let directory = open(source.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+    try #require(directory >= 0)
+    let name = String(repeating: "b", count: 200)
+    defer {
+        unlinkat(directory, name, 0)
+        close(directory)
+    }
+    #expect(source.appendingPathComponent(name).path.utf8.count >= Int(PATH_MAX))
+    let contents = Data("可读的文件".utf8)
+    let original = files.source.appendingPathComponent("to-move")
+    try contents.write(to: original)
+    try #require(renameat(AT_FDCWD, original.path, directory, name) == 0)
+
+    let pair = ClipboardPair(fileConfiguration: files.configuration)
+    defer { pair.close() }
+    pair.hostClipboard.copyFiles([source])
+    try #require(await pair.driveFileTransfers { pair.completedFiles.count == 2 || !pair.fileFailures.isEmpty })
+    try #require(pair.fileFailures.isEmpty)
+    let received = files.destination.appendingPathComponent("folder", isDirectory: true)
+    #expect(try Data(contentsOf: received.appendingPathComponent(name)) == contents)
+    #expect(pair.controllerClipboard.items == [[.init(.fileURL, Data(received.absoluteString.utf8))]])
 }
 
 private enum SourceEdit: CaseIterable {
