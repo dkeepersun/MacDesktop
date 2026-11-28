@@ -99,8 +99,9 @@ public enum ControllerMouseEvent {
     private var address: String?
     private var accessKey = ""
     private var connectionTask: Task<Void, Never>?
-    @ObservationIgnored private var closingConnection: Task<Void, Never>?
+    @ObservationIgnored private var closingConnection: Task<Bool, Never>?
     private var socket: (any SignalingConnection)?
+    private var awaitingRegistrationReply = false
     private var signalingReady = false
     private var isShuttingDown = false
     private var sessionEstablished = false
@@ -707,13 +708,14 @@ public enum ControllerMouseEvent {
         stopReconnecting()
         if state.active { state = .disconnected(.controllerDisconnected) }
         clearSession()
-        discardConnection()
+        discardConnection(replacingAddress: addressChanged)
         startConnection(address: address, accessKey: accessKey)
     }
 
-    private func discardConnection() {
+    private func discardConnection(replacingAddress: Bool = false) {
         let previous = connectionTask
         let previousSocket = socket
+        let registrationMayArriveLate = replacingAddress && awaitingRegistrationReply
         connectionTask = nil
         clearSignaling()
         previous?.cancel()
@@ -721,24 +723,27 @@ public enum ControllerMouseEvent {
 
         // SignalingSocket.finishClose bounds the handshake. This deadline also bounds waiting for the reader to exit.
         let deadline = now() + .seconds(1)
-        closingConnection = Task { [sleepUntil] in
-            let (closed, completion) = AsyncStream<Void>.makeStream()
+        closingConnection = Task { [now, sleepUntil] in
+            let (closed, completion) = AsyncStream<Bool>.makeStream(bufferingPolicy: .bufferingOldest(1))
             let finished = Task {
                 await previousSocket.close(with: .goingAway)
                 await previous.value
-                completion.finish()
+                completion.yield(registrationMayArriveLate && now() >= deadline)
             }
             let timeout = Task {
                 do { try await sleepUntil(deadline) }
                 catch { return }
                 guard !Task.isCancelled else { return }
                 previousSocket.abort()
+                completion.yield(registrationMayArriveLate)
+            }
+            defer {
                 completion.finish()
+                timeout.cancel()
+                finished.cancel()
             }
             var closeEvents = closed.makeAsyncIterator()
-            _ = await closeEvents.next()
-            timeout.cancel()
-            finished.cancel()
+            return await closeEvents.next() ?? false
         }
     }
 
@@ -746,6 +751,7 @@ public enum ControllerMouseEvent {
         if case .connected = serverStatus { serverStatus = .reconnecting }
         if signalingReady { recordOnlineHosts(in: hosts) }
         socket = nil
+        awaitingRegistrationReply = false
         signalingReady = false
         if !keepingHosts { hosts = [] }
         cancelReconnectRequest()
@@ -755,13 +761,14 @@ public enum ControllerMouseEvent {
         address: String, accessKey: String, retryAt: ContinuousClock.Instant? = nil
     ) {
         connectionTask = Task { [weak self, sleepUntil, closingConnection] in
-            await closingConnection?.value
+            let previousRegistrationMayArriveLate = await closingConnection?.value == true
             if let retryAt {
                 do { try await sleepUntil(retryAt) }
                 catch { return }
             }
             guard let self, !Task.isCancelled, !isShuttingDown else { return }
             if reconnection != nil, activeReconnectDeadline == nil { return }
+            self.closingConnection = nil
             serverStatus = .reconnecting
             guard let connection = makeConnection(address) else {
                 serverStatus = .failed(.invalidAddress)
@@ -779,6 +786,8 @@ public enum ControllerMouseEvent {
             var failure = ServerConnectionFailure.interrupted
             do {
                 try await connection.run(registering: {
+                    guard !Task.isCancelled, self.socket === connection else { throw CancellationError() }
+                    self.awaitingRegistrationReply = true
                     try await connection.send(ControllerSignaling.registration(
                         name: self.name, installationID: self.installationID,
                         accessKey: accessKey.isEmpty ? nil : accessKey
@@ -799,8 +808,12 @@ public enum ControllerMouseEvent {
             if registrationTimedOut { failure = .timeout }
             let wasReady = signalingReady
             let replacedDuringReconnect = failure == .replaced && reconnection != nil
-            let shouldRetry = failure != .accessDenied && failure != .replaced
-            serverStatus = (wasReady && shouldRetry) || replacedDuringReconnect ? .reconnecting : .failed(failure)
+            // The previous address's unconfirmed registration can replace this socket even after it receives its list.
+            // Allow one retry after that address change while there is no active session.
+            let retryAfterAddressChange = failure == .replaced && previousRegistrationMayArriveLate && !state.active
+            let shouldRetry = failure != .accessDenied && (failure != .replaced || retryAfterAddressChange)
+            let retrying = (wasReady && shouldRetry) || replacedDuringReconnect || retryAfterAddressChange
+            serverStatus = retrying ? .reconnecting : .failed(failure)
             if shouldRetry || replacedDuringReconnect, beginReconnect() {
                 if replacedDuringReconnect {
                     // The Go service already closed the socket. The existing timer starts the next attempt.
@@ -817,7 +830,8 @@ public enum ControllerMouseEvent {
             if state.active { state = .disconnected(.networkInterrupted) }
             clearSession()
             if shouldRetry {
-                startConnection(address: address, accessKey: accessKey, retryAt: now() + .seconds(wasReady ? 1 : 8))
+                let delay = Duration.seconds(wasReady || retryAfterAddressChange ? 1 : 8)
+                startConnection(address: address, accessKey: accessKey, retryAt: now() + delay)
             }
         }
     }
@@ -975,6 +989,7 @@ public enum ControllerMouseEvent {
         switch message.payload {
         case let .deviceList(devices):
             let firstList = !signalingReady
+            awaitingRegistrationReply = false
             signalingReady = true
             if firstList, let address {
                 serverStatus = .connected(ServerAddress.webSocketURL(for: address)?.host() ?? address)

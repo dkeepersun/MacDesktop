@@ -147,6 +147,84 @@ private enum PreviousAddressState: CaseIterable {
     #expect(reopened.requestedHosts == [host.installationID])
 }
 
+private enum AddressChangeRegistration: CaseIterable {
+    case unconfirmed, cleanClose, confirmed, delayedReplacement
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: AddressChangeRegistration.allCases)
+@MainActor private func changingServerAddressRecoversFromALateRegistration(
+    previousRegistration: AddressChangeRegistration
+) async throws {
+    let clock = ReconnectClock()
+    let oldAddress = FakeSignalingConnection()
+    let closeReply = AsyncStream<Void>.makeStream()
+    var waitingForClose = false
+    oldAddress.waitForCloseReply = {
+        waitingForClose = true
+        var replies = closeReply.stream.makeAsyncIterator()
+        _ = await replies.next()
+    }
+    let newAddress = FakeSignalingConnection()
+    let retry = FakeSignalingConnection()
+    var newConnections = [newAddress, retry].makeIterator()
+    let host = Device(role: .host, name: "Mac mini", installationID: "mini-1", online: true)
+    let list = SignalingMessage(.deviceList([host]))
+    let controller = ControllerSessionEngine(
+        name: "MacBook", installationID: "install-1", makePeer: { _, _ in AnswerPeer() },
+        makeConnection: { address in
+            if address == "old" { return oldAddress }
+            #expect(address == "new")
+            return newConnections.next()
+        },
+        now: { clock.now }, sleepUntil: clock.sleep, savedHostID: host.installationID
+    )
+    defer {
+        for connection in [oldAddress, newAddress, retry] { connection.finish() }
+        closeReply.continuation.finish()
+    }
+
+    controller.connect(to: "old")
+    try await oldAddress.waitForRegistration()
+    if previousRegistration == .confirmed {
+        try await oldAddress.deliver(SignalingMessage(.deviceList([])))
+    }
+    controller.connect(to: "new")
+    try #require(await waitFor(.seconds(1)) { waitingForClose })
+    #expect(newAddress.sent.isEmpty)
+    if previousRegistration == .cleanClose {
+        closeReply.continuation.finish()
+    } else {
+        clock.advance(to: 1)
+    }
+    try await newAddress.waitForRegistration()
+    #expect(oldAddress.aborted == (previousRegistration != .cleanClose))
+    try await newAddress.deliver(list)
+    #expect(controller.serverStatus == .connected("new"))
+    #expect(controller.hosts == [host])
+    #expect(newAddress.requestedHosts.isEmpty)
+
+    let replacementTime = previousRegistration == .delayedReplacement ? 30 : 1
+    clock.advance(to: replacementTime)
+    // For an unconfirmed registration, simulate the Go service handling the old registration last.
+    newAddress.finish(throwing: .replaced)
+    if previousRegistration == .cleanClose || previousRegistration == .confirmed {
+        try #require(await waitFor(.seconds(1)) { controller.serverStatus == .failed(.replaced) })
+        #expect(controller.hosts.isEmpty)
+        #expect(retry.sent.isEmpty)
+        return
+    }
+    try #require(await waitFor(.seconds(1)) { newAddress.ended && controller.serverStatus == .reconnecting })
+    clock.advance(to: replacementTime + 1)
+    try await retry.waitForRegistration()
+    try await retry.deliver(list)
+    #expect(controller.serverStatus == .connected("new"))
+    #expect(controller.hosts == [host])
+    #expect(retry.requestedHosts.isEmpty)
+
+    retry.finish(throwing: .replaced)
+    try #require(await waitFor(.seconds(1)) { controller.serverStatus == .failed(.replaced) })
+}
+
 @Test(.timeLimit(.minutes(1)), arguments: [
     (NWError.dns(-65538) as any Error, ServerConnectionFailure.addressResolution),
     (NWError.tls(-9812) as any Error, .certificate),
