@@ -4,12 +4,13 @@ import Synchronization
 @preconcurrency import WebRTC
 
 @MainActor @Observable public final class WebRTCVideo {
-    public private(set) var frameAspectRatio: CGFloat? {
+    public private(set) var frameSize: CGSize? {
         didSet {
-            let ready = frameAspectRatio != nil
+            let ready = frameSize != nil
             if ready != (oldValue != nil) { onPictureReadyChanged?(ready) }
         }
     }
+    public var frameAspectRatio: CGFloat? { frameSize.map { $0.width / $0.height } }
     public var aspectRatio: CGFloat { frameAspectRatio ?? 16.0 / 9.0 }
     public var renderIntervalSeconds: Double? {
         // RTCMTLNSVideoView configures drawing on its embedded MetalKit view.
@@ -31,11 +32,11 @@ import Synchronization
         if let frameObserver { self.track?.remove(frameObserver) }
         if let renderer { self.track?.remove(renderer) }
         self.track = track
-        frameAspectRatio = nil
+        frameSize = nil
         frameObserver = track.map { track in
             let observer = VideoFrameObserver { [weak self] observer, size in
                 guard let self, frameObserver === observer else { return }
-                frameAspectRatio = size.width / size.height
+                frameSize = size
             }
             track.add(observer)
             return observer

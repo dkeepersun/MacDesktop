@@ -236,6 +236,30 @@ public enum ControllerMouseEvent {
         if !enabled { releaseInput() }
     }
 
+    public var canSendShortcuts: Bool {
+        inputChannelState == .open && !inputSuspendedForReconnect && !isShuttingDown
+    }
+
+    public func canSendShortcut(_ shortcut: SessionShortcut) -> Bool {
+        canSendShortcuts && capturedKeys[shortcut.chord.key] != .forwarded
+    }
+
+    public func sendShortcut(_ shortcut: SessionShortcut) {
+        guard canSendShortcut(shortcut) else { return }
+        let (modifiers, key) = shortcut.chord
+        // The host applies all held modifiers to the target key. Restore the user's
+        // other modifiers before any physical key events entering the queue later.
+        let extraModifiers = capturedKeys.keys.filter {
+            capturedKeys[$0] == .forwarded && !modifiers.contains($0) && KeyboardModifier.matching($0) != nil
+        }.sorted { $0.code < $1.code }
+        let keys = modifiers.filter { capturedKeys[$0] != .forwarded } + [key]
+        let releaseExtras = extraModifiers.map { InputMessage.Action.keyUp($0) }
+        let pressShortcut = keys.map { InputMessage.Action.keyDown($0) }
+        let releaseShortcut = keys.reversed().map { InputMessage.Action.keyUp($0) }
+        let restoreExtras = extraModifiers.reversed().map { InputMessage.Action.keyDown($0) }
+        enqueueOrderedInput(releaseExtras + pressShortcut + releaseShortcut + restoreExtras)
+    }
+
     public func cancelFileTransfer(_ id: UUID) {
         session?.clipboardTransfer?.cancelFileTransfer(id)
     }
@@ -376,12 +400,14 @@ public enum ControllerMouseEvent {
         return CGRect(x: (viewport.width - width) / 2, y: (viewport.height - height) / 2, width: width, height: height)
     }
 
-    public func mouse(_ event: ControllerMouseEvent, at position: CGPoint, in picture: CGRect) {
+    public func mouse(
+        _ event: ControllerMouseEvent, at position: CGPoint, in picture: CGRect, overLocalControls: Bool = false
+    ) {
         guard !isFileDragTargeted, !isShuttingDown, !inputSuspendedForReconnect, inputChannelState != .closed,
               position.x.isFinite, position.y.isFinite,
               picture.width.isFinite, picture.height.isFinite, picture.width > 0, picture.height > 0,
               picture.minX.isFinite, picture.minY.isFinite else { return }
-        if !picture.contains(position) {
+        if overLocalControls || !picture.contains(position) {
             guard case .up(let button, _) = event, localButtons.contains(button) else { return }
         }
         let point = CGPoint(x: min(1, max(0, (position.x - picture.minX) / picture.width)),
@@ -425,11 +451,15 @@ public enum ControllerMouseEvent {
     }
 
     private func enqueueOrderedInput(_ action: InputMessage.Action) {
+        enqueueOrderedInput(CollectionOfOne(action))
+    }
+
+    private func enqueueOrderedInput(_ actions: some Sequence<InputMessage.Action>) {
         if let pendingMove, pendingMove.hoverFlags == nil || openPointerPeer == nil {
             orderedInput.append(.move(pendingMove.point))
             self.pendingMove = nil
         }
-        orderedInput.append(action)
+        orderedInput.append(contentsOf: actions)
         flushOrderedInput()
     }
 

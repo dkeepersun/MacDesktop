@@ -15,6 +15,7 @@ import RemoteCore
     private let video: WebRTCVideo
     private let logger = Logger(subsystem: "com.dkeepersun.macdesktop.controller", category: "input")
     private var lastState: ForwardingState?
+    private var pansCurrentScroll = false
 
     public init(controller: ControllerSessionEngine, video: WebRTCVideo) {
         self.controller = controller
@@ -29,18 +30,30 @@ import RemoteCore
     public func stop() {
         controller.setSessionWindowFocused(false)
         lastState = nil
+        pansCurrentScroll = false
+    }
+
+    public func shouldPanLocally(_ scroll: ScrollInput, requested: Bool) -> Bool {
+        let startsGesture = scroll.scrollPhase == CGScrollPhase.mayBegin.rawValue
+            || scroll.scrollPhase == CGScrollPhase.began.rawValue
+        // Keep a gesture and its inertia together when the modifier changes.
+        if scroll.momentumPhase == nil, startsGesture || scroll.scrollPhase == nil {
+            pansCurrentScroll = requested
+        }
+        return pansCurrentScroll
     }
 
     /// Returns whether the picture and focus checks admitted the event.
     @discardableResult public func forward(
-        _ event: ControllerMouseEvent, at position: CGPoint, in bounds: CGRect, focus: Focus
+        _ event: ControllerMouseEvent, at position: CGPoint, in bounds: CGRect, focus: Focus,
+        overLocalControls: Bool = false
     ) -> Bool {
         let aspectRatio = video.frameAspectRatio
         guard updateForwardingState(focus, hasPicture: aspectRatio != nil) == .enabled, let aspectRatio else { return false }
         // Metal fits the picture inside the native bounds while SwiftUI updates the view size.
         let picture = ControllerSessionEngine.pictureRect(in: bounds.size, aspectRatio: aspectRatio)
             .offsetBy(dx: bounds.minX, dy: bounds.minY)
-        controller.mouse(event, at: position, in: picture)
+        controller.mouse(event, at: position, in: picture, overLocalControls: overLocalControls)
         return true
     }
 
