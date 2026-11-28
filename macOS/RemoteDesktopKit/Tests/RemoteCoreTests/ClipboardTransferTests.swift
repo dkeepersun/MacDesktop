@@ -1335,7 +1335,7 @@ private enum FileClipboardDelivery: CaseIterable {
 }
 
 private enum ClipboardCopyPhase: CaseIterable, Sendable {
-    case receiving, waitingToWrite, writing, acknowledging
+    case receiving, waitingToWrite, writing, acknowledging, reportingFailure
 }
 
 @Test(arguments: ClipboardCopyPhase.allCases)
@@ -1354,6 +1354,9 @@ private enum ClipboardCopyPhase: CaseIterable, Sendable {
     case .waitingToWrite: pair.controllerClipboard.deferNextObservation = true
     case .writing: pair.controllerClipboard.deferNextWrite = true
     case .acknowledging: pair.controllerChannel.bufferedAmount = 512 * 1024
+    case .reportingFailure:
+        pair.controllerClipboard.failNextWrite = true
+        pair.controllerChannel.bufferedAmount = 512 * 1024
     }
     let frameCount = phase == .receiving ? 1 : clipboard.count
     pair.controllerChannel.receive(Array(clipboard.prefix(frameCount)))
@@ -1366,8 +1369,10 @@ private enum ClipboardCopyPhase: CaseIterable, Sendable {
     pair.controllerChannel.bufferedAmount = 128 * 1024
     pair.controller.checkClipboard()
 
-    #expect(pair.controllerClipboard.text == "original clipboard copy")
-    #expect(pair.controllerChannel.controls.map(\.type) == [.ack])
+    let failed = phase == .reportingFailure
+    #expect(pair.controllerClipboard.text == (failed ? nil : "original clipboard copy"))
+    #expect(pair.controllerChannel.controls.map(\.type) == (failed ? [.error] : [.ack]))
+    #expect(pair.controllerChannel.controls.compactMap(\.reason) == (failed ? [.clipboardWriteFailed] : []))
     #expect(pair.controllerChannel.controls.map(\.transferID) == [id])
     #expect(pair.receivedFileBytes.isEmpty)
     #expect(files.receivedNames == [])

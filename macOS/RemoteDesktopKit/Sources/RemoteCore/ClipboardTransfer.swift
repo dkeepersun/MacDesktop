@@ -567,7 +567,8 @@ public enum TransferChannelEvent: Sendable {
 
     private func ownsIncomingClipboardID(_ id: UUID) -> Bool {
         incoming?.id == id || receivedCopy?.clipboardID == id ||
-            clipboardWrite?.copy.clipboardID == id || pendingClipboardAck == id
+            clipboardWrite?.copy.clipboardID == id || pendingClipboardAck == id ||
+            pendingErrors.contains { $0.transferID == id }
     }
 
     private func receiveControl(_ message: TransferControl) {
