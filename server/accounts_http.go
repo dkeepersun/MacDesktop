@@ -77,7 +77,7 @@ type accountsAPI struct {
 }
 
 func newAccountsHandler(store *accountStore) http.Handler {
-	api := &accountsAPI{store: store, failures: newFailureLimiter(store.now)}
+	api := &accountsAPI{store: store, failures: store.failures}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /api/accounts/register", api.register)
 	mux.HandleFunc("POST /api/accounts/login", api.login)

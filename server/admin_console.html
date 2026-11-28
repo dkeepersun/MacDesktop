@@ -230,6 +230,10 @@
 
     // Reload when devices or sessions change, unless the owner is typing in a form.
     const updates = new EventSource("/events");
+    // A signed-out or expired session gets 401 and the stream closes: show the login form.
+    updates.onerror = () => {
+      if (updates.readyState === EventSource.CLOSED) location.reload();
+    };
     updates.onmessage = event => {
       const typing = document.activeElement && document.activeElement.tagName === "INPUT";
       if (event.data !== document.body.dataset.revision && !typing && !document.querySelector(".secret")) {

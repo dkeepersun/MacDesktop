@@ -33,7 +33,9 @@ func newConsoleTest(t *testing.T) *consoleTest {
 	signaling := newSignaling(turnConfig{}, "")
 	mux := http.NewServeMux()
 	mux.Handle("/api/accounts/", newAccountsHandler(store))
-	newAdminConsole(signaling, store).register(mux)
+	console := newAdminConsole(signaling, store)
+	console.eventsCheck = 20 * time.Millisecond
+	console.register(mux)
 	mux.Handle("/", signaling.handler())
 	server := httptest.NewServer(mux)
 	t.Cleanup(server.Close)
@@ -440,4 +442,156 @@ func expectDeviceListEventually(t *testing.T, c *consoleTest) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatal("the device did not register")
+}
+
+func TestConsoleSetupNeedsTheOwnerSetupCode(t *testing.T) {
+	c := newConsoleTest(t)
+	c.store.setupCode = "access-key-as-setup-code"
+	for _, code := range []string{"", "wrong"} {
+		response, body := c.postForm(c.browser(), "/admin/setup", c.server.URL,
+			url.Values{"email": {"owner@example.com"}, "password": {"owner password"}, "setupCode": {code}})
+		if response.StatusCode != http.StatusBadRequest || !strings.Contains(body, "机主设置码不对") {
+			t.Fatalf("setup with code %q: %s", code, response.Status)
+		}
+	}
+	if c.store.hasAccounts() {
+		t.Fatal("setup without the right code created the owner")
+	}
+	response, _ := c.postForm(c.browser(), "/admin/setup", c.server.URL, url.Values{"email": {"owner@example.com"},
+		"password": {"owner password"}, "setupCode": {" access-key-as-setup-code "}})
+	if response.StatusCode != http.StatusSeeOther {
+		t.Fatalf("setup with the right code: %s", response.Status)
+	}
+}
+
+func TestConsoleAndAPIShareTheSignInLimit(t *testing.T) {
+	c := newConsoleTest(t)
+	c.signInOwner()
+	a := &accountsTest{t: t, store: c.store, server: c.server}
+	for range maxFailuresPerAccount {
+		a.login("owner@example.com", "wrong password", testController)
+	}
+	_, response, _ := c.signIn("owner@example.com", "owner password")
+	if response.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("console sign-in after API failures: %s", response.Status)
+	}
+}
+
+func TestChangingThePasswordSignsOutControllersAndLimitsGuesses(t *testing.T) {
+	c := newConsoleTest(t)
+	owner := c.signInOwner()
+	a := &accountsTest{t: t, store: c.store, server: c.server}
+	_, _, body := a.login("owner@example.com", "owner password", testController)
+	controller := body["deviceCredential"].(string)
+	_, _, body = a.login("owner@example.com", "owner password", testHost)
+	host := body["deviceCredential"].(string)
+
+	for range maxFailuresPerAccount {
+		c.post(owner, "/admin/password", url.Values{"current": {"guess password"}, "password": {"new password"}})
+	}
+	c.post(owner, "/admin/password", url.Values{"current": {"owner password"}, "password": {"new password"}})
+	if _, page := c.get(owner, "/"); !strings.Contains(page, "尝试次数过多") {
+		t.Fatal("current-password guesses are not limited")
+	}
+	c.clock.advance(failureWindow)
+	c.post(owner, "/admin/password", url.Values{"current": {"owner password"}, "password": {"new password"}})
+	if _, ok := c.store.authenticate(controller); ok {
+		t.Fatal("a controller signed in with the old password still authenticates")
+	}
+	if _, ok := c.store.authenticate(host); !ok {
+		t.Fatal("the host credential was revoked")
+	}
+}
+
+func TestOpenEventStreamsEndWhenTheSessionSignsOut(t *testing.T) {
+	c := newConsoleTest(t)
+	owner := c.signInOwner()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	request, _ := http.NewRequestWithContext(ctx, http.MethodGet, c.server.URL+"/events", nil)
+	response, err := owner.Do(request)
+	if err != nil || response.StatusCode != http.StatusOK {
+		t.Fatalf("GET /events: %v %v", response, err)
+	}
+	defer response.Body.Close()
+	first := make([]byte, 64)
+	if n, err := response.Body.Read(first); err != nil || !strings.HasPrefix(string(first[:n]), "data: ") {
+		t.Fatalf("first event %q: %v", first[:n], err)
+	}
+
+	c.post(owner, "/admin/logout", nil)
+	if _, err := io.ReadAll(response.Body); err != nil {
+		t.Fatalf("the stream did not end cleanly: %v", err)
+	}
+	if ctx.Err() != nil {
+		t.Fatal("the stream stayed open after signing out")
+	}
+}
+
+func TestConsoleRejectsNullOriginForeignRefererAndAnotherSessionsToken(t *testing.T) {
+	c := newConsoleTest(t)
+	owner := c.signInOwner()
+	other, _, _ := c.signIn("owner@example.com", "owner password")
+	otherToken := c.csrf(other)
+
+	response, _ := c.postForm(owner, "/admin/invites", "null", url.Values{"csrf": {c.csrf(owner)}})
+	if response.StatusCode != http.StatusForbidden {
+		t.Errorf("null origin: %s", response.Status)
+	}
+	request, _ := http.NewRequest(http.MethodPost, c.server.URL+"/admin/invites", strings.NewReader("csrf="+url.QueryEscape(c.csrf(owner))))
+	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	request.Header.Set("Referer", "https://evil.example/"+c.server.URL)
+	if response, err := owner.Do(request); err != nil || response.StatusCode != http.StatusForbidden {
+		t.Errorf("foreign Referer: %v %v", response, err)
+	}
+	response, _ = c.postForm(owner, "/admin/invites", c.server.URL, url.Values{"csrf": {otherToken}})
+	if response.StatusCode != http.StatusForbidden {
+		t.Errorf("another session's token: %s", response.Status)
+	}
+	if len(c.store.pendingInvites()) != 0 {
+		t.Fatal("a rejected request created an invite")
+	}
+}
+
+func TestConsoleRemovesAControllerAndAnOfflineDevice(t *testing.T) {
+	c := newConsoleTest(t)
+	owner := c.signInOwner()
+	host, controller := connectTestDevices(t, c.server.URL)
+	if err := host.CloseNow(); err != nil {
+		t.Fatal(err)
+	}
+	expectDeviceList(t, controller,
+		device{Role: roleController, InstallationID: "controller-1", Name: "MacBook", Online: true},
+		device{Role: roleHost, InstallationID: "host-1", Name: "Mac mini"})
+
+	c.post(owner, "/admin/devices/remove", url.Values{"role": {"host"}, "installationId": {"host-1"}})
+	expectDeviceList(t, controller, device{Role: roleController, InstallationID: "controller-1", Name: "MacBook", Online: true})
+
+	c.post(owner, "/admin/devices/remove", url.Values{"role": {"controller"}, "installationId": {"controller-1"}})
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	for {
+		if _, _, err := controller.Read(ctx); err != nil {
+			if websocket.CloseStatus(err) != deviceRemoved {
+				t.Fatalf("controller closed with %v", err)
+			}
+			break
+		}
+	}
+	if devices := c.signaling.registeredDevices(); len(devices) != 0 {
+		t.Fatalf("devices left: %+v", devices)
+	}
+}
+
+func TestConsoleEscapesAccountEmails(t *testing.T) {
+	c := newConsoleTest(t)
+	owner := c.signInOwner()
+	code, _, _ := c.store.createInvite(0)
+	if _, err := c.store.register(`x"><b>y@example.com`, "friend password", code); err != nil {
+		t.Fatal(err)
+	}
+	_, page := c.get(owner, "/")
+	if strings.Contains(page, `"><b>y@`) || !strings.Contains(page, "&#34;&gt;&lt;b&gt;y@example.com") {
+		t.Fatal("account emails are not escaped")
+	}
 }
