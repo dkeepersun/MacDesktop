@@ -63,5 +63,6 @@ name=$(basename -- "$bundle")
 [[ -f $bundle.sha256 ]] || fail "no checksum at $bundle.sha256"
 
 scp -q "$bundle" "$bundle.sha256" "$target:"
-# Check the copy, then unpack into ~/mac-desktop-deploy, replacing the previous one.
-ssh -t "$target" "set -e; sha256sum -c '$name.sha256'; rm -rf mac-desktop-deploy; tar -xzf '$name'; rm -f '$name' '$name.sha256'; sudo bash mac-desktop-deploy/install.sh"
+# Check the copy, then unpack into ~/mac-desktop-bundle, replacing the previous bundle only.
+# (~/mac-desktop-deploy may hold an older manual deployment and is left alone.)
+ssh -t "$target" "set -e; sha256sum -c '$name.sha256'; rm -rf mac-desktop-bundle; mkdir mac-desktop-bundle; tar -xzf '$name' -C mac-desktop-bundle; rm -f '$name' '$name.sha256'; sudo bash mac-desktop-bundle/mac-desktop-deploy/install.sh"
