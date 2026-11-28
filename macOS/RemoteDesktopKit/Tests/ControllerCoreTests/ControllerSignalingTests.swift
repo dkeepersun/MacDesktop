@@ -3102,18 +3102,18 @@ private enum InputCancellation: CaseIterable {
 
     func waitForInput(_ action: InputMessage.Action) async -> InputMessage? {
         let sent = inputMessages.stream
-        return await withTaskGroup(of: InputMessage?.self) { group in
-            group.addTask {
-                for await message in sent where message.action == action { return message }
-                return nil
-            }
-            group.addTask {
-                try? await Task.sleep(for: .seconds(2))
-                return nil
-            }
-            defer { group.cancelAll() }
-            return await group.next() ?? nil
+        // Reading on the main actor, where sendInput yields, keeps the wait off the cooperative thread pool.
+        let reader = Task { () -> InputMessage? in
+            for await message in sent where message.action == action { return message }
+            return nil
         }
+        // Only keeps missing input from hanging the test; a loaded machine can delay present input by seconds.
+        let limit = Task {
+            try await Task.sleep(for: .seconds(30))
+            reader.cancel()
+        }
+        defer { limit.cancel() }
+        return await reader.value
     }
 
     func setRemoteDescription(_ sdp: String, type: SessionDescriptionType) async throws {
