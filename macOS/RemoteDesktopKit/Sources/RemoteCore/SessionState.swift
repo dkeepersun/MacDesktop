@@ -26,7 +26,7 @@ public enum SessionState: Equatable, Sendable {
             case .controllerDisconnected: "已断开（控制端断开）"
             case .hostDisconnected: "已断开（主机断开）"
             case .hostEndedSession: "主机已断开会话"
-            case .networkInterrupted: "已断开（网络中断）"
+            case .networkInterrupted, .networkPathChanged: "已断开（网络中断）"
             case .sharedDisplayChanged: "已断开（共享显示器已变化）"
             case .hostBusy: "已断开（主机已有会话）"
             case .hostPermissionsMissing: "已断开（主机屏幕录制和辅助功能不可用）"
@@ -37,8 +37,10 @@ public enum SessionState: Equatable, Sendable {
     }
 }
 
-public enum PeerPath: Sendable {
-    case direct, relay, connecting, failed
+public enum PeerPath: String, Sendable {
+    case direct, relay, connecting
+    case failed = "peerFailed"
+    case iceFailed, networkPathChanged
 
     public init(localCandidateType: ICECandidateType?, remoteCandidateType: ICECandidateType?) {
         switch ICEConnectionPath(local: localCandidateType, remote: remoteCandidateType) {

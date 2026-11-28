@@ -40,7 +40,8 @@ public enum HostGoServiceConnectionState: Equatable {
     public nonisolated static func registration(
         name: String, installationID: String, accessKey: String? = nil
     ) -> SignalingMessage {
-        SignalingMessage(.registerHost(name: name, installationID: installationID, accessKey: accessKey))
+        SignalingMessage(.registerHost(name: name, installationID: installationID, accessKey: accessKey),
+                         sessionResume: SessionResume())
     }
 
     public func saveAccessKey(_ newKey: String, reconnect: () -> Void) -> Bool {

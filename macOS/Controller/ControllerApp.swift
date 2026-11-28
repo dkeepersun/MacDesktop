@@ -513,20 +513,24 @@ private struct SessionView<Permissions: View>: View {
     }
 
     private var statisticsControls: some View {
-        let (color, quality) = switch controller.sessionStatistics?.connectionQuality {
-        case .good: (Color.green, "良好")
-        case .fair: (Color.yellow, "一般")
-        case .poor: (Color.red, "较差")
-        case nil: (Color.yellow, "等待统计")
+        let unstable = controller.isNetworkUnstable
+        let (color, quality) = switch (unstable, controller.sessionStatistics?.connectionQuality) {
+        case (true, _): (Color.orange, "网络不稳定")
+        case (false, .good): (Color.green, "良好")
+        case (false, .fair): (Color.yellow, "一般")
+        case (false, .poor): (Color.red, "较差")
+        case (false, nil): (Color.yellow, "等待统计")
         }
         return VStack(alignment: .trailing, spacing: 8) {
             Button { showsStatistics.toggle() } label: {
-                Circle()
-                    .fill(color)
-                    .frame(width: 8, height: 8)
-                    .frame(width: 24, height: 24)
-                    .background(.regularMaterial, in: Circle())
-                    .contentShape(Rectangle())
+                HStack(spacing: 5) {
+                    Circle().fill(color).frame(width: 8, height: 8)
+                    if unstable { Text(quality).font(.caption) }
+                }
+                .padding(.horizontal, 8)
+                .frame(height: 24)
+                .background(.regularMaterial, in: Capsule())
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .background(controlRegion)

@@ -58,13 +58,13 @@ func (s *signaling) adminSnapshot() adminPage {
 	page := adminPage{Devices: s.deviceList(), Revision: s.revision}
 	now := time.Now()
 	for _, host := range page.Devices {
-		if host.Role != roleHost || !host.Online {
+		if host.Role != roleHost {
 			continue
 		}
 		hostID := deviceID{role: host.Role, installationID: host.InstallationID}
-		for _, current := range s.devices[hostID].peer.sessions {
+		for _, current := range s.devices[hostID].sessions {
 			page.Sessions = append(page.Sessions, adminSession{
-				ControllerName: s.devices[current.controller.id].name,
+				ControllerName: s.devices[current.controller].name,
 				HostName:       host.Name,
 				ElapsedSeconds: int64(now.Sub(current.startedAt) / time.Second),
 			})

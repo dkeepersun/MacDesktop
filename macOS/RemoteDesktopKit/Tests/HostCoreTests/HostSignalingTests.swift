@@ -3590,6 +3590,54 @@ private enum ProbeFailure: Error {
     #expect(host.state == .disconnected(.peerEnded))
 }
 
+@Test(.timeLimit(.minutes(1))) @MainActor func hostKeepsCaptureAndReleasesInputOnExplicitEndAfterSignalingRecovery() async throws {
+    let original = HostSignalingConnection()
+    let restored = HostSignalingConnection()
+    var sockets = [original, restored].makeIterator()
+    let retry = AsyncStream<Void>.makeStream()
+    var retries: [Duration] = []
+    let signaling = HostSignaling(loadAccessKey: { "" }, persistAccessKey: { _ in false }, sleep: { delay in
+        retries.append(delay)
+        var waiting = retry.stream.makeAsyncIterator()
+        _ = await waiting.next()
+    })
+    let peer = OfferPeer()
+    let capture = Capture()
+    var keys: [Bool] = []
+    let host = HostSessionEngine(
+        capture: capture, access: grantedHostPermissions(),
+        injectKey: { keys.append($0.isDown); return true },
+        makePeer: { _, _ in peer }, send: signaling.send
+    )
+    defer {
+        retry.continuation.finish()
+        original.incoming.continuation.finish()
+        restored.incoming.continuation.finish()
+    }
+    signaling.connect(engine: host, name: "mini", installationID: "host-1") { sockets.next() }
+    original.incoming.continuation.yield(SignalingMessage(.sessionStarted(
+        sessionID: "original", iceServers: [], controllerInstallationID: "controller-1"
+    )))
+    try await waitFor { original.sent.last?.kind == .offer }
+    peer.onInput?(.opened)
+    await peer.onPathChange?(.direct)
+    original.incoming.continuation.finish()
+
+    try await waitFor { !retries.isEmpty }
+    #expect(retries == [.seconds(1)])
+    #expect(host.state == .direct)
+    #expect(capture.sink != nil)
+    peer.onInput?(.message(InputMessage(1, .keyDown("KeyA"))))
+    try await waitFor { keys == [true] }
+
+    retry.continuation.yield(())
+    try await waitFor { restored.sent.first?.kind == .registerHost }
+    #expect(restored.sent.first?.sessionResume == SessionResume(sessionID: "original", peerInstallationID: "controller-1"))
+    restored.incoming.continuation.yield(SignalingMessage(.sessionEnded(sessionID: "original", reason: .peerEnded)))
+    try await waitFor { host.state == .disconnected(.peerEnded) && capture.sink == nil && keys == [true, false] }
+    await signaling.shutdown(engine: host)
+}
+
 @Test @MainActor func hostRetriesWithBackoffAndRegistersOnRecovery() async throws {
     let socket = RetrySocket()
     var delays = [Duration]()
@@ -3601,7 +3649,7 @@ private enum ProbeFailure: Error {
     signaling.connect(engine: engine, name: "mini", installationID: "h") { socket }
     try await waitFor { delays.count == 4 }
     #expect(delays == [.seconds(1), .seconds(2), .seconds(4), .seconds(1)])
-    let registration = SignalingMessage(.registerHost(name: "mini", installationID: "h"))
+    let registration = HostSignaling.registration(name: "mini", installationID: "h")
     #expect(socket.sent == [registration, registration, registration])
     #expect(engine.state == .disconnected(.networkInterrupted))
     #expect(engine.menuStatus(goService: signaling.connectionState).goService.detail == "连不上 · 连接已中断")

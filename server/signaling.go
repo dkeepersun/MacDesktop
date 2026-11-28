@@ -30,6 +30,8 @@ type registeredDevice struct {
 	name     string
 	lastSeen time.Time
 	peer     *peer
+	sessions map[string]*session
+	lastEnd  *sessionEnded
 }
 
 var errInvalidSignalingMessage = errors.New("invalid signaling message")
@@ -41,22 +43,25 @@ const (
 )
 
 type peer struct {
-	conn     *websocket.Conn
-	id       deviceID
-	sessions map[string]*session
-	outbox   chan any
-	cancel   context.CancelFunc
+	conn           *websocket.Conn
+	id             deviceID
+	supportsResume bool
+	resume         *sessionResume
+	outbox         chan any
+	cancel         context.CancelFunc
 }
 
 type session struct {
 	id         string
-	host       *peer
-	controller *peer
+	host       deviceID
+	controller deviceID
 	startedAt  time.Time
+	resumable  bool
+	answered   bool
 }
 
-func (s *session) other(p *peer) *peer {
-	if p == s.host {
+func (s *session) other(id deviceID) deviceID {
+	if id == s.host {
 		return s.controller
 	}
 	return s.host
@@ -134,10 +139,9 @@ func (s *signaling) connect(w http.ResponseWriter, r *http.Request) {
 	// The HTTP request has been hijacked. The reader and writer own this connection.
 	ctx, cancel := context.WithCancel(context.Background())
 	p := &peer{
-		conn:     conn,
-		sessions: make(map[string]*session),
-		outbox:   make(chan any, 32),
-		cancel:   cancel,
+		conn:   conn,
+		outbox: make(chan any, 32),
+		cancel: cancel,
 	}
 	writerDone := make(chan struct{})
 	go func() {
@@ -221,7 +225,8 @@ func (s *signaling) handle(p *peer, message any) error {
 		return s.register(p, registration)
 	}
 
-	if current := s.devices[p.id]; current == nil || current.peer != p {
+	entry := s.devices[p.id]
+	if entry == nil || entry.peer != p {
 		// The replacement owns the registration. Only its close handshake should retire this socket.
 		return nil
 	}
@@ -237,14 +242,21 @@ func (s *signaling) handle(p *peer, message any) error {
 			return errInvalidSignalingMessage
 		}
 		message.Authorization = nil
-		p.relay(message.SessionID, message)
+		if current := entry.sessions[message.SessionID]; current != nil {
+			if message.Type == typeAnswer {
+				current.answered = true
+			}
+			s.relay(current, p.id, message)
+		}
 	case *iceCandidate:
 		message.Authorization = nil
-		p.relay(message.SessionID, message)
+		if current := entry.sessions[message.SessionID]; current != nil {
+			s.relay(current, p.id, message)
+		}
 	case *sessionEnded:
 		switch message.Reason {
 		case reasonPeerEnded, reasonNetworkInterrupted:
-		case reasonSharedDisplayChanged, reasonHostDisconnected, reasonHostEndedSession,
+		case reasonSharedDisplayChanged, reasonHostDisconnected, reasonHostEndedSession, reasonNetworkPathChanged,
 			reasonHostScreenRecordingMissing, reasonHostAccessibilityMissing, reasonHostPermissionsMissing:
 			if p.id.role != roleHost {
 				return errInvalidSignalingMessage
@@ -252,10 +264,13 @@ func (s *signaling) handle(p *peer, message any) error {
 		default:
 			return errInvalidSignalingMessage
 		}
-		if current := p.sessions[message.SessionID]; current != nil {
-			message.Authorization = nil
-			current.end(p, *message)
+		message.Authorization = nil
+		if current := entry.sessions[message.SessionID]; current != nil {
+			s.endSession(current, p.id, *message)
 			s.notifyAdmin()
+		} else if p.resume != nil && p.resume.SessionID == message.SessionID {
+			p.resume = nil
+			entry.lastEnd = message
 		}
 	default:
 		return errInvalidSignalingMessage
@@ -285,13 +300,26 @@ func (s *signaling) register(p *peer, message *registration) error {
 		p.send(deviceList{envelope: envelope{Type: typeDeviceList}, Devices: []device{}})
 		return nil
 	}
+	if resume := message.SessionResume; resume != nil &&
+		((resume.SessionID == "") != (resume.PeerInstallationID == "")) {
+		return errInvalidSignalingMessage
+	}
 	role := roleHost
 	if message.Type == typeRegisterController {
 		role = roleController
 	}
 	id := deviceID{role: role, installationID: message.InstallationID}
 	previous := s.devices[id]
-	s.devices[id] = &registeredDevice{name: message.Name, lastSeen: time.Now().UTC(), peer: p}
+	entry := &registeredDevice{
+		name: message.Name, lastSeen: time.Now().UTC(), peer: p, sessions: make(map[string]*session),
+	}
+	if previous != nil {
+		if previous.sessions != nil {
+			entry.sessions = previous.sessions
+		}
+		entry.lastEnd = previous.lastEnd
+	}
+	s.devices[id] = entry
 	if err := s.writeDeviceRegistry(true); err != nil {
 		if previous == nil {
 			delete(s.devices, id)
@@ -300,18 +328,32 @@ func (s *signaling) register(p *peer, message *registration) error {
 		}
 		return err
 	}
+	p.id = id
+	p.supportsResume = message.SessionResume != nil
+	if resume := message.SessionResume; resume != nil && resume.SessionID != "" {
+		p.resume = resume
+	}
+	for _, current := range entry.sessions {
+		if current.resumable && current.answered && p.claims(current.id, current.other(id)) {
+			p.resume = nil
+			continue
+		}
+		s.endSession(current, id, interruptedSession(current.id))
+	}
 	if previous != nil {
 		if old := previous.peer; old != nil {
-			for _, current := range old.sessions {
-				current.end(old, sessionEnded{envelope: envelope{Type: typeSessionEnded}, SessionID: current.id, Reason: reasonNetworkInterrupted})
-			}
 			go old.conn.Close(replacedInstallation, "installation reconnected")
 		}
 		s.offlineDevices = slices.DeleteFunc(s.offlineDevices, func(offlineID deviceID) bool {
 			return offlineID == id
 		})
 	}
-	p.id = id
+	s.reconcileSessionResume(p)
+	for _, device := range s.devices {
+		if waiting := device.peer; waiting != nil && waiting.resume != nil && waiting.resumePeer() == id {
+			s.reconcileSessionResume(waiting)
+		}
+	}
 	s.broadcastDevices()
 	s.notifyAdmin()
 	return nil
@@ -326,15 +368,17 @@ func (s *signaling) startSession(controller *peer, hostInstallationID string, re
 		return
 	}
 	host := device.peer
-	if len(host.sessions) > 0 {
+	if len(device.sessions) > 0 || host.resume != nil {
 		rejected.Reason = reasonHostBusy
 		controller.send(rejected)
 		return
 	}
 
-	current := &session{id: rand.Text(), host: host, controller: controller, startedAt: time.Now()}
-	host.sessions[current.id] = current
-	controller.sessions[current.id] = current
+	current := &session{
+		id: rand.Text(), host: host.id, controller: controller.id, startedAt: time.Now(),
+		resumable: host.supportsResume && controller.supportsResume,
+	}
+	s.addSession(current)
 	started := sessionStarted{
 		ControllerName:           s.devices[controller.id].name,
 		ControllerInstallationID: controller.id.installationID,
@@ -349,18 +393,6 @@ func (s *signaling) startSession(controller *peer, hostInstallationID string, re
 	s.notifyAdmin()
 }
 
-func (p *peer) relay(sessionID string, message any) {
-	if current := p.sessions[sessionID]; current != nil {
-		current.other(p).send(message)
-	}
-}
-
-func (s *session) end(sender *peer, message sessionEnded) {
-	delete(s.host.sessions, s.id)
-	delete(s.controller.sessions, s.id)
-	s.other(sender).send(message)
-}
-
 func (s *signaling) disconnect(p *peer, interrupted bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -372,12 +404,6 @@ func (s *signaling) disconnect(p *peer, interrupted bool) {
 	entry.peer = nil
 	entry.lastSeen = time.Now().UTC()
 	s.offlineDevices = append(s.offlineDevices, p.id)
-	if excess := len(s.offlineDevices) - maxOfflineDevices; excess > 0 {
-		for _, id := range s.offlineDevices[:excess] {
-			delete(s.devices, id)
-		}
-		s.offlineDevices = slices.Delete(s.offlineDevices, 0, excess)
-	}
 	reason := reasonHostDisconnected
 	if p.id.role == roleController {
 		reason = reasonControllerDisconnected
@@ -385,12 +411,23 @@ func (s *signaling) disconnect(p *peer, interrupted bool) {
 	if interrupted {
 		reason = reasonNetworkInterrupted
 	}
-	for _, current := range p.sessions {
-		current.end(p, sessionEnded{
-			envelope:  envelope{Type: typeSessionEnded},
-			SessionID: current.id,
-			Reason:    reason,
+	for _, current := range entry.sessions {
+		if interrupted && current.resumable && current.answered {
+			continue
+		}
+		s.endSession(current, p.id, sessionEnded{
+			envelope: envelope{Type: typeSessionEnded}, SessionID: current.id, Reason: reason,
 		})
+	}
+	if excess := len(s.offlineDevices) - maxOfflineDevices; excess > 0 {
+		for _, id := range s.offlineDevices[:excess] {
+			for _, current := range s.devices[id].sessions {
+				// Dropping offline routing state must not end a live P2P session.
+				s.removeSession(current)
+			}
+			delete(s.devices, id)
+		}
+		s.offlineDevices = slices.Delete(s.offlineDevices, 0, excess)
 	}
 	if err := s.writeDeviceRegistry(true); err != nil {
 		log.Printf("save last seen time on disconnect: %v", err)

@@ -4,6 +4,7 @@ public enum DisconnectReason: String, Codable, Sendable {
     case hostEndedSession
     case controllerDisconnected
     case networkInterrupted
+    case networkPathChanged
     case sharedDisplayChanged
     case hostBusy
     case hostPermissionsMissing
@@ -59,6 +60,27 @@ public struct ICECandidate: Codable, Equatable, Sendable {
     }
 }
 
+public struct SessionResume: Codable, Equatable, Sendable {
+    public let sessionID: String?
+    public let peerInstallationID: String?
+
+    // An empty object advertises support without claiming an existing session.
+    public init() {
+        sessionID = nil
+        peerInstallationID = nil
+    }
+
+    public init(sessionID: String, peerInstallationID: String) {
+        self.sessionID = sessionID
+        self.peerInstallationID = peerInstallationID
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case sessionID = "sessionId"
+        case peerInstallationID = "peerInstallationId"
+    }
+}
+
 public struct SignalingMessage: Codable, Equatable, Sendable {
     public enum Kind: String, Codable, CaseIterable, Sendable {
         case registerHost
@@ -109,16 +131,18 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
 
     public let payload: Payload
     public let authorization: String?
+    public let sessionResume: SessionResume?
     public var kind: Kind { payload.kind }
 
-    public init(_ payload: Payload, authorization: String? = nil) {
+    public init(_ payload: Payload, authorization: String? = nil, sessionResume: SessionResume? = nil) {
         self.payload = payload
         self.authorization = authorization
+        self.sessionResume = sessionResume
     }
 
     private enum CodingKeys: String, CodingKey {
         case type, authorization, name, devices, iceServers, reason, sdp, candidate
-        case controllerName, accessKey, reconnecting
+        case controllerName, accessKey, reconnecting, sessionResume
         case installationID = "installationId"
         case hostInstallationID = "hostInstallationId"
         case controllerInstallationID = "controllerInstallationId"
@@ -128,6 +152,7 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
     public init(from decoder: Decoder) throws {
         let fields = try decoder.container(keyedBy: CodingKeys.self)
         authorization = try fields.decodeIfPresent(String.self, forKey: .authorization)
+        sessionResume = try fields.decodeIfPresent(SessionResume.self, forKey: .sessionResume)
         switch try fields.decode(Kind.self, forKey: .type) {
         case .registerHost:
             payload = .registerHost(
@@ -191,6 +216,7 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
         var fields = encoder.container(keyedBy: CodingKeys.self)
         try fields.encode(kind, forKey: .type)
         try fields.encodeIfPresent(authorization, forKey: .authorization)
+        try fields.encodeIfPresent(sessionResume, forKey: .sessionResume)
         switch payload {
         case let .registerHost(name, installationID, accessKey),
              let .registerController(name, installationID, accessKey),

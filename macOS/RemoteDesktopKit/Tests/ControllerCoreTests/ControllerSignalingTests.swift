@@ -82,7 +82,7 @@ import Testing
     #expect(first.ended)
     #expect(controller.state == .disconnected(.controllerDisconnected))
     #expect(peer.closed)
-    #expect(second.sent == [SignalingMessage(.registerController(name: "改名后的控制端", installationID: "install-1"))])
+    #expect(second.sent == [ControllerSignaling.registration(name: "改名后的控制端", installationID: "install-1")])
 
     try await second.deliver(SignalingMessage(.deviceList([host])))
     #expect(controller.serverStatus == .connected("second"))
@@ -369,9 +369,9 @@ private enum PreviousAddressState: CaseIterable {
 
     controller.connect(to: address, accessKey: "incorrect-test-key")
     try await rejected.waitForRegistration()
-    #expect(rejected.sent == [SignalingMessage(.registerController(
+    #expect(rejected.sent == [ControllerSignaling.registration(
         name: "MacBook", installationID: "install-1", accessKey: "incorrect-test-key"
-    ))])
+    )])
     rejected.finish(throwing: .accessDenied)
     while !rejected.ended { try await Task.sleep(for: .milliseconds(1)) }
 
@@ -386,9 +386,9 @@ private enum PreviousAddressState: CaseIterable {
     try await restored.waitForRegistration()
     #expect(controller.accessKeyError == nil)
     #expect(attempts == 2)
-    #expect(restored.sent == [SignalingMessage(.registerController(
+    #expect(restored.sent == [ControllerSignaling.registration(
         name: "MacBook", installationID: "install-1", accessKey: nextKey
-    ))])
+    )])
 }
 
 @Test(.timeLimit(.minutes(1))) @MainActor func hostActivityRecordsObservedPresenceAndEstablishedSessionsAcrossLaunches() async throws {
@@ -609,6 +609,7 @@ private enum PreviousAddressState: CaseIterable {
         hostOnline: Bool = true,
         renderIntervalSeconds: @escaping @MainActor () -> Double? = { nil },
         logVideoDiagnostics: (@MainActor (String) -> Void)? = nil,
+        logSessionReconnect: (@MainActor (String) -> Void)? = nil,
         clipboard: (any Clipboard)? = nil, fileTransfers: FileTransferConfiguration? = nil,
         transferSleep: @escaping TransferSleep = { try await Task.sleep(for: $0) },
         clipboardSyncEnabled: Bool = true, saveClipboardSyncPreference: @escaping (Bool) -> Void = { _ in }
@@ -622,6 +623,7 @@ private enum PreviousAddressState: CaseIterable {
             saveKeyboardCapturePreference: saveKeyboardCapturePreference, now: now,
             sleepUntil: sleepUntil, savedHostID: savedHostID, resumeHostID: resumeHostID,
             renderIntervalSeconds: renderIntervalSeconds, logVideoDiagnostics: logVideoDiagnostics,
+            logSessionReconnect: logSessionReconnect,
             clipboard: clipboard, fileTransfers: fileTransfers, transferSleep: transferSleep,
             clipboardSyncEnabled: clipboardSyncEnabled, saveClipboardSyncPreference: saveClipboardSyncPreference
         )
@@ -2388,7 +2390,7 @@ private enum InputCancellation: CaseIterable {
 @Test(.timeLimit(.minutes(1))) @MainActor func controllerRegistersWithInstallationIDAndName() async throws {
     let fixture = try await ControllerFixture()
     defer { fixture.connection.finish() }
-    #expect(fixture.connection.sent == [SignalingMessage(.registerController(name: "MacBook", installationID: "install-1"))])
+    #expect(fixture.connection.sent == [ControllerSignaling.registration(name: "MacBook", installationID: "install-1")])
 }
 
 @Test(.timeLimit(.minutes(1))) @MainActor func controllerListsOnlineAndOfflineHosts() async throws {
@@ -2494,7 +2496,7 @@ private enum InputCancellation: CaseIterable {
     controller.name = "改名后的控制端"
     controller.connect(to: "server")
     try await restored.waitForRegistration()
-    #expect(restored.sent == [SignalingMessage(.registerController(name: "改名后的控制端", installationID: "install-1"))])
+    #expect(restored.sent == [ControllerSignaling.registration(name: "改名后的控制端", installationID: "install-1")])
     try await restored.deliver(SignalingMessage(.deviceList([host])))
     #expect(controller.hosts == [host])
 
@@ -2522,7 +2524,7 @@ private enum InputCancellation: CaseIterable {
     #expect(!fixture.peer.closed)
     #expect(try await fixture.controller.requestSession(with: fixture.host))
     #expect(fixture.connection.sent == [
-        SignalingMessage(.registerController(name: "MacBook", installationID: "install-1")),
+        ControllerSignaling.registration(name: "MacBook", installationID: "install-1"),
         SignalingMessage(.sessionRequest(hostInstallationID: "mini-1")),
     ])
 }
@@ -5489,7 +5491,7 @@ private final class InputTestVideoSink: SharedDisplayVideoSink {
     try await original.deliver(SignalingMessage(.deviceList([host])))
     try #require(await controller.requestSession(with: host))
     try await original.deliver(SignalingMessage(.sessionStarted(sessionID: "original", iceServers: [])))
-    oldPeer.onInput?(.opened)
+    controller.setSessionPictureReady(true)
     original.finish()
     try #require(await waitFor(.seconds(1)) { controller.state == .reconnecting })
     clock.advance(to: 1)
@@ -5563,7 +5565,7 @@ private final class InputTestVideoSink: SharedDisplayVideoSink {
     try await original.deliver(list)
     try #require(await controller.requestSession(with: host))
     try await original.deliver(SignalingMessage(.sessionStarted(sessionID: "original", iceServers: [])))
-    oldPeer.onInput?(.opened)
+    controller.setSessionPictureReady(true)
     original.finish()
     try #require(await waitFor(.seconds(1)) { controller.state == .reconnecting })
     let startedAt = try #require(controller.reconnectStartedAt)
@@ -5677,8 +5679,56 @@ private final class InputTestVideoSink: SharedDisplayVideoSink {
     if repeatedAt == 9 { #expect(laterRetry.sent.isEmpty) }
 }
 
+@Test(.timeLimit(.minutes(1))) @MainActor func signalingLossPreservesTheOpenPeerAndItsSessionID() async throws {
+    let clock = ReconnectClock()
+    let original = FakeSignalingConnection()
+    let restored = FakeSignalingConnection()
+    let peer = AnswerPeer()
+    var connections = [original, restored].makeIterator()
+    let host = Device(role: .host, name: "Mac mini", installationID: "mini-1", online: true)
+    let list = SignalingMessage(.deviceList([host]))
+    let controller = ControllerSessionEngine(
+        name: "MacBook", installationID: "install-1", makePeer: { _, _ in peer },
+        makeConnection: { _ in connections.next() }, now: { clock.now }, sleepUntil: clock.sleep
+    )
+    defer {
+        original.finish()
+        restored.finish()
+    }
+
+    controller.connect(to: "server")
+    try await original.waitForRegistration()
+    try await original.deliver(list)
+    try #require(await controller.requestSession(with: host))
+    try await original.deliver(SignalingMessage(.sessionStarted(sessionID: "original", iceServers: [])))
+    peer.onInput?(.opened)
+    await peer.onPathChange?(.direct)
+    original.finish()
+    try #require(await waitFor(.seconds(1)) { controller.serverStatus == .reconnecting })
+    #expect(controller.state == .direct)
+    #expect(!peer.closed)
+    let picture = CGRect(x: 0, y: 0, width: 1, height: 1)
+    let point = CGPoint(x: 0.5, y: 0.5)
+    controller.mouse(.down(.left, 1), at: point, in: picture)
+    #expect(peer.inputSent.map(\.action) == [.down(.left, 1, point)])
+
+    clock.advance(to: .milliseconds(999))
+    await Task.yield()
+    #expect(restored.sent.isEmpty)
+    clock.advance(to: 1)
+    try await restored.waitForRegistration()
+    #expect(restored.sent.first?.sessionResume == SessionResume(sessionID: "original", peerInstallationID: "mini-1"))
+    try await restored.deliver(list)
+    #expect(controller.serverStatus == .connected("server"))
+    #expect(controller.state == .direct)
+    #expect(!peer.closed)
+    #expect(restored.requestedHosts.isEmpty)
+    await controller.disconnect()
+    #expect(restored.sent.last?.payload == .sessionEnded(sessionID: "original", reason: .peerEnded))
+}
+
 @Test(.timeLimit(.minutes(1)), arguments: [true, false])
-@MainActor func signalingReconnectRestoresSessionOrStopsOnAccessDenied(accessDenied: Bool) async throws {
+@MainActor func mediaFailureDuringSignalingRecoveryRestoresSessionOrStopsOnAccessDenied(accessDenied: Bool) async throws {
     let clock = ReconnectClock()
     let original = FakeSignalingConnection()
     let replacement = FakeSignalingConnection()
@@ -5710,7 +5760,9 @@ private final class InputTestVideoSink: SharedDisplayVideoSink {
     controller.setKeyboardCapture(false)
     controller.setClipboardSyncEnabled(false)
     original.finish()
-    try #require(await waitFor(.seconds(1)) { controller.state == .reconnecting })
+    try #require(await waitFor(.seconds(1)) { controller.serverStatus == .reconnecting })
+    await oldPeer.onPathChange?(.failed)
+    #expect(controller.state == .reconnecting)
     #expect(oldPeer.closed)
     #expect(!keyboard.key("KeyA"))
 
@@ -5769,29 +5821,62 @@ private final class InputTestVideoSink: SharedDisplayVideoSink {
 
 @Test(.timeLimit(.minutes(1))) @MainActor func aBriefICEDisconnectionRecoversBeforeRetrying() async throws {
     let clock = ReconnectClock()
-    let fixture = try await ControllerFixture(now: { clock.now }, sleepUntil: clock.sleep)
+    var logs: [String] = []
+    let fixture = try await ControllerFixture(
+        now: { clock.now }, sleepUntil: clock.sleep, logSessionReconnect: { logs.append($0) }
+    )
     defer { fixture.connection.finish() }
     try await fixture.startSession(openInput: true)
     await fixture.peer.onPathChange?(.direct)
     let connectivityChanged = try #require(fixture.peer.onICEConnectivityChange)
 
     connectivityChanged(.disconnected)
-    clock.advance(to: 2)
+    #expect(fixture.controller.isNetworkUnstable)
+    clock.advance(to: 9)
     await Task.yield()
     #expect(fixture.controller.state == .direct)
     connectivityChanged(.restored)
-    clock.advance(to: 3)
+    #expect(!fixture.controller.isNetworkUnstable)
+    clock.advance(to: 10)
     await Task.yield()
     #expect(fixture.controller.state == .direct)
     #expect(!fixture.peer.closed)
+    #expect(logs.isEmpty)
 
     connectivityChanged(.disconnected)
-    clock.advance(to: 5)
+    clock.advance(to: 15)
+    connectivityChanged(.disconnected)
+    clock.advance(to: .milliseconds(19_999))
     await Task.yield()
     #expect(fixture.controller.state == .direct)
-    clock.advance(to: 6)
+    clock.advance(to: 20)
     try #require(await waitFor(.seconds(1)) { fixture.controller.state == .reconnecting })
     #expect(fixture.peer.closed)
+    #expect(!fixture.controller.isNetworkUnstable)
+    #expect(logs == ["Session reconnect reason=iceDisconnectedTimeout elapsed=\(Duration.seconds(20))"])
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: [(PeerPath.failed, "peerFailed"), (.iceFailed, "iceFailed"),
+                                         (.networkPathChanged, "networkPathChanged")])
+@MainActor func failuresAndInterfaceChangesBypassTheICEGrace(path: PeerPath, reason: String) async throws {
+    let clock = ReconnectClock()
+    var logs: [String] = []
+    let fixture = try await ControllerFixture(
+        now: { clock.now }, sleepUntil: clock.sleep, logSessionReconnect: { logs.append($0) }
+    )
+    defer { fixture.connection.finish() }
+    try await fixture.startSession(openInput: true)
+    let iceChanged = try #require(fixture.peer.onICEConnectivityChange)
+    iceChanged(.disconnected)
+    clock.advance(to: 2)
+
+    await fixture.peer.onPathChange?(path)
+    #expect(fixture.controller.state == .reconnecting)
+    #expect(fixture.peer.closed)
+    #expect(!fixture.controller.isNetworkUnstable)
+    #expect(logs == ["Session reconnect reason=\(reason) elapsed=\(Duration.seconds(2))"])
+    iceChanged(.restored)
+    #expect(fixture.controller.state == .reconnecting)
 }
 
 @Test(.timeLimit(.minutes(1)), arguments: [true, false])
@@ -5892,7 +5977,7 @@ private final class InputTestVideoSink: SharedDisplayVideoSink {
     let requested = try await controller.requestSession(with: host)
     try #require(requested)
     try await original.deliver(SignalingMessage(.sessionStarted(sessionID: "old", iceServers: [])))
-    peer.onInput?(.opened)
+    controller.setSessionPictureReady(true)
     original.finish()
     try #require(await waitFor(.seconds(1)) { controller.state == .reconnecting })
 

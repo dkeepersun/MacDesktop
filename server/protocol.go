@@ -30,6 +30,7 @@ const (
 	reasonHostEndedSession           disconnectReason = "hostEndedSession"
 	reasonControllerDisconnected     disconnectReason = "controllerDisconnected"
 	reasonNetworkInterrupted         disconnectReason = "networkInterrupted"
+	reasonNetworkPathChanged         disconnectReason = "networkPathChanged"
 	reasonSharedDisplayChanged       disconnectReason = "sharedDisplayChanged"
 	reasonHostBusy                   disconnectReason = "hostBusy"
 	reasonHostScreenRecordingMissing disconnectReason = "hostScreenRecordingMissing"
@@ -44,7 +45,7 @@ func (reason *disconnectReason) UnmarshalJSON(data []byte) error {
 	}
 	switch candidate := disconnectReason(value); candidate {
 	case reasonPeerEnded, reasonHostDisconnected, reasonHostEndedSession, reasonControllerDisconnected,
-		reasonNetworkInterrupted, reasonSharedDisplayChanged, reasonHostBusy,
+		reasonNetworkInterrupted, reasonNetworkPathChanged, reasonSharedDisplayChanged, reasonHostBusy,
 		reasonHostPermissionsMissing, reasonHostScreenRecordingMissing, reasonHostAccessibilityMissing:
 		*reason = candidate
 		return nil
@@ -67,9 +68,16 @@ type envelope struct {
 
 type registration struct {
 	envelope
-	Name           string `json:"name"`
-	InstallationID string `json:"installationId"`
-	AccessKey      string `json:"accessKey,omitempty"`
+	Name           string         `json:"name"`
+	InstallationID string         `json:"installationId"`
+	AccessKey      string         `json:"accessKey,omitempty"`
+	SessionResume  *sessionResume `json:"sessionResume,omitempty"`
+}
+
+// An empty object opts in. Both fields identify an input channel that is still open.
+type sessionResume struct {
+	SessionID          string `json:"sessionId,omitempty"`
+	PeerInstallationID string `json:"peerInstallationId,omitempty"`
 }
 
 type device struct {

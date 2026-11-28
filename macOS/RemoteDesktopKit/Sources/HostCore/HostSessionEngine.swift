@@ -405,6 +405,14 @@ public enum HostSessionState: Equatable, Sendable {
             admission = (id, task)
             return task
         case let .sessionEnded(id, reason) where session?.id == id || admission?.id == id:
+            if sessionTiming != nil {
+                let closure = switch reason {
+                case .peerEnded: "normal"
+                case .networkInterrupted, .networkPathChanged: "interrupted"
+                default: "unconfirmed"
+                }
+                logger.notice("Input channel end classification=\(closure, privacy: .public) reason=\(reason.rawValue, privacy: .public)")
+            }
             _ = finish(reason, notify: false)
         case let .answer(id, sdp) where session?.id == id:
             let current = session
@@ -449,8 +457,9 @@ public enum HostSessionState: Equatable, Sendable {
             case .direct: self.selectedSessionPath = .direct
             case .relay: self.selectedSessionPath = .relay
             case .connecting: self.selectedSessionPath = nil
-            case .failed:
-                await self.finish(.networkInterrupted, notify: true)?.value
+            case .failed, .iceFailed, .networkPathChanged:
+                self.logger.notice("Session interrupted reason=\(path.rawValue, privacy: .public)")
+                await self.finish(path == .networkPathChanged ? .networkPathChanged : .networkInterrupted, notify: true)?.value
                 return
             }
             self.refreshSessionPath()
@@ -643,7 +652,14 @@ public enum HostSessionState: Equatable, Sendable {
         var reader: Task<Void, Error>?
         let task = Task {
             try await connection.run(registering: {
-                try await connection.send(registration)
+                let message: SignalingMessage
+                if self.inputChannelReady, let session = self.session, let peerID = self.controllerInstallationID {
+                    message = SignalingMessage(registration.payload, authorization: registration.authorization,
+                                               sessionResume: SessionResume(sessionID: session.id, peerInstallationID: peerID))
+                } else {
+                    message = registration
+                }
+                try await connection.send(message)
                 didRegister()
             }, receiving: { message in
                 guard !Task.isCancelled, shouldReceive(), let admission = self.handle(message) else { return }
@@ -664,9 +680,16 @@ public enum HostSessionState: Equatable, Sendable {
             task.cancel()
         }
         reader = nil
-        _ = finish(.networkInterrupted, notify: false)
-        if let sendError { throw sendError }
-        try result.get()
+        if !inputChannelReady || Task.isCancelled {
+            _ = finish(.networkInterrupted, notify: false)
+        }
+        do {
+            if let sendError { throw sendError }
+            try result.get()
+        } catch let exit as SignalingExit {
+            _ = finish(.networkInterrupted, notify: false)
+            throw exit
+        }
     }
 
     public func disconnect() async {
@@ -774,7 +797,7 @@ public enum HostSessionState: Equatable, Sendable {
         state = .disconnected(reason)
         controllerName = nil
         switch reason {
-        case .networkInterrupted, .controllerDisconnected:
+        case .networkInterrupted, .networkPathChanged, .controllerDisconnected:
             interruptedController = controllerInstallationID.map { ($0, now() + Self.interruptedSessionMenuDuration) }
         default:
             interruptedController = nil
@@ -872,7 +895,7 @@ public enum HostSessionState: Equatable, Sendable {
                 logger.notice("Input channel opened")
                 inputChannelOpened()
             case .closed:
-                logger.notice("WebRTC reported input channel closed")
+                logger.notice("WebRTC reported input channel closed classification=unconfirmed")
                 inputChannelReady = false
                 state = .inputChannelClosed(installationID: controllerInstallationID)
                 stopReceivingInput(on: session)
