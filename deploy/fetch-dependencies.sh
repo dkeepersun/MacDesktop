@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# Prepare coturn and lego at pinned, checksum-verified versions for install.sh.
+# Prints "TURNSERVER LEGO" paths on stdout; progress goes to stderr.
+# Binaries already in CACHE_DIR were verified when they were cached and are reused.
+set -euo pipefail
+
+fail() {
+    printf 'fetch-dependencies: %s\n' "$*" >&2
+    exit 1
+}
+
+[[ $# == 1 ]] || fail "usage: $0 CACHE_DIR"
+cache=$1
+
+coturn_version=4.19.2
+coturn_sha256=2c80e4dffd0eb410951ba469f5cf8bd9b4a0658afc72d816f5c519c0c988d75c
+coturn_url="https://codeload.github.com/coturn/coturn/tar.gz/refs/tags/$coturn_version"
+lego_version=v5.7.0
+lego_sha256=ffc7f0d75810a70affffb10fc20a8db4d6dd4917f8f88cda9b54fb08c82a1967
+lego_url="https://github.com/go-acme/lego/releases/download/$lego_version/lego_${lego_version}_linux_amd64.tar.gz"
+
+turnserver="$cache/coturn-$coturn_version/bin/turnserver"
+lego="$cache/lego-$lego_version/lego"
+
+install -d -m 0755 "$cache"
+work=$(mktemp -d "$cache/.fetch.XXXXXXXX")
+trap 'rm -rf -- "$work"' EXIT
+
+download() {
+    local url=$1 sha256=$2 output=$3
+    curl -fsSL --retry 3 -o "$output" "$url" || fail "could not download $url"
+    printf '%s  %s\n' "$sha256" "$output" | sha256sum -c --status - ||
+        fail "checksum mismatch for $url; nothing was installed"
+}
+
+if [[ ! -x $lego ]]; then
+    printf 'fetch-dependencies: downloading lego %s\n' "$lego_version" >&2
+    download "$lego_url" "$lego_sha256" "$work/lego.tar.gz"
+    tar -xzf "$work/lego.tar.gz" -C "$work" lego
+    install -d -m 0755 "$(dirname -- "$lego")"
+    install -m 0755 "$work/lego" "$lego"
+fi
+
+if [[ ! -x $turnserver ]]; then
+    printf 'fetch-dependencies: building coturn %s (this takes a few minutes)\n' "$coturn_version" >&2
+    download "$coturn_url" "$coturn_sha256" "$work/coturn.tar.gz"
+    dnf install -y gcc make pkgconf-pkg-config openssl openssl-devel \
+        libevent-devel sqlite-devel systemd-devel ca-certificates >&2
+    tar -xzf "$work/coturn.tar.gz" -C "$work"
+    (
+        cd "$work/coturn-$coturn_version"
+        # coturn needs libsystemd to tell systemd when it is ready.
+        pkg-config --exists --print-errors libsystemd
+        TURN_NO_PROMETHEUS=1 ./configure
+        make -j"$(nproc)" bin/turnserver
+    ) >&2
+    install -d -m 0755 "$(dirname -- "$turnserver")"
+    install -m 0755 "$work/coturn-$coturn_version/bin/turnserver" "$turnserver"
+fi
+
+printf '%s %s\n' "$turnserver" "$lego"

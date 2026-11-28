@@ -3,10 +3,12 @@
 from contextlib import contextmanager, suppress
 import os
 from pathlib import Path
+import hashlib
 import shlex
 import signal
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import unittest
@@ -367,17 +369,25 @@ class DeploymentTest(unittest.TestCase):
         for directory in (self.deploy, self.commands, self.config, self.units, self.trust.parent):
             directory.mkdir(parents=True)
         self.trust.touch()
-        (self.config / "acme.env").touch()
+        self.acme = self.config / "acme.env"
+        self.acme.write_text("ACME_EMAIL=owner@example.test\nACME_DNS_PROVIDER=route53\n"
+                             "AWS_REGION=ap-northeast-2\nAWS_HOSTED_ZONE_ID=Z0123456789\n")
+        self.state = self.root / "var/lib/mac-desktop"
+        self.backups = self.root / "var/backups/mac-desktop"
+        self.cache = self.root / "var/cache/mac-desktop"
+        self.installed = self.root / "usr/local/lib/mac-desktop"
         for source in (REPO / "deploy").iterdir():
             body = source.read_text()
             for path in ("/etc/mac-desktop", "/etc/systemd/system", "/usr/local/lib/mac-desktop",
-                         "/etc/pki/tls/certs/ca-bundle.crt"):
+                         "/etc/pki/tls/certs/ca-bundle.crt", "/var/lib/mac-desktop",
+                         "/var/backups/mac-desktop", "/var/cache/mac-desktop"):
                 body = body.replace(path, str(self.root) + path)
             (self.deploy / source.name).write_text(body)
         self.inputs = self.root / "inputs"
         self.inputs.mkdir()
         for binary in ("server", "turnserver", "lego"):
-            (self.inputs / binary).touch(mode=0o755)
+            (self.inputs / binary).write_text(binary)
+            (self.inputs / binary).chmod(0o755)
         inputs = (self.deploy / "env.example").read_text()
         inputs = inputs.replace("MAC_DESKTOP_ACCESS_KEY=\n", f"MAC_DESKTOP_ACCESS_KEY={'0' * 64}\n")
         inputs = inputs.replace("TURN_SHARED_SECRET=\n", f"TURN_SHARED_SECRET={'1' * 64}\n")
@@ -397,7 +407,7 @@ class DeploymentTest(unittest.TestCase):
         shim.write_text(f"#!{sys.executable}\n" + COMMANDS)
         shim.chmod(0o755)
         for command in ("uname", "id", "stat", "flock", "ss", "systemctl", "getent", "install",
-                        "mv", "chgrp", "ip", "curl", "journalctl", "timeout", "openssl"):
+                        "mv", "chgrp", "ip", "curl", "journalctl", "timeout", "openssl", "sha256sum", "dnf"):
             (self.commands / command).symlink_to(shim)
 
     def install(self, **environment):
@@ -406,6 +416,138 @@ class DeploymentTest(unittest.TestCase):
              *(str(self.inputs / name) for name in ("server", "turnserver", "lego", "deploy.env"))],
             env={**self.environment, **environment}, capture_output=True, text=True, timeout=30,
         )
+
+    def install_bundle(self, *arguments, **environment):
+        return subprocess.run(
+            ["bash", str(self.deploy / "install.sh"), *arguments],
+            env={**self.environment, **environment}, capture_output=True, text=True, timeout=30,
+        )
+
+    def make_bundle(self, server="server from bundle"):
+        binary = self.deploy / "bin/mac-desktop"
+        binary.parent.mkdir(exist_ok=True)
+        binary.write_text(server)
+        binary.chmod(0o755)
+
+    def cache_dependencies(self):
+        for path in ("coturn-4.19.2/bin/turnserver", "lego-v5.7.0/lego"):
+            binary = self.cache / path
+            binary.parent.mkdir(parents=True)
+            binary.write_text("cached " + binary.name)
+            binary.chmod(0o755)
+
+    def systemctl_calls(self):
+        log = self.root / "systemctl.log"
+        return log.read_text().splitlines() if log.exists() else []
+
+    def backup_archives(self):
+        return sorted(self.backups.glob("mac-desktop-*.tar.gz")) if self.backups.exists() else []
+
+    def test_first_install_creates_no_backup(self):
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.backup_archives(), [])
+        self.assertEqual((self.installed / "server").read_text(), "server")
+
+    def test_upgrade_keeps_data_and_backs_up_the_previous_install(self):
+        self.assertEqual(self.install().returncode, 0)
+        self.state.mkdir(parents=True)
+        (self.state / "devices.json").write_text('{"devices": ["mac-mini"]}')
+        (self.inputs / "server").write_text("new server")
+
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.state / "devices.json").read_text(), '{"devices": ["mac-mini"]}')
+        self.assertEqual((self.installed / "server").read_text(), "new server")
+        [archive] = self.backup_archives()
+        self.assertIn(f"backed up the current installation to {archive}", result.stderr)
+        with tarfile.open(archive) as backup:
+            names = {name.lstrip("/") for name in backup.getnames()}
+            self.assertIn(str(self.state / "devices.json").lstrip("/"), names)
+            self.assertIn(str(self.config / "server.env").lstrip("/"), names)
+            self.assertIn(str(self.installed / "server").lstrip("/"), names)
+            self.assertIn(str(self.units / "mac-desktop.service").lstrip("/"), names)
+            old_server = next(m for m in backup.getmembers() if m.name.endswith("mac-desktop/server"))
+            self.assertEqual(backup.extractfile(old_server).read(), b"server")
+
+    def test_keeps_the_five_most_recent_backups(self):
+        for _ in range(8):
+            result = self.install()
+            self.assertEqual(result.returncode, 0, result.stderr)
+        archives = self.backup_archives()
+        self.assertEqual(len(archives), 5)
+
+    def test_rollback_restores_the_most_recent_backup(self):
+        self.assertEqual(self.install().returncode, 0)
+        (self.inputs / "server").write_text("broken server")
+        self.assertEqual(self.install().returncode, 0)
+        self.assertEqual((self.installed / "server").read_text(), "broken server")
+
+        result = self.install_bundle("--rollback")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.installed / "server").read_text(), "server")
+        calls = self.systemctl_calls()
+        self.assertIn("stop mac-desktop-certificate.timer mac-desktop-certificate.service "
+                      "mac-desktop.service mac-desktop-turn.service", calls)
+        self.assertEqual(calls[-1], "enable --now mac-desktop.service mac-desktop-turn.service "
+                                    "mac-desktop-certificate.timer")
+
+    def test_rollback_without_backups_changes_nothing(self):
+        result = self.install_bundle("--rollback")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("no backup to restore", result.stderr)
+        self.assertEqual(self.systemctl_calls(), [])
+
+    def test_bundle_first_run_creates_config_and_stops_for_acme_settings(self):
+        self.make_bundle()
+        self.acme.unlink()
+        result = self.install_bundle()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("fill in ACME_EMAIL AWS_HOSTED_ZONE_ID", result.stderr)
+        self.assertIn("run the same command again", result.stderr)
+
+        settings = dict(line.split("=", 1) for line in (self.config / "deploy.env").read_text().splitlines()
+                        if line and not line.startswith("#"))
+        self.assertRegex(settings["MAC_DESKTOP_ACCESS_KEY"], r"^[0-9a-f]{64}$")
+        self.assertRegex(settings["TURN_SHARED_SECRET"], r"^[0-9a-f]{64}$")
+        self.assertNotEqual(settings["MAC_DESKTOP_ACCESS_KEY"], settings["TURN_SHARED_SECRET"])
+        self.assertEqual(settings["TURN_REALM"], "desktop.dkeepersun.com")
+        self.assertIn("ACME_EMAIL=\n", self.acme.read_text())
+        self.assertFalse((self.config / "server.env").exists())
+        self.assertEqual(self.systemctl_calls(), [])
+
+        # The second run keeps the generated secrets and the edited ACME settings.
+        generated = (self.config / "deploy.env").read_text()
+        self.acme.write_text("ACME_EMAIL=owner@example.test\nACME_DNS_PROVIDER=route53\n"
+                             "AWS_HOSTED_ZONE_ID=Z0123456789\n")
+        self.cache_dependencies()
+        result = self.install_bundle()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.config / "deploy.env").read_text(), generated)
+        self.assertEqual((self.installed / "server").read_text(), "server from bundle")
+        self.assertEqual((self.installed / "turnserver").read_text(), "cached turnserver")
+        self.assertEqual((self.installed / "lego").read_text(), "cached lego")
+        server_env = (self.config / "server.env").read_text()
+        self.assertIn(f"MAC_DESKTOP_ACCESS_KEY={settings['MAC_DESKTOP_ACCESS_KEY']}\n", server_env)
+
+    def test_bundle_rejects_unchecked_dependency_download(self):
+        self.make_bundle()
+        (self.inputs / "deploy.env").replace(self.config / "deploy.env")
+        result = self.install_bundle()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("checksum mismatch", result.stderr)
+        self.assertIn("could not prepare coturn and lego", result.stderr)
+        self.assertFalse((self.cache / "lego-v5.7.0/lego").exists())
+        self.assertFalse((self.root / "dnf.log").exists())
+        self.assertFalse((self.config / "server.env").exists())
+        self.assertEqual(self.systemctl_calls(), ["show --property=MainPID --value mac-desktop.service",
+                                                  "show --property=MainPID --value mac-desktop-turn.service"])
+
+    def test_bundle_without_go_binary_points_to_the_bundle_builder(self):
+        result = self.install_bundle()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("scripts/build-deploy-bundle.sh", result.stderr)
+        self.assertFalse((self.config / "deploy.env").exists())
 
     def test_reinstall_accepts_owned_listener_and_closed_connections(self):
         result = self.install(
@@ -428,6 +570,18 @@ class DeploymentTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Port 9443/tcp is in use", result.stderr)
         self.assertFalse((self.config / "server.env").exists())
+
+    def test_port_conflict_on_upgrade_leaves_the_running_install_alone(self):
+        self.assertEqual(self.install().returncode, 0)
+        (self.root / "systemctl.log").unlink()
+        (self.inputs / "server").write_text("new server")
+        result = self.install(TEST_TCP=GO_LISTENER.replace("pid=42", "pid=51"))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("resolve the port conflict before installing", result.stderr)
+        self.assertEqual((self.installed / "server").read_text(), "server")
+        self.assertEqual(self.backup_archives(), [])
+        self.assertFalse(any(call.split()[0] in ("restart", "stop", "start", "enable", "daemon-reload")
+                             for call in self.systemctl_calls()))
 
     def test_foreign_udp_socket_at_relay_boundary_reports_conflict(self):
         result = self.install(TEST_UDP=RELAY_SOCKET.format(port=61099, process="other", pid=51))
@@ -513,7 +667,89 @@ class DeploymentTest(unittest.TestCase):
         self.assertNotIn("restarting coturn", same.stderr)
 
 
+class DeployBundleTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+
+    def test_bundle_contains_the_linux_service_and_deploy_files(self):
+        result = subprocess.run(
+            ["bash", "scripts/build-deploy-bundle.sh", "--output", str(self.root)],
+            cwd=REPO, capture_output=True, text=True, timeout=600,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        archive = Path(result.stdout.strip())
+        self.assertEqual(archive.parent, self.root)
+        self.assertRegex(archive.name, r"^mac-desktop-deploy-[A-Za-z0-9.-]+-linux-amd64\.tar\.gz$")
+
+        digest, name = (archive.parent / (archive.name + ".sha256")).read_text().split()
+        self.assertEqual(name, archive.name)
+        self.assertEqual(digest, hashlib.sha256(archive.read_bytes()).hexdigest())
+        with tarfile.open(archive) as bundle:
+            names = set(bundle.getnames())
+            for source in (REPO / "deploy").iterdir():
+                self.assertIn(f"mac-desktop-deploy/{source.name}", names)
+                member = bundle.getmember(f"mac-desktop-deploy/{source.name}")
+                self.assertEqual(member.mode & 0o111, source.stat().st_mode & 0o111, source.name)
+            version = bundle.extractfile("mac-desktop-deploy/VERSION").read().decode().strip()
+            self.assertIn(version, archive.name)
+            server = bundle.getmember("mac-desktop-deploy/bin/mac-desktop")
+            self.assertTrue(server.mode & 0o100)
+            header = bundle.extractfile(server).read(20)
+        # ELF, 64-bit, little-endian, x86-64 (e_machine 0x3e).
+        self.assertEqual(header[:5], b"\x7fELF\x02")
+        self.assertEqual(header[18:20], b"\x3e\x00")
+
+    def deploy(self, *arguments):
+        commands = self.root / "bin"
+        commands.mkdir(exist_ok=True)
+        for command in ("ssh", "scp"):
+            shim = commands / command
+            shim.write_text(f'#!/bin/sh\nprintf "%s\\n" "{command} $*" >> "{self.root}/calls.log"\n')
+            shim.chmod(0o755)
+        result = subprocess.run(
+            ["bash", "scripts/deploy-ec2.sh", *arguments], cwd=REPO, capture_output=True, text=True,
+            env={**os.environ, "PATH": f"{commands}:{os.environ['PATH']}"}, timeout=30,
+        )
+        log = self.root / "calls.log"
+        return result, (log.read_text().splitlines() if log.exists() else [])
+
+    def test_deploy_copies_the_bundle_and_runs_install_over_ssh(self):
+        bundle = self.root / "mac-desktop-deploy-0123456789ab-linux-amd64.tar.gz"
+        bundle.write_text("bundle")
+        result, calls = self.deploy("--bundle", str(bundle), "ec2-user@desktop.dkeepersun.com")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(calls[0], f"scp -q {bundle} ec2-user@desktop.dkeepersun.com:{bundle.name}")
+        self.assertTrue(calls[1].startswith("ssh -t ec2-user@desktop.dkeepersun.com "), calls)
+        remote = calls[1].split(" ", 3)[3]
+        self.assertIn(f"tar -xzf '{bundle.name}'", remote)
+        self.assertTrue(remote.endswith("sudo bash mac-desktop-deploy/install.sh"), remote)
+        self.assertEqual(len(calls), 2)
+
+    def test_rollback_runs_install_rollback_over_ssh(self):
+        result, calls = self.deploy("--rollback", "ec2-user@desktop.dkeepersun.com")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(calls, ["ssh -t ec2-user@desktop.dkeepersun.com "
+                                 "sudo bash mac-desktop-deploy/install.sh --rollback"])
+
+    def test_deploy_rejects_files_that_are_not_bundles(self):
+        other = self.root / "notes; rm -rf ~.tar.gz"
+        other.write_text("not a bundle")
+        result, calls = self.deploy("--bundle", str(other), "ec2-user@desktop.dkeepersun.com")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("is not a bundle built by scripts/build-deploy-bundle.sh", result.stderr)
+        self.assertEqual(calls, [])
+
+    def test_deploy_requires_a_target(self):
+        result, calls = self.deploy()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("usage:", result.stderr)
+        self.assertEqual(calls, [])
+
+
 COMMANDS = r"""
+import hashlib
 import os
 from pathlib import Path
 import shutil
@@ -537,6 +773,8 @@ elif command == "ss":
     else:
         print(env("TEST_TURN_TCP" if tcp else "TEST_TURN_UDP", ""))
 elif command == "systemctl":
+    with open(root / "systemctl.log", "a") as log:
+        print(" ".join(args), file=log)
     action, *options = args
     if action == "show":
         print("42" if options[-1] == "mac-desktop.service" else "43")
@@ -558,14 +796,26 @@ elif command == "journalctl":
 elif command == "ip":
     print("198.51.100.1 via 10.0.0.1 dev eth0 src", env("TEST_PRIVATE_IP"))
 elif command == "curl":
+    if "-o" in args:
+        Path(args[args.index("-o") + 1]).write_bytes(b"unexpected download")
+        sys.exit(0)
     sys.exit(env("TEST_GO_READY") != "1")
+elif command == "sha256sum":
+    assert args == ["-c", "--status", "-"], args
+    expected, path = sys.stdin.read().split()
+    sys.exit(hashlib.sha256(Path(path).read_bytes()).hexdigest() != expected)
+elif command == "dnf":
+    (root / "dnf.log").write_text(" ".join(args))
 elif command == "mv":
     Path(args[-2]).replace(args[-1])
 elif command == "timeout":
     os.execvp(args[1], args[1:])
 elif command == "openssl":
     action, *options = args
-    if action == "s_client":
+    if action == "rand":
+        assert options == ["-hex", "32"], options
+        print(os.urandom(32).hex())
+    elif action == "s_client":
         if "-verify_return_error" in options:
             assert options[options.index("-connect") + 1] == f"{env('TEST_PRIVATE_IP')}:5349", options
             sys.exit(env("TEST_TURN_TLS_READY") != "1")

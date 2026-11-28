@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# One command from the Mac: build the deploy bundle, copy it to EC2 over SSH and run install.sh there.
+# Running it again upgrades in place; install.sh backs up the previous installation first.
+set -euo pipefail
+
+fail() {
+    printf 'deploy-ec2: %s\n' "$*" >&2
+    exit 1
+}
+
+usage='usage: scripts/deploy-ec2.sh [--bundle FILE] [--rollback] SSH_TARGET'
+repo_root=$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
+bundle=
+rollback=no
+
+while (( $# )); do
+    case $1 in
+        -h|--help)
+            cat <<'EOF'
+Usage: scripts/deploy-ec2.sh [--bundle FILE] [--rollback] SSH_TARGET
+
+  SSH_TARGET   for example ec2-user@desktop.dkeepersun.com (uses your SSH config and keys)
+  --bundle     install an existing bundle instead of building one from this checkout
+  --rollback   restore the most recent backup on EC2 instead of installing
+
+The first run creates /etc/mac-desktop/deploy.env and acme.env on EC2 and stops until
+acme.env is filled in; then run the same command again. See docs/deploy.md.
+EOF
+            exit 0
+            ;;
+        --bundle)
+            [[ $# -ge 2 ]] || fail "$usage"
+            bundle=$2
+            shift 2
+            ;;
+        --rollback)
+            rollback=yes
+            shift
+            ;;
+        -*) fail "$usage" ;;
+        *)
+            [[ -z ${target:-} ]] || fail "$usage"
+            target=$1
+            shift
+            ;;
+    esac
+done
+[[ -n ${target:-} ]] || fail "$usage"
+
+if [[ $rollback == yes ]]; then
+    [[ -z $bundle ]] || fail '--rollback does not take --bundle'
+    exec ssh -t "$target" 'sudo bash mac-desktop-deploy/install.sh --rollback'
+fi
+
+if [[ -z $bundle ]]; then
+    bundle=$("$repo_root/scripts/build-deploy-bundle.sh")
+fi
+[[ -f $bundle ]] || fail "no bundle at $bundle"
+name=$(basename -- "$bundle")
+[[ $name =~ ^mac-desktop-deploy-[A-Za-z0-9.-]+-linux-amd64\.tar\.gz$ ]] ||
+    fail "$name is not a bundle built by scripts/build-deploy-bundle.sh"
+
+scp -q "$bundle" "$target:$name"
+# The bundle unpacks into ~/mac-desktop-deploy, replacing the previous one.
+ssh -t "$target" "set -e; rm -rf mac-desktop-deploy; tar -xzf '$name'; rm -f '$name'; sudo bash mac-desktop-deploy/install.sh"

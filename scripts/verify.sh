@@ -47,7 +47,8 @@ test_go() (
 
 test_deploy() (
     cd "$repo_root" &&
-        shellcheck deploy/install.sh deploy/publish-certificate.sh &&
+        shellcheck deploy/install.sh deploy/publish-certificate.sh deploy/fetch-dependencies.sh \
+            scripts/build-deploy-bundle.sh scripts/deploy-ec2.sh &&
         bash deploy/install.sh --dry-run &&
         bash deploy/publish-certificate.sh --dry-run &&
         python3 scripts/test_deploy.py
