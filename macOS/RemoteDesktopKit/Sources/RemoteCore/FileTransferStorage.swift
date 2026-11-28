@@ -16,9 +16,12 @@ public struct StagedFile: Sendable {
 }
 
 public final class LocalReceivingFolder: FileReceivingFolder {
+    private static let stagingAttribute = "com.dkeepersun.macdesktop.transfer-staging"
     public let directory: URL
     private let owner: Device.Role
-    private let activeStaging = Mutex<Set<String>>([])
+    private let activeStaging = Mutex<[String: StagingDirectoryLease]>([:])
+
+    private var ownerMarker: UInt8 { owner == .host ? 1 : 2 }
 
     public init(directory: URL, owner: Device.Role) {
         self.directory = directory
@@ -34,11 +37,18 @@ public final class LocalReceivingFolder: FileReceivingFolder {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let name = Self.stagingPrefix(for: owner) + UUID().uuidString
         let staging = directory.appendingPathComponent(name, isDirectory: true)
-        return try activeStaging.withLock { active in
-            guard mkdir(staging.path, 0o700) == 0 else { throw fileSystemError() }
-            active.insert(name)
-            return staging
+        guard mkdir(staging.path, 0o700) == 0 else { throw fileSystemError() }
+        do {
+            let lease = try StagingDirectoryLease(directory: staging, lock: LOCK_EX)
+            var marker = ownerMarker
+            guard fsetxattr(lease.descriptor, Self.stagingAttribute, &marker, 1, 0, XATTR_CREATE) == 0
+            else { throw fileSystemError() }
+            activeStaging.withLock { $0[name] = lease }
+        } catch {
+            try? FileManager.default.removeItem(at: staging)
+            throw error
         }
+        return staging
     }
 
     public func publish(_ roots: [StagedFile], from staging: URL) throws -> [URL] {
@@ -55,21 +65,24 @@ public final class LocalReceivingFolder: FileReceivingFolder {
 
     public func discardStaleTransfers() {
         let manager = FileManager.default
-        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey]
         guard let children = try? manager.contentsOfDirectory(
-            at: directory, includingPropertiesForKeys: Array(keys)
+            at: directory, includingPropertiesForKeys: nil
         ) else { return }
         for child in children {
-            let name = child.lastPathComponent
-            guard Self.isStagingName(name, for: owner), !activeStaging.withLock({ $0.contains(name) }),
-                  let values = try? child.resourceValues(forKeys: keys),
-                  values.isDirectory == true, values.isSymbolicLink == false else { continue }
-            try? manager.removeItem(at: child)
+            guard Self.isStagingName(child.lastPathComponent, for: owner),
+                  let lease = try? StagingDirectoryLease(directory: child, lock: LOCK_EX | LOCK_NB) else { continue }
+            var marker: UInt8 = 0
+            guard fgetxattr(lease.descriptor, Self.stagingAttribute, &marker, 1, 0, 0) == 1,
+                  marker == ownerMarker, lease.matchesPath(child) else { continue }
+            withExtendedLifetime(lease) { try? manager.removeItem(at: child) }
         }
     }
 
     private func removeStaging(_ staging: URL) throws {
-        defer { _ = activeStaging.withLock { $0.remove(staging.lastPathComponent) } }
+        let name = staging.lastPathComponent
+        guard let lease = activeStaging.withLock({ $0[name] }) else { return }
+        defer { _ = activeStaging.withLock { $0.removeValue(forKey: name) } }
+        guard lease.matchesPath(staging) else { throw POSIXError(.ENOENT) }
         try FileManager.default.removeItem(at: staging)
     }
 
@@ -84,13 +97,33 @@ public final class LocalReceivingFolder: FileReceivingFolder {
 
     private func moveWithoutReplacing(_ item: StagedFile) throws -> URL {
         try placeWithoutReplacing(item.name, isDirectory: item.isDirectory, in: directory) { url in
-            let name = url.lastPathComponent
-            if item.isDirectory && (Self.isStagingName(name, for: .host) || Self.isStagingName(name, for: .controller)) {
-                throw POSIXError(.EEXIST)
-            }
             guard renamex_np(item.url.path, url.path, UInt32(RENAME_EXCL)) == 0 else { throw fileSystemError() }
             return url
         }
+    }
+}
+
+private final class StagingDirectoryLease: Sendable {
+    let descriptor: Int32
+
+    init(directory: URL, lock: Int32) throws {
+        let fd = open(directory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { throw fileSystemError() }
+        guard flock(fd, lock) == 0 else {
+            let error = fileSystemError()
+            close(fd)
+            throw error
+        }
+        descriptor = fd
+    }
+
+    deinit { close(descriptor) }
+
+    func matchesPath(_ url: URL) -> Bool {
+        var leased = stat()
+        var named = stat()
+        return fstat(descriptor, &leased) == 0 && lstat(url.path, &named) == 0 &&
+            leased.st_dev == named.st_dev && leased.st_ino == named.st_ino
     }
 }
 

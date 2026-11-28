@@ -2630,8 +2630,8 @@ private func largeCursorImage() throws -> Data {
         .standardizedFileURL
     defer { try? FileManager.default.removeItem(at: directory) }
     func makeStaleDirectory(for role: Device.Role) throws -> URL {
-        let url = directory.appendingPathComponent(".transfer-\(role.rawValue)-\(UUID())", isDirectory: true)
-        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        let previousApp = LocalReceivingFolder(directory: directory, owner: role)
+        let url = try previousApp.makeStagingDirectory()
         try Data([1]).write(to: url.appendingPathComponent("partial.bin"))
         return url
     }
@@ -2639,6 +2639,10 @@ private func largeCursorImage() throws -> Data {
     let otherAppStale = try makeStaleDirectory(for: role == .host ? .controller : .host)
     let finished = directory.appendingPathComponent(".transfer-\(role.rawValue)-\(UUID())")
     try Data([2]).write(to: finished)
+    let finishedFolder = directory.appendingPathComponent(".transfer-\(role.rawValue)-\(UUID())", isDirectory: true)
+    try FileManager.default.createDirectory(at: finishedFolder, withIntermediateDirectories: false)
+    let finishedChild = finishedFolder.appendingPathComponent("complete.bin")
+    try Data([3]).write(to: finishedChild)
     let link = directory.appendingPathComponent(".transfer-\(role.rawValue)-\(UUID())")
     try FileManager.default.createSymbolicLink(at: link, withDestinationURL: otherAppStale)
     let folder = LocalReceivingFolder(directory: directory, owner: role)
@@ -2654,15 +2658,20 @@ private func largeCursorImage() throws -> Data {
     #expect(try await waitFor(.seconds(2)) { !FileManager.default.fileExists(atPath: startupStale.path) })
 
     let sessionStale = try makeStaleDirectory(for: role)
-    let active = try folder.makeStagingDirectory()
+    let otherInstance = LocalReceivingFolder(directory: directory, owner: role)
+    let active = try otherInstance.makeStagingDirectory()
+    defer { otherInstance.discard(active) }
+    let activeChild = active.appendingPathComponent("in-flight.bin")
+    try Data([4]).write(to: activeChild)
     if role == .controller {
         try await fixture.startSession()
     } else {
         try await host.receive(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
     }
     #expect(try await waitFor(.seconds(2)) { !FileManager.default.fileExists(atPath: sessionStale.path) })
-    #expect(FileManager.default.fileExists(atPath: active.path))
+    #expect(try Data(contentsOf: activeChild) == Data([4]))
     #expect(try Data(contentsOf: finished) == Data([2]))
+    #expect(try Data(contentsOf: finishedChild) == Data([3]))
     #expect(try Data(contentsOf: otherAppStale.appendingPathComponent("partial.bin")) == Data([1]))
     #expect(try FileManager.default.destinationOfSymbolicLink(atPath: link.path) == otherAppStale.path)
     await host.close()

@@ -1439,7 +1439,7 @@ private enum FileClipboardDelivery: CaseIterable {
 }
 
 @Test(arguments: [Device.Role.host, .controller])
-@MainActor func finderCopyKeepsCompletedDirectoriesOutsideTheStagingNamespace(role: Device.Role) async throws {
+@MainActor func finderCopyPreservesCompletedDirectoriesWithStagingNames(role: Device.Role) async throws {
     let files = try TransferDirectories()
     defer { files.remove() }
     let name = ".transfer-\(role.rawValue)-\(UUID())"
@@ -1455,9 +1455,8 @@ private enum FileClipboardDelivery: CaseIterable {
     try #require(await pair.driveFileTransfers { pair.completedFiles.count == 2 })
     receiver.discardStaleTransfers()
 
-    let publishedName = "\(name) (2)"
-    let published = files.destination.appendingPathComponent(publishedName, isDirectory: true)
-    #expect(files.receivedNames == [publishedName])
+    let published = files.destination.appendingPathComponent(name, isDirectory: true)
+    #expect(files.receivedNames == [name])
     #expect(try Data(contentsOf: published.appendingPathComponent("complete.bin")) == bytes)
     #expect(pair.controllerClipboard.items == [[.init(.fileURL, Data(published.absoluteString.utf8))]])
 }
