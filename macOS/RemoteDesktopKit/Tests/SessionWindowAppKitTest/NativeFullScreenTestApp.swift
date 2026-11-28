@@ -5,11 +5,18 @@ import SwiftUI
 @main @MainActor
 struct NativeFullScreenTestApp {
     static func main() {
+        let arguments = CommandLine.arguments
+        guard let resultIndex = arguments.firstIndex(of: "--test-result"),
+              let resultPath = arguments.dropFirst(resultIndex + 1).first else { exit(1) }
+        let resultURL = URL(fileURLWithPath: resultPath)
+        try? "The AppKit test process started without completing its event loop.".write(
+            to: resultURL, atomically: true, encoding: .utf8
+        )
         let application = NSApplication.shared
-        let check = NativeFullScreenCheck()
+        let check = NativeFullScreenCheck(resultURL: resultURL)
         application.delegate = check
         guard application.setActivationPolicy(.regular) else {
-            print("AppKit test could not activate as a regular app.")
+            try? "AppKit test could not activate as a regular app.".write(to: resultURL, atomically: true, encoding: .utf8)
             exit(1)
         }
         application.run()
@@ -21,17 +28,24 @@ struct NativeFullScreenTestApp {
 private final class NativeFullScreenCheck: NSObject, NSApplicationDelegate {
     private(set) var passed = false
     private var enteredFullScreen = false
+    private let resultURL: URL
+
+    init(resultURL: URL) { self.resultURL = resultURL }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply { .terminateCancel }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         Task {
             do {
-                try await checkWindow()
+                let size = try await checkWindow()
+                let result = """
+                SessionWindowAppKitTest: native Space covers \(size), with menu and Dock auto-hide.
+                SessionWindowAppKitTest: native Space entry and exit verified.
+                """
+                try result.write(to: resultURL, atomically: true, encoding: .utf8)
                 passed = true
-                print("SessionWindowAppKitTest: native Space entry and exit verified.")
             } catch {
-                print("SessionWindowAppKitTest: \(error)")
+                try? "SessionWindowAppKitTest: \(error)".write(to: resultURL, atomically: true, encoding: .utf8)
             }
             NSApp.stop(nil)
             if let wake = NSEvent.otherEvent(with: .applicationDefined, location: .zero, modifierFlags: [],
@@ -41,7 +55,7 @@ private final class NativeFullScreenCheck: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func checkWindow() async throws {
+    private func checkWindow() async throws -> CGSize {
         let controller = ControllerSessionEngine(name: "控制端", installationID: "appkit-test", makePeer: { _, _ in
             throw CheckFailure("The window test does not start a peer.")
         })
@@ -51,8 +65,9 @@ private final class NativeFullScreenCheck: NSObject, NSApplicationDelegate {
         window.installContent(Color.black)
         window.makeKeyAndOrderFront(nil)
         NSApp.activate()
-        try await waitUntil("The session window could not become key.") { NSApp.isActive && window.isKeyWindow }
         guard let screen = window.screen else { throw CheckFailure("The test app has no NSScreen.") }
+        guard let greenButton = window.standardWindowButton(.zoomButton), !greenButton.isHiddenOrHasHiddenAncestor,
+              greenButton.isEnabled else { throw CheckFailure("The green full-screen button is unavailable.") }
         let originalFrame = window.frame
         window.presentation.zoom = .original
         window.presentation.showsStatistics = true
@@ -63,8 +78,11 @@ private final class NativeFullScreenCheck: NSObject, NSApplicationDelegate {
             MainActor.assumeIsolated { self?.enteredFullScreen = true }
         }
         defer { center.removeObserver(didEnter) }
-        try toggleFullScreen(window)
-        try await waitUntil("The window did not enter the screen-sized native Space with both auto-hide options.") {
+        greenButton.performClick(nil)
+        try await waitUntil("The window did not enter the screen-sized native Space with both auto-hide options.", details: {
+            "active=\(NSApp.isActive), key=\(window.isKeyWindow), entered=\(enteredFullScreen), " +
+                "frame=\(window.frame), display=\(screen.frame), options=\(NSApp.currentSystemPresentationOptions.rawValue)"
+        }) {
             enteredFullScreen && window.styleMask.contains(.fullScreen) && window.frame == screen.frame &&
                 NSApp.currentSystemPresentationOptions.contains([.autoHideDock, .autoHideMenuBar])
         }
@@ -73,29 +91,21 @@ private final class NativeFullScreenCheck: NSObject, NSApplicationDelegate {
               window.presentation.effectiveZoom == .fit else {
             throw CheckFailure("Full-screen content, chrome, or viewport state did not match the display.")
         }
-        print("SessionWindowAppKitTest: native Space covers \(screen.frame.size), with menu and Dock auto-hide.")
-
-        try toggleFullScreen(window)
+        guard let exitButton = window.standardWindowButton(.zoomButton), exitButton.isEnabled else {
+            throw CheckFailure("The native full-screen exit button is unavailable.")
+        }
+        exitButton.performClick(nil)
         try await waitUntil("Leaving the native Space did not restore the window and zoom.") {
             !window.styleMask.contains(.fullScreen) && window.frame == originalFrame &&
                 window.presentation.effectiveZoom == .original
         }
+        return screen.frame.size
     }
 
-    private func toggleFullScreen(_ window: SessionWindow) throws {
-        guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [.control, .command],
-                                            timestamp: ProcessInfo.processInfo.systemUptime,
-                                            windowNumber: window.windowNumber, context: nil, characters: "f",
-                                            charactersIgnoringModifiers: "f", isARepeat: false, keyCode: 0x03) else {
-            throw CheckFailure("AppKit could not create the full-screen shortcut event.")
-        }
-        window.sendEvent(event)
-    }
-
-    private func waitUntil(_ message: String, _ condition: () -> Bool) async throws {
+    private func waitUntil(_ message: String, details: () -> String = { "" }, _ condition: () -> Bool) async throws {
         let deadline = ContinuousClock.now + .seconds(8)
         while !condition() {
-            guard .now < deadline else { throw CheckFailure(message) }
+            guard .now < deadline else { throw CheckFailure("\(message) \(details())") }
             try await Task.sleep(for: .milliseconds(10))
         }
     }

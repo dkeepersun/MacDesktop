@@ -60,7 +60,7 @@ class SessionWindow: NSWindow, NSWindowDelegate {
         titleVisibility = .hidden
         titlebarAppearsTransparent = true
         titlebarSeparatorStyle = .none
-        for button in [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton] {
+        for button in [NSWindow.ButtonType.closeButton, .miniaturizeButton] {
             standardWindowButton(button)?.isHidden = true
         }
         isReleasedWhenClosed = false

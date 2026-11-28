@@ -428,7 +428,11 @@ private struct TestSessionVideoSurface: NSViewRepresentable {
         #expect(window.titlebarAppearsTransparent)
         #expect(window.styleMask.contains(.fullSizeContentView))
         #expect(window.styleMask.contains(.resizable))
+        #expect(window.collectionBehavior.contains(.fullScreenPrimary))
         #expect(window.standardWindowButton(.closeButton)?.isHidden == true)
+        let greenButton = try #require(window.standardWindowButton(.zoomButton))
+        #expect(!greenButton.isHiddenOrHasHiddenAncestor)
+        #expect(greenButton.isEnabled)
         try #require(hosting.bounds.size == CGSize(width: 480, height: 300))
         #expect(hosting.bounds.size == window.frame.size)
         let position: CGPoint
@@ -527,26 +531,61 @@ private struct TestSessionVideoSurface: NSViewRepresentable {
 
     @Test(.timeLimit(.minutes(1)), .enabled(if: ProcessInfo.processInfo.environment["CODEX_SANDBOX"] != "seatbelt",
                                           "Seatbelt provides AppKit windows without an NSScreen"))
-    func sessionWindowEntersAndExitsNativeSpace() throws {
-        // A separate AppKit application runs its own event loop. Swift Testing can
-        // report an early normal exit as success if AppKit shares its process.
-        let process = Process()
-        process.executableURL = Bundle(for: FocusedSessionTestWindow.self).bundleURL.deletingLastPathComponent()
-            .appending(path: "SessionWindowAppKitTest")
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = pipe
-        try process.run()
-        let timeout = Task.detached {
-            do { try await Task.sleep(for: .seconds(30)) } catch { return }
-            if process.isRunning { process.terminate() }
-        }
-        defer { timeout.cancel() }
-        let output = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-        process.waitUntilExit()
-        print(output, terminator: "")
-        #expect(process.terminationReason == .exit && process.terminationStatus == 0, "\(output)")
+    func sessionWindowEntersAndExitsNativeSpace() async throws {
+        let products = Bundle(for: FocusedSessionTestWindow.self).bundleURL.deletingLastPathComponent()
+        let directory = products.appending(path: "SessionWindowAppKitTest-\(UUID())")
+        let application = directory.appending(path: "SessionWindowAppKitTest.app")
+        let contents = application.appending(path: "Contents")
+        let executables = contents.appending(path: "MacOS")
+        let result = directory.appending(path: "result.txt")
+        let files = FileManager.default
+        try files.createDirectory(at: executables, withIntermediateDirectories: true)
+        defer { try? files.removeItem(at: directory) }
+        try files.copyItem(at: products.appending(path: "SessionWindowAppKitTest"),
+                           to: executables.appending(path: "SessionWindowAppKitTest"))
+        try files.createSymbolicLink(at: executables.appending(path: "WebRTC.framework"),
+                                     withDestinationURL: products.appending(path: "WebRTC.framework"))
+        let plist = try PropertyListSerialization.data(fromPropertyList: [
+            "CFBundleExecutable": "SessionWindowAppKitTest",
+            "CFBundleIdentifier": "com.dkeepersun.macdesktop.appkit-test",
+            "CFBundleName": "SessionWindowAppKitTest",
+            "CFBundlePackageType": "APPL",
+            "CFBundleVersion": "1",
+        ], format: .xml, options: 0)
+        try plist.write(to: contents.appending(path: "Info.plist"))
+        try await signAppKitTestBundle(application)
+
+        // LaunchServices gives the test app ordinary window activation and its
+        // own event loop. Waiting outside that loop leaves Swift Testing responsive.
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.activates = true
+        configuration.createsNewApplicationInstance = true
+        configuration.addsToRecentItems = false
+        configuration.promptsUserIfNeeded = false
+        configuration.arguments = ["--test-result", result.path]
+        let running = try await NSWorkspace.shared.openApplication(at: application, configuration: configuration)
+        defer { if !running.isTerminated { running.forceTerminate() } }
+        try #require(await waitFor(.seconds(30)) { running.isTerminated })
+        let output = (try? String(contentsOf: result, encoding: .utf8)) ?? "The AppKit test app exited before writing a result."
+        print(output)
         #expect(output.contains("SessionWindowAppKitTest: native Space entry and exit verified."), "\(output)")
+    }
+
+    private func signAppKitTestBundle(_ application: URL) async throws {
+        // Binding the executable to its generated Info.plist requires a new
+        // ad hoc seal. The temporary test app needs no signing identity.
+        let signing = try await Task.detached {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+            process.arguments = ["--force", "--sign", "-", application.path]
+            let diagnostics = Pipe()
+            process.standardError = diagnostics
+            try process.run()
+            let output = String(decoding: diagnostics.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            process.waitUntilExit()
+            return (succeeded: process.terminationReason == .exit && process.terminationStatus == 0, output: output)
+        }.value
+        try #require(signing.succeeded, "\(signing.output)")
     }
 
     @Test(.timeLimit(.minutes(1)))
