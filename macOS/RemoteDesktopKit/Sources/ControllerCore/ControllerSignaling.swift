@@ -48,15 +48,14 @@ public enum ServerConnectionFailure: LocalizedError, Equatable {
         case errSSLXCertChainInvalid, errSSLBadCert, errSSLUnknownRootCert, errSSLNoRootCert,
              errSSLCertExpired, errSSLCertNotYetValid, errSSLHostNameMismatch, errSSLBadCertificateStatusResponse,
              errSSLPeerBadCert, errSSLPeerUnsupportedCert, errSSLPeerCertRevoked, errSSLPeerCertExpired,
-             errSSLPeerCertUnknown, errSSLPeerUnknownCA, errSSLATSCertificateTrustViolation,
+             errSSLPeerCertUnknown, errSSLPeerUnknownCA, errSSLCertificateRequired, errSSLClientCertRequested,
+             errSSLATSLeafCertificateHashAlgorithmViolation, errSSLATSCertificateHashAlgorithmViolation,
+             errSSLATSCertificateTrustViolation,
              errSecCreateChainFailed, errSecHostNameMismatch, errSecInvalidRoot, errSecNotTrusted,
              errSecCertificateExpired, errSecCertificateNotValidYet, errSecCertificateRevoked:
             return .certificate
-        case errSSLPeerProtocolVersion:
-            return .other("TLS 握手失败：协议版本不兼容")
         default:
-            let reason = SecCopyErrorMessageString(status, nil) as String? ?? "错误代码 \(status)"
-            return .other("TLS 握手失败：\(reason)")
+            return .other("TLS 握手失败（错误码 \(status)）")
         }
     }
 }

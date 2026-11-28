@@ -228,7 +228,7 @@ private enum PreviousAddressState: CaseIterable {
 
 @Test(.timeLimit(.minutes(1)), arguments: [
     (errSSLUnknownRootCert, "证书验证失败"),
-    (errSSLPeerProtocolVersion, "TLS 握手失败：协议版本不兼容"),
+    (errSSLPeerProtocolVersion, "TLS 握手失败（错误码 -9836）"),
 ])
 @MainActor func tlsFailuresExplainTheCauseInServerStatusAndConnectionTest(
     status: OSStatus, expectedReason: String
