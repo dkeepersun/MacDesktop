@@ -461,22 +461,33 @@ private struct SessionView<Permissions: View>: View {
     }
 
     private var keyboardControl: some View {
-        let capturing = controller.keyboardCaptureActive
-        let help = controller.keyboardCaptureAvailable
-            ? "键盘转发\(capturing ? "已开启" : "已关闭")，按 ⌃⌥⌘⎋ 切换"
-            : "查看键盘截获和辅助功能状态"
-        return Button {
-            if controller.keyboardCaptureAvailable {
-                controller.setKeyboardCapture(!capturing)
-            } else {
-                showsKeyboardPermissions.toggle()
-            }
-        } label: {
-            controlLabel("键盘捕获", capturing ? "keyboard.fill" : "keyboard")
-                .foregroundStyle(capturing ? Color.accentColor : .primary)
+        let state = controller.sessionKeyboardControl
+        let (icon, color, status, help) = switch state {
+        case .authorizationRequired:
+            ("lock.shield", Color.red, "辅助功能未授权", "点击授权辅助功能，右键查看权限与恢复操作")
+        case .resetting:
+            ("arrow.clockwise", Color.secondary, "正在重置辅助功能", "正在重置辅助功能")
+        case .waiting:
+            ("clock", Color.secondary, "等待键盘截获", "等待键盘截获，点击查看权限状态")
+        case .captureFailed:
+            ("exclamationmark.triangle", Color.red, "键盘截获失败", "键盘截获失败，点击查看权限与恢复操作")
+        case .forwarding:
+            ("keyboard.fill", Color.green, "键盘转发中", "键盘转发中，按 ⌃⌥⌘⎋ 切换")
+        case .forwardingOff:
+            ("keyboard", Color.secondary, "键盘转发已关闭", "键盘转发已关闭，按 ⌃⌥⌘⎋ 切换")
         }
-        .accessibilityValue(capturing ? "转发中" : "转发已关闭")
+        return Button {
+            controller.activateSessionKeyboardControl { showsKeyboardPermissions.toggle() }
+        } label: {
+            controlLabel(state == .authorizationRequired ? "授权辅助功能" : "键盘捕获", icon)
+                .foregroundStyle(color)
+        }
+        .disabled(state == .resetting)
+        .accessibilityValue(status)
         .help(help)
+        .contextMenu {
+            Button("查看键盘截获和辅助功能") { showsKeyboardPermissions = true }
+        }
         .popover(isPresented: $showsKeyboardPermissions, arrowEdge: .bottom) {
             permissions().padding(12)
         }
@@ -553,15 +564,16 @@ private struct SessionView<Permissions: View>: View {
 
 private extension SessionShortcut {
     var title: String {
-        switch self {
-        case .appSwitcher: "切换 App（⌘Tab）"
-        case .spotlight: "聚焦搜索（⌘Space）"
-        case .inputSource: "切换输入法（⌃Space）"
-        case .forceQuit: "强制退出（⌘⌥Esc）"
-        case .lockScreen: "锁屏（⌃⌘Q）"
-        case .captureScreen: "截取整个画面（⌘⇧3）"
-        case .captureSelection: "截取所选区域（⌘⇧4）"
+        let action = switch self {
+        case .appSwitcher: "切换 App"
+        case .spotlight: "聚焦搜索"
+        case .inputSource: "切换输入法"
+        case .forceQuit: "强制退出"
+        case .lockScreen: "锁屏"
+        case .captureScreen: "截取整个画面"
+        case .captureSelection: "截取所选区域"
         }
+        return "\(action)（\(keyCombinationLabel)）"
     }
 }
 
@@ -861,7 +873,7 @@ private final class MouseSurface: NSView {
     init(controller: ControllerSessionEngine, video: WebRTCVideo, localControls: NSHashTable<NSView>) {
         self.controller = controller
         self.localControls = localControls
-        input = SessionMouseInput(controller: controller, video: video)
+        input = SessionMouseInput(controller: controller, frameAspectRatio: { video.frameAspectRatio })
         super.init(frame: .zero)
         addTrackingArea(NSTrackingArea(rect: .zero, options: [.activeInKeyWindow, .inVisibleRect, .mouseMoved],
                                        owner: self, userInfo: nil))
@@ -920,14 +932,18 @@ private final class MouseSurface: NSView {
     private func forward(_ action: ControllerMouseEvent, _ event: NSEvent) {
         let location = event.locationInWindow
         let position = convert(location, from: nil)
-        // AppKit tracking areas also report moves beneath SwiftUI overlays.
-        let blocked = !visibleRect.contains(position) || localControls.allObjects.contains { control in
-            control.window === window && control.visibleRect.contains(control.convert(location, from: nil))
-        }
+        let blocked = blocksForwarding(at: position, locationInWindow: location)
         if case .move = action, focus == .focused {
             (blocked ? NSCursor.arrow : cursor ?? .arrow).set()
         }
-        input.forward(action, at: position, in: bounds, focus: focus, overLocalControls: blocked)
+        input.forward(action, at: position, in: bounds, focus: focus, blocksForwarding: blocked)
+    }
+
+    private func blocksForwarding(at position: CGPoint, locationInWindow: CGPoint) -> Bool {
+        // AppKit tracking areas also report moves beneath SwiftUI overlays.
+        !visibleRect.contains(position) || localControls.allObjects.contains { control in
+            control.window === window && control.visibleRect.contains(control.convert(locationInWindow, from: nil))
+        }
     }
 
     override func mouseMoved(with event: NSEvent) { forward(.move, event) }
@@ -939,11 +955,12 @@ private final class MouseSurface: NSView {
     override func rightMouseUp(with event: NSEvent) { forward(.up(.right, event.clickCount), event) }
 
     override func scrollWheel(with event: NSEvent) {
-        guard case let .scroll(scroll)? = ControllerMouseEvent(scrollWheel: event) else { return }
-        if input.shouldPanLocally(scroll, requested: allowsLocalPan && event.modifierFlags.contains(.option)) {
-            super.scrollWheel(with: event)
-        } else {
-            forward(.scroll(scroll), event)
+        let location = event.locationInWindow
+        let position = convert(location, from: nil)
+        input.scrollWheel(event, at: position, in: bounds, focus: focus,
+                          blocksForwarding: blocksForwarding(at: position, locationInWindow: location),
+                          allowsLocalPan: allowsLocalPan) {
+            super.scrollWheel(with: $0)
         }
     }
 }

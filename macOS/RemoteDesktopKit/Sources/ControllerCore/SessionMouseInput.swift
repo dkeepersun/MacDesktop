@@ -1,4 +1,4 @@
-import CoreGraphics
+import AppKit
 import OSLog
 import RemoteCore
 
@@ -12,48 +12,78 @@ import RemoteCore
     }
 
     private let controller: ControllerSessionEngine
-    private let video: WebRTCVideo
+    private let frameAspectRatio: () -> CGFloat?
     private let logger = Logger(subsystem: "com.dkeepersun.macdesktop.controller", category: "input")
     private var lastState: ForwardingState?
+    // A new contact can be prepared while the previous gesture still has momentum.
+    private var preparedScrollPansLocally: Bool?
     private var pansCurrentScroll = false
 
-    public init(controller: ControllerSessionEngine, video: WebRTCVideo) {
+    public init(controller: ControllerSessionEngine, frameAspectRatio: @escaping () -> CGFloat?) {
         self.controller = controller
-        self.video = video
+        self.frameAspectRatio = frameAspectRatio
     }
 
     public func updateFocus(_ focus: Focus) {
         controller.setSessionWindowFocused(focus == .focused)
-        _ = updateForwardingState(focus, hasPicture: video.frameAspectRatio != nil)
+        _ = updateForwardingState(focus, hasPicture: frameAspectRatio() != nil)
     }
 
     public func stop() {
         controller.setSessionWindowFocused(false)
         lastState = nil
+        preparedScrollPansLocally = nil
         pansCurrentScroll = false
     }
 
-    public func shouldPanLocally(_ scroll: ScrollInput, requested: Bool) -> Bool {
-        let startsGesture = scroll.scrollPhase == CGScrollPhase.mayBegin.rawValue
-            || scroll.scrollPhase == CGScrollPhase.began.rawValue
-        // Keep a gesture and its inertia together when the modifier changes.
-        if scroll.momentumPhase == nil, startsGesture || scroll.scrollPhase == nil {
+    public func scrollWheel(
+        _ event: NSEvent, at position: CGPoint, in bounds: CGRect, focus: Focus,
+        blocksForwarding: Bool, allowsLocalPan: Bool, panLocally: (NSEvent) -> Void
+    ) {
+        guard case let .scroll(scroll)? = ControllerMouseEvent(scrollWheel: event) else { return }
+        if shouldPanLocally(scroll, requested: allowsLocalPan && event.modifierFlags.contains(.option)) {
+            panLocally(event)
+        } else {
+            forward(.scroll(scroll), at: position, in: bounds, focus: focus, blocksForwarding: blocksForwarding)
+        }
+    }
+
+    private func shouldPanLocally(_ scroll: ScrollInput, requested: Bool) -> Bool {
+        if let momentum = scroll.momentumPhase {
+            let pansLocally = pansCurrentScroll
+            if momentum == CGMomentumScrollPhase.end.rawValue { pansCurrentScroll = false }
+            return pansLocally
+        }
+        guard let phase = scroll.scrollPhase else { return requested }
+        if phase == CGScrollPhase.mayBegin.rawValue {
+            let pansLocally = preparedScrollPansLocally ?? requested
+            preparedScrollPansLocally = pansLocally
+            return pansLocally
+        }
+        let cancelled = phase == CGScrollPhase.cancelled.rawValue
+        if let prepared = preparedScrollPansLocally {
+            preparedScrollPansLocally = nil
+            if cancelled { return prepared }
+            pansCurrentScroll = prepared
+        } else if phase == CGScrollPhase.began.rawValue {
             pansCurrentScroll = requested
         }
-        return pansCurrentScroll
+        let pansLocally = pansCurrentScroll
+        if cancelled { pansCurrentScroll = false }
+        return pansLocally
     }
 
     /// Returns whether the picture and focus checks admitted the event.
     @discardableResult public func forward(
         _ event: ControllerMouseEvent, at position: CGPoint, in bounds: CGRect, focus: Focus,
-        overLocalControls: Bool = false
+        blocksForwarding: Bool = false
     ) -> Bool {
-        let aspectRatio = video.frameAspectRatio
+        let aspectRatio = frameAspectRatio()
         guard updateForwardingState(focus, hasPicture: aspectRatio != nil) == .enabled, let aspectRatio else { return false }
         // Metal fits the picture inside the native bounds while SwiftUI updates the view size.
         let picture = ControllerSessionEngine.pictureRect(in: bounds.size, aspectRatio: aspectRatio)
             .offsetBy(dx: bounds.minX, dy: bounds.minY)
-        controller.mouse(event, at: position, in: picture, overLocalControls: overLocalControls)
+        controller.mouse(event, at: position, in: picture, blocksForwarding: blocksForwarding)
         return true
     }
 

@@ -193,6 +193,30 @@ public enum ControllerMouseEvent {
     public var keyboardCaptureAvailable: Bool { keyboardTapState == .running }
     public var keyboardCaptureActive: Bool { keyboardCaptureAvailable && keyboardCapturePreferred && !captureSuspended }
 
+    public enum SessionKeyboardControl {
+        case authorizationRequired, resetting, waiting, captureFailed, forwarding, forwardingOff
+    }
+
+    public var sessionKeyboardControl: SessionKeyboardControl {
+        if accessibilityResetInProgress { return .resetting }
+        if !accessibilityGranted { return .authorizationRequired }
+        switch keyboardTapState {
+        case .stopped: return .waiting
+        case .failed: return .captureFailed
+        case .running: return keyboardCaptureActive ? .forwarding : .forwardingOff
+        }
+    }
+
+    public func activateSessionKeyboardControl(showPermissions: () -> Void) {
+        switch sessionKeyboardControl {
+        case .authorizationRequired: requestAccessibility()
+        case .waiting, .captureFailed: showPermissions()
+        case .forwarding: setKeyboardCapture(false)
+        case .forwardingOff: setKeyboardCapture(true)
+        case .resetting: break
+        }
+    }
+
     public func setSessionWindowFocused(_ focused: Bool) {
         guard windowFocused != focused else { return }
         windowFocused = focused
@@ -247,17 +271,17 @@ public enum ControllerMouseEvent {
     public func sendShortcut(_ shortcut: SessionShortcut) {
         guard canSendShortcut(shortcut) else { return }
         let (modifiers, key) = shortcut.chord
-        // The host applies all held modifiers to the target key. Restore the user's
-        // other modifiers before any physical key events entering the queue later.
-        let extraModifiers = capturedKeys.keys.filter {
-            capturedKeys[$0] == .forwarded && !modifiers.contains($0) && KeyboardModifier.matching($0) != nil
+        // Some system shortcuts complete only when their modifiers are released.
+        // Send the entire chord between releasing and restoring the held modifiers.
+        let heldModifiers = capturedKeys.keys.filter {
+            capturedKeys[$0] == .forwarded && KeyboardModifier.matching($0) != nil
         }.sorted { $0.code < $1.code }
-        let keys = modifiers.filter { capturedKeys[$0] != .forwarded } + [key]
-        let releaseExtras = extraModifiers.map { InputMessage.Action.keyUp($0) }
+        let keys = modifiers + [key]
+        let releaseHeld = heldModifiers.map { InputMessage.Action.keyUp($0) }
         let pressShortcut = keys.map { InputMessage.Action.keyDown($0) }
         let releaseShortcut = keys.reversed().map { InputMessage.Action.keyUp($0) }
-        let restoreExtras = extraModifiers.reversed().map { InputMessage.Action.keyDown($0) }
-        enqueueOrderedInput(releaseExtras + pressShortcut + releaseShortcut + restoreExtras)
+        let restoreHeld = heldModifiers.reversed().map { InputMessage.Action.keyDown($0) }
+        enqueueOrderedInput(releaseHeld + pressShortcut + releaseShortcut + restoreHeld)
     }
 
     public func cancelFileTransfer(_ id: UUID) {
@@ -401,13 +425,13 @@ public enum ControllerMouseEvent {
     }
 
     public func mouse(
-        _ event: ControllerMouseEvent, at position: CGPoint, in picture: CGRect, overLocalControls: Bool = false
+        _ event: ControllerMouseEvent, at position: CGPoint, in picture: CGRect, blocksForwarding: Bool = false
     ) {
         guard !isFileDragTargeted, !isShuttingDown, !inputSuspendedForReconnect, inputChannelState != .closed,
               position.x.isFinite, position.y.isFinite,
               picture.width.isFinite, picture.height.isFinite, picture.width > 0, picture.height > 0,
               picture.minX.isFinite, picture.minY.isFinite else { return }
-        if overLocalControls || !picture.contains(position) {
+        if blocksForwarding || !picture.contains(position) {
             guard case .up(let button, _) = event, localButtons.contains(button) else { return }
         }
         let point = CGPoint(x: min(1, max(0, (position.x - picture.minX) / picture.width)),
