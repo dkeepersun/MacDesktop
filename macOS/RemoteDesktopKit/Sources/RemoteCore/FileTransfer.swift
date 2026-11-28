@@ -17,26 +17,6 @@ package enum FileTransferEvent {
     case skippedLinks(Int)
 }
 
-@MainActor package final class FileTransferCleanup {
-    private var pending: [UUID: Task<Void, Never>] = [:]
-
-    package init() {}
-
-    func discard(_ writer: FileTransferWriter) {
-        let id = UUID()
-        pending[id] = Task {
-            await writer.discard()
-            pending[id] = nil
-        }
-    }
-
-    package func waitForCompletion() async {
-        while let task = pending.values.first {
-            await task.value
-        }
-    }
-}
-
 @MainActor final class FileTransfer {
     // The sender waits for the disk acknowledgement after every window.
     private static let window = 32
@@ -114,7 +94,6 @@ package enum FileTransferEvent {
 
     private let sender: TransferSender
     private let configuration: FileTransferConfiguration
-    private let cleanup: FileTransferCleanup
     private let onStart: (UUID, UInt64) -> Void
     private let onFiles: (UUID, [URL]) -> Void
     private let onDiscard: (UUID) -> Bool
@@ -125,19 +104,18 @@ package enum FileTransferEvent {
     private var outgoing: Outgoing?
     private var pendingSelection: (selection: FileSelection, revision: UInt64)?
     private var incoming: Incoming?
-    // UUIDs are unique for the life of the channel, including across clipboard preference changes.
+    // File transfer UUIDs stay unique across clipboard preference changes.
     private var knownFileIDs: Set<UUID> = []
     private var pendingTerminals: [TransferControl] = []
     private var isFlushing = false
 
-    init(sender: TransferSender, configuration: FileTransferConfiguration, cleanup: FileTransferCleanup,
+    init(sender: TransferSender, configuration: FileTransferConfiguration,
          now: @escaping () -> ContinuousClock.Instant,
          onStart: @escaping (UUID, UInt64) -> Void, onFiles: @escaping (UUID, [URL]) -> Void,
          onDiscard: @escaping (UUID) -> Bool, onRejectedStart: @escaping (UUID, TransferControl.Failure) -> Void,
          onEvent: @escaping (FileTransferEvent) -> Void) {
         self.sender = sender
         self.configuration = configuration
-        self.cleanup = cleanup
         self.now = now
         self.onStart = onStart
         self.onFiles = onFiles
@@ -219,9 +197,9 @@ package enum FileTransferEvent {
                 // The receiving clipboard may already have committed the write.
                 guard !outgoing.cancelRequested else { return }
                 outgoing.cancelRequested = true
-                queueReply(TransferControl(.cancel, id: id))
+                queueReply(TransferControl(.fileCancel, id: id))
             } else {
-                if outgoing.started { pendingTerminals.append(TransferControl(.cancel, id: id)) }
+                if outgoing.started { pendingTerminals.append(TransferControl(.fileCancel, id: id)) }
                 finishOutgoing(outgoing, event: .cancelled(id))
                 flush()
             }
@@ -230,38 +208,32 @@ package enum FileTransferEvent {
         }
     }
 
-    func receive(_ control: TransferControl) -> Bool {
+    func receive(_ control: TransferControl) {
         let id = control.transferID
         switch control.type {
         case .fileStart:
             receiveStart(control)
-            return true
         case .fileProgress:
             receiveCredit(control)
-            return true
-        case .end where incoming?.progress.id == id:
-            if let incoming { receiveEnd(incoming) }
-            return true
-        case .ack where outgoing?.progress.id == id:
-            if let outgoing, outgoing.sentEnd { finishOutgoing(outgoing, event: .completed(id)) }
-            return true
-        case .cancel, .error:
+        case .fileEnd:
+            if let incoming, incoming.progress.id == id { receiveEnd(incoming) }
+        case .fileAck:
+            if let outgoing, outgoing.progress.id == id, outgoing.sentEnd {
+                finishOutgoing(outgoing, event: .completed(id))
+            }
+        case .fileCancel, .fileError:
             let reason = control.reason ?? .fileTransferFailed
             if let incoming, incoming.progress.id == id {
-                if control.type == .cancel {
+                if control.type == .fileCancel {
                     cancelIncoming(incoming)
                 } else {
                     finishIncoming(incoming, event: .failed(id, reason))
                 }
-                return true
-            }
-            if let outgoing, outgoing.progress.id == id {
-                finishOutgoing(outgoing, event: control.type == .cancel ? .cancelled(id) : .failed(id, reason))
-                return true
+            } else if let outgoing, outgoing.progress.id == id {
+                finishOutgoing(outgoing, event: control.type == .fileCancel ? .cancelled(id) : .failed(id, reason))
             }
         default: break
         }
-        return knownFileIDs.contains(id)
     }
 
     private func receiveStart(_ control: TransferControl) {
@@ -295,16 +267,14 @@ package enum FileTransferEvent {
         onEvent(.progress(transfer.progress.snapshot(at: now())))
     }
 
-    func receive(_ chunk: TransferChunk) -> Bool {
-        guard let transfer = incoming, transfer.progress.id == chunk.id else {
-            return knownFileIDs.contains(chunk.id)
-        }
+    func receive(_ chunk: TransferChunk) {
+        guard let transfer = incoming, transfer.progress.id == chunk.id else { return }
         let remaining = transfer.wireBytes - transfer.receivedBytes
         guard transfer.operation == nil, !transfer.creditPending, remaining > 0,
               Int(chunk.sequence) == transfer.sequence,
               chunk.payload.count == min(TransferChunk.maximumPayloadSize, remaining) else {
             reject(transfer, reason: .invalidContent)
-            return true
+            return
         }
         transfer.sequence += 1
         transfer.receivedBytes += chunk.payload.count
@@ -312,7 +282,6 @@ package enum FileTransferEvent {
         if transfer.payloads.count == Self.window || transfer.receivedBytes == transfer.wireBytes {
             writeWindow(transfer)
         }
-        return true
     }
 
     func rejectMalformedChunk(id: UUID) {
@@ -363,7 +332,7 @@ package enum FileTransferEvent {
         switch result {
         case .written:
             self.incoming = nil
-            queueReply(TransferControl(.ack, id: id))
+            queueReply(TransferControl(.fileAck, id: id))
             onEvent(.completed(id))
         case .changed:
             cancelIncoming(incoming)
@@ -376,14 +345,14 @@ package enum FileTransferEvent {
     private func reject(_ transfer: Incoming, reason: TransferControl.Failure) -> Bool {
         let id = transfer.progress.id
         guard finishIncoming(transfer, event: .failed(id, reason)) else { return false }
-        queueReply(TransferControl(.error, id: id, reason: reason))
+        queueReply(TransferControl(.fileError, id: id, reason: reason))
         return true
     }
 
     private func cancelIncoming(_ transfer: Incoming) {
         let id = transfer.progress.id
         if finishIncoming(transfer, event: .cancelled(id)) {
-            queueReply(TransferControl(.cancel, id: id))
+            queueReply(TransferControl(.fileCancel, id: id))
         }
     }
 
@@ -395,7 +364,7 @@ package enum FileTransferEvent {
         guard discarded || !respectingClipboardCommit else { return false }
         incoming = nil
         transfer.operation?.cancel()
-        cleanup.discard(transfer.writer)
+        Task { [writer = transfer.writer] in await writer.discard() }
         if discarded { onEvent(event) }
         return true
     }
@@ -445,7 +414,7 @@ package enum FileTransferEvent {
         defer { isFlushing = false }
         if let outgoing, let deadline = outgoing.replyDeadline, now() >= deadline {
             let id = outgoing.progress.id
-            if !outgoing.cancelRequested { pendingTerminals.append(TransferControl(.cancel, id: id)) }
+            if !outgoing.cancelRequested { pendingTerminals.append(TransferControl(.fileCancel, id: id)) }
             finishOutgoing(outgoing, event: .failed(id, .fileTransferFailed))
         }
         while let control = pendingTerminals.first {
@@ -501,7 +470,7 @@ package enum FileTransferEvent {
             if transfer.sequence == totalFrames {
                 transfer.sentEnd = true
                 transfer.replyDeadline = now() + Self.peerReplyTimeout
-                if !sender.send(TransferControl(.end, id: transfer.progress.id)) {
+                if !sender.send(TransferControl(.fileEnd, id: transfer.progress.id)) {
                     transfer.sentEnd = false
                     transfer.replyDeadline = nil
                 }
@@ -523,7 +492,7 @@ package enum FileTransferEvent {
                 flush()
             } catch {
                 guard let self, let transfer, outgoing === transfer else { return }
-                pendingTerminals.append(TransferControl(.error, id: id, reason: .fileTransferFailed))
+                pendingTerminals.append(TransferControl(.fileError, id: id, reason: .fileTransferFailed))
                 finishOutgoing(transfer, event: .failed(id, .fileTransferFailed))
                 flush()
             }

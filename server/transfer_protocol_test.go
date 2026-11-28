@@ -39,7 +39,10 @@ func TestTransferFixturesRoundTrip(t *testing.T) {
 		{"start-mixed", "start"},
 		{"file-start", "fileStart"},
 		{"file-progress", "fileProgress"},
-		{"error-file-transfer-failed", "error"},
+		{"file-end", "fileEnd"},
+		{"file-cancel", "fileCancel"},
+		{"file-ack", "fileAck"},
+		{"error-file-transfer-failed", "fileError"},
 		{"end", "end"},
 		{"cancel", "cancel"},
 		{"ack", "ack"},
@@ -147,28 +150,43 @@ func TestTransferFixturesRoundTrip(t *testing.T) {
 		})
 	}
 
-	t.Run("binary chunk", func(t *testing.T) {
-		const headerSize = 20
-		original, err := os.ReadFile("../protocol/transfer/chunk.hex")
-		if err != nil {
-			t.Fatal(err)
-		}
-		packet, err := hex.DecodeString(strings.TrimSpace(string(original)))
-		if err != nil || len(packet) <= headerSize || len(packet) > 64*1024 {
-			t.Fatalf("invalid binary chunk: %x (%v)", packet, err)
-		}
+	fileManifest, err := os.ReadFile("../protocol/transfer/file-manifest.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		fixture string
+		kind    byte
+		payload []byte
+	}{
+		{"chunk", 1, []byte("你好")},
+		{"file-chunk", 2, append(bytes.TrimSpace(fileManifest), "你好"...)},
+	} {
+		t.Run(tc.fixture, func(t *testing.T) {
+			const headerSize = 21
+			original, err := os.ReadFile(filepath.Join("../protocol/transfer", tc.fixture+".hex"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			packet, err := hex.DecodeString(strings.TrimSpace(string(original)))
+			if err != nil || len(packet) <= headerSize || len(packet) > 64*1024 {
+				t.Fatalf("invalid binary chunk: %x (%v)", packet, err)
+			}
 
-		transferID := [16]byte(packet[:16])
-		sequence := binary.BigEndian.Uint32(packet[16:headerSize])
-		payload := packet[headerSize:]
-		if hex.EncodeToString(transferID[:]) != strings.ToLower(strings.ReplaceAll(id, "-", "")) ||
-			sequence != 0 || string(payload) != "你好" {
-			t.Fatalf("invalid chunk fields: %x", packet)
-		}
-		encoded := binary.BigEndian.AppendUint32(transferID[:], sequence)
-		encoded = append(encoded, payload...)
-		if !bytes.Equal(encoded, packet) {
-			t.Fatalf("round trip changed %x to %x", packet, encoded)
-		}
-	})
+			transferID := [16]byte(packet[1:17])
+			sequence := binary.BigEndian.Uint32(packet[17:headerSize])
+			payload := packet[headerSize:]
+			if packet[0] != tc.kind ||
+				hex.EncodeToString(transferID[:]) != strings.ToLower(strings.ReplaceAll(id, "-", "")) ||
+				sequence != 0 || !bytes.Equal(payload, tc.payload) {
+				t.Fatalf("invalid chunk fields: %x", packet)
+			}
+			encoded := append([]byte{tc.kind}, transferID[:]...)
+			encoded = binary.BigEndian.AppendUint32(encoded, sequence)
+			encoded = append(encoded, payload...)
+			if !bytes.Equal(encoded, packet) {
+				t.Fatalf("round trip changed %x to %x", packet, encoded)
+			}
+		})
+	}
 }

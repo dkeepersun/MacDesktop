@@ -2545,7 +2545,9 @@ private func largeCursorImage() throws -> Data {
     let sample = directory.appendingPathComponent("sample.bin")
     try Data(repeating: 7, count: 1024 * 1024).write(to: sample)
     let files = FileTransferConfiguration(
-        receivingFolder: LocalReceivingFolder(directory: directory.appendingPathComponent("receiving-folder", isDirectory: true))
+        receivingFolder: LocalReceivingFolder(
+            directory: directory.appendingPathComponent("receiving-folder", isDirectory: true), owner: .controller
+        )
     )
     let controllerClipboard = SessionTestClipboard()
     let hostClipboard = SessionTestClipboard()
@@ -2621,12 +2623,57 @@ private func largeCursorImage() throws -> Data {
     await host.close()
 }
 
-@Test(.timeLimit(.minutes(1)), arguments: [true, false], [true, false])
-@MainActor func shutdownWaitsForAnInterruptedFileWrite(receivingOnHost: Bool, disconnectFirst: Bool) async throws {
+@Test(.timeLimit(.minutes(1)), arguments: [Device.Role.host, .controller])
+@MainActor func appAndSessionStartupDiscardOnlyTheirStaleTransfers(role: Device.Role) async throws {
     let directory = URL(fileURLWithPath: #filePath)
         .appending(path: "../../../../../.cache/file-transfer-tests/\(UUID())")
         .standardizedFileURL
-    let folder = BlockingReceivingFolder(directory: directory)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    func makeStaleDirectory(for role: Device.Role) throws -> URL {
+        let url = directory.appendingPathComponent(".transfer-\(role.rawValue)-\(UUID())", isDirectory: true)
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        try Data([1]).write(to: url.appendingPathComponent("partial.bin"))
+        return url
+    }
+    let startupStale = try makeStaleDirectory(for: role)
+    let otherAppStale = try makeStaleDirectory(for: role == .host ? .controller : .host)
+    let finished = directory.appendingPathComponent(".transfer-\(role.rawValue)-\(UUID())")
+    try Data([2]).write(to: finished)
+    let link = directory.appendingPathComponent(".transfer-\(role.rawValue)-\(UUID())")
+    try FileManager.default.createSymbolicLink(at: link, withDestinationURL: otherAppStale)
+    let folder = LocalReceivingFolder(directory: directory, owner: role)
+    let files = FileTransferConfiguration(receivingFolder: folder)
+    let fixture = try await ControllerFixture(clipboard: SessionTestClipboard(), fileTransfers: role == .controller ? files : nil)
+    defer { fixture.connection.finish() }
+    let peer = BufferedHostPeer { _ in }
+    let host = HostSessionEngine(
+        capture: InputTestCapture(), access: GrantedHostPermissionAccess(), inject: { _ in true },
+        clipboard: SessionTestClipboard(), fileTransfers: role == .host ? files : nil,
+        makePeer: { _, _ in peer }, send: { _ in }
+    )
+    #expect(try await waitFor(.seconds(2)) { !FileManager.default.fileExists(atPath: startupStale.path) })
+
+    let sessionStale = try makeStaleDirectory(for: role)
+    let active = try folder.makeStagingDirectory()
+    if role == .controller {
+        try await fixture.startSession()
+    } else {
+        try await host.receive(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
+    }
+    #expect(try await waitFor(.seconds(2)) { !FileManager.default.fileExists(atPath: sessionStale.path) })
+    #expect(FileManager.default.fileExists(atPath: active.path))
+    #expect(try Data(contentsOf: finished) == Data([2]))
+    #expect(try Data(contentsOf: otherAppStale.appendingPathComponent("partial.bin")) == Data([1]))
+    #expect(try FileManager.default.destinationOfSymbolicLink(atPath: link.path) == otherAppStale.path)
+    await host.close()
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: [true, false], [true, false])
+@MainActor func shutdownDoesNotWaitForAnInterruptedFileWrite(receivingOnHost: Bool, disconnectFirst: Bool) async throws {
+    let directory = URL(fileURLWithPath: #filePath)
+        .appending(path: "../../../../../.cache/file-transfer-tests/\(UUID())")
+        .standardizedFileURL
+    let folder = BlockingReceivingFolder(directory: directory, owner: receivingOnHost ? .host : .controller)
     defer { try? FileManager.default.removeItem(at: directory) }
     defer { folder.resumeWrite() }
     let files = FileTransferConfiguration(receivingFolder: folder)
@@ -2653,7 +2700,7 @@ private func largeCursorImage() throws -> Data {
     let id = UUID()
     let manifest = Data(#"[{"root":0,"path":["sample.bin"],"byteCount":1}]"#.utf8)
     let start = TransferControl(.fileStart, id: id, byteCount: 1, manifestByteCount: manifest.count, revision: 1)
-    let chunk = TransferChunk(id: id, sequence: 0, payload: manifest + Data([7]))
+    let chunk = TransferChunk(kind: .file, id: id, sequence: 0, payload: manifest + Data([7]))
     receiver.onTransfer?(.message(try JSONEncoder().encode(start), isBinary: false))
     receiver.onTransfer?(.message(chunk.encode(), isBinary: true))
     try #require(await waitFor(.seconds(2)) {
@@ -2676,10 +2723,12 @@ private func largeCursorImage() throws -> Data {
     try #require(await waitFor(.seconds(2)) { receiver.onTransfer == nil })
     // Hold the write beyond the host's one-second signaling shutdown budget.
     let returnedWhileWriting = try await waitFor(.milliseconds(1200)) { didShutDown }
-    #expect(!returnedWhileWriting)
+    #expect(returnedWhileWriting)
     folder.resumeWrite()
     await shutdown.value
-    #expect(try FileManager.default.contentsOfDirectory(atPath: directory.path).isEmpty)
+    #expect(try await waitFor(.seconds(2)) {
+        try FileManager.default.contentsOfDirectory(atPath: directory.path).isEmpty
+    })
     await host.close()
 }
 
@@ -2687,8 +2736,8 @@ private final class BlockingReceivingFolder: FileReceivingFolder {
     private let folder: LocalReceivingFolder
     private let writeGate = DispatchSemaphore(value: 0)
 
-    init(directory: URL) {
-        folder = LocalReceivingFolder(directory: directory)
+    init(directory: URL, owner: Device.Role) {
+        folder = LocalReceivingFolder(directory: directory, owner: owner)
     }
 
     func makeStagingDirectory() throws -> URL {
@@ -2702,6 +2751,7 @@ private final class BlockingReceivingFolder: FileReceivingFolder {
         try folder.publish(roots, from: staging)
     }
     func discard(_ staging: URL) { folder.discard(staging) }
+    func discardStaleTransfers() { folder.discardStaleTransfers() }
 }
 
 private enum HostClipboardReadInterruption: CaseIterable, Sendable {

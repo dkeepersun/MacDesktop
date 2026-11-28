@@ -100,13 +100,13 @@ public typealias SendSignalingMessage = @MainActor (SignalingMessage) async thro
 
     package func installClipboardTransfer(
         clipboard: (any Clipboard)?, role: ClipboardTransfer.Role, enabled: Bool = true,
-        sleep: @escaping TransferSleep, files: FileTransferConfiguration?, fileCleanup: FileTransferCleanup,
+        sleep: @escaping TransferSleep, files: FileTransferConfiguration? = nil,
         onEvent: ((ClipboardTransferEvent) -> Void)? = nil
     ) {
+        files?.scheduleStagingCleanup()
         guard let clipboard, let channel = peer.transferChannel else { return }
         clipboardTransfer = ClipboardTransfer(clipboard: clipboard, channel: channel, role: role,
-                                              enabled: enabled, sleep: sleep, files: files,
-                                              fileCleanup: fileCleanup, onEvent: onEvent)
+                                              enabled: enabled, sleep: sleep, files: files, onEvent: onEvent)
     }
 
     package func observePath(_ handler: @escaping PeerPathHandler) {

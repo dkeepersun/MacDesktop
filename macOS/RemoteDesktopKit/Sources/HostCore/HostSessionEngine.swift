@@ -158,7 +158,6 @@ public enum HostSessionState: Equatable, Sendable {
     public let transferPresentation: TransferPresentation
     private let clipboard: (any Clipboard)?
     private let fileTransfers: FileTransferConfiguration?
-    let fileTransferCleanup = FileTransferCleanup()
     private let transferSleep: TransferSleep
     private let makePeer: MakeHostPeer
     private let videoConfiguration = SharedDisplayVideoConfiguration.lan
@@ -250,6 +249,7 @@ public enum HostSessionState: Equatable, Sendable {
             accessibility: access.accessibilityGranted
         )
         power?.preventSystemSleep()
+        fileTransfers?.scheduleStagingCleanup()
         schedulePermissionCheck()
         scheduleNotificationPermissionCheck()
         permissionMonitor = Task { [weak self] in
@@ -410,8 +410,7 @@ public enum HostSessionState: Equatable, Sendable {
         let sink = SessionVideoSink(try peer.addSharedDisplayTrack(configuration: videoConfiguration))
         captureSink = sink
         try peer.createDataChannel(label: inputChannelLabel)
-        current.installClipboardTransfer(clipboard: clipboard, role: .host, sleep: transferSleep,
-                                         files: fileTransfers, fileCleanup: fileTransferCleanup) {
+        current.installClipboardTransfer(clipboard: clipboard, role: .host, sleep: transferSleep, files: fileTransfers) {
             [weak self, weak current] event in
             guard let self, let current, session === current else { return }
             transferPresentation.receive(event)
@@ -639,7 +638,6 @@ public enum HostSessionState: Equatable, Sendable {
     public func close() async {
         _ = finish(.networkInterrupted, notify: false)
         await cleanupTask?.value
-        await fileTransferCleanup.waitForCompletion()
     }
 
     func endForShutdown() -> Task<Void, Never>? {

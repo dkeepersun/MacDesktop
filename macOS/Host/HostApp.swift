@@ -207,7 +207,7 @@ private final class HostStartup: NSObject, NSApplicationDelegate, NSWindowDelega
         notifications: SystemHostNotifications(),
         access: SystemHostPermissionAccess(), cursorSource: SystemCursorSource(),
         clipboard: SystemClipboard.general,
-        fileTransfers: FileTransferConfiguration(receivingFolder: LocalReceivingFolder.standard,
+        fileTransfers: FileTransferConfiguration(receivingFolder: LocalReceivingFolder.standard(for: .host),
                                                  confirmLargeFiles: FileTransferConfirmation.ask),
         makePeer: WebRTCSessionFactory.monitoringHostEncoder().makePeer, send: signaling.send
     )

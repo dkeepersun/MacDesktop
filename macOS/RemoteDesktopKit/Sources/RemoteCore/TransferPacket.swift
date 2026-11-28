@@ -2,7 +2,8 @@ import Foundation
 
 package struct TransferControl: Codable {
     package enum Kind: String, Codable {
-        case start, end, cancel, ack, error, clipboardSync, fileStart, fileProgress
+        case start, end, cancel, ack, error, clipboardSync
+        case fileStart, fileProgress, fileEnd, fileCancel, fileAck, fileError
     }
 
     package enum Failure: String, Codable {
@@ -36,15 +37,23 @@ package struct TransferControl: Codable {
 }
 
 package struct TransferChunk {
-    private static let headerSize = 20
+    package enum Kind: UInt8 {
+        case clipboard = 1
+        case file = 2
+    }
+
+    private static let sequenceOffset = 17
+    private static let headerSize = sequenceOffset + MemoryLayout<UInt32>.size
     package static let maximumPacketSize = 64 * 1024
     package static let maximumPayloadSize = maximumPacketSize - headerSize
 
+    package let kind: Kind
     package let id: UUID
     package let sequence: UInt32
     package let payload: Data
 
-    package init(id: UUID, sequence: UInt32, payload: Data) {
+    package init(kind: Kind = .clipboard, id: UUID, sequence: UInt32, payload: Data) {
+        self.kind = kind
         self.id = id
         self.sequence = sequence
         self.payload = payload
@@ -52,21 +61,23 @@ package struct TransferChunk {
 
     package init?(packet: Data) {
         guard packet.count > Self.headerSize, packet.count <= Self.maximumPacketSize,
-              let id = Self.transferID(in: packet) else { return nil }
+              let (kind, id) = Self.identity(in: packet) else { return nil }
         let sequence = packet.withUnsafeBytes {
-            $0.loadUnaligned(fromByteOffset: 16, as: UInt32.self)
+            $0.loadUnaligned(fromByteOffset: Self.sequenceOffset, as: UInt32.self)
         }
-        self.init(id: id, sequence: UInt32(bigEndian: sequence),
+        self.init(kind: kind, id: id, sequence: UInt32(bigEndian: sequence),
                   payload: packet.dropFirst(Self.headerSize))
     }
 
-    static func transferID(in packet: Data) -> UUID? {
-        guard packet.count >= MemoryLayout<uuid_t>.size else { return nil }
-        return packet.withUnsafeBytes { UUID(uuid: $0.loadUnaligned(as: uuid_t.self)) }
+    static func identity(in packet: Data) -> (kind: Kind, id: UUID)? {
+        guard packet.count >= sequenceOffset, let tag = packet.first, let kind = Kind(rawValue: tag) else { return nil }
+        let id = packet.withUnsafeBytes { UUID(uuid: $0.loadUnaligned(fromByteOffset: 1, as: uuid_t.self)) }
+        return (kind, id)
     }
 
     package func encode() -> Data {
-        var packet = withUnsafeBytes(of: id.uuid) { Data($0) }
+        var packet = Data([kind.rawValue])
+        withUnsafeBytes(of: id.uuid) { packet.append(contentsOf: $0) }
         withUnsafeBytes(of: sequence.bigEndian) { packet.append(contentsOf: $0) }
         packet.append(payload)
         return packet

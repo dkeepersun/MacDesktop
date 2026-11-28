@@ -1,10 +1,12 @@
 import Darwin
 import Foundation
+import Synchronization
 
 public protocol FileReceivingFolder: Sendable {
     func makeStagingDirectory() throws -> URL
     func publish(_ roots: [StagedFile], from staging: URL) throws -> [URL]
     func discard(_ staging: URL)
+    func discardStaleTransfers()
 }
 
 public struct StagedFile: Sendable {
@@ -13,44 +15,96 @@ public struct StagedFile: Sendable {
     public let isDirectory: Bool
 }
 
-public struct LocalReceivingFolder: FileReceivingFolder {
+public final class LocalReceivingFolder: FileReceivingFolder {
     public let directory: URL
+    private let owner: Device.Role
+    private let activeStaging = Mutex<Set<String>>([])
 
-    public init(directory: URL) {
+    public init(directory: URL, owner: Device.Role) {
         self.directory = directory
+        self.owner = owner
     }
 
-    public static var standard: Self {
-        Self(directory: URL.downloadsDirectory.appendingPathComponent("远程桌面", isDirectory: true))
+    public static func standard(for owner: Device.Role) -> LocalReceivingFolder {
+        LocalReceivingFolder(directory: URL.downloadsDirectory.appendingPathComponent("远程桌面", isDirectory: true),
+                             owner: owner)
     }
 
     public func makeStagingDirectory() throws -> URL {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let staging = directory.appendingPathComponent(".transfer-\(UUID())", isDirectory: true)
-        guard mkdir(staging.path, 0o700) == 0 else { throw fileSystemError() }
-        return staging
+        let name = Self.stagingPrefix(for: owner) + UUID().uuidString
+        let staging = directory.appendingPathComponent(name, isDirectory: true)
+        return try activeStaging.withLock { active in
+            guard mkdir(staging.path, 0o700) == 0 else { throw fileSystemError() }
+            active.insert(name)
+            return staging
+        }
     }
 
     public func publish(_ roots: [StagedFile], from staging: URL) throws -> [URL] {
         let published = try roots.map(moveWithoutReplacing)
         // Finder or a sync process can replace a published path. Cleanup is confined to staging.
         try Task.checkCancellation()
-        try FileManager.default.removeItem(at: staging)
+        try removeStaging(staging)
         return published
     }
 
     public func discard(_ staging: URL) {
-        try? FileManager.default.removeItem(at: staging)
+        try? removeStaging(staging)
+    }
+
+    public func discardStaleTransfers() {
+        let manager = FileManager.default
+        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey]
+        guard let children = try? manager.contentsOfDirectory(
+            at: directory, includingPropertiesForKeys: Array(keys)
+        ) else { return }
+        for child in children {
+            let name = child.lastPathComponent
+            guard Self.isStagingName(name, for: owner), !activeStaging.withLock({ $0.contains(name) }),
+                  let values = try? child.resourceValues(forKeys: keys),
+                  values.isDirectory == true, values.isSymbolicLink == false else { continue }
+            try? manager.removeItem(at: child)
+        }
+    }
+
+    private func removeStaging(_ staging: URL) throws {
+        defer { _ = activeStaging.withLock { $0.remove(staging.lastPathComponent) } }
+        try FileManager.default.removeItem(at: staging)
+    }
+
+    private static func stagingPrefix(for owner: Device.Role) -> String {
+        ".transfer-\(owner.rawValue)-"
+    }
+
+    private static func isStagingName(_ name: String, for owner: Device.Role) -> Bool {
+        let prefix = stagingPrefix(for: owner)
+        return name.hasPrefix(prefix) && UUID(uuidString: String(name.dropFirst(prefix.count))) != nil
     }
 
     private func moveWithoutReplacing(_ item: StagedFile) throws -> URL {
-        var number = 1
-        while true {
-            try Task.checkCancellation()
-            let candidate = numberedName(item.name, isDirectory: item.isDirectory, number: number)
-            let url = directory.appendingPathComponent(candidate, isDirectory: item.isDirectory)
-            if renamex_np(item.url.path, url.path, UInt32(RENAME_EXCL)) == 0 { return url }
-            guard errno == EEXIST else { throw fileSystemError() }
+        try placeWithoutReplacing(item.name, isDirectory: item.isDirectory, in: directory) { url in
+            let name = url.lastPathComponent
+            if item.isDirectory && (Self.isStagingName(name, for: .host) || Self.isStagingName(name, for: .controller)) {
+                throw POSIXError(.EEXIST)
+            }
+            guard renamex_np(item.url.path, url.path, UInt32(RENAME_EXCL)) == 0 else { throw fileSystemError() }
+            return url
+        }
+    }
+}
+
+private func placeWithoutReplacing<Result>(
+    _ name: String, isDirectory: Bool, in directory: URL, place: (URL) throws -> Result
+) throws -> Result {
+    var number = 1
+    while true {
+        try Task.checkCancellation()
+        let candidate = numberedName(name, isDirectory: isDirectory, number: number)
+        let url = directory.appendingPathComponent(candidate, isDirectory: isDirectory)
+        do {
+            return try place(url)
+        } catch let error as POSIXError where error.code == .EEXIST {
             number += 1
         }
     }
@@ -89,6 +143,12 @@ public struct FileTransferConfiguration: Sendable {
     ) {
         self.receivingFolder = receivingFolder
         confirm = confirmLargeFiles
+    }
+
+    package func scheduleStagingCleanup() {
+        Task.detached(priority: .utility) { [receivingFolder] in
+            receivingFolder.discardStaleTransfers()
+        }
     }
 }
 
@@ -380,7 +440,7 @@ actor FileTransferReader {
             try Task.checkCancellation()
             let length = min(TransferChunk.maximumPayloadSize, wireBytes - offset)
             let payload = try read(length)
-            let chunk = TransferChunk(id: id, sequence: UInt32(sequence + packets.count), payload: payload)
+            let chunk = TransferChunk(kind: .file, id: id, sequence: UInt32(sequence + packets.count), payload: payload)
             packets.append(chunk.encode())
             offset += length
         }
@@ -559,19 +619,14 @@ actor FileTransferWriter {
     }
 
     private func makeEntry(named name: String, isDirectory: Bool, in parent: URL) throws -> (URL, FileHandle?) {
-        var number = 1
-        while true {
-            try Task.checkCancellation()
-            let candidate = numberedName(name, isDirectory: isDirectory, number: number)
-            let url = parent.appendingPathComponent(candidate, isDirectory: isDirectory)
+        try placeWithoutReplacing(name, isDirectory: isDirectory, in: parent) { url in
             if isDirectory {
-                if mkdir(url.path, 0o755) == 0 { return (url, nil) }
-            } else {
-                let fd = open(url.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o644)
-                if fd >= 0 { return (url, FileHandle(fileDescriptor: fd, closeOnDealloc: true)) }
+                guard mkdir(url.path, 0o755) == 0 else { throw fileSystemError() }
+                return (url, nil)
             }
-            guard errno == EEXIST else { throw fileSystemError() }
-            number += 1
+            let fd = open(url.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o644)
+            guard fd >= 0 else { throw fileSystemError() }
+            return (url, FileHandle(fileDescriptor: fd, closeOnDealloc: true))
         }
     }
 }
