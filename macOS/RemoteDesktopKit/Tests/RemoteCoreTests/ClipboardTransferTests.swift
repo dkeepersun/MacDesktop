@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import RemoteCore
 import Synchronization
@@ -868,6 +869,8 @@ private enum SystemClipboardInterleaving: CaseIterable, Sendable {
     let document = files.source.appendingPathComponent("文档.txt")
     let contents = Data(repeating: 0xCD, count: 2_300_000)
     try contents.write(to: document)
+    try #require(chflags(document.path, UInt32(UF_IMMUTABLE)) == 0)
+    defer { chflags(document.path, 0) }
     let link = sourceDirectory.appendingPathComponent("链接")
     try FileManager.default.createSymbolicLink(at: link, withDestinationURL: document)
     try Data("原来的文档".utf8).write(to: files.destination.appendingPathComponent("文档.txt"))
@@ -990,17 +993,23 @@ private enum SystemClipboardInterleaving: CaseIterable, Sendable {
     #expect(try FileManager.default.contentsOfDirectory(atPath: files.destination.path).isEmpty)
 }
 
-@Test @MainActor func finderCopyRejectsAnInPlaceSourceEditBetweenBatchesAndCanRetry() async throws {
+@Test @MainActor func finderCopyDiscardsStagingIfTheNextSourceChangesSizeAndCanRetry() async throws {
     let files = try TransferDirectories()
     defer { files.remove() }
-    let source = files.source.appendingPathComponent("editing.bin")
+    let first = files.source.appendingPathComponent("first.bin")
+    let second = files.source.appendingPathComponent("second.txt")
     let original = Data(repeating: 0x41, count: 3 * 1024 * 1024)
-    try original.write(to: source)
+    try original.write(to: first)
+    try Data("old".utf8).write(to: second)
     let pair = ClipboardPair(fileConfiguration: files.configuration)
     defer { pair.close() }
-    pair.hostClipboard.copyFiles([source])
+    pair.controllerChannel.receive(try pair.collectCopy("保留此内容", from: .host))
+    pair.deliver()
+    let clipboardBefore = pair.controllerClipboard.items
+    let changeCount = pair.controllerClipboard.changeCount
+    pair.hostClipboard.copyFiles([first, second])
 
-    // Hold the receiver's first credit so the second batch cannot be read yet.
+    // Hold the first credit so the second file cannot have been opened yet.
     try #require(await pair.waitFor {
         pair.host.checkClipboard()
         pair.hostChannel.drain(to: pair.controllerChannel)
@@ -1008,29 +1017,78 @@ private enum SystemClipboardInterleaving: CaseIterable, Sendable {
         return pair.controllerChannel.controls.contains { $0.type == .fileProgress }
     })
     let id = try #require(pair.controllerChannel.controls.first { $0.type == .fileProgress }?.transferID)
-    let writer = try FileHandle(forWritingTo: source)
-    defer { try? writer.close() }
-    try writer.write(contentsOf: Data([0x42]))
-    try writer.seek(toOffset: UInt64(original.count - 1))
-    try writer.write(contentsOf: Data([0x43]))
-    try writer.close()
+    let edited = Data("longer content".utf8)
+    try edited.write(to: second)
 
-    try #require(await pair.driveFileTransfers {
-        pair.completedFiles.contains(id) || (pair.fileFailures.count == 2 && files.receivedNames == [])
+    pair.controllerChannel.drain(to: pair.hostChannel)
+    try #require(await pair.waitFor {
+        pair.host.checkClipboard()
+        return !pair.hostChannel.controls.isEmpty
     })
+    let error = try #require(pair.hostChannel.controls.first)
+    #expect(error.type == .fileError)
+    #expect(error.transferID == id)
+    #expect(error.reason == .fileTransferFailed)
+    pair.hostChannel.drain(to: pair.controllerChannel)
+    try #require(await pair.waitFor { files.receivedNames == [] })
     #expect(pair.fileFailures == [.fileTransferFailed, .fileTransferFailed])
     #expect(pair.completedFiles.isEmpty)
-    #expect(pair.controllerClipboard.changeCount == 0)
-    try #require(files.receivedNames == [])
+    #expect(!pair.controllerChannel.controls.contains { $0.type == .fileAck })
+    #expect(pair.controllerClipboard.items == clipboardBefore)
+    #expect(pair.controllerClipboard.changeCount == changeCount)
 
-    pair.hostClipboard.copyFiles([source])
+    pair.hostClipboard.copyFiles([first, second])
     try #require(await pair.driveFileTransfers { pair.completedFiles.count == 2 })
-    let received = files.destination.appendingPathComponent("editing.bin")
-    var edited = original
-    edited[0] = 0x42
-    edited[edited.count - 1] = 0x43
-    #expect(try Data(contentsOf: received) == edited)
-    #expect(files.receivedNames == ["editing.bin"])
+    let receivedFirst = files.destination.appendingPathComponent("first.bin")
+    let receivedSecond = files.destination.appendingPathComponent("second.txt")
+    #expect(try Data(contentsOf: receivedFirst) == original)
+    #expect(try Data(contentsOf: receivedSecond) == edited)
+    #expect(files.receivedNames == ["first.bin", "second.txt"])
+    #expect(pair.controllerClipboard.items == [receivedFirst, receivedSecond].map {
+        [.init(.fileURL, Data($0.absoluteString.utf8))]
+    })
+}
+
+@Test @MainActor func finderCopyKeepsACompleteVersionAcrossSharedMappingEdits() async throws {
+    let files = try TransferDirectories()
+    defer { files.remove() }
+    let source = files.source.appendingPathComponent("mapped.bin")
+    let original = Data(repeating: 0x41, count: 3 * 1024 * 1024)
+    var beforeMapping = original
+    beforeMapping[0] = 0x44
+    beforeMapping[original.count - 1] = 0x44
+    try beforeMapping.write(to: source)
+    let writer = try FileHandle(forUpdating: source)
+    defer { try? writer.close() }
+    let mapping = try #require(mmap(nil, original.count, PROT_READ | PROT_WRITE, MAP_SHARED, writer.fileDescriptor, 0))
+    try #require(mapping != MAP_FAILED)
+    defer { munmap(mapping, original.count) }
+    let bytes = mapping.assumingMemoryBound(to: UInt8.self)
+    // Dirty both pages before the sender opens the file. Later writes through this mapping can leave stat unchanged.
+    bytes[0] = 0x41
+    bytes[original.count - 1] = 0x41
+
+    let pair = ClipboardPair(fileConfiguration: files.configuration)
+    defer { pair.close() }
+    pair.hostClipboard.copyFiles([source])
+    try #require(await pair.waitFor {
+        pair.host.checkClipboard()
+        pair.hostChannel.drain(to: pair.controllerChannel)
+        pair.controller.checkClipboard()
+        return pair.controllerChannel.controls.contains { $0.type == .fileProgress }
+    })
+    // The source changes from AA to BA to BC while the sender waits for the batch credit.
+    bytes[0] = 0x42
+    bytes[original.count - 1] = 0x43
+
+    try #require(await pair.driveFileTransfers { pair.completedFiles.count == 2 || !pair.fileFailures.isEmpty })
+    #expect(pair.fileFailures.isEmpty)
+    let received = files.destination.appendingPathComponent("mapped.bin")
+    let contents = try Data(contentsOf: received)
+    #expect(contents.first == 0x41)
+    #expect(contents.last == 0x41)
+    #expect(contents == original)
+    #expect(files.receivedNames == ["mapped.bin"])
     #expect(pair.controllerClipboard.items == [[.init(.fileURL, Data(received.absoluteString.utf8))]])
 }
 
