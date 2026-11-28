@@ -8,6 +8,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -26,7 +27,7 @@ const (
 	failureWindow          = 15 * time.Minute
 	maxFailuresPerAccount  = 5
 	maxFailuresPerAddress  = 20
-	maxTrackedFailureKeys  = 4096
+	maxTrackedFailureKeys  = 1 << 16
 )
 
 type accountErrorCode string
@@ -40,6 +41,7 @@ const (
 	codeInviteInvalid      accountErrorCode = "inviteInvalid"
 	codeInvalidCredentials accountErrorCode = "invalidCredentials"
 	codeInvalidDevice      accountErrorCode = "invalidDevice"
+	codeDeviceInUse        accountErrorCode = "deviceInUse"
 	codeTooManyAttempts    accountErrorCode = "tooManyAttempts"
 	codeInternal           accountErrorCode = "internalError"
 )
@@ -83,21 +85,22 @@ func newAccountsHandler(store *accountStore) http.Handler {
 }
 
 func (api *accountsAPI) register(w http.ResponseWriter, r *http.Request) {
-	address := clientAddress(r)
-	if wait := api.failures.blocked(address); wait > 0 {
-		writeTooManyAttempts(w, wait)
-		return
-	}
 	var request registerRequest
 	if !decodeAccountRequest(w, r, &request) {
 		return
 	}
+	// Count the attempt before checking the code, so concurrent guesses cannot all slip through.
+	attempt, wait := api.failures.begin(clientAddress(r))
+	if wait > 0 {
+		writeTooManyAttempts(w, wait)
+		return
+	}
 	account, err := api.store.register(request.Email, request.Password, request.InviteCode)
+	// Only wrong or missing codes count as failures; anything else gives the attempt back.
+	if !errors.Is(err, errInviteInvalid) && !errors.Is(err, errInviteRequired) {
+		attempt.cancel()
+	}
 	if err != nil {
-		// Guessing invite codes counts against the address.
-		if errors.Is(err, errInviteInvalid) || errors.Is(err, errInviteRequired) {
-			api.failures.record(address)
-		}
 		writeAccountError(w, err)
 		return
 	}
@@ -105,33 +108,30 @@ func (api *accountsAPI) register(w http.ResponseWriter, r *http.Request) {
 }
 
 func (api *accountsAPI) login(w http.ResponseWriter, r *http.Request) {
-	address := clientAddress(r)
-	if wait := api.failures.blocked(address); wait > 0 {
-		writeTooManyAttempts(w, wait)
-		return
-	}
 	var request loginRequest
 	if !decodeAccountRequest(w, r, &request) {
 		return
 	}
-	accountKey := "account:" + strings.ToLower(strings.TrimSpace(request.Email))
-	if wait := api.failures.blocked(accountKey); wait > 0 {
+	address := clientAddress(r)
+	// Count per email and address together: someone elsewhere cannot lock the owner out,
+	// and the limit behaves the same whether or not the email has an account.
+	email, err := normalizeEmail(request.Email)
+	if err != nil {
+		email = strings.TrimSpace(request.Email)
+	}
+	attempt, wait := api.failures.begin(address, "account:"+email+"|"+address)
+	if wait > 0 {
 		writeTooManyAttempts(w, wait)
 		return
 	}
 	credential, account, err := api.store.login(request.Email, request.Password, request.Device)
+	if !errors.Is(err, errInvalidCredentials) {
+		attempt.cancel()
+	}
 	if err != nil {
-		if errors.Is(err, errInvalidCredentials) {
-			api.failures.record(address)
-			// Only real accounts are tracked, so made-up emails cannot crowd them out of the limiter.
-			if api.store.hasAccount(request.Email) {
-				api.failures.record(accountKey)
-			}
-		}
 		writeAccountError(w, err)
 		return
 	}
-	api.failures.clear(accountKey)
 	writeAccountJSON(w, http.StatusOK, loginResponse{Account: account, DeviceCredential: credential})
 }
 
@@ -165,6 +165,8 @@ func writeAccountError(w http.ResponseWriter, err error) {
 		status, code = http.StatusBadRequest, codeWeakPassword
 	case errors.Is(err, errInvalidDevice):
 		status, code = http.StatusBadRequest, codeInvalidDevice
+	case errors.Is(err, errDeviceInUse):
+		status, code = http.StatusConflict, codeDeviceInUse
 	case errors.Is(err, errEmailTaken):
 		status, code = http.StatusConflict, codeEmailTaken
 	case errors.Is(err, errInviteRequired):
@@ -191,21 +193,31 @@ func writeAccountJSON(w http.ResponseWriter, status int, body any) {
 	_ = json.NewEncoder(w).Encode(body)
 }
 
-// clientAddress is the peer's IP. The Go service is reached directly, not through a proxy,
-// so forwarding headers are ignored.
+// clientAddress is the peer's IPv4 address or IPv6 /64. The Go service is reached directly,
+// not through a proxy, so forwarding headers are ignored.
 func clientAddress(r *http.Request) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
 		host = r.RemoteAddr
 	}
+	if ip := net.ParseIP(host); ip != nil && ip.To4() == nil {
+		host = ip.Mask(net.CIDRMask(64, 128)).String() + "/64"
+	}
 	return "address:" + host
 }
 
-// failureLimiter counts failed attempts per key within a sliding window.
+// failureLimiter counts failed attempts per key within a sliding window. An attempt is
+// counted when it begins and given back with cancel when it turns out not to be a failure.
 type failureLimiter struct {
 	mu       sync.Mutex
 	now      func() time.Time
 	failures map[string][]time.Time
+}
+
+type failureAttempt struct {
+	limiter *failureLimiter
+	keys    []string
+	at      time.Time
 }
 
 func newFailureLimiter(now func() time.Time) *failureLimiter {
@@ -219,40 +231,63 @@ func failureLimit(key string) int {
 	return maxFailuresPerAddress
 }
 
-// blocked reports how long key must wait before its next attempt, or 0.
-func (l *failureLimiter) blocked(key string) time.Duration {
+// begin counts an attempt against every key, or reports how long to wait when any key is at
+// its limit. When the table is full of recent failures, new keys wait too, so filling the
+// table cannot switch the limit off.
+func (l *failureLimiter) begin(keys ...string) (failureAttempt, time.Duration) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	recent := l.recent(key)
-	if len(recent) < failureLimit(key) {
-		return 0
-	}
-	return recent[len(recent)-failureLimit(key)].Add(failureWindow).Sub(l.now())
-}
-
-func (l *failureLimiter) record(key string) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if len(l.failures) >= maxTrackedFailureKeys {
-		for other := range l.failures {
-			if len(l.recent(other)) == 0 {
-				delete(l.failures, other)
+	now := l.now()
+	var wait time.Duration
+	for _, key := range keys {
+		recent := l.recent(key)
+		if len(recent) >= failureLimit(key) {
+			wait = max(wait, recent[len(recent)-failureLimit(key)].Add(failureWindow).Sub(now))
+		} else if recent == nil && len(l.failures) >= maxTrackedFailureKeys {
+			l.prune()
+			if len(l.failures) >= maxTrackedFailureKeys {
+				wait = max(wait, failureWindow)
 			}
 		}
 	}
-	if _, tracked := l.failures[key]; !tracked && len(l.failures) >= maxTrackedFailureKeys {
+	if wait > 0 {
+		return failureAttempt{}, wait
+	}
+	for _, key := range keys {
+		l.failures[key] = append(l.failures[key], now)
+	}
+	return failureAttempt{limiter: l, keys: keys, at: now}, 0
+}
+
+// cancel gives the attempt back.
+func (a failureAttempt) cancel() {
+	if a.limiter == nil {
 		return
 	}
-	l.failures[key] = append(l.recent(key), l.now())
-}
-
-func (l *failureLimiter) clear(key string) {
+	l := a.limiter
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	delete(l.failures, key)
+	for _, key := range a.keys {
+		times := l.failures[key]
+		if index := slices.Index(times, a.at); index >= 0 {
+			times = slices.Delete(times, index, index+1)
+		}
+		if len(times) == 0 {
+			delete(l.failures, key)
+		} else {
+			l.failures[key] = times
+		}
+	}
 }
 
-// recent drops failures older than the window. The caller holds l.mu.
+// prune drops keys with no failure inside the window. The caller holds l.mu.
+func (l *failureLimiter) prune() {
+	for key := range l.failures {
+		l.recent(key)
+	}
+}
+
+// recent drops failures older than the window and returns the rest. The caller holds l.mu.
 func (l *failureLimiter) recent(key string) []time.Time {
 	cutoff := l.now().Add(-failureWindow)
 	times := l.failures[key]
