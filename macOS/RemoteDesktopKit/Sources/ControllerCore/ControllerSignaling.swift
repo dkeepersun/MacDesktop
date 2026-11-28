@@ -1,6 +1,7 @@
 import Foundation
 import Network
 import RemoteCore
+import Security
 
 public enum ServerConnectionStatus: Equatable {
     case reconnecting
@@ -34,11 +35,28 @@ public enum ServerConnectionFailure: LocalizedError, Equatable {
         case nil:
             switch error as? NWError {
             case .dns: self = .addressResolution
-            case .tls: self = .certificate
+            case let .tls(status): self = Self.tlsFailure(for: status)
             case .posix(.ECONNREFUSED): self = .connectionRefused
             case .posix(.ETIMEDOUT): self = .timeout
             default: self = error is CancellationError ? .interrupted : .other(error.localizedDescription)
             }
+        }
+    }
+
+    private static func tlsFailure(for status: OSStatus) -> Self {
+        switch status {
+        case errSSLXCertChainInvalid, errSSLBadCert, errSSLUnknownRootCert, errSSLNoRootCert,
+             errSSLCertExpired, errSSLCertNotYetValid, errSSLHostNameMismatch, errSSLBadCertificateStatusResponse,
+             errSSLPeerBadCert, errSSLPeerUnsupportedCert, errSSLPeerCertRevoked, errSSLPeerCertExpired,
+             errSSLPeerCertUnknown, errSSLPeerUnknownCA, errSSLATSCertificateTrustViolation,
+             errSecCreateChainFailed, errSecHostNameMismatch, errSecInvalidRoot, errSecNotTrusted,
+             errSecCertificateExpired, errSecCertificateNotValidYet, errSecCertificateRevoked:
+            return .certificate
+        case errSSLPeerProtocolVersion:
+            return .other("TLS 握手失败：协议版本不兼容")
+        default:
+            let reason = SecCopyErrorMessageString(status, nil) as String? ?? "错误代码 \(status)"
+            return .other("TLS 握手失败：\(reason)")
         }
     }
 }

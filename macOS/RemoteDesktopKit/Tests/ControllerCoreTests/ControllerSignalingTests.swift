@@ -6,6 +6,7 @@ import Foundation
 import HostCore
 import Network
 import RemoteCore
+import Security
 import Synchronization
 import Testing
 @preconcurrency import WebRTC
@@ -210,7 +211,6 @@ private enum PreviousAddressState: CaseIterable {
 
 @Test(.timeLimit(.minutes(1)), arguments: [
     (NWError.dns(-65538) as any Error, ServerConnectionFailure.addressResolution),
-    (NWError.tls(-9812) as any Error, .certificate),
     (SignalingExit.accessDenied as any Error, .accessDenied),
 ])
 @MainActor func serverStatusReportsTheRegistrationFailure(error: any Error, expected: ServerConnectionFailure) async throws {
@@ -224,6 +224,40 @@ private enum PreviousAddressState: CaseIterable {
     connection.finish(throwing: error)
     try #require(await waitFor(.seconds(1)) { controller.serverStatus == .failed(expected) })
     #expect(controller.hosts.isEmpty)
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: [
+    (errSSLUnknownRootCert, "证书验证失败"),
+    (errSSLPeerProtocolVersion, "TLS 握手失败：协议版本不兼容"),
+])
+@MainActor func tlsFailuresExplainTheCauseInServerStatusAndConnectionTest(
+    status: OSStatus, expectedReason: String
+) async throws {
+    let live = FakeSignalingConnection(upgradesWebSocket: false)
+    let probe = FakeSignalingConnection(upgradesWebSocket: false)
+    let clock = ReconnectClock()
+    let controller = ControllerSessionEngine(
+        name: "MacBook", installationID: "install-1", makePeer: { _, _ in AnswerPeer() },
+        makeConnection: { $0 == "live" ? live : probe }, now: { clock.now }, sleepUntil: clock.sleep
+    )
+    let error = NWError.tls(status)
+    live.finish(throwing: error)
+    probe.finish(throwing: error)
+
+    controller.connect(to: "live")
+    try #require(await waitFor(.seconds(1)) {
+        if case .failed = controller.serverStatus { return true }
+        return false
+    })
+    if case let .failed(reason) = controller.serverStatus {
+        #expect(reason.localizedDescription == expectedReason)
+    }
+
+    let reason = await #expect(throws: ServerConnectionFailure.self) {
+        try await controller.testConnection(to: "draft", name: "MacBook", accessKey: "")
+    }
+    #expect(reason?.localizedDescription == expectedReason)
+    #expect(probe.aborted)
 }
 
 @Test(.timeLimit(.minutes(1))) @MainActor func serverStatusTimesOutWhenTheWebSocketUpgradeStalls() async throws {
