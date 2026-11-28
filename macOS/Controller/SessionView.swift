@@ -8,27 +8,82 @@ enum SessionZoom: String, CaseIterable {
     case original = "原始大小"
 }
 
+struct SessionCommands: Commands {
+    let controller: ControllerSessionEngine
+    let window: SessionWindow?
+
+    var body: some Commands {
+        CommandMenu("会话") {
+            let presentation = window?.presentation
+            let active = window != nil && controller.state.active
+            Toggle("键盘捕获", isOn: Binding(get: { controller.keyboardCaptureActive }, set: { _ in
+                controller.activateSessionKeyboardControl { presentation?.showsKeyboardPermissions.toggle() }
+            }))
+            .disabled(!active || controller.sessionKeyboardControl == .resetting)
+            Toggle("剪贴板同步", isOn: Binding(get: { controller.clipboardSyncEnabled },
+                                             set: controller.setClipboardSyncEnabled))
+                .disabled(!active)
+            Menu("快捷键") { sessionShortcutItems(controller) }
+                .disabled(!active || !controller.canSendShortcuts)
+            Menu("画面缩放") {
+                if let presentation { sessionZoomPicker(presentation) }
+            }
+            .disabled(!active || presentation?.isFullScreen == true)
+            Toggle("显示统计", isOn: Binding(get: { presentation?.showsStatistics ?? false },
+                                           set: { presentation?.showsStatistics = $0 }))
+                .disabled(!active)
+
+            Divider()
+
+            Button(presentation?.showsToolbar == false ? "显示工具栏" : "隐藏工具栏") { window?.perform(.toolbar) }
+                .keyboardShortcut("t", modifiers: [.control, .command])
+                .disabled(window == nil)
+            Button(presentation?.isFullScreen == true ? "退出全屏" : "全屏") { window?.perform(.fullScreen) }
+                .keyboardShortcut("f", modifiers: [.control, .command])
+                .disabled(window == nil)
+            Button("断开会话") { window?.perform(.disconnect) }
+                .keyboardShortcut("x", modifiers: [.control, .command])
+                .disabled(!active)
+        }
+    }
+}
+
+@MainActor @ViewBuilder
+private func sessionShortcutItems(_ controller: ControllerSessionEngine) -> some View {
+    ForEach(SessionShortcut.allCases, id: \.self) { shortcut in
+        Button(shortcut.title) { controller.sendShortcut(shortcut) }
+            .disabled(!controller.canSendShortcut(shortcut))
+    }
+}
+
+@MainActor
+private func sessionZoomPicker(_ presentation: SessionPresentation) -> some View {
+    Picker("画面缩放", selection: Binding(get: { presentation.effectiveZoom }, set: { presentation.zoom = $0 })) {
+        ForEach(SessionZoom.allCases, id: \.self) { mode in
+            Text(mode.rawValue).tag(mode)
+        }
+    }
+}
+
 struct SessionView<Video: View, Permissions: View>: View {
     let controller: ControllerSessionEngine
     let video: WebRTCVideo
+    @Bindable var presentation: SessionPresentation
     var isApplicationActive: () -> Bool = { NSApp.isActive }
-    @State var zoom = SessionZoom.fit
-    @State var toolbarVisible = false
     @ViewBuilder let videoContent: () -> Video
     @ViewBuilder let permissions: () -> Permissions
 
-    private static var revealHeight: CGFloat { 8 }
     private static var hideDelay: Duration { .seconds(2) }
 
     @Environment(\.displayScale) private var displayScale
     @State private var localControls = NSHashTable<NSView>.weakObjects()
-    @State private var pointerAtTop = false
+    @State private var pointerOverHandle = false
     @State private var pointerOverToolbar = false
-    @State private var showsKeyboardPermissions = false
-    @State private var showsStatistics = false
+    @State private var toolbarExpanded = false
+    @State private var draggedHandle: CGPoint?
 
-    private var keepsToolbarVisible: Bool {
-        pointerAtTop || pointerOverToolbar || showsKeyboardPermissions
+    private var keepsToolbarExpanded: Bool {
+        pointerOverHandle || pointerOverToolbar
     }
 
     var body: some View {
@@ -37,43 +92,52 @@ struct SessionView<Video: View, Permissions: View>: View {
                 .overlay { sessionMessage }
                 .overlay(alignment: .bottomLeading) { transferStatus }
                 .overlay(alignment: .topTrailing) {
-                    if controller.state.active { statisticsControls }
-                }
-                .overlay(alignment: .top) {
-                    if controller.state.active && toolbarVisible { toolbar }
-                }
-                .onContinuousHover { phase in
-                    switch phase {
-                    case let .active(point):
-                        pointerAtTop = point.y >= 0 && point.y < Self.revealHeight
-                    case .ended:
-                        pointerAtTop = false
+                    if controller.state.active && presentation.showsStatistics {
+                        SessionStatisticsOverlay(controller: controller)
+                            .frame(width: 200)
+                            .background(controlRegion)
+                            .padding(8)
                     }
                 }
+                .overlay {
+                    if controller.state.active && presentation.showsToolbar {
+                        toolbarOverlay(in: geometry.size)
+                    }
+                }
+                .popover(isPresented: $presentation.showsKeyboardPermissions) {
+                    permissions().padding(12)
+                }
         }
-        .task(id: keepsToolbarVisible) {
-            if keepsToolbarVisible {
-                toolbarVisible = true
-            } else if toolbarVisible {
-                do { try await Task.sleep(for: Self.hideDelay) } catch { return }
-                guard !Task.isCancelled else { return }
-                toolbarVisible = false
-            }
+        .task(id: toolbarExpanded && !keepsToolbarExpanded && draggedHandle == nil) {
+            guard toolbarExpanded, !keepsToolbarExpanded, draggedHandle == nil else { return }
+            do { try await Task.sleep(for: Self.hideDelay) } catch { return }
+            guard !Task.isCancelled else { return }
+            toolbarExpanded = false
         }
+        .onChange(of: presentation.showsToolbar) {
+            if !presentation.showsToolbar { resetToolbar() }
+        }
+        .onChange(of: presentation.isFullScreen) { resetToolbar() }
         .onChange(of: controller.state.active) {
             if !controller.state.active {
-                showsStatistics = false
-                showsKeyboardPermissions = false
-                pointerOverToolbar = false
-                toolbarVisible = pointerAtTop
-                zoom = .fit
+                presentation.showsStatistics = false
+                presentation.showsKeyboardPermissions = false
+                presentation.zoom = .fit
+                resetToolbar()
             }
         }
     }
 
+    private func resetToolbar() {
+        pointerOverHandle = false
+        pointerOverToolbar = false
+        toolbarExpanded = false
+        draggedHandle = nil
+    }
+
     private func videoViewport(_ viewport: CGSize) -> some View {
         let size: CGSize
-        if zoom == .original, let frame = video.frameSize {
+        if presentation.effectiveZoom == .original, let frame = video.frameSize {
             size = CGSize(width: frame.width / displayScale, height: frame.height / displayScale)
         } else {
             size = ControllerSessionEngine.pictureRect(in: viewport, aspectRatio: video.aspectRatio).size
@@ -92,6 +156,11 @@ struct SessionView<Video: View, Permissions: View>: View {
                     .onDisappear { controller.setPointerOverVideo(false) }
                 }
                 .frame(width: max(size.width, viewport.width), height: max(size.height, viewport.height))
+                .background {
+                    if !presentation.isFullScreen && (size.width < viewport.width || size.height < viewport.height) {
+                        SessionWindowBackground()
+                    }
+                }
         }
         .scrollBounceBehavior(.basedOnSize, axes: [.horizontal, .vertical])
         .scrollIndicators(allowsLocalPan ? .visible : .hidden)
@@ -122,15 +191,44 @@ struct SessionView<Video: View, Permissions: View>: View {
         }
     }
 
+    private func toolbarOverlay(in size: CGSize) -> some View {
+        let placement = presentation.toolbarPlacement
+        let handleSize = placement.handleSize
+        let center = placement.handleCenter(in: size, fullScreenTopInset: presentation.fullScreenTopInset)
+        let panelSize = CGSize(width: 187, height: 34)
+        let showPanel = toolbarExpanded && draggedHandle == nil
+        return ZStack {
+            if showPanel {
+                toolbar
+                    .frame(width: panelSize.width, height: panelSize.height)
+                    .position(placement.panelCenter(nextTo: center, panel: panelSize, in: size))
+            }
+            Capsule()
+                .fill(.regularMaterial)
+                .opacity(presentation.isFullScreen && !toolbarExpanded && draggedHandle == nil ? 0 : 0.85)
+                .overlay {
+                    SessionToolbarHandle(controls: localControls, hover: { hovering in
+                        pointerOverHandle = hovering
+                        if hovering { toolbarExpanded = true }
+                    }, drag: { point in
+                        if presentation.showsToolbar && controller.state.active { draggedHandle = point }
+                    }, drop: { point in
+                        guard presentation.showsToolbar, controller.state.active, draggedHandle != nil else { return }
+                        presentation.toolbarPlacement = SessionToolbarPlacement(snapping: point, in: size)
+                        resetToolbar()
+                    }, expand: { toolbarExpanded = true })
+                }
+                .frame(width: handleSize.width, height: handleSize.height)
+                .position(draggedHandle ?? center)
+        }
+    }
+
     private var toolbar: some View {
         HStack(spacing: 3) {
             keyboardControl
             clipboardControl
             Menu {
-                ForEach(SessionShortcut.allCases, id: \.self) { shortcut in
-                    Button(shortcut.title) { controller.sendShortcut(shortcut) }
-                        .disabled(!controller.canSendShortcut(shortcut))
-                }
+                sessionShortcutItems(controller)
             } label: {
                 controlLabel("快捷键", "command")
             }
@@ -140,22 +238,16 @@ struct SessionView<Video: View, Permissions: View>: View {
             .help(controller.canSendShortcuts ? "向主机发送快捷键" : "输入通道尚未连接")
 
             Menu {
-                Picker("画面缩放", selection: $zoom) {
-                    ForEach(SessionZoom.allCases, id: \.self) { mode in
-                        Text(mode.rawValue).tag(mode)
-                    }
-                }
+                sessionZoomPicker(presentation)
             } label: {
                 controlLabel("画面缩放", "arrow.up.left.and.arrow.down.right")
             }
             .menuStyle(.borderlessButton)
             .menuIndicator(.hidden)
-            .help("画面缩放：\(zoom.rawValue)。原始大小超出窗口时，拖动滚动条或按住 ⌥ 滚动查看。")
+            .disabled(presentation.isFullScreen)
+            .help("画面缩放：\(presentation.effectiveZoom.rawValue)。原始大小超出窗口时，拖动滚动条或按住 ⌥ 滚动查看。")
 
-            Button { showsStatistics.toggle() } label: {
-                controlLabel("统计", showsStatistics ? "chart.bar.fill" : "chart.bar")
-            }
-            .help(statisticsHelp)
+            statisticsControl
 
             Button { Task { await controller.disconnect() } } label: {
                 controlLabel("断开会话", "power")
@@ -169,7 +261,6 @@ struct SessionView<Video: View, Permissions: View>: View {
         .background(controlRegion)
         .contentShape(Rectangle())
         .onHover { pointerOverToolbar = $0 }
-        .padding(.top, 4)
     }
 
     private var controlRegion: some View {
@@ -200,7 +291,7 @@ struct SessionView<Video: View, Permissions: View>: View {
             ("keyboard", Color.secondary, "键盘转发已关闭", "键盘转发已关闭，按 ⌃⌥⌘⎋ 切换")
         }
         return Button {
-            controller.activateSessionKeyboardControl { showsKeyboardPermissions.toggle() }
+            controller.activateSessionKeyboardControl { presentation.showsKeyboardPermissions.toggle() }
         } label: {
             controlLabel(state == .authorizationRequired ? "授权辅助功能" : "键盘捕获", icon)
                 .foregroundStyle(color)
@@ -209,10 +300,7 @@ struct SessionView<Video: View, Permissions: View>: View {
         .accessibilityValue(status)
         .help(help)
         .contextMenu {
-            Button("查看键盘截获和辅助功能") { showsKeyboardPermissions = true }
-        }
-        .popover(isPresented: $showsKeyboardPermissions, arrowEdge: .bottom) {
-            permissions().padding(12)
+            Button("查看键盘截获和辅助功能") { presentation.showsKeyboardPermissions = true }
         }
     }
 
@@ -231,39 +319,21 @@ struct SessionView<Video: View, Permissions: View>: View {
         .help("剪贴板同步：\(status)")
     }
 
-    private var statisticsHelp: String {
-        "统计最近 \(InputEchoRTT.windowSeconds) 秒内收到的输入回显，显示往返延迟的平均值和最大值"
-    }
-
-    private var statisticsControls: some View {
+    private var statisticsControl: some View {
         let (color, quality) = switch controller.sessionStatistics?.connectionQuality {
         case .good: (Color.green, "良好")
         case .fair: (Color.yellow, "一般")
         case .poor: (Color.red, "较差")
         case nil: (Color.yellow, "等待统计")
         }
-        return VStack(alignment: .trailing, spacing: 8) {
-            Button { showsStatistics.toggle() } label: {
-                Circle()
-                    .fill(color)
-                    .frame(width: 8, height: 8)
-                    .frame(width: 24, height: 24)
-                    .background(.regularMaterial, in: Circle())
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .background(controlRegion)
-            .accessibilityLabel("连接质量")
-            .accessibilityValue(quality)
-            .help("\(controller.state.label) · 连接质量：\(quality) · 点击查看统计")
-
-            if showsStatistics {
-                SessionStatisticsOverlay(controller: controller)
-                    .frame(width: 200)
-                    .background(controlRegion)
-            }
+        return Button { presentation.showsStatistics.toggle() } label: {
+            controlLabel("统计", presentation.showsStatistics ? "chart.bar.fill" : "chart.bar")
+                .overlay(alignment: .topTrailing) {
+                    Circle().fill(color).frame(width: 6, height: 6).allowsHitTesting(false)
+                }
         }
-        .padding(8)
+        .accessibilityValue(quality)
+        .help("\(controller.state.label) · 连接质量：\(quality) · 点击查看统计")
     }
 
     @ViewBuilder private var transferStatus: some View {
@@ -324,6 +394,7 @@ final class FileDropSurface<Content: View>: NSView {
         hostingView = NSHostingView(rootView: rootView)
         super.init(frame: .zero)
         hostingView.sizingOptions = []
+        hostingView.safeAreaRegions = []
         hostingView.frame = bounds
         hostingView.autoresizingMask = [.width, .height]
         addSubview(hostingView)
@@ -498,7 +569,7 @@ private final class MouseSurface: NSView {
         if window != nil { updateFocus() }
         guard self.cursor !== cursor else { return }
         self.cursor = cursor
-        window?.invalidateCursorRects(for: self)
+            window?.invalidateCursorRects(for: self)
     }
 
     override func resetCursorRects() {

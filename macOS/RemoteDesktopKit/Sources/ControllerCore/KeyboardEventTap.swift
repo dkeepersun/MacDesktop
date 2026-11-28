@@ -1,17 +1,34 @@
 import ApplicationServices
 import RemoteCore
 
+public enum SessionLocalShortcut: String, Sendable {
+    case fullScreen = "f"
+    case toolbar = "t"
+    case disconnect = "x"
+
+    public init?(physicalCode: String, flags: CGEventFlags) {
+        let modifiers: CGEventFlags = [.maskControl, .maskCommand, .maskAlternate, .maskShift, .maskSecondaryFn]
+        guard flags.intersection(modifiers) == [.maskControl, .maskCommand], physicalCode.hasPrefix("Key") else {
+            return nil
+        }
+        self.init(rawValue: physicalCode.dropFirst(3).lowercased())
+    }
+}
+
 public struct ControllerKeyEvent: Sendable {
     public let key: PhysicalKey?
     public let isDown: Bool
     public let isRepeat: Bool
     public let hasCaptureShortcutModifiers: Bool
+    public let sessionShortcut: SessionLocalShortcut?
 
-    public init(key: PhysicalKey?, isDown: Bool, isRepeat: Bool, hasCaptureShortcutModifiers: Bool = false) {
+    public init(key: PhysicalKey?, isDown: Bool, isRepeat: Bool, hasCaptureShortcutModifiers: Bool = false,
+                sessionShortcut: SessionLocalShortcut? = nil) {
         self.key = key
         self.isDown = isDown
         self.isRepeat = isRepeat
         self.hasCaptureShortcutModifiers = hasCaptureShortcutModifiers
+        self.sessionShortcut = sessionShortcut
     }
 }
 
@@ -111,7 +128,8 @@ public enum KeyboardEventTapInterruption: String, CaseIterable, Sendable {
                                       isRepeat: event.getIntegerValueField(.keyboardEventAutorepeat) != 0,
                                       hasCaptureShortcutModifiers: flags.intersection(
                                           shortcut.union([.maskShift, .maskSecondaryFn])
-                                      ) == shortcut)
+                                      ) == shortcut,
+                                      sessionShortcut: SessionLocalShortcut(physicalCode: key.code, flags: flags))
         case .flagsChanged where code == "CapsLock":
             return ControllerKeyEvent(key: key, isDown: true, isRepeat: false)
         case .flagsChanged:

@@ -10,6 +10,7 @@ struct ControllerApp: App {
     @State private var accessKey = ControllerAccessKey.load()
     @State private var serverAddressOverride = ServerAddress.override()
     @State private var showsPermissions = false
+    @State private var focusedSessionWindow: SessionWindow?
 
     private var controller: ControllerSessionEngine { appDelegate.controller }
     private var video: WebRTCVideo { appDelegate.video }
@@ -37,46 +38,14 @@ struct ControllerApp: App {
         }
         .defaultSize(width: 660, height: 400)
         .windowResizability(.contentMinSize)
+        .commands {
+            SessionCommands(controller: controller, window: focusedSessionWindow)
+        }
         .onChange(of: controller.hasRestoredSessionWindowRequest) {
             if !appDelegate.isTerminating, controller.takeRestoredSessionWindowRequest() {
-                openWindow(id: "session")
+                showSessionWindow()
             }
         }
-
-        Window("会话", id: "session") {
-            SessionFileDropView(controller: controller) {
-                SessionView(controller: controller, video: video) {
-                    WebRTCVideoView(video: video)
-                } permissions: {
-                    permissionRows(inSessionToolbar: true)
-                }
-            }
-            .overlay {
-                if let drag = controller.fileDrag {
-                    ZStack {
-                        Color.black.opacity(0.5)
-                        Label(drag == .copy ? "松手传到主机" : "仅支持复制", systemImage: "arrow.down.document")
-                            .font(.title2.weight(.semibold))
-                            .foregroundStyle(.white)
-                    }
-                    .allowsHitTesting(false)
-                }
-            }
-            .frame(minWidth: 320, minHeight: 180)
-            .windowFullScreenBehavior(.enabled)
-            .onChange(of: controller.state) { previous, current in
-                if previous == .reconnecting, !current.active, !appDelegate.isTerminating,
-                   let window = appDelegate.sessionWindow {
-                    openWindow(id: "controller")
-                    window.close()
-                }
-            }
-            .background(SessionWindowReference { appDelegate.sessionWindow = $0 }.allowsHitTesting(false))
-        }
-        .defaultSize(width: 960, height: 540)
-        .windowResizability(.contentMinSize)
-        .defaultLaunchBehavior(.suppressed)
-        .restorationBehavior(.disabled)
 
         Settings {
             ControllerSettings(
@@ -95,6 +64,53 @@ struct ControllerApp: App {
                 return true
             }
         }
+    }
+
+    private func showSessionWindow() {
+        if let window = appDelegate.sessionWindow {
+            window.makeKeyAndOrderFront(nil)
+            return
+        }
+        let controller = controller
+        let window = SessionWindow(contentRect: CGRect(x: 0, y: 0, width: 960, height: 540), controller: controller)
+        let presentation = window.presentation
+        window.center()
+        window.setFrameAutosaveName("会话")
+        window.onKeyChanged = { [weak window] isKey in
+            if isKey {
+                focusedSessionWindow = window
+            } else if focusedSessionWindow === window {
+                focusedSessionWindow = nil
+            }
+        }
+        window.installContent(
+            SessionFileDropView(controller: controller) {
+                SessionView(controller: controller, video: video, presentation: presentation) {
+                    WebRTCVideoView(video: video)
+                } permissions: {
+                    permissionRows(inSessionToolbar: true)
+                }
+            }
+            .overlay {
+                if let drag = controller.fileDrag {
+                    ZStack {
+                        Color.black.opacity(0.5)
+                        Label(drag == .copy ? "松手传到主机" : "仅支持复制", systemImage: "arrow.down.document")
+                            .font(.title2.weight(.semibold))
+                            .foregroundStyle(.white)
+                    }
+                    .allowsHitTesting(false)
+                }
+            }
+            .onChange(of: controller.state) { [weak window] previous, current in
+                if previous == .reconnecting, !current.active, !appDelegate.isTerminating {
+                    openWindow(id: "controller")
+                    window?.close()
+                }
+            }
+        )
+        appDelegate.sessionWindow = window
+        window.makeKeyAndOrderFront(nil)
     }
 
     private var serverStatusRow: some View {
@@ -196,7 +212,7 @@ struct ControllerApp: App {
             Button("连接") {
                 Task {
                     if (try? await controller.requestSession(with: host)) == true {
-                        openWindow(id: "session")
+                        showSessionWindow()
                     }
                 }
             }
@@ -291,7 +307,7 @@ private final class ControllerAppDelegate: NSObject, NSApplicationDelegate {
     private static let resumeHostKey = "resumeHostAfterLastWindowClosed"
     let controller: ControllerSessionEngine
     let video: WebRTCVideo
-    weak var sessionWindow: NSWindow?
+    var sessionWindow: SessionWindow?
     private enum Termination { case running, closingLastWindow, quitting, ready }
     private var termination = Termination.running
     var isTerminating: Bool { termination != .running }
@@ -353,6 +369,8 @@ private final class ControllerAppDelegate: NSObject, NSApplicationDelegate {
         let isLastWindow = !NSApp.windows.contains {
             $0 !== window && !($0 is NSPanel) && ($0.isVisible || $0.isMiniaturized)
         }
+        sessionWindow?.onKeyChanged(false)
+        controller.handleSessionShortcut = { _ in false }
         sessionWindow = nil
         controller.sessionWindowClosed(isLastWindow: isLastWindow)
     }
@@ -378,33 +396,11 @@ private final class ControllerAppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
-private struct SessionWindowReference: NSViewRepresentable {
-    let register: (NSWindow) -> Void
-
-    func makeNSView(context: Context) -> WindowReference { WindowReference(register: register) }
-    func updateNSView(_ view: WindowReference, context: Context) {}
-
-    final class WindowReference: NSView {
-        let register: (NSWindow) -> Void
-
-        init(register: @escaping (NSWindow) -> Void) {
-            self.register = register
-            super.init(frame: .zero)
-        }
-
-        required init?(coder: NSCoder) { nil }
-
-        override func viewDidMoveToWindow() {
-            super.viewDidMoveToWindow()
-            if let window { register(window) }
-        }
-    }
-}
-
 private struct ControllerSettings: View {
     @State var name: String
     @State var accessKey: String
     @State var serverAddress: String
+    @AppStorage(SessionPresentation.toolbarDefaultKey) private var showsToolbarByDefault = true
     @State private var saveSucceeded: Bool? = nil
     @State private var testResult: Result<Void, any Error>? = nil
     @State private var testTask: Task<Void, Never>? = nil
@@ -437,6 +433,14 @@ private struct ControllerSettings: View {
                 case let .failure(error):
                     Text("测试失败：\(error.localizedDescription)").foregroundStyle(.red)
                 }
+            }
+            Section("会话默认设置") {
+                Toggle("剪贴板同步", isOn: Binding(get: { controller.clipboardSyncEnabled },
+                                                 set: controller.setClipboardSyncEnabled))
+                Toggle("显示工具栏", isOn: Binding(get: { showsToolbarByDefault }, set: { visible in
+                    SessionPresentation.setToolbarDefault(visible)
+                    showsToolbarByDefault = visible
+                }))
             }
             HStack {
                 Button("保存") {
