@@ -1,69 +1,24 @@
 import Darwin
 import Foundation
+import Synchronization
 
 public protocol FileReceivingFolder: Sendable {
-    func makeStagingDirectory() throws -> FileStagingDirectory
-    func publish(_ roots: [StagedFile], from staging: FileStagingDirectory) throws -> [URL]
-    func discard(_ staging: FileStagingDirectory)
+    func makeStagingDirectory() throws -> URL
+    func publish(_ roots: [StagedFile], from staging: URL) throws -> [URL]
+    func discard(_ staging: URL)
     func discardStaleTransfers()
 }
 
 public struct StagedFile: Sendable {
+    public let url: URL
     public let name: String
     public let isDirectory: Bool
-    fileprivate let container: DirectoryEntry
-    fileprivate let entry: DirectoryEntry
-
-    package func url(in staging: FileStagingDirectory) -> URL {
-        staging.url.appendingPathComponent(container.name, isDirectory: true)
-            .appendingPathComponent(entry.name, isDirectory: isDirectory)
-    }
-}
-
-public final class FileStagingDirectory: Sendable {
-    public let url: URL
-    fileprivate let root: TransferDirectory
-    fileprivate let parent: TransferDirectory
-
-    fileprivate init(url: URL, root: TransferDirectory, parent: TransferDirectory) {
-        self.url = url
-        self.root = root
-        self.parent = parent
-    }
-
-    fileprivate func remove(recoveryName: String) throws {
-        try root.removeContents()
-        let identity = try root.identity
-        let originalName = url.lastPathComponent
-        let currentName: String?
-        if parent.contains(originalName, matching: identity) {
-            currentName = originalName
-        } else {
-            currentName = try parent.names(checkCancellation: false).first { parent.contains($0, matching: identity) }
-        }
-        guard let currentName else { return }
-
-        // Isolate the empty directory before unlinking its name.
-        do {
-            try parent.move(currentName, to: parent, as: recoveryName)
-        } catch let error as POSIXError where error.code == .ENOENT {
-            return
-        }
-        guard parent.contains(recoveryName, matching: identity) else {
-            try parent.move(recoveryName, to: parent, as: currentName)
-            return
-        }
-        try parent.remove(recoveryName, directory: true)
-    }
 }
 
 public final class LocalReceivingFolder: FileReceivingFolder {
-    private static let stagingAttribute = "com.dkeepersun.macdesktop.transfer-staging"
     public let directory: URL
     private let owner: Device.Role
-
-    private var ownerMarker: UInt8 { owner == .host ? 1 : 2 }
-    private var pendingAttribute: String { Self.stagingAttribute + ".pending." + owner.rawValue }
+    private let activeStaging = Mutex<[String: StagingDirectoryLease]>([:])
 
     public init(directory: URL, owner: Device.Role) {
         self.directory = directory
@@ -75,135 +30,120 @@ public final class LocalReceivingFolder: FileReceivingFolder {
                              owner: owner)
     }
 
-    public func makeStagingDirectory() throws -> FileStagingDirectory {
+    public func makeStagingDirectory() throws -> URL {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let parent = try TransferDirectory(url: directory)
-        return try withInitializationLock(on: parent) {
-            try recoverInterruptedInitialization(in: parent)
-            let name = newStagingName()
-            // Record the reservation before mkdir so recovery can identify an unmarked directory.
-            let bytes = Data(name.utf8)
-            guard bytes.withUnsafeBytes({
-                fsetxattr(parent.descriptor, pendingAttribute, $0.baseAddress, $0.count, 0, XATTR_CREATE)
-            }) == 0 else { throw fileSystemError() }
+        return try withReceivingFolderLock {
+            let name = Self.stagingPrefix(for: owner) + UUID().uuidString
+            let staging = directory.appendingPathComponent(name, isDirectory: true)
+            guard mkdir(staging.path, 0o700) == 0 else { throw fileSystemError() }
             do {
-                let root = try parent.makeDirectory(name, mode: 0o700)
-                try root.lock(LOCK_EX)
-                try mark(root)
-                try clearReservation(on: parent)
-                return stagingDirectory(named: name, root: root, parent: parent)
-            } catch let error as POSIXError where error.code == .EEXIST {
-                try? clearReservation(on: parent)
-                throw error
+                let lease = try StagingDirectoryLease(directory: staging, lock: LOCK_EX)
+                activeStaging.withLock { $0[name] = lease }
             } catch {
-                try? recoverInterruptedInitialization(in: parent)
+                try? FileManager.default.removeItem(at: staging)
                 throw error
             }
+            return staging
         }
     }
 
-    public func publish(_ roots: [StagedFile], from staging: FileStagingDirectory) throws -> [URL] {
-        guard staging.parent.matches(directory) else { throw POSIXError(.ENOENT) }
-        let published = try roots.map { item in
-            let container = try staging.root.openDirectory(item.container.name, matching: item.container.identity)
-            guard container.contains(item.entry.name, matching: item.entry.identity) else { throw POSIXError(.ENOENT) }
-            return try placeWithoutReplacing(item.name, isDirectory: item.isDirectory) { name in
-                try container.move(item.entry.name, to: staging.parent, as: name)
-                return directory.appendingPathComponent(name, isDirectory: item.isDirectory)
-            }
-        }
+    public func publish(_ roots: [StagedFile], from staging: URL) throws -> [URL] {
+        let published = try roots.map(moveWithoutReplacing)
+        // Finder or a sync process can replace a published path. Cleanup is confined to staging.
         try Task.checkCancellation()
-        try staging.remove(recoveryName: newStagingName())
-        guard staging.parent.matches(directory) else { throw POSIXError(.ENOENT) }
+        try removeStaging(staging)
         return published
     }
 
-    public func discard(_ staging: FileStagingDirectory) {
-        try? staging.remove(recoveryName: newStagingName())
+    public func discard(_ staging: URL) {
+        try? removeStaging(staging)
     }
 
     public func discardStaleTransfers() {
-        guard let parent = try? TransferDirectory(url: directory) else { return }
-        try? withInitializationLock(on: parent) { try recoverInterruptedInitialization(in: parent) }
-        guard let names = try? parent.names(checkCancellation: false) else { return }
-        for name in names where isStagingName(name) {
-            guard let root = try? parent.openDirectory(name), (try? root.lock(LOCK_EX | LOCK_NB)) != nil,
-                  owns(root) else { continue }
-            discard(stagingDirectory(named: name, root: root, parent: parent))
+        let manager = FileManager.default
+        guard let children = try? withReceivingFolderLock({
+            try manager.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+        }) else { return }
+        for child in children {
+            guard Self.isStagingName(child.lastPathComponent, for: owner),
+                  let lease = try? StagingDirectoryLease(directory: child, lock: LOCK_EX | LOCK_NB),
+                  lease.matchesPath(child) else { continue }
+            withExtendedLifetime(lease) { try? manager.removeItem(at: child) }
         }
     }
 
-    private func withInitializationLock<Result>(on parent: TransferDirectory, _ body: () throws -> Result) throws -> Result {
-        try parent.lock(LOCK_EX)
-        defer { _ = flock(parent.descriptor, LOCK_UN) }
-        return try body()
+    private func withReceivingFolderLock<Result>(_ body: () throws -> Result) throws -> Result {
+        // Cleanup must see new staging directories only after their individual locks are held.
+        let lease = try StagingDirectoryLease(directory: directory.resolvingSymlinksInPath(), lock: LOCK_EX)
+        return try withExtendedLifetime(lease, body)
     }
 
-    private func recoverInterruptedInitialization(in parent: TransferDirectory) throws {
-        let capacity = 255
-        var bytes = [UInt8](repeating: 0, count: capacity)
-        let count = fgetxattr(parent.descriptor, pendingAttribute, &bytes, capacity, 0, 0)
-        if count < 0 {
-            guard errno == ENOATTR else { throw fileSystemError() }
-            return
-        }
-        if let name = String(bytes: bytes.prefix(count), encoding: .utf8), isStagingName(name),
-           let root = try? parent.openDirectory(name) {
-            try root.lock(LOCK_EX | LOCK_NB)
-            if fgetxattr(root.descriptor, Self.stagingAttribute, nil, 0, 0, 0) < 0, errno == ENOATTR,
-               try descriptorMetadata(root.descriptor).st_mode & 0o777 == 0o700,
-               try root.names(checkCancellation: false).isEmpty {
-                try mark(root)
+    private func removeStaging(_ staging: URL) throws {
+        let name = staging.lastPathComponent
+        guard let lease = activeStaging.withLock({ $0[name] }) else { return }
+        defer { _ = activeStaging.withLock { $0.removeValue(forKey: name) } }
+        guard lease.matchesPath(staging) else { throw POSIXError(.ENOENT) }
+        try FileManager.default.removeItem(at: staging)
+    }
+
+    private static func stagingPrefix(for owner: Device.Role) -> String {
+        ".远程桌面-传输中-\(owner.rawValue)-"
+    }
+
+    private static func isStagingName(_ name: String, for owner: Device.Role) -> Bool {
+        let prefix = stagingPrefix(for: owner)
+        guard name.hasPrefix(prefix) else { return false }
+        let identifier = name.dropFirst(prefix.count)
+        return identifier.utf8.count == 36 && UUID(uuidString: String(identifier)) != nil
+    }
+
+    private func moveWithoutReplacing(_ item: StagedFile) throws -> URL {
+        try placeWithoutReplacing(item.name, isDirectory: item.isDirectory, in: directory) { url in
+            // A completed directory must live outside either app's staging namespace.
+            let name = url.lastPathComponent
+            if item.isDirectory && (Self.isStagingName(name, for: .host) || Self.isStagingName(name, for: .controller)) {
+                throw POSIXError(.EEXIST)
             }
-            if owns(root) {
-                try stagingDirectory(named: name, root: root, parent: parent).remove(recoveryName: newStagingName())
-            }
+            guard renamex_np(item.url.path, url.path, UInt32(RENAME_EXCL)) == 0 else { throw fileSystemError() }
+            return url
         }
-        try clearReservation(on: parent)
-    }
-
-    private func mark(_ root: TransferDirectory) throws {
-        var marker = ownerMarker
-        guard fsetxattr(root.descriptor, Self.stagingAttribute, &marker, 1, 0, XATTR_CREATE) == 0
-        else { throw fileSystemError() }
-    }
-
-    private func owns(_ root: TransferDirectory) -> Bool {
-        var marker: UInt8 = 0
-        return fgetxattr(root.descriptor, Self.stagingAttribute, &marker, 1, 0, 0) == 1 && marker == ownerMarker
-    }
-
-    private func clearReservation(on parent: TransferDirectory) throws {
-        guard fremovexattr(parent.descriptor, pendingAttribute, 0) == 0 || errno == ENOATTR
-        else { throw fileSystemError() }
-    }
-
-    private func stagingDirectory(named name: String, root: TransferDirectory, parent: TransferDirectory) -> FileStagingDirectory {
-        FileStagingDirectory(url: directory.appendingPathComponent(name, isDirectory: true), root: root, parent: parent)
-    }
-
-    private var stagingPrefix: String { ".transfer-\(owner.rawValue)-" }
-    private func newStagingName() -> String { stagingPrefix + UUID().uuidString }
-
-    private func isStagingName(_ name: String) -> Bool {
-        name.hasPrefix(stagingPrefix) && UUID(uuidString: String(name.dropFirst(stagingPrefix.count))) != nil
     }
 }
 
-fileprivate struct DirectoryEntry: Sendable {
-    let name: String
-    let identity: FileIdentity
+private final class StagingDirectoryLease: Sendable {
+    private let descriptor: Int32
+
+    init(directory: URL, lock: Int32) throws {
+        let fd = open(directory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { throw fileSystemError() }
+        guard flock(fd, lock) == 0 else {
+            let error = fileSystemError()
+            close(fd)
+            throw error
+        }
+        descriptor = fd
+    }
+
+    deinit { close(descriptor) }
+
+    func matchesPath(_ url: URL) -> Bool {
+        var leased = stat()
+        var named = stat()
+        return fstat(descriptor, &leased) == 0 && lstat(url.path, &named) == 0 &&
+            leased.st_dev == named.st_dev && leased.st_ino == named.st_ino
+    }
 }
 
 private func placeWithoutReplacing<Result>(
-    _ name: String, isDirectory: Bool, place: (String) throws -> Result
+    _ name: String, isDirectory: Bool, in directory: URL, place: (URL) throws -> Result
 ) throws -> Result {
     var number = 1
     while true {
         try Task.checkCancellation()
         let candidate = numberedName(name, isDirectory: isDirectory, number: number)
+        let url = directory.appendingPathComponent(candidate, isDirectory: isDirectory)
         do {
-            return try place(candidate)
+            return try place(url)
         } catch let error as POSIXError where error.code == .EEXIST {
             number += 1
         }
@@ -316,7 +256,7 @@ struct FileManifest: Sendable {
     }
 }
 
-fileprivate struct FileIdentity: Equatable, Sendable {
+fileprivate struct SourceIdentity: Equatable, Sendable {
     let device: dev_t
     let inode: ino_t
     let generation: UInt32
@@ -328,38 +268,34 @@ fileprivate struct FileIdentity: Equatable, Sendable {
     }
 }
 
-private func descriptorMetadata(_ descriptor: Int32) throws -> stat {
+private func sourceMetadata(_ descriptor: Int32) throws -> stat {
     var info = stat()
     guard fstat(descriptor, &info) == 0 else { throw fileSystemError() }
     return info
 }
 
-fileprivate final class TransferDirectory: Sendable {
+private final class SourceDirectory {
     enum AccessError: Error { case symbolicLink }
 
-    let descriptor: Int32
+    private let descriptor: Int32
 
     private init(_ descriptor: Int32) throws {
         guard descriptor >= 0 else { throw fileSystemError() }
         self.descriptor = descriptor
     }
 
-    convenience init(url: URL) throws {
-        try self.init(Darwin.open(url.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC))
-    }
-
     deinit { close(descriptor) }
 
-    var identity: FileIdentity { get throws { try FileIdentity(descriptorMetadata(descriptor)) } }
+    var identity: SourceIdentity { get throws { try SourceIdentity(sourceMetadata(descriptor)) } }
 
     // Resolve absolute parents one component at a time. O_NOFOLLOW only protects the last component.
-    static func open(components: [String]) throws -> TransferDirectory {
-        var directory = try TransferDirectory(Darwin.open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC))
+    static func open(components: [String]) throws -> SourceDirectory {
+        var directory = try SourceDirectory(Darwin.open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC))
         for component in components {
             try Task.checkCancellation()
             let info = try directory.metadata(for: component)
             if info.st_mode & S_IFMT == S_IFLNK { throw AccessError.symbolicLink }
-            directory = try directory.openDirectory(component, matching: FileIdentity(info))
+            directory = try directory.openDirectory(component, matching: SourceIdentity(info))
         }
         return directory
     }
@@ -370,94 +306,13 @@ fileprivate final class TransferDirectory: Sendable {
         return info
     }
 
-    func openDirectory(_ name: String) throws -> TransferDirectory {
-        try TransferDirectory(openat(descriptor, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC))
-    }
-
-    func openDirectory(_ name: String, matching identity: FileIdentity) throws -> TransferDirectory {
-        let directory = try openDirectory(name)
+    func openDirectory(_ name: String, matching identity: SourceIdentity) throws -> SourceDirectory {
+        let directory = try SourceDirectory(openat(descriptor, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC))
         guard try directory.identity == identity else { throw FileTransferFault.sourceChanged }
         return directory
     }
 
-    func lock(_ flags: Int32) throws {
-        guard flock(descriptor, flags) == 0 else { throw fileSystemError() }
-    }
-
-    func makeDirectory(_ name: String, mode: mode_t) throws -> TransferDirectory {
-        guard mkdirat(descriptor, name, mode) == 0 else { throw fileSystemError() }
-        return try openDirectory(name)
-    }
-
-    func makeFile(_ name: String) throws -> FileHandle {
-        let fd = openat(descriptor, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o644)
-        guard fd >= 0 else { throw fileSystemError() }
-        return FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-    }
-
-    func contains(_ name: String, matching identity: FileIdentity) -> Bool {
-        (try? FileIdentity(metadata(for: name))) == identity
-    }
-
-    func matches(_ url: URL) -> Bool {
-        var info = stat()
-        return lstat(url.path, &info) == 0 && (try? identity) == FileIdentity(info)
-    }
-
-    func move(_ name: String, to destination: TransferDirectory, as newName: String) throws {
-        guard renameatx_np(descriptor, name, destination.descriptor, newName, UInt32(RENAME_EXCL)) == 0 else {
-            throw fileSystemError()
-        }
-    }
-
-    func remove(_ name: String, directory: Bool = false) throws {
-        guard unlinkat(descriptor, name, directory ? AT_REMOVEDIR : 0) == 0 || errno == ENOENT else {
-            throw fileSystemError()
-        }
-    }
-
-    func openPath(_ path: [DirectoryEntry]) throws -> TransferDirectory {
-        try path.reduce(self) { directory, entry in
-            try directory.openDirectory(entry.name, matching: entry.identity)
-        }
-    }
-
-    func removeContents() throws {
-        let device = try identity.device
-        var directory = self
-        var remaining = try names(checkCancellation: false)[...]
-        var ancestors: [(entry: DirectoryEntry, siblings: ArraySlice<String>)] = []
-        while true {
-            if let name = remaining.popFirst() {
-                let info: stat
-                do {
-                    info = try directory.metadata(for: name)
-                } catch let error as POSIXError where error.code == .ENOENT {
-                    continue
-                }
-                if info.st_mode & S_IFMT == S_IFDIR {
-                    guard info.st_dev == device else { continue }
-                    let entry = DirectoryEntry(name: name, identity: FileIdentity(info))
-                    ancestors.append((entry, remaining))
-                    directory = try directory.openDirectory(name, matching: entry.identity)
-                    remaining = try directory.names(checkCancellation: false)[...]
-                } else {
-                    try directory.remove(name)
-                }
-            } else if let ancestor = ancestors.popLast() {
-                // Reopen verified ancestors so depth does not consume one descriptor per directory.
-                directory = try openPath(ancestors.map(\.entry))
-                if directory.contains(ancestor.entry.name, matching: ancestor.entry.identity) {
-                    try directory.remove(ancestor.entry.name, directory: true)
-                }
-                remaining = ancestor.siblings
-            } else {
-                return
-            }
-        }
-    }
-
-    func names(checkCancellation: Bool = true) throws -> [String] {
+    func names() throws -> [String] {
         let iterator = openat(descriptor, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC)
         guard iterator >= 0 else { throw fileSystemError() }
         guard let stream = fdopendir(iterator) else {
@@ -468,7 +323,7 @@ fileprivate final class TransferDirectory: Sendable {
         defer { closedir(stream) }
         var names: [String] = []
         while true {
-            if checkCancellation { try Task.checkCancellation() }
+            try Task.checkCancellation()
             errno = 0
             guard let entry = readdir(stream) else {
                 if errno != 0 { throw fileSystemError() }
@@ -482,12 +337,12 @@ fileprivate final class TransferDirectory: Sendable {
         }
     }
 
-    func openFile(_ name: String, matching identity: FileIdentity, size: Int) throws -> FileHandle {
+    func openFile(_ name: String, matching identity: SourceIdentity, size: Int) throws -> FileHandle {
         let file = openat(descriptor, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         guard file >= 0 else { throw fileSystemError() }
         let handle = FileHandle(fileDescriptor: file, closeOnDealloc: true)
-        let info = try descriptorMetadata(file)
-        guard info.st_mode & S_IFMT == S_IFREG, info.st_size == size, FileIdentity(info) == identity else {
+        let info = try sourceMetadata(file)
+        guard info.st_mode & S_IFMT == S_IFREG, info.st_size == size, SourceIdentity(info) == identity else {
             throw FileTransferFault.sourceChanged
         }
         return handle
@@ -497,13 +352,13 @@ fileprivate final class TransferDirectory: Sendable {
 struct FileSelection: Sendable {
     fileprivate struct Root: Sendable {
         let parentComponents: [String]
-        let parentIdentity: FileIdentity
+        let parentIdentity: SourceIdentity
     }
 
     fileprivate struct SourceEntry: Sendable {
         let manifest: FileManifest.Entry
-        let identity: FileIdentity
-        let ancestors: [FileIdentity]
+        let identity: SourceIdentity
+        let ancestors: [SourceIdentity]
     }
 
     let manifest: Data
@@ -524,56 +379,39 @@ struct FileSelection: Sendable {
         var largeFileCount = 0
         var largest: FileManifest.Entry?
 
-        func scan(in base: TransferDirectory, root: Int, name: String) throws {
-            var parent = base
-            var ancestors: [DirectoryEntry] = []
-            var remaining = [name][...]
-            var siblingGroups: [ArraySlice<String>] = []
-            while true {
-                try Task.checkCancellation()
-                guard let name = remaining.popFirst() else {
-                    guard let siblings = siblingGroups.popLast() else { return }
-                    ancestors.removeLast()
-                    remaining = siblings
-                    if !remaining.isEmpty { parent = try base.openPath(ancestors) }
-                    continue
-                }
-                let info = try parent.metadata(for: name)
-                let type = info.st_mode & S_IFMT
-                if type == S_IFLNK {
-                    links += 1
-                    continue
-                }
-                guard type == S_IFREG || type == S_IFDIR else { throw FileTransferFault.sourceChanged }
-                let identity = FileIdentity(info)
-                let size = type == S_IFREG ? Int(info.st_size) : nil
-                let entry = FileManifest.Entry(root: root, path: ancestors.map(\.name) + [name], byteCount: size)
-                let encoded = try encoder.encode(entry)
-                guard encoded.count <= FileManifest.maximumManifestBytes - manifest.count - 2 else {
+        func scan(in parent: SourceDirectory, root: Int, path: [String], ancestors: [SourceIdentity]) throws {
+            try Task.checkCancellation()
+            guard let name = path.last else { throw FileTransferFault.sourceChanged }
+            let info = try parent.metadata(for: name)
+            let type = info.st_mode & S_IFMT
+            if type == S_IFLNK {
+                links += 1
+                return
+            }
+            guard type == S_IFREG || type == S_IFDIR else { throw FileTransferFault.sourceChanged }
+            let identity = SourceIdentity(info)
+            let size = type == S_IFREG ? Int(info.st_size) : nil
+            let entry = FileManifest.Entry(root: root, path: path, byteCount: size)
+            let encoded = try encoder.encode(entry)
+            guard encoded.count <= FileManifest.maximumManifestBytes - manifest.count - 2 else {
+                throw FileTransferFault.sourceChanged
+            }
+            if !entries.isEmpty { manifest.append(0x2C) }
+            manifest.append(encoded)
+            entries.append(SourceEntry(manifest: entry, identity: identity, ancestors: ancestors))
+            if let size {
+                guard (0...(FileManifest.maximumWireBytes - total)).contains(size) else {
                     throw FileTransferFault.sourceChanged
                 }
-                if !entries.isEmpty { manifest.append(0x2C) }
-                manifest.append(encoded)
-                entries.append(SourceEntry(manifest: entry, identity: identity, ancestors: ancestors.map(\.identity)))
-                if let size {
-                    guard (0...(FileManifest.maximumWireBytes - total)).contains(size) else {
-                        throw FileTransferFault.sourceChanged
-                    }
-                    total += size
-                    if size > FileManifest.confirmationThreshold {
-                        largeFileCount += 1
-                        if size > (largest?.byteCount ?? 0) { largest = entry }
-                    }
-                } else {
-                    let directory = try parent.openDirectory(name, matching: identity)
-                    let children = try directory.names()
-                    if !children.isEmpty {
-                        // Keep the identities and sibling names, and release the parent descriptor.
-                        siblingGroups.append(remaining)
-                        ancestors.append(DirectoryEntry(name: name, identity: identity))
-                        remaining = children[...]
-                        parent = directory
-                    }
+                total += size
+                if size > FileManifest.confirmationThreshold {
+                    largeFileCount += 1
+                    if size > (largest?.byteCount ?? 0) { largest = entry }
+                }
+            } else {
+                let directory = try parent.openDirectory(name, matching: identity)
+                for child in try directory.names() {
+                    try scan(in: directory, root: root, path: path + [child], ancestors: ancestors + [identity])
                 }
             }
         }
@@ -586,15 +424,15 @@ struct FileSelection: Sendable {
                 throw FileTransferFault.sourceChanged
             }
             let parentComponents = Array(components.dropLast())
-            let parent: TransferDirectory
+            let parent: SourceDirectory
             do {
-                parent = try TransferDirectory.open(components: parentComponents)
-            } catch TransferDirectory.AccessError.symbolicLink {
+                parent = try SourceDirectory.open(components: parentComponents)
+            } catch SourceDirectory.AccessError.symbolicLink {
                 links += 1
                 continue
             }
             let previous = entries.count
-            try scan(in: parent, root: roots.count, name: name)
+            try scan(in: parent, root: roots.count, path: [name], ancestors: [])
             if entries.count > previous {
                 roots.append(Root(parentComponents: parentComponents, parentIdentity: try parent.identity))
             }
@@ -678,7 +516,7 @@ actor FileTransferReader {
             entryIndex += 1
             guard let size = entry.byteCount, size > 0 else { continue }
             let root = selection.roots[entry.root]
-            var directory = try TransferDirectory.open(components: root.parentComponents)
+            var directory = try SourceDirectory.open(components: root.parentComponents)
             guard try directory.identity == root.parentIdentity else { throw FileTransferFault.sourceChanged }
             for (component, identity) in zip(entry.path.dropLast(), source.ancestors) {
                 directory = try directory.openDirectory(component, matching: identity)
@@ -703,9 +541,9 @@ actor FileTransferWriter {
     private let byteCount: Int
     private var manifestData = Data()
     private var manifest: FileManifest?
-    private var staging: FileStagingDirectory?
+    private var staging: URL?
     private var roots: [StagedFile] = []
-    private var directories: [[Data]: [DirectoryEntry]] = [:]
+    private var directories: [[Data]: URL] = [:]
     private var entryIndex = 0
     private var handle: FileHandle?
     private var remainingInFile = 0
@@ -788,26 +626,22 @@ actor FileTransferWriter {
             let entry = manifest.entries[entryIndex]
             entryIndex += 1
             let path = entry.pathKey
-            let parent: TransferDirectory
-            let parentPath: [DirectoryEntry]
+            let parent: URL
             if path.count == 1 {
                 directories.removeAll(keepingCapacity: true)
-                let container = String(entry.root)
-                parent = try staging.root.makeDirectory(container, mode: 0o700)
-                parentPath = [DirectoryEntry(name: container, identity: try parent.identity)]
+                parent = staging.appendingPathComponent(String(entry.root), isDirectory: true)
+                guard mkdir(parent.path, 0o700) == 0 else { throw fileSystemError() }
             } else {
-                guard let ancestors = directories[Array(path.dropLast())] else {
+                guard let directory = directories[Array(path.dropLast())] else {
                     throw FileTransferFault.invalidContent
                 }
-                parentPath = ancestors
-                parent = try staging.root.openPath(ancestors)
+                parent = directory
             }
 
             let isDirectory = entry.byteCount == nil
-            let (created, file) = try makeEntry(named: entry.name, isDirectory: isDirectory, in: parent)
+            let (url, file) = try makeEntry(named: entry.name, isDirectory: isDirectory, in: parent)
             if path.count == 1 {
-                roots.append(StagedFile(name: entry.name, isDirectory: isDirectory,
-                                        container: parentPath[0], entry: created))
+                roots.append(StagedFile(url: url, name: entry.name, isDirectory: isDirectory))
             }
             if let file, let size = entry.byteCount {
                 fileName = entry.name
@@ -818,23 +652,21 @@ actor FileTransferWriter {
                 }
                 try file.close()
             } else {
-                directories[path] = parentPath + [created]
+                directories[path] = url
                 if fileName == nil { fileName = entry.name }
             }
         }
     }
 
-    private func makeEntry(
-        named name: String, isDirectory: Bool, in parent: TransferDirectory
-    ) throws -> (DirectoryEntry, FileHandle?) {
-        try placeWithoutReplacing(name, isDirectory: isDirectory) { name in
+    private func makeEntry(named name: String, isDirectory: Bool, in parent: URL) throws -> (URL, FileHandle?) {
+        try placeWithoutReplacing(name, isDirectory: isDirectory, in: parent) { url in
             if isDirectory {
-                let directory = try parent.makeDirectory(name, mode: 0o755)
-                return (DirectoryEntry(name: name, identity: try directory.identity), nil)
+                guard mkdir(url.path, 0o755) == 0 else { throw fileSystemError() }
+                return (url, nil)
             }
-            let file = try parent.makeFile(name)
-            let identity = try FileIdentity(descriptorMetadata(file.fileDescriptor))
-            return (DirectoryEntry(name: name, identity: identity), file)
+            let fd = open(url.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o644)
+            guard fd >= 0 else { throw fileSystemError() }
+            return (url, FileHandle(fileDescriptor: fd, closeOnDealloc: true))
         }
     }
 }

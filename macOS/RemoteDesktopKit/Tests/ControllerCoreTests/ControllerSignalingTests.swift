@@ -2,7 +2,6 @@ import AppKit
 import ControllerCore
 import CoreGraphics
 import CoreVideo
-import Darwin
 import Foundation
 import HostCore
 import Network
@@ -2550,19 +2549,13 @@ private func largeCursorImage() throws -> Data {
             directory: directory.appendingPathComponent("receiving-folder", isDirectory: true), owner: .controller
         )
     )
-    let failedWriter = ClipboardWriter { _, _, _ in .failed }
-    let controllerClipboard = SessionTestClipboard(writer: failedWriter)
-    let hostClipboard = SessionTestClipboard(writer: failedWriter)
+    let controllerClipboard = SessionTestClipboard()
+    let hostClipboard = SessionTestClipboard()
     let controllerClock = SessionTransferClock()
     let hostClock = SessionTransferClock()
-    let controllerNoticeClock = SessionTransferClock()
-    let hostNoticeClock = SessionTransferClock()
     let keyboard = FakeKeyboardTap()
     let fixture = try await ControllerFixture(keyboard: keyboard, clipboard: controllerClipboard,
-                                              fileTransfers: files, transferSleep: { duration in
-        let clock = duration == .seconds(3) ? controllerNoticeClock : controllerClock
-        try await clock.sleep(duration)
-    })
+                                              fileTransfers: files, transferSleep: controllerClock.sleep)
     defer { fixture.connection.finish() }
     try await fixture.startFocusedSession()
     let controller = fixture.controller
@@ -2572,10 +2565,8 @@ private func largeCursorImage() throws -> Data {
     let host = HostSessionEngine(
         capture: InputTestCapture(), access: GrantedHostPermissionAccess(),
         inject: { postedMouse.append($0); return true }, injectKey: { postedKeys.append($0); return true },
-        clipboard: hostClipboard, fileTransfers: files, transferSleep: { duration in
-            let clock = duration == .seconds(3) ? hostNoticeClock : hostClock
-            try await clock.sleep(duration)
-        }, makePeer: { _, _ in hostPeer }, send: { _ in }
+        clipboard: hostClipboard, fileTransfers: files,
+        transferSleep: hostClock.sleep, makePeer: { _, _ in hostPeer }, send: { _ in }
     )
     try await host.receive(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
     fixture.peer.forwardInput = { [weak hostPeer] in hostPeer?.onInput?(.message($0)) }
@@ -2614,36 +2605,11 @@ private func largeCursorImage() throws -> Data {
     })
     #expect(target.items.isEmpty)
 
-    let encoder = JSONEncoder()
     let invalid = TransferControl(.start, id: UUID(), contentType: "text/plain", byteCount: -1, revision: 2)
-    receiver.onTransfer?(.message(try encoder.encode(invalid), isBinary: false))
+    receiver.onTransfer?(.message(try JSONEncoder().encode(invalid), isBinary: false))
     receiver.deliver(to: sender)
     #expect(controller.clipboardNotice == "剪贴板内容无效，未同步")
     #expect(host.transferPresentation.notice == "剪贴板内容无效，未同步")
-    controllerNoticeClock.tick()
-    hostNoticeClock.tick()
-    try #require(await waitFor(.seconds(2)) {
-        controller.clipboardNotice == nil && host.transferPresentation.notice == nil
-    })
-
-    let clipboardID = UUID()
-    let start = TransferControl(.start, id: clipboardID, contentType: "text/plain", byteCount: 0, revision: 3)
-    let end = TransferControl(.end, id: clipboardID)
-    receiver.onTransfer?(.message(try encoder.encode(start), isBinary: false))
-    receiver.onTransfer?(.message(try encoder.encode(end), isBinary: false))
-    try #require(await waitFor(.seconds(2)) {
-        receiver.deliver(to: sender)
-        return controller.clipboardNotice == "无法写入剪贴板" && host.transferPresentation.notice == "无法写入剪贴板"
-    })
-    controllerNoticeClock.tick()
-    hostNoticeClock.tick()
-    try #require(await waitFor(.seconds(2)) {
-        controller.clipboardNotice == nil && host.transferPresentation.notice == nil
-    })
-    receiver.onTransfer?(.message(try encoder.encode(invalid), isBinary: false))
-    receiver.deliver(to: sender)
-    #expect(controller.clipboardNotice != nil)
-    #expect(host.transferPresentation.notice != nil)
 
     let ended = SignalingMessage(.sessionEnded(sessionID: "session-1", reason: .peerEnded))
     try await host.receive(ended)
@@ -2665,32 +2631,24 @@ private func largeCursorImage() throws -> Data {
     defer { try? FileManager.default.removeItem(at: directory) }
     func makeStaleDirectory(for role: Device.Role) throws -> URL {
         let previousApp = LocalReceivingFolder(directory: directory, owner: role)
-        let staging = try previousApp.makeStagingDirectory()
-        try Data([1]).write(to: staging.url.appendingPathComponent("partial.bin"))
-        return staging.url
+        let url = try previousApp.makeStagingDirectory()
+        try Data([1]).write(to: url.appendingPathComponent("partial.bin"))
+        return url
     }
     let startupStale = try makeStaleDirectory(for: role)
     let otherAppStale = try makeStaleDirectory(for: role == .host ? .controller : .host)
-    try FileManager.default.createSymbolicLink(at: startupStale.appendingPathComponent("outside"),
-                                                withDestinationURL: otherAppStale)
-    let interruptedName = ".transfer-\(role.rawValue)-\(UUID())"
-    let interrupted = directory.appendingPathComponent(interruptedName, isDirectory: true)
-    let pendingAttribute = "com.dkeepersun.macdesktop.transfer-staging.pending.\(role.rawValue)"
-    // Persist the directory reservation and stop at the point before applying its ownership marker.
-    let reservation = Data(interruptedName.utf8)
-    try #require(reservation.withUnsafeBytes {
-        setxattr(directory.path, pendingAttribute, $0.baseAddress, $0.count, 0, XATTR_CREATE)
-    } == 0)
-    try #require(mkdir(interrupted.path, 0o700) == 0)
-    let userFolder = directory.appendingPathComponent(".transfer-\(role.rawValue)-\(UUID())", isDirectory: true)
-    try #require(mkdir(userFolder.path, 0o700) == 0)
-    let finished = directory.appendingPathComponent(".transfer-\(role.rawValue)-\(UUID())")
+    let prefix = ".远程桌面-传输中-\(role.rawValue)-"
+    let interrupted = directory.appendingPathComponent(prefix + UUID().uuidString, isDirectory: true)
+    try FileManager.default.createDirectory(at: interrupted, withIntermediateDirectories: false)
+    let userFolder = directory.appendingPathComponent(prefix + "个人资料", isDirectory: true)
+    try FileManager.default.createDirectory(at: userFolder, withIntermediateDirectories: false)
+    let finished = directory.appendingPathComponent(prefix + UUID().uuidString)
     try Data([2]).write(to: finished)
     let finishedFolder = directory.appendingPathComponent(".transfer-\(role.rawValue)-\(UUID())", isDirectory: true)
     try FileManager.default.createDirectory(at: finishedFolder, withIntermediateDirectories: false)
     let finishedChild = finishedFolder.appendingPathComponent("complete.bin")
     try Data([3]).write(to: finishedChild)
-    let link = directory.appendingPathComponent(".transfer-\(role.rawValue)-\(UUID())")
+    let link = directory.appendingPathComponent(prefix + UUID().uuidString)
     try FileManager.default.createSymbolicLink(at: link, withDestinationURL: otherAppStale)
     let folder = LocalReceivingFolder(directory: directory, owner: role)
     let files = FileTransferConfiguration(receivingFolder: folder)
@@ -2706,10 +2664,12 @@ private func largeCursorImage() throws -> Data {
     #expect(try await waitFor(.seconds(2)) { !FileManager.default.fileExists(atPath: interrupted.path) })
 
     let sessionStale = try makeStaleDirectory(for: role)
+    let sessionInterrupted = directory.appendingPathComponent(prefix + UUID().uuidString, isDirectory: true)
+    try FileManager.default.createDirectory(at: sessionInterrupted, withIntermediateDirectories: false)
     let otherInstance = LocalReceivingFolder(directory: directory, owner: role)
     let active = try otherInstance.makeStagingDirectory()
     defer { otherInstance.discard(active) }
-    let activeChild = active.url.appendingPathComponent("in-flight.bin")
+    let activeChild = active.appendingPathComponent("in-flight.bin")
     try Data([4]).write(to: activeChild)
     if role == .controller {
         try await fixture.startSession()
@@ -2717,6 +2677,7 @@ private func largeCursorImage() throws -> Data {
         try await host.receive(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
     }
     #expect(try await waitFor(.seconds(2)) { !FileManager.default.fileExists(atPath: sessionStale.path) })
+    #expect(try await waitFor(.seconds(2)) { !FileManager.default.fileExists(atPath: sessionInterrupted.path) })
     #expect(try Data(contentsOf: activeChild) == Data([4]))
     #expect(try Data(contentsOf: finished) == Data([2]))
     #expect(try Data(contentsOf: finishedChild) == Data([3]))
@@ -2798,17 +2759,17 @@ private final class BlockingReceivingFolder: FileReceivingFolder {
         folder = LocalReceivingFolder(directory: directory, owner: owner)
     }
 
-    func makeStagingDirectory() throws -> FileStagingDirectory {
+    func makeStagingDirectory() throws -> URL {
         let staging = try folder.makeStagingDirectory()
         _ = writeGate.wait(timeout: .now() + .seconds(8))
         return staging
     }
 
     func resumeWrite() { writeGate.signal() }
-    func publish(_ roots: [StagedFile], from staging: FileStagingDirectory) throws -> [URL] {
+    func publish(_ roots: [StagedFile], from staging: URL) throws -> [URL] {
         try folder.publish(roots, from: staging)
     }
-    func discard(_ staging: FileStagingDirectory) { folder.discard(staging) }
+    func discard(_ staging: URL) { folder.discard(staging) }
     func discardStaleTransfers() { folder.discardStaleTransfers() }
 }
 
