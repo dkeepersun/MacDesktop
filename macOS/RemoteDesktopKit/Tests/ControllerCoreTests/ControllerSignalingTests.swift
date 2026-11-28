@@ -5,7 +5,7 @@ import CoreVideo
 import Foundation
 import HostCore
 import Network
-@testable import RemoteCore
+import RemoteCore
 import Security
 import Synchronization
 import SwiftUI
@@ -358,16 +358,28 @@ private struct TestSessionVideoSurface: NSViewRepresentable {
     try await fixture.startSession(openInput: true)
     let video = WebRTCVideo()
     video.onPictureReadyChanged = { fixture.controller.setSessionPictureReady($0) }
+    // Supply a decoded picture through the adapter while the session fixture records input.
     WebRTCSessionFactory.initializeWebRTC()
-    let factory = RTCPeerConnectionFactory()
-    let source = factory.videoSource()
-    let capturer = RTCVideoCapturer(delegate: source)
-    video.setTrack(factory.videoTrack(with: source, trackId: "session-window-test"))
-    defer { video.setTrack(nil) }
-    let frame = RTCVideoFrame(buffer: RTCCVPixelBuffer(pixelBuffer: try makeTestFrame(width: 800, height: 600)),
-                              rotation: ._0, timeStampNs: 1)
-    source.capturer(capturer, didCapture: frame)
-    try #require(await waitFor(.seconds(2)) { video.frameSize == CGSize(width: 800, height: 600) })
+    let vp8Factory = RTCPeerConnectionFactory(
+        encoderFactory: LoopbackVideoEncoderFactory(), decoderFactory: LoopbackVideoDecoderFactory()
+    )
+    let sender = try WebRTCSessionFactory(factory: vp8Factory).makePeer(iceServers: [], codec: .h264)
+    defer { sender.close() }
+    let receiver = try WebRTCSessionFactory(factory: vp8Factory, video: video).makePeer(iceServers: [], codec: .h264)
+    defer { receiver.close() }
+    let sink = try sender.addSharedDisplayTrack(configuration: .lan)
+    try await receiver.setRemoteDescription(sender.makeOffer(), type: .offer)
+    try await sender.setRemoteDescription(receiver.makeAnswer(), type: .answer)
+    let senderICE = Task { for await candidate in sender.localCandidates { try await receiver.addRemoteCandidate(candidate) } }
+    let receiverICE = Task { for await candidate in receiver.localCandidates { try await sender.addRemoteCandidate(candidate) } }
+    defer { senderICE.cancel(); receiverICE.cancel() }
+
+    let frame = try makeTestFrame(width: 800, height: 600)
+    try #require(await waitFor(.seconds(8), interval: .milliseconds(33)) {
+        if video.frameSize == CGSize(width: 800, height: 600) { return true }
+        sink.capture(frame, timestampNanoseconds: Int64(DispatchTime.now().uptimeNanoseconds))
+        return false
+    })
 
     _ = NSApplication.shared
     let window = FocusedSessionTestWindow(contentRect: CGRect(x: 0, y: 0, width: 480, height: 300),
