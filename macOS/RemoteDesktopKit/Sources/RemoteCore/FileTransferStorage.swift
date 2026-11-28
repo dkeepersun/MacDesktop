@@ -9,11 +9,15 @@ public protocol FileReceivingFolder: Sendable {
 }
 
 public struct StagedFile: Sendable {
-    public let url: URL
     public let name: String
     public let isDirectory: Bool
     fileprivate let container: DirectoryEntry
     fileprivate let entry: DirectoryEntry
+
+    package func url(in staging: FileStagingDirectory) -> URL {
+        staging.url.appendingPathComponent(container.name, isDirectory: true)
+            .appendingPathComponent(entry.name, isDirectory: isDirectory)
+    }
 }
 
 public final class FileStagingDirectory: Sendable {
@@ -520,39 +524,56 @@ struct FileSelection: Sendable {
         var largeFileCount = 0
         var largest: FileManifest.Entry?
 
-        func scan(in parent: TransferDirectory, root: Int, path: [String], ancestors: [FileIdentity]) throws {
-            try Task.checkCancellation()
-            guard let name = path.last else { throw FileTransferFault.sourceChanged }
-            let info = try parent.metadata(for: name)
-            let type = info.st_mode & S_IFMT
-            if type == S_IFLNK {
-                links += 1
-                return
-            }
-            guard type == S_IFREG || type == S_IFDIR else { throw FileTransferFault.sourceChanged }
-            let identity = FileIdentity(info)
-            let size = type == S_IFREG ? Int(info.st_size) : nil
-            let entry = FileManifest.Entry(root: root, path: path, byteCount: size)
-            let encoded = try encoder.encode(entry)
-            guard encoded.count <= FileManifest.maximumManifestBytes - manifest.count - 2 else {
-                throw FileTransferFault.sourceChanged
-            }
-            if !entries.isEmpty { manifest.append(0x2C) }
-            manifest.append(encoded)
-            entries.append(SourceEntry(manifest: entry, identity: identity, ancestors: ancestors))
-            if let size {
-                guard (0...(FileManifest.maximumWireBytes - total)).contains(size) else {
+        func scan(in base: TransferDirectory, root: Int, name: String) throws {
+            var parent = base
+            var ancestors: [DirectoryEntry] = []
+            var remaining = [name][...]
+            var siblingGroups: [ArraySlice<String>] = []
+            while true {
+                try Task.checkCancellation()
+                guard let name = remaining.popFirst() else {
+                    guard let siblings = siblingGroups.popLast() else { return }
+                    ancestors.removeLast()
+                    remaining = siblings
+                    if !remaining.isEmpty { parent = try base.openPath(ancestors) }
+                    continue
+                }
+                let info = try parent.metadata(for: name)
+                let type = info.st_mode & S_IFMT
+                if type == S_IFLNK {
+                    links += 1
+                    continue
+                }
+                guard type == S_IFREG || type == S_IFDIR else { throw FileTransferFault.sourceChanged }
+                let identity = FileIdentity(info)
+                let size = type == S_IFREG ? Int(info.st_size) : nil
+                let entry = FileManifest.Entry(root: root, path: ancestors.map(\.name) + [name], byteCount: size)
+                let encoded = try encoder.encode(entry)
+                guard encoded.count <= FileManifest.maximumManifestBytes - manifest.count - 2 else {
                     throw FileTransferFault.sourceChanged
                 }
-                total += size
-                if size > FileManifest.confirmationThreshold {
-                    largeFileCount += 1
-                    if size > (largest?.byteCount ?? 0) { largest = entry }
-                }
-            } else {
-                let directory = try parent.openDirectory(name, matching: identity)
-                for child in try directory.names() {
-                    try scan(in: directory, root: root, path: path + [child], ancestors: ancestors + [identity])
+                if !entries.isEmpty { manifest.append(0x2C) }
+                manifest.append(encoded)
+                entries.append(SourceEntry(manifest: entry, identity: identity, ancestors: ancestors.map(\.identity)))
+                if let size {
+                    guard (0...(FileManifest.maximumWireBytes - total)).contains(size) else {
+                        throw FileTransferFault.sourceChanged
+                    }
+                    total += size
+                    if size > FileManifest.confirmationThreshold {
+                        largeFileCount += 1
+                        if size > (largest?.byteCount ?? 0) { largest = entry }
+                    }
+                } else {
+                    let directory = try parent.openDirectory(name, matching: identity)
+                    let children = try directory.names()
+                    if !children.isEmpty {
+                        // Keep the identities and sibling names, and release the parent descriptor.
+                        siblingGroups.append(remaining)
+                        ancestors.append(DirectoryEntry(name: name, identity: identity))
+                        remaining = children[...]
+                        parent = directory
+                    }
                 }
             }
         }
@@ -573,7 +594,7 @@ struct FileSelection: Sendable {
                 continue
             }
             let previous = entries.count
-            try scan(in: parent, root: roots.count, path: [name], ancestors: [])
+            try scan(in: parent, root: roots.count, name: name)
             if entries.count > previous {
                 roots.append(Root(parentComponents: parentComponents, parentIdentity: try parent.identity))
             }
@@ -785,11 +806,8 @@ actor FileTransferWriter {
             let isDirectory = entry.byteCount == nil
             let (created, file) = try makeEntry(named: entry.name, isDirectory: isDirectory, in: parent)
             if path.count == 1 {
-                let container = parentPath[0]
-                let url = staging.url.appendingPathComponent(container.name, isDirectory: true)
-                    .appendingPathComponent(created.name, isDirectory: isDirectory)
-                roots.append(StagedFile(url: url, name: entry.name, isDirectory: isDirectory,
-                                        container: container, entry: created))
+                roots.append(StagedFile(name: entry.name, isDirectory: isDirectory,
+                                        container: parentPath[0], entry: created))
             }
             if let file, let size = entry.byteCount {
                 fileName = entry.name

@@ -1540,6 +1540,32 @@ private enum FileClipboardDelivery: CaseIterable {
     })
 }
 
+@Test(.timeLimit(.minutes(1))) @MainActor func finderCopyTransfersDeepDirectoryTrees() async throws {
+    let files = try TransferDirectories()
+    defer { files.remove() }
+    let root = files.source.appendingPathComponent("tree", isDirectory: true)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+    let published = files.destination.appendingPathComponent("tree", isDirectory: true)
+    var source = root
+    var destination = published
+    for _ in 0..<280 {
+        source = source.appendingPathComponent("d", isDirectory: true)
+        destination = destination.appendingPathComponent("d", isDirectory: true)
+        try FileManager.default.createDirectory(at: source, withIntermediateDirectories: false)
+    }
+    let contents = Data([6, 7, 8])
+    try contents.write(to: source.appendingPathComponent("leaf.bin"))
+    let pair = ClipboardPair(fileConfiguration: files.configuration)
+    defer { pair.close() }
+    pair.hostClipboard.copyFiles([root])
+
+    try #require(await pair.driveFileTransfers { pair.completedFiles.count == 2 || !pair.fileFailures.isEmpty })
+    #expect(pair.fileFailures.isEmpty)
+    #expect(pair.completedFiles.count == 2)
+    #expect(pair.controllerClipboard.items == [[.init(.fileURL, Data(published.absoluteString.utf8))]])
+    #expect(try Data(contentsOf: destination.appendingPathComponent("leaf.bin")) == contents)
+}
+
 @Test(arguments: [false, true]) @MainActor func fileTransferReportsAPublishFailureAndDiscardsStaging(
     afterFirstMove: Bool
 ) async throws {
@@ -1670,7 +1696,7 @@ private struct FailingReceivingFolder: FileReceivingFolder {
     func makeStagingDirectory() throws -> FileStagingDirectory { try receivingFolder.makeStagingDirectory() }
     func publish(_ roots: [StagedFile], from staging: FileStagingDirectory) throws -> [URL] {
         guard afterFirstMove, let last = roots.last else { throw CocoaError(.fileWriteNoPermission) }
-        try FileManager.default.removeItem(at: last.url)
+        try FileManager.default.removeItem(at: last.url(in: staging))
         return try receivingFolder.publish(roots, from: staging)
     }
     func discard(_ staging: FileStagingDirectory) { receivingFolder.discard(staging) }
