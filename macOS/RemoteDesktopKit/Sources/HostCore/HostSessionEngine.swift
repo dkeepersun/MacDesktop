@@ -12,10 +12,10 @@ private final class SessionVideoSink: SharedDisplayVideoSink {
         self.destination = Mutex(destination)
     }
 
-    func capture(_ buffer: CVPixelBuffer, timestampNanoseconds: Int64) {
+    func capture(_ buffer: CVPixelBuffer, timestampNanoseconds: Int64) -> Bool {
         // An admitted frame can finish without holding up session teardown.
         let sink = destination.withLock { $0 }
-        sink?.capture(buffer, timestampNanoseconds: timestampNanoseconds)
+        return sink?.capture(buffer, timestampNanoseconds: timestampNanoseconds) ?? false
     }
 
     func stopAcceptingFrames() {

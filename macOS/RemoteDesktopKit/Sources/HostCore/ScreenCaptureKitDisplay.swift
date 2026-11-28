@@ -64,8 +64,11 @@ import Synchronization
         capture = (stream, output, bounds)
     }
 
-    func makeStreamOutput(sendingTo sink: any SharedDisplayVideoSink) -> DisplayStreamOutput {
-        DisplayStreamOutput(sink: sink, counts: counts)
+    func makeStreamOutput(
+        sendingTo sink: any SharedDisplayVideoSink,
+        now: @escaping @Sendable () -> ContinuousClock.Instant = { .now }
+    ) -> DisplayStreamOutput {
+        DisplayStreamOutput(sink: sink, counts: counts, now: now)
     }
 
     public func checkScreenRecording() async throws {
@@ -122,10 +125,18 @@ final class DisplayStreamOutput: NSObject, SCStreamOutput {
     let queue = DispatchQueue(label: "com.dkeepersun.macdesktop.display-capture")
     private let sink: (any SharedDisplayVideoSink)?
     private let counts: DisplayFrameCounter?
+    private let now: @Sendable () -> ContinuousClock.Instant
+    // Pending pixels and timestamps stay on the serial capture queue.
+    private var pendingFrame: (buffer: CVPixelBuffer, sampledAt: ContinuousClock.Instant, submitted: Bool)?
+    private var lastTimestamp: Int64?
 
-    fileprivate init(sink: (any SharedDisplayVideoSink)?, counts: DisplayFrameCounter? = nil) {
+    fileprivate init(
+        sink: (any SharedDisplayVideoSink)?, counts: DisplayFrameCounter? = nil,
+        now: @escaping @Sendable () -> ContinuousClock.Instant = { .now }
+    ) {
         self.sink = sink
         self.counts = counts
+        self.now = now
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sample: CMSampleBuffer, of type: SCStreamOutputType) {
@@ -141,8 +152,10 @@ final class DisplayStreamOutput: NSObject, SCStreamOutput {
         else { return }
         if status == SCFrameStatus.idle.rawValue {
             counts?.recordIdleFrame()
+            refreshIfIdle(sendingTo: sink)
             return
         }
+        pendingFrame = nil
         let isComplete = status == SCFrameStatus.complete.rawValue
         guard isComplete || status == SCFrameStatus.started.rawValue, let buffer = sample.imageBuffer,
               sample.presentationTimeStamp.isNumeric else { return }
@@ -150,6 +163,25 @@ final class DisplayStreamOutput: NSObject, SCStreamOutput {
         counts?.recordDeliveredFrame()
         guard isComplete else { return }
         let timestamp = CMTimeConvertScale(sample.presentationTimeStamp, timescale: 1_000_000_000, method: .default)
-        sink.capture(buffer, timestampNanoseconds: timestamp.value)
+        // Keep timestamps increasing at WebRTC's microsecond precision even if a sample was queued before a refresh.
+        let nextTimestamp = max(timestamp.value, lastTimestamp.map { $0 + 1_000 } ?? timestamp.value)
+        lastTimestamp = nextTimestamp
+        let sampledAt = now()
+        let submitted = sink.capture(buffer, timestampNanoseconds: nextTimestamp)
+        pendingFrame = (buffer, sampledAt, submitted)
+    }
+
+    private func refreshIfIdle(sendingTo sink: any SharedDisplayVideoSink) {
+        guard let pendingFrame, let lastTimestamp else { return }
+        let sampledAt = now()
+        let idleTime = pendingFrame.sampledAt.duration(to: sampledAt)
+        guard !pendingFrame.submitted || idleTime >= .seconds(1) else { return }
+        let elapsed = idleTime.components
+        let nanoseconds = elapsed.seconds * 1_000_000_000 + elapsed.attoseconds / 1_000_000_000
+        let timestamp = lastTimestamp + max(1_000, nanoseconds)
+        guard sink.capture(pendingFrame.buffer, timestampNanoseconds: timestamp) else { return }
+        self.lastTimestamp = timestamp
+        // If capture preceded connection, this is the first picture. Keep it for one refresh.
+        self.pendingFrame = pendingFrame.submitted ? nil : (pendingFrame.buffer, sampledAt, true)
     }
 }
