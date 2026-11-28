@@ -19,7 +19,8 @@ func TestSignalingFixturesRoundTrip(t *testing.T) {
 	}
 	expectedTypes := map[messageType]bool{
 		typeRegisterHost: false, typeRegisterController: false, typeDeviceList: false,
-		typeSessionRequest: false, typeSessionStarted: false, typeSessionRejected: false,
+		typeRegisterControllerTest: false,
+		typeSessionRequest:         false, typeSessionStarted: false, typeSessionRejected: false,
 		typeOffer: false, typeAnswer: false, typeICECandidate: false, typeSessionEnded: false,
 	}
 	for _, fixture := range fixtures {

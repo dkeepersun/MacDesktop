@@ -8,50 +8,36 @@ struct ControllerApp: App {
     @NSApplicationDelegateAdaptor(ControllerAppDelegate.self) private var appDelegate
     @Environment(\.openWindow) private var openWindow
     @State private var accessKey = ControllerAccessKey.load()
+    @State private var serverAddressOverride = ServerAddress.override()
+    @State private var showsPermissions = false
     @State private var showsStatistics = false
-    private let serverAddress = ServerAddress.resolve()
 
     private var controller: ControllerSessionEngine { appDelegate.controller }
     private var video: WebRTCVideo { appDelegate.video }
 
     var body: some Scene {
         Window("控制端", id: "controller") {
-            List(controller.hosts, id: \.installationID) { host in
-                HStack {
-                    Button(host.name) {
-                        Task {
-                            if (try? await controller.requestSession(with: host)) == true {
-                                openWindow(id: "session")
-                            }
-                        }
-                    }
-                    .disabled(!host.online || controller.state == .reconnecting)
-                    Spacer()
-                    Text(host.online ? "在线" : "离线")
+            VStack(spacing: 0) {
+                serverStatusRow
+                Divider()
+                permissionPanel
+                Divider()
+                hostCards
+                if case .disconnected = controller.state {
+                    Divider()
+                    Text(controller.state.label)
+                        .font(.callout)
                         .foregroundStyle(.secondary)
-                }
-            }
-            .overlay {
-                if controller.hosts.isEmpty {
-                    ContentUnavailableView("暂无主机", systemImage: "display")
-                }
-            }
-            .safeAreaInset(edge: .top, alignment: .leading) {
-                permissionRows(inSessionToolbar: false)
-                    .padding()
-            }
-            .safeAreaInset(edge: .bottom) {
-                if let error = controller.accessKeyError {
-                    Text(error).padding(8)
-                } else if case .disconnected = controller.state {
-                    Text(controller.state.label).padding(8)
+                        .padding(10)
                 }
             }
             .frame(minWidth: 360, minHeight: 300)
             .onAppear {
-                controller.connect(to: serverAddress, accessKey: accessKey)
+                controller.connect(to: ServerAddress.resolve(override: serverAddressOverride), accessKey: accessKey)
             }
         }
+        .defaultSize(width: 660, height: 400)
+        .windowResizability(.contentMinSize)
         .onChange(of: controller.hasRestoredSessionWindowRequest) {
             if !appDelegate.isTerminating, controller.takeRestoredSessionWindowRequest() {
                 openWindow(id: "session")
@@ -121,21 +107,151 @@ struct ControllerApp: App {
         .restorationBehavior(.disabled)
 
         Settings {
-            ControllerSettings(name: controller.name, accessKey: accessKey) { name, newAccessKey in
+            ControllerSettings(
+                name: controller.name, accessKey: accessKey, serverAddress: serverAddressOverride, controller: controller
+            ) { name, newAccessKey, newAddress in
                 if !accessKey.utf8.elementsEqual(newAccessKey.utf8) {
                     guard ControllerAccessKey.save(newAccessKey) else { return false }
                     accessKey = newAccessKey
                 }
                 UserDefaults.standard.set(name, forKey: "controllerName")
+                ServerAddress.saveOverride(newAddress, replacing: serverAddressOverride)
                 controller.name = name
-                controller.connect(to: serverAddress, accessKey: newAccessKey, retryRejectedAccessKey: true)
+                serverAddressOverride = newAddress
+                controller.connect(to: ServerAddress.resolve(override: newAddress), accessKey: newAccessKey,
+                                   retryRejectedAccessKey: true)
                 return true
             }
         }
     }
 
+    private var serverStatusRow: some View {
+        let (color, message) = switch controller.serverStatus {
+        case let .connected(host): (Color.green, "已连接 \(host)")
+        case .reconnecting: (Color.yellow, "正在重新连接…")
+        case let .failed(reason): (Color.red, "连不上：\(reason.localizedDescription)")
+        }
+        return HStack(spacing: 8) {
+            statusDot(color)
+            Text(message)
+                .font(.callout.weight(.medium))
+                .lineLimit(1)
+                .help(message)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 11)
+    }
+
+    private var hasPermissionIssue: Bool {
+        !controller.accessibilityGranted || controller.keyboardCaptureStatus == .captureFailed
+    }
+
+    private var permissionPanel: some View {
+        DisclosureGroup(isExpanded: $showsPermissions) {
+            permissionRows(inSessionToolbar: false)
+                .padding(.vertical, 8)
+        } label: {
+            HStack(spacing: 8) {
+                statusDot(hasPermissionIssue ? .red : .green)
+                Text(hasPermissionIssue ? "权限需要处理" : "权限正常")
+                    .font(.callout)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 9)
+        .onChange(of: hasPermissionIssue, initial: true) { _, hasIssue in showsPermissions = hasIssue }
+    }
+
+    private var hostCards: some View {
+        Group {
+            if controller.hosts.isEmpty {
+                ContentUnavailableView {
+                    Label("暂无主机", systemImage: "desktopcomputer")
+                } description: {
+                    Text("主机连接到同一 Go 服务后会出现在这里。")
+                } actions: {
+                    SettingsLink { Text("打开设置") }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView {
+                    TimelineView(.periodic(from: .now, by: 60)) { timeline in
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 290), spacing: 12)], spacing: 12) {
+                            ForEach(controller.hosts, id: \.installationID) { host in
+                                hostCard(host, at: timeline.date)
+                            }
+                        }
+                    }
+                    .padding(16)
+                }
+            }
+        }
+    }
+
+    private func hostCard(_ host: Device, at date: Date) -> some View {
+        let activity = controller.hostActivity(for: host)
+        let serverReady = switch controller.serverStatus {
+        case .connected: true
+        case .reconnecting, .failed: false
+        }
+        return HStack(spacing: 12) {
+            Image(systemName: "desktopcomputer")
+                .font(.system(size: 19, weight: .medium))
+                .foregroundStyle(host.online ? Color.accentColor : .secondary)
+                .frame(width: 36, height: 36)
+                .background(.quaternary, in: RoundedRectangle(cornerRadius: 8))
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(host.name)
+                    .font(.headline)
+                    .foregroundStyle(.primary)
+                    .lineLimit(2)
+                    .help(host.name)
+                HStack(spacing: 6) {
+                    statusDot(host.online ? .green : .gray)
+                    Text(activity.statusLabel(online: host.online, at: date))
+                }
+                if let lastConnected = activity.lastConnected {
+                    Text("上次连接 \(lastConnected.formatted(date: .abbreviated, time: .shortened))")
+                } else {
+                    Text("尚未连接")
+                }
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            Button("连接") {
+                Task {
+                    if (try? await controller.requestSession(with: host)) == true {
+                        openWindow(id: "session")
+                    }
+                }
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(!serverReady || !host.online || controller.state == .reconnecting ||
+                      (controller.state.active && controller.sessionHostID != host.installationID))
+            .accessibilityLabel("连接 \(host.name)")
+        }
+        .padding(12)
+        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 11))
+        .overlay {
+            RoundedRectangle(cornerRadius: 11).strokeBorder(.quaternary)
+                .allowsHitTesting(false)
+        }
+    }
+
+    private func statusDot(_ color: Color) -> some View {
+        Circle()
+            .fill(color)
+            .frame(width: 7, height: 7)
+            .accessibilityHidden(true)
+    }
+
     private func permissionRows(inSessionToolbar: Bool) -> some View {
         let forwardingLabel = controller.keyboardCaptureActive ? "转发中" : "转发已关闭"
+        let captureStatus = controller.keyboardCaptureStatus
+        let permissionStatus = !inSessionToolbar && captureStatus == .disabled ? .sessionOnly : captureStatus
         return VStack(alignment: .leading, spacing: 6) {
             PermissionRow("辅助功能", status: controller.accessibilityStatus) {
                 HStack(spacing: 6) {
@@ -152,7 +268,7 @@ struct ControllerApp: App {
                 }
                 .disabled(controller.accessibilityResetInProgress)
             }
-            PermissionRow("键盘截获", status: controller.keyboardCaptureStatus) {
+            PermissionRow("键盘截获", status: permissionStatus) {
                 if inSessionToolbar && !controller.accessibilityGranted {
                     authorizeAccessibility("授权辅助功能")
                 } else if controller.keyboardCaptureNeedsRestart {
@@ -317,7 +433,8 @@ private final class ControllerAppDelegate: NSObject, NSApplicationDelegate {
             fileTransfers: FileTransferConfiguration(receivingFolder: LocalReceivingFolder.standard(for: .controller),
                                                      confirmLargeFiles: FileTransferConfirmation.ask),
             clipboardSyncEnabled: defaults.bool(forKey: clipboardPreferenceKey),
-            saveClipboardSyncPreference: { defaults.set($0, forKey: clipboardPreferenceKey) }
+            saveClipboardSyncPreference: { defaults.set($0, forKey: clipboardPreferenceKey) },
+            hostHistoryDefaults: defaults
         )
         self.controller = controller
         super.init()
@@ -632,22 +749,82 @@ private final class MouseSurface: NSView {
 private struct ControllerSettings: View {
     @State var name: String
     @State var accessKey: String
-    @State private var saveFailed = false
-    let save: (String, String) -> Bool
+    @State var serverAddress: String
+    @State private var saveSucceeded: Bool? = nil
+    @State private var testResult: Result<Void, any Error>? = nil
+    @State private var testTask: Task<Void, Never>? = nil
+    let controller: ControllerSessionEngine
+    let save: (String, String, String) -> Bool
+
+    private var trimmedName: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     var body: some View {
         Form {
             TextField("控制端名称", text: $name)
             SecureField("访问密钥", text: $accessKey)
-            if saveFailed {
-                Text("无法保存访问密钥。").foregroundStyle(.red)
+            if let error = controller.accessKeyError {
+                Text("当前连接：\(error)").foregroundStyle(.red)
             }
-            Button("保存") {
-                saveFailed = !save(name.trimmingCharacters(in: .whitespacesAndNewlines), accessKey)
+            LabeledContent("服务器地址") {
+                HStack(spacing: 8) {
+                    TextField("服务器地址", text: $serverAddress, prompt: Text(ServerAddress.builtIn))
+                        .labelsHidden()
+                    Button("测试连接", action: testConnection)
+                        .disabled(trimmedName.isEmpty || testTask != nil)
+                }
             }
-            .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            if testTask != nil {
+                ProgressView("正在测试…").controlSize(.small)
+            } else if let testResult {
+                switch testResult {
+                case .success:
+                    Text("连接成功").foregroundStyle(.green)
+                case let .failure(error):
+                    Text("测试失败：\(error.localizedDescription)").foregroundStyle(.red)
+                }
+            }
+            HStack {
+                Button("保存") {
+                    saveSucceeded = save(trimmedName, accessKey, serverAddress.trimmingCharacters(in: .whitespacesAndNewlines))
+                }
+                .disabled(trimmedName.isEmpty)
+                if let saveSucceeded {
+                    Text(saveSucceeded ? "已保存" : "无法保存访问密钥。")
+                        .foregroundStyle(saveSucceeded ? Color.secondary : .red)
+                }
+            }
         }
         .padding()
-        .frame(width: 440)
+        .frame(width: 490)
+        .onChange(of: name) { clearFeedback() }
+        .onChange(of: Array(accessKey.utf8)) { clearFeedback() }
+        .onChange(of: serverAddress) { clearFeedback() }
+        .onDisappear { clearFeedback() }
+    }
+
+    private func testConnection() {
+        let address = ServerAddress.resolve(override: serverAddress)
+        let name = trimmedName
+        let key = accessKey
+        testResult = nil
+        testTask = Task {
+            let result: Result<Void, any Error>
+            do {
+                try await controller.testConnection(to: address, name: name, accessKey: key)
+                result = .success(())
+            } catch {
+                result = .failure(error)
+            }
+            guard !Task.isCancelled else { return }
+            testResult = result
+            testTask = nil
+        }
+    }
+
+    private func clearFeedback() {
+        testTask?.cancel()
+        testTask = nil
+        testResult = nil
+        saveSucceeded = nil
     }
 }

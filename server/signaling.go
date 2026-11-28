@@ -277,6 +277,14 @@ func (s *signaling) register(p *peer, message *registration) error {
 	if err := validateDeviceRegistrationFields(message.Name, message.InstallationID); err != nil {
 		return errInvalidSignalingMessage
 	}
+	if message.Type == typeRegisterControllerTest {
+		if err := s.writeDeviceRegistry(false); err != nil {
+			return err
+		}
+		// The first device list acknowledges registration.
+		p.send(deviceList{envelope: envelope{Type: typeDeviceList}, Devices: []device{}})
+		return nil
+	}
 	role := roleHost
 	if message.Type == typeRegisterController {
 		role = roleController
@@ -284,7 +292,7 @@ func (s *signaling) register(p *peer, message *registration) error {
 	id := deviceID{role: role, installationID: message.InstallationID}
 	previous := s.devices[id]
 	s.devices[id] = &registeredDevice{name: message.Name, lastSeen: time.Now().UTC(), peer: p}
-	if err := s.saveDeviceRegistry(); err != nil {
+	if err := s.writeDeviceRegistry(true); err != nil {
 		if previous == nil {
 			delete(s.devices, id)
 		} else {
@@ -384,7 +392,7 @@ func (s *signaling) disconnect(p *peer, interrupted bool) {
 			Reason:    reason,
 		})
 	}
-	if err := s.saveDeviceRegistry(); err != nil {
+	if err := s.writeDeviceRegistry(true); err != nil {
 		log.Printf("save last seen time on disconnect: %v", err)
 	}
 	s.broadcastDevices()

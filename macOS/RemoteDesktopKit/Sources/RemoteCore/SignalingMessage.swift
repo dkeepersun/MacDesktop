@@ -63,6 +63,7 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
     public enum Kind: String, Codable, CaseIterable, Sendable {
         case registerHost
         case registerController
+        case registerControllerTest
         case deviceList
         case sessionRequest
         case sessionStarted
@@ -76,6 +77,7 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
     public enum Payload: Equatable, Sendable {
         case registerHost(name: String, installationID: String, accessKey: String? = nil)
         case registerController(name: String, installationID: String, accessKey: String? = nil)
+        case registerControllerTest(name: String, installationID: String, accessKey: String? = nil)
         case deviceList([Device])
         case sessionRequest(hostInstallationID: String, reconnecting: Bool = false)
         case sessionStarted(
@@ -92,6 +94,7 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
             switch self {
             case .registerHost: .registerHost
             case .registerController: .registerController
+            case .registerControllerTest: .registerControllerTest
             case .deviceList: .deviceList
             case .sessionRequest: .sessionRequest
             case .sessionStarted: .sessionStarted
@@ -134,6 +137,12 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
             )
         case .registerController:
             payload = .registerController(
+                name: try fields.decode(String.self, forKey: .name),
+                installationID: try fields.decode(String.self, forKey: .installationID),
+                accessKey: try fields.decodeIfPresent(String.self, forKey: .accessKey)
+            )
+        case .registerControllerTest:
+            payload = .registerControllerTest(
                 name: try fields.decode(String.self, forKey: .name),
                 installationID: try fields.decode(String.self, forKey: .installationID),
                 accessKey: try fields.decodeIfPresent(String.self, forKey: .accessKey)
@@ -183,7 +192,9 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
         try fields.encode(kind, forKey: .type)
         try fields.encodeIfPresent(authorization, forKey: .authorization)
         switch payload {
-        case let .registerHost(name, installationID, accessKey), let .registerController(name, installationID, accessKey):
+        case let .registerHost(name, installationID, accessKey),
+             let .registerController(name, installationID, accessKey),
+             let .registerControllerTest(name, installationID, accessKey):
             try fields.encode(name, forKey: .name)
             try fields.encode(installationID, forKey: .installationID)
             try fields.encodeIfPresent(accessKey, forKey: .accessKey)

@@ -163,6 +163,87 @@ func TestRegistrationRequiresConfiguredAccessKey(t *testing.T) {
 	}
 }
 
+func TestConnectionTestChecksAccessKeyWithoutRegisteringADevice(t *testing.T) {
+	const key = "configured-test-key"
+	server := httptest.NewServer(newSignalingHandler(key))
+	t.Cleanup(server.Close)
+	controller := dialPeer(t, server)
+	controllerDevice := device{Role: roleController, InstallationID: "controller-1", Name: "MacBook", Online: true}
+	send(t, controller, registration{
+		envelope: envelope{Type: typeRegisterController}, Name: controllerDevice.Name,
+		InstallationID: controllerDevice.InstallationID, AccessKey: key,
+	})
+	expectDeviceList(t, controller, controllerDevice)
+
+	probe := func(accessKey string) *websocket.Conn {
+		connection := dialPeer(t, server)
+		send(t, connection, map[string]any{
+			"type": "registerControllerTest", "installationId": controllerDevice.InstallationID,
+			"name": "Connection test", "accessKey": accessKey,
+		})
+		return connection
+	}
+	rejected := probe("incorrect-test-key")
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if _, _, err := rejected.Read(ctx); websocket.CloseStatus(err) != accessDenied {
+		t.Fatalf("connection test with the wrong key returned %v; want access denied", err)
+	}
+	accepted := probe(key)
+	expect(t, accepted, deviceList{envelope: envelope{Type: typeDeviceList}, Devices: []device{}})
+	if err := accepted.Close(websocket.StatusGoingAway, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	host := dialPeer(t, server)
+	hostDevice := device{Role: roleHost, InstallationID: "host-1", Name: "Mac mini", Online: true}
+	send(t, host, registration{
+		envelope: envelope{Type: typeRegisterHost}, Name: hostDevice.Name,
+		InstallationID: hostDevice.InstallationID, AccessKey: key,
+	})
+	expectDeviceList(t, controller, controllerDevice, hostDevice)
+}
+
+func TestConnectionTestReportsRegistryWriteFailure(t *testing.T) {
+	service := newSignaling(turnConfig{}, "")
+	service.registryPath = filepath.Join(t.TempDir(), deviceRegistryFilename)
+	if err := os.Mkdir(service.registryPath, 0700); err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(service.handler())
+	t.Cleanup(server.Close)
+	for _, kind := range []messageType{typeRegisterController, typeRegisterControllerTest} {
+		connection := dialPeer(t, server)
+		registerPeer(t, connection, kind, "controller-1", "MacBook")
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		_, _, err := connection.Read(ctx)
+		cancel()
+		if got := websocket.CloseStatus(err); got != websocket.StatusInternalError {
+			t.Errorf("%s close status = %d; want an internal error (%v)", kind, got, err)
+		}
+	}
+}
+
+func TestConnectionTestDoesNotPublishADeviceRegistry(t *testing.T) {
+	service := newSignaling(turnConfig{}, "")
+	dir := t.TempDir()
+	service.registryPath = filepath.Join(dir, deviceRegistryFilename)
+	server := httptest.NewServer(service.handler())
+	t.Cleanup(server.Close)
+
+	probe := dialPeer(t, server)
+	registerPeer(t, probe, typeRegisterControllerTest, "controller-1", "MacBook")
+	expect(t, probe, deviceList{envelope: envelope{Type: typeDeviceList}, Devices: []device{}})
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Errorf("connection test left files in the device registry directory: %v", entries)
+	}
+}
+
 func TestSignalingSession(t *testing.T) {
 	server := httptest.NewServer(newSignalingHandler(""))
 	t.Cleanup(server.Close)
