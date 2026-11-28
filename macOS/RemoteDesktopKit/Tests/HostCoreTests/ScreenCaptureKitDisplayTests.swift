@@ -8,26 +8,27 @@ import Synchronization
 import Testing
 
 @Test @MainActor func screenCaptureCountsTheFirstFrameOfEachStream() throws {
+    let clock = CaptureClock()
     let capture = ScreenCaptureKitDisplay()
     let sink = RecordingVideoSink()
-    let output = capture.makeStreamOutput(sendingTo: sink)
+    let output = capture.makeStreamOutput(sendingTo: sink, now: clock.now)
 
     output.receiveScreenSample(try screenSample(.started, at: CMTime(value: 1, timescale: 1)))
     #expect(capture.frameCounts.delivered == 1)
-    #expect(sink.timestamps.isEmpty)
+    #expect(sink.timestamps == [1_000_000_000])
 
     output.receiveScreenSample(try screenSample(.idle, at: .invalid))
     output.receiveScreenSample(try screenSample(.complete, at: CMTime(value: 2, timescale: 1)))
     output.receiveScreenSample(try screenSample(.started, at: .invalid))
     #expect(capture.frameCounts.delivered == 2)
     #expect(capture.frameCounts.idle == 1)
-    #expect(sink.timestamps == [2_000_000_000])
+    #expect(sink.timestamps == [1_000_000_000, 2_000_000_000])
 
-    let restarted = capture.makeStreamOutput(sendingTo: sink)
+    let restarted = capture.makeStreamOutput(sendingTo: sink, now: clock.now)
     restarted.receiveScreenSample(try screenSample(.started, at: .zero))
     #expect(capture.frameCounts.delivered == 3)
     #expect(capture.frameCounts.idle == 1)
-    #expect(sink.timestamps == [2_000_000_000])
+    #expect(sink.timestamps == [1_000_000_000, 2_000_000_000, 0])
 }
 
 @Test @MainActor func screenCaptureRefreshesLatestStaticFrameOnceWhenConnected() throws {
@@ -88,13 +89,16 @@ import Testing
     #expect(sink.timestamps.count == 3)
 }
 
-@Test @MainActor func screenCaptureRefreshesTheFirstFrameWhenTheDisplayWasAlreadyStaticAtConnection() throws {
+@Test(arguments: [SCFrameStatus.complete, .started])
+@MainActor func screenCaptureRefreshesTheFirstFrameWhenTheDisplayWasAlreadyStaticAtConnection(
+    status: SCFrameStatus
+) throws {
     let clock = CaptureClock()
     let sink = RecordingVideoSink()
     sink.acceptsFrames.withLock { $0 = false }
     let output = ScreenCaptureKitDisplay().makeStreamOutput(sendingTo: sink, now: clock.now)
     let idle = try screenSample(.idle, at: .invalid)
-    output.receiveScreenSample(try screenSample(.complete, at: CMTime(value: 1, timescale: 1), pixel: 42))
+    output.receiveScreenSample(try screenSample(status, at: CMTime(value: 1, timescale: 1), pixel: 42))
     clock.advance(by: .seconds(2))
     output.receiveScreenSample(idle)
     #expect(sink.timestamps.isEmpty)
@@ -102,6 +106,7 @@ import Testing
     sink.acceptsFrames.withLock { $0 = true }
     output.receiveScreenSample(idle)
     #expect(sink.timestamps == [3_000_000_000])
+    #expect(sink.encodedPixels == [42])
     clock.advance(by: .milliseconds(999))
     output.receiveScreenSample(idle)
     #expect(sink.timestamps == [3_000_000_000])
@@ -110,7 +115,7 @@ import Testing
     clock.advance(by: .seconds(2))
     output.receiveScreenSample(idle)
     #expect(sink.timestamps == [3_000_000_000, 4_000_000_000])
-    #expect(sink.latestPixel == 42)
+    #expect(sink.encodedPixels == [42, 42])
 }
 
 @Test(arguments: [SCFrameStatus.blank, .suspended])

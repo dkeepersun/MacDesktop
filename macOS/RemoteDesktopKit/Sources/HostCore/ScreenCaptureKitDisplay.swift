@@ -167,12 +167,10 @@ final class DisplayStreamOutput: NSObject, SCStreamOutput {
             return
         }
         pendingFrame = nil
-        let isComplete = status == SCFrameStatus.complete.rawValue
-        guard isComplete || status == SCFrameStatus.started.rawValue, let buffer = sample.imageBuffer,
-              sample.presentationTimeStamp.isNumeric else { return }
+        guard status == SCFrameStatus.complete.rawValue || status == SCFrameStatus.started.rawValue,
+              let buffer = sample.imageBuffer, sample.presentationTimeStamp.isNumeric else { return }
 
         counts?.recordDeliveredFrame()
-        guard isComplete else { return }
         let timestamp = CMTimeConvertScale(sample.presentationTimeStamp, timescale: 1_000_000_000, method: .default)
         // A sample queued before a refresh can arrive with an older presentation time.
         let nextTimestamp = max(timestamp.value, lastTimestamp.map { $0 + 1 } ?? timestamp.value)
