@@ -230,7 +230,7 @@ func (s *signaling) handle(p *peer, message any) error {
 		if p.id.role != roleController || message.HostInstallationID == "" {
 			return errInvalidSignalingMessage
 		}
-		s.startSession(p, message.HostInstallationID)
+		s.startSession(p, message.HostInstallationID, message.Reconnecting)
 	case *sessionDescription:
 		if (message.Type == typeOffer && p.id.role != roleHost) ||
 			(message.Type == typeAnswer && p.id.role != roleController) {
@@ -309,7 +309,7 @@ func (s *signaling) register(p *peer, message *registration) error {
 	return nil
 }
 
-func (s *signaling) startSession(controller *peer, hostInstallationID string) {
+func (s *signaling) startSession(controller *peer, hostInstallationID string, reconnecting bool) {
 	device := s.devices[deviceID{role: roleHost, installationID: hostInstallationID}]
 	rejected := sessionRejected{envelope: envelope{Type: typeSessionRejected}}
 	if device == nil || device.peer == nil {
@@ -330,6 +330,7 @@ func (s *signaling) startSession(controller *peer, hostInstallationID string) {
 	started := sessionStarted{
 		ControllerName:           s.devices[controller.id].name,
 		ControllerInstallationID: controller.id.installationID,
+		Reconnecting:             reconnecting,
 		envelope:                 envelope{Type: typeSessionStarted},
 		SessionID:                current.id,
 	}

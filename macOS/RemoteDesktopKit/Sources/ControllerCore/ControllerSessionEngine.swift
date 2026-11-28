@@ -754,7 +754,7 @@ public enum ControllerMouseEvent {
                     return
                 }
                 self.reconnection?.awaitingSessionReply = true
-                try await connection.send(SignalingMessage(.sessionRequest(hostInstallationID: hostID)))
+                try await connection.send(SignalingMessage(.sessionRequest(hostInstallationID: hostID, reconnecting: true)))
                 guard !Task.isCancelled, socket === connection else { return }
                 reconnectSend = nil
             } catch {
@@ -851,7 +851,7 @@ public enum ControllerMouseEvent {
                     _ = try? await requestSession(with: host, restoring: true)
                 }
             }
-        case let .sessionStarted(id, iceServers, _, _) where selectedHostID != nil && session == nil:
+        case let .sessionStarted(id, iceServers, _, _, _) where selectedHostID != nil && session == nil:
             guard state.active else {
                 clearSession()
                 try await connection.send(SignalingMessage(.sessionEnded(sessionID: id, reason: .peerEnded)))

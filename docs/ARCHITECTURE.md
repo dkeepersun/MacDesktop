@@ -93,6 +93,8 @@ ScreenCaptureKit、`CGEvent`、`CGEventTap` 和 WebRTC 都包在适配器接口�
 
 主机从 `sessionStarted` 取得控制端的安装 ID。机主主动断开会话后，主机在 10 秒内拒绝该控制端的会话请求，返回 `hostEndedSession`。控制端在主机列表显示「主机已断开会话」并结束当前重连。
 
+控制端的自动重连请求带 `reconnecting: true`，Go 服务在 `sessionStarted` 中转发该标记。主机仅在同一控制端自动重连时把待松开的键鼠交给替代会话的第一条「全部松开」。手动发起会话时，旧键鼠继续由主机后台释放。
+
 Go 服务是信令 JSON 的唯一校验点。入站文本报文先校验原始字节是否为合法 UTF-8，然后按 Go 标准库的语法与嵌套深度限制解码，再检查同一对象内的重复成员名。无效 UTF-8 与其他畸形信令均沿用 WebSocket 1008 关闭流程，已有会话的对端收到 `sessionEnded`。Go 服务转发时将信令重新编码成 UTF-8 JSON，保留合法的非 ASCII 文本。
 
 主机和控制端共用 Swift 信令接收路径。收到含无效 UTF-8 的文本报文时，接收循环以错误结束，报文不会交给会话引擎。

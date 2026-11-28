@@ -1,0 +1,8 @@
+{
+  "type": "sessionStarted",
+  "sessionId": "session-2",
+  "iceServers": [],
+  "controllerName": "MacBook",
+  "controllerInstallationId": "controller-1",
+  "reconnecting": true
+}

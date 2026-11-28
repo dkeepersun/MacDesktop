@@ -3815,7 +3815,8 @@ private enum ProbeFailure: Error {
     await host.close()
 }
 
-@Test(.timeLimit(.minutes(1))) @MainActor func idleSessionFromAnotherControllerDoesNotCancelOldInputRelease() async throws {
+@Test(.timeLimit(.minutes(1)), arguments: ["controller-1", "controller-2"])
+@MainActor func freshIdleSessionDoesNotCancelOldInputRelease(nextInstallationID: String) async throws {
     let capture = Capture()
     let keyboard = RecordingKeyboardInjector()
     let original = OfferPeer()
@@ -3848,7 +3849,7 @@ private enum ProbeFailure: Error {
     try #require(backgroundRetryStarted)
 
     try await host.receive(SignalingMessage(.sessionStarted(
-        sessionID: "other", iceServers: [], controllerInstallationID: "controller-2"
+        sessionID: "fresh", iceServers: [], controllerInstallationID: nextInstallationID
     )))
     try #require(other.onInput != nil)
     keyboard.permitted = true
@@ -3900,7 +3901,7 @@ private enum ProbeFailure: Error {
 
     let next = Task {
         try await host.receive(SignalingMessage(.sessionStarted(
-            sessionID: "replacement", iceServers: [], controllerInstallationID: "controller-1"
+            sessionID: "replacement", iceServers: [], controllerInstallationID: "controller-1", reconnecting: true
         )))
     }
     defer { next.cancel() }
@@ -3957,7 +3958,8 @@ private enum ProbeFailure: Error {
     access.onAccessibilityCheck = { requested = true }
     let next = Task {
         try await host.receive(SignalingMessage(.sessionStarted(
-            sessionID: "second", iceServers: [], controllerName: "MacBook", controllerInstallationID: "controller-1"
+            sessionID: "second", iceServers: [], controllerName: "MacBook",
+            controllerInstallationID: "controller-1", reconnecting: true
         )))
     }
     defer { next.cancel() }

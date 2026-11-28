@@ -86,6 +86,7 @@ type deviceList struct {
 type sessionRequest struct {
 	envelope
 	HostInstallationID string `json:"hostInstallationId"`
+	Reconnecting       bool   `json:"reconnecting,omitempty"`
 }
 
 type iceServer struct {
@@ -100,6 +101,7 @@ type sessionStarted struct {
 	ICEServers               []iceServer `json:"iceServers"`
 	ControllerName           string      `json:"controllerName,omitempty"`
 	ControllerInstallationID string      `json:"controllerInstallationId,omitempty"`
+	Reconnecting             bool        `json:"reconnecting,omitempty"`
 }
 
 type sessionRejected struct {

@@ -170,7 +170,7 @@ import Testing
 
     var requestedHosts: [String] {
         sent.compactMap { message in
-            guard case let .sessionRequest(hostID) = message.payload else { return nil }
+            guard case let .sessionRequest(hostID, _) = message.payload else { return nil }
             return hostID
         }
     }
@@ -3990,17 +3990,18 @@ private final class InputTestVideoSink: SharedDisplayVideoSink {
     await fixture.peer.onPathChange?(.failed)
     #expect(fixture.controller.state == .reconnecting)
 
-    let request = SignalingMessage(.sessionRequest(hostInstallationID: fixture.host.installationID))
+    let request = SignalingMessage(.sessionRequest(hostInstallationID: fixture.host.installationID, reconnecting: true))
     var count = 1
     for time in [1, 3, 7, 15, 23, 31, 39, 47, 55] {
         clock.advance(to: time - 1)
         await Task.yield()
-        #expect(fixture.connection.sent.filter { $0 == request }.count == count)
+        #expect(fixture.connection.requestedHosts.count == count)
         clock.advance(to: time)
         count += 1
         try #require(await waitFor(.seconds(1)) {
-            fixture.connection.sent.filter { $0 == request }.count == count
+            fixture.connection.requestedHosts.count == count
         })
+        #expect(fixture.connection.sent.last == request)
         try await fixture.connection.deliver(SignalingMessage(.sessionRejected(reason: .hostDisconnected)))
     }
 
@@ -4011,7 +4012,7 @@ private final class InputTestVideoSink: SharedDisplayVideoSink {
     try #require(await waitFor(.seconds(1)) { !fixture.controller.state.active })
     #expect(fixture.controller.state == .disconnected(.networkInterrupted))
     #expect(fixture.controller.sessionHostID == nil)
-    #expect(fixture.connection.sent.filter { $0 == request }.count == 10)
+    #expect(fixture.connection.requestedHosts.count == 10)
 }
 
 @Test(.timeLimit(.minutes(1))) @MainActor func stalledMediaNegotiationUsesTheSameBackoffAndDeadline() async throws {
@@ -4021,17 +4022,17 @@ private final class InputTestVideoSink: SharedDisplayVideoSink {
     try await fixture.startSession(openInput: true)
     await fixture.peer.onPathChange?(.failed)
 
-    let request = try #require(fixture.connection.sent.last { $0.kind == .sessionRequest })
+    let request = SignalingMessage(.sessionRequest(hostInstallationID: fixture.host.installationID, reconnecting: true))
     var stalledID = "session-1"
     for (attempt, time) in [1, 3, 7, 15, 23, 31, 39, 47, 55].enumerated() {
         clock.advance(to: time - 1)
         await Task.yield()
-        #expect(fixture.connection.sent.filter { $0 == request }.count == attempt + 1)
+        #expect(fixture.connection.requestedHosts.count == attempt + 1)
         clock.advance(to: time)
         let end = SignalingMessage(.sessionEnded(sessionID: stalledID, reason: .networkInterrupted))
         try #require(await waitFor(.seconds(1)) {
             Array(fixture.connection.sent.suffix(2)) == [end, request] &&
-                fixture.connection.sent.filter { $0 == request }.count == attempt + 2
+                fixture.connection.requestedHosts.count == attempt + 2
         })
         stalledID = "attempt-\(attempt)"
         try await fixture.connection.deliver(SignalingMessage(.sessionStarted(sessionID: stalledID, iceServers: [])))
@@ -4226,7 +4227,7 @@ private final class InputTestVideoSink: SharedDisplayVideoSink {
     }
 
     try await replacement.deliver(SignalingMessage(.deviceList([host])))
-    let request = try #require(original.sent.last { $0.kind == .sessionRequest })
+    let request = SignalingMessage(.sessionRequest(hostInstallationID: host.installationID, reconnecting: true))
     try #require(await waitFor(.seconds(1)) { replacement.sent.last == request })
     try await replacement.deliver(SignalingMessage(.sessionStarted(sessionID: "new", iceServers: [])))
     clock.advance(to: 2)
@@ -4307,6 +4308,9 @@ private final class InputTestVideoSink: SharedDisplayVideoSink {
     await Task.yield()
     #expect(fixture.controller.state == .disconnected(.peerEnded))
     #expect(fixture.connection.sent.filter { $0.kind == .sessionRequest }.count == 1)
+    try #require(await fixture.controller.requestSession(with: fixture.host))
+    let latestRequest = fixture.connection.sent.last { $0.kind == .sessionRequest }
+    #expect(latestRequest?.payload == .sessionRequest(hostInstallationID: fixture.host.installationID))
 }
 
 @Test(.timeLimit(.minutes(1)), arguments: [DisconnectReason.hostBusy, .hostPermissionsMissing])

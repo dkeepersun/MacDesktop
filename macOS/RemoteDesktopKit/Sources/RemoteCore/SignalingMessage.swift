@@ -77,10 +77,10 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
         case registerHost(name: String, installationID: String, accessKey: String? = nil)
         case registerController(name: String, installationID: String, accessKey: String? = nil)
         case deviceList([Device])
-        case sessionRequest(hostInstallationID: String)
+        case sessionRequest(hostInstallationID: String, reconnecting: Bool = false)
         case sessionStarted(
             sessionID: String, iceServers: [ICEServer], controllerName: String? = nil,
-            controllerInstallationID: String? = nil
+            controllerInstallationID: String? = nil, reconnecting: Bool = false
         )
         case sessionRejected(reason: DisconnectReason)
         case offer(sessionID: String, sdp: String)
@@ -115,7 +115,7 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case type, authorization, name, devices, iceServers, reason, sdp, candidate
-        case controllerName, accessKey
+        case controllerName, accessKey, reconnecting
         case installationID = "installationId"
         case hostInstallationID = "hostInstallationId"
         case controllerInstallationID = "controllerInstallationId"
@@ -141,13 +141,17 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
         case .deviceList:
             payload = .deviceList(try fields.decode([Device].self, forKey: .devices))
         case .sessionRequest:
-            payload = .sessionRequest(hostInstallationID: try fields.decode(String.self, forKey: .hostInstallationID))
+            payload = .sessionRequest(
+                hostInstallationID: try fields.decode(String.self, forKey: .hostInstallationID),
+                reconnecting: try fields.decodeIfPresent(Bool.self, forKey: .reconnecting) ?? false
+            )
         case .sessionStarted:
             payload = .sessionStarted(
                 sessionID: try fields.decode(String.self, forKey: .sessionID),
                 iceServers: try fields.decode([ICEServer].self, forKey: .iceServers),
                 controllerName: try fields.decodeIfPresent(String.self, forKey: .controllerName),
-                controllerInstallationID: try fields.decodeIfPresent(String.self, forKey: .controllerInstallationID)
+                controllerInstallationID: try fields.decodeIfPresent(String.self, forKey: .controllerInstallationID),
+                reconnecting: try fields.decodeIfPresent(Bool.self, forKey: .reconnecting) ?? false
             )
         case .sessionRejected:
             payload = .sessionRejected(reason: try fields.decode(DisconnectReason.self, forKey: .reason))
@@ -185,13 +189,15 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
             try fields.encodeIfPresent(accessKey, forKey: .accessKey)
         case let .deviceList(devices):
             try fields.encode(devices, forKey: .devices)
-        case let .sessionRequest(hostInstallationID):
+        case let .sessionRequest(hostInstallationID, reconnecting):
             try fields.encode(hostInstallationID, forKey: .hostInstallationID)
-        case let .sessionStarted(sessionID, iceServers, controllerName, controllerInstallationID):
+            if reconnecting { try fields.encode(true, forKey: .reconnecting) }
+        case let .sessionStarted(sessionID, iceServers, controllerName, controllerInstallationID, reconnecting):
             try fields.encodeIfPresent(controllerName, forKey: .controllerName)
             try fields.encodeIfPresent(controllerInstallationID, forKey: .controllerInstallationID)
             try fields.encode(sessionID, forKey: .sessionID)
             try fields.encode(iceServers, forKey: .iceServers)
+            if reconnecting { try fields.encode(true, forKey: .reconnecting) }
         case let .sessionRejected(reason):
             try fields.encode(reason, forKey: .reason)
         case let .offer(sessionID, sdp), let .answer(sessionID, sdp):
