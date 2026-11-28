@@ -2252,8 +2252,9 @@ private final class TestSystemPasteboard: Sendable {
     }
 
     func prepareContents(_ contents: ClipboardContents) -> SystemClipboard.PreparedWrite? {
-        { [self] source in
-            duringAccess {
+        { [self] source, claimCommit in
+            guard claimCommit() else { return .changed }
+            return duringAccess {
                 state.withLock {
                     $0.count += 1
                     $0.remoteWriteCount = source == .remote ? $0.count : nil
@@ -2347,7 +2348,7 @@ private final class TestSystemPasteboard: Sendable {
             let commit = { [weak self] in
                 guard let self else { return }
                 self.hasAdmittedWrite = false
-                guard !operation.isCancelled else {
+                guard operation.claimWriteCommit() else {
                     completion(.changed)
                     return
                 }

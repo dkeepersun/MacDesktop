@@ -20,23 +20,32 @@ public struct ClipboardChange: Sendable {
 }
 
 public final class ClipboardOperation: Sendable {
-    private enum State { case pending, writing, cancelled }
+    private enum State { case pending, admitted, committing, cancelled }
     private let state = Mutex(State.pending)
 
     public var isCancelled: Bool { state.withLock { $0 == .cancelled } }
 
-    // Once an adapter begins its system write, cancellation cannot interrupt that call.
+    // Ordinary file cancellation defers to an admitted clipboard write.
     public func beginWrite() -> Bool {
         state.withLock {
             guard $0 == .pending else { return false }
-            $0 = .writing
+            $0 = .admitted
             return true
         }
     }
 
-    @discardableResult package func cancel(respectingWrite: Bool = true) -> Bool {
+    // Claim immediately before publication, then make the system calls outside the lock.
+    public func claimWriteCommit() -> Bool {
         state.withLock {
-            guard !respectingWrite || $0 != .writing else { return false }
+            guard $0 == .admitted else { return false }
+            $0 = .committing
+            return true
+        }
+    }
+
+    @discardableResult package func cancel(respectingAdmission: Bool = true) -> Bool {
+        state.withLock {
+            guard $0 != .committing, !respectingAdmission || $0 != .admitted else { return false }
             $0 = .cancelled
             return true
         }
@@ -672,7 +681,8 @@ public enum TransferChannelEvent: Sendable {
 
     private func discardReceivedFiles(id: UUID, respectingClipboardCommit: Bool) -> Bool {
         if let write = clipboardWrite, write.fileID == id {
-            guard write.operation.cancel(respectingWrite: respectingClipboardCommit) else { return false }
+            let cancelled = write.operation.cancel(respectingAdmission: respectingClipboardCommit)
+            guard cancelled || !respectingClipboardCommit else { return false }
             clipboardWrite = nil
         }
         if incomingFileCopy?.id == id { incomingFileCopy = nil }

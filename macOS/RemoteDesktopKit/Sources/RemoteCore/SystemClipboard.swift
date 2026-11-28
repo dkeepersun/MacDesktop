@@ -3,7 +3,7 @@ import Foundation
 
 @MainActor public final class SystemClipboard: Clipboard {
     package enum WriteSource: Sendable { case local, remote }
-    package typealias PreparedWrite = (WriteSource) -> ClipboardWriteResult
+    package typealias PreparedWrite = (WriteSource, () -> Bool) -> ClipboardWriteResult
 
     public static let general = SystemClipboard()
 
@@ -40,8 +40,8 @@ import Foundation
         }, loadItems: loadItems)
         writer = ClipboardWriter(queue: queue) { contents, expected, operation in
             guard let publish = prepareContents(contents), let observed = observeChange() else { return .failed }
-            guard observed.count == expected, operation.beginWrite(), !operation.isCancelled else { return .changed }
-            return publish(.remote)
+            guard observed.count == expected, operation.beginWrite() else { return .changed }
+            return publish(.remote, operation.claimWriteCommit)
         }
     }
 
@@ -49,7 +49,7 @@ import Foundation
         let contents = [[ClipboardRepresentation(.plainText, Data(text.utf8))]]
         return await withCheckedContinuation { completion in
             queue.async { [prepareContents] in
-                let result = autoreleasepool { prepareContents(contents)?(.local) }
+                let result = autoreleasepool { prepareContents(contents)?(.local, { true }) }
                 if case .written = result {
                     completion.resume(returning: true)
                 } else {
@@ -151,7 +151,8 @@ private final class NativePasteboard: @unchecked Sendable {
             }
             items.append(item)
         }
-        return { [self] source in
+        return { [self] source, claimCommit in
+            guard claimCommit() else { return .changed }
             // writeObjects appends, so take ownership before publishing the complete batch.
             let count = pasteboard.clearContents()
             let written = pasteboard.writeObjects(items)

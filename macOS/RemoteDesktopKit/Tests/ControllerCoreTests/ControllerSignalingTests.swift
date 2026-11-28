@@ -3746,7 +3746,8 @@ private final class SlowHostPasteboard: NSObject, SystemPasteboardAccess, NSPast
     defer { writeReady.signal() }
     let hostClipboard = SessionTestClipboard(writer: ClipboardWriter { _, count, operation in
         began.continuation.yield()
-        let canWrite = writeReady.wait(timeout: .now() + .seconds(5)) == .success && operation.beginWrite()
+        let canWrite = writeReady.wait(timeout: .now() + .seconds(5)) == .success &&
+            operation.beginWrite() && operation.claimWriteCommit()
         admitted.continuation.yield(canWrite)
         return canWrite ? .written(changeCount: count + 1) : .changed
     })
@@ -3995,7 +3996,10 @@ private final class SlowHostPasteboard: NSObject, SystemPasteboardAccess, NSPast
                 completion(result)
             }
         } else {
-            guard operation.beginWrite() else { completion(.changed); return }
+            guard operation.beginWrite(), operation.claimWriteCommit() else {
+                completion(.changed)
+                return
+            }
             copy(contents)
             completion(.written(changeCount: changeCount))
         }
