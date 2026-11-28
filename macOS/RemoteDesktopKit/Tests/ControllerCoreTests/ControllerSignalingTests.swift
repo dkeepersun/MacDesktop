@@ -344,12 +344,13 @@ private enum PreviousAddressState: CaseIterable {
 @MainActor private final class FocusedSessionTestWindow: SessionWindow {
     var onToggleFullScreen: (() -> Void)?
     var onMoveWindow: (() -> Void)?
+    var keepsRequestedFrame = false
 
     override var isKeyWindow: Bool { true }
 
     override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
         // Keep the test window's logical size when Seatbelt has no display.
-        guard screen != nil else { return frameRect }
+        guard screen != nil, !keepsRequestedFrame else { return frameRect }
         return super.constrainFrameRect(frameRect, to: screen)
     }
 
@@ -362,11 +363,6 @@ private enum PreviousAddressState: CaseIterable {
     }
 }
 
-@MainActor private final class SessionWindowTestApplicationDelegate: NSObject, NSApplicationDelegate {
-    // Keep queued application quit requests from ending the SwiftPM test host.
-    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply { .terminateCancel }
-}
-
 private struct TestSessionVideoSurface: NSViewRepresentable {
     // Keep the native view layer under the mouse surface without requiring Metal in the sandbox.
     func makeNSView(context: Context) -> NSView { NSView() }
@@ -375,14 +371,8 @@ private struct TestSessionVideoSurface: NSViewRepresentable {
 
 @Suite(.serialized)
 @MainActor private struct SessionWindowTests {
-    enum Layout: CaseIterable {
-        case windowedFit, windowedOriginal, fullScreen
-
-        var windowedZoom: SessionZoom { self == .windowedFit ? .fit : .original }
-    }
-
-    @Test(.timeLimit(.minutes(1)), arguments: Layout.allCases)
-    func sessionWindowForwardsPictureClickToHost(layout: Layout) async throws {
+    @Test(.timeLimit(.minutes(1)), arguments: SessionZoom.allCases)
+    func sessionWindowForwardsPictureClickToHost(zoom: SessionZoom) async throws {
         let fixture = try await ControllerFixture(keyboardCapturePreferred: false)
         defer { fixture.connection.finish() }
         try await fixture.startSession(openInput: true)
@@ -416,13 +406,8 @@ private struct TestSessionVideoSurface: NSViewRepresentable {
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
         let windowRect = CGRect(x: 0, y: 0, width: 480, height: 300)
-        let window: SessionWindow = if layout == .fullScreen && NSScreen.main != nil {
-            SessionWindow(contentRect: windowRect, controller: fixture.controller, defaults: defaults)
-        } else {
-            FocusedSessionTestWindow(contentRect: windowRect, controller: fixture.controller, defaults: defaults)
-        }
+        let window = FocusedSessionTestWindow(contentRect: windowRect, controller: fixture.controller, defaults: defaults)
         defer { window.contentView = nil; window.close() }
-        let zoom = layout.windowedZoom
         window.presentation.zoom = zoom
         window.installContent(
             SessionWindowContent(controller: fixture.controller, video: video, presentation: window.presentation,
@@ -443,11 +428,6 @@ private struct TestSessionVideoSurface: NSViewRepresentable {
         #expect(window.standardWindowButton(.closeButton)?.isHidden == true)
         try #require(hosting.bounds.size == CGSize(width: 480, height: 300))
         #expect(hosting.bounds.size == window.frame.size)
-        if layout == .fullScreen {
-            try await checkFullScreen(window, peer: fixture.peer)
-            return
-        }
-
         let position: CGPoint
         let point: CGPoint
         let dragEnd: CGPoint
@@ -525,6 +505,31 @@ private struct TestSessionVideoSurface: NSViewRepresentable {
             .down(.right, 1, point), .up(.right, 1, point),
             .down(.left, 1, point), .move(point), .up(.left, 1, releasedPoint),
         ])
+        if zoom == .fit { try await checkFullScreenLayout(window, peer: fixture.peer) }
+    }
+
+    @Test(.timeLimit(.minutes(1)), .enabled(if: ProcessInfo.processInfo.environment["CODEX_SANDBOX"] != "seatbelt",
+                                          "Seatbelt provides AppKit windows without an NSScreen"))
+    func sessionWindowEntersAndExitsNativeSpace() throws {
+        // A separate AppKit application runs its own event loop. Swift Testing can
+        // report an early normal exit as success if AppKit shares its process.
+        let process = Process()
+        process.executableURL = Bundle(for: FocusedSessionTestWindow.self).bundleURL.deletingLastPathComponent()
+            .appending(path: "SessionWindowAppKitTest")
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = pipe
+        try process.run()
+        let timeout = Task.detached {
+            do { try await Task.sleep(for: .seconds(30)) } catch { return }
+            if process.isRunning { process.terminate() }
+        }
+        defer { timeout.cancel() }
+        let output = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        process.waitUntilExit()
+        print(output, terminator: "")
+        #expect(process.terminationReason == .exit && process.terminationStatus == 0, "\(output)")
+        #expect(output.contains("SessionWindowAppKitTest: native Space entry and exit verified."), "\(output)")
     }
 
     @Test(.timeLimit(.minutes(1)))
@@ -718,51 +723,18 @@ private struct TestSessionVideoSurface: NSViewRepresentable {
     window.sendEvent(event)
 }
 
-@MainActor private func checkFullScreen(_ window: SessionWindow, peer: AnswerPeer) async throws {
+@MainActor private func checkFullScreenLayout(_ window: FocusedSessionTestWindow, peer: AnswerPeer) async throws {
+    // The separate AppKit test app verifies the native Space. This window
+    // exercises the production layout and host input with a known display size.
     let originalFrame = window.frame
-    let screen = window.screen
-    let originalActivation = NSApp.activationPolicy()
-    let originalDelegate = NSApp.delegate
-    let testDelegate = SessionWindowTestApplicationDelegate()
-    defer {
-        if NSApp.activationPolicy() != originalActivation { _ = NSApp.setActivationPolicy(originalActivation) }
-        NSApp.delegate = originalDelegate
-        withExtendedLifetime(testDelegate) {}
-    }
-    let screenSize: CGSize
-    let autoHide: NSApplication.PresentationOptions = [.autoHideDock, .autoHideMenuBar]
+    let screenSize = CGSize(width: 1200, height: 768)
+    window.keepsRequestedFrame = true
+    window.presentation.zoom = .original
     window.presentation.showsStatistics = true
-    if let screen {
-        NSApp.delegate = testDelegate
-        if originalActivation != .regular { try #require(NSApp.setActivationPolicy(.regular)) }
-        NSApp.activate()
-        window.makeKeyAndOrderFront(nil)
-        try #require(await waitFor(.seconds(5)) {
-            dispatchAppKitWindowEvents()
-            return NSApp.isActive && window.isKeyWindow
-        })
-        try sendKey("f", code: 0x03, to: window)
-        try #require(await waitFor(.seconds(7)) {
-            dispatchAppKitWindowEvents()
-            return window.styleMask.contains(.fullScreen) && window.frame == screen.frame &&
-                NSApp.currentSystemPresentationOptions.contains(autoHide)
-        })
-        screenSize = screen.frame.size
-    } else {
-        // Seatbelt can provide AppKit windows without an NSScreen. Exercise the
-        // production delegate and real view hierarchy with a desktop-sized frame.
-        try #require(ProcessInfo.processInfo.environment["CODEX_SANDBOX"] == "seatbelt",
-                     "Native full-screen verification requires an NSScreen")
-        print("SessionWindowTests: Seatbelt has no NSScreen. Exercising AppKit full-screen layout and input.")
-        let options = window.window(window, willUseFullScreenPresentationOptions: [.fullScreen, .hideDock, .hideMenuBar])
-        #expect(options.contains([.fullScreen, .autoHideDock, .autoHideMenuBar]))
-        #expect(options.isDisjoint(with: [.hideDock, .hideMenuBar, .autoHideToolbar]))
-        screenSize = CGSize(width: 1200, height: 768)
-        window.windowWillEnterFullScreen(Notification(name: NSWindow.willEnterFullScreenNotification, object: window))
-        // A native Space disables the resize border that intercepts edge clicks.
-        window.styleMask.remove(.resizable)
-        window.setContentSize(screenSize)
-    }
+    window.windowWillEnterFullScreen(Notification(name: NSWindow.willEnterFullScreenNotification, object: window))
+    // Native full screen disables the resize border that intercepts edge clicks.
+    window.styleMask.remove(.resizable)
+    window.setContentSize(screenSize)
     #expect(!window.presentation.showsStatistics)
     let content = try #require(window.contentView)
     try #require(await waitFor(.seconds(2)) {
@@ -781,9 +753,10 @@ private struct TestSessionVideoSurface: NSViewRepresentable {
     if borderX > 0.5 || borderY > 0.5 {
         let blackBar = borderX > 0.5 ? CGPoint(x: borderX / 2, y: height / 2)
             : CGPoint(x: width / 2, y: borderY / 2)
+        let previous = peer.inputSent.count
         try sendMouse(.leftMouseDown, to: window, at: blackBar)
         try sendMouse(.leftMouseUp, to: window, at: blackBar)
-        #expect(peer.inputSent.isEmpty)
+        #expect(peer.inputSent.count == previous)
     }
     let left = borderX + 1
     let right = width - borderX - 1
@@ -806,26 +779,10 @@ private struct TestSessionVideoSurface: NSViewRepresentable {
         #expect(abs(actual.y - corner.y) * 600 * scale <= 2)
         #expect(input[1] == .up(.left, 1, actual))
     }
-    if screen != nil {
-        try sendKey("f", code: 0x03, to: window)
-        try #require(await waitFor(.seconds(7)) {
-            dispatchAppKitWindowEvents()
-            return !window.styleMask.contains(.fullScreen) && window.frame == originalFrame &&
-                !window.presentation.isFullScreen
-        })
-        print("SessionWindowTests: native full-screen entry, input and exit completed.")
-    } else {
-        window.windowDidExitFullScreen(Notification(name: NSWindow.didExitFullScreenNotification, object: window))
-        window.styleMask.insert(.resizable)
-        window.setFrame(originalFrame, display: false)
-    }
+    window.windowDidExitFullScreen(Notification(name: NSWindow.didExitFullScreenNotification, object: window))
+    window.styleMask.insert(.resizable)
+    window.setFrame(originalFrame, display: false)
     #expect(window.presentation.effectiveZoom == .original)
-}
-
-@MainActor private func dispatchAppKitWindowEvents() {
-    while let event = NSApp.nextEvent(matching: .appKitDefined, until: .distantPast, inMode: .default, dequeue: true) {
-        NSApp.sendEvent(event)
-    }
 }
 
 @MainActor private func findScrollView(in view: NSView) -> NSScrollView? {

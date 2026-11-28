@@ -3,11 +3,6 @@ import ControllerCore
 import RemoteCore
 import SwiftUI
 
-enum SessionZoom: String, CaseIterable {
-    case fit = "适应窗口"
-    case original = "原始大小"
-}
-
 struct SessionCommands: Commands {
     let controller: ControllerSessionEngine
     let window: SessionWindow?
