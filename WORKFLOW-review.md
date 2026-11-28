@@ -25,7 +25,7 @@ hooks:
   after_create: |
     git clone git@github.com:dkeepersun/mac_desktop.git .
 agent:
-  max_concurrent_agents: 3
+  max_concurrent_agents: 2
   max_turns: 10
 codex:
   # Uses the Codex CLI's default model.

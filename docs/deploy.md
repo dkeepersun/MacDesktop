@@ -16,70 +16,56 @@
 
 SSH 的 `22/TCP` 对公网开放。建议关闭 SSH 密码登录，只允许密钥登录。如果 root 密码已泄露，立即更换。SSH 设置由机主管理。
 
-在 EC2 上准备已合入访问密钥门禁、TURN 凭证签发和 TLS 热加载的仓库版本。从该版本的仓库根目录执行部署命令。
+部署命令在 Mac 上的仓库根目录执行，部署的是当前检出的版本。Mac 需要 Go（版本见 `server/go.mod`）和能登录 EC2 的 SSH 密钥。EC2 需要能访问 GitHub 和 Amazon Linux 的软件源，用于下载 lego、coturn 源码和编译依赖。
 
-## 准备二进制
+## 一条命令部署和升级
 
-t3.medium 使用 `x86_64`。在有 Go 1.24 或更新版本的机器上构建，将生成的 `.cache/deploy/mac-desktop` 放到 EC2 仓库根目录下的同一路径。也可以在 EC2 上直接构建。
-
-```bash
-mkdir -p .cache/deploy
-(
-    cd server
-    CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o ../.cache/deploy/mac-desktop .
-)
-```
-
-在 EC2 上安装构建依赖，从固定版本构建 coturn。只构建需要的程序，安装脚本随后把 `turnserver` 放进 Mac Desktop 专用目录。coturn 编译时须找到 `libsystemd`，以便通知 systemd 服务已就绪。
+在 Mac 上的仓库根目录执行下面这条命令。首次部署和以后每次升级都用它。
 
 ```bash
-sudo dnf install -y gcc make pkgconf-pkg-config openssl openssl-devel \
-  libevent-devel sqlite-devel systemd-devel ca-certificates
-mkdir -p .cache/deploy
-(
-    set -euo pipefail
-    cd .cache/deploy
-    curl -fsSLo coturn-4.19.2.tar.gz \
-      https://codeload.github.com/coturn/coturn/tar.gz/refs/tags/4.19.2
-    printf '%s  %s\n' 2c80e4dffd0eb410951ba469f5cf8bd9b4a0658afc72d816f5c519c0c988d75c coturn-4.19.2.tar.gz \
-      | sha256sum -c -
-    tar -xzf coturn-4.19.2.tar.gz
-    cd coturn-4.19.2
-    pkg-config --exists --print-errors libsystemd
-    TURN_NO_PROMETHEUS=1 ./configure
-    make -j2 bin/turnserver bin/turnutils_uclient bin/turnutils_peer
-)
+scripts/deploy-ec2.sh ec2-user@desktop.dkeepersun.com
 ```
 
-使用 [lego v5](https://github.com/go-acme/lego/releases/tag/v5.7.0)，它提供独立的二进制、支持 Cloudflare 和 Route 53 等多家 DNS 服务商，并用同一条 `run` 命令完成首签和续期。这里使用其默认的完整证书链，定时任务统一交由 systemd。
+脚本依次完成以下几步，SSH 使用本机的配置和密钥：
 
-继续在 EC2 的仓库根目录运行。
+1. `scripts/build-deploy-bundle.sh` 用当前检出构建部署包 `.cache/deploy/mac-desktop-deploy-<版本>-linux-amd64.tar.gz`，旁边生成同名 `.sha256`。包里有 `linux/amd64` 的 Go 服务（t3.medium 是 `x86_64`）、`deploy/` 下的安装脚本和 systemd 单元，以及记录提交的 `VERSION`。
+2. 用 `scp` 把部署包和 `.sha256` 复制到 EC2，先核对校验和，再解压到 `~/mac-desktop-deploy`，替换上一次的目录。
+3. 在 EC2 上执行 `sudo bash mac-desktop-deploy/install.sh`。
+
+### 首次运行：生成配置，填写 DNS-01 设置
+
+`/etc/mac-desktop/deploy.env` 不存在时，安装脚本按 `deploy/env.example` 生成它，并用 `openssl rand -hex 32` 分别生成 `MAC_DESKTOP_ACCESS_KEY` 和 `TURN_SHARED_SECRET`。示例里已经填好 `TURN_REALM`、`TURN_URLS` 和 `TURN_PUBLIC_IP`。`acme.env` 不存在时，脚本生成一份带空白项的模板。两个文件都归 root 所有，权限为 `0600`。已有的文件一律不改。
+
+只要 `acme.env` 里还有空白项，脚本就列出这些项，提示「fill in … then run the same command again」，然后停止，不改动系统里的其他东西。登录 EC2 填写：
 
 ```bash
-(
-    set -euo pipefail
-    cd .cache/deploy
-    curl -fsSLo lego_v5.7.0_linux_amd64.tar.gz \
-      https://github.com/go-acme/lego/releases/download/v5.7.0/lego_v5.7.0_linux_amd64.tar.gz
-    printf '%s  %s\n' ffc7f0d75810a70affffb10fc20a8db4d6dd4917f8f88cda9b54fb08c82a1967 lego_v5.7.0_linux_amd64.tar.gz \
-      | sha256sum -c -
-    tar -xzf lego_v5.7.0_linux_amd64.tar.gz lego
-)
+sudoedit /etc/mac-desktop/acme.env
 ```
 
-## 创建本机配置并安装
+按下面「Route 53 DNS-01」一节填写 `ACME_EMAIL` 和 `AWS_HOSTED_ZONE_ID`。同时确认 `deploy.env` 里的域名和公网 IPv4 与 EC2 一致（`sudoedit /etc/mac-desktop/deploy.env`）。改用其他 Go HTTPS 端口时，同步修改 `MAC_DESKTOP_PORT`、安全组和下文的访问地址。然后在 Mac 上再执行一次同一条命令。
 
-首次部署时，以 root 创建文件并编辑。升级时保留已有文件。
+`deploy.env` 使用无引号、无空格的 `KEY=value`。脚本从 `ip -4 route get <TURN_PUBLIC_IP>` 的 `src` 字段读取 EC2 网卡私网 IPv4，并生成 `external-ip=<公网 IPv4>/<私网 IPv4>`。旧配置若包含 `TURN_PRIVATE_IP`，可以删掉该行，或确保它与探测结果一致。保留示例中的证书路径。`acme.env` 使用 systemd `EnvironmentFile` 语法。
+
+主机和控制端需要的访问密钥在 EC2 上这样查看：
 
 ```bash
-sudo install -d -m 0755 /etc/mac-desktop
-sudo install -m 0600 deploy/env.example /etc/mac-desktop/deploy.env
-sudo install -m 0600 /dev/null /etc/mac-desktop/acme.env
-sudoedit /etc/mac-desktop/deploy.env /etc/mac-desktop/acme.env
+sudo grep '^MAC_DESKTOP_ACCESS_KEY=' /etc/mac-desktop/deploy.env
 ```
 
-- `deploy.env` 使用无引号、无空格的 `KEY=value`。在私密终端分别运行两次 `openssl rand -hex 32`，把结果填入 `MAC_DESKTOP_ACCESS_KEY` 和 `TURN_SHARED_SECRET`。安装脚本用同一个 TURN 密钥生成 coturn 的 `static-auth-secret`。示例已填好 `TURN_REALM`、`TURN_URLS` 和 `TURN_PUBLIC_IP`。脚本从 `ip -4 route get 15.165.83.13` 的 `src` 字段读取 EC2 网卡私网 IPv4，并生成 `external-ip=15.165.83.13/<私网 IPv4>`。旧配置若包含 `TURN_PRIVATE_IP`，可以删掉该行，或确保它与探测结果一致。保留示例中的证书路径。若 H2 选用了其他 Go HTTPS 端口，同步修改 `MAC_DESKTOP_PORT`、安全组和下文的访问地址。
-- `acme.env` 使用 systemd `EnvironmentFile` 语法。按下节配置 Route 53 凭证，再执行安装。
+### coturn 和 lego
+
+第一次完整安装时，脚本（`deploy/fetch-dependencies.sh`）下载 [lego v5.7.0](https://github.com/go-acme/lego/releases/tag/v5.7.0) 和 coturn 4.19.2 的源码，先核对 SHA-256，再用 `dnf` 安装编译依赖并构建 `turnserver`，需要几分钟。校验不通过时脚本停止，不安装这个依赖，也不改动 Mac Desktop 的服务和文件。结果缓存在 `/var/cache/mac-desktop`，以后升级直接复用。编译依赖是系统级的软件包，在下面的备份之前安装，回滚不会卸载它们。coturn 编译时须找到 `libsystemd`，以便通知 systemd 服务已就绪。lego 支持 Cloudflare 和 Route 53 等多家 DNS 服务商，用同一条 `run` 命令完成首签和续期，这里使用其默认的完整证书链，定时任务交由 systemd。
+
+### 不经 Mac 脚本的安装
+
+也可以手动完成同样的步骤：在 Mac 上执行 `scripts/build-deploy-bundle.sh`，把输出的部署包复制到 EC2，然后在 EC2 上执行：
+
+```bash
+tar -xzf mac-desktop-deploy-<版本>-linux-amd64.tar.gz
+sudo bash mac-desktop-deploy/install.sh
+```
+
+需要自己指定二进制和环境文件时，仍可使用 `sudo bash deploy/install.sh GO_BINARY TURN_BINARY LEGO_BINARY ENV_FILE`。这种用法不生成配置，也不下载依赖，`/etc/mac-desktop` 和 `acme.env` 须事先准备好。
 
 ### Route 53 DNS-01
 
@@ -142,22 +128,23 @@ CLOUDFLARE_DNS_API_TOKEN=<在EC2本机填入实际token>
 
 密钥、DNS 凭证、ACME 账户与证书私钥保存在 EC2 的本机配置和状态目录里。配置文件归 root 所有，权限为 `0600`。coturn 的渲染配置仅 root 与 coturn 服务账号可读，两个服务账号通过 `mac-desktop-tls` 组读取发布后的证书和私钥。
 
-### 执行安装
+### 安装过程
 
-在仓库根目录先查看 dry-run，然后执行安装。
+先查看安装脚本会做什么：
 
 ```bash
 bash deploy/install.sh --dry-run
-sudo bash deploy/install.sh \
-  .cache/deploy/mac-desktop \
-  .cache/deploy/coturn-4.19.2/bin/turnserver \
-  .cache/deploy/lego \
-  /etc/mac-desktop/deploy.env
 ```
 
-安装脚本先检查端口。若发现其他进程占用，脚本报告端口、协议及 `ss` 的进程信息并退出。重复运行允许 Mac Desktop 当前服务占用自己的端口。Go 服务和本部署的 coturn 会重启，现有会话会断开。脚本分别等待最多 30 秒，确认 Go 服务在回环地址返回 HTTPS 响应，且 coturn 已监听 3478/TCP 和 3478/UDP，并在私网 IPv4 的 5349/TCP 上完成可信的 TLS 握手，然后设置开机自启。超时会打印对应服务的状态和近期日志。重启后在线设备会重新登记。
+安装脚本先检查端口。若发现其他进程占用，脚本报告端口、协议及 `ss` 的进程信息并退出，现有服务和文件保持原样，也不生成备份。重复运行允许 Mac Desktop 当前服务占用自己的端口。端口不会改到 xray 的 `443/TCP`、`8443/TCP` 和 OpenVPN 的 `1194/UDP`。
 
-Go 服务将设备登记保存到 `MAC_DESKTOP_DATA_DIR`，本部署使用 `/var/lib/mac-desktop`。systemd 以 `0700` 权限创建目录，并以 `mac-desktop` 服务账号检查目录可写后启动服务。重启后，管理台仍列出已登记的设备，设备重连前显示为离线，活动会话列表为空。参见[设备登记备份和恢复](deploy-device-registry.md)。
+升级已有安装时，脚本在改动 Mac Desktop 的任何文件之前把当前安装备份到 `/var/backups/mac-desktop/mac-desktop-<UTC 时间>-<序号>.tar.gz`，只保留最近 5 份。备份失败时安装停止，不做任何改动。备份包含 `/etc/mac-desktop`（含本机密钥和证书）、`/usr/local/lib/mac-desktop` 的程序、Mac Desktop 的 systemd 单元，以及数据目录 `/var/lib/mac-desktop` 和 ACME 状态目录 `/var/lib/mac-desktop-acme`。备份目录和文件只有 root 能读，其中也包含已经更换过的旧密钥。
+
+安装中途失败后再次执行同一条命令，脚本不会再做备份，以免用半新半旧的状态挤掉上一份正常的备份。服务没能启动时，错误信息会给出回滚命令。安装在远端执行，SSH 断线会让它停在半途；遇到这种情况，重新执行同一条命令，或者回滚。
+
+随后 Go 服务和本部署的 coturn 会重启，现有会话会断开。脚本分别等待最多 30 秒，确认 Go 服务在回环地址返回 HTTPS 响应，且 coturn 已监听 3478/TCP 和 3478/UDP，并在私网 IPv4 的 5349/TCP 上完成可信的 TLS 握手，然后设置开机自启。超时会打印对应服务的状态和近期日志。重启后在线设备会重新登记。
+
+Go 服务将设备登记（以及以后的账号数据）保存到 `MAC_DESKTOP_DATA_DIR`，本部署使用 `/var/lib/mac-desktop`。升级不会改动这个目录。systemd 以 `0700` 权限创建目录，并以 `mac-desktop` 服务账号检查目录可写后启动服务。重启后，管理台仍列出已登记的设备，设备重连前显示为离线，活动会话列表为空。参见[设备登记备份和恢复](deploy-device-registry.md)。
 
 ## 验证管理台、TURN 和续期
 
@@ -242,27 +229,17 @@ sudo openssl x509 -in /etc/mac-desktop/tls/current/fullchain.pem -noout -serial 
 
 ## 回滚
 
-升级前以 root 创建备份，归档中包含本机密钥。
+升级后出了问题，在 Mac 上执行：
 
 ```bash
-sudo sh -c 'umask 077; tar -C / -czf /root/mac-desktop-before-upgrade.tar.gz \
-  etc/mac-desktop usr/local/lib/mac-desktop etc/systemd/system/mac-desktop.service \
-  etc/systemd/system/mac-desktop-turn.service \
-  etc/systemd/system/mac-desktop-certificate.service \
-  etc/systemd/system/mac-desktop-certificate.timer'
+scripts/deploy-ec2.sh --rollback ec2-user@desktop.dkeepersun.com
 ```
 
-升级失败时先停定时器和正在执行的续期，再停两个服务。恢复备份后，重读单元并启动服务和定时器。
+它在 EC2 上执行安装时留在程序目录里的 `sudo bash /usr/local/lib/mac-desktop/install.sh --rollback`，不依赖部署包。脚本先检查备份能否读取，读不了就什么都不改；然后把当前状态另存为 `/var/backups/mac-desktop/pre-rollback.tar.gz`，停掉证书定时器、正在执行的续期和两个服务，恢复最近一份备份，删掉备份之后续期产生、已不再使用的证书目录，重读单元，再启动服务和定时器，并确认两个服务在运行。要恢复更早的一份，在 EC2 上执行 `sudo ls /var/backups/mac-desktop` 选定文件，再执行 `sudo bash /usr/local/lib/mac-desktop/install.sh --rollback /var/backups/mac-desktop/<文件名>`。
 
-```bash
-sudo systemctl stop mac-desktop-certificate.timer mac-desktop-certificate.service
-sudo systemctl stop mac-desktop.service mac-desktop-turn.service
-sudo tar -C / -xzf /root/mac-desktop-before-upgrade.tar.gz
-sudo systemctl daemon-reload
-sudo systemctl enable --now mac-desktop.service mac-desktop-turn.service mac-desktop-certificate.timer
-```
+回滚会把数据目录 `/var/lib/mac-desktop` 和 ACME 状态一起退回备份时的样子：备份之后新登记的设备和账号数据会被旧文件覆盖，之后新增的文件不会删除。需要找回被覆盖的数据时，从 `pre-rollback.tar.gz` 里取。回滚之后检查服务状态和日志（见上一节）。
 
-首次部署的回滚是在同一顺序下停掉服务，再用 `sudo systemctl disable mac-desktop-certificate.timer mac-desktop.service mac-desktop-turn.service` 移除开机自启。可保留本机文件供重试。以上命令只操作 Mac Desktop 单元和文件，xray 与 OpenVPN 继续运行，原防火墙规则照常生效。
+首次部署没有备份可以恢复。要撤掉首次部署，先停掉服务和定时器，再用 `sudo systemctl disable mac-desktop-certificate.timer mac-desktop.service mac-desktop-turn.service` 移除开机自启。可保留本机文件供重试。以上命令只操作 Mac Desktop 单元和文件，xray 与 OpenVPN 继续运行，原防火墙规则照常生效。
 
 ## 为主机和控制端配置内置入口
 
@@ -272,4 +249,4 @@ sudo systemctl enable --now mac-desktop.service mac-desktop-turn.service mac-des
 
 ## 仓库内验证
 
-在开发机安装 ShellCheck。从仓库根目录运行 `scripts/verify.sh`。部署检查会运行 ShellCheck、两个脚本的 dry-run 和部署入口回归。回归在临时目录模拟 Linux 服务和网络命令。检查无需 root、systemd 或 DNS 凭证。[ShellCheck](https://github.com/koalaman/shellcheck/releases)
+在开发机安装 ShellCheck。从仓库根目录运行 `scripts/verify.sh`。部署检查会运行 ShellCheck、两个脚本的 dry-run 和部署入口回归。回归在临时目录模拟 Linux 服务和网络命令，覆盖首次运行生成配置、用部署包安装、升级保留数据目录并生成备份、只保留最近 5 份备份、失败重试不覆盖备份、备份失败、回滚（含数据目录和证书软链接）、依赖校验失败和端口冲突，并实际构建一次部署包，检查其中的文件清单和 Linux 程序。回归在 macOS 上运行，coturn 的实际下载和编译、GNU tar 的分支要在 EC2 上首次部署时验证。检查无需 root、systemd 或 DNS 凭证。[ShellCheck](https://github.com/koalaman/shellcheck/releases)
