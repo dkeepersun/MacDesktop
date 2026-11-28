@@ -137,13 +137,20 @@ type accountStore struct {
 	// While there is no account, registering the owner needs the code in this file, so nobody
 	// on the internet can claim the owner account first. Empty for an in-memory store.
 	setupCodePath string
+	// Without a data directory there is no setup code file; the access key, when configured,
+	// takes its place so the owner account cannot be claimed by whoever arrives first.
+	setupCode string
+	// Shared by the account API and the admin console, so each limit counts every attempt.
+	failures *failureLimiter
 	// Compared against when the email is unknown, so a login takes as long either way.
 	dummyOnce sync.Once
 	dummyHash []byte
 }
 
 func newMemoryAccountStore() *accountStore {
-	return &accountStore{now: time.Now, passwordCost: defaultPasswordCost}
+	s := &accountStore{now: time.Now, passwordCost: defaultPasswordCost}
+	s.failures = newFailureLimiter(func() time.Time { return s.now() })
+	return s
 }
 
 // openAccountStore loads accounts.json from dir, or starts empty when the file does not exist yet.
@@ -433,14 +440,20 @@ func (s *accountStore) register(email, password, inviteCode string) (accountView
 // the account becomes the owner and which invite it consumes (-1 for none). The caller holds s.mu.
 func (s *accountStore) authorizeRegistration(data accountData, code string) (owner bool, invite int, err error) {
 	if len(data.Accounts) == 0 {
-		if s.setupCodePath == "" {
-			return true, -1, nil
+		expected := s.setupCode
+		if s.setupCodePath != "" {
+			var err error
+			if expected, err = readOwnerSetupCode(s.setupCodePath); err != nil || expected == "" {
+				return false, -1, errInviteInvalid
+			}
+		}
+		if expected == "" {
+			return true, -1, nil // local development: no data directory and no access key
 		}
 		if code == "" {
 			return false, -1, errInviteRequired
 		}
-		expected, err := readOwnerSetupCode(s.setupCodePath)
-		if err != nil || expected == "" || subtle.ConstantTimeCompare([]byte(expected), []byte(code)) != 1 {
+		if subtle.ConstantTimeCompare([]byte(expected), []byte(code)) != 1 {
 			return false, -1, errInviteInvalid
 		}
 		return true, -1, nil
@@ -705,7 +718,8 @@ func (s *accountStore) revokeInvite(id string) (bool, error) {
 	return revoked, err
 }
 
-// changePassword replaces an account's password after checking the current one.
+// changePassword replaces an account's password after checking the current one and revokes
+// the account's controller credentials. Host credentials stay valid (see resetPassword).
 func (s *accountStore) changePassword(accountID, current, replacement string) error {
 	account, ok := s.account(accountID)
 	if !ok {
@@ -729,6 +743,10 @@ func (s *accountStore) changePassword(accountID, current, replacement string) er
 			return errUnknownAccount
 		}
 		data.Accounts[index].PasswordHash = hash
+		// Like a reset: whoever signed in a controller with the old password is signed out.
+		data.Devices = slices.DeleteFunc(data.Devices, func(d storedDeviceCredential) bool {
+			return d.AccountID == accountID && d.Role == roleController
+		})
 		return nil
 	})
 }

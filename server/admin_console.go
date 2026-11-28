@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	_ "embed"
 	"errors"
+	"fmt"
 	"html/template"
 	"log"
 	"net/http"
@@ -24,6 +25,7 @@ const (
 	adminSessionLifetime = 12 * time.Hour
 	maxAdminSessions     = 64
 	maxAdminFormBytes    = 4 << 10
+	eventsSessionCheck   = 5 * time.Second
 )
 
 //go:embed admin_console.html
@@ -49,6 +51,8 @@ type adminConsole struct {
 	accounts  *accountStore
 	failures  *failureLimiter
 	now       func() time.Time
+	// How often an open /events stream rechecks that its session is still signed in.
+	eventsCheck time.Duration
 
 	mu       sync.Mutex
 	sessions map[string]*consoleSession // keyed by the cookie's token
@@ -101,11 +105,12 @@ type consolePage struct {
 
 func newAdminConsole(signaling *signaling, accounts *accountStore) *adminConsole {
 	return &adminConsole{
-		signaling: signaling,
-		accounts:  accounts,
-		failures:  newFailureLimiter(accounts.now),
-		now:       accounts.now,
-		sessions:  make(map[string]*consoleSession),
+		signaling:   signaling,
+		accounts:    accounts,
+		failures:    accounts.failures,
+		now:         accounts.now,
+		eventsCheck: eventsSessionCheck,
+		sessions:    make(map[string]*consoleSession),
 	}
 }
 
@@ -113,7 +118,7 @@ func newAdminConsole(signaling *signaling, accounts *accountStore) *adminConsole
 // "/" and "/events", so they replace its access-key gate.
 func (c *adminConsole) register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /{$}", c.servePage)
-	mux.HandleFunc("GET /events", c.requireOwner(c.signaling.serveAdminEvents))
+	mux.HandleFunc("GET /events", c.serveEvents)
 	mux.HandleFunc("POST /admin/setup", c.setup)
 	mux.HandleFunc("POST /admin/login", c.login)
 	mux.HandleFunc("POST /admin/logout", c.changeAction(c.logout))
@@ -172,7 +177,8 @@ func (c *adminConsole) deviceGroups() []consoleDeviceGroup {
 	for _, d := range credentialed {
 		id := deviceID{role: d.Role, installationID: d.InstallationID}
 		owners[id] = d.AccountID
-		byID[id] = consoleDevice{Role: d.Role, InstallationID: d.InstallationID, Name: d.Name, LastSeen: d.IssuedAt}
+		// Not registered since signing in: never seen online.
+		byID[id] = consoleDevice{Role: d.Role, InstallationID: d.InstallationID, Name: d.Name}
 	}
 	var unlinked []consoleDevice
 	for _, d := range registered {
@@ -292,13 +298,51 @@ func (c *adminConsole) endOtherSessions(accountID, keep string) {
 	}
 }
 
-func (c *adminConsole) requireOwner(next http.HandlerFunc) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		if _, session := c.session(r); session == nil {
-			http.Error(w, "Unauthorized", http.StatusUnauthorized)
+// signedInOwner reports whether the request's session still belongs to the owner account.
+func (c *adminConsole) signedInOwner(r *http.Request) bool {
+	_, session := c.session(r)
+	if session == nil {
+		return false
+	}
+	owner, ok := c.accounts.account(session.accountID)
+	return ok && owner.Owner
+}
+
+// serveEvents streams the signaling revision like serveAdminEvents, and ends the stream once
+// the session is signed out or expires, so an open page cannot keep receiving updates.
+func (c *adminConsole) serveEvents(w http.ResponseWriter, r *http.Request) {
+	if !c.signedInOwner(r) {
+		http.Error(w, "Unauthorized", http.StatusUnauthorized)
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-store")
+	response := http.NewResponseController(w)
+	recheck := time.NewTicker(c.eventsCheck)
+	defer recheck.Stop()
+	s := c.signaling
+	for {
+		s.mu.Lock()
+		revision, changed := s.revision, s.changed
+		s.mu.Unlock()
+		if _, err := fmt.Fprintf(w, "data: %s\n\n", revision); err != nil {
 			return
 		}
-		next(w, r)
+		if err := response.Flush(); err != nil {
+			return
+		}
+		for waiting := true; waiting; {
+			select {
+			case <-r.Context().Done():
+				return
+			case <-changed:
+				waiting = false
+			case <-recheck.C:
+			}
+			if !c.signedInOwner(r) {
+				return
+			}
+		}
 	}
 }
 
@@ -485,13 +529,24 @@ func (c *adminConsole) resetPassword(_ http.ResponseWriter, r *http.Request, _ s
 }
 
 func (c *adminConsole) changePassword(_ http.ResponseWriter, r *http.Request, token string, session *consoleSession) {
+	owner, _ := c.accounts.account(session.accountID)
+	address := clientAddress(r)
+	// Guessing the current password counts like a failed sign-in.
+	attempt, wait := c.failures.begin(address, "account:"+owner.Email+"|"+address)
+	if wait > 0 {
+		c.setNotice(session, "尝试次数过多，请稍后再试。", nil)
+		return
+	}
 	err := c.accounts.changePassword(session.accountID, r.PostForm.Get("current"), r.PostForm.Get("password"))
+	if !errors.Is(err, errInvalidCredentials) {
+		attempt.cancel()
+	}
 	if err != nil {
 		c.setNotice(session, consoleErrorText(err), nil)
 		return
 	}
 	c.endOtherSessions(session.accountID, token)
-	c.setNotice(session, "密码已修改，其他浏览器里的管理台已退出。", nil)
+	c.setNotice(session, "密码已修改。其他浏览器里的管理台已退出，这个账号的控制端要重新登录。", nil)
 }
 
 func (c *adminConsole) removeDevice(_ http.ResponseWriter, r *http.Request, _ string, session *consoleSession) {
