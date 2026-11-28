@@ -176,6 +176,7 @@ public enum HostSessionState: Equatable, Sendable {
     private var inputOpen = false
     private var queuedInput: ArraySlice<InputMessage> = []
     private var lastInputID: UInt64?
+    private var lastHoverID: UInt64?
     private var pendingInputResults: [InputMessage] = []
     @ObservationIgnored private var pendingVideoDiagnostics: HostVideoDiagnostics?
     private var inputSendRetry: Task<Void, Never>?
@@ -409,13 +410,18 @@ public enum HostSessionState: Equatable, Sendable {
         }
         let sink = SessionVideoSink(try peer.addSharedDisplayTrack(configuration: videoConfiguration))
         captureSink = sink
-        try peer.createDataChannel(label: inputChannelLabel)
+        try peer.createDataChannel(label: SessionDataChannelLabel.input.rawValue)
+        do {
+            try peer.createDataChannel(label: SessionDataChannelLabel.pointer.rawValue)
+        } catch {
+            logger.notice("无法创建 pointer 通道，移动将使用 input。错误 \(String(describing: error), privacy: .public)")
+        }
         current.installClipboardTransfer(clipboard: clipboard, role: .host, sleep: transferSleep, files: fileTransfers) {
             [weak self, weak current] event in
             guard let self, let current, session === current else { return }
             transferPresentation.receive(event)
         }
-        try peer.createDataChannel(label: transferChannelLabel)
+        try peer.createDataChannel(label: SessionDataChannelLabel.transfer.rawValue)
         let previousInput = inputTask
         let previousStop = captureCleanup[ObjectIdentifier(capture)]
         await previousInput?.value
@@ -794,6 +800,7 @@ public enum HostSessionState: Equatable, Sendable {
     private func startInput(for session: SignalingSession) {
         inputOpen = true
         lastInputID = nil
+        lastHoverID = nil
         highestPostedMouseEventID = nil
         scrollRemainder = .zero
         session.peer.onInput = { [weak self, weak session] event in
@@ -814,10 +821,25 @@ public enum HostSessionState: Equatable, Sendable {
                 break
             }
         }
+        session.peer.onPointer = { [weak self, weak session] event in
+            guard let self, let session, self.session === session, inputOpen else { return }
+            switch event {
+            case .message(let message):
+                guard pressed.isEmpty, case .move(let point) = message.action, let flags = message.modifierFlags,
+                      lastHoverID.map({ message.eventID > $0 }) ?? true,
+                      let location = displayLocation(for: point, capture: capture),
+                      inject(PostedMouseEvent(kind: .move, point: location, flags: flags)) else { return }
+                lastHoverID = message.eventID
+            case .closed:
+                session.peer.onPointer = nil
+            case .opened, .hostVideoDiagnostics:
+                break
+            }
+        }
     }
 
     private func enqueueInput(_ message: InputMessage, on session: SignalingSession) {
-        guard inputOpen, message.action != .echo, message.action != .notExecuted,
+        guard inputOpen, message.modifierFlags == nil, message.action != .echo, message.action != .notExecuted,
               lastInputID.map({ message.eventID > $0 }) ?? true else { return }
         lastInputID = message.eventID
         // During an injection retry the last move still positions the next button transition.
@@ -864,6 +886,8 @@ public enum HostSessionState: Equatable, Sendable {
         guard inputOpen else { return }
         inputOpen = false
         session.peer.onInput = nil
+        session.peer.onPointer = nil
+        lastHoverID = nil
         queuedInput = []
         inputSendRetry?.cancel()
         inputSendRetry = nil

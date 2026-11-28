@@ -137,7 +137,7 @@ enum WebRTCError: Error {
 
 @MainActor private final class WebRTCPeer: NSObject, HostSessionPeer, ControllerSessionPeer, TransferChannel,
     RTCPeerConnectionDelegate, RTCDataChannelDelegate {
-    private static let inputBufferLimit: UInt64 = 1024
+    private static let movementBufferLimit: UInt64 = 1024
 
     private let pathMonitor = ICEPathMonitor()
     private var iceDisconnectionCheck: Task<Void, Never>?
@@ -158,12 +158,14 @@ enum WebRTCError: Error {
     private var videoBitrateFloorTask: Task<Void, Never>?
     var encoderAcceleration: VideoEncoderAcceleration { encoderLog?.acceleration ?? .unknown }
     private var inputChannel: RTCDataChannel?
+    private var pointerChannel: RTCDataChannel?
     private var rtcTransferChannel: RTCDataChannel?
     var transferChannel: (any TransferChannel)? { self }
     var onTransfer: ((TransferChannelEvent) -> Void)?
     private var receiver = InputChannelReceiver()
     var onCursor: ((CursorShape) -> Void)?
     var onInput: ((InputChannelEvent) -> Void)?
+    var onPointer: ((InputChannelEvent) -> Void)?
     private var closed = false
 
     init(factory: RTCPeerConnectionFactory, iceServers: [ICEServer], video: WebRTCVideo?,
@@ -200,17 +202,18 @@ enum WebRTCError: Error {
     }
 
     func createDataChannel(label: String) throws {
-        guard label == inputChannelLabel || label == transferChannelLabel else {
+        guard let kind = SessionDataChannelLabel(rawValue: label) else {
             throw WebRTCError.channelCreationFailed
         }
         let configuration = RTCDataChannelConfiguration()
-        configuration.isOrdered = true
+        configuration.isOrdered = kind != .pointer
+        if kind == .pointer { configuration.maxRetransmits = 0 }
         guard let channel = connection.dataChannel(forLabel: label, configuration: configuration)
         else { throw WebRTCError.channelCreationFailed }
-        if label == transferChannelLabel {
-            rtcTransferChannel = channel
-        } else {
-            inputChannel = channel
+        switch kind {
+        case .input: inputChannel = channel
+        case .pointer: pointerChannel = channel
+        case .transfer: rtcTransferChannel = channel
         }
         channel.delegate = self
     }
@@ -225,15 +228,25 @@ enum WebRTCError: Error {
         return rtcTransferChannel.sendData(RTCDataBuffer(data: data, isBinary: isBinary))
     }
 
-    var hasInputBufferCapacity: Bool {
-        guard let inputChannel, inputChannel.readyState == .open else { return false }
-        return inputChannel.bufferedAmount <= Self.inputBufferLimit
-    }
-
     func sendInput(_ message: InputMessage) -> Bool {
         guard let inputChannel, inputChannel.readyState == .open,
               let data = try? JSONEncoder().encode(message) else { return false }
         return inputChannel.sendData(RTCDataBuffer(data: data, isBinary: false))
+    }
+
+    var hasInputBufferCapacity: Bool {
+        guard let inputChannel, inputChannel.readyState == .open else { return false }
+        return inputChannel.bufferedAmount <= Self.movementBufferLimit
+    }
+
+    var isPointerChannelOpen: Bool { pointerChannel?.readyState == .open }
+
+    func sendPointer(_ message: InputMessage) -> Bool {
+        guard case .move = message.action, message.modifierFlags != nil,
+              let pointerChannel, pointerChannel.readyState == .open,
+              pointerChannel.bufferedAmount <= Self.movementBufferLimit,
+              let data = try? JSONEncoder().encode(message) else { return false }
+        return pointerChannel.sendData(RTCDataBuffer(data: data, isBinary: false))
     }
 
     func sendVideoDiagnostics(_ sample: HostVideoDiagnostics) -> Bool {
@@ -362,7 +375,15 @@ enum WebRTCError: Error {
                 onTransfer?(.message(data, isBinary: isBinary))
                 return
             }
-            guard !isBinary, inputChannel === channel else { return }
+            guard !isBinary else { return }
+            if pointerChannel === channel {
+                if let message = try? JSONDecoder().decode(InputMessage.self, from: data),
+                   case .move = message.action {
+                    onPointer?(.message(message))
+                }
+                return
+            }
+            guard inputChannel === channel else { return }
             switch receiver.receive(data) {
             case .input(let message): onInput?(.message(message))
             case .cursor(let shape): onCursor?(shape)
@@ -373,14 +394,20 @@ enum WebRTCError: Error {
     }
 
     nonisolated func dataChannelDidChangeState(_ channel: RTCDataChannel) {
+        let state = channel.readyState
         let event: InputChannelEvent
-        switch channel.readyState {
+        switch state {
         case .open: event = .opened
-        case .closed: event = .closed
+        case .closing, .closed: event = .closed
         default: return
         }
         DispatchQueue.main.async { [weak self] in
             guard let self, !closed else { return }
+            if pointerChannel === channel {
+                onPointer?(event)
+                return
+            }
+            guard state != .closing else { return }
             if rtcTransferChannel === channel {
                 if case .opened = event { onTransfer?(.opened) }
                 if case .closed = event { onTransfer?(.closed) }
@@ -462,12 +489,16 @@ enum WebRTCError: Error {
         receiver = InputChannelReceiver()
         onCursor = nil
         onInput = nil
+        onPointer = nil
         onTransfer = nil
         video?.setTrack(nil)
         candidateOutput.finish()
         inputChannel?.delegate = nil
         inputChannel?.close()
         inputChannel = nil
+        pointerChannel?.delegate = nil
+        pointerChannel?.close()
+        pointerChannel = nil
         rtcTransferChannel?.delegate = nil
         rtcTransferChannel?.close()
         rtcTransferChannel = nil
@@ -504,20 +535,24 @@ enum WebRTCError: Error {
     }
 
     nonisolated func peerConnection(_ connection: RTCPeerConnection, didOpen dataChannel: RTCDataChannel) {
-        let label = dataChannel.label
-        guard label == inputChannelLabel || label == transferChannelLabel else { return }
+        guard let kind = SessionDataChannelLabel(rawValue: dataChannel.label) else { return }
         // Enqueue adoption before any receive or close callback from the delegate.
         DispatchQueue.main.async { [weak self] in
             guard let self, !closed else { return }
-            if label == transferChannelLabel {
+            switch kind {
+            case .input:
+                guard inputChannel == nil else { return }
+                inputChannel = dataChannel
+                dataChannelDidChangeState(dataChannel)
+            case .pointer:
+                guard pointerChannel == nil else { return }
+                pointerChannel = dataChannel
+                dataChannelDidChangeState(dataChannel)
+            case .transfer:
                 guard rtcTransferChannel == nil else { return }
                 rtcTransferChannel = dataChannel
                 if dataChannel.readyState == .open { onTransfer?(.opened) }
-                return
             }
-            guard inputChannel == nil else { return }
-            inputChannel = dataChannel
-            dataChannelDidChangeState(dataChannel)
         }
         dataChannel.delegate = self
     }

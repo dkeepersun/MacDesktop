@@ -706,7 +706,7 @@ private enum SessionPowerEnd: CaseIterable {
     #expect(configuredServers == servers)
     #expect(configuredCodec == .h264)
     try capture.expectFrameDelivered(to: peer.video)
-    #expect(peer.channelLabels.sorted() == ["input", "transfer"])
+    #expect(peer.channelLabels.sorted() == ["input", "pointer", "transfer"])
 }
 
 @Test(.timeLimit(.minutes(1))) @MainActor func hostSendsOnlyTheLatestSnapshotAfterQueuedInputResults() async throws {
@@ -1072,6 +1072,76 @@ private enum SessionPowerEnd: CaseIterable {
     var sent = messages.stream.makeAsyncIterator()
     #expect(await sent.next() == SignalingMessage(.offer(sessionID: "session-1", sdp: "local-offer")))
     #expect(await sent.next() == SignalingMessage(.iceCandidate(sessionID: "session-1", candidate: candidate)))
+    await host.close()
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func hostAppliesOnlyNewerHoverIndependentlyOfReliableInput() async throws {
+    let peer = OfferPeer()
+    var posted: [PostedMouseEvent] = []
+    let center = CGPoint(x: 0.5, y: 0.5)
+    let host = HostSessionEngine(capture: Capture(), access: grantedHostPermissions(), inject: { event in
+        guard event.point != CGPoint(x: 399, y: 499) else { return false }
+        posted.append(event)
+        return true
+    }, injectKey: { _ in true }, makePeer: { _, _ in peer }, send: { _ in })
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
+    let input = try #require(peer.onInput)
+    let pointer = try #require(peer.onPointer)
+
+    pointer(.message(InputMessage(2, hoverAt: center, modifierFlags: .maskShift)))
+    pointer(.message(InputMessage(1, hoverAt: .zero, modifierFlags: [])))
+    pointer(.message(InputMessage(2, hoverAt: .zero, modifierFlags: [])))
+    pointer(.message(InputMessage(6, hoverAt: CGPoint(x: 1, y: 1), modifierFlags: [])))
+    pointer(.message(InputMessage(5, .move(.zero))))
+
+    input(.message(InputMessage(1, .keyDown("KeyA"))))
+    input(.message(InputMessage(2, .down(.left, 1, .zero))))
+    input(.message(InputMessage(70, .up(.left, 1, center))))
+    #expect(await echoIDs(through: 70, from: peer.echoes.stream) == [1, 2, 70])
+    pointer(.message(InputMessage(3, hoverAt: .zero, modifierFlags: [])))
+
+    #expect(posted == [
+        PostedMouseEvent(kind: .move, point: CGPoint(x: 0, y: 275), flags: .maskShift),
+        PostedMouseEvent(kind: .down(.left), point: CGPoint(x: -400, y: 50), clickCount: 1),
+        PostedMouseEvent(kind: .up(.left), point: CGPoint(x: 0, y: 275), clickCount: 1),
+        PostedMouseEvent(kind: .move, point: CGPoint(x: -400, y: 50)),
+    ])
+    await host.close()
+    #expect(peer.onInput == nil)
+    #expect(peer.onPointer == nil)
+    pointer(.message(InputMessage(7, hoverAt: center, modifierFlags: [])))
+    #expect(posted.count == 4)
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: [MouseButton.left, .right])
+@MainActor func hostDiscardsLateHoverWhileAMouseButtonIsHeld(button: MouseButton) async throws {
+    let peer = OfferPeer()
+    var posted: [PostedMouseEvent] = []
+    let host = HostSessionEngine(capture: Capture(), access: grantedHostPermissions(), inject: { event in
+        posted.append(event)
+        return true
+    }, makePeer: { _, _ in peer }, send: { _ in })
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
+    let input = try #require(peer.onInput)
+    let pointer = try #require(peer.onPointer)
+    let hover = InputMessage(1, hoverAt: CGPoint(x: 0.5, y: 0.5), modifierFlags: [])
+    let downPoint = CGPoint(x: -400, y: 50)
+    let hoverPoint = CGPoint(x: 0, y: 275)
+
+    input(.message(InputMessage(2, .down(button, 1, .zero))))
+    #expect(await echoIDs(through: 2, from: peer.echoes.stream) == [2])
+    pointer(.message(hover))
+    input(.message(InputMessage(3, .releaseAll)))
+    #expect(await echoIDs(through: 3, from: peer.echoes.stream) == [3])
+
+    let expected = [
+        PostedMouseEvent(kind: .down(button), point: downPoint, clickCount: 1),
+        PostedMouseEvent(kind: .up(button), point: downPoint, clickCount: 1),
+    ]
+    #expect(posted == expected)
+
+    pointer(.message(InputMessage(2, hoverAt: CGPoint(x: 0.5, y: 0.5), modifierFlags: [])))
+    #expect(posted == expected + [PostedMouseEvent(kind: .move, point: hoverPoint)])
     await host.close()
 }
 
@@ -2450,6 +2520,7 @@ private func echoIDs(through end: UInt64, from stream: AsyncStream<InputMessage>
     }
     let localCandidates: AsyncStream<ICECandidate>
     var onInput: ((InputChannelEvent) -> Void)?
+    var onPointer: ((InputChannelEvent) -> Void)?
     var hasInputBufferCapacity = true
     let echoes = AsyncStream.makeStream(of: InputMessage.self)
     var acceptsEcho: (InputMessage) -> Bool = { _ in true }

@@ -496,8 +496,8 @@ private final class MouseSurface: NSView {
     }
 
     override func mouseMoved(with event: NSEvent) { forward(.move, event) }
-    override func mouseDragged(with event: NSEvent) { forward(.move, event) }
-    override func rightMouseDragged(with event: NSEvent) { forward(.move, event) }
+    override func mouseDragged(with event: NSEvent) { forward(.drag, event) }
+    override func rightMouseDragged(with event: NSEvent) { forward(.drag, event) }
     override func mouseDown(with event: NSEvent) { forward(.down(.left, event.clickCount), event) }
     override func mouseUp(with event: NSEvent) { forward(.up(.left, event.clickCount), event) }
     override func rightMouseDown(with event: NSEvent) { forward(.down(.right, event.clickCount), event) }

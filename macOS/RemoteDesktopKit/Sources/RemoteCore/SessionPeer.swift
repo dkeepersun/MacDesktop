@@ -1,8 +1,9 @@
 import CoreVideo
 import Foundation
 
-package let inputChannelLabel = "input"
-package let transferChannelLabel = "transfer"
+package enum SessionDataChannelLabel: String, Sendable {
+    case input, pointer, transfer
+}
 
 public enum InputChannelEvent: Sendable {
     case opened
@@ -52,6 +53,7 @@ public protocol SharedDisplayVideoSink: AnyObject, Sendable {
     var onPathChange: PeerPathHandler? { get set }
     var localCandidates: AsyncStream<ICECandidate> { get }
     var onInput: ((InputChannelEvent) -> Void)? { get set }
+    var onPointer: ((InputChannelEvent) -> Void)? { get set }
     var hasInputBufferCapacity: Bool { get }
     func sendInput(_ message: InputMessage) -> Bool
     var transferChannel: (any TransferChannel)? { get }
@@ -78,6 +80,8 @@ public extension HostSessionPeer {
 
 @MainActor public protocol ControllerSessionPeer: SessionPeer {
     var onCursor: ((CursorShape) -> Void)? { get set }
+    var isPointerChannelOpen: Bool { get }
+    func sendPointer(_ message: InputMessage) -> Bool
 }
 
 public typealias MakeHostPeer = @MainActor ([ICEServer], VideoCodec) throws -> any HostSessionPeer

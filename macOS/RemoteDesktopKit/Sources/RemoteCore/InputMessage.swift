@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 
 public enum MouseButton: String, Codable, Sendable { case left, right }
@@ -61,14 +62,23 @@ public struct InputMessage: Codable, Equatable, Sendable {
 
     public let eventID: UInt64
     public let action: Action
+    public let modifierFlags: CGEventFlags?
 
     public init(_ eventID: UInt64, _ action: Action) {
         self.eventID = eventID
         self.action = action
+        modifierFlags = nil
+    }
+
+    public init(_ eventID: UInt64, hoverAt point: CGPoint, modifierFlags: CGEventFlags) {
+        self.eventID = eventID
+        action = .move(point)
+        self.modifierFlags = modifierFlags
     }
 
     private enum Field: String, CodingKey {
         case eventID, type, button, clickCount, x, y, code, `repeat`, macOSKey
+        case modifierFlags
         case deltaX, deltaY, scrollPhase, momentumPhase
     }
     private enum Kind: String, Codable {
@@ -96,6 +106,11 @@ public struct InputMessage: Codable, Equatable, Sendable {
         let fields = try decoder.container(keyedBy: Field.self)
         let kind = try fields.decode(Kind.self, forKey: .type)
         eventID = try fields.decode(UInt64.self, forKey: .eventID)
+        modifierFlags = try fields.decodeIfPresent(UInt64.self, forKey: .modifierFlags).map(CGEventFlags.init(rawValue:))
+        if let modifierFlags, kind != .mouseMove || !modifierFlags.isSubset(of: KeyboardModifier.allFlags) {
+            throw DecodingError.dataCorruptedError(forKey: .modifierFlags, in: fields,
+                                                   debugDescription: "Expected keyboard modifier flags on a hover movement")
+        }
         func coordinate(_ key: Field) throws -> CGFloat {
             let value = try fields.decode(CGFloat.self, forKey: key)
             guard (0...1).contains(value) else {
@@ -160,6 +175,7 @@ public struct InputMessage: Codable, Equatable, Sendable {
         switch action {
         case .move(let point):
             try position(point)
+            try fields.encodeIfPresent(modifierFlags?.rawValue, forKey: .modifierFlags)
         case let .down(button, count, point), let .up(button, count, point):
             try position(point)
             try fields.encode(button, forKey: .button)
