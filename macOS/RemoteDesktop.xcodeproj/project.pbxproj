@@ -15,6 +15,7 @@
 		BA000000000000000000002A /* InfoPlist.strings in Resources */ = {isa = PBXBuildFile; fileRef = BA0000000000000000000026 /* InfoPlist.strings */; };
 		BA000000000000000000002D /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = BA000000000000000000002B /* Assets.xcassets */; };
 		BA000000000000000000002E /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = BA000000000000000000002C /* Assets.xcassets */; };
+		BA000000000000000000002F /* SessionView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BA0000000000000000000030 /* SessionView.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -27,6 +28,7 @@
 		BA0000000000000000000028 /* zh-Hans */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = "zh-Hans"; path = "zh-Hans.lproj/InfoPlist.strings"; sourceTree = "<group>"; };
 		BA000000000000000000002B /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		BA000000000000000000002C /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		BA0000000000000000000030 /* SessionView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionView.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -69,6 +71,7 @@
 			isa = PBXGroup;
 			children = (
 				BA0000000000000000000006 /* ControllerApp.swift */,
+				BA0000000000000000000030 /* SessionView.swift */,
 				BA0000000000000000000026 /* InfoPlist.strings */,
 				BA000000000000000000002C /* Assets.xcassets */,
 			);
@@ -175,7 +178,10 @@
 		BA0000000000000000000013 /* Sources */ = {
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
-			files = (BA0000000000000000000002 /* ControllerApp.swift in Sources */,);
+			files = (
+				BA0000000000000000000002 /* ControllerApp.swift in Sources */,
+				BA000000000000000000002F /* SessionView.swift in Sources */,
+			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXSourcesBuildPhase section */

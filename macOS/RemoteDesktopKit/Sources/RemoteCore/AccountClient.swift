@@ -35,6 +35,11 @@ public struct AccountDevice: Codable, Equatable, Sendable {
 public struct SignedInAccount: Equatable, Sendable {
     public let account: Account
     public let deviceCredential: String
+
+    public init(account: Account, deviceCredential: String) {
+        self.account = account
+        self.deviceCredential = deviceCredential
+    }
 }
 
 /// Why an account request failed, in terms the sign-in screens can show (`protocol/accounts`, docs/ARCHITECTURE.md「账号接口」).
