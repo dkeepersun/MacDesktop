@@ -605,6 +605,7 @@ public enum ControllerMouseEvent {
         closingConnection = Task { [sleepUntil] in
             let (closed, completion) = AsyncStream<Void>.makeStream()
             let finished = Task {
+                await previousSocket.close(with: .goingAway)
                 await previous.value
                 completion.finish()
             }
@@ -667,14 +668,15 @@ public enum ControllerMouseEvent {
             }
 
             guard !Task.isCancelled, socket === connection else { return }
+            if exit == nil, beginReconnect() {
+                discardConnection()
+                return
+            }
             clearSignaling()
             if exit == .accessDenied { accessKeyError = "访问密钥无效" }
-            if exit == nil {
-                if beginReconnect() { return }
-                if restoringHostList {
-                    startConnection(address: address, accessKey: accessKey, retryAt: now() + .seconds(8))
-                    return
-                }
+            if exit == nil, restoringHostList {
+                startConnection(address: address, accessKey: accessKey, retryAt: now() + .seconds(8))
+                return
             }
             restoringHostList = false
             if reconnectStartedAt != nil { lastConnectedHostID = nil }
@@ -781,10 +783,7 @@ public enum ControllerMouseEvent {
     private func endReconnect(_ reason: DisconnectReason) -> Task<Void, Never>? {
         let pendingRequest = reconnection?.awaitingSessionReply == true
         let id = session?.id ?? reconnection?.sessionIDToEnd
-        lastConnectedHostID = nil
-        sessionRestore = nil
-        stopReconnecting()
-        finishSession(reason)
+        finishReconnect(reason)
         // Keep the host list usable after the session budget ends. Registration here is
         // independent of session requests, including when an unknown reply requires a new socket.
         restoringHostList = pendingRequest || reason == .peerEnded || reason == .networkInterrupted
@@ -794,6 +793,13 @@ public enum ControllerMouseEvent {
         }
         let endReason: DisconnectReason = reason == .networkInterrupted ? .networkInterrupted : .peerEnded
         return id.flatMap { notifyEnd(id: $0, reason: endReason) }
+    }
+
+    private func finishReconnect(_ reason: DisconnectReason) {
+        lastConnectedHostID = nil
+        sessionRestore = nil
+        stopReconnecting()
+        finishSession(reason)
     }
 
     public func requestSession(with host: Device) async throws -> Bool {
@@ -1030,8 +1036,13 @@ public enum ControllerMouseEvent {
         await endUserSession()?.value
     }
 
-    public func sessionWindowClosed() {
-        _ = endUserSession()
+    public func sessionWindowClosed(isLastWindow: Bool = false) {
+        if !isLastWindow {
+            _ = endUserSession()
+        } else if reconnection != nil {
+            // Cancel before a late frame can mark this session for restoration.
+            finishReconnect(.peerEnded)
+        }
     }
 
     private func endUserSession() -> Task<Void, Never>? {

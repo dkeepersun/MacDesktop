@@ -93,9 +93,10 @@ struct ControllerApp: App {
                 if !controller.state.active { showsStatistics = false }
             }
             .onChange(of: controller.state) { previous, current in
-                if previous == .reconnecting, !current.active, !appDelegate.isTerminating {
+                if previous == .reconnecting, !current.active, !appDelegate.isTerminating,
+                   let window = appDelegate.sessionWindow {
                     openWindow(id: "controller")
-                    appDelegate.sessionWindow?.close()
+                    window.close()
                 }
             }
             .onDisappear { showsStatistics = false }
@@ -330,11 +331,12 @@ private final class ControllerAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func windowWillClose(_ notification: Notification) {
-        guard !isTerminating, let window = notification.object as? NSWindow, window === sessionWindow,
-              NSApp.windows.contains(where: {
-                  $0 !== window && !($0 is NSPanel) && ($0.isVisible || $0.isMiniaturized)
-              }) else { return }
-        controller.sessionWindowClosed()
+        guard !isTerminating, let window = notification.object as? NSWindow, window === sessionWindow else { return }
+        let isLastWindow = !NSApp.windows.contains {
+            $0 !== window && !($0 is NSPanel) && ($0.isVisible || $0.isMiniaturized)
+        }
+        sessionWindow = nil
+        controller.sessionWindowClosed(isLastWindow: isLastWindow)
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {

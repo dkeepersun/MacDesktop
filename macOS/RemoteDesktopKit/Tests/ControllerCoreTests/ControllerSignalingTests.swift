@@ -121,6 +121,7 @@ import Testing
     let answers = AsyncStream.makeStream(of: SignalingMessage.self)
     var forward: SendSignalingMessage?
     var onClose: (() -> Void)?
+    var waitForCloseReply: (() async -> Void)?
 
     private let onRun: @MainActor () -> Void
 
@@ -138,6 +139,7 @@ import Testing
     func close(with code: NWProtocolWebSocket.CloseCode.Defined) async {
         onClose?()
         finish()
+        await waitForCloseReply?()
     }
 
     func abort() {
@@ -4121,10 +4123,15 @@ private final class InputTestVideoSink: SharedDisplayVideoSink {
 }
 
 @Test(.timeLimit(.minutes(1)), arguments: [true, false])
-@MainActor func reconnectWaitsForOldSocketOrAbortsAfterOneSecond(closesEarly: Bool) async throws {
+@MainActor func reconnectWaitsForTheGoServiceCloseReplyOrAbortsAfterOneSecond(closesEarly: Bool) async throws {
     let clock = ReconnectClock()
     let original = FakeSignalingConnection()
     let stalled = FakeSignalingConnection()
+    let closeReply = AsyncStream<Void>.makeStream()
+    stalled.waitForCloseReply = {
+        var replies = closeReply.stream.makeAsyncIterator()
+        _ = await replies.next()
+    }
     let replacement = FakeSignalingConnection {
         #expect(closesEarly ? stalled.ended : stalled.aborted)
     }
@@ -4135,9 +4142,11 @@ private final class InputTestVideoSink: SharedDisplayVideoSink {
         }
     }
     var connections = [original, stalled, replacement]
-    let peer = AnswerPeer()
+    let oldPeer = AnswerPeer()
+    let newPeer = AnswerPeer()
+    var peers = [oldPeer, newPeer]
     let controller = ControllerSessionEngine(
-        name: "MacBook", installationID: "install-1", makePeer: { _, _ in peer },
+        name: "MacBook", installationID: "install-1", makePeer: { _, _ in peers.removeFirst() },
         makeConnection: { _ in connections.isEmpty ? nil : connections.removeFirst() },
         now: { clock.now }, sleepUntil: clock.sleep
     )
@@ -4147,13 +4156,14 @@ private final class InputTestVideoSink: SharedDisplayVideoSink {
         stalled.finish()
         replacement.finish()
         registration?.resume()
+        closeReply.continuation.finish()
     }
     controller.connect(to: "server")
     try await original.waitForRegistration()
     try await original.deliver(SignalingMessage(.deviceList([host])))
     try #require(await controller.requestSession(with: host))
     try await original.deliver(SignalingMessage(.sessionStarted(sessionID: "original", iceServers: [])))
-    peer.onInput?(.opened)
+    oldPeer.onInput?(.opened)
     original.finish()
     try #require(await waitFor(.seconds(1)) { controller.state == .reconnecting })
     clock.advance(to: 1)
@@ -4161,17 +4171,28 @@ private final class InputTestVideoSink: SharedDisplayVideoSink {
 
     clock.advance(to: 3)
     try await Task.sleep(for: .milliseconds(50))
+    registration?.resume()
+    registration = nil
+    try #require(await waitFor(.seconds(1)) { stalled.ended })
+
+    clock.advance(to: .milliseconds(3_999))
+    try await Task.sleep(for: .milliseconds(50))
     #expect(replacement.sent.isEmpty)
     #expect(!stalled.aborted)
     if closesEarly {
-        registration?.resume()
-        registration = nil
+        closeReply.continuation.finish()
     } else {
         clock.advance(to: 4)
     }
     try await replacement.waitForRegistration()
     #expect(stalled.aborted == !closesEarly)
     #expect(controller.state == .reconnecting)
+    try await replacement.deliver(SignalingMessage(.deviceList([host])))
+    try #require(await waitFor(.seconds(1)) { replacement.requestedHosts == [host.installationID] })
+    try await replacement.deliver(SignalingMessage(.sessionStarted(sessionID: "replacement", iceServers: [])))
+    await newPeer.onPathChange?(.direct)
+    controller.setSessionPictureReady(true)
+    #expect(controller.state == .direct)
 }
 
 @Test(.timeLimit(.minutes(1)), arguments: [true, false])
@@ -4540,6 +4561,7 @@ private enum QueuedShutdownRelease: CaseIterable { case echoed, timesOut, channe
     let previous = try await ControllerFixture()
     defer { previous.connection.finish() }
     try await previous.startSession(openInput: true)
+    previous.controller.sessionWindowClosed(isLastWindow: true)
     let hostID = await previous.controller.shutdown(afterLastWindowClosed: true)
     #expect(hostID == previous.host.installationID)
 
@@ -4554,6 +4576,45 @@ private enum QueuedShutdownRelease: CaseIterable { case echoed, timesOut, channe
         try await reopened.connection.deliver(SignalingMessage(.sessionStarted(sessionID: "resumed", iceServers: [])))
         #expect(reopened.controller.takeRestoredSessionWindowRequest())
     }
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func closingTheLastWindowDuringReconnectDiscardsALateFirstFrame() async throws {
+    let clock = ReconnectClock()
+    let connection = FakeSignalingConnection()
+    let original = AnswerPeer()
+    let replacement = AnswerPeer()
+    var peers = [original, replacement]
+    let host = Device(role: .host, name: "Mac mini", installationID: "mini-1", online: true)
+    let controller = ControllerSessionEngine(
+        name: "MacBook", installationID: "install-1", makePeer: { _, _ in peers.removeFirst() },
+        makeConnection: { _ in connection }, now: { clock.now }, sleepUntil: clock.sleep
+    )
+    defer { connection.finish() }
+
+    controller.connect(to: "server")
+    try await connection.waitForRegistration()
+    try await connection.deliver(SignalingMessage(.deviceList([host])))
+    try #require(await controller.requestSession(with: host))
+    try await connection.deliver(SignalingMessage(.sessionStarted(sessionID: "original", iceServers: [])))
+    controller.setSessionPictureReady(true)
+    await original.onPathChange?(.failed)
+    clock.advance(to: 1)
+    try #require(await waitFor(.seconds(1)) { connection.requestedHosts.count == 2 })
+    try await connection.deliver(SignalingMessage(.sessionStarted(sessionID: "replacement", iceServers: [])))
+    await replacement.onPathChange?(.direct)
+    try #require(controller.state == .reconnecting)
+
+    controller.sessionWindowClosed(isLastWindow: true)
+    controller.setSessionPictureReady(true)
+    #expect(controller.state == .disconnected(.peerEnded))
+    #expect(replacement.closed)
+    let hostID = await controller.shutdown(afterLastWindowClosed: true)
+    #expect(hostID == nil)
+
+    let reopened = try await ControllerFixture(savedHostID: hostID)
+    defer { reopened.connection.finish() }
+    #expect(reopened.connection.requestedHosts.isEmpty)
+    #expect(reopened.controller.state == .idle)
 }
 
 @Test(.timeLimit(.minutes(1)), arguments: [false, true])
