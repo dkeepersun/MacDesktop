@@ -15,6 +15,22 @@ struct ControllerApp: App {
     private var video: WebRTCVideo { appDelegate.video }
 
     var body: some Scene {
+        Group {
+            mainWindow
+            sessionWindow
+            settings
+        }
+        .commands {
+            CommandGroup(after: .appInfo) {
+                Button("导出诊断信息…", action: exportDiagnostics)
+            }
+            CommandGroup(after: .help) {
+                Button("导出诊断信息…", action: exportDiagnostics)
+            }
+        }
+    }
+
+    private var mainWindow: some Scene {
         Window("控制端", id: "controller") {
             VStack(spacing: 0) {
                 serverStatusRow
@@ -42,7 +58,9 @@ struct ControllerApp: App {
                 openWindow(id: "session")
             }
         }
+    }
 
+    private var sessionWindow: some Scene {
         Window("会话", id: "session") {
             SessionFileDropView(controller: controller) {
                 SessionView(controller: controller, video: video) {
@@ -75,7 +93,9 @@ struct ControllerApp: App {
         .windowResizability(.contentMinSize)
         .defaultLaunchBehavior(.suppressed)
         .restorationBehavior(.disabled)
+    }
 
+    private var settings: some Scene {
         Settings {
             ControllerSettings(
                 name: controller.name, accessKey: accessKey, serverAddress: serverAddressOverride, controller: controller
@@ -93,6 +113,19 @@ struct ControllerApp: App {
                 return true
             }
         }
+    }
+
+    private func exportDiagnostics() {
+        guard !appDelegate.isTerminating else { return }
+        let accessibility: PermissionStatus = controller.accessibilityGranted ? .enabled : .disabled
+        appDelegate.diagnostics.exportToDesktop(
+            sessionStatistics: controller.sessionDiagnosticsText,
+            permissions: [
+                "辅助功能：\(accessibility.label)",
+                "键盘捕获：\(controller.keyboardCaptureStatus.label)",
+            ],
+            serverAddress: ServerAddress.resolve(override: serverAddressOverride), accessKey: accessKey
+        )
     }
 
     private var serverStatusRow: some View {
@@ -583,6 +616,7 @@ private final class ControllerAppDelegate: NSObject, NSApplicationDelegate {
     private static let resumeHostKey = "resumeHostAfterLastWindowClosed"
     let controller: ControllerSessionEngine
     let video: WebRTCVideo
+    let diagnostics: DiagnosticExporter
     weak var sessionWindow: NSWindow?
     private enum Termination { case running, closingLastWindow, quitting, ready }
     private var termination = Termination.running
@@ -590,7 +624,9 @@ private final class ControllerAppDelegate: NSObject, NSApplicationDelegate {
 
     override init() {
         let video = WebRTCVideo()
+        let diagnostics = DiagnosticExporter(role: .controller)
         self.video = video
+        self.diagnostics = diagnostics
         let defaults = UserDefaults.standard
         let identity = InstallationIdentity(name: defaults.string(forKey: "controllerName"))
         let preferenceKey = "keyboardCapturePreferred"
@@ -609,6 +645,7 @@ private final class ControllerAppDelegate: NSObject, NSApplicationDelegate {
             saveKeyboardCapturePreference: { defaults.set($0, forKey: preferenceKey) },
             savedHostID: savedHostID, resumeHostID: requestedHostID,
             renderIntervalSeconds: { video.renderIntervalSeconds },
+            diagnosticDebugLog: diagnostics.debugLog,
             clipboard: SystemClipboard.general,
             fileTransfers: FileTransferConfiguration(receivingFolder: LocalReceivingFolder.standard(for: .controller),
                                                      confirmLargeFiles: FileTransferConfirmation.ask),
@@ -626,6 +663,13 @@ private final class ControllerAppDelegate: NSObject, NSApplicationDelegate {
     func restartForKeyboardCapture() {
         let arguments = controller.sessionHostID.map { [Self.resumeHostArgument, $0] } ?? []
         AppRelaunch.restart(arguments: arguments)
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        diagnostics.startCheckpointing { [weak self] in
+            guard let self else { return nil }
+            return (controller.sessionDiagnosticsText, controller.accessKey)
+        }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -667,6 +711,9 @@ private final class ControllerAppDelegate: NSObject, NSApplicationDelegate {
     private func prepareToTerminate(afterLastWindowClosed: Bool) async {
         let hostID = await controller.shutdown(afterLastWindowClosed: afterLastWindowClosed)
         UserDefaults.standard.set(hostID, forKey: Self.resumeHostKey)
+        await diagnostics.finishPendingWork(
+            sessionStatistics: controller.sessionDiagnosticsText, accessKey: controller.accessKey
+        )
     }
 }
 
@@ -785,7 +832,7 @@ private struct SessionStatisticsOverlay: View {
                     ScrollView { metricGrid(statistics) }
                 }
                 Button(copied ? "已复制诊断信息" : "复制诊断信息") {
-                    let text = statistics.diagnosticsText(inputEchoRTT: controller.inputEchoRTT)
+                    guard let text = controller.sessionDiagnosticsText else { return }
                     Task { copied = await SystemClipboard.general.copyText(text) }
                 }
             } else {

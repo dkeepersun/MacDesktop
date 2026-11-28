@@ -609,6 +609,7 @@ private enum PreviousAddressState: CaseIterable {
         hostOnline: Bool = true,
         renderIntervalSeconds: @escaping @MainActor () -> Double? = { nil },
         logVideoDiagnostics: (@MainActor (String) -> Void)? = nil,
+        diagnosticDebugLog: RollingDebugLog? = nil,
         clipboard: (any Clipboard)? = nil, fileTransfers: FileTransferConfiguration? = nil,
         transferSleep: @escaping TransferSleep = { try await Task.sleep(for: $0) },
         clipboardSyncEnabled: Bool = true, saveClipboardSyncPreference: @escaping (Bool) -> Void = { _ in }
@@ -622,7 +623,7 @@ private enum PreviousAddressState: CaseIterable {
             saveKeyboardCapturePreference: saveKeyboardCapturePreference, now: now,
             sleepUntil: sleepUntil, savedHostID: savedHostID, resumeHostID: resumeHostID,
             renderIntervalSeconds: renderIntervalSeconds, logVideoDiagnostics: logVideoDiagnostics,
-            clipboard: clipboard, fileTransfers: fileTransfers, transferSleep: transferSleep,
+            diagnosticDebugLog: diagnosticDebugLog, clipboard: clipboard, fileTransfers: fileTransfers, transferSleep: transferSleep,
             clipboardSyncEnabled: clipboardSyncEnabled, saveClipboardSyncPreference: saveClipboardSyncPreference
         )
         controller.connect(to: "server")
@@ -917,7 +918,11 @@ private func echo(for input: InputMessage) -> InputMessage {
 @Test(.timeLimit(.minutes(1))) @MainActor func lostHoverDoesNotAffectReliableInputEcho() async throws {
     let now = ContinuousClock.now
     let keyboard = FakeKeyboardTap()
-    let fixture = try await ControllerFixture(keyboard: keyboard, now: { now })
+    let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let controllerLog = RollingDebugLog(directory: directory.appending(path: "controller"))
+    let hostLog = RollingDebugLog(directory: directory.appending(path: "host"))
+    let fixture = try await ControllerFixture(keyboard: keyboard, now: { now }, diagnosticDebugLog: controllerLog)
     defer { fixture.connection.finish() }
     try await fixture.startFocusedSession(hasPointer: true)
 
@@ -936,7 +941,7 @@ private func echo(for input: InputMessage) -> InputMessage {
         }, injectKey: {
             if $0.isDown { pressedKeys.append($0.code) }
             return true
-        }, makePeer: { _, _ in hostPeer }, send: { _ in }
+        }, diagnosticDebugLog: hostLog, makePeer: { _, _ in hostPeer }, send: { _ in }
     )
     try await host.receive(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
     let receiveInput = try #require(hostPeer.onInput)
@@ -955,6 +960,26 @@ private func echo(for input: InputMessage) -> InputMessage {
     try #require(try await waitFor(.seconds(2)) { echoed == [echo(for: key)] })
     #expect(fixture.controller.inputEchoRTT?.average == .zero)
 
+    let entered = AsyncStream.makeStream(of: Void.self)
+    let release = DispatchSemaphore(value: 0)
+    let logReaderTimedOut = Mutex(false)
+    let exporter = DiagnosticExporter(role: .controller, debugLog: controllerLog) { _, _ in
+        entered.continuation.finish()
+        if release.wait(timeout: .now() + .seconds(5)) == .timedOut {
+            logReaderTimedOut.withLock { $0 = true }
+        }
+        return .system([])
+    }
+    let export = Task {
+        try await exporter.writeArchive(
+            to: directory, version: "1.0", build: "1",
+            sessionStatistics: fixture.controller.sessionDiagnosticsText,
+            permissions: [], serverAddress: "localhost", accessKey: ""
+        )
+    }
+    var enteredLogReader = entered.stream.makeAsyncIterator()
+    _ = await enteredLogReader.next()
+
     fixture.peer.forwardInput = { receiveInput(.message($0)) }
     #expect(keyboard.key("KeyB"))
     let click = CGPoint(x: 0.5, y: 0.5)
@@ -971,6 +996,22 @@ private func echo(for input: InputMessage) -> InputMessage {
         PostedMouseEvent(kind: .down(.left), point: clickLocation, clickCount: 1),
         PostedMouseEvent(kind: .up(.left), point: clickLocation, clickCount: 1),
     ])
+    fixture.controller.mouse(.move, at: click, in: picture)
+    fixture.controller.displayFrame()
+    #expect(fixture.peer.pointerSent.count == 1_026)
+    release.signal()
+    let archive = try await export.value
+    #expect(!logReaderTimedOut.withLock { $0 })
+    #expect(FileManager.default.fileExists(atPath: archive.path))
+
+    let hostMessages = String(decoding: try await hostLog.snapshot(), as: UTF8.self)
+    let controllerMessages = String(decoding: try await controllerLog.snapshot(), as: UTF8.self)
+    #expect(hostMessages.contains("Received type=mouseDown eventID=3"))
+    #expect(hostMessages.contains("Injection result eventID=3 outcome=executed"))
+    #expect(controllerMessages.contains("sendInput type=mouseDown eventID=3 accepted=true"))
+    #expect(controllerMessages.contains("Received inputEcho eventID=3"))
+    #expect(!hostMessages.contains("KeyB"))
+    #expect(!controllerMessages.contains("KeyB"))
     await host.close()
 }
 
@@ -1468,9 +1509,12 @@ private let qualitySamples: [(Double?, Double?, Double?, ControllerSessionStatis
     #expect(expired.estimatedLatencyMilliseconds == nil)
     #expect(expired.decodeMilliseconds == 4)
     #expect(expired.diagnosticsText(inputEchoRTT: nil).contains("编码器：未知"))
+    let exported = try #require(fixture.controller.sessionDiagnosticsText)
+    #expect(exported == expired.diagnosticsText(inputEchoRTT: fixture.controller.inputEchoRTT))
 
     try await fixture.connection.deliver(SignalingMessage(.sessionEnded(sessionID: "session-1", reason: .peerEnded)))
     #expect(fixture.controller.sessionStatistics == nil)
+    #expect(fixture.controller.sessionDiagnosticsText == exported)
 }
 
 @Test(.timeLimit(.minutes(1))) @MainActor func reconnectingStartsFreshAndDiscardsStatisticsFromTheClosedSession() async throws {

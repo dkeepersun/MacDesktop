@@ -170,6 +170,9 @@ public enum HostSessionState: Equatable, Sendable {
     @ObservationIgnored private var notificationPermissionCheck: Task<Void, Never>?
     private let access: any HostPermissionAccess
     private let logger: Logger
+    private let diagnosticDebugLog: RollingDebugLog?
+    private var sessionDiagnosticsLines: [String]?
+    public var sessionDiagnosticsText: String? { sessionDiagnosticsLines?.joined(separator: "\n") }
     private let permissionLogger = Logger(subsystem: "com.dkeepersun.macdesktop.host", category: "permissions")
     private let logInjectionResult: @MainActor (OSLogType, UInt64, String) -> Void
     private let logVideoDiagnostics: @MainActor (String) -> Void
@@ -233,6 +236,7 @@ public enum HostSessionState: Equatable, Sendable {
         injectScroll: (@MainActor (PostedScrollEvent) -> Bool)? = nil,
         logInjectionResult: (@MainActor (OSLogType, UInt64, String) -> Void)? = nil,
         logVideoDiagnostics: (@MainActor (String) -> Void)? = nil,
+        diagnosticDebugLog: RollingDebugLog? = nil,
         cursorSource: (any CursorSource)? = nil,
         clipboard: (any Clipboard)? = nil,
         fileTransfers: FileTransferConfiguration? = nil,
@@ -261,8 +265,14 @@ public enum HostSessionState: Equatable, Sendable {
         self.send = send
         let logger = Logger(subsystem: "com.dkeepersun.macdesktop.host", category: "input")
         self.logger = logger
+        self.diagnosticDebugLog = diagnosticDebugLog
         self.logInjectionResult = logInjectionResult ?? { level, eventID, outcome in
-            logger.log(level: level, "Injection result eventID=\(eventID, privacy: .public) outcome=\(outcome, privacy: .public)")
+            let message = "Injection result eventID=\(eventID) outcome=\(outcome)"
+            if level == .debug {
+                logInputDebug(message, logger: logger, rollingLog: diagnosticDebugLog)
+            } else {
+                logger.log(level: level, "\(message, privacy: .public)")
+            }
         }
         let videoLogger = Logger(subsystem: "com.dkeepersun.macdesktop.host", category: "video")
         self.logVideoDiagnostics = logVideoDiagnostics ?? { message in
@@ -347,6 +357,7 @@ public enum HostSessionState: Equatable, Sendable {
         injectScroll: (@MainActor (PostedScrollEvent) -> Bool)? = nil,
         logInjectionResult: (@MainActor (OSLogType, UInt64, String) -> Void)? = nil,
         logVideoDiagnostics: (@MainActor (String) -> Void)? = nil,
+        diagnosticDebugLog: RollingDebugLog? = nil,
         cursorSource: (any CursorSource)? = nil,
         clipboard: (any Clipboard)? = nil,
         fileTransfers: FileTransferConfiguration? = nil,
@@ -358,7 +369,8 @@ public enum HostSessionState: Equatable, Sendable {
                   notifications: notifications, access: access,
                   inject: inject, injectKey: injectKey, injectScroll: injectScroll,
                   logInjectionResult: logInjectionResult, logVideoDiagnostics: logVideoDiagnostics,
-                  cursorSource: cursorSource, clipboard: clipboard, fileTransfers: fileTransfers,
+                  diagnosticDebugLog: diagnosticDebugLog, cursorSource: cursorSource, clipboard: clipboard,
+                  fileTransfers: fileTransfers,
                   revealDroppedFiles: revealDroppedFiles, transferSleep: transferSleep,
                   makePeer: makePeer, send: send)
     }
@@ -515,9 +527,9 @@ public enum HostSessionState: Equatable, Sendable {
                         report, encoderAcceleration: peer.encoderAcceleration, counts: capture.frameCounts, at: clock.now
                       )
                 else { return }
-                logVideoDiagnostics(Self.videoLog(
+                recordVideoDiagnostics(
                     "主机画面采样", sample: sample, largestKeyFrameBytes: report.outboundVideo?.largestKeyFrameBytes
-                ))
+                )
                 if inputOpen {
                     pendingVideoDiagnostics = sample
                     flushPendingVideoDiagnostics(on: current.peer)
@@ -528,12 +540,13 @@ public enum HostSessionState: Equatable, Sendable {
         }
     }
 
-    private static func videoLog(_ title: String, sample: HostVideoDiagnostics, largestKeyFrameBytes: Int?) -> String {
+    private func recordVideoDiagnostics(_ title: String, sample: HostVideoDiagnostics, largestKeyFrameBytes: Int?) {
         var lines = [title] + sample.diagnosticLines
         if let bytes = largestKeyFrameBytes {
             lines.append("最大关键帧：\(bytes) B")
         }
-        return lines.joined(separator: " | ")
+        sessionDiagnosticsLines = lines
+        logVideoDiagnostics(lines.joined(separator: " | "))
     }
 
     private func startCursorSync(for current: SignalingSession, peer: any HostSessionPeer) {
@@ -826,16 +839,16 @@ public enum HostSessionState: Equatable, Sendable {
             let counts = capture.frameCounts
             let endedAt = ContinuousClock.now
             let finalReport = current.close(readFinalHostStatistics: true)
-            finalStatistics = Task { [logVideoDiagnostics] in
+            finalStatistics = Task { [weak self] in
                 let report = await finalReport?.value
                 let summary = sampling.summary(
                     finalReport: report, encoderAcceleration: peer.encoderAcceleration, counts: counts, at: endedAt
                 )
                 let title = report?.outboundVideo == nil ? "主机画面会话汇总（RTP 为最近可用采样）" : "主机画面会话汇总"
-                logVideoDiagnostics(Self.videoLog(
+                self?.recordVideoDiagnostics(
                     title, sample: summary,
                     largestKeyFrameBytes: report?.outboundVideo?.largestKeyFrameBytes ?? sampling.largestKeyFrameBytes
-                ))
+                )
             }
         } else {
             current.close()
@@ -877,7 +890,8 @@ public enum HostSessionState: Equatable, Sendable {
                 state = .inputChannelClosed(installationID: controllerInstallationID)
                 stopReceivingInput(on: session)
             case .message(let message):
-                logger.debug("Received type=\(message.typeName, privacy: .public) eventID=\(message.eventID, privacy: .public)")
+                logInputDebug("Received type=\(message.typeName) eventID=\(message.eventID)",
+                              logger: logger, rollingLog: diagnosticDebugLog)
                 enqueueInput(message, on: session)
             case .hostVideoDiagnostics:
                 break
@@ -1009,7 +1023,8 @@ public enum HostSessionState: Equatable, Sendable {
 
     private func transmitInputResult(_ result: InputMessage, on peer: any SessionPeer) -> Bool {
         let sent = peer.sendInput(result)
-        logger.debug("sendInput type=\(result.typeName, privacy: .public) eventID=\(result.eventID, privacy: .public) accepted=\(sent, privacy: .public)")
+        logInputDebug("sendInput type=\(result.typeName) eventID=\(result.eventID) accepted=\(sent)",
+                      logger: logger, rollingLog: diagnosticDebugLog)
         return sent
     }
 
