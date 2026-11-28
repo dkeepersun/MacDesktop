@@ -419,13 +419,13 @@ private enum SystemClipboardInterleaving: CaseIterable, Sendable {
                                     prepareContents: system.prepareContents)
     let pair = ClipboardPair(controllerAdapter: clipboard)
     defer { pair.close() }
-    try #require(await pair.waitFor(.seconds(2)) {
+    try #require(await pair.waitFor {
         pair.deliver()
         return pair.syncStatus == .enabled
     })
     system.copy(Data([0xA1]))
     pair.controller.checkClipboard()
-    try #require(await pair.waitFor(.seconds(2)) {
+    try #require(await pair.waitFor {
         pair.controller.checkClipboard()
         return system.isReadBlocked
     })
@@ -455,13 +455,13 @@ private enum SystemClipboardInterleaving: CaseIterable, Sendable {
     #expect(system.writtenFormats.isEmpty)
     system.releaseRead.signal()
     if interleaving != .receiveRemoteCopy {
-        try #require(await pair.waitFor(.seconds(2)) {
+        try #require(await pair.waitFor {
             pair.deliver()
             return pair.syncStatus == .enabled
         })
         pair.controllerChannel.receive(try pair.collectCopy(remote, from: .host))
     }
-    try #require(await pair.waitFor(.seconds(2)) {
+    try #require(await pair.waitFor {
         pair.controller.checkClipboard()
         return system.writtenFormats == remote && !pair.controllerChannel.sent.isEmpty
     })
@@ -473,7 +473,7 @@ private enum SystemClipboardInterleaving: CaseIterable, Sendable {
     let freshImage = Data([0xA3])
     system.copy(freshImage)
     pair.controller.checkClipboard()
-    try #require(await pair.waitFor(.seconds(2)) {
+    try #require(await pair.waitFor {
         pair.controller.checkClipboard()
         pair.controllerChannel.drain(to: pair.hostChannel)
         return pair.hostClipboard.firstItemContents == [.png: freshImage]
@@ -490,13 +490,13 @@ private enum SystemClipboardInterleaving: CaseIterable, Sendable {
                                     prepareContents: system.prepareContents)
     let pair = ClipboardPair(controllerAdapter: clipboard)
     defer { pair.close() }
-    try #require(await pair.waitFor(.seconds(2)) {
+    try #require(await pair.waitFor {
         pair.deliver()
         return pair.syncStatus == .enabled
     })
     system.copy(Data([0xA1]))
     pair.controller.checkClipboard()
-    try #require(await pair.waitFor(.seconds(2)) {
+    try #require(await pair.waitFor {
         pair.controller.checkClipboard()
         return system.isReadBlocked
     })
@@ -508,7 +508,7 @@ private enum SystemClipboardInterleaving: CaseIterable, Sendable {
     system.releaseRead.signal()
     #expect(await copy.value)
 
-    try #require(await pair.waitFor(.seconds(2)) {
+    try #require(await pair.waitFor {
         pair.controller.checkClipboard()
         pair.deliver()
         return pair.hostClipboard.text == text
@@ -952,7 +952,7 @@ private enum SystemClipboardInterleaving: CaseIterable, Sendable {
     #expect(pair.hostChannel.sent.isEmpty)
     #expect(files.receivedNames == [])
     decision.continuation.yield(approve)
-    try #require(await pair.waitFor(.seconds(2)) { pair.skippedLinks == [1] })
+    try #require(await pair.waitFor { pair.skippedLinks == [1] })
     if approve {
         try #require(await pair.waitFor { pair.hostChannel.controls.first?.type == .fileStart })
         #expect(pair.hostChannel.controls.first?.byteCount == threshold + 1)
