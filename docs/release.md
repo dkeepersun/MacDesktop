@@ -6,7 +6,7 @@
 scripts/release.sh
 ```
 
-脚本用现有 Release 配置构建和签名两个 App，并校验包含 WebRTC.framework 在内的完整签名。当前团队为 `Z55NXGS5PM`。使用完整的 Git checkout。发布时修改 Xcode 工程的 `MARKETING_VERSION`，两个 App 共用该版本，构建号自动取 Git 提交计数。「关于主机」在主机菜单栏面板里，「关于控制端」在控制端的 App 菜单里。两个面板会显示版本号和构建号。
+脚本用现有 Release 配置构建和签名两个 App，并校验包含 WebRTC.framework 在内的完整签名。当前团队为 `Z55NXGS5PM`。发布时修改 Xcode 工程的 `MARKETING_VERSION`，两个 App 和 DMG 文件名共用该版本。一次发布共用 UTC 构建时间（`YYYYMMDDHHmm`）作为构建号。「关于主机」在主机菜单栏面板里，「关于控制端」在控制端的 App 菜单里。两个面板都显示版本、构建号和 Git 提交短哈希。
 
 ```text
 dist/releases/<版本>/
@@ -20,7 +20,7 @@ dist/releases/<版本>/
 
 双击 DMG，在访达窗口把左侧的 App 拖到右侧的「应用程序」。首次启动后按 App 的指引授权。验证权限保留时，用相同签名身份的新版覆盖安装到同一个位置。当前版本沿用 Apple Development 签名。经浏览器下载后，Gatekeeper 可能阻止打开未公证的 App。
 
-在产物目录运行 `shasum -a 256 -c SHA256SUMS` 可校验下载完整性。脚本会拒绝覆盖已有的同版本目录。CI 运行 `scripts/verify.sh --release-ci`，用临时目录内的 ad hoc 签名构建检查两份 DMG 的挂载内容、签名、版本、App 启动和 Go 服务安装生命周期。
+在产物目录运行 `shasum -a 256 -c SHA256SUMS` 可校验下载完整性。脚本会拒绝覆盖已有的同版本目录。CI 运行 `scripts/verify.sh --release-ci`，挂载两份 ad hoc 签名的 DMG，检查签名、版本和 WebRTC.framework 的加载路径。CI 在临时用户目录下执行发布包中的原始 Go 服务安装和卸载脚本，通过模拟的 `launchctl` 核对启动及重启调用。正常启动和真实 LaunchAgent 状态通过真机验证。
 
 ## 可选的 Mac mini Go 服务
 

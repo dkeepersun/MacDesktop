@@ -24,6 +24,16 @@ def check_app_bundle(app: Path) -> None:
     if not re.fullmatch(r"[1-9][0-9]*", info.get("CFBundleVersion", "")):
         raise ValueError("CFBundleVersion must be a positive build number")
 
+    framework = contents / "Frameworks/WebRTC.framework"
+    if not framework.is_dir():
+        raise ValueError(f"Missing embedded framework: {framework}")
+    executable = contents / "MacOS" / info["CFBundleExecutable"]
+    load_commands = subprocess.check_output(["otool", "-l", executable], text=True)
+    rpath = "@executable_path/../Frameworks"
+    if not re.search(rf"(?m)^\s*cmd LC_RPATH\n\s*cmdsize \d+\n\s*path {re.escape(rpath)} \(offset \d+\)$",
+                     load_commands):
+        raise ValueError(f"Missing LC_RPATH {rpath} in {executable}")
+
     strings_path = contents / "Resources/zh-Hans.lproj/InfoPlist.strings"
     strings = plistlib.loads(subprocess.check_output([
         "plutil", "-convert", "xml1", "-o", "-", str(strings_path),

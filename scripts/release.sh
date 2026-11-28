@@ -22,8 +22,8 @@ esac
 [[ "${CODEX_SANDBOX:-}" != seatbelt ]] ||
     fail "Xcode signing is unavailable inside the Codex sandbox"
 
-build=$(git -C "$repo_root" rev-list --count HEAD)
-[[ $build =~ ^[1-9][0-9]*$ ]] || fail "invalid Git build number: $build"
+build=$(date -u +%Y%m%d%H%M)
+revision=$(git -C "$repo_root" rev-parse --short HEAD)
 mkdir -p "$repo_root/.build" "$repo_root/.cache/xcode-home" "$out_root"
 work=$(mktemp -d "$repo_root/.build/release.XXXXXXXX")
 artifacts="$work/artifacts"
@@ -49,11 +49,7 @@ for app in Host Controller; do
     printf '\n==> %s Release build (%s)\n' "$app" "$build"
     signing=()
     if [[ $ci == yes ]]; then
-        # Ad hoc signatures have no Team ID for Hardened Runtime library validation.
-        # shellcheck disable=SC2016 # Xcode expands $(inherited).
-        signing=(CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM= ENABLE_HARDENED_RUNTIME=NO
-                 "PRODUCT_BUNDLE_IDENTIFIER=com.dkeepersun.macdesktop.$app.release-check"
-                 'SWIFT_ACTIVE_COMPILATION_CONDITIONS=$(inherited) RELEASE_SMOKE')
+        signing=(CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM=)
     fi
     CFFIXED_USER_HOME="$repo_root/.cache/xcode-home" \
         SWIFTPM_MODULECACHE_OVERRIDE="$repo_root/.cache/xcode-swiftpm-module-cache" \
@@ -62,14 +58,17 @@ for app in Host Controller; do
         -clonedSourcePackagesDirPath "$repo_root/.build/SourcePackages" \
         -packageCachePath "$repo_root/.cache/xcode-packages" \
         -derivedDataPath "$work/DerivedData" \
-        "CURRENT_PROJECT_VERSION=$build" ${signing[@]+"${signing[@]}"} -quiet build
+        "CURRENT_PROJECT_VERSION=$build" "MAC_DESKTOP_SOURCE_REVISION=$revision" \
+        ${signing[@]+"${signing[@]}"} -quiet build
 
     bundle="$work/DerivedData/Build/Products/Release/$app.app"
     plist="$bundle/Contents/Info.plist"
     app_version=$(plutil -extract CFBundleShortVersionString raw -o - "$plist")
     app_build=$(plutil -extract CFBundleVersion raw -o - "$plist")
+    app_revision=$(plutil -extract MacDesktopSourceRevision raw -o - "$plist")
     [[ $app_version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "invalid $app version: $app_version"
     [[ $app_build == "$build" ]] || fail "$app build number $app_build differs from $build"
+    [[ $app_revision == "$revision" ]] || fail "$app Git revision $app_revision differs from $revision"
     if [[ -z $version ]]; then
         version=$app_version
         [[ ! -e $out_root/$version ]] || fail "release already exists: $out_root/$version"

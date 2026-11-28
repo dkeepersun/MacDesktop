@@ -29,10 +29,23 @@ esac
 launchctl print "$domain" >/dev/null 2>&1 ||
     fail "LaunchAgent requires a macOS login session ($domain)."
 mkdir -p "$agents"
-lock="$agents/.$label.install"
-mkdir "$lock" || fail "Another install or uninstall is in progress: $lock"
+work=$(mktemp -d "$agents/.$label.XXXXXXXX")
 phase=staging
 was_loaded=no
+
+# shellcheck disable=SC2329 # Called by restore from the EXIT trap.
+restore_file() {
+    local previous="$1" current="$2"
+    if [[ ! -f "$previous" ]]; then
+        rm -f "$current"
+    elif cmp -s "$previous" "$current" &&
+        [[ $(stat -f '%p:%u:%g' "$previous") == "$(stat -f '%p:%u:%g' "$current")" ]]; then
+        # A failed replacement can leave the original file in place.
+        return 0
+    else
+        mv -f "$previous" "$current"
+    fi
+}
 
 # shellcheck disable=SC2329 # Called by the EXIT trap through cleanup.
 restore() {
@@ -40,16 +53,8 @@ restore() {
         if launchctl print "$job" >/dev/null 2>&1; then
             launchctl bootout "$job" || return
         fi
-        if [[ -f "$lock/previous-binary" ]]; then
-            mv -f "$lock/previous-binary" "$binary" || return
-        else
-            rm -f "$binary" || return
-        fi
-        if [[ -f "$lock/previous.plist" ]]; then
-            mv -f "$lock/previous.plist" "$plist" || return
-        else
-            rm -f "$plist" || return
-        fi
+        restore_file "$work/previous-binary" "$binary" || return
+        restore_file "$work/previous.plist" "$plist" || return
     fi
     if [[ $was_loaded == yes ]] && ! launchctl print "$job" >/dev/null 2>&1; then
         launchctl bootstrap "$domain" "$plist"
@@ -63,11 +68,11 @@ cleanup() {
         if restore; then
             printf 'Restored the Go service to its previous installation state.\n' >&2
         else
-            printf 'Could not restore the Go service. Recovery files remain in %s.\n' "$lock" >&2
+            printf 'Could not restore the Go service. Recovery files remain in %s.\n' "$work" >&2
             return
         fi
     fi
-    rm -rf "$lock"
+    rm -rf "$work"
 }
 trap 'cleanup' EXIT
 trap 'exit 130' INT
@@ -79,18 +84,18 @@ fi
 [[ ! -e "$binary" || -f "$binary" ]] || fail "Go service path is not a file: $binary"
 [[ ! -e "$plist" || -f "$plist" ]] || fail "LaunchAgent path is not a file: $plist"
 if [[ -f "$binary" ]]; then
-    cp -p "$binary" "$lock/previous-binary"
+    cp -p "$binary" "$work/previous-binary"
 fi
 if [[ -f "$plist" ]]; then
-    cp -p "$plist" "$lock/previous.plist"
+    cp -p "$plist" "$work/previous.plist"
 elif [[ $was_loaded == yes ]]; then
     fail "Loaded LaunchAgent has no plist at $plist."
 fi
 
-new_plist="$lock/new.plist"
+new_plist="$work/new.plist"
 if [[ $uninstall == no ]]; then
     mkdir -p "$support" "$(dirname -- "$log")"
-    install -m 755 "$source_binary" "$lock/new-binary"
+    install -m 755 "$source_binary" "$work/new-binary"
     if [[ -f "$plist" ]]; then
         cp "$plist" "$new_plist"
         plutil -lint -s "$new_plist"
@@ -130,13 +135,14 @@ if [[ $uninstall == yes ]]; then
     exit
 fi
 
-mv -f "$lock/new-binary" "$binary"
+mv -f "$work/new-binary" "$binary"
 mv -f "$new_plist" "$plist"
 log_size=0
 if [[ -f "$log" ]]; then
     log_size=$(stat -f %z "$log")
 fi
 launchctl bootstrap "$domain" "$plist"
+launchctl kickstart "$job"
 
 for ((attempt=0; attempt<20; attempt++)); do
     # launchd can briefly report a process that is about to exit on a bind error.

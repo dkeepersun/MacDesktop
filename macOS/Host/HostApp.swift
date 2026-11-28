@@ -37,21 +37,12 @@ struct HostApp: App {
                     }
                     Button("导出诊断信息…", action: startup.exportDiagnostics)
                     Button("设置…") { startup.showSettings() }
-                    Button("关于主机") {
-                        NSApp.activate(ignoringOtherApps: true)
-                        NSApp.orderFrontStandardAboutPanel(nil)
-                    }
+                    Button("关于主机") { AppAboutPanel.show() }
                     Button("退出主机") { NSApp.terminate(nil) }
                 }
             )
         } label: {
-#if RELEASE_SMOKE
-            startup.engine.menuIcon.label.onAppear {
-                FileHandle.standardOutput.write(Data("主机菜单栏就绪\n".utf8))
-            }
-#else
             startup.engine.menuIcon.label
-#endif
         }
         .menuBarExtraStyle(.window)
     }
@@ -217,14 +208,6 @@ private final class HostStartup: NSObject, NSApplicationDelegate, NSWindowDelega
     private let loginItem = HostLoginItemSettings()
     private lazy var identity = InstallationIdentity(name: UserDefaults.standard.string(forKey: "hostName"))
     private lazy var serverAddress = ServerAddress.resolve()
-    private var fileTransfers: FileTransferConfiguration? {
-#if RELEASE_SMOKE
-        nil
-#else
-        FileTransferConfiguration(receivingFolder: LocalReceivingFolder.standard(for: .host),
-                                  confirmLargeFiles: FileTransferConfirmation.ask)
-#endif
-    }
     lazy var engine = HostSessionEngine(
         makeCapture: { ScreenCaptureKitDisplay() }, permissionProbe: ScreenCaptureKitDisplay(),
         power: SystemHostPowerManagement(),
@@ -232,7 +215,8 @@ private final class HostStartup: NSObject, NSApplicationDelegate, NSWindowDelega
         access: SystemHostPermissionAccess(), diagnosticDebugLog: diagnostics.debugLog,
         cursorSource: SystemCursorSource(),
         clipboard: SystemClipboard.general,
-        fileTransfers: fileTransfers,
+        fileTransfers: FileTransferConfiguration(receivingFolder: LocalReceivingFolder.standard(for: .host),
+                                                 confirmLargeFiles: FileTransferConfirmation.ask),
         revealDroppedFiles: { NSWorkspace.shared.activateFileViewerSelecting($0) },
         makePeer: WebRTCSessionFactory.monitoringHostEncoder().makePeer, send: signaling.send
     )
@@ -318,7 +302,6 @@ private final class HostStartup: NSObject, NSApplicationDelegate, NSWindowDelega
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-#if !RELEASE_SMOKE
         showGuideWhenPermissionStatusIsKnown()
         loginItem.registerOnFirstLaunch()
         connect()
@@ -326,7 +309,6 @@ private final class HostStartup: NSObject, NSApplicationDelegate, NSWindowDelega
             guard let self else { return nil }
             return (engine.sessionDiagnosticsText, signaling.accessKey)
         }
-#endif
     }
 
     func connect() {

@@ -2,6 +2,7 @@
 
 import os
 from pathlib import Path
+import plistlib
 import shutil
 import subprocess
 import sys
@@ -28,7 +29,7 @@ class ReleaseTest(unittest.TestCase):
         tool = commands / "tool"
         tool.write_text(f"#!{sys.executable}\n" + TOOLS)
         tool.chmod(0o755)
-        for name in ("xcodebuild", "git", "codesign", "go", "hdiutil", "stat", "xcrun"):
+        for name in ("xcodebuild", "git", "date", "codesign", "go", "hdiutil", "stat", "xcrun"):
             (commands / name).symlink_to(tool)
         self.env = {**os.environ, "PATH": f"{commands}:{os.environ['PATH']}",
                     "CODEX_SANDBOX": "", "TEST_ROOT": str(self.root)}
@@ -52,6 +53,10 @@ class ReleaseTest(unittest.TestCase):
         self.assertTrue(os.access(release / "mac-desktop-server", os.X_OK))
         for app in ("Host", "Controller"):
             volume = self.root / f"{app}-volume"
+            info = plistlib.loads((volume / f"{app}.app/Contents/Info.plist").read_bytes())
+            self.assertEqual(info["CFBundleShortVersionString"], "2.3.4")
+            self.assertEqual(info["CFBundleVersion"], "202601020304")
+            self.assertEqual(info["MacDesktopSourceRevision"], "ab123cd")
             self.assertEqual(os.readlink(volume / "Applications"), "/Applications")
             self.assertTrue((volume / ".background/background.png").is_file())
             self.assertIn(f"{app}.app".encode("utf-16be"), (volume / ".DS_Store").read_bytes())
@@ -116,14 +121,18 @@ def option(flag):
     return args[args.index(flag) + 1]
 
 if tool == "git":
-    assert args[-3:] == ["rev-list", "--count", "HEAD"], args
-    print("42")
+    assert args[-3:] == ["rev-parse", "--short", "HEAD"], args
+    print("ab123cd")
+elif tool == "date":
+    assert args == ["-u", "+%Y%m%d%H%M"], args
+    print("202601020304")
 elif tool == "xcodebuild":
     assert option("-configuration") == "Release", args
     scheme = option("-scheme")
     if "TEST_CI" in os.environ:
         assert "CODE_SIGN_IDENTITY=-" in args, args
-        assert f"PRODUCT_BUNDLE_IDENTIFIER=com.dkeepersun.macdesktop.{scheme}.release-check" in args, args
+        assert not any(item.startswith(("PRODUCT_BUNDLE_IDENTIFIER=", "ENABLE_HARDENED_RUNTIME=",
+                                        "SWIFT_ACTIVE_COMPILATION_CONDITIONS=")) for item in args), args
     else:
         assert not any(item.startswith(("CODE_SIGN_", "DEVELOPMENT_TEAM=", "ENABLE_HARDENED_RUNTIME="))
                        for item in args), args
@@ -133,11 +142,11 @@ elif tool == "xcodebuild":
     resources.mkdir(parents=True)
     (resources / "PrivacyInfo.xcprivacy").touch()
     version = os.getenv("TEST_CONTROLLER_VERSION", "2.3.4") if scheme == "Controller" else "2.3.4"
-    build = next(item.split("=", 1)[1] for item in args if item.startswith("CURRENT_PROJECT_VERSION="))
-    assert build == "42", build
+    settings = dict(item.split("=", 1) for item in args if "=" in item)
     (app / "Info.plist").write_bytes(plistlib.dumps({
         "CFBundleShortVersionString": version,
-        "CFBundleVersion": build,
+        "CFBundleVersion": settings["CURRENT_PROJECT_VERSION"],
+        "MacDesktopSourceRevision": settings["MAC_DESKTOP_SOURCE_REVISION"],
         "CFBundleDisplayName": {"Host": "主机", "Controller": "控制端"}[scheme],
     }))
 elif tool == "codesign":

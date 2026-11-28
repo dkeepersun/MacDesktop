@@ -104,25 +104,6 @@ build_app() (
         xcodebuild "${args[@]}" "CODE_SIGNING_ALLOWED=$signing_allowed" build || exit $?
 
     app="$derived_data/Build/Products/$configuration/$1.app"
-    framework="$app/Contents/Frameworks/WebRTC.framework"
-    if [[ ! -d "$framework" ]]; then
-        printf 'Missing embedded framework: %s\n' "$framework" >&2
-        exit 1
-    fi
-
-    executable="$app/Contents/MacOS/$1"
-    framework_rpath="@executable_path/../Frameworks"
-    if ! otool -l "$executable" | awk -v rpath="$framework_rpath" '
-        $1 == "cmd" { load_command = $2 }
-        load_command == "LC_RPATH" && $1 == "path" && $2 == rpath && $3 == "(offset" && NF == 4 {
-            found = 1
-        }
-        END { exit !found }
-    '; then
-        printf 'Missing LC_RPATH %s in %s\n' "$framework_rpath" "$executable" >&2
-        exit 1
-    fi
-
     python3 "$repo_root/scripts/check_app_bundle.py" "$app"
 )
 

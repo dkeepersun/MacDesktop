@@ -7,11 +7,7 @@ import SwiftUI
 struct ControllerApp: App {
     @NSApplicationDelegateAdaptor(ControllerAppDelegate.self) private var appDelegate
     @Environment(\.openWindow) private var openWindow
-#if RELEASE_SMOKE
-    @State private var accessKey = ""
-#else
     @State private var accessKey = ControllerAccessKey.load()
-#endif
     @State private var serverAddressOverride = ServerAddress.override()
     @State private var showsPermissions = false
 
@@ -25,7 +21,8 @@ struct ControllerApp: App {
             settings
         }
         .commands {
-            CommandGroup(after: .appInfo) {
+            CommandGroup(replacing: .appInfo) {
+                Button("关于控制端") { AppAboutPanel.show() }
                 Button("导出诊断信息…", action: exportDiagnostics)
             }
             CommandGroup(after: .help) {
@@ -52,11 +49,7 @@ struct ControllerApp: App {
             }
             .frame(minWidth: 360, minHeight: 300)
             .onAppear {
-#if RELEASE_SMOKE
-                FileHandle.standardOutput.write(Data("控制端主窗口就绪\n".utf8))
-#else
                 controller.connect(to: ServerAddress.resolve(override: serverAddressOverride), accessKey: accessKey)
-#endif
             }
         }
         .defaultSize(width: 660, height: 400)
@@ -355,12 +348,6 @@ private final class ControllerAppDelegate: NSObject, NSApplicationDelegate {
         let requestedHostID = arguments.firstIndex(of: Self.resumeHostArgument).flatMap {
             arguments.dropFirst($0 + 1).first
         }
-#if RELEASE_SMOKE
-        let fileTransfers: FileTransferConfiguration? = nil
-#else
-        let fileTransfers = FileTransferConfiguration(receivingFolder: LocalReceivingFolder.standard(for: .controller),
-                                                       confirmLargeFiles: FileTransferConfirmation.ask)
-#endif
         let controller = ControllerSessionEngine(
             name: identity.name, installationID: identity.id, makePeer: WebRTCSessionFactory(video: video).makePeer,
             keyboardCapturePreferred: defaults.bool(forKey: preferenceKey),
@@ -369,7 +356,8 @@ private final class ControllerAppDelegate: NSObject, NSApplicationDelegate {
             renderIntervalSeconds: { video.renderIntervalSeconds },
             diagnosticDebugLog: diagnostics.debugLog,
             clipboard: SystemClipboard.general,
-            fileTransfers: fileTransfers,
+            fileTransfers: FileTransferConfiguration(receivingFolder: LocalReceivingFolder.standard(for: .controller),
+                                                     confirmLargeFiles: FileTransferConfirmation.ask),
             clipboardSyncEnabled: defaults.bool(forKey: clipboardPreferenceKey),
             saveClipboardSyncPreference: { defaults.set($0, forKey: clipboardPreferenceKey) },
             hostHistoryDefaults: defaults
