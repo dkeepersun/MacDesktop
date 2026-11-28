@@ -5087,7 +5087,9 @@ private final class SlowHostPasteboard: NSObject, SystemPasteboardAccess, NSPast
 }
 
 private final class InputTestVideoSink: SharedDisplayVideoSink {
-    func capture(_ buffer: CVPixelBuffer, timestampNanoseconds: Int64) {}
+    func capture(
+        _ buffer: CVPixelBuffer, timestampNanoseconds: Int64, onEncoded: (@Sendable () -> Void)?
+    ) -> Bool { true }
 }
 
 @Test(.timeLimit(.minutes(1))) @MainActor func failedControllerAnswerNotifiesHost() async throws {
