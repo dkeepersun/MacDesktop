@@ -581,6 +581,18 @@ func (s *accountStore) authenticate(credential string) (authenticatedDevice, boo
 	}, true
 }
 
+// credentialAccount reports the account an installation holds a credential for.
+func (s *accountStore) credentialAccount(role deviceRole, installationID string) (string, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, d := range s.data.Devices {
+		if d.Role == role && d.InstallationID == installationID {
+			return d.AccountID, true
+		}
+	}
+	return "", false
+}
+
 // createInvite issues a one-time invite code for the admin console.
 func (s *accountStore) createInvite(lifetime time.Duration) (string, time.Time, error) {
 	if lifetime <= 0 {

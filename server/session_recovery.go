@@ -95,6 +95,11 @@ func (s *signaling) reconcileSessionResume(p *peer) {
 		return
 	}
 	p.resume = nil
+	if other.accountID != s.devices[p.id].accountID {
+		// Sessions only ever run within one account; a claim across accounts is never resumed.
+		p.send(interruptedSession(id))
+		return
+	}
 	hostID, controllerID := p.id, otherID
 	if hostID.role != roleHost {
 		hostID, controllerID = otherID, p.id

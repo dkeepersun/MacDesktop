@@ -29,6 +29,7 @@ type deviceID struct {
 
 type registeredDevice struct {
 	name            string
+	accountID       string // empty for devices that registered with the access key
 	protocolVersion int
 	appVersion      string
 	lastSeen        time.Time
@@ -47,12 +48,36 @@ var errStaleRegistration = errors.New("newer connection already registered")
 const (
 	replacedInstallation websocket.StatusCode = 4001
 	accessDenied         websocket.StatusCode = 4003
+	// invalidDeviceCredential tells the app to sign in again: the credential is unknown, revoked,
+	// or issued to another installation.
+	invalidDeviceCredential websocket.StatusCode = 4007
+)
+
+// deviceAccounts is the part of the account store signaling needs.
+type deviceAccounts interface {
+	authenticate(credential string) (authenticatedDevice, bool)
+	credentialAccount(role deviceRole, installationID string) (string, bool)
+}
+
+// registrationRejected closes a registration that does not authenticate.
+type registrationRejected struct {
+	status websocket.StatusCode
+	reason string
+}
+
+func (r *registrationRejected) Error() string { return r.reason }
+
+var (
+	errAccessDenied             = &registrationRejected{accessDenied, "access denied"}
+	errDeviceCredentialRejected = &registrationRejected{invalidDeviceCredential, "device credential rejected"}
 )
 
 type peer struct {
 	conn            *websocket.Conn
 	connectionOrder uint64
 	id              deviceID
+	accountID       string
+	signedOut       bool // its credential was revoked; the connection is closing
 	supportsResume  bool
 	resume          *sessionResume
 	outbox          chan any
@@ -82,6 +107,7 @@ type signaling struct {
 	heartbeatInterval time.Duration
 	pongTimeout       time.Duration
 	accessKeyDigest   *[sha256.Size]byte
+	accounts          deviceAccounts
 	minimumVersion    versionRequirement
 	connectionOrder   atomic.Uint64
 	mu                sync.Mutex
@@ -138,6 +164,47 @@ func (s *signaling) acceptsAccessKey(key string) bool {
 	}
 	digest := sha256.Sum256([]byte(key))
 	return subtle.ConstantTimeCompare(digest[:], s.accessKeyDigest[:]) == 1
+}
+
+func registrationRole(kind messageType) deviceRole {
+	if kind == typeRegisterHost {
+		return roleHost
+	}
+	return roleController
+}
+
+// authorizeRegistration checks a registration's device credential, or the access key when it has
+// none (both are accepted until D-10). It returns the account the device belongs to, empty for the
+// access key. The caller holds s.mu, so a credential revoked after this check is still found by
+// the revocation's sign-out.
+func (s *signaling) authorizeRegistration(message *registration) (string, error) {
+	role := registrationRole(message.Type)
+	if message.DeviceCredential == "" {
+		if !s.acceptsAccessKey(message.AccessKey) {
+			return "", errAccessDenied
+		}
+		// An installation that signed in to an account registers only with its credential, so the
+		// access key cannot take it over. The owner removes the device to free its installation ID.
+		id := deviceID{role: role, installationID: message.InstallationID}
+		if entry := s.devices[id]; entry != nil && entry.accountID != "" {
+			return "", errDeviceCredentialRejected
+		}
+		if s.accounts != nil {
+			if _, signedIn := s.accounts.credentialAccount(role, message.InstallationID); signedIn {
+				return "", errDeviceCredentialRejected
+			}
+		}
+		return "", nil
+	}
+	if s.accounts == nil {
+		return "", errDeviceCredentialRejected
+	}
+	signedIn, ok := s.accounts.authenticate(message.DeviceCredential)
+	// A credential copied to another installation or role does not register there.
+	if !ok || signedIn.Device.Role != role || signedIn.Device.InstallationID != message.InstallationID {
+		return "", errDeviceCredentialRejected
+	}
+	return signedIn.Account.ID, nil
 }
 
 func (s *signaling) connect(w http.ResponseWriter, r *http.Request) {
@@ -220,12 +287,14 @@ func (s *signaling) connect(w http.ResponseWriter, r *http.Request) {
 			conn.Close(upgradeRequired, s.minimumVersion.closeReason())
 			return
 		}
-		if registration, ok := message.(*registration); ok && !s.acceptsAccessKey(registration.AccessKey) {
-			log.Printf("signaling registration denied from %s", r.RemoteAddr)
-			conn.Close(accessDenied, "access denied")
-			return
-		}
+		// The version check comes first so an outdated app is told to upgrade, not to sign in again.
 		if err := s.handle(p, message); err != nil {
+			var rejected *registrationRejected
+			if errors.As(err, &rejected) {
+				log.Printf("signaling registration from %s rejected: %s", r.RemoteAddr, rejected.reason)
+				conn.Close(rejected.status, rejected.reason)
+				return
+			}
 			switch err {
 			case errSignalingStopped:
 			case errStaleRegistration:
@@ -253,11 +322,16 @@ func (s *signaling) handle(p *peer, message any) error {
 		if !ok {
 			return errInvalidSignalingMessage
 		}
+		accountID, err := s.authorizeRegistration(registration)
+		if err != nil {
+			return err
+		}
+		p.accountID = accountID
 		return s.register(p, registration)
 	}
 
 	entry := s.devices[p.id]
-	if entry == nil || entry.peer != p {
+	if entry == nil || entry.peer != p || p.signedOut {
 		// The replacement owns the registration. Only its close handshake should retire this socket.
 		return nil
 	}
@@ -355,16 +429,21 @@ func (s *signaling) register(p *peer, message *registration) error {
 		return errStaleRegistration
 	}
 	entry := &registeredDevice{
-		name: message.Name, protocolVersion: message.ProtocolVersion, appVersion: message.AppVersion,
+		name: message.Name, accountID: p.accountID,
+		protocolVersion: message.ProtocolVersion, appVersion: message.AppVersion,
 		lastSeen: time.Now().UTC(), peer: p,
 		connectionOrder: p.connectionOrder, sessions: make(map[string]*session),
 	}
+	// An installation that signed in to another account keeps nothing from the old one.
+	sameAccount := previous == nil || previous.accountID == entry.accountID
 	if previous != nil {
 		if previous.sessions != nil {
 			entry.sessions = previous.sessions
 		}
-		entry.endReports = previous.endReports
-		entry.resumeKey = previous.resumeKey
+		if sameAccount {
+			entry.endReports = previous.endReports
+			entry.resumeKey = previous.resumeKey
+		}
 	}
 	if s.registryPath != "" && entry.resumeKey == "" {
 		entry.resumeKey = rand.Text()
@@ -384,7 +463,7 @@ func (s *signaling) register(p *peer, message *registration) error {
 		p.resume = resume
 	}
 	for _, current := range entry.sessions {
-		if resume != nil && resume.SessionID == current.id && resume.other(id) == current.other(id) {
+		if sameAccount && resume != nil && resume.SessionID == current.id && resume.other(id) == current.other(id) {
 			if resume.EndReason != nil {
 				s.removeSession(current)
 				continue
@@ -405,7 +484,9 @@ func (s *signaling) register(p *peer, message *registration) error {
 		s.offlineDevices = slices.DeleteFunc(s.offlineDevices, func(offlineID deviceID) bool {
 			return offlineID == id
 		})
-		entry.removedPeerEnds = previous.removedPeerEnds
+		if sameAccount {
+			entry.removedPeerEnds = previous.removedPeerEnds
+		}
 		for senderID, message := range entry.removedPeerEnds {
 			endNotices = append(endNotices, p.prepareSessionEnd(senderID, message))
 		}
@@ -416,7 +497,7 @@ func (s *signaling) register(p *peer, message *registration) error {
 		})
 	}
 	for senderID, device := range s.devices {
-		if message, ok := device.endReports[id]; ok {
+		if message, ok := device.endReports[id]; ok && device.accountID == entry.accountID {
 			endNotices = append(endNotices, p.prepareSessionEnd(senderID, message))
 		}
 	}
@@ -434,7 +515,11 @@ func (s *signaling) register(p *peer, message *registration) error {
 			s.reconcileSessionResume(waiting)
 		}
 	}
-	s.broadcastDevices()
+	if previous != nil && !sameAccount {
+		s.broadcastDevices(entry.accountID, previous.accountID)
+	} else {
+		s.broadcastDevices(entry.accountID)
+	}
 	s.notifyAdmin()
 	return nil
 }
@@ -442,7 +527,8 @@ func (s *signaling) register(p *peer, message *registration) error {
 func (s *signaling) startSession(controller *peer, hostInstallationID string, reconnecting bool) {
 	device := s.devices[deviceID{role: roleHost, installationID: hostInstallationID}]
 	rejected := sessionRejected{envelope: envelope{Type: typeSessionRejected}}
-	if device == nil || device.peer == nil {
+	// Another account's host is reported like an unknown one, so a controller cannot probe for it.
+	if device == nil || device.peer == nil || device.accountID != s.devices[controller.id].accountID {
 		rejected.Reason = reasonHostDisconnected
 		controller.send(rejected)
 		return
@@ -505,8 +591,10 @@ func (s *signaling) disconnect(p *peer, interrupted bool) {
 			envelope: envelope{Type: typeSessionEnded}, SessionID: current.id, Reason: reason,
 		})
 	}
+	changed := []string{entry.accountID}
 	if excess := len(s.offlineDevices) - maxOfflineDevices; excess > 0 {
 		for _, id := range s.offlineDevices[:excess] {
+			changed = append(changed, s.devices[id].accountID)
 			for _, current := range s.devices[id].sessions {
 				// Dropping offline routing state must not end a live P2P session.
 				s.removeSession(current)
@@ -521,26 +609,42 @@ func (s *signaling) disconnect(p *peer, interrupted bool) {
 	if err := s.writeDeviceRegistry(true); err != nil {
 		log.Printf("save last seen time on disconnect: %v", err)
 	}
-	s.broadcastDevices()
+	slices.Sort(changed)
+	s.broadcastDevices(slices.Compact(changed)...)
 	s.notifyAdmin()
 }
 
-func (s *signaling) broadcastDevices() {
-	list := deviceList{
-		envelope: envelope{Type: typeDeviceList},
-		Devices:  s.deviceList(),
+// broadcastDevices sends the device list to the online controllers of the accounts whose devices
+// changed. Other accounts get nothing, so they cannot tell when another account's devices come and go.
+func (s *signaling) broadcastDevices(accounts ...string) {
+	lists := make(map[string]deviceList, len(accounts))
+	for _, accountID := range accounts {
+		lists[accountID] = deviceList{envelope: envelope{Type: typeDeviceList}, Devices: s.accountDeviceList(accountID)}
 	}
 	for id, entry := range s.devices {
-		if id.role == roleController && entry.peer != nil {
+		if list, ok := lists[entry.accountID]; ok && id.role == roleController && entry.peer != nil {
 			entry.peer.send(list)
 		}
 	}
 }
 
-// deviceList returns a sorted snapshot. The caller holds s.mu.
+// deviceList returns a sorted snapshot of every device. The caller holds s.mu.
 func (s *signaling) deviceList() []device {
+	return s.filteredDeviceList(func(*registeredDevice) bool { return true })
+}
+
+// accountDeviceList returns the devices a controller of an account sees: the account's own, or
+// those that registered with the access key when the account is empty. The caller holds s.mu.
+func (s *signaling) accountDeviceList(accountID string) []device {
+	return s.filteredDeviceList(func(entry *registeredDevice) bool { return entry.accountID == accountID })
+}
+
+func (s *signaling) filteredDeviceList(include func(*registeredDevice) bool) []device {
 	devices := make([]device, 0, len(s.devices))
 	for id, entry := range s.devices {
+		if !include(entry) {
+			continue
+		}
 		devices = append(devices, device{
 			Role:           id.role,
 			Name:           entry.name,
