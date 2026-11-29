@@ -25,6 +25,7 @@ class ServerInstallTest(unittest.TestCase):
         self.agent = self.home / f"Library/LaunchAgents/{LABEL}.plist"
         self.binary = self.home / "Library/Application Support/mac-desktop-server/mac-desktop-server"
         self.log = self.home / "Library/Logs/mac-desktop-server.log"
+        self.data = self.home / "Library/Application Support/mac-desktop-server/data"
         commands = self.home / "bin"
         commands.mkdir()
         tool = commands / "launchctl"
@@ -47,6 +48,85 @@ class ServerInstallTest(unittest.TestCase):
     def uninstall(self):
         return self.run_script("uninstall-macos-server.sh")
 
+    def environment(self):
+        return plistlib.loads(self.agent.read_bytes()).get("EnvironmentVariables")
+
+    def write_earlier_install(self, environment=None):
+        config = {"Label": LABEL, "ProgramArguments": ["/old/mac-desktop-server", "-listen", ":9090"]}
+        if environment is not None:
+            config["EnvironmentVariables"] = environment
+        self.agent.parent.mkdir(parents=True)
+        self.agent.write_bytes(plistlib.dumps(config))
+
+    def test_accounts_stay_in_a_private_data_directory_across_upgrade_and_reinstall(self):
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.environment(), {"MAC_DESKTOP_DATA_DIR": str(self.data)})
+        self.assertEqual(self.data.stat().st_mode & 0o777, 0o700)
+        self.assertIn(f"Accounts and device data: {self.data}\n", result.stdout)
+        self.assertIn("Register the owner with this owner setup code: setup-1234\n", result.stdout)
+
+        # The owner registers: the Go service saves accounts and removes the setup code.
+        (self.data / "owner-setup-code").unlink()
+        accounts = self.data / "accounts.json"
+        accounts.write_text('{"accounts": ["owner"]}')
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("owner setup code", result.stdout)
+        self.assertEqual(self.environment(), {"MAC_DESKTOP_DATA_DIR": str(self.data)})
+
+        result = self.uninstall()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"Accounts and device data are retained in {self.data}.\n", result.stdout)
+        self.assertEqual(accounts.read_text(), '{"accounts": ["owner"]}')
+
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(accounts.read_text(), '{"accounts": ["owner"]}')
+        self.assertNotIn("owner setup code", result.stdout)
+
+    def test_upgrade_adds_the_data_directory_to_an_earlier_in_memory_install(self):
+        self.write_earlier_install({"MAC_DESKTOP_ACCESS_KEY": "lan-key"})
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.environment(),
+                         {"MAC_DESKTOP_ACCESS_KEY": "lan-key", "MAC_DESKTOP_DATA_DIR": str(self.data)})
+        self.assertEqual(plistlib.loads(self.agent.read_bytes())["ProgramArguments"],
+                         [str(self.binary), "-listen", ":9090"])
+
+    def test_upgrade_and_uninstall_keep_a_configured_data_directory(self):
+        custom = self.home / "Server Data"
+        custom.mkdir()
+        self.write_earlier_install({"MAC_DESKTOP_DATA_DIR": str(custom), "MAC_DESKTOP_PORT": "9090"})
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.environment(), {"MAC_DESKTOP_DATA_DIR": str(custom), "MAC_DESKTOP_PORT": "9090"})
+        self.assertFalse(self.data.exists())
+        self.assertIn("owner setup code: setup-1234\n", result.stdout)
+
+        result = self.uninstall()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"Accounts and device data are retained in {custom}.\n", result.stdout)
+        self.assertTrue((custom / "owner-setup-code").exists())
+
+    def test_empty_data_directory_keeps_the_in_memory_setup(self):
+        self.write_earlier_install({"MAC_DESKTOP_DATA_DIR": ""})
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.environment(), {"MAC_DESKTOP_DATA_DIR": ""})
+        self.assertFalse(self.data.exists())
+        self.assertIn("MAC_DESKTOP_DATA_DIR is empty: accounts and device credentials are lost", result.stdout)
+
+    def test_data_directory_that_is_not_a_string_is_rejected_before_anything_changes(self):
+        self.write_earlier_install({"MAC_DESKTOP_DATA_DIR": 7})
+        before = self.agent.read_bytes()
+        result = self.install()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("MAC_DESKTOP_DATA_DIR in", result.stderr)
+        self.assertEqual(self.agent.read_bytes(), before)
+        self.assertFalse(self.binary.exists())
+        self.assertFalse((self.home / "events").exists())
+
     def test_install_upgrade_and_uninstall_keep_logs(self):
         def install():
             if self.release:
@@ -65,6 +145,7 @@ class ServerInstallTest(unittest.TestCase):
         self.assertIs(config["KeepAlive"], True)
         self.assertEqual(config["StandardOutPath"], str(self.log))
         self.assertEqual(config["StandardErrorPath"], str(self.log))
+        self.assertEqual(config["EnvironmentVariables"], {"MAC_DESKTOP_DATA_DIR": str(self.data)})
         self.assertTrue(os.access(self.binary, os.X_OK))
         self.assertEqual(self.binary.read_bytes(), source.read_bytes())
 
@@ -193,6 +274,12 @@ elif command == "bootstrap":
     payload = plistlib.loads(Path(args[0]).read_bytes())
     assert payload["Label"] == label and os.access(payload["ProgramArguments"][0], os.X_OK), payload
     running.touch()
+    # Like the Go service: with a data directory and no account yet, write a setup code.
+    data = payload.get("EnvironmentVariables", {}).get("MAC_DESKTOP_DATA_DIR")
+    if data:
+        assert Path(data).is_dir(), data
+        if not (Path(data) / "accounts.json").exists():
+            (Path(data) / "owner-setup-code").write_text("setup-1234\n")
     failure = home / "fail-listener"
     if failure.exists():
         failure.unlink()

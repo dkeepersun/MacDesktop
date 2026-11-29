@@ -6,6 +6,7 @@ label=com.dkeepersun.macdesktop.server
 script_dir="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 support="$HOME/Library/Application Support/mac-desktop-server"
 binary="$support/mac-desktop-server"
+default_data="$support/data"
 agents="$HOME/Library/LaunchAgents"
 plist="$agents/$label.plist"
 log="$HOME/Library/Logs/mac-desktop-server.log"
@@ -122,6 +123,22 @@ if [[ $uninstall == no ]]; then
     if ! plutil -type WorkingDirectory "$new_plist" >/dev/null 2>&1; then
         plutil -insert WorkingDirectory -string "$support" "$new_plist"
     fi
+
+    # Accounts, invites and device credentials live in MAC_DESKTOP_DATA_DIR and
+    # are lost on restart without it. Keep a value the installation already sets,
+    # including an empty one, which keeps the in-memory development setup.
+    if [[ $(plutil -type EnvironmentVariables "$new_plist" 2>/dev/null) != dictionary ]]; then
+        plutil -replace EnvironmentVariables -dictionary "$new_plist"
+    fi
+    if ! plutil -type EnvironmentVariables.MAC_DESKTOP_DATA_DIR "$new_plist" >/dev/null 2>&1; then
+        plutil -insert EnvironmentVariables.MAC_DESKTOP_DATA_DIR -string "$default_data" "$new_plist"
+    fi
+    data=$(plutil -extract EnvironmentVariables.MAC_DESKTOP_DATA_DIR raw -expect string -o - "$new_plist") ||
+        fail "MAC_DESKTOP_DATA_DIR in $plist must be a string."
+    if [[ $data == "$default_data" ]]; then
+        mkdir -p "$data"
+        chmod 700 "$data"
+    fi
 fi
 
 if [[ $was_loaded == yes ]]; then
@@ -131,7 +148,15 @@ fi
 phase=replacing
 if [[ $uninstall == yes ]]; then
     rm -f "$plist" "$binary"
-    printf 'Removed %s. Logs and Go service data are retained.\n' "$label"
+    data=$default_data
+    if [[ -f "$work/previous.plist" ]]; then
+        data=$(plutil -extract EnvironmentVariables.MAC_DESKTOP_DATA_DIR raw -expect string -o - \
+            "$work/previous.plist" 2>/dev/null) || data=$default_data
+    fi
+    printf 'Removed %s. Logs are retained in %s.\n' "$label" "$log"
+    if [[ -n $data && -d $data ]]; then
+        printf 'Accounts and device data are retained in %s.\n' "$data"
+    fi
     exit
 fi
 
@@ -152,6 +177,16 @@ for ((attempt=0; attempt<20; attempt++)); do
         launchctl print "$job" 2>/dev/null |
         awk '$1 == "state" && $3 == "running" { running=1 } END { exit !running }'; then
         printf 'Running %s. Log: %s\n' "$label" "$log"
+        if [[ -z $data ]]; then
+            printf 'MAC_DESKTOP_DATA_DIR is empty: accounts and device credentials are lost when the Go service restarts.\n'
+        else
+            printf 'Accounts and device data: %s\n' "$data"
+            if [[ -f "$data/owner-setup-code" ]]; then
+                # Written by the Go service while it has no account yet; removed once the owner registers.
+                printf 'No owner account yet. Register the owner with this owner setup code: %s\n' \
+                    "$(<"$data/owner-setup-code")"
+            fi
+        fi
         exit
     fi
     sleep 0.5
