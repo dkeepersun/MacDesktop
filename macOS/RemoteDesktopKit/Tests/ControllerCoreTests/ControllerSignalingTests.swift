@@ -7455,3 +7455,39 @@ private enum RestoreWindowOpening: CaseIterable { case pending, automatic, manua
     #expect(fixture.controller.state.label == "已断开（会话已结束）")
     #expect(fixture.controller.hostPermissionError == nil)
 }
+
+@Test(.timeLimit(.minutes(1)), arguments: HostCaptureInterruption.allCases)
+@MainActor func hostCaptureInterruptionShowsItsReasonUntilCaptureRecovers(interruption: HostCaptureInterruption) async throws {
+    let fixture = try await ControllerFixture()
+    defer { fixture.connection.finish() }
+    try await fixture.startSession(openInput: true)
+    let controller = fixture.controller
+    #expect(controller.hostCaptureInterruption == nil)
+
+    fixture.peer.onInput?(.hostCaptureStatus(HostCaptureStatus(interruption: interruption)))
+    #expect(controller.hostCaptureInterruption == interruption)
+    #expect(controller.state.active)
+
+    fixture.peer.onInput?(.hostCaptureStatus(HostCaptureStatus(interruption: nil)))
+    #expect(controller.hostCaptureInterruption == nil)
+    #expect(controller.state.active)
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func hostCaptureInterruptionClearsWhenTheSessionEnds() async throws {
+    let fixture = try await ControllerFixture()
+    defer { fixture.connection.finish() }
+    try await fixture.startSession(openInput: true)
+    fixture.peer.onInput?(.hostCaptureStatus(HostCaptureStatus(interruption: .screenLocked)))
+    try #require(fixture.controller.hostCaptureInterruption == .screenLocked)
+
+    try await fixture.connection.deliver(SignalingMessage(.sessionEnded(sessionID: "session-1", reason: .peerEnded)))
+    #expect(fixture.controller.hostCaptureInterruption == nil)
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func hostCaptureStatusBeforeTheInputChannelOpensIsIgnored() async throws {
+    let fixture = try await ControllerFixture()
+    defer { fixture.connection.finish() }
+    try await fixture.startSession()
+    fixture.peer.onInput?(.hostCaptureStatus(HostCaptureStatus(interruption: .screenLocked)))
+    #expect(fixture.controller.hostCaptureInterruption == nil)
+}

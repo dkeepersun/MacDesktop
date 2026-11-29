@@ -65,6 +65,8 @@ enum MouseInputDropReason: String {
         default: nil
         }
     }
+    /// Why the host sends no new pictures while the session continues; nil while capture works.
+    public private(set) var hostCaptureInterruption: HostCaptureInterruption?
     private let access: any ControllerPermissionAccess
     @ObservationIgnored private var permissionMonitor: Task<Void, Never>?
     public private(set) var accessibilityGranted: Bool
@@ -1385,10 +1387,14 @@ enum MouseInputDropReason: String {
                     case .closed:
                         inputLogger.notice("WebRTC reported input channel closed")
                         hostVideoSample = nil
+                        hostCaptureInterruption = nil
                         inputEchoRTTAtChannelClose = inputEchoRTT ?? inputEchoRTTAtChannelClose
                         clearInput()
                     case .hostVideoDiagnostics(let sample) where inputChannelState == .open:
                         hostVideoSample = (sample, now())
+                    case .hostCaptureStatus(let status) where inputChannelState == .open:
+                        inputLogger.notice("Host capture interruption=\(status.interruption?.rawValue ?? "none", privacy: .public)")
+                        hostCaptureInterruption = status.interruption
                     case .message(let message) where inputChannelState == .open:
                         switch message.action {
                         case .echo:
@@ -1686,6 +1692,7 @@ enum MouseInputDropReason: String {
         sessionStatistics = nil
         inputEchoRTTAtChannelClose = nil
         hostVideoSample = nil
+        hostCaptureInterruption = nil
         currentCursor = nil
         cursorImages = CursorImages()
         if inputChannelState != .closed { inputLogger.notice("Closing input channel during session teardown") }
