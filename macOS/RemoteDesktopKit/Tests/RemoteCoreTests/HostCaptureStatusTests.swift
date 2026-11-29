@@ -13,6 +13,7 @@ private func canonical(_ data: Data) throws -> Data {
 @Test(arguments: [
     ("hostCaptureStatus", HostCaptureStatus(interruption: .screenLocked)),
     ("hostCaptureStatus-recovered", HostCaptureStatus(interruption: nil)),
+    ("hostCaptureStatus-displayChange", HostCaptureStatus(interruption: nil, displayChange: .display)),
 ])
 func hostCaptureStatusFixturesRoundTripThroughTheInputChannel(name: String, expected: HostCaptureStatus) throws {
     let data = try Data(contentsOf: fixtureRoot.appending(path: "input/\(name).json"))
@@ -33,6 +34,18 @@ func hostCaptureStatusFixturesRoundTripThroughTheInputChannel(name: String, expe
         return
     }
     #expect(status.interruption == .other)
+}
+
+@Test func displayChangeFromANewerHostStillShowsThatTheDisplayChanged() {
+    var receiver = InputChannelReceiver()
+    let data = Data(#"{"type":"hostCaptureStatus","displayChange":"rotation"}"#.utf8)
+    guard case .hostCaptureStatus(let status)? = receiver.receive(data) else {
+        Issue.record("Dropped a capture status with an unknown display change")
+        return
+    }
+    #expect(status == HostCaptureStatus(interruption: nil, displayChange: .other))
+    #expect(HostDisplayChange.other.title == "Mac mini 的显示器有变化")
+    #expect(HostDisplayChange.display.title == "Mac mini 的显示器已切换")
 }
 
 @Test(arguments: [

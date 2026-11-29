@@ -65,6 +65,7 @@ private let macBook = ControllerScreen(width: 1512, height: 950, scale: 2)
     var whileStopping: (@MainActor () -> Void)?
     /// The stream size of every capture start, as the ScreenCaptureKit adapter would configure it.
     private(set) var startedSizes: [CGSize] = []
+    private(set) var startedDisplayIDs: [CGDirectDisplayID] = []
     private(set) var stops = 0
     private(set) var capturing = false
     /// Holds a capture start until the test lets it finish.
@@ -88,6 +89,7 @@ private let macBook = ControllerScreen(width: 1512, height: 950, scale: 2)
         await beforeStarting?()
         if failsToStart { throw DisplayCaptureError.mainDisplayUnavailable }
         startedSizes.append(size)
+        startedDisplayIDs.append(displayID)
         displayBounds = CGRect(origin: CGPoint(x: 0, y: 0), size: display.logicalSize)
         capturing = true
         frameCounts.delivered += 1
@@ -114,7 +116,13 @@ private let macBook = ControllerScreen(width: 1512, height: 950, scale: 2)
     private(set) var diagnostics: [HostVideoDiagnostics] = []
     private(set) var closed = false
 
-    func sendInput(_ message: InputMessage) -> Bool { true }
+    /// The echoes and not-executed results the host sent back.
+    private(set) var results: [InputMessage] = []
+
+    func sendInput(_ message: InputMessage) -> Bool {
+        results.append(message)
+        return true
+    }
     func addSharedDisplayTrack(configuration: SharedDisplayVideoConfiguration) throws -> any SharedDisplayVideoSink {
         MatchSink()
     }
@@ -188,8 +196,10 @@ private func temporaryRecordURL() -> URL {
     var clicks: [PostedMouseEvent] = []
     private(set) var engine: HostSessionEngine!
 
+    /// `settle` stands in for the wait after a display switch before mouse presses go through again.
     init(
-        display: FakeDisplay = FakeDisplay(), recordURL: URL = temporaryRecordURL(), screenLock: MatchScreenLock? = nil
+        display: FakeDisplay = FakeDisplay(), recordURL: URL = temporaryRecordURL(), screenLock: MatchScreenLock? = nil,
+        settle: @escaping @MainActor (Duration) async throws -> Void = { _ in }
     ) async throws {
         self.display = display
         self.recordURL = recordURL
@@ -197,7 +207,7 @@ private func temporaryRecordURL() -> URL {
         engine = HostSessionEngine(
             capture: capture, access: MatchAccess(),
             displayModes: SessionDisplayModes(control: display, recordURL: recordURL),
-            screenLock: screenLock,
+            screenLock: screenLock, sleepWhileDisplaySwitches: settle,
             inject: { [unowned self] event in
                 clicks.append(event)
                 return true
@@ -209,9 +219,9 @@ private func temporaryRecordURL() -> URL {
         peer.onInput?(.opened)
     }
 
-    /// Waits until the capture restarted after a switch.
+    /// Waits until the capture restarted after a switch and mouse presses go through again.
     func waitForCapture(starts: Int) async throws {
-        try await eventually { capture.startedSizes.count == starts && capture.capturing }
+        try await eventually { capture.startedSizes.count == starts && capture.capturing && !engine.isSwitchingDisplay }
     }
 }
 
@@ -346,6 +356,32 @@ private func temporaryRecordURL() -> URL {
     await host.engine.close()
 }
 
+@Test(.timeLimit(.minutes(1))) @MainActor func clicksWhileTheSessionsOwnSwitchRestartsCaptureAreRefused() async throws {
+    let (settled, settle) = AsyncStream.makeStream(of: Void.self)
+    let host = try await MatchHost(settle: { _ in
+        var iterator = settled.makeAsyncIterator()
+        _ = await iterator.next()
+    })
+    host.peer.request(macBook)
+    try await eventually { host.capture.startedSizes.count == 2 && host.capture.capturing }
+
+    let corner = CGPoint(x: 1, y: 1)
+    host.peer.onInput?(.message(InputMessage(1, .down(.left, 1, corner))))
+    host.peer.onInput?(.message(InputMessage(2, .up(.left, 1, corner))))
+    try await eventually { host.peer.results.count == 2 }
+    #expect(host.peer.results == [InputMessage(1, .notExecuted), InputMessage(2, .notExecuted)])
+    #expect(host.clicks.isEmpty)
+    // The controller asked for this switch, so it is not told about a change on the Mac mini.
+    #expect(host.peer.captureStatuses.isEmpty)
+
+    settle.yield()
+    try await eventually { !host.engine.isSwitchingDisplay }
+    host.peer.onInput?(.message(InputMessage(3, .down(.left, 1, corner))))
+    try await eventually { host.clicks.count == 1 }
+    #expect(host.clicks.map(\.point) == [CGPoint(x: 1439, y: 899)])
+    await host.engine.close()
+}
+
 @Test(.timeLimit(.minutes(1))) @MainActor func switchWhileTheMacMiniIsLockedCapturesTheNewModeOnceUnlocked() async throws {
     let lock = MatchScreenLock()
     let host = try await MatchHost(screenLock: lock)
@@ -398,21 +434,346 @@ private struct StreamGone: Error {}
     #expect(host.display.current == native)
 }
 
-@Test(.timeLimit(.minutes(1))) @MainActor func displayChangedOutsideTheSessionStillEndsItAndKeepsTheNewMode() async throws {
+@Test(.timeLimit(.minutes(1))) @MainActor func modeChangedOnTheMacMiniAfterTheSessionsSwitchKeepsTheSessionAndThatMode()
+    async throws {
     let host = try await MatchHost()
     host.peer.request(macBook)
     try await host.waitForCapture(starts: 2)
 
-    // Someone at the Mac mini picks another mode while the session runs.
+    // Someone at the Mac mini picks another mode while the session runs (DKS-272).
     host.display.current = small1280
     host.capture.reportConfigurationChange()
+    try await host.waitForCapture(starts: 3)
+    #expect(host.capture.startedSizes.last == CGSize(width: 1280, height: 800))
+    #expect(host.engine.state == .direct)
+    #expect(host.engine.displayMatch == HostDisplayMatch(.changedOnHost))
+    #expect(host.engine.menuStatus(goService: .connected).displayAdjustment == nil)
 
-    #expect(host.engine.state == .disconnected(.sharedDisplayChanged))
+    // Leaving full screen afterwards leaves the Mac mini's own choice alone.
+    host.peer.request(nil)
+    #expect(host.display.current == small1280)
+    #expect(host.engine.menuStatus(goService: .connected).displayAdjustment == nil)
     await host.engine.close()
-    #expect(host.sent.last == SignalingMessage(.sessionEnded(sessionID: "session", reason: .sharedDisplayChanged)))
+    #expect(!host.sent.contains { $0.kind == .sessionEnded })
+    #expect(host.display.current == small1280)
+    #expect(host.display.switches == [retina1440])
+    #expect(host.capture.startedSizes.count == 3)
+    #expect(!FileManager.default.fileExists(atPath: host.recordURL.path(percentEncoded: false)))
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func displayReportingTheSessionsModeSlightlyDifferentlyIsNotAChangeOnTheMacMini()
+    async throws {
+    let host = try await MatchHost()
+    host.peer.request(macBook)
+    try await host.waitForCapture(starts: 2)
+
+    // After the session's own switch, macOS reports the desktop a point off from the mode it switched to.
+    host.capture.mainDisplay = SharedDisplayConfiguration(
+        id: 1, logicalSize: CGSize(width: 1440, height: 899), pixelSize: CGSize(width: 2880, height: 1798)
+    )
+    host.capture.reportConfigurationChange()
+    try await host.waitForCapture(starts: 3)
+
+    #expect(host.engine.state == .direct)
+    #expect(host.engine.displayMatch == HostDisplayMatch(.switched, width: 1440, height: 900, hiDPI: true))
+    #expect(host.peer.captureStatuses.isEmpty)
+    await host.engine.close()
+    #expect(host.display.current == native)
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func restartFailingBecauseTheModeChangedOnTheMacMiniFollowsThatMode() async throws {
+    let host = try await MatchHost()
+    host.capture.beforeStarting = { [unowned host] in
+        // The owner changes the mode while capture restarts for the session's switch, so that restart fails,
+        // before AppKit reports the change.
+        host.display.current = small1280
+        host.capture.failsToStart = true
+        host.capture.beforeStarting = { host.capture.failsToStart = false }
+    }
+    host.peer.request(macBook)
+    try await host.waitForCapture(starts: 2)
+
+    #expect(host.capture.startedSizes.last == CGSize(width: 1280, height: 800))
+    #expect(host.engine.state == .direct)
+    #expect(!host.sent.contains { $0.kind == .sessionEnded })
+    await host.engine.close()
+    #expect(host.display.current == small1280)
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func modeChangedOnTheMacMiniWhileTheSessionsSwitchRestartsCaptureWins() async throws {
+    let host = try await MatchHost()
+    let (gate, opener) = AsyncStream.makeStream(of: Void.self)
+    host.capture.beforeStarting = {
+        var iterator = gate.makeAsyncIterator()
+        _ = await iterator.next()
+    }
+    host.peer.request(macBook)
+    #expect(host.display.current == retina1440)
+    // The owner picks another mode before capture has restarted for the session's switch.
+    host.display.current = small1280
+    host.capture.reportConfigurationChange()
+    opener.yield()
+    opener.yield()
+    try await host.waitForCapture(starts: 3)
+
+    #expect(host.capture.startedSizes.last == CGSize(width: 1280, height: 800))
+    #expect(host.engine.state == .direct)
+    await host.engine.close()
     #expect(host.display.current == small1280)
     #expect(host.display.switches == [retina1440])
     #expect(!FileManager.default.fileExists(atPath: host.recordURL.path(percentEncoded: false)))
+}
+
+// MARK: - Display changed on the Mac mini (DKS-272)
+
+private let qhd = mode(13, 2560, 1440)
+
+@Test(.timeLimit(.minutes(1)), arguments: [
+    // 2560×1440 pixels scale into the 1920×1080 stream ceiling.
+    (qhd, CGSize(width: 1920, height: 1080)),
+    (fourByThree, CGSize(width: 1440, height: 1080)),
+    (retina1440, CGSize(width: 1728, height: 1080)),
+])
+@MainActor func resolutionChangedOnTheMacMiniKeepsTheSessionAndStreamsTheNewSize(
+    changed: DisplayMode, streamed: CGSize
+) async throws {
+    let host = try await MatchHost(display: FakeDisplay(modes: [native, qhd, fourByThree, retina1440]))
+    #expect(host.capture.startedSizes == [CGSize(width: 1920, height: 1080)])
+
+    host.display.current = changed
+    host.capture.reportConfigurationChange()
+    try await host.waitForCapture(starts: 2)
+
+    #expect(host.capture.startedSizes.last == streamed)
+    #expect(host.capture.stops == 1)
+    #expect(host.engine.state == .direct)
+    #expect(!host.peer.closed)
+    #expect(!host.sent.contains { $0.kind == .sessionEnded })
+    await host.engine.close()
+    // The new mode was chosen on the Mac mini, so it stays.
+    #expect(host.display.current == changed)
+    #expect(host.display.switches.isEmpty)
+}
+
+private let otherDisplay = SharedDisplayConfiguration(
+    id: 2, logicalSize: CGSize(width: 1280, height: 720), pixelSize: CGSize(width: 2560, height: 1440)
+)
+
+@Test(.timeLimit(.minutes(1))) @MainActor func sharedDisplayUnpluggedWithAnotherDisplaySwitchesToItAndSaysSo() async throws {
+    let host = try await MatchHost()
+
+    // macOS makes the remaining display the main one.
+    host.display.current = nil
+    host.capture.mainDisplay = otherDisplay
+    host.capture.reportConfigurationChange()
+    try await host.waitForCapture(starts: 2)
+
+    #expect(host.capture.startedDisplayIDs == [1, 2])
+    #expect(host.capture.startedSizes.last == CGSize(width: 1920, height: 1080))
+    #expect(host.engine.state == .direct)
+    #expect(!host.sent.contains { $0.kind == .sessionEnded })
+    #expect(host.engine.captureInterruption == nil)
+    #expect(host.peer.captureStatuses.first == HostCaptureStatus(interruption: nil, displayChange: .display))
+    #expect(host.peer.captureStatuses.last == HostCaptureStatus(interruption: nil))
+    await host.engine.close()
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func sessionEndingDuringADisplayChangeLeavesTheNextSessionsClicksAlone() async throws {
+    let host = try await MatchHost(display: FakeDisplay(modes: [native, qhd]), settle: { _ in
+        try await Task.sleep(for: .seconds(60))
+    })
+    host.display.current = qhd
+    host.capture.reportConfigurationChange()
+    try await eventually { host.capture.startedSizes.count == 2 }
+    #expect(host.engine.isSwitchingDisplay)
+    #expect(host.peer.captureStatuses == [HostCaptureStatus(interruption: nil, displayChange: .resolution)])
+
+    try await host.engine.receive(SignalingMessage(.sessionEnded(sessionID: "session", reason: .peerEnded)))
+    #expect(!host.engine.isSwitchingDisplay)
+    try await host.engine.receive(SignalingMessage(.sessionStarted(sessionID: "next", iceServers: [])))
+    await host.peer.onPathChange?(.direct)
+    host.peer.onInput?(.opened)
+    // The next session's controller is not told about the last session's change.
+    #expect(host.peer.captureStatuses.count == 1)
+    host.peer.onInput?(.message(InputMessage(1, .down(.left, 1, CGPoint(x: 1, y: 1)))))
+    try await eventually { host.clicks.count == 1 }
+    #expect(host.clicks.map(\.point) == [CGPoint(x: 2559, y: 1439)])
+    await host.engine.close()
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func changesInQuickSuccessionEndAtTheLastResolution() async throws {
+    let host = try await MatchHost(display: FakeDisplay(modes: [native, qhd, fourByThree]))
+    let (gate, opener) = AsyncStream.makeStream(of: Void.self)
+    host.capture.beforeStarting = {
+        var iterator = gate.makeAsyncIterator()
+        _ = await iterator.next()
+    }
+    host.display.current = fourByThree
+    host.capture.reportConfigurationChange()
+    host.display.current = qhd
+    host.capture.reportConfigurationChange()
+    host.capture.reportConfigurationChange()
+    opener.yield()
+    opener.yield()
+    try await host.waitForCapture(starts: 3)
+
+    #expect(host.capture.startedSizes.last == CGSize(width: 1920, height: 1080))
+    #expect(host.capture.displayBounds?.size == CGSize(width: 2560, height: 1440))
+    #expect(host.engine.state == .direct)
+    #expect(host.peer.captureStatuses == [
+        HostCaptureStatus(interruption: nil, displayChange: .resolution), HostCaptureStatus(interruption: nil),
+    ])
+    await host.engine.close()
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func resolutionChangedWhileTheMacMiniIsLockedIsCapturedOnceUnlocked() async throws {
+    let lock = MatchScreenLock()
+    let host = try await MatchHost(display: FakeDisplay(modes: [native, fourByThree]), screenLock: lock)
+    lock.isLocked = true
+    try await eventually { !host.capture.capturing }
+
+    host.display.current = fourByThree
+    host.capture.reportConfigurationChange()
+    try await Task.sleep(for: .milliseconds(100))
+    #expect(host.capture.startedSizes.count == 1, "Capture stays paused while the Mac mini is locked")
+    #expect(host.engine.captureInterruption == .screenLocked)
+    #expect(host.engine.state == .direct)
+
+    lock.isLocked = false
+    try await host.waitForCapture(starts: 2)
+    #expect(host.capture.startedSizes.last == CGSize(width: 1440, height: 1080))
+    #expect(host.engine.captureInterruption == nil)
+    #expect(host.peer.captureStatuses.last == HostCaptureStatus(interruption: nil))
+    await host.engine.close()
+}
+
+/// Holds every capture start at a gate and says when one has reached it.
+@MainActor private final class StartGate {
+    private let (arrivals, arrived) = AsyncStream.makeStream(of: Void.self)
+    private let (gate, opener) = AsyncStream.makeStream(of: Void.self)
+
+    func hold(_ capture: MatchCapture) {
+        capture.beforeStarting = { [arrived, gate] in
+            arrived.yield()
+            var iterator = gate.makeAsyncIterator()
+            _ = await iterator.next()
+        }
+    }
+
+    func waitForStart() async {
+        var iterator = arrivals.makeAsyncIterator()
+        _ = await iterator.next()
+    }
+
+    func open(_ starts: Int) {
+        for _ in 0..<starts { opener.yield() }
+    }
+}
+
+/// Records how many capture starts there were each time the host waits before letting presses through again.
+@MainActor private final class SettleLog {
+    var startsAtSettle: [Int] = []
+    weak var capture: MatchCapture?
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func displayChangingAgainWhileItsReturnResumesCaptureStreamsTheLatestMode()
+    async throws {
+    let log = SettleLog()
+    let host = try await MatchHost(display: FakeDisplay(modes: [native, qhd, fourByThree]), settle: { [log] _ in
+        log.startsAtSettle.append(log.capture?.startedSizes.count ?? -1)
+    })
+    log.capture = host.capture
+    host.display.current = nil
+    host.capture.reportConfigurationChange()
+    try await eventually { host.engine.captureInterruption == .displayDisconnected && !host.capture.capturing }
+
+    // macOS often brings a display back in one mode and switches it to another a moment later.
+    let gate = StartGate()
+    gate.hold(host.capture)
+    host.display.current = fourByThree
+    host.capture.reportConfigurationChange()
+    await gate.waitForStart()
+    host.display.current = qhd
+    host.capture.reportConfigurationChange()
+    gate.open(2)
+    try await eventually {
+        host.capture.capturing && !host.engine.isSwitchingDisplay && host.engine.captureInterruption == nil
+    }
+
+    #expect(host.capture.startedSizes.last == CGSize(width: 1920, height: 1080))
+    #expect(host.capture.displayBounds?.size == CGSize(width: 2560, height: 1440))
+    // Presses wait from the start of the capture that runs at the latest mode.
+    #expect(log.startsAtSettle == [host.capture.startedSizes.count])
+    host.peer.onInput?(.message(InputMessage(1, .down(.left, 1, CGPoint(x: 1, y: 1)))))
+    try await eventually { host.clicks.count == 1 }
+    #expect(host.clicks.map(\.point) == [CGPoint(x: 2559, y: 1439)])
+    #expect(host.engine.state == .direct)
+    await host.engine.close()
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func resolutionChangedWhileCaptureResumesAfterUnlockingStreamsTheNewSize()
+    async throws {
+    let lock = MatchScreenLock()
+    let host = try await MatchHost(display: FakeDisplay(modes: [native, fourByThree]), screenLock: lock)
+    lock.isLocked = true
+    try await eventually { !host.capture.capturing }
+
+    let gate = StartGate()
+    gate.hold(host.capture)
+    lock.isLocked = false
+    await gate.waitForStart()
+    host.display.current = fourByThree
+    host.capture.reportConfigurationChange()
+    gate.open(2)
+    try await eventually {
+        host.capture.capturing && !host.engine.isSwitchingDisplay && host.engine.captureInterruption == nil
+    }
+
+    #expect(host.capture.startedSizes.last == CGSize(width: 1440, height: 1080))
+    #expect(host.capture.displayBounds?.size == CGSize(width: 1600, height: 1200))
+    host.peer.onInput?(.message(InputMessage(1, .down(.left, 1, CGPoint(x: 1, y: 1)))))
+    try await eventually { host.clicks.count == 1 }
+    #expect(host.clicks.map(\.point) == [CGPoint(x: 1599, y: 1199)])
+    #expect(host.engine.state == .direct)
+    await host.engine.close()
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func clicksDuringADisplayChangeAreRefusedUntilTheNewPictureSettles() async throws {
+    let (settled, settle) = AsyncStream.makeStream(of: Void.self)
+    let host = try await MatchHost(display: FakeDisplay(modes: [native, qhd]), settle: { _ in
+        var iterator = settled.makeAsyncIterator()
+        _ = await iterator.next()
+    })
+    let center = CGPoint(x: 0.5, y: 0.5)
+    host.peer.onInput?(.message(InputMessage(1, .down(.left, 1, center))))
+    try await eventually { host.clicks.count == 1 }
+
+    host.display.current = qhd
+    host.capture.reportConfigurationChange()
+    // The button held across the change is released where it was pressed, as at the end of a session.
+    #expect(host.clicks.last == PostedMouseEvent(kind: .up(.left), point: CGPoint(x: 960, y: 540), clickCount: 1))
+    try await eventually { host.capture.startedSizes.count == 2 && host.capture.capturing }
+
+    // The controller may still show the old picture: its clicks are not executed.
+    let corner = CGPoint(x: 1, y: 1)
+    host.peer.onInput?(.message(InputMessage(2, .up(.left, 1, center))))
+    host.peer.onInput?(.message(InputMessage(3, .down(.left, 1, corner))))
+    host.peer.onInput?(.message(InputMessage(4, .up(.left, 1, corner))))
+    try await eventually { host.peer.results.count == 4 }
+    #expect(host.peer.results == [
+        InputMessage(1, .echo), InputMessage(2, .notExecuted), InputMessage(3, .notExecuted),
+        InputMessage(4, .notExecuted),
+    ])
+    #expect(host.clicks.count == 2)
+    #expect(host.engine.isSwitchingDisplay)
+
+    settle.yield()
+    try await eventually { !host.engine.isSwitchingDisplay }
+    host.peer.onInput?(.message(InputMessage(5, .down(.left, 1, corner))))
+    host.peer.onInput?(.message(InputMessage(6, .up(.left, 1, .zero))))
+    try await eventually { host.clicks.count == 4 }
+    #expect(host.clicks.suffix(2).map(\.point) == [CGPoint(x: 2559, y: 1439), CGPoint(x: 0, y: 0)])
+    await host.engine.close()
 }
 
 // MARK: - Restoring the original mode

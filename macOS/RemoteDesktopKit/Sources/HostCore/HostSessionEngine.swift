@@ -109,6 +109,13 @@ public enum HostSessionState: Equatable, Sendable {
         case releaseAll
     }
 
+    private struct DisplaySwitch {
+        /// A display change made on the Mac mini, shown on the controller while the host switches to it.
+        var change: HostDisplayChange?
+        /// Waits from the start of the capture at the latest configuration before mouse presses go through again.
+        var settle: Task<Void, Never>?
+    }
+
     private struct SessionTiming {
         let startedAt: ContinuousClock.Instant
         private var pausedAt: ContinuousClock.Instant?
@@ -139,6 +146,9 @@ public enum HostSessionState: Equatable, Sendable {
     private static let firstFrameTimeout: Duration = .seconds(2)
     private static let firstCaptureRetryDelay: Duration = .seconds(2)
     private static let longestCaptureRetryDelay: Duration = .seconds(30)
+    /// After capture restarts for a new display configuration, covers the first new frame's encoding and its trip
+    /// to the controller, a large key frame on a slow link included.
+    private static let displaySwitchSettleTime: Duration = .seconds(1)
 
     public private(set) var state = HostSessionState.idle
     public private(set) var controllerName: String?
@@ -152,6 +162,10 @@ public enum HostSessionState: Equatable, Sendable {
     private var inputChannelReady = false
     /// Why the shared display is not being captured while the session continues; nil while capture works.
     public private(set) var captureInterruption: HostCaptureInterruption?
+    /// Set from a change of the shared display until the new picture has had time to reach the controller.
+    @ObservationIgnored private var displaySwitch: DisplaySwitch?
+    /// Mouse presses are refused meanwhile, so a click on the old picture does not land on the new layout.
+    package var isSwitchingDisplay: Bool { displaySwitch != nil }
     public var menuIcon: HostMenuIcon {
         state.active && captureInterruption != nil ? .error : state.menuIcon
     }
@@ -185,6 +199,7 @@ public enum HostSessionState: Equatable, Sendable {
     private let power: (any HostPowerManagement)?
     private let screenLock: (any HostScreenLock)?
     private let sleepBeforeFrameCheck: @MainActor (Duration) async throws -> Void
+    private let sleepWhileDisplaySwitches: @MainActor (Duration) async throws -> Void
     private let notifications: (any HostNotificationAccess)?
     @ObservationIgnored private var notificationDelivery: Task<Void, Never>?
     @ObservationIgnored private var notificationPermissionCheck: Task<Void, Never>?
@@ -275,6 +290,7 @@ public enum HostSessionState: Equatable, Sendable {
         displayModes: SessionDisplayModes? = nil,
         screenLock: (any HostScreenLock)? = nil,
         sleepBeforeFrameCheck: @escaping @MainActor (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
+        sleepWhileDisplaySwitches: @escaping @MainActor (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
         inject: (@MainActor (PostedMouseEvent) -> Bool)? = nil,
         injectKey: (@MainActor (PostedKeyEvent) -> Bool)? = nil,
         injectScroll: (@MainActor (PostedScrollEvent) -> Bool)? = nil,
@@ -296,6 +312,7 @@ public enum HostSessionState: Equatable, Sendable {
         self.power = power
         self.screenLock = screenLock
         self.sleepBeforeFrameCheck = sleepBeforeFrameCheck
+        self.sleepWhileDisplaySwitches = sleepWhileDisplaySwitches
         self.notifications = notifications
         self.access = access
         self.displayModes = displayModes
@@ -410,6 +427,7 @@ public enum HostSessionState: Equatable, Sendable {
         displayModes: SessionDisplayModes? = nil,
         screenLock: (any HostScreenLock)? = nil,
         sleepBeforeFrameCheck: @escaping @MainActor (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
+        sleepWhileDisplaySwitches: @escaping @MainActor (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
         inject: (@MainActor (PostedMouseEvent) -> Bool)? = nil,
         injectKey: (@MainActor (PostedKeyEvent) -> Bool)? = nil,
         injectScroll: (@MainActor (PostedScrollEvent) -> Bool)? = nil,
@@ -427,6 +445,7 @@ public enum HostSessionState: Equatable, Sendable {
         self.init(makeCapture: { capture }, permissionProbe: capture, power: power,
                   notifications: notifications, access: access, displayModes: displayModes,
                   screenLock: screenLock, sleepBeforeFrameCheck: sleepBeforeFrameCheck,
+                  sleepWhileDisplaySwitches: sleepWhileDisplaySwitches,
                   inject: inject, injectKey: injectKey, injectScroll: injectScroll,
                   logInjectionResult: logInjectionResult, logVideoDiagnostics: logVideoDiagnostics,
                   logSessionEnd: logSessionEnd, diagnosticDebugLog: diagnosticDebugLog,
@@ -724,8 +743,30 @@ public enum HostSessionState: Equatable, Sendable {
             refreshCaptureInterruption(restart: true)
             return true
         }
+        if captureEstablished, let mainDisplay {
+            followSharedDisplay(mainDisplay, for: current)
+            return true
+        }
         _ = finish(.sharedDisplayChanged, notify: true)
         return false
+    }
+
+    /// Shares `display` from now on and restarts capture at its size, or lets a paused capture resume with it.
+    private func followSharedDisplay(_ display: SharedDisplayConfiguration, for current: SignalingSession) {
+        // The display can report the session's own mode a little differently from the mode list; that is no change
+        // made on the Mac mini.
+        let sessionMode = displayModes?.runsSessionMode(on: display.id) == true
+        let change: HostDisplayChange = display.id == sharedDisplay?.id ? .resolution : .display
+        logger.notice("Shared display now display=\(display.id, privacy: .public) \(Int(display.logicalSize.width), privacy: .public)×\(Int(display.logicalSize.height), privacy: .public) pt change=\(sessionMode ? "sessionMode" : change.rawValue, privacy: .public)")
+        sharedDisplay = display
+        // A mode the session chose was replaced. Restoring checks the mode again and leaves the owner's choice.
+        if !sessionMode, displayMatch?.result == .switched { displayMatch = HostDisplayMatch(.changedOnHost) }
+        beginDisplaySwitch(sessionMode ? nil : change)
+        guard captureStopped == nil, let capture, let sink = captureSink else {
+            refreshCaptureInterruption(restart: true)
+            return
+        }
+        restartCapture(capture, sharing: display, for: current, sendingTo: sink, wakingDisplay: false)
     }
 
     private static func captureInterruption(for error: any Error) -> HostCaptureInterruption {
@@ -814,13 +855,24 @@ public enum HostSessionState: Equatable, Sendable {
             captureOperation = nil
             switch result {
             case .success:
+                // The display changed again while this restart ran; one more restart catches up with every change.
+                if let latest = self.sharedDisplay, latest != sharedDisplay {
+                    logger.notice("Capture restarted at an outdated display configuration; restarting at the latest")
+                    restartCapture(capture, sharing: latest, for: current, sendingTo: sink,
+                                   wakingDisplay: false, afterModeSwitch: afterModeSwitch)
+                    return
+                }
                 logger.notice("Capture restarted")
                 captureStopped = nil
                 captureRetry = nil
+                if isSwitchingDisplay { settleDisplaySwitch(for: current) }
                 checkFirstFrame(after: deliveredBeforeStart, restartedOnce: wakingDisplay)
                 refreshCaptureInterruption(restart: false)
+            case .failure(let error) where capture.mainDisplay != sharedDisplay:
+                // The display changed again before AppKit reported it: follow it, or pause while it is gone.
+                logger.notice("Capture restart failed while the display changed: \(String(describing: error), privacy: .public)")
+                _ = checkSharedDisplay(for: current)
             case .failure(let error) where afterModeSwitch:
-                guard checkSharedDisplay(for: current) else { return }
                 logger.error("Capture restart after a display mode switch failed: \(String(describing: error), privacy: .public)")
                 _ = finish(.networkInterrupted, notify: true)
             case .failure(let error):
@@ -828,6 +880,31 @@ public enum HostSessionState: Equatable, Sendable {
                 captureStopped = nil
                 captureFailed(error)
             }
+        }
+    }
+
+    /// Starts refusing mouse presses until capture runs at the new configuration, and releases held input
+    /// like the end of a session does, so nothing stays pressed across the switch.
+    private func beginDisplaySwitch(_ change: HostDisplayChange?) {
+        let shown = displaySwitch?.change
+        displaySwitch?.settle?.cancel()
+        displaySwitch = DisplaySwitch(change: shown)
+        abandonPendingMouseReleases()
+        if !releaseAll() { updateReleaseRetry(.allInput) }
+        guard let change, change != shown else { return }
+        displaySwitch?.change = change
+        sendCaptureStatus()
+    }
+
+    /// Lets mouse presses through again once the restarted capture's picture can have reached the controller.
+    private func settleDisplaySwitch(for current: SignalingSession) {
+        displaySwitch?.settle?.cancel()
+        displaySwitch?.settle = Task { [weak self, sleepWhileDisplaySwitches] in
+            do { try await sleepWhileDisplaySwitches(Self.displaySwitchSettleTime) } catch { return }
+            guard let self, session === current, !Task.isCancelled else { return }
+            let shown = displaySwitch?.change
+            displaySwitch = nil
+            if shown != nil { sendCaptureStatus() }
         }
     }
 
@@ -880,7 +957,7 @@ public enum HostSessionState: Equatable, Sendable {
 
     private func sendCaptureStatus() {
         guard inputOpen, inputChannelReady, let session else { return }
-        pendingCaptureStatus = HostCaptureStatus(interruption: captureInterruption)
+        pendingCaptureStatus = HostCaptureStatus(interruption: captureInterruption, displayChange: displaySwitch?.change)
         flushPendingCaptureStatus(on: session.peer)
         if pendingCaptureStatus != nil { retryInputSends(on: session) }
     }
@@ -907,6 +984,7 @@ public enum HostSessionState: Equatable, Sendable {
         guard let changed else { return }
         // The switch comes from this session, so the display change it causes is expected.
         sharedDisplay = changed.sharedDisplay(display.id)
+        beginDisplaySwitch(nil)
         restartCaptureAfterModeSwitch(for: current)
     }
 
@@ -1036,7 +1114,9 @@ public enum HostSessionState: Equatable, Sendable {
             permissions: permissions.menuRow(notification: notificationPermissionStatus),
             session: state.menuRow(controller: controllerName, elapsed: elapsed,
                                    captureInterruption: captureInterruption, installationID: controllerInstallationID),
-            displayAdjustment: displayModes?.isAdjusted == true ? HostMenuStatus.displayAdjustedNotice : nil
+            // After someone picked another mode on the Mac mini, the session's mode is no longer in effect.
+            displayAdjustment: displayModes?.isAdjusted == true && displayMatch?.result != .changedOnHost
+                ? HostMenuStatus.displayAdjustedNotice : nil
         )
     }
 
@@ -1112,7 +1192,7 @@ public enum HostSessionState: Equatable, Sendable {
         let now = ContinuousClock.now
         sessionTiming = SessionTiming(startedAt: now)
         refreshSessionPath(at: now)
-        if captureInterruption != nil { sendCaptureStatus() }
+        if captureInterruption != nil || displaySwitch?.change != nil { sendCaptureStatus() }
         let controller = controllerName.map { "控制端 \($0)" } ?? unknownControllerName
         postSessionNotification("\(controller) 正在查看并控制这台 Mac")
     }
@@ -1194,6 +1274,8 @@ public enum HostSessionState: Equatable, Sendable {
         captureNoFrames = false
         captureRetry = nil
         captureInterruption = nil
+        displaySwitch?.settle?.cancel()
+        displaySwitch = nil
         transferPresentation.reset()
         session = nil
         self.capture = nil
@@ -1522,7 +1604,7 @@ public enum HostSessionState: Equatable, Sendable {
             guard point == nil || location != nil else { return false }
             return postScroll(scroll, at: location)
         case let .down(button, count, point):
-            guard !pressed.contains(where: { $0.button == button }),
+            guard !isSwitchingDisplay, !pressed.contains(where: { $0.button == button }),
                   post(.down(button), at: point, eventID: eventID,
                        clickCount: count, capture: capture) else { return false }
             pressed.append((button, count))
