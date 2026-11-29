@@ -656,7 +656,7 @@ enum MouseInputDropReason: String {
         let message = InputMessage(id, action)
         inputEchoes.beginSend(message, at: now())
         let sent = peer.sendInput(message)
-        inputEchoes.finishSend(accepted: sent)
+        inputEchoes.finishSend(accepted: sent, at: now())
         logInputDebug("sendInput type=\(message.typeName) eventID=\(id) accepted=\(sent)",
                       logger: inputLogger, rollingLog: diagnosticDebugLog)
         guard sent else { return false }
@@ -1225,7 +1225,7 @@ enum MouseInputDropReason: String {
                         case .echo:
                             logInputDebug("Received inputEcho eventID=\(message.eventID)",
                                           logger: inputLogger, rollingLog: diagnosticDebugLog)
-                            inputEchoes.receive(message.eventID, at: now())
+                            inputEchoes.receive(message.eventID, at: now(), deliveredAt: message.receivedAt)
                             if let shutdownRelease, shutdownRelease.eventID == message.eventID {
                                 shutdownRelease.completion.finish()
                             }
