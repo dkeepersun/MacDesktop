@@ -139,14 +139,7 @@ struct ControllerApp: App {
 
     private var settings: some Scene {
         Settings {
-            ControllerSettingsView(
-                controller: controller, preferences: appDelegate.preferences,
-                account: accountSettings,
-                toolbarDefaultChanged: { visible in
-                    SessionPresentation.setToolbarDefault(visible)
-                    appDelegate.sessionWindow?.presentation.showsToolbar = visible
-                }
-            )
+            ControllerSettingsView(controller: controller, preferences: appDelegate.preferences, account: accountSettings)
         }
     }
 
@@ -179,6 +172,10 @@ struct ControllerApp: App {
                                    preferences: appDelegate.preferences)
         let presentation = window.presentation
         window.applyFramePreference(autosaveName: "会话")
+        // Back to the host list before the window goes, so closing it never quits the app.
+        window.onUserClose = {
+            if !appDelegate.isTerminating { openWindow(id: "controller") }
+        }
         window.onKeyChanged = { [weak window] isKey in
             if isKey {
                 focusedSessionWindow = window
@@ -521,14 +518,11 @@ private final class ControllerAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func windowWillClose(_ notification: Notification) {
+        // The session window itself ends the session as it closes.
         guard !isTerminating, let window = notification.object as? NSWindow, window === sessionWindow else { return }
-        let isLastWindow = !NSApp.windows.contains {
-            $0 !== window && !($0 is NSPanel) && ($0.isVisible || $0.isMiniaturized)
-        }
         sessionWindow?.onKeyChanged(false)
         controller.handleSessionShortcut = { _ in false }
         sessionWindow = nil
-        controller.sessionWindowClosed(isLastWindow: isLastWindow)
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {

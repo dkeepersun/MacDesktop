@@ -1,10 +1,13 @@
 import ApplicationServices
 import RemoteCore
 
+/// The「会话」menu's ⌃⌘ shortcuts, which stay with the controller even while the keyboard is captured.
 public enum SessionLocalShortcut: String, Sendable {
     case fullScreen = "f"
-    case toolbar = "t"
     case disconnect = "x"
+    case statistics = "i"
+    case clipboardSync = "c"
+    case originalSize = "o"
 
     public init?(physicalCode: String, flags: CGEventFlags) {
         let modifiers: CGEventFlags = [.maskControl, .maskCommand, .maskAlternate, .maskShift, .maskSecondaryFn]

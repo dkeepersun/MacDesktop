@@ -37,6 +37,7 @@ private final class NativeFullScreenCheck: NSObject, NSApplicationDelegate {
                 let result = """
                 SessionWindowAppKitTest: native Space covers \(size), with menu and Dock auto-hide.
                 SessionWindowAppKitTest: native Space entry and exit verified.
+                SessionWindowAppKitTest: red, yellow and green buttons verified.
                 SessionWindowAppKitTest: \(timeline)
                 """
                 try result.write(to: resultURL, atomically: true, encoding: .utf8)
@@ -56,8 +57,12 @@ private final class NativeFullScreenCheck: NSObject, NSApplicationDelegate {
         let controller = ControllerSessionEngine(name: "控制端", installationID: "appkit-test", makePeer: { _, _ in
             throw CheckFailure("The window test does not start a peer.")
         })
+        let suite = "SessionWindowAppKitTest.\(UUID())"
+        guard let defaults = UserDefaults(suiteName: suite) else { throw CheckFailure("No test defaults.") }
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let preferences = ControllerPreferences(defaults: defaults)
         let window = ObservedSessionWindow(contentRect: CGRect(x: 0, y: 0, width: 480, height: 300),
-                                           controller: controller)
+                                           controller: controller, defaults: defaults, preferences: preferences)
         defer { window.close() }
         let events = WindowEvents(window: window)
         defer { events.stop() }
@@ -68,9 +73,16 @@ private final class NativeFullScreenCheck: NSObject, NSApplicationDelegate {
         guard let screen = window.screen else {
             throw CheckFailure("The test app has no NSScreen. \(activationDetails(window))")
         }
-        guard let greenButton = window.standardWindowButton(.zoomButton), !greenButton.isHiddenOrHasHiddenAncestor,
-              greenButton.isEnabled else {
-            throw CheckFailure("The green full-screen button is unavailable. \(activationDetails(window))")
+        let buttons = try [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton].map { type in
+            guard let button = window.standardWindowButton(type), !button.isHiddenOrHasHiddenAncestor,
+                  button.isEnabled else {
+                throw CheckFailure("The standard \(type) button is unavailable. \(activationDetails(window))")
+            }
+            return button
+        }
+        let (redButton, yellowButton, greenButton) = (buttons[0], buttons[1], buttons[2])
+        guard window.titleVisibility == .visible, !window.styleMask.contains(.fullSizeContentView) else {
+            throw CheckFailure("The session window has no standard title bar. \(activationDetails(window))")
         }
         let originalFrame = window.frame
         window.presentation.zoom = .original
@@ -105,10 +117,10 @@ private final class NativeFullScreenCheck: NSObject, NSApplicationDelegate {
               NSApp.presentationOptions.contains([.fullScreen, .autoHideDock, .autoHideMenuBar]) else {
             throw CheckFailure("The native Space does not cover the display with both auto-hide options. \(details())")
         }
-        guard window.contentView?.bounds.size == screen.frame.size, window.titleVisibility == .hidden,
-              window.standardWindowButton(.closeButton)?.isHidden != false, !window.presentation.showsStatistics,
+        // AppKit slides the title bar in over the picture only while the pointer is at the top.
+        guard window.contentView?.bounds.size == screen.frame.size, !window.presentation.showsStatistics,
               window.presentation.effectiveZoom == .fit else {
-            throw CheckFailure("Full-screen content, chrome, or viewport state did not match the display. \(details())")
+            throw CheckFailure("Full-screen content or viewport state did not match the display. \(details())")
         }
         // Esc belongs to the host, so the native Space must stay put.
         for type in [NSEvent.EventType.keyDown, .keyUp] {
@@ -143,6 +155,40 @@ private final class NativeFullScreenCheck: NSObject, NSApplicationDelegate {
             throw CheckFailure("Leaving the native Space did not restore the window and zoom. " +
                                "original=\(originalFrame), zoom=\(window.presentation.effectiveZoom), \(details())")
         }
+
+        // The yellow button minimizes to the Dock; restoring brings the same frame back.
+        events.record("minimizeClick")
+        yellowButton.performClick(nil)
+        try await events.wait("The window did not minimize.", details: details) { events.saw("didMiniaturize") }
+        guard window.isMiniaturized else { throw CheckFailure("The yellow button did not minimize. \(details())") }
+        window.deminiaturize(nil)
+        try await events.wait("The window did not come back from the Dock.", details: details) {
+            events.saw("didDeminiaturize")
+        }
+        guard !window.isMiniaturized, window.frame == originalFrame else {
+            throw CheckFailure("Restoring from the Dock did not bring the window back. \(details())")
+        }
+
+        // With「在当前空间铺满」the green button fills the screen in this Space and hides the title bar.
+        preferences.fullScreenMode = .currentSpace
+        greenButton.performClick(nil)
+        guard window.fillsCurrentSpace, !window.styleMask.contains(.fullScreen), window.frame == screen.frame,
+              window.contentView?.frame.size == screen.frame.size, greenButton.isHidden else {
+            throw CheckFailure("The green button did not fill the current Space. \(details())")
+        }
+        window.perform(.fullScreen)
+        guard !window.fillsCurrentSpace, window.frame == originalFrame, !greenButton.isHiddenOrHasHiddenAncestor else {
+            throw CheckFailure("Leaving the filled Space did not restore the window. \(details())")
+        }
+
+        // The red button closes the window and hands the controller back its host list.
+        var returnedToHostList = false
+        window.onUserClose = { returnedToHostList = true }
+        events.record("closeClick")
+        redButton.performClick(nil)
+        guard returnedToHostList, !window.isVisible, events.saw("willClose") else {
+            throw CheckFailure("The red button did not close the session window. \(details())")
+        }
         timeline = events.summary
         return screen.frame.size
     }
@@ -171,6 +217,9 @@ private final class WindowEvents {
             (NSWindow.didEnterFullScreenNotification, "didEnter", window),
             (NSWindow.willExitFullScreenNotification, "willExit", window),
             (NSWindow.didExitFullScreenNotification, "didExit", window),
+            (NSWindow.didMiniaturizeNotification, "didMiniaturize", window),
+            (NSWindow.didDeminiaturizeNotification, "didDeminiaturize", window),
+            (NSWindow.willCloseNotification, "willClose", window),
         ]
         for (name, label, object) in watched {
             observers.append(NotificationCenter.default.addObserver(forName: name, object: object, queue: nil) {

@@ -36,7 +36,6 @@ struct ControllerSettingsView: View {
     let controller: ControllerSessionEngine
     @Bindable var preferences: ControllerPreferences
     let account: AccountServerSettings
-    let toolbarDefaultChanged: (Bool) -> Void
     @AppStorage(ControllerSettingsPane.storageKey) private var selection = ControllerSettingsPane.general
 
     var body: some View {
@@ -52,7 +51,7 @@ struct ControllerSettingsView: View {
 
     @ViewBuilder private func content(for pane: ControllerSettingsPane) -> some View {
         switch pane {
-        case .general: GeneralSettingsPane(preferences: preferences, toolbarDefaultChanged: toolbarDefaultChanged)
+        case .general: GeneralSettingsPane(preferences: preferences)
         case .keyboardAndMouse: KeyboardMouseSettingsPane(controller: controller, preferences: preferences)
         case .picture: PictureSettingsPane(controller: controller, preferences: preferences)
         case .filesAndClipboard: FilesClipboardSettingsPane(controller: controller, preferences: preferences)
@@ -63,8 +62,6 @@ struct ControllerSettingsView: View {
 
 private struct GeneralSettingsPane: View {
     @Bindable var preferences: ControllerPreferences
-    let toolbarDefaultChanged: (Bool) -> Void
-    @AppStorage(SessionPresentation.toolbarDefaultKey) private var showsToolbarByDefault = true
 
     var body: some View {
         Form {
@@ -76,8 +73,7 @@ private struct GeneralSettingsPane: View {
             Section("全屏时") {
                 Toggle("隐藏程序坞", isOn: $preferences.fullScreenHidesDock)
                 Toggle("隐藏菜单栏", isOn: $preferences.fullScreenHidesMenuBar)
-                Toggle("显示工具栏把手", isOn: Binding(get: { showsToolbarByDefault }, set: { toolbarDefaultChanged($0) }))
-                Text("隐藏菜单栏时，macOS 会同时隐藏程序坞。按 ⌃⌘F 退出全屏，⌃⌘T 显示或隐藏工具栏把手。")
+                Text("隐藏菜单栏时，macOS 会同时隐藏程序坞。按 ⌃⌘F 退出全屏；系统全屏时把指针移到屏幕顶部，会出现标题栏和红黄绿三个按钮。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -239,9 +235,6 @@ private struct PictureSettingsPane: View {
                 Text("会话中切换立即生效，也可以在菜单栏「会话」菜单里切换。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-            }
-            Section("工具栏") {
-                Toggle("显示连接质量点", isOn: $preferences.showsConnectionQuality)
             }
         }
         .formStyle(.grouped)
