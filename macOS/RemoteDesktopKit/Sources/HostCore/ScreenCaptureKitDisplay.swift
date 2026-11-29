@@ -153,8 +153,8 @@ final class DisplayStreamOutput: NSObject, SCStreamOutput, @unchecked Sendable {
     // disconnection, and its recovery starts a new refresh.
     private static let deliveryRetryLimit = 8
 
-    // Refinements stop once the encoded QP is clear, at the latest after `maximum`. Without a QP from the
-    // encoder they stop after `fixedCount`, which is also how many unencoded submissions in a row mean WebRTC
+    // Refinements stop once the encoded QP is clear, at the latest after `maximum` that were not coarser, or
+    // `ceiling` in all. Without a QP from the encoder they stop after `fixedCount`, which is also how many unencoded submissions in a row mean WebRTC
     // suspended the encoder.
     private struct Refinements: Equatable {
         static let startup = Refinements(fixedCount: 5, maximum: 8, ceiling: 16)
@@ -162,7 +162,8 @@ final class DisplayStreamOutput: NSObject, SCStreamOutput, @unchecked Sendable {
         static let refresh = Refinements(fixedCount: 3, maximum: 8, ceiling: 16)
         // Rounds resent for a missing receipt repeat while the loss lasts, so they keep the short burst. Once all
         // of a round's frames are encoded and the newest is delivered, the link works again: the round goes on as a
-        // refresh, refining an image still not clear without another key frame.
+        // refresh, refining an image still not clear without another key frame. Coarser frames do not lengthen
+        // these rounds: their ceiling is their maximum.
         static let resend = Refinements(fixedCount: 3, maximum: 3, ceiling: 3)
         let fixedCount: Int
         let maximum: Int
@@ -216,7 +217,7 @@ final class DisplayStreamOutput: NSObject, SCStreamOutput, @unchecked Sendable {
     }
 
     // QPs of the frames encoded from one image, in encoding order. A resend starts over from its key frame.
-    // record(_:) and RefreshCompletion.encoded(_:clear:) take separate locks, so a verdict belongs to the frame
+    // record(_:) and RefreshCompletion.encoded(_:_:) take separate locks, so a verdict belongs to the frame
     // whose onEncoded stored it only because the encoder calls onEncoded serially, in encoding order, as
     // WebRTC's H.264 encoder callback does.
     private final class EncodedQuality: Sendable {
