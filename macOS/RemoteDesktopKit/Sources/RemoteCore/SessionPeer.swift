@@ -76,14 +76,29 @@ public enum SessionDescriptionType: Sendable {
     case answer
 }
 
+public enum SharedDisplayClarity {
+    /// The shared display is clear once the two latest frames of an image average a QP below this, the low
+    /// quality-scaling threshold of WebRTC's VideoToolbox H.264 encoder. The controller reports clarity and
+    /// the host stops refining at the same value.
+    public static let clearAverageQP = 28.0
+
+    /// Two consecutive frames, so a single low-QP inter frame does not hide a poor first frame.
+    public static func averageQP(previous: Int?, newest: Int) -> Double {
+        previous.map { Double($0 + newest) / 2 } ?? Double(newest)
+    }
+
+    public static func isClear(averageQP: Double) -> Bool { averageQP < clearAverageQP }
+}
+
 public struct SharedDisplayFrameOptions: Sendable {
     public let refinementAge: Duration
     public let forceKeyFrame: Bool
-    public let onEncoded: (@Sendable () -> Void)?
+    /// Runs when the encoder produces the frame, with the QP it reported (nil when unknown).
+    public let onEncoded: (@Sendable (_ qp: Int?) -> Void)?
     public let onDelivered: (@Sendable () -> Void)?
 
-    public init(refinementAge: Duration = .zero, forceKeyFrame: Bool = false, onEncoded: (@Sendable () -> Void)? = nil,
-                onDelivered: (@Sendable () -> Void)? = nil) {
+    public init(refinementAge: Duration = .zero, forceKeyFrame: Bool = false,
+                onEncoded: (@Sendable (_ qp: Int?) -> Void)? = nil, onDelivered: (@Sendable () -> Void)? = nil) {
         self.refinementAge = refinementAge
         self.forceKeyFrame = forceKeyFrame
         self.onEncoded = onEncoded
@@ -104,7 +119,7 @@ public extension SharedDisplayVideoSink {
     var confirmsRefinementDelivery: Bool { false }
 
     @discardableResult func capture(
-        _ buffer: CVPixelBuffer, timestampNanoseconds: Int64, onEncoded: (@Sendable () -> Void)? = nil
+        _ buffer: CVPixelBuffer, timestampNanoseconds: Int64, onEncoded: (@Sendable (_ qp: Int?) -> Void)? = nil
     ) -> Bool {
         capture(buffer, timestampNanoseconds: timestampNanoseconds, options: .init(onEncoded: onEncoded))
     }

@@ -2991,7 +2991,7 @@ private final class VideoSink: SharedDisplayVideoSink {
     ) -> Bool {
         beforeCapture()
         frames.withLock { $0 += 1 }
-        options.onEncoded?()
+        options.onEncoded?(nil)
         if !dropsVideo.withLock({ $0 }) {
             var pixel: UInt8?
             if CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess {

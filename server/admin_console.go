@@ -564,26 +564,15 @@ func (c *adminConsole) removeDevice(_ http.ResponseWriter, r *http.Request, _ st
 		c.setNotice(session, "找不到这台设备。", nil)
 		return
 	}
-	// Invalidate resumable sessions before committing account credential revocation.
+	// A failed write leaves the device, its sessions and its credential as they were.
 	id := deviceID{role: role, installationID: installationID}
-	dropped, err := c.signaling.dropDevice(id)
+	dropped, revoked, err := c.signaling.dropDevice(id, func() (bool, error) {
+		return c.accounts.removeDevice(role, installationID)
+	})
 	if err != nil {
-		log.Printf("save device registry after removing a device: %v", err)
+		log.Printf("remove device: %v", err)
 		c.setNotice(session, "没能移除设备，请重试。", nil)
 		return
-	}
-	revoked, err := c.accounts.removeDevice(role, installationID)
-	if err != nil {
-		log.Printf("remove device credential: %v", err)
-		c.setNotice(session, "没能移除设备，请重试。", nil)
-		return
-	}
-	if revoked {
-		// The device may have reconnected with its credential between the two steps. Registration
-		// checks credentials under the signaling lock, so it has registered by now and this drops it.
-		if _, err := c.signaling.dropDevice(id); err != nil {
-			log.Printf("save device registry after removing a reconnected device: %v", err)
-		}
 	}
 	if revoked || dropped {
 		c.setNotice(session, "设备已移除。", nil)
