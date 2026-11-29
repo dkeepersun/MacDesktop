@@ -157,22 +157,26 @@ final class DisplayStreamOutput: NSObject, SCStreamOutput, @unchecked Sendable {
     // encoder they stop after `fixedCount`, which is also how many unencoded submissions in a row mean WebRTC
     // suspended the encoder.
     private struct Refinements: Equatable {
-        static let startup = Refinements(fixedCount: 5, maximum: 8)
+        static let startup = Refinements(fixedCount: 5, maximum: 8, ceiling: 16)
         // After a change following idle, and after ICE recovers.
-        static let refresh = Refinements(fixedCount: 3, maximum: 8)
+        static let refresh = Refinements(fixedCount: 3, maximum: 8, ceiling: 16)
         // Rounds resent for a missing receipt repeat while the loss lasts, so they keep the short burst. Once all
         // of a round's frames are encoded and the newest is delivered, the link works again: the round goes on as a
         // refresh, refining an image still not clear without another key frame.
-        static let resend = Refinements(fixedCount: 3, maximum: 3)
+        static let resend = Refinements(fixedCount: 3, maximum: 3, ceiling: 3)
         let fixedCount: Int
         let maximum: Int
+        // A refinement that comes out coarser than the frame before it got no encoder budget and refined nothing
+        // (under load, the refinements queued behind a slow key frame, while WebRTC briefly lowers the target), so
+        // it does not count toward `maximum`. `ceiling` bounds all of them.
+        let ceiling: Int
 
         // At least one refinement, whose receipt confirms delivery.
-        func limit(clear: Bool?) -> Int {
-            switch clear {
-            case true?: 1
-            case false?: maximum
-            case nil: fixedCount
+        func isFinished(_ encoded: RefreshCompletion.Encoded) -> Bool {
+            switch encoded.clear {
+            case true?: encoded.count >= 1
+            case false?: encoded.count - encoded.coarser >= maximum || encoded.count >= ceiling
+            case nil: encoded.count >= fixedCount
             }
         }
     }
@@ -216,16 +220,23 @@ final class DisplayStreamOutput: NSObject, SCStreamOutput, @unchecked Sendable {
     // whose onEncoded stored it only because the encoder calls onEncoded serially, in encoding order, as
     // WebRTC's H.264 encoder callback does.
     private final class EncodedQuality: Sendable {
+        struct Verdict {
+            // Like the controller, whether the image is clear so far; nil when the encoder reported no QP.
+            let clear: Bool?
+            // Whether the frame came out coarser than the one before it.
+            let coarser: Bool
+        }
         private let latest = Mutex<(previous: Int?, newest: Int?)>((nil, nil))
 
-        // Like the controller, whether the image is clear so far; nil when the encoder reported no QP.
-        func record(_ qp: Int?) -> Bool? {
+        func record(_ qp: Int?) -> Verdict {
             latest.withLock { latest in
                 latest = (latest.newest, qp)
-                return qp.map { qp in
+                let clear = qp.map { qp in
                     SharedDisplayClarity.isClear(averageQP: SharedDisplayClarity.averageQP(previous: latest.previous,
                                                                                           newest: qp))
                 }
+                let coarser = qp.flatMap { qp in latest.previous.map { qp > $0 } } ?? false
+                return Verdict(clear: clear, coarser: coarser)
             }
         }
     }
@@ -238,16 +249,20 @@ final class DisplayStreamOutput: NSObject, SCStreamOutput, @unchecked Sendable {
     // WebRTC can drop a submitted frame from its encoder queue (DroppedFrames.EncoderQueue) without encoding it,
     // so refinements count only once the encoder reports them.
     private final class RefreshCompletion: Sendable {
-        private struct Submissions {
-            var sent = 0
-            var encoded = 0
-            var newestEncoded = 0
-            var delivered = 0
+        struct Encoded {
+            var count = 0
+            var coarser = 0
             var clear: Bool?
         }
+        private struct Submissions {
+            var sent = 0
+            var encoded = Encoded()
+            var newestEncoded = 0
+            var delivered = 0
+        }
         private let submissions = Mutex(Submissions())
-        // Read together, so the count never pairs with the QP verdict of an earlier frame.
-        var encodedRefinements: (count: Int, clear: Bool?) { submissions.withLock { ($0.encoded, $0.clear) } }
+        // Read together, so the counts never pair with the QP verdict of an earlier frame.
+        var encodedRefinements: Encoded { submissions.withLock { $0.encoded } }
         // Each refinement is finer than the last, so only a receipt for the newest encoded one ends the retries.
         var newestIsDelivered: Bool { submissions.withLock { $0.delivered >= $0.newestEncoded } }
         // Submissions after the newest encoded one, still in the encoder or dropped by it.
@@ -260,11 +275,12 @@ final class DisplayStreamOutput: NSObject, SCStreamOutput, @unchecked Sendable {
                 if !awaitingReceipt { $0.delivered = max($0.delivered, submission) }
             }
         }
-        func encoded(_ submission: Int, clear: Bool?) {
+        func encoded(_ submission: Int, _ verdict: EncodedQuality.Verdict) {
             submissions.withLock {
-                $0.encoded += 1
+                $0.encoded.count += 1
+                if verdict.coarser { $0.encoded.coarser += 1 }
+                $0.encoded.clear = verdict.clear
                 $0.newestEncoded = max($0.newestEncoded, submission)
-                $0.clear = clear
             }
         }
         func delivered(_ submission: Int) { submissions.withLock { $0.delivered = max($0.delivered, submission) } }
@@ -364,13 +380,13 @@ final class DisplayStreamOutput: NSObject, SCStreamOutput, @unchecked Sendable {
 
     private func refreshIfIdle(sendingTo sink: any SharedDisplayVideoSink, immediately: Bool = false) {
         guard var pendingFrame, let lastTimestamp else { return }
-        let encoded = pendingFrame.refresh?.encodedRefinements ?? (count: 0, clear: nil)
+        let encoded = pendingFrame.refresh?.encodedRefinements ?? RefreshCompletion.Encoded()
         if pendingFrame.refinements == .resend, encoded.count >= Refinements.resend.maximum,
            pendingFrame.refresh?.newestIsDelivered == true {
             pendingFrame.refinements = .refresh
             self.pendingFrame = pendingFrame
         }
-        let burstFinished = encoded.count >= pendingFrame.refinements.limit(clear: encoded.clear)
+        let burstFinished = pendingFrame.refinements.isFinished(encoded)
         let retryDelivery = burstFinished && sink.confirmsRefinementDelivery
             && pendingFrame.refresh?.newestIsDelivered != true
         if burstFinished, !retryDelivery || pendingFrame.deliveryRetries >= Self.deliveryRetryLimit { return }
@@ -407,7 +423,7 @@ final class DisplayStreamOutput: NSObject, SCStreamOutput, @unchecked Sendable {
         }
         let submission = pendingFrame.refresh?.nextSubmission ?? 0
         let onEncoded = { @Sendable [refresh = pendingFrame.refresh, quality = pendingFrame.quality] (qp: Int?) in
-            refresh?.encoded(submission, clear: quality.record(qp))
+            refresh?.encoded(submission, quality.record(qp))
             recovery?.encoded.withLock { $0 = true }
         }
         let interruptions = receiptRoundTrip.interruptions

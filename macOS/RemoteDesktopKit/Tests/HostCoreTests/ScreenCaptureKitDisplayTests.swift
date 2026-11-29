@@ -89,7 +89,9 @@ import Testing
         let encoder = await host.readStatistics().outboundVideo
         Issue.record("""
             No decoded 1080p frame below QP 28 within \(budget); decoded: \(observed.joined(separator: "; ")); \
-            encoder target=\(encoder?.targetBitrate ?? -1) bit/s, limitation=\(encoder?.qualityLimitationReason ?? "?")
+            encoder target=\(encoder?.targetBitrate ?? -1) bit/s, \
+            limitation=\(encoder?.qualityLimitationReason ?? "?"), encoded=\(encoder?.framesEncoded ?? -1), \
+            sent=\(encoder?.framesSent ?? -1), encode time=\(encoder?.totalEncodeTime ?? -1) s
             """)
     }
 
@@ -323,6 +325,44 @@ private func smallTextPage(dark: Bool) throws -> CVPixelBuffer {
     #expect(sink.keyFrameTimestamps.isEmpty)
 }
 
+// Seen under load in the loopback: after the key frame, WebRTC lowers the target bitrate for a moment and the encoder
+// has no budget left, so the next refinements come out coarser than the frame before them (32, 33, 35, 36). They do
+// not refine the image and must not use up the eight refinements: the host refines on to (28 + 25) / 2 = 26.5.
+@Test @MainActor func screenCaptureDoesNotCountRefinementsTheEncoderMadeCoarserTowardTheLimit() throws {
+    let clock = CaptureClock()
+    let sink = RecordingVideoSink()
+    sink.encodedQPs.withLock { $0 = [31, 32, 33, 35, 36, 33, 31, 29, 28, 25] }
+    let output = ScreenCaptureKitDisplay().makeStreamOutput(sendingTo: sink, now: clock.now)
+    let idle = try screenSample(.idle, at: .invalid)
+    output.receiveScreenSample(try screenSample(.complete, at: CMTime(value: 1, timescale: 1), pixel: 42))
+    for _ in 0..<20 {
+        clock.advance(by: .milliseconds(90))
+        output.receiveScreenSample(idle)
+    }
+    clock.advance(by: .seconds(10))
+    output.receiveScreenSample(idle)
+    #expect(sink.timestamps.count == 1 + 9)
+    #expect(sink.timestamps.last == 1_810_000_000)
+    #expect(sink.keyFrameTimestamps.isEmpty)
+}
+
+// Coarser refinements are still bounded: at most twice the limit in all, then the host stops as before.
+@Test @MainActor func screenCaptureStopsAfterSixteenRefinementsWhenEveryRefinementComesOutCoarser() throws {
+    let clock = CaptureClock()
+    let sink = RecordingVideoSink()
+    sink.encodedQPs.withLock { $0 = Array(30...51) }
+    let output = ScreenCaptureKitDisplay().makeStreamOutput(sendingTo: sink, now: clock.now)
+    let idle = try screenSample(.idle, at: .invalid)
+    output.receiveScreenSample(try screenSample(.complete, at: CMTime(value: 1, timescale: 1), pixel: 42))
+    for _ in 0..<40 {
+        clock.advance(by: .milliseconds(90))
+        output.receiveScreenSample(idle)
+    }
+    clock.advance(by: .seconds(10))
+    output.receiveScreenSample(idle)
+    #expect(sink.timestamps.count == 1 + 16)
+}
+
 @Test @MainActor func screenCaptureStopsRefiningOnceTheEncodedQPIsClear() throws {
     let clock = CaptureClock()
     let sink = RecordingVideoSink()
@@ -489,6 +529,26 @@ private func smallTextPage(dark: Bool) throws -> CVPixelBuffer {
     // Eight refinements at startup, then eight resent rounds of a key frame and two refinements each.
     #expect(sink.keyFrameTimestamps.count == 8)
     #expect(sink.timestamps.count == 1 + 8 + 8 * 3)
+}
+
+// Resent rounds repeat while the loss lasts, so coarser frames do not lengthen them past three.
+@Test @MainActor func screenCaptureResendsAtMostThreeFramesARoundEvenWhenTheyComeOutCoarser() throws {
+    let clock = CaptureClock()
+    let sink = RecordingVideoSink()
+    sink.confirmsDelivery.withLock { $0 = true }
+    sink.encodedQPs.withLock { $0 = Array(30...51) }
+    // Every startup frame comes out coarser, so startup ends after sixteen refinements (frame 17), whose receipt
+    // is lost like all later ones.
+    sink.lostReceipts.withLock { $0 = Set(17...200) }
+    let output = ScreenCaptureKitDisplay().makeStreamOutput(sendingTo: sink, now: clock.now)
+    let idle = try screenSample(.idle, at: .invalid)
+    output.receiveScreenSample(try screenSample(.complete, at: CMTime(value: 1, timescale: 1), pixel: 42))
+    for _ in 0..<1_500 {
+        clock.advance(by: .milliseconds(10))
+        output.receiveScreenSample(idle)
+    }
+    #expect(sink.keyFrameTimestamps.count == 8)
+    #expect(sink.timestamps.count == 1 + 16 + 8 * 3)
 }
 
 @Test @MainActor func screenCaptureResendsOnlyTheKeyFrameForAMissingReceiptOnceTheQPIsClear() throws {
