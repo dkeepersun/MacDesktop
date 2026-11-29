@@ -128,10 +128,12 @@ private enum SignalingSocketScenario: CaseIterable {
     defer { listener.cancel() }
     let socket = try #require(SignalingSocket(serverAddress: "127.0.0.1:\(port)"))
     var received: [SignalingMessage] = []
+    let deliveries = AsyncStream.makeStream(of: Void.self)
     let run = Task {
+        defer { deliveries.continuation.finish() }
         try await socket.run(registering: {
             try await socket.send(registration)
-        }, receiving: { received.append($0) })
+        }, receiving: { received.append($0); deliveries.continuation.yield() })
     }
     defer { run.cancel() }
     var accepted = connections.makeAsyncIterator()
@@ -147,17 +149,16 @@ private enum SignalingSocketScenario: CaseIterable {
     let (registrationData, _) = await readFrame(from: server)
     #expect(try JSONDecoder().decode(SignalingMessage.self, from: #require(registrationData)) == registration)
     let fixtureStem = description.kind.rawValue
-    for name in ["\(fixtureStem)-utf8", "ice-candidate-utf8", "invalid-utf8/\(fixtureStem)"] {
-        let data = try Data(contentsOf: protocolFixtureRoot.appending(path: "signaling/\(name).json"))
-        let text = NWProtocolWebSocket.Metadata(opcode: .text)
-        let context = NWConnection.ContentContext(identifier: name, metadata: [text])
-        try await withCheckedThrowingContinuation { (written: CheckedContinuation<Void, Error>) in
-            server.send(content: data, contentContext: context, isComplete: true, completion: .contentProcessed { error in
-                if let error { written.resume(throwing: error) }
-                else { written.resume() }
-            })
-        }
+    func fixture(_ name: String) throws -> Data {
+        try Data(contentsOf: protocolFixtureRoot.appending(path: "signaling/\(name).json"))
     }
+    try await sendFrame(fixture("\(fixtureStem)-utf8"), on: server)
+    try await sendFrame(fixture("ice-candidate-utf8"), on: server)
+    // When a frame fails the connection, Network.framework drops the messages it has read but not yet delivered. A
+    // loaded machine often reads several frames at once, so the invalid frame waits until both messages arrived.
+    var delivered = deliveries.stream.makeAsyncIterator()
+    for _ in 0..<2 { _ = await delivered.next() }
+    try await sendFrame(fixture("invalid-utf8/\(fixtureStem)"), on: server)
 
     // Network.framework can reject the text frame before JSON decoding.
     await #expect(throws: (any Error).self) { try await run.value }

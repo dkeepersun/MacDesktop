@@ -3932,6 +3932,10 @@ private let smallCursorPNG = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAIAAA
     #expect(host.state == .disconnected(.peerEnded))
 }
 
+/// Only keeps a lost message from hanging the test. The real WebRTC loopback runs on its own threads and reports
+/// to the main actor, so a loaded machine can delay each step by seconds; three waits stay inside the time limit.
+private let loopbackHangLimit: Duration = .seconds(15)
+
 @Test(.timeLimit(.minutes(1)), arguments: [false, true])
 @MainActor func webRTCLoopbackEndsTheHostSessionWithoutSignaling(quits: Bool) async throws {
     let connection = FakeSignalingConnection()
@@ -3970,9 +3974,12 @@ private let smallCursorPNG = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAIAAA
     let start = SignalingMessage(.sessionStarted(sessionID: "loopback", iceServers: []))
     try await connection.deliver(start)
     try await host.receive(start)
-    try #require(await waitFor(.seconds(8)) { host.state == .direct && controller.state == .direct })
+    // The input channel can open after ICE connects, and a shortcut sent before that is dropped.
+    try #require(await waitFor(loopbackHangLimit) {
+        host.state == .direct && controller.state == .direct && controller.canSendShortcuts
+    })
     controller.sendShortcut(.spotlight)
-    try #require(await waitFor(.seconds(3)) { keys == [true, true, false, false] })
+    try #require(await waitFor(loopbackHangLimit) { keys == [true, true, false, false] })
 
     signalingUp = false
     if quits {
@@ -3983,7 +3990,7 @@ private let smallCursorPNG = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAIAAA
         await controller.disconnect()
         #expect(controller.state == .disconnected(.peerEnded))
     }
-    #expect(try await waitFor(.seconds(3)) { host.state == .disconnected(.peerEnded) })
+    #expect(try await waitFor(loopbackHangLimit) { host.state == .disconnected(.peerEnded) })
     #expect(logs == ["Input channel end classification=normal reason=peerEnded"])
     await host.close()
 }
