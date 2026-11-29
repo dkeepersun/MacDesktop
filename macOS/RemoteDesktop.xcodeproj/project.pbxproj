@@ -23,8 +23,8 @@
 /* Begin PBXFileReference section */
 		BA0000000000000000000005 /* HostApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HostApp.swift; sourceTree = "<group>"; };
 		BA0000000000000000000006 /* ControllerApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ControllerApp.swift; sourceTree = "<group>"; };
-		BA0000000000000000000007 /* Host.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; path = Host.app; sourceTree = BUILT_PRODUCTS_DIR; };
-		BA0000000000000000000008 /* Controller.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; path = Controller.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		BA0000000000000000000007 /* MacDesktop Host.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; path = "MacDesktop Host.app"; sourceTree = BUILT_PRODUCTS_DIR; };
+		BA0000000000000000000008 /* MacDesktop Controller.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; path = "MacDesktop Controller.app"; sourceTree = BUILT_PRODUCTS_DIR; };
 		BA0000000000000000000022 /* HostWindowLayout.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HostWindowLayout.swift; sourceTree = "<group>"; };
 		BA0000000000000000000027 /* zh-Hans */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = "zh-Hans"; path = "zh-Hans.lproj/InfoPlist.strings"; sourceTree = "<group>"; };
 		BA0000000000000000000028 /* zh-Hans */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = "zh-Hans"; path = "zh-Hans.lproj/InfoPlist.strings"; sourceTree = "<group>"; };
@@ -87,8 +87,8 @@
 		BA000000000000000000000E /* Products */ = {
 			isa = PBXGroup;
 			children = (
-				BA0000000000000000000007 /* Host.app */,
-				BA0000000000000000000008 /* Controller.app */,
+				BA0000000000000000000007 /* MacDesktop Host.app */,
+				BA0000000000000000000008 /* MacDesktop Controller.app */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -109,7 +109,7 @@
 			name = Host;
 			packageProductDependencies = (BA000000000000000000001F /* HostCore */,);
 			productName = Host;
-			productReference = BA0000000000000000000007 /* Host.app */;
+			productReference = BA0000000000000000000007 /* MacDesktop Host.app */;
 			productType = "com.apple.product-type.application";
 		};
 		BA0000000000000000000010 /* Controller */ = {
@@ -125,7 +125,7 @@
 			name = Controller;
 			packageProductDependencies = (BA0000000000000000000020 /* ControllerCore */,);
 			productName = Controller;
-			productReference = BA0000000000000000000008 /* Controller.app */;
+			productReference = BA0000000000000000000008 /* MacDesktop Controller.app */;
 			productType = "com.apple.product-type.application";
 		};
 /* End PBXNativeTarget section */
@@ -217,6 +217,8 @@
 				INFOPLIST_FILE = Host/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/../Frameworks";
 				PRODUCT_BUNDLE_IDENTIFIER = com.dkeepersun.macdesktop.host;
+				PRODUCT_MODULE_NAME = Host;
+				PRODUCT_NAME = "MacDesktop Host";
 			};
 			name = Debug;
 		};
@@ -227,6 +229,8 @@
 				INFOPLIST_FILE = Host/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/../Frameworks";
 				PRODUCT_BUNDLE_IDENTIFIER = com.dkeepersun.macdesktop.host;
+				PRODUCT_MODULE_NAME = Host;
+				PRODUCT_NAME = "MacDesktop Host";
 			};
 			name = Release;
 		};
@@ -236,6 +240,8 @@
 				INFOPLIST_FILE = Controller/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/../Frameworks";
 				PRODUCT_BUNDLE_IDENTIFIER = com.dkeepersun.macdesktop.controller;
+				PRODUCT_MODULE_NAME = Controller;
+				PRODUCT_NAME = "MacDesktop Controller";
 			};
 			name = Debug;
 		};
@@ -245,6 +251,8 @@
 				INFOPLIST_FILE = Controller/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/../Frameworks";
 				PRODUCT_BUNDLE_IDENTIFIER = com.dkeepersun.macdesktop.controller;
+				PRODUCT_MODULE_NAME = Controller;
+				PRODUCT_NAME = "MacDesktop Controller";
 			};
 			name = Release;
 		};

@@ -47,8 +47,8 @@ struct HostApp: App {
                     }
                     Button("导出诊断信息…", action: startup.exportDiagnostics)
                     Button("设置…") { startup.showSettings() }
-                    Button("关于主机") { AppAboutPanel.show() }
-                    Button("退出主机") { NSApp.terminate(nil) }
+                    Button("关于 MacDesktop Host") { AppAboutPanel.show() }
+                    Button("退出 MacDesktop Host") { NSApp.terminate(nil) }
                 }
             )
         } label: {
@@ -212,10 +212,25 @@ private struct HostSetup: View {
     let loginItem: HostLoginItemSettings
     let autoLogin: HostAutoLogin
     let screenLockSetting: HostScreenLockSetting
+    let legacyApp: HostLegacyApp
     let signOut: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
+            if legacyApp.isPresent {
+                section("删除旧版主机", done: false) {
+                    Text(legacyApp.message)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button(legacyApp.buttonTitle, action: legacyApp.moveToTrash)
+                    if let failure = legacyApp.failure {
+                        Text(failure)
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    }
+                }
+            }
             section("1. 权限", done: !engine.permissions.requiresGuidance) {
                 HostPermissionRows(engine: engine)
             }
@@ -379,6 +394,7 @@ private final class HostStartup: NSObject, NSApplicationDelegate, NSWindowDelega
     private let loginItem = HostLoginItemSettings()
     private let autoLogin = HostAutoLogin()
     private let screenLockSetting = HostScreenLockSetting()
+    private let legacyApp = HostLegacyApp()
     private lazy var identity = InstallationIdentity(name: UserDefaults.standard.string(forKey: "hostName"))
     private lazy var serverAddress = ServerAddress.resolve()
     lazy var account = AccountSignIn(
@@ -435,14 +451,16 @@ private final class HostStartup: NSObject, NSApplicationDelegate, NSWindowDelega
     private func startRefreshingLoginItem() {
         loginItem.refresh()
         autoLogin.refresh()
+        legacyApp.refresh()
         Task { await screenLockSetting.refresh() }
         if loginItemStatusTask == nil {
-            loginItemStatusTask = Task { [loginItem, autoLogin, screenLockSetting] in
+            loginItemStatusTask = Task { [loginItem, autoLogin, legacyApp, screenLockSetting] in
                 while !Task.isCancelled {
                     do { try await Task.sleep(for: .seconds(1)) }
                     catch { return }
                     loginItem.refresh()
                     autoLogin.refresh()
+                    legacyApp.refresh()
                     // A slow read must not hold up the other checks.
                     Task { await screenLockSetting.refresh() }
                 }
@@ -462,7 +480,7 @@ private final class HostStartup: NSObject, NSApplicationDelegate, NSWindowDelega
         if guide == nil {
             let content = HostWindowLayout.permissionGuide(
                 HostSetup(engine: engine, account: account, signaling: signaling, loginItem: loginItem,
-                          autoLogin: autoLogin, screenLockSetting: screenLockSetting,
+                          autoLogin: autoLogin, screenLockSetting: screenLockSetting, legacyApp: legacyApp,
                           signOut: { [weak self] in self?.signOut() })
             )
             guide = makeWindow(title: "设置主机", content: content)
@@ -513,12 +531,12 @@ private final class HostStartup: NSObject, NSApplicationDelegate, NSWindowDelega
         // The host no longer registers with the access key (D-10): a host that is not signed in opens the setup
         // window to sign in.
         LegacyAccessKey.remove(for: .host)
-        if account.credential == nil {
+        if account.credential == nil || legacyApp.isPresent {
             showSetup()
         } else {
             showGuideWhenPermissionStatusIsKnown()
         }
-        loginItem.registerOnFirstLaunch()
+        loginItem.updateOnLaunch()
         connect()
         diagnostics.startCheckpointing { [weak self] in
             guard let self else { return nil }

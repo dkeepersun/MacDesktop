@@ -107,7 +107,7 @@ build_app() (
         CFFIXED_USER_HOME="$xcode_home" SWIFTPM_MODULECACHE_OVERRIDE="$repo_root/.cache/xcode-swiftpm-module-cache" \
         xcodebuild "${args[@]}" "CODE_SIGNING_ALLOWED=$signing_allowed" build || exit $?
 
-    app="$derived_data/Build/Products/$configuration/$1.app"
+    app="$derived_data/Build/Products/$configuration/MacDesktop $1.app"
     python3 "$repo_root/scripts/check_app_bundle.py" "$app"
 )
 

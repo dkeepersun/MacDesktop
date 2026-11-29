@@ -7,11 +7,24 @@ import sys
 from pathlib import Path
 
 
+# The installed app names (DKS-506). The bundle IDs never change: privacy permissions and the login item follow them.
+BUNDLE_IDENTIFIERS = {
+    "MacDesktop Host": "com.dkeepersun.macdesktop.host",
+    "MacDesktop Controller": "com.dkeepersun.macdesktop.controller",
+}
+
+
 def check_app_bundle(app: Path) -> None:
-    name = {"Host": "主机", "Controller": "控制端"}[app.stem]
+    name = app.stem
+    if name not in BUNDLE_IDENTIFIERS:
+        raise ValueError(f"app must be named one of {sorted(BUNDLE_IDENTIFIERS)}")
     contents = app / "Contents"
     with (contents / "Info.plist").open("rb") as file:
         info = plistlib.load(file)
+    if info.get("CFBundleIdentifier") != BUNDLE_IDENTIFIERS[name]:
+        raise ValueError(f"CFBundleIdentifier must be {BUNDLE_IDENTIFIERS[name]}")
+    if info.get("CFBundleName") != name:
+        raise ValueError(f"CFBundleName in Info.plist must be {name}")
     if info.get("CFBundleDevelopmentRegion") != "zh-Hans":
         raise ValueError("CFBundleDevelopmentRegion must be zh-Hans")
     localizations = info.get("CFBundleLocalizations")

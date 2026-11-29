@@ -5,7 +5,7 @@
 	<key>BuiltInServerAddress</key>
 	<string>$(BUILT_IN_SERVER_ADDRESS)</string>
 	<key>CFBundleDisplayName</key>
-	<string>控制端</string>
+	<string>MacDesktop Controller</string>
 	<key>CFBundleLocalizations</key>
 	<array>
 		<string>zh-Hans</string>

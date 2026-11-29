@@ -120,7 +120,7 @@ for scheme in "${schemes[@]}"; do
         -exportPath "$work/$scheme-export" -exportOptionsPlist "$work/ExportOptions.plist" \
         -allowProvisioningUpdates -quiet
 
-    app="$work/$scheme-export/$scheme.app"
+    app="$work/$scheme-export/MacDesktop $scheme.app"
     [[ -d $app ]] || fail "export did not produce $app"
     check_app "$app"
 
@@ -179,13 +179,13 @@ assess() {
 
 mkdir -p "$work/dmg"
 for scheme in "${schemes[@]}"; do
-    app="$work/$scheme-export/$scheme.app"
+    app="$work/$scheme-export/MacDesktop $scheme.app"
     dmg="$work/dmg/MacDesktop-$scheme-$version$suffix.dmg"
     staging="$work/$scheme-staging"
 
     step "Create $(basename "$dmg")"
     mkdir -p "$staging"
-    ditto "$app" "$staging/$scheme.app"
+    ditto "$app" "$staging/MacDesktop $scheme.app"
     ln -s /Applications "$staging/Applications"
     hdiutil create -quiet -volname "$(plist_value "$app" CFBundleDisplayName)" -srcfolder "$staging" \
         -fs HFS+ -format UDZO -ov "$dmg"
@@ -194,7 +194,7 @@ for scheme in "${schemes[@]}"; do
         step "Sign, notarize and staple $(basename "$dmg")"
         codesign --sign "$identity" --timestamp "$dmg"
         notarize "$dmg"
-        assess "$dmg" "$scheme.app"
+        assess "$dmg" "MacDesktop $scheme.app"
     fi
 done
 

@@ -40,9 +40,13 @@ enum HostLoginItemStatus {
     }
 
     private static let initializedKey = "hostLoginItemInitialized"
+    /// Where the app was when it last registered the login item. The system's record keeps that path, so a host
+    /// that moved, such as Host.app renamed to MacDesktop Host.app (DKS-506), registers again from its new place.
+    private static let registeredPathKey = "hostLoginItemBundlePath"
     private let logger = Logger(subsystem: "com.dkeepersun.macdesktop.host", category: "login-item")
     private let access: any HostLoginItemAccess
     private let defaults: UserDefaults
+    private let bundlePath: String
     private var status: HostLoginItemStatus
 
     public var isEnabled: Bool { status == .enabled }
@@ -53,21 +57,42 @@ enum HostLoginItemStatus {
     public private(set) var updateFailed = false
 
     public convenience init() {
-        self.init(access: SystemHostLoginItemAccess(), defaults: .standard)
+        self.init(access: SystemHostLoginItemAccess(), defaults: .standard, bundlePath: Bundle.main.bundleURL.path)
     }
 
-    init(access: any HostLoginItemAccess, defaults: UserDefaults) {
+    init(access: any HostLoginItemAccess, defaults: UserDefaults, bundlePath: String) {
         self.access = access
         self.defaults = defaults
+        self.bundlePath = bundlePath
         status = access.status
     }
 
-    public func registerOnFirstLaunch() {
-        guard !defaults.bool(forKey: Self.initializedKey) else {
+    /// Turns the login item on at the first launch. Later launches leave it as the user set it, but register it
+    /// again when it is on and the app has moved into an Applications folder since it was registered.
+    public func updateOnLaunch() {
+        guard defaults.bool(forKey: Self.initializedKey) else {
+            setEnabled(true)
+            return
+        }
+        refresh()
+        guard isEnabled, isInApplicationsFolder,
+              defaults.string(forKey: Self.registeredPathKey) != bundlePath else { return }
+        logger.info("Registering the host login item again from \(self.bundlePath, privacy: .public)")
+        do {
+            try access.unregister()
+        } catch {
+            logger.error("Cannot unregister the moved host login item: \(error.localizedDescription)")
             refresh()
             return
         }
-        setEnabled(true)
+        do {
+            try access.register()
+        } catch {
+            logger.error("Cannot register the moved host login item: \(error.localizedDescription)")
+        }
+        refresh()
+        recordPathIfEnabled()
+        updateFailed = !isEnabled && status != .requiresApproval
     }
 
     public func setEnabled(_ enabled: Bool) {
@@ -85,7 +110,20 @@ enum HostLoginItemStatus {
             failed = true
         }
         refresh()
+        recordPathIfEnabled()
         updateFailed = failed && isEnabled != enabled && status != .requiresApproval
+    }
+
+    /// A copy opened from the DMG, a translocated download or a debug build must not take the login item away from
+    /// the installed host.
+    private var isInApplicationsFolder: Bool {
+        let folder = URL(fileURLWithPath: bundlePath).deletingLastPathComponent().standardizedFileURL.path
+        let home = FileManager.default.homeDirectoryForCurrentUser.appending(path: "Applications").path
+        return folder == "/Applications" || folder == home
+    }
+
+    private func recordPathIfEnabled() {
+        if isEnabled { defaults.set(bundlePath, forKey: Self.registeredPathKey) }
     }
 
     public func refresh() {

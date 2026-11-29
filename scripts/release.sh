@@ -46,6 +46,8 @@ trap 'exit 143' TERM
 
 version=
 for app in Host Controller; do
+    # The scheme keeps the target name; the built product carries the installed app name.
+    product="MacDesktop $app.app"
     printf '\n==> %s Release build (%s)\n' "$app" "$build"
     signing=()
     if [[ $ci == yes ]]; then
@@ -61,7 +63,7 @@ for app in Host Controller; do
         "CURRENT_PROJECT_VERSION=$build" "MAC_DESKTOP_SOURCE_REVISION=$revision" \
         ${signing[@]+"${signing[@]}"} -quiet build
 
-    bundle="$work/DerivedData/Build/Products/Release/$app.app"
+    bundle="$work/DerivedData/Build/Products/Release/$product"
     plist="$bundle/Contents/Info.plist"
     app_version=$(plutil -extract CFBundleShortVersionString raw -o - "$plist")
     app_build=$(plutil -extract CFBundleVersion raw -o - "$plist")
@@ -78,17 +80,17 @@ for app in Host Controller; do
     volume=$(plutil -extract CFBundleDisplayName raw -o - "$plist")
     staging="$work/$app"
     mkdir -p "$staging/.background"
-    ditto "$bundle" "$staging/$app.app"
+    ditto "$bundle" "$staging/$product"
     ln -s /Applications "$staging/Applications"
     cp "$repo_root/scripts/dmg-background.png" "$staging/.background/background.png"
-    python3 "$repo_root/scripts/dmg_layout.py" "$staging" "$app.app" "$volume"
+    python3 "$repo_root/scripts/dmg_layout.py" "$staging" "$product" "$volume"
     image="$work/$app.dmg"
     hdiutil makehybrid -quiet -hfs -hfs-volume-name "$volume" -hfs-openfolder "$staging" \
         -o "$image" "$staging"
     hdiutil attach -quiet -readwrite -nobrowse -noautoopen -mountpoint "$image_mount" "$image"
     # makehybrid sets legacy Finder types on bundle resources. Strict signatures reject them.
-    xattr -rs -d com.apple.FinderInfo "$image_mount/$app.app"
-    codesign --verify --deep --strict --verbose=2 "$image_mount/$app.app"
+    xattr -rs -d com.apple.FinderInfo "$image_mount/$product"
+    codesign --verify --deep --strict --verbose=2 "$image_mount/$product"
     hdiutil detach -quiet "$image_mount"
     hdiutil convert "$image" -quiet -format UDZO -o "$artifacts/$app-$version.dmg"
 done
