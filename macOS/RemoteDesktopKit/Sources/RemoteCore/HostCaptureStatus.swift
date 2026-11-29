@@ -42,7 +42,9 @@ public enum HostCaptureInterruption: String, Codable, CaseIterable, Sendable {
         case .displayDisconnected:
             "请接回 Mac mini 的显示器或显示器转接头，接回后画面自动恢复。"
         case .screenLocked:
-            "请在 Mac mini 上解锁，解锁后画面自动恢复。"
+            "锁屏时主机拿不到画面，远程也无法解锁，有人在 Mac mini 上解锁后画面自动恢复。"
+                + "为免无人值守的 Mac mini 被锁住，请在它的「系统设置 › 锁屏」里把「屏幕保护程序启动或显示器关闭后需要密码」设为「永不」，"
+                + "并关掉自动锁屏（「不活跃时启动屏幕保护程序」也设为「永不」）。"
         case .noFrames:
             "主机已唤醒显示器并重启采集，仍然没有画面。请检查 Mac mini 的显示器或转接头，有新画面时自动恢复。"
         case .other:

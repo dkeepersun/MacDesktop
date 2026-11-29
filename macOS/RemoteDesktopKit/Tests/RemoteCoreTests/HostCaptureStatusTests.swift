@@ -57,3 +57,11 @@ func inputChannelIgnoresMalformedHostCaptureStatus(json: String) {
     #expect(HostCaptureInterruption.screenRecordingRevoked.guidance.contains("点「允许」"))
     #expect(HostCaptureInterruption.screenRecordingNeedsRestart.guidance.contains("重启主机"))
 }
+
+@Test func lockedMacMiniExplainsHowToKeepItFromLocking() {
+    let guidance = HostCaptureInterruption.screenLocked.guidance
+    #expect(guidance.contains("「系统设置 › 锁屏」"))
+    #expect(guidance.contains("「屏幕保护程序启动或显示器关闭后需要密码」设为「永不」"))
+    #expect(guidance.contains("关掉自动锁屏"))
+    #expect(!guidance.hasPrefix("请在 Mac mini 上解锁"))
+}
