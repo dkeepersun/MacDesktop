@@ -264,11 +264,11 @@ func TestRemovingACredentialedDeviceClosesItAndItsSessionWithinASecond(t *testin
 
 	removedAt := time.Now()
 	id1 := deviceID{role: roleController, installationID: "controller-1"}
-	if dropped, err := c.signaling.dropDevice(id1); err != nil || !dropped {
-		t.Fatalf("drop device = %t, %v", dropped, err)
-	}
-	if revoked, err := c.accounts.removeDevice(roleController, "controller-1"); err != nil || !revoked {
-		t.Fatalf("remove device = %t, %v", revoked, err)
+	dropped, revoked, err := c.signaling.dropDevice(id1, func() (bool, error) {
+		return c.accounts.removeDevice(roleController, "controller-1")
+	})
+	if err != nil || !dropped || !revoked {
+		t.Fatalf("drop device = %t, %t, %v", dropped, revoked, err)
 	}
 	expectClose(t, controller, deviceRemoved, time.Second)
 	expect(t, host, sessionEnded{envelope: envelope{Type: typeSessionEnded}, SessionID: id, Reason: reasonControllerDisconnected})
