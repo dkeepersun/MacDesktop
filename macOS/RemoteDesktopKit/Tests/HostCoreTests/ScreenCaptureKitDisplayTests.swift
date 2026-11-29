@@ -259,6 +259,51 @@ private func smallTextPage(dark: Bool) throws -> CVPixelBuffer {
     #expect(capture.frameCounts.delivered == 2)
 }
 
+@Test @MainActor func screenCaptureKeepsRefiningUntilFiveRefinementsAreEncodedWhenTheEncoderQueueDropsTwo() throws {
+    let clock = CaptureClock()
+    let sink = RecordingVideoSink()
+    sink.encoderQueueDrops.withLock { $0 = [3, 5] }
+    let output = ScreenCaptureKitDisplay().makeStreamOutput(sendingTo: sink, now: clock.now)
+    let idle = try screenSample(.idle, at: .invalid)
+    output.receiveScreenSample(try screenSample(.complete, at: CMTime(value: 1, timescale: 1), pixel: 42))
+    for _ in 0..<10 {
+        clock.advance(by: .milliseconds(90))
+        output.receiveScreenSample(idle)
+    }
+    clock.advance(by: .seconds(10))
+    output.receiveScreenSample(idle)
+    #expect(sink.timestamps == [1_000_000_000, 1_090_000_000, 1_180_000_000, 1_270_000_000,
+                                1_360_000_000, 1_450_000_000, 1_540_000_000, 1_630_000_000])
+    #expect(sink.encodedPixels == [42, 42, 42, 42, 42, 42])
+    #expect(sink.keyFrameTimestamps.isEmpty)
+}
+
+@Test @MainActor func screenCaptureWaitsOnlyForTheReceiptOfTheNewestEncodedRefinement() throws {
+    let clock = CaptureClock()
+    let sink = RecordingVideoSink()
+    sink.confirmsDelivery.withLock { $0 = true }
+    // The fifth refinement is still encoding when the next idle frame arrives, and WebRTC drops that next one.
+    sink.slowEncodes.withLock { $0 = [6] }
+    sink.encoderQueueDrops.withLock { $0 = [7] }
+    let output = ScreenCaptureKitDisplay().makeStreamOutput(sendingTo: sink, now: clock.now)
+    let idle = try screenSample(.idle, at: .invalid)
+    output.receiveScreenSample(try screenSample(.complete, at: CMTime(value: 1, timescale: 1), pixel: 42))
+    for _ in 0..<6 {
+        clock.advance(by: .milliseconds(90))
+        output.receiveScreenSample(idle)
+    }
+    #expect(sink.timestamps.count == 7)
+
+    sink.finishEncoding(6)
+    for _ in 0..<40 {
+        clock.advance(by: .milliseconds(100))
+        output.receiveScreenSample(idle)
+    }
+    #expect(sink.timestamps.count == 7)
+    #expect(sink.encodedPixels == [42, 42, 42, 42, 42, 42])
+    #expect(sink.keyFrameTimestamps.isEmpty)
+}
+
 @Test @MainActor func screenCaptureRetriesTheLatestStaticFrameAfterTheEncoderRecovers() throws {
     let clock = CaptureClock()
     let sink = RecordingVideoSink()
@@ -284,9 +329,16 @@ private func smallTextPage(dark: Bool) throws -> CVPixelBuffer {
     #expect(sink.timestamps.last == 2_450_000_000)
     #expect(sink.encodedPixels == [42, 42])
 
+    // The discarded refinements did not count, so all five are made up at the refinement interval.
+    for _ in 0..<4 {
+        clock.advance(by: .milliseconds(90))
+        output.receiveScreenSample(idle)
+    }
     clock.advance(by: .seconds(10))
     output.receiveScreenSample(idle)
-    #expect(sink.timestamps.count == 7)
+    #expect(sink.timestamps.dropFirst(6) == [2_450_000_000, 2_540_000_000, 2_630_000_000, 2_720_000_000,
+                                             2_810_000_000])
+    #expect(sink.encodedPixels == [42, 42, 42, 42, 42, 42])
 }
 
 @Test @MainActor func screenCaptureRequestsAKeyFrameUsingTheLastStaticImageAfterInterruption() async throws {
@@ -443,6 +495,13 @@ private final class RecordingVideoSink: SharedDisplayVideoSink {
     let acceptsFrames = Mutex(true)
     let encoderPaused = Mutex(false)
     let rejectedFrames = Mutex(0)
+    let confirmsDelivery = Mutex(false)
+    var confirmsRefinementDelivery: Bool { confirmsDelivery.withLock { $0 } }
+    // 1-based indexes of accepted frames. WebRTC drops a frame still queued for a busy encoder without encoding it.
+    let encoderQueueDrops = Mutex<Set<Int>>([])
+    // Frames whose encoding finishes only when the test calls finishEncoding(_:).
+    let slowEncodes = Mutex<Set<Int>>([])
+    private let unfinished = Mutex<[Int: (pixel: UInt8?, options: SharedDisplayFrameOptions)]>([:])
     private let received = Mutex<[(timestamp: Int64, pixel: UInt8?, keyFrame: Bool, refinementAge: Duration)]>([])
     private let encoded = Mutex<[UInt8?]>([])
     var timestamps: [Int64] { received.withLock { $0.map(\.timestamp) } }
@@ -461,11 +520,27 @@ private final class RecordingVideoSink: SharedDisplayVideoSink {
         guard CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else { return false }
         let pixel = CVPixelBufferGetBaseAddress(buffer)?.load(as: UInt8.self)
         CVPixelBufferUnlockBaseAddress(buffer, .readOnly)
-        received.withLock { $0.append((timestampNanoseconds, pixel, options.forceKeyFrame, options.refinementAge)) }
-        if !encoderPaused.withLock({ $0 }) {
-            encoded.withLock { $0.append(pixel) }
-            options.onEncoded?()
+        let index = received.withLock {
+            $0.append((timestampNanoseconds, pixel, options.forceKeyFrame, options.refinementAge))
+            return $0.count
+        }
+        if encoderPaused.withLock({ $0 }) || encoderQueueDrops.withLock({ $0.contains(index) }) { return true }
+        if slowEncodes.withLock({ $0.contains(index) }) {
+            unfinished.withLock { $0[index] = (pixel, options) }
+        } else {
+            encode(pixel, options: options)
         }
         return true
+    }
+
+    func finishEncoding(_ index: Int) {
+        guard let frame = unfinished.withLock({ $0.removeValue(forKey: index) }) else { return }
+        encode(frame.pixel, options: frame.options)
+    }
+
+    private func encode(_ pixel: UInt8?, options: SharedDisplayFrameOptions) {
+        encoded.withLock { $0.append(pixel) }
+        options.onEncoded?()
+        if confirmsRefinementDelivery { options.onDelivered?() }
     }
 }

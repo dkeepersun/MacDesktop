@@ -134,17 +134,38 @@ final class DisplayStreamOutput: NSObject, SCStreamOutput, @unchecked Sendable {
     private static let refinementCount = 3
     private static let startupRefinementCount = 5
 
-    private final class RefreshCompletion: Sendable {
+    // Requested after an interruption, until the encoder produces it.
+    private final class KeyFrameRequest: Sendable {
         let encoded = Mutex(false)
-        // Each refinement is finer than the last, so only a receipt for the newest one ends the retries.
-        private let submissions = Mutex((sent: 0, delivered: 0))
-        var newestIsDelivered: Bool { submissions.withLock { $0.delivered >= $0.sent } }
+    }
+
+    // WebRTC can drop a submitted frame from its encoder queue (DroppedFrames.EncoderQueue) without encoding it,
+    // so refinements count only once the encoder reports them.
+    private final class RefreshCompletion: Sendable {
+        private struct Submissions {
+            var sent = 0
+            var encoded = 0
+            var newestEncoded = 0
+            var delivered = 0
+        }
+        private let submissions = Mutex(Submissions())
+        var encodedCount: Int { submissions.withLock { $0.encoded } }
+        // Each refinement is finer than the last, so only a receipt for the newest encoded one ends the retries.
+        var newestIsDelivered: Bool { submissions.withLock { $0.delivered >= $0.newestEncoded } }
+        // Submissions after the newest encoded one, still in the encoder or dropped by it.
+        var unencodedSubmissions: Int { submissions.withLock { $0.sent - $0.newestEncoded } }
         var nextSubmission: Int { submissions.withLock { $0.sent + 1 } }
         func sent(_ submission: Int, awaitingReceipt: Bool) {
             submissions.withLock {
                 $0.sent = submission
                 // Before the receipt channel opens, the encoder attaches no receipt ID, so none will come back.
                 if !awaitingReceipt { $0.delivered = max($0.delivered, submission) }
+            }
+        }
+        func encoded(_ submission: Int) {
+            submissions.withLock {
+                $0.encoded += 1
+                $0.newestEncoded = max($0.newestEncoded, submission)
             }
         }
         func delivered(_ submission: Int) { submissions.withLock { $0.delivered = max($0.delivered, submission) } }
@@ -157,7 +178,6 @@ final class DisplayStreamOutput: NSObject, SCStreamOutput, @unchecked Sendable {
         var submitted: Bool
         var refinementLimit: Int
         var refresh: RefreshCompletion?
-        var refinementAttempts = 0
         var deliveryRetries = 0
     }
 
@@ -167,7 +187,7 @@ final class DisplayStreamOutput: NSObject, SCStreamOutput, @unchecked Sendable {
     private let now: @Sendable () -> ContinuousClock.Instant
     // Pending pixels and timestamps stay on the serial capture queue.
     private var pendingFrame: PendingFrame?
-    private var recovery: RefreshCompletion?
+    private var recovery: KeyFrameRequest?
     private var lastTimestamp: Int64?
     private var hasSubmittedFrame = false
 
@@ -188,8 +208,7 @@ final class DisplayStreamOutput: NSObject, SCStreamOutput, @unchecked Sendable {
     func refreshAfterInterruption() {
         queue.async { [weak self] in
             guard let self, let sink else { return }
-            recovery = RefreshCompletion()
-            pendingFrame?.refinementAttempts = 0
+            recovery = KeyFrameRequest()
             pendingFrame?.deliveryRetries = 0
             pendingFrame?.refinementLimit = Self.refinementCount
             pendingFrame?.refresh = nil
@@ -197,7 +216,7 @@ final class DisplayStreamOutput: NSObject, SCStreamOutput, @unchecked Sendable {
         }
     }
 
-    private var pendingRecovery: RefreshCompletion? {
+    private var pendingRecovery: KeyFrameRequest? {
         if recovery?.encoded.withLock({ $0 }) == true { recovery = nil }
         return recovery
     }
@@ -239,27 +258,28 @@ final class DisplayStreamOutput: NSObject, SCStreamOutput, @unchecked Sendable {
 
     private func refreshIfIdle(sendingTo sink: any SharedDisplayVideoSink, immediately: Bool = false) {
         guard var pendingFrame, let lastTimestamp else { return }
-        let encoded = pendingFrame.refresh?.encoded.withLock { $0 } == true
-        let burstFinished = pendingFrame.refinementAttempts >= pendingFrame.refinementLimit
-        let needsReceipt = sink.confirmsRefinementDelivery && pendingFrame.refresh?.newestIsDelivered != true
-        let retryDelivery = burstFinished && encoded && needsReceipt
-        if burstFinished, encoded, !needsReceipt || pendingFrame.deliveryRetries >= Self.deliveryRetryLimit { return }
+        let burstFinished = (pendingFrame.refresh?.encodedCount ?? 0) >= pendingFrame.refinementLimit
+        let retryDelivery = burstFinished && sink.confirmsRefinementDelivery
+            && pendingFrame.refresh?.newestIsDelivered != true
+        if burstFinished, !retryDelivery || pendingFrame.deliveryRetries >= Self.deliveryRetryLimit { return }
 
         let sampledAt = now()
         let idleTime = pendingFrame.lastSubmission.duration(to: sampledAt)
         if pendingFrame.submitted, !immediately {
-            // Back off if WebRTC suspended the encoder and discarded the refinement burst.
-            let interval: Duration = switch (burstFinished, retryDelivery) {
-            case (false, _): Self.refinementInterval
-            case (true, true): Self.deliveryRetryInterval
-            case (true, false): .seconds(1)
+            // Back off if WebRTC suspended the encoder and discards every refinement.
+            let suspended = (pendingFrame.refresh?.unencodedSubmissions ?? 0) >= pendingFrame.refinementLimit
+            let interval: Duration = if retryDelivery {
+                Self.deliveryRetryInterval
+            } else if suspended {
+                .seconds(1)
+            } else {
+                Self.refinementInterval
             }
             guard idleTime >= interval else { return }
         }
         if retryDelivery {
             // Resend a key frame and refine it again, as after an ICE interruption.
-            recovery = RefreshCompletion()
-            pendingFrame.refinementAttempts = 0
+            recovery = KeyFrameRequest()
             pendingFrame.refinementLimit = Self.refinementCount
             pendingFrame.refresh = nil
             pendingFrame.deliveryRetries += 1
@@ -272,13 +292,13 @@ final class DisplayStreamOutput: NSObject, SCStreamOutput, @unchecked Sendable {
         if (pendingFrame.submitted || recovery != nil), pendingFrame.refresh == nil {
             pendingFrame.refresh = RefreshCompletion()
         }
+        let submission = pendingFrame.refresh?.nextSubmission ?? 0
         let onEncoded = pendingFrame.refresh.map { refresh in
             { @Sendable in
-                refresh.encoded.withLock { $0 = true }
+                refresh.encoded(submission)
                 recovery?.encoded.withLock { $0 = true }
             }
         }
-        let submission = pendingFrame.refresh?.nextSubmission ?? 0
         let onDelivered = pendingFrame.refresh.map { refresh in
             { @Sendable in refresh.delivered(submission) }
         }
@@ -290,9 +310,6 @@ final class DisplayStreamOutput: NSObject, SCStreamOutput, @unchecked Sendable {
         pendingFrame.refresh?.sent(submission, awaitingReceipt: sink.confirmsRefinementDelivery)
         self.lastTimestamp = timestamp
         pendingFrame.lastSubmission = sampledAt
-        if onEncoded != nil, pendingFrame.refinementAttempts < pendingFrame.refinementLimit {
-            pendingFrame.refinementAttempts += 1
-        }
         hasSubmittedFrame = true
         pendingFrame.submitted = true
         self.pendingFrame = pendingFrame
