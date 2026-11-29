@@ -223,7 +223,7 @@ private struct HostSetup: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
-                    Button(legacyApp.buttonTitle, action: legacyApp.moveToTrash)
+                    Button(legacyApp.buttonTitle, action: legacyApp.perform)
                     if let failure = legacyApp.failure {
                         Text(failure)
                             .font(.caption)
@@ -531,12 +531,13 @@ private final class HostStartup: NSObject, NSApplicationDelegate, NSWindowDelega
         // The host no longer registers with the access key (D-10): a host that is not signed in opens the setup
         // window to sign in.
         LegacyAccessKey.remove(for: .host)
-        if account.credential == nil || legacyApp.isPresent {
+        loginItem.updateOnLaunch()
+        // The setup window also shows an old Host.app to remove and a login item that could not be registered.
+        if account.credential == nil || legacyApp.isPresent || loginItem.updateFailed {
             showSetup()
         } else {
             showGuideWhenPermissionStatusIsKnown()
         }
-        loginItem.updateOnLaunch()
         connect()
         diagnostics.startCheckpointing { [weak self] in
             guard let self else { return nil }

@@ -56,7 +56,7 @@ HELP = """\
 
 建立会话后，脚本在控制端会话窗口里持续发送模拟输入（小范围鼠标移动、单击、滚动、
 打字母再按 Delete 删掉），每隔 --interval 秒记录一次：
-  - 主机 App（Host）和控制端 App（Controller）的内存 RSS、线程数、打开的文件描述符数；
+  - 主机 App（MacDesktop Host）和控制端 App（MacDesktop Controller）的内存 RSS、线程数、打开的文件描述符数；
   - 统一日志里的自动重连（按原因）、重连成功和恢复用时、会话断开（按原因码）；
   - 控制端诊断检查点里的输入回显 RTT 平均值/最大值和帧率。
 结束时检查主机上是否还有按着的键或鼠标按钮（卡键）。
@@ -182,9 +182,10 @@ def build_parser() -> argparse.ArgumentParser:
                         help="主机 App 在另一台 Mac 上时，经这个 ssh 目标执行主机侧命令（需要免密）")
     parser.add_argument("--host-repo", metavar="路径",
                         help="主机 Mac 上仓库的路径，用于卡键检查（默认与本机仓库路径相同）")
-    parser.add_argument("--host-process", default="Host", metavar="名字", help="主机 App 进程名（默认 Host）")
-    parser.add_argument("--controller-process", default="Controller", metavar="名字",
-                        help="控制端 App 进程名（默认 Controller）")
+    parser.add_argument("--host-process", default="MacDesktop Host", metavar="名字",
+                        help="主机 App 进程名（默认 MacDesktop Host）")
+    parser.add_argument("--controller-process", default="MacDesktop Controller", metavar="名字",
+                        help="控制端 App 进程名（默认 MacDesktop Controller）")
     parser.add_argument("--network", default="off", choices=NETWORK_PROFILES, metavar="档位",
                         help="弱网档位：off（默认）、lan-wifi、wan-good、wan-fair、wan-poor")
     parser.add_argument("--network-host-ip", metavar="IP",

@@ -45,7 +45,7 @@ def next_index(key):
     counter.write_text(str(index + 1))
     return index
 
-pids = {"Host": "101", "Controller": "202"}
+pids = {"MacDesktop Host": "101", "MacDesktop Controller": "202"}
 if name == "ssh":
     # The last argument is the remote command line; run it here through the same shims.
     command = shlex.split(args[-1])
@@ -144,7 +144,7 @@ class UnitTest(unittest.TestCase):
 
     def summary_info(self, **overrides):
         info = {"started": "2027-01-15 08:00:00", "planned": 7200, "interval": 60, "host_location": "本机",
-                "network": "off", "input": "开启", "host_process": "Host", "controller_process": "Controller",
+                "network": "off", "input": "开启", "host_process": "MacDesktop Host", "controller_process": "MacDesktop Controller",
                 "max_memory_slope": 50, "recoveries": [], "held": [], "warnings": [], "log_failures": {}}
         info.update(overrides)
         return info
@@ -161,7 +161,7 @@ class UnitTest(unittest.TestCase):
         self.assertEqual(text.splitlines()[-1], "PASS")
         text, failures = soak.summarize(self.summary_rows([100, 151]), self.summary_info())
         self.assertEqual(len(failures), 1)
-        self.assertIn("FAIL：主机 Host 内存每小时增长 51.0 MB", text)
+        self.assertIn("FAIL：主机 MacDesktop Host 内存每小时增长 51.0 MB", text)
         text, failures = soak.summarize(self.summary_rows([100]), self.summary_info(log_failures={"主机": 2}))
         self.assertEqual(failures, [])
         self.assertIn("样本不足 2 个，无法计算斜率", text)
@@ -173,7 +173,7 @@ class UnitTest(unittest.TestCase):
     def test_short_runs_judge_the_slope_and_flag_it_as_noisy(self):
         # 5 MB in 5 minutes is 60 MB per hour: a 5m run fails on it too, as the ticket asks.
         text, failures = soak.summarize(self.summary_rows([100, 102, 105], step=150), self.summary_info())
-        self.assertEqual(failures, ["主机 Host 内存每小时增长 60.0 MB，超过 50 MB"])
+        self.assertEqual(failures, ["主机 MacDesktop Host 内存每小时增长 60.0 MB，超过 50 MB"])
         self.assertIn("斜率 +60.0 MB/小时（采样不足 30 分钟，受预热影响大）", text)
         text, failures = soak.summarize(self.summary_rows([100, 101, 102], step=150), self.summary_info())
         self.assertEqual(failures, [])
@@ -183,11 +183,11 @@ class UnitTest(unittest.TestCase):
         rows = self.summary_rows([100, 100, 100])
         rows[1]["host_pid"] = rows[1]["host_rss_mb"] = ""
         text, failures = soak.summarize(rows, self.summary_info())
-        self.assertIn("主机 Host 在 1/3 个样本里没有找到进程，App 可能退出或崩溃过", failures)
+        self.assertIn("主机 MacDesktop Host 在 1/3 个样本里没有找到进程，App 可能退出或崩溃过", failures)
         rows = self.summary_rows([100, 100, 100])
         rows[2]["controller_pid"] = "303"
         text, failures = soak.summarize(rows, self.summary_info())
-        self.assertEqual(failures, ["控制端 Controller 运行期间进程号变化（202, 303），App 重启过"])
+        self.assertEqual(failures, ["控制端 MacDesktop Controller 运行期间进程号变化（202, 303），App 重启过"])
         self.assertTrue(text.splitlines()[-1].startswith("FAIL："))
 
 
@@ -289,8 +289,8 @@ class SoakRunTest(unittest.TestCase):
 
         summary = self.summary()
         self.assertIn(summary, result.stdout)
-        for text in ("样本数：4", "主机 Host：起 100.0 MB → 止 100.0 MB，斜率 +0.0 MB/小时",
-                     "控制端 Controller：起 200.0 MB → 止 200.0 MB", "线程数：主机 5 → 5，控制端 5 → 5",
+        for text in ("样本数：4", "主机 MacDesktop Host：起 100.0 MB → 止 100.0 MB，斜率 +0.0 MB/小时",
+                     "控制端 MacDesktop Controller：起 200.0 MB → 止 200.0 MB", "线程数：主机 5 → 5，控制端 5 → 5",
                      "文件描述符数：主机 7 → 7", "自动重连：触发 3 次（iceFailed×2、signalingLost×1）",
                      "成功 2 次，恢复用时 平均 2.4 秒，最大 3.2 秒", "断开（控制端）：1 次（networkInterrupted×1）",
                      "断开（主机）：2 次", "peerEnded×1", "someNewCode×1",
@@ -303,15 +303,15 @@ class SoakRunTest(unittest.TestCase):
         self.assertFalse(any(call[0] in ("ssh", "sudo") for call in calls))
         drive = [call for call in calls if call[:1] == ["xcrun"] and "drive" in call]
         self.assertEqual(drive, [["xcrun", "swift", str(REPO / "scripts/soak_input.swift"), "drive", "--seconds", "4",
-                                  "--owner", "Controller"]])
+                                  "--owner", "MacDesktop Controller"]])
         self.assertTrue((self.root / "drive-stopped").exists())
         self.assertIn(["xcrun", "swift", str(REPO / "scripts/soak_input.swift"), "held"], calls)
         log_calls = [call for call in calls if call[0] == "log"]
         self.assertEqual(log_calls[0][:6], ["log", "show", "--style", "ndjson", "--info", "--predicate"])
         # Only the App's own lines: test runners log under the same subsystem.
         self.assertEqual(sorted(call[6] for call in log_calls[:2]), [
-            'subsystem == "com.dkeepersun.macdesktop.controller" AND process == "Controller"',
-            'subsystem == "com.dkeepersun.macdesktop.host" AND process == "Host"',
+            'subsystem == "com.dkeepersun.macdesktop.controller" AND process == "MacDesktop Controller"',
+            'subsystem == "com.dkeepersun.macdesktop.host" AND process == "MacDesktop Host"',
         ])
         self.assertIn("--start", log_calls[0])
 
@@ -322,10 +322,10 @@ class SoakRunTest(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertEqual(len(self.rows()), 4)
         summary = self.summary()
-        self.assertIn("主机 Host：起 100.0 MB → 止 400.0 MB，斜率 +300.0 MB/小时", summary)
-        self.assertIn("控制端 Controller：起 200.0 MB → 止 200.0 MB，斜率 +0.0 MB/小时", summary)
+        self.assertIn("主机 MacDesktop Host：起 100.0 MB → 止 400.0 MB，斜率 +300.0 MB/小时", summary)
+        self.assertIn("控制端 MacDesktop Controller：起 200.0 MB → 止 200.0 MB，斜率 +0.0 MB/小时", summary)
         self.assertTrue(summary.splitlines()[-1].startswith("FAIL："))
-        self.assertIn("主机 Host 内存每小时增长 300.0 MB，超过 50 MB", summary.splitlines()[-1])
+        self.assertIn("主机 MacDesktop Host 内存每小时增长 300.0 MB，超过 50 MB", summary.splitlines()[-1])
 
         # 8 MB per 20 minutes is 24 MB per hour: under the default, over a custom threshold.
         self.config["rss"]["101"] = [102400, 8192]
@@ -346,7 +346,7 @@ class SoakRunTest(unittest.TestCase):
         self.assertIn("卡键检查失败", self.summary())
 
     def test_missing_process_leaves_columns_empty_and_fails(self):
-        self.config["missing"] = ["Host"]
+        self.config["missing"] = ["MacDesktop Host"]
         self.statistics.unlink()
         result = self.run_soak("--duration", "2s", "--interval", "1", "--no-input")
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
@@ -356,8 +356,8 @@ class SoakRunTest(unittest.TestCase):
         self.assertEqual(row["controller_rss_mb"], "200.0")
         self.assertEqual((row["fps"], row["input_running"]), ("", ""))
         summary = self.summary()
-        self.assertIn("主机 Host：没有数据", summary)
-        self.assertIn("FAIL：主机 Host 一直没有找到进程，请先启动 App 并建立会话", summary)
+        self.assertIn("主机 MacDesktop Host：没有数据", summary)
+        self.assertIn("FAIL：主机 MacDesktop Host 一直没有找到进程，请先启动 App 并建立会话", summary)
         self.assertIn("没有读到控制端会话统计", summary)
         self.assertFalse(any("drive" in call for call in self.calls()))
 
@@ -374,7 +374,7 @@ class SoakRunTest(unittest.TestCase):
         remote = [call[-1] for call in self.calls() if call[0] == "ssh"]
         self.assertTrue(all(call[:4] == ["ssh", "-o", "BatchMode=yes", "-o"] for call in self.calls()
                             if call[0] == "ssh"))
-        self.assertIn("pgrep -x Host", remote)
+        self.assertIn("pgrep -x 'MacDesktop Host'", remote)
         self.assertIn("ps -o rss= -p 101", remote)
         self.assertIn("lsof -n -P -p 101", remote)
         self.assertTrue(any("com.dkeepersun.macdesktop.host" in command for command in remote))

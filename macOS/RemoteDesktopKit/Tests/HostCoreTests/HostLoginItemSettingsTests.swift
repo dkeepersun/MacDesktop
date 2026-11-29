@@ -77,6 +77,27 @@ private let renamedFrom = "/Applications/Host.app"
     #expect(access.actions == [.register, .unregister, .register])
 }
 
+/// macOS may ask for approval again after the new registration; that registration still counts.
+@Test @MainActor func hostDoesNotReregisterALoginItemWaitingForApproval() throws {
+    let suite = "HostLoginItemSettingsTests.\(UUID())"
+    let defaults = try #require(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let access = RecordingLoginItemAccess()
+    HostLoginItemSettings(access: access, defaults: defaults, bundlePath: renamedFrom).updateOnLaunch()
+    access.statusAfterRegister = .requiresApproval
+
+    let moved = HostLoginItemSettings(access: access, defaults: defaults, bundlePath: installed)
+    moved.updateOnLaunch()
+    #expect(moved.approvalPrompt != nil)
+    #expect(!moved.updateFailed)
+    #expect(access.actions == [.register, .unregister, .register])
+
+    // The user allows it in System Settings.
+    access.status = .enabled
+    HostLoginItemSettings(access: access, defaults: defaults, bundlePath: installed).updateOnLaunch()
+    #expect(access.actions == [.register, .unregister, .register])
+}
+
 /// A copy opened from the DMG, a translocated download or a debug build would take the login item away from the
 /// installed host.
 @Test(arguments: [

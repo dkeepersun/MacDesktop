@@ -85,13 +85,15 @@ enum HostLoginItemStatus {
             refresh()
             return
         }
+        var registered = true
         do {
             try access.register()
         } catch {
             logger.error("Cannot register the moved host login item: \(error.localizedDescription)")
+            registered = false
         }
         refresh()
-        recordPathIfEnabled()
+        recordPath(registered: registered)
         updateFailed = !isEnabled && status != .requiresApproval
     }
 
@@ -110,7 +112,7 @@ enum HostLoginItemStatus {
             failed = true
         }
         refresh()
-        recordPathIfEnabled()
+        if enabled { recordPath(registered: !failed) }
         updateFailed = failed && isEnabled != enabled && status != .requiresApproval
     }
 
@@ -122,8 +124,10 @@ enum HostLoginItemStatus {
         return folder == "/Applications" || folder == home
     }
 
-    private func recordPathIfEnabled() {
-        if isEnabled { defaults.set(bundlePath, forKey: Self.registeredPathKey) }
+    /// A registration that did not throw counts even while it waits for approval, so the next launch does not
+    /// register it again.
+    private func recordPath(registered: Bool) {
+        if registered || isEnabled { defaults.set(bundlePath, forKey: Self.registeredPathKey) }
     }
 
     public func refresh() {

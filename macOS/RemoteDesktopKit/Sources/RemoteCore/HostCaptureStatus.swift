@@ -34,7 +34,7 @@ public enum HostCaptureInterruption: String, Codable, CaseIterable, Sendable {
     public var guidance: String {
         switch self {
         case .screenRecordingRevoked:
-            "请在 Mac mini 上点「允许」，或在「系统设置 > 隐私与安全性 > 录屏与系统录音」里打开「主机」。授权恢复后画面自动恢复。"
+            "请在 Mac mini 上点「允许」，或在「系统设置 > 隐私与安全性 > 录屏与系统录音」里打开「MacDesktop Host」。授权恢复后画面自动恢复。"
         case .screenRecordingNeedsRestart:
             "请在 Mac mini 上重启主机（菜单栏「设置主机」里的「重启主机」），然后从控制端重新连接。"
         case .captureFailed:
