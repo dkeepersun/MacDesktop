@@ -564,9 +564,7 @@ public enum HostSessionState: Equatable, Sendable {
         capture.onCaptureStopped = { [weak self, weak current] error in
             guard let self, let current, session === current else { return }
             logger.error("System stopped capture: \(String(describing: error), privacy: .public)")
-            captureStopped = Self.captureInterruption(for: error)
-            scheduleCaptureRetry()
-            refreshCaptureInterruption(restart: false)
+            captureFailed(error)
         }
         startCursorSync(for: current, peer: peer)
         if replacingInterruptedSession, case let .background(mode, task) = inputReleaseRetry {
@@ -710,7 +708,7 @@ public enum HostSessionState: Equatable, Sendable {
 
     private static func captureInterruption(for error: any Error) -> HostCaptureInterruption {
         switch error as? DisplayCaptureError {
-        case .screenRecordingDenied: .screenRecordingRevoked
+        case .screenRecordingDenied: .screenRecordingNeedsRestart
         case .mainDisplayUnavailable: .displayDisconnected
         case nil: .captureFailed
         }
@@ -795,13 +793,25 @@ public enum HostSessionState: Equatable, Sendable {
                 captureStopped = nil
                 captureRetry = nil
                 checkFirstFrame(after: deliveredBeforeStart, restartedOnce: wakingDisplay)
+                refreshCaptureInterruption(restart: false)
             case .failure(let error):
                 logger.error("Capture restart failed: \(String(describing: error), privacy: .public)")
-                captureStopped = Self.captureInterruption(for: error)
-                scheduleCaptureRetry()
+                captureStopped = nil
+                captureFailed(error)
             }
-            refreshCaptureInterruption(restart: false)
         }
+    }
+
+    /// Records why the stream stopped. A stream that stops while capture is already paused needs no retry of its
+    /// own, so the restart after the pause does not wait for a backoff.
+    private func captureFailed(_ error: any Error) {
+        let declined = (error as? DisplayCaptureError) == .screenRecordingDenied
+        if captureStopped == nil {
+            captureStopped = Self.captureInterruption(for: error)
+            if !declined { scheduleCaptureRetry() }
+        }
+        if declined { recordScreenRecordingDenied() }
+        refreshCaptureInterruption(restart: false)
     }
 
     private func scheduleCaptureRetry() {
@@ -1660,6 +1670,13 @@ public enum HostSessionState: Equatable, Sendable {
         screenCheckGeneration &+= 1
         screenCheck?.cancel()
         screenCheck = nil
+    }
+
+    /// The stream and the permission probe start capture the same way, so a declined stream answers the probe too:
+    /// the session row and the permissions row then show one state, during a session as at its start.
+    private func recordScreenRecordingDenied() {
+        invalidateScreenCheck()
+        recordCaptureResult(.needsRestart, generation: screenCheckGeneration)
     }
 
     private func recordCaptureResult(_ outcome: HostPermissions.ScreenRecording, generation: UInt64) {

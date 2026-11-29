@@ -5538,22 +5538,21 @@ private let accountServerAddress = "https://desktop.example:9443"
 
 private struct StreamFailure: Error {}
 
-@Test(.timeLimit(.minutes(1)), arguments: [
-    (StreamFailure() as any Error, HostCaptureInterruption.captureFailed),
-    (DisplayCaptureError.screenRecordingDenied as any Error, HostCaptureInterruption.screenRecordingRevoked),
-])
-@MainActor func captureStoppedBySystemReportsTheReasonAndRestarts(
-    error: any Error, interruption: HostCaptureInterruption
-) async throws {
+@Test(.timeLimit(.minutes(1)), arguments: [false, true])
+@MainActor func captureStoppedBySystemReportsTheReasonAndRestarts(userDeclined: Bool) async throws {
     let fixture = CaptureFixture()
     try await fixture.startSession()
+    if userDeclined {
+        try await expectDeclinedCaptureShowsOnePermissionState(fixture)
+        return
+    }
     let (host, capture, peer) = (fixture.host, fixture.capture, fixture.peer)
     let stopped = try #require(capture.onCaptureStopped)
 
-    capture.startError = error
-    stopped(error)
-    #expect(host.captureInterruption == interruption)
-    #expect(peer.captureStatuses == [HostCaptureStatus(interruption: interruption)])
+    capture.startError = StreamFailure()
+    stopped(StreamFailure())
+    #expect(host.captureInterruption == .captureFailed)
+    #expect(peer.captureStatuses == [HostCaptureStatus(interruption: .captureFailed)])
     // The next permission check comes within 2 s, but the first retry waits 2 s on the host clock.
     try await Task.sleep(for: .milliseconds(2_200))
     #expect(capture.startCount == 1)
@@ -5561,7 +5560,7 @@ private struct StreamFailure: Error {}
     fixture.clock.now += .seconds(2)
     try await waitFor { capture.startCount == 2 }
     #expect(capture.startCount == 2)
-    #expect(host.captureInterruption == interruption)
+    #expect(host.captureInterruption == .captureFailed)
 
     capture.startError = nil
     fixture.clock.now += .seconds(2)
@@ -5569,6 +5568,67 @@ private struct StreamFailure: Error {}
     #expect(capture.startCount == 2, "A second failure doubles the wait")
     fixture.clock.now += .seconds(2)
     try await waitFor { host.captureInterruption == nil }
+    try capture.expectFrameDelivered(to: peer.video)
+    #expect(peer.captureStatuses.last == HostCaptureStatus(interruption: nil))
+    #expect(host.state == .direct)
+    await fixture.finish()
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func streamStoppedWhileLockedRestartsRightAfterUnlocking() async throws {
+    let fixture = CaptureFixture()
+    try await fixture.startSession()
+    let (host, capture, peer) = (fixture.host, fixture.capture, fixture.peer)
+    let stopped = try #require(capture.onCaptureStopped)
+
+    fixture.lock.isLocked = true
+    try await waitFor { capture.sink == nil }
+    stopped(StreamFailure())
+    #expect(host.captureInterruption == .screenLocked)
+
+    // The host clock does not move: a backoff from the stop while locked would hold the restart.
+    fixture.lock.isLocked = false
+    try await waitFor { capture.sink != nil }
+    #expect(capture.startCount == 2)
+    #expect(host.captureInterruption == nil)
+    #expect(peer.captureStatuses.last == HostCaptureStatus(interruption: nil))
+    await fixture.finish()
+}
+
+/// ScreenCaptureKit declining the stream is a screen recording result, so the session row and the
+/// permissions row read the same state, as they do when a session starts with the same error.
+@MainActor private func expectDeclinedCaptureShowsOnePermissionState(_ fixture: CaptureFixture) async throws {
+    let (host, capture, peer) = (fixture.host, fixture.capture, fixture.peer)
+    let stopped = try #require(capture.onCaptureStopped)
+
+    capture.startError = DisplayCaptureError.screenRecordingDenied
+    stopped(DisplayCaptureError.screenRecordingDenied)
+    try await waitFor { capture.sink == nil }
+    #expect(host.captureInterruption == .screenRecordingNeedsRestart)
+    #expect(peer.captureStatuses == [HostCaptureStatus(interruption: .screenRecordingNeedsRestart)])
+    #expect(host.permissions.screenRecording == .needsRestart)
+    #expect(host.permissions.requiresGuidance)
+    #expect(host.screenRecordingActions == [.restart])
+    var menu = host.menuStatus(goService: .connected)
+    #expect(menu.session.detail.contains(HostCaptureInterruption.screenRecordingNeedsRestart.title))
+    #expect(menu.permissions.detail.contains("屏幕录制需重启生效"))
+    // Retrying cannot help until the grant changes; the stream and the permission probe start the same way.
+    fixture.clock.now += .seconds(60)
+    try await Task.sleep(for: .milliseconds(2_200))
+    #expect(capture.startCount == 1)
+
+    capture.startError = nil
+    fixture.access.screenRecordingGranted = false
+    try await waitFor { host.permissions.screenRecording == .missing }
+    #expect(host.captureInterruption == .screenRecordingRevoked)
+    menu = host.menuStatus(goService: .connected)
+    #expect(menu.session.detail.contains(HostCaptureInterruption.screenRecordingRevoked.title))
+    #expect(menu.permissions.detail.contains("屏幕录制未授权"))
+
+    fixture.access.screenRecordingGranted = true
+    try await waitFor { host.captureInterruption == nil && capture.sink != nil }
+    #expect(host.permissions.screenRecording == .available)
+    #expect(!host.menuStatus(goService: .connected).permissions.detail.contains("屏幕录制"))
+    #expect(capture.startCount == 2)
     try capture.expectFrameDelivered(to: peer.video)
     #expect(peer.captureStatuses.last == HostCaptureStatus(interruption: nil))
     #expect(host.state == .direct)
