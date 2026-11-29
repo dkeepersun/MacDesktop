@@ -592,6 +592,7 @@ private struct TestSessionVideoSurface: NSViewRepresentable {
         defer { if !running.isTerminated { running.forceTerminate() } }
         try #require(await waitFor(.seconds(30)) { running.isTerminated })
         let output = (try? String(contentsOf: result, encoding: .utf8)) ?? "The AppKit test app exited before writing a result."
+        // The CI log keeps what the separate app verified, also on success.
         print(output)
         #expect(output.contains("SessionWindowAppKitTest: native Space entry and exit verified."), "\(output)")
     }

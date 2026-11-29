@@ -9,9 +9,6 @@ struct NativeFullScreenTestApp {
         guard let resultIndex = arguments.firstIndex(of: "--test-result"),
               let resultPath = arguments.dropFirst(resultIndex + 1).first else { exit(1) }
         let resultURL = URL(fileURLWithPath: resultPath)
-        try? "The AppKit test process started without completing its event loop.".write(
-            to: resultURL, atomically: true, encoding: .utf8
-        )
         let application = NSApplication.shared
         let check = NativeFullScreenCheck(resultURL: resultURL)
         application.delegate = check

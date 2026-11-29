@@ -606,7 +606,7 @@ private final class MouseSurface: NSView {
         if window != nil { updateFocus() }
         guard self.cursor !== cursor else { return }
         self.cursor = cursor
-            window?.invalidateCursorRects(for: self)
+        window?.invalidateCursorRects(for: self)
     }
 
     override func resetCursorRects() {
