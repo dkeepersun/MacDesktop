@@ -24,6 +24,8 @@ struct SessionCommands: Commands {
                 if let presentation { sessionZoomPicker(presentation) }
             }
             .disabled(!active || presentation?.isFullScreen == true)
+            Menu("画面优先") { sessionPriorityPicker(controller) }
+                .disabled(!active)
             Toggle("显示统计", isOn: Binding(get: { presentation?.showsStatistics ?? false },
                                            set: { presentation?.showsStatistics = $0 }))
                 .disabled(!active)
@@ -58,10 +60,19 @@ private func sessionShortcutItems(_ controller: ControllerSessionEngine) -> some
 }
 
 @MainActor
+private func sessionPriorityPicker(_ controller: ControllerSessionEngine) -> some View {
+    Picker("画面优先", selection: Binding(get: { controller.videoPriority }, set: controller.setVideoPriority)) {
+        ForEach(SessionVideoPriority.allCases, id: \.self) { priority in
+            Text(priority.title).tag(priority)
+        }
+    }
+}
+
+@MainActor
 private func sessionZoomPicker(_ presentation: SessionPresentation) -> some View {
     Picker("画面缩放", selection: Binding(get: { presentation.effectiveZoom }, set: { presentation.zoom = $0 })) {
         ForEach(SessionZoom.allCases, id: \.self) { mode in
-            Text(mode.rawValue).tag(mode)
+            Text(mode.title).tag(mode)
         }
     }
 }
@@ -153,11 +164,12 @@ struct SessionView<Video: View, Permissions: View>: View {
         .onChange(of: presentation.isFullScreen) { resetToolbar() }
         .onChange(of: controller.state.active) {
             if !controller.state.active {
-                presentation.showsStatistics = false
-                presentation.showsKeyboardPermissions = false
-                presentation.zoom = .fit
+                presentation.resetForNextSession()
                 resetToolbar()
             }
+        }
+        .onChange(of: controller.isVideoPaused, initial: true) {
+            video.pausesRendering = controller.isVideoPaused
         }
     }
 
@@ -182,7 +194,8 @@ struct SessionView<Video: View, Permissions: View>: View {
                 .overlay {
                     SessionMouseView(
                         controller: controller, video: video, cursor: controller.videoCursor,
-                        frameAspectRatio: video.frameAspectRatio, allowsLocalPan: allowsLocalPan, localControls: localControls,
+                        frameAspectRatio: video.frameAspectRatio, allowsLocalPan: allowsLocalPan,
+                        panMode: presentation.preferences.originalSizePan, localControls: localControls,
                         isApplicationActive: isApplicationActive
                     )
                     .onHover(perform: controller.setPointerOverVideo)
@@ -281,7 +294,7 @@ struct SessionView<Video: View, Permissions: View>: View {
             .menuStyle(.borderlessButton)
             .menuIndicator(.hidden)
             .disabled(presentation.isFullScreen)
-            .help("画面缩放：\(presentation.effectiveZoom.rawValue)。原始大小超出窗口时，拖动滚动条或按住 ⌥ 滚动查看。")
+            .help("画面缩放：\(presentation.effectiveZoom.title)。原始大小超出窗口时，画面随指针移动，也可以按住 ⌥ 滚动查看。")
 
             statisticsControl
 
@@ -366,7 +379,9 @@ struct SessionView<Video: View, Permissions: View>: View {
         return Button { presentation.showsStatistics.toggle() } label: {
             controlLabel("统计", presentation.showsStatistics ? "chart.bar.fill" : "chart.bar")
                 .overlay(alignment: .topTrailing) {
-                    Circle().fill(color).frame(width: 6, height: 6).allowsHitTesting(false)
+                    if presentation.preferences.showsConnectionQuality {
+                        Circle().fill(color).frame(width: 6, height: 6).allowsHitTesting(false)
+                    }
                 }
         }
         .accessibilityValue(quality)
@@ -521,7 +536,8 @@ private struct SessionStatisticsOverlay: View {
 
     private func metricGrid(_ statistics: ControllerSessionStatistics) -> some View {
         Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 2) {
-            metricRows(statistics.connectionFields(inputEchoRTT: controller.inputEchoRTT))
+            metricRows(statistics.connectionFields(inputEchoRTT: controller.inputEchoRTT)
+                + [("画面优先", controller.videoPriority.title)])
             Divider().gridCellUnsizedAxes(.horizontal).gridCellColumns(2)
             Text("画面延迟")
                 .fontWeight(.semibold)
@@ -559,6 +575,7 @@ private struct SessionMouseView: NSViewRepresentable {
     let cursor: NSCursor?
     let frameAspectRatio: CGFloat?
     let allowsLocalPan: Bool
+    let panMode: SessionPanMode
     let localControls: NSHashTable<NSView>
     let isApplicationActive: () -> Bool
 
@@ -568,6 +585,7 @@ private struct SessionMouseView: NSViewRepresentable {
     func updateNSView(_ view: MouseSurface, context: Context) {
         view.updatePicture(cursor: frameAspectRatio == nil ? nil : cursor)
         view.allowsLocalPan = allowsLocalPan
+        view.panMode = panMode
     }
     static func dismantleNSView(_ view: MouseSurface, coordinator: ()) { view.stop() }
 }
@@ -581,6 +599,7 @@ private final class MouseSurface: NSView {
     private let localControls: NSHashTable<NSView>
     private let isApplicationActive: () -> Bool
     var allowsLocalPan = false
+    var panMode = SessionPanMode.atEdges
     private var focus: SessionMouseInput.Focus {
         guard window?.isKeyWindow == true else { return .windowNotKey }
         return isApplicationActive() ? .focused : .applicationInactive
@@ -702,9 +721,39 @@ private final class MouseSurface: NSView {
         }
     }
 
-    override func mouseMoved(with event: NSEvent) { forward(.move, event) }
-    override func mouseDragged(with event: NSEvent) { forward(.drag, event) }
-    override func rightMouseDragged(with event: NSEvent) { forward(.drag, event) }
+    override func mouseMoved(with event: NSEvent) {
+        forward(.move, event)
+        panPicture(following: event)
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        forward(.drag, event)
+        panPicture(following: event)
+    }
+
+    override func rightMouseDragged(with event: NSEvent) {
+        forward(.drag, event)
+        panPicture(following: event)
+    }
+
+    /// Scrolls an original-size picture larger than the window as the pointer moves.
+    private func panPicture(following event: NSEvent) {
+        guard allowsLocalPan, focus == .focused, let scrollView = enclosingScrollView,
+              let document = scrollView.documentView else { return }
+        let clip = scrollView.contentView
+        let bounds = clip.bounds
+        let content = document.frame.size
+        let location = clip.convert(event.locationInWindow, from: nil)
+        let flipped = clip.isFlipped
+        // SessionPan works top-down; NSEvent reports downward movement as a positive deltaY.
+        let pointer = CGPoint(x: location.x - bounds.minX, y: flipped ? location.y - bounds.minY : bounds.maxY - location.y)
+        let origin = CGPoint(x: bounds.minX, y: flipped ? bounds.minY : content.height - bounds.maxY)
+        let next = SessionPan.origin(for: panMode, pointer: pointer, movement: CGVector(dx: event.deltaX, dy: event.deltaY),
+                                     current: origin, viewport: bounds.size, content: content)
+        guard next != origin else { return }
+        clip.scroll(to: CGPoint(x: next.x, y: flipped ? next.y : content.height - bounds.height - next.y))
+        scrollView.reflectScrolledClipView(clip)
+    }
     override func mouseDown(with event: NSEvent) { forwardButton(event) }
     override func mouseUp(with event: NSEvent) { forwardButton(event) }
     override func rightMouseDown(with event: NSEvent) { forwardButton(event) }

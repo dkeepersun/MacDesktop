@@ -21,6 +21,13 @@ import Synchronization
         return 1.0 / Double(metalView.preferredFramesPerSecond)
     }
     @ObservationIgnored public var onPictureReadyChanged: ((Bool) -> Void)?
+    /// Stops drawing decoded frames while the session window is hidden. The picture size keeps updating.
+    @ObservationIgnored public var pausesRendering = false {
+        didSet {
+            guard pausesRendering != oldValue, let renderer else { return }
+            if pausesRendering { track?.remove(renderer) } else { track?.add(renderer) }
+        }
+    }
     @ObservationIgnored private var track: RTCVideoTrack?
     @ObservationIgnored private weak var renderer: SharedDisplayRenderer?
     @ObservationIgnored private var frameObserver: VideoFrameObserver?
@@ -41,13 +48,13 @@ import Synchronization
             track.add(observer)
             return observer
         }
-        if let renderer { track?.add(renderer) }
+        if let renderer, !pausesRendering { track?.add(renderer) }
     }
 
     fileprivate func attach(_ renderer: SharedDisplayRenderer) {
         if let previous = self.renderer { detach(previous) }
         self.renderer = renderer
-        track?.add(renderer)
+        if !pausesRendering { track?.add(renderer) }
     }
 
     fileprivate func detach(_ renderer: SharedDisplayRenderer) {
