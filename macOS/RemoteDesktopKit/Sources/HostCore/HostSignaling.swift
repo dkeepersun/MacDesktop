@@ -9,6 +9,9 @@ public enum HostGoServiceConnectionState: Equatable {
     case upgradeRequired(minimumAppVersion: String?)
     /// Not registered: the owner signed this host out, or the Go service refused its device credential.
     case signedOut
+    /// The access key no longer registers this host: it signed in to an account before. It has to sign in
+    /// again, or the owner removes it in the admin console to use the access key.
+    case accountRequired
 
     static let invalidAccessKey = "访问密钥无效"
 }
@@ -30,6 +33,10 @@ public enum HostGoServiceConnectionState: Equatable {
     private var connection: (any SignalingConnection)?
     private var connectionTask: Task<Void, Never>?
     private var shutdownTask: Task<Void, Never>?
+    /// What the last `connect` registered with, so a sign-in can reconnect with its new credential.
+    private var lastConnect: (engine: HostSessionEngine, name: String, installationID: String,
+                              makeConnection: @MainActor () -> (any SignalingConnection)?)?
+    private var registeredCredential: String?
 
     public convenience init(account: AccountSignIn? = nil) {
         let store = AccessKeyStore(for: .host)
@@ -45,6 +52,26 @@ public enum HostGoServiceConnectionState: Equatable {
         self.loadAccessKey = loadAccessKey
         self.persistAccessKey = persistAccessKey
         self.sleep = sleep
+        followAccount()
+    }
+
+    /// Reconnects once a sign-in stores a new credential. Signing out or a rejected credential leaves
+    /// the host offline instead.
+    private func followAccount() {
+        guard let account else { return }
+        withObservationTracking {
+            _ = account.state
+        } onChange: { [weak self] in
+            Task { @MainActor in
+                guard let self else { return }
+                if let credential = self.account?.credential?.credential, credential != self.registeredCredential,
+                   let last = self.lastConnect {
+                    self.connect(engine: last.engine, name: last.name, installationID: last.installationID,
+                                 makeConnection: last.makeConnection)
+                }
+                self.followAccount()
+            }
+        }
     }
 
     public nonisolated static func registration(
@@ -75,9 +102,11 @@ public enum HostGoServiceConnectionState: Equatable {
         makeConnection: @escaping @MainActor () -> (any SignalingConnection)?
     ) {
         guard shutdownTask == nil else { return }
+        lastConnect = (engine, name, installationID, makeConnection)
+        registeredCredential = account?.credential?.credential
         let registration = Self.registration(
             name: name, installationID: installationID, accessKey: accessKey.isEmpty ? nil : accessKey,
-            deviceCredential: account?.credential?.credential
+            deviceCredential: registeredCredential
         )
         connectionState = .connecting
         let previous = connectionTask
@@ -99,6 +128,7 @@ public enum HostGoServiceConnectionState: Equatable {
     public func signOut(engine: HostSessionEngine) async {
         guard shutdownTask == nil else { return }
         account?.signOut()
+        registeredCredential = nil
         let task = connectionTask
         connectionTask = nil
         if let ending = engine.endForSignOut() {
@@ -172,7 +202,9 @@ public enum HostGoServiceConnectionState: Equatable {
                 case .deviceRemoved:
                     failureReason = "设备已被机主移除"
                 case .accessDenied:
-                    stopRetrying(.accessDenied)
+                    // A Go service that predates accounts ignores the credential and asks for the access key.
+                    stopRetrying(registration.deviceCredential == nil ? .accessDenied
+                        : .unavailable(reason: "Go 服务不支持账号登录，请升级 Go 服务"))
                     return
                 case .replaced:
                     stopRetrying(.unavailable(reason: "同一主机已从另一处连接"))
@@ -181,9 +213,17 @@ public enum HostGoServiceConnectionState: Equatable {
                     stopRetrying(.upgradeRequired(minimumAppVersion: minimumAppVersion))
                     return
                 case .credentialRejected:
-                    // Retrying with the same credential would be refused forever: sign in again instead.
-                    account?.credentialRejected()
-                    stopRetrying(.signedOut)
+                    guard !Task.isCancelled, shutdownTask == nil else { return }
+                    if let rejected = registration.deviceCredential {
+                        // Retrying with the same credential would be refused forever: sign in again instead.
+                        // Forget only that credential; a sign-in may have replaced it meanwhile.
+                        if account?.credential?.credential == rejected { account?.credentialRejected() }
+                        stopRetrying(.signedOut)
+                    } else {
+                        // The access key was refused because the host signed in before. There is no
+                        // credential to forget (a failed keychain read must not delete a valid one).
+                        stopRetrying(.accountRequired)
+                    }
                     onCredentialRejected?()
                     return
                 }

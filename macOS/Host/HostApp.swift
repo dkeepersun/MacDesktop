@@ -128,7 +128,6 @@ private struct HostSettings: View {
     let reconnect: () -> Void
 
     var body: some View {
-        let approval = loginItem.approvalPrompt
         Form {
             SecureField("访问密钥", text: $accessKey)
             if let error = signaling.accessKeyError {
@@ -140,17 +139,7 @@ private struct HostSettings: View {
             Button("保存") {
                 saveFailed = !signaling.saveAccessKey(accessKey, reconnect: reconnect)
             }
-            Toggle("开机自动启动", isOn: Binding(get: { loginItem.isEnabled }, set: loginItem.setEnabled))
-                .disabled(approval != nil)
-            if let approval {
-                HStack {
-                    Text(approval.message).foregroundStyle(.secondary)
-                    Button(approval.buttonTitle, action: approval.openSettings)
-                }
-            }
-            if loginItem.updateFailed {
-                Text("无法更新开机自动启动。").foregroundStyle(.red)
-            }
+            HostLoginItemRows(loginItem: loginItem)
         }
         .padding()
         .frame(width: 440)
@@ -166,7 +155,6 @@ private struct HostSetup: View {
     let signOut: () -> Void
 
     var body: some View {
-        let approval = loginItem.approvalPrompt
         VStack(alignment: .leading, spacing: 18) {
             section("1. 权限", done: !engine.permissions.requiresGuidance) {
                 HostPermissionRows(engine: engine)
@@ -178,12 +166,19 @@ private struct HostSetup: View {
                         Spacer()
                         Button("退出登录", action: signOut)
                     }
+                    Text(Self.signOutNote)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 } else {
                     Text("用机主邀请你的账号登录。服务器上还没有账号时，选「注册新账号」并填机主设置码。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                    if !signaling.accessKey.isEmpty {
-                        Text("现在用访问密钥连接，可以先不登录。登录后，只有登录同一账号的控制端能看到这台主机。")
+                    if signaling.connectionState == .accountRequired {
+                        Text("这台主机之前登录过账号，Go 服务不再接受它的访问密钥。请重新登录；要改用访问密钥，请机主先在管理台移除这台主机。")
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    } else if !signaling.accessKey.isEmpty {
+                        Text("现在用访问密钥连接，可以先不登录。登录后，只有登录同一账号的控制端能看到这台主机；以后要改回访问密钥，得先请机主在管理台移除这台主机。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -192,17 +187,7 @@ private struct HostSetup: View {
                 }
             }
             section("3. 开机自动启动", done: loginItem.isEnabled) {
-                Toggle("Mac 开机后自动启动主机", isOn: Binding(get: { loginItem.isEnabled }, set: loginItem.setEnabled))
-                    .disabled(approval != nil)
-                if let approval {
-                    HStack {
-                        Text(approval.message).foregroundStyle(.secondary)
-                        Button(approval.buttonTitle, action: approval.openSettings)
-                    }
-                }
-                if loginItem.updateFailed {
-                    Text("无法更新开机自动启动。").foregroundStyle(.red)
-                }
+                HostLoginItemRows(loginItem: loginItem)
             }
             if !engine.permissions.requiresGuidance, account.credential != nil, signaling.connectionState == .connected {
                 Label("主机已就绪，控制端登录同一账号即可连接。", systemImage: "checkmark.circle.fill")
@@ -210,6 +195,8 @@ private struct HostSetup: View {
             }
         }
     }
+
+    static let signOutNote = "退出登录后主机会离线，不会自动改用访问密钥。要改用访问密钥，请机主先在管理台移除这台主机。"
 
     @ViewBuilder private func section(
         _ title: String, done: Bool, @ViewBuilder content: () -> some View
@@ -224,6 +211,26 @@ private struct HostSetup: View {
             .accessibilityElement(children: .combine)
             .accessibilityValue(done ? "已完成" : "未完成")
             content()
+        }
+    }
+}
+
+/// The launch-at-login switch, shared by the setup and settings windows.
+private struct HostLoginItemRows: View {
+    let loginItem: HostLoginItemSettings
+
+    var body: some View {
+        let approval = loginItem.approvalPrompt
+        Toggle("开机自动启动", isOn: Binding(get: { loginItem.isEnabled }, set: loginItem.setEnabled))
+            .disabled(approval != nil)
+        if let approval {
+            HStack {
+                Text(approval.message).foregroundStyle(.secondary)
+                Button(approval.buttonTitle, action: approval.openSettings)
+            }
+        }
+        if loginItem.updateFailed {
+            Text("无法更新开机自动启动。").foregroundStyle(.red)
         }
     }
 }
@@ -290,8 +297,6 @@ private final class HostStartup: NSObject, NSApplicationDelegate, NSWindowDelega
         serverAddress: serverAddress, storage: KeychainDeviceCredentialStore(for: .host)
     )
     lazy var signaling = HostSignaling(account: account)
-    /// The credential the current connection registered with, to reconnect once a sign-in replaces it.
-    private var connectedCredential: String?
     lazy var engine = HostSessionEngine(
         makeCapture: { ScreenCaptureKitDisplay() }, permissionProbe: ScreenCaptureKitDisplay(),
         power: SystemHostPowerManagement(),
@@ -372,25 +377,16 @@ private final class HostStartup: NSObject, NSApplicationDelegate, NSWindowDelega
     }
 
     func signOut() {
+        let alert = NSAlert()
+        alert.messageText = "退出登录？"
+        alert.informativeText = "会结束当前会话。" + HostSetup.signOutNote
+        alert.addButton(withTitle: "退出登录")
+        alert.addButton(withTitle: "取消")
+        NSApp.activate(ignoringOtherApps: true)
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
         Task {
             await signaling.signOut(engine: engine)
-            connectedCredential = nil
             showSetup()
-        }
-    }
-
-    /// Connects again whenever a sign-in stores a new credential.
-    private func reconnectAfterSignIn() {
-        withObservationTracking {
-            _ = account.state
-        } onChange: { [weak self] in
-            Task { @MainActor in
-                guard let self else { return }
-                if let credential = self.account.credential?.credential, credential != self.connectedCredential {
-                    self.connect()
-                }
-                self.reconnectAfterSignIn()
-            }
         }
     }
 
@@ -416,10 +412,7 @@ private final class HostStartup: NSObject, NSApplicationDelegate, NSWindowDelega
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        signaling.onCredentialRejected = { [weak self] in
-            self?.connectedCredential = nil
-            self?.showSetup()
-        }
+        signaling.onCredentialRejected = { [weak self] in self?.showSetup() }
         // Until controllers can sign in (DKS-264), a host on the access key keeps working without an account:
         // open the setup window for sign-in only when there is nothing else to register with.
         if account.credential == nil && signaling.accessKey.isEmpty {
@@ -428,7 +421,6 @@ private final class HostStartup: NSObject, NSApplicationDelegate, NSWindowDelega
             showGuideWhenPermissionStatusIsKnown()
         }
         loginItem.registerOnFirstLaunch()
-        reconnectAfterSignIn()
         connect()
         diagnostics.startCheckpointing { [weak self] in
             guard let self else { return nil }
@@ -437,7 +429,6 @@ private final class HostStartup: NSObject, NSApplicationDelegate, NSWindowDelega
     }
 
     func connect() {
-        connectedCredential = account.credential?.credential
         let address = serverAddress
         signaling.connect(engine: engine, name: identity.name, installationID: identity.id) {
             SignalingSocket(serverAddress: address, logSubsystem: "com.dkeepersun.macdesktop.host")
