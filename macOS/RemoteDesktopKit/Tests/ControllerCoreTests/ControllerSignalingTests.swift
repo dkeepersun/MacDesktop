@@ -5343,7 +5343,7 @@ private final class SlowHostPasteboard: NSObject, SystemPasteboardAccess, NSPast
 
     func sendCursor(_ shape: CursorShape) async -> Bool {
         await shape.send(bufferedAmount: {
-            if buffered > 224 * 1024 { backpressure.continuation.yield() }
+            if buffered > 1_024 { backpressure.continuation.yield() }
             return buffered
         }, write: write)
     }
