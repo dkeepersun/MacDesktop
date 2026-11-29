@@ -21,6 +21,8 @@ type registeredDeviceSnapshot struct {
 	ProtocolVersion int
 	Online          bool
 	LastSeen        time.Time
+	// ViaShareCode marks a controller admitted with a host's share code (DKS-488).
+	ViaShareCode bool
 }
 
 func (s *signaling) registeredDevices() []registeredDeviceSnapshot {
@@ -31,6 +33,7 @@ func (s *signaling) registeredDevices() []registeredDeviceSnapshot {
 		devices = append(devices, registeredDeviceSnapshot{
 			Role: id.role, InstallationID: id.installationID, Name: entry.name, AppVersion: entry.appVersion,
 			ProtocolVersion: entry.protocolVersion, Online: entry.peer != nil, LastSeen: entry.lastSeen,
+			ViaShareCode: entry.viaShareCode(),
 		})
 	}
 	sort.Slice(devices, func(i, j int) bool {
@@ -55,6 +58,14 @@ func (s *signaling) dropDevice(id deviceID, revoke func() (bool, error)) (droppe
 		revoked, err = revoke()
 		return false, revoked, err
 	}
+	if entry.viaShareCode() {
+		// It holds no credential, and it is never saved: there is nothing to revoke or write. 4008 makes
+		// it forget the code instead of registering with it again.
+		s.teardownDevice(id, entry, shareCodeEnded, shareRemovedByAdminReason)
+		s.broadcastDevices(entry.accountID)
+		s.notifyAdmin()
+		return true, false, nil
+	}
 	// Commit removal of the registration and its resume key before ending its
 	// live routes. Keep the entry available while notifying the other devices.
 	delete(s.devices, id)
@@ -71,22 +82,26 @@ func (s *signaling) dropDevice(id deviceID, revoke func() (bool, error)) (droppe
 		}
 		return false, false, err
 	}
-	s.teardownDevice(id, entry)
+	s.teardownDevice(id, entry, deviceRemoved, "device removed by the admin")
+	if id.role == roleHost {
+		// Its share code went with its credential.
+		s.dropShareControllers(id.installationID, "", shareHostRemovedReason)
+	}
 	s.broadcastDevices(entry.accountID)
 	s.notifyAdmin()
 	return true, revoked, nil
 }
 
 // teardownDevice ends a removed device's sessions, tells its peers, forgets it and closes its
-// connection. The caller holds s.mu, has already revoked its credential and saved the registry
-// without it, and broadcasts the device lists afterwards.
-func (s *signaling) teardownDevice(id deviceID, entry *registeredDevice) {
-	reason := reasonHostDisconnected
+// connection with status and reason. The caller holds s.mu, has already revoked its credential and
+// saved the registry without it, and broadcasts the device lists afterwards.
+func (s *signaling) teardownDevice(id deviceID, entry *registeredDevice, status websocket.StatusCode, reason string) {
+	ended := reasonHostDisconnected
 	if id.role == roleController {
-		reason = reasonControllerDisconnected
+		ended = reasonControllerDisconnected
 	}
 	end := func(sessionID string) sessionEnded {
-		return sessionEnded{envelope: envelope{Type: typeSessionEnded}, SessionID: sessionID, Reason: reason}
+		return sessionEnded{envelope: envelope{Type: typeSessionEnded}, SessionID: sessionID, Reason: ended}
 	}
 	for _, current := range entry.sessions {
 		s.endSession(current, id, end(current.id))
@@ -114,7 +129,75 @@ func (s *signaling) teardownDevice(id deviceID, entry *registeredDevice) {
 	s.offlineDevices = slices.DeleteFunc(s.offlineDevices, func(offline deviceID) bool { return offline == id })
 	if p := entry.peer; p != nil {
 		// The connection's own disconnect finds the device gone and leaves the registry alone.
-		go p.conn.Close(deviceRemoved, "device removed by the admin")
+		go p.conn.Close(status, reason)
+	}
+}
+
+// dropShareControllers disconnects and forgets the controllers admitted with one of the host's share
+// codes other than currentCodeID ("" for any), closing them with shareCodeEnded and reason so they
+// show it and ask for a code again (DKS-488). They are never saved, so the registry stays as it is.
+// The caller holds s.mu.
+func (s *signaling) dropShareControllers(hostInstallationID, currentCodeID, reason string) {
+	dropped := make(map[deviceID]*registeredDevice)
+	for id, entry := range s.devices {
+		if entry.sharedHost == hostInstallationID && entry.shareCodeID != currentCodeID {
+			dropped[id] = entry
+		}
+	}
+	for id, entry := range dropped {
+		s.teardownDevice(id, entry, shareCodeEnded, reason)
+	}
+	if len(dropped) > 0 {
+		s.notifyAdmin()
+	}
+}
+
+// replaceShareCode gives a host a new share code and disconnects the controllers admitted with the old
+// one. When the code cannot be created, the host is told its current one instead, marked failed.
+// The caller holds s.mu.
+func (s *signaling) replaceShareCode(p *peer) {
+	if s.shareCodes == nil || p.credentialDigest == "" {
+		log.Printf("ignored a share code request from host %s: share codes are not available", p.id.installationID)
+		return
+	}
+	code, codeID, err := s.shareCodes.createShareCode(p.id.installationID, p.credentialDigest)
+	if err != nil {
+		log.Printf("create share code for host %s: %v", p.id.installationID, err)
+		p.send(shareCodeState{
+			envelope: envelope{Type: typeShareCodeState},
+			CodeID:   s.shareCodes.shareCodeID(p.id.installationID, p.credentialDigest), Failed: true,
+		})
+		return
+	}
+	p.send(shareCode{envelope: envelope{Type: typeShareCode}, Code: code, CodeID: codeID})
+	s.dropShareControllers(p.id.installationID, codeID, shareCodeReplacedReason)
+}
+
+// removeShareCode retires a host's share code as the host signs out, and disconnects the
+// controllers admitted with it. The caller holds s.mu.
+func (s *signaling) removeShareCode(p *peer) {
+	if s.shareCodes == nil || p.credentialDigest == "" {
+		return
+	}
+	if err := s.shareCodes.deleteShareCode(p.id.installationID, p.credentialDigest); err != nil {
+		// The code stays in the file, but works again only if this host registers with the
+		// credential it gave up by signing out.
+		log.Printf("delete share code for host %s: %v", p.id.installationID, err)
+	}
+	s.dropShareControllers(p.id.installationID, "", shareHostSignedOutReason)
+}
+
+// reportShareCode tells a host that just registered which share code is current, and disconnects the
+// controllers of a code that no longer works with its credential: it signed in again. Only hosts
+// that said they offer share codes are told. The caller holds s.mu.
+func (s *signaling) reportShareCode(p *peer) {
+	if s.shareCodes == nil || p.credentialDigest == "" {
+		return
+	}
+	codeID := s.shareCodes.shareCodeID(p.id.installationID, p.credentialDigest)
+	s.dropShareControllers(p.id.installationID, codeID, shareHostSignedInReason)
+	if p.supportsShareCodes {
+		p.send(shareCodeState{envelope: envelope{Type: typeShareCodeState}, CodeID: codeID})
 	}
 }
 
@@ -155,10 +238,15 @@ func (s *signaling) dropAccount(accountID string, revoke func() error) error {
 		}
 		return err
 	}
-	// Tear the devices down one at a time with all of them still known, as dropDevice does.
+	// Tear the devices down one at a time with all of them still known, as dropDevice does. The
+	// controllers that borrowed one of its hosts with a share code belong to the account too.
 	restore()
 	for id, entry := range removed {
-		s.teardownDevice(id, entry)
+		if entry.viaShareCode() {
+			s.teardownDevice(id, entry, shareCodeEnded, shareUserDeletedReason)
+		} else {
+			s.teardownDevice(id, entry, deviceRemoved, "device removed by the admin")
+		}
 	}
 	s.broadcastDevices(accountID)
 	s.notifyAdmin()
@@ -186,7 +274,8 @@ func (s *signaling) signOutControllers(accountID string) {
 		return sessionEnded{envelope: envelope{Type: typeSessionEnded}, SessionID: sessionID, Reason: reasonControllerDisconnected}
 	}
 	for id, entry := range s.devices {
-		if id.role != roleController || entry.accountID != accountID {
+		// A share-code controller holds no credential of the account: the host's code still works.
+		if id.role != roleController || entry.accountID != accountID || entry.viaShareCode() {
 			continue
 		}
 		// A session kept for signaling recovery is still a live P2P connection.

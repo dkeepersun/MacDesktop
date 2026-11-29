@@ -12,6 +12,25 @@ public enum HostGoServiceConnectionState: Equatable {
     case accountRequired
 }
 
+/// The host's share code (DKS-488) as the setup window shows it.
+public struct HostShareCodeStatus: Equatable, Sendable {
+    /// The Go service this host is registered with offers share codes: it said which code is current.
+    public var available = false
+    /// The current code, as `XXXX-XXXX-XXXX`; `nil` before the host creates one.
+    public var code: String?
+    /// A new code was asked for and has not arrived yet.
+    public var isCreating = false
+    /// The last request for a new code did not work.
+    public var failed = false
+
+    public init(available: Bool = false, code: String? = nil, isCreating: Bool = false, failed: Bool = false) {
+        self.available = available
+        self.code = code
+        self.isCreating = isCreating
+        self.failed = failed
+    }
+}
+
 /// What the setup window says about the account while the host is not signed in.
 public enum HostSignInNotice: Equatable, Sendable {
     /// Signed out, or its credential was refused: the host is offline until it signs in again.
@@ -22,6 +41,8 @@ public enum HostSignInNotice: Equatable, Sendable {
 
 @MainActor @Observable public final class HostSignaling {
     public private(set) var connectionState = HostGoServiceConnectionState.connecting
+    /// The share code someone without an account controls this host with (DKS-488).
+    public private(set) var shareCode: HostShareCodeStatus
     /// The account sign-in. The host registers with the device credential of its sign-in.
     public let account: AccountSignIn?
     /// Called after the Go service refused to register the host without an account or with its device
@@ -35,15 +56,59 @@ public enum HostSignInNotice: Equatable, Sendable {
     private var lastConnect: (engine: HostSessionEngine, name: String, installationID: String,
                               makeConnection: @MainActor () -> (any SignalingConnection)?)?
     private var registeredCredential: String?
+    /// Keeps the share code between launches, so the host shows it without asking the Go service for a new one.
+    private let shareCodes: (any ShareCodeStorage<HostShareCode>)?
+    private var keptShareCode: HostShareCode?
 
-    public convenience init(account: AccountSignIn? = nil) {
-        self.init(account: account, sleep: { try await Task.sleep(for: $0) })
+    public convenience init(account: AccountSignIn? = nil, shareCodes: (any ShareCodeStorage<HostShareCode>)? = nil) {
+        self.init(account: account, shareCodes: shareCodes, sleep: { try await Task.sleep(for: $0) })
     }
 
-    init(account: AccountSignIn? = nil, sleep: @escaping @MainActor (Duration) async throws -> Void) {
+    init(account: AccountSignIn? = nil, shareCodes: (any ShareCodeStorage<HostShareCode>)? = nil,
+         sleep: @escaping @MainActor (Duration) async throws -> Void) {
         self.account = account
         self.sleep = sleep
+        self.shareCodes = shareCodes
+        let kept = shareCodes?.load()
+        keptShareCode = kept
+        shareCode = HostShareCodeStatus(code: kept?.code)
         followAccount()
+    }
+
+    /// Asks the Go service for a new share code. The old one stops working at once, and the controllers connected
+    /// with it are disconnected.
+    public func createShareCode() {
+        guard shareCode.available, !shareCode.isCreating, connectionState == .connected, let connection else { return }
+        shareCode.isCreating = true
+        shareCode.failed = false
+        Task {
+            do {
+                try await connection.send(SignalingMessage(.createShareCode))
+            } catch {
+                guard self.shareCode.isCreating else { return }
+                self.shareCode.isCreating = false
+                self.shareCode.failed = true
+            }
+        }
+    }
+
+    private func receiveShareCode(_ message: SignalingMessage) {
+        switch message.payload {
+        case let .shareCode(code, codeID):
+            keep(HostShareCode(code: code, codeID: codeID))
+            shareCode = HostShareCodeStatus(available: true, code: code)
+        case let .shareCodeState(codeID, failed):
+            // A code replaced elsewhere, or one that stopped working when the host signed in again, is forgotten.
+            if let kept = keptShareCode, kept.codeID != codeID { keep(nil) }
+            shareCode = HostShareCodeStatus(available: true, code: keptShareCode?.code, failed: failed)
+        default:
+            break
+        }
+    }
+
+    private func keep(_ code: HostShareCode?) {
+        keptShareCode = code
+        if let code { shareCodes?.save(code) } else { shareCodes?.clear() }
     }
 
     /// Reconnects once a sign-in stores a new credential. Signing out or a rejected credential leaves
@@ -68,7 +133,7 @@ public enum HostSignInNotice: Equatable, Sendable {
     public nonisolated static func registration(name: String, installationID: String,
                                                 deviceCredential: String? = nil) -> SignalingMessage {
         SignalingMessage(.registerHost(name: name, installationID: installationID),
-                         sessionResume: SessionResume(), deviceCredential: deviceCredential)
+                         sessionResume: SessionResume(), deviceCredential: deviceCredential, supportsShareCodes: true)
     }
 
     /// `nil` while signed in, or when there is nothing to explain about the account.
@@ -111,11 +176,17 @@ public enum HostSignInNotice: Equatable, Sendable {
         guard shutdownTask == nil else { return }
         account?.signOut()
         registeredCredential = nil
+        // The share code belongs to the credential, which signing out gives up: the Go service retires it with
+        // the final message, which disconnects whoever uses it (DKS-488).
+        let retiresShareCode = shareCode.available
+        keep(nil)
+        shareCode = HostShareCodeStatus()
         connectionState = .signedOut
         let task = connectionTask
         connectionTask = nil
         task?.cancel()
-        await endSessionAndClose(engine.endForSignOut(), connection)
+        await endSessionAndClose(engine.endForSignOut(), connection,
+                                 finalMessage: retiresShareCode ? SignalingMessage(.deleteShareCode) : nil)
         await task?.value
         // A sign-in during the teardown already started a new connection; leave it alone.
         guard connectionTask == nil else { return }
@@ -134,12 +205,14 @@ public enum HostSignInNotice: Equatable, Sendable {
     }
 
     /// Lets the session end reach the controller, then closes signaling; each step is bounded.
-    private func endSessionAndClose(_ ending: Task<Void, Never>?, _ connection: (any SignalingConnection)?) async {
+    private func endSessionAndClose(
+        _ ending: Task<Void, Never>?, _ connection: (any SignalingConnection)?, finalMessage: SignalingMessage? = nil
+    ) async {
         if let ending {
             await completeShutdownStep { await ending.value }
         }
         if let connection {
-            await completeShutdownStep { await connection.close(with: .goingAway) }
+            await completeShutdownStep { await connection.close(with: .goingAway, finalMessage: finalMessage) }
         }
     }
 
@@ -175,6 +248,8 @@ public enum HostSignInNotice: Equatable, Sendable {
                 return
             }
             connection = socket
+            // Another Go service, or the same one after an upgrade or a rollback, says again what it offers.
+            shareCode = HostShareCodeStatus(code: keptShareCode?.code)
             var registrationWrittenAt: ContinuousClock.Instant?
             var failureReason = "连接已中断"
             do {
@@ -186,6 +261,9 @@ public enum HostSignInNotice: Equatable, Sendable {
                     guard self.shutdownTask == nil else { return false }
                     delay = 1
                     return true
+                }, receiveShareCode: { message in
+                    guard self.connection === socket else { return }
+                    self.receiveShareCode(message)
                 })
             } catch let exit as SignalingExit {
                 switch exit {
@@ -208,6 +286,10 @@ public enum HostSignInNotice: Equatable, Sendable {
                     return
                 case let .upgradeRequired(minimumAppVersion):
                     stopRetrying(.upgradeRequired(minimumAppVersion: minimumAppVersion))
+                    return
+                case let .shareCodeEnded(reason), let .shareCodeRefused(reason):
+                    // Only controllers register with share codes; a Go service would not close a host with it.
+                    stopRetrying(.unavailable(reason: reason))
                     return
                 case .credentialRejected:
                     guard !Task.isCancelled, shutdownTask == nil else { return }

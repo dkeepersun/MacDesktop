@@ -25,6 +25,12 @@ const (
 	typeICECandidate           messageType = "iceCandidate"
 	typeSessionEnded           messageType = "sessionEnded"
 	typeHostState              messageType = "hostState"
+	// Share codes (DKS-488): a host asks for a new code, gets it back, and learns after registering
+	// which code is current.
+	typeCreateShareCode messageType = "createShareCode"
+	typeDeleteShareCode messageType = "deleteShareCode"
+	typeShareCode       messageType = "shareCode"
+	typeShareCodeState  messageType = "shareCodeState"
 )
 
 type disconnectReason string
@@ -101,8 +107,12 @@ type registration struct {
 	InstallationID string `json:"installationId"`
 	// Issued by an account sign-in (POST /api/accounts/login). Registrations need it since D-10;
 	// the accessKey that older Apps send next to it is ignored.
-	DeviceCredential string         `json:"deviceCredential,omitempty"`
-	SessionResume    *sessionResume `json:"sessionResume,omitempty"`
+	DeviceCredential string `json:"deviceCredential,omitempty"`
+	// A controller without an account registers with a host's share code instead (DKS-488).
+	ShareCode string `json:"shareCode,omitempty"`
+	// A host that offers share codes says so, and is then told about its code after registering.
+	SupportsShareCodes bool           `json:"supportsShareCodes,omitempty"`
+	SessionResume      *sessionResume `json:"sessionResume,omitempty"`
 	// Registrations without a version predate DKS-257 and count as protocol 0.
 	ProtocolVersion int    `json:"protocolVersion,omitempty"`
 	AppVersion      string `json:"appVersion,omitempty"`
@@ -159,6 +169,33 @@ func (state *hostState) normalizedStatus() (codes []string, dropped int) {
 		}
 	}
 	return codes, dropped
+}
+
+// createShareCode asks the Go service to replace the sending host's share code (DKS-488).
+type createShareCode struct {
+	envelope
+}
+
+// deleteShareCode retires the sending host's share code: the host sends it as it signs out.
+type deleteShareCode struct {
+	envelope
+}
+
+// shareCode answers createShareCode, to that host only: the Go service keeps only a digest.
+type shareCode struct {
+	envelope
+	Code   string `json:"code"`
+	CodeID string `json:"codeId"`
+}
+
+// shareCodeState tells a host, after it registers, which of its share codes is current, so it
+// forgets a code it keeps that was replaced or stopped working, and that the Go service offers share
+// codes at all. CodeID is omitted when it has none.
+type shareCodeState struct {
+	envelope
+	CodeID string `json:"codeId,omitempty"`
+	// Failed answers a createShareCode that did not work; CodeID is then the code that stays.
+	Failed bool `json:"failed,omitempty"`
 }
 
 type deviceList struct {
@@ -283,6 +320,14 @@ func decodeMessage(data []byte) (any, error) {
 		message = new(sessionEnded)
 	case typeHostState:
 		message = new(hostState)
+	case typeCreateShareCode:
+		message = new(createShareCode)
+	case typeDeleteShareCode:
+		message = new(deleteShareCode)
+	case typeShareCode:
+		message = new(shareCode)
+	case typeShareCodeState:
+		message = new(shareCodeState)
 	case "":
 		return nil, fmt.Errorf("missing message type")
 	default:

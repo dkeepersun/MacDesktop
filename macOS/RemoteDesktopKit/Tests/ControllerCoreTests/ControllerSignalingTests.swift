@@ -8746,3 +8746,133 @@ private let accountHost = Device(role: .host, name: "Mac mini", installationID: 
     let host = try #require(controller.hosts.first)
     #expect(controller.hostCardStatus(for: host).map(\.label) == [])
 }
+
+// MARK: - Share codes (DKS-488)
+
+@MainActor private func makeShareCodeAccount(_ codes: MemoryShareCodeStore<StoredShareCode>) -> AccountSignIn {
+    AccountSignIn(device: AccountDevice(role: .controller, installationID: "install-1", name: "MacBook"),
+                  serverAddress: accountServer, storage: ControllerCredentialStorage(), shareCodes: codes,
+                  makeService: { _ in ControllerAccountService() })
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func aShareCodeRegistersWithoutAnAccountAndSeesItsHost() async throws {
+    let codes = MemoryShareCodeStore<StoredShareCode>()
+    let account = makeShareCodeAccount(codes)
+    let refused = FakeSignalingConnection()
+    refused.finish(throwing: .accountRequired)
+    let connection = FakeSignalingConnection()
+    defer { connection.finish() }
+    var sockets = [refused, connection].makeIterator()
+    let controller = makeAccountController(account) { sockets.next() }
+    controller.connect(to: accountServer)
+    try #require(await waitFor(loopbackHangLimit) { controller.needsSignIn })
+
+    // Typing the code connects right away, like signing in.
+    #expect(account.useShareCode("7k3m-q9td-2xwb"))
+    try await connection.waitForRegistration()
+    let registration = try #require(connection.sent.first)
+    #expect(registration.payload == .registerController(name: "MacBook", installationID: "install-1"))
+    #expect(registration.shareCode == "7K3M-Q9TD-2XWB")
+    #expect(registration.deviceCredential == nil)
+
+    try await connection.deliver(SignalingMessage(.deviceList([accountHost])))
+    #expect(controller.hosts == [accountHost])
+    #expect(!controller.needsSignIn)
+    #expect(controller.signInNotice == nil)
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func aReplacedShareCodeEndsTheSessionAndAsksForANewOneWithoutRetrying() async throws {
+    let codes = MemoryShareCodeStore<StoredShareCode>()
+    let account = makeShareCodeAccount(codes)
+    account.useShareCode("7K3M-Q9TD-2XWB")
+    let clock = ReconnectClock()
+    let peer = AnswerPeer()
+    let connection = FakeSignalingConnection()
+    defer { connection.finish() }
+    var connections = 0
+    let controller = makeAccountController(account, clock: clock, peer: peer) {
+        connections += 1
+        return connections == 1 ? connection : FakeSignalingConnection()
+    }
+    controller.connect(to: accountServer)
+    try await connection.waitForRegistration()
+    try await connection.deliver(SignalingMessage(.deviceList([accountHost])))
+    try #require(await controller.requestSession(with: accountHost))
+    try await connection.deliver(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
+
+    connection.finish(throwing: .shareCodeEnded(reason: "主机已更换分享码"))
+    try #require(await waitFor(loopbackHangLimit) { controller.serverStatus == .failed(.shareCodeEnded("主机已更换分享码")) })
+    #expect(controller.state == .disconnected(.controllerDisconnected))
+    #expect(peer.closed)
+    #expect(codes.load() == nil)
+    #expect(account.state == .signedOut(reason: "主机已更换分享码"))
+    #expect(controller.needsSignIn)
+    #expect(controller.signInNotice == .offline)
+    clock.advance(to: 120)
+    try await Task.sleep(for: .milliseconds(200))
+    #expect(connections == 1)
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func aGoServiceWithoutShareCodesSaysSo() async throws {
+    let codes = MemoryShareCodeStore<StoredShareCode>()
+    let account = makeShareCodeAccount(codes)
+    account.useShareCode("7K3M-Q9TD-2XWB")
+    // A Go service before DKS-488 ignores the code and asks to sign in.
+    let controller = makeAccountController(account) {
+        let refused = FakeSignalingConnection()
+        refused.finish(throwing: .accountRequired)
+        return refused
+    }
+    controller.connect(to: accountServer)
+    try #require(await waitFor(loopbackHangLimit) { controller.serverStatus == .failed(.shareCodesUnsupported) })
+    #expect(account.state == .signedOut(reason: "Go 服务不支持分享码，请升级 Go 服务"))
+    #expect(codes.load() == nil)
+    #expect(controller.needsSignIn)
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func aShareCodeTurnedAwayForNowIsKeptAndTriedAgainOnRequest() async throws {
+    let codes = MemoryShareCodeStore<StoredShareCode>()
+    let account = makeShareCodeAccount(codes)
+    account.useShareCode("7K3M-Q9TD-2XWB")
+    let clock = ReconnectClock()
+    let refused = FakeSignalingConnection()
+    refused.finish(throwing: .shareCodeRefused(reason: "用分享码连接这台主机的控制端太多，请稍后再试"))
+    let connection = FakeSignalingConnection()
+    defer { connection.finish() }
+    var sockets = [refused, connection].makeIterator()
+    var connections = 0
+    let controller = makeAccountController(account, clock: clock) {
+        connections += 1
+        return sockets.next()
+    }
+    controller.connect(to: accountServer)
+    try #require(await waitFor(loopbackHangLimit) {
+        controller.serverStatus == .failed(.shareCodeRefused("用分享码连接这台主机的控制端太多，请稍后再试"))
+    })
+    // The code is not the problem: it stays, and the host cards stay instead of the sign-in form.
+    #expect(codes.load()?.code == "7K3M-Q9TD-2XWB")
+    #expect(account.registrationAuthorization == .shareCode("7K3M-Q9TD-2XWB"))
+    #expect(!controller.needsSignIn)
+    clock.advance(to: 120)
+    try await Task.sleep(for: .milliseconds(200))
+    #expect(connections == 1)
+
+    // 「重试」 tries again with the same code.
+    controller.connect(to: accountServer, retryRejectedRegistration: true)
+    try await connection.waitForRegistration()
+    #expect(connection.sent.first?.shareCode == "7K3M-Q9TD-2XWB")
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func theConnectionTestUsesTheShareCode() async throws {
+    let account = makeShareCodeAccount(MemoryShareCodeStore())
+    account.useShareCode("7K3M-Q9TD-2XWB")
+    let probe = FakeSignalingConnection()
+    defer { probe.finish() }
+    let controller = makeAccountController(account) { probe }
+    let testing = Task { try await controller.testConnection(to: accountServer, name: "MacBook") }
+    try await probe.waitForRegistration()
+    try await probe.deliver(SignalingMessage(.deviceList([])))
+    try await testing.value
+    #expect(probe.sent.first?.shareCode == "7K3M-Q9TD-2XWB")
+    #expect(probe.sent.first?.deviceCredential == nil)
+}

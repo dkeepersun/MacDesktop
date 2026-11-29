@@ -205,6 +205,10 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
         case iceCandidate
         case sessionEnded
         case hostState
+        case createShareCode
+        case deleteShareCode
+        case shareCode
+        case shareCodeState
     }
 
     public enum Payload: Equatable, Sendable {
@@ -226,6 +230,15 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
         case sessionEnded(sessionID: String, reason: DisconnectReason)
         /// The host's state, sent after it registers and whenever it changes (DKS-276).
         case hostState(status: [HostStatus])
+        /// A host asks the Go service to replace its share code (DKS-488).
+        case createShareCode
+        /// A host retires its share code as it signs out.
+        case deleteShareCode
+        /// The Go service's answer, to that host only: the new code and its ID.
+        case shareCode(code: String, codeID: String)
+        /// Sent to a host after it registers: the ID of its current share code, `nil` when it has none. `failed`
+        /// answers a `createShareCode` that did not work; the code with `codeID` stays.
+        case shareCodeState(codeID: String?, failed: Bool = false)
 
         fileprivate var isRegistration: Bool {
             switch self {
@@ -250,6 +263,10 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
             case .iceCandidate: .iceCandidate
             case .sessionEnded: .sessionEnded
             case .hostState: .hostState
+            case .createShareCode: .createShareCode
+            case .deleteShareCode: .deleteShareCode
+            case .shareCode: .shareCode
+            case .shareCodeState: .shareCodeState
             }
         }
     }
@@ -259,18 +276,24 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
     public let sessionResume: SessionResume?
     /// The device credential an account sign-in issued, sent with a registration (D-10).
     public let deviceCredential: String?
+    /// A host's share code, which a controller without an account registers with instead (DKS-488).
+    public let shareCode: String?
+    /// A host says it offers share codes, so the Go service tells it which code is current after it registers.
+    public let supportsShareCodes: Bool
     public let protocolVersion: Int?
     public let appVersion: String?
     public var kind: Kind { payload.kind }
 
     public init(
         _ payload: Payload, authorization: String? = nil, sessionResume: SessionResume? = nil,
-        deviceCredential: String? = nil
+        deviceCredential: String? = nil, shareCode: String? = nil, supportsShareCodes: Bool = false
     ) {
         self.payload = payload
         self.authorization = authorization
         self.sessionResume = sessionResume
         self.deviceCredential = payload.isRegistration ? deviceCredential : nil
+        self.shareCode = payload.isRegistration ? shareCode : nil
+        self.supportsShareCodes = payload.isRegistration && supportsShareCodes
         protocolVersion = payload.isRegistration ? Self.currentProtocolVersion : nil
         appVersion = payload.isRegistration ? Self.appVersion : nil
     }
@@ -278,7 +301,8 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case type, authorization, name, devices, iceServers, reason, sdp, candidate
         case controllerName, reconnecting, sessionResume, confirmInputChannel, open
-        case protocolVersion, appVersion, deviceCredential, status
+        case protocolVersion, appVersion, deviceCredential, status, shareCode, code, failed, supportsShareCodes
+        case codeID = "codeId"
         case installationID = "installationId"
         case hostInstallationID = "hostInstallationId"
         case controllerInstallationID = "controllerInstallationId"
@@ -290,6 +314,8 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
         authorization = try fields.decodeIfPresent(String.self, forKey: .authorization)
         sessionResume = try fields.decodeIfPresent(SessionResume.self, forKey: .sessionResume)
         deviceCredential = try fields.decodeIfPresent(String.self, forKey: .deviceCredential)
+        shareCode = try fields.decodeIfPresent(String.self, forKey: .shareCode)
+        supportsShareCodes = try fields.decodeIfPresent(Bool.self, forKey: .supportsShareCodes) ?? false
         protocolVersion = try fields.decodeIfPresent(Int.self, forKey: .protocolVersion)
         appVersion = try fields.decodeIfPresent(String.self, forKey: .appVersion)
         let type = try fields.decode(String.self, forKey: .type)
@@ -358,6 +384,16 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
         case .hostState:
             payload = .hostState(status: try fields.decode([String].self, forKey: .status)
                 .compactMap(HostStatus.init(rawValue:)))
+        case .createShareCode:
+            payload = .createShareCode
+        case .deleteShareCode:
+            payload = .deleteShareCode
+        case .shareCode:
+            payload = .shareCode(code: try fields.decode(String.self, forKey: .code),
+                                 codeID: try fields.decode(String.self, forKey: .codeID))
+        case .shareCodeState:
+            payload = .shareCodeState(codeID: try fields.decodeIfPresent(String.self, forKey: .codeID),
+                                      failed: try fields.decodeIfPresent(Bool.self, forKey: .failed) ?? false)
         }
     }
 
@@ -375,6 +411,8 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
             try fields.encode(name, forKey: .name)
             try fields.encode(installationID, forKey: .installationID)
             try fields.encodeIfPresent(deviceCredential, forKey: .deviceCredential)
+            try fields.encodeIfPresent(shareCode, forKey: .shareCode)
+            if supportsShareCodes { try fields.encode(true, forKey: .supportsShareCodes) }
         case let .deviceList(devices):
             try fields.encode(devices, forKey: .devices)
         case let .sessionRequest(hostInstallationID, reconnecting):
@@ -406,6 +444,14 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
             try fields.encode(reason, forKey: .reason)
         case let .hostState(status):
             try fields.encode(status, forKey: .status)
+        case .createShareCode, .deleteShareCode:
+            break
+        case let .shareCode(code, codeID):
+            try fields.encode(code, forKey: .code)
+            try fields.encode(codeID, forKey: .codeID)
+        case let .shareCodeState(codeID, failed):
+            try fields.encodeIfPresent(codeID, forKey: .codeID)
+            if failed { try fields.encode(true, forKey: .failed) }
         }
     }
 }

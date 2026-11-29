@@ -43,7 +43,18 @@ type registeredDevice struct {
 	removedPeerEnds map[deviceID]sessionEnded
 	// The host's last interrupted session, which an automatic reconnect from the same controller continues.
 	lastSession *interruptedSessionStart
+	// For a controller that registered with a share code (DKS-488): the host it may see and control,
+	// and the code's ID. accountID is then the host's account, so deleting that user drops it too.
+	sharedHost  string
+	shareCodeID string
 }
+
+// viaShareCode reports whether the device is a controller admitted with a share code (DKS-488).
+func (d *registeredDevice) viaShareCode() bool { return d.sharedHost != "" }
+
+// maxShareControllersPerHost bounds the controllers one host's share code admits at a time. They are
+// forgotten when they disconnect, so the bound also keeps a code from filling the device table.
+const maxShareControllersPerHost = 4
 
 type interruptedSessionStart struct {
 	controller deviceID
@@ -63,7 +74,33 @@ const (
 	// invalidDeviceCredential tells the app to sign in again: the credential is unknown, revoked,
 	// or issued to another installation.
 	invalidDeviceCredential websocket.StatusCode = 4007
+	// shareCodeEnded closes a controller whose share code does not work (DKS-488): unknown,
+	// replaced, or its host is gone. The reason is the prompt the controller shows; the controller
+	// forgets the code.
+	shareCodeEnded websocket.StatusCode = 4008
+	// shareCodeRefused turns a share code away for now, for a reason that is not the code's: too
+	// many attempts from the address, too many controllers on the host, or an installation ID of an
+	// account device. The controller shows the reason and keeps the code.
+	shareCodeRefused websocket.StatusCode = 4009
 )
+
+// Reasons a share-code controller is closed with shareCodeEnded. Controllers show them as they are.
+const (
+	shareCodeRejectedReason   = "分享码无效或已更换"
+	shareCodeAttemptsReason   = "分享码输错次数太多，请 15 分钟后再试"
+	shareCodeReplacedReason   = "主机已更换分享码"
+	shareHostRemovedReason    = "主机已被管理员移除"
+	shareUserDeletedReason    = "主机的使用者已被删除"
+	shareHostSignedInReason   = "主机已重新登录，分享码已失效"
+	shareHostSignedOutReason  = "主机已退出登录，分享码已失效"
+	shareRemovedByAdminReason = "已被管理员断开"
+	shareDeviceInUseReason    = "这台控制端已在账号下登记，请登录账号，或请管理员先在管理台移除它"
+	shareHostFullReason       = "用分享码连接这台主机的控制端太多，请稍后再试"
+)
+
+// sharedControllerSuffix marks a share-code controller's name wherever it shows: the host's menu
+// and notifications, the account's host cards (inUseBy) and the admin console.
+const sharedControllerSuffix = "（通过分享码）"
 
 // signInRequiredReason closes a registration without a device credential (D-10). It goes with
 // upgradeRequired, the status every App since DKS-257 stops on: Apps that registered with the
@@ -74,6 +111,15 @@ const signInRequiredReason = "需要登录账号：请升级到最新版本并�
 // deviceAccounts is the part of the account store signaling needs.
 type deviceAccounts interface {
 	authenticate(credential string) (authenticatedDevice, bool)
+}
+
+// shareCodeStore is the part of the account store share codes need (share_codes.go).
+type shareCodeStore interface {
+	createShareCode(hostInstallationID, credentialDigest string) (code, codeID string, err error)
+	shareCodeID(hostInstallationID, credentialDigest string) string
+	admitShareCode(code, address string) (shareAdmission, error)
+	deleteShareCode(hostInstallationID, credentialDigest string) error
+	hasDeviceCredential(role deviceRole, installationID string) bool
 }
 
 // registrationRejected closes a registration that does not authenticate.
@@ -87,6 +133,10 @@ func (r *registrationRejected) Error() string { return r.reason }
 var (
 	errSignInRequired           = &registrationRejected{upgradeRequired, signInRequiredReason}
 	errDeviceCredentialRejected = &registrationRejected{invalidDeviceCredential, "device credential rejected"}
+	errShareCodeNotAdmitted     = &registrationRejected{shareCodeEnded, shareCodeRejectedReason}
+	errShareCodeAttempts        = &registrationRejected{shareCodeRefused, shareCodeAttemptsReason}
+	errShareCodeDeviceInUse     = &registrationRejected{shareCodeRefused, shareDeviceInUseReason}
+	errShareCodeHostFull        = &registrationRejected{shareCodeRefused, shareHostFullReason}
 )
 
 type peer struct {
@@ -94,12 +144,20 @@ type peer struct {
 	connectionOrder uint64
 	id              deviceID
 	accountID       string
-	signedOut       bool // its credential was revoked; the connection is closing
-	supportsResume  bool
-	protocolVersion int
-	resume          *sessionResume
-	outbox          chan any
-	cancel          context.CancelFunc
+	address         string // clientAddress, which wrong share codes count against
+	// A host's credential digest, which its share code belongs to; for a share-code controller,
+	// the host and code it was admitted with.
+	credentialDigest string
+	sharedHost       string
+	shareCodeID      string
+	// A host that said it offers share codes (registration.SupportsShareCodes).
+	supportsShareCodes bool
+	signedOut          bool // its credential was revoked; the connection is closing
+	supportsResume     bool
+	protocolVersion    int
+	resume             *sessionResume
+	outbox             chan any
+	cancel             context.CancelFunc
 }
 
 type session struct {
@@ -128,6 +186,7 @@ type signaling struct {
 	heartbeatInterval time.Duration
 	pongTimeout       time.Duration
 	accounts          deviceAccounts
+	shareCodes        shareCodeStore // nil: share codes are refused
 	minimumVersion    versionRequirement
 	connectionOrder   atomic.Uint64
 	mu                sync.Mutex
@@ -163,24 +222,62 @@ func registrationRole(kind messageType) deviceRole {
 	return roleController
 }
 
-// authorizeRegistration checks a registration's device credential and returns the account the
-// device belongs to. A registration without one, as Apps sent with the access key before D-10, is
-// told to sign in. The access key such a registration may carry is ignored. The caller holds s.mu,
-// so a credential revoked after this check is still found by the revocation's sign-out.
-func (s *signaling) authorizeRegistration(message *registration) (string, error) {
+// authorizeRegistration checks a registration's device credential and records on p the account the
+// device belongs to. A controller may instead bring a host's share code (DKS-488): it is admitted to
+// that host's account, limited to that host, and only while the code is the host's current one. A
+// registration with neither, as Apps sent with the access key before D-10, is told to sign in; the
+// access key such a registration may carry is ignored. The caller holds s.mu, so a credential
+// revoked or a code replaced after this check is still found by the revocation's sign-out.
+func (s *signaling) authorizeRegistration(p *peer, message *registration) error {
+	role := registrationRole(message.Type)
+	if message.ShareCode != "" {
+		if role != roleController || message.DeviceCredential != "" {
+			return errInvalidSignalingMessage
+		}
+		if s.shareCodes == nil {
+			return errShareCodeNotAdmitted
+		}
+		admitted, err := s.shareCodes.admitShareCode(message.ShareCode, p.address)
+		switch {
+		case errors.Is(err, errTooManyShareCodeAttempts):
+			return errShareCodeAttempts
+		case err != nil:
+			return errShareCodeNotAdmitted
+		}
+		// Like an account sign-in, a share code must not take over another device's installation ID,
+		// which other devices can learn: an account's controller, online or not, or a controller of
+		// another host's code. The same guest registering again replaces its own entry.
+		id := deviceID{role: roleController, installationID: message.InstallationID}
+		if existing := s.devices[id]; (existing != nil && existing.sharedHost != admitted.HostInstallationID) ||
+			s.shareCodes.hasDeviceCredential(roleController, message.InstallationID) {
+			return errShareCodeDeviceInUse
+		}
+		admittedAlready := 0
+		for otherID, entry := range s.devices {
+			if entry.sharedHost == admitted.HostInstallationID && otherID != id {
+				admittedAlready++
+			}
+		}
+		if admittedAlready >= maxShareControllersPerHost {
+			return errShareCodeHostFull
+		}
+		p.accountID, p.sharedHost, p.shareCodeID = admitted.AccountID, admitted.HostInstallationID, admitted.CodeID
+		return nil
+	}
 	if message.DeviceCredential == "" {
-		return "", errSignInRequired
+		return errSignInRequired
 	}
 	if s.accounts == nil {
-		return "", errDeviceCredentialRejected
+		return errDeviceCredentialRejected
 	}
-	role := registrationRole(message.Type)
 	signedIn, ok := s.accounts.authenticate(message.DeviceCredential)
 	// A credential copied to another installation or role does not register there.
 	if !ok || signedIn.Device.Role != role || signedIn.Device.InstallationID != message.InstallationID {
-		return "", errDeviceCredentialRejected
+		return errDeviceCredentialRejected
 	}
-	return signedIn.Account.ID, nil
+	p.accountID = signedIn.Account.ID
+	p.credentialDigest = digest(message.DeviceCredential)
+	return nil
 }
 
 func (s *signaling) connect(w http.ResponseWriter, r *http.Request) {
@@ -198,6 +295,7 @@ func (s *signaling) connect(w http.ResponseWriter, r *http.Request) {
 	p := &peer{
 		conn:            conn,
 		connectionOrder: order,
+		address:         clientAddress(r),
 		outbox:          make(chan any, 32),
 		cancel:          cancel,
 	}
@@ -298,11 +396,9 @@ func (s *signaling) handle(p *peer, message any) error {
 		if !ok {
 			return errInvalidSignalingMessage
 		}
-		accountID, err := s.authorizeRegistration(registration)
-		if err != nil {
+		if err := s.authorizeRegistration(p, registration); err != nil {
 			return err
 		}
-		p.accountID = accountID
 		return s.register(p, registration)
 	}
 
@@ -353,6 +449,16 @@ func (s *signaling) handle(p *peer, message any) error {
 			entry.status, entry.reportsState = status, true
 			s.broadcastDevices(entry.accountID)
 		}
+	case *createShareCode:
+		if p.id.role != roleHost {
+			return errInvalidSignalingMessage
+		}
+		s.replaceShareCode(p)
+	case *deleteShareCode:
+		if p.id.role != roleHost {
+			return errInvalidSignalingMessage
+		}
+		s.removeShareCode(p)
 	case *unknownMessage:
 		kind := string(message.Type)
 		if len(kind) > 64 {
@@ -421,9 +527,15 @@ func (s *signaling) register(p *peer, message *registration) error {
 		protocolVersion: message.ProtocolVersion, appVersion: message.AppVersion,
 		lastSeen: time.Now().UTC(), peer: p,
 		connectionOrder: p.connectionOrder, sessions: make(map[string]*session),
+		sharedHost: p.sharedHost, shareCodeID: p.shareCodeID,
 	}
-	// An installation that signed in to another account keeps nothing from the old one.
-	sameAccount := previous == nil || previous.accountID == entry.accountID
+	if entry.viaShareCode() {
+		entry.name += sharedControllerSuffix
+	}
+	// An installation that signed in to another account, or switched between its account and a
+	// share code, keeps nothing from before.
+	sameAccount := previous == nil ||
+		(previous.accountID == entry.accountID && previous.sharedHost == entry.sharedHost)
 	if previous != nil {
 		if previous.sessions != nil {
 			entry.sessions = previous.sessions
@@ -448,6 +560,7 @@ func (s *signaling) register(p *peer, message *registration) error {
 	}
 	p.id = id
 	p.supportsResume = resume != nil
+	p.supportsShareCodes = message.SupportsShareCodes
 	p.protocolVersion = message.ProtocolVersion
 	if resume != nil && resume.SessionID != "" && resume.EndReason == nil {
 		p.resume = resume
@@ -487,7 +600,7 @@ func (s *signaling) register(p *peer, message *registration) error {
 		})
 	}
 	for senderID, device := range s.devices {
-		if message, ok := device.endReports[id]; ok && device.accountID == entry.accountID {
+		if message, ok := device.endReports[id]; ok && s.mayShareSession(senderID, id) {
 			endNotices = append(endNotices, p.prepareSessionEnd(senderID, message))
 		}
 	}
@@ -505,6 +618,9 @@ func (s *signaling) register(p *peer, message *registration) error {
 			s.reconcileSessionResume(waiting)
 		}
 	}
+	if role == roleHost {
+		s.reportShareCode(p)
+	}
 	if previous != nil && !sameAccount {
 		s.broadcastDevices(entry.accountID, previous.accountID)
 	} else {
@@ -517,8 +633,10 @@ func (s *signaling) register(p *peer, message *registration) error {
 func (s *signaling) startSession(controller *peer, hostInstallationID string, reconnecting bool) {
 	device := s.devices[deviceID{role: roleHost, installationID: hostInstallationID}]
 	rejected := sessionRejected{envelope: envelope{Type: typeSessionRejected}}
-	// Another account's host is reported like an unknown one, so a controller cannot probe for it.
-	if device == nil || device.peer == nil || device.accountID != s.devices[controller.id].accountID {
+	// Another account's host, or for a share-code controller any host but its own, is reported like
+	// an unknown one, so a controller cannot probe for it.
+	if device == nil || device.peer == nil ||
+		!s.mayShareSession(deviceID{role: roleHost, installationID: hostInstallationID}, controller.id) {
 		rejected.Reason = reasonHostDisconnected
 		controller.send(rejected)
 		return
@@ -570,6 +688,15 @@ func (s *signaling) disconnect(p *peer, interrupted bool) {
 		return
 	}
 	entry := s.devices[p.id]
+	if entry.viaShareCode() {
+		// A share-code controller is forgotten when it disconnects, with its sessions: kept offline it
+		// would take the place of the accounts' offline devices, and a session it kept over P2P could
+		// no longer be ended when the host replaces the code. It registers with the code again.
+		s.teardownDevice(p.id, entry, websocket.StatusNormalClosure, "")
+		s.broadcastDevices(entry.accountID)
+		s.notifyAdmin()
+		return
+	}
 	entry.peer = nil
 	entry.lastSeen = time.Now().UTC()
 	s.offlineDevices = append(s.offlineDevices, p.id)
@@ -619,26 +746,61 @@ func (s *signaling) broadcastDevices(accounts ...string) {
 		lists[accountID] = deviceList{envelope: envelope{Type: typeDeviceList}, Devices: s.accountDeviceList(accountID)}
 	}
 	for id, entry := range s.devices {
-		if list, ok := lists[entry.accountID]; ok && id.role == roleController && entry.peer != nil {
-			entry.peer.send(list)
+		list, ok := lists[entry.accountID]
+		if !ok || id.role != roleController || entry.peer == nil {
+			continue
 		}
+		if entry.viaShareCode() {
+			list = deviceList{envelope: envelope{Type: typeDeviceList}, Devices: s.sharedDeviceList(entry.sharedHost, id)}
+		}
+		entry.peer.send(list)
 	}
 }
 
 // deviceList returns a sorted snapshot of every device. The caller holds s.mu.
 func (s *signaling) deviceList() []device {
-	return s.filteredDeviceList(func(*registeredDevice) bool { return true })
+	return s.filteredDeviceList(func(deviceID, *registeredDevice) bool { return true })
 }
 
-// accountDeviceList returns the devices a controller of an account sees. The caller holds s.mu.
+// accountDeviceList returns the devices a signed-in controller of an account sees: not the
+// controllers that borrow one of its hosts with a share code. The caller holds s.mu.
 func (s *signaling) accountDeviceList(accountID string) []device {
-	return s.filteredDeviceList(func(entry *registeredDevice) bool { return entry.accountID == accountID })
+	return s.filteredDeviceList(func(_ deviceID, entry *registeredDevice) bool {
+		return entry.accountID == accountID && !entry.viaShareCode()
+	})
 }
 
-func (s *signaling) filteredDeviceList(include func(*registeredDevice) bool) []device {
+// sharedDeviceList returns what a share-code controller sees: only its host. The controller in a
+// session with the host is named without its installation ID, unless it is the viewer itself: an
+// installation ID is what a registration claims. The caller holds s.mu.
+func (s *signaling) sharedDeviceList(hostInstallationID string, viewer deviceID) []device {
+	host := deviceID{role: roleHost, installationID: hostInstallationID}
+	devices := s.filteredDeviceList(func(id deviceID, _ *registeredDevice) bool { return id == host })
+	for i, listed := range devices {
+		if listed.InUseBy != nil && listed.InUseBy.InstallationID != viewer.installationID {
+			devices[i].InUseBy = &deviceRef{Name: listed.InUseBy.Name}
+		}
+	}
+	return devices
+}
+
+// mayShareSession reports whether two devices may be in a session together: devices of one
+// account, and a share-code controller only with its own host. The caller holds s.mu.
+func (s *signaling) mayShareSession(a, b deviceID) bool {
+	first, second := s.devices[a], s.devices[b]
+	if first == nil || second == nil || first.accountID != second.accountID {
+		return false
+	}
+	if first.viaShareCode() && b != (deviceID{role: roleHost, installationID: first.sharedHost}) {
+		return false
+	}
+	return !second.viaShareCode() || a == deviceID{role: roleHost, installationID: second.sharedHost}
+}
+
+func (s *signaling) filteredDeviceList(include func(deviceID, *registeredDevice) bool) []device {
 	devices := make([]device, 0, len(s.devices))
 	for id, entry := range s.devices {
-		if !include(entry) {
+		if !include(id, entry) {
 			continue
 		}
 		listed := device{

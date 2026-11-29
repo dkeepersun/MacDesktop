@@ -27,6 +27,7 @@ Read by the reviewer instance (`WORKFLOW-review.md`) for every ticket in `AI Rev
    - Not blocking: inputs that only a malicious or buggy peer would send (out-of-range counters, crafted manifests, floods of rejected messages), and races that need another local process to rename or delete this app's own temporary files. Mention them as a Note at most. Do not file follow-ups for them.
    - Blocking as usual: crashes, data loss, stuck input or sessions, and wrong behavior under normal use, including network loss, reordering, congestion, and quitting at any moment.
    - When a ticket carries a `## 人工裁定` that fixes a design choice, review the change against that ruling. Do not re-raise the ruled behavior as a blocking finding.
+   - Share-code controllers (ADR 0006, DKS-488) are the exception to "the owner's own Macs": someone without an account who holds one host's share code, and may reach only that host. Review what they send as input from an untrusted third party. Reaching another host or another account's devices, getting a credential, or keeping a session after the code is replaced is blocking.
 
 ## 4. Decide
 

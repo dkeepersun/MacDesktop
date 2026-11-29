@@ -161,6 +161,9 @@ type accountStore struct {
 	adminGenerationCount uint64
 	// Tests run this after the new admin password is hashed, before it is written.
 	adminPasswordHashed func()
+	// Each host's current share code (share_codes.go), saved to shareCodePath, guarded by mu.
+	shareCodes    []storedShareCode
+	shareCodePath string
 }
 
 func newMemoryAccountStore() *accountStore {
@@ -178,6 +181,9 @@ func openAccountStore(dir string) (*accountStore, error) {
 	}
 	if !info.IsDir() {
 		return nil, fmt.Errorf("account store directory %q is not a directory", dir)
+	}
+	if err := s.openShareCodes(dir); err != nil {
+		return nil, err
 	}
 	path := filepath.Join(dir, accountStoreFilename)
 	info, err = os.Lstat(path)

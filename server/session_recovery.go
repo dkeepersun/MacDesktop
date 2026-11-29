@@ -95,8 +95,9 @@ func (s *signaling) reconcileSessionResume(p *peer) {
 		return
 	}
 	p.resume = nil
-	if other.accountID != s.devices[p.id].accountID {
-		// Sessions only ever run within one account; a claim across accounts is never resumed.
+	if !s.mayShareSession(otherID, p.id) {
+		// Sessions only ever run within one account, and a share-code controller only with its own
+		// host; any other claim is never resumed.
 		p.send(interruptedSession(id))
 		return
 	}
@@ -233,8 +234,9 @@ func (s *signaling) endSession(current *session, sender deviceID, message sessio
 // endpoint may reconnect with no active claim after its input channel closes.
 func (s *signaling) recordSessionEnd(sender, other deviceID, message sessionEnded) {
 	entry := s.devices[sender]
-	if counterpart := s.devices[other]; counterpart != nil && counterpart.accountID != entry.accountID {
-		// Sessions only run within one account; a report naming another account's device is ignored.
+	if counterpart := s.devices[other]; counterpart != nil && !s.mayShareSession(sender, other) {
+		// Sessions only run within one account, and a share-code controller only with its own host;
+		// a report naming any other device is ignored.
 		return
 	}
 	if entry.endReports == nil {

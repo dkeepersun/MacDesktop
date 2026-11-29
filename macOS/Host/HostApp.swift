@@ -125,13 +125,82 @@ private extension HostMenuIcon {
 
 private struct HostSettings: View {
     let loginItem: HostLoginItemSettings
+    let account: AccountSignIn
+    let signaling: HostSignaling
 
     var body: some View {
         Form {
             HostLoginItemRows(loginItem: loginItem)
+            Section("分享码") {
+                HostShareCodeRows(account: account, signaling: signaling)
+            }
         }
         .padding()
         .frame(width: 440)
+    }
+}
+
+/// The host's share code (DKS-488), in the settings and the setup window: someone without an account controls this
+/// Mac with it. It does not expire; replacing it disconnects whoever uses the old one.
+private struct HostShareCodeRows: View {
+    let account: AccountSignIn
+    let signaling: HostSignaling
+    @State private var confirmsReplacement = false
+
+    var body: some View {
+        let status = signaling.shareCode
+        let connected = signaling.connectionState == .connected
+        VStack(alignment: .leading, spacing: 8) {
+            Text("把分享码发给别人，对方不用登录账号，就能在控制端连接并控制这台 Mac。分享码不会过期；换一个之后，旧的立即失效。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            if account.credential == nil {
+                Text("登录账号后才能生成分享码。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else if connected, !status.available {
+                Text("这个 Go 服务不支持分享码，请升级 Go 服务。")
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            } else if let code = status.code {
+                HStack {
+                    Text(verbatim: code)
+                        .font(.title2.monospaced())
+                        .textSelection(.enabled)
+                        .accessibilityLabel("分享码 \(code)")
+                    Spacer()
+                    Button("复制") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(code, forType: .string)
+                    }
+                    Button("换一个") { confirmsReplacement = true }
+                        .disabled(!connected || !status.available || status.isCreating)
+                }
+            } else {
+                Button("生成分享码", action: signaling.createShareCode)
+                    .disabled(!connected || !status.available || status.isCreating)
+            }
+            if account.credential != nil, !connected {
+                Text("主机连上 Go 服务后才能生成或更换分享码。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            if status.isCreating {
+                ProgressView().controlSize(.small)
+            }
+            if status.failed {
+                Text("没能生成分享码，请稍后再试。")
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            }
+        }
+        .alert("换一个分享码？", isPresented: $confirmsReplacement) {
+            Button("换一个", role: .destructive, action: signaling.createShareCode)
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("旧的分享码会立即失效，正在用它连接的控制端会马上断开。")
+        }
     }
 }
 
@@ -199,6 +268,11 @@ private struct HostSetup: View {
                     .fixedSize(horizontal: false, vertical: true)
                 if let title = screenLockSetting.settingsButtonTitle {
                     Button(title, action: screenLockSetting.openSettings)
+                }
+            }
+            if account.credential != nil {
+                section("分享给别人（可选）", done: signaling.shareCode.code != nil) {
+                    HostShareCodeRows(account: account, signaling: signaling)
                 }
             }
             if !engine.permissions.requiresGuidance, account.credential != nil, loginItem.isEnabled,
@@ -311,7 +385,7 @@ private final class HostStartup: NSObject, NSApplicationDelegate, NSWindowDelega
         device: AccountDevice(role: .host, installationID: identity.id, name: identity.name),
         serverAddress: serverAddress, storage: KeychainDeviceCredentialStore(for: .host)
     )
-    lazy var signaling = HostSignaling(account: account)
+    lazy var signaling = HostSignaling(account: account, shareCodes: KeychainShareCodeStore<HostShareCode>(for: .host))
     lazy var engine = HostSessionEngine(
         makeCapture: { ScreenCaptureKitDisplay() }, permissionProbe: ScreenCaptureKitDisplay(),
         power: SystemHostPowerManagement(),
@@ -349,7 +423,8 @@ private final class HostStartup: NSObject, NSApplicationDelegate, NSWindowDelega
 
     func showSettings() {
         if settings == nil {
-            settings = makeWindow(title: "主机设置", content: HostSettings(loginItem: loginItem))
+            settings = makeWindow(title: "主机设置",
+                                  content: HostSettings(loginItem: loginItem, account: account, signaling: signaling))
             settings?.delegate = self
         }
         NSApp.activate(ignoringOtherApps: true)
