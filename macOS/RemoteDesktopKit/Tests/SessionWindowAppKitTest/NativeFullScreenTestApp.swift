@@ -131,7 +131,14 @@ private final class NativeFullScreenCheck: NSObject, NSApplicationDelegate {
         try await events.wait("The window did not finish leaving the native Space.", details: {
             "\(stage(started: "willExit")) \(details())"
         }) { events.saw("didExit") || events.saw("didFailToExit") }
-        guard !events.saw("didFailToExit"), !window.styleMask.contains(.fullScreen), window.frame == originalFrame,
+        guard !events.saw("didFailToExit") else {
+            throw CheckFailure("AppKit failed to leave the native Space. \(details())")
+        }
+        // On a loaded machine an exit that Esc started can begin after the 1 s check.
+        guard !events.saw("willExit", before: "exitClick") else {
+            throw CheckFailure("Esc started leaving the native Space. \(details())")
+        }
+        guard !window.styleMask.contains(.fullScreen), window.frame == originalFrame,
               window.presentation.effectiveZoom == .original else {
             throw CheckFailure("Leaving the native Space did not restore the window and zoom. " +
                                "original=\(originalFrame), zoom=\(window.presentation.effectiveZoom), \(details())")
@@ -185,6 +192,11 @@ private final class WindowEvents {
 
     func saw(_ label: String) -> Bool { timeline.contains { $0.label == label } }
 
+    func saw(_ label: String, before later: String) -> Bool {
+        guard let index = timeline.firstIndex(where: { $0.label == label }) else { return false }
+        return timeline.firstIndex { $0.label == later }.map { index < $0 } ?? true
+    }
+
     var summary: String {
         let entries = timeline.map { "\($0.label)@\(Int($0.at / .milliseconds(1)))ms" }
         return "events=[\(entries.joined(separator: ", "))]"
@@ -195,7 +207,7 @@ private final class WindowEvents {
     func wait(_ message: String, details: () -> String, until condition: () -> Bool) async throws {
         let deadline = ContinuousClock.now + nativeSpaceHangLimit
         let timer = Task { [weak self] in
-            try? await Task.sleep(until: deadline)
+            guard (try? await Task.sleep(until: deadline)) != nil else { return }
             self?.resume()
         }
         defer { timer.cancel() }
