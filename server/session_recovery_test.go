@@ -425,3 +425,66 @@ func TestLateEndReportSurvivesANewSessionWithAnotherController(t *testing.T) {
 	requestSession(t, original)
 	expect(t, original, sessionRejected{envelope: envelope{Type: typeSessionRejected}, Reason: reasonHostBusy})
 }
+
+// After a restart the controller may claim the old session while the host,
+// whose input already closed, re-registers with no claim. Go then records the
+// provisional interruption in the host's own name, and the host's explicit
+// reason must still replace it.
+func TestSharedDisplayChangeFollowsTheHostsOwnInterruptionAfterServiceRestart(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		hostFirst bool
+		retrying  bool
+	}{
+		{name: "controller registers first"},
+		{name: "host registers first", hostFirst: true},
+		{name: "controller is retrying", retrying: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			server := httptest.NewServer(newSignalingHandler(""))
+			t.Cleanup(server.Close)
+			hostDevice := device{Role: roleHost, InstallationID: "host-1", Name: "Mac mini", Online: true}
+			controllerDevice := device{Role: roleController, InstallationID: "controller-1", Name: "MacBook", Online: true}
+			host, controller := dialPeer(t, server), dialPeer(t, server)
+			const id = "open-before-restart"
+			if test.hostFirst {
+				registerResumable(t, host, typeRegisterHost, "host-1", "Mac mini", "", "")
+				waitForAdminPage(t, server, hostDevice.Name)
+				registerResumable(t, controller, typeRegisterController, "controller-1", "MacBook", id, "host-1")
+			} else {
+				registerResumable(t, controller, typeRegisterController, "controller-1", "MacBook", id, "host-1")
+				expectDeviceList(t, controller, controllerDevice)
+				registerResumable(t, host, typeRegisterHost, "host-1", "Mac mini", "", "")
+			}
+			expect(t, controller, interruptedSession(id))
+			expectDeviceList(t, controller, controllerDevice, hostDevice)
+			nextID := ""
+			if test.retrying {
+				nextID = startSession(t, host, controller)
+			}
+
+			ended := sessionEnded{envelope: envelope{Type: typeSessionEnded}, SessionID: id, Reason: reasonSharedDisplayChanged}
+			send(t, host, ended)
+			expect(t, controller, ended)
+			// A duplicate must not reach the controller a second time.
+			send(t, host, ended)
+			if !test.retrying {
+				nextID = startSession(t, host, controller)
+			}
+			offer := sessionDescription{envelope: envelope{Type: typeOffer}, SessionID: nextID, SDP: "next offer"}
+			send(t, host, offer)
+			expect(t, controller, offer)
+		})
+	}
+}
+
+func waitForAdminPage(t *testing.T, server *httptest.Server, text string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !strings.Contains(readAdminPage(t, server), text) {
+		if time.Now().After(deadline) {
+			t.Fatalf("admin page never showed %q", text)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
