@@ -816,7 +816,9 @@ enum MouseInputDropReason: String {
     public init(
         name: String, installationID: String, makePeer: @escaping MakeControllerPeer,
         access: any ControllerPermissionAccess = SystemControllerPermissionAccess(),
-        makeConnection: @escaping (String) -> (any SignalingConnection)? = SignalingSocket.init(serverAddress:),
+        makeConnection: @escaping (String) -> (any SignalingConnection)? = {
+            SignalingSocket(serverAddress: $0, logSubsystem: "com.dkeepersun.macdesktop.controller")
+        },
         keyboard: any KeyboardEventTap = QuartzKeyboardEventTap(),
         keyboardCapturePreferred: Bool = true,
         saveKeyboardCapturePreference: @escaping (Bool) -> Void = { _ in },
@@ -1066,7 +1068,10 @@ enum MouseInputDropReason: String {
                 return
             }
             let wasReady = signalingReady
-            let shouldRetry = failure != .accessDenied
+            let shouldRetry = switch failure {
+            case .accessDenied, .upgradeRequired: false
+            default: true
+            }
             let shouldRecoverSession = shouldRetry && failure != .deviceRemoved
             serverStatus = wasReady && shouldRetry ? .reconnecting : .failed(failure)
             let retryAt = now() + .seconds(wasReady ? 1 : 8)

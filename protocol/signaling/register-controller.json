@@ -3,5 +3,7 @@
   "name": "MacBook",
   "installationId": "controller-1",
   "accessKey": "example-access-key",
-  "authorization": "reserved-for-phase-3"
+  "authorization": "reserved-for-phase-3",
+  "protocolVersion": 1,
+  "appVersion": "0.1.0"
 }
