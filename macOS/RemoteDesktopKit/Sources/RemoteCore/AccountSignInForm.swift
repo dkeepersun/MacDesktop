@@ -20,7 +20,8 @@ public struct AccountSignInDraft: Equatable, Sendable {
     private var trimmedEmail: String { email.trimmingCharacters(in: .whitespacesAndNewlines) }
 }
 
-/// The email-and-password sign-in form, used by the host's setup window and the controller.
+/// The email-and-password sign-in form of the host's setup window. The controller's sign-in window (DKS-509) has its
+/// own form with the Go service address on top, built on `AccountSignInDraft` and `accountNote`.
 public struct AccountSignInForm: View {
     @Bindable private var signIn: AccountSignIn
     @State private var draft = AccountSignInDraft()
