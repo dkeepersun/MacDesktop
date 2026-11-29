@@ -211,6 +211,11 @@ public enum HostSignInNotice: Equatable, Sendable {
         }
     }
 
+    /// Waits out the one-second budget of a shutdown step; tests replace it to control when the budget ends.
+    @ObservationIgnored var shutdownStepSleep: @MainActor (Duration) async throws -> Void = {
+        try await Task.sleep(for: $0)
+    }
+
     private func completeShutdownStep(_ action: @escaping @MainActor () async -> Void) async {
         // Quit still needs to proceed if the operation cannot respond to cancellation.
         let completion = AsyncStream.makeStream(of: Void.self)
@@ -219,7 +224,7 @@ public enum HostSignInNotice: Equatable, Sendable {
             completion.continuation.finish()
         }
         let deadline = Task {
-            do { try await Task.sleep(for: .seconds(1)) } catch { return }
+            do { try await shutdownStepSleep(.seconds(1)) } catch { return }
             completion.continuation.finish()
         }
         var completed = completion.stream.makeAsyncIterator()
