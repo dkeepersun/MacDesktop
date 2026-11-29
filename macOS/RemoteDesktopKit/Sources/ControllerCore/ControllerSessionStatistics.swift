@@ -31,8 +31,7 @@ public struct ControllerSessionStatistics: Sendable {
     private let frameSize: String?
     private let recovery: PeerStatistics.VideoRecovery?
     private let framesDropped: Double?
-    private let freezeCount: Double?
-    private let totalFreezesDuration: Double?
+    private let stalls: VideoStalls?
     private let decoderImplementation: String?
     private let hostVideo: HostVideoDiagnostics?
     private let localNetworkInterface: VideoNetworkInterface?
@@ -82,8 +81,7 @@ public struct ControllerSessionStatistics: Sendable {
         decodeMilliseconds = averageMilliseconds(video?.totalDecodeTime, count: video?.framesDecoded)
         processingMilliseconds = averageMilliseconds(video?.totalProcessingDelay, count: video?.framesDecoded)
         framesDropped = video?.framesDropped
-        freezeCount = video?.freezeCount
-        totalFreezesDuration = video?.totalFreezesDuration
+        stalls = video?.stalls
         decoderImplementation = video?.decoderImplementation
         renderIntervalMilliseconds = renderIntervalSeconds.flatMap {
             let milliseconds = $0 * 1_000
@@ -194,8 +192,9 @@ public struct ControllerSessionStatistics: Sendable {
             ("处理", diagnosticValue(processingMilliseconds, unit: milliseconds)),
             ("渲染一帧估算", diagnosticValue(renderIntervalMilliseconds, unit: milliseconds)),
             ("累计丢帧", diagnosticValue(framesDropped)),
-            ("卡顿次数", diagnosticValue(freezeCount)),
-            ("卡顿总时长", diagnosticValue(totalFreezesDuration, unit: output == .overlay ? "秒" : "s")),
+            ("卡顿次数", diagnosticValue(stalls.map { Double($0.count) })),
+            ("卡顿总时长", diagnosticValue(stalls.map { Self.milliseconds($0.duration) / 1_000 },
+                                       unit: output == .overlay ? "秒" : "s")),
             ("NACK", diagnosticValue(recovery?.nackCount)),
             ("RTX 重传包", diagnosticValue(recovery?.retransmittedPackets)),
             ("FEC 冗余包", diagnosticValue(recovery?.fecPacketsReceived)),

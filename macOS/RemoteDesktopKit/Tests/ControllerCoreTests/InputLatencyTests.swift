@@ -11,11 +11,11 @@ import Testing
 @Test(.timeLimit(.minutes(1))) @MainActor func webRTCLoopbackEchoesTwoHundredClicksQuickly() async throws {
     let loopback = try await LatencyLoopback()
     defer { loopback.close() }
+    // The host sends a new cursor shape the size of the uncompressed system arrow while the clicks arrive.
     let shape = CursorShape(hash: "arrow", hotSpotX: 4, hotSpotY: 4, image: try latencyCursorImage())
     let cursor = Task { await loopback.capture.sample?(shape) }
     defer { cursor.cancel() }
     let picture = CGRect(x: 0, y: 0, width: 640, height: 480)
-    let started = ContinuousClock.now
     for index in 0..<200 {
         let point = CGPoint(x: 20 + index, y: 240)
         loopback.controller.mouse(.down(.left, 1), at: point, in: picture)
@@ -23,10 +23,33 @@ import Testing
         try await Task.sleep(for: .milliseconds(5))
     }
     try #require(try await latencyWait(.seconds(5)) { loopback.posted.count == 400 })
+    var expected: [PostedMouseEvent] = []
+    for index in 0..<200 {
+        // The 640 × 480 shared display matches the picture, so points map one to one.
+        let point = CGPoint(x: 20 + index, y: 240)
+        expected.append(PostedMouseEvent(kind: .down(.left), point: point, clickCount: 1))
+        expected.append(PostedMouseEvent(kind: .up(.left), point: point, clickCount: 1))
+    }
+    #expect(loopback.posted == expected)
+    // In-process WebRTC echoes in about 1 ms; the limits are the targets for two Macs on Wi-Fi.
     let rtt = try #require(loopback.controller.inputEchoRTT)
-    print("DKS-256 loopback 200 clicks in \(started.duration(to: .now)): average \(rtt.average) maximum \(rtt.maximum)")
-    #expect(rtt.average < .milliseconds(30))
-    #expect(rtt.maximum < .milliseconds(80))
+    #expect(rtt.average < .milliseconds(30), "\(rtt.average)")
+    #expect(rtt.maximum < .milliseconds(80), "\(rtt.maximum)")
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func webRTCLoopbackDoesNotCountAStillSharedDisplayAsAStall() async throws {
+    let loopback = try await LatencyLoopback()
+    defer { loopback.close() }
+    try await Task.sleep(for: .seconds(1))
+    loopback.sendsFrames = false
+    try await Task.sleep(for: .seconds(3))
+    loopback.sendsFrames = true
+    try await Task.sleep(for: .seconds(1))
+    // The engine reads the statistics every second, which resolves the gap.
+    try await Task.sleep(for: .seconds(1))
+    let video = try #require(await loopback.controllerPeer.readStatistics().inboundVideo)
+    #expect(video.stalls == VideoStalls(count: 0, duration: .zero), "\(String(describing: video.stalls))")
+    #expect((video.framesDecoded ?? 0) > 60)
 }
 
 @Test(.timeLimit(.minutes(1))) @MainActor func statisticsShowWhereTheInputEchoSpentItsTime() async throws {
@@ -93,6 +116,8 @@ import Testing
     let video = WebRTCVideo()
     private(set) var posted: [PostedMouseEvent] = []
     private var frames: Task<Void, Never>?
+    /// A still shared display: ScreenCaptureKit delivers no new frames.
+    var sendsFrames = true
 
     init() async throws {
         WebRTCSessionFactory.initializeWebRTC()
@@ -126,9 +151,9 @@ import Testing
         try #require(await latencyWait(.seconds(8)) { self.host.state == .direct && self.controller.state == .direct })
         controller.setSessionWindowFocused(true)
         let frame = try latencyFrame(width: 640, height: 480)
-        frames = Task { [capture] in
+        frames = Task { [weak self, capture] in
             while !Task.isCancelled {
-                try? capture.deliverFrame(frame)
+                if self?.sendsFrames == true { try? capture.deliverFrame(frame) }
                 try? await Task.sleep(for: .milliseconds(16))
             }
         }

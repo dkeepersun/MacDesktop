@@ -275,12 +275,16 @@ enum WebRTCError: Error {
         stream: AsyncStream<PeerStatistics>, continuation: AsyncStream<PeerStatistics>.Continuation
     ) {
         let response = AsyncStream.makeStream(of: PeerStatistics.self, bufferingPolicy: .bufferingNewest(1))
-        connection.statistics { @Sendable [weak self, recoveryLog, encoderLog] report in
+        connection.statistics { @Sendable [weak self, recoveryLog, encoderLog, stalls = video?.stalls] report in
             let candidates = self?.candidateInterfaces.withLock { $0 } ?? LocalICECandidates()
-            response.continuation.yield(Self.statistics(
+            var statistics = Self.statistics(
                 from: report, localCandidates: candidates, recoveryLog: recoveryLog,
                 largestKeyFrameBytes: encoderLog?.largestKeyFrameBytes
-            ))
+            )
+            if let stalls, let video = statistics.inboundVideo {
+                statistics.inboundVideo?.stalls = stalls.read(packetsLost: video.packetsLost)
+            }
+            response.continuation.yield(statistics)
             response.continuation.finish()
         }
         return response
@@ -320,8 +324,7 @@ enum WebRTCError: Error {
                 jitterBufferDelay: video.number("jitterBufferDelay"),
                 jitterBufferEmittedCount: video.number("jitterBufferEmittedCount"),
                 totalDecodeTime: video.number("totalDecodeTime"), totalProcessingDelay: video.number("totalProcessingDelay"),
-                framesDropped: video.number("framesDropped"), freezeCount: video.number("freezeCount"),
-                totalFreezesDuration: video.number("totalFreezesDuration"),
+                framesDropped: video.number("framesDropped"),
                 decoderImplementation: video.values["decoderImplementation"] as? String,
                 jitterBufferTargetDelay: video.number("jitterBufferTargetDelay"),
                 frameWidth: video.number("frameWidth"), frameHeight: video.number("frameHeight"),
