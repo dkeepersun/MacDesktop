@@ -961,6 +961,36 @@ private enum SystemClipboardInterleaving: CaseIterable, Sendable {
     }
 }
 
+@Test @MainActor func finderCopyUsesTheConfiguredConfirmationThreshold() async throws {
+    let files = try TransferDirectories()
+    defer { files.remove() }
+    let threshold = 1024 * 1024
+    let exact = try files.sparseFile(named: "exact.bin", size: threshold)
+    let large = try files.sparseFile(named: "large.bin", size: threshold + 1)
+    var prompts: [LargeFileConfirmation] = []
+    let folderAdapter = LocalReceivingFolder(directory: files.destination, owner: .controller)
+    let configuration = FileTransferConfiguration(receivingFolder: folderAdapter, confirmationThresholdBytes: threshold) {
+        prompts.append($0)
+        return false
+    }
+    #expect(configuration.confirmationThresholdBytes == threshold)
+    let pair = ClipboardPair(fileConfiguration: configuration)
+    defer { pair.close() }
+    pair.hostClipboard.copyFiles([exact])
+    pair.host.checkClipboard()
+    try #require(await pair.waitFor { pair.hostChannel.controls.first?.type == .fileStart })
+    #expect(prompts.isEmpty)
+    let first = try #require(pair.hostChannel.controls.first)
+    pair.host.cancelFileTransfer(first.transferID)
+    pair.deliver()
+
+    pair.hostClipboard.copyFiles([large])
+    pair.host.checkClipboard()
+    try #require(await pair.waitFor { prompts.count == 1 })
+    #expect(prompts.first?.fileName == "large.bin")
+    #expect(prompts.first?.thresholdBytes == threshold)
+}
+
 @Test @MainActor func finderCopyStopsIfASourceAncestorBecomesALink() async throws {
     let files = try TransferDirectories()
     defer { files.remove() }
