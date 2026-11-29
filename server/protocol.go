@@ -70,10 +70,12 @@ type envelope struct {
 
 type registration struct {
 	envelope
-	Name           string         `json:"name"`
-	InstallationID string         `json:"installationId"`
-	AccessKey      string         `json:"accessKey,omitempty"`
-	SessionResume  *sessionResume `json:"sessionResume,omitempty"`
+	Name           string `json:"name"`
+	InstallationID string `json:"installationId"`
+	AccessKey      string `json:"accessKey,omitempty"`
+	// Issued by an account sign-in (POST /api/accounts/login). It replaces the access key (D-10).
+	DeviceCredential string         `json:"deviceCredential,omitempty"`
+	SessionResume    *sessionResume `json:"sessionResume,omitempty"`
 	// Registrations without a version predate DKS-257 and count as protocol 0.
 	ProtocolVersion int    `json:"protocolVersion,omitempty"`
 	AppVersion      string `json:"appVersion,omitempty"`
