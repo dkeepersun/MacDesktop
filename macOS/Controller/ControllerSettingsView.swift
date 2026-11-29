@@ -6,6 +6,9 @@ import SwiftUI
 enum ControllerSettingsPane: String, CaseIterable, Identifiable {
     case general, keyboardAndMouse, picture, filesAndClipboard, accountAndServer
 
+    /// The pane the settings window shows, kept in the standard user defaults.
+    static let storageKey = "controllerSettingsPane"
+
     var id: Self { self }
 
     var title: String {
@@ -34,7 +37,7 @@ struct ControllerSettingsView: View {
     @Bindable var preferences: ControllerPreferences
     let account: AccountServerSettings
     let toolbarDefaultChanged: (Bool) -> Void
-    @AppStorage("controllerSettingsPane") private var selection = ControllerSettingsPane.general
+    @AppStorage(ControllerSettingsPane.storageKey) private var selection = ControllerSettingsPane.general
 
     var body: some View {
         TabView(selection: $selection) {
@@ -300,6 +303,32 @@ private struct FilesClipboardSettingsPane: View {
     }
 }
 
+/// What the controller says about signing in and out, shared by the main window and the settings.
+enum ControllerAccountText {
+    static let signInEffect = "登录后，控制端只看到同一账号下的主机，看不到用访问密钥连接的主机。以后要改回访问密钥，需要机主在管理台移除这台控制端。"
+    static let signOutNote = "退出登录后控制端会断开，不会自动改用访问密钥。要改用访问密钥，请机主先在管理台移除这台控制端，然后在设置里保存访问密钥。"
+
+    static func notice(_ notice: ControllerSignInNotice?) -> String? {
+        switch notice {
+        case .usingAccessKey: "现在用访问密钥连接 Go 服务，可以先不登录。"
+        case .offline: "控制端现在离线，登录后自动连接。"
+        case .accountRequired:
+            "这台控制端之前登录过账号，Go 服务不再接受它的访问密钥。请重新登录；要改用访问密钥，请机主先在管理台移除这台控制端，然后在设置里保存访问密钥。"
+        case nil: nil
+        }
+    }
+
+    /// Asks before signing out; signing out ends the current session.
+    @MainActor static func confirmSignOut() -> Bool {
+        let alert = NSAlert()
+        alert.messageText = "退出登录？"
+        alert.informativeText = "会结束当前会话。" + signOutNote
+        alert.addButton(withTitle: "退出登录")
+        alert.addButton(withTitle: "取消")
+        return alert.runModal() == .alertFirstButtonReturn
+    }
+}
+
 struct AccountServerSettings: View {
     @State var name: String
     @State var accessKey: String
@@ -307,7 +336,9 @@ struct AccountServerSettings: View {
     @State private var saveSucceeded: Bool? = nil
     @State private var testResult: Result<Void, any Error>? = nil
     @State private var testTask: Task<Void, Never>? = nil
+    @State private var showsSignIn = false
     let controller: ControllerSessionEngine
+    let account: AccountSignIn
     let save: (String, String, String) -> Bool
 
     private var trimmedName: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -315,10 +346,35 @@ struct AccountServerSettings: View {
     var body: some View {
         Form {
             Section("账号") {
-                LabeledContent("当前账号", value: "未登录")
-                Text("账号登录推出之前，控制端用访问密钥连接 Go 服务。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                if let signedIn = account.credential {
+                    LabeledContent("当前账号") {
+                        HStack {
+                            Text(verbatim: signedIn.email)
+                            Button("退出登录") {
+                                guard ControllerAccountText.confirmSignOut() else { return }
+                                Task { await controller.signOut() }
+                            }
+                        }
+                    }
+                    Text(ControllerAccountText.signOutNote)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    LabeledContent("当前账号") {
+                        HStack {
+                            Text("未登录")
+                            Button("登录或注册…") { showsSignIn = true }
+                        }
+                    }
+                    if let notice = ControllerAccountText.notice(controller.signInNotice) {
+                        Text(notice)
+                            .font(.caption)
+                            .foregroundStyle(controller.signInNotice == .usingAccessKey ? Color.secondary : .red)
+                    }
+                    Text(ControllerAccountText.signInEffect)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
             Section("Go 服务") {
                 TextField("控制端名称", text: $name)
@@ -326,9 +382,14 @@ struct AccountServerSettings: View {
                 if let error = controller.accessKeyError {
                     Text("当前连接：\(error)").foregroundStyle(.red)
                 }
-                LabeledContent("服务器地址") {
+                if account.credential != nil {
+                    Text("已登录账号，连接 Go 服务时不使用访问密钥。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                LabeledContent("Go 服务地址") {
                     HStack(spacing: 8) {
-                        TextField("服务器地址", text: $serverAddress, prompt: Text(ServerAddress.builtIn))
+                        TextField("Go 服务地址", text: $serverAddress, prompt: Text(ServerAddress.builtIn))
                             .labelsHidden()
                         Button("测试连接", action: testConnection)
                             .disabled(trimmedName.isEmpty || testTask != nil)
@@ -358,6 +419,26 @@ struct AccountServerSettings: View {
             }
         }
         .formStyle(.grouped)
+        .sheet(isPresented: $showsSignIn) {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("登录账号").font(.headline)
+                Text(ControllerAccountText.signInEffect)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                AccountSignInForm(account)
+                    .frame(minHeight: 240)
+                HStack {
+                    Spacer()
+                    Button("取消") { showsSignIn = false }
+                        .keyboardShortcut(.cancelAction)
+                }
+            }
+            .padding()
+            .frame(width: 440)
+        }
+        .onChange(of: account.credential != nil) { _, signedIn in
+            if signedIn { showsSignIn = false }
+        }
         .onChange(of: name) { clearFeedback() }
         .onChange(of: Array(accessKey.utf8)) { clearFeedback() }
         .onChange(of: serverAddress) { clearFeedback() }

@@ -7,12 +7,14 @@ import SwiftUI
 struct ControllerApp: App {
     @NSApplicationDelegateAdaptor(ControllerAppDelegate.self) private var appDelegate
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.openSettings) private var openSettings
     @State private var accessKey = ControllerAccessKey.load()
     @State private var serverAddressOverride = ServerAddress.override()
     @State private var showsPermissions = false
     @State private var focusedSessionWindow: SessionWindow?
 
     private var controller: ControllerSessionEngine { appDelegate.controller }
+    private var account: AccountSignIn { appDelegate.account }
     private var video: WebRTCVideo { appDelegate.video }
 
     var body: some Scene {
@@ -37,9 +39,15 @@ struct ControllerApp: App {
             VStack(spacing: 0) {
                 serverStatusRow
                 Divider()
+                accountRow
+                Divider()
                 permissionPanel
                 Divider()
-                hostCards
+                if controller.needsSignIn {
+                    signInPanel
+                } else {
+                    hostCards
+                }
                 if case .disconnected = controller.state {
                     Divider()
                     Text(controller.state.label)
@@ -60,6 +68,70 @@ struct ControllerApp: App {
                 showSessionWindow()
             }
         }
+        .onChange(of: controller.needsSignIn) { _, needsSignIn in
+            // For example the owner removed this controller during a session: show why, and the sign-in.
+            if needsSignIn, !appDelegate.isTerminating { openWindow(id: "controller") }
+        }
+    }
+
+    private var accountRow: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "person.crop.circle")
+                .foregroundStyle(.secondary)
+                .accessibilityHidden(true)
+            if let signedIn = account.credential {
+                Text(verbatim: "账号 \(signedIn.email)")
+                    .font(.callout)
+                    .lineLimit(1)
+                    .help(signedIn.email)
+                Spacer(minLength: 0)
+                Button("退出登录") {
+                    guard ControllerAccountText.confirmSignOut() else { return }
+                    Task { await controller.signOut() }
+                }
+            } else {
+                Text(controller.signInNotice == .usingAccessKey ? "未登录账号 · 用访问密钥连接" : "未登录账号")
+                    .font(.callout)
+                Spacer(minLength: 0)
+                if !controller.needsSignIn {
+                    Button("登录…", action: showAccountSettings)
+                }
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 9)
+    }
+
+    private var signInPanel: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("登录账号").font(.headline)
+            Text("登录后直接看到同一账号下的主机，点击即可连接，不用填地址或访问密钥。")
+                .font(.callout)
+            if let notice = ControllerAccountText.notice(controller.signInNotice) {
+                Text(notice)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            }
+            // The form scrolls by itself; it takes the height that is left.
+            AccountSignInForm(account)
+                .frame(minHeight: 200)
+            HStack(alignment: .firstTextBaseline) {
+                Text(ControllerAccountText.signInEffect)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: 8)
+                Button("改用访问密钥…", action: showAccountSettings)
+                    .buttonStyle(.link)
+            }
+        }
+        .frame(maxWidth: 480, maxHeight: .infinity, alignment: .topLeading)
+        .padding(16)
+        .frame(maxWidth: .infinity)
+    }
+
+    private func showAccountSettings() {
+        UserDefaults.standard.set(ControllerSettingsPane.accountAndServer.rawValue, forKey: ControllerSettingsPane.storageKey)
+        openSettings()
     }
 
     private var settings: some Scene {
@@ -77,7 +149,8 @@ struct ControllerApp: App {
 
     private var accountSettings: AccountServerSettings {
         AccountServerSettings(
-            name: controller.name, accessKey: accessKey, serverAddress: serverAddressOverride, controller: controller
+            name: controller.name, accessKey: accessKey, serverAddress: serverAddressOverride, controller: controller,
+            account: appDelegate.account
         ) { name, newAccessKey, newAddress in
             if !accessKey.utf8.elementsEqual(newAccessKey.utf8) {
                 guard ControllerAccessKey.save(newAccessKey) else { return false }
@@ -185,7 +258,8 @@ struct ControllerApp: App {
                 ContentUnavailableView {
                     Label("暂无主机", systemImage: "desktopcomputer")
                 } description: {
-                    Text("主机连接到同一 Go 服务后会出现在这里。")
+                    Text(account.credential == nil ? "主机连接到同一 Go 服务后会出现在这里。"
+                         : "在 Mac mini 上安装主机并登录同一账号。")
                 } actions: {
                     SettingsLink { Text("打开设置") }
                 }
@@ -334,6 +408,7 @@ private final class ControllerAppDelegate: NSObject, NSApplicationDelegate {
     private static let resumeHostArgument = "--resume-host"
     private static let resumeHostKey = "resumeHostAfterLastWindowClosed"
     let controller: ControllerSessionEngine
+    let account: AccountSignIn
     let video: WebRTCVideo
     let diagnostics: DiagnosticExporter
     let preferences: ControllerPreferences
@@ -362,8 +437,16 @@ private final class ControllerAppDelegate: NSObject, NSApplicationDelegate {
         let requestedHostID = arguments.firstIndex(of: Self.resumeHostArgument).flatMap {
             arguments.dropFirst($0 + 1).first
         }
+        // The engine keeps the sign-in on the address it connects to (`connect(to:)`).
+        let account = AccountSignIn(
+            device: AccountDevice(role: .controller, installationID: identity.id, name: identity.name),
+            serverAddress: ServerAddress.resolve(override: ServerAddress.override()),
+            storage: KeychainDeviceCredentialStore(for: .controller)
+        )
+        self.account = account
         let controller = ControllerSessionEngine(
             name: identity.name, installationID: identity.id, makePeer: WebRTCSessionFactory(video: video).makePeer,
+            account: account,
             keyboardCapturePreferred: defaults.bool(forKey: preferenceKey),
             saveKeyboardCapturePreference: { defaults.set($0, forKey: preferenceKey) },
             savedHostID: savedHostID, resumeHostID: requestedHostID,
