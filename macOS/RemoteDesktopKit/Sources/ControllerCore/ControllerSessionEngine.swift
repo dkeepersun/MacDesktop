@@ -1731,19 +1731,14 @@ enum MouseInputDropReason: String {
         await connection?.close(with: .goingAway, finalMessage: finalMessage)
     }
 
-    public func sessionWindowClosed(isLastWindow: Bool = false) {
+    /// Closing the session window ends the session like「断开」(DKS-498): the host hears it and nothing reconnects.
+    public func sessionWindowClosed() {
         hiddenPictureTimer?.cancel()
         hiddenPictureTimer = nil
         sessionWindowVisible = true
         sessionWindowStaysHidden = false
         fullScreenPicture = nil
-        if !isLastWindow {
-            _ = endUserSession()
-        } else if reconnection != nil {
-            sendSessionEndToHost()
-            // Cancel before a late frame can mark this session for restoration.
-            finishReconnect(.peerEnded)
-        }
+        _ = endUserSession()
     }
 
     private func endUserSession() -> Task<Void, Never>? {

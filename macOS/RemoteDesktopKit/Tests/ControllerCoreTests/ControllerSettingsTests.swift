@@ -21,7 +21,6 @@ import Testing
     #expect(preferences.remembersSessionWindowFrame)
     #expect(preferences.defaultZoom == .fit)
     #expect(preferences.originalSizePan == .atEdges)
-    #expect(preferences.showsConnectionQuality)
     #expect(preferences.receivingFolder == nil)
     #expect(preferences.largeFileConfirmationBytes == 2 * 1024 * 1024 * 1024)
     #expect(preferences.session == ControllerSessionSettings())
@@ -50,7 +49,6 @@ import Testing
         preferences.remembersSessionWindowFrame = false
         preferences.defaultZoom = .original
         preferences.originalSizePan = .followsPointer
-        preferences.showsConnectionQuality = false
         preferences.receivingFolder = folder
         preferences.largeFileConfirmationBytes = 512 * 1024 * 1024
         preferences.session.reconnectsAutomatically = false
@@ -62,7 +60,7 @@ import Testing
         preferences.session.scrollSpeed = 2.5
         preferences.session.matchesHostResolutionInFullScreen = true
     }
-    #expect(changes == 17)
+    #expect(changes == 16)
 
     let relaunched = ControllerPreferences(defaults: defaults)
     #expect(relaunched.fullScreenMode == .currentSpace)
@@ -71,7 +69,6 @@ import Testing
     #expect(!relaunched.remembersSessionWindowFrame)
     #expect(relaunched.defaultZoom == .original)
     #expect(relaunched.originalSizePan == .followsPointer)
-    #expect(!relaunched.showsConnectionQuality)
     #expect(relaunched.receivingFolder == folder)
     #expect(relaunched.largeFileConfirmationBytes == 512 * 1024 * 1024)
     #expect(relaunched.session == ControllerSessionSettings(
@@ -535,7 +532,7 @@ import Testing
 
     // Closing a hidden window leaves the next window's picture running.
     controller.setSessionWindowVisible(false)
-    controller.sessionWindowClosed(isLastWindow: true)
+    controller.sessionWindowClosed()
     try await Task.sleep(for: .milliseconds(700))
     #expect(!controller.isVideoPaused)
 }
@@ -614,7 +611,7 @@ private let fullScreenPicture = ControllerScreen(width: 1512, height: 950, scale
     defer { session.finish() }
     // A window closed in full screen does not always report leaving it.
     session.controller.setFullScreenPicture(fullScreenPicture)
-    session.controller.sessionWindowClosed(isLastWindow: true)
+    session.controller.sessionWindowClosed()
     try await session.start()
 
     #expect(session.peer.videoRequests == [SessionVideoRequest(priority: .quality, paused: false)])
@@ -723,10 +720,18 @@ private let panPicture = CGSize(width: 1000, height: 900)
     let original = window.frame
     let originalOptions = NSApp.presentationOptions
 
+    // The separate AppKit test app clicks the green button into this mode: a click
+    // here leaves AppKit work behind that ends the Swift Testing process.
     window.perform(.fullScreen)
     #expect(window.fillsCurrentSpace)
     #expect(!window.styleMask.contains(.fullScreen))
     #expect(window.frame == screen.frame)
+    // The filled screen shows only the picture: the title bar comes back when it ends.
+    #expect(window.contentView?.frame.size == screen.frame.size)
+    #expect(window.titleVisibility == .hidden)
+    for button in [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton] {
+        #expect(window.standardWindowButton(button)?.isHidden == true)
+    }
     #expect(window.presentation.isFullScreen)
     #expect(window.presentation.effectiveZoom == .fit)
     #expect(NSApp.presentationOptions == [.hideDock, .autoHideMenuBar])
@@ -740,6 +745,11 @@ private let panPicture = CGSize(width: 1000, height: 900)
     window.perform(.fullScreen)
     #expect(!window.fillsCurrentSpace)
     #expect(window.frame == original)
+    #expect(window.titleVisibility == .visible)
+    #expect(!window.styleMask.contains(.fullSizeContentView))
+    for button in [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton] {
+        #expect(window.standardWindowButton(button)?.isHidden == false)
+    }
     #expect(!window.presentation.isFullScreen)
     #expect(NSApp.presentationOptions == originalOptions)
 
@@ -776,14 +786,14 @@ private let panPicture = CGSize(width: 1000, height: 900)
     preferences.remembersSessionWindowFrame = false
     let forgetting = settingsWindow(preferences, defaults: defaults)
     forgetting.applyFramePreference(autosaveName: name)
-    #expect(forgetting.frame.size == CGSize(width: 480, height: 270))
+    #expect(forgetting.contentLayoutRect.size == CGSize(width: 480, height: 270))
     forgetting.close()
 
     // Remembering again starts from the default instead of a frame saved before the setting was off.
     preferences.remembersSessionWindowFrame = true
     let again = settingsWindow(preferences, defaults: defaults)
     again.applyFramePreference(autosaveName: name)
-    #expect(again.frame.size == CGSize(width: 480, height: 270))
+    #expect(again.contentLayoutRect.size == CGSize(width: 480, height: 270))
     again.close()
 }
 

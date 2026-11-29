@@ -13,7 +13,7 @@
 - 接收端只保留一个待交付槽位。较新的完整复制通过校验后才可替换已有的待交付副本。
 - 未收到有效的 `end` 时，下一个通过校验且 UUID 不同的 `start` 接替未完成的接收。
 - `cancel` 丢弃对应传输在 `end` 前的未完成接收。
-- `error` 携带 `reason`。接收端用 `invalidContent` 或 `clipboardWriteFailed` 通知失败。主机拒绝本地超限复制时发送 `clipboardTooLarge`（字节上限）或 `clipboardTooManyItems`（项目或格式数上限），用新 UUID 标识事件。超限事件没有对应的 `start`、块或 `end`。控制端本地超限时直接向工具栏发出事件。
+- `error` 携带 `reason`。接收端用 `invalidContent` 或 `clipboardWriteFailed` 通知失败。主机拒绝本地超限复制时发送 `clipboardTooLarge`（字节上限）或 `clipboardTooManyItems`（项目或格式数上限），用新 UUID 标识事件。超限事件没有对应的 `start`、块或 `end`。控制端本地超限时直接在会话窗口左下角显示提示。
 - 任一端读到当前本机剪贴板内容无效时，用新 UUID 发送独立的 `invalidContent` 通知。该 UUID 没有对应的 `start`、块或 `end`。
 
 ## 访达文件
