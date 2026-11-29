@@ -2,6 +2,9 @@ import Foundation
 import Synchronization
 @preconcurrency import WebRTC
 
+// Encoded frames the host and controller keep matching to their options, QP or receipt; older ones are dropped.
+let recentVideoFrameLimit = 16
+
 enum H264FrameQP {
     struct Sample {
         let qp: Int
@@ -145,7 +148,7 @@ final class H264VideoQuality: Sendable {
     func submit(timestamp: UInt32, sample: H264FrameQP.Sample?, captureAge: Duration?, at now: ContinuousClock.Instant = .now) {
         state.withLock { state in
             guard state.connectedAt != nil, !state.pending.contains(where: { $0.timestamp == timestamp }) else { return }
-            if state.pending.count == 16 { state.pending.removeFirst() }
+            if state.pending.count == recentVideoFrameLimit { state.pending.removeFirst() }
             state.pending.append(.init(timestamp: timestamp, sequence: state.nextSequence, sample: sample,
                                        arrivedAt: now, captureAge: captureAge))
             state.nextSequence += 1

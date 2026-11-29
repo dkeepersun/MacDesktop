@@ -24,7 +24,7 @@ final class VideoRefinementReceipts: Sendable {
             guard $0.enabled else { return nil }
             let id = $0.nextID
             $0.nextID &+= 1
-            $0.pending.removeValue(forKey: id &- 16)
+            $0.pending.removeValue(forKey: id &- UInt32(recentVideoFrameLimit))
             $0.pending[id] = onDelivered
             return id
         }

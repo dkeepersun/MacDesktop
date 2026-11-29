@@ -176,7 +176,7 @@ final class ObservedH264Encoder: RTCVideoEncoderH264 {
         }
         if let options {
             pendingFrames.withLock {
-                if $0.count == 16 { $0.removeFirst() }
+                if $0.count == recentVideoFrameLimit { $0.removeFirst() }
                 $0.append(.init(timestamp: UInt32(bitPattern: frame.timeStamp), options: options))
             }
         }
