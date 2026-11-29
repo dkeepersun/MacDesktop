@@ -153,7 +153,7 @@ enum MouseInputDropReason: String {
     @ObservationIgnored public private(set) var accessKey = ""
     /// The account sign-in. While signed in, the controller registers with its device credential instead of
     /// the access key (which stays available until D-10).
-    public let account: AccountSignIn?
+    private let account: AccountSignIn?
     /// The credential the current connection registers with; `nil` registers with the access key.
     private var registeredCredential: String?
     private var connectionTask: Task<Void, Never>?
@@ -1000,7 +1000,7 @@ enum MouseInputDropReason: String {
                 if (error as? SignalingCloseError)?.code == .protocolCode(.policyViolation) {
                     failure = .other("Go 服务拒绝测试登记，请确认 Go 服务支持连接测试")
                 } else {
-                    failure = ServerConnectionFailure(error).registered(withCredential: credential != nil)
+                    failure = ServerConnectionFailure(error).interpreted(registeredWithCredential: credential != nil)
                 }
                 outcomes.continuation.yield(.failure(failure))
             }
@@ -1148,8 +1148,8 @@ enum MouseInputDropReason: String {
 
             guard !Task.isCancelled, socket === connection else { return }
             if registrationTimedOut { failure = .timeout }
-            // Without a credential there is nothing to forget (a failed keychain read must not delete a valid one).
-            failure = failure.registered(withCredential: credential != nil)
+            // A 4007 for the access key leaves the keychain alone: a failed keychain read must not delete a valid one.
+            failure = failure.interpreted(registeredWithCredential: credential != nil)
             if failure == .credentialRejected, let credential {
                 // Retrying with the same credential would be refused forever: sign in again instead.
                 // Forget only that credential; a sign-in may have replaced it meanwhile.

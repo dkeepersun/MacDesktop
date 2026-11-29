@@ -23,7 +23,7 @@ public enum ServerConnectionFailure: LocalizedError, Equatable {
 
     public var errorDescription: String? {
         switch self {
-        case .invalidAddress: "服务器地址无效"
+        case .invalidAddress: "Go 服务地址无效"
         case .addressResolution: "地址解析失败"
         case .certificate: "证书验证失败"
         case .accessDenied: "访问密钥无效"
@@ -60,11 +60,9 @@ public enum ServerConnectionFailure: LocalizedError, Equatable {
     }
 
     /// What a refused registration means, given whether it carried a device credential.
-    func registered(withCredential: Bool) -> Self {
+    func interpreted(registeredWithCredential withCredential: Bool) -> Self {
         switch self {
-        // The access key was refused because this installation signed in to an account before.
         case .credentialRejected where !withCredential: .accountRequired
-        // A Go service that predates accounts ignores the credential and asks for the access key.
         case .accessDenied where withCredential: .accountsUnsupported
         default: self
         }

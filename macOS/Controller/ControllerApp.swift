@@ -85,10 +85,7 @@ struct ControllerApp: App {
                     .lineLimit(1)
                     .help(signedIn.email)
                 Spacer(minLength: 0)
-                Button("退出登录") {
-                    guard ControllerAccountText.confirmSignOut() else { return }
-                    Task { await controller.signOut() }
-                }
+                Button("退出登录") { ControllerAccountText.signOut(controller) }
             } else {
                 Text(controller.signInNotice == .usingAccessKey ? "未登录账号 · 用访问密钥连接" : "未登录账号")
                     .font(.callout)
@@ -127,6 +124,12 @@ struct ControllerApp: App {
         .frame(maxWidth: 480, maxHeight: .infinity, alignment: .topLeading)
         .padding(16)
         .frame(maxWidth: .infinity)
+    }
+
+    /// The account's host list arrived and it is empty, rather than not having arrived yet.
+    private var signedInAndConnected: Bool {
+        guard account.credential != nil, case .connected = controller.serverStatus else { return false }
+        return true
     }
 
     private func showAccountSettings() {
@@ -258,8 +261,8 @@ struct ControllerApp: App {
                 ContentUnavailableView {
                     Label("暂无主机", systemImage: "desktopcomputer")
                 } description: {
-                    Text(account.credential == nil ? "主机连接到同一 Go 服务后会出现在这里。"
-                         : "在 Mac mini 上安装主机并登录同一账号。")
+                    Text(signedInAndConnected ? "在 Mac mini 上安装主机并登录同一账号。"
+                         : "主机连接到同一 Go 服务后会出现在这里。")
                 } actions: {
                     SettingsLink { Text("打开设置") }
                 }

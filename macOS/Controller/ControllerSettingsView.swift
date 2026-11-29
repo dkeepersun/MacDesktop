@@ -318,14 +318,17 @@ enum ControllerAccountText {
         }
     }
 
-    /// Asks before signing out; signing out ends the current session.
-    @MainActor static func confirmSignOut() -> Bool {
+    static let signInEndsSession = "登录后控制端用账号重新连接 Go 服务，正在进行的会话会结束。"
+
+    /// Asks before signing out, since signing out ends the current session.
+    @MainActor static func signOut(_ controller: ControllerSessionEngine) {
         let alert = NSAlert()
         alert.messageText = "退出登录？"
         alert.informativeText = "会结束当前会话。" + signOutNote
         alert.addButton(withTitle: "退出登录")
         alert.addButton(withTitle: "取消")
-        return alert.runModal() == .alertFirstButtonReturn
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        Task { await controller.signOut() }
     }
 }
 
@@ -350,10 +353,7 @@ struct AccountServerSettings: View {
                     LabeledContent("当前账号") {
                         HStack {
                             Text(verbatim: signedIn.email)
-                            Button("退出登录") {
-                                guard ControllerAccountText.confirmSignOut() else { return }
-                                Task { await controller.signOut() }
-                            }
+                            Button("退出登录") { ControllerAccountText.signOut(controller) }
                         }
                     }
                     Text(ControllerAccountText.signOutNote)
@@ -425,6 +425,11 @@ struct AccountServerSettings: View {
                 Text(ControllerAccountText.signInEffect)
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                if controller.state.active {
+                    Text(ControllerAccountText.signInEndsSession)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
                 AccountSignInForm(account)
                     .frame(minHeight: 240)
                 HStack {
