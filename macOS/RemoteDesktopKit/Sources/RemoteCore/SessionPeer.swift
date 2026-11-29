@@ -10,6 +10,7 @@ public enum InputChannelEvent: Sendable {
     case message(InputMessage)
     case hostVideoDiagnostics(HostVideoDiagnostics)
     case sessionVideo(SessionVideoRequest)
+    case hostCaptureStatus(HostCaptureStatus)
     case closed
 }
 
@@ -18,6 +19,7 @@ package enum InputChannelMessage {
     case cursor(CursorShape)
     case hostVideoDiagnostics(HostVideoDiagnostics)
     case sessionVideo(SessionVideoRequest)
+    case hostCaptureStatus(HostCaptureStatus)
 }
 
 package struct InputChannelReceiver {
@@ -37,6 +39,10 @@ package struct InputChannelReceiver {
         if data.count <= SessionVideoRequest.maxFrameBytes,
            let request = try? decoder.decode(SessionVideoRequest.self, from: data) {
             return .sessionVideo(request)
+        }
+        if data.count <= HostCaptureStatus.maxFrameBytes,
+           let status = try? decoder.decode(HostCaptureStatus.self, from: data) {
+            return .hostCaptureStatus(status)
         }
         return cursorReceiver.receive(data).map(InputChannelMessage.cursor)
     }

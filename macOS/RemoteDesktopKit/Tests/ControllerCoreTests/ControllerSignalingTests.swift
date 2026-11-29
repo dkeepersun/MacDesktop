@@ -3986,6 +3986,8 @@ private func makeTestFrame(width: Int, height: Int) throws -> CVPixelBuffer {
             fixture.peer.onCursor?(shape)
         case .hostVideoDiagnostics(let sample):
             fixture.peer.onInput?(.hostVideoDiagnostics(sample))
+        case .hostCaptureStatus(let status):
+            fixture.peer.onInput?(.hostCaptureStatus(status))
         case .sessionVideo, nil: break
         }
     }

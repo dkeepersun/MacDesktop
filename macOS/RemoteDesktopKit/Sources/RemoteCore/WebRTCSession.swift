@@ -416,6 +416,7 @@ enum WebRTCError: Error {
             case .cursor(let shape): onCursor?(shape)
             case .hostVideoDiagnostics(let sample): onInput?(.hostVideoDiagnostics(sample))
             case .sessionVideo(let request): onInput?(.sessionVideo(request))
+            case .hostCaptureStatus(let status): onInput?(.hostCaptureStatus(status))
             case nil: break
             }
         }

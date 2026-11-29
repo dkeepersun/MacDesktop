@@ -973,7 +973,7 @@ public enum HostSessionState: Equatable, Sendable {
             case .sessionVideo(let request):
                 logger.notice("Session video priority=\(request.priority.rawValue, privacy: .public) paused=\(request.paused, privacy: .public)")
                 (session.peer as? any HostSessionPeer)?.applySessionVideo(request)
-            case .hostVideoDiagnostics:
+            case .hostVideoDiagnostics, .hostCaptureStatus:
                 break
             }
         }
@@ -988,7 +988,7 @@ public enum HostSessionState: Equatable, Sendable {
                 lastHoverID = message.eventID
             case .closed:
                 session.peer.onPointer = nil
-            case .opened, .hostVideoDiagnostics, .sessionVideo:
+            case .opened, .hostVideoDiagnostics, .sessionVideo, .hostCaptureStatus:
                 break
             }
         }
