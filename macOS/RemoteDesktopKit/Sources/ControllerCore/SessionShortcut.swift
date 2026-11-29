@@ -1,3 +1,4 @@
+import CoreGraphics
 import RemoteCore
 
 public enum SessionShortcut: CaseIterable {
@@ -17,6 +18,21 @@ public enum SessionShortcut: CaseIterable {
             default: key.code
             }
         }.joined()
+    }
+
+    /// Whether a chord is one of the macOS shortcuts the settings can keep on the controller.
+    static func isSystemShortcut(_ modifiers: KeyChord.Modifiers, _ key: PhysicalKey) -> Bool {
+        allCases.contains { shortcut in
+            let (chordModifiers, chordKey) = shortcut.chord
+            let flags = chordModifiers.reduce(into: CGEventFlags()) { flags, modifier in
+                if let matching = KeyboardModifier.matching(modifier) { flags.formUnion(matching.flags) }
+            }
+            return chordKey == key && KeyChord.Modifiers(flags: flags) == modifiers
+        }
+    }
+
+    public static var systemShortcutLabels: String {
+        allCases.map(\.keyCombinationLabel).joined(separator: "、")
     }
 
     var chord: (modifiers: [PhysicalKey], key: PhysicalKey) {

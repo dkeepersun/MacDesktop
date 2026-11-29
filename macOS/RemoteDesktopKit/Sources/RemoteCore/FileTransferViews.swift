@@ -62,16 +62,17 @@ public struct FileTransferRows: View {
         func show(_ request: LargeFileConfirmation, completion: CheckedContinuation<Bool, Never>) {
             self.completion = completion
             let size = ByteCountFormatter.string(fromByteCount: Int64(request.byteCount), countStyle: .binary)
+            let threshold = ByteCountFormatter.string(fromByteCount: Int64(request.thresholdBytes), countStyle: .binary)
             let detail = request.fileCount == 1
                 ? "「\(request.fileName)」的大小为 \(size)。"
-                : "有 \(request.fileCount) 个文件超过 2 GB，最大的文件「\(request.fileName)」为 \(size)。"
+                : "有 \(request.fileCount) 个文件超过 \(threshold)，最大的文件「\(request.fileName)」为 \(size)。"
             let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 400, height: 145),
                                 styleMask: [.titled, .closable], backing: .buffered, defer: false)
             panel.title = "文件传输"
             panel.isReleasedWhenClosed = false
             panel.delegate = self
             panel.contentView = NSHostingView(rootView: VStack(alignment: .leading, spacing: 12) {
-                Text("要发送超过 2 GB 的文件吗？").font(.headline)
+                Text(verbatim: "要发送超过 \(threshold) 的文件吗？").font(.headline)
                 Text(verbatim: detail).lineLimit(3)
                 HStack {
                     Spacer()

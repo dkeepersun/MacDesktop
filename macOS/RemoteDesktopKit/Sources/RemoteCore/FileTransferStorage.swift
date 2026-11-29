@@ -171,17 +171,25 @@ public struct LargeFileConfirmation: Sendable {
     public let fileName: String
     public let byteCount: Int
     public let fileCount: Int
+    /// Files larger than this needed the confirmation.
+    public let thresholdBytes: Int
 }
 
 public struct FileTransferConfiguration: Sendable {
+    public static let defaultConfirmationThresholdBytes = 2 * 1024 * 1024 * 1024
+
     public let receivingFolder: any FileReceivingFolder
+    /// Sending a file larger than this asks for confirmation first.
+    public let confirmationThresholdBytes: Int
     let confirm: @MainActor @Sendable (LargeFileConfirmation) async -> Bool
 
     public init(
         receivingFolder: any FileReceivingFolder,
+        confirmationThresholdBytes: Int = defaultConfirmationThresholdBytes,
         confirmLargeFiles: @escaping @MainActor @Sendable (LargeFileConfirmation) async -> Bool = { _ in false }
     ) {
         self.receivingFolder = receivingFolder
+        self.confirmationThresholdBytes = max(0, confirmationThresholdBytes)
         confirm = confirmLargeFiles
     }
 
@@ -233,7 +241,6 @@ struct FileManifest: Sendable {
 
     static let maximumManifestBytes = 16 * 1024 * 1024
     static let maximumWireBytes = (Int(UInt32.max) + 1) * TransferChunk.maximumPayloadSize
-    static let confirmationThreshold = 2 * 1024 * 1024 * 1024
 
     let entries: [Entry]
 
@@ -420,7 +427,7 @@ struct FileSelection: Sendable {
     let confirmation: LargeFileConfirmation?
     var firstName: String? { entries.first?.manifest.name }
 
-    init(urls: [URL]) throws {
+    init(urls: [URL], confirmationThreshold: Int = FileTransferConfiguration.defaultConfirmationThresholdBytes) throws {
         var entries: [SourceEntry] = []
         var manifest = Data([0x5B])
         let encoder = JSONEncoder()
@@ -456,7 +463,7 @@ struct FileSelection: Sendable {
                     throw FileTransferFault.sourceChanged
                 }
                 total += size
-                if size > FileManifest.confirmationThreshold {
+                if size > confirmationThreshold {
                     largeFileCount += 1
                     if size > (largest?.byteCount ?? 0) { largest = entry }
                 }
@@ -499,7 +506,8 @@ struct FileSelection: Sendable {
         byteCount = total
         skippedLinks = links
         confirmation = largest.map {
-            LargeFileConfirmation(fileName: $0.name, byteCount: $0.byteCount ?? 0, fileCount: largeFileCount)
+            LargeFileConfirmation(fileName: $0.name, byteCount: $0.byteCount ?? 0, fileCount: largeFileCount,
+                                  thresholdBytes: confirmationThreshold)
         }
     }
 }

@@ -1,0 +1,778 @@
+import AppKit
+import ControllerCore
+import Foundation
+import Network
+import RemoteCore
+import Testing
+
+@MainActor private func isolatedDefaults() -> UserDefaults {
+    let suite = "ControllerSettingsTests-\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suite)!
+    defaults.removePersistentDomain(forName: suite)
+    return defaults
+}
+
+@Test @MainActor func controllerPreferencesStartWithTheTicketDefaults() {
+    let preferences = ControllerPreferences(defaults: isolatedDefaults())
+
+    #expect(preferences.fullScreenMode == .separateSpace)
+    #expect(!preferences.fullScreenHidesDock)
+    #expect(!preferences.fullScreenHidesMenuBar)
+    #expect(preferences.remembersSessionWindowFrame)
+    #expect(preferences.defaultZoom == .fit)
+    #expect(preferences.originalSizePan == .atEdges)
+    #expect(preferences.showsConnectionQuality)
+    #expect(preferences.receivingFolder == nil)
+    #expect(preferences.largeFileConfirmationBytes == 2 * 1024 * 1024 * 1024)
+    #expect(preferences.session == ControllerSessionSettings())
+    #expect(preferences.session.reconnectsAutomatically)
+    #expect(!preferences.session.preventsDisplaySleep)
+    #expect(preferences.session.pausesHiddenVideo)
+    #expect(preferences.session.sendsSystemShortcuts)
+    #expect(preferences.session.keyRemaps.isEmpty)
+    #expect(preferences.session.scrollDirection == .followsSystem)
+    #expect(preferences.session.scrollSpeed == 1)
+}
+
+@Test @MainActor func controllerPreferencesPersistEachSettingAcrossLaunches() {
+    let defaults = isolatedDefaults()
+    let remap = KeyRemap(local: KeyChord(.option, "ArrowLeft"), remote: KeyChord(.command, "ArrowLeft"))
+    let folder = URL(filePath: "/tmp/接收", directoryHint: .isDirectory)
+    var changes = 0
+    do {
+        let preferences = ControllerPreferences(defaults: defaults)
+        preferences.onChange = { changes += 1 }
+        preferences.fullScreenMode = .currentSpace
+        preferences.fullScreenHidesDock = true
+        preferences.fullScreenHidesMenuBar = true
+        preferences.remembersSessionWindowFrame = false
+        preferences.defaultZoom = .original
+        preferences.originalSizePan = .followsPointer
+        preferences.showsConnectionQuality = false
+        preferences.receivingFolder = folder
+        preferences.largeFileConfirmationBytes = 512 * 1024 * 1024
+        preferences.session.reconnectsAutomatically = false
+        preferences.session.preventsDisplaySleep = true
+        preferences.session.pausesHiddenVideo = false
+        preferences.session.sendsSystemShortcuts = false
+        preferences.session.keyRemaps = [remap]
+        preferences.session.scrollDirection = .reversed
+        preferences.session.scrollSpeed = 2.5
+    }
+    #expect(changes == 16)
+
+    let relaunched = ControllerPreferences(defaults: defaults)
+    #expect(relaunched.fullScreenMode == .currentSpace)
+    #expect(relaunched.fullScreenHidesDock)
+    #expect(relaunched.fullScreenHidesMenuBar)
+    #expect(!relaunched.remembersSessionWindowFrame)
+    #expect(relaunched.defaultZoom == .original)
+    #expect(relaunched.originalSizePan == .followsPointer)
+    #expect(!relaunched.showsConnectionQuality)
+    #expect(relaunched.receivingFolder == folder)
+    #expect(relaunched.largeFileConfirmationBytes == 512 * 1024 * 1024)
+    #expect(relaunched.session == ControllerSessionSettings(
+        reconnectsAutomatically: false, preventsDisplaySleep: true, pausesHiddenVideo: false,
+        sendsSystemShortcuts: false, keyRemaps: [remap], scrollDirection: .reversed, scrollSpeed: 2.5
+    ))
+}
+
+@Test @MainActor func controllerPreferencesIgnoreUnreadableValuesAndClampTheScrollSpeed() {
+    let defaults = isolatedDefaults()
+    defaults.set("cinema", forKey: ControllerPreferences.Key.fullScreenMode)
+    defaults.set(Data("not json".utf8), forKey: ControllerPreferences.Key.keyRemaps)
+    defaults.set(40.0, forKey: ControllerPreferences.Key.scrollSpeed)
+    defaults.set(-1, forKey: ControllerPreferences.Key.largeFileConfirmationBytes)
+
+    let preferences = ControllerPreferences(defaults: defaults)
+    #expect(preferences.fullScreenMode == .separateSpace)
+    #expect(preferences.session.keyRemaps.isEmpty)
+    #expect(preferences.session.scrollSpeed == ControllerSessionSettings.scrollSpeedRange.upperBound)
+    #expect(preferences.largeFileConfirmationBytes == 2 * 1024 * 1024 * 1024)
+
+    preferences.session.scrollSpeed = 0
+    #expect(preferences.session.scrollSpeed == ControllerSessionSettings.scrollSpeedRange.lowerBound)
+}
+
+// MARK: - Session engine fixtures
+
+@MainActor private final class SettingsConnection: SignalingConnection {
+    private let incoming = AsyncStream.makeStream(of: (SignalingMessage, CheckedContinuation<Void, any Error>).self)
+    private let registered = AsyncStream.makeStream(of: Void.self)
+    private(set) var sent: [SignalingMessage] = []
+
+    func send(_ message: SignalingMessage) async throws { sent.append(message) }
+    func close(with code: NWProtocolWebSocket.CloseCode.Defined, finalMessage: SignalingMessage?) async { finish() }
+    func abort() { finish() }
+
+    func run(
+        registering register: @MainActor () async throws -> Void,
+        receiving receive: @MainActor (SignalingMessage) async throws -> Void
+    ) async throws {
+        try await register()
+        registered.continuation.yield()
+        for await (message, completion) in incoming.stream {
+            do {
+                try await receive(message)
+                completion.resume()
+            } catch {
+                completion.resume(throwing: error)
+                throw error
+            }
+        }
+    }
+
+    func waitForRegistration() async {
+        var registrations = registered.stream.makeAsyncIterator()
+        _ = await registrations.next()
+    }
+
+    func deliver(_ message: SignalingMessage) async throws {
+        try await withCheckedThrowingContinuation { completion in
+            if case .terminated = incoming.continuation.yield((message, completion)) {
+                completion.resume(throwing: CancellationError())
+            }
+        }
+    }
+
+    func finish() { incoming.continuation.finish() }
+}
+
+@MainActor private final class SettingsPeer: ControllerSessionPeer {
+    var onCursor: ((CursorShape) -> Void)?
+    var onICEConnectivityChange: ((ICEConnectivityChange) -> Void)?
+    private var pathMonitor = ICEPathMonitor()
+    var onPathChange: PeerPathHandler? {
+        get { pathMonitor.onPathChange }
+        set { pathMonitor.onPathChange = newValue }
+    }
+    let localCandidates = AsyncStream<ICECandidate> { $0.finish() }
+    var onInput: ((InputChannelEvent) -> Void)?
+    var onPointer: ((InputChannelEvent) -> Void)?
+    var isPointerChannelOpen = false
+    var hasInputBufferCapacity = true
+    let transferChannel: (any TransferChannel)? = nil
+    var acceptsVideoRequests = true
+    private(set) var inputSent: [InputMessage.Action] = []
+    private(set) var videoRequests: [SessionVideoRequest] = []
+    private(set) var closed = false
+
+    func sendPointer(_ message: InputMessage) -> Bool { false }
+    func sendInput(_ message: InputMessage) -> Bool {
+        inputSent.append(message.action)
+        return true
+    }
+    func sendSessionVideo(_ request: SessionVideoRequest) -> Bool {
+        guard acceptsVideoRequests else { return false }
+        videoRequests.append(request)
+        return true
+    }
+    func setRemoteDescription(_ sdp: String, type: SessionDescriptionType) async throws {}
+    func makeAnswer() async throws -> String { "answer" }
+    func addRemoteCandidate(_ candidate: ICECandidate) async throws {}
+    func readStatistics() async -> PeerStatistics { PeerStatistics() }
+    func close() {
+        pathMonitor.close()
+        closed = true
+    }
+
+    func failPath() async {
+        await pathMonitor.report(.failed)
+    }
+
+    var keys: [InputMessage.Action] {
+        inputSent.filter {
+            switch $0 {
+            case .keyDown, .keyUp: true
+            default: false
+            }
+        }
+    }
+
+    var scrolls: [ScrollInput] {
+        inputSent.compactMap {
+            guard case let .scroll(scroll, _) = $0 else { return nil }
+            return scroll
+        }
+    }
+
+    func clearInput() { inputSent.removeAll() }
+}
+
+@MainActor private final class SettingsKeyboard: KeyboardEventTap {
+    private var receive: (@MainActor (ControllerKeyEvent) -> Bool)?
+
+    func start(
+        receiving: @escaping @MainActor (ControllerKeyEvent) -> Bool,
+        interrupted: @escaping @MainActor (KeyboardEventTapInterruption) -> Void
+    ) -> Bool {
+        receive = receiving
+        return true
+    }
+
+    func stop() { receive = nil }
+
+    /// Returns whether the engine consumed the key instead of passing it to macOS.
+    @discardableResult func press(_ key: PhysicalKey, down: Bool = true, repeatKey: Bool = false) -> Bool {
+        receive?(ControllerKeyEvent(key: key, isDown: down, isRepeat: repeatKey)) ?? false
+    }
+}
+
+@MainActor private struct SettingsAccess: ControllerPermissionAccess {
+    let accessibilityGranted = true
+    func requestAuthorization() {}
+    func resetAccessibility() async -> AccessibilityResetResult { .reset }
+    func openSettings(_ url: URL) {}
+}
+
+@MainActor private final class RecordingDisplaySleep: DisplaySleepPrevention {
+    private(set) var events: [String] = []
+    var isHeld: Bool { events.last == "hold" }
+
+    func hold() { events.append("hold") }
+    func release() { events.append("release") }
+}
+
+@MainActor private struct SettingsSession {
+    let connection = SettingsConnection()
+    let peer = SettingsPeer()
+    let keyboard = SettingsKeyboard()
+    let displaySleep = RecordingDisplaySleep()
+    let controller: ControllerSessionEngine
+    let host = Device(role: .host, name: "Mac mini", installationID: "mini-1", online: true)
+
+    init(
+        settings: ControllerSessionSettings = ControllerSessionSettings(),
+        videoPriority: SessionVideoPriority = .quality,
+        saveVideoPriority: @escaping (SessionVideoPriority) -> Void = { _ in },
+        saveKeyboardCapture: @escaping (Bool) -> Void = { _ in },
+        clock: ReconnectClock? = nil
+    ) async throws {
+        controller = ControllerSessionEngine(
+            name: "MacBook", installationID: "install-1", makePeer: { [peer] _, _ in peer },
+            access: SettingsAccess(), makeConnection: { [connection] _ in connection }, keyboard: keyboard,
+            saveKeyboardCapturePreference: saveKeyboardCapture,
+            now: { clock?.now ?? .now },
+            sleepUntil: { deadline in
+                if let clock { try await clock.sleep(until: deadline) }
+                else { try await ContinuousClock().sleep(until: deadline) }
+            },
+            sessionSettings: settings, displaySleep: displaySleep,
+            videoPriority: videoPriority, saveVideoPriority: saveVideoPriority
+        )
+        controller.connect(to: "server")
+        await connection.waitForRegistration()
+        try await connection.deliver(SignalingMessage(.deviceList([host])))
+    }
+
+    func start(openInput: Bool = true) async throws {
+        try #require(await controller.requestSession(with: host))
+        try await connection.deliver(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
+        guard openInput else { return }
+        controller.setSessionWindowFocused(true)
+        controller.setSessionPictureReady(true)
+        peer.onInput?(.opened)
+    }
+
+    func finish() { connection.finish() }
+}
+
+// MARK: - Keyboard
+
+@Test(.timeLimit(.minutes(1))) @MainActor func keyRemapReplacesTheLocalChordUntilItsRowIsDisabled() async throws {
+    let remap = KeyRemap(local: KeyChord(.option, "ArrowLeft"), remote: KeyChord(.command, "ArrowLeft"))
+    let session = try await SettingsSession(settings: ControllerSessionSettings(keyRemaps: [remap]))
+    defer { session.finish() }
+    try await session.start()
+    let keyboard = session.keyboard
+    let peer = session.peer
+
+    #expect(keyboard.press("AltLeft"))
+    #expect(keyboard.press("ArrowLeft"))
+    #expect(keyboard.press("ArrowLeft", repeatKey: true))
+    #expect(keyboard.press("ArrowLeft", down: false))
+    #expect(keyboard.press("AltLeft", down: false))
+    #expect(peer.keys == [
+        .keyDown("AltLeft"),
+        .keyUp("AltLeft"), .keyDown("MetaLeft"), .keyDown("ArrowLeft"),
+        .keyDown("ArrowLeft", repeatKey: true),
+        .keyUp("ArrowLeft"), .keyUp("MetaLeft"), .keyDown("AltLeft"),
+        .keyUp("AltLeft"),
+    ])
+
+    peer.clearInput()
+    var disabled = remap
+    disabled.isEnabled = false
+    session.controller.sessionSettings.keyRemaps = [disabled]
+    keyboard.press("AltLeft")
+    keyboard.press("ArrowLeft")
+    keyboard.press("ArrowLeft", down: false)
+    keyboard.press("AltLeft", down: false)
+    #expect(peer.keys == [.keyDown("AltLeft"), .keyDown("ArrowLeft"), .keyUp("ArrowLeft"), .keyUp("AltLeft")])
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func keyRemapDoesNotRepressAModifierReleasedFirst() async throws {
+    let remap = KeyRemap(local: KeyChord(.command, "KeyQ"), remote: KeyChord([.control, .shift], "KeyQ"))
+    let session = try await SettingsSession(settings: ControllerSessionSettings(keyRemaps: [remap]))
+    defer { session.finish() }
+    try await session.start()
+    let keyboard = session.keyboard
+
+    keyboard.press("MetaLeft")
+    keyboard.press("KeyQ")
+    keyboard.press("MetaLeft", down: false)
+    keyboard.press("KeyQ", down: false)
+    // Without modifiers the row does not match.
+    keyboard.press("KeyQ")
+    keyboard.press("KeyQ", down: false)
+    #expect(session.peer.keys == [
+        .keyDown("MetaLeft"),
+        .keyUp("MetaLeft"), .keyDown("ControlLeft"), .keyDown("ShiftLeft"), .keyDown("KeyQ"),
+        .keyUp("KeyQ"), .keyUp("ShiftLeft"), .keyUp("ControlLeft"),
+        .keyDown("KeyQ"), .keyUp("KeyQ"),
+    ])
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: [true, false])
+@MainActor func systemShortcutsReachTheHostOnlyWhenTheSettingAllowsIt(sendsSystemShortcuts: Bool) async throws {
+    let session = try await SettingsSession(settings: ControllerSessionSettings(sendsSystemShortcuts: sendsSystemShortcuts))
+    defer { session.finish() }
+    try await session.start()
+    let keyboard = session.keyboard
+
+    #expect(keyboard.press("MetaLeft"))
+    #expect(keyboard.press("Tab") == sendsSystemShortcuts)
+    #expect(keyboard.press("Tab", down: false) == sendsSystemShortcuts)
+    // Other ⌘ chords still reach the host.
+    #expect(keyboard.press("KeyC"))
+    #expect(keyboard.press("KeyC", down: false))
+    #expect(keyboard.press("MetaLeft", down: false))
+    let tab: [InputMessage.Action] = sendsSystemShortcuts ? [.keyDown("Tab"), .keyUp("Tab")] : []
+    #expect(session.peer.keys == [.keyDown("MetaLeft")] + tab + [.keyDown("KeyC"), .keyUp("KeyC"), .keyUp("MetaLeft")])
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func automaticKeyboardCaptureSettingIsSavedAndStopsForwarding() async throws {
+    var saved: [Bool] = []
+    let session = try await SettingsSession(saveKeyboardCapture: { saved.append($0) })
+    defer { session.finish() }
+    try await session.start()
+    #expect(session.controller.automaticKeyboardCapture)
+    #expect(session.keyboard.press("KeyA"))
+
+    session.controller.setAutomaticKeyboardCapture(false)
+    #expect(!session.controller.automaticKeyboardCapture)
+    #expect(!session.controller.keyboardCaptureActive)
+    #expect(!session.keyboard.press("KeyB"))
+    session.controller.setAutomaticKeyboardCapture(false)
+    #expect(saved == [false])
+}
+
+// MARK: - Scrolling
+
+@Test(.timeLimit(.minutes(1)), arguments: [
+    (SessionScrollDirection.followsSystem, 1.0, 3.0, -6.0),
+    (.reversed, 1.0, -3.0, 6.0),
+    (.followsSystem, 2.5, 7.5, -15.0),
+    (.reversed, 0.5, -1.5, 3.0),
+])
+@MainActor func scrollSettingsAdjustTheDeltasSentToTheHost(
+    direction: SessionScrollDirection, speed: Double, expectedX: Double, expectedY: Double
+) async throws {
+    let session = try await SettingsSession(
+        settings: ControllerSessionSettings(scrollDirection: direction, scrollSpeed: speed)
+    )
+    defer { session.finish() }
+    try await session.start()
+    let picture = CGRect(x: 0, y: 0, width: 200, height: 100)
+
+    session.controller.mouse(.scroll(ScrollInput(deltaX: 3, deltaY: -6, scrollPhase: 2)), at: CGPoint(x: 50, y: 50),
+                             in: picture)
+    #expect(session.peer.scrolls == [ScrollInput(deltaX: expectedX, deltaY: expectedY, scrollPhase: 2)])
+}
+
+// MARK: - Reconnecting and power
+
+@Test(.timeLimit(.minutes(1)), arguments: [true, false])
+@MainActor func automaticReconnectSettingDecidesWhatAFailedPeerDoes(reconnects: Bool) async throws {
+    let session = try await SettingsSession(settings: ControllerSessionSettings(reconnectsAutomatically: reconnects))
+    defer { session.finish() }
+    try await session.start()
+    #expect(session.controller.state.active)
+
+    await session.peer.failPath()
+    if reconnects {
+        #expect(session.controller.state == .reconnecting)
+        #expect(session.controller.reconnectStartedAt != nil)
+    } else {
+        #expect(session.controller.state == .disconnected(.networkInterrupted))
+        #expect(session.controller.reconnectStartedAt == nil)
+    }
+    #expect(session.peer.closed)
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: [true, false])
+@MainActor func automaticReconnectSettingDecidesWhatALongICEDisconnectionDoes(reconnects: Bool) async throws {
+    let clock = ReconnectClock()
+    let session = try await SettingsSession(
+        settings: ControllerSessionSettings(reconnectsAutomatically: reconnects), clock: clock
+    )
+    defer { session.finish() }
+    try await session.start()
+    let connectivityChanged = try #require(session.peer.onICEConnectivityChange)
+
+    connectivityChanged(.disconnected)
+    #expect(session.controller.isNetworkUnstable)
+    clock.advance(to: 11)
+    try await waitUntil { !session.controller.state.active || session.controller.state == .reconnecting }
+    if reconnects {
+        #expect(session.controller.state == .reconnecting)
+    } else {
+        #expect(session.controller.state == .disconnected(.networkInterrupted))
+        #expect(session.controller.reconnectStartedAt == nil)
+    }
+    #expect(session.peer.closed)
+    #expect(!session.controller.isNetworkUnstable)
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func preventingDisplaySleepHoldsAnAssertionOnlyDuringTheSession() async throws {
+    let session = try await SettingsSession(settings: ControllerSessionSettings(preventsDisplaySleep: true))
+    defer { session.finish() }
+    let displaySleep = session.displaySleep
+    #expect(displaySleep.events.isEmpty)
+
+    try await session.start()
+    #expect(displaySleep.events == ["hold"])
+
+    // Turning the setting off mid-session releases immediately; turning it on holds again.
+    session.controller.sessionSettings.preventsDisplaySleep = false
+    #expect(displaySleep.events == ["hold", "release"])
+    session.controller.sessionSettings.preventsDisplaySleep = true
+    #expect(displaySleep.isHeld)
+
+    await session.controller.disconnect()
+    #expect(!session.controller.state.active)
+    #expect(displaySleep.events == ["hold", "release", "hold", "release"])
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func displaySleepIsNotHeldWhenTheSettingIsOff() async throws {
+    let session = try await SettingsSession()
+    defer { session.finish() }
+    try await session.start()
+    await session.controller.disconnect()
+    #expect(session.displaySleep.events.isEmpty)
+}
+
+// MARK: - Picture priority and hidden windows
+
+@Test(.timeLimit(.minutes(1))) @MainActor func pictureRequestDefaultsToQualityAndSwitchesWithoutANewPeer() async throws {
+    var saved: [SessionVideoPriority] = []
+    let session = try await SettingsSession(saveVideoPriority: { saved.append($0) })
+    defer { session.finish() }
+    try await session.start(openInput: false)
+    #expect(session.peer.videoRequests.isEmpty)
+
+    session.peer.onInput?(.opened)
+    #expect(session.controller.videoPriority == .quality)
+    #expect(session.peer.videoRequests == [SessionVideoRequest(priority: .quality, paused: false)])
+
+    session.controller.setVideoPriority(.smoothness)
+    session.controller.setVideoPriority(.smoothness)
+    #expect(saved == [.smoothness])
+    #expect(session.peer.videoRequests.last == SessionVideoRequest(priority: .smoothness, paused: false))
+    #expect(session.peer.videoRequests.count == 2)
+    #expect(!session.peer.closed)
+    #expect(session.connection.sent.filter { $0.kind == .sessionRequest }.count == 1)
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func hiddenSessionWindowPausesThePictureAndResumesWhenShown() async throws {
+    let session = try await SettingsSession(videoPriority: .smoothness)
+    defer { session.finish() }
+    try await session.start()
+    let controller = session.controller
+    let peer = session.peer
+    #expect(!controller.isVideoPaused)
+
+    controller.setSessionWindowVisible(false)
+    try await waitUntil { controller.isVideoPaused }
+    #expect(peer.videoRequests.last == SessionVideoRequest(priority: .smoothness, paused: true))
+
+    // Showing the window resumes at once, so the host restarts encoding with a key frame.
+    controller.setSessionWindowVisible(true)
+    #expect(!controller.isVideoPaused)
+    #expect(peer.videoRequests == [
+        SessionVideoRequest(priority: .smoothness, paused: false),
+        SessionVideoRequest(priority: .smoothness, paused: true),
+        SessionVideoRequest(priority: .smoothness, paused: false),
+    ])
+
+    // With the setting off a hidden window keeps the picture running.
+    controller.sessionSettings.pausesHiddenVideo = false
+    controller.setSessionWindowVisible(false)
+    try await Task.sleep(for: .milliseconds(700))
+    #expect(!controller.isVideoPaused)
+    #expect(peer.videoRequests.count == 3)
+    controller.sessionSettings.pausesHiddenVideo = true
+    #expect(controller.isVideoPaused)
+    #expect(peer.videoRequests.last == SessionVideoRequest(priority: .smoothness, paused: true))
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func brieflyHiddenSessionWindowKeepsThePictureRunning() async throws {
+    let session = try await SettingsSession()
+    defer { session.finish() }
+    try await session.start()
+    let controller = session.controller
+
+    // A Space switch or Mission Control covers the window for a moment.
+    controller.setSessionWindowVisible(false)
+    controller.setSessionWindowVisible(true)
+    try await Task.sleep(for: .milliseconds(700))
+    #expect(!controller.isVideoPaused)
+    #expect(session.peer.videoRequests == [SessionVideoRequest(priority: .quality, paused: false)])
+
+    // Closing a hidden window leaves the next window's picture running.
+    controller.setSessionWindowVisible(false)
+    controller.sessionWindowClosed(isLastWindow: true)
+    try await Task.sleep(for: .milliseconds(700))
+    #expect(!controller.isVideoPaused)
+}
+
+@MainActor private func waitUntil(_ condition: () -> Bool) async throws {
+    let deadline = ContinuousClock.now + .seconds(5)
+    while !condition() {
+        try #require(ContinuousClock.now < deadline, "Timed out waiting for the condition")
+        try await Task.sleep(for: .milliseconds(10))
+    }
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func pictureRequestRetriesUntilTheInputChannelAcceptsIt() async throws {
+    let session = try await SettingsSession()
+    defer { session.finish() }
+    session.peer.acceptsVideoRequests = false
+    try await session.start()
+    #expect(session.peer.videoRequests.isEmpty)
+
+    session.peer.acceptsVideoRequests = true
+    let deadline = ContinuousClock.now + .seconds(5)
+    while session.peer.videoRequests.isEmpty, ContinuousClock.now < deadline {
+        try await Task.sleep(for: .milliseconds(20))
+    }
+    #expect(session.peer.videoRequests == [SessionVideoRequest(priority: .quality, paused: false)])
+}
+
+// MARK: - Original-size panning
+
+private let panViewport = CGSize(width: 400, height: 300)
+private let panPicture = CGSize(width: 1000, height: 900)
+
+@Test func edgePanningIgnoresMovesInsideThePictureAndPansAtTheEdges() {
+    func pan(_ pointer: CGPoint, _ movement: CGVector, from origin: CGPoint) -> CGPoint {
+        SessionPan.origin(for: .atEdges, pointer: pointer, movement: movement, current: origin,
+                          viewport: panViewport, content: panPicture)
+    }
+    let start = CGPoint(x: 300, y: 200)
+    #expect(pan(CGPoint(x: 200, y: 150), CGVector(dx: 30, dy: -20), from: start) == start)
+    // Moving away from an edge while still inside its band does not pan either.
+    #expect(pan(CGPoint(x: 390, y: 150), CGVector(dx: -5, dy: 0), from: start) == start)
+    #expect(pan(CGPoint(x: 390, y: 150), CGVector(dx: 12, dy: 0), from: start) == CGPoint(x: 312, y: 200))
+    #expect(pan(CGPoint(x: 4, y: 150), CGVector(dx: -12, dy: 0), from: start) == CGPoint(x: 288, y: 200))
+    #expect(pan(CGPoint(x: 200, y: 2), CGVector(dx: 0, dy: -50), from: start) == CGPoint(x: 300, y: 150))
+    #expect(pan(CGPoint(x: 200, y: 299), CGVector(dx: 0, dy: 50), from: start) == CGPoint(x: 300, y: 250))
+    // The picture never scrolls past its own edges.
+    #expect(pan(CGPoint(x: 399, y: 299), CGVector(dx: 500, dy: 500), from: start) == CGPoint(x: 600, y: 600))
+    #expect(pan(CGPoint(x: 0, y: 0), CGVector(dx: -500, dy: -500), from: start) == .zero)
+}
+
+@Test func followingPanningKeepsThePictureUnderThePointer() {
+    func pan(_ pointer: CGPoint, from origin: CGPoint = CGPoint(x: 37, y: 11)) -> CGPoint {
+        SessionPan.origin(for: .followsPointer, pointer: pointer, movement: CGVector(dx: 1, dy: 1), current: origin,
+                          viewport: panViewport, content: panPicture)
+    }
+    #expect(pan(CGPoint(x: 0, y: 0)) == .zero)
+    #expect(pan(CGPoint(x: 200, y: 150)) == CGPoint(x: 300, y: 300))
+    #expect(pan(CGPoint(x: 100, y: 75)) == CGPoint(x: 150, y: 150))
+    #expect(pan(CGPoint(x: 400, y: 300)) == CGPoint(x: 600, y: 600))
+    #expect(pan(CGPoint(x: 900, y: -40)) == CGPoint(x: 600, y: 0))
+}
+
+// MARK: - Session window
+
+@MainActor private final class KeySettingsWindow: SessionWindow {
+    override var isKeyWindow: Bool { true }
+}
+
+@MainActor private func settingsWindow(
+    _ preferences: ControllerPreferences, defaults: UserDefaults, key: Bool = false
+) -> SessionWindow {
+    _ = NSApplication.shared
+    let controller = ControllerSessionEngine(name: "MacBook", installationID: "window-test", makePeer: { _, _ in
+        throw CancellationError()
+    }, keyboard: SettingsKeyboard(), displaySleep: RecordingDisplaySleep())
+    let frame = CGRect(x: 0, y: 0, width: 480, height: 270)
+    return key ? KeySettingsWindow(contentRect: frame, controller: controller, defaults: defaults, preferences: preferences)
+        : SessionWindow(contentRect: frame, controller: controller, defaults: defaults, preferences: preferences)
+}
+
+@Test(arguments: [(false, false), (true, false), (false, true), (true, true)])
+@MainActor func fullScreenHidesTheDockAndMenuBarOnlyWhenAsked(hidesDock: Bool, hidesMenuBar: Bool) {
+    let defaults = isolatedDefaults()
+    let preferences = ControllerPreferences(defaults: defaults)
+    preferences.fullScreenHidesDock = hidesDock
+    preferences.fullScreenHidesMenuBar = hidesMenuBar
+    let window = settingsWindow(preferences, defaults: defaults)
+    defer { window.close() }
+
+    let options = window.window(window, willUseFullScreenPresentationOptions: [.autoHideToolbar, .hideDock])
+    #expect(options.contains(.fullScreen))
+    #expect(!options.contains(.autoHideToolbar))
+    #expect(options.contains(.hideDock) == (hidesDock || hidesMenuBar))
+    #expect(options.contains(.autoHideDock) == !(hidesDock || hidesMenuBar))
+    #expect(options.contains(.hideMenuBar) == hidesMenuBar)
+    #expect(options.contains(.autoHideMenuBar) == !hidesMenuBar)
+}
+
+@Test(.enabled(if: NSScreen.main != nil, "Filling the screen needs a display"))
+@MainActor func currentSpaceFullScreenCoversTheScreenAndRestoresTheWindow() throws {
+    let defaults = isolatedDefaults()
+    let preferences = ControllerPreferences(defaults: defaults)
+    preferences.fullScreenMode = .currentSpace
+    preferences.fullScreenHidesDock = true
+    let window = settingsWindow(preferences, defaults: defaults, key: true)
+    defer { window.close() }
+    window.center()
+    window.orderFront(nil)
+    let screen = try #require(window.screen)
+    let original = window.frame
+    let originalOptions = NSApp.presentationOptions
+
+    window.perform(.fullScreen)
+    #expect(window.fillsCurrentSpace)
+    #expect(!window.styleMask.contains(.fullScreen))
+    #expect(window.frame == screen.frame)
+    #expect(window.presentation.isFullScreen)
+    #expect(window.presentation.effectiveZoom == .fit)
+    #expect(NSApp.presentationOptions == [.hideDock, .autoHideMenuBar])
+
+    // Switching to another window gives the Dock and menu bar back until the session window is key again.
+    window.windowDidResignKey(Notification(name: NSWindow.didResignKeyNotification, object: window))
+    #expect(NSApp.presentationOptions == originalOptions)
+    window.windowDidBecomeKey(Notification(name: NSWindow.didBecomeKeyNotification, object: window))
+    #expect(NSApp.presentationOptions == [.hideDock, .autoHideMenuBar])
+
+    window.perform(.fullScreen)
+    #expect(!window.fillsCurrentSpace)
+    #expect(window.frame == original)
+    #expect(!window.presentation.isFullScreen)
+    #expect(NSApp.presentationOptions == originalOptions)
+
+    // Closing a filled window gives the Dock and menu bar back too.
+    window.perform(.fullScreen)
+    window.close()
+    #expect(!window.fillsCurrentSpace)
+    #expect(window.frame == original)
+    #expect(NSApp.presentationOptions == originalOptions)
+}
+
+@Test @MainActor func sessionWindowRestoresItsFrameOnlyWhenTheSettingRemembersIt() {
+    let defaults = isolatedDefaults()
+    let preferences = ControllerPreferences(defaults: defaults)
+    let name = "ControllerSettingsTests-\(UUID().uuidString)"
+    defer { NSWindow.removeFrame(usingName: name) }
+    let saved = CGRect(x: 40, y: 60, width: 640, height: 360)
+    do {
+        let window = settingsWindow(preferences, defaults: defaults)
+        window.applyFramePreference(autosaveName: name)
+        window.setFrame(saved, display: false)
+        window.saveFrame(usingName: name)
+        // A closed window can outlive the test scope; give its autosave name back.
+        window.setFrameAutosaveName("")
+        window.close()
+    }
+
+    let remembering = settingsWindow(preferences, defaults: defaults)
+    remembering.applyFramePreference(autosaveName: name)
+    #expect(remembering.frame.size == saved.size)
+    remembering.setFrameAutosaveName("")
+    remembering.close()
+
+    preferences.remembersSessionWindowFrame = false
+    let forgetting = settingsWindow(preferences, defaults: defaults)
+    forgetting.applyFramePreference(autosaveName: name)
+    #expect(forgetting.frame.size == CGSize(width: 480, height: 270))
+    forgetting.close()
+
+    // Remembering again starts from the default instead of a frame saved before the setting was off.
+    preferences.remembersSessionWindowFrame = true
+    let again = settingsWindow(preferences, defaults: defaults)
+    again.applyFramePreference(autosaveName: name)
+    #expect(again.frame.size == CGSize(width: 480, height: 270))
+    again.close()
+}
+
+@Test(.enabled(if: NSScreen.main != nil, "Filling the screen needs a display"))
+@MainActor func currentSpaceFullScreenKeepsTheRememberedFrameOfTheWindow() throws {
+    let defaults = isolatedDefaults()
+    let preferences = ControllerPreferences(defaults: defaults)
+    preferences.fullScreenMode = .currentSpace
+    let name = "ControllerSettingsTests-\(UUID().uuidString)"
+    defer { NSWindow.removeFrame(usingName: name) }
+    /// The size a session window opens at on the next launch.
+    func nextLaunchSize() -> CGSize {
+        let next = settingsWindow(preferences, defaults: defaults)
+        defer { next.setFrameAutosaveName(""); next.close() }
+        next.applyFramePreference(autosaveName: name)
+        return next.frame.size
+    }
+
+    let window = settingsWindow(preferences, defaults: defaults, key: true)
+    defer { window.setFrameAutosaveName(""); window.close() }
+    window.applyFramePreference(autosaveName: name)
+    window.orderFront(nil)
+    let screen = try #require(window.screen)
+    window.setFrame(CGRect(x: screen.frame.minX + 40, y: screen.frame.minY + 60, width: 640, height: 360), display: false)
+    let original = window.frame
+
+    // Leaving the filled screen keeps remembering later moves and resizes.
+    window.perform(.fullScreen)
+    #expect(window.frame == screen.frame)
+    window.perform(.fullScreen)
+    #expect(window.frame == original)
+    #expect(window.frameAutosaveName == name)
+    window.setFrame(CGRect(origin: original.origin, size: CGSize(width: 600, height: 340)), display: false)
+    let resized = window.frame
+
+    // Quitting or crashing while the screen is filled leaves the frame from before filling.
+    window.perform(.fullScreen)
+    #expect(window.frame == screen.frame)
+    window.setFrameAutosaveName("")
+    #expect(nextLaunchSize() == resized.size)
+}
+
+@Test @MainActor func sessionPictureStartsAndResetsAtTheDefaultZoom() {
+    let defaults = isolatedDefaults()
+    let preferences = ControllerPreferences(defaults: defaults)
+    preferences.defaultZoom = .original
+    let presentation = SessionPresentation(defaults: defaults, preferences: preferences)
+    #expect(presentation.zoom == .original)
+
+    presentation.zoom = .fit
+    presentation.showsStatistics = true
+    presentation.resetForNextSession()
+    #expect(presentation.zoom == .original)
+    #expect(!presentation.showsStatistics)
+
+    preferences.defaultZoom = .fit
+    presentation.zoom = .original
+    presentation.resetForNextSession()
+    #expect(presentation.zoom == .fit)
+}
+
+@Test func settingsWindowHasTheFivePanesInOrder() {
+    #expect(ControllerSettingsPane.allCases.map(\.title) == ["通用", "键盘与鼠标", "画面", "文件与剪贴板", "账号与服务器"])
+}
+
+@Test(arguments: [SessionPanMode.followsPointer, .atEdges])
+func panningLeavesAPictureThatFitsTheWindowInPlace(mode: SessionPanMode) {
+    let origin = SessionPan.origin(for: mode, pointer: CGPoint(x: 399, y: 1), movement: CGVector(dx: 9, dy: -9),
+                                   current: .zero, viewport: panViewport, content: CGSize(width: 300, height: 200))
+    #expect(origin == .zero)
+}

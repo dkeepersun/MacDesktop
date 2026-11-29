@@ -122,7 +122,9 @@ enum MouseInputDropReason: String {
     private let logger = Logger(subsystem: "com.dkeepersun.macdesktop.controller", category: "Signaling")
     private let inputLogger = Logger(subsystem: "com.dkeepersun.macdesktop.controller", category: "input")
     private let diagnosticDebugLog: RollingDebugLog?
-    public private(set) var state = SessionState.idle
+    public private(set) var state = SessionState.idle {
+        didSet { updateDisplaySleep() }
+    }
     public var name: String
     private let installationID: String
     private let makePeer: MakeControllerPeer
@@ -175,7 +177,8 @@ enum MouseInputDropReason: String {
     public var hasRestoredSessionWindowRequest: Bool { sessionRestore == .ready }
     private var session: SignalingSession?
     private let clipboard: (any Clipboard)?
-    private let fileTransfers: FileTransferConfiguration?
+    /// Where received files go and when sending asks first. A change applies from the next session.
+    @ObservationIgnored public var fileTransfers: FileTransferConfiguration?
     private let transferSleep: TransferSleep
     public private(set) var clipboardSyncEnabled: Bool
     public private(set) var clipboardSyncStatus: ClipboardSyncStatus = .unavailable
@@ -221,7 +224,12 @@ enum MouseInputDropReason: String {
     private var keyboardCapturePreferred: Bool
     private let saveKeyboardCapturePreference: (Bool) -> Void
     private var captureSuspended = false
-    private enum CapturedKey { case forwarded, suppressUntilKeyUp }
+    private enum CapturedKey: Equatable {
+        case forwarded, suppressUntilKeyUp
+        /// A held modifier released on the host while a key mapping row sends another chord.
+        case liftedForRemap
+        case remapped(pressed: [PhysicalKey], lifted: [PhysicalKey])
+    }
     private var capturedKeys: [PhysicalKey: CapturedKey] = [:]
     private enum KeyboardTapState { case stopped, running, failed }
     private var keyboardTapState = KeyboardTapState.stopped
@@ -238,6 +246,89 @@ enum MouseInputDropReason: String {
     }
     public var keyboardCaptureAvailable: Bool { keyboardTapState == .running }
     public var keyboardCaptureActive: Bool { keyboardCaptureAvailable && keyboardCapturePreferred && !captureSuspended }
+    public var automaticKeyboardCapture: Bool { keyboardCapturePreferred }
+
+    public var sessionSettings: ControllerSessionSettings {
+        didSet {
+            updateDisplaySleep()
+            sendVideoRequest()
+        }
+    }
+    private let displaySleep: any DisplaySleepPrevention
+    private var holdsDisplaySleep = false
+    public private(set) var videoPriority: SessionVideoPriority
+    private let saveVideoPriority: (SessionVideoPriority) -> Void
+    private var sessionWindowVisible = true
+    /// Space switches and Mission Control hide the window briefly; only a window that stays hidden pauses.
+    private static let hiddenPictureDelay: Duration = .milliseconds(500)
+    private var sessionWindowStaysHidden = false
+    @ObservationIgnored private var hiddenPictureTimer: Task<Void, Never>?
+    /// The session window stays hidden, so the controller stops drawing the picture and asks the host to pause.
+    public var isVideoPaused: Bool { sessionSettings.pausesHiddenVideo && sessionWindowStaysHidden && session != nil }
+    @ObservationIgnored private var sentVideoRequest: SessionVideoRequest?
+    @ObservationIgnored private var videoRequestRetry: Task<Void, Never>?
+
+    /// Sets whether keyboard capture starts automatically in the next session window focus.
+    public func setAutomaticKeyboardCapture(_ enabled: Bool) {
+        guard keyboardCapturePreferred != enabled else { return }
+        keyboardCapturePreferred = enabled
+        saveKeyboardCapturePreference(enabled)
+        if !enabled, keyboardCaptureAvailable { releaseInput() }
+    }
+
+    public func setVideoPriority(_ priority: SessionVideoPriority) {
+        guard priority != videoPriority else { return }
+        videoPriority = priority
+        saveVideoPriority(priority)
+        sendVideoRequest()
+    }
+
+    /// Reports whether the session window can be seen: not minimized and not fully covered.
+    public func setSessionWindowVisible(_ visible: Bool) {
+        guard sessionWindowVisible != visible else { return }
+        sessionWindowVisible = visible
+        hiddenPictureTimer?.cancel()
+        hiddenPictureTimer = nil
+        guard !visible else {
+            sessionWindowStaysHidden = false
+            sendVideoRequest()
+            return
+        }
+        let deadline = now() + Self.hiddenPictureDelay
+        hiddenPictureTimer = Task { [weak self, sleepUntil] in
+            do { try await sleepUntil(deadline) } catch { return }
+            guard let self, !Task.isCancelled, !sessionWindowVisible else { return }
+            hiddenPictureTimer = nil
+            sessionWindowStaysHidden = true
+            sendVideoRequest()
+        }
+    }
+
+    private func sendVideoRequest() {
+        guard inputChannelState == .open, let peer = session?.peer as? any ControllerSessionPeer else { return }
+        let request = SessionVideoRequest(priority: videoPriority, paused: isVideoPaused)
+        guard request != sentVideoRequest else { return }
+        if peer.sendSessionVideo(request) {
+            sentVideoRequest = request
+            videoRequestRetry?.cancel()
+            videoRequestRetry = nil
+            return
+        }
+        guard videoRequestRetry == nil else { return }
+        videoRequestRetry = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
+            guard let self, !Task.isCancelled else { return }
+            videoRequestRetry = nil
+            sendVideoRequest()
+        }
+    }
+
+    private func updateDisplaySleep() {
+        let shouldHold = state.active && sessionSettings.preventsDisplaySleep
+        guard shouldHold != holdsDisplaySleep else { return }
+        holdsDisplaySleep = shouldHold
+        if shouldHold { displaySleep.hold() } else { displaySleep.release() }
+    }
 
     public enum SessionKeyboardControl {
         case authorizationRequired, resetting, waiting, captureFailed, forwarding, forwardingOff
@@ -438,7 +529,16 @@ enum MouseInputDropReason: String {
         guard let key = event.key else { return keyboardCaptureActive }
         if !event.isDown {
             guard let captured = capturedKeys.removeValue(forKey: key) else { return false }
-            if captured == .forwarded { enqueueOrderedInput(.keyUp(key)) }
+            switch captured {
+            case .forwarded:
+                enqueueOrderedInput(.keyUp(key))
+            case let .remapped(pressed, lifted):
+                let restored = lifted.filter { capturedKeys[$0] == .liftedForRemap }
+                for modifier in restored { capturedKeys[modifier] = .forwarded }
+                enqueueOrderedInput(pressed.reversed().map { .keyUp($0) } + restored.map { .keyDown($0) })
+            case .suppressUntilKeyUp, .liftedForRemap:
+                break
+            }
             return true
         }
         if key.code == "Escape", event.hasCaptureShortcutModifiers {
@@ -450,8 +550,11 @@ enum MouseInputDropReason: String {
         }
         if key.code == "Escape", isFileDragTargeted { return false }
         if let captured = capturedKeys[key] {
-            if captured == .forwarded, event.isRepeat {
+            guard event.isRepeat else { return true }
+            if captured == .forwarded {
                 enqueueOrderedInput(.keyDown(key, repeatKey: true))
+            } else if case let .remapped(pressed, _) = captured, let mapped = pressed.last {
+                enqueueOrderedInput(.keyDown(mapped, repeatKey: true))
             }
             return true
         }
@@ -461,10 +564,24 @@ enum MouseInputDropReason: String {
         }
 
         guard keyboardCaptureActive else { return false }
-        if !event.isRepeat {
-            capturedKeys[key] = .forwarded
-            enqueueOrderedInput(.keyDown(key))
+        guard !event.isRepeat else { return true }
+        let modifiers = KeyChord.Modifiers(flags: capturedModifierFlags())
+        if let remap = sessionSettings.keyRemaps.first(where: {
+            $0.isEnabled && $0.local.key == key.code && $0.local.modifiers == modifiers
+        }) {
+            let lifted = capturedKeys.keys.filter {
+                capturedKeys[$0] == .forwarded && KeyboardModifier.matching($0) != nil
+            }.sorted { $0.code < $1.code }
+            let pressed = remap.remote.modifierKeys + [PhysicalKey(remap.remote.key)]
+            for modifier in lifted { capturedKeys[modifier] = .liftedForRemap }
+            capturedKeys[key] = .remapped(pressed: pressed, lifted: lifted)
+            enqueueOrderedInput(lifted.map { .keyUp($0) } + pressed.map { .keyDown($0) })
+            return true
         }
+        // macOS handles a system shortcut the settings keep local, such as ⌘Tab.
+        if !sessionSettings.sendsSystemShortcuts, SessionShortcut.isSystemShortcut(modifiers, key) { return false }
+        capturedKeys[key] = .forwarded
+        enqueueOrderedInput(.keyDown(key))
         return true
     }
 
@@ -532,7 +649,7 @@ enum MouseInputDropReason: String {
             enqueueOrderedInput(.up(button, max(1, count), point))
         case .scroll(let scroll):
             if scroll.deltaX.isFinite, scroll.deltaY.isFinite {
-                enqueueOrderedInput(.scroll(scroll, at: point))
+                enqueueOrderedInput(.scroll(sessionSettings.adjusted(scroll), at: point))
             }
         }
         return nil
@@ -697,6 +814,9 @@ enum MouseInputDropReason: String {
 
     private func clearInput() {
         inputChannelState = .closed
+        sentVideoRequest = nil
+        videoRequestRetry?.cancel()
+        videoRequestRetry = nil
         shutdownRelease?.completion.finish()
         inputEchoes = InputEchoTracker()
         captureSuspended = false
@@ -742,8 +862,16 @@ enum MouseInputDropReason: String {
         transferSleep: @escaping TransferSleep = { try await Task.sleep(for: $0) },
         clipboardSyncEnabled: Bool = true,
         saveClipboardSyncPreference: @escaping (Bool) -> Void = { _ in },
-        hostHistoryDefaults: UserDefaults? = nil, wallClock: @escaping () -> Date = { .now }
+        hostHistoryDefaults: UserDefaults? = nil, wallClock: @escaping () -> Date = { .now },
+        sessionSettings: ControllerSessionSettings = ControllerSessionSettings(),
+        displaySleep: any DisplaySleepPrevention = SystemDisplaySleepPrevention(),
+        videoPriority: SessionVideoPriority = .quality,
+        saveVideoPriority: @escaping (SessionVideoPriority) -> Void = { _ in }
     ) {
+        self.sessionSettings = sessionSettings
+        self.displaySleep = displaySleep
+        self.videoPriority = videoPriority
+        self.saveVideoPriority = saveVideoPriority
         self.access = access
         accessibilityGranted = access.accessibilityGranted
         self.name = name
@@ -793,6 +921,8 @@ enum MouseInputDropReason: String {
         iceDisconnection?.cancel()
         reconnectTimer?.cancel()
         reconnectSend?.cancel()
+        videoRequestRetry?.cancel()
+        hiddenPictureTimer?.cancel()
     }
 
     public func testConnection(to address: String, name: String, accessKey: String) async throws {
@@ -1024,7 +1154,7 @@ enum MouseInputDropReason: String {
 
     @discardableResult
     private func beginReconnect(_ reason: ReconnectReason, endSessionOnService: Bool = false) -> Bool {
-        guard !isShuttingDown, let selectedHostID,
+        guard !isShuttingDown, sessionSettings.reconnectsAutomatically, let selectedHostID,
               let establishedAt = sessionEstablishedAt ?? reconnection?.sessionEstablishedAt else { return false }
         let triggeredAt = now()
         let alreadyReconnecting = reconnection != nil
@@ -1240,6 +1370,7 @@ enum MouseInputDropReason: String {
                         priorSessionIDsUntilInput.removeAll()
                         if reconnection == nil { markSessionEstablished() }
                         inputLogger.notice("Input channel opened")
+                        sendVideoRequest()
                         if confirmInputChannel {
                             Task { [weak self, weak current] in
                                 guard let self, let current, session === current, socket === connection,
@@ -1363,7 +1494,7 @@ enum MouseInputDropReason: String {
             guard let self, let current, session === current, !Task.isCancelled else { return }
             iceDisconnection = nil
             isNetworkUnstable = false
-            _ = beginReconnect(.iceDisconnectedTimeout, endSessionOnService: true)
+            await peerFailed(.iceDisconnectedTimeout)
         }
     }
 
@@ -1436,6 +1567,10 @@ enum MouseInputDropReason: String {
     }
 
     public func sessionWindowClosed(isLastWindow: Bool = false) {
+        hiddenPictureTimer?.cancel()
+        hiddenPictureTimer = nil
+        sessionWindowVisible = true
+        sessionWindowStaysHidden = false
         if !isLastWindow {
             _ = endUserSession()
         } else if reconnection != nil {

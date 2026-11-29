@@ -964,6 +964,9 @@ public enum HostSessionState: Equatable, Sendable {
                 logInputDebug("Received type=\(message.typeName) eventID=\(message.eventID)",
                               logger: logger, rollingLog: diagnosticDebugLog)
                 enqueueInput(message, on: session)
+            case .sessionVideo(let request):
+                logger.notice("Session video priority=\(request.priority.rawValue, privacy: .public) paused=\(request.paused, privacy: .public)")
+                (session.peer as? any HostSessionPeer)?.applySessionVideo(request)
             case .hostVideoDiagnostics:
                 break
             }
@@ -979,7 +982,7 @@ public enum HostSessionState: Equatable, Sendable {
                 lastHoverID = message.eventID
             case .closed:
                 session.peer.onPointer = nil
-            case .opened, .hostVideoDiagnostics:
+            case .opened, .hostVideoDiagnostics, .sessionVideo:
                 break
             }
         }

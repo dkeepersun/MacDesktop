@@ -1,0 +1,185 @@
+import Foundation
+import Observation
+import RemoteCore
+
+public enum SessionFullScreenMode: String, CaseIterable, Sendable {
+    /// System full screen in its own Space.
+    case separateSpace
+    /// Covers the screen without leaving the current Space.
+    case currentSpace
+}
+
+public enum SessionZoom: String, CaseIterable, Sendable {
+    case fit, original
+
+    public var title: String {
+        switch self {
+        case .fit: "适应窗口"
+        case .original: "原始大小"
+        }
+    }
+}
+
+public enum SessionPanMode: String, CaseIterable, Sendable {
+    case followsPointer, atEdges
+}
+
+public enum SessionScrollDirection: String, CaseIterable, Sendable {
+    case followsSystem, reversed
+}
+
+/// Settings the session engine applies while a session runs.
+public struct ControllerSessionSettings: Equatable, Sendable {
+    public static let scrollSpeedRange: ClosedRange<Double> = 0.25...4
+
+    public var reconnectsAutomatically: Bool
+    public var preventsDisplaySleep: Bool
+    public var pausesHiddenVideo: Bool
+    public var sendsSystemShortcuts: Bool
+    public var keyRemaps: [KeyRemap]
+    public var scrollDirection: SessionScrollDirection
+    public var scrollSpeed: Double {
+        get { clampedScrollSpeed }
+        set { clampedScrollSpeed = Self.clamp(newValue) }
+    }
+    private var clampedScrollSpeed: Double
+
+    public init(
+        reconnectsAutomatically: Bool = true, preventsDisplaySleep: Bool = false, pausesHiddenVideo: Bool = true,
+        sendsSystemShortcuts: Bool = true, keyRemaps: [KeyRemap] = [],
+        scrollDirection: SessionScrollDirection = .followsSystem, scrollSpeed: Double = 1
+    ) {
+        self.reconnectsAutomatically = reconnectsAutomatically
+        self.preventsDisplaySleep = preventsDisplaySleep
+        self.pausesHiddenVideo = pausesHiddenVideo
+        self.sendsSystemShortcuts = sendsSystemShortcuts
+        self.keyRemaps = keyRemaps
+        self.scrollDirection = scrollDirection
+        clampedScrollSpeed = Self.clamp(scrollSpeed)
+    }
+
+    func adjusted(_ scroll: ScrollInput) -> ScrollInput {
+        let factor = (scrollDirection == .reversed ? -1 : 1) * scrollSpeed
+        return ScrollInput(deltaX: scroll.deltaX * factor, deltaY: scroll.deltaY * factor,
+                           scrollPhase: scroll.scrollPhase, momentumPhase: scroll.momentumPhase)
+    }
+
+    private static func clamp(_ speed: Double) -> Double {
+        speed.isFinite ? min(scrollSpeedRange.upperBound, max(scrollSpeedRange.lowerBound, speed)) : 1
+    }
+}
+
+/// The controller's settings window values, each stored under its own `UserDefaults` key.
+///
+/// Settings that a session can also change (keyboard capture, clipboard sync, picture priority)
+/// stay with `ControllerSessionEngine`, and the toolbar default stays with the session window.
+@MainActor @Observable public final class ControllerPreferences {
+    public enum Key {
+        public static let fullScreenMode = "sessionFullScreenMode"
+        public static let fullScreenHidesDock = "sessionFullScreenHidesDock"
+        public static let fullScreenHidesMenuBar = "sessionFullScreenHidesMenuBar"
+        public static let remembersSessionWindowFrame = "sessionRemembersWindowFrame"
+        public static let defaultZoom = "sessionDefaultZoom"
+        public static let originalSizePan = "sessionOriginalSizePan"
+        public static let showsConnectionQuality = "sessionShowsConnectionQuality"
+        public static let receivingFolder = "controllerReceivingFolderPath"
+        public static let largeFileConfirmationBytes = "controllerLargeFileConfirmationBytes"
+        public static let reconnectsAutomatically = "sessionReconnectsAutomatically"
+        public static let preventsDisplaySleep = "sessionPreventsDisplaySleep"
+        public static let pausesHiddenVideo = "sessionPausesHiddenVideo"
+        public static let sendsSystemShortcuts = "sessionSendsSystemShortcuts"
+        public static let keyRemaps = "sessionKeyRemaps"
+        public static let scrollDirection = "sessionScrollDirection"
+        public static let scrollSpeed = "sessionScrollSpeed"
+    }
+
+    public static let defaultLargeFileConfirmationBytes = FileTransferConfiguration.defaultConfirmationThresholdBytes
+
+    public var fullScreenMode: SessionFullScreenMode {
+        didSet { save(fullScreenMode.rawValue, Key.fullScreenMode) }
+    }
+    public var fullScreenHidesDock: Bool {
+        didSet { save(fullScreenHidesDock, Key.fullScreenHidesDock) }
+    }
+    public var fullScreenHidesMenuBar: Bool {
+        didSet { save(fullScreenHidesMenuBar, Key.fullScreenHidesMenuBar) }
+    }
+    public var remembersSessionWindowFrame: Bool {
+        didSet { save(remembersSessionWindowFrame, Key.remembersSessionWindowFrame) }
+    }
+    public var defaultZoom: SessionZoom {
+        didSet { save(defaultZoom.rawValue, Key.defaultZoom) }
+    }
+    public var originalSizePan: SessionPanMode {
+        didSet { save(originalSizePan.rawValue, Key.originalSizePan) }
+    }
+    public var showsConnectionQuality: Bool {
+        didSet { save(showsConnectionQuality, Key.showsConnectionQuality) }
+    }
+    /// `nil` uses the standard receiving folder.
+    public var receivingFolder: URL? {
+        didSet { save(receivingFolder?.path(percentEncoded: false), Key.receivingFolder) }
+    }
+    public var largeFileConfirmationBytes: Int {
+        didSet { save(largeFileConfirmationBytes, Key.largeFileConfirmationBytes) }
+    }
+    public var session: ControllerSessionSettings {
+        didSet { saveSession(from: oldValue) }
+    }
+    @ObservationIgnored public var onChange: (() -> Void)?
+
+    private let defaults: UserDefaults
+
+    public init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        func flag(_ key: String, _ fallback: Bool) -> Bool { defaults.object(forKey: key) as? Bool ?? fallback }
+        func choice<T: RawRepresentable<String>>(_ key: String, _ fallback: T) -> T {
+            defaults.string(forKey: key).flatMap { T(rawValue: $0) } ?? fallback
+        }
+        fullScreenMode = choice(Key.fullScreenMode, .separateSpace)
+        fullScreenHidesDock = flag(Key.fullScreenHidesDock, false)
+        fullScreenHidesMenuBar = flag(Key.fullScreenHidesMenuBar, false)
+        remembersSessionWindowFrame = flag(Key.remembersSessionWindowFrame, true)
+        defaultZoom = choice(Key.defaultZoom, .fit)
+        originalSizePan = choice(Key.originalSizePan, .atEdges)
+        showsConnectionQuality = flag(Key.showsConnectionQuality, true)
+        receivingFolder = defaults.string(forKey: Key.receivingFolder).flatMap {
+            $0.isEmpty ? nil : URL(filePath: $0, directoryHint: .isDirectory)
+        }
+        let threshold = (defaults.object(forKey: Key.largeFileConfirmationBytes) as? NSNumber)?.intValue
+        largeFileConfirmationBytes = threshold.flatMap { $0 > 0 ? $0 : nil } ?? Self.defaultLargeFileConfirmationBytes
+        let remaps = defaults.data(forKey: Key.keyRemaps).flatMap { try? JSONDecoder().decode([KeyRemap].self, from: $0) }
+        session = ControllerSessionSettings(
+            reconnectsAutomatically: flag(Key.reconnectsAutomatically, true),
+            preventsDisplaySleep: flag(Key.preventsDisplaySleep, false),
+            pausesHiddenVideo: flag(Key.pausesHiddenVideo, true),
+            sendsSystemShortcuts: flag(Key.sendsSystemShortcuts, true),
+            keyRemaps: remaps ?? [],
+            scrollDirection: choice(Key.scrollDirection, .followsSystem),
+            scrollSpeed: (defaults.object(forKey: Key.scrollSpeed) as? NSNumber)?.doubleValue ?? 1
+        )
+    }
+
+    private func save(_ value: Any?, _ key: String) {
+        if let value { defaults.set(value, forKey: key) } else { defaults.removeObject(forKey: key) }
+        onChange?()
+    }
+
+    private func saveSession(from previous: ControllerSessionSettings) {
+        let values: [(String, Any, Bool)] = [
+            (Key.reconnectsAutomatically, session.reconnectsAutomatically,
+             session.reconnectsAutomatically != previous.reconnectsAutomatically),
+            (Key.preventsDisplaySleep, session.preventsDisplaySleep,
+             session.preventsDisplaySleep != previous.preventsDisplaySleep),
+            (Key.pausesHiddenVideo, session.pausesHiddenVideo, session.pausesHiddenVideo != previous.pausesHiddenVideo),
+            (Key.sendsSystemShortcuts, session.sendsSystemShortcuts,
+             session.sendsSystemShortcuts != previous.sendsSystemShortcuts),
+            (Key.keyRemaps, (try? JSONEncoder().encode(session.keyRemaps)) ?? Data("[]".utf8),
+             session.keyRemaps != previous.keyRemaps),
+            (Key.scrollDirection, session.scrollDirection.rawValue, session.scrollDirection != previous.scrollDirection),
+            (Key.scrollSpeed, session.scrollSpeed, session.scrollSpeed != previous.scrollSpeed),
+        ]
+        for (key, value, changed) in values where changed { defaults.set(value, forKey: key) }
+        onChange?()
+    }
+}

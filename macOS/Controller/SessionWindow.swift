@@ -3,14 +3,10 @@ import ControllerCore
 import RemoteCore
 import SwiftUI
 
-enum SessionZoom: String, CaseIterable {
-    case fit = "适应窗口"
-    case original = "原始大小"
-}
-
 @MainActor @Observable
 final class SessionPresentation {
-    var zoom = SessionZoom.fit
+    let preferences: ControllerPreferences
+    var zoom: SessionZoom
     var showsStatistics = false
     var showsKeyboardPermissions = false
     var fullScreenTopInset: CGFloat?
@@ -27,8 +23,11 @@ final class SessionPresentation {
 
     private let defaults: UserDefaults
 
-    init(defaults: UserDefaults = .standard) {
+    init(defaults: UserDefaults = .standard, preferences: ControllerPreferences? = nil) {
         self.defaults = defaults
+        let preferences = preferences ?? ControllerPreferences(defaults: defaults)
+        self.preferences = preferences
+        zoom = preferences.defaultZoom
         showsToolbar = defaults.object(forKey: Self.toolbarVisibilityKey) as? Bool
             ?? defaults.object(forKey: Self.toolbarDefaultKey) as? Bool ?? true
         toolbarPlacement = SessionToolbarPlacement(preference: defaults.dictionary(forKey: Self.toolbarPlacementKey))
@@ -41,6 +40,20 @@ final class SessionPresentation {
 
     var isFullScreen: Bool { fullScreenTopInset != nil }
     var effectiveZoom: SessionZoom { isFullScreen ? .fit : zoom }
+
+    func resetForNextSession() {
+        showsStatistics = false
+        showsKeyboardPermissions = false
+        zoom = preferences.defaultZoom
+    }
+}
+
+enum SessionFullScreenOptions {
+    /// macOS only hides the menu bar together with the Dock.
+    static func presentation(hidesDock: Bool, hidesMenuBar: Bool) -> NSApplication.PresentationOptions {
+        if hidesMenuBar { return [.hideDock, .hideMenuBar] }
+        return hidesDock ? [.hideDock, .autoHideMenuBar] : [.autoHideDock, .autoHideMenuBar]
+    }
 }
 
 @MainActor
@@ -48,11 +61,17 @@ class SessionWindow: NSWindow, NSWindowDelegate {
     let presentation: SessionPresentation
     var onKeyChanged: (Bool) -> Void = { _ in }
     private let controller: ControllerSessionEngine
+    private var preferences: ControllerPreferences { presentation.preferences }
     private var transitioningFullScreen = false
+    private var currentSpaceRestore: (frame: CGRect, options: NSApplication.PresentationOptions,
+                                      autosaveName: NSWindow.FrameAutosaveName)?
+    /// Full screen that covers the screen in the current Space instead of a new one.
+    var fillsCurrentSpace: Bool { currentSpaceRestore != nil }
 
-    init(contentRect: CGRect, controller: ControllerSessionEngine, defaults: UserDefaults = .standard) {
+    init(contentRect: CGRect, controller: ControllerSessionEngine, defaults: UserDefaults = .standard,
+         preferences: ControllerPreferences? = nil) {
         self.controller = controller
-        presentation = SessionPresentation(defaults: defaults)
+        presentation = SessionPresentation(defaults: defaults, preferences: preferences)
         super.init(contentRect: contentRect, styleMask: [.titled, .closable, .miniaturizable,
                                                          .resizable, .fullSizeContentView],
                    backing: .buffered, defer: false)
@@ -83,15 +102,74 @@ class SessionWindow: NSWindow, NSWindowDelegate {
         contentView = hosting
     }
 
+    /// Restores the saved frame when the settings remember it; otherwise starts centered at the default size.
+    func applyFramePreference(autosaveName: NSWindow.FrameAutosaveName) {
+        center()
+        if preferences.remembersSessionWindowFrame {
+            setFrameAutosaveName(autosaveName)
+        } else {
+            NSWindow.removeFrame(usingName: autosaveName)
+        }
+    }
+
     override func toggleFullScreen(_ sender: Any?) {
+        if fillsCurrentSpace {
+            leaveCurrentSpaceFullScreen()
+            return
+        }
         guard !transitioningFullScreen, screen != nil else { return }
+        if preferences.fullScreenMode == .currentSpace, !styleMask.contains(.fullScreen) {
+            enterCurrentSpaceFullScreen()
+            return
+        }
         super.toggleFullScreen(sender)
+    }
+
+    private var fullScreenPresentationOptions: NSApplication.PresentationOptions {
+        SessionFullScreenOptions.presentation(hidesDock: preferences.fullScreenHidesDock,
+                                              hidesMenuBar: preferences.fullScreenHidesMenuBar)
+    }
+
+    private func fullScreenTopInset(on screen: NSScreen?) -> CGFloat {
+        let notch = screen?.safeAreaInsets.top ?? 0
+        // An auto-hidden menu bar slides over the top of the picture.
+        return preferences.fullScreenHidesMenuBar ? notch : max(28, notch)
+    }
+
+    private func enterCurrentSpaceFullScreen() {
+        guard let screen else { return }
+        currentSpaceRestore = (frame, NSApp.presentationOptions, frameAutosaveName)
+        // Keep the remembered frame from before filling, even if the app quits or crashes while filled.
+        setFrameAutosaveName("")
+        presentation.showsKeyboardPermissions = false
+        presentation.showsStatistics = false
+        presentation.fullScreenTopInset = fullScreenTopInset(on: screen)
+        if isKeyWindow { NSApp.presentationOptions = fullScreenPresentationOptions }
+        setFrame(screen.frame, display: true)
+    }
+
+    private func leaveCurrentSpaceFullScreen() {
+        guard let restore = currentSpaceRestore else { return }
+        currentSpaceRestore = nil
+        NSApp.presentationOptions = restore.options
+        presentation.fullScreenTopInset = nil
+        setFrame(restore.frame, display: true)
+        if !restore.autosaveName.isEmpty { setFrameAutosaveName(restore.autosaveName) }
+    }
+
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+        fillsCurrentSpace ? frameRect : super.constrainFrameRect(frameRect, to: screen)
+    }
+
+    override func close() {
+        leaveCurrentSpaceFullScreen()
+        super.close()
     }
 
     // AppKit leaves a native Space on Esc. In a session Esc belongs to the
     // host, so only the green button, ⌃⌘F and the menu leave full screen.
     override func cancelOperation(_ sender: Any?) {
-        if !styleMask.contains(.fullScreen) { super.cancelOperation(sender) }
+        if !styleMask.contains(.fullScreen), !fillsCurrentSpace { super.cancelOperation(sender) }
     }
 
     @discardableResult func perform(_ shortcut: SessionLocalShortcut) -> Bool {
@@ -117,15 +195,15 @@ class SessionWindow: NSWindow, NSWindowDelegate {
 
     func window(_ window: NSWindow, willUseFullScreenPresentationOptions proposed: NSApplication.PresentationOptions)
         -> NSApplication.PresentationOptions {
-        proposed.subtracting([.hideDock, .hideMenuBar, .autoHideToolbar])
-            .union([.fullScreen, .autoHideDock, .autoHideMenuBar])
+        proposed.subtracting([.hideDock, .hideMenuBar, .autoHideDock, .autoHideMenuBar, .autoHideToolbar])
+            .union(.fullScreen).union(fullScreenPresentationOptions)
     }
 
     func windowWillEnterFullScreen(_ notification: Notification) {
         transitioningFullScreen = true
         presentation.showsKeyboardPermissions = false
         presentation.showsStatistics = false
-        presentation.fullScreenTopInset = max(28, screen?.safeAreaInsets.top ?? 0)
+        presentation.fullScreenTopInset = fullScreenTopInset(on: screen)
     }
 
     func windowDidEnterFullScreen(_ notification: Notification) {
@@ -150,8 +228,24 @@ class SessionWindow: NSWindow, NSWindowDelegate {
         transitioningFullScreen = false
     }
 
-    func windowDidBecomeKey(_ notification: Notification) { onKeyChanged(true) }
-    func windowDidResignKey(_ notification: Notification) { onKeyChanged(false) }
+    func windowDidBecomeKey(_ notification: Notification) {
+        if fillsCurrentSpace { NSApp.presentationOptions = fullScreenPresentationOptions }
+        onKeyChanged(true)
+    }
+
+    func windowDidResignKey(_ notification: Notification) {
+        if let currentSpaceRestore { NSApp.presentationOptions = currentSpaceRestore.options }
+        onKeyChanged(false)
+    }
+
+    func windowWillMiniaturize(_ notification: Notification) { leaveCurrentSpaceFullScreen() }
+    func windowDidMiniaturize(_ notification: Notification) { updatePictureVisibility() }
+    func windowDidDeminiaturize(_ notification: Notification) { updatePictureVisibility() }
+    func windowDidChangeOcclusionState(_ notification: Notification) { updatePictureVisibility() }
+
+    private func updatePictureVisibility() {
+        controller.setSessionWindowVisible(!isMiniaturized && occlusionState.contains(.visible))
+    }
 }
 
 struct SessionToolbarPlacement {

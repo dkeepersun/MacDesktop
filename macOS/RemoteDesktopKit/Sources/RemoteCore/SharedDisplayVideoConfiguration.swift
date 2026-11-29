@@ -3,6 +3,14 @@ import CoreGraphics
 public struct SharedDisplayVideoConfiguration: Sendable {
     public enum DegradationPreference: Sendable {
         case maintainResolution
+        case maintainFramerate
+
+        public init(_ priority: SessionVideoPriority) {
+            self = switch priority {
+            case .quality: .maintainResolution
+            case .smoothness: .maintainFramerate
+            }
+        }
     }
 
     // The 15 Mbps ceiling leaves headroom for scrolling and window dragging on LAN.

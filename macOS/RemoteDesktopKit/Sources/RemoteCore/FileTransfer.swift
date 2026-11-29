@@ -204,8 +204,11 @@ package enum FileTransferEvent {
 
     private func prepareSelection(_ urls: [URL], delivery: Delivery, id: UUID = UUID()) {
         let confirm = configuration.confirm
+        let threshold = configuration.confirmationThresholdBytes
         let task = Task { [weak self] in
-            let scan = Task.detached(priority: .utility) { try FileSelection(urls: urls) }
+            let scan = Task.detached(priority: .utility) {
+                try FileSelection(urls: urls, confirmationThreshold: threshold)
+            }
             do {
                 let selection = try await withTaskCancellationHandler {
                     try await scan.value
