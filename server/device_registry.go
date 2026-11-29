@@ -28,6 +28,8 @@ type savedDevice struct {
 	Name           string     `json:"name"`
 	LastSeen       time.Time  `json:"lastSeen"`
 	ResumeKey      string     `json:"resumeKey,omitempty"`
+	// The account whose credential the device last registered with; empty for the access key.
+	AccountID string `json:"accountId,omitempty"`
 }
 
 func (d *savedDevice) decodeFields(fields map[string]json.RawMessage) error {
@@ -45,6 +47,8 @@ func (d *savedDevice) decodeFields(fields map[string]json.RawMessage) error {
 			destination = &lastSeen
 		case "resumeKey":
 			destination = &d.ResumeKey
+		case "accountId":
+			destination = &d.AccountID
 		default:
 			return fmt.Errorf("unknown field %q", key)
 		}
@@ -78,6 +82,7 @@ func (d *savedDevice) decodeFields(fields map[string]json.RawMessage) error {
 func (d *registeredDevice) registryRecord(id deviceID) savedDevice {
 	return savedDevice{
 		Role: id.role, InstallationID: id.installationID, Name: d.name, LastSeen: d.lastSeen, ResumeKey: d.resumeKey,
+		AccountID: d.accountID,
 	}
 }
 
@@ -130,7 +135,9 @@ func (s *signaling) loadDeviceRegistry(dir string) error {
 		if _, exists := s.devices[id]; exists {
 			return fmt.Errorf("decode device registry %q: duplicate device at entry %d", path, index+1)
 		}
-		s.devices[id] = &registeredDevice{name: record.Name, lastSeen: record.LastSeen, resumeKey: record.ResumeKey}
+		s.devices[id] = &registeredDevice{
+			name: record.Name, accountID: record.AccountID, lastSeen: record.LastSeen, resumeKey: record.ResumeKey,
+		}
 		s.offlineDevices = append(s.offlineDevices, id)
 	}
 	s.registryPath = path

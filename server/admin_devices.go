@@ -72,13 +72,16 @@ func (s *signaling) dropDevice(id deviceID) (bool, error) {
 		s.recordSessionEnd(id, p.resume.other(id), end(p.resume.SessionID))
 	}
 	for otherID, ended := range entry.endReports {
-		if other := s.devices[otherID]; other != nil {
+		if other := s.devices[otherID]; other != nil && other.accountID == entry.accountID {
 			other.rememberRemovedPeerEnd(id, ended)
 		}
 	}
 	delete(s.devices, id)
 	for otherID, other := range s.devices {
 		delete(other.endReports, id)
+		if other.accountID != entry.accountID {
+			continue // another account's resume claim never matched this device
+		}
 		if p := other.peer; p != nil && p.resume != nil && p.resume.other(otherID) == id {
 			ended := end(p.resume.SessionID)
 			other.rememberRemovedPeerEnd(id, ended)
@@ -90,7 +93,7 @@ func (s *signaling) dropDevice(id deviceID) (bool, error) {
 		// The connection's own disconnect finds the device gone and leaves the registry alone.
 		go p.conn.Close(deviceRemoved, "device removed by the owner")
 	}
-	s.broadcastDevices()
+	s.broadcastDevices(entry.accountID)
 	s.notifyAdmin()
 	return true, nil
 }
@@ -101,4 +104,42 @@ func (entry *registeredDevice) rememberRemovedPeerEnd(sender deviceID, ended ses
 		entry.removedPeerEnds = make(map[deviceID]sessionEnded)
 	}
 	entry.removedPeerEnds[sender] = ended
+}
+
+// signOutControllers ends the sessions of an account's controllers after their credentials were
+// revoked (a password change or reset), online or not, and closes their connections with
+// invalidDeviceCredential so the apps return to the sign-in screen. Hosts stay connected.
+func (s *signaling) signOutControllers(accountID string) {
+	if accountID == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	end := func(sessionID string) sessionEnded {
+		return sessionEnded{envelope: envelope{Type: typeSessionEnded}, SessionID: sessionID, Reason: reasonControllerDisconnected}
+	}
+	for id, entry := range s.devices {
+		if id.role != roleController || entry.accountID != accountID {
+			continue
+		}
+		// A session kept for signaling recovery is still a live P2P connection.
+		for _, current := range entry.sessions {
+			s.endSession(current, id, end(current.id))
+		}
+		for otherID, other := range s.devices {
+			if p := other.peer; p != nil && p.resume != nil && p.resume.other(otherID) == id {
+				s.recordSessionEnd(id, otherID, end(p.resume.SessionID))
+			}
+		}
+		if p := entry.peer; p != nil {
+			if p.resume != nil {
+				s.recordSessionEnd(id, p.resume.other(id), end(p.resume.SessionID))
+				p.resume = nil
+			}
+			// Ignore what it sends until the close completes.
+			p.signedOut = true
+			go p.conn.Close(invalidDeviceCredential, "device credential revoked")
+		}
+	}
+	s.notifyAdmin()
 }
