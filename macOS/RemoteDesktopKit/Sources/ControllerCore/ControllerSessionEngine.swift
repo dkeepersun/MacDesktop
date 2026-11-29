@@ -1094,7 +1094,8 @@ enum MouseInputDropReason: String {
             }
             let wasReady = signalingReady
             let shouldRetry = switch failure {
-            case .accessDenied, .upgradeRequired: false
+            // A rejected credential needs a new sign-in (D-09), not another attempt with it.
+            case .accessDenied, .upgradeRequired, .credentialRejected: false
             default: true
             }
             let shouldRecoverSession = shouldRetry && failure != .deviceRemoved
@@ -1113,7 +1114,7 @@ enum MouseInputDropReason: String {
                 return
             }
             clearSignaling()
-            if failure == .deviceRemoved {
+            if failure == .deviceRemoved || failure == .credentialRejected {
                 pendingSessionEnd = nil
                 resumeHostID = nil
                 lastConnectedHostID = nil
@@ -1121,7 +1122,8 @@ enum MouseInputDropReason: String {
             if reconnectStartedAt != nil { lastConnectedHostID = nil }
             stopReconnecting()
             if state.active {
-                state = .disconnected(failure == .deviceRemoved ? .controllerDisconnected : .networkInterrupted)
+                let signedOut = failure == .deviceRemoved || failure == .credentialRejected
+                state = .disconnected(signedOut ? .controllerDisconnected : .networkInterrupted)
             }
             clearSession()
             if shouldRetry {

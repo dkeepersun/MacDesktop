@@ -4795,3 +4795,317 @@ private enum StalledShutdownStep: CaseIterable {
         .sessionEnded(sessionID: "next", reason: .hostAccessibilityMissing),
     ])
 }
+
+// MARK: - Account sign-in (DKS-263)
+
+/// The keychain stand-in: one credential, shared by "launches" of the host in a test.
+private final class MemoryCredentialStorage: DeviceCredentialStorage, @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: StoredDeviceCredential?
+    /// Simulates a keychain that cannot be read at launch (for example before the first unlock).
+    var failsToLoad = false
+
+    var credential: StoredDeviceCredential? { lock.withLock { stored } }
+
+    func load() -> StoredDeviceCredential? { lock.withLock { failsToLoad ? nil : stored } }
+
+    func save(_ credential: StoredDeviceCredential) -> Bool {
+        lock.withLock { stored = credential }
+        return true
+    }
+
+    func clear() -> Bool {
+        lock.withLock { stored = nil }
+        return true
+    }
+}
+
+private struct FakeAccountService: AccountService {
+    func register(email: String, password: String, inviteCode: String) async throws(AccountError) -> Account {
+        Account(id: "ACCOUNT", email: email, owner: true)
+    }
+
+    func login(email: String, password: String, device: AccountDevice) async throws(AccountError) -> SignedInAccount {
+        guard device.role == .host, device.installationID == "host-1" else { throw .invalidDevice }
+        return SignedInAccount(account: Account(id: "ACCOUNT", email: email, owner: true),
+                               deviceCredential: "CREDENTIAL-FOR-HOST-1")
+    }
+}
+
+private let accountServerAddress = "https://desktop.example:9443"
+
+@MainActor private func makeAccount(_ storage: MemoryCredentialStorage) -> AccountSignIn {
+    AccountSignIn(device: AccountDevice(role: .host, installationID: "host-1", name: "Mac mini"),
+                  serverAddress: accountServerAddress, storage: storage, makeService: { _ in FakeAccountService() })
+}
+
+/// Registers, then stays open until closed, or throws `exit` when given one.
+@MainActor private final class AccountSocket: SignalingConnection {
+    private let closed = AsyncStream.makeStream(of: Void.self)
+    private(set) var sent: [SignalingMessage] = []
+    private(set) var closeCodes: [NWProtocolWebSocket.CloseCode.Defined] = []
+    private let exit: SignalingExit?
+
+    init(exit: SignalingExit? = nil) { self.exit = exit }
+
+    func send(_ message: SignalingMessage) async throws { sent.append(message) }
+
+    func close(with code: NWProtocolWebSocket.CloseCode.Defined, finalMessage _: SignalingMessage?) async {
+        closeCodes.append(code)
+        closed.continuation.finish()
+    }
+
+    func abort() { closed.continuation.finish() }
+
+    func run(registering register: @MainActor () async throws -> Void,
+             receiving _: @MainActor (SignalingMessage) async throws -> Void) async throws {
+        try await register()
+        if let exit { throw exit }
+        for await _ in closed.stream {}
+        throw CancellationError()
+    }
+}
+
+@MainActor private func waitUntil(_ condition: () -> Bool) async throws {
+    let deadline = ContinuousClock.now + .seconds(5)
+    while !condition() && ContinuousClock.now < deadline {
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    try #require(condition())
+}
+
+@MainActor private func makeEngine(_ signaling: HostSignaling) -> HostSessionEngine {
+    HostSessionEngine(capture: Capture(), access: grantedHostPermissions(),
+                      makePeer: { _, _ in OfferPeer() }, send: signaling.send)
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func signedInHostRegistersWithItsCredentialAfterARestart() async throws {
+    let keychain = MemoryCredentialStorage()
+    let firstLaunch = makeAccount(keychain)
+    #expect(firstLaunch.state == .signedOut(reason: nil))
+    await firstLaunch.signIn(email: "owner@example.com", password: "correct horse battery")
+    #expect(keychain.credential?.credential == "CREDENTIAL-FOR-HOST-1")
+
+    // A new launch finds the credential in the keychain and does not ask to sign in.
+    let account = makeAccount(keychain)
+    #expect(account.credential?.credential == "CREDENTIAL-FOR-HOST-1")
+    let socket = AccountSocket()
+    let signaling = HostSignaling(loadAccessKey: { "legacy-access-key" }, persistAccessKey: { _ in false },
+                                  account: account)
+    let engine = makeEngine(signaling)
+    signaling.connect(engine: engine, name: "Mac mini", installationID: "host-1") { socket }
+    try await waitUntil { signaling.connectionState == .connected }
+
+    let registration = try #require(socket.sent.first)
+    #expect(registration.payload == .registerHost(name: "Mac mini", installationID: "host-1"))
+    #expect(registration.deviceCredential == "CREDENTIAL-FOR-HOST-1")
+    await signaling.shutdown(engine: engine)
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func hostWithoutAnAccountKeepsUsingTheAccessKey() async throws {
+    let socket = AccountSocket()
+    let signaling = HostSignaling(loadAccessKey: { "legacy-access-key" }, persistAccessKey: { _ in false },
+                                  account: makeAccount(MemoryCredentialStorage()))
+    let engine = makeEngine(signaling)
+    signaling.connect(engine: engine, name: "Mac mini", installationID: "host-1") { socket }
+    try await waitUntil { signaling.connectionState == .connected }
+    let registration = try #require(socket.sent.first)
+    #expect(registration.payload == .registerHost(name: "Mac mini", installationID: "host-1", accessKey: "legacy-access-key"))
+    #expect(registration.deviceCredential == nil)
+    await signaling.shutdown(engine: engine)
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func rejectedCredentialSignsTheHostOutWithoutRetrying() async throws {
+    let keychain = MemoryCredentialStorage()
+    let account = makeAccount(keychain)
+    await account.signIn(email: "owner@example.com", password: "correct horse battery")
+    var delays: [Duration] = []
+    let signaling = HostSignaling(loadAccessKey: { "" }, persistAccessKey: { _ in false }, account: account,
+                                  sleep: { delays.append($0) })
+    var rejections = 0
+    signaling.onCredentialRejected = { rejections += 1 }
+    let engine = makeEngine(signaling)
+    var connections = 0
+    signaling.connect(engine: engine, name: "Mac mini", installationID: "host-1") {
+        connections += 1
+        return AccountSocket(exit: .credentialRejected)
+    }
+
+    try await waitUntil { signaling.connectionState == .signedOut }
+    #expect(keychain.credential == nil)
+    guard case .signedOut(reason: .some) = account.state else {
+        Issue.record("the account should explain why it signed out: \(account.state)")
+        return
+    }
+    #expect(rejections == 1)
+    let row = engine.menuStatus(goService: signaling.connectionState).goService
+    #expect(row.detail == "未登录账号")
+    #expect(row.action == .openSignIn)
+    try await Task.sleep(for: .milliseconds(200))
+    #expect(connections == 1)
+    #expect(delays.isEmpty)
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func signingOutForgetsTheCredentialAndDisconnects() async throws {
+    let keychain = MemoryCredentialStorage()
+    let account = makeAccount(keychain)
+    await account.signIn(email: "owner@example.com", password: "correct horse battery")
+    let socket = AccountSocket()
+    var delays: [Duration] = []
+    let signaling = HostSignaling(loadAccessKey: { "" }, persistAccessKey: { _ in false }, account: account,
+                                  sleep: { delays.append($0) })
+    let engine = makeEngine(signaling)
+    var connections = 0
+    signaling.connect(engine: engine, name: "Mac mini", installationID: "host-1") {
+        connections += 1
+        return socket
+    }
+    try await waitUntil { signaling.connectionState == .connected }
+
+    await signaling.signOut(engine: engine)
+    #expect(keychain.credential == nil)
+    #expect(account.state == .signedOut(reason: nil))
+    #expect(signaling.connectionState == .signedOut)
+    #expect(socket.closeCodes == [.goingAway])
+    try await Task.sleep(for: .milliseconds(200))
+    #expect(connections == 1)
+    #expect(delays.isEmpty)
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func accessKeyRefusedForASignedInInstallationAsksToSignInAgain() async throws {
+    // The keychain holds a valid credential but cannot be read at launch, so the host falls back to the access key.
+    let keychain = MemoryCredentialStorage()
+    await makeAccount(keychain).signIn(email: "owner@example.com", password: "correct horse battery")
+    keychain.failsToLoad = true
+    let account = makeAccount(keychain)
+    #expect(account.credential == nil)
+    var delays: [Duration] = []
+    let signaling = HostSignaling(loadAccessKey: { "legacy-access-key" }, persistAccessKey: { _ in false },
+                                  account: account, sleep: { delays.append($0) })
+    var rejections = 0
+    signaling.onCredentialRejected = { rejections += 1 }
+    let engine = makeEngine(signaling)
+    var connections = 0
+    signaling.connect(engine: engine, name: "Mac mini", installationID: "host-1") {
+        connections += 1
+        return AccountSocket(exit: .credentialRejected)
+    }
+
+    try await waitUntil { signaling.connectionState == .accountRequired }
+    // Nothing was registered with a credential, so the one in the keychain is kept.
+    #expect(keychain.credential?.credential == "CREDENTIAL-FOR-HOST-1")
+    #expect(account.state == .signedOut(reason: nil))
+    #expect(rejections == 1)
+    let row = engine.menuStatus(goService: signaling.connectionState).goService
+    #expect(row.detail == "连不上 · 这台主机登录过账号，请重新登录")
+    #expect(row.action == .openSignIn)
+    try await Task.sleep(for: .milliseconds(200))
+    #expect(connections == 1)
+    #expect(delays.isEmpty)
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func signingInReconnectsWithTheNewCredential() async throws {
+    let account = makeAccount(MemoryCredentialStorage())
+    let signaling = HostSignaling(loadAccessKey: { "legacy-access-key" }, persistAccessKey: { _ in false },
+                                  account: account)
+    let engine = makeEngine(signaling)
+    var sockets: [AccountSocket] = []
+    signaling.connect(engine: engine, name: "Mac mini", installationID: "host-1") {
+        let socket = AccountSocket()
+        sockets.append(socket)
+        return socket
+    }
+    try await waitUntil { signaling.connectionState == .connected }
+    #expect(sockets.first?.sent.first?.deviceCredential == nil)
+
+    await account.signIn(email: "owner@example.com", password: "correct horse battery")
+    try await waitUntil { sockets.count == 2 && signaling.connectionState == .connected }
+    #expect(sockets[1].sent.first?.deviceCredential == "CREDENTIAL-FOR-HOST-1")
+
+    // Signing out does not reconnect, with the access key or otherwise.
+    await signaling.signOut(engine: engine)
+    try await Task.sleep(for: .milliseconds(200))
+    #expect(sockets.count == 2)
+    #expect(signaling.connectionState == .signedOut)
+    await signaling.shutdown(engine: engine)
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func aGoServiceWithoutAccountsExplainsWhyTheSignedInHostCannotConnect() async throws {
+    let keychain = MemoryCredentialStorage()
+    let account = makeAccount(keychain)
+    await account.signIn(email: "owner@example.com", password: "correct horse battery")
+    let signaling = HostSignaling(loadAccessKey: { "" }, persistAccessKey: { _ in false }, account: account)
+    let engine = makeEngine(signaling)
+    signaling.connect(engine: engine, name: "Mac mini", installationID: "host-1") {
+        AccountSocket(exit: .accessDenied)
+    }
+    try await waitUntil { signaling.connectionState == .unavailable(reason: "Go 服务不支持账号登录，请升级 Go 服务") }
+    #expect(signaling.accessKeyError == nil)
+    #expect(keychain.credential != nil)
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func signInNoticeSaysWhetherTheAccessKeyIsInUse() async throws {
+    let account = makeAccount(MemoryCredentialStorage())
+    let signaling = HostSignaling(loadAccessKey: { "legacy-access-key" }, persistAccessKey: { _ in false },
+                                  account: account)
+    let engine = makeEngine(signaling)
+    #expect(signaling.signInNotice == nil)
+    var sockets: [AccountSocket] = []
+    signaling.connect(engine: engine, name: "Mac mini", installationID: "host-1") {
+        let socket = AccountSocket()
+        sockets.append(socket)
+        return socket
+    }
+    try await waitUntil { signaling.connectionState == .connected }
+    #expect(signaling.signInNotice == .usingAccessKey)
+
+    await account.signIn(email: "owner@example.com", password: "correct horse battery")
+    try await waitUntil { sockets.count == 2 && signaling.connectionState == .connected }
+    #expect(signaling.signInNotice == nil)
+
+    // After signing out the host is offline: it must not claim to be on the access key.
+    await signaling.signOut(engine: engine)
+    #expect(signaling.signInNotice == .offline)
+    await signaling.shutdown(engine: engine)
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func aRejectedCredentialLeavesTheHostOfflineNotOnTheAccessKey() async throws {
+    let account = makeAccount(MemoryCredentialStorage())
+    await account.signIn(email: "owner@example.com", password: "correct horse battery")
+    let signaling = HostSignaling(loadAccessKey: { "legacy-access-key" }, persistAccessKey: { _ in false },
+                                  account: account, sleep: { _ in })
+    let engine = makeEngine(signaling)
+    signaling.connect(engine: engine, name: "Mac mini", installationID: "host-1") {
+        AccountSocket(exit: .credentialRejected)
+    }
+    try await waitUntil { signaling.connectionState == .signedOut }
+    #expect(signaling.signInNotice == .offline)
+
+    let refused = HostSignaling(loadAccessKey: { "legacy-access-key" }, persistAccessKey: { _ in false },
+                                account: makeAccount(MemoryCredentialStorage()), sleep: { _ in })
+    refused.connect(engine: makeEngine(refused), name: "Mac mini", installationID: "host-1") {
+        AccountSocket(exit: .credentialRejected)
+    }
+    try await waitUntil { refused.connectionState == .accountRequired }
+    #expect(refused.signInNotice == .accountRequired)
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func signingInWhileSigningOutKeepsTheNewConnection() async throws {
+    let account = makeAccount(MemoryCredentialStorage())
+    await account.signIn(email: "owner@example.com", password: "correct horse battery")
+    let signaling = HostSignaling(loadAccessKey: { "" }, persistAccessKey: { _ in false }, account: account)
+    let engine = makeEngine(signaling)
+    var sockets: [AccountSocket] = []
+    signaling.connect(engine: engine, name: "Mac mini", installationID: "host-1") {
+        let socket = AccountSocket()
+        sockets.append(socket)
+        return socket
+    }
+    try await waitUntil { signaling.connectionState == .connected }
+    let signingOut = Task { await signaling.signOut(engine: engine) }
+    // Signs in again before the sign-out's teardown finishes.
+    await account.signIn(email: "owner@example.com", password: "correct horse battery")
+    await signingOut.value
+    try await waitUntil { sockets.count == 2 && signaling.connectionState == .connected }
+    await signaling.shutdown(engine: engine)
+}
