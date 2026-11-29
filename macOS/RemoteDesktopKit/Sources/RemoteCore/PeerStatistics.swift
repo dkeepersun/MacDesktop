@@ -27,6 +27,28 @@ public enum ICEConnectionPath: Sendable {
 }
 
 public struct PeerStatistics: Sendable {
+    public struct DecodedVideoQuality: Sendable {
+        public let qp: Int
+        public let averageQP: Double
+        public let clarityDuration: Duration?
+        public let isClarityDurationEstimated: Bool
+        package let measuredFrom: ContinuousClock.Instant?
+
+        public init(qp: Int, averageQP: Double, clarityDuration: Duration?, isClarityDurationEstimated: Bool = false) {
+            self.init(qp: qp, averageQP: averageQP, clarityDuration: clarityDuration,
+                      isClarityDurationEstimated: isClarityDurationEstimated, measuredFrom: nil)
+        }
+
+        package init(qp: Int, averageQP: Double, clarityDuration: Duration?, isClarityDurationEstimated: Bool,
+                     measuredFrom: ContinuousClock.Instant?) {
+            self.qp = qp
+            self.averageQP = averageQP
+            self.clarityDuration = clarityDuration
+            self.isClarityDurationEstimated = isClarityDurationEstimated
+            self.measuredFrom = measuredFrom
+        }
+    }
+
     public struct OutboundVideo: Sendable {
         public let id: String
         public let timestampSeconds: Double
@@ -146,6 +168,8 @@ public struct PeerStatistics: Sendable {
         public let remoteType: ICECandidateType?
         public let roundTripTimeSeconds: Double?
         public let localNetworkInterface: VideoNetworkInterface?
+        // Everything sent on the pair, including RTCP, data channels and bandwidth probes.
+        public let bytesSent: Double?
         package let qualifiesForLANBitrateFloor: Bool
         public var path: ICEConnectionPath? { ICEConnectionPath(local: localType, remote: remoteType) }
 
@@ -159,12 +183,13 @@ public struct PeerStatistics: Sendable {
 
         package init(
             localType: ICECandidateType?, remoteType: ICECandidateType?, roundTripTimeSeconds: Double?,
-            localNetworkInterface: VideoNetworkInterface?, qualifiesForLANBitrateFloor: Bool
+            localNetworkInterface: VideoNetworkInterface?, qualifiesForLANBitrateFloor: Bool, bytesSent: Double? = nil
         ) {
             self.localType = localType
             self.remoteType = remoteType
             self.roundTripTimeSeconds = roundTripTimeSeconds
             self.localNetworkInterface = localNetworkInterface
+            self.bytesSent = bytesSent
             self.qualifiesForLANBitrateFloor = qualifiesForLANBitrateFloor
         }
     }
@@ -172,13 +197,15 @@ public struct PeerStatistics: Sendable {
     public package(set) var inboundVideo: InboundVideo?
     public let outboundVideo: OutboundVideo?
     public let selectedCandidatePair: CandidatePair?
+    public let decodedVideoQuality: DecodedVideoQuality?
 
     public init(
         inboundVideo: InboundVideo? = nil, outboundVideo: OutboundVideo? = nil,
-        selectedCandidatePair: CandidatePair? = nil
+        selectedCandidatePair: CandidatePair? = nil, decodedVideoQuality: DecodedVideoQuality? = nil
     ) {
         self.inboundVideo = inboundVideo
         self.outboundVideo = outboundVideo
         self.selectedCandidatePair = selectedCandidatePair
+        self.decodedVideoQuality = decodedVideoQuality
     }
 }

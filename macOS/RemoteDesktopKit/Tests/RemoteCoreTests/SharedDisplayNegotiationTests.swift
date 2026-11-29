@@ -179,6 +179,37 @@ private final class RecordingPeerConnectionFactory: RTCPeerConnectionFactory {
     }
 }
 
+@Test(.timeLimit(.minutes(1)), arguments: [false, true])
+@MainActor func loopbackEnablesRefinementReceiptsOnlyWithASupportingController(legacyController: Bool) async throws {
+    let factory = WebRTCSessionFactory()
+    let controllerFactory = legacyController
+        ? WebRTCSessionFactory(factory: RTCPeerConnectionFactory(
+            encoderFactory: RTCVideoEncoderFactoryH264(), decoderFactory: RTCVideoDecoderFactoryH264()
+        ))
+        : factory
+    let host = try factory.makePeer(iceServers: [], codec: .h264)
+    let controller = try controllerFactory.makePeer(iceServers: [], codec: .h264)
+    defer { host.close(); controller.close() }
+    let sink = try host.addSharedDisplayTrack(configuration: .lan)
+    #expect(!sink.confirmsRefinementDelivery)
+    try host.createDataChannel(label: "input")
+    var inputIsOpen = false
+    controller.onInput = { if case .opened = $0 { inputIsOpen = true } }
+    try await controller.setRemoteDescription(host.makeOffer(), type: .offer)
+    try await host.setRemoteDescription(controller.makeAnswer(), type: .answer)
+    let hostICE = Task { for await candidate in host.localCandidates { try await controller.addRemoteCandidate(candidate) } }
+    let controllerICE = Task { for await candidate in controller.localCandidates { try await host.addRemoteCandidate(candidate) } }
+    defer { hostICE.cancel(); controllerICE.cancel() }
+    let deadline = ContinuousClock.now + .seconds(5)
+    while (!inputIsOpen || (!legacyController && !sink.confirmsRefinementDelivery)), ContinuousClock.now < deadline {
+        try await Task.sleep(for: .milliseconds(20))
+    }
+    #expect(inputIsOpen)
+    #expect(sink.confirmsRefinementDelivery == !legacyController)
+    host.close()
+    #expect(!sink.confirmsRefinementDelivery)
+}
+
 @Test(
     .timeLimit(.minutes(1)),
     .enabled(if: ProcessInfo.processInfo.environment["CODEX_SANDBOX"] != "seatbelt",
