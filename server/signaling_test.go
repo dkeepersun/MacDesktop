@@ -815,6 +815,10 @@ func TestSignalingRejectsDisallowedSessionEndReasons(t *testing.T) {
 		{roleController, ""},
 		{roleHost, reasonHostBusy},
 		{roleHost, reasonControllerDisconnected},
+		// The App derives these itself and never sends them (DKS-273).
+		{roleHost, "hostOffline"},
+		{roleController, "serverUnreachable"},
+		{roleController, "reconnectTimedOut"},
 	}
 	for _, tc := range cases {
 		t.Run(string(tc.role)+"/"+string(tc.reason), func(t *testing.T) {

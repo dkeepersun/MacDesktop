@@ -38,7 +38,27 @@ const (
 	reasonHostScreenRecordingMissing disconnectReason = "hostScreenRecordingMissing"
 	reasonHostAccessibilityMissing   disconnectReason = "hostAccessibilityMissing"
 	reasonHostPermissionsMissing     disconnectReason = "hostPermissionsMissing"
+	// Direct and relayed paths both failed before the input channel opened (DKS-273):
+	// no TURN server was issued, or one was and still no relayed path worked.
+	reasonRelayNotConfigured disconnectReason = "relayNotConfigured"
+	reasonRelayUnreachable   disconnectReason = "relayUnreachable"
 )
+
+// serviceProtocolVersion goes out in every session start. Protocol 2 (DKS-273) adds the relay
+// reasons: Apps send them only to a Go service that announces 2 or later, and Go turns them
+// back into networkInterrupted for devices that registered with an older protocol.
+const serviceProtocolVersion = 2
+
+// interrupted reports the reasons Go treats as a network interruption: a provisional end that
+// a later explicit reason can replace. The relay reasons only say why the network failed.
+func (reason disconnectReason) interrupted() bool {
+	switch reason {
+	case reasonNetworkInterrupted, reasonRelayNotConfigured, reasonRelayUnreachable:
+		return true
+	default:
+		return false
+	}
+}
 
 func (reason *disconnectReason) UnmarshalJSON(data []byte) error {
 	var value string
@@ -48,7 +68,8 @@ func (reason *disconnectReason) UnmarshalJSON(data []byte) error {
 	switch candidate := disconnectReason(value); candidate {
 	case reasonPeerEnded, reasonHostDisconnected, reasonHostEndedSession, reasonControllerDisconnected,
 		reasonNetworkInterrupted, reasonNetworkPathChanged, reasonSharedDisplayChanged, reasonHostBusy,
-		reasonHostPermissionsMissing, reasonHostScreenRecordingMissing, reasonHostAccessibilityMissing:
+		reasonHostPermissionsMissing, reasonHostScreenRecordingMissing, reasonHostAccessibilityMissing,
+		reasonRelayNotConfigured, reasonRelayUnreachable:
 		*reason = candidate
 		return nil
 	default:
@@ -121,6 +142,7 @@ type sessionStarted struct {
 	ControllerInstallationID string      `json:"controllerInstallationId,omitempty"`
 	Reconnecting             bool        `json:"reconnecting,omitempty"`
 	ConfirmInputChannel      bool        `json:"confirmInputChannel,omitempty"`
+	ProtocolVersion          int         `json:"protocolVersion,omitempty"`
 }
 
 type inputChannelReady struct {

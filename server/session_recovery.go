@@ -34,7 +34,7 @@ func (s *signaling) validResumeID(id string, first, second deviceID) bool {
 
 func validEndReason(role deviceRole, reason disconnectReason) bool {
 	switch reason {
-	case reasonPeerEnded, reasonNetworkInterrupted:
+	case reasonPeerEnded, reasonNetworkInterrupted, reasonRelayNotConfigured, reasonRelayUnreachable:
 		return true
 	case reasonSharedDisplayChanged, reasonHostDisconnected, reasonHostEndedSession, reasonNetworkPathChanged,
 		reasonHostScreenRecordingMissing, reasonHostAccessibilityMissing, reasonHostPermissionsMissing:
@@ -177,10 +177,10 @@ func (s *signaling) checkInputAfterDisconnect(current *session, disconnected dev
 // the retry until the replacement input channel opens.
 func (s *signaling) clearPreviousEnds(current *session) {
 	host, controller := s.devices[current.host], s.devices[current.controller]
-	if !current.resumable || current.inputReady || host.endReports[current.controller].Reason != reasonNetworkInterrupted {
+	if !current.resumable || current.inputReady || !host.endReports[current.controller].Reason.interrupted() {
 		delete(host.endReports, current.controller)
 	}
-	if !current.resumable || current.inputReady || controller.endReports[current.host].Reason != reasonNetworkInterrupted {
+	if !current.resumable || current.inputReady || !controller.endReports[current.host].Reason.interrupted() {
 		delete(controller.endReports, current.host)
 	}
 	delete(host.removedPeerEnds, current.controller)
@@ -199,7 +199,7 @@ func (s *signaling) endSession(current *session, sender deviceID, message sessio
 	if current.resumable {
 		previous := s.devices[sender].endReports[other]
 		// An unopened retry may fail before the original explicit reason arrives.
-		if current.inputReady || message.Reason != reasonNetworkInterrupted || previous.Reason != reasonNetworkInterrupted {
+		if current.inputReady || !message.Reason.interrupted() || !previous.Reason.interrupted() {
 			s.recordSessionEnd(sender, other, message)
 			return
 		}
@@ -230,14 +230,14 @@ func (s *signaling) recordLateEnd(sender deviceID, message sessionEnded) {
 	// A fresh service records an uncorroborated claim in the name of the peer
 	// that registered without one, so that peer's explicit reason replaces it.
 	for otherID, previous := range s.devices[sender].endReports {
-		if previous.SessionID == message.SessionID && previous.Reason == reasonNetworkInterrupted {
+		if previous.SessionID == message.SessionID && previous.Reason.interrupted() {
 			s.recordSessionEnd(sender, otherID, message)
 			return
 		}
 	}
 	for otherID, other := range s.devices {
 		previous, ok := other.endReports[sender]
-		if !ok || previous.SessionID != message.SessionID || previous.Reason != reasonNetworkInterrupted {
+		if !ok || previous.SessionID != message.SessionID || !previous.Reason.interrupted() {
 			continue
 		}
 		// The interrupted route was removed, but the peer pair still identifies this end.
@@ -256,6 +256,9 @@ func (p *peer) prepareSessionEnd(sender deviceID, message sessionEnded) sessionE
 		p.resume = nil
 	}
 	if message.Reason == reasonNetworkPathChanged && !p.supportsResume {
+		message.Reason = reasonNetworkInterrupted
+	}
+	if message.Reason.interrupted() && p.protocolVersion < serviceProtocolVersion {
 		message.Reason = reasonNetworkInterrupted
 	}
 	return message

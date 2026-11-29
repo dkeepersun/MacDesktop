@@ -1,0 +1,6 @@
+{
+  "type": "sessionStarted",
+  "sessionId": "session-1",
+  "iceServers": [],
+  "protocolVersion": 2
+}
