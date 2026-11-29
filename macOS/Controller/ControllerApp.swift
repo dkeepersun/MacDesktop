@@ -22,7 +22,8 @@ struct ControllerApp: App {
         }
         .commands {
             SessionCommands(controller: controller, window: focusedSessionWindow)
-            CommandGroup(after: .appInfo) {
+            CommandGroup(replacing: .appInfo) {
+                Button("关于控制端") { AppAboutPanel.show() }
                 Button("导出诊断信息…", action: exportDiagnostics)
             }
             CommandGroup(after: .help) {
