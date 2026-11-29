@@ -391,18 +391,27 @@ func waitForDevices(t *testing.T, s *signaling, done func([]registeredDeviceSnap
 }
 
 func TestDeviceCredentialFixtureDecodes(t *testing.T) {
-	data, err := os.ReadFile("../protocol/signaling/register-host-credential.json")
-	if err != nil {
-		t.Fatal(err)
-	}
-	message, err := decodeMessage(data)
-	if err != nil {
-		t.Fatal(err)
-	}
-	registration, ok := message.(*registration)
-	if !ok || registration.Type != typeRegisterHost || registration.InstallationID != "host-1" ||
-		registration.DeviceCredential != "DEVICECREDENTIALISSUEDBYTHEGOSERVICE" || registration.AccessKey != "" {
-		t.Fatalf("decoded %#v", message)
+	for _, fixture := range []struct {
+		file           string
+		kind           messageType
+		installationID string
+	}{
+		{"register-host-credential.json", typeRegisterHost, "host-1"},
+		{"register-controller-credential.json", typeRegisterController, "controller-1"},
+	} {
+		data, err := os.ReadFile("../protocol/signaling/" + fixture.file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		message, err := decodeMessage(data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		registration, ok := message.(*registration)
+		if !ok || registration.Type != fixture.kind || registration.InstallationID != fixture.installationID ||
+			registration.DeviceCredential != "DEVICECREDENTIALISSUEDBYTHEGOSERVICE" || registration.AccessKey != "" {
+			t.Fatalf("%s decoded %#v", fixture.file, message)
+		}
 	}
 }
 

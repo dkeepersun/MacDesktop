@@ -62,7 +62,7 @@ public enum AccountError: Error, Equatable, Sendable {
 
     public var message: String {
         switch self {
-        case .invalidRequest, .unexpectedResponse: "服务器返回了无法识别的结果，请确认主机、控制端和服务器都是最新版本。"
+        case .invalidRequest, .unexpectedResponse: "Go 服务返回了无法识别的结果，请确认主机、控制端和 Go 服务都是最新版本。"
         case .invalidEmail: "邮箱格式不对。"
         case .weakPassword: "密码至少 8 个字符，最多 72 字节。"
         case .invalidDevice: "这台设备的信息不完整，请重新启动 App 再试。"
@@ -73,9 +73,9 @@ public enum AccountError: Error, Equatable, Sendable {
         case .invalidCredentials: "邮箱或密码不对。"
         case let .tooManyAttempts(seconds):
             if let seconds { "尝试次数过多，请 \(max(1, (seconds + 59) / 60)) 分钟后再试。" } else { "尝试次数过多，请稍后再试。" }
-        case .invalidServerAddress: "服务器地址不对。"
+        case .invalidServerAddress: "Go 服务地址不对。"
         case .accountsUnsupported: "这台 Go 服务还不支持账号登录，请机主先升级 Go 服务。升级前可以继续用访问密钥连接。"
-        case let .network(description): "连不上服务器：\(description)"
+        case let .network(description): "连不上 Go 服务：\(description)"
         }
     }
 }
