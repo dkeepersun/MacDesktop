@@ -2,7 +2,7 @@ import CoreVideo
 import Foundation
 
 package enum SessionDataChannelLabel: String, Sendable {
-    case input, pointer, transfer
+    case input, pointer, transfer, videoRefinement
 }
 
 public enum InputChannelEvent: Sendable {
@@ -57,21 +57,43 @@ public enum SessionDescriptionType: Sendable {
     case answer
 }
 
+public struct SharedDisplayFrameOptions: Sendable {
+    public let refinementAge: Duration
+    public let forceKeyFrame: Bool
+    public let onEncoded: (@Sendable () -> Void)?
+    public let onDelivered: (@Sendable () -> Void)?
+
+    public init(refinementAge: Duration = .zero, forceKeyFrame: Bool = false, onEncoded: (@Sendable () -> Void)? = nil,
+                onDelivered: (@Sendable () -> Void)? = nil) {
+        self.refinementAge = refinementAge
+        self.forceKeyFrame = forceKeyFrame
+        self.onEncoded = onEncoded
+        self.onDelivered = onDelivered
+    }
+}
+
 public protocol SharedDisplayVideoSink: AnyObject, Sendable {
+    /// Whether the controller can acknowledge a refinement after decoding it.
+    var confirmsRefinementDelivery: Bool { get }
     /// Returns whether the transport accepted the frame. The optional callback runs when the encoder produces it.
     @discardableResult func capture(
-        _ buffer: CVPixelBuffer, timestampNanoseconds: Int64, onEncoded: (@Sendable () -> Void)?
+        _ buffer: CVPixelBuffer, timestampNanoseconds: Int64, options: SharedDisplayFrameOptions
     ) -> Bool
 }
 
 public extension SharedDisplayVideoSink {
-    @discardableResult func capture(_ buffer: CVPixelBuffer, timestampNanoseconds: Int64) -> Bool {
-        capture(buffer, timestampNanoseconds: timestampNanoseconds, onEncoded: nil)
+    var confirmsRefinementDelivery: Bool { false }
+
+    @discardableResult func capture(
+        _ buffer: CVPixelBuffer, timestampNanoseconds: Int64, onEncoded: (@Sendable () -> Void)? = nil
+    ) -> Bool {
+        capture(buffer, timestampNanoseconds: timestampNanoseconds, options: .init(onEncoded: onEncoded))
     }
 }
 
 @MainActor public protocol SessionPeer: AnyObject {
     var onPathChange: PeerPathHandler? { get set }
+    var onICEConnectivityChange: ((ICEConnectivityChange) -> Void)? { get set }
     var localCandidates: AsyncStream<ICECandidate> { get }
     var onInput: ((InputChannelEvent) -> Void)? { get set }
     var onPointer: ((InputChannelEvent) -> Void)? { get set }
@@ -107,7 +129,6 @@ public enum ICEConnectivityChange: Equatable, Sendable { case disconnected, rest
 
 @MainActor public protocol ControllerSessionPeer: SessionPeer {
     var onCursor: ((CursorShape) -> Void)? { get set }
-    var onICEConnectivityChange: ((ICEConnectivityChange) -> Void)? { get set }
     var isPointerChannelOpen: Bool { get }
     func sendPointer(_ message: InputMessage) -> Bool
     func sendSessionVideo(_ request: SessionVideoRequest) -> Bool
@@ -216,6 +237,7 @@ public typealias SendSignalingMessage = @MainActor (SignalingMessage) async thro
         negotiation = nil
         remoteCandidates.continuation.finish()
         peer.onPathChange = nil
+        peer.onICEConnectivityChange = nil
         candidateSender?.cancel()
         candidateSender = nil
         closeClipboardTransfer()

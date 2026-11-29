@@ -1,4 +1,5 @@
 import AppKit
+import CoreMedia
 import CoreVideo
 import Foundation
 @testable import HostCore
@@ -538,12 +539,12 @@ import Testing
     let entered = AsyncStream.makeStream(of: Void.self)
     let release = DispatchSemaphore(value: 0)
     let stalled = Mutex(false)
-    let peer = OfferPeer(video: VideoSink {
+    let peer = OfferPeer(video: VideoSink(beforeCapture: {
         entered.continuation.finish()
         if release.wait(timeout: .now() + .seconds(2)) == .timedOut {
             stalled.withLock { $0 = true }
         }
-    })
+    }))
     let capture = Capture()
     let host = HostSessionEngine(capture: capture, access: grantedHostPermissions(), makePeer: { _, _ in peer }, send: { _ in })
     try await host.receive(SignalingMessage(.sessionStarted(sessionID: "closing", iceServers: [])))
@@ -869,6 +870,257 @@ private enum SessionPowerEnd: CaseIterable {
     #expect(capture.sink == nil)
     #expect(peer.closed)
     #expect(peer.steps.last == "close")
+}
+
+@Test @MainActor func hostRequestsTheStaticDisplayAgainOnlyAfterICERecovers() async throws {
+    let clock = CaptureClock()
+    let peer = OfferPeer(video: VideoSink(now: clock.now))
+    let capture = Capture()
+    let host = HostSessionEngine(capture: capture, access: grantedHostPermissions(),
+                                 makePeer: { _, _ in peer }, send: { _ in })
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "s", iceServers: [])))
+    let output = ScreenCaptureKitDisplay().makeStreamOutput(sendingTo: try #require(capture.sink), now: clock.now)
+    capture.onStaticRefresh = { output.refreshAfterInterruption() }
+    let idle = try screenSample(.idle, at: .invalid)
+
+    peer.onICEConnectivityChange?(.restored)
+    #expect(peer.video.frameCount == 0)
+    output.receiveScreenSample(try screenSample(.complete, at: CMTime(value: 1, timescale: 1), pixel: 42))
+    peer.video.dropsVideo.withLock { $0 = true }
+    for _ in 0..<5 {
+        clock.advance(by: .milliseconds(90))
+        output.receiveScreenSample(idle)
+    }
+    #expect(peer.video.frameCount == 6)
+    #expect(peer.video.receivedFrameCount == 1)
+
+    peer.onICEConnectivityChange?(.disconnected)
+    #expect(peer.video.frameCount == 6)
+    peer.video.dropsVideo.withLock { $0 = false }
+    clock.advance(by: .milliseconds(150))
+    let recoveredAt = clock.now()
+    peer.onICEConnectivityChange?(.restored)
+    // The resend is immediate, so the capture clock stays still; the long wait only guards against a hang.
+    try await waitFor(timeout: .seconds(15)) { peer.video.receivedFrameCount == 2 }
+    try #require(peer.video.receivedFrameCount == 2)
+    let receipt = try #require(peer.video.latestReceipt)
+    #expect(receipt.time == recoveredAt)
+    #expect(receipt.keyFrame)
+    #expect(receipt.pixel == 42)
+    peer.onICEConnectivityChange?(.restored)
+    #expect(peer.video.frameCount == 7)
+
+    let oldCallback = peer.onICEConnectivityChange
+    await host.close()
+    oldCallback?(.disconnected)
+    oldCallback?(.restored)
+    #expect(peer.video.frameCount == 7)
+}
+
+@Test @MainActor func hostResendsAnUndeliveredStaticRefinementWhileICEStaysConnected() async throws {
+    let clock = CaptureClock()
+    let peer = OfferPeer(video: VideoSink(now: clock.now, confirmsRefinementDelivery: true))
+    let capture = Capture()
+    let host = HostSessionEngine(capture: capture, access: grantedHostPermissions(),
+                                 makePeer: { _, _ in peer }, send: { _ in })
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "s", iceServers: [])))
+    let output = ScreenCaptureKitDisplay().makeStreamOutput(sendingTo: try #require(capture.sink), now: clock.now)
+    let idle = try screenSample(.idle, at: .invalid)
+    peer.onICEConnectivityChange?(.restored)
+    output.receiveScreenSample(try screenSample(.complete, at: CMTime(value: 1, timescale: 1), pixel: 42))
+
+    peer.video.dropsVideo.withLock { $0 = true }
+    for _ in 0..<5 {
+        clock.advance(by: .milliseconds(90))
+        output.receiveScreenSample(idle)
+    }
+    #expect(peer.video.frameCount == 6)
+    #expect(peer.video.receivedFrameCount == 1)
+
+    clock.advance(by: .milliseconds(150))
+    peer.video.dropsVideo.withLock { $0 = false }
+    let recoveredAt = clock.now()
+    for _ in 0..<10 where peer.video.receivedFrameCount == 1 {
+        clock.advance(by: .milliseconds(100))
+        output.receiveScreenSample(idle)
+    }
+    #expect(peer.video.receivedFrameCount == 2)
+    let receipt = try #require(peer.video.latestReceipt)
+    let delay = recoveredAt.duration(to: receipt.time)
+    #expect(delay > .zero && delay <= .seconds(1))
+    #expect(receipt.keyFrame)
+    #expect(receipt.pixel == 42)
+
+    // The resent key frame is refined again; the final refinement's receipt ends the retries.
+    for _ in 0..<10 {
+        clock.advance(by: .milliseconds(90))
+        output.receiveScreenSample(idle)
+    }
+    #expect(peer.video.receipts.dropFirst().map(\.keyFrame) == [true, false, false])
+    #expect(peer.video.receipts.allSatisfy { $0.pixel == 42 })
+    clock.advance(by: .seconds(30))
+    output.receiveScreenSample(idle)
+    #expect(peer.video.receivedFrameCount == 4)
+    await host.close()
+}
+
+@Test @MainActor func hostResendsTheStaticDisplayWhenOnlyAnEarlierRefinementWasDelivered() async throws {
+    let clock = CaptureClock()
+    let peer = OfferPeer(video: VideoSink(now: clock.now, confirmsRefinementDelivery: true))
+    let capture = Capture()
+    let host = HostSessionEngine(capture: capture, access: grantedHostPermissions(),
+                                 makePeer: { _, _ in peer }, send: { _ in })
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "s", iceServers: [])))
+    let output = ScreenCaptureKitDisplay().makeStreamOutput(sendingTo: try #require(capture.sink), now: clock.now)
+    let idle = try screenSample(.idle, at: .invalid)
+    peer.onICEConnectivityChange?(.restored)
+    output.receiveScreenSample(try screenSample(.complete, at: CMTime(value: 1, timescale: 1), pixel: 42))
+
+    // The first, still coarse refinement reaches the controller; the finer ones are lost.
+    clock.advance(by: .milliseconds(90))
+    output.receiveScreenSample(idle)
+    #expect(peer.video.receivedFrameCount == 2)
+    peer.video.dropsVideo.withLock { $0 = true }
+    for _ in 0..<4 {
+        clock.advance(by: .milliseconds(90))
+        output.receiveScreenSample(idle)
+    }
+    #expect(peer.video.frameCount == 6)
+    #expect(peer.video.receivedFrameCount == 2)
+
+    peer.video.dropsVideo.withLock { $0 = false }
+    let recoveredAt = clock.now()
+    for _ in 0..<10 where peer.video.receivedFrameCount == 2 {
+        clock.advance(by: .milliseconds(100))
+        output.receiveScreenSample(idle)
+    }
+    #expect(peer.video.receivedFrameCount == 3)
+    let receipt = try #require(peer.video.latestReceipt)
+    #expect(recoveredAt.duration(to: receipt.time) <= .seconds(1))
+    #expect(receipt.keyFrame)
+    #expect(receipt.pixel == 42)
+
+    for _ in 0..<10 {
+        clock.advance(by: .milliseconds(90))
+        output.receiveScreenSample(idle)
+    }
+    #expect(peer.video.receipts.dropFirst(2).map(\.keyFrame) == [true, false, false])
+    clock.advance(by: .seconds(30))
+    output.receiveScreenSample(idle)
+    #expect(peer.video.receivedFrameCount == 5)
+    await host.close()
+}
+
+@Test @MainActor func hostDoesNotResendRefinementsSentBeforeTheControllerCouldConfirmThem() async throws {
+    let clock = CaptureClock()
+    let peer = OfferPeer(video: VideoSink(now: clock.now))
+    let capture = Capture()
+    let host = HostSessionEngine(capture: capture, access: grantedHostPermissions(),
+                                 makePeer: { _, _ in peer }, send: { _ in })
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "s", iceServers: [])))
+    let output = ScreenCaptureKitDisplay().makeStreamOutput(sendingTo: try #require(capture.sink), now: clock.now)
+    let idle = try screenSample(.idle, at: .invalid)
+    peer.onICEConnectivityChange?(.restored)
+    output.receiveScreenSample(try screenSample(.complete, at: CMTime(value: 1, timescale: 1), pixel: 42))
+    for _ in 0..<5 {
+        clock.advance(by: .milliseconds(90))
+        output.receiveScreenSample(idle)
+    }
+    #expect(peer.video.receivedFrameCount == 6)
+
+    // On a long round trip the receipt channel opens after the startup refinements were already delivered.
+    peer.video.confirmsDelivery.withLock { $0 = true }
+    for _ in 0..<30 {
+        clock.advance(by: .milliseconds(100))
+        output.receiveScreenSample(idle)
+    }
+    #expect(peer.video.frameCount == 6)
+    await host.close()
+}
+
+@Test @MainActor func hostStopsResendingTheStaticDisplayWhenNoReceiptArrives() async throws {
+    let clock = CaptureClock()
+    let peer = OfferPeer(video: VideoSink(now: clock.now, confirmsRefinementDelivery: true))
+    let capture = Capture()
+    let host = HostSessionEngine(capture: capture, access: grantedHostPermissions(),
+                                 makePeer: { _, _ in peer }, send: { _ in })
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "s", iceServers: [])))
+    let output = ScreenCaptureKitDisplay().makeStreamOutput(sendingTo: try #require(capture.sink), now: clock.now)
+    let idle = try screenSample(.idle, at: .invalid)
+    peer.onICEConnectivityChange?(.restored)
+    peer.video.dropsVideo.withLock { $0 = true }
+    output.receiveScreenSample(try screenSample(.complete, at: CMTime(value: 1, timescale: 1), pixel: 42))
+
+    // Retries cover a loss too short for ICE to notice; a longer one ends with ICE recovery instead.
+    for _ in 0..<100 {
+        clock.advance(by: .milliseconds(100))
+        output.receiveScreenSample(idle)
+    }
+    let sent = peer.video.frameCount
+    #expect(sent == 1 + 5 + 8 * 3)
+    for _ in 0..<300 {
+        clock.advance(by: .milliseconds(100))
+        output.receiveScreenSample(idle)
+    }
+    #expect(peer.video.frameCount == sent)
+
+    peer.video.dropsVideo.withLock { $0 = false }
+    output.refreshAfterInterruption()
+    try await waitFor(timeout: .seconds(15)) { peer.video.receivedFrameCount == 1 }
+    #expect(peer.video.latestReceipt?.keyFrame == true)
+    await host.close()
+}
+
+@Test(.timeLimit(.minutes(1)))
+@MainActor func hostResendsTheStaticDisplayAfterICERecoversWhileSignalingIsDown() async throws {
+    let original = HostSignalingConnection()
+    let restored = HostSignalingConnection()
+    var sockets = [original, restored].makeIterator()
+    let retry = AsyncStream<Void>.makeStream()
+    var retries: [Duration] = []
+    let signaling = HostSignaling(loadAccessKey: { "" }, persistAccessKey: { _ in false }, sleep: { delay in
+        retries.append(delay)
+        var waiting = retry.stream.makeAsyncIterator()
+        _ = await waiting.next()
+    })
+    let clock = CaptureClock()
+    let peer = OfferPeer(video: VideoSink(now: clock.now))
+    let capture = Capture()
+    let host = HostSessionEngine(capture: capture, access: grantedHostPermissions(),
+                                 makePeer: { _, _ in peer }, send: signaling.send)
+    defer {
+        retry.continuation.finish()
+        original.incoming.continuation.finish()
+        restored.incoming.continuation.finish()
+    }
+    signaling.connect(engine: host, name: "mini", installationID: "host-1") { sockets.next() }
+    original.incoming.continuation.yield(SignalingMessage(.sessionStarted(
+        sessionID: "original", iceServers: [], controllerInstallationID: "controller-1"
+    )))
+    try await waitFor(timeout: .seconds(15)) { original.sent.last?.kind == .offer }
+    let probe = SignalingMessage(.inputChannelProbe(sessionID: "original"))
+    peer.onInput?(.opened)
+    await peer.onPathChange?(.direct)
+    original.incoming.continuation.yield(probe)
+    try await waitFor(timeout: .seconds(15)) {
+        original.sent.last == SignalingMessage(.inputChannelReady(sessionID: "original"))
+    }
+    let output = ScreenCaptureKitDisplay().makeStreamOutput(sendingTo: try #require(capture.sink), now: clock.now)
+    capture.onStaticRefresh = { output.refreshAfterInterruption() }
+    output.receiveScreenSample(try screenSample(.complete, at: CMTime(value: 1, timescale: 1), pixel: 42))
+    #expect(peer.video.receivedFrameCount == 1)
+
+    // DKS-252 keeps the peer while signaling reconnects; an ICE blip in that window still refreshes the picture.
+    original.incoming.continuation.finish()
+    try await waitFor(timeout: .seconds(15)) { !retries.isEmpty }
+    peer.onICEConnectivityChange?(.disconnected)
+    peer.onICEConnectivityChange?(.restored)
+    try await waitFor(timeout: .seconds(15)) { peer.video.receivedFrameCount == 2 }
+    #expect(peer.video.latestReceipt?.keyFrame == true)
+    #expect(peer.video.latestReceipt?.pixel == 42)
+    #expect(capture.startCount == 1)
+    #expect(host.state == .direct)
+    await signaling.shutdown(engine: host)
 }
 
 @Test @MainActor func hostReportsTheSelectedICEPathAndPreservesTheDisconnectReason() async throws {
@@ -2627,6 +2879,7 @@ private enum ReleaseTrigger: CaseIterable {
     let localCandidates: AsyncStream<ICECandidate>
     var onInput: ((InputChannelEvent) -> Void)?
     var onPointer: ((InputChannelEvent) -> Void)?
+    var onICEConnectivityChange: ((ICEConnectivityChange) -> Void)?
     var hasInputBufferCapacity = true
     let echoes = AsyncStream.makeStream(of: InputMessage.self)
     var acceptsEcho: (InputMessage) -> Bool = { _ in true }
@@ -2707,19 +2960,46 @@ private enum ReleaseTrigger: CaseIterable {
 
 private final class VideoSink: SharedDisplayVideoSink {
     private let beforeCapture: @Sendable () -> Void
+    private let now: @Sendable () -> ContinuousClock.Instant
+    // Like the encoder, a frame carries a receipt only while the controller's receipt channel is open.
+    let confirmsDelivery: Mutex<Bool>
+    var confirmsRefinementDelivery: Bool { confirmsDelivery.withLock { $0 } }
     private let frames = Mutex(0)
     var frameCount: Int { frames.withLock { $0 } }
+    let dropsVideo = Mutex(false)
+    struct Receipt {
+        let time: ContinuousClock.Instant
+        let keyFrame: Bool
+        let pixel: UInt8?
+    }
+    private let received = Mutex<[Receipt]>([])
+    var receivedFrameCount: Int { received.withLock { $0.count } }
+    var latestReceipt: Receipt? { received.withLock { $0.last } }
+    var receipts: [Receipt] { received.withLock { $0 } }
 
-    init(beforeCapture: @escaping @Sendable () -> Void = {}) {
+    init(now: @escaping @Sendable () -> ContinuousClock.Instant = { .now },
+         confirmsRefinementDelivery: Bool = false,
+         beforeCapture: @escaping @Sendable () -> Void = {}) {
         self.beforeCapture = beforeCapture
+        self.now = now
+        confirmsDelivery = Mutex(confirmsRefinementDelivery)
     }
 
     func capture(
-        _ buffer: CVPixelBuffer, timestampNanoseconds: Int64, onEncoded: (@Sendable () -> Void)?
+        _ buffer: CVPixelBuffer, timestampNanoseconds: Int64, options: SharedDisplayFrameOptions
     ) -> Bool {
         beforeCapture()
         frames.withLock { $0 += 1 }
-        onEncoded?()
+        options.onEncoded?()
+        if !dropsVideo.withLock({ $0 }) {
+            var pixel: UInt8?
+            if CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess {
+                pixel = CVPixelBufferGetBaseAddress(buffer)?.load(as: UInt8.self)
+                CVPixelBufferUnlockBaseAddress(buffer, .readOnly)
+            }
+            received.withLock { $0.append(.init(time: now(), keyFrame: options.forceKeyFrame, pixel: pixel)) }
+            if confirmsRefinementDelivery { options.onDelivered?() }
+        }
         return true
     }
 }
@@ -2744,6 +3024,8 @@ private func testVideoBuffer() throws -> CVPixelBuffer {
     /// Counts the first frame ScreenCaptureKit delivers after each successful start.
     var deliversFrameOnStart = false
     var sink: (any SharedDisplayVideoSink)?
+    var onStaticRefresh: (() -> Void)?
+    func refreshStaticFrame() { onStaticRefresh?() }
     private(set) var outputSize: CGSize?
     private(set) var videoConfiguration: SharedDisplayVideoConfiguration?
     private(set) var startedDisplayIDs: [CGDirectDisplayID] = []
@@ -3630,7 +3912,7 @@ private enum ProbeFailure: Error {
     try #require(host.permissions == expected)
 }
 
-@MainActor private func waitFor(timeout: Duration = .seconds(5), _ condition: () -> Bool) async throws {
+@MainActor func waitFor(timeout: Duration = .seconds(5), _ condition: () -> Bool) async throws {
     let deadline = ContinuousClock.now + timeout
     while !condition() && ContinuousClock.now < deadline {
         try await Task.sleep(for: .milliseconds(25))
@@ -4680,6 +4962,8 @@ private enum StalledShutdownStep: CaseIterable {
         }
         started = true
     }
+
+    func refreshStaticFrame() {}
 
     func stop() async {
         if started { stoppedAfterStart.continuation.yield() }

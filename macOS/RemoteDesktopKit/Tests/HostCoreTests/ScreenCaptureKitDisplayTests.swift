@@ -1,4 +1,6 @@
+import CoreGraphics
 import CoreMedia
+import CoreText
 import CoreVideo
 import Foundation
 @testable import HostCore
@@ -6,6 +8,186 @@ import RemoteCore
 import ScreenCaptureKit
 import Synchronization
 import Testing
+@Test(
+    .timeLimit(.minutes(1)),
+    .enabled(if: ProcessInfo.processInfo.environment["CODEX_SANDBOX"] != "seatbelt",
+             "VideoToolbox cannot create a compression session in the Codex sandbox")
+)
+@MainActor func sharedDisplayTextBecomesClearAtConnectionAndAfterThirtySecondsIdle() async throws {
+    let host = try WebRTCSessionFactory.monitoringHostEncoder().makePeer(iceServers: [], codec: .h264)
+    let controller = try WebRTCSessionFactory(video: WebRTCVideo()).makePeer(iceServers: [], codec: .h264)
+    defer { host.close(); controller.close() }
+
+    let capture = ScreenCaptureKitDisplay()
+    let sink = try host.addSharedDisplayTrack(configuration: .lan)
+    let output = capture.makeStreamOutput(sendingTo: sink)
+    let first = try smallTextPage(dark: false)
+    let second = try smallTextPage(dark: true)
+    // The refinement cadence depends only on the capture queue, never on how fast the test reads statistics.
+    let feed = CaptureQueueFeed(output: output, idle: try screenSample(.idle, at: .invalid))
+    defer { feed.stop() }
+
+    func submit(_ pixels: CVPixelBuffer) throws {
+        let timestamp = CMTime(value: Int64(DispatchTime.now().uptimeNanoseconds), timescale: 1_000_000_000)
+        feed.deliver(try screenSample(.complete, at: timestamp, image: pixels))
+    }
+
+    try submit(first)
+    try host.createDataChannel(label: "input")
+    var established: ContinuousClock.Instant?
+    controller.onInput = { event in
+        if case .opened = event { established = .now }
+    }
+    try await controller.setRemoteDescription(host.makeOffer(), type: .offer)
+    try await host.setRemoteDescription(controller.makeAnswer(), type: .answer)
+    let hostICE = Task { for await candidate in host.localCandidates { try await controller.addRemoteCandidate(candidate) } }
+    let controllerICE = Task { for await candidate in controller.localCandidates { try await host.addRemoteCandidate(candidate) } }
+    defer { hostICE.cancel(); controllerICE.cancel() }
+
+    let connectDeadline = ContinuousClock.now + .seconds(8)
+    while established == nil, ContinuousClock.now < connectDeadline {
+        try await Task.sleep(for: .milliseconds(17))
+    }
+    let connectedAt = try #require(established)
+
+    func waitForClearFrame(
+        since start: ContinuousClock.Instant, budget: Duration, after baseline: Double,
+        previousMeasurement: ContinuousClock.Instant? = nil
+    ) async throws {
+        // Reading WebRTC statistics can lag the actual decoder callback.
+        let observationDeadline = start + budget + .milliseconds(300)
+        var previous = baseline
+        var observed: [String] = []
+        while ContinuousClock.now < observationDeadline {
+            let report = await controller.readStatistics()
+            if let video = report.inboundVideo, let frames = video.framesDecoded, frames > previous,
+               let quality = report.decodedVideoQuality {
+                if quality.averageQP < 28,
+                   let measuredFrom = quality.measuredFrom, measuredFrom != previousMeasurement,
+                   let measuredDuration = quality.clarityDuration {
+                    let decodedAt = measuredFrom + measuredDuration
+                    let wallTimeToDecode = max(.zero, start.duration(to: decodedAt))
+                    if let previousMeasurement {
+                        #expect(measuredFrom > previousMeasurement)
+                        #expect(decodedAt >= start)
+                    }
+                    #expect(wallTimeToDecode <= budget)
+                    #expect(measuredDuration >= .zero && measuredDuration <= budget)
+                    #expect(video.frameWidth == 1920)
+                    #expect(video.frameHeight == 1080)
+                    print("DKS-268 clarity: QP=\(quality.qp), mean QP=\(quality.averageQP), "
+                          + "receiver=\(measuredDuration), estimated=\(quality.isClarityDurationEstimated), "
+                          + "capture-to-decode=\(wallTimeToDecode)")
+                    return
+                }
+                observed.append("\(start.duration(to: .now)): frames=\(frames) QP=\(quality.qp) mean=\(quality.averageQP) "
+                                + "\(video.frameWidth ?? 0)x\(video.frameHeight ?? 0)")
+                previous = frames
+            }
+            try await Task.sleep(for: .milliseconds(17))
+        }
+        let encoder = await host.readStatistics().outboundVideo
+        Issue.record("""
+            No decoded 1080p frame below QP 28 within \(budget); decoded: \(observed.joined(separator: "; ")); \
+            encoder target=\(encoder?.targetBitrate ?? -1) bit/s, limitation=\(encoder?.qualityLimitationReason ?? "?")
+            """)
+    }
+
+    try await waitForClearFrame(since: connectedAt, budget: .seconds(1), after: 0)
+
+    // Allow the initial refinement, then clock thirty seconds of the settled screen.
+    try await Task.sleep(for: .seconds(2))
+    #expect(sink.confirmsRefinementDelivery)
+    let beforeIdleReport = await host.readStatistics()
+    let beforeIdle = try #require(beforeIdleReport.outboundVideo)
+    try await Task.sleep(for: .seconds(30))
+    let afterIdleReport = await host.readStatistics()
+    let afterIdle = try #require(afterIdleReport.outboundVideo)
+    let sent = try #require(afterIdle.framesSent)
+    #expect(sent > 0 && sent == beforeIdle.framesSent)
+    let idleSeconds = afterIdle.timestampSeconds - beforeIdle.timestampSeconds
+    let bytes = try #require(afterIdle.bytesSent) - (try #require(beforeIdle.bytesSent))
+    let bitrate = bytes * 8 / idleSeconds
+    // Bandwidth probes, RTCP and data channels count only toward the whole candidate pair.
+    let pairBytes = try #require(afterIdleReport.selectedCandidatePair?.bytesSent)
+        - (try #require(beforeIdleReport.selectedCandidatePair?.bytesSent))
+    let pairBitrate = pairBytes * 8 / idleSeconds
+    print("DKS-268 idle video payload=\(bitrate) bit/s, all traffic on the ICE pair=\(pairBitrate) bit/s, "
+          + "encoder target=\(afterIdle.targetBitrate ?? -1) bit/s")
+    #expect(bitrate >= 0 && bitrate < 500_000)
+    #expect(pairBitrate >= bitrate && pairBitrate < 500_000)
+
+    let beforeChange = await controller.readStatistics()
+    let decodedFrames = try #require(beforeChange.inboundVideo?.framesDecoded)
+    let startupMeasurement = try #require(beforeChange.decodedVideoQuality?.measuredFrom)
+    let changedAt = ContinuousClock.now
+    try submit(second)
+    try await waitForClearFrame(since: changedAt, budget: .milliseconds(500), after: decodedFrames,
+                                previousMeasurement: startupMeasurement)
+    // DKS-256 counts a gap as a stall only when the host captured something during it, not the still period.
+    let stalls = try #require(await controller.readStatistics().inboundVideo?.stalls)
+    #expect(stalls.duration < .seconds(1), "\(stalls)")
+}
+
+// Like ScreenCaptureKit, delivers every sample on the output's queue and an idle sample each display frame.
+private final class CaptureQueueFeed: Sendable {
+    private static let displayFrameInterval = DispatchTimeInterval.microseconds(16_667)
+    private let output: DisplayStreamOutput
+    private let timer: DispatchSourceTimer
+
+    init(output: DisplayStreamOutput, idle: CMSampleBuffer) {
+        self.output = output
+        timer = DispatchSource.makeTimerSource(queue: output.queue)
+        nonisolated(unsafe) let idle = idle
+        timer.setEventHandler { output.receiveScreenSample(idle) }
+        timer.schedule(deadline: .now(), repeating: Self.displayFrameInterval, leeway: .milliseconds(1))
+        timer.resume()
+    }
+
+    func deliver(_ sample: CMSampleBuffer) {
+        nonisolated(unsafe) let sample = sample
+        output.queue.async { [output] in output.receiveScreenSample(sample) }
+    }
+
+    func stop() { timer.cancel() }
+}
+
+private func smallTextPage(dark: Bool) throws -> CVPixelBuffer {
+    let width = 1920
+    let height = 1080
+    var pixels: CVPixelBuffer?
+    try #require(CVPixelBufferCreate(nil, width, height, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                                     nil, &pixels) == kCVReturnSuccess)
+    let buffer = try #require(pixels)
+    try #require(CVPixelBufferLockBaseAddress(buffer, []) == kCVReturnSuccess)
+    defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
+    let luma = try #require(CVPixelBufferGetBaseAddressOfPlane(buffer, 0))
+    let chroma = try #require(CVPixelBufferGetBaseAddressOfPlane(buffer, 1))
+    memset(chroma, 128, CVPixelBufferGetBytesPerRowOfPlane(buffer, 1) * height / 2)
+    let context = try #require(CGContext(
+        data: luma, width: width, height: height, bitsPerComponent: 8,
+        bytesPerRow: CVPixelBufferGetBytesPerRowOfPlane(buffer, 0),
+        space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue
+    ))
+    context.setFillColor(gray: dark ? 0.13 : 0.9, alpha: 1)
+    context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+    let font = CTFontCreateWithName("Menlo" as CFString, 13, nil)
+    let foreground = CGColor(gray: dark ? 0.88 : 0.1, alpha: 1)
+    for column in 0..<2 {
+        for row in 0..<48 {
+            let text = dark
+                ? "Test \(row + 1): remote display session, input channel and packet timestamps."
+                : "\(row + 1). Share the display and verify every character at the original resolution."
+            let line = CTLineCreateWithAttributedString(NSAttributedString(string: text, attributes: [
+                NSAttributedString.Key(kCTFontAttributeName as String): font,
+                NSAttributedString.Key(kCTForegroundColorAttributeName as String): foreground,
+            ]))
+            context.textPosition = CGPoint(x: 56 + column * 920, y: height - 64 - row * 19)
+            CTLineDraw(line, context)
+        }
+    }
+    return buffer
+}
 
 @Test @MainActor func screenCaptureCountsTheFirstFrameOfEachStream() throws {
     let clock = CaptureClock()
@@ -31,7 +213,18 @@ import Testing
     #expect(sink.timestamps == [1_000_000_000, 2_000_000_000, 0])
 }
 
-@Test @MainActor func screenCaptureRefreshesLatestStaticFrameOnceWhenConnected() throws {
+@Test @MainActor func screenCaptureStartsRefiningNewStaticTextWithinTheResumeBudget() throws {
+    let clock = CaptureClock()
+    let sink = RecordingVideoSink()
+    let output = ScreenCaptureKitDisplay().makeStreamOutput(sendingTo: sink, now: clock.now)
+    let idle = try screenSample(.idle, at: .invalid)
+    output.receiveScreenSample(try screenSample(.complete, at: CMTime(value: 1, timescale: 1), pixel: 42))
+    clock.advance(by: .milliseconds(120))
+    output.receiveScreenSample(idle)
+    #expect(sink.encodedPixels == [42, 42])
+}
+
+@Test @MainActor func screenCaptureRefinesTheLatestStaticFrameThenStops() throws {
     let clock = CaptureClock()
     let capture = ScreenCaptureKitDisplay()
     let sink = RecordingVideoSink()
@@ -43,7 +236,7 @@ import Testing
     clock.advance(by: .milliseconds(750))
     let latest = try screenSample(.complete, at: CMTime(value: 7, timescale: 4), pixel: 42)
     output.receiveScreenSample(latest)
-    clock.advance(by: .milliseconds(999))
+    clock.advance(by: .milliseconds(89))
     output.receiveScreenSample(idle)
     #expect(sink.timestamps == [1_000_000_000, 1_750_000_000])
 
@@ -54,11 +247,61 @@ import Testing
 
     sink.acceptsFrames.withLock { $0 = true }
     output.receiveScreenSample(idle)
+    for _ in 0..<2 {
+        clock.advance(by: .milliseconds(90))
+        output.receiveScreenSample(idle)
+    }
     clock.advance(by: .seconds(10))
     output.receiveScreenSample(idle)
-    #expect(sink.timestamps == [1_000_000_000, 1_750_000_000, 2_750_000_000])
-    #expect(sink.latestPixel == 42)
+    #expect(sink.timestamps == [1_000_000_000, 1_750_000_000, 1_840_000_000, 1_930_000_000, 2_020_000_000])
+    #expect(sink.encodedPixels == [0, 42, 42, 42, 42])
+    #expect(sink.refinementAges == [.zero, .zero, .milliseconds(90), .milliseconds(180), .milliseconds(270)])
     #expect(capture.frameCounts.delivered == 2)
+}
+
+@Test @MainActor func screenCaptureKeepsRefiningUntilFiveRefinementsAreEncodedWhenTheEncoderQueueDropsTwo() throws {
+    let clock = CaptureClock()
+    let sink = RecordingVideoSink()
+    sink.encoderQueueDrops.withLock { $0 = [3, 5] }
+    let output = ScreenCaptureKitDisplay().makeStreamOutput(sendingTo: sink, now: clock.now)
+    let idle = try screenSample(.idle, at: .invalid)
+    output.receiveScreenSample(try screenSample(.complete, at: CMTime(value: 1, timescale: 1), pixel: 42))
+    for _ in 0..<10 {
+        clock.advance(by: .milliseconds(90))
+        output.receiveScreenSample(idle)
+    }
+    clock.advance(by: .seconds(10))
+    output.receiveScreenSample(idle)
+    #expect(sink.timestamps == [1_000_000_000, 1_090_000_000, 1_180_000_000, 1_270_000_000,
+                                1_360_000_000, 1_450_000_000, 1_540_000_000, 1_630_000_000])
+    #expect(sink.encodedPixels == [42, 42, 42, 42, 42, 42])
+    #expect(sink.keyFrameTimestamps.isEmpty)
+}
+
+@Test @MainActor func screenCaptureWaitsOnlyForTheReceiptOfTheNewestEncodedRefinement() throws {
+    let clock = CaptureClock()
+    let sink = RecordingVideoSink()
+    sink.confirmsDelivery.withLock { $0 = true }
+    // The fifth refinement is still encoding when the next idle frame arrives, and WebRTC drops that next one.
+    sink.slowEncodes.withLock { $0 = [6] }
+    sink.encoderQueueDrops.withLock { $0 = [7] }
+    let output = ScreenCaptureKitDisplay().makeStreamOutput(sendingTo: sink, now: clock.now)
+    let idle = try screenSample(.idle, at: .invalid)
+    output.receiveScreenSample(try screenSample(.complete, at: CMTime(value: 1, timescale: 1), pixel: 42))
+    for _ in 0..<6 {
+        clock.advance(by: .milliseconds(90))
+        output.receiveScreenSample(idle)
+    }
+    #expect(sink.timestamps.count == 7)
+
+    sink.finishEncoding(6)
+    for _ in 0..<40 {
+        clock.advance(by: .milliseconds(100))
+        output.receiveScreenSample(idle)
+    }
+    #expect(sink.timestamps.count == 7)
+    #expect(sink.encodedPixels == [42, 42, 42, 42, 42, 42])
+    #expect(sink.keyFrameTimestamps.isEmpty)
 }
 
 @Test @MainActor func screenCaptureRetriesTheLatestStaticFrameAfterTheEncoderRecovers() throws {
@@ -69,9 +312,11 @@ import Testing
     output.receiveScreenSample(try screenSample(.complete, at: CMTime(value: 1, timescale: 1), pixel: 42))
 
     sink.encoderPaused.withLock { $0 = true }
-    clock.advance(by: .seconds(1))
-    output.receiveScreenSample(idle)
-    #expect(sink.timestamps == [1_000_000_000, 2_000_000_000])
+    for _ in 0..<5 {
+        clock.advance(by: .milliseconds(90))
+        output.receiveScreenSample(idle)
+    }
+    #expect(sink.timestamps.count == 6)
     #expect(sink.encodedPixels == [42])
 
     sink.encoderPaused.withLock { $0 = false }
@@ -81,12 +326,71 @@ import Testing
 
     clock.advance(by: .milliseconds(1))
     output.receiveScreenSample(idle)
-    #expect(sink.timestamps == [1_000_000_000, 2_000_000_000, 3_000_000_000])
+    #expect(sink.timestamps.last == 2_450_000_000)
     #expect(sink.encodedPixels == [42, 42])
 
+    // The discarded refinements did not count, so all five are made up at the refinement interval.
+    for _ in 0..<4 {
+        clock.advance(by: .milliseconds(90))
+        output.receiveScreenSample(idle)
+    }
     clock.advance(by: .seconds(10))
     output.receiveScreenSample(idle)
-    #expect(sink.timestamps.count == 3)
+    #expect(sink.timestamps.dropFirst(6) == [2_450_000_000, 2_540_000_000, 2_630_000_000, 2_720_000_000,
+                                             2_810_000_000])
+    #expect(sink.encodedPixels == [42, 42, 42, 42, 42, 42])
+}
+
+@Test @MainActor func screenCaptureRequestsAKeyFrameUsingTheLastStaticImageAfterInterruption() async throws {
+    let clock = CaptureClock()
+    let sink = RecordingVideoSink()
+    let output = ScreenCaptureKitDisplay().makeStreamOutput(sendingTo: sink, now: clock.now)
+    let idle = try screenSample(.idle, at: .invalid)
+    output.receiveScreenSample(try screenSample(.complete, at: CMTime(value: 1, timescale: 1), pixel: 42))
+    for _ in 0..<5 {
+        clock.advance(by: .milliseconds(90))
+        output.receiveScreenSample(idle)
+    }
+
+    clock.advance(by: .seconds(30))
+    output.receiveScreenSample(idle)
+    #expect(sink.timestamps.count == 6)
+    #expect(sink.keyFrameTimestamps.isEmpty)
+
+    output.refreshAfterInterruption()
+    try await waitFor(timeout: .seconds(15)) { !sink.keyFrameTimestamps.isEmpty }
+    #expect(sink.timestamps.count == 7)
+    #expect(sink.keyFrameTimestamps == [31_450_000_000])
+    #expect(sink.latestPixel == 42)
+    #expect(sink.refinementAges.last == .milliseconds(30_450))
+}
+
+@Test @MainActor func screenCaptureRecoversUsingTheNewImageIfTheOldOneCouldNotBeSent() async throws {
+    let clock = CaptureClock()
+    let sink = RecordingVideoSink()
+    let output = ScreenCaptureKitDisplay().makeStreamOutput(sendingTo: sink, now: clock.now)
+    output.receiveScreenSample(try screenSample(.complete, at: CMTime(value: 1, timescale: 1), pixel: 42))
+    sink.acceptsFrames.withLock { $0 = false }
+    output.refreshAfterInterruption()
+    try await waitFor(timeout: .seconds(15)) { sink.rejectedFrames.withLock { $0 } == 1 }
+
+    sink.acceptsFrames.withLock { $0 = true }
+    clock.advance(by: .seconds(1))
+    output.receiveScreenSample(try screenSample(.complete, at: CMTime(value: 2, timescale: 1), pixel: 43))
+    #expect(sink.latestPixel == 43)
+    #expect(sink.keyFrameTimestamps == [2_000_000_000])
+    #expect(sink.refinementAges.last == .zero)
+}
+
+@Test @MainActor func screenCaptureKeepsTheLastValidImageWhenAnInvalidCaptureArrives() throws {
+    let clock = CaptureClock()
+    let sink = RecordingVideoSink()
+    let output = ScreenCaptureKitDisplay().makeStreamOutput(sendingTo: sink, now: clock.now)
+    output.receiveScreenSample(try screenSample(.complete, at: CMTime(value: 1, timescale: 1), pixel: 42))
+    output.receiveScreenSample(try screenSample(.complete, at: .invalid, pixel: 99))
+    clock.advance(by: .milliseconds(120))
+    output.receiveScreenSample(try screenSample(.idle, at: .invalid))
+    #expect(sink.encodedPixels == [42, 42])
 }
 
 @Test(arguments: [SCFrameStatus.complete, .started])
@@ -107,15 +411,20 @@ import Testing
     output.receiveScreenSample(idle)
     #expect(sink.timestamps == [3_000_000_000])
     #expect(sink.encodedPixels == [42])
-    clock.advance(by: .milliseconds(999))
+    clock.advance(by: .milliseconds(89))
     output.receiveScreenSample(idle)
     #expect(sink.timestamps == [3_000_000_000])
     clock.advance(by: .milliseconds(1))
     output.receiveScreenSample(idle)
+    for _ in 0..<4 {
+        clock.advance(by: .milliseconds(90))
+        output.receiveScreenSample(idle)
+    }
     clock.advance(by: .seconds(2))
     output.receiveScreenSample(idle)
-    #expect(sink.timestamps == [3_000_000_000, 4_000_000_000])
-    #expect(sink.encodedPixels == [42, 42])
+    #expect(sink.timestamps == [3_000_000_000, 3_090_000_000, 3_180_000_000, 3_270_000_000,
+                                3_360_000_000, 3_450_000_000])
+    #expect(sink.encodedPixels == [42, 42, 42, 42, 42, 42])
 }
 
 @Test(arguments: [SCFrameStatus.blank, .suspended])
@@ -140,19 +449,16 @@ import Testing
     #expect(nextFrame > 3_000_000_000)
 }
 
-private final class CaptureClock: Sendable {
+final class CaptureClock: Sendable {
     private let time = Mutex(ContinuousClock.now)
     func now() -> ContinuousClock.Instant { time.withLock { $0 } }
     func advance(by duration: Duration) { time.withLock { $0 += duration } }
 }
 
-private func screenSample(_ status: SCFrameStatus, at timestamp: CMTime, pixel: UInt8 = 0) throws -> CMSampleBuffer {
-    var pixelBuffer: CVPixelBuffer?
-    try #require(CVPixelBufferCreate(nil, 2, 2, kCVPixelFormatType_32BGRA, nil, &pixelBuffer) == kCVReturnSuccess)
-    let image = try #require(pixelBuffer)
-    try #require(CVPixelBufferLockBaseAddress(image, []) == kCVReturnSuccess)
-    CVPixelBufferGetBaseAddress(image)?.storeBytes(of: pixel, as: UInt8.self)
-    CVPixelBufferUnlockBaseAddress(image, [])
+func screenSample(
+    _ status: SCFrameStatus, at timestamp: CMTime, pixel: UInt8 = 0, image: CVPixelBuffer? = nil
+) throws -> CMSampleBuffer {
+    let image = try image ?? testPixel(pixel)
     var format: CMVideoFormatDescription?
     try #require(CMVideoFormatDescriptionCreateForImageBuffer(allocator: nil, imageBuffer: image,
                                                              formatDescriptionOut: &format) == noErr)
@@ -175,27 +481,66 @@ private func screenSample(_ status: SCFrameStatus, at timestamp: CMTime, pixel: 
     return sample
 }
 
+private func testPixel(_ pixel: UInt8) throws -> CVPixelBuffer {
+    var pixelBuffer: CVPixelBuffer?
+    try #require(CVPixelBufferCreate(nil, 2, 2, kCVPixelFormatType_32BGRA, nil, &pixelBuffer) == kCVReturnSuccess)
+    let image = try #require(pixelBuffer)
+    try #require(CVPixelBufferLockBaseAddress(image, []) == kCVReturnSuccess)
+    CVPixelBufferGetBaseAddress(image)?.storeBytes(of: pixel, as: UInt8.self)
+    CVPixelBufferUnlockBaseAddress(image, [])
+    return image
+}
+
 private final class RecordingVideoSink: SharedDisplayVideoSink {
     let acceptsFrames = Mutex(true)
     let encoderPaused = Mutex(false)
-    private let received = Mutex<[(timestamp: Int64, pixel: UInt8?)]>([])
+    let rejectedFrames = Mutex(0)
+    let confirmsDelivery = Mutex(false)
+    var confirmsRefinementDelivery: Bool { confirmsDelivery.withLock { $0 } }
+    // 1-based indexes of accepted frames. WebRTC drops a frame still queued for a busy encoder without encoding it.
+    let encoderQueueDrops = Mutex<Set<Int>>([])
+    // Frames whose encoding finishes only when the test calls finishEncoding(_:).
+    let slowEncodes = Mutex<Set<Int>>([])
+    private let unfinished = Mutex<[Int: (pixel: UInt8?, options: SharedDisplayFrameOptions)]>([:])
+    private let received = Mutex<[(timestamp: Int64, pixel: UInt8?, keyFrame: Bool, refinementAge: Duration)]>([])
     private let encoded = Mutex<[UInt8?]>([])
     var timestamps: [Int64] { received.withLock { $0.map(\.timestamp) } }
+    var keyFrameTimestamps: [Int64] { received.withLock { $0.filter(\.keyFrame).map(\.timestamp) } }
+    var refinementAges: [Duration] { received.withLock { $0.map(\.refinementAge) } }
     var latestPixel: UInt8? { received.withLock { $0.last?.pixel } }
     var encodedPixels: [UInt8?] { encoded.withLock { $0 } }
 
     func capture(
-        _ buffer: CVPixelBuffer, timestampNanoseconds: Int64, onEncoded: (@Sendable () -> Void)?
+        _ buffer: CVPixelBuffer, timestampNanoseconds: Int64, options: SharedDisplayFrameOptions
     ) -> Bool {
-        guard acceptsFrames.withLock({ $0 }) else { return false }
+        guard acceptsFrames.withLock({ $0 }) else {
+            rejectedFrames.withLock { $0 += 1 }
+            return false
+        }
         guard CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else { return false }
         let pixel = CVPixelBufferGetBaseAddress(buffer)?.load(as: UInt8.self)
         CVPixelBufferUnlockBaseAddress(buffer, .readOnly)
-        received.withLock { $0.append((timestampNanoseconds, pixel)) }
-        if !encoderPaused.withLock({ $0 }) {
-            encoded.withLock { $0.append(pixel) }
-            onEncoded?()
+        let index = received.withLock {
+            $0.append((timestampNanoseconds, pixel, options.forceKeyFrame, options.refinementAge))
+            return $0.count
+        }
+        if encoderPaused.withLock({ $0 }) || encoderQueueDrops.withLock({ $0.contains(index) }) { return true }
+        if slowEncodes.withLock({ $0.contains(index) }) {
+            unfinished.withLock { $0[index] = (pixel, options) }
+        } else {
+            encode(pixel, options: options)
         }
         return true
+    }
+
+    func finishEncoding(_ index: Int) {
+        guard let frame = unfinished.withLock({ $0.removeValue(forKey: index) }) else { return }
+        encode(frame.pixel, options: frame.options)
+    }
+
+    private func encode(_ pixel: UInt8?, options: SharedDisplayFrameOptions) {
+        encoded.withLock { $0.append(pixel) }
+        options.onEncoded?()
+        if confirmsRefinementDelivery { options.onDelivered?() }
     }
 }

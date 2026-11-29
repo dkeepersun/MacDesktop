@@ -12,12 +12,16 @@ private final class SessionVideoSink: SharedDisplayVideoSink {
         self.destination = Mutex(destination)
     }
 
+    var confirmsRefinementDelivery: Bool {
+        destination.withLock { $0 }?.confirmsRefinementDelivery == true
+    }
+
     func capture(
-        _ buffer: CVPixelBuffer, timestampNanoseconds: Int64, onEncoded: (@Sendable () -> Void)?
+        _ buffer: CVPixelBuffer, timestampNanoseconds: Int64, options: SharedDisplayFrameOptions
     ) -> Bool {
         // An admitted frame can finish without holding up session teardown.
         let sink = destination.withLock { $0 }
-        return sink?.capture(buffer, timestampNanoseconds: timestampNanoseconds, onEncoded: onEncoded) ?? false
+        return sink?.capture(buffer, timestampNanoseconds: timestampNanoseconds, options: options) ?? false
     }
 
     func stopAcceptingFrames() {
@@ -66,6 +70,7 @@ public enum HostSessionState: Equatable, Sendable {
         displayID: CGDirectDisplayID, configuration: SharedDisplayVideoConfiguration,
         sendingTo sink: any SharedDisplayVideoSink
     ) async throws
+    func refreshStaticFrame()
     func stop() async
 }
 
@@ -514,6 +519,13 @@ public enum HostSessionState: Equatable, Sendable {
         power?.declareUserActivity()
         power?.preventDisplaySleep()
         let capture = makeCapture()
+        var iceInterrupted = false
+        peer.onICEConnectivityChange = { [weak self, weak current, weak capture] change in
+            guard let self, let current, session === current else { return }
+            let recovered = iceInterrupted && change == .restored
+            iceInterrupted = change == .disconnected
+            if recovered { capture?.refreshStaticFrame() }
+        }
         current.observePath { [weak self, weak current] path in
             guard let self, let current, self.session === current else { return }
             switch path {
