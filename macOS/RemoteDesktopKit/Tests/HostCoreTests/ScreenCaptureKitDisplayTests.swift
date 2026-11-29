@@ -57,6 +57,7 @@ import Testing
         // Reading WebRTC statistics can lag the actual decoder callback.
         let observationDeadline = start + budget + .milliseconds(300)
         var previous = baseline
+        var observed: [String] = []
         while ContinuousClock.now < observationDeadline {
             let report = await controller.readStatistics()
             if let video = report.inboundVideo, let frames = video.framesDecoded, frames > previous,
@@ -79,11 +80,17 @@ import Testing
                           + "capture-to-decode=\(wallTimeToDecode)")
                     return
                 }
+                observed.append("\(start.duration(to: .now)): frames=\(frames) QP=\(quality.qp) mean=\(quality.averageQP) "
+                                + "\(video.frameWidth ?? 0)x\(video.frameHeight ?? 0)")
                 previous = frames
             }
             try await Task.sleep(for: .milliseconds(17))
         }
-        Issue.record("No decoded 1080p frame below QP 28 within \(budget)")
+        let encoder = await host.readStatistics().outboundVideo
+        Issue.record("""
+            No decoded 1080p frame below QP 28 within \(budget); decoded: \(observed.joined(separator: "; ")); \
+            encoder target=\(encoder?.targetBitrate ?? -1) bit/s, limitation=\(encoder?.qualityLimitationReason ?? "?")
+            """)
     }
 
     try await waitForClearFrame(since: connectedAt, budget: .seconds(1), after: 0)
