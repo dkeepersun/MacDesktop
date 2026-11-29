@@ -556,13 +556,19 @@ func (c *adminConsole) removeDevice(_ http.ResponseWriter, r *http.Request, _ st
 		c.setNotice(session, "找不到这台设备。", nil)
 		return
 	}
+	// Invalidate resumable sessions before committing account credential revocation.
+	dropped, err := c.signaling.dropDevice(deviceID{role: role, installationID: installationID})
+	if err != nil {
+		log.Printf("save device registry after removing a device: %v", err)
+		c.setNotice(session, "没能移除设备，请重试。", nil)
+		return
+	}
 	revoked, err := c.accounts.removeDevice(role, installationID)
 	if err != nil {
 		log.Printf("remove device credential: %v", err)
 		c.setNotice(session, "没能移除设备，请重试。", nil)
 		return
 	}
-	dropped := c.signaling.dropDevice(deviceID{role: role, installationID: installationID})
 	if revoked || dropped {
 		c.setNotice(session, "设备已移除。", nil)
 	} else {

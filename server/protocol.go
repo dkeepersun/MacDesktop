@@ -15,6 +15,8 @@ const (
 	typeDeviceList             messageType = "deviceList"
 	typeSessionRequest         messageType = "sessionRequest"
 	typeSessionStarted         messageType = "sessionStarted"
+	typeInputChannelReady      messageType = "inputChannelReady"
+	typeInputChannelProbe      messageType = "inputChannelProbe"
 	typeSessionRejected        messageType = "sessionRejected"
 	typeOffer                  messageType = "offer"
 	typeAnswer                 messageType = "answer"
@@ -30,6 +32,7 @@ const (
 	reasonHostEndedSession           disconnectReason = "hostEndedSession"
 	reasonControllerDisconnected     disconnectReason = "controllerDisconnected"
 	reasonNetworkInterrupted         disconnectReason = "networkInterrupted"
+	reasonNetworkPathChanged         disconnectReason = "networkPathChanged"
 	reasonSharedDisplayChanged       disconnectReason = "sharedDisplayChanged"
 	reasonHostBusy                   disconnectReason = "hostBusy"
 	reasonHostScreenRecordingMissing disconnectReason = "hostScreenRecordingMissing"
@@ -44,7 +47,7 @@ func (reason *disconnectReason) UnmarshalJSON(data []byte) error {
 	}
 	switch candidate := disconnectReason(value); candidate {
 	case reasonPeerEnded, reasonHostDisconnected, reasonHostEndedSession, reasonControllerDisconnected,
-		reasonNetworkInterrupted, reasonSharedDisplayChanged, reasonHostBusy,
+		reasonNetworkInterrupted, reasonNetworkPathChanged, reasonSharedDisplayChanged, reasonHostBusy,
 		reasonHostPermissionsMissing, reasonHostScreenRecordingMissing, reasonHostAccessibilityMissing:
 		*reason = candidate
 		return nil
@@ -67,9 +70,18 @@ type envelope struct {
 
 type registration struct {
 	envelope
-	Name           string `json:"name"`
-	InstallationID string `json:"installationId"`
-	AccessKey      string `json:"accessKey,omitempty"`
+	Name           string         `json:"name"`
+	InstallationID string         `json:"installationId"`
+	AccessKey      string         `json:"accessKey,omitempty"`
+	SessionResume  *sessionResume `json:"sessionResume,omitempty"`
+}
+
+// An empty object opts in. A report identifies an open or recently ended session.
+type sessionResume struct {
+	SessionID          string            `json:"sessionId,omitempty"`
+	PeerInstallationID string            `json:"peerInstallationId,omitempty"`
+	ElapsedSeconds     *int64            `json:"elapsedSeconds,omitempty"`
+	EndReason          *disconnectReason `json:"endReason,omitempty"`
 }
 
 type device struct {
@@ -103,6 +115,18 @@ type sessionStarted struct {
 	ControllerName           string      `json:"controllerName,omitempty"`
 	ControllerInstallationID string      `json:"controllerInstallationId,omitempty"`
 	Reconnecting             bool        `json:"reconnecting,omitempty"`
+	ConfirmInputChannel      bool        `json:"confirmInputChannel,omitempty"`
+}
+
+type inputChannelReady struct {
+	envelope
+	SessionID string `json:"sessionId"`
+	Open      *bool  `json:"open,omitempty"`
+}
+
+type inputChannelProbe struct {
+	envelope
+	SessionID string `json:"sessionId"`
 }
 
 type sessionRejected struct {
@@ -170,6 +194,10 @@ func decodeMessage(data []byte) (any, error) {
 		message = new(sessionRequest)
 	case typeSessionStarted:
 		message = new(sessionStarted)
+	case typeInputChannelReady:
+		message = new(inputChannelReady)
+	case typeInputChannelProbe:
+		message = new(inputChannelProbe)
 	case typeSessionRejected:
 		message = new(sessionRejected)
 	case typeOffer, typeAnswer, typeICECandidate:

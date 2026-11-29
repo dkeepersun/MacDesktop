@@ -236,9 +236,12 @@ struct SessionView<Video: View, Permissions: View>: View {
                     .frame(width: panelSize.width, height: panelSize.height)
                     .position(placement.panelCenter(nextTo: center, panel: panelSize, in: size))
             }
+            // While ICE is in its grace period the collapsed handle carries the
+            // orange「网络不稳定」state of the quality dot inside the toolbar.
             Capsule()
-                .fill(.regularMaterial)
-                .opacity(presentation.isFullScreen && !toolbarExpanded && draggedHandle == nil ? 0 : 0.85)
+                .fill(controller.isNetworkUnstable ? AnyShapeStyle(Color.orange) : AnyShapeStyle(.regularMaterial))
+                .opacity(presentation.isFullScreen && !toolbarExpanded && draggedHandle == nil
+                    && !controller.isNetworkUnstable ? 0 : 0.85)
                 .overlay {
                     SessionToolbarHandle(controls: localControls, hover: { hovering in
                         pointerOverHandle = hovering
@@ -353,11 +356,12 @@ struct SessionView<Video: View, Permissions: View>: View {
     }
 
     private var statisticsControl: some View {
-        let (color, quality) = switch controller.sessionStatistics?.connectionQuality {
-        case .good: (Color.green, "良好")
-        case .fair: (Color.yellow, "一般")
-        case .poor: (Color.red, "较差")
-        case nil: (Color.yellow, "等待统计")
+        let (color, quality) = switch (controller.isNetworkUnstable, controller.sessionStatistics?.connectionQuality) {
+        case (true, _): (Color.orange, "网络不稳定")
+        case (false, .good): (Color.green, "良好")
+        case (false, .fair): (Color.yellow, "一般")
+        case (false, .poor): (Color.red, "较差")
+        case (false, nil): (Color.yellow, "等待统计")
         }
         return Button { presentation.showsStatistics.toggle() } label: {
             controlLabel("统计", presentation.showsStatistics ? "chart.bar.fill" : "chart.bar")
@@ -366,7 +370,7 @@ struct SessionView<Video: View, Permissions: View>: View {
                 }
         }
         .accessibilityValue(quality)
-        .help("\(controller.state.label) · 连接质量：\(quality) · 点击查看统计")
+        .help("\(controller.state.label) · 连接质量：\(quality) · 点击查看统计。统计最近 \(InputEchoRTT.windowSeconds) 秒内收到的输入回显，显示往返延迟的平均值和最大值")
     }
 
     @ViewBuilder private var transferStatus: some View {

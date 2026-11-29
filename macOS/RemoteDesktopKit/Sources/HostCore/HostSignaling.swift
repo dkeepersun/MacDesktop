@@ -40,7 +40,8 @@ public enum HostGoServiceConnectionState: Equatable {
     public nonisolated static func registration(
         name: String, installationID: String, accessKey: String? = nil
     ) -> SignalingMessage {
-        SignalingMessage(.registerHost(name: name, installationID: installationID, accessKey: accessKey))
+        SignalingMessage(.registerHost(name: name, installationID: installationID, accessKey: accessKey),
+                         sessionResume: SessionResume())
     }
 
     public func saveAccessKey(_ newKey: String, reconnect: () -> Void) -> Bool {
@@ -133,13 +134,15 @@ public enum HostGoServiceConnectionState: Equatable {
                     return true
                 })
             } catch let exit as SignalingExit {
-                connection = nil
-                guard !Task.isCancelled, shutdownTask == nil else { return }
-                connectionState = switch exit {
-                case .accessDenied: .accessDenied
-                case .replaced: .unavailable(reason: "同一主机已从另一处连接")
+                switch exit {
+                case .deviceRemoved:
+                    failureReason = "设备已被机主移除"
+                case .accessDenied, .replaced:
+                    connection = nil
+                    guard !Task.isCancelled, shutdownTask == nil else { return }
+                    connectionState = exit == .accessDenied ? .accessDenied : .unavailable(reason: "同一主机已从另一处连接")
+                    return
                 }
-                return
             } catch {
                 if !(error is CancellationError) { failureReason = error.localizedDescription }
             }

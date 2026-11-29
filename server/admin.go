@@ -24,7 +24,7 @@ type adminPage struct {
 type adminSession struct {
 	ControllerName string
 	HostName       string
-	ElapsedSeconds int64
+	ElapsedSeconds *int64
 }
 
 func (s *signaling) requireAdminAccessKey(next http.HandlerFunc) http.HandlerFunc {
@@ -58,16 +58,17 @@ func (s *signaling) adminSnapshot() adminPage {
 	page := adminPage{Devices: s.deviceList(), Revision: s.revision}
 	now := time.Now()
 	for _, host := range page.Devices {
-		if host.Role != roleHost || !host.Online {
+		if host.Role != roleHost {
 			continue
 		}
 		hostID := deviceID{role: host.Role, installationID: host.InstallationID}
-		for _, current := range s.devices[hostID].peer.sessions {
-			page.Sessions = append(page.Sessions, adminSession{
-				ControllerName: s.devices[current.controller.id].name,
-				HostName:       host.Name,
-				ElapsedSeconds: int64(now.Sub(current.startedAt) / time.Second),
-			})
+		for _, current := range s.devices[hostID].sessions {
+			item := adminSession{ControllerName: s.devices[current.controller].name, HostName: host.Name}
+			if !current.startedAt.IsZero() {
+				elapsed := int64(now.Sub(current.startedAt) / time.Second)
+				item.ElapsedSeconds = &elapsed
+			}
+			page.Sessions = append(page.Sessions, item)
 		}
 	}
 	return page
