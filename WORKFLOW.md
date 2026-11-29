@@ -1,5 +1,5 @@
 ---
-# Adapted from openai/symphony elixir/WORKFLOW.md (Apache-2.0) for dkeepersun/mac_desktop.
+# Adapted from openai/symphony elixir/WORKFLOW.md (Apache-2.0) for dkeepersun/MacDesktop.
 tracker:
   kind: linear
   provider:
@@ -26,7 +26,7 @@ workspace:
   root: ~/code/symphony-workspaces/mac_desktop
 hooks:
   after_create: |
-    git clone git@github.com:dkeepersun/mac_desktop.git .
+    git clone git@github.com:dkeepersun/MacDesktop.git .
 agent:
   # Each workspace runs its own xcodebuild; keep concurrency low on a single Mac mini.
   # Tickets that edit the same files are serialized with Linear blocked-by relations,

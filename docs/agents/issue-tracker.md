@@ -23,7 +23,7 @@ File issues only into team `DKS`, project `mac_desktop`. Never file into any oth
 
 **PRs as a request surface: no.** _(Set to `yes` if this repo treats external PRs as feature requests; `/triage` reads this flag.)_
 
-Code lives on GitHub (`dkeepersun/mac_desktop`); Linear holds only issues. If this is switched to `yes`, read PRs with the `gh` CLI and file a linked Linear issue for each request.
+Code lives on GitHub (`dkeepersun/MacDesktop`); Linear holds only issues. If this is switched to `yes`, read PRs with the `gh` CLI and file a linked Linear issue for each request.
 
 ## When a skill says "publish to the issue tracker"
 
