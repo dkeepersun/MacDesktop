@@ -10,6 +10,7 @@ public enum InputChannelEvent: Sendable {
     case message(InputMessage)
     case hostVideoDiagnostics(HostVideoDiagnostics)
     case sessionVideo(SessionVideoRequest)
+    case hostCaptureStatus(HostCaptureStatus)
     /// The controller ended the session on purpose and is closing its peer.
     case sessionEnded
     case closed
@@ -33,6 +34,7 @@ package enum InputChannelMessage {
     case cursor(CursorShape)
     case hostVideoDiagnostics(HostVideoDiagnostics)
     case sessionVideo(SessionVideoRequest)
+    case hostCaptureStatus(HostCaptureStatus)
     case sessionEnd
 }
 
@@ -53,6 +55,10 @@ package struct InputChannelReceiver {
         if data.count <= SessionVideoRequest.maxFrameBytes,
            let request = try? decoder.decode(SessionVideoRequest.self, from: data) {
             return .sessionVideo(request)
+        }
+        if data.count <= HostCaptureStatus.maxFrameBytes,
+           let status = try? decoder.decode(HostCaptureStatus.self, from: data) {
+            return .hostCaptureStatus(status)
         }
         if data.count <= SessionEndNotice.maxFrameBytes, (try? decoder.decode(SessionEndNotice.self, from: data)) != nil {
             return .sessionEnd
@@ -127,6 +133,7 @@ public extension SharedDisplayVideoSink {
     func makeOffer() async throws -> String
     func sendCursor(_ shape: CursorShape) async -> Bool
     func sendVideoDiagnostics(_ sample: HostVideoDiagnostics) -> Bool
+    func sendCaptureStatus(_ status: HostCaptureStatus) -> Bool
     /// Applies the controller's picture settings to the shared display sender without renegotiating.
     func applySessionVideo(_ request: SessionVideoRequest)
     func closeWithFinalStatistics() -> Task<PeerStatistics?, Never>

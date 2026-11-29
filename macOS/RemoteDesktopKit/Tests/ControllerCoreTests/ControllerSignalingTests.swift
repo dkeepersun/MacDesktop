@@ -4075,6 +4075,8 @@ private func makeTestFrame(width: Int, height: Int) throws -> CVPixelBuffer {
             fixture.peer.onCursor?(shape)
         case .hostVideoDiagnostics(let sample):
             fixture.peer.onInput?(.hostVideoDiagnostics(sample))
+        case .hostCaptureStatus(let status):
+            fixture.peer.onInput?(.hostCaptureStatus(status))
         case .sessionVideo, .sessionEnd, nil: break
         }
     }
@@ -5889,6 +5891,7 @@ private final class SlowHostPasteboard: NSObject, SystemPasteboardAccess, NSPast
     let clipboardChannel = SessionTransferChannel()
     var transferChannel: (any TransferChannel)? { clipboardChannel }
     func readStatistics() async -> PeerStatistics { PeerStatistics() }
+    func sendCaptureStatus(_ status: HostCaptureStatus) -> Bool { true }
     func sendVideoDiagnostics(_ sample: HostVideoDiagnostics) -> Bool { false }
     var beforeFinalStatistics: (() -> Void)?
     func closeWithFinalStatistics() -> Task<PeerStatistics?, Never> {
@@ -5959,6 +5962,7 @@ private final class SlowHostPasteboard: NSObject, SystemPasteboardAccess, NSPast
     let frameCounts = CaptureFrameCounts()
     var mainDisplay: SharedDisplayConfiguration?
     var onDisplayConfigurationChange: (@MainActor () -> Void)?
+    var onCaptureStopped: (@MainActor (any Error) -> Void)?
     func checkScreenRecording() async throws {}
     let displayBounds: CGRect?
     private(set) var sample: ((CursorShape) async -> Void)?
@@ -7655,6 +7659,42 @@ private enum RestoreWindowOpening: CaseIterable { case pending, automatic, manua
     #expect(fixture.controller.state == .disconnected(.peerEnded))
     #expect(fixture.controller.state.label == "已断开（会话已结束）")
     #expect(fixture.controller.hostPermissionError == nil)
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: HostCaptureInterruption.allCases)
+@MainActor func hostCaptureInterruptionShowsItsReasonUntilCaptureRecovers(interruption: HostCaptureInterruption) async throws {
+    let fixture = try await ControllerFixture()
+    defer { fixture.connection.finish() }
+    try await fixture.startSession(openInput: true)
+    let controller = fixture.controller
+    #expect(controller.hostCaptureInterruption == nil)
+
+    fixture.peer.onInput?(.hostCaptureStatus(HostCaptureStatus(interruption: interruption)))
+    #expect(controller.hostCaptureInterruption == interruption)
+    #expect(controller.state.active)
+
+    fixture.peer.onInput?(.hostCaptureStatus(HostCaptureStatus(interruption: nil)))
+    #expect(controller.hostCaptureInterruption == nil)
+    #expect(controller.state.active)
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func hostCaptureInterruptionClearsWhenTheSessionEnds() async throws {
+    let fixture = try await ControllerFixture()
+    defer { fixture.connection.finish() }
+    try await fixture.startSession(openInput: true)
+    fixture.peer.onInput?(.hostCaptureStatus(HostCaptureStatus(interruption: .screenLocked)))
+    try #require(fixture.controller.hostCaptureInterruption == .screenLocked)
+
+    try await fixture.connection.deliver(SignalingMessage(.sessionEnded(sessionID: "session-1", reason: .peerEnded)))
+    #expect(fixture.controller.hostCaptureInterruption == nil)
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func hostCaptureStatusBeforeTheInputChannelOpensIsIgnored() async throws {
+    let fixture = try await ControllerFixture()
+    defer { fixture.connection.finish() }
+    try await fixture.startSession()
+    fixture.peer.onInput?(.hostCaptureStatus(HostCaptureStatus(interruption: .screenLocked)))
+    #expect(fixture.controller.hostCaptureInterruption == nil)
 }
 
 // MARK: - Account sign-in (DKS-264)
