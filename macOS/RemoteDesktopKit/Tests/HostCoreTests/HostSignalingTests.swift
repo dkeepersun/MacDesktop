@@ -42,7 +42,9 @@ import Testing
     try await host.receive(end)
     let signaling = HostSignaling(loadAccessKey: { "" }, persistAccessKey: { _ in false })
     await signaling.shutdown(engine: host)
-    #expect(notifications.bodies == ["控制端 工作电脑 正在查看并控制这台 Mac", "工作电脑 已断开"])
+    // An interrupted session names the reason, as the menu and the controller do (DKS-273).
+    let ended = reason == .networkInterrupted ? "工作电脑 已断开（网络中断）" : "工作电脑 已断开"
+    #expect(notifications.bodies == ["控制端 工作电脑 正在查看并控制这台 Mac", ended])
 }
 
 @Test @MainActor func hostSkipsNotificationWhenPermissionIsRestoredOnTheSameTurn() async throws {
@@ -331,6 +333,117 @@ import Testing
     let error = host.menuStatus(goService: .connected).session
     #expect(error.detail == "已断开（网络中断）")
     #expect(error.action == .showSessionRecovery("检查主机和控制端的网络连接后，从控制端重新连接。"))
+}
+
+/// What the Go service sends: protocol 2 or later understands the relay reasons (DKS-273).
+private func goSessionStart(_ id: String, iceServers: [ICEServer] = [], serviceProtocol: Int?) throws -> SignalingMessage {
+    let start = SignalingMessage(.sessionStarted(
+        sessionID: id, iceServers: iceServers, controllerName: "工作电脑", controllerInstallationID: "controller-1"
+    ))
+    var json = try #require(try JSONSerialization.jsonObject(with: JSONEncoder().encode(start)) as? [String: Any])
+    json["protocolVersion"] = serviceProtocol
+    return try JSONDecoder().decode(SignalingMessage.self, from: JSONSerialization.data(withJSONObject: json))
+}
+
+/// Whether the engine logged `message` since `date`, as a diagnostics export reads the log.
+/// Tests run in parallel, so other sessions' lines may arrive first.
+private func loggedSession(_ message: String, since date: Date) async throws -> Bool {
+    let predicate = NSPredicate(format: "subsystem == %@ AND category == %@", "com.dkeepersun.macdesktop.host", "session")
+    for _ in 0..<50 {
+        let store = try OSLogStore(scope: .currentProcessIdentifier)
+        if try store.getEntries(at: store.position(date: date), matching: predicate)
+            .contains(where: { ($0 as? OSLogEntryLog)?.composedMessage == message }) { return true }
+        try await Task.sleep(for: .milliseconds(100))
+    }
+    return false
+}
+
+@Test(arguments: [nil, 1, 2] as [Int?], [false, true])
+@MainActor func hostNamesTheRelayWhenICEFailsBeforeTheInputChannelOpens(serviceProtocol: Int?, issuesRelay: Bool) async throws {
+    let since = Date.now
+    let peer = OfferPeer()
+    let connection = HostSignalingConnection()
+    let host = HostSessionEngine(
+        capture: Capture(), access: grantedHostPermissions(), makePeer: { _, _ in peer }, send: connection.send
+    )
+    let relay = [ICEServer(urls: ["turn:relay.example.test:3478"], username: "u", credential: "c")]
+    try await host.receive(goSessionStart("s", iceServers: issuesRelay ? relay : [], serviceProtocol: serviceProtocol))
+    await peer.onPathChange?(.iceFailed)
+
+    let reason: DisconnectReason = issuesRelay ? .relayUnreachable : .relayNotConfigured
+    #expect(host.state == .disconnected(reason))
+    #expect(host.menuIcon == .error)
+    let row = host.menuStatus(goService: .connected).session
+    #expect(row.detail == SessionState.disconnected(reason).label)
+    #expect(row.action == .showSessionRecovery(issuesRelay
+        ? "直连和 TURN 中继都不通。请机主确认 TURN 服务在运行、端口可达后，从控制端重新连接。"
+        : "直连不通，Go 服务也没有配置 TURN。请机主配置 TURN 后，从控制端重新连接。"))
+    // A Go service before protocol 2 closes the connection with 1008 for a reason it does not know.
+    let sent: DisconnectReason = serviceProtocol == 2 ? reason : .networkInterrupted
+    try await waitFor { connection.sent.contains(SignalingMessage(.sessionEnded(sessionID: "s", reason: sent))) }
+    #expect(try await loggedSession("Session ended reason=\(reason.rawValue)", since: since))
+
+    // Registering again reaches a Go service of unknown version.
+    let next = HostSignalingConnection()
+    next.incoming.continuation.finish()
+    try? await host.runSignaling(on: next, name: "Mac mini", installationID: "host-1")
+    #expect(next.sent.first?.sessionResume == SessionResume(
+        sessionID: "s", peerInstallationID: "controller-1", endReason: .networkInterrupted
+    ))
+}
+
+@Test @MainActor func hostKeepsNetworkInterruptedWhenICEFailsAfterTheInputChannelOpened() async throws {
+    let since = Date.now
+    let peer = OfferPeer()
+    let connection = HostSignalingConnection()
+    let host = HostSessionEngine(
+        capture: Capture(), access: grantedHostPermissions(), makePeer: { _, _ in peer }, send: connection.send
+    )
+    try await host.receive(goSessionStart("s", serviceProtocol: 2))
+    peer.onInput?(.opened)
+    await peer.onPathChange?(.direct)
+    await peer.onPathChange?(.iceFailed)
+    // The controller reconnects; its 60-second budget decides what the user reads.
+    #expect(host.state == .disconnected(.networkInterrupted))
+    try await waitFor {
+        connection.sent.contains(SignalingMessage(.sessionEnded(sessionID: "s", reason: .networkInterrupted)))
+    }
+
+    // The controller's explicit end replaces the provisional reason: still one disconnect in the log.
+    try await host.receive(SignalingMessage(.sessionEnded(sessionID: "s", reason: .peerEnded)))
+    #expect(host.state == .disconnected(.peerEnded))
+    #expect(try await loggedSession("Session end reason corrected from=networkInterrupted reason=peerEnded", since: since))
+}
+
+@Test @MainActor func hostLeavesAFailedReconnectAttemptToTheController() async throws {
+    let peer = OfferPeer()
+    let connection = HostSignalingConnection()
+    let host = HostSessionEngine(
+        capture: Capture(), access: grantedHostPermissions(), makePeer: { _, _ in peer }, send: connection.send
+    )
+    var json = try #require(try JSONSerialization.jsonObject(with: JSONEncoder().encode(
+        SignalingMessage(.sessionStarted(sessionID: "attempt", iceServers: [], controllerInstallationID: "controller-1",
+                                         reconnecting: true))
+    )) as? [String: Any])
+    json["protocolVersion"] = 2
+    try await host.receive(JSONDecoder().decode(SignalingMessage.self, from: JSONSerialization.data(withJSONObject: json)))
+    await peer.onPathChange?(.iceFailed)
+    #expect(host.state == .disconnected(.networkInterrupted))
+    try await waitFor {
+        connection.sent.contains(SignalingMessage(.sessionEnded(sessionID: "attempt", reason: .networkInterrupted)))
+    }
+}
+
+@Test @MainActor func hostShowsTheRelayReasonTheControllerReports() async throws {
+    let peer = OfferPeer()
+    let host = HostSessionEngine(
+        capture: Capture(), access: grantedHostPermissions(), makePeer: { _, _ in peer }, send: { _ in }
+    )
+    try await host.receive(goSessionStart("s", serviceProtocol: 2))
+    try await host.receive(SignalingMessage(.sessionEnded(sessionID: "s", reason: .relayNotConfigured)))
+    #expect(host.state == .disconnected(.relayNotConfigured))
+    #expect(host.menuStatus(goService: .connected).session.detail
+            == "已断开（无法建立连接：中继服务器不可用，Go 服务没有配置 TURN）")
 }
 
 @Test @MainActor func hostMenuNamesMissingPermissionsAndLinksToPermissionSettings() async throws {

@@ -12,11 +12,50 @@ public enum DisconnectReason: String, Codable, Sendable {
     case hostPermissionsMissing
     case hostAccessibilityMissing
     case hostScreenRecordingMissing
+    /// Direct and relayed paths both failed before the input channel opened: the Go service issued no TURN
+    /// server, or it did and no relayed path worked either (DKS-273). Both peers send these to a Go service
+    /// that announces protocol 2 or later.
+    case relayNotConfigured
+    case relayUnreachable
+    /// The controller derives these when its 60-second reconnect budget or its signaling ends a session, and
+    /// never sends them: the Go service saw the host leave, the controller could not reach the Go service,
+    /// or neither and the session still did not recover (DKS-273).
+    case hostOffline
+    case serverUnreachable
+    case reconnectTimedOut
     /// A reason this build does not know, such as one a newer Go service or peer sends.
     case other
 
     public init(from decoder: Decoder) throws {
         self = Self(rawValue: try decoder.singleValueContainer().decode(String.self)) ?? .other
+    }
+
+    /// The session ended because the network failed. Session engines retry and recover these the same way
+    /// as `networkInterrupted`; the detailed ones only tell the user what to check.
+    public var isInterruption: Bool {
+        switch self {
+        case .networkInterrupted, .networkPathChanged, .relayNotConfigured, .relayUnreachable,
+             .hostOffline, .serverUnreachable, .reconnectTimedOut: true
+        default: false
+        }
+    }
+
+    /// Why a session that never opened its input channel failed when ICE did.
+    package static func iceFailed(iceServers: [ICEServer]) -> DisconnectReason {
+        let issuesRelay = iceServers.contains { $0.urls.contains { $0.hasPrefix("turn:") || $0.hasPrefix("turns:") } }
+        return issuesRelay ? .relayUnreachable : .relayNotConfigured
+    }
+
+    /// The reason to send to the Go service. Go services before protocol 2 close the connection with 1008 for
+    /// a reason they do not know, so they get `networkInterrupted`. `nil` is a Go service not heard from yet,
+    /// such as while registering. Reasons only the controller derives never leave the App.
+    package func reported(toServiceProtocol version: Int?) -> DisconnectReason {
+        switch self {
+        case .relayNotConfigured, .relayUnreachable:
+            (version ?? 0) >= SignalingMessage.detailedReasonsProtocolVersion ? self : .networkInterrupted
+        case .hostOffline, .serverUnreachable, .reconnectTimedOut: .networkInterrupted
+        default: self
+        }
     }
 }
 
@@ -105,7 +144,10 @@ public struct SessionResume: Codable, Equatable, Sendable {
 
 public struct SignalingMessage: Codable, Equatable, Sendable {
     /// Registrations carry it. Unversioned registrations predate DKS-257 and count as protocol 0.
-    package static let currentProtocolVersion = 1
+    /// Protocol 2 understands the relay reasons (DKS-273); the Go service turns them into
+    /// `networkInterrupted` for devices that register with an older protocol.
+    package static let currentProtocolVersion = 2
+    package static let detailedReasonsProtocolVersion = 2
     package static let appVersion = appVersion(of: .main)
 
     package static func appVersion(of bundle: Bundle) -> String? {

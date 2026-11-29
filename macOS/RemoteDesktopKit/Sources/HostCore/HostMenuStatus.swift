@@ -114,6 +114,10 @@ extension HostSessionState {
                 .showSessionRecovery("确认共享显示器可用后，从控制端重新连接。")
             case .hostBusy:
                 .showSessionRecovery("等当前会话结束后，从控制端重新连接。")
+            case .relayNotConfigured:
+                .showSessionRecovery("直连不通，Go 服务也没有配置 TURN。请机主配置 TURN 后，从控制端重新连接。")
+            case .relayUnreachable:
+                .showSessionRecovery("直连和 TURN 中继都不通。请机主确认 TURN 服务在运行、端口可达后，从控制端重新连接。")
             default:
                 .showSessionRecovery("检查主机和控制端的网络连接后，从控制端重新连接。")
             }
