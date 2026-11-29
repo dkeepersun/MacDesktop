@@ -626,7 +626,9 @@ private struct TestSessionVideoSurface: NSViewRepresentable {
             && session?["CGSSessionScreenIsLocked"] as? Bool != true
     }
 
-    @Test(.timeLimit(.minutes(1)), .enabled(if: ProcessInfo.processInfo.environment["CODEX_SANDBOX"] != "seatbelt",
+    // The app's three event waits stop at 15 s each only to keep a lost AppKit
+    // event from hanging (DKS-494), so this waits longer than all of them.
+    @Test(.timeLimit(.minutes(2)), .enabled(if: ProcessInfo.processInfo.environment["CODEX_SANDBOX"] != "seatbelt",
                                           "Seatbelt provides AppKit windows without an NSScreen"),
           .enabled(if: consoleIsUnlocked, "A native full-screen Space needs an unlocked console session"))
     func sessionWindowEntersAndExitsNativeSpace() async throws {
@@ -663,10 +665,11 @@ private struct TestSessionVideoSurface: NSViewRepresentable {
         configuration.arguments = ["--test-result", result.path]
         let running = try await NSWorkspace.shared.openApplication(at: application, configuration: configuration)
         defer { if !running.isTerminated { running.forceTerminate() } }
-        try #require(await waitFor(.seconds(30)) { running.isTerminated })
+        let exited = try await waitFor(.seconds(75)) { running.isTerminated }
         let output = (try? String(contentsOf: result, encoding: .utf8)) ?? "The AppKit test app exited before writing a result."
         // The CI log keeps what the separate app verified, also on success.
         print(output)
+        #expect(exited, "The AppKit test app was still running. \(output)")
         #expect(output.contains("SessionWindowAppKitTest: native Space entry and exit verified."), "\(output)")
     }
 
