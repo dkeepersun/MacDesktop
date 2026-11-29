@@ -109,6 +109,13 @@ public enum HostSessionState: Equatable, Sendable {
         case releaseAll
     }
 
+    private struct DisplaySwitch {
+        /// A display change made on the Mac mini, shown on the controller while the host switches to it.
+        var change: HostDisplayChange?
+        /// Waits from the start of the capture at the latest configuration before mouse presses go through again.
+        var settle: Task<Void, Never>?
+    }
+
     private struct SessionTiming {
         let startedAt: ContinuousClock.Instant
         private var pausedAt: ContinuousClock.Instant?
@@ -156,11 +163,9 @@ public enum HostSessionState: Equatable, Sendable {
     /// Why the shared display is not being captured while the session continues; nil while capture works.
     public private(set) var captureInterruption: HostCaptureInterruption?
     /// Set from a change of the shared display until the new picture has had time to reach the controller.
+    @ObservationIgnored private var displaySwitch: DisplaySwitch?
     /// Mouse presses are refused meanwhile, so a click on the old picture does not land on the new layout.
-    @ObservationIgnored package private(set) var isSwitchingDisplay = false
-    /// A display change made on the Mac mini, shown on the controller while the host switches to it.
-    @ObservationIgnored private var displayChange: HostDisplayChange?
-    @ObservationIgnored private var displaySwitchSettle: Task<Void, Never>?
+    package var isSwitchingDisplay: Bool { displaySwitch != nil }
     public var menuIcon: HostMenuIcon {
         state.active && captureInterruption != nil ? .error : state.menuIcon
     }
@@ -738,7 +743,6 @@ public enum HostSessionState: Equatable, Sendable {
             refreshCaptureInterruption(restart: true)
             return true
         }
-        // After startup the session follows the display's new resolution, or the display that is now the main one.
         if captureEstablished, let mainDisplay {
             followSharedDisplay(mainDisplay, for: current)
             return true
@@ -851,6 +855,13 @@ public enum HostSessionState: Equatable, Sendable {
             captureOperation = nil
             switch result {
             case .success:
+                // The display changed again while this restart ran; one more restart catches up with every change.
+                if let latest = self.sharedDisplay, latest != sharedDisplay {
+                    logger.notice("Capture restarted at an outdated display configuration; restarting at the latest")
+                    restartCapture(capture, sharing: latest, for: current, sendingTo: sink,
+                                   wakingDisplay: false, afterModeSwitch: afterModeSwitch)
+                    return
+                }
                 logger.notice("Capture restarted")
                 captureStopped = nil
                 captureRetry = nil
@@ -875,27 +886,25 @@ public enum HostSessionState: Equatable, Sendable {
     /// Starts refusing mouse presses until capture runs at the new configuration, and releases held input
     /// like the end of a session does, so nothing stays pressed across the switch.
     private func beginDisplaySwitch(_ change: HostDisplayChange?) {
-        displaySwitchSettle?.cancel()
-        displaySwitchSettle = nil
-        isSwitchingDisplay = true
+        let shown = displaySwitch?.change
+        displaySwitch?.settle?.cancel()
+        displaySwitch = DisplaySwitch(change: shown)
         abandonPendingMouseReleases()
         if !releaseAll() { updateReleaseRetry(.allInput) }
-        guard let change, change != displayChange else { return }
-        displayChange = change
+        guard let change, change != shown else { return }
+        displaySwitch?.change = change
         sendCaptureStatus()
     }
 
     /// Lets mouse presses through again once the restarted capture's picture can have reached the controller.
     private func settleDisplaySwitch(for current: SignalingSession) {
-        displaySwitchSettle?.cancel()
-        displaySwitchSettle = Task { [weak self, sleepWhileDisplaySwitches] in
+        displaySwitch?.settle?.cancel()
+        displaySwitch?.settle = Task { [weak self, sleepWhileDisplaySwitches] in
             do { try await sleepWhileDisplaySwitches(Self.displaySwitchSettleTime) } catch { return }
             guard let self, session === current, !Task.isCancelled else { return }
-            displaySwitchSettle = nil
-            isSwitchingDisplay = false
-            guard displayChange != nil else { return }
-            displayChange = nil
-            sendCaptureStatus()
+            let shown = displaySwitch?.change
+            displaySwitch = nil
+            if shown != nil { sendCaptureStatus() }
         }
     }
 
@@ -948,7 +957,7 @@ public enum HostSessionState: Equatable, Sendable {
 
     private func sendCaptureStatus() {
         guard inputOpen, inputChannelReady, let session else { return }
-        pendingCaptureStatus = HostCaptureStatus(interruption: captureInterruption, displayChange: displayChange)
+        pendingCaptureStatus = HostCaptureStatus(interruption: captureInterruption, displayChange: displaySwitch?.change)
         flushPendingCaptureStatus(on: session.peer)
         if pendingCaptureStatus != nil { retryInputSends(on: session) }
     }
@@ -1183,7 +1192,7 @@ public enum HostSessionState: Equatable, Sendable {
         let now = ContinuousClock.now
         sessionTiming = SessionTiming(startedAt: now)
         refreshSessionPath(at: now)
-        if captureInterruption != nil || displayChange != nil { sendCaptureStatus() }
+        if captureInterruption != nil || displaySwitch?.change != nil { sendCaptureStatus() }
         let controller = controllerName.map { "控制端 \($0)" } ?? unknownControllerName
         postSessionNotification("\(controller) 正在查看并控制这台 Mac")
     }
@@ -1265,10 +1274,8 @@ public enum HostSessionState: Equatable, Sendable {
         captureNoFrames = false
         captureRetry = nil
         captureInterruption = nil
-        displaySwitchSettle?.cancel()
-        displaySwitchSettle = nil
-        isSwitchingDisplay = false
-        displayChange = nil
+        displaySwitch?.settle?.cancel()
+        displaySwitch = nil
         transferPresentation.reset()
         session = nil
         self.capture = nil

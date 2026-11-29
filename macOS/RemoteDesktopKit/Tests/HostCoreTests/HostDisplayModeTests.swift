@@ -647,6 +647,97 @@ private let otherDisplay = SharedDisplayConfiguration(
     await host.engine.close()
 }
 
+/// Holds every capture start at a gate and says when one has reached it.
+@MainActor private final class StartGate {
+    private let (arrivals, arrived) = AsyncStream.makeStream(of: Void.self)
+    private let (gate, opener) = AsyncStream.makeStream(of: Void.self)
+
+    func hold(_ capture: MatchCapture) {
+        capture.beforeStarting = { [arrived, gate] in
+            arrived.yield()
+            var iterator = gate.makeAsyncIterator()
+            _ = await iterator.next()
+        }
+    }
+
+    func waitForStart() async {
+        var iterator = arrivals.makeAsyncIterator()
+        _ = await iterator.next()
+    }
+
+    func open(_ starts: Int) {
+        for _ in 0..<starts { opener.yield() }
+    }
+}
+
+/// Records how many capture starts there were each time the host waits before letting presses through again.
+@MainActor private final class SettleLog {
+    var startsAtSettle: [Int] = []
+    weak var capture: MatchCapture?
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func displayChangingAgainWhileItsReturnResumesCaptureStreamsTheLatestMode()
+    async throws {
+    let log = SettleLog()
+    let host = try await MatchHost(display: FakeDisplay(modes: [native, qhd, fourByThree]), settle: { [log] _ in
+        log.startsAtSettle.append(log.capture?.startedSizes.count ?? -1)
+    })
+    log.capture = host.capture
+    host.display.current = nil
+    host.capture.reportConfigurationChange()
+    try await eventually { host.engine.captureInterruption == .displayDisconnected && !host.capture.capturing }
+
+    // macOS often brings a display back in one mode and switches it to another a moment later.
+    let gate = StartGate()
+    gate.hold(host.capture)
+    host.display.current = fourByThree
+    host.capture.reportConfigurationChange()
+    await gate.waitForStart()
+    host.display.current = qhd
+    host.capture.reportConfigurationChange()
+    gate.open(2)
+    try await eventually {
+        host.capture.capturing && !host.engine.isSwitchingDisplay && host.engine.captureInterruption == nil
+    }
+
+    #expect(host.capture.startedSizes.last == CGSize(width: 1920, height: 1080))
+    #expect(host.capture.displayBounds?.size == CGSize(width: 2560, height: 1440))
+    // Presses wait from the start of the capture that runs at the latest mode.
+    #expect(log.startsAtSettle == [host.capture.startedSizes.count])
+    host.peer.onInput?(.message(InputMessage(1, .down(.left, 1, CGPoint(x: 1, y: 1)))))
+    try await eventually { host.clicks.count == 1 }
+    #expect(host.clicks.map(\.point) == [CGPoint(x: 2559, y: 1439)])
+    #expect(host.engine.state == .direct)
+    await host.engine.close()
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func resolutionChangedWhileCaptureResumesAfterUnlockingStreamsTheNewSize()
+    async throws {
+    let lock = MatchScreenLock()
+    let host = try await MatchHost(display: FakeDisplay(modes: [native, fourByThree]), screenLock: lock)
+    lock.isLocked = true
+    try await eventually { !host.capture.capturing }
+
+    let gate = StartGate()
+    gate.hold(host.capture)
+    lock.isLocked = false
+    await gate.waitForStart()
+    host.display.current = fourByThree
+    host.capture.reportConfigurationChange()
+    gate.open(2)
+    try await eventually {
+        host.capture.capturing && !host.engine.isSwitchingDisplay && host.engine.captureInterruption == nil
+    }
+
+    #expect(host.capture.startedSizes.last == CGSize(width: 1440, height: 1080))
+    #expect(host.capture.displayBounds?.size == CGSize(width: 1600, height: 1200))
+    host.peer.onInput?(.message(InputMessage(1, .down(.left, 1, CGPoint(x: 1, y: 1)))))
+    try await eventually { host.clicks.count == 1 }
+    #expect(host.clicks.map(\.point) == [CGPoint(x: 1599, y: 1199)])
+    #expect(host.engine.state == .direct)
+    await host.engine.close()
+}
+
 @Test(.timeLimit(.minutes(1))) @MainActor func clicksDuringADisplayChangeAreRefusedUntilTheNewPictureSettles() async throws {
     let (settled, settle) = AsyncStream.makeStream(of: Void.self)
     let host = try await MatchHost(display: FakeDisplay(modes: [native, qhd]), settle: { _ in
