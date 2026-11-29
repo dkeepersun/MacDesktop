@@ -176,20 +176,20 @@ private struct HostSetup: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 } else {
-                    Text("用机主邀请你的账号登录。Go 服务上还没有账号时，选「注册新账号」并填机主设置码。")
+                    Text("用管理员给你开通的账号登录。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     switch signaling.signInNotice {
                     case .usingAccessKey:
-                        Text("现在用访问密钥连接，可以先不登录。登录后，只有登录同一账号的控制端能看到这台主机；以后要改回访问密钥，得先请机主在管理台移除这台主机。")
+                        Text("现在用访问密钥连接，可以先不登录。登录后，只有登录同一账号的控制端能看到这台主机；以后要改回访问密钥，得先请管理员在管理台移除这台主机。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     case .offline:
-                        Text("主机现在离线，重新登录后自动上线。要改用访问密钥，请机主先在管理台移除这台主机，然后重新启动主机。")
+                        Text("主机现在离线，重新登录后自动上线。要改用访问密钥，请管理员先在管理台移除这台主机，然后重新启动主机。")
                             .font(.caption)
                             .foregroundStyle(.red)
                     case .accountRequired:
-                        Text("这台主机之前登录过账号，Go 服务不再接受它的访问密钥。请重新登录；要改用访问密钥，请机主先在管理台移除这台主机，然后重新启动主机。")
+                        Text("这台主机之前登录过账号，Go 服务不再接受它的访问密钥。请重新登录；要改用访问密钥，请管理员先在管理台移除这台主机，然后重新启动主机。")
                             .font(.caption)
                             .foregroundStyle(.red)
                     case nil:
@@ -228,7 +228,7 @@ private struct HostSetup: View {
         }
     }
 
-    static let signOutNote = "退出登录后主机会离线，不会自动改用访问密钥。要改用访问密钥，请机主先在管理台移除这台主机。"
+    static let signOutNote = "退出登录后主机会离线，不会自动改用访问密钥。要改用访问密钥，请管理员先在管理台移除这台主机。"
 
     @ViewBuilder private func section(
         _ title: String, done: Bool, @ViewBuilder content: () -> some View

@@ -64,43 +64,41 @@
 <body{{if eq .Mode "console"}} data-revision="{{.Revision}}"{{end}}>
   <header><div class="content">
     <h1>管理台</h1>
-    {{if eq .Mode "console"}}
-    <span>{{.Owner.Email}}</span>
+    {{if or (eq .Mode "console") (eq .Mode "changePassword")}}
+    <span>admin</span>
     <form class="inline" method="post" action="/admin/logout"><input type="hidden" name="csrf" value="{{.CSRF}}"><button type="submit">退出</button></form>
     {{end}}
   </div></header>
   <main>
-  {{if eq .Mode "setup"}}
-    <section aria-labelledby="setup">
-      <h2 id="setup">创建机主账号</h2>
-      <form class="card" method="post" action="/admin/setup">
-        <p class="muted">这是第一个账号，它将成为机主，负责邀请别人和管理设备。机主设置码在 Go 服务数据目录的 <code>owner-setup-code</code> 文件里（EC2 上执行 <code>sudo cat /var/lib/mac-desktop/owner-setup-code</code>）。</p>
-        <label>邮箱<input type="email" name="email" value="{{.Email}}" autocomplete="username" required></label>
-        <label>密码<input type="password" name="password" autocomplete="new-password" minlength="8" required></label>
-        <label>机主设置码<input type="text" name="setupCode" autocomplete="off" required></label>
-        {{if .Error}}<p class="error" role="alert">{{.Error}}</p>{{end}}
-        <button class="primary" type="submit">创建并登录</button>
-      </form>
-    </section>
-  {{else if eq .Mode "login"}}
+  {{if eq .Mode "login"}}
     <section aria-labelledby="login">
-      <h2 id="login">机主登录</h2>
+      <h2 id="login">管理员登录</h2>
       <form class="card" method="post" action="/admin/login">
-        <label>邮箱<input type="email" name="email" value="{{.Email}}" autocomplete="username" required></label>
+        <label>用户名<input type="text" name="username" value="{{.Username}}" autocomplete="username" autocapitalize="off" required></label>
         <label>密码<input type="password" name="password" autocomplete="current-password" required></label>
         {{if .Error}}<p class="error" role="alert">{{.Error}}</p>{{end}}
         <button class="primary" type="submit">登录</button>
+      </form>
+    </section>
+  {{else if eq .Mode "changePassword"}}
+    <section aria-labelledby="first-password">
+      <h2 id="first-password">先修改 admin 的密码</h2>
+      <form class="card" method="post" action="/admin/password">
+        <p class="muted">admin 还在用初始密码。改成只有你知道的密码之后，才能创建使用者和管理设备。</p>
+        <input type="hidden" name="csrf" value="{{.CSRF}}">
+        <input type="hidden" name="username" value="admin" autocomplete="username">
+        <label>当前密码<input type="password" name="current" autocomplete="current-password" required></label>
+        <label>新密码<input type="password" name="password" autocomplete="new-password" minlength="8" required></label>
+        <label>再输一次新密码<input type="password" name="confirm" autocomplete="new-password" minlength="8" required></label>
+        {{if .Error}}<p class="error" role="alert">{{.Error}}</p>{{end}}
+        <button class="primary" type="submit">修改密码</button>
       </form>
     </section>
   {{else}}
     {{if .Notice}}<p class="notice" role="status">{{.Notice}}</p>{{end}}
     {{with .Flash}}
     <div class="secret" role="status">
-      {{if eq .Kind "invite"}}
-      <p>新的邀请码（只显示这一次，{{localTime .Expires}} 前有效）：</p>
-      {{else}}
-      <p>{{.Subject}} 的临时密码（只显示这一次，请转告对方登录后修改）：</p>
-      {{end}}
+      <p>{{.Subject}} 的新密码（只显示这一次，请转告对方用它登录）：</p>
       <p><code>{{.Value}}</code></p>
     </div>
     {{end}}
@@ -157,66 +155,50 @@
     </section>
 
     <section aria-labelledby="accounts">
-      <h2 id="accounts">账号</h2>
+      <h2 id="accounts">使用者</h2>
+      {{if .Accounts}}
       <table>
-        <thead><tr><th scope="col">邮箱</th><th scope="col">身份</th><th scope="col">注册时间</th><th scope="col"><span class="muted">操作</span></th></tr></thead>
+        <thead><tr><th scope="col">邮箱</th><th scope="col">设备</th><th scope="col">创建时间</th><th scope="col"><span class="muted">操作</span></th></tr></thead>
         <tbody>
-          {{$owner := .Owner.ID}}
           {{range .Accounts}}
           <tr>
             <td>{{.Email}}</td>
-            <td>{{if .Owner}}机主{{else}}受邀{{end}}</td>
+            <td>{{.Devices}}</td>
             <td>{{localTime .CreatedAt}}</td>
             <td class="actions">
-              {{if ne .ID $owner}}
               <form class="inline" method="post" action="/admin/accounts/reset-password" data-confirm="重置 {{.Email}} 的密码？它的控制端都要重新登录。">
                 <input type="hidden" name="csrf" value="{{$csrf}}">
                 <input type="hidden" name="accountId" value="{{.ID}}">
                 <button type="submit">重置密码</button>
               </form>
-              {{end}}
-            </td>
-          </tr>
-          {{end}}
-        </tbody>
-      </table>
-    </section>
-
-    <section aria-labelledby="invites">
-      <h2 id="invites">邀请码</h2>
-      {{if .Invites}}
-      <table>
-        <thead><tr><th scope="col">生成时间</th><th scope="col">有效期至</th><th scope="col"><span class="muted">操作</span></th></tr></thead>
-        <tbody>
-          {{range .Invites}}
-          <tr>
-            <td>{{localTime .CreatedAt}}</td>
-            <td>{{localTime .ExpiresAt}}</td>
-            <td class="actions">
-              <form class="inline" method="post" action="/admin/invites/revoke">
+              <form class="inline" method="post" action="/admin/accounts/delete" data-confirm="删除使用者 {{.Email}}？它的主机和控制端会立即断开，不能再登录。">
                 <input type="hidden" name="csrf" value="{{$csrf}}">
-                <input type="hidden" name="id" value="{{.ID}}">
-                <button class="danger" type="submit">作废</button>
+                <input type="hidden" name="accountId" value="{{.ID}}">
+                <button class="danger" type="submit">删除</button>
               </form>
             </td>
           </tr>
           {{end}}
         </tbody>
       </table>
-      {{else}}<p class="empty">没有未使用的邀请码。</p>{{end}}
-      <form method="post" action="/admin/invites" style="margin-top: 0.75rem">
+      {{else}}<p class="empty">还没有使用者。在下面创建一个，主机和控制端用它登录。</p>{{end}}
+      <h3>创建使用者</h3>
+      <form class="card" method="post" action="/admin/accounts">
         <input type="hidden" name="csrf" value="{{$csrf}}">
-        <button class="primary" type="submit">生成邀请码</button>
+        <label>邮箱<input type="email" name="email" autocomplete="off" required></label>
+        <label>初始密码<input type="text" name="password" autocomplete="off" minlength="8" required></label>
+        <button class="primary" type="submit">创建</button>
       </form>
     </section>
 
     <section aria-labelledby="password">
-      <h2 id="password">修改密码</h2>
+      <h2 id="password">修改 admin 的密码</h2>
       <form class="card" method="post" action="/admin/password">
         <input type="hidden" name="csrf" value="{{$csrf}}">
-        <input type="hidden" name="username" value="{{.Owner.Email}}" autocomplete="username">
+        <input type="hidden" name="username" value="admin" autocomplete="username">
         <label>当前密码<input type="password" name="current" autocomplete="current-password" required></label>
         <label>新密码<input type="password" name="password" autocomplete="new-password" minlength="8" required></label>
+        <label>再输一次新密码<input type="password" name="confirm" autocomplete="new-password" minlength="8" required></label>
         <button type="submit">修改密码</button>
       </form>
     </section>
@@ -230,7 +212,7 @@
       });
     }
 
-    // Reload when devices or sessions change, unless the owner is typing in a form.
+    // Reload when devices or sessions change, unless the admin is typing in a form.
     const updates = new EventSource("/events");
     // A signed-out or expired session gets 401 and the stream closes: show the login form.
     updates.onerror = () => {

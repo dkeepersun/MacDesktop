@@ -312,15 +312,15 @@ private struct FilesClipboardSettingsPane: View {
 
 /// What the controller says about signing in and out, shared by the main window and the settings.
 enum ControllerAccountText {
-    static let signInEffect = "登录后，控制端只看到同一账号下的主机，看不到用访问密钥连接的主机。以后要改回访问密钥，需要机主在管理台移除这台控制端。"
-    static let signOutNote = "退出登录后控制端会断开，不会自动改用访问密钥。要改用访问密钥，请机主先在管理台移除这台控制端，然后在设置里保存访问密钥。"
+    static let signInEffect = "登录后，控制端只看到同一账号下的主机，看不到用访问密钥连接的主机。以后要改回访问密钥，需要管理员在管理台移除这台控制端。"
+    static let signOutNote = "退出登录后控制端会断开，不会自动改用访问密钥。要改用访问密钥，请管理员先在管理台移除这台控制端，然后在设置里保存访问密钥。"
 
     static func notice(_ notice: ControllerSignInNotice?) -> String? {
         switch notice {
         case .usingAccessKey: "现在用访问密钥连接 Go 服务，可以先不登录。"
         case .offline: "控制端现在离线，登录后自动连接。"
         case .accountRequired:
-            "这台控制端之前登录过账号，Go 服务不再接受它的访问密钥。请重新登录；要改用访问密钥，请机主先在管理台移除这台控制端，然后在设置里保存访问密钥。"
+            "这台控制端之前登录过账号，Go 服务不再接受它的访问密钥。请重新登录；要改用访问密钥，请管理员先在管理台移除这台控制端，然后在设置里保存访问密钥。"
         case nil: nil
         }
     }

@@ -5431,13 +5431,9 @@ private final class MemoryCredentialStorage: DeviceCredentialStorage, @unchecked
 }
 
 private struct FakeAccountService: AccountService {
-    func register(email: String, password: String, inviteCode: String) async throws(AccountError) -> Account {
-        Account(id: "ACCOUNT", email: email, owner: true)
-    }
-
     func login(email: String, password: String, device: AccountDevice) async throws(AccountError) -> SignedInAccount {
         guard device.role == .host, device.installationID == "host-1" else { throw .invalidDevice }
-        return SignedInAccount(account: Account(id: "ACCOUNT", email: email, owner: true),
+        return SignedInAccount(account: Account(id: "ACCOUNT", email: email),
                                deviceCredential: "CREDENTIAL-FOR-HOST-1")
     }
 }

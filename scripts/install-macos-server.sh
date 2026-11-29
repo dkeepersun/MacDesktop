@@ -124,7 +124,7 @@ if [[ $uninstall == no ]]; then
         plutil -insert WorkingDirectory -string "$support" "$new_plist"
     fi
 
-    # Accounts, invites and device credentials live in MAC_DESKTOP_DATA_DIR and
+    # The admin, accounts and device credentials live in MAC_DESKTOP_DATA_DIR and
     # are lost on restart without it. Keep a value the installation already sets,
     # including an empty one, which keeps the in-memory development setup.
     if [[ $(plutil -type EnvironmentVariables "$new_plist" 2>/dev/null) != dictionary ]]; then
@@ -162,6 +162,16 @@ fi
 
 mv -f "$work/new-binary" "$binary"
 mv -f "$new_plist" "$plist"
+# The admin console's address on this Mac, from the address the Go service reports it listens on.
+admin_console_address() {
+    local listening scheme port host
+    listening=$(tail -c "+$((log_size + 1))" "$log" | awk '/signaling listening on/ { address = $NF } END { print address }')
+    scheme=${listening%%://*}
+    port=${listening##*:}
+    host=$(ipconfig getifaddr en0 2>/dev/null || ipconfig getifaddr en1 2>/dev/null || hostname)
+    printf '%s://%s:%s/' "$scheme" "$host" "$port"
+}
+
 log_size=0
 if [[ -f "$log" ]]; then
     log_size=$(stat -f %z "$log")
@@ -181,11 +191,11 @@ for ((attempt=0; attempt<20; attempt++)); do
             printf 'MAC_DESKTOP_DATA_DIR is empty: accounts and device credentials are lost when the Go service restarts.\n'
         else
             printf 'Accounts and device data: %s\n' "$data"
-            if [[ -f "$data/owner-setup-code" ]]; then
-                # Written by the Go service while it has no account yet; removed once the owner registers.
-                printf 'No owner account yet. Register the owner with this owner setup code: %s\n' \
-                    "$(<"$data/owner-setup-code")"
-            fi
+        fi
+        # The Go service saves the admin only once the initial password is changed (ADR 0005).
+        if [[ -z $data ]] || ! grep -qs '"admin"' "$data/accounts.json"; then
+            printf 'Admin console: %s\nSign in as admin with the initial password 123qwe and change it, then create the users.\n' \
+                "$(admin_console_address)"
         fi
         exit
     fi

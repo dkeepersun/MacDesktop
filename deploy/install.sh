@@ -457,3 +457,7 @@ if [[ -f $deploy_dir/VERSION ]]; then
     install -m 0644 -o root -g root "$deploy_dir/VERSION" "$install_dir/VERSION"
 fi
 rm -f -- "$in_progress"
+# The Go service saves the admin only once the initial password is changed (ADR 0005).
+if ! grep -qs '"admin"' "$state_dir/accounts.json"; then
+    printf 'install: sign in to the admin console now as admin with the initial password 123qwe and change it; until then anyone who knows it can sign in\n' >&2
+fi

@@ -1,15 +1,14 @@
 import Foundation
 
-/// An account on the Go service (ADR 0004). The host and controller sign in with one to get a device credential.
+/// A user on the Go service, created by the admin in the admin console (ADR 0005). The host and controller sign
+/// in with one to get a device credential.
 public struct Account: Codable, Equatable, Sendable {
     public let id: String
     public let email: String
-    public let owner: Bool
 
-    public init(id: String, email: String, owner: Bool) {
+    public init(id: String, email: String) {
         self.id = id
         self.email = email
-        self.owner = owner
     }
 }
 
@@ -49,9 +48,8 @@ public enum AccountError: Error, Equatable, Sendable {
     case weakPassword
     case invalidDevice
     case deviceInUse
-    case emailTaken
-    case inviteRequired
-    case inviteInvalid
+    /// Only the admin creates accounts; an app older than DKS-487 offered to register.
+    case registrationClosed
     case invalidCredentials
     case tooManyAttempts(retryAfterSeconds: Int?)
     case invalidServerAddress
@@ -66,15 +64,13 @@ public enum AccountError: Error, Equatable, Sendable {
         case .invalidEmail: "邮箱格式不对。"
         case .weakPassword: "密码至少 8 个字符，最多 72 字节。"
         case .invalidDevice: "这台设备的信息不完整，请重新启动 App 再试。"
-        case .deviceInUse: "这台设备已登录在另一个账号下。请机主先在管理台移除它。"
-        case .emailTaken: "这个邮箱已经注册过了，请直接登录。"
-        case .inviteRequired: "注册需要邀请码。Go 服务上还没有账号时，填机主设置码。"
-        case .inviteInvalid: "邀请码不对、已用过或已过期。"
-        case .invalidCredentials: "邮箱或密码不对。"
+        case .deviceInUse: "这台设备已登录在另一个账号下。请管理员先在管理台移除它。"
+        case .registrationClosed: "账号由管理员在管理台开通，请联系管理员。"
+        case .invalidCredentials: "邮箱或密码不对。没有账号请联系管理员开通。"
         case let .tooManyAttempts(seconds):
             if let seconds { "尝试次数过多，请 \(max(1, (seconds + 59) / 60)) 分钟后再试。" } else { "尝试次数过多，请稍后再试。" }
         case .invalidServerAddress: "Go 服务地址不对。"
-        case .accountsUnsupported: "这台 Go 服务还不支持账号登录，请机主先升级 Go 服务。升级前可以继续用访问密钥连接。"
+        case .accountsUnsupported: "这台 Go 服务还不支持账号登录，请管理员先升级 Go 服务。升级前可以继续用访问密钥连接。"
         case let .network(description): "连不上 Go 服务：\(description)"
         }
     }
@@ -99,7 +95,7 @@ public struct URLSessionAccountTransport: AccountTransport {
     }
 }
 
-/// Registers and signs in through the Go service's account API (`POST /api/accounts/register`, `/login`).
+/// Signs in through the Go service's account API (`POST /api/accounts/login`).
 public struct AccountClient: Sendable {
     private let serverAddress: String
     private let transport: any AccountTransport
@@ -107,15 +103,6 @@ public struct AccountClient: Sendable {
     public init(serverAddress: String, transport: any AccountTransport = URLSessionAccountTransport()) {
         self.serverAddress = serverAddress
         self.transport = transport
-    }
-
-    /// Creates an account. The first account on the server becomes the owner and needs the owner setup
-    /// code as `inviteCode`; every later one needs an invite code from the admin console.
-    public func register(email: String, password: String, inviteCode: String = "") async throws(AccountError) -> Account {
-        let code = inviteCode.trimmingCharacters(in: .whitespacesAndNewlines)
-        let body = RegisterRequest(email: email, password: password, inviteCode: code.isEmpty ? nil : code)
-        let response: RegisterResponse = try await post("register", body: body, success: 201)
-        return response.account
     }
 
     /// Signs this device in and returns the device credential to keep in the keychain.
@@ -175,9 +162,7 @@ public struct AccountClient: Sendable {
         case "weakPassword": return .weakPassword
         case "invalidDevice": return .invalidDevice
         case "deviceInUse": return .deviceInUse
-        case "emailTaken": return .emailTaken
-        case "inviteRequired": return .inviteRequired
-        case "inviteInvalid": return .inviteInvalid
+        case "registrationClosed": return .registrationClosed
         case "invalidCredentials": return .invalidCredentials
         case "tooManyAttempts":
             let retryAfter = response.value(forHTTPHeaderField: "Retry-After").flatMap { Int($0) }
@@ -187,16 +172,6 @@ public struct AccountClient: Sendable {
             return code == nil && status == 404 ? .accountsUnsupported : .unexpectedResponse(status: status)
         }
     }
-}
-
-private struct RegisterRequest: Encodable {
-    let email: String
-    let password: String
-    let inviteCode: String?
-}
-
-private struct RegisterResponse: Decodable {
-    let account: Account
 }
 
 private struct LoginRequest: Encodable {

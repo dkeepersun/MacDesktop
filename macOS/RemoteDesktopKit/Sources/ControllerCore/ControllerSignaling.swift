@@ -31,7 +31,7 @@ public enum ServerConnectionFailure: LocalizedError, Equatable {
         case .timeout: "连接超时"
         case .interrupted: "网络连接已中断"
         case .replaced: "控制端已在另一处连接"
-        case .deviceRemoved: "设备已被机主移除"
+        case .deviceRemoved: "设备已被管理员移除"
         case .credentialRejected: "登录已失效，请重新登录"
         case .accountRequired: "这台控制端登录过账号，请重新登录"
         case .accountsUnsupported: "Go 服务不支持账号登录，请升级 Go 服务"

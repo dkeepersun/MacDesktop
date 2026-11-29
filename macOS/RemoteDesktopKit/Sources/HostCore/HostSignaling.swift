@@ -225,7 +225,7 @@ public enum HostSignInNotice: Equatable, Sendable {
             } catch let exit as SignalingExit {
                 switch exit {
                 case .deviceRemoved:
-                    failureReason = "设备已被机主移除"
+                    failureReason = "设备已被管理员移除"
                 case .accessDenied:
                     // A Go service that predates accounts ignores the credential and asks for the access key.
                     stopRetrying(registration.deviceCredential == nil ? .accessDenied

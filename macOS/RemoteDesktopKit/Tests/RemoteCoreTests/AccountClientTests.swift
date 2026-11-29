@@ -50,7 +50,7 @@ private let controllerDevice = AccountDevice(role: .controller, installationID: 
     let signedIn = try await client.login(email: "Friend@Example.com", password: "correct horse battery", device: controllerDevice)
 
     #expect(signedIn == SignedInAccount(
-        account: Account(id: "ACCOUNTID", email: "friend@example.com", owner: false),
+        account: Account(id: "ACCOUNTID", email: "friend@example.com"),
         deviceCredential: "DEVICECREDENTIALISSUEDBYTHEGOSERVICE"
     ))
     let request = try #require(transport.requests.first)
@@ -60,21 +60,14 @@ private let controllerDevice = AccountDevice(role: .controller, installationID: 
     #expect(try jsonObject(#require(request.httpBody)) == jsonObject(accountFixture("login-request.json")))
 }
 
-@Test private func registerSendsTheInviteCodeOnlyWhenThereIsOne() async throws {
-    let transport = FakeAccountTransport(status: 201, body: try accountFixture("register-response.json"))
-    let client = AccountClient(serverAddress: "desktop.example:9443", transport: transport)
-
-    let account = try await client.register(email: "friend@example.com", password: "correct horse battery",
-                                            inviteCode: " INVITECODEFROMTHEADMINCONSOLE ")
-    #expect(account == Account(id: "ACCOUNTID", email: "friend@example.com", owner: false))
-    _ = try await client.register(email: "owner@example.com", password: "owner password", inviteCode: "  ")
-
-    let requests = transport.requests
-    #expect(requests.first?.url?.absoluteString == "http://desktop.example:9443/api/accounts/register")
-    #expect(try jsonObject(#require(requests.first?.httpBody)) == jsonObject(accountFixture("register-request.json")))
-    let withoutInvite = try jsonObject(#require(requests.last?.httpBody))
-    #expect(withoutInvite["inviteCode"] == nil)
-    #expect(Set(withoutInvite.allKeys.compactMap { $0 as? String }) == ["email", "password"])
+@Test private func theRegistrationClosedFixtureTellsTheUserToAskTheAdmin() async throws {
+    let transport = FakeAccountTransport(status: 403, body: try accountFixture("error-registration-closed.json"))
+    let client = AccountClient(serverAddress: "https://desktop.example:9443", transport: transport)
+    await #expect(throws: AccountError.registrationClosed) {
+        try await client.login(email: "friend@example.com", password: "friend password", device: controllerDevice)
+    }
+    #expect(AccountError.registrationClosed.message.contains("管理员"))
+    #expect(AccountError.invalidCredentials.message.contains("联系管理员"))
 }
 
 @Test(arguments: [
@@ -83,9 +76,7 @@ private let controllerDevice = AccountDevice(role: .controller, installationID: 
     ("weakPassword", 400, .weakPassword),
     ("invalidDevice", 400, .invalidDevice),
     ("deviceInUse", 409, .deviceInUse),
-    ("emailTaken", 409, .emailTaken),
-    ("inviteRequired", 403, .inviteRequired),
-    ("inviteInvalid", 403, .inviteInvalid),
+    ("registrationClosed", 403, .registrationClosed),
     ("invalidCredentials", 401, .invalidCredentials),
     ("somethingNew", 418, .unexpectedResponse(status: 418)),
 ])
@@ -170,7 +161,7 @@ private func buildsTheAccountURLFromTheServerAddress(address: String, expected: 
 }
 
 @Test private func storedCredentialRoundTripsAndBelongsToItsServer() throws {
-    let signedIn = SignedInAccount(account: Account(id: "A", email: "owner@example.com", owner: true), deviceCredential: "secret")
+    let signedIn = SignedInAccount(account: Account(id: "A", email: "owner@example.com"), deviceCredential: "secret")
     let stored = StoredDeviceCredential(signedIn, serverAddress: "https://desktop.example:9443")
     let decoded = try JSONDecoder().decode(StoredDeviceCredential.self, from: JSONEncoder().encode(stored))
     #expect(decoded == stored)
