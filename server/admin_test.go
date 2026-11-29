@@ -310,7 +310,7 @@ func TestAdminSessionKeepsItsStartAcrossAnAutomaticReconnect(t *testing.T) {
 
 func TestConsoleShowsWhenEachSessionStarted(t *testing.T) {
 	c := newConsoleTest(t)
-	owner := c.signInOwner()
+	owner := c.signInAdmin()
 	host, controller := connectTestDevices(t, c.server.URL)
 	before := time.Now().Truncate(time.Millisecond)
 	startSession(t, host, controller)

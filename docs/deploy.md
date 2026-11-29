@@ -291,13 +291,31 @@ scripts/deploy-ec2.sh --rollback ec2-user@desktop.dkeepersun.com
 
 回滚会把数据目录 `/var/lib/mac-desktop` 和 ACME 状态一起退回备份时的样子：备份之后新登记的设备和账号数据会被旧文件覆盖，之后新增的文件不会删除。需要找回被覆盖的数据时，从 `pre-rollback.tar.gz` 里取。回滚之后检查服务状态和日志（见上一节）。
 
+**回滚到 DKS-487（admin 管理账号）之前的版本**：
+- 新版 Go 服务第一次保存时，会把 `accounts.json` 改写成新格式：带 `admin`，去掉 `owner`。使用者在 App 里登录一次、管理员建使用者或改 admin 密码，都会触发保存。旧版遇到新格式会拒绝启动。
+- 所以回滚一定要选**升级到 DKS-487 之前**的那份备份，不能只换回旧程序。之后创建的使用者和 admin 的改动会丢失。
+- 回滚后如果再升级回新版，admin 会回到初始密码 `123qwe`，要立即重新登录修改。
+
+### admin 被锁在外面
+
+admin 忘了密码，或者被别人抢先改了密码时，在 EC2 上删掉 `accounts.json` 里的 `admin` 条目，admin 就回到初始密码 `123qwe`。使用者和设备凭证不受影响。
+
+```bash
+sudo systemctl stop mac-desktop.service
+sudo cp -p /var/lib/mac-desktop/accounts.json /var/lib/mac-desktop/accounts.json.before-admin-reset
+sudo python3 -c 'import json, sys; p = sys.argv[1]; d = json.load(open(p)); d.pop("admin", None); json.dump(d, open(p, "w"), indent=2)' /var/lib/mac-desktop/accounts.json
+sudo systemctl start mac-desktop.service
+```
+
+然后立即打开管理台，用 `admin` / `123qwe` 登录并修改密码。Mac mini 上的 Go 服务也一样：先运行 `launchctl bootout gui/$(id -u)/com.dkeepersun.macdesktop.server` 停掉服务，再对 `~/Library/Application Support/mac-desktop-server/data/accounts.json` 做同样的修改，最后重新运行安装脚本。
+
 首次部署没有备份可以恢复。要撤掉首次部署，先停掉服务和定时器，再用 `sudo systemctl disable mac-desktop-certificate.timer mac-desktop.service mac-desktop-turn.service` 移除开机自启。可保留本机文件供重试。以上命令只操作 Mac Desktop 单元和文件，xray 与 OpenVPN 继续运行，原防火墙规则照常生效。
 
 ## 为主机和控制端配置内置入口
 
 在 `macOS/RemoteDesktop.xcodeproj/project.pbxproj` 的项目级 `Release` 配置中，`BUILT_IN_SERVER_ADDRESS` 已设为 `https://desktop.dkeepersun.com:9443`。如果 H2 选用了其他 Go HTTPS 端口，在这里同步更新。主机和控制端的 Release 构建共用这一个设置。Debug 沿用 `http://localhost:8080`。
 
-以 Release 配置重建并安装两端，清除测试机已有的 `serverAddress` 开发覆盖及启动参数。分别在主机和控制端的设置中填写访问密钥，用机主账号登录管理台，确认两个设备上线（在「未关联账号」下，直到 App 改用账号登录），再按 [DKS-158](https://linear.app/dksun/issue/DKS-158) 验证跨网会话。
+以 Release 配置重建并安装两端，清除测试机已有的 `serverAddress` 开发覆盖及启动参数。分别在主机和控制端的设置中填写访问密钥，以 admin 登录管理台，确认两个设备上线（在「未关联账号」下，直到 App 改用账号登录），再按 [DKS-158](https://linear.app/dksun/issue/DKS-158) 验证跨网会话。
 
 ## 仓库内验证
 

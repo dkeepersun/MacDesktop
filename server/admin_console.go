@@ -54,16 +54,21 @@ type adminConsole struct {
 	now       func() time.Time
 	// How often an open /events stream rechecks that its session is still signed in.
 	eventsCheck time.Duration
+	// Tests run this after a sign-in's password check, before its session is created.
+	signInChecked func()
 
 	mu       sync.Mutex
 	sessions map[string]*consoleSession // keyed by the cookie's token
 }
 
 type consoleSession struct {
-	csrf    string
-	expires time.Time
-	flash   *consoleFlash
-	notice  string
+	// The admin password generation the session signed in with; the session ends when the
+	// password changes, even if it was created while the change was being made.
+	generation uint64
+	csrf       string
+	expires    time.Time
+	flash      *consoleFlash
+	notice     string
 }
 
 // consoleFlash is a secret shown exactly once: a temporary password.
@@ -247,14 +252,14 @@ func (c *adminConsole) session(r *http.Request) (string, *consoleSession) {
 	if session == nil {
 		return "", nil
 	}
-	if !c.now().Before(session.expires) {
+	if !c.now().Before(session.expires) || session.generation != c.accounts.adminGeneration() {
 		delete(c.sessions, cookie.Value)
 		return "", nil
 	}
 	return cookie.Value, session
 }
 
-func (c *adminConsole) startSession(w http.ResponseWriter, r *http.Request) {
+func (c *adminConsole) startSession(w http.ResponseWriter, r *http.Request, generation uint64) {
 	token := rand.Text() + rand.Text()
 	c.mu.Lock()
 	now := c.now()
@@ -272,7 +277,7 @@ func (c *adminConsole) startSession(w http.ResponseWriter, r *http.Request) {
 		}
 		delete(c.sessions, oldest)
 	}
-	c.sessions[token] = &consoleSession{csrf: rand.Text(), expires: now.Add(adminSessionLifetime)}
+	c.sessions[token] = &consoleSession{generation: generation, csrf: rand.Text(), expires: now.Add(adminSessionLifetime)}
 	c.mu.Unlock()
 	http.SetCookie(w, &http.Cookie{
 		Name:     adminCookieName,
@@ -431,7 +436,7 @@ func (c *adminConsole) login(w http.ResponseWriter, r *http.Request) {
 		c.render(w, http.StatusTooManyRequests, consolePage{Mode: "login", Username: username, Error: "尝试次数过多，请稍后再试。"})
 		return
 	}
-	_, err := c.accounts.checkAdmin(username, r.PostForm.Get("password"))
+	generation, _, err := c.accounts.verifyAdmin(username, r.PostForm.Get("password"))
 	if !errors.Is(err, errInvalidCredentials) {
 		attempt.cancel()
 	}
@@ -439,7 +444,11 @@ func (c *adminConsole) login(w http.ResponseWriter, r *http.Request) {
 		c.render(w, http.StatusUnauthorized, consolePage{Mode: "login", Username: username, Error: consoleErrorText(err)})
 		return
 	}
-	c.startSession(w, r)
+	if c.signInChecked != nil {
+		c.signInChecked()
+	}
+	// A session started for a generation that already ended is dropped on its first request.
+	c.startSession(w, r, generation)
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
@@ -505,7 +514,7 @@ func (c *adminConsole) changePassword(_ http.ResponseWriter, r *http.Request, to
 		c.setNotice(session, "两次输入的新密码不一样。", nil)
 		return
 	}
-	err := c.accounts.changeAdminPassword(r.PostForm.Get("current"), r.PostForm.Get("password"))
+	generation, err := c.accounts.changeAdminPasswordFrom(r.PostForm.Get("current"), r.PostForm.Get("password"))
 	if !errors.Is(err, errInvalidCredentials) {
 		attempt.cancel()
 	}
@@ -513,6 +522,11 @@ func (c *adminConsole) changePassword(_ http.ResponseWriter, r *http.Request, to
 		c.setNotice(session, consoleErrorText(err), nil)
 		return
 	}
+	// This session moves to the new generation; every other one ends, including sessions
+	// still being created by a sign-in that checked the old password.
+	c.mu.Lock()
+	session.generation = generation
+	c.mu.Unlock()
 	c.endOtherSessions(token)
 	c.setNotice(session, "admin 的密码已修改。其他浏览器里的管理台已退出。", nil)
 }

@@ -473,6 +473,7 @@ class DeploymentTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.backup_archives(), [])
         self.assertEqual((self.installed / "server").read_text(), "server")
+        self.assertIn("as admin with the initial password 123qwe and change it", result.stderr)
 
     def test_upgrade_keeps_data_and_backs_up_the_previous_install(self):
         self.assertEqual(self.install().returncode, 0)
@@ -480,8 +481,10 @@ class DeploymentTest(unittest.TestCase):
         (self.state / "devices.json").write_text('{"devices": ["mac-mini"]}')
         (self.inputs / "server").write_text("new server")
 
+        (self.state / "accounts.json").write_text('{"admin": {"passwordHash": "x"}, "accounts": []}')
         result = self.install()
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("initial password 123qwe", result.stderr)
         self.assertEqual((self.state / "devices.json").read_text(), '{"devices": ["mac-mini"]}')
         self.assertEqual((self.installed / "server").read_text(), "new server")
         [archive] = self.backup_archives()

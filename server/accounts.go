@@ -156,6 +156,11 @@ type accountStore struct {
 	// The initial admin password's hash, compared against until the admin changes it.
 	initialAdminOnce sync.Once
 	initialAdminHash []byte
+	// Counts admin password changes since the service started. Console sessions live only in
+	// memory, so the count does not need to survive a restart.
+	adminGenerationCount uint64
+	// Tests run this after the new admin password is hashed, before it is written.
+	adminPasswordHashed func()
 }
 
 func newMemoryAccountStore() *accountStore {
@@ -489,14 +494,16 @@ func (s *accountStore) initialAdminPasswordHash() []byte {
 	return s.initialAdminHash
 }
 
-// checkAdmin verifies the admin console's username and password. It reports whether the admin
-// still has the initial password and so has to change it before doing anything else.
-func (s *accountStore) checkAdmin(username, password string) (mustChangePassword bool, err error) {
+// verifyAdmin checks the admin console's username and password. It returns the admin password
+// generation the password was checked against and whether that is still the initial password.
+// The generation changes with every password change, so a sign-in that was checked against
+// the old password while the password changed cannot use the new one (see adminGeneration).
+func (s *accountStore) verifyAdmin(username, password string) (generation uint64, initial bool, err error) {
 	if len(password) > maxPasswordBytes {
-		return false, errInvalidCredentials
+		return 0, false, errInvalidCredentials
 	}
 	s.mu.Lock()
-	admin := s.data.Admin
+	admin, generation := s.data.Admin, s.adminGenerationCount
 	s.mu.Unlock()
 	hash := s.initialAdminPasswordHash()
 	if admin != nil {
@@ -504,9 +511,24 @@ func (s *accountStore) checkAdmin(username, password string) (mustChangePassword
 	}
 	matches := bcrypt.CompareHashAndPassword(hash, []byte(password)) == nil
 	if !matches || !strings.EqualFold(strings.TrimSpace(username), adminUsername) {
-		return false, errInvalidCredentials
+		return 0, false, errInvalidCredentials
 	}
-	return admin == nil, nil
+	return generation, admin == nil, nil
+}
+
+// checkAdmin verifies the admin console's username and password. It reports whether the admin
+// still has the initial password and so has to change it before doing anything else.
+func (s *accountStore) checkAdmin(username, password string) (mustChangePassword bool, err error) {
+	_, initial, err := s.verifyAdmin(username, password)
+	return initial, err
+}
+
+// adminGeneration is the current admin password generation. A console session belongs to the
+// generation it signed in with and ends once the password changes (adminConsole.session).
+func (s *accountStore) adminGeneration() uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.adminGenerationCount
 }
 
 // adminMustChangePassword reports whether the admin still has the initial password.
@@ -518,23 +540,43 @@ func (s *accountStore) adminMustChangePassword() bool {
 
 // changeAdminPassword replaces the admin's password after checking the current one.
 func (s *accountStore) changeAdminPassword(current, replacement string) error {
-	if _, err := s.checkAdmin(adminUsername, current); err != nil {
-		return err
+	_, err := s.changeAdminPasswordFrom(current, replacement)
+	return err
+}
+
+// changeAdminPasswordFrom replaces the admin's password after checking the current one, and
+// returns the new generation. If the password changed while the current one was being checked,
+// the change is refused: the current password no longer is the one that was checked.
+func (s *accountStore) changeAdminPasswordFrom(current, replacement string) (uint64, error) {
+	checked, _, err := s.verifyAdmin(adminUsername, current)
+	if err != nil {
+		return 0, err
 	}
 	if !validPassword(replacement) {
-		return errWeakPassword
+		return 0, errWeakPassword
 	}
 	// The initial password is shorter than any valid one, so it cannot be chosen again.
 	hash, err := s.hashPassword(replacement)
 	if err != nil {
-		return err
+		return 0, err
+	}
+	if s.adminPasswordHashed != nil {
+		s.adminPasswordHashed()
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.update(func(data *accountData) error {
+	if s.adminGenerationCount != checked {
+		return 0, errInvalidCredentials
+	}
+	err = s.update(func(data *accountData) error {
 		data.Admin = &storedAdmin{PasswordHash: hash, ChangedAt: s.now().UTC()}
 		return nil
 	})
+	if err != nil {
+		return 0, err
+	}
+	s.adminGenerationCount++
+	return s.adminGenerationCount, nil
 }
 
 // authenticate looks up the device a credential was issued to.

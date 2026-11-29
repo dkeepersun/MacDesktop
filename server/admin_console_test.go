@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -25,6 +26,8 @@ type consoleTest struct {
 	store     *accountStore
 	signaling *signaling
 	clock     *testClock
+	// Runs inside a sign-in between its password check and its session (adminConsole.signInChecked).
+	signInChecked atomic.Pointer[func()]
 }
 
 func newConsoleTest(t *testing.T) *consoleTest {
@@ -38,11 +41,19 @@ func newConsoleTest(t *testing.T) *consoleTest {
 	mux.Handle("/api/accounts/", newAccountsHandler(store))
 	console := newAdminConsole(signaling, store)
 	console.eventsCheck = 20 * time.Millisecond
+	c := &consoleTest{t: t, store: store, signaling: signaling, clock: clock}
+	// Set before the server starts; tests swap the hook atomically while it runs.
+	console.signInChecked = func() {
+		if hook := c.signInChecked.Swap(nil); hook != nil {
+			(*hook)()
+		}
+	}
 	console.register(mux)
 	mux.Handle("/", signaling.handler())
 	server := httptest.NewServer(mux)
 	t.Cleanup(server.Close)
-	return &consoleTest{t: t, server: server, store: store, signaling: signaling, clock: clock}
+	c.server = server
+	return c
 }
 
 // browser returns a client with its own cookies that does not follow redirects.
@@ -1011,5 +1022,71 @@ func TestConsoleEscapesAccountEmails(t *testing.T) {
 	_, page := c.get(owner, "/")
 	if strings.Contains(page, `"><b>y@`) || !strings.Contains(page, "&#34;&gt;&lt;b&gt;y@example.com") {
 		t.Fatal("account emails are not escaped")
+	}
+}
+
+func TestASignInCheckedAgainstTheOldPasswordDoesNotSurviveTheChange(t *testing.T) {
+	c := newConsoleTest(t)
+	connectTestDevices(t, c.server.URL)
+	admin, _, _ := c.signIn(adminUsername, initialAdminPassword)
+	token := c.csrf(admin)
+	// A second sign-in with 123qwe passes its password check, then the admin changes the
+	// password before that sign-in creates its session.
+	change := func() {
+		c.postForm(admin, "/admin/password", c.server.URL, url.Values{"csrf": {token}, "current": {initialAdminPassword},
+			"password": {testAdminPassword}, "confirm": {testAdminPassword}})
+	}
+	c.signInChecked.Store(&change)
+	late, response, _ := c.signIn(adminUsername, initialAdminPassword)
+	if response.StatusCode != http.StatusSeeOther || c.store.adminMustChangePassword() {
+		t.Fatalf("the sign-in or the change did not happen: %s", response.Status)
+	}
+	if _, page := c.get(late, "/"); !strings.Contains(page, `action="/admin/login"`) || strings.Contains(page, "Mac mini") {
+		t.Fatal("a sign-in checked against 123qwe kept a session after the password changed")
+	}
+	response, _ = c.postForm(late, "/admin/accounts", c.server.URL, url.Values{"csrf": {"x"},
+		"email": {"intruder@example.com"}, "password": {"long enough"}})
+	if response.StatusCode != http.StatusUnauthorized || len(c.store.accounts()) != 0 {
+		t.Fatalf("the late session could act: %s, accounts %+v", response.Status, c.store.accounts())
+	}
+	if _, page := c.get(admin, "/"); !strings.Contains(page, "Mac mini") {
+		t.Fatal("the session that changed the password was signed out")
+	}
+}
+
+func TestTheAdminPasswordCannotBeChangedFromAPasswordThatChangedMeanwhile(t *testing.T) {
+	c := newConsoleTest(t)
+	// Someone starts a change from 123qwe; while it is hashed, the admin changes the password.
+	c.store.adminPasswordHashed = func() {
+		c.store.adminPasswordHashed = nil
+		if err := c.store.changeAdminPassword(initialAdminPassword, testAdminPassword); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := c.store.changeAdminPassword(initialAdminPassword, "intruder password"); err != errInvalidCredentials {
+		t.Fatalf("the stale change: %v", err)
+	}
+	if _, err := c.store.checkAdmin(adminUsername, testAdminPassword); err != nil {
+		t.Fatalf("the admin's new password was replaced: %v", err)
+	}
+	if _, err := c.store.checkAdmin(adminUsername, "intruder password"); err != errInvalidCredentials {
+		t.Fatal("the stale change took effect")
+	}
+}
+
+func TestASessionFromTheInitialPasswordCannotOverwriteTheNewOne(t *testing.T) {
+	c := newConsoleTest(t)
+	first, _, _ := c.signIn(adminUsername, initialAdminPassword)
+	second, _, _ := c.signIn(adminUsername, initialAdminPassword)
+	staleToken := c.csrf(second)
+	c.post(first, "/admin/password", url.Values{"current": {initialAdminPassword},
+		"password": {testAdminPassword}, "confirm": {testAdminPassword}})
+	response, _ := c.postForm(second, "/admin/password", c.server.URL, url.Values{"csrf": {staleToken},
+		"current": {initialAdminPassword}, "password": {"intruder password"}, "confirm": {"intruder password"}})
+	if response.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("the other 123qwe session changed the password: %s", response.Status)
+	}
+	if _, err := c.store.checkAdmin(adminUsername, testAdminPassword); err != nil {
+		t.Fatalf("the new password was overwritten: %v", err)
 	}
 }
