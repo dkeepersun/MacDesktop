@@ -52,14 +52,14 @@ class ReleaseTest(unittest.TestCase):
                        capture_output=True, text=True)
         self.assertTrue(os.access(release / "mac-desktop-server", os.X_OK))
         for app in ("Host", "Controller"):
-            volume = self.root / f"{app}-volume"
-            info = plistlib.loads((volume / f"{app}.app/Contents/Info.plist").read_bytes())
+            volume = self.root / f"MacDesktop {app}-volume"
+            info = plistlib.loads((volume / f"MacDesktop {app}.app/Contents/Info.plist").read_bytes())
             self.assertEqual(info["CFBundleShortVersionString"], "2.3.4")
             self.assertEqual(info["CFBundleVersion"], "202601020304")
             self.assertEqual(info["MacDesktopSourceRevision"], "ab123cd")
             self.assertEqual(os.readlink(volume / "Applications"), "/Applications")
             self.assertTrue((volume / ".background/background.png").is_file())
-            self.assertIn(f"{app}.app".encode("utf-16be"), (volume / ".DS_Store").read_bytes())
+            self.assertIn(f"MacDesktop {app}.app".encode("utf-16be"), (volume / ".DS_Store").read_bytes())
 
     def test_ci_uses_adhoc_signing_and_a_separate_output_directory(self):
         output = self.root / "ci-output"
@@ -91,7 +91,7 @@ class ReleaseTest(unittest.TestCase):
         result = self.release()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         for app in ("Host", "Controller"):
-            bundle = self.root / f"{app}-volume/{app}.app/Contents"
+            bundle = self.root / f"MacDesktop {app}-volume/MacDesktop {app}.app/Contents"
             resource = bundle / "Frameworks/WebRTC.framework/Versions/A/Resources/PrivacyInfo.xcprivacy"
             attributes = subprocess.check_output(["xattr", resource], text=True)
             self.assertNotIn("com.apple.FinderInfo", attributes.splitlines())
@@ -99,7 +99,7 @@ class ReleaseTest(unittest.TestCase):
     def test_interrupt_after_attach_detaches_the_image(self):
         result = self.release(TEST_INTERRUPT_ATTACH="1")
         self.assertEqual(result.returncode, 143, result.stdout + result.stderr)
-        self.assertTrue((self.root / "Host-volume/Host.app").is_dir())
+        self.assertTrue((self.root / "MacDesktop Host-volume/MacDesktop Host.app").is_dir())
         self.assertFalse((self.root / "mounted-volume").exists())
         self.assertEqual(list((self.root / "dist/releases").iterdir()), [])
 
@@ -136,7 +136,7 @@ elif tool == "xcodebuild":
     else:
         assert not any(item.startswith(("CODE_SIGN_", "DEVELOPMENT_TEAM=", "ENABLE_HARDENED_RUNTIME="))
                        for item in args), args
-    app = Path(option("-derivedDataPath")) / f"Build/Products/Release/{scheme}.app/Contents"
+    app = Path(option("-derivedDataPath")) / f"Build/Products/Release/MacDesktop {scheme}.app/Contents"
     app.mkdir(parents=True)
     resources = app / "Frameworks/WebRTC.framework/Versions/A/Resources"
     resources.mkdir(parents=True)
@@ -147,7 +147,7 @@ elif tool == "xcodebuild":
         "CFBundleShortVersionString": version,
         "CFBundleVersion": settings["CURRENT_PROJECT_VERSION"],
         "MacDesktopSourceRevision": settings["MAC_DESKTOP_SOURCE_REVISION"],
-        "CFBundleDisplayName": {"Host": "主机", "Controller": "控制端"}[scheme],
+        "CFBundleDisplayName": f"MacDesktop {scheme}",
     }))
 elif tool == "codesign":
     assert args[:3] == ["--verify", "--deep", "--strict"], args

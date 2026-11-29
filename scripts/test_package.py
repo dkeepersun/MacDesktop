@@ -62,7 +62,7 @@ class PackageTest(unittest.TestCase):
 
         for scheme in ("Host", "Controller"):
             contents = Path(f"{self.root}/.build/package/dmg/MacDesktop-{scheme}-0.1.0.dmg.contents")
-            self.assertTrue((contents / f"{scheme}.app/Contents/Info.plist").is_file())
+            self.assertTrue((contents / f"MacDesktop {scheme}.app/Contents/Info.plist").is_file())
             self.assertEqual(os.readlink(contents / "Applications"), "/Applications")
 
             dmg_steps = [call[:2] for call in self.calls()
@@ -71,7 +71,7 @@ class PackageTest(unittest.TestCase):
                                              ["xcrun", "notarytool"], ["xcrun", "stapler"]])
 
         volumes = [call[call.index("-volname") + 1] for call in self.calls_of("hdiutil", "create")]
-        self.assertEqual(volumes, ["主机", "控制端"])
+        self.assertEqual(volumes, ["MacDesktop Host", "MacDesktop Controller"])
 
     def test_missing_developer_id_certificate_stops_before_archiving(self):
         result = self.package(TEST_IDENTITY="0")
@@ -188,11 +188,11 @@ if tool == "xcodebuild":
         print(f"    DEVELOPMENT_TEAM = {team}")
     elif "archive" in args:
         scheme = value("-scheme")
-        app = Path(value("-archivePath")) / f"Products/Applications/{scheme}.app"
+        app = Path(value("-archivePath")) / f"Products/Applications/MacDesktop {scheme}.app"
         (app / "Contents/Frameworks/WebRTC.framework").mkdir(parents=True)
         version = env("TEST_CONTROLLER_VERSION", "0.1.0") if scheme == "Controller" else "0.1.0"
         info = {"CFBundleShortVersionString": version, "CFBundleVersion": "7",
-                "CFBundleDisplayName": {"Host": "主机", "Controller": "控制端"}[scheme]}
+                "CFBundleDisplayName": f"MacDesktop {scheme}"}
         (app / "Contents/Info.plist").write_bytes(plistlib.dumps(info))
     elif "-exportArchive" in args:
         options = plistlib.loads(Path(value("-exportOptionsPlist")).read_bytes())

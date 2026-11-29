@@ -71,6 +71,12 @@ func inputChannelIgnoresMalformedHostCaptureStatus(json: String) {
     #expect(HostCaptureInterruption.screenRecordingNeedsRestart.guidance.contains("重启主机"))
 }
 
+/// DKS-506: the privacy list shows the app's installed name, not the glossary term.
+@Test func revokedScreenRecordingNamesTheHostAsThePrivacyListShowsIt() {
+    #expect(HostCaptureInterruption.screenRecordingRevoked.guidance
+        == "请在 Mac mini 上点「允许」，或在「系统设置 > 隐私与安全性 > 录屏与系统录音」里打开「MacDesktop Host」。授权恢复后画面自动恢复。")
+}
+
 @Test func lockedMacMiniExplainsHowToKeepItFromLocking() {
     let guidance = HostCaptureInterruption.screenLocked.guidance
     #expect(guidance.contains("「系统设置 › 锁屏」"))

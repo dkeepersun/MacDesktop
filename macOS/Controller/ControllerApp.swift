@@ -24,7 +24,7 @@ struct ControllerApp: App {
         .commands {
             SessionCommands(controller: controller, window: focusedSessionWindow)
             CommandGroup(replacing: .appInfo) {
-                Button("关于控制端") { AppAboutPanel.show() }
+                Button("关于 MacDesktop Controller") { AppAboutPanel.show() }
                 Button("导出诊断信息…", action: exportDiagnostics)
             }
             CommandGroup(after: .help) {

@@ -6,7 +6,7 @@
 scripts/release.sh
 ```
 
-脚本用现有 Release 配置构建和签名两个 App，并校验包含 WebRTC.framework 在内的完整签名。当前团队为 `Z55NXGS5PM`。发布时修改 Xcode 工程的 `MARKETING_VERSION`，两个 App 和 DMG 文件名共用该版本。一次发布共用 UTC 构建时间（`YYYYMMDDHHmm`）作为构建号。「关于主机」在主机菜单栏面板里，「关于控制端」在控制端的 App 菜单里。两个面板都显示版本、构建号和 Git 提交短哈希。
+脚本用现有 Release 配置构建和签名两个 App，并校验包含 WebRTC.framework 在内的完整签名。当前团队为 `Z55NXGS5PM`。发布时修改 Xcode 工程的 `MARKETING_VERSION`，两个 App 和 DMG 文件名共用该版本。一次发布共用 UTC 构建时间（`YYYYMMDDHHmm`）作为构建号。「关于 MacDesktop Host」在主机菜单栏面板里，「关于 MacDesktop Controller」在控制端的 App 菜单里。两个面板都显示版本、构建号和 Git 提交短哈希。
 
 ```text
 dist/releases/<版本>/
@@ -18,7 +18,9 @@ dist/releases/<版本>/
   SHA256SUMS
 ```
 
-双击 DMG，在访达窗口把左侧的 App 拖到右侧的「应用程序」。首次启动后按 App 的指引授权。验证权限保留时，用相同签名身份的新版覆盖安装到同一个位置。当前版本沿用 Apple Development 签名。经浏览器下载后，Gatekeeper 可能阻止打开未公证的 App。
+双击 DMG，在访达窗口把左侧的 App 拖到右侧的「应用程序」。主机装好后叫 `MacDesktop Host.app`，控制端叫 `MacDesktop Controller.app`。首次启动后按 App 的指引授权。验证权限保留时，用相同签名身份的新版覆盖安装到同一个位置。
+
+从改名前的版本（`Host.app`、`Controller.app`）升级时，拖入新版不会替换旧的 App。先把「应用程序」里的 `Host.app` 和 `Controller.app` 移到废纸篓，再拖入新版。主机发现 `/Applications` 或 `~/Applications` 里旧的 `Host.app` 还在时，会在「设置主机」窗口提示并提供「移到废纸篓」按钮；旧版还在运行时，先用「退出旧版主机」让它退出。bundle ID 和签名身份没变，屏幕录制和辅助功能不用重新授权。开机自动启动开着时，新版主机第一次启动会在新位置重新登记登录项。macOS 可能弹一次「已添加后台项目」通知，或者每月一次的录屏确认。DMG 背景图上的升级提示由 DKS-507 补上。当前版本沿用 Apple Development 签名。经浏览器下载后，Gatekeeper 可能阻止打开未公证的 App。
 
 在产物目录运行 `shasum -a 256 -c SHA256SUMS` 可校验下载完整性。脚本会拒绝覆盖已有的同版本目录。CI 运行 `scripts/verify.sh --release-ci`，挂载两份 ad hoc 签名的 DMG，检查签名、版本和 WebRTC.framework 的加载路径。CI 在临时用户目录下执行发布包中的原始 Go 服务安装和卸载脚本，通过模拟的 `launchctl` 核对启动及重启调用。正常启动和真实 LaunchAgent 状态通过真机验证。
 
@@ -54,8 +56,8 @@ launchctl print "gui/$(id -u)/com.dkeepersun.macdesktop.server"
 ### 产物
 
 ```text
-dist/<版本>/MacDesktop-Host-<版本>.dmg        主机，装在被控的 Mac 上
-dist/<版本>/MacDesktop-Controller-<版本>.dmg  控制端，装在操作的 Mac 上
+dist/<版本>/MacDesktop-Host-<版本>.dmg        主机（MacDesktop Host.app），装在被控的 Mac 上
+dist/<版本>/MacDesktop-Controller-<版本>.dmg  控制端（MacDesktop Controller.app），装在操作的 Mac 上
 dist/<版本>/SHA256SUMS
 ```
 

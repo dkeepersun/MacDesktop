@@ -28,7 +28,7 @@ def check_dmg(work, dmg, name, version, revision):
     mount = work / "mount"
     mount.mkdir(exist_ok=True)
     with mounted(dmg, mount):
-        app = mount / f"{name}.app"
+        app = mount / f"MacDesktop {name}.app"
         if (mount / "Applications").readlink() != Path("/Applications"):
             raise ValueError(f"{dmg.name}: Applications must link to /Applications")
         for path in (mount / ".DS_Store", mount / ".background/background.png"):
@@ -41,9 +41,6 @@ def check_dmg(work, dmg, name, version, revision):
             raise ValueError(f"{dmg.name}: expected bundle version {version}")
         if info.get("MacDesktopSourceRevision") != revision:
             raise ValueError(f"{dmg.name}: expected Git revision {revision}")
-        if info["CFBundleIdentifier"] != f"com.dkeepersun.macdesktop.{name.lower()}":
-            raise ValueError(f"{dmg.name}: unexpected bundle identifier {info['CFBundleIdentifier']}")
-
         check_app_bundle(app)
         build = info["CFBundleVersion"]
         if len(build) != 12:

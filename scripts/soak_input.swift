@@ -16,7 +16,7 @@ import Foundation
 
 let usage = """
 用法：
-  xcrun swift scripts/soak_input.swift drive --seconds N [--owner Controller]
+  xcrun swift scripts/soak_input.swift drive --seconds N [--owner "MacDesktop Controller"]
   xcrun swift scripts/soak_input.swift held
 """
 
@@ -182,7 +182,7 @@ case "held" where arguments.count == 1:
     printHeldInputs()
 case "drive":
     var seconds: Double?
-    var owner = "Controller"
+    var owner = "MacDesktop Controller"
     var index = 1
     while index < arguments.count {
         let value = index + 1 < arguments.count ? arguments[index + 1] : nil
