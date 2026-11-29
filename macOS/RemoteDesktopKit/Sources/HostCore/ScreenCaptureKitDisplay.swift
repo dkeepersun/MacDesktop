@@ -9,7 +9,7 @@ import ScreenCaptureKit
 import Synchronization
 
 @MainActor public final class ScreenCaptureKitDisplay: NSObject, DisplayCapture {
-    private var capture: (stream: SCStream, output: DisplayStreamOutput, bounds: CGRect, stops: StreamStopObserver)?
+    private var capture: (stream: SCStream, output: DisplayStreamOutput, bounds: CGRect)?
     public var displayBounds: CGRect? { capture?.bounds }
     private let counts = DisplayFrameCounter()
     public var frameCounts: CaptureFrameCounts { counts.snapshot }
@@ -37,8 +37,17 @@ import Synchronization
     }
 
     public var onCaptureStopped: (@MainActor (any Error) -> Void)?
+    // One delegate serves every stream; only a stop of the current capture stream is reported.
+    private lazy var streamStops = StreamStopObserver { [weak self] stream, error in
+        Task { @MainActor in self?.streamDidStop(stream, error: error) }
+    }
 
     public override init() { super.init() }
+
+    private func streamDidStop(_ stream: ObjectIdentifier, error: any Error) {
+        guard let capture, ObjectIdentifier(capture.stream) == stream else { return }
+        onCaptureStopped?(error)
+    }
 
     @objc private func displayConfigurationDidChange(_ notification: Notification) {
         onDisplayConfigurationChange?()
@@ -49,10 +58,7 @@ import Synchronization
         sendingTo sink: any SharedDisplayVideoSink
     ) async throws {
         let output = makeStreamOutput(sendingTo: sink)
-        let stops = StreamStopObserver { [weak self] stream, error in
-            Task { @MainActor in self?.streamDidStop(stream, error: error) }
-        }
-        let (stream, bounds) = try await startStream(displayID: displayID, output: output, delegate: stops) { filter in
+        let (stream, bounds) = try await startStream(displayID: displayID, output: output) { filter in
             let width = filter.contentRect.width * CGFloat(filter.pointPixelScale)
             let height = filter.contentRect.height * CGFloat(filter.pointPixelScale)
             guard let size = video.captureSize(for: CGSize(width: width, height: height))
@@ -66,12 +72,7 @@ import Synchronization
             configuration.showsCursor = false
             return configuration
         }
-        capture = (stream, output, bounds, stops)
-    }
-
-    private func streamDidStop(_ stream: ObjectIdentifier, error: any Error) {
-        guard let capture, ObjectIdentifier(capture.stream) == stream else { return }
-        onCaptureStopped?(error)
+        capture = (stream, output, bounds)
     }
 
     func makeStreamOutput(
@@ -94,7 +95,7 @@ import Synchronization
     }
 
     private func startStream(
-        displayID: CGDirectDisplayID? = nil, output: DisplayStreamOutput, delegate: (any SCStreamDelegate)? = nil,
+        displayID: CGDirectDisplayID? = nil, output: DisplayStreamOutput,
         configure: (SCContentFilter) throws -> SCStreamConfiguration
     ) async throws -> (SCStream, CGRect) {
         guard CGPreflightScreenCaptureAccess() else { throw DisplayCaptureError.screenRecordingDenied }
@@ -107,7 +108,7 @@ import Synchronization
 
             let filter = SCContentFilter(display: display, excludingWindows: [])
             let bounds = CGDisplayBounds(display.displayID)
-            let stream = SCStream(filter: filter, configuration: try configure(filter), delegate: delegate)
+            let stream = SCStream(filter: filter, configuration: try configure(filter), delegate: streamStops)
             try stream.addStreamOutput(output, type: .screen, sampleHandlerQueue: output.queue)
             try await stream.startCapture()
             return (stream, bounds)
