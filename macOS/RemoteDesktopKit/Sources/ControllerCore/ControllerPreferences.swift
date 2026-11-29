@@ -77,7 +77,7 @@ public struct ControllerSessionSettings: Equatable, Sendable {
 /// The controller's settings window values, each stored under its own `UserDefaults` key.
 ///
 /// Settings that a session can also change (keyboard capture, clipboard sync, picture priority)
-/// stay with `ControllerSessionEngine`, and the toolbar default stays with the session window.
+/// stay with `ControllerSessionEngine`.
 @MainActor @Observable public final class ControllerPreferences {
     public enum Key {
         public static let fullScreenMode = "sessionFullScreenMode"
@@ -86,7 +86,6 @@ public struct ControllerSessionSettings: Equatable, Sendable {
         public static let remembersSessionWindowFrame = "sessionRemembersWindowFrame"
         public static let defaultZoom = "sessionDefaultZoom"
         public static let originalSizePan = "sessionOriginalSizePan"
-        public static let showsConnectionQuality = "sessionShowsConnectionQuality"
         public static let receivingFolder = "controllerReceivingFolderPath"
         public static let largeFileConfirmationBytes = "controllerLargeFileConfirmationBytes"
         public static let reconnectsAutomatically = "sessionReconnectsAutomatically"
@@ -119,9 +118,6 @@ public struct ControllerSessionSettings: Equatable, Sendable {
     public var originalSizePan: SessionPanMode {
         didSet { save(originalSizePan.rawValue, Key.originalSizePan) }
     }
-    public var showsConnectionQuality: Bool {
-        didSet { save(showsConnectionQuality, Key.showsConnectionQuality) }
-    }
     /// `nil` uses the standard receiving folder.
     public var receivingFolder: URL? {
         didSet { save(receivingFolder?.path(percentEncoded: false), Key.receivingFolder) }
@@ -148,7 +144,6 @@ public struct ControllerSessionSettings: Equatable, Sendable {
         remembersSessionWindowFrame = flag(Key.remembersSessionWindowFrame, true)
         defaultZoom = choice(Key.defaultZoom, .fit)
         originalSizePan = choice(Key.originalSizePan, .atEdges)
-        showsConnectionQuality = flag(Key.showsConnectionQuality, true)
         receivingFolder = defaults.string(forKey: Key.receivingFolder).flatMap {
             $0.isEmpty ? nil : URL(filePath: $0, directoryHint: .isDirectory)
         }

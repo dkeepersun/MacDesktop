@@ -158,14 +158,7 @@ struct ControllerApp: App {
 
     private var settings: some Scene {
         Settings {
-            ControllerSettingsView(
-                controller: controller, preferences: appDelegate.preferences,
-                account: accountSettings,
-                toolbarDefaultChanged: { visible in
-                    SessionPresentation.setToolbarDefault(visible)
-                    appDelegate.sessionWindow?.presentation.showsToolbar = visible
-                }
-            )
+            ControllerSettingsView(controller: controller, preferences: appDelegate.preferences, account: accountSettings)
         }
     }
 
@@ -192,6 +185,10 @@ struct ControllerApp: App {
                                    preferences: appDelegate.preferences)
         let presentation = window.presentation
         window.applyFramePreference(autosaveName: "会话")
+        // Back to the host list before the window goes, so closing it never quits the app.
+        window.onUserClose = {
+            if !appDelegate.isTerminating { openWindow(id: "controller") }
+        }
         window.onKeyChanged = { [weak window] isKey in
             if isKey {
                 focusedSessionWindow = window
@@ -210,7 +207,7 @@ struct ControllerApp: App {
             ) {
                 WebRTCVideoView(video: video)
             } permissions: {
-                permissionRows(inSessionToolbar: true)
+                permissionRows(inSession: true)
             }
         )
         appDelegate.sessionWindow = window
@@ -254,7 +251,7 @@ struct ControllerApp: App {
 
     private var permissionPanel: some View {
         DisclosureGroup(isExpanded: $showsPermissions) {
-            permissionRows(inSessionToolbar: false)
+            permissionRows(inSession: false)
                 .padding(.vertical, 8)
         } label: {
             HStack(spacing: 8) {
@@ -366,16 +363,16 @@ struct ControllerApp: App {
             .accessibilityHidden(true)
     }
 
-    private func permissionRows(inSessionToolbar: Bool) -> some View {
+    private func permissionRows(inSession: Bool) -> some View {
         let forwardingLabel = controller.keyboardCaptureActive ? "转发中" : "转发已关闭"
         let captureStatus = controller.keyboardCaptureStatus
-        let permissionStatus = !inSessionToolbar && captureStatus == .disabled ? .sessionOnly : captureStatus
+        let permissionStatus = !inSession && captureStatus == .disabled ? .sessionOnly : captureStatus
         return VStack(alignment: .leading, spacing: 6) {
             PermissionRow("辅助功能", status: controller.accessibilityStatus) {
                 HStack(spacing: 6) {
                     ForEach(controller.accessibilityActions, id: \.self) { action in
                         if action == .authorize {
-                            if !inSessionToolbar { authorizeAccessibility(action.label) }
+                            if !inSession { authorizeAccessibility(action.label) }
                         } else {
                             Button(action.label) {
                                 Task { await controller.resetAccessibility() }
@@ -387,14 +384,14 @@ struct ControllerApp: App {
                 .disabled(controller.accessibilityResetInProgress)
             }
             PermissionRow("键盘截获", status: permissionStatus) {
-                if inSessionToolbar && !controller.accessibilityGranted {
+                if inSession && !controller.accessibilityGranted {
                     authorizeAccessibility("授权辅助功能")
                 } else if controller.keyboardCaptureNeedsRestart {
                     Button(PermissionAction.restart.label + "控制端") {
                         appDelegate.restartForKeyboardCapture()
                     }
                     .disabled(controller.accessibilityResetInProgress)
-                } else if inSessionToolbar {
+                } else if inSession {
                     HStack(spacing: 6) {
                         Text("⌃⌥⌘⎋")
                             .font(.caption)
@@ -538,14 +535,11 @@ private final class ControllerAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func windowWillClose(_ notification: Notification) {
+        // The session window itself ends the session as it closes.
         guard !isTerminating, let window = notification.object as? NSWindow, window === sessionWindow else { return }
-        let isLastWindow = !NSApp.windows.contains {
-            $0 !== window && !($0 is NSPanel) && ($0.isVisible || $0.isMiniaturized)
-        }
         sessionWindow?.onKeyChanged(false)
         controller.handleSessionShortcut = { _ in false }
         sessionWindow = nil
-        controller.sessionWindowClosed(isLastWindow: isLastWindow)
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {

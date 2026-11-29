@@ -138,7 +138,6 @@ private enum PreviousAddressState: CaseIterable {
     #expect(second.requestedHosts.isEmpty)
     if previousState == .establishedSession { #expect(peer.closed) }
 
-    controller.sessionWindowClosed(isLastWindow: true)
     let savedHost = await controller.shutdown(afterLastWindowClosed: true)
     #expect(savedHost == nil)
     let newController = ControllerSessionEngine(
@@ -393,6 +392,22 @@ private enum PreviousAddressState: CaseIterable {
 
     override var isKeyWindow: Bool { true }
 
+    // A real minimize makes AppKit end the Swift Testing process, so this window
+    // stands in for the Dock. The separate AppKit test app minimizes for real.
+    private var inDock = false
+    override var isMiniaturized: Bool { inDock }
+    override var occlusionState: NSWindow.OcclusionState { inDock ? [] : .visible }
+
+    override func miniaturize(_ sender: Any?) {
+        inDock = true
+        windowDidMiniaturize(Notification(name: NSWindow.didMiniaturizeNotification, object: self))
+    }
+
+    override func deminiaturize(_ sender: Any?) {
+        inDock = false
+        windowDidDeminiaturize(Notification(name: NSWindow.didDeminiaturizeNotification, object: self))
+    }
+
     override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
         // Keep the test window's logical size when Seatbelt has no display.
         guard screen != nil, !keepsRequestedFrame else { return frameRect }
@@ -479,17 +494,23 @@ private struct TestSessionVideoSurface: NSViewRepresentable {
         window.makeKeyAndOrderFront(nil)
         window.setContentSize(CGSize(width: 480, height: 300))
         hosting.layoutSubtreeIfNeeded()
-        #expect(window.titleVisibility == .hidden)
-        #expect(window.titlebarAppearsTransparent)
-        #expect(window.styleMask.contains(.fullSizeContentView))
+        // A standard window: the host's name in a real title bar with all three buttons.
+        try #require(await waitFor(loopbackHangLimit) {
+            window.title == (zoom == .fit ? "Mac mini · 网络不稳定" : "Mac mini")
+        })
+        #expect(window.titleVisibility == .visible)
+        #expect(!window.titlebarAppearsTransparent)
+        #expect(!window.styleMask.contains(.fullSizeContentView))
         #expect(window.styleMask.contains(.resizable))
         #expect(window.collectionBehavior.contains(.fullScreenPrimary))
-        #expect(window.standardWindowButton(.closeButton)?.isHidden == true)
-        let greenButton = try #require(window.standardWindowButton(.zoomButton))
-        #expect(!greenButton.isHiddenOrHasHiddenAncestor)
-        #expect(greenButton.isEnabled)
+        for button in [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton] {
+            let control = try #require(window.standardWindowButton(button))
+            #expect(!control.isHiddenOrHasHiddenAncestor)
+            #expect(control.isEnabled)
+        }
         try #require(hosting.bounds.size == CGSize(width: 480, height: 300))
-        #expect(hosting.bounds.size == window.frame.size)
+        #expect(hosting.bounds.size == window.contentLayoutRect.size)
+        #expect(window.frame.height > hosting.bounds.height)
         let position: CGPoint
         let point: CGPoint
         let dragEnd: CGPoint
@@ -515,46 +536,38 @@ private struct TestSessionVideoSurface: NSViewRepresentable {
             try sendMouse(type, to: window, at: position, count: count, button: button)
         }
 
-        var pictureClicksBeforeMainSequence: [InputMessage.Action] = []
-        let handle = CGPoint(x: 240, y: 288)
-        try send(.leftMouseDown, at: handle)
-        try send(.leftMouseUp, at: handle)
-        try send(.rightMouseDown, at: handle)
-        try send(.rightMouseUp, at: handle)
-        // The toolbar handle keeps middle and side buttons local like right clicks.
-        for button in [2, 3, 4] {
-            try send(.otherMouseDown, at: handle, button: button)
-            try send(.otherMouseUp, at: handle, button: button)
-        }
-        #expect(fixture.peer.inputSent.isEmpty)
+        // The top of the picture is the host's: no toolbar handle covers it any more.
+        let topEdge = CGPoint(x: 240, y: 288)
+        let topPoint = zoom == .fit ? CGPoint(x: 0.5, y: 12.0 / 300) : CGPoint(x: 320.0 / 800, y: 132.0 / 600)
+        try send(.leftMouseDown, at: topEdge)
+        try send(.leftMouseUp, at: topEdge)
+        var pictureClicksBeforeMainSequence: [InputMessage.Action] = [.down(.left, 1, topPoint), .up(.left, 1, topPoint)]
+        #expect(fixture.peer.inputSent.map(\.action) == pictureClicksBeforeMainSequence)
         if zoom == .original {
-            let clipboardButton = CGPoint(x: 197, y: 261)
-            let statisticsButton = CGPoint(x: 284, y: 261)
             hosting.layoutSubtreeIfNeeded()
+            // The「会话」menu's ⌃⌘C and ⌃⌘I stay with the controller.
             #expect(fixture.controller.clipboardSyncEnabled)
-            try send(.leftMouseDown, at: clipboardButton)
-            try send(.leftMouseUp, at: clipboardButton)
+            try sendKey("c", code: 0x08, to: window)
             #expect(!fixture.controller.clipboardSyncEnabled)
-            #expect(fixture.peer.inputSent.isEmpty)
 
             // This part of the picture is covered only while the statistics overlay is shown.
             let statisticsPosition = CGPoint(x: 398, y: 282)
             try send(.leftMouseDown, at: statisticsPosition)
             try send(.leftMouseUp, at: statisticsPosition)
             let statisticsPoint = CGPoint(x: 478.0 / 800, y: 138.0 / 600)
-            pictureClicksBeforeMainSequence = [.down(.left, 1, statisticsPoint), .up(.left, 1, statisticsPoint)]
+            pictureClicksBeforeMainSequence += [.down(.left, 1, statisticsPoint), .up(.left, 1, statisticsPoint)]
             #expect(fixture.peer.inputSent.map(\.action) == pictureClicksBeforeMainSequence)
-            try send(.leftMouseDown, at: statisticsButton)
-            try send(.leftMouseUp, at: statisticsButton)
+            try sendKey("i", code: 0x22, to: window)
             #expect(window.presentation.showsStatistics)
             hosting.layoutSubtreeIfNeeded()
             try send(.leftMouseDown, at: statisticsPosition)
             try send(.leftMouseUp, at: statisticsPosition)
             #expect(fixture.peer.inputSent.map(\.action) == pictureClicksBeforeMainSequence)
         } else {
+            // A black bar stays local.
             try send(.leftMouseDown, at: dragEnd)
             try send(.leftMouseUp, at: dragEnd)
-            #expect(fixture.peer.inputSent.isEmpty)
+            #expect(fixture.peer.inputSent.map(\.action) == pictureClicksBeforeMainSequence)
         }
 
         try send(.leftMouseDown, at: position)
@@ -594,6 +607,7 @@ private struct TestSessionVideoSurface: NSViewRepresentable {
             await Task.yield()
             #expect(!fixture.controller.isNetworkUnstable)
             #expect(!fixture.peer.closed)
+            try #require(await waitFor(loopbackHangLimit) { window.title == "Mac mini" })
             try send(.leftMouseDown, at: position)
             try send(.leftMouseUp, at: position)
             #expect(fixture.peer.inputSent.dropFirst(inputCount).map(\.action) == [
@@ -762,63 +776,132 @@ private struct TestSessionVideoSurface: NSViewRepresentable {
         try sendMouse(.leftMouseUp, to: window, at: blank)
     }
 
+    private func openStandardWindow(_ fixture: ControllerFixture) -> FocusedSessionTestWindow {
+        _ = NSApplication.shared
+        let window = FocusedSessionTestWindow(contentRect: CGRect(x: 0, y: 0, width: 480, height: 300),
+                                              controller: fixture.controller)
+        window.installContent(SessionWindowContent(controller: fixture.controller, video: WebRTCVideo(),
+                                                   presentation: window.presentation, isApplicationActive: { true },
+                                                   reconnectEnded: {}) {
+            TestSessionVideoSurface()
+        } permissions: {
+            EmptyView()
+        })
+        if NSScreen.main != nil { window.center() }
+        window.makeKeyAndOrderFront(nil)
+        window.contentView?.layoutSubtreeIfNeeded()
+        return window
+    }
+
     @Test(.timeLimit(.minutes(1)))
-    func sessionWindowRemembersTheDraggedAndHiddenHandle() async throws {
+    func redButtonEndsTheSessionAndReturnsToTheHostList() async throws {
+        let clock = ReconnectClock()
+        let fixture = try await ControllerFixture(now: { clock.now }, sleepUntil: clock.sleep)
+        defer { fixture.connection.finish() }
+        try await fixture.startSession(openInput: true)
+        let window = openStandardWindow(fixture)
+        defer { window.contentView = nil; window.close() }
+        var returnedToHostList = 0
+        window.onUserClose = { returnedToHostList += 1 }
+
+        try #require(window.standardWindowButton(.closeButton)).performClick(nil)
+        #expect(returnedToHostList == 1)
+        #expect(!window.isVisible)
+        // Like「断开」: the host hears it over the input channel and the Go service, and nothing reconnects.
+        #expect(fixture.peer.sessionEndsSent.count == 1)
+        try #require(await waitFor(loopbackHangLimit) {
+            fixture.connection.sent.contains(SignalingMessage(.sessionEnded(sessionID: "session-1", reason: .peerEnded)))
+        })
+        #expect(fixture.controller.state == .disconnected(.peerEnded))
+        #expect(fixture.peer.closed)
+        let sent = fixture.connection.sent.count
+        clock.advance(to: 70)
+        await Task.yield()
+        #expect(fixture.connection.sent.count == sent)
+        #expect(fixture.controller.state == .disconnected(.peerEnded))
+        #expect(!fixture.controller.hasRestoredSessionWindowRequest)
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func yellowButtonMinimizesAndPausesThePictureUntilRestored() async throws {
+        let clock = ReconnectClock()
+        let fixture = try await ControllerFixture(now: { clock.now }, sleepUntil: clock.sleep)
+        defer { fixture.connection.finish() }
+        try await fixture.startSession(openInput: true)
+        let window = openStandardWindow(fixture)
+        defer { window.contentView = nil; window.close() }
+
+        // Clicking the button for real leaves AppKit work behind that ends this process; its action is the same.
+        let yellow = try #require(window.standardWindowButton(.miniaturizeButton))
+        #expect(yellow.action == #selector(NSWindow.miniaturize(_:)))
+        #expect(NSApp.sendAction(try #require(yellow.action), to: yellow.target, from: yellow))
+        try #require(window.isMiniaturized)
+        // DKS-267: a window that stays hidden for 0.5 s pauses the picture; the session goes on.
+        #expect(!fixture.controller.isVideoPaused)
+        clock.advance(to: 1)
+        try #require(await waitFor(loopbackHangLimit) { fixture.controller.isVideoPaused })
+        #expect(fixture.controller.state.active)
+
+        window.deminiaturize(nil)
+        #expect(!fixture.controller.isVideoPaused)
+        #expect(fixture.controller.state.active)
+        #expect(!fixture.connection.sent.contains(
+            SignalingMessage(.sessionEnded(sessionID: "session-1", reason: .peerEnded))
+        ))
+        #expect(fixture.peer.sessionEndsSent.isEmpty)
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func fullScreenShortcutTogglesFullScreenWithoutReachingTheHost() async throws {
         let fixture = try await ControllerFixture()
         defer { fixture.connection.finish() }
         try await fixture.startSession(openInput: true)
-        _ = NSApplication.shared
-        let suite = "SessionToolbarTests.\(UUID())"
-        let defaults = try #require(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
+        let window = openStandardWindow(fixture)
+        defer { window.contentView = nil; window.close() }
+        var fullScreenRequests = 0
+        window.onToggleFullScreen = { fullScreenRequests += 1 }
 
-        func open() -> SessionWindow {
-            let window = FocusedSessionTestWindow(contentRect: CGRect(x: 0, y: 0, width: 480, height: 300),
-                                                  controller: fixture.controller, defaults: defaults)
-            let presentation = window.presentation
-            window.installContent(SessionView(controller: fixture.controller, video: WebRTCVideo(),
-                                              presentation: presentation, isApplicationActive: { true }) {
-                TestSessionVideoSurface()
-            } permissions: {
-                EmptyView()
-            })
-            window.makeKeyAndOrderFront(nil)
-            window.setContentSize(CGSize(width: 480, height: 300))
-            window.contentView?.layoutSubtreeIfNeeded()
-            return window
+        // The separate AppKit test app clicks the green button into a native Space and back:
+        // a click here leaves AppKit work behind that ends the Swift Testing process.
+        try sendKey("f", code: 0x03, to: window)
+        #expect(fullScreenRequests == 1)
+        #expect(fixture.controller.state.active)
+        #expect(fixture.peer.inputSent.isEmpty)
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func capturedSessionMenuShortcutsStayWithTheController() async throws {
+        let keyboard = FakeKeyboardTap()
+        let fixture = try await ControllerFixture(keyboard: keyboard)
+        defer { fixture.connection.finish() }
+        try await fixture.startFocusedSession()
+        try #require(fixture.controller.keyboardCaptureActive)
+        let window = openStandardWindow(fixture)
+        defer { window.contentView = nil; window.close() }
+        var fullScreenRequests = 0
+        window.onToggleFullScreen = { fullScreenRequests += 1 }
+
+        func press(_ virtualKey: CGKeyCode) throws {
+            for down in [true, false] {
+                let event = try #require(CGEvent(keyboardEventSource: nil, virtualKey: virtualKey, keyDown: down))
+                event.flags = [.maskControl, .maskCommand]
+                let input = try #require(QuartzKeyboardEventTap.keyEvent(for: event.type, event))
+                #expect(keyboard.send(input))
+            }
         }
 
-        let handle = CGPoint(x: 240, y: 288)
-        let drop = CGPoint(x: 2, y: 175)
-        let snapped = CGPoint(x: 12, y: 175)
-        let first = open()
-        defer { first.contentView = nil; first.close() }
-        try sendMouse(.leftMouseDown, to: first, at: handle)
-        try sendMouse(.leftMouseDragged, to: first, at: drop)
-        try sendMouse(.leftMouseUp, to: first, at: drop)
-        try #require(await waitFor(loopbackHangLimit) { hitsHandle(in: first, at: snapped) })
-        #expect(!hitsHandle(in: first, at: handle))
-        first.contentView = nil
-        first.close()
-
-        let second = open()
-        defer { second.contentView = nil; second.close() }
-        try #require(await waitFor(loopbackHangLimit) { hitsHandle(in: second, at: snapped) })
-        try sendKey("t", code: 0x11, to: second)
-        try #require(await waitFor(loopbackHangLimit) { !hitsHandle(in: second, at: snapped) })
-        try sendMouse(.mouseMoved, to: second, at: snapped, count: 0)
-        #expect(!hitsHandle(in: second, at: snapped))
-        second.contentView = nil
-        second.close()
-
-        let third = open()
-        defer { third.contentView = nil; third.close() }
-        #expect(!hitsHandle(in: third, at: snapped))
-        #expect(!hitsHandle(in: third, at: handle))
-        SessionPresentation.setToolbarDefault(true, defaults: defaults)
-        let fourth = open()
-        defer { fourth.contentView = nil; fourth.close() }
-        #expect(hitsHandle(in: fourth, at: snapped))
+        try press(0x22)  // ⌃⌘I
+        #expect(window.presentation.showsStatistics)
+        try press(0x08)  // ⌃⌘C
+        #expect(!fixture.controller.clipboardSyncEnabled)
+        try press(0x1F)  // ⌃⌘O
+        #expect(window.presentation.zoom == .original)
+        try press(0x03)  // ⌃⌘F
+        #expect(fullScreenRequests == 1)
+        #expect(fixture.peer.inputSent.isEmpty)
+        // ⌃⌘T no longer belongs to a toolbar, so the host gets it.
+        try press(0x11)
+        #expect(fixture.peer.inputSent.map(\.action) == [.keyDown(PhysicalKey("KeyT")), .keyUp(PhysicalKey("KeyT"))])
     }
 
     @Test(.timeLimit(.minutes(1)))
@@ -855,12 +938,6 @@ private struct TestSessionVideoSurface: NSViewRepresentable {
         #expect(fixture.controller.state == .disconnected(.peerEnded))
         #expect(fixture.peer.inputSent.dropFirst(sentBeforeShortcut).allSatisfy { $0.action == .releaseAll })
     }
-}
-
-@MainActor private func hitsHandle(in window: NSWindow, at point: CGPoint) -> Bool {
-    guard let content = window.contentView else { return false }
-    content.layoutSubtreeIfNeeded()
-    return content.hitTest(content.superview?.convert(point, from: nil) ?? point) is SessionToolbarHandle.Handle
 }
 
 @MainActor private func sendMouse(
@@ -2001,38 +2078,6 @@ private func echo(for input: InputMessage) -> InputMessage {
     ))
     let estimated = try #require(await fixture.controller.sampleStatistics())
     #expect(estimated.videoLatencyFields.contains { $0.label == "画面清晰用时" && $0.value == "\(150.formatted()) 毫秒（估算）" })
-}
-
-private let qualitySamples: [(Double?, Double?, Double?, ControllerSessionStatistics.ConnectionQuality)] = [
-    (59, 0, 30, .good),
-    (60, 0, 30, .fair), (59, 1, 30, .fair), (59, 0, 29, .fair),
-    (200, 0, 30, .fair), (59, 5, 30, .fair), (59, 0, 10, .fair),
-    (201, 0, 30, .poor), (59, 6, 30, .poor), (59, 0, 9, .poor),
-    (nil, 0, 30, .fair), (59, nil, 30, .fair), (59, 0, nil, .fair),
-    (201, nil, nil, .poor), (59, 0, .nan, .fair),
-]
-
-@Test(.timeLimit(.minutes(1)), arguments: qualitySamples)
-@MainActor func connectionQualityUsesSampledRTTLossAndFrameRate(
-    rtt: Double?, lost: Double?, fps: Double?, expected: ControllerSessionStatistics.ConnectionQuality
-) async throws {
-    let fixture = try await ControllerFixture()
-    defer { fixture.connection.finish() }
-    try await fixture.startSession()
-
-    fixture.peer.report = PeerStatistics(inboundVideo: .init(
-        id: "video", timestampSeconds: 1, framesPerSecond: nil, framesDecoded: nil, bytesReceived: nil,
-        packetsReceived: 0, packetsLost: 0
-    ))
-    _ = await fixture.controller.sampleStatistics()
-    fixture.peer.report = PeerStatistics(
-        inboundVideo: .init(id: "video", timestampSeconds: 2, framesPerSecond: fps, framesDecoded: nil, bytesReceived: nil,
-                            packetsReceived: lost.map { 100 - $0 }, packetsLost: lost),
-        selectedCandidatePair: .init(localType: .host, remoteType: .host,
-                                     roundTripTimeSeconds: rtt.map { $0 / 1_000 })
-    )
-    let statistics = try #require(await fixture.controller.sampleStatistics())
-    #expect(statistics.connectionQuality == expected)
 }
 
 @Test(.timeLimit(.minutes(1))) @MainActor func copiedDiagnosticsIdentifyTheInterfacesOfTheSelectedLocalTURNAllocations() async throws {
@@ -4069,8 +4114,7 @@ private let loopbackHangLimit: Duration = .seconds(15)
 
     signalingUp = false
     if quits {
-        controller.sessionWindowClosed(isLastWindow: true)
-        _ = await controller.shutdown(afterLastWindowClosed: true)
+        _ = await controller.shutdown(afterLastWindowClosed: false)
         #expect(controller.state == .disconnected(.controllerDisconnected))
     } else {
         await controller.disconnect()
@@ -7438,7 +7482,7 @@ private extension FakeSignalingConnection {
     try #require(await fixture.controller.requestSession(with: fixture.host))
 }
 
-private enum OfflineSessionEnd: CaseIterable { case closeWindow, disconnect, closeLastWindow, quit }
+private enum OfflineSessionEnd: CaseIterable { case closeWindow, disconnect, quit }
 
 @Test(.timeLimit(.minutes(1)), arguments: OfflineSessionEnd.allCases)
 @MainActor private func endingTheSessionWhileSignalingIsDownTellsTheHostOverInput(end: OfflineSessionEnd) async throws {
@@ -7476,9 +7520,6 @@ private enum OfflineSessionEnd: CaseIterable { case closeWindow, disconnect, clo
     switch end {
     case .closeWindow: controller.sessionWindowClosed()
     case .disconnect: await controller.disconnect()
-    case .closeLastWindow:
-        controller.sessionWindowClosed(isLastWindow: true)
-        _ = await controller.shutdown(afterLastWindowClosed: true)
     case .quit: _ = await controller.shutdown(afterLastWindowClosed: false)
     }
 
@@ -7487,7 +7528,7 @@ private enum OfflineSessionEnd: CaseIterable { case closeWindow, disconnect, clo
     case .closeWindow, .disconnect:
         #expect(peer.sessionEndsSent == [[]])
         #expect(controller.state == .disconnected(.peerEnded))
-    case .closeLastWindow, .quit:
+    case .quit:
         // Quitting waits for the host to execute the release before it sends the notice.
         #expect(peer.sessionEndsSent == [[.releaseAll]])
         #expect(controller.state == .disconnected(.controllerDisconnected))
@@ -7781,7 +7822,6 @@ private enum QueuedShutdownRelease: CaseIterable { case echoed, timesOut, channe
     let previous = try await ControllerFixture()
     defer { previous.connection.finish() }
     try await previous.startSession(openInput: true)
-    previous.controller.sessionWindowClosed(isLastWindow: true)
     let hostID = await previous.controller.shutdown(afterLastWindowClosed: true)
     #expect(hostID == previous.host.installationID)
 
@@ -7824,7 +7864,7 @@ private enum QueuedShutdownRelease: CaseIterable { case echoed, timesOut, channe
     await replacement.onPathChange?(.direct)
     try #require(controller.state == .reconnecting)
 
-    controller.sessionWindowClosed(isLastWindow: true)
+    controller.sessionWindowClosed()
     controller.setSessionPictureReady(true)
     #expect(controller.state == .disconnected(.peerEnded))
     #expect(replacement.closed)

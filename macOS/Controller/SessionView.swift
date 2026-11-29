@@ -8,33 +8,36 @@ struct SessionCommands: Commands {
     let window: SessionWindow?
 
     var body: some Commands {
+        // Everything the session window offers besides its three standard buttons.
         CommandMenu("会话") {
             let presentation = window?.presentation
             let active = window != nil && controller.state.active
             Toggle("键盘捕获", isOn: Binding(get: { controller.keyboardCaptureActive }, set: { _ in
                 controller.activateSessionKeyboardControl { presentation?.showsKeyboardPermissions.toggle() }
             }))
+            .keyboardShortcut(.escape, modifiers: [.control, .option, .command])
             .disabled(!active || controller.sessionKeyboardControl == .resetting)
-            Toggle("剪贴板同步", isOn: Binding(get: { controller.clipboardSyncEnabled },
-                                             set: controller.setClipboardSyncEnabled))
+            Button("键盘截获和辅助功能…") { presentation?.showsKeyboardPermissions = true }
                 .disabled(!active)
-            Menu("快捷键") { sessionShortcutItems(controller) }
+            Toggle("剪贴板同步", isOn: Binding(get: { controller.clipboardSyncEnabled },
+                                             set: { _ in window?.perform(.clipboardSync) }))
+                .keyboardShortcut(SessionLocalShortcut.clipboardSync.menuShortcut)
+                .disabled(!active)
+            Menu("发送快捷键") { sessionShortcutItems(controller) }
                 .disabled(!active || !controller.canSendShortcuts)
-            Menu("画面缩放") {
-                if let presentation { sessionZoomPicker(presentation) }
-            }
-            .disabled(!active || presentation?.isFullScreen == true)
+            Toggle("按原始大小显示", isOn: Binding(get: { presentation?.effectiveZoom == .original },
+                                              set: { _ in window?.perform(.originalSize) }))
+                .keyboardShortcut(SessionLocalShortcut.originalSize.menuShortcut)
+                .disabled(!active || presentation?.isFullScreen == true)
             Menu("画面优先") { sessionPriorityPicker(controller) }
                 .disabled(!active)
             Toggle("显示统计", isOn: Binding(get: { presentation?.showsStatistics ?? false },
-                                           set: { presentation?.showsStatistics = $0 }))
+                                           set: { _ in window?.perform(.statistics) }))
+                .keyboardShortcut(SessionLocalShortcut.statistics.menuShortcut)
                 .disabled(!active)
 
             Divider()
 
-            Button(presentation?.showsToolbar == false ? "显示工具栏" : "隐藏工具栏") { window?.perform(.toolbar) }
-                .keyboardShortcut(SessionLocalShortcut.toolbar.menuShortcut)
-                .disabled(window == nil)
             Button(presentation?.isFullScreen == true ? "退出全屏" : "全屏") { window?.perform(.fullScreen) }
                 .keyboardShortcut(SessionLocalShortcut.fullScreen.menuShortcut)
                 .disabled(window == nil)
@@ -64,15 +67,6 @@ private func sessionPriorityPicker(_ controller: ControllerSessionEngine) -> som
     Picker("画面优先", selection: Binding(get: { controller.videoPriority }, set: controller.setVideoPriority)) {
         ForEach(SessionVideoPriority.allCases, id: \.self) { priority in
             Text(priority.title).tag(priority)
-        }
-    }
-}
-
-@MainActor
-private func sessionZoomPicker(_ presentation: SessionPresentation) -> some View {
-    Picker("画面缩放", selection: Binding(get: { presentation.effectiveZoom }, set: { presentation.zoom = $0 })) {
-        ForEach(SessionZoom.allCases, id: \.self) { mode in
-            Text(mode.title).tag(mode)
         }
     }
 }
@@ -116,26 +110,17 @@ struct SessionView<Video: View, Permissions: View>: View {
     @ViewBuilder let videoContent: () -> Video
     @ViewBuilder let permissions: () -> Permissions
 
-    private static var hideDelay: Duration { .seconds(2) }
-
     @Environment(\.displayScale) private var displayScale
     @State private var localControls = NSHashTable<NSView>.weakObjects()
-    @State private var pointerOverHandle = false
-    @State private var pointerOverToolbar = false
-    @State private var toolbarExpanded = false
-    @State private var draggedHandle: CGPoint?
     /// The host's notice about a display changed on the Mac mini, kept a moment after the switch so it can be read.
     @State private var displayNotice: HostDisplayChange?
-
-    private var keepsToolbarExpanded: Bool {
-        pointerOverHandle || pointerOverToolbar
-    }
 
     var body: some View {
         GeometryReader { geometry in
             videoViewport(geometry.size)
                 .overlay { sessionMessage }
                 .overlay(alignment: .top) { displayChangeNotice }
+                .overlay(alignment: .topLeading) { networkNotice }
                 .overlay(alignment: .bottomLeading) { transferStatus }
                 .overlay(alignment: .topTrailing) {
                     if controller.state.active && presentation.showsStatistics {
@@ -146,29 +131,13 @@ struct SessionView<Video: View, Permissions: View>: View {
                             .padding(.top, presentation.fullScreenTopInset ?? 0)
                     }
                 }
-                .overlay {
-                    if controller.state.active && presentation.showsToolbar {
-                        toolbarOverlay(in: geometry.size)
-                    }
-                }
                 .popover(isPresented: $presentation.showsKeyboardPermissions) {
                     permissions().padding(12)
                 }
         }
-        .task(id: toolbarExpanded && !keepsToolbarExpanded && draggedHandle == nil) {
-            guard toolbarExpanded, !keepsToolbarExpanded, draggedHandle == nil else { return }
-            do { try await Task.sleep(for: Self.hideDelay) } catch { return }
-            guard !Task.isCancelled else { return }
-            toolbarExpanded = false
-        }
-        .onChange(of: presentation.showsToolbar) {
-            if !presentation.showsToolbar { resetToolbar() }
-        }
-        .onChange(of: presentation.isFullScreen) { resetToolbar() }
         .onChange(of: controller.state.active) {
             if !controller.state.active {
                 presentation.resetForNextSession()
-                resetToolbar()
                 displayNotice = nil
             }
         }
@@ -184,13 +153,6 @@ struct SessionView<Video: View, Permissions: View>: View {
             do { try await Task.sleep(for: .seconds(3)) } catch { return }
             displayNotice = nil
         }
-    }
-
-    private func resetToolbar() {
-        pointerOverHandle = false
-        pointerOverToolbar = false
-        toolbarExpanded = false
-        draggedHandle = nil
     }
 
     private func videoViewport(_ viewport: CGSize) -> some View {
@@ -269,155 +231,23 @@ struct SessionView<Video: View, Permissions: View>: View {
         }
     }
 
-    private func toolbarOverlay(in size: CGSize) -> some View {
-        let placement = presentation.toolbarPlacement
-        let handleSize = placement.handleSize
-        let center = placement.handleCenter(in: size, fullScreenTopInset: presentation.fullScreenTopInset)
-        let panelSize = CGSize(width: 187, height: 34)
-        let showPanel = toolbarExpanded && draggedHandle == nil
-        return ZStack {
-            if showPanel {
-                toolbar
-                    .frame(width: panelSize.width, height: panelSize.height)
-                    .position(placement.panelCenter(nextTo: center, panel: panelSize, in: size))
-            }
-            // While ICE is in its grace period the collapsed handle carries the
-            // orange「网络不稳定」state of the quality dot inside the toolbar.
-            Capsule()
-                .fill(controller.isNetworkUnstable ? AnyShapeStyle(Color.orange) : AnyShapeStyle(.regularMaterial))
-                .opacity(presentation.isFullScreen && !toolbarExpanded && draggedHandle == nil
-                    && !controller.isNetworkUnstable ? 0 : 0.85)
-                .overlay {
-                    SessionToolbarHandle(controls: localControls, hover: { hovering in
-                        pointerOverHandle = hovering
-                        if hovering { toolbarExpanded = true }
-                    }, drag: { point in
-                        if presentation.showsToolbar && controller.state.active { draggedHandle = point }
-                    }, drop: { point in
-                        guard presentation.showsToolbar, controller.state.active, draggedHandle != nil else { return }
-                        presentation.toolbarPlacement = SessionToolbarPlacement(snapping: point, in: size)
-                        resetToolbar()
-                    }, expand: { toolbarExpanded = true })
-                }
-                .frame(width: handleSize.width, height: handleSize.height)
-                .position(draggedHandle ?? center)
-        }
-    }
-
-    private var toolbar: some View {
-        HStack(spacing: 3) {
-            keyboardControl
-            clipboardControl
-            Menu {
-                sessionShortcutItems(controller)
-            } label: {
-                controlLabel("快捷键", "command")
-            }
-            .menuStyle(.borderlessButton)
-            .menuIndicator(.hidden)
-            .disabled(!controller.canSendShortcuts)
-            .help(controller.canSendShortcuts ? "向主机发送快捷键" : "输入通道尚未连接")
-
-            Menu {
-                sessionZoomPicker(presentation)
-            } label: {
-                controlLabel("画面缩放", "arrow.up.left.and.arrow.down.right")
-            }
-            .menuStyle(.borderlessButton)
-            .menuIndicator(.hidden)
-            .disabled(presentation.isFullScreen)
-            .help("画面缩放：\(presentation.effectiveZoom.title)。原始大小超出窗口时，画面随指针移动，也可以按住 ⌥ 滚动查看。")
-
-            statisticsControl
-
-            Button { Task { await controller.disconnect() } } label: {
-                controlLabel("断开会话", "power")
-            }
-            .help("断开会话")
-        }
-        .buttonStyle(.borderless)
-        .padding(.horizontal, 8)
-        .padding(.vertical, 4)
-        .background(.regularMaterial, in: Capsule())
-        .background(controlRegion)
-        .contentShape(Rectangle())
-        .onHover { pointerOverToolbar = $0 }
-    }
-
     private var controlRegion: some View {
         SessionControlRegion(controls: localControls).allowsHitTesting(false)
     }
 
-    private func controlLabel(_ title: String, _ icon: String) -> some View {
-        Label(title, systemImage: icon)
-            .labelStyle(.iconOnly)
-            .frame(width: 26, height: 26)
-            .contentShape(Rectangle())
-    }
-
-    private var keyboardControl: some View {
-        let state = controller.sessionKeyboardControl
-        let (icon, color, status, help) = switch state {
-        case .authorizationRequired:
-            ("lock.shield", Color.red, "辅助功能未授权", "点击授权辅助功能，右键查看权限与恢复操作")
-        case .resetting:
-            ("arrow.clockwise", Color.secondary, "正在重置辅助功能", "正在重置辅助功能")
-        case .waiting:
-            ("clock", Color.secondary, "等待键盘截获", "等待键盘截获，点击查看权限状态")
-        case .captureFailed:
-            ("exclamationmark.triangle", Color.red, "键盘截获失败", "键盘截获失败，点击查看权限与恢复操作")
-        case .forwarding:
-            ("keyboard.fill", Color.green, "键盘转发中", "键盘转发中，按 ⌃⌥⌘⎋ 切换")
-        case .forwardingOff:
-            ("keyboard", Color.secondary, "键盘转发已关闭", "键盘转发已关闭，按 ⌃⌥⌘⎋ 切换")
+    /// The window title says「· 网络不稳定」; full screen hides the title, so a corner notice says it until ICE recovers.
+    @ViewBuilder private var networkNotice: some View {
+        if presentation.isFullScreen && controller.state.active && controller.isNetworkUnstable {
+            Label("网络不稳定", systemImage: "wifi.exclamationmark")
+                .font(.callout.weight(.medium))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(Color.orange.opacity(0.85), in: Capsule())
+                .padding(12)
+                .padding(.top, presentation.fullScreenTopInset ?? 0)
+                .allowsHitTesting(false)
         }
-        return Button {
-            controller.activateSessionKeyboardControl { presentation.showsKeyboardPermissions.toggle() }
-        } label: {
-            controlLabel(state == .authorizationRequired ? "授权辅助功能" : "键盘捕获", icon)
-                .foregroundStyle(color)
-        }
-        .disabled(state == .resetting)
-        .accessibilityValue(status)
-        .help(help)
-        .contextMenu {
-            Button("查看键盘截获和辅助功能") { presentation.showsKeyboardPermissions = true }
-        }
-    }
-
-    private var clipboardControl: some View {
-        let enabled = controller.clipboardSyncEnabled
-        let status = switch controller.clipboardSyncStatus {
-        case .awaitingHost: enabled ? "正在开启，等待主机确认" : "正在关闭，等待主机确认"
-        case .unavailable: "同步通道未连接"
-        default: enabled ? "已开启" : "已关闭"
-        }
-        return Button { controller.setClipboardSyncEnabled(!enabled) } label: {
-            controlLabel("剪贴板同步", enabled ? "clipboard.fill" : "clipboard")
-                .foregroundStyle(enabled ? Color.accentColor : .primary)
-        }
-        .accessibilityValue(status)
-        .help("剪贴板同步：\(status)")
-    }
-
-    private var statisticsControl: some View {
-        let (color, quality) = switch (controller.isNetworkUnstable, controller.sessionStatistics?.connectionQuality) {
-        case (true, _): (Color.orange, "网络不稳定")
-        case (false, .good): (Color.green, "良好")
-        case (false, .fair): (Color.yellow, "一般")
-        case (false, .poor): (Color.red, "较差")
-        case (false, nil): (Color.yellow, "等待统计")
-        }
-        return Button { presentation.showsStatistics.toggle() } label: {
-            controlLabel("统计", presentation.showsStatistics ? "chart.bar.fill" : "chart.bar")
-                .overlay(alignment: .topTrailing) {
-                    if presentation.preferences.showsConnectionQuality {
-                        Circle().fill(color).frame(width: 6, height: 6).allowsHitTesting(false)
-                    }
-                }
-        }
-        .accessibilityValue(quality)
-        .help("\(controller.state.label) · 连接质量：\(quality) · 点击查看统计。统计最近 \(InputEchoRTT.windowSeconds) 秒内收到的输入回显，显示往返延迟的平均值和最大值")
     }
 
     @ViewBuilder private var transferStatus: some View {
