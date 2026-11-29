@@ -1019,6 +1019,56 @@ private enum SessionPowerEnd: CaseIterable {
     await host.close()
 }
 
+@Test(.timeLimit(.minutes(1)))
+@MainActor func hostResendsTheStaticDisplayAfterICERecoversWhileSignalingIsDown() async throws {
+    let original = HostSignalingConnection()
+    let restored = HostSignalingConnection()
+    var sockets = [original, restored].makeIterator()
+    let retry = AsyncStream<Void>.makeStream()
+    var retries: [Duration] = []
+    let signaling = HostSignaling(loadAccessKey: { "" }, persistAccessKey: { _ in false }, sleep: { delay in
+        retries.append(delay)
+        var waiting = retry.stream.makeAsyncIterator()
+        _ = await waiting.next()
+    })
+    let clock = CaptureClock()
+    let peer = OfferPeer(video: VideoSink(now: clock.now))
+    let capture = Capture()
+    let host = HostSessionEngine(capture: capture, access: grantedHostPermissions(),
+                                 makePeer: { _, _ in peer }, send: signaling.send)
+    defer {
+        retry.continuation.finish()
+        original.incoming.continuation.finish()
+        restored.incoming.continuation.finish()
+    }
+    signaling.connect(engine: host, name: "mini", installationID: "host-1") { sockets.next() }
+    original.incoming.continuation.yield(SignalingMessage(.sessionStarted(
+        sessionID: "original", iceServers: [], controllerInstallationID: "controller-1"
+    )))
+    try await waitFor { original.sent.last?.kind == .offer }
+    let probe = SignalingMessage(.inputChannelProbe(sessionID: "original"))
+    peer.onInput?(.opened)
+    await peer.onPathChange?(.direct)
+    original.incoming.continuation.yield(probe)
+    try await waitFor { original.sent.last == SignalingMessage(.inputChannelReady(sessionID: "original")) }
+    let output = ScreenCaptureKitDisplay().makeStreamOutput(sendingTo: try #require(capture.sink), now: clock.now)
+    capture.onStaticRefresh = { output.refreshAfterInterruption() }
+    output.receiveScreenSample(try screenSample(.complete, at: CMTime(value: 1, timescale: 1), pixel: 42))
+    #expect(peer.video.receivedFrameCount == 1)
+
+    // DKS-252 keeps the peer while signaling reconnects; an ICE blip in that window still refreshes the picture.
+    original.incoming.continuation.finish()
+    try await waitFor { !retries.isEmpty }
+    peer.onICEConnectivityChange?(.disconnected)
+    peer.onICEConnectivityChange?(.restored)
+    try await waitFor { peer.video.receivedFrameCount == 2 }
+    #expect(peer.video.latestReceipt?.keyFrame == true)
+    #expect(peer.video.latestReceipt?.pixel == 42)
+    #expect(capture.startCount == 1)
+    #expect(host.state == .direct)
+    await signaling.shutdown(engine: host)
+}
+
 @Test @MainActor func hostReportsTheSelectedICEPathAndPreservesTheDisconnectReason() async throws {
     let peer = OfferPeer()
     let host = HostSessionEngine(capture: Capture(), access: grantedHostPermissions(),
