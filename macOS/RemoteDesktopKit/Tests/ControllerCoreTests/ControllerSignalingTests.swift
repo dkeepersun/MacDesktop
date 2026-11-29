@@ -341,8 +341,26 @@ private enum PreviousAddressState: CaseIterable {
     #expect(probe.aborted == (expected != .invalidAddress))
 }
 
-@MainActor private final class FocusedSessionTestWindow: NSWindow {
+@MainActor private final class FocusedSessionTestWindow: SessionWindow {
+    var onToggleFullScreen: (() -> Void)?
+    var onMoveWindow: (() -> Void)?
+    var keepsRequestedFrame = false
+
     override var isKeyWindow: Bool { true }
+
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+        // Keep the test window's logical size when Seatbelt has no display.
+        guard screen != nil, !keepsRequestedFrame else { return frameRect }
+        return super.constrainFrameRect(frameRect, to: screen)
+    }
+
+    override func toggleFullScreen(_ sender: Any?) {
+        if let onToggleFullScreen { onToggleFullScreen() } else { super.toggleFullScreen(sender) }
+    }
+
+    override func performDrag(with event: NSEvent) {
+        if let onMoveWindow { onMoveWindow() } else { super.performDrag(with: event) }
+    }
 }
 
 private struct TestSessionVideoSurface: NSViewRepresentable {
@@ -351,172 +369,512 @@ private struct TestSessionVideoSurface: NSViewRepresentable {
     func updateNSView(_ nsView: NSView, context: Context) {}
 }
 
-@Test(.timeLimit(.minutes(1)), arguments: SessionZoom.allCases)
-@MainActor private func sessionWindowForwardsPictureClickToHost(zoom: SessionZoom) async throws {
-    let clock = ReconnectClock()
-    let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
-    let log = RollingDebugLog(directory: directory)
-    defer { try? FileManager.default.removeItem(at: directory) }
-    let fixture = try await ControllerFixture(
-        keyboardCapturePreferred: false, now: { clock.now }, sleepUntil: clock.sleep, diagnosticDebugLog: log
-    )
-    defer {
-        fixture.peer.onICEConnectivityChange?(.restored)
-        fixture.connection.finish()
-    }
-    try await fixture.startSession(openInput: true)
-    let video = WebRTCVideo()
-    video.onPictureReadyChanged = { fixture.controller.setSessionPictureReady($0) }
-    // Supply a decoded picture through the adapter while the session fixture records input.
-    WebRTCSessionFactory.initializeWebRTC()
-    let vp8Factory = RTCPeerConnectionFactory(
-        encoderFactory: LoopbackVideoEncoderFactory(), decoderFactory: LoopbackVideoDecoderFactory()
-    )
-    let sender = try WebRTCSessionFactory(factory: vp8Factory).makePeer(iceServers: [], codec: .h264)
-    defer { sender.close() }
-    let receiver = try WebRTCSessionFactory(factory: vp8Factory, video: video).makePeer(iceServers: [], codec: .h264)
-    defer { receiver.close() }
-    let sink = try sender.addSharedDisplayTrack(configuration: .lan)
-    try await receiver.setRemoteDescription(sender.makeOffer(), type: .offer)
-    try await sender.setRemoteDescription(receiver.makeAnswer(), type: .answer)
-    let senderICE = Task { for await candidate in sender.localCandidates { try await receiver.addRemoteCandidate(candidate) } }
-    let receiverICE = Task { for await candidate in receiver.localCandidates { try await sender.addRemoteCandidate(candidate) } }
-    defer { senderICE.cancel(); receiverICE.cancel() }
+@Suite(.serialized)
+@MainActor private struct SessionWindowTests {
+    @Test(.timeLimit(.minutes(1)), arguments: SessionZoom.allCases)
+    func sessionWindowForwardsPictureClickToHost(zoom: SessionZoom) async throws {
+        let clock = ReconnectClock()
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        let log = RollingDebugLog(directory: directory)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let fixture = try await ControllerFixture(
+            keyboardCapturePreferred: false, now: { clock.now }, sleepUntil: clock.sleep, diagnosticDebugLog: log
+        )
+        defer {
+            fixture.peer.onICEConnectivityChange?(.restored)
+            fixture.connection.finish()
+        }
+        try await fixture.startSession(openInput: true)
+        let video = WebRTCVideo()
+        video.onPictureReadyChanged = { fixture.controller.setSessionPictureReady($0) }
+        // Supply a decoded picture through the adapter while the session fixture records input.
+        WebRTCSessionFactory.initializeWebRTC()
+        let vp8Factory = RTCPeerConnectionFactory(
+            encoderFactory: LoopbackVideoEncoderFactory(), decoderFactory: LoopbackVideoDecoderFactory()
+        )
+        let sender = try WebRTCSessionFactory(factory: vp8Factory).makePeer(iceServers: [], codec: .h264)
+        defer { sender.close() }
+        let receiver = try WebRTCSessionFactory(factory: vp8Factory, video: video).makePeer(iceServers: [], codec: .h264)
+        defer { receiver.close() }
+        let sink = try sender.addSharedDisplayTrack(configuration: .lan)
+        try await receiver.setRemoteDescription(sender.makeOffer(), type: .offer)
+        try await sender.setRemoteDescription(receiver.makeAnswer(), type: .answer)
+        let senderICE = Task { for await candidate in sender.localCandidates { try await receiver.addRemoteCandidate(candidate) } }
+        let receiverICE = Task { for await candidate in receiver.localCandidates { try await sender.addRemoteCandidate(candidate) } }
+        defer { senderICE.cancel(); receiverICE.cancel() }
 
-    let frame = try makeTestFrame(width: 800, height: 600)
-    try #require(await waitFor(.seconds(8), interval: .milliseconds(33)) {
-        if video.frameSize == CGSize(width: 800, height: 600) { return true }
-        sink.capture(frame, timestampNanoseconds: Int64(DispatchTime.now().uptimeNanoseconds))
-        return false
-    })
-    if zoom == .fit {
-        fixture.peer.onICEConnectivityChange?(.disconnected)
-        try #require(fixture.controller.isNetworkUnstable)
+        let frame = try makeTestFrame(width: 800, height: 600)
+        try #require(await waitFor(.seconds(8), interval: .milliseconds(33)) {
+            if video.frameSize == CGSize(width: 800, height: 600) { return true }
+            sink.capture(frame, timestampNanoseconds: Int64(DispatchTime.now().uptimeNanoseconds))
+            return false
+        })
+        if zoom == .fit {
+            fixture.peer.onICEConnectivityChange?(.disconnected)
+            try #require(fixture.controller.isNetworkUnstable)
+        }
+
+        _ = NSApplication.shared
+        let suiteName = "SessionWindowTests.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let windowRect = CGRect(x: 0, y: 0, width: 480, height: 300)
+        let window = FocusedSessionTestWindow(contentRect: windowRect, controller: fixture.controller, defaults: defaults)
+        defer { window.contentView = nil; window.close() }
+        window.presentation.zoom = zoom
+        window.installContent(
+            SessionWindowContent(controller: fixture.controller, video: video, presentation: window.presentation,
+                                 isApplicationActive: { true }, reconnectEnded: {}) {
+                TestSessionVideoSurface()
+            } permissions: { EmptyView() }
+            .environment(\.displayScale, 1)
+        )
+        let hosting = try #require(window.contentView)
+        if NSScreen.main != nil { window.center() }
+        window.makeKeyAndOrderFront(nil)
+        window.setContentSize(CGSize(width: 480, height: 300))
+        hosting.layoutSubtreeIfNeeded()
+        #expect(window.titleVisibility == .hidden)
+        #expect(window.titlebarAppearsTransparent)
+        #expect(window.styleMask.contains(.fullSizeContentView))
+        #expect(window.styleMask.contains(.resizable))
+        #expect(window.collectionBehavior.contains(.fullScreenPrimary))
+        #expect(window.standardWindowButton(.closeButton)?.isHidden == true)
+        let greenButton = try #require(window.standardWindowButton(.zoomButton))
+        #expect(!greenButton.isHiddenOrHasHiddenAncestor)
+        #expect(greenButton.isEnabled)
+        try #require(hosting.bounds.size == CGSize(width: 480, height: 300))
+        #expect(hosting.bounds.size == window.frame.size)
+        let position: CGPoint
+        let point: CGPoint
+        let dragEnd: CGPoint
+        let releasedPoint: CGPoint
+        switch zoom {
+        case .fit:
+            position = CGPoint(x: 140, y: 75)
+            point = CGPoint(x: 0.25, y: 0.75)
+            dragEnd = CGPoint(x: 20, y: 150)
+            releasedPoint = CGPoint(x: 0, y: 0.5)
+        case .original:
+            let scroll = try #require(findScrollView(in: hosting))
+            let offset = CGPoint(x: 80, y: 120)
+            scroll.contentView.scroll(to: offset)
+            scroll.reflectScrolledClipView(scroll.contentView)
+            try #require(scroll.documentVisibleRect.origin == offset)
+            position = CGPoint(x: 120, y: 195)
+            point = CGPoint(x: 0.25, y: 0.375)
+            dragEnd = CGPoint(x: 197, y: 280)
+            releasedPoint = CGPoint(x: 277.0 / 800, y: 140.0 / 600)
+        }
+        func send(_ type: NSEvent.EventType, at position: CGPoint, count: Int = 1) throws {
+            try sendMouse(type, to: window, at: position, count: count)
+        }
+
+        var pictureClicksBeforeMainSequence: [InputMessage.Action] = []
+        let handle = CGPoint(x: 240, y: 288)
+        try send(.leftMouseDown, at: handle)
+        try send(.leftMouseUp, at: handle)
+        try send(.rightMouseDown, at: handle)
+        try send(.rightMouseUp, at: handle)
+        #expect(fixture.peer.inputSent.isEmpty)
+        if zoom == .original {
+            let clipboardButton = CGPoint(x: 197, y: 261)
+            let statisticsButton = CGPoint(x: 284, y: 261)
+            hosting.layoutSubtreeIfNeeded()
+            #expect(fixture.controller.clipboardSyncEnabled)
+            try send(.leftMouseDown, at: clipboardButton)
+            try send(.leftMouseUp, at: clipboardButton)
+            #expect(!fixture.controller.clipboardSyncEnabled)
+            #expect(fixture.peer.inputSent.isEmpty)
+
+            // This part of the picture is covered only while the statistics overlay is shown.
+            let statisticsPosition = CGPoint(x: 398, y: 282)
+            try send(.leftMouseDown, at: statisticsPosition)
+            try send(.leftMouseUp, at: statisticsPosition)
+            let statisticsPoint = CGPoint(x: 478.0 / 800, y: 138.0 / 600)
+            pictureClicksBeforeMainSequence = [.down(.left, 1, statisticsPoint), .up(.left, 1, statisticsPoint)]
+            #expect(fixture.peer.inputSent.map(\.action) == pictureClicksBeforeMainSequence)
+            try send(.leftMouseDown, at: statisticsButton)
+            try send(.leftMouseUp, at: statisticsButton)
+            #expect(window.presentation.showsStatistics)
+            hosting.layoutSubtreeIfNeeded()
+            try send(.leftMouseDown, at: statisticsPosition)
+            try send(.leftMouseUp, at: statisticsPosition)
+            #expect(fixture.peer.inputSent.map(\.action) == pictureClicksBeforeMainSequence)
+        } else {
+            try send(.leftMouseDown, at: dragEnd)
+            try send(.leftMouseUp, at: dragEnd)
+            #expect(fixture.peer.inputSent.isEmpty)
+        }
+
+        try send(.leftMouseDown, at: position)
+        try send(.leftMouseUp, at: position)
+        try send(.leftMouseDown, at: position, count: 2)
+        try send(.leftMouseUp, at: position, count: 2)
+        try send(.rightMouseDown, at: position)
+        try send(.rightMouseUp, at: position)
+        try send(.leftMouseDown, at: position)
+        try send(.leftMouseDragged, at: position)
+        try send(.leftMouseUp, at: dragEnd)
+        #expect(fixture.peer.inputSent.map(\.action) == pictureClicksBeforeMainSequence + [
+            .down(.left, 1, point), .up(.left, 1, point),
+            .down(.left, 2, point), .up(.left, 2, point),
+            .down(.right, 1, point), .up(.right, 1, point),
+            .down(.left, 1, point), .move(point), .up(.left, 1, releasedPoint),
+        ])
+        if zoom == .fit {
+            let inputCount = fixture.peer.inputSent.count
+            clock.advance(to: 9)
+            #expect(fixture.controller.isNetworkUnstable)
+            fixture.peer.onICEConnectivityChange?(.restored)
+            clock.advance(to: 10)
+            await Task.yield()
+            #expect(!fixture.controller.isNetworkUnstable)
+            #expect(!fixture.peer.closed)
+            try send(.leftMouseDown, at: position)
+            try send(.leftMouseUp, at: position)
+            #expect(fixture.peer.inputSent.dropFirst(inputCount).map(\.action) == [
+                .down(.left, 1, point), .up(.left, 1, point),
+            ])
+            try await checkFullScreenLayout(window, peer: fixture.peer)
+        }
+
+        let loggedClicks = String(decoding: try await log.snapshot(), as: UTF8.self).split(separator: "\n").filter {
+            $0.contains("sendInput type=mouseDown ") || $0.contains("sendInput type=mouseUp ")
+        }
+        let forwardedClicks = fixture.peer.inputSent.filter { message in
+            switch message.action {
+            case .down, .up: true
+            default: false
+            }
+        }
+        #expect(loggedClicks.count == forwardedClicks.count)
+        for (line, click) in zip(loggedClicks, forwardedClicks) {
+            #expect(line.hasSuffix("sendInput type=\(click.typeName) eventID=\(click.eventID) accepted=true"))
+        }
     }
 
-    _ = NSApplication.shared
-    let window = FocusedSessionTestWindow(contentRect: CGRect(x: 0, y: 0, width: 480, height: 300),
-                                            styleMask: [.titled], backing: .buffered, defer: false)
-    window.isReleasedWhenClosed = false
-    defer { window.contentView = nil; window.close() }
-    let hosting = NSHostingView(rootView: SessionFileDropView(controller: fixture.controller) {
-        SessionView(
-            controller: fixture.controller, video: video, isApplicationActive: { true },
-            zoom: zoom, toolbarVisible: zoom == .original
-        ) {
+    // A native Space needs a frontmost app on an unlocked console. When the
+    // Mac mini locks after idling, loginwindow stays frontmost and AppKit
+    // cannot enter full screen, so the test is skipped with that reason.
+    nonisolated private static var consoleIsUnlocked: Bool {
+        let session = CGSessionCopyCurrentDictionary() as? [String: Any]
+        return session?["kCGSSessionOnConsoleKey"] as? Bool == true
+            && session?["CGSSessionScreenIsLocked"] as? Bool != true
+    }
+
+    @Test(.timeLimit(.minutes(1)), .enabled(if: ProcessInfo.processInfo.environment["CODEX_SANDBOX"] != "seatbelt",
+                                          "Seatbelt provides AppKit windows without an NSScreen"),
+          .enabled(if: consoleIsUnlocked, "A native full-screen Space needs an unlocked console session"))
+    func sessionWindowEntersAndExitsNativeSpace() async throws {
+        let products = Bundle(for: FocusedSessionTestWindow.self).bundleURL.deletingLastPathComponent()
+        let directory = products.appending(path: "SessionWindowAppKitTest-\(UUID())")
+        let application = directory.appending(path: "SessionWindowAppKitTest.app")
+        let contents = application.appending(path: "Contents")
+        let executables = contents.appending(path: "MacOS")
+        let result = directory.appending(path: "result.txt")
+        let files = FileManager.default
+        try files.createDirectory(at: executables, withIntermediateDirectories: true)
+        defer { try? files.removeItem(at: directory) }
+        try files.copyItem(at: products.appending(path: "SessionWindowAppKitTest"),
+                           to: executables.appending(path: "SessionWindowAppKitTest"))
+        try files.createSymbolicLink(at: executables.appending(path: "WebRTC.framework"),
+                                     withDestinationURL: products.appending(path: "WebRTC.framework"))
+        let plist = try PropertyListSerialization.data(fromPropertyList: [
+            "CFBundleExecutable": "SessionWindowAppKitTest",
+            "CFBundleIdentifier": "com.dkeepersun.macdesktop.appkit-test",
+            "CFBundleName": "SessionWindowAppKitTest",
+            "CFBundlePackageType": "APPL",
+            "CFBundleVersion": "1",
+        ], format: .xml, options: 0)
+        try plist.write(to: contents.appending(path: "Info.plist"))
+        try await signAppKitTestBundle(application)
+
+        // LaunchServices gives the test app ordinary window activation and its
+        // own event loop. Waiting outside that loop leaves Swift Testing responsive.
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.activates = true
+        configuration.createsNewApplicationInstance = true
+        configuration.addsToRecentItems = false
+        configuration.promptsUserIfNeeded = false
+        configuration.arguments = ["--test-result", result.path]
+        let running = try await NSWorkspace.shared.openApplication(at: application, configuration: configuration)
+        defer { if !running.isTerminated { running.forceTerminate() } }
+        try #require(await waitFor(.seconds(30)) { running.isTerminated })
+        let output = (try? String(contentsOf: result, encoding: .utf8)) ?? "The AppKit test app exited before writing a result."
+        // The CI log keeps what the separate app verified, also on success.
+        print(output)
+        #expect(output.contains("SessionWindowAppKitTest: native Space entry and exit verified."), "\(output)")
+    }
+
+    private func signAppKitTestBundle(_ application: URL) async throws {
+        // Binding the executable to its generated Info.plist requires a new
+        // ad hoc seal. The temporary test app needs no signing identity.
+        let signing = try await Task.detached {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+            process.arguments = ["--force", "--sign", "-", application.path]
+            let diagnostics = Pipe()
+            process.standardError = diagnostics
+            try process.run()
+            let output = String(decoding: diagnostics.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            process.waitUntilExit()
+            return (succeeded: process.terminationReason == .exit && process.terminationStatus == 0, output: output)
+        }.value
+        try #require(signing.succeeded, "\(signing.output)")
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func aReconnectThatEndsReturnsToTheControllerList() async throws {
+        let clock = ReconnectClock()
+        let fixture = try await ControllerFixture(now: { clock.now }, sleepUntil: clock.sleep)
+        defer { fixture.connection.finish() }
+        try await fixture.startSession(openInput: true)
+        _ = NSApplication.shared
+        let window = FocusedSessionTestWindow(contentRect: CGRect(x: 0, y: 0, width: 480, height: 300),
+                                              controller: fixture.controller)
+        defer { window.contentView = nil; window.close() }
+        var returnedToList = 0
+        window.installContent(SessionWindowContent(controller: fixture.controller, video: WebRTCVideo(),
+                                                   presentation: window.presentation, isApplicationActive: { true },
+                                                   reconnectEnded: { returnedToList += 1 }) {
             TestSessionVideoSurface()
         } permissions: {
             EmptyView()
-        }
-        .environment(\.displayScale, 1)
-    })
-    hosting.sizingOptions = []
-    window.contentView = hosting
-    window.setContentSize(CGSize(width: 480, height: 300))
-    window.makeKeyAndOrderFront(nil)
-    hosting.layoutSubtreeIfNeeded()
+        })
+        window.makeKeyAndOrderFront(nil)
+        window.contentView?.layoutSubtreeIfNeeded()
 
-    let position: CGPoint
-    let point: CGPoint
-    let dragEnd: CGPoint
-    let releasedPoint: CGPoint
-    switch zoom {
-    case .fit:
-        position = CGPoint(x: 140, y: 75)
-        point = CGPoint(x: 0.25, y: 0.75)
-        dragEnd = CGPoint(x: 20, y: 150)
-        releasedPoint = CGPoint(x: 0, y: 0.5)
-    case .original:
-        let scroll = try #require(findScrollView(in: hosting))
-        let offset = CGPoint(x: 80, y: 120)
-        scroll.contentView.scroll(to: offset)
-        scroll.reflectScrolledClipView(scroll.contentView)
-        try #require(scroll.documentVisibleRect.origin == offset)
-        position = CGPoint(x: 120, y: 195)
-        point = CGPoint(x: 0.25, y: 0.375)
-        dragEnd = CGPoint(x: 197, y: 280)
-        releasedPoint = CGPoint(x: 277.0 / 800, y: 140.0 / 600)
-    }
-    func send(_ type: NSEvent.EventType, at position: CGPoint, count: Int = 1) throws {
-        let event = try #require(NSEvent.mouseEvent(with: type, location: position, modifierFlags: [],
-                                                   timestamp: ProcessInfo.processInfo.systemUptime,
-                                                   windowNumber: window.windowNumber, context: nil,
-                                                   eventNumber: 1, clickCount: count, pressure: 1))
-        window.sendEvent(event)
-    }
-
-    var pictureClicksBeforeMainSequence: [InputMessage.Action] = []
-    if zoom == .original {
-        // The center of the toolbar's clipboard button and the connection quality button.
-        let qualityButton = CGPoint(x: 460, y: 280)
-        #expect(fixture.controller.clipboardSyncEnabled)
-        try send(.leftMouseDown, at: dragEnd)
-        try send(.leftMouseUp, at: dragEnd)
-        #expect(!fixture.controller.clipboardSyncEnabled)
-        #expect(fixture.peer.inputSent.isEmpty)
-
-        // This part of the picture is covered only while the statistics overlay is shown.
-        let statisticsPosition = CGPoint(x: 398, y: 250)
-        try send(.leftMouseDown, at: statisticsPosition)
-        try send(.leftMouseUp, at: statisticsPosition)
-        let statisticsPoint = CGPoint(x: 478.0 / 800, y: 170.0 / 600)
-        pictureClicksBeforeMainSequence = [.down(.left, 1, statisticsPoint), .up(.left, 1, statisticsPoint)]
-        #expect(fixture.peer.inputSent.map(\.action) == pictureClicksBeforeMainSequence)
-        try send(.leftMouseDown, at: qualityButton)
-        try send(.leftMouseUp, at: qualityButton)
-        hosting.layoutSubtreeIfNeeded()
-        try send(.leftMouseDown, at: statisticsPosition)
-        try send(.leftMouseUp, at: statisticsPosition)
-        #expect(fixture.peer.inputSent.map(\.action) == pictureClicksBeforeMainSequence)
-    } else {
-        try send(.leftMouseDown, at: dragEnd)
-        try send(.leftMouseUp, at: dragEnd)
-        #expect(fixture.peer.inputSent.isEmpty)
-    }
-
-    try send(.leftMouseDown, at: position)
-    try send(.leftMouseUp, at: position)
-    try send(.leftMouseDown, at: position, count: 2)
-    try send(.leftMouseUp, at: position, count: 2)
-    try send(.rightMouseDown, at: position)
-    try send(.rightMouseUp, at: position)
-    try send(.leftMouseDown, at: position)
-    try send(.leftMouseDragged, at: position)
-    try send(.leftMouseUp, at: dragEnd)
-    #expect(fixture.peer.inputSent.map(\.action) == pictureClicksBeforeMainSequence + [
-        .down(.left, 1, point), .up(.left, 1, point),
-        .down(.left, 2, point), .up(.left, 2, point),
-        .down(.right, 1, point), .up(.right, 1, point),
-        .down(.left, 1, point), .move(point), .up(.left, 1, releasedPoint),
-    ])
-    if zoom == .fit {
-        let inputCount = fixture.peer.inputSent.count
-        clock.advance(to: 9)
-        #expect(fixture.controller.isNetworkUnstable)
-        fixture.peer.onICEConnectivityChange?(.restored)
-        clock.advance(to: 10)
+        await fixture.peer.onPathChange?(.failed)
+        try #require(fixture.controller.state == .reconnecting)
+        window.contentView?.layoutSubtreeIfNeeded()
         await Task.yield()
-        #expect(!fixture.controller.isNetworkUnstable)
-        #expect(!fixture.peer.closed)
-        try send(.leftMouseDown, at: position)
-        try send(.leftMouseUp, at: position)
-        #expect(fixture.peer.inputSent.dropFirst(inputCount).map(\.action) == [
-            .down(.left, 1, point), .up(.left, 1, point),
-        ])
+        await fixture.controller.disconnect()
+        try #require(await waitFor(.seconds(2)) {
+            window.contentView?.layoutSubtreeIfNeeded()
+            return returnedToList == 1
+        })
     }
-    let loggedClicks = String(decoding: try await log.snapshot(), as: UTF8.self).split(separator: "\n").filter {
-        $0.contains("sendInput type=mouseDown ") || $0.contains("sendInput type=mouseUp ")
+
+    @Test(.timeLimit(.minutes(1)))
+    func holdingOutsideThePictureEntersFullScreenAndDraggingMovesTheWindow() async throws {
+        let fixture = try await ControllerFixture()
+        defer { fixture.connection.finish() }
+        _ = NSApplication.shared
+        let window = FocusedSessionTestWindow(contentRect: CGRect(x: 0, y: 0, width: 480, height: 300),
+                                              controller: fixture.controller)
+        defer { window.contentView = nil; window.close() }
+        var fullScreenRequests = 0
+        var moves = 0
+        window.onToggleFullScreen = { fullScreenRequests += 1 }
+        window.onMoveWindow = { moves += 1 }
+        window.installContent(ScrollView([.horizontal, .vertical]) {
+            TestSessionVideoSurface().frame(width: 400, height: 300)
+                .frame(width: 480, height: 300)
+                .background { SessionWindowBackground() }
+        })
+        window.makeKeyAndOrderFront(nil)
+        window.setContentSize(CGSize(width: 480, height: 300))
+        window.contentView?.layoutSubtreeIfNeeded()
+
+        let blank = CGPoint(x: 20, y: 150)
+        try sendMouse(.leftMouseDown, to: window, at: blank)
+        try sendMouse(.leftMouseUp, to: window, at: blank)
+        try await Task.sleep(for: .milliseconds(550))
+        #expect(fullScreenRequests == 0)
+
+        let moved = CGPoint(x: 25, y: 150)
+        try sendMouse(.leftMouseDown, to: window, at: blank)
+        try sendMouse(.leftMouseDragged, to: window, at: moved)
+        try sendMouse(.leftMouseUp, to: window, at: moved)
+        #expect(moves == 1)
+        try await Task.sleep(for: .milliseconds(550))
+        #expect(fullScreenRequests == 0)
+
+        try sendMouse(.leftMouseDown, to: window, at: blank)
+        try #require(await waitFor(.seconds(2)) { fullScreenRequests == 1 })
+        try sendMouse(.leftMouseUp, to: window, at: blank)
     }
-    let forwardedClicks = fixture.peer.inputSent.filter { message in
-        switch message.action {
-        case .down, .up: true
-        default: false
+
+    @Test(.timeLimit(.minutes(1)))
+    func sessionWindowRemembersTheDraggedAndHiddenHandle() async throws {
+        let fixture = try await ControllerFixture()
+        defer { fixture.connection.finish() }
+        try await fixture.startSession(openInput: true)
+        _ = NSApplication.shared
+        let suite = "SessionToolbarTests.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        func open() -> SessionWindow {
+            let window = FocusedSessionTestWindow(contentRect: CGRect(x: 0, y: 0, width: 480, height: 300),
+                                                  controller: fixture.controller, defaults: defaults)
+            let presentation = window.presentation
+            window.installContent(SessionView(controller: fixture.controller, video: WebRTCVideo(),
+                                              presentation: presentation, isApplicationActive: { true }) {
+                TestSessionVideoSurface()
+            } permissions: {
+                EmptyView()
+            })
+            window.makeKeyAndOrderFront(nil)
+            window.setContentSize(CGSize(width: 480, height: 300))
+            window.contentView?.layoutSubtreeIfNeeded()
+            return window
         }
+
+        let handle = CGPoint(x: 240, y: 288)
+        let drop = CGPoint(x: 2, y: 175)
+        let snapped = CGPoint(x: 12, y: 175)
+        let first = open()
+        defer { first.contentView = nil; first.close() }
+        try sendMouse(.leftMouseDown, to: first, at: handle)
+        try sendMouse(.leftMouseDragged, to: first, at: drop)
+        try sendMouse(.leftMouseUp, to: first, at: drop)
+        try #require(await waitFor(.seconds(2)) { hitsHandle(in: first, at: snapped) })
+        #expect(!hitsHandle(in: first, at: handle))
+        first.contentView = nil
+        first.close()
+
+        let second = open()
+        defer { second.contentView = nil; second.close() }
+        try #require(await waitFor(.seconds(2)) { hitsHandle(in: second, at: snapped) })
+        try sendKey("t", code: 0x11, to: second)
+        try #require(await waitFor(.seconds(2)) { !hitsHandle(in: second, at: snapped) })
+        try sendMouse(.mouseMoved, to: second, at: snapped, count: 0)
+        #expect(!hitsHandle(in: second, at: snapped))
+        second.contentView = nil
+        second.close()
+
+        let third = open()
+        defer { third.contentView = nil; third.close() }
+        #expect(!hitsHandle(in: third, at: snapped))
+        #expect(!hitsHandle(in: third, at: handle))
+        SessionPresentation.setToolbarDefault(true, defaults: defaults)
+        let fourth = open()
+        defer { fourth.contentView = nil; fourth.close() }
+        #expect(hitsHandle(in: fourth, at: snapped))
     }
-    #expect(loggedClicks.count == forwardedClicks.count)
-    for (line, click) in zip(loggedClicks, forwardedClicks) {
-        #expect(line.hasSuffix("sendInput type=\(click.typeName) eventID=\(click.eventID) accepted=true"))
+
+    @Test(.timeLimit(.minutes(1)))
+    func capturedDisconnectShortcutEndsSessionAndConsumesTheKey() async throws {
+        let keyboard = FakeKeyboardTap()
+        let fixture = try await ControllerFixture(keyboard: keyboard)
+        defer { fixture.connection.finish() }
+        try await fixture.startFocusedSession()
+        try #require(fixture.controller.keyboardCaptureActive)
+        _ = NSApplication.shared
+        let window = FocusedSessionTestWindow(contentRect: CGRect(x: 0, y: 0, width: 480, height: 300),
+                                              controller: fixture.controller)
+        defer { window.close() }
+
+        func key(down: Bool, repeated: Bool = false, flags: CGEventFlags = [.maskControl, .maskCommand]) throws -> Bool {
+            let event = try #require(CGEvent(keyboardEventSource: nil, virtualKey: 0x07, keyDown: down))
+            event.flags = flags
+            event.setIntegerValueField(.keyboardEventAutorepeat, value: repeated ? 1 : 0)
+            let input = try #require(QuartzKeyboardEventTap.keyEvent(for: event.type, event))
+            return keyboard.send(input)
+        }
+
+        let extraModifier: CGEventFlags = [.maskControl, .maskCommand, .maskShift]
+        #expect(try key(down: true, flags: extraModifier))
+        #expect(try key(down: false, flags: extraModifier))
+        #expect(fixture.peer.inputSent.map(\.action) == [.keyDown(PhysicalKey("KeyX")), .keyUp(PhysicalKey("KeyX"))])
+        let sentBeforeShortcut = fixture.peer.inputSent.count
+        #expect(try key(down: true))
+        #expect(try key(down: true, repeated: true))
+        #expect(try key(down: false, flags: []))
+        try #require(await waitFor(.seconds(2)) {
+            fixture.connection.sent.contains(SignalingMessage(.sessionEnded(sessionID: "session-1", reason: .peerEnded)))
+        })
+        #expect(fixture.controller.state == .disconnected(.peerEnded))
+        #expect(fixture.peer.inputSent.dropFirst(sentBeforeShortcut).allSatisfy { $0.action == .releaseAll })
     }
+}
+
+@MainActor private func hitsHandle(in window: NSWindow, at point: CGPoint) -> Bool {
+    guard let content = window.contentView else { return false }
+    content.layoutSubtreeIfNeeded()
+    return content.hitTest(content.superview?.convert(point, from: nil) ?? point) is SessionToolbarHandle.Handle
+}
+
+@MainActor private func sendMouse(
+    _ type: NSEvent.EventType, to window: NSWindow, at position: CGPoint, count: Int = 1
+) throws {
+    let event = try #require(NSEvent.mouseEvent(with: type, location: position, modifierFlags: [],
+                                               timestamp: ProcessInfo.processInfo.systemUptime,
+                                               windowNumber: window.windowNumber, context: nil,
+                                               eventNumber: 1, clickCount: count, pressure: 1))
+    window.sendEvent(event)
+}
+
+@MainActor private func sendKey(_ key: String, code: UInt16, to window: NSWindow) throws {
+    let event = try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [.control, .command],
+                                             timestamp: ProcessInfo.processInfo.systemUptime,
+                                             windowNumber: window.windowNumber, context: nil, characters: key,
+                                             charactersIgnoringModifiers: key, isARepeat: false, keyCode: code))
+    window.sendEvent(event)
+}
+
+@MainActor private func checkFullScreenLayout(_ window: FocusedSessionTestWindow, peer: AnswerPeer) async throws {
+    // The separate AppKit test app verifies the native Space. This window
+    // exercises the production layout and host input with a known display size.
+    let originalFrame = window.frame
+    let screenSize = CGSize(width: 1200, height: 768)
+    window.keepsRequestedFrame = true
+    window.presentation.zoom = .original
+    window.presentation.showsStatistics = true
+    window.windowWillEnterFullScreen(Notification(name: NSWindow.willEnterFullScreenNotification, object: window))
+    // Native full screen disables the resize border that intercepts edge clicks.
+    window.styleMask.remove(.resizable)
+    window.setContentSize(screenSize)
+    #expect(!window.presentation.showsStatistics)
+    let content = try #require(window.contentView)
+    try #require(await waitFor(.seconds(2)) {
+        content.layoutSubtreeIfNeeded()
+        return findScrollView(in: content)?.bounds.size == screenSize
+    })
+    #expect(content.bounds.size == screenSize)
+
+    // The test frame is 800 × 600. Points just inside its four corners must
+    // reach the host, even for pixels next to an aspect-ratio black bar.
+    let width = screenSize.width
+    let height = screenSize.height
+    let scale = min(width / 800, height / 600)
+    let borderX = (width - 800 * scale) / 2
+    let borderY = (height - 600 * scale) / 2
+    if borderX > 0.5 || borderY > 0.5 {
+        let blackBar = borderX > 0.5 ? CGPoint(x: borderX / 2, y: height / 2)
+            : CGPoint(x: width / 2, y: borderY / 2)
+        let previous = peer.inputSent.count
+        try sendMouse(.leftMouseDown, to: window, at: blackBar)
+        try sendMouse(.leftMouseUp, to: window, at: blackBar)
+        #expect(peer.inputSent.count == previous)
+    }
+    let left = borderX + 1
+    let right = width - borderX - 1
+    let bottom = borderY + 1
+    let top = height - borderY - 1
+    let corners = [CGPoint(x: left, y: top), CGPoint(x: right, y: top),
+                   CGPoint(x: left, y: bottom), CGPoint(x: right, y: bottom)]
+    let expected = [CGPoint(x: 0, y: 0), CGPoint(x: 1, y: 0), CGPoint(x: 0, y: 1), CGPoint(x: 1, y: 1)]
+    for (position, corner) in zip(corners, expected) {
+        let previous = peer.inputSent.count
+        try sendMouse(.leftMouseDown, to: window, at: position)
+        try sendMouse(.leftMouseUp, to: window, at: position)
+        let input = peer.inputSent.dropFirst(previous).map(\.action)
+        try #require(input.count == 2, "Click did not reach the host at \(position)")
+        guard case let .down(.left, 1, actual) = input[0] else {
+            Issue.record("Expected a press at \(position)")
+            continue
+        }
+        #expect(abs(actual.x - corner.x) * 800 * scale <= 2)
+        #expect(abs(actual.y - corner.y) * 600 * scale <= 2)
+        #expect(input[1] == .up(.left, 1, actual))
+    }
+    window.windowDidExitFullScreen(Notification(name: NSWindow.didExitFullScreenNotification, object: window))
+    window.styleMask.insert(.resizable)
+    window.setFrame(originalFrame, display: false)
+    #expect(window.presentation.effectiveZoom == .original)
 }
 
 @MainActor private func findScrollView(in view: NSView) -> NSScrollView? {
@@ -1806,9 +2164,11 @@ private let qualitySamples: [(Double?, Double?, Double?, ControllerSessionStatis
     }
 
     func key(_ key: PhysicalKey, down: Bool = true, repeatKey: Bool = false, shortcutModifiers: Bool = false) -> Bool {
-        receive?(ControllerKeyEvent(key: key, isDown: down, isRepeat: repeatKey,
-                                    hasCaptureShortcutModifiers: shortcutModifiers)) ?? false
+        send(ControllerKeyEvent(key: key, isDown: down, isRepeat: repeatKey,
+                                hasCaptureShortcutModifiers: shortcutModifiers))
     }
+
+    func send(_ input: ControllerKeyEvent) -> Bool { receive?(input) ?? false }
 }
 
 @MainActor private final class FakeControllerPermissionAccess: ControllerPermissionAccess {

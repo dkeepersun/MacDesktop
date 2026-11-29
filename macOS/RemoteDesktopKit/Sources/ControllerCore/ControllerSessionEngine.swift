@@ -406,6 +406,8 @@ enum MouseInputDropReason: String {
         inputLogger.notice("Keyboard event tap \(event, privacy: .public) accessibilityGranted=\(self.accessibilityGranted, privacy: .public) windowFocused=\(self.windowFocused, privacy: .public) pictureReady=\(self.pictureReady, privacy: .public) inputChannelState=\(String(describing: self.inputChannelState), privacy: .public)")
     }
 
+    @ObservationIgnored public var handleSessionShortcut: (SessionLocalShortcut) -> Bool = { _ in false }
+
     private func receiveKey(_ event: ControllerKeyEvent) -> Bool {
         guard keyboardCaptureAvailable else { return false }
         guard let key = event.key else { return keyboardCaptureActive }
@@ -426,6 +428,10 @@ enum MouseInputDropReason: String {
             if captured == .forwarded, event.isRepeat {
                 enqueueOrderedInput(.keyDown(key, repeatKey: true))
             }
+            return true
+        }
+        if let shortcut = event.sessionShortcut, !event.isRepeat, handleSessionShortcut(shortcut) {
+            capturedKeys[key] = .suppressUntilKeyUp
             return true
         }
 
