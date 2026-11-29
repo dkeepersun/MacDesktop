@@ -314,6 +314,12 @@ enum WebRTCError: Error {
         return inputChannel.sendData(RTCDataBuffer(data: data, isBinary: false))
     }
 
+    func sendSessionEnd() -> Bool {
+        guard let inputChannel, inputChannel.readyState == .open,
+              let data = try? JSONEncoder().encode(SessionEndNotice()) else { return false }
+        return inputChannel.sendData(RTCDataBuffer(data: data, isBinary: false))
+    }
+
     func applySessionVideo(_ request: SessionVideoRequest) {
         sharedDisplaySender?.apply(request)
     }
@@ -466,6 +472,7 @@ enum WebRTCError: Error {
             case .cursor(let shape): onCursor?(shape)
             case .hostVideoDiagnostics(let sample): onInput?(.hostVideoDiagnostics(sample))
             case .sessionVideo(let request): onInput?(.sessionVideo(request))
+            case .sessionEnd: onInput?(.sessionEnded)
             case nil: break
             }
         }

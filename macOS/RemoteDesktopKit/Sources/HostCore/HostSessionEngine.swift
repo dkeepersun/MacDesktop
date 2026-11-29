@@ -1052,6 +1052,12 @@ public enum HostSessionState: Equatable, Sendable {
                 logger.notice("Session video priority=\(request.priority.rawValue, privacy: .public) paused=\(request.paused, privacy: .public) matchScreen=\(request.matchScreen != nil, privacy: .public)")
                 (session.peer as? any HostSessionPeer)?.applySessionVideo(request)
                 matchDisplay(request.matchScreen, for: session)
+            case .sessionEnded:
+                // Arrives over the peer even while the Go service is unreachable. Report the end to the
+                // Go service too, now or once signaling recovers, so it releases the session route.
+                logger.notice("Controller ended the session over the input channel")
+                logInputChannelEnd(.peerEnded)
+                _ = finish(.peerEnded, notify: true)
             case .hostVideoDiagnostics:
                 break
             }
@@ -1067,7 +1073,7 @@ public enum HostSessionState: Equatable, Sendable {
                 lastHoverID = message.eventID
             case .closed:
                 session.peer.onPointer = nil
-            case .opened, .hostVideoDiagnostics, .sessionVideo:
+            case .opened, .hostVideoDiagnostics, .sessionVideo, .sessionEnded:
                 break
             }
         }
