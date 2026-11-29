@@ -13,7 +13,6 @@ import Synchronization
     public var frameAspectRatio: CGFloat? { frameSize.map { $0.width / $0.height } }
     public var aspectRatio: CGFloat { frameAspectRatio ?? 16.0 / 9.0 }
     public var renderIntervalSeconds: Double? {
-        // RTCMTLNSVideoView configures drawing on its embedded MetalKit view.
         guard frameAspectRatio != nil, let renderer, renderer.window != nil,
               let metalView = renderer.drawingView,
               metalView.device != nil, !metalView.isPaused, !metalView.enableSetNeedsDisplay,
@@ -63,29 +62,6 @@ import Synchronization
         guard self.renderer === renderer else { return }
         track?.remove(renderer)
         self.renderer = nil
-    }
-}
-
-@MainActor package final class SharedDisplayRenderer: RTCMTLNSVideoView {
-    package var drawingView: MTKView? { subviews.lazy.compactMap { $0 as? MTKView }.first }
-
-    package override func viewDidMoveToWindow() {
-        super.viewDidMoveToWindow()
-        let center = NotificationCenter.default
-        center.removeObserver(self, name: NSWindow.didChangeScreenNotification, object: nil)
-        center.removeObserver(self, name: NSApplication.didChangeScreenParametersNotification, object: nil)
-        if let window {
-            center.addObserver(self, selector: #selector(updateRefreshRate(_:)),
-                               name: NSWindow.didChangeScreenNotification, object: window)
-            center.addObserver(self, selector: #selector(updateRefreshRate(_:)),
-                               name: NSApplication.didChangeScreenParametersNotification, object: nil)
-        }
-        updateRefreshRate(nil)
-    }
-
-    @objc private func updateRefreshRate(_ notification: Notification?) {
-        let refreshRate = window?.screen?.maximumFramesPerSecond ?? 60
-        drawingView?.preferredFramesPerSecond = refreshRate > 0 ? refreshRate : 60
     }
 }
 

@@ -53,15 +53,24 @@ import Synchronization
             guard let size = video.captureSize(for: CGSize(width: width, height: height))
             else { throw DisplayCaptureError.mainDisplayUnavailable }
 
-            let configuration = SCStreamConfiguration()
-            configuration.width = Int(size.width)
-            configuration.height = Int(size.height)
-            configuration.minimumFrameInterval = CMTime(value: 1, timescale: video.framesPerSecond)
-            configuration.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
-            configuration.showsCursor = false
-            return configuration
+            return Self.streamConfiguration(size: size, framesPerSecond: video.framesPerSecond)
         }
         capture = (stream, output, bounds)
+    }
+
+    /// The capture format. Colours are fixed to sRGB with the BT.709 matrix instead of following the host's
+    /// display (often Display P3): the stream's VUI says so and the controller draws into an sRGB layer
+    /// (docs/video-color-pipeline.md). Wide-gamut colours are clipped to sRGB, which suits a remote desktop.
+    static func streamConfiguration(size: CGSize, framesPerSecond: Int32) -> SCStreamConfiguration {
+        let configuration = SCStreamConfiguration()
+        configuration.width = Int(size.width)
+        configuration.height = Int(size.height)
+        configuration.minimumFrameInterval = CMTime(value: 1, timescale: framesPerSecond)
+        configuration.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        configuration.colorSpaceName = CGColorSpace.sRGB
+        configuration.colorMatrix = CGDisplayStream.yCbCrMatrix_ITU_R_709_2
+        configuration.showsCursor = false
+        return configuration
     }
 
     func makeStreamOutput(
