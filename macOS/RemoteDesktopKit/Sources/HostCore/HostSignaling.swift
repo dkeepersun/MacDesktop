@@ -176,14 +176,17 @@ public enum HostSignInNotice: Equatable, Sendable {
         guard shutdownTask == nil else { return }
         account?.signOut()
         registeredCredential = nil
-        // The share code belongs to the credential, which signing out gives up.
+        // The share code belongs to the credential, which signing out gives up: the Go service retires it with
+        // the final message, which disconnects whoever uses it (DKS-488).
+        let retiresShareCode = shareCode.available
         keep(nil)
         shareCode = HostShareCodeStatus()
         connectionState = .signedOut
         let task = connectionTask
         connectionTask = nil
         task?.cancel()
-        await endSessionAndClose(engine.endForSignOut(), connection)
+        await endSessionAndClose(engine.endForSignOut(), connection,
+                                 finalMessage: retiresShareCode ? SignalingMessage(.deleteShareCode) : nil)
         await task?.value
         // A sign-in during the teardown already started a new connection; leave it alone.
         guard connectionTask == nil else { return }
@@ -202,12 +205,14 @@ public enum HostSignInNotice: Equatable, Sendable {
     }
 
     /// Lets the session end reach the controller, then closes signaling; each step is bounded.
-    private func endSessionAndClose(_ ending: Task<Void, Never>?, _ connection: (any SignalingConnection)?) async {
+    private func endSessionAndClose(
+        _ ending: Task<Void, Never>?, _ connection: (any SignalingConnection)?, finalMessage: SignalingMessage? = nil
+    ) async {
         if let ending {
             await completeShutdownStep { await ending.value }
         }
         if let connection {
-            await completeShutdownStep { await connection.close(with: .goingAway) }
+            await completeShutdownStep { await connection.close(with: .goingAway, finalMessage: finalMessage) }
         }
     }
 
@@ -282,7 +287,7 @@ public enum HostSignInNotice: Equatable, Sendable {
                 case let .upgradeRequired(minimumAppVersion):
                     stopRetrying(.upgradeRequired(minimumAppVersion: minimumAppVersion))
                     return
-                case let .shareCodeEnded(reason):
+                case let .shareCodeEnded(reason), let .shareCodeRefused(reason):
                     // Only controllers register with share codes; a Go service would not close a host with it.
                     stopRetrying(.unavailable(reason: reason))
                     return

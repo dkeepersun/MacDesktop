@@ -28,6 +28,7 @@ const (
 	// Share codes (DKS-488): a host asks for a new code, gets it back, and learns after registering
 	// which code is current.
 	typeCreateShareCode messageType = "createShareCode"
+	typeDeleteShareCode messageType = "deleteShareCode"
 	typeShareCode       messageType = "shareCode"
 	typeShareCodeState  messageType = "shareCodeState"
 )
@@ -175,6 +176,11 @@ type createShareCode struct {
 	envelope
 }
 
+// deleteShareCode retires the sending host's share code: the host sends it as it signs out.
+type deleteShareCode struct {
+	envelope
+}
+
 // shareCode answers createShareCode, to that host only: the Go service keeps only a digest.
 type shareCode struct {
 	envelope
@@ -316,6 +322,8 @@ func decodeMessage(data []byte) (any, error) {
 		message = new(hostState)
 	case typeCreateShareCode:
 		message = new(createShareCode)
+	case typeDeleteShareCode:
+		message = new(deleteShareCode)
 	case typeShareCode:
 		message = new(shareCode)
 	case typeShareCodeState:

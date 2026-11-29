@@ -6377,6 +6377,7 @@ private func hostStates(in sent: [SignalingMessage]) -> [[HostStatus]] {
 @MainActor private final class ShareCodeSocket: SignalingConnection {
     private let incoming = AsyncStream.makeStream(of: SignalingMessage.self)
     private(set) var sent: [SignalingMessage] = []
+    private(set) var finalMessages: [SignalingMessage] = []
     private let currentCodeID: String?
     private var codes: [HostShareCode]
     var failsNextCreation = false
@@ -6398,7 +6399,8 @@ private func hostStates(in sent: [SignalingMessage]) -> [[HostStatus]] {
         }
     }
 
-    func close(with _: NWProtocolWebSocket.CloseCode.Defined, finalMessage _: SignalingMessage?) async {
+    func close(with _: NWProtocolWebSocket.CloseCode.Defined, finalMessage: SignalingMessage?) async {
+        if let finalMessage { finalMessages.append(finalMessage) }
         incoming.continuation.finish()
     }
 
@@ -6493,9 +6495,23 @@ private func hostStates(in sent: [SignalingMessage]) -> [[HostStatus]] {
     let keychain = MemoryShareCodeStore(HostShareCode(code: "7K3M-Q9TD-2XWB", codeID: "code-1"))
     let signaling = HostSignaling(account: await signedInHost(), shareCodes: keychain)
     let engine = makeEngine(signaling)
-    signaling.connect(engine: engine, name: "Mac mini", installationID: "host-1") { ShareCodeSocket(currentCodeID: "code-1") }
+    let socket = ShareCodeSocket(currentCodeID: "code-1")
+    signaling.connect(engine: engine, name: "Mac mini", installationID: "host-1") { socket }
     try await waitUntil { signaling.shareCode.available }
     await signaling.signOut(engine: engine)
     #expect(signaling.shareCode == HostShareCodeStatus())
     #expect(keychain.load() == nil)
+    // The Go service retires the code too, with the message sent before the close.
+    #expect(socket.finalMessages == [SignalingMessage(.deleteShareCode)])
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func signingOutOnAGoServiceWithoutShareCodesSendsNoRetirement() async throws {
+    let signaling = HostSignaling(account: await signedInHost(), shareCodes: MemoryShareCodeStore())
+    let engine = makeEngine(signaling)
+    let socket = AccountSocket()
+    signaling.connect(engine: engine, name: "Mac mini", installationID: "host-1") { socket }
+    try await waitUntil { signaling.connectionState == .connected }
+    await signaling.signOut(engine: engine)
+    #expect(socket.closeCodes == [.goingAway])
+    #expect(!socket.sent.contains { $0.kind == .deleteShareCode })
 }

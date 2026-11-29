@@ -75,8 +75,13 @@ const (
 	// or issued to another installation.
 	invalidDeviceCredential websocket.StatusCode = 4007
 	// shareCodeEnded closes a controller whose share code does not work (DKS-488): unknown,
-	// replaced, or its host is gone. The reason is the prompt the controller shows.
+	// replaced, or its host is gone. The reason is the prompt the controller shows; the controller
+	// forgets the code.
 	shareCodeEnded websocket.StatusCode = 4008
+	// shareCodeRefused turns a share code away for now, for a reason that is not the code's: too
+	// many attempts from the address, too many controllers on the host, or an installation ID of an
+	// account device. The controller shows the reason and keeps the code.
+	shareCodeRefused websocket.StatusCode = 4009
 )
 
 // Reasons a share-code controller is closed with shareCodeEnded. Controllers show them as they are.
@@ -87,6 +92,7 @@ const (
 	shareHostRemovedReason    = "主机已被管理员移除"
 	shareUserDeletedReason    = "主机的使用者已被删除"
 	shareHostSignedInReason   = "主机已重新登录，分享码已失效"
+	shareHostSignedOutReason  = "主机已退出登录，分享码已失效"
 	shareRemovedByAdminReason = "已被管理员断开"
 	shareDeviceInUseReason    = "这台控制端已在账号下登记，请登录账号，或请管理员先在管理台移除它"
 	shareHostFullReason       = "用分享码连接这台主机的控制端太多，请稍后再试"
@@ -112,6 +118,7 @@ type shareCodeStore interface {
 	createShareCode(hostInstallationID, credentialDigest string) (code, codeID string, err error)
 	shareCodeID(hostInstallationID, credentialDigest string) string
 	admitShareCode(code, address string) (shareAdmission, error)
+	deleteShareCode(hostInstallationID, credentialDigest string) error
 	hasDeviceCredential(role deviceRole, installationID string) bool
 }
 
@@ -127,9 +134,9 @@ var (
 	errSignInRequired           = &registrationRejected{upgradeRequired, signInRequiredReason}
 	errDeviceCredentialRejected = &registrationRejected{invalidDeviceCredential, "device credential rejected"}
 	errShareCodeNotAdmitted     = &registrationRejected{shareCodeEnded, shareCodeRejectedReason}
-	errShareCodeAttempts        = &registrationRejected{shareCodeEnded, shareCodeAttemptsReason}
-	errShareCodeDeviceInUse     = &registrationRejected{shareCodeEnded, shareDeviceInUseReason}
-	errShareCodeHostFull        = &registrationRejected{shareCodeEnded, shareHostFullReason}
+	errShareCodeAttempts        = &registrationRejected{shareCodeRefused, shareCodeAttemptsReason}
+	errShareCodeDeviceInUse     = &registrationRejected{shareCodeRefused, shareDeviceInUseReason}
+	errShareCodeHostFull        = &registrationRejected{shareCodeRefused, shareHostFullReason}
 )
 
 type peer struct {
@@ -447,6 +454,11 @@ func (s *signaling) handle(p *peer, message any) error {
 			return errInvalidSignalingMessage
 		}
 		s.replaceShareCode(p)
+	case *deleteShareCode:
+		if p.id.role != roleHost {
+			return errInvalidSignalingMessage
+		}
+		s.removeShareCode(p)
 	case *unknownMessage:
 		kind := string(message.Type)
 		if len(kind) > 64 {

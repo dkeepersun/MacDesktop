@@ -20,6 +20,8 @@ public enum ServerConnectionFailure: LocalizedError, Equatable {
     case signedOut
     /// The share code does not work (DKS-488): unknown, replaced, or its host is gone. The Go service's prompt.
     case shareCodeEnded(String)
+    /// The Go service turned the share code away for now, for a reason that is not the code's; it is kept.
+    case shareCodeRefused(String)
     /// A Go service that predates share codes took the share-code registration for one without an account.
     case shareCodesUnsupported
     case upgradeRequired(minimumAppVersion: String?)
@@ -39,7 +41,7 @@ public enum ServerConnectionFailure: LocalizedError, Equatable {
         case .accountRequired: "需要登录账号"
         case .accountsUnsupported: "Go 服务不支持账号登录，请升级 Go 服务"
         case .signedOut: "已退出登录，登录账号后重新连接"
-        case let .shareCodeEnded(reason): reason
+        case let .shareCodeEnded(reason), let .shareCodeRefused(reason): reason
         case .shareCodesUnsupported: "Go 服务不支持分享码，请升级 Go 服务"
         case let .upgradeRequired(minimumAppVersion): SignalingExit.upgradePrompt(minimumAppVersion: minimumAppVersion)
         case let .other(reason): reason
@@ -56,6 +58,7 @@ public enum ServerConnectionFailure: LocalizedError, Equatable {
         case .credentialRejected: self = .credentialRejected
         case let .upgradeRequired(minimumAppVersion): self = .upgradeRequired(minimumAppVersion: minimumAppVersion)
         case let .shareCodeEnded(reason): self = .shareCodeEnded(reason)
+        case let .shareCodeRefused(reason): self = .shareCodeRefused(reason)
         case nil:
             switch error as? NWError {
             case .dns: self = .addressResolution

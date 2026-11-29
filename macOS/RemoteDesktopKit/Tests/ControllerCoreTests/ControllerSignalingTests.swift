@@ -8830,6 +8830,39 @@ private let accountHost = Device(role: .host, name: "Mac mini", installationID: 
     #expect(controller.needsSignIn)
 }
 
+@Test(.timeLimit(.minutes(1))) @MainActor func aShareCodeTurnedAwayForNowIsKeptAndTriedAgainOnRequest() async throws {
+    let codes = MemoryShareCodeStore<StoredShareCode>()
+    let account = makeShareCodeAccount(codes)
+    account.useShareCode("7K3M-Q9TD-2XWB")
+    let clock = ReconnectClock()
+    let refused = FakeSignalingConnection()
+    refused.finish(throwing: .shareCodeRefused(reason: "用分享码连接这台主机的控制端太多，请稍后再试"))
+    let connection = FakeSignalingConnection()
+    defer { connection.finish() }
+    var sockets = [refused, connection].makeIterator()
+    var connections = 0
+    let controller = makeAccountController(account, clock: clock) {
+        connections += 1
+        return sockets.next()
+    }
+    controller.connect(to: accountServer)
+    try #require(await waitFor(loopbackHangLimit) {
+        controller.serverStatus == .failed(.shareCodeRefused("用分享码连接这台主机的控制端太多，请稍后再试"))
+    })
+    // The code is not the problem: it stays, and the host cards stay instead of the sign-in form.
+    #expect(codes.load()?.code == "7K3M-Q9TD-2XWB")
+    #expect(account.registrationAuthorization == .shareCode("7K3M-Q9TD-2XWB"))
+    #expect(!controller.needsSignIn)
+    clock.advance(to: 120)
+    try await Task.sleep(for: .milliseconds(200))
+    #expect(connections == 1)
+
+    // 「重试」 tries again with the same code.
+    controller.connect(to: accountServer, retryRejectedRegistration: true)
+    try await connection.waitForRegistration()
+    #expect(connection.sent.first?.shareCode == "7K3M-Q9TD-2XWB")
+}
+
 @Test(.timeLimit(.minutes(1))) @MainActor func theConnectionTestUsesTheShareCode() async throws {
     let account = makeShareCodeAccount(MemoryShareCodeStore())
     account.useShareCode("7K3M-Q9TD-2XWB")

@@ -259,7 +259,7 @@ func TestWrongShareCodesCountAgainstTheAddressLikeFailedSignIns(t *testing.T) {
 	for range maxFailuresPerAddress {
 		s.accounts.admitShareCode("ABCD-EFGH-JKMN", "address:127.0.0.1")
 	}
-	expectCloseReason(t, s.connectGuest("guest-1", code.Code), shareCodeEnded, shareCodeAttemptsReason)
+	expectCloseReason(t, s.connectGuest("guest-1", code.Code), shareCodeRefused, shareCodeAttemptsReason)
 }
 
 func TestAShareCodeStopsWorkingWhenItsHostIsRemoved(t *testing.T) {
@@ -416,7 +416,7 @@ func TestAShareCodeCannotTakeOverAnAccountsControllerInstallation(t *testing.T) 
 	receiveType[sessionStarted](t, s.host, typeSessionStarted)
 
 	for _, installationID := range []string{"controller-owner", "controller-other", "controller-offline"} {
-		expectCloseReason(t, s.connectGuest(installationID, code.Code), shareCodeEnded, shareDeviceInUseReason)
+		expectCloseReason(t, s.connectGuest(installationID, code.Code), shareCodeRefused, shareDeviceInUseReason)
 	}
 	// The owner's session and both controllers are untouched.
 	send(t, owner, sessionEnded{envelope: envelope{Type: typeSessionEnded}, SessionID: started.SessionID, Reason: reasonPeerEnded})
@@ -458,7 +458,7 @@ func TestAShareCodeAdmitsOnlyAFewControllersAtATimeAndForgetsThemWhenTheyLeave(t
 		receiveType[deviceList](t, guest, typeDeviceList)
 		guests = append(guests, guest)
 	}
-	expectCloseReason(t, s.connectGuest("guest-extra", code.Code), shareCodeEnded, shareHostFullReason)
+	expectCloseReason(t, s.connectGuest("guest-extra", code.Code), shareCodeRefused, shareHostFullReason)
 	// The same guest registering again replaces its own entry.
 	again := s.connectGuest("guest-0", code.Code)
 	receiveType[deviceList](t, again, typeDeviceList)
@@ -509,7 +509,7 @@ func TestShareCodeCloseReasonsFitAWebSocketClose(t *testing.T) {
 	for _, reason := range []string{
 		shareCodeRejectedReason, shareCodeAttemptsReason, shareCodeReplacedReason, shareHostRemovedReason,
 		shareUserDeletedReason, shareHostSignedInReason, shareRemovedByAdminReason, shareDeviceInUseReason,
-		shareHostFullReason,
+		shareHostFullReason, shareHostSignedOutReason,
 	} {
 		if len(reason) > 123 {
 			t.Errorf("%q is %d bytes; a close reason holds 123", reason, len(reason))
@@ -535,4 +535,23 @@ func TestTheAdminConsoleListsShareCodeControllersInTheirOwnGroup(t *testing.T) {
 	if !slices.Equal(titles, []string{"owner@example.com", "通过分享码连接"}) {
 		t.Fatalf("groups %q", titles)
 	}
+}
+
+func TestSigningOutRetiresTheHostsShareCode(t *testing.T) {
+	s := newShareTest(t)
+	code := s.createCode(s.host)
+	guest := s.connectGuest("guest-1", code.Code)
+	expectDevicesEventually(t, guest, guestSeesHost)
+	// The host sends it as the final message before it closes signaling.
+	send(t, s.host, map[string]any{"type": typeDeleteShareCode})
+	expectCloseReason(t, guest, shareCodeEnded, shareHostSignedOutReason)
+	expectCloseReason(t, s.connectGuest("guest-1", code.Code), shareCodeEnded, shareCodeRejectedReason)
+	if id := s.accounts.shareCodeID("host-1", digest(s.hostCredential)); id != "" {
+		t.Fatalf("the code %q is still stored", id)
+	}
+	// Only hosts retire codes.
+	owner := s.connect(roleController, "controller-owner", "Owner MacBook",
+		s.signIn("owner@example.com", roleController, "controller-owner", "Owner MacBook"))
+	send(t, owner, map[string]any{"type": typeDeleteShareCode})
+	expectClose(t, owner, websocket.StatusPolicyViolation, 5*time.Second)
 }

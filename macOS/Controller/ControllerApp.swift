@@ -90,6 +90,13 @@ struct ControllerApp: App {
                     .font(.callout.monospaced())
                     .lineLimit(1)
                 Spacer(minLength: 0)
+                if case .failed(.shareCodeRefused) = controller.serverStatus {
+                    // Turned away for now (for example too many controllers on the host): the code is kept.
+                    Button("重试") {
+                        controller.connect(to: ServerAddress.resolve(override: serverAddressOverride),
+                                           retryRejectedRegistration: true)
+                    }
+                }
                 Button("停止使用分享码", action: stopUsingShareCode)
             } else {
                 Text("未登录账号")

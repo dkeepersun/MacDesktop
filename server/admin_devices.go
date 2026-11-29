@@ -173,6 +173,20 @@ func (s *signaling) replaceShareCode(p *peer) {
 	s.dropShareControllers(p.id.installationID, codeID, shareCodeReplacedReason)
 }
 
+// removeShareCode retires a host's share code as the host signs out, and disconnects the
+// controllers admitted with it. The caller holds s.mu.
+func (s *signaling) removeShareCode(p *peer) {
+	if s.shareCodes == nil || p.credentialDigest == "" {
+		return
+	}
+	if err := s.shareCodes.deleteShareCode(p.id.installationID, p.credentialDigest); err != nil {
+		// The code stays in the file, but works again only if this host registers with the
+		// credential it gave up by signing out.
+		log.Printf("delete share code for host %s: %v", p.id.installationID, err)
+	}
+	s.dropShareControllers(p.id.installationID, "", shareHostSignedOutReason)
+}
+
 // reportShareCode tells a host that just registered which share code is current, and disconnects the
 // controllers of a code that no longer works with its credential: it signed in again. Only hosts
 // that said they offer share codes are told. The caller holds s.mu.

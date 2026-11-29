@@ -6,6 +6,10 @@ private final class NoCredentialStorage: DeviceCredentialStorage, @unchecked Sen
     private let lock = NSLock()
     private var stored: StoredDeviceCredential?
 
+    init(_ stored: StoredDeviceCredential? = nil) {
+        self.stored = stored
+    }
+
     func load() -> StoredDeviceCredential? { lock.withLock { stored } }
     func save(_ credential: StoredDeviceCredential) -> Bool {
         lock.withLock { stored = credential }
@@ -27,10 +31,28 @@ private let controllerDevice = AccountDevice(role: .controller, installationID: 
 private let server = "https://desktop.example:9443"
 
 @MainActor private func makeSignIn(
-    shareCodes: MemoryShareCodeStore<StoredShareCode> = MemoryShareCodeStore(), serverAddress: String = server
+    shareCodes: MemoryShareCodeStore<StoredShareCode> = MemoryShareCodeStore(), serverAddress: String = server,
+    credentials: NoCredentialStorage = NoCredentialStorage()
 ) -> AccountSignIn {
-    AccountSignIn(device: controllerDevice, serverAddress: serverAddress, storage: NoCredentialStorage(),
+    AccountSignIn(device: controllerDevice, serverAddress: serverAddress, storage: credentials,
                   shareCodes: shareCodes, makeService: { _ in SignedInService() })
+}
+
+@Test @MainActor func aCredentialFromAnotherGoServiceDoesNotHideTheShareCode() {
+    // Signed in on another Go service once, then given a share code for this one.
+    let credentials = NoCredentialStorage(StoredDeviceCredential(
+        credential: "credential-1", accountID: "A", email: "owner@example.com", serverAddress: "https://other.example:9443"
+    ))
+    let codes = MemoryShareCodeStore<StoredShareCode>()
+    let signIn = makeSignIn(shareCodes: codes, credentials: credentials)
+    #expect(signIn.state == .signedOut(reason: "Go 服务地址变了，请重新登录。"))
+    #expect(signIn.useShareCode("7K3M-Q9TD-2XWB"))
+
+    let restarted = makeSignIn(shareCodes: codes, credentials: credentials)
+    #expect(restarted.registrationAuthorization == .shareCode("7K3M-Q9TD-2XWB"))
+    // On the other Go service the account still counts.
+    let elsewhere = makeSignIn(shareCodes: codes, serverAddress: "https://other.example:9443", credentials: credentials)
+    #expect(elsewhere.registrationAuthorization == .deviceCredential("credential-1"))
 }
 
 @Test func shareCodesAreTypedTheSameWayTheGoServiceReadsThem() {

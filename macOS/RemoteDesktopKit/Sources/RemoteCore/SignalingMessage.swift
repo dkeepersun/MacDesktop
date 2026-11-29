@@ -206,6 +206,7 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
         case sessionEnded
         case hostState
         case createShareCode
+        case deleteShareCode
         case shareCode
         case shareCodeState
     }
@@ -231,6 +232,8 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
         case hostState(status: [HostStatus])
         /// A host asks the Go service to replace its share code (DKS-488).
         case createShareCode
+        /// A host retires its share code as it signs out.
+        case deleteShareCode
         /// The Go service's answer, to that host only: the new code and its ID.
         case shareCode(code: String, codeID: String)
         /// Sent to a host after it registers: the ID of its current share code, `nil` when it has none. `failed`
@@ -261,6 +264,7 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
             case .sessionEnded: .sessionEnded
             case .hostState: .hostState
             case .createShareCode: .createShareCode
+            case .deleteShareCode: .deleteShareCode
             case .shareCode: .shareCode
             case .shareCodeState: .shareCodeState
             }
@@ -382,6 +386,8 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
                 .compactMap(HostStatus.init(rawValue:)))
         case .createShareCode:
             payload = .createShareCode
+        case .deleteShareCode:
+            payload = .deleteShareCode
         case .shareCode:
             payload = .shareCode(code: try fields.decode(String.self, forKey: .code),
                                  codeID: try fields.decode(String.self, forKey: .codeID))
@@ -438,7 +444,7 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
             try fields.encode(reason, forKey: .reason)
         case let .hostState(status):
             try fields.encode(status, forKey: .status)
-        case .createShareCode:
+        case .createShareCode, .deleteShareCode:
             break
         case let .shareCode(code, codeID):
             try fields.encode(code, forKey: .code)

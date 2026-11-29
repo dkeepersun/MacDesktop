@@ -163,18 +163,12 @@ public enum RegistrationAuthorization: Equatable, Sendable {
     private static func restoredState(
         _ stored: StoredDeviceCredential?, _ shareCode: StoredShareCode?, serverAddress: String
     ) -> State {
-        if let stored {
-            guard stored.belongs(to: serverAddress) else {
-                return .signedOut(reason: "Go 服务地址变了，请重新登录。")
-            }
-            return .signedIn(stored)
-        }
-        if let shareCode {
-            guard shareCode.belongs(to: serverAddress) else {
-                return .signedOut(reason: "Go 服务地址变了，分享码只能用在原来的 Go 服务上。")
-            }
-            return .usingShareCode(shareCode)
-        }
+        // A credential or share code counts only on its own Go service; the one that belongs to this one wins, so a
+        // credential from another Go service does not hide the share code typed in for this one.
+        if let stored, stored.belongs(to: serverAddress) { return .signedIn(stored) }
+        if let shareCode, shareCode.belongs(to: serverAddress) { return .usingShareCode(shareCode) }
+        if stored != nil { return .signedOut(reason: "Go 服务地址变了，请重新登录。") }
+        if shareCode != nil { return .signedOut(reason: "Go 服务地址变了，分享码只能用在原来的 Go 服务上。") }
         return .signedOut(reason: nil)
     }
 }

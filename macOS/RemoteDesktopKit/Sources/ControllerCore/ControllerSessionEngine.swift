@@ -1056,7 +1056,7 @@ enum MouseInputDropReason: String {
         case .failed(.invalidAddress), .failed(.replaced): reconnectStartedAt == nil
         // Saving the settings tries again, for example after the admin upgraded the Go service.
         case .failed(.accountRequired), .failed(.credentialRejected), .failed(.signedOut), .failed(.accountsUnsupported),
-             .failed(.shareCodeEnded), .failed(.shareCodesUnsupported):
+             .failed(.shareCodeEnded), .failed(.shareCodesUnsupported), .failed(.shareCodeRefused):
             retryRejectedRegistration
         default: false
         }
@@ -1204,8 +1204,9 @@ enum MouseInputDropReason: String {
             let wasReady = signalingReady
             let shouldRetry = switch failure {
             // A rejected credential or share code needs a new sign-in (D-09) or code, not another attempt with it.
+            // A share code turned away for now waits for the user to try again (`connect(to:retryRejectedRegistration:)`).
             case .upgradeRequired, .credentialRejected, .accountRequired, .accountsUnsupported, .shareCodeEnded,
-                 .shareCodesUnsupported: false
+                 .shareCodesUnsupported, .shareCodeRefused: false
             default: true
             }
             // This installation may no longer register: nothing of its sessions is resumed.

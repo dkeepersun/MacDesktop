@@ -208,6 +208,23 @@ func (s *accountStore) createShareCode(hostInstallationID, credentialDigest stri
 	return formatShareCode(code), created.CodeID, nil
 }
 
+// deleteShareCode removes the host's share code, if it has one with this credential.
+func (s *accountStore) deleteShareCode(hostInstallationID, credentialDigest string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	next := slices.DeleteFunc(slices.Clone(s.shareCodes), func(c storedShareCode) bool {
+		return c.HostInstallationID == hostInstallationID && c.HostCredentialDigest == credentialDigest
+	})
+	if len(next) == len(s.shareCodes) {
+		return nil
+	}
+	if err := s.saveShareCodes(next); err != nil {
+		return err
+	}
+	s.shareCodes = next
+	return nil
+}
+
 // shareCodeID is the ID of the host's current share code, or "" when it has none that works with
 // this credential.
 func (s *accountStore) shareCodeID(hostInstallationID, credentialDigest string) string {
