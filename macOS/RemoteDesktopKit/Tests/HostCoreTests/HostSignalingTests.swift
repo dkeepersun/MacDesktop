@@ -132,6 +132,21 @@ import Testing
     #expect(notifications.bodies.isEmpty)
 }
 
+@Test @MainActor func hostShowsAnUnknownSessionEndReasonAsAGenericReason() async throws {
+    let peer = OfferPeer()
+    let host = HostSessionEngine(capture: Capture(), access: grantedHostPermissions(),
+                                 makePeer: { _, _ in peer }, send: { _ in })
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "s", iceServers: [], controllerName: "工作电脑")))
+    await peer.onPathChange?(.direct)
+    let ended = #"{"type":"sessionEnded","sessionId":"s","reason":"controllerQuitUnexpectedly"}"#
+    try await host.receive(JSONDecoder().decode(SignalingMessage.self, from: Data(ended.utf8)))
+    #expect(host.state == .disconnected(.other))
+    let row = host.menuStatus(goService: .connected).session
+    #expect(row.detail == "已断开（其他原因）")
+    #expect(row.action == .showSessionRecovery("检查主机和控制端的网络连接后，从控制端重新连接。"))
+    await host.close()
+}
+
 @Test(arguments: [false, true])
 @MainActor func hostShowsAnInputChannelErrorWhileVideoIsStillShared(controlBegan: Bool) async throws {
     let notifications = RecordingHostNotifications()
@@ -3820,6 +3835,33 @@ private enum HostRemovalOrder: CaseIterable { case removalFirst, inputClosesFirs
     try await Task.sleep(for: .seconds(2))
     #expect(connectionCount == 1)
     #expect(socket.sent.map(\.payload) == [.registerHost(name: "mini", installationID: "h")])
+}
+
+@Test(arguments: [("0.2" as String?, "连不上 · 请升级到 0.2 或更高版本"), (nil, "连不上 · 请升级到最新版本")])
+@MainActor func hostShowsUpgradePromptAndStopsRetrying(minimumAppVersion: String?, detail: String) async throws {
+    let socket = HostSignalingConnection()
+    socket.incoming.continuation.finish()
+    socket.afterReceiving = { throw SignalingExit.upgradeRequired(minimumAppVersion: minimumAppVersion) }
+    var delays: [Duration] = []
+    let signaling = HostSignaling(loadAccessKey: { "" }, persistAccessKey: { _ in false }, sleep: { delays.append($0) })
+    let engine = HostSessionEngine(capture: Capture(), access: grantedHostPermissions(),
+                                   makePeer: { _, _ in OfferPeer() }, send: signaling.send)
+    var connectionCount = 0
+
+    signaling.connect(engine: engine, name: "mini", installationID: "h") {
+        connectionCount += 1
+        return socket
+    }
+
+    try await waitFor { signaling.connectionState == .upgradeRequired(minimumAppVersion: minimumAppVersion) }
+    let row = engine.menuStatus(goService: signaling.connectionState).goService
+    #expect(row.detail == detail)
+    // Only a manual retry reconnects, for example after the owner lowers the minimum version.
+    #expect(row.action == .retryGoService)
+    #expect(signaling.accessKeyError == nil)
+    await Task.yield()
+    #expect(delays.isEmpty)
+    #expect(connectionCount == 1)
 }
 
 @Test @MainActor func hostRegistersAgainWithEditedAccessKeyAfterRejection() async throws {

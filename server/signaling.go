@@ -29,6 +29,8 @@ type deviceID struct {
 
 type registeredDevice struct {
 	name            string
+	protocolVersion int
+	appVersion      string
 	lastSeen        time.Time
 	resumeKey       string
 	connectionOrder uint64
@@ -80,6 +82,7 @@ type signaling struct {
 	heartbeatInterval time.Duration
 	pongTimeout       time.Duration
 	accessKeyDigest   *[sha256.Size]byte
+	minimumVersion    versionRequirement
 	connectionOrder   atomic.Uint64
 	mu                sync.Mutex
 	devices           map[deviceID]*registeredDevice
@@ -211,6 +214,12 @@ func (s *signaling) connect(w http.ResponseWriter, r *http.Request) {
 		if frameType == websocket.MessageText && utf8.Valid(data) {
 			message, _ = decodeMessage(data)
 		}
+		if registration, ok := message.(*registration); ok && s.minimumVersion.rejects(registration) {
+			log.Printf("signaling registration from %s uses protocol %d; minimum is %d",
+				r.RemoteAddr, registration.ProtocolVersion, s.minimumVersion.protocol)
+			conn.Close(upgradeRequired, s.minimumVersion.closeReason())
+			return
+		}
 		if registration, ok := message.(*registration); ok && !s.acceptsAccessKey(registration.AccessKey) {
 			log.Printf("signaling registration denied from %s", r.RemoteAddr)
 			conn.Close(accessDenied, "access denied")
@@ -282,6 +291,12 @@ func (s *signaling) handle(p *peer, message any) error {
 		if current := entry.sessions[message.SessionID]; current != nil {
 			s.relay(current, p.id, message)
 		}
+	case *unknownMessage:
+		kind := string(message.Type)
+		if len(kind) > 64 {
+			kind = kind[:64] // A device controls the type, which can be up to the 1 MiB read limit.
+		}
+		log.Printf("ignored unknown signaling message type %q from %s %s", kind, p.id.role, p.id.installationID)
 	case *sessionEnded:
 		if !validEndReason(p.id.role, message.Reason) {
 			return errInvalidSignalingMessage
@@ -314,7 +329,8 @@ func validateDeviceRegistrationFields(name, installationID string) error {
 }
 
 func (s *signaling) register(p *peer, message *registration) error {
-	if err := validateDeviceRegistrationFields(message.Name, message.InstallationID); err != nil {
+	if err := validateDeviceRegistrationFields(message.Name, message.InstallationID); err != nil ||
+		!validRegistrationVersion(message) {
 		return errInvalidSignalingMessage
 	}
 	if message.Type == typeRegisterControllerTest {
@@ -339,7 +355,8 @@ func (s *signaling) register(p *peer, message *registration) error {
 		return errStaleRegistration
 	}
 	entry := &registeredDevice{
-		name: message.Name, lastSeen: time.Now().UTC(), peer: p,
+		name: message.Name, protocolVersion: message.ProtocolVersion, appVersion: message.AppVersion,
+		lastSeen: time.Now().UTC(), peer: p,
 		connectionOrder: p.connectionOrder, sessions: make(map[string]*session),
 	}
 	if previous != nil {

@@ -13,11 +13,13 @@ const deviceRemoved websocket.StatusCode = 4005
 
 // registeredDeviceSnapshot is one entry of the signaling device registry for the admin console.
 type registeredDeviceSnapshot struct {
-	Role           deviceRole
-	InstallationID string
-	Name           string
-	Online         bool
-	LastSeen       time.Time
+	Role            deviceRole
+	InstallationID  string
+	Name            string
+	AppVersion      string
+	ProtocolVersion int
+	Online          bool
+	LastSeen        time.Time
 }
 
 func (s *signaling) registeredDevices() []registeredDeviceSnapshot {
@@ -26,8 +28,8 @@ func (s *signaling) registeredDevices() []registeredDeviceSnapshot {
 	devices := make([]registeredDeviceSnapshot, 0, len(s.devices))
 	for id, entry := range s.devices {
 		devices = append(devices, registeredDeviceSnapshot{
-			Role: id.role, InstallationID: id.installationID, Name: entry.name,
-			Online: entry.peer != nil, LastSeen: entry.lastSeen,
+			Role: id.role, InstallationID: id.installationID, Name: entry.name, AppVersion: entry.appVersion,
+			ProtocolVersion: entry.protocolVersion, Online: entry.peer != nil, LastSeen: entry.lastSeen,
 		})
 	}
 	sort.Slice(devices, func(i, j int) bool {

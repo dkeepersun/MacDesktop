@@ -228,6 +228,50 @@ private enum PreviousAddressState: CaseIterable {
 }
 
 @Test(.timeLimit(.minutes(1)), arguments: [
+    ("0.2" as String?, "请升级到 0.2 或更高版本"), (nil, "请升级到最新版本"),
+])
+@MainActor func upgradeRequiredShowsThePromptAndStopsReconnecting(minimumAppVersion: String?, shown: String) async throws {
+    let connection = FakeSignalingConnection()
+    let clock = ReconnectClock()
+    var attempts = 0
+    let controller = ControllerSessionEngine(
+        name: "MacBook", installationID: "install-1", makePeer: { _, _ in AnswerPeer() },
+        makeConnection: { _ in
+            attempts += 1
+            return attempts == 1 ? connection : FakeSignalingConnection()
+        },
+        now: { clock.now }, sleepUntil: clock.sleep
+    )
+    controller.connect(to: "server")
+    try await connection.waitForRegistration()
+    connection.finish(throwing: .upgradeRequired(minimumAppVersion: minimumAppVersion))
+    let failure = ServerConnectionFailure.upgradeRequired(minimumAppVersion: minimumAppVersion)
+    try #require(await waitFor(.seconds(1)) { controller.serverStatus == .failed(failure) })
+    // The main window's server row shows this reason.
+    #expect(failure.localizedDescription == shown)
+    #expect(controller.accessKeyError == nil)
+
+    // A retryable failure before the first device list would reconnect after 8 seconds.
+    clock.advance(to: 60)
+    controller.connect(to: "server")
+    try await Task.sleep(for: .milliseconds(50))
+    #expect(attempts == 1)
+    #expect(controller.serverStatus == .failed(failure))
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func unknownSessionEndReasonIsShownAsAGenericReason() async throws {
+    let fixture = try await ControllerFixture()
+    defer { fixture.connection.finish() }
+    try await fixture.startSession(openInput: true)
+    let ended = #"{"type":"sessionEnded","sessionId":"session-1","reason":"hostScreenLocked"}"#
+    try await fixture.connection.deliver(JSONDecoder().decode(SignalingMessage.self, from: Data(ended.utf8)))
+    #expect(fixture.controller.state == .disconnected(.other))
+    #expect(fixture.controller.state.label == "已断开（其他原因）")
+    #expect(fixture.controller.hostPermissionError == nil)
+    #expect(fixture.controller.serverStatus == .connected("server"))
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: [
     (errSSLUnknownRootCert, "证书验证失败"),
     (errSSLPeerProtocolVersion, "TLS 握手失败（错误码 -9836）"),
 ])
