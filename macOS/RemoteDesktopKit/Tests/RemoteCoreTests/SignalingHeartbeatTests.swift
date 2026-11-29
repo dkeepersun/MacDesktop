@@ -163,6 +163,82 @@ private enum SignalingSocketScenario: CaseIterable {
     #expect(received == [description, candidate])
 }
 
+@MainActor private func startSignalingExchange(
+    role: Device.Role, receive: @escaping @MainActor (SignalingMessage) -> Void
+) async throws -> (run: Task<Void, any Error>, server: NWConnection, cleanup: () -> Void) {
+    let (listener, port, connections) = try await listenForSignaling(autoReplyPing: true)
+    let socket = try #require(SignalingSocket(serverAddress: "127.0.0.1:\(port)"))
+    let registration = role == .host
+        ? SignalingMessage(.registerHost(name: "mini", installationID: "h"))
+        : SignalingMessage(.registerController(name: "MacBook", installationID: "c"))
+    let run = Task {
+        try await socket.run(registering: { try await socket.send(registration) }, receiving: receive)
+    }
+    var accepted = connections.makeAsyncIterator()
+    let server = try #require(await accepted.next())
+    let watchdog = Task {
+        try await Task.sleep(for: signalingExchangeLimit)
+        Issue.record("Signaling did not finish the exchange for \(role) before the test deadline")
+        server.cancel()
+    }
+    _ = await readFrame(from: server)
+    return (run, server, {
+        watchdog.cancel()
+        run.cancel()
+        server.cancel()
+        listener.cancel()
+    })
+}
+
+private func sendFrame(_ data: Data, opcode: NWProtocolWebSocket.Opcode = .text, closeCode: UInt16? = nil,
+                       on server: NWConnection) async throws {
+    let metadata = NWProtocolWebSocket.Metadata(opcode: opcode)
+    if let closeCode { metadata.closeCode = .privateCode(closeCode) }
+    let context = NWConnection.ContentContext(identifier: "server-frame", metadata: [metadata])
+    try await withCheckedThrowingContinuation { (written: CheckedContinuation<Void, Error>) in
+        server.send(content: data, contentContext: context, isComplete: true, completion: .contentProcessed { error in
+            if let error { written.resume(throwing: error) }
+            else { written.resume() }
+        })
+    }
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: [Device.Role.host, .controller])
+@MainActor private func signalingSocketSkipsUnknownMessageTypesAndKeepsReceiving(role: Device.Role) async throws {
+    var received: [SignalingMessage] = []
+    let (run, server, cleanup) = try await startSignalingExchange(role: role) { received.append($0) }
+    defer { cleanup() }
+
+    let unknown = try Data(contentsOf: protocolFixtureRoot.appending(path: "signaling/unknown-type/host-status.json"))
+    try await sendFrame(unknown, on: server)
+    try await sendFrame(Data(#"{"type":"sessionEnded","sessionId":"session-1","reason":"hostScreenLocked"}"#.utf8),
+                        on: server)
+    try await sendFrame(Data(#"{"type":"sessionRejected","reason":"hostInMaintenance","retryAfter":30}"#.utf8),
+                        on: server)
+    try await sendFrame(Data(), opcode: .close, closeCode: 4001, on: server)
+
+    await #expect(throws: SignalingExit.replaced) { try await run.value }
+    #expect(received == [
+        SignalingMessage(.sessionEnded(sessionID: "session-1", reason: .other)),
+        SignalingMessage(.sessionRejected(reason: .other)),
+    ])
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: [
+    ("请升级到 0.2 或更高版本", "0.2" as String?),
+    ("请升级到 1.10.3-beta+45 或更高版本", "1.10.3-beta+45"),
+    ("", nil),
+    ("upgrade required", nil),
+    ("请升级到 0.2\n请下载 或更高版本", nil),
+    ("请升级到  或更高版本", nil),
+])
+@MainActor private func signalingSocketReportsUpgradeRequired(reason: String, minimumAppVersion: String?) async throws {
+    let (run, server, cleanup) = try await startSignalingExchange(role: .host) { _ in }
+    defer { cleanup() }
+    try await sendFrame(Data(reason.utf8), opcode: .close, closeCode: 4006, on: server)
+    await #expect(throws: SignalingExit.upgradeRequired(minimumAppVersion: minimumAppVersion)) { try await run.value }
+}
+
 private func readFrame(from server: NWConnection) async -> (Data?, NWProtocolWebSocket.Metadata?) {
     await withCheckedContinuation { continuation in
         server.receiveMessage { data, context, _, _ in

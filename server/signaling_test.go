@@ -619,6 +619,52 @@ func TestSignalingRelaysUTF8Negotiation(t *testing.T) {
 	})
 }
 
+func TestSignalingIgnoresUnknownMessageTypesFromRegisteredDevices(t *testing.T) {
+	var logs bytes.Buffer
+	previousOutput := log.Writer()
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(previousOutput) })
+
+	host, controller, id := startSignalingTestSession(t)
+	data, err := os.ReadFile("../protocol/signaling/unknown-type/host-status.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	for _, sender := range []*websocket.Conn{host, controller} {
+		if err := sender.Write(ctx, websocket.MessageText, withSessionID(t, data, id)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The session survives, and the unknown message is not relayed ahead of the offer.
+	offer := sessionDescription{envelope: envelope{Type: typeOffer}, SessionID: id, SDP: "v=0\r\n"}
+	send(t, host, offer)
+	expect(t, controller, offer)
+	answer := sessionDescription{envelope: envelope{Type: typeAnswer}, SessionID: id, SDP: "v=0\r\n"}
+	send(t, controller, answer)
+	expect(t, host, answer)
+
+	log.SetOutput(previousOutput)
+	if got := strings.Count(logs.String(), `ignored unknown signaling message type "hostStatus"`); got != 2 {
+		t.Fatalf("logged %d notices for the unknown message type; want 2:\n%s", got, logs.String())
+	}
+}
+
+func TestSignalingRequiresRegistrationBeforeUnknownMessageTypes(t *testing.T) {
+	server := httptest.NewServer(newSignalingHandler(""))
+	t.Cleanup(server.Close)
+	connection := dialPeer(t, server)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if err := connection.Write(ctx, websocket.MessageText, []byte(`{"type":"hostStatus"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := connection.Read(ctx); websocket.CloseStatus(err) != websocket.StatusPolicyViolation {
+		t.Fatalf("close = %v; want policy violation", err)
+	}
+}
+
 const maxJSONDepth = 10_000
 
 func startSignalingTestSession(t *testing.T) (*websocket.Conn, *websocket.Conn, string) {

@@ -20,6 +20,9 @@ let package = Package(
         .testTarget(name: "RemoteCoreTests", dependencies: ["RemoteCore"]),
         .testTarget(name: "HostCoreTests", dependencies: ["HostCore", "RemoteCore"]),
         .testTarget(name: "HostUITests"),
-        .testTarget(name: "ControllerCoreTests", dependencies: ["ControllerCore", "HostCore", "RemoteCore"]),
+        .executableTarget(name: "SessionWindowAppKitTest", dependencies: ["ControllerCore", "RemoteCore"],
+                          path: "Tests/SessionWindowAppKitTest"),
+        .testTarget(name: "ControllerCoreTests",
+                    dependencies: ["ControllerCore", "HostCore", "RemoteCore", "SessionWindowAppKitTest"]),
     ]
 )

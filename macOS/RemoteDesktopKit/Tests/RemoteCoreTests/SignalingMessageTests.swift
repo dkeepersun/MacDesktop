@@ -26,6 +26,47 @@ var protocolFixtureRoot: URL {
     #expect(kinds == Set(SignalingMessage.Kind.allCases))
 }
 
+@Test(arguments: [
+    SignalingMessage.Payload.registerHost(name: "Mac mini", installationID: "host-1"),
+    .registerController(name: "MacBook", installationID: "controller-1", accessKey: "key"),
+    .registerControllerTest(name: "MacBook", installationID: "controller-1"),
+])
+func registrationCarriesProtocolVersion(payload: SignalingMessage.Payload) throws {
+    let json = try JSONSerialization.jsonObject(with: JSONEncoder().encode(SignalingMessage(payload))) as? [String: Any]
+    #expect(json?["protocolVersion"] as? Int == 1)
+}
+
+@Test func appVersionIsTheBundlesShortVersion() throws {
+    let app = FileManager.default.temporaryDirectory.appending(path: "\(UUID().uuidString).app")
+    defer { try? FileManager.default.removeItem(at: app) }
+    let contents = app.appending(path: "Contents")
+    try FileManager.default.createDirectory(at: contents, withIntermediateDirectories: true)
+    let info: [String: Any] = [
+        "CFBundleIdentifier": "com.dkeepersun.macdesktop.test", "CFBundleShortVersionString": "0.3.1",
+        "CFBundleVersion": "42",
+    ]
+    try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
+        .write(to: contents.appending(path: "Info.plist"))
+    let bundle = try #require(Bundle(url: app))
+    #expect(SignalingMessage.appVersion(of: bundle) == "0.3.1")
+}
+
+@Test func otherMessagesCarryNoProtocolVersion() throws {
+    let json = try JSONSerialization.jsonObject(with: JSONEncoder().encode(
+        SignalingMessage(.sessionRequest(hostInstallationID: "host-1"))
+    )) as? [String: Any]
+    #expect(json?.keys.contains("protocolVersion") == false)
+    #expect(json?.keys.contains("appVersion") == false)
+}
+
+@Test func unknownEndReasonInSessionResumeIsOther() throws {
+    let json = #"{"type":"registerHost","name":"mini","installationId":"h","sessionResume":"#
+        + #"{"sessionId":"s","peerInstallationId":"c","endReason":"hostScreenLocked"}}"#
+    let message = try JSONDecoder().decode(SignalingMessage.self, from: Data(json.utf8))
+    #expect(message.sessionResume?.endReason == .other)
+    #expect(SessionState.disconnected(.other).label == "已断开（其他原因）")
+}
+
 private func canonicalJSON(_ data: Data) throws -> Data {
     let value = try JSONSerialization.jsonObject(with: data)
     return try JSONSerialization.data(withJSONObject: value, options: .sortedKeys)

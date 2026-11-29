@@ -635,6 +635,40 @@ func TestConsoleGroupsDevicesByAccount(t *testing.T) {
 	}
 }
 
+func TestConsoleShowsTheAppVersionOfEachDevice(t *testing.T) {
+	c := newConsoleTest(t)
+	owner := c.signInOwner()
+	controller := dialWebSocketPeer(t, c.server.URL, nil)
+	send(t, controller, registration{
+		envelope: envelope{Type: typeRegisterController}, Name: "MacBook", InstallationID: "controller-1",
+		ProtocolVersion: 1, AppVersion: "0.1.0",
+	})
+	receive[deviceList](t, controller)
+	host := dialWebSocketPeer(t, c.server.URL, nil)
+	registerPeer(t, host, typeRegisterHost, "host-1", "Mac mini")
+	receive[deviceList](t, controller)
+
+	_, page := c.get(owner, "/")
+	if !strings.Contains(page, `<th scope="col">App 版本</th>`) {
+		t.Fatal("the device table has no App version column")
+	}
+	row := func(name string) string {
+		start := strings.Index(page, "<td>"+name+"</td>")
+		if start < 0 {
+			t.Fatalf("no row for %s", name)
+		}
+		end := strings.Index(page[start:], "</tr>")
+		return page[start : start+end]
+	}
+	if !strings.Contains(row("MacBook"), `<td>0.1.0 <span class="muted">· 协议 1</span></td>`) {
+		t.Errorf("controller row does not show its App version: %s", row("MacBook"))
+	}
+	// Apps released before DKS-257 do not report a version.
+	if !strings.Contains(row("Mac mini"), "<td>—</td>") {
+		t.Errorf("unversioned host row does not show a placeholder: %s", row("Mac mini"))
+	}
+}
+
 func TestConsoleSessionsExpireAndSignOut(t *testing.T) {
 	c := newConsoleTest(t)
 	owner := c.signInOwner()

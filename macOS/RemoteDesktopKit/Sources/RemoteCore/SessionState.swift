@@ -32,6 +32,7 @@ public enum SessionState: Equatable, Sendable {
             case .hostPermissionsMissing: "已断开（主机屏幕录制和辅助功能不可用）"
             case .hostAccessibilityMissing: "已断开（主机缺少辅助功能权限）"
             case .hostScreenRecordingMissing: "已断开（主机屏幕录制不可用）"
+            case .other: "已断开（其他原因）"
             }
         }
     }

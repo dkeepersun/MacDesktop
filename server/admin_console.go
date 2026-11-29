@@ -78,8 +78,11 @@ type consoleDevice struct {
 	Role           deviceRole
 	InstallationID string
 	Name           string
-	Online         bool
-	LastSeen       time.Time
+	AppVersion     string
+	// ProtocolVersion is 0 for apps that predate DKS-257 and for devices not seen since a restart.
+	ProtocolVersion int
+	Online          bool
+	LastSeen        time.Time
 }
 
 type consoleDeviceGroup struct {
@@ -183,7 +186,10 @@ func (c *adminConsole) deviceGroups() []consoleDeviceGroup {
 	var unlinked []consoleDevice
 	for _, d := range registered {
 		id := deviceID{role: d.Role, installationID: d.InstallationID}
-		device := consoleDevice{Role: d.Role, InstallationID: d.InstallationID, Name: d.Name, Online: d.Online, LastSeen: d.LastSeen}
+		device := consoleDevice{
+			Role: d.Role, InstallationID: d.InstallationID, Name: d.Name, AppVersion: d.AppVersion,
+			ProtocolVersion: d.ProtocolVersion, Online: d.Online, LastSeen: d.LastSeen,
+		}
 		if _, linked := owners[id]; linked {
 			byID[id] = device
 		} else {

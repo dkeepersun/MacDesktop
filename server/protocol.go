@@ -74,6 +74,9 @@ type registration struct {
 	InstallationID string         `json:"installationId"`
 	AccessKey      string         `json:"accessKey,omitempty"`
 	SessionResume  *sessionResume `json:"sessionResume,omitempty"`
+	// Registrations without a version predate DKS-257 and count as protocol 0.
+	ProtocolVersion int    `json:"protocolVersion,omitempty"`
+	AppVersion      string `json:"appVersion,omitempty"`
 }
 
 // An empty object opts in. A report identifies an open or recently ended session.
@@ -174,6 +177,12 @@ type sessionEnded struct {
 	Reason    disconnectReason `json:"reason"`
 }
 
+// unknownMessage is well-formed JSON with a type this Go service does not know yet,
+// such as one a newer App sends.
+type unknownMessage struct {
+	envelope
+}
+
 func decodeMessage(data []byte) (any, error) {
 	// Unmarshal checks the entire frame's syntax and nesting depth before the token scan.
 	var header envelope
@@ -204,8 +213,10 @@ func decodeMessage(data []byte) (any, error) {
 		return decodeNegotiationMessage(data, header)
 	case typeSessionEnded:
 		message = new(sessionEnded)
+	case "":
+		return nil, fmt.Errorf("missing message type")
 	default:
-		return nil, fmt.Errorf("unknown message type %q", header.Type)
+		return &unknownMessage{envelope: header}, nil
 	}
 	if err := json.Unmarshal(data, message); err != nil {
 		return nil, err

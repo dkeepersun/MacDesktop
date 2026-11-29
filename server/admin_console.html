@@ -112,7 +112,7 @@
       <h3>{{.Title}}{{if .Note}} <span class="note">{{.Note}}</span>{{end}}</h3>
       {{if .Devices}}
       <table>
-        <thead><tr><th scope="col">名称</th><th scope="col">类型</th><th scope="col">状态</th><th scope="col">最后上线</th><th scope="col"><span class="muted">操作</span></th></tr></thead>
+        <thead><tr><th scope="col">名称</th><th scope="col">类型</th><th scope="col">状态</th><th scope="col">最后上线</th><th scope="col">App 版本</th><th scope="col"><span class="muted">操作</span></th></tr></thead>
         <tbody>
           {{range .Devices}}
           <tr>
@@ -120,6 +120,7 @@
             <td>{{roleName .Role}}</td>
             {{if .Online}}<td class="status online">在线</td>{{else}}<td class="status offline">离线</td>{{end}}
             <td>{{if .Online}}现在{{else}}{{localTime .LastSeen}}{{end}}</td>
+            <td>{{if .AppVersion}}{{.AppVersion}} <span class="muted">· 协议 {{.ProtocolVersion}}</span>{{else}}—{{end}}</td>
             <td class="actions">
               <form class="inline" method="post" action="/admin/devices/remove" data-confirm="移除「{{.Name}}」？它会立即断开。">
                 <input type="hidden" name="csrf" value="{{$csrf}}">
