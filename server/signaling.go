@@ -49,6 +49,13 @@ type registeredDevice struct {
 	shareCodeID string
 }
 
+// viaShareCode reports whether the device is a controller admitted with a share code (DKS-488).
+func (d *registeredDevice) viaShareCode() bool { return d.sharedHost != "" }
+
+// maxShareControllersPerHost bounds the controllers one host's share code admits at a time. They are
+// forgotten when they disconnect, so the bound also keeps a code from filling the device table.
+const maxShareControllersPerHost = 4
+
 type interruptedSessionStart struct {
 	controller deviceID
 	shownStart time.Time
@@ -81,6 +88,8 @@ const (
 	shareUserDeletedReason    = "主机的使用者已被删除"
 	shareHostSignedInReason   = "主机已重新登录，分享码已失效"
 	shareRemovedByAdminReason = "已被管理员断开"
+	shareDeviceInUseReason    = "这台控制端已在账号下登记，请登录账号，或请管理员先在管理台移除它"
+	shareHostFullReason       = "用分享码连接这台主机的控制端太多，请稍后再试"
 )
 
 // sharedControllerSuffix marks a share-code controller's name wherever it shows: the host's menu
@@ -103,6 +112,7 @@ type shareCodeStore interface {
 	createShareCode(hostInstallationID, credentialDigest string) (code, codeID string, err error)
 	shareCodeID(hostInstallationID, credentialDigest string) string
 	admitShareCode(code, address string) (shareAdmission, error)
+	hasDeviceCredential(role deviceRole, installationID string) bool
 }
 
 // registrationRejected closes a registration that does not authenticate.
@@ -118,6 +128,8 @@ var (
 	errDeviceCredentialRejected = &registrationRejected{invalidDeviceCredential, "device credential rejected"}
 	errShareCodeNotAdmitted     = &registrationRejected{shareCodeEnded, shareCodeRejectedReason}
 	errShareCodeAttempts        = &registrationRejected{shareCodeEnded, shareCodeAttemptsReason}
+	errShareCodeDeviceInUse     = &registrationRejected{shareCodeEnded, shareDeviceInUseReason}
+	errShareCodeHostFull        = &registrationRejected{shareCodeEnded, shareHostFullReason}
 )
 
 type peer struct {
@@ -224,6 +236,23 @@ func (s *signaling) authorizeRegistration(p *peer, message *registration) error 
 			return errShareCodeAttempts
 		case err != nil:
 			return errShareCodeNotAdmitted
+		}
+		// Like an account sign-in, a share code must not take over another device's installation ID,
+		// which other devices can learn: an account's controller, online or not, or a controller of
+		// another host's code. The same guest registering again replaces its own entry.
+		id := deviceID{role: roleController, installationID: message.InstallationID}
+		if existing := s.devices[id]; (existing != nil && existing.sharedHost != admitted.HostInstallationID) ||
+			s.shareCodes.hasDeviceCredential(roleController, message.InstallationID) {
+			return errShareCodeDeviceInUse
+		}
+		admittedAlready := 0
+		for otherID, entry := range s.devices {
+			if entry.sharedHost == admitted.HostInstallationID && otherID != id {
+				admittedAlready++
+			}
+		}
+		if admittedAlready >= maxShareControllersPerHost {
+			return errShareCodeHostFull
 		}
 		p.accountID, p.sharedHost, p.shareCodeID = admitted.AccountID, admitted.HostInstallationID, admitted.CodeID
 		return nil
@@ -488,7 +517,7 @@ func (s *signaling) register(p *peer, message *registration) error {
 		connectionOrder: p.connectionOrder, sessions: make(map[string]*session),
 		sharedHost: p.sharedHost, shareCodeID: p.shareCodeID,
 	}
-	if entry.sharedHost != "" {
+	if entry.viaShareCode() {
 		entry.name += sharedControllerSuffix
 	}
 	// An installation that signed in to another account, or switched between its account and a
@@ -647,6 +676,15 @@ func (s *signaling) disconnect(p *peer, interrupted bool) {
 		return
 	}
 	entry := s.devices[p.id]
+	if entry.viaShareCode() {
+		// A share-code controller is forgotten when it disconnects, with its sessions: kept offline it
+		// would take the place of the accounts' offline devices, and a session it kept over P2P could
+		// no longer be ended when the host replaces the code. It registers with the code again.
+		s.teardownDevice(p.id, entry, websocket.StatusNormalClosure, "")
+		s.broadcastDevices(entry.accountID)
+		s.notifyAdmin()
+		return
+	}
 	entry.peer = nil
 	entry.lastSeen = time.Now().UTC()
 	s.offlineDevices = append(s.offlineDevices, p.id)
@@ -700,8 +738,8 @@ func (s *signaling) broadcastDevices(accounts ...string) {
 		if !ok || id.role != roleController || entry.peer == nil {
 			continue
 		}
-		if entry.sharedHost != "" {
-			list = deviceList{envelope: envelope{Type: typeDeviceList}, Devices: s.sharedDeviceList(entry.sharedHost)}
+		if entry.viaShareCode() {
+			list = deviceList{envelope: envelope{Type: typeDeviceList}, Devices: s.sharedDeviceList(entry.sharedHost, id)}
 		}
 		entry.peer.send(list)
 	}
@@ -716,14 +754,22 @@ func (s *signaling) deviceList() []device {
 // controllers that borrow one of its hosts with a share code. The caller holds s.mu.
 func (s *signaling) accountDeviceList(accountID string) []device {
 	return s.filteredDeviceList(func(_ deviceID, entry *registeredDevice) bool {
-		return entry.accountID == accountID && entry.sharedHost == ""
+		return entry.accountID == accountID && !entry.viaShareCode()
 	})
 }
 
-// sharedDeviceList returns what a share-code controller sees: only its host. The caller holds s.mu.
-func (s *signaling) sharedDeviceList(hostInstallationID string) []device {
+// sharedDeviceList returns what a share-code controller sees: only its host. The controller in a
+// session with the host is named without its installation ID, unless it is the viewer itself: an
+// installation ID is what a registration claims. The caller holds s.mu.
+func (s *signaling) sharedDeviceList(hostInstallationID string, viewer deviceID) []device {
 	host := deviceID{role: roleHost, installationID: hostInstallationID}
-	return s.filteredDeviceList(func(id deviceID, _ *registeredDevice) bool { return id == host })
+	devices := s.filteredDeviceList(func(id deviceID, _ *registeredDevice) bool { return id == host })
+	for i, listed := range devices {
+		if listed.InUseBy != nil && listed.InUseBy.InstallationID != viewer.installationID {
+			devices[i].InUseBy = &deviceRef{Name: listed.InUseBy.Name}
+		}
+	}
+	return devices
 }
 
 // mayShareSession reports whether two devices may be in a session together: devices of one
@@ -733,10 +779,10 @@ func (s *signaling) mayShareSession(a, b deviceID) bool {
 	if first == nil || second == nil || first.accountID != second.accountID {
 		return false
 	}
-	if first.sharedHost != "" && b != (deviceID{role: roleHost, installationID: first.sharedHost}) {
+	if first.viaShareCode() && b != (deviceID{role: roleHost, installationID: first.sharedHost}) {
 		return false
 	}
-	return second.sharedHost == "" || a == deviceID{role: roleHost, installationID: second.sharedHost}
+	return !second.viaShareCode() || a == deviceID{role: roleHost, installationID: second.sharedHost}
 }
 
 func (s *signaling) filteredDeviceList(include func(deviceID, *registeredDevice) bool) []device {

@@ -215,13 +215,13 @@ func (s *signaling) writeDeviceRegistry(publish bool) error {
 	// Share-code controllers are not saved: after a restart they register with their code again,
 	// and a Go service that predates share codes would take them for the account's own controllers.
 	for _, id := range s.offlineDevices {
-		if entry := s.devices[id]; entry != nil && entry.peer == nil && entry.sharedHost == "" {
+		if entry := s.devices[id]; entry != nil && entry.peer == nil && !entry.viaShareCode() {
 			records = append(records, entry.registryRecord(id))
 		}
 	}
 	offlineCount := len(records)
 	for id, entry := range s.devices {
-		if entry.peer != nil && entry.sharedHost == "" {
+		if entry.peer != nil && !entry.viaShareCode() {
 			records = append(records, entry.registryRecord(id))
 		}
 	}

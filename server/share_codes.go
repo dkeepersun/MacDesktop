@@ -223,6 +223,15 @@ func (s *accountStore) shareCodeID(hostInstallationID, credentialDigest string) 
 	return ""
 }
 
+// hasDeviceCredential reports whether an installation holds a device credential of any account.
+func (s *accountStore) hasDeviceCredential(role deviceRole, installationID string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.ContainsFunc(s.data.Devices, func(d storedDeviceCredential) bool {
+		return d.Role == role && d.InstallationID == installationID
+	})
+}
+
 // admitShareCode checks a share code from a controller at address. Wrong codes count against the
 // address like failed sign-ins (maxFailuresPerAddress in failureWindow), so codes cannot be guessed.
 func (s *accountStore) admitShareCode(input, address string) (shareAdmission, error) {

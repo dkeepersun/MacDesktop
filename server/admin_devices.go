@@ -21,6 +21,8 @@ type registeredDeviceSnapshot struct {
 	ProtocolVersion int
 	Online          bool
 	LastSeen        time.Time
+	// ViaShareCode marks a controller admitted with a host's share code (DKS-488).
+	ViaShareCode bool
 }
 
 func (s *signaling) registeredDevices() []registeredDeviceSnapshot {
@@ -31,6 +33,7 @@ func (s *signaling) registeredDevices() []registeredDeviceSnapshot {
 		devices = append(devices, registeredDeviceSnapshot{
 			Role: id.role, InstallationID: id.installationID, Name: entry.name, AppVersion: entry.appVersion,
 			ProtocolVersion: entry.protocolVersion, Online: entry.peer != nil, LastSeen: entry.lastSeen,
+			ViaShareCode: entry.viaShareCode(),
 		})
 	}
 	sort.Slice(devices, func(i, j int) bool {
@@ -55,6 +58,14 @@ func (s *signaling) dropDevice(id deviceID, revoke func() (bool, error)) (droppe
 		revoked, err = revoke()
 		return false, revoked, err
 	}
+	if entry.viaShareCode() {
+		// It holds no credential, and it is never saved: there is nothing to revoke or write. 4008 makes
+		// it forget the code instead of registering with it again.
+		s.teardownDevice(id, entry, shareCodeEnded, shareRemovedByAdminReason)
+		s.broadcastDevices(entry.accountID)
+		s.notifyAdmin()
+		return true, false, nil
+	}
 	// Commit removal of the registration and its resume key before ending its
 	// live routes. Keep the entry available while notifying the other devices.
 	delete(s.devices, id)
@@ -71,13 +82,7 @@ func (s *signaling) dropDevice(id deviceID, revoke func() (bool, error)) (droppe
 		}
 		return false, false, err
 	}
-	if entry.sharedHost != "" {
-		// A share-code controller holds no credential: 4008 makes it forget the code instead of
-		// registering with it again.
-		s.teardownDevice(id, entry, shareCodeEnded, shareRemovedByAdminReason)
-	} else {
-		s.teardownDevice(id, entry, deviceRemoved, "device removed by the admin")
-	}
+	s.teardownDevice(id, entry, deviceRemoved, "device removed by the admin")
 	if id.role == roleHost {
 		// Its share code went with its credential.
 		s.dropShareControllers(id.installationID, "", shareHostRemovedReason)
@@ -223,7 +228,7 @@ func (s *signaling) dropAccount(accountID string, revoke func() error) error {
 	// controllers that borrowed one of its hosts with a share code belong to the account too.
 	restore()
 	for id, entry := range removed {
-		if entry.sharedHost != "" {
+		if entry.viaShareCode() {
 			s.teardownDevice(id, entry, shareCodeEnded, shareUserDeletedReason)
 		} else {
 			s.teardownDevice(id, entry, deviceRemoved, "device removed by the admin")
@@ -256,7 +261,7 @@ func (s *signaling) signOutControllers(accountID string) {
 	}
 	for id, entry := range s.devices {
 		// A share-code controller holds no credential of the account: the host's code still works.
-		if id.role != roleController || entry.accountID != accountID || entry.sharedHost != "" {
+		if id.role != roleController || entry.accountID != accountID || entry.viaShareCode() {
 			continue
 		}
 		// A session kept for signaling recovery is still a live P2P connection.
