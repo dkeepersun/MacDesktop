@@ -10,6 +10,8 @@
 	<array>
 		<string>zh-Hans</string>
 	</array>
+	<key>MacDesktopSourceRevision</key>
+	<string>$(MAC_DESKTOP_SOURCE_REVISION)</string>
 	<key>NSAppTransportSecurity</key>
 	<dict>
 		<key>NSAllowsLocalNetworking</key>

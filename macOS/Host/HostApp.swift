@@ -37,6 +37,7 @@ struct HostApp: App {
                     }
                     Button("导出诊断信息…", action: startup.exportDiagnostics)
                     Button("设置…") { startup.showSettings() }
+                    Button("关于主机") { AppAboutPanel.show() }
                     Button("退出主机") { NSApp.terminate(nil) }
                 }
             )
