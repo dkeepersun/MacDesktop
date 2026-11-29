@@ -7477,3 +7477,447 @@ private enum RestoreWindowOpening: CaseIterable { case pending, automatic, manua
     #expect(fixture.controller.state.label == "已断开（会话已结束）")
     #expect(fixture.controller.hostPermissionError == nil)
 }
+
+// MARK: - Account sign-in (DKS-264)
+
+/// The keychain stand-in: one credential, shared by "launches" of the controller in a test.
+private final class ControllerCredentialStorage: DeviceCredentialStorage, @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: StoredDeviceCredential?
+    /// Simulates a keychain that cannot be read at launch.
+    var failsToLoad = false
+
+    var credential: StoredDeviceCredential? { lock.withLock { stored } }
+
+    func load() -> StoredDeviceCredential? { lock.withLock { failsToLoad ? nil : stored } }
+
+    func save(_ credential: StoredDeviceCredential) -> Bool {
+        lock.withLock { stored = credential }
+        return true
+    }
+
+    func clear() -> Bool {
+        lock.withLock { stored = nil }
+        return true
+    }
+}
+
+/// Issues a new credential on every login, like the Go service, and records registrations.
+private final class ControllerAccountService: AccountService, @unchecked Sendable {
+    private let lock = NSLock()
+    private var logins = 0
+    private var registered: [String] = []
+
+    var registrations: [String] { lock.withLock { registered } }
+
+    func register(email: String, password: String, inviteCode: String) async throws(AccountError) -> Account {
+        lock.withLock { registered.append("\(email) \(inviteCode)") }
+        guard !inviteCode.isEmpty else { throw .inviteRequired }
+        return Account(id: "ACCOUNT", email: email, owner: false)
+    }
+
+    func login(email: String, password: String, device: AccountDevice) async throws(AccountError) -> SignedInAccount {
+        guard device.role == .controller, device.installationID == "install-1" else { throw .invalidDevice }
+        let number = lock.withLock {
+            logins += 1
+            return logins
+        }
+        return SignedInAccount(account: Account(id: "ACCOUNT", email: email, owner: true),
+                               deviceCredential: "CREDENTIAL-\(number)")
+    }
+}
+
+private let accountServer = "https://desktop.example:9443"
+private let accountHost = Device(role: .host, name: "Mac mini", installationID: "mini-1", online: true)
+
+@MainActor private func makeControllerAccount(
+    _ storage: ControllerCredentialStorage, service: ControllerAccountService = ControllerAccountService()
+) -> AccountSignIn {
+    AccountSignIn(device: AccountDevice(role: .controller, installationID: "install-1", name: "MacBook"),
+                  serverAddress: accountServer, storage: storage, makeService: { _ in service })
+}
+
+@MainActor private func makeAccountController(
+    _ account: AccountSignIn, clock: ReconnectClock = ReconnectClock(), peer: AnswerPeer = AnswerPeer(),
+    connections: @escaping () -> FakeSignalingConnection?
+) -> ControllerSessionEngine {
+    ControllerSessionEngine(
+        name: "MacBook", installationID: "install-1", makePeer: { _, _ in peer },
+        makeConnection: { _ in connections() }, account: account, now: { clock.now }, sleepUntil: clock.sleep
+    )
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func signedInControllerRegistersWithItsCredentialAndSeesItsHostsAfterARestart() async throws {
+    let keychain = ControllerCredentialStorage()
+    let firstLaunch = makeControllerAccount(keychain)
+    await firstLaunch.signIn(email: "owner@example.com", password: "correct horse battery")
+    #expect(keychain.credential?.credential == "CREDENTIAL-1")
+
+    // A new launch finds the credential in the keychain and registers with it instead of the access key.
+    let account = makeControllerAccount(keychain)
+    let connection = FakeSignalingConnection()
+    defer { connection.finish() }
+    let controller = makeAccountController(account) { connection }
+    controller.connect(to: accountServer, accessKey: "legacy-access-key")
+    try await connection.waitForRegistration()
+    #expect(connection.sent == [ControllerSignaling.registration(
+        name: "MacBook", installationID: "install-1", deviceCredential: "CREDENTIAL-1"
+    )])
+    #expect(connection.sent.first?.payload == .registerController(name: "MacBook", installationID: "install-1"))
+
+    try await connection.deliver(SignalingMessage(.deviceList([accountHost])))
+    #expect(controller.hosts == [accountHost])
+    #expect(controller.serverStatus == .connected("desktop.example"))
+    #expect(controller.signInNotice == nil)
+    #expect(!controller.needsSignIn)
+}
+
+/// Signs in, connects, receives the host and starts a session on the first connection.
+@MainActor private func signedInSession(
+    _ keychain: ControllerCredentialStorage, clock: ReconnectClock, peer: AnswerPeer
+) async throws -> (ControllerSessionEngine, AccountSignIn, FakeSignalingConnection, () -> Int) {
+    let account = makeControllerAccount(keychain)
+    await account.signIn(email: "owner@example.com", password: "correct horse battery")
+    let first = FakeSignalingConnection()
+    var connections = 0
+    let controller = makeAccountController(account, clock: clock, peer: peer) {
+        connections += 1
+        return connections == 1 ? first : FakeSignalingConnection()
+    }
+    controller.connect(to: accountServer, accessKey: "legacy-access-key")
+    try await first.waitForRegistration()
+    try await first.deliver(SignalingMessage(.deviceList([accountHost])))
+    try #require(await controller.requestSession(with: accountHost))
+    try await first.deliver(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
+    try #require(controller.state.active)
+    return (controller, account, first, { connections })
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func rejectedCredentialEndsTheSessionAndAsksToSignInWithoutRetrying() async throws {
+    let keychain = ControllerCredentialStorage()
+    let clock = ReconnectClock()
+    let peer = AnswerPeer()
+    let (controller, account, connection, connections) = try await signedInSession(keychain, clock: clock, peer: peer)
+    defer { connection.finish() }
+
+    connection.finish(throwing: .credentialRejected)
+    try #require(await waitFor(.seconds(1)) { controller.serverStatus == .failed(.credentialRejected) })
+    #expect(keychain.credential == nil)
+    guard case .signedOut(reason: .some) = account.state else {
+        Issue.record("the sign-in should explain why it signed out: \(account.state)")
+        return
+    }
+    #expect(controller.state == .disconnected(.controllerDisconnected))
+    #expect(peer.closed)
+    #expect(controller.hosts.isEmpty)
+    #expect(controller.needsSignIn)
+    #expect(controller.signInNotice == .offline)
+
+    // Reopening the main window must not retry with the access key and replace the explanation.
+    controller.connect(to: accountServer, accessKey: "legacy-access-key")
+    clock.advance(to: 120)
+    try await Task.sleep(for: .milliseconds(200))
+    #expect(connections() == 1)
+    #expect(controller.serverStatus == .failed(.credentialRejected))
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func accessKeyRefusedForASignedInControllerAsksToSignInAgain() async throws {
+    // The keychain holds a valid credential but cannot be read at launch, so the controller uses the access key.
+    let keychain = ControllerCredentialStorage()
+    await makeControllerAccount(keychain).signIn(email: "owner@example.com", password: "correct horse battery")
+    keychain.failsToLoad = true
+    let account = makeControllerAccount(keychain)
+    let clock = ReconnectClock()
+    var connections = 0
+    let controller = makeAccountController(account, clock: clock) {
+        connections += 1
+        let refused = FakeSignalingConnection()
+        refused.finish(throwing: .credentialRejected)
+        return refused
+    }
+    controller.connect(to: accountServer, accessKey: "legacy-access-key")
+    try #require(await waitFor(.seconds(1)) { controller.serverStatus == .failed(.accountRequired) })
+
+    // Nothing was registered with a credential, so the one in the keychain is kept.
+    #expect(keychain.credential?.credential == "CREDENTIAL-1")
+    #expect(account.state == .signedOut(reason: nil))
+    #expect(controller.signInNotice == .accountRequired)
+    #expect(controller.needsSignIn)
+    #expect(ServerConnectionFailure.accountRequired.localizedDescription == "这台控制端登录过账号，请重新登录")
+    clock.advance(to: 120)
+    try await Task.sleep(for: .milliseconds(200))
+    #expect(connections == 1)
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func aGoServiceWithoutAccountsExplainsWhyTheSignedInControllerCannotConnect() async throws {
+    let keychain = ControllerCredentialStorage()
+    let account = makeControllerAccount(keychain)
+    await account.signIn(email: "owner@example.com", password: "correct horse battery")
+    let clock = ReconnectClock()
+    var connections = 0
+    let controller = makeAccountController(account, clock: clock) {
+        connections += 1
+        // A Go service that predates accounts ignores the credential and asks for the access key.
+        let refused = FakeSignalingConnection()
+        refused.finish(throwing: .accessDenied)
+        return refused
+    }
+    controller.connect(to: accountServer, accessKey: "")
+    try #require(await waitFor(.seconds(1)) { controller.serverStatus == .failed(.accountsUnsupported) })
+    #expect(controller.accessKeyError == nil)
+    #expect(keychain.credential != nil)
+    #expect(!controller.needsSignIn)
+    clock.advance(to: 120)
+    try await Task.sleep(for: .milliseconds(200))
+    #expect(connections == 1)
+
+    // After the owner upgrades the Go service, saving the settings tries again with the credential.
+    controller.connect(to: accountServer, accessKey: "", retryRejectedAccessKey: true)
+    try #require(await waitFor(.seconds(1)) { connections == 2 })
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func signingInReconnectsWithTheNewCredential() async throws {
+    let account = makeControllerAccount(ControllerCredentialStorage())
+    var sockets: [FakeSignalingConnection] = []
+    let controller = makeAccountController(account) {
+        let socket = FakeSignalingConnection()
+        sockets.append(socket)
+        return socket
+    }
+    defer { sockets.forEach { $0.finish() } }
+    controller.connect(to: accountServer, accessKey: "legacy-access-key")
+    try #require(await waitFor(.seconds(1)) { sockets.count == 1 })
+    try await sockets[0].waitForRegistration()
+    try await sockets[0].deliver(SignalingMessage(.deviceList([])))
+    #expect(sockets[0].sent.first?.deviceCredential == nil)
+
+    await account.signIn(email: "owner@example.com", password: "correct horse battery")
+    try #require(await waitFor(.seconds(1)) { sockets.count == 2 })
+    try await sockets[1].waitForRegistration()
+    #expect(sockets[0].ended)
+    #expect(sockets[1].sent == [ControllerSignaling.registration(
+        name: "MacBook", installationID: "install-1", deviceCredential: "CREDENTIAL-1"
+    )])
+    try await sockets[1].deliver(SignalingMessage(.deviceList([accountHost])))
+    #expect(controller.hosts == [accountHost])
+    #expect(controller.signInNotice == nil)
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func signingOutForgetsTheCredentialEndsTheSessionAndStaysOffline() async throws {
+    let keychain = ControllerCredentialStorage()
+    let clock = ReconnectClock()
+    let peer = AnswerPeer()
+    let (controller, account, connection, connections) = try await signedInSession(keychain, clock: clock, peer: peer)
+    defer { connection.finish() }
+
+    await controller.signOut()
+    #expect(keychain.credential == nil)
+    #expect(account.state == .signedOut(reason: nil))
+    #expect(connection.sent.contains(SignalingMessage(.sessionEnded(sessionID: "session-1", reason: .peerEnded))))
+    #expect(controller.state == .disconnected(.peerEnded))
+    #expect(peer.closed)
+    try #require(await waitFor(.seconds(1)) { connection.ended })
+    #expect(controller.serverStatus == .failed(.signedOut))
+    #expect(controller.hosts.isEmpty)
+    #expect(controller.needsSignIn)
+    #expect(controller.signInNotice == .offline)
+
+    // It does not reconnect, with the access key or otherwise, until the next sign-in.
+    controller.connect(to: accountServer, accessKey: "legacy-access-key")
+    clock.advance(to: 120)
+    try await Task.sleep(for: .milliseconds(200))
+    #expect(connections() == 1)
+    await account.signIn(email: "owner@example.com", password: "correct horse battery")
+    try #require(await waitFor(.seconds(1)) { connections() == 2 })
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func signingOutDuringASessionReconnectStopsItWithoutRegisteringAgain() async throws {
+    let keychain = ControllerCredentialStorage()
+    let clock = ReconnectClock()
+    let peer = AnswerPeer()
+    let (controller, account, connection, connections) = try await signedInSession(keychain, clock: clock, peer: peer)
+    defer { connection.finish() }
+    peer.onInput?(.opened)
+    await peer.onPathChange?(.failed)
+    try #require(controller.state == .reconnecting)
+
+    await controller.signOut()
+    try #require(await waitFor(.seconds(1)) { connection.ended })
+    #expect(controller.state == .disconnected(.peerEnded))
+    #expect(controller.reconnectStartedAt == nil)
+    clock.advance(to: 120)
+    try await Task.sleep(for: .milliseconds(200))
+    #expect(connections() == 1)
+    #expect(controller.serverStatus == .failed(.signedOut))
+
+    // Signing in again does not resume the old session.
+    await account.signIn(email: "owner@example.com", password: "correct horse battery")
+    try #require(await waitFor(.seconds(1)) { connections() == 2 })
+    #expect(controller.state == .disconnected(.peerEnded))
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func savingTheSettingsAfterSigningOutTriesTheAccessKeyAgain() async throws {
+    // After the owner removes this controller in the admin console, the access key registers it again.
+    let keychain = ControllerCredentialStorage()
+    let (controller, _, connection, connections) = try await signedInSession(
+        keychain, clock: ReconnectClock(), peer: AnswerPeer()
+    )
+    defer { connection.finish() }
+    await controller.signOut()
+    controller.connect(to: accountServer, accessKey: "legacy-access-key", retryRejectedAccessKey: true)
+    try #require(await waitFor(.seconds(1)) { connections() == 2 })
+    #expect(controller.serverStatus == .reconnecting)
+    #expect(controller.signInNotice == .usingAccessKey)
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func aCredentialFromTheOldGoServiceIsNotSentToTheNewAddress() async throws {
+    let keychain = ControllerCredentialStorage()
+    let account = makeControllerAccount(keychain)
+    await account.signIn(email: "owner@example.com", password: "correct horse battery")
+    let connection = FakeSignalingConnection()
+    defer { connection.finish() }
+    let controller = makeAccountController(account) { connection }
+
+    controller.connect(to: "https://other.example:9443", accessKey: "legacy-access-key")
+    try await connection.waitForRegistration()
+    #expect(connection.sent == [ControllerSignaling.registration(
+        name: "MacBook", installationID: "install-1", accessKey: "legacy-access-key"
+    )])
+    #expect(account.credential == nil)
+    #expect(keychain.credential != nil, "the credential still works after switching back to its Go service")
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: [accountServer, "https://other.example:9443"])
+@MainActor func connectionTestSendsTheCredentialOnlyToItsGoService(address: String) async throws {
+    let account = makeControllerAccount(ControllerCredentialStorage())
+    await account.signIn(email: "owner@example.com", password: "correct horse battery")
+    let probe = FakeSignalingConnection()
+    defer { probe.finish() }
+    let controller = makeAccountController(account) { probe }
+    let testing = Task { try await controller.testConnection(to: address, name: "MacBook", accessKey: "legacy-access-key") }
+    try await probe.waitForRegistration()
+    try await probe.deliver(SignalingMessage(.deviceList([])))
+    try await testing.value
+
+    let registration = try #require(probe.sent.first)
+    if address == accountServer {
+        #expect(registration.payload == .registerControllerTest(name: "MacBook", installationID: "install-1"))
+        #expect(registration.deviceCredential == "CREDENTIAL-1")
+    } else {
+        #expect(registration.payload == .registerControllerTest(
+            name: "MacBook", installationID: "install-1", accessKey: "legacy-access-key"
+        ))
+        #expect(registration.deviceCredential == nil)
+    }
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: [
+    (true, SignalingExit.accessDenied, ServerConnectionFailure.accountsUnsupported),
+    (false, .credentialRejected, .accountRequired),
+])
+@MainActor func connectionTestExplainsAccountRefusals(
+    signedIn: Bool, exit: SignalingExit, expected: ServerConnectionFailure
+) async throws {
+    let keychain = ControllerCredentialStorage()
+    let account = makeControllerAccount(keychain)
+    if signedIn { await account.signIn(email: "owner@example.com", password: "correct horse battery") }
+    let controller = makeAccountController(account) {
+        let refused = FakeSignalingConnection()
+        refused.finish(throwing: exit)
+        return refused
+    }
+    await #expect(throws: expected) {
+        try await controller.testConnection(to: accountServer, name: "MacBook", accessKey: "legacy-access-key")
+    }
+    #expect(keychain.credential?.credential == (signedIn ? "CREDENTIAL-1" : nil), "a connection test forgets nothing")
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func removingTheControllerInTheAdminConsoleReturnsItToSignIn() async throws {
+    let keychain = ControllerCredentialStorage()
+    let account = makeControllerAccount(keychain)
+    await account.signIn(email: "owner@example.com", password: "correct horse battery")
+    let clock = ReconnectClock()
+    let peer = AnswerPeer()
+    let first = FakeSignalingConnection()
+    let revoked = FakeSignalingConnection()
+    revoked.finish(throwing: .credentialRejected)
+    var sockets = [first, revoked].makeIterator()
+    var connections = 0
+    let controller = makeAccountController(account, clock: clock, peer: peer) {
+        connections += 1
+        return sockets.next()
+    }
+    controller.connect(to: accountServer)
+    try await first.waitForRegistration()
+    try await first.deliver(SignalingMessage(.deviceList([accountHost])))
+    try #require(await controller.requestSession(with: accountHost))
+    try await first.deliver(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
+
+    // The Go service closes with 4005 and then refuses the revoked credential with 4007.
+    first.finish(throwing: .deviceRemoved)
+    try #require(await waitFor(.seconds(1)) { controller.state == .disconnected(.controllerDisconnected) })
+    #expect(peer.closed)
+    clock.advance(to: 8)
+    try #require(await waitFor(.seconds(1)) { controller.serverStatus == .failed(.credentialRejected) })
+    #expect(revoked.sent.first?.deviceCredential == "CREDENTIAL-1")
+    #expect(keychain.credential == nil)
+    #expect(controller.needsSignIn)
+    clock.advance(to: 120)
+    try await Task.sleep(for: .milliseconds(200))
+    #expect(connections == 2)
+}
+
+@Test @MainActor func registeringAsksForTheInviteCodeAndSubmitsIt() async {
+    let keychain = ControllerCredentialStorage()
+    let service = ControllerAccountService()
+    let account = makeControllerAccount(keychain, service: service)
+    var form = AccountSignInDraft()
+    form.email = "friend@example.com"
+    form.password = "friend password"
+    #expect(!form.showsInviteCode)
+    #expect(form.canSubmit)
+
+    // Registering shows the invite code field. A local Go service without accounts may not need one,
+    // so the Go service decides; when it asks for one, the form says so and sends the code next time.
+    form.registering = true
+    #expect(form.showsInviteCode)
+    await form.submit(to: account)
+    #expect(account.state == .signedOut(reason: AccountError.inviteRequired.message))
+    #expect(form.showsInviteCode)
+    form.inviteCode = " INVITE-1 "
+    #expect(form.canSubmit)
+    await form.submit(to: account)
+    #expect(service.registrations == ["friend@example.com ", "friend@example.com INVITE-1"])
+    #expect(keychain.credential?.credential == "CREDENTIAL-1")
+    #expect(account.credential?.email == "friend@example.com")
+}
+
+@Test func credentialRegistrationMatchesTheSharedFixture() throws {
+    let repository = (0..<5).reduce(URL(fileURLWithPath: #filePath)) { path, _ in path.deletingLastPathComponent() }
+    let fixture = try Data(contentsOf: repository.appending(path: "protocol/signaling/register-controller-credential.json"))
+    let decoded = try JSONDecoder().decode(SignalingMessage.self, from: fixture)
+    let registration = ControllerSignaling.registration(
+        name: "MacBook", installationID: "controller-1", accessKey: "ignored-next-to-a-credential",
+        deviceCredential: "DEVICECREDENTIALISSUEDBYTHEGOSERVICE"
+    )
+    #expect(decoded.payload == registration.payload)
+    #expect(decoded.deviceCredential == registration.deviceCredential)
+    let encoded = try JSONSerialization.jsonObject(with: JSONEncoder().encode(registration)) as? [String: Any]
+    #expect(encoded?["deviceCredential"] as? String == "DEVICECREDENTIALISSUEDBYTHEGOSERVICE")
+    #expect(encoded?.keys.contains("accessKey") == false)
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func controllerWithoutAnAccountKeepsUsingTheAccessKey() async throws {
+    let connection = FakeSignalingConnection()
+    defer { connection.finish() }
+    let controller = makeAccountController(makeControllerAccount(ControllerCredentialStorage())) { connection }
+    controller.connect(to: accountServer, accessKey: "legacy-access-key")
+    try await connection.waitForRegistration()
+    #expect(connection.sent == [ControllerSignaling.registration(
+        name: "MacBook", installationID: "install-1", accessKey: "legacy-access-key"
+    )])
+    try await connection.deliver(SignalingMessage(.deviceList([accountHost])))
+    #expect(controller.hosts == [accountHost])
+    #expect(controller.signInNotice == .usingAccessKey)
+    #expect(!controller.needsSignIn)
+}
