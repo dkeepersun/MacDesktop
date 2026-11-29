@@ -182,6 +182,11 @@ private struct HostSetup: View {
                     Text("用机主邀请你的账号登录。服务器上还没有账号时，选「注册新账号」并填机主设置码。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                    if !signaling.accessKey.isEmpty {
+                        Text("现在用访问密钥连接，可以先不登录。登录后，只有登录同一账号的控制端能看到这台主机。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                     AccountSignInForm(account)
                         .frame(minHeight: 220)
                 }
@@ -415,7 +420,9 @@ private final class HostStartup: NSObject, NSApplicationDelegate, NSWindowDelega
             self?.connectedCredential = nil
             self?.showSetup()
         }
-        if account.credential == nil {
+        // Until controllers can sign in (DKS-264), a host on the access key keeps working without an account:
+        // open the setup window for sign-in only when there is nothing else to register with.
+        if account.credential == nil && signaling.accessKey.isEmpty {
             showSetup()
         } else {
             showGuideWhenPermissionStatusIsKnown()

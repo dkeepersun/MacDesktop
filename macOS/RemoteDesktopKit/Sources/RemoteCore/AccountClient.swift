@@ -55,6 +55,8 @@ public enum AccountError: Error, Equatable, Sendable {
     case invalidCredentials
     case tooManyAttempts(retryAfterSeconds: Int?)
     case invalidServerAddress
+    /// The Go service has no account API yet: it predates DKS-261.
+    case accountsUnsupported
     case unexpectedResponse(status: Int)
     case network(String)
 
@@ -72,6 +74,7 @@ public enum AccountError: Error, Equatable, Sendable {
         case let .tooManyAttempts(seconds):
             if let seconds { "尝试次数过多，请 \(max(1, (seconds + 59) / 60)) 分钟后再试。" } else { "尝试次数过多，请稍后再试。" }
         case .invalidServerAddress: "服务器地址不对。"
+        case .accountsUnsupported: "这台 Go 服务还不支持账号登录，请机主先升级 Go 服务。升级前可以继续用访问密钥连接。"
         case let .network(description): "连不上服务器：\(description)"
         }
     }
@@ -179,7 +182,9 @@ public struct AccountClient: Sendable {
         case "tooManyAttempts":
             let retryAfter = response.value(forHTTPHeaderField: "Retry-After").flatMap { Int($0) }
             return .tooManyAttempts(retryAfterSeconds: retryAfter)
-        default: return .unexpectedResponse(status: status)
+        default:
+            // A Go service without the account API answers its catch-all 404 page.
+            return code == nil && status == 404 ? .accountsUnsupported : .unexpectedResponse(status: status)
         }
     }
 }
