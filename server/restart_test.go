@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"golang.org/x/crypto/bcrypt"
 )
 
 func configureTestRegistry(t *testing.T) string {
@@ -40,6 +41,10 @@ func startRegistryTestServer(t *testing.T) *httptest.Server {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The first admin sign-in hashes the password and, on a restarted service, also creates the
+	// dummy hash before comparing. At the default cost each one takes seconds under -race on a
+	// loaded machine, longer than the admin client's timeout.
+	server.accounts.passwordCost = bcrypt.MinCost
 	var requests sync.WaitGroup
 	testServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests.Add(1)

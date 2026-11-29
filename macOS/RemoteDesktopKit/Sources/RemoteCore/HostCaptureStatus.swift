@@ -53,17 +53,43 @@ public enum HostCaptureInterruption: String, Codable, CaseIterable, Sendable {
     }
 }
 
+/// A change of the shared display that someone made on the Mac mini, which the host follows without ending
+/// the session (DKS-272).
+public enum HostDisplayChange: String, Codable, Sendable {
+    /// The shared display's resolution or scaling changed.
+    case resolution
+    /// The host now shares another display, for example after the shared one was unplugged.
+    case display
+    /// A change this build does not know, from a newer host.
+    case other
+
+    public init(from decoder: Decoder) throws {
+        self = Self(rawValue: try decoder.singleValueContainer().decode(String.self)) ?? .other
+    }
+
+    public var title: String {
+        switch self {
+        case .resolution: "Mac mini 的分辨率已改变"
+        case .display: "Mac mini 的显示器已切换"
+        case .other: "Mac mini 的显示器有变化"
+        }
+    }
+}
+
 /// The host's capture state, sent on the input channel when it changes and when the channel opens.
 ///
 /// A missing `interruption` means capture works again. A controller that predates this message
-/// drops it like any other unknown input-channel message.
+/// drops it like any other unknown input-channel message. `displayChange` is set while the host restarts
+/// capture for a display changed on the Mac mini; controllers that predate it ignore the field.
 public struct HostCaptureStatus: Codable, Equatable, Sendable {
     private enum Kind: String, Codable { case hostCaptureStatus }
     package static let maxFrameBytes = 256
     private var type = Kind.hostCaptureStatus
     public let interruption: HostCaptureInterruption?
+    public let displayChange: HostDisplayChange?
 
-    public init(interruption: HostCaptureInterruption?) {
+    public init(interruption: HostCaptureInterruption?, displayChange: HostDisplayChange? = nil) {
         self.interruption = interruption
+        self.displayChange = displayChange
     }
 }

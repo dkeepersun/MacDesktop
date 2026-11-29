@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"golang.org/x/crypto/bcrypt"
 )
 
 func TestSignalingServesHTTPSAndWSS(t *testing.T) {
@@ -474,6 +475,9 @@ func startGoService(t *testing.T) string {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Owner setup hashes the password. At the default cost that takes seconds under -race on a
+	// loaded machine, longer than the test clients' timeout.
+	server.accounts.passwordCost = bcrypt.MinCost
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)

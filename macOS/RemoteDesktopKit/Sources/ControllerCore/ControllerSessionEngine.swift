@@ -87,6 +87,8 @@ enum MouseInputDropReason: String {
     }
     /// Why the host sends no new pictures while the session continues; nil while capture works.
     public private(set) var hostCaptureInterruption: HostCaptureInterruption?
+    /// A change of the shared display made on the Mac mini, while the host restarts capture for it (DKS-272).
+    public private(set) var hostDisplayChange: HostDisplayChange?
     private let access: any ControllerPermissionAccess
     @ObservationIgnored private var permissionMonitor: Task<Void, Never>?
     public private(set) var accessibilityGranted: Bool
@@ -1503,13 +1505,15 @@ enum MouseInputDropReason: String {
                         inputLogger.notice("WebRTC reported input channel closed")
                         hostVideoSample = nil
                         hostCaptureInterruption = nil
+                        hostDisplayChange = nil
                         inputEchoRTTAtChannelClose = inputEchoRTT ?? inputEchoRTTAtChannelClose
                         clearInput()
                     case .hostVideoDiagnostics(let sample) where inputChannelState == .open:
                         hostVideoSample = (sample, now())
                     case .hostCaptureStatus(let status) where inputChannelState == .open:
-                        inputLogger.notice("Host capture interruption=\(status.interruption?.rawValue ?? "none", privacy: .public)")
+                        inputLogger.notice("Host capture interruption=\(status.interruption?.rawValue ?? "none", privacy: .public) displayChange=\(status.displayChange?.rawValue ?? "none", privacy: .public)")
                         hostCaptureInterruption = status.interruption
+                        hostDisplayChange = status.displayChange
                     case .message(let message) where inputChannelState == .open:
                         switch message.action {
                         case .echo:
@@ -1873,6 +1877,7 @@ enum MouseInputDropReason: String {
         inputEchoRTTAtChannelClose = nil
         hostVideoSample = nil
         hostCaptureInterruption = nil
+        hostDisplayChange = nil
         currentCursor = nil
         cursorImages = CursorImages()
         if inputChannelState != .closed { inputLogger.notice("Closing input channel during session teardown") }

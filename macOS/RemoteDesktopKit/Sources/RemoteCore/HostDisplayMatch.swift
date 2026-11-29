@@ -11,6 +11,8 @@ public struct HostDisplayMatch: Codable, Equatable, Sendable {
         case noSuitableMode
         /// macOS refused the switch, or the shared display went away.
         case switchFailed
+        /// Someone changed the shared display on the Mac mini during the session; their choice stays (DKS-272).
+        case changedOnHost
         /// A result this build does not know, from a newer host.
         case other
 
@@ -40,6 +42,7 @@ public struct HostDisplayMatch: Codable, Equatable, Sendable {
         case .alreadyMatching: return "主机分辨率已匹配"
         case .noSuitableMode: return "共享显示器没有宽高比相差 3% 以内的模式，保持原分辨率"
         case .switchFailed: return "切换失败，保持原分辨率"
+        case .changedOnHost: return "Mac mini 上改了显示器设置，保留它的选择"
         case .other: return "未知"
         }
     }
