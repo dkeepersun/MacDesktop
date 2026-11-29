@@ -16,8 +16,8 @@ import (
 	"time"
 )
 
-// The admin console signs in the admin (ADR 0005, DKS-487), who creates and manages the users,
-// and replaces the access-key gate on "/" and "/events". Every page is server-rendered; every
+// The admin console signs in the admin (ADR 0005, DKS-487), who creates and manages the users.
+// It serves "/" and "/events". Every page is server-rendered; every
 // change is a POST form that redirects back to "/". While the admin still has the initial
 // password, the console only lets them change it or sign out.
 
@@ -123,8 +123,7 @@ func newAdminConsole(signaling *signaling, accounts *accountStore) *adminConsole
 	}
 }
 
-// register adds the console's routes. They are more specific than the signaling handler's
-// "/" and "/events", so they replace its access-key gate.
+// register adds the console's routes next to the signaling handler's "/ws".
 func (c *adminConsole) register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /{$}", c.servePage)
 	mux.HandleFunc("GET /events", c.serveEvents)

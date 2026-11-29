@@ -2,6 +2,7 @@
   "type": "registerController",
   "name": "MacBook",
   "installationId": "controller-1",
+  "deviceCredential": "DEVICECREDENTIALISSUEDBYTHEGOSERVICE",
   "authorization": "reserved-for-phase-3",
   "protocolVersion": 1,
   "appVersion": "0.1.0"

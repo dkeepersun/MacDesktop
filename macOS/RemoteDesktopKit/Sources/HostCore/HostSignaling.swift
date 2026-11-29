@@ -190,9 +190,10 @@ public enum HostSignInNotice: Equatable, Sendable {
                     // A Go service that predates accounts ignores the credential and asks for the access key.
                     stopRetrying(.unavailable(reason: "Go 服务不支持账号登录，请升级 Go 服务"))
                     return
-                case .accessDenied, .accountRequired:
-                    // Not signed in. A Go service that predates D-10 asks for the access key instead (4003),
-                    // which this App no longer has.
+                case .accessDenied, .accountRequired, .credentialRejected where registration.deviceCredential == nil:
+                    // Not signed in. A Go service that predates D-10 asks for the access key instead (4003), which
+                    // this App no longer has, or refuses it for an installation that signed in before (4007). There
+                    // is no credential to forget (a failed keychain read must not delete a valid one).
                     guard !Task.isCancelled, shutdownTask == nil else { return }
                     stopRetrying(.accountRequired)
                     onSignInRequired?()
@@ -205,17 +206,12 @@ public enum HostSignInNotice: Equatable, Sendable {
                     return
                 case .credentialRejected:
                     guard !Task.isCancelled, shutdownTask == nil else { return }
-                    if let rejected = registration.deviceCredential {
-                        // Retrying with the same credential would be refused forever: sign in again instead.
-                        // Forget only that credential; a sign-in may have replaced it meanwhile.
-                        if account?.credential?.credential == rejected { account?.credentialRejected() }
-                        stopRetrying(.signedOut)
-                    } else {
-                        // A Go service that predates D-10 refused a registration without a credential because
-                        // the host signed in before. There is no credential to forget (a failed keychain read
-                        // must not delete a valid one).
-                        stopRetrying(.accountRequired)
+                    // Retrying with the same credential would be refused forever: sign in again instead.
+                    // Forget only that credential; a sign-in may have replaced it meanwhile.
+                    if let rejected = registration.deviceCredential, account?.credential?.credential == rejected {
+                        account?.credentialRejected()
                     }
+                    stopRetrying(.signedOut)
                     onSignInRequired?()
                     return
                 }

@@ -153,6 +153,17 @@ func TestARegistrationWithoutADeviceCredentialIsToldToSignIn(t *testing.T) {
 	waitForDevices(t, c.signaling, func(devices []registeredDeviceSnapshot) bool { return len(devices) == 0 })
 }
 
+// The Apps read 需要登录 from the close reason; the shared fixture keeps both sides in step.
+func TestTheSignInRequiredReasonMatchesTheSharedFixture(t *testing.T) {
+	fixture, err := os.ReadFile("../protocol/signaling/close-reasons/sign-in-required.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reason := strings.TrimSpace(string(fixture)); reason != signInRequiredReason || len(reason) > 123 {
+		t.Fatalf("close reason %q does not match the fixture %q or does not fit a close frame", signInRequiredReason, reason)
+	}
+}
+
 func TestRejectedDeviceCredentialsCloseWithTheirOwnStatus(t *testing.T) {
 	c := newCredentialTest(t)
 	c.account("owner@example.com")
