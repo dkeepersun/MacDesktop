@@ -31,16 +31,20 @@ public struct PeerStatistics: Sendable {
         public let qp: Int
         public let averageQP: Double
         public let clarityDuration: Duration?
+        public let isClarityDurationEstimated: Bool
         package let measuredFrom: ContinuousClock.Instant?
 
-        public init(qp: Int, averageQP: Double, clarityDuration: Duration?) {
-            self.init(qp: qp, averageQP: averageQP, clarityDuration: clarityDuration, measuredFrom: nil)
+        public init(qp: Int, averageQP: Double, clarityDuration: Duration?, isClarityDurationEstimated: Bool = false) {
+            self.init(qp: qp, averageQP: averageQP, clarityDuration: clarityDuration,
+                      isClarityDurationEstimated: isClarityDurationEstimated, measuredFrom: nil)
         }
 
-        package init(qp: Int, averageQP: Double, clarityDuration: Duration?, measuredFrom: ContinuousClock.Instant?) {
+        package init(qp: Int, averageQP: Double, clarityDuration: Duration?, isClarityDurationEstimated: Bool,
+                     measuredFrom: ContinuousClock.Instant?) {
             self.qp = qp
             self.averageQP = averageQP
             self.clarityDuration = clarityDuration
+            self.isClarityDurationEstimated = isClarityDurationEstimated
             self.measuredFrom = measuredFrom
         }
     }

@@ -167,6 +167,10 @@ public struct ControllerSessionStatistics: Sendable {
 
     private func latencyFields(for output: Output) -> [(label: String, value: String)] {
         let milliseconds = output.millisecondsUnit
+        var clarity = Self.format(decodedVideoQuality?.clarityDuration, unit: milliseconds)
+        if let quality = decodedVideoQuality, quality.clarityDuration != nil, quality.isClarityDurationEstimated {
+            clarity += "（估算）"
+        }
         return [
             ("估算单程延迟", diagnosticValue(estimatedLatencyMilliseconds, unit: milliseconds)),
             ("主机编码", diagnosticValue(hostVideo?.encodeMilliseconds, unit: milliseconds)),
@@ -175,7 +179,7 @@ public struct ControllerSessionStatistics: Sendable {
             ("抖动缓冲目标", diagnosticValue(jitterBufferTargetMilliseconds, unit: milliseconds)),
             ("解码", diagnosticValue(decodeMilliseconds, unit: milliseconds)),
             ("解码帧 QP", diagnosticValue(decodedVideoQuality.map { Double($0.qp) })),
-            ("画面清晰用时", Self.format(decodedVideoQuality?.clarityDuration, unit: milliseconds)),
+            ("画面清晰用时", clarity),
             ("处理", diagnosticValue(processingMilliseconds, unit: milliseconds)),
             ("渲染一帧估算", diagnosticValue(renderIntervalMilliseconds, unit: milliseconds)),
             ("累计丢帧", diagnosticValue(framesDropped)),

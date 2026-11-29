@@ -86,7 +86,8 @@ final class ObservedH264Encoder: RTCVideoEncoderH264 {
         let options: SharedDisplayFrameOptions
     }
 
-    private let log: VideoEncoderLog
+    private let log: VideoEncoderLog?
+    private let refinementReceipts: VideoRefinementReceipts
     private let pendingFrames = Mutex<[PendingFrame]>([])
     // WebRTC applies encoder settings and submits frames on the encoder queue.
     private var targetBitrateKbit: UInt32 = 0
@@ -96,8 +97,9 @@ final class ObservedH264Encoder: RTCVideoEncoderH264 {
     private var firstTimestamp: Int64?
     private var previousTimestamp: Int64?
 
-    init(codecInfo: RTCVideoCodecInfo, log: VideoEncoderLog) {
+    init(codecInfo: RTCVideoCodecInfo, log: VideoEncoderLog?, refinementReceipts: VideoRefinementReceipts) {
         self.log = log
+        self.refinementReceipts = refinementReceipts
         super.init(codecInfo: codecInfo)
     }
 
@@ -108,7 +110,12 @@ final class ObservedH264Encoder: RTCVideoEncoderH264 {
         previousTimestamp = nil
         firstTimestamp = nil
         sparseFrameRateLimit = nil
-        return log.capturing { super.startEncode(with: settings, numberOfCores: numberOfCores) }
+        return capturing { super.startEncode(with: settings, numberOfCores: numberOfCores) }
+    }
+
+    private func capturing(_ encode: () -> Int) -> Int {
+        if let log { return log.capturing(encode) }
+        return encode()
     }
 
     private var effectiveFrameRate: UInt32 {
@@ -127,18 +134,19 @@ final class ObservedH264Encoder: RTCVideoEncoderH264 {
             super.setCallback(nil)
             return
         }
-        super.setCallback { [log, weak self] frame, info in
-            if frame.frameType == .videoFrameKey { log.recordKeyFrame(bytes: frame.buffer.count) }
+        super.setCallback { [log, refinementReceipts, weak self] frame, info in
+            let isKeyFrame = frame.frameType == .videoFrameKey
+            if isKeyFrame { log?.recordKeyFrame(bytes: frame.buffer.count) }
             let options = self?.pendingFrames.withLock { pending -> SharedDisplayFrameOptions? in
                 guard let index = pending.firstIndex(where: { $0.timestamp == frame.timeStamp }) else { return nil }
                 return pending.remove(at: index).options
             }
+            let meetsRequest = options?.forceKeyFrame != true || isKeyFrame
+            let receiptID = meetsRequest ? options?.onDelivered.flatMap { refinementReceipts.register($0) } : nil
             frame.buffer = H264FrameQP.attaching(frame.qp.intValue, refinementAge: options?.refinementAge ?? .zero,
-                                                 to: frame.buffer)
+                                                 receiptID: receiptID, to: frame.buffer)
             let accepted = callback(frame, info)
-            if accepted, let options, !options.forceKeyFrame || frame.frameType == .videoFrameKey {
-                options.onEncoded?()
-            }
+            if accepted, meetsRequest { options?.onEncoded?() }
             return accepted
         }
     }
@@ -174,6 +182,6 @@ final class ObservedH264Encoder: RTCVideoEncoderH264 {
         }
         let frameTypes = options?.forceKeyFrame == true
             ? [NSNumber(value: RTCFrameType.videoFrameKey.rawValue)] : frameTypes
-        return log.capturing { super.encode(frame, codecSpecificInfo: info, frameTypes: frameTypes) }
+        return capturing { super.encode(frame, codecSpecificInfo: info, frameTypes: frameTypes) }
     }
 }

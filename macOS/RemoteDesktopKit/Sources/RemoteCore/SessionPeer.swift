@@ -2,7 +2,7 @@ import CoreVideo
 import Foundation
 
 package enum SessionDataChannelLabel: String, Sendable {
-    case input, pointer, transfer
+    case input, pointer, transfer, videoRefinement
 }
 
 public enum InputChannelEvent: Sendable {
@@ -49,15 +49,20 @@ public struct SharedDisplayFrameOptions: Sendable {
     public let refinementAge: Duration
     public let forceKeyFrame: Bool
     public let onEncoded: (@Sendable () -> Void)?
+    public let onDelivered: (@Sendable () -> Void)?
 
-    public init(refinementAge: Duration = .zero, forceKeyFrame: Bool = false, onEncoded: (@Sendable () -> Void)? = nil) {
+    public init(refinementAge: Duration = .zero, forceKeyFrame: Bool = false, onEncoded: (@Sendable () -> Void)? = nil,
+                onDelivered: (@Sendable () -> Void)? = nil) {
         self.refinementAge = refinementAge
         self.forceKeyFrame = forceKeyFrame
         self.onEncoded = onEncoded
+        self.onDelivered = onDelivered
     }
 }
 
 public protocol SharedDisplayVideoSink: AnyObject, Sendable {
+    /// Whether the controller can acknowledge a refinement after decoding it.
+    var confirmsRefinementDelivery: Bool { get }
     /// Returns whether the transport accepted the frame. The optional callback runs when the encoder produces it.
     @discardableResult func capture(
         _ buffer: CVPixelBuffer, timestampNanoseconds: Int64, options: SharedDisplayFrameOptions
@@ -65,6 +70,8 @@ public protocol SharedDisplayVideoSink: AnyObject, Sendable {
 }
 
 public extension SharedDisplayVideoSink {
+    var confirmsRefinementDelivery: Bool { false }
+
     @discardableResult func capture(
         _ buffer: CVPixelBuffer, timestampNanoseconds: Int64, onEncoded: (@Sendable () -> Void)? = nil
     ) -> Bool {

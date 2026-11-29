@@ -1539,6 +1539,12 @@ private func echo(for input: InputMessage) -> InputMessage {
     let measured = try #require(await fixture.controller.sampleStatistics())
     #expect(measured.videoLatencyFields.contains { $0.label == "解码帧 QP" && $0.value == 22.formatted() })
     #expect(measured.videoLatencyFields.contains { $0.label == "画面清晰用时" && $0.value == "\(145.formatted()) 毫秒" })
+
+    fixture.peer.report = PeerStatistics(decodedVideoQuality: .init(
+        qp: 23, averageQP: 24.5, clarityDuration: .milliseconds(150), isClarityDurationEstimated: true
+    ))
+    let estimated = try #require(await fixture.controller.sampleStatistics())
+    #expect(estimated.videoLatencyFields.contains { $0.label == "画面清晰用时" && $0.value == "\(150.formatted()) 毫秒（估算）" })
 }
 
 private let qualitySamples: [(Double?, Double?, Double?, ControllerSessionStatistics.ConnectionQuality)] = [

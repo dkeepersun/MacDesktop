@@ -128,11 +128,13 @@ private final class DisplayFrameCounter: Sendable {
 // The stream callbacks and requests from the session engine run on queue.
 final class DisplayStreamOutput: NSObject, SCStreamOutput, @unchecked Sendable {
     private static let refinementInterval = Duration.milliseconds(90)
+    private static let deliveryRetryInterval = Duration.milliseconds(750)
     private static let refinementCount = 3
     private static let startupRefinementCount = 5
 
     private final class RefreshCompletion: Sendable {
         let encoded = Mutex(false)
+        let delivered = Mutex(false)
     }
 
     private struct PendingFrame {
@@ -223,14 +225,20 @@ final class DisplayStreamOutput: NSObject, SCStreamOutput, @unchecked Sendable {
     private func refreshIfIdle(sendingTo sink: any SharedDisplayVideoSink, immediately: Bool = false) {
         guard var pendingFrame, let lastTimestamp else { return }
         let encoded = pendingFrame.refresh?.encoded.withLock { $0 } == true
-        if pendingFrame.refinementAttempts >= pendingFrame.refinementLimit, encoded { return }
+        let burstFinished = pendingFrame.refinementAttempts >= pendingFrame.refinementLimit
+        let needsReceipt = sink.confirmsRefinementDelivery && pendingFrame.refresh?.delivered.withLock { $0 } != true
+        let retryDelivery = burstFinished && encoded && needsReceipt
+        if burstFinished, encoded, !needsReceipt { return }
 
         let sampledAt = now()
         let idleTime = pendingFrame.lastSubmission.duration(to: sampledAt)
         if pendingFrame.submitted, !immediately {
             // Back off if WebRTC suspended the encoder and discarded the refinement burst.
-            let interval: Duration = pendingFrame.refinementAttempts < pendingFrame.refinementLimit
-                ? Self.refinementInterval : .seconds(1)
+            let interval: Duration = switch (burstFinished, retryDelivery) {
+            case (false, _): Self.refinementInterval
+            case (true, true): Self.deliveryRetryInterval
+            case (true, false): .seconds(1)
+            }
             guard idleTime >= interval else { return }
         }
         let elapsed = idleTime.components
@@ -247,9 +255,13 @@ final class DisplayStreamOutput: NSObject, SCStreamOutput, @unchecked Sendable {
                 recovery?.encoded.withLock { $0 = true }
             }
         }
+        let onDelivered = pendingFrame.refresh.map { refresh in
+            { @Sendable in refresh.delivered.withLock { $0 = true } }
+        }
         let refinementAge = pendingFrame.capturedAt.duration(to: sampledAt)
         guard sink.capture(pendingFrame.buffer, timestampNanoseconds: timestamp, options: .init(
-            refinementAge: refinementAge, forceKeyFrame: recovery != nil, onEncoded: onEncoded
+            refinementAge: refinementAge, forceKeyFrame: recovery != nil || retryDelivery,
+            onEncoded: onEncoded, onDelivered: onDelivered
         )) else { return }
         self.lastTimestamp = timestamp
         pendingFrame.lastSubmission = sampledAt

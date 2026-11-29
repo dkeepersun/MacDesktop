@@ -12,6 +12,10 @@ private final class SessionVideoSink: SharedDisplayVideoSink {
         self.destination = Mutex(destination)
     }
 
+    var confirmsRefinementDelivery: Bool {
+        destination.withLock { $0 }?.confirmsRefinementDelivery == true
+    }
+
     func capture(
         _ buffer: CVPixelBuffer, timestampNanoseconds: Int64, options: SharedDisplayFrameOptions
     ) -> Bool {
