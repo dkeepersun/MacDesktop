@@ -5,20 +5,26 @@ import Testing
 private let installed = "/Applications/MacDesktop Host.app"
 private let renamedFrom = "/Applications/Host.app"
 
-@Test @MainActor func hostRegistersLoginItemOnlyOnFirstLaunch() throws {
+/// DKS-510: a host that has not signed in does not turn launch at login on.
+@Test @MainActor func hostRegistersLoginItemOnlyAtTheFirstSignIn() throws {
     let suite = "HostLoginItemSettingsTests.\(UUID())"
     let defaults = try #require(UserDefaults(suiteName: suite))
     defer { defaults.removePersistentDomain(forName: suite) }
     let access = RecordingLoginItemAccess()
 
+    let signedOut = HostLoginItemSettings(access: access, defaults: defaults, bundlePath: installed)
+    signedOut.updateOnLaunch()
+    #expect(!signedOut.isEnabled)
+    #expect(access.actions.isEmpty)
+
     let firstLaunch = HostLoginItemSettings(access: access, defaults: defaults, bundlePath: installed)
-    firstLaunch.updateOnLaunch()
+    firstLaunch.launchSignedIn()
     #expect(firstLaunch.isEnabled)
     #expect(access.actions == [.register])
 
     access.status = .notRegistered
     let nextLaunch = HostLoginItemSettings(access: access, defaults: defaults, bundlePath: installed)
-    nextLaunch.updateOnLaunch()
+    nextLaunch.launchSignedIn()
     #expect(!nextLaunch.isEnabled)
     #expect(access.actions == [.register])
 }
@@ -32,14 +38,14 @@ private let renamedFrom = "/Applications/Host.app"
     access.registrationFails = true
 
     let firstLaunch = HostLoginItemSettings(access: access, defaults: defaults, bundlePath: installed)
-    firstLaunch.updateOnLaunch()
+    firstLaunch.launchSignedIn()
     #expect(access.actions == [.register])
     #expect(!firstLaunch.isEnabled)
 
     access.statusAfterRegister = .enabled
     access.registrationFails = false
     let nextLaunch = HostLoginItemSettings(access: access, defaults: defaults, bundlePath: installed)
-    nextLaunch.updateOnLaunch()
+    nextLaunch.launchSignedIn()
     #expect(nextLaunch.isEnabled)
     #expect(access.actions == [.register, .register])
 }
@@ -50,9 +56,9 @@ private let renamedFrom = "/Applications/Host.app"
     defer { defaults.removePersistentDomain(forName: suite) }
     let access = RecordingLoginItemAccess()
 
-    HostLoginItemSettings(access: access, defaults: defaults, bundlePath: installed).updateOnLaunch()
+    HostLoginItemSettings(access: access, defaults: defaults, bundlePath: installed).launchSignedIn()
     let nextLaunch = HostLoginItemSettings(access: access, defaults: defaults, bundlePath: installed)
-    nextLaunch.updateOnLaunch()
+    nextLaunch.launchSignedIn()
 
     #expect(nextLaunch.isEnabled)
     #expect(access.actions == [.register])
@@ -65,15 +71,15 @@ private let renamedFrom = "/Applications/Host.app"
     let defaults = try #require(UserDefaults(suiteName: suite))
     defer { defaults.removePersistentDomain(forName: suite) }
     let access = RecordingLoginItemAccess()
-    HostLoginItemSettings(access: access, defaults: defaults, bundlePath: renamedFrom).updateOnLaunch()
+    HostLoginItemSettings(access: access, defaults: defaults, bundlePath: renamedFrom).launchSignedIn()
 
     let moved = HostLoginItemSettings(access: access, defaults: defaults, bundlePath: installed)
-    moved.updateOnLaunch()
+    moved.launchSignedIn()
     #expect(moved.isEnabled)
     #expect(!moved.updateFailed)
     #expect(access.actions == [.register, .unregister, .register])
 
-    HostLoginItemSettings(access: access, defaults: defaults, bundlePath: installed).updateOnLaunch()
+    HostLoginItemSettings(access: access, defaults: defaults, bundlePath: installed).launchSignedIn()
     #expect(access.actions == [.register, .unregister, .register])
 }
 
@@ -83,18 +89,18 @@ private let renamedFrom = "/Applications/Host.app"
     let defaults = try #require(UserDefaults(suiteName: suite))
     defer { defaults.removePersistentDomain(forName: suite) }
     let access = RecordingLoginItemAccess()
-    HostLoginItemSettings(access: access, defaults: defaults, bundlePath: renamedFrom).updateOnLaunch()
+    HostLoginItemSettings(access: access, defaults: defaults, bundlePath: renamedFrom).launchSignedIn()
     access.statusAfterRegister = .requiresApproval
 
     let moved = HostLoginItemSettings(access: access, defaults: defaults, bundlePath: installed)
-    moved.updateOnLaunch()
+    moved.launchSignedIn()
     #expect(moved.approvalPrompt != nil)
     #expect(!moved.updateFailed)
     #expect(access.actions == [.register, .unregister, .register])
 
     // The user allows it in System Settings.
     access.status = .enabled
-    HostLoginItemSettings(access: access, defaults: defaults, bundlePath: installed).updateOnLaunch()
+    HostLoginItemSettings(access: access, defaults: defaults, bundlePath: installed).launchSignedIn()
     #expect(access.actions == [.register, .unregister, .register])
 }
 
@@ -110,15 +116,15 @@ private let renamedFrom = "/Applications/Host.app"
     let defaults = try #require(UserDefaults(suiteName: suite))
     defer { defaults.removePersistentDomain(forName: suite) }
     let access = RecordingLoginItemAccess()
-    HostLoginItemSettings(access: access, defaults: defaults, bundlePath: installed).updateOnLaunch()
+    HostLoginItemSettings(access: access, defaults: defaults, bundlePath: installed).launchSignedIn()
 
     let copy = HostLoginItemSettings(access: access, defaults: defaults, bundlePath: elsewhere)
-    copy.updateOnLaunch()
+    copy.launchSignedIn()
     #expect(copy.isEnabled)
     #expect(access.actions == [.register])
 
     let home = FileManager.default.homeDirectoryForCurrentUser.appending(path: "Applications/MacDesktop Host.app")
-    HostLoginItemSettings(access: access, defaults: defaults, bundlePath: home.path).updateOnLaunch()
+    HostLoginItemSettings(access: access, defaults: defaults, bundlePath: home.path).launchSignedIn()
     #expect(access.actions == [.register, .unregister, .register])
 }
 
@@ -132,7 +138,7 @@ private let renamedFrom = "/Applications/Host.app"
     access.status = .enabled
 
     let upgraded = HostLoginItemSettings(access: access, defaults: defaults, bundlePath: installed)
-    upgraded.updateOnLaunch()
+    upgraded.launchSignedIn()
 
     #expect(upgraded.isEnabled)
     #expect(access.actions == [.unregister, .register])
@@ -144,11 +150,11 @@ private let renamedFrom = "/Applications/Host.app"
     defer { defaults.removePersistentDomain(forName: suite) }
     let access = RecordingLoginItemAccess()
     let first = HostLoginItemSettings(access: access, defaults: defaults, bundlePath: renamedFrom)
-    first.updateOnLaunch()
+    first.launchSignedIn()
     first.setEnabled(false)
 
     let moved = HostLoginItemSettings(access: access, defaults: defaults, bundlePath: installed)
-    moved.updateOnLaunch()
+    moved.launchSignedIn()
 
     #expect(!moved.isEnabled)
     #expect(access.actions == [.register, .unregister])
@@ -159,17 +165,17 @@ private let renamedFrom = "/Applications/Host.app"
     let defaults = try #require(UserDefaults(suiteName: suite))
     defer { defaults.removePersistentDomain(forName: suite) }
     let access = RecordingLoginItemAccess()
-    HostLoginItemSettings(access: access, defaults: defaults, bundlePath: renamedFrom).updateOnLaunch()
+    HostLoginItemSettings(access: access, defaults: defaults, bundlePath: renamedFrom).launchSignedIn()
     access.unregistrationFails = true
 
     let moved = HostLoginItemSettings(access: access, defaults: defaults, bundlePath: installed)
-    moved.updateOnLaunch()
+    moved.launchSignedIn()
     #expect(moved.isEnabled)
     #expect(access.actions == [.register, .unregister])
 
     // The next launch tries again.
     access.unregistrationFails = false
-    HostLoginItemSettings(access: access, defaults: defaults, bundlePath: installed).updateOnLaunch()
+    HostLoginItemSettings(access: access, defaults: defaults, bundlePath: installed).launchSignedIn()
     #expect(access.actions == [.register, .unregister, .unregister, .register])
 }
 
@@ -178,12 +184,12 @@ private let renamedFrom = "/Applications/Host.app"
     let defaults = try #require(UserDefaults(suiteName: suite))
     defer { defaults.removePersistentDomain(forName: suite) }
     let access = RecordingLoginItemAccess()
-    HostLoginItemSettings(access: access, defaults: defaults, bundlePath: renamedFrom).updateOnLaunch()
+    HostLoginItemSettings(access: access, defaults: defaults, bundlePath: renamedFrom).launchSignedIn()
     access.statusAfterRegister = .notRegistered
     access.registrationFails = true
 
     let moved = HostLoginItemSettings(access: access, defaults: defaults, bundlePath: installed)
-    moved.updateOnLaunch()
+    moved.launchSignedIn()
 
     #expect(access.actions == [.register, .unregister, .register])
     #expect(!moved.isEnabled)
@@ -233,12 +239,20 @@ private let renamedFrom = "/Applications/Host.app"
     access.registrationFails = true
     let settings = HostLoginItemSettings(access: access, defaults: defaults, bundlePath: installed)
 
-    settings.updateOnLaunch()
+    settings.launchSignedIn()
 
     #expect(access.actions == [.register])
     #expect(!settings.isEnabled)
     #expect((settings.approvalPrompt != nil) == requiresApproval)
     #expect(settings.updateFailed == !requiresApproval)
+}
+
+private extension HostLoginItemSettings {
+    /// What the host does at a launch where it is signed in (`HostOnboarding`).
+    func launchSignedIn() {
+        updateOnLaunch()
+        turnOnAfterFirstSignIn()
+    }
 }
 
 @MainActor private final class RecordingLoginItemAccess: HostLoginItemAccess {
