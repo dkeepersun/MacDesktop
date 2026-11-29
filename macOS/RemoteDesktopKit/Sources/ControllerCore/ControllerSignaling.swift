@@ -10,9 +10,9 @@ public enum ServerConnectionStatus: Equatable {
 }
 
 public enum ServerConnectionFailure: LocalizedError, Equatable {
-    case invalidAddress, addressResolution, certificate, accessDenied
+    case invalidAddress, addressResolution, certificate
     case connectionRefused, timeout, interrupted, replaced, deviceRemoved, credentialRejected
-    /// The access key was refused (`4007`) because this installation signed in to an account before.
+    /// Not signed in: the Go service registers only signed-in devices (D-10).
     case accountRequired
     /// A Go service that predates accounts refused the registration with the device credential.
     case accountsUnsupported
@@ -26,14 +26,13 @@ public enum ServerConnectionFailure: LocalizedError, Equatable {
         case .invalidAddress: "Go 服务地址无效"
         case .addressResolution: "地址解析失败"
         case .certificate: "证书验证失败"
-        case .accessDenied: "访问密钥无效"
         case .connectionRefused: "Go 服务拒绝连接"
         case .timeout: "连接超时"
         case .interrupted: "网络连接已中断"
         case .replaced: "控制端已在另一处连接"
         case .deviceRemoved: "设备已被管理员移除"
         case .credentialRejected: "登录已失效，请重新登录"
-        case .accountRequired: "这台控制端登录过账号，请重新登录"
+        case .accountRequired: "需要登录账号"
         case .accountsUnsupported: "Go 服务不支持账号登录，请升级 Go 服务"
         case .signedOut: "已退出登录，登录账号后重新连接"
         case let .upgradeRequired(minimumAppVersion): SignalingExit.upgradePrompt(minimumAppVersion: minimumAppVersion)
@@ -43,7 +42,9 @@ public enum ServerConnectionFailure: LocalizedError, Equatable {
 
     init(_ error: any Error) {
         switch error as? SignalingExit {
-        case .accessDenied: self = .accessDenied
+        // `4003` comes from a Go service that predates D-10 and wants the access key.
+        case .accessDenied: self = .accountsUnsupported
+        case .accountRequired: self = .accountRequired
         case .replaced: self = .replaced
         case .deviceRemoved: self = .deviceRemoved
         case .credentialRejected: self = .credentialRejected
@@ -59,11 +60,12 @@ public enum ServerConnectionFailure: LocalizedError, Equatable {
         }
     }
 
-    /// What a refused registration means, given whether it carried a device credential.
+    /// What a refused registration means, given whether it carried a device credential. Without one, a Go
+    /// service that predates D-10 asks for the access key (`4003`), or refuses it with `4007` for an installation
+    /// that signed in before: either way the controller signs in.
     func interpreted(registeredWithCredential withCredential: Bool) -> Self {
         switch self {
-        case .credentialRejected where !withCredential: .accountRequired
-        case .accessDenied where withCredential: .accountsUnsupported
+        case .credentialRejected where !withCredential, .accountsUnsupported where !withCredential: .accountRequired
         default: self
         }
     }
@@ -87,22 +89,17 @@ public enum ServerConnectionFailure: LocalizedError, Equatable {
 
 public enum ControllerSignaling {
     public static func registration(
-        name: String, installationID: String, accessKey: String? = nil, deviceCredential: String? = nil,
-        sessionResume: SessionResume = .init()
+        name: String, installationID: String, deviceCredential: String? = nil, sessionResume: SessionResume = .init()
     ) -> SignalingMessage {
-        // The Go service ignores the access key next to a credential; leave it out.
-        SignalingMessage(.registerController(name: name, installationID: installationID,
-                                             accessKey: deviceCredential == nil ? accessKey : nil),
+        SignalingMessage(.registerController(name: name, installationID: installationID),
                          sessionResume: sessionResume, deviceCredential: deviceCredential)
     }
 }
 
 /// What the controller says about the account while it is not signed in.
 public enum ControllerSignInNotice: Equatable, Sendable {
-    /// Registering with the access key, so signing in is optional for now.
-    case usingAccessKey
     /// Signed out, or its credential was refused: the controller is offline until it signs in again.
     case offline
-    /// The access key was refused because this controller signed in to an account before.
+    /// The controller has not signed in yet, so the Go service does not register it.
     case accountRequired
 }

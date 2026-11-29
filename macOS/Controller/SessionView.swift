@@ -225,7 +225,7 @@ struct SessionView<Video: View, Permissions: View>: View {
                 .background(.black.opacity(0.62))
                 .allowsHitTesting(false)
         } else if video.frameSize == nil || !controller.state.active {
-            Text(controller.accessKeyError ?? controller.state.label)
+            Text(controller.state.label)
                 .foregroundStyle(.white)
                 .allowsHitTesting(false)
         }

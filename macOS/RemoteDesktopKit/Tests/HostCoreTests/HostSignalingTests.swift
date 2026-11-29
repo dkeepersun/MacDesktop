@@ -40,7 +40,7 @@ import Testing
         try await host.receive(end)
     }
     try await host.receive(end)
-    let signaling = HostSignaling(loadAccessKey: { "" }, persistAccessKey: { _ in false })
+    let signaling = HostSignaling()
     await signaling.shutdown(engine: host)
     // An interrupted session names the reason, as the menu and the controller do (DKS-273).
     let ended = reason == .networkInterrupted ? "工作电脑 已断开（网络中断）" : "工作电脑 已断开"
@@ -60,7 +60,7 @@ import Testing
     input(.opened)
     notifications.authorization = .authorized
 
-    let signaling = HostSignaling(loadAccessKey: { "" }, persistAccessKey: { _ in false })
+    let signaling = HostSignaling()
     await signaling.shutdown(engine: host)
     #expect(notifications.bodies == ["工作电脑 已断开"])
 }
@@ -106,7 +106,7 @@ import Testing
             == "工作电脑 · 中继 · 已连接 1 分钟")
 
     try await host.receive(SignalingMessage(.sessionEnded(sessionID: "s", reason: .peerEnded)))
-    let signaling = HostSignaling(loadAccessKey: { "" }, persistAccessKey: { _ in false })
+    let signaling = HostSignaling()
     await signaling.shutdown(engine: host)
     #expect(notifications.bodies == [began, "工作电脑 已断开"])
 }
@@ -131,7 +131,7 @@ import Testing
     #expect(host.menuIcon == .error)
     #expect(host.menuStatus(goService: .connected).session.detail == "已断开（网络中断）")
 
-    let signaling = HostSignaling(loadAccessKey: { "" }, persistAccessKey: { _ in false })
+    let signaling = HostSignaling()
     await signaling.shutdown(engine: host)
     #expect(notifications.bodies.isEmpty)
 }
@@ -196,7 +196,7 @@ import Testing
     await host.disconnectController(installationID: "controller-2")
     #expect(host.state == .disconnected(.peerEnded))
 
-    let signaling = HostSignaling(loadAccessKey: { "" }, persistAccessKey: { _ in false })
+    let signaling = HostSignaling()
     await signaling.shutdown(engine: host)
     #expect(notifications.bodies == (controlBegan
             ? ["控制端 工作电脑 正在查看并控制这台 Mac", "工作电脑 已断开"] : []))
@@ -243,7 +243,7 @@ import Testing
 
     notifications.authorization = authorizedAtDelivery ? .authorized : .denied
     delivery.finish(first)
-    let signaling = HostSignaling(loadAccessKey: { "" }, persistAccessKey: { _ in false })
+    let signaling = HostSignaling()
     await signaling.shutdown(engine: host)
     var expected = ["控制端 A 正在查看并控制这台 Mac"]
     if authorizedAtDelivery {
@@ -283,7 +283,7 @@ import Testing
     await host.disconnect()
     #expect(host.state == .disconnected(.peerEnded))
 
-    let signaling = HostSignaling(loadAccessKey: { "" }, persistAccessKey: { _ in false })
+    let signaling = HostSignaling()
     await signaling.shutdown(engine: host)
     #expect(notifications.bodies.isEmpty)
 }
@@ -481,7 +481,7 @@ private func loggedSession(_ message: String, since date: Date) async throws -> 
     let failure = URLError(.cannotConnectToHost)
     unreachable.beforeReturningFromSend = { _ in throw failure }
     var sockets = [initial, unreachable, recovered].makeIterator()
-    let signaling = HostSignaling(loadAccessKey: { "" }, persistAccessKey: { _ in false }, sleep: { _ in
+    let signaling = HostSignaling(sleep: { _ in
         try await backoff.start()
     })
     let host = HostSessionEngine(
@@ -550,7 +550,7 @@ private func loggedSession(_ message: String, since date: Date) async throws -> 
         encoderImplementation: "VideoToolbox"
     ))
 
-    let signaling = HostSignaling(loadAccessKey: { "" }, persistAccessKey: { _ in false })
+    let signaling = HostSignaling()
     await signaling.shutdown(engine: host)
 
     #expect(host.state == .disconnected(.hostDisconnected))
@@ -748,7 +748,7 @@ private func loggedSession(_ message: String, since date: Date) async throws -> 
 
 @Test @MainActor func hostPreventsSystemIdleSleepUntilItQuits() async {
     let power = RecordingHostPower()
-    let signaling = HostSignaling(loadAccessKey: { "" }, persistAccessKey: { _ in false })
+    let signaling = HostSignaling()
     let host = HostSessionEngine(
         capture: Capture(), power: power, access: grantedHostPermissions(),
         makePeer: { _, _ in OfferPeer() }, send: signaling.send
@@ -798,7 +798,7 @@ private enum SessionPowerEnd: CaseIterable {
     case .peerFailed:
         await peer.onPathChange?(.failed)
     case .quit:
-        await HostSignaling(loadAccessKey: { "" }, persistAccessKey: { _ in false }).shutdown(engine: host)
+        await HostSignaling().shutdown(engine: host)
         try await host.receive(SignalingMessage(.sessionStarted(sessionID: "late", iceServers: [])))
     }
 
@@ -1192,7 +1192,7 @@ private enum SessionPowerEnd: CaseIterable {
     var sockets = [original, restored].makeIterator()
     let retry = AsyncStream<Void>.makeStream()
     var retries: [Duration] = []
-    let signaling = HostSignaling(loadAccessKey: { "" }, persistAccessKey: { _ in false }, sleep: { delay in
+    let signaling = HostSignaling(sleep: { delay in
         retries.append(delay)
         var waiting = retry.stream.makeAsyncIterator()
         _ = await waiting.next()
@@ -4109,7 +4109,7 @@ private enum ProbeFailure: Error {
     var sockets = [original, restored].makeIterator()
     let retry = AsyncStream<Void>.makeStream()
     var retries: [Duration] = []
-    let signaling = HostSignaling(loadAccessKey: { "" }, persistAccessKey: { _ in false }, sleep: { delay in
+    let signaling = HostSignaling(sleep: { delay in
         retries.append(delay)
         var waiting = retry.stream.makeAsyncIterator()
         _ = await waiting.next()
@@ -4212,7 +4212,7 @@ private enum HostRemovalOrder: CaseIterable { case removalFirst, inputClosesFirs
     let restored = HostSignalingConnection()
     var sockets = [original, restored].makeIterator()
     let retry = AsyncStream<Void>.makeStream()
-    let signaling = HostSignaling(loadAccessKey: { "" }, persistAccessKey: { _ in false }, sleep: { _ in
+    let signaling = HostSignaling(sleep: { _ in
         var waiting = retry.stream.makeAsyncIterator()
         _ = await waiting.next()
     })
@@ -4295,7 +4295,7 @@ private enum HostRemovalOrder: CaseIterable { case removalFirst, inputClosesFirs
     var sockets = [original, restored].makeIterator()
     let retry = AsyncStream<Void>.makeStream()
     var retries = 0
-    let signaling = HostSignaling(loadAccessKey: { "" }, persistAccessKey: { _ in false }, sleep: { _ in
+    let signaling = HostSignaling(sleep: { _ in
         retries += 1
         var waiting = retry.stream.makeAsyncIterator()
         _ = await waiting.next()
@@ -4384,7 +4384,7 @@ private enum HostEndWhileSignalingIsDown: CaseIterable {
     var sockets = [original].makeIterator()
     let retry = AsyncStream<Void>.makeStream()
     var retries = 0
-    let signaling = HostSignaling(loadAccessKey: { "" }, persistAccessKey: { _ in false }, sleep: { _ in
+    let signaling = HostSignaling(sleep: { _ in
         retries += 1
         var waiting = retry.stream.makeAsyncIterator()
         _ = await waiting.next()
@@ -4485,7 +4485,7 @@ private enum HostEndWhileSignalingIsDown: CaseIterable {
 @Test @MainActor func hostRetriesWithBackoffAndRegistersOnRecovery() async throws {
     let socket = RetrySocket()
     var delays = [Duration]()
-    let signaling = HostSignaling(loadAccessKey: { "" }, persistAccessKey: { _ in false }, sleep: { delay in
+    let signaling = HostSignaling(sleep: { delay in
         delays.append(delay)
         if delays.count == 4 { throw CancellationError() }
     })
@@ -4500,11 +4500,16 @@ private enum HostEndWhileSignalingIsDown: CaseIterable {
     await signaling.shutdown(engine: engine)
 }
 
-@Test @MainActor func hostStopsRetryingWhenRegistrationIsDenied() async throws {
+/// A host that has not signed in registers without a credential. The Go service tells it to sign in (D-10); one
+/// that predates D-10 asks for the access key instead (4003). Either way the host asks to sign in, once.
+@Test(arguments: [SignalingExit.accountRequired, .accessDenied])
+@MainActor func hostThatIsToldToSignInStopsRetryingAndAsksToSignIn(exit: SignalingExit) async throws {
     let socket = HostSignalingConnection()
     socket.incoming.continuation.finish()
-    socket.afterReceiving = { throw SignalingExit.accessDenied }
-    let signaling = HostSignaling(loadAccessKey: { "" }, persistAccessKey: { _ in false })
+    socket.afterReceiving = { throw exit }
+    let signaling = HostSignaling(account: makeAccount(MemoryCredentialStorage()))
+    var signInRequests = 0
+    signaling.onSignInRequired = { signInRequests += 1 }
     let engine = HostSessionEngine(capture: Capture(), access: grantedHostPermissions(),
                                    makePeer: { _, _ in OfferPeer() }, send: signaling.send)
     var connectionCount = 0
@@ -4514,12 +4519,17 @@ private enum HostEndWhileSignalingIsDown: CaseIterable {
         return connectionCount == 1 ? socket : nil
     }
 
-    try await waitFor { signaling.accessKeyError != nil }
-    #expect(signaling.accessKeyError == "访问密钥无效")
+    try await waitFor { signaling.connectionState == .accountRequired }
+    let row = engine.menuStatus(goService: signaling.connectionState).goService
+    #expect(row.detail == "连不上 · 需要登录账号")
+    #expect(row.action == .openSignIn)
+    #expect(signaling.signInNotice == .accountRequired)
+    #expect(signInRequests == 1)
     // A retryable initial close would start a second attempt after one second.
     try await Task.sleep(for: .seconds(2))
     #expect(connectionCount == 1)
     #expect(socket.sent.map(\.payload) == [.registerHost(name: "mini", installationID: "h")])
+    #expect(socket.sent.first?.deviceCredential == nil)
 }
 
 @Test(arguments: [("0.2" as String?, "连不上 · 请升级到 0.2 或更高版本"), (nil, "连不上 · 请升级到最新版本")])
@@ -4528,7 +4538,7 @@ private enum HostEndWhileSignalingIsDown: CaseIterable {
     socket.incoming.continuation.finish()
     socket.afterReceiving = { throw SignalingExit.upgradeRequired(minimumAppVersion: minimumAppVersion) }
     var delays: [Duration] = []
-    let signaling = HostSignaling(loadAccessKey: { "" }, persistAccessKey: { _ in false }, sleep: { delays.append($0) })
+    let signaling = HostSignaling(sleep: { delays.append($0) })
     let engine = HostSessionEngine(capture: Capture(), access: grantedHostPermissions(),
                                    makePeer: { _, _ in OfferPeer() }, send: signaling.send)
     var connectionCount = 0
@@ -4543,48 +4553,13 @@ private enum HostEndWhileSignalingIsDown: CaseIterable {
     #expect(row.detail == detail)
     // Only a manual retry reconnects, for example after the owner lowers the minimum version.
     #expect(row.action == .retryGoService)
-    #expect(signaling.accessKeyError == nil)
     await Task.yield()
     #expect(delays.isEmpty)
     #expect(connectionCount == 1)
 }
 
-@Test @MainActor func hostRegistersAgainWithEditedAccessKeyAfterRejection() async throws {
-    let rejected = HostSignalingConnection()
-    rejected.incoming.continuation.finish()
-    rejected.afterReceiving = { throw SignalingExit.accessDenied }
-    let accepted = HostSignalingConnection()
-    defer { accepted.incoming.continuation.finish() }
-    var savedKey = "wrong"
-    let signaling = HostSignaling(loadAccessKey: { savedKey }, persistAccessKey: {
-        savedKey = $0
-        return true
-    })
-    let engine = HostSessionEngine(capture: Capture(), access: grantedHostPermissions(),
-                                   makePeer: { _, _ in OfferPeer() }, send: signaling.send)
-
-    signaling.connect(engine: engine, name: "mini", installationID: "h", makeConnection: { rejected })
-    try await waitFor { signaling.accessKeyError != nil }
-    try #require(signaling.accessKeyError == "访问密钥无效")
-    #expect(rejected.sent.map(\.payload) == [.registerHost(name: "mini", installationID: "h", accessKey: "wrong")])
-
-    let saved = signaling.saveAccessKey(" correct key ") {
-        signaling.connect(engine: engine, name: "mini", installationID: "h", makeConnection: { accepted })
-    }
-    #expect(saved)
-    #expect(savedKey == " correct key ")
-    accepted.incoming.continuation.yield(SignalingMessage(.sessionStarted(sessionID: "s", iceServers: [])))
-    try await waitFor { accepted.sent.last?.kind == .offer }
-    #expect(signaling.accessKeyError == nil)
-    #expect(accepted.sent.map(\.payload) == [
-        .registerHost(name: "mini", installationID: "h", accessKey: " correct key "),
-        .offer(sessionID: "s", sdp: "local-offer"),
-    ])
-    await signaling.shutdown(engine: engine)
-}
-
 @Test(.timeLimit(.minutes(1)), arguments: [false, true])
-@MainActor func hostUsesLatestKeyAfterAnInterruptedRegistration(oldWriteSucceeds: Bool) async throws {
+@MainActor func hostUsesTheLatestConnectAfterAnInterruptedRegistration(oldWriteSucceeds: Bool) async throws {
     let oldWrite = SuspendedAdapterCalls()
     let oldSocket = HostSignalingConnection()
     oldSocket.beforeReturningFromSend = { _ in try await oldWrite.start() }
@@ -4597,29 +4572,24 @@ private enum HostEndWhileSignalingIsDown: CaseIterable {
         oldSocket.incoming.continuation.finish()
         latestSocket.incoming.continuation.finish()
     }
-    let signaling = HostSignaling(loadAccessKey: { "old" }, persistAccessKey: { _ in true })
+    let signaling = HostSignaling()
     let engine = HostSessionEngine(capture: Capture(), access: grantedHostPermissions(),
                                    makePeer: { _, _ in OfferPeer() }, send: signaling.send)
     signaling.connect(engine: engine, name: "mini", installationID: "h") { oldSocket }
     var oldWrites = oldWrite.started.stream.makeAsyncIterator()
     let write = try #require(await oldWrites.next())
 
-    #expect(signaling.saveAccessKey("intermediate") {
-        signaling.connect(engine: engine, name: "mini", installationID: "h") {
-            Issue.record("An already superseded access key must not open a connection")
-            return nil
-        }
-    })
-    #expect(signaling.saveAccessKey("latest") {
-        signaling.connect(engine: engine, name: "mini", installationID: "h") { latestSocket }
-    })
+    signaling.connect(engine: engine, name: "mini", installationID: "h") {
+        Issue.record("An already superseded connect must not open a connection")
+        return nil
+    }
+    signaling.connect(engine: engine, name: "mini (renamed)", installationID: "h") { latestSocket }
     #expect(latestSocket.sent.isEmpty)
-    oldWrite.finish(write, error: oldWriteSucceeds ? nil : SignalingExit.accessDenied)
+    oldWrite.finish(write, error: oldWriteSucceeds ? nil : SignalingExit.accountRequired)
 
     var latestWrites = latestWrite.started.stream.makeAsyncIterator()
     let current = try #require(await latestWrites.next())
-    #expect(latestSocket.sent.map(\.payload) == [.registerHost(name: "mini", installationID: "h", accessKey: "latest")])
-    #expect(signaling.accessKeyError == nil)
+    #expect(latestSocket.sent.map(\.payload) == [.registerHost(name: "mini (renamed)", installationID: "h")])
     #expect(engine.menuStatus(goService: signaling.connectionState).goService.detail == "正在连接")
     latestWrite.finish(current)
     try await waitFor { signaling.connectionState == .connected }
@@ -5055,7 +5025,7 @@ private enum StalledShutdownStep: CaseIterable {
 @Test(.timeLimit(.minutes(1)), arguments: StalledShutdownStep.allCases)
 @MainActor private func hostShutdownEndsSessionBeforeClosingSignaling(stall: StalledShutdownStep) async throws {
     let socket = ShutdownSocket(stall: stall)
-    let signaling = HostSignaling(loadAccessKey: { "" }, persistAccessKey: { _ in false }, sleep: { _ in
+    let signaling = HostSignaling(sleep: { _ in
         Issue.record("Host must not reconnect after shutdown")
         throw CancellationError()
     })
@@ -5335,7 +5305,7 @@ private enum StalledShutdownStep: CaseIterable {
 
 @Test(.timeLimit(.minutes(1))) @MainActor func hostPermissionRejectionLeavesSignalingOnlineForTheNextSession() async throws {
     let socket = HostSignalingConnection()
-    let signaling = HostSignaling(loadAccessKey: { "" }, persistAccessKey: { _ in false }, sleep: { _ in
+    let signaling = HostSignaling(sleep: { _ in
         Issue.record("Permission rejection must not restart host signaling")
         throw CancellationError()
     })
@@ -5496,8 +5466,7 @@ private let accountServerAddress = "https://desktop.example:9443"
     let account = makeAccount(keychain)
     #expect(account.credential?.credential == "CREDENTIAL-FOR-HOST-1")
     let socket = AccountSocket()
-    let signaling = HostSignaling(loadAccessKey: { "legacy-access-key" }, persistAccessKey: { _ in false },
-                                  account: account)
+    let signaling = HostSignaling(account: account)
     let engine = makeEngine(signaling)
     signaling.connect(engine: engine, name: "Mac mini", installationID: "host-1") { socket }
     try await waitUntil { signaling.connectionState == .connected }
@@ -5508,28 +5477,15 @@ private let accountServerAddress = "https://desktop.example:9443"
     await signaling.shutdown(engine: engine)
 }
 
-@Test(.timeLimit(.minutes(1))) @MainActor func hostWithoutAnAccountKeepsUsingTheAccessKey() async throws {
-    let socket = AccountSocket()
-    let signaling = HostSignaling(loadAccessKey: { "legacy-access-key" }, persistAccessKey: { _ in false },
-                                  account: makeAccount(MemoryCredentialStorage()))
-    let engine = makeEngine(signaling)
-    signaling.connect(engine: engine, name: "Mac mini", installationID: "host-1") { socket }
-    try await waitUntil { signaling.connectionState == .connected }
-    let registration = try #require(socket.sent.first)
-    #expect(registration.payload == .registerHost(name: "Mac mini", installationID: "host-1", accessKey: "legacy-access-key"))
-    #expect(registration.deviceCredential == nil)
-    await signaling.shutdown(engine: engine)
-}
-
 @Test(.timeLimit(.minutes(1))) @MainActor func rejectedCredentialSignsTheHostOutWithoutRetrying() async throws {
     let keychain = MemoryCredentialStorage()
     let account = makeAccount(keychain)
     await account.signIn(email: "owner@example.com", password: "correct horse battery")
     var delays: [Duration] = []
-    let signaling = HostSignaling(loadAccessKey: { "" }, persistAccessKey: { _ in false }, account: account,
+    let signaling = HostSignaling(account: account,
                                   sleep: { delays.append($0) })
     var rejections = 0
-    signaling.onCredentialRejected = { rejections += 1 }
+    signaling.onSignInRequired = { rejections += 1 }
     let engine = makeEngine(signaling)
     var connections = 0
     signaling.connect(engine: engine, name: "Mac mini", installationID: "host-1") {
@@ -5558,7 +5514,7 @@ private let accountServerAddress = "https://desktop.example:9443"
     await account.signIn(email: "owner@example.com", password: "correct horse battery")
     let socket = AccountSocket()
     var delays: [Duration] = []
-    let signaling = HostSignaling(loadAccessKey: { "" }, persistAccessKey: { _ in false }, account: account,
+    let signaling = HostSignaling(account: account,
                                   sleep: { delays.append($0) })
     let engine = makeEngine(signaling)
     var connections = 0
@@ -5578,18 +5534,18 @@ private let accountServerAddress = "https://desktop.example:9443"
     #expect(delays.isEmpty)
 }
 
-@Test(.timeLimit(.minutes(1))) @MainActor func accessKeyRefusedForASignedInInstallationAsksToSignInAgain() async throws {
-    // The keychain holds a valid credential but cannot be read at launch, so the host falls back to the access key.
+@Test(.timeLimit(.minutes(1))) @MainActor func aRefusedRegistrationWithoutTheCredentialKeepsTheKeychain() async throws {
+    // The keychain holds a valid credential but cannot be read at launch, so the host registers without it. A Go
+    // service that predates D-10 refuses that for an installation that signed in before (4007).
     let keychain = MemoryCredentialStorage()
     await makeAccount(keychain).signIn(email: "owner@example.com", password: "correct horse battery")
     keychain.failsToLoad = true
     let account = makeAccount(keychain)
     #expect(account.credential == nil)
     var delays: [Duration] = []
-    let signaling = HostSignaling(loadAccessKey: { "legacy-access-key" }, persistAccessKey: { _ in false },
-                                  account: account, sleep: { delays.append($0) })
+    let signaling = HostSignaling(account: account, sleep: { delays.append($0) })
     var rejections = 0
-    signaling.onCredentialRejected = { rejections += 1 }
+    signaling.onSignInRequired = { rejections += 1 }
     let engine = makeEngine(signaling)
     var connections = 0
     signaling.connect(engine: engine, name: "Mac mini", installationID: "host-1") {
@@ -5603,36 +5559,41 @@ private let accountServerAddress = "https://desktop.example:9443"
     #expect(account.state == .signedOut(reason: nil))
     #expect(rejections == 1)
     let row = engine.menuStatus(goService: signaling.connectionState).goService
-    #expect(row.detail == "连不上 · 这台主机登录过账号，请重新登录")
+    #expect(row.detail == "连不上 · 需要登录账号")
     #expect(row.action == .openSignIn)
     try await Task.sleep(for: .milliseconds(200))
     #expect(connections == 1)
     #expect(delays.isEmpty)
 }
 
+/// An upgraded host that registered with the access key starts without a credential: the Go service tells it to
+/// sign in, and signing in connects it with the new credential.
 @Test(.timeLimit(.minutes(1))) @MainActor func signingInReconnectsWithTheNewCredential() async throws {
     let account = makeAccount(MemoryCredentialStorage())
-    let signaling = HostSignaling(loadAccessKey: { "legacy-access-key" }, persistAccessKey: { _ in false },
-                                  account: account)
+    let signaling = HostSignaling(account: account)
     let engine = makeEngine(signaling)
+    #expect(signaling.signInNotice == nil)
     var sockets: [AccountSocket] = []
     signaling.connect(engine: engine, name: "Mac mini", installationID: "host-1") {
-        let socket = AccountSocket()
+        let socket = sockets.isEmpty ? AccountSocket(exit: .accountRequired) : AccountSocket()
         sockets.append(socket)
         return socket
     }
-    try await waitUntil { signaling.connectionState == .connected }
+    try await waitUntil { signaling.connectionState == .accountRequired }
     #expect(sockets.first?.sent.first?.deviceCredential == nil)
+    #expect(signaling.signInNotice == .accountRequired)
 
     await account.signIn(email: "owner@example.com", password: "correct horse battery")
     try await waitUntil { sockets.count == 2 && signaling.connectionState == .connected }
     #expect(sockets[1].sent.first?.deviceCredential == "CREDENTIAL-FOR-HOST-1")
+    #expect(signaling.signInNotice == nil)
 
-    // Signing out does not reconnect, with the access key or otherwise.
+    // Signing out does not reconnect.
     await signaling.signOut(engine: engine)
     try await Task.sleep(for: .milliseconds(200))
     #expect(sockets.count == 2)
     #expect(signaling.connectionState == .signedOut)
+    #expect(signaling.signInNotice == .offline)
     await signaling.shutdown(engine: engine)
 }
 
@@ -5640,46 +5601,19 @@ private let accountServerAddress = "https://desktop.example:9443"
     let keychain = MemoryCredentialStorage()
     let account = makeAccount(keychain)
     await account.signIn(email: "owner@example.com", password: "correct horse battery")
-    let signaling = HostSignaling(loadAccessKey: { "" }, persistAccessKey: { _ in false }, account: account)
+    let signaling = HostSignaling(account: account)
     let engine = makeEngine(signaling)
     signaling.connect(engine: engine, name: "Mac mini", installationID: "host-1") {
         AccountSocket(exit: .accessDenied)
     }
     try await waitUntil { signaling.connectionState == .unavailable(reason: "Go 服务不支持账号登录，请升级 Go 服务") }
-    #expect(signaling.accessKeyError == nil)
     #expect(keychain.credential != nil)
 }
 
-@Test(.timeLimit(.minutes(1))) @MainActor func signInNoticeSaysWhetherTheAccessKeyIsInUse() async throws {
-    let account = makeAccount(MemoryCredentialStorage())
-    let signaling = HostSignaling(loadAccessKey: { "legacy-access-key" }, persistAccessKey: { _ in false },
-                                  account: account)
-    let engine = makeEngine(signaling)
-    #expect(signaling.signInNotice == nil)
-    var sockets: [AccountSocket] = []
-    signaling.connect(engine: engine, name: "Mac mini", installationID: "host-1") {
-        let socket = AccountSocket()
-        sockets.append(socket)
-        return socket
-    }
-    try await waitUntil { signaling.connectionState == .connected }
-    #expect(signaling.signInNotice == .usingAccessKey)
-
-    await account.signIn(email: "owner@example.com", password: "correct horse battery")
-    try await waitUntil { sockets.count == 2 && signaling.connectionState == .connected }
-    #expect(signaling.signInNotice == nil)
-
-    // After signing out the host is offline: it must not claim to be on the access key.
-    await signaling.signOut(engine: engine)
-    #expect(signaling.signInNotice == .offline)
-    await signaling.shutdown(engine: engine)
-}
-
-@Test(.timeLimit(.minutes(1))) @MainActor func aRejectedCredentialLeavesTheHostOfflineNotOnTheAccessKey() async throws {
+@Test(.timeLimit(.minutes(1))) @MainActor func aRejectedCredentialLeavesTheHostOffline() async throws {
     let account = makeAccount(MemoryCredentialStorage())
     await account.signIn(email: "owner@example.com", password: "correct horse battery")
-    let signaling = HostSignaling(loadAccessKey: { "legacy-access-key" }, persistAccessKey: { _ in false },
-                                  account: account, sleep: { _ in })
+    let signaling = HostSignaling(account: account, sleep: { _ in })
     let engine = makeEngine(signaling)
     signaling.connect(engine: engine, name: "Mac mini", installationID: "host-1") {
         AccountSocket(exit: .credentialRejected)
@@ -5687,8 +5621,7 @@ private let accountServerAddress = "https://desktop.example:9443"
     try await waitUntil { signaling.connectionState == .signedOut }
     #expect(signaling.signInNotice == .offline)
 
-    let refused = HostSignaling(loadAccessKey: { "legacy-access-key" }, persistAccessKey: { _ in false },
-                                account: makeAccount(MemoryCredentialStorage()), sleep: { _ in })
+    let refused = HostSignaling(account: makeAccount(MemoryCredentialStorage()), sleep: { _ in })
     refused.connect(engine: makeEngine(refused), name: "Mac mini", installationID: "host-1") {
         AccountSocket(exit: .credentialRejected)
     }
@@ -5699,7 +5632,7 @@ private let accountServerAddress = "https://desktop.example:9443"
 @Test(.timeLimit(.minutes(1))) @MainActor func signingInWhileSigningOutKeepsTheNewConnection() async throws {
     let account = makeAccount(MemoryCredentialStorage())
     await account.signIn(email: "owner@example.com", password: "correct horse battery")
-    let signaling = HostSignaling(loadAccessKey: { "" }, persistAccessKey: { _ in false }, account: account)
+    let signaling = HostSignaling(account: account)
     let engine = makeEngine(signaling)
     var sockets: [AccountSocket] = []
     signaling.connect(engine: engine, name: "Mac mini", installationID: "host-1") {

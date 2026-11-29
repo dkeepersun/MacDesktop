@@ -16,8 +16,8 @@ import (
 	"time"
 )
 
-// The admin console signs in the admin (ADR 0005, DKS-487), who creates and manages the users,
-// and replaces the access-key gate on "/" and "/events". Every page is server-rendered; every
+// The admin console signs in the admin (ADR 0005, DKS-487), who creates and manages the users.
+// It serves "/" and "/events". Every page is server-rendered; every
 // change is a POST form that redirects back to "/". While the admin still has the initial
 // password, the console only lets them change it or sign out.
 
@@ -123,8 +123,7 @@ func newAdminConsole(signaling *signaling, accounts *accountStore) *adminConsole
 	}
 }
 
-// register adds the console's routes. They are more specific than the signaling handler's
-// "/" and "/events", so they replace its access-key gate.
+// register adds the console's routes next to the signaling handler's "/ws".
 func (c *adminConsole) register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /{$}", c.servePage)
 	mux.HandleFunc("GET /events", c.serveEvents)
@@ -174,7 +173,7 @@ func (c *adminConsole) servePage(w http.ResponseWriter, r *http.Request) {
 }
 
 // deviceGroups lists devices under the account their credential belongs to. Devices that
-// registered with the access key are listed separately until the apps sign in (D-08, D-09).
+// registered with the access key before D-10 belong to no account and are listed separately.
 func (c *adminConsole) deviceGroups() []consoleDeviceGroup {
 	registered := c.signaling.registeredDevices()
 	credentialed := c.accounts.credentialedDevices()
@@ -213,7 +212,7 @@ func (c *adminConsole) deviceGroups() []consoleDeviceGroup {
 	if len(unlinked) > 0 {
 		groups = append(groups, consoleDeviceGroup{
 			Title:   "未关联账号",
-			Note:    "这些设备用访问密钥登记。App 改用账号登录之前，移除后它们重连时会重新出现。",
+			Note:    "这些设备以前用访问密钥登记，不能再连接 Go 服务。登录账号后，它们会出现在所属账号下面；可以移除这里的旧记录。",
 			Devices: unlinked,
 		})
 	}
@@ -314,8 +313,8 @@ func (c *adminConsole) signedInAdmin(r *http.Request) bool {
 	return session != nil && !c.accounts.adminMustChangePassword()
 }
 
-// serveEvents streams the signaling revision like serveAdminEvents, and ends the stream once
-// the session is signed out or expires, so an open page cannot keep receiving updates.
+// serveEvents streams the signaling revision, so an open page reloads after a change. It ends the
+// stream once the session is signed out or expires, so an open page cannot keep receiving updates.
 func (c *adminConsole) serveEvents(w http.ResponseWriter, r *http.Request) {
 	if !c.signedInAdmin(r) {
 		http.Error(w, "Unauthorized", http.StatusUnauthorized)

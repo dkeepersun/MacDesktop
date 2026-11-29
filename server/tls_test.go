@@ -26,16 +26,19 @@ import (
 	"testing"
 	"time"
 
-	"github.com/coder/websocket"
 	"golang.org/x/crypto/bcrypt"
 )
 
 func TestSignalingServesHTTPSAndWSS(t *testing.T) {
+	// An environment file from before D-10 still sets the access key. The Go service starts, says
+	// it ignores the key, and tells a registration with it to sign in.
 	const accessKey = "configured-test-key"
 	t.Setenv("MAC_DESKTOP_ACCESS_KEY", accessKey)
 	cert, key := selfSignedKeyPair(t, 1)
 	configureTLSFiles(t, cert, key)
+	logFile := captureServiceLogs(t)
 	baseURL := "https://" + startGoService(t)
+	assertServiceLog(t, logFile, "MAC_DESKTOP_ACCESS_KEY is no longer used and is ignored")
 	client := trustedHTTPClient(t, nil, cert)
 
 	t.Run("HTTPS admin asks the admin to sign in and sets a secure cookie", func(t *testing.T) {
@@ -88,27 +91,21 @@ func TestSignalingServesHTTPSAndWSS(t *testing.T) {
 			t.Fatal("the admin's HTTPS session does not open the console")
 		}
 	})
-	t.Run("WSS rejects registration without an access key", func(t *testing.T) {
+	t.Run("WSS tells a registration with the access key to sign in", func(t *testing.T) {
 		rejected := dialWebSocketPeer(t, baseURL, client)
-		registerPeer(t, rejected, typeRegisterController, "rejected", "Unknown")
-		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-		defer cancel()
-		_, _, err := rejected.Read(ctx)
-		if got := websocket.CloseStatus(err); got != 4003 {
-			t.Fatalf("close status = %d; want 4003 (%v)", got, err)
-		}
-	})
-	t.Run("WSS registers with the configured access key", func(t *testing.T) {
-		controller := dialWebSocketPeer(t, baseURL, client)
-		send(t, controller, registration{
-			envelope: envelope{Type: typeRegisterController}, InstallationID: "controller-1", Name: "MacBook", AccessKey: accessKey,
+		send(t, rejected, map[string]any{
+			"type": typeRegisterController, "installationId": "controller-1", "name": "MacBook", "accessKey": accessKey,
 		})
+		expectUpgradeRequired(t, rejected, signInRequiredReason)
+	})
+	t.Run("WSS registers a signed-in device", func(t *testing.T) {
+		controller := dialWebSocketPeer(t, baseURL, client)
+		registerPeer(t, controller, typeRegisterController, "controller-1", "MacBook")
 		expectDeviceList(t, controller, device{Role: roleController, InstallationID: "controller-1", Name: "MacBook", Online: true})
 	})
 }
 
 func TestSignalingWithoutTLSFilesServesHTTP(t *testing.T) {
-	t.Setenv("MAC_DESKTOP_ACCESS_KEY", "")
 	t.Setenv("TLS_CERT_FILE", "")
 	t.Setenv("TLS_KEY_FILE", "")
 	t.Setenv("TLS_TRUST_ROOTS_FILE", "")
@@ -120,7 +117,6 @@ func TestSignalingWithoutTLSFilesServesHTTP(t *testing.T) {
 }
 
 func TestSignalingReloadsTLSCertificateWithoutDisconnectingWebSockets(t *testing.T) {
-	t.Setenv("MAC_DESKTOP_ACCESS_KEY", "")
 	firstCert, firstKey := selfSignedKeyPair(t, 1)
 	secondCert, secondKey := selfSignedKeyPair(t, 2)
 	certPath, keyPath := configureTLSFiles(t, firstCert, firstKey)
@@ -477,6 +473,7 @@ func startGoService(t *testing.T) string {
 	// The admin sign-in hashes the password. At the default cost that takes seconds under -race on a
 	// loaded machine, longer than the test clients' timeout.
 	server.accounts.passwordCost = bcrypt.MinCost
+	server.signaling.accounts = testDeviceAccounts{next: server.accounts}
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -503,9 +500,6 @@ func assertAdminOK(t *testing.T, client *http.Client, baseURL string) *tls.Conne
 	request, err := http.NewRequestWithContext(t.Context(), http.MethodGet, baseURL+"/", nil)
 	if err != nil {
 		t.Fatal(err)
-	}
-	if key := os.Getenv("MAC_DESKTOP_ACCESS_KEY"); key != "" {
-		request.SetBasicAuth("operator", key)
 	}
 	response, err := client.Do(request)
 	if err != nil {

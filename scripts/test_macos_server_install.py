@@ -89,8 +89,9 @@ class ServerInstallTest(unittest.TestCase):
         self.write_earlier_install({"MAC_DESKTOP_ACCESS_KEY": "lan-key"})
         result = self.install()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.environment(),
-                         {"MAC_DESKTOP_ACCESS_KEY": "lan-key", "MAC_DESKTOP_DATA_DIR": str(self.data)})
+        # The access key is no longer used (DKS-266); the upgrade drops it.
+        self.assertEqual(self.environment(), {"MAC_DESKTOP_DATA_DIR": str(self.data)})
+        self.assertIn("Removed MAC_DESKTOP_ACCESS_KEY", result.stdout)
         self.assertEqual(plistlib.loads(self.agent.read_bytes())["ProgramArguments"],
                          [str(self.binary), "-listen", ":9090"])
 

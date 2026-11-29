@@ -11,7 +11,8 @@ import (
 	"github.com/coder/websocket"
 )
 
-// upgradeRequired closes a registration whose protocol version is below the Go service's minimum.
+// upgradeRequired closes a registration whose protocol version is below the Go service's minimum,
+// and one without a device credential (signInRequiredReason, D-10): every App since DKS-257 stops on it.
 const upgradeRequired websocket.StatusCode = 4006
 
 const maxAppVersionBytes = 64

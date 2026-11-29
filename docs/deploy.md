@@ -34,7 +34,7 @@ scripts/deploy-ec2.sh ec2-user@desktop.dkeepersun.com
 
 ### 首次运行：生成配置，填写 DNS-01 设置
 
-`/etc/mac-desktop/deploy.env` 不存在时，安装脚本按 `deploy/env.example` 生成它，并用 `openssl rand -hex 32` 分别生成 `MAC_DESKTOP_ACCESS_KEY` 和 `TURN_SHARED_SECRET`。示例里已经填好 `TURN_REALM`、`TURN_URLS` 和 `TURN_PUBLIC_IP`。`acme.env` 不存在时，脚本生成一份带空白项的模板。两个文件都归 root 所有，权限为 `0600`。已有的文件一律不改。
+`/etc/mac-desktop/deploy.env` 不存在时，安装脚本按 `deploy/env.example` 生成它，并用 `openssl rand -hex 32` 生成 `TURN_SHARED_SECRET`。示例里已经填好 `TURN_REALM`、`TURN_URLS` 和 `TURN_PUBLIC_IP`。`acme.env` 不存在时，脚本生成一份带空白项的模板。两个文件都归 root 所有，权限为 `0600`。已有的文件一律不改。
 
 只要 `acme.env` 里还有空白项，脚本就列出这些项，提示「fill in … then run the same command again」，然后停止，不改动系统里的其他东西。登录 EC2 填写：
 
@@ -48,11 +48,17 @@ sudoedit /etc/mac-desktop/acme.env
 
 **部署后立即登录管理台修改 admin 的密码**：用户名 `admin`，初始密码 `123qwe`（ADR 0005）。改密码之前，任何知道初始密码的人都能登录管理台。
 
-主机和控制端需要的访问密钥在 EC2 上这样查看：
+主机和控制端用管理员在管理台开通的账号登录，不再需要访问密钥（DKS-266）。DKS-266 之前生成的 `deploy.env` 里还有 `MAC_DESKTOP_ACCESS_KEY` 这一行：升级时安装脚本打印 `ignoring MAC_DESKTOP_ACCESS_KEY` 并跳过它，不写进 `server.env`，升级照常进行。可以用 `sudoedit /etc/mac-desktop/deploy.env` 删掉这一行。
 
-```bash
-sudo grep '^MAC_DESKTOP_ACCESS_KEY=' /etc/mac-desktop/deploy.env
-```
+### 删除访问密钥（DKS-266）的升级顺序
+
+这一步之后 Go 服务只接受设备凭证登记，**不能再回到访问密钥**：
+
+1. 在管理台给每个使用者建好账号，让每台主机和控制端都用账号登录一次，确认它们在管理台出现在所属账号下面，而不是「未关联账号」下面。
+2. 再部署 Go 服务。部署之后，没登录的设备（包括只认识访问密钥的旧 App）登记时被以 `4006` 关闭，关闭原因是「需要登录账号：请升级到最新版本并登录」。旧 App 显示「请升级到最新版本」并停止重连；DKS-257 之前的 App 原样显示这句话。
+3. 最后发布新版 App。新版没有访问密钥的设置，启动时删除钥匙串里旧的访问密钥；没登录时直接打开登录。
+
+回滚 Go 服务（见「回滚」）能让旧版 Go 服务再接受访问密钥，但新版 App 已经没有访问密钥，只能用设备凭证登记。
 
 ### coturn 和 lego
 
@@ -203,7 +209,7 @@ sudo journalctl -u mac-desktop.service -u mac-desktop-turn.service \
   -u mac-desktop-certificate.service -n 80 --no-pager
 ```
 
-从 EC2 以外的网络用浏览器打开 `https://desktop.dkeepersun.com:9443/`。管理台用**管理员**登录（DKS-487），不再用访问密钥：
+从 EC2 以外的网络用浏览器打开 `https://desktop.dkeepersun.com:9443/`。管理台用**管理员**登录（DKS-487）：
 
 - 登录表单填用户名 `admin`。第一次用初始密码 `123qwe` 登录后，管理台只显示「先修改 admin 的密码」，改完才能做别的。同一地址连续输错 5 次后要等 15 分钟。
 - 登录后可以按账号查看设备、移除设备（立即断开），创建使用者（邮箱和初始密码）、重置使用者的密码、删除使用者（它的主机和控制端立即断开），以及修改 admin 的密码。浏览器会话 12 小时后过期。
@@ -272,7 +278,7 @@ sudo openssl x509 -in /etc/mac-desktop/tls/current/fullchain.pem -noout -serial 
 
 ## H3 部署记录
 
-部署和验证完成后，在 H3 工单评论中记录以下四项。访问密钥、TURN 共享密钥和 DNS API 凭证保留在 EC2 本机。[DKS-157](https://linear.app/dksun/issue/DKS-157)
+部署和验证完成后，在 H3 工单评论中记录以下四项。TURN 共享密钥和 DNS API 凭证保留在 EC2 本机。[DKS-157](https://linear.app/dksun/issue/DKS-157)
 
 - 部署方式。记录仓库提交、`deploy/install.sh`、已启用的 `mac-desktop.service` 和 `mac-desktop-turn.service`，以及 Go 数据目录 `/var/lib/mac-desktop`。
 - 端口。记录实际的 Go HTTPS、TURN 监听和 UDP 中继范围。默认是 `9443/TCP`、`3478/UDP+TCP`、`5349/TCP`、`61000–61099/UDP`。
@@ -315,7 +321,7 @@ sudo systemctl start mac-desktop.service
 
 在 `macOS/RemoteDesktop.xcodeproj/project.pbxproj` 的项目级 `Release` 配置中，`BUILT_IN_SERVER_ADDRESS` 已设为 `https://desktop.dkeepersun.com:9443`。如果 H2 选用了其他 Go HTTPS 端口，在这里同步更新。主机和控制端的 Release 构建共用这一个设置。Debug 沿用 `http://localhost:8080`。
 
-以 Release 配置重建并安装两端，清除测试机已有的 `serverAddress` 开发覆盖及启动参数。分别在主机和控制端的设置中填写访问密钥，以 admin 登录管理台，确认两个设备上线（在「未关联账号」下，直到 App 改用账号登录），再按 [DKS-158](https://linear.app/dksun/issue/DKS-158) 验证跨网会话。
+以 Release 配置重建并安装两端，清除测试机已有的 `serverAddress` 开发覆盖及启动参数。以 admin 登录管理台给使用者开通账号，在主机和控制端用这个账号登录，确认两个设备在管理台出现在这个账号下面并且在线，再按 [DKS-158](https://linear.app/dksun/issue/DKS-158) 验证跨网会话。
 
 ## 仓库内验证
 

@@ -8,7 +8,6 @@ struct ControllerApp: App {
     @NSApplicationDelegateAdaptor(ControllerAppDelegate.self) private var appDelegate
     @Environment(\.openWindow) private var openWindow
     @Environment(\.openSettings) private var openSettings
-    @State private var accessKey = ControllerAccessKey.load()
     @State private var serverAddressOverride = ServerAddress.override()
     @State private var showsPermissions = false
     @State private var focusedSessionWindow: SessionWindow?
@@ -58,7 +57,7 @@ struct ControllerApp: App {
             }
             .frame(minWidth: 360, minHeight: 300)
             .onAppear {
-                controller.connect(to: ServerAddress.resolve(override: serverAddressOverride), accessKey: accessKey)
+                controller.connect(to: ServerAddress.resolve(override: serverAddressOverride))
             }
         }
         .defaultSize(width: 660, height: 400)
@@ -87,7 +86,7 @@ struct ControllerApp: App {
                 Spacer(minLength: 0)
                 Button("退出登录") { ControllerAccountText.signOut(controller) }
             } else {
-                Text(controller.signInNotice == .usingAccessKey ? "未登录账号 · 用访问密钥连接" : "未登录账号")
+                Text("未登录账号")
                     .font(.callout)
                 Spacer(minLength: 0)
                 if !controller.needsSignIn {
@@ -102,7 +101,7 @@ struct ControllerApp: App {
     private var signInPanel: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("登录账号").font(.headline)
-            Text("登录后直接看到同一账号下的主机，点击即可连接，不用填地址或访问密钥。")
+            Text("登录后直接看到同一账号下的主机，点击即可连接，不用填地址。")
                 .font(.callout)
             if let notice = ControllerAccountText.notice(controller.signInNotice) {
                 Text(notice)
@@ -117,7 +116,7 @@ struct ControllerApp: App {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Spacer(minLength: 8)
-                Button("改用访问密钥…", action: showAccountSettings)
+                Button("Go 服务设置…", action: showAccountSettings)
                     .buttonStyle(.link)
             }
         }
@@ -145,20 +144,14 @@ struct ControllerApp: App {
 
     private var accountSettings: AccountServerSettings {
         AccountServerSettings(
-            name: controller.name, accessKey: accessKey, serverAddress: serverAddressOverride, controller: controller,
+            name: controller.name, serverAddress: serverAddressOverride, controller: controller,
             account: appDelegate.account
-        ) { name, newAccessKey, newAddress in
-            if !accessKey.utf8.elementsEqual(newAccessKey.utf8) {
-                guard ControllerAccessKey.save(newAccessKey) else { return false }
-                accessKey = newAccessKey
-            }
+        ) { name, newAddress in
             UserDefaults.standard.set(name, forKey: "controllerName")
             ServerAddress.saveOverride(newAddress, replacing: serverAddressOverride)
             controller.name = name
             serverAddressOverride = newAddress
-            controller.connect(to: ServerAddress.resolve(override: newAddress), accessKey: newAccessKey,
-                               retryRejectedAccessKey: true)
-            return true
+            controller.connect(to: ServerAddress.resolve(override: newAddress), retryRejectedRegistration: true)
         }
     }
 
@@ -210,7 +203,7 @@ struct ControllerApp: App {
                 "辅助功能：\(accessibility.label)",
                 "键盘捕获：\(controller.keyboardCaptureStatus.label)",
             ],
-            serverAddress: ServerAddress.resolve(override: serverAddressOverride), accessKey: accessKey
+            serverAddress: ServerAddress.resolve(override: serverAddressOverride)
         )
     }
 
@@ -498,9 +491,11 @@ private final class ControllerAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // The controller no longer registers with the access key (D-10).
+        LegacyAccessKey.remove(for: .controller)
         diagnostics.startCheckpointing { [weak self] in
             guard let self else { return nil }
-            return (controller.sessionDiagnosticsText, controller.accessKey)
+            return controller.sessionDiagnosticsText
         }
     }
 
@@ -544,8 +539,6 @@ private final class ControllerAppDelegate: NSObject, NSApplicationDelegate {
     private func prepareToTerminate(afterLastWindowClosed: Bool) async {
         let hostID = await controller.shutdown(afterLastWindowClosed: afterLastWindowClosed)
         UserDefaults.standard.set(hostID, forKey: Self.resumeHostKey)
-        await diagnostics.finishPendingWork(
-            sessionStatistics: controller.sessionDiagnosticsText, accessKey: controller.accessKey
-        )
+        await diagnostics.finishPendingWork(sessionStatistics: controller.sessionDiagnosticsText)
     }
 }

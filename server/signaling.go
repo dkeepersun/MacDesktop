@@ -3,8 +3,6 @@ package main
 import (
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
-	"crypto/subtle"
 	"errors"
 	"log"
 	"net/http"
@@ -29,7 +27,7 @@ type deviceID struct {
 
 type registeredDevice struct {
 	name            string
-	accountID       string // empty for devices that registered with the access key
+	accountID       string // empty for devices that registered with the access key before D-10
 	protocolVersion int
 	appVersion      string
 	lastSeen        time.Time
@@ -62,16 +60,20 @@ var errStaleRegistration = errors.New("newer connection already registered")
 
 const (
 	replacedInstallation websocket.StatusCode = 4001
-	accessDenied         websocket.StatusCode = 4003
 	// invalidDeviceCredential tells the app to sign in again: the credential is unknown, revoked,
 	// or issued to another installation.
 	invalidDeviceCredential websocket.StatusCode = 4007
 )
 
+// signInRequiredReason closes a registration without a device credential (D-10). It goes with
+// upgradeRequired, the status every App since DKS-257 stops on: Apps that registered with the
+// access key show 「请升级到最新版本」, Apps that predate DKS-257 show the reason as is, and
+// Apps since D-10 read 需要登录 from it and show the sign-in.
+const signInRequiredReason = "需要登录账号：请升级到最新版本并登录"
+
 // deviceAccounts is the part of the account store signaling needs.
 type deviceAccounts interface {
 	authenticate(credential string) (authenticatedDevice, bool)
-	hasCredential(role deviceRole, installationID string) bool
 }
 
 // registrationRejected closes a registration that does not authenticate.
@@ -83,7 +85,7 @@ type registrationRejected struct {
 func (r *registrationRejected) Error() string { return r.reason }
 
 var (
-	errAccessDenied             = &registrationRejected{accessDenied, "access denied"}
+	errSignInRequired           = &registrationRejected{upgradeRequired, signInRequiredReason}
 	errDeviceCredentialRejected = &registrationRejected{invalidDeviceCredential, "device credential rejected"}
 )
 
@@ -125,7 +127,6 @@ type signaling struct {
 	turn              turnConfig
 	heartbeatInterval time.Duration
 	pongTimeout       time.Duration
-	accessKeyDigest   *[sha256.Size]byte
 	accounts          deviceAccounts
 	minimumVersion    versionRequirement
 	connectionOrder   atomic.Uint64
@@ -138,23 +139,8 @@ type signaling struct {
 	changed           chan struct{}
 }
 
-func newSignalingHandler(accessKey string) http.Handler {
-	return newSignalingHandlerWithTURN(turnConfig{}, accessKey)
-}
-
-func newSignalingHandlerWithHeartbeat(interval, timeout time.Duration) http.Handler {
-	s := newSignaling(turnConfig{}, "")
-	s.heartbeatInterval = interval
-	s.pongTimeout = timeout
-	return s.handler()
-}
-
-func newSignalingHandlerWithTURN(turn turnConfig, accessKey string) http.Handler {
-	return newSignaling(turn, accessKey).handler()
-}
-
-func newSignaling(turn turnConfig, accessKey string) *signaling {
-	s := &signaling{
+func newSignaling(turn turnConfig) *signaling {
+	return &signaling{
 		turn:              turn,
 		heartbeatInterval: 15 * time.Second,
 		pongTimeout:       10 * time.Second,
@@ -162,27 +148,12 @@ func newSignaling(turn turnConfig, accessKey string) *signaling {
 		revision:          rand.Text(),
 		changed:           make(chan struct{}),
 	}
-	if accessKey != "" {
-		digest := sha256.Sum256([]byte(accessKey))
-		s.accessKeyDigest = &digest
-	}
-	return s
 }
 
 func (s *signaling) handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /ws", s.connect)
-	mux.HandleFunc("GET /{$}", s.requireAdminAccessKey(s.serveAdmin))
-	mux.HandleFunc("GET /events", s.requireAdminAccessKey(s.serveAdminEvents))
 	return mux
-}
-
-func (s *signaling) acceptsAccessKey(key string) bool {
-	if s.accessKeyDigest == nil {
-		return true
-	}
-	digest := sha256.Sum256([]byte(key))
-	return subtle.ConstantTimeCompare(digest[:], s.accessKeyDigest[:]) == 1
 }
 
 func registrationRole(kind messageType) deviceRole {
@@ -192,32 +163,18 @@ func registrationRole(kind messageType) deviceRole {
 	return roleController
 }
 
-// authorizeRegistration checks a registration's device credential, or the access key when it has
-// none (both are accepted until D-10). It returns the account the device belongs to, empty for the
-// access key. The caller holds s.mu, so a credential revoked after this check is still found by
-// the revocation's sign-out.
+// authorizeRegistration checks a registration's device credential and returns the account the
+// device belongs to. A registration without one, as Apps sent with the access key before D-10, is
+// told to sign in. The access key such a registration may carry is ignored. The caller holds s.mu,
+// so a credential revoked after this check is still found by the revocation's sign-out.
 func (s *signaling) authorizeRegistration(message *registration) (string, error) {
-	role := registrationRole(message.Type)
 	if message.DeviceCredential == "" {
-		if !s.acceptsAccessKey(message.AccessKey) {
-			return "", errAccessDenied
-		}
-		// An installation that signed in to an account registers only with its credential, so the
-		// access key cannot take it over. The owner removes the device to free its installation ID.
-		id := deviceID{role: role, installationID: message.InstallationID}
-		if entry := s.devices[id]; entry != nil && entry.accountID != "" {
-			return "", errDeviceCredentialRejected
-		}
-		if s.accounts != nil {
-			if s.accounts.hasCredential(role, message.InstallationID) {
-				return "", errDeviceCredentialRejected
-			}
-		}
-		return "", nil
+		return "", errSignInRequired
 	}
 	if s.accounts == nil {
 		return "", errDeviceCredentialRejected
 	}
+	role := registrationRole(message.Type)
 	signedIn, ok := s.accounts.authenticate(message.DeviceCredential)
 	// A credential copied to another installation or role does not register there.
 	if !ok || signedIn.Device.Role != role || signedIn.Device.InstallationID != message.InstallationID {
@@ -673,8 +630,7 @@ func (s *signaling) deviceList() []device {
 	return s.filteredDeviceList(func(*registeredDevice) bool { return true })
 }
 
-// accountDeviceList returns the devices a controller of an account sees: the account's own, or
-// those that registered with the access key when the account is empty. The caller holds s.mu.
+// accountDeviceList returns the devices a controller of an account sees. The caller holds s.mu.
 func (s *signaling) accountDeviceList(accountID string) []device {
 	return s.filteredDeviceList(func(entry *registeredDevice) bool { return entry.accountID == accountID })
 }

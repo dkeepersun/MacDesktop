@@ -8,7 +8,7 @@ Type=oneshot
 Environment=ACME_DNS_PROVIDER=route53
 EnvironmentFile=/etc/mac-desktop/acme.env
 EnvironmentFile=/etc/mac-desktop/server.env
-UnsetEnvironment=MAC_DESKTOP_ACCESS_KEY TURN_SHARED_SECRET
+UnsetEnvironment=TURN_SHARED_SECRET
 StateDirectory=mac-desktop-acme
 StateDirectoryMode=0700
 WorkingDirectory=/var/lib/mac-desktop-acme
