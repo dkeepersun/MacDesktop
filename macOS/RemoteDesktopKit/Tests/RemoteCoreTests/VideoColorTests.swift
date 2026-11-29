@@ -27,10 +27,9 @@ private let baselineSPSWithoutVUI: [UInt8] = [0x42, 0x00, 0x2A, 0xAB, 0x40, 0x50
     #expect(H264ColorVUI.rewriting(rewritten) == rewritten)
 }
 
-@Test @MainActor func rewritingKeepsFullRangeAndTheRestOfAnExistingVUI() throws {
-    let encoder = videoToolboxAvailable ? try encodeOneFrame(pixelFormat: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
-                                                             rewrite: false) : nil
-    guard let encoder else { return }
+@Test(.enabled(if: videoToolboxAvailable, "VideoToolbox is unavailable in the Codex sandbox"))
+@MainActor func rewritingKeepsFullRangeAndTheRestOfAnExistingVUI() throws {
+    let encoder = try encodeOneFrame(pixelFormat: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, rewrite: false)
     // VideoToolbox writes full range with unspecified colours for `420f`.
     #expect(H264ColorVUI.description(in: encoder) == .init(fullRange: true, primaries: 2, transfer: 2, matrix: 2))
     let rewritten = H264ColorVUI.rewriting(encoder)
@@ -222,4 +221,119 @@ func conversionRestoresBT709ColoursWithinTwoLevels(fullRange: Bool) {
             #expect(simd_reduce_max(abs(drawn - colour)) <= 2, "\(colour) drew as \(drawn), full range \(fullRange)")
         }
     }
+}
+
+@Test func aFrameCountsAsDrawnOnlyAfterItsDrawSucceeded() {
+    var redraw = SharedDisplayRenderer.RedrawTracker()
+    let size = CGSize(width: 1920, height: 1080)
+    #expect(redraw.needsDraw(generation: 1, size: size))
+    // No drawable or a failed draw: nothing is recorded, so the next refresh tries the same frame again.
+    // After a refinement no newer frame may arrive, and skipping it would leave the blurrier picture up.
+    #expect(redraw.needsDraw(generation: 1, size: size))
+    redraw.didDraw(generation: 1, size: size)
+    #expect(!redraw.needsDraw(generation: 1, size: size))
+    #expect(redraw.needsDraw(generation: 2, size: size))
+    #expect(redraw.needsDraw(generation: 1, size: CGSize(width: 960, height: 540)))
+}
+
+// MARK: - Over RTP
+
+/// Records what the controller's decoder receives: the SPS colour description and the decoded attachments.
+private struct LoopbackObservation: Sendable {
+    var sps: H264ColorVUI.Description?
+    var spsSeen = false
+    var matrix: String?
+    var primaries: String?
+    var transfer: String?
+}
+
+private final class LoopbackRecord: Sendable {
+    private let value = Mutex(LoopbackObservation())
+    func withLock<Result>(_ body: (inout LoopbackObservation) -> Result) -> Result { value.withLock { body(&$0) } }
+}
+
+private final class RecordingDecoder: RTCVideoDecoderH264, @unchecked Sendable {
+    let record: LoopbackRecord
+
+    init(record: LoopbackRecord) {
+        self.record = record
+        super.init()
+    }
+
+    override func setCallback(_ callback: @escaping RTCVideoDecoderCallback) {
+        super.setCallback { [record] frame in
+            if let buffer = (frame.buffer as? RTCCVPixelBuffer)?.pixelBuffer {
+                func attachment(_ key: CFString) -> String? { CVBufferCopyAttachment(buffer, key, nil) as? String }
+                let (matrix, primaries, transfer) = (attachment(kCVImageBufferYCbCrMatrixKey),
+                                                     attachment(kCVImageBufferColorPrimariesKey),
+                                                     attachment(kCVImageBufferTransferFunctionKey))
+                record.withLock { observation in
+                    guard observation.matrix == nil else { return }
+                    observation.matrix = matrix
+                    observation.primaries = primaries
+                    observation.transfer = transfer
+                }
+            }
+            callback(frame)
+        }
+    }
+
+    override func decode(_ image: RTCEncodedImage, missingFrames: Bool,
+                         codecSpecificInfo: (any RTCCodecSpecificInfo)?, renderTimeMs: Int64) -> Int {
+        if H264ColorVUI.nalUnits(in: image.buffer).contains(where: { $0.type == 7 }) {
+            let description = H264ColorVUI.description(in: image.buffer)
+            record.withLock { observation in
+                guard !observation.spsSeen else { return }
+                observation.spsSeen = true
+                observation.sps = description
+            }
+        }
+        return super.decode(image, missingFrames: missingFrames, codecSpecificInfo: codecSpecificInfo,
+                            renderTimeMs: renderTimeMs)
+    }
+}
+
+private final class RecordingDecoderFactory: RTCVideoDecoderFactoryH264, @unchecked Sendable {
+    let record = LoopbackRecord()
+    override func createDecoder(_ info: RTCVideoCodecInfo) -> (any RTCVideoDecoder)? {
+        RecordingDecoder(record: record)
+    }
+}
+
+/// libwebrtc rewrites the SPS on both ends (`SpsVuiRewriter`); the colour description must survive it.
+/// Contributed by the PR #95 review, which also checked that the test fails without `H264ColorVUI`.
+@Test(.timeLimit(.minutes(1)), .enabled(if: videoToolboxAvailable, "VideoToolbox is unavailable in the Codex sandbox"),
+      arguments: [kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange])
+@MainActor func theColourDescriptionSurvivesTheRTPLoopback(format: OSType) async throws {
+    let host = try WebRTCSessionFactory.monitoringHostEncoder().makePeer(iceServers: [], codec: .h264)
+    WebRTCSessionFactory.initializeWebRTC()
+    let decoders = RecordingDecoderFactory()
+    let controllerFactory = RTCPeerConnectionFactory(encoderFactory: RTCVideoEncoderFactoryH264(), decoderFactory: decoders)
+    let controller = try WebRTCSessionFactory(factory: controllerFactory, video: WebRTCVideo())
+        .makePeer(iceServers: [], codec: .h264)
+    defer { host.close(); controller.close() }
+    let sink = try host.addSharedDisplayTrack(configuration: .lan)
+    try await controller.setRemoteDescription(host.makeOffer(), type: .offer)
+    try await host.setRemoteDescription(controller.makeAnswer(), type: .answer)
+    let hostICE = Task { for await candidate in host.localCandidates { try await controller.addRemoteCandidate(candidate) } }
+    let controllerICE = Task { for await candidate in controller.localCandidates { try await host.addRemoteCandidate(candidate) } }
+    defer { hostICE.cancel(); controllerICE.cancel() }
+
+    var pixels: CVPixelBuffer?
+    let attributes = [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary
+    try #require(CVPixelBufferCreate(nil, 1280, 720, format, attributes, &pixels) == kCVReturnSuccess)
+    let buffer = try #require(pixels)
+    fill(buffer, y: 120, cb: 128, cr: 128)
+    let deadline = ContinuousClock.now + .seconds(10)
+    while decoders.record.withLock({ $0.matrix == nil }), ContinuousClock.now < deadline {
+        sink.capture(buffer, timestampNanoseconds: Int64(DispatchTime.now().uptimeNanoseconds))
+        try await Task.sleep(for: .milliseconds(50))
+    }
+    let observation = decoders.record.withLock { $0 }
+    #expect(observation.spsSeen)
+    #expect(observation.sps == .init(fullRange: format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+                                     primaries: 1, transfer: 13, matrix: 1))
+    #expect(observation.matrix == kCVImageBufferYCbCrMatrix_ITU_R_709_2 as String)
+    #expect(observation.primaries == kCVImageBufferColorPrimaries_ITU_R_709_2 as String)
+    #expect(observation.transfer == kCVImageBufferTransferFunction_sRGB as String)
 }

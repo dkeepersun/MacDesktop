@@ -78,30 +78,43 @@ struct YCbCrConversion: Equatable {
     package var drawingView: MTKView? { self }
 
     /// The latest decoded frame, handed from WebRTC's decoding thread to drawing on the main thread.
+    /// Each frame gets a new generation number.
     private final class FrameSlot: @unchecked Sendable {
         private let lock = NSLock()
-        private var frame: RTCVideoFrame?
-        private var isNew = false
+        private var latest: (frame: RTCVideoFrame, generation: UInt64)?
 
         func store(_ frame: RTCVideoFrame) {
-            lock.withLock {
-                self.frame = frame
-                isNew = true
-            }
+            lock.withLock { latest = (frame, (latest?.generation ?? 0) &+ 1) }
         }
 
-        func take() -> (frame: RTCVideoFrame, isNew: Bool)? {
-            lock.withLock {
-                guard let frame else { return nil }
-                defer { isNew = false }
-                return (frame, isNew)
-            }
+        func peek() -> (frame: RTCVideoFrame, generation: UInt64)? {
+            lock.withLock { latest }
+        }
+    }
+
+    /// Decides whether a display refresh draws. A frame counts as drawn only once its draw succeeded, so a
+    /// refresh without a drawable, or a failed draw, retries it: after a refinement no newer frame may come.
+    package struct RedrawTracker: Equatable {
+        private var drawn: (generation: UInt64, size: CGSize)?
+
+        package init() {}
+
+        package func needsDraw(generation: UInt64, size: CGSize) -> Bool {
+            drawn.map { $0.generation != generation || $0.size != size } ?? true
+        }
+
+        package mutating func didDraw(generation: UInt64, size: CGSize) {
+            drawn = (generation, size)
+        }
+
+        package static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.drawn?.generation == rhs.drawn?.generation && lhs.drawn?.size == rhs.drawn?.size
         }
     }
 
     private let slot = FrameSlot()
     private let pipeline: Pipeline?
-    private var drawnSize: CGSize = .zero
+    private var redraw = RedrawTracker()
 
     package init(frame: CGRect) {
         let device = MTLCreateSystemDefaultDevice()
@@ -144,10 +157,13 @@ struct YCbCrConversion: Equatable {
     }
 
     package override func draw(_ dirtyRect: NSRect) {
-        // Draw a new frame, or the last one again after the view was resized.
-        guard let pipeline, let (frame, isNew) = slot.take(), isNew || drawableSize != drawnSize,
+        // Draw a new frame, or the last one again after the view was resized or a draw failed.
+        let size = drawableSize
+        guard let pipeline, let (frame, generation) = slot.peek(), redraw.needsDraw(generation: generation, size: size),
               let drawable = currentDrawable else { return }
-        if pipeline.draw(frame, to: drawable.texture, present: drawable) { drawnSize = drawableSize }
+        if pipeline.draw(frame, to: drawable.texture, present: drawable) {
+            redraw.didDraw(generation: generation, size: size)
+        }
     }
 
     // MARK: - Metal
@@ -185,6 +201,8 @@ struct YCbCrConversion: Equatable {
         @discardableResult
         package func draw(_ frame: RTCVideoFrame, to target: MTLTexture, present: (any MTLDrawable)?,
                           completed: (@Sendable () -> Void)? = nil) -> Bool {
+            // Releases textures of buffers the decoder has recycled.
+            if let textureCache { CVMetalTextureCacheFlush(textureCache, 0) }
             guard let commands = queue.makeCommandBuffer() else { return false }
             let pass = MTLRenderPassDescriptor()
             pass.colorAttachments[0].texture = target
@@ -251,8 +269,10 @@ struct YCbCrConversion: Equatable {
             let width = Int(buffer.width), height = Int(buffer.height)
             let chromaWidth = Int(buffer.chromaWidth), chromaHeight = Int(buffer.chromaHeight)
             guard let y = upload(buffer.dataY, width: width, height: height, bytesPerRow: Int(buffer.strideY)),
-                  let u = upload(buffer.dataU, width: chromaWidth, height: chromaHeight, bytesPerRow: Int(buffer.strideU)),
-                  let v = upload(buffer.dataV, width: chromaWidth, height: chromaHeight, bytesPerRow: Int(buffer.strideV))
+                  let u = upload(buffer.dataU, width: chromaWidth, height: chromaHeight,
+                                 bytesPerRow: Int(buffer.strideU)),
+                  let v = upload(buffer.dataV, width: chromaWidth, height: chromaHeight,
+                                 bytesPerRow: Int(buffer.strideV))
             else { return nil }
             return [y, u, v]
         }
@@ -260,8 +280,10 @@ struct YCbCrConversion: Equatable {
         private func upload(_ bytes: UnsafeRawPointer, width: Int, height: Int, bytesPerRow: Int,
                             format: MTLPixelFormat = .r8Unorm) -> MTLTexture? {
             guard width > 0, height > 0 else { return nil }
-            let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: format, width: width, height: height,
-                                                                      mipmapped: false)
+            // A new texture per frame: only frames the hardware decoder did not produce (no IOSurface, or
+            // WebRTC's I420) come here, and reusing one could overwrite a texture the GPU is still reading.
+            let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: format, width: width,
+                                                                      height: height, mipmapped: false)
             descriptor.usage = .shaderRead
             guard let texture = device.makeTexture(descriptor: descriptor) else { return nil }
             texture.replace(region: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0, withBytes: bytes,

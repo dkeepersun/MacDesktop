@@ -13,9 +13,14 @@ DKS-268 正在改下面几个文件，行号可能会变。
 | 段 | 现在 | 位置 | 测试 |
 | --- | --- | --- | --- |
 | 1. 采集 | `420v`，`colorSpaceName = sRGB`，`colorMatrix = ITU_R_709_2`，不再跟随主机显示器 | `ScreenCaptureKitDisplay.streamConfiguration` | `captureUsesSRGBWithTheBT709MatrixWhateverTheDisplay` |
+| 2. 交给 WebRTC | 未改：同一个 `CVPixelBuffer` 原样交给 `RTCVideoSource`，`RTCVideoFrame` 仍不带色彩空间；颜色信息改由第 3 段写进码流 | `WebRTCSession`、`VideoEncoderLog` | 由第 3、4 段的测试覆盖 |
 | 3. 编码 | 关键帧的 SPS 由 `H264ColorVUI` 重写：`video_signal_type_present_flag=1`；`video_full_range_flag` 沿用 VideoToolbox 写的值，没写时为 0（`420v`）；primaries 1（BT.709）、transfer 13（sRGB）、matrix 1（BT.709）。libwebrtc 的 `SpsVuiRewriter` 会原样保留这些值（据源码） | `ObservedH264Encoder` 的回调 | `hostEncoderDescribesVideoRangeCaptureAsBT709`、`rewriting…` |
-| 4. 解码 | 附件来自码流：matrix 和 primaries 是 BT.709，transfer 是 sRGB | libwebrtc，未改 | `controllerDecodesTheHostStreamWithBT709Attachments` |
+| 4. 解码 | 附件来自码流：matrix 和 primaries 是 BT.709，transfer 是 sRGB | libwebrtc，未改 | `controllerDecodesTheHostStreamWithBT709Attachments`；走真实 RTP 环回的 `theColourDescriptionSurvivesTheRTPLoopback`（`420v` 和 `420f` 两种），确认 libwebrtc 两端的 `SpsVuiRewriter` 都保留颜色字段 |
 | 5. 渲染 | 自己写的 `SharedDisplayRenderer`（`MTKView`）：直接用解码出的 NV12 缓冲（IOSurface 纹理，不再在 CPU 上转 I420），按缓冲的矩阵附件（709 或 601）和像素格式（full 或 video）换算，色度中心取 128/255。`CAMetalLayer` 色彩空间为 sRGB | `RemoteCore/SharedDisplayRenderer.swift` | `rendererDrawsDecodedBT709ColoursCorrectly`（Metal 离屏，8 个测试色在两种范围下误差都不超过 2）、`conversion…` |
+
+取舍：主机接 Display P3 等广色域显示器时，超出 sRGB 的颜色会被裁到 sRGB（比如 P3 里最纯的红，在控制端显示成 sRGB 最纯的红）。远程桌面看的是界面和文字，两端一致比保留广色域更重要。控制端显示器即使支持广色域，按 sRGB 显示也是正确的。以后要支持广色域，需要采集用 P3，码流 primaries 写 12（P3-D65），控制端图层设成对应的色彩空间。
+
+渲染只用双线性采样，没有 mipmap。会话窗口按「适应窗口」大幅缩小时，小字可能出现锯齿或闪烁，见人工清单。
 
 发现 1（矩阵）、2（色彩空间）、3（VUI）都已解决。发现 4 中，原先着色器把色度中心当作 0.5 而造成的 ±1 误差，也一并消除了。真实采集（需要屏幕录制权限）和两端对比，仍按下面的「人工测试图」进行。
 
