@@ -124,6 +124,8 @@ struct SessionView<Video: View, Permissions: View>: View {
     @State private var pointerOverToolbar = false
     @State private var toolbarExpanded = false
     @State private var draggedHandle: CGPoint?
+    /// The host's notice about a display changed on the Mac mini, kept a moment after the switch so it can be read.
+    @State private var displayNotice: HostDisplayChange?
 
     private var keepsToolbarExpanded: Bool {
         pointerOverHandle || pointerOverToolbar
@@ -133,6 +135,7 @@ struct SessionView<Video: View, Permissions: View>: View {
         GeometryReader { geometry in
             videoViewport(geometry.size)
                 .overlay { sessionMessage }
+                .overlay(alignment: .top) { displayChangeNotice }
                 .overlay(alignment: .bottomLeading) { transferStatus }
                 .overlay(alignment: .topTrailing) {
                     if controller.state.active && presentation.showsStatistics {
@@ -170,6 +173,15 @@ struct SessionView<Video: View, Permissions: View>: View {
         }
         .onChange(of: controller.isVideoPaused, initial: true) {
             video.pausesRendering = controller.isVideoPaused
+        }
+        .task(id: controller.hostDisplayChange) {
+            if let change = controller.hostDisplayChange {
+                displayNotice = change
+                return
+            }
+            guard displayNotice != nil else { return }
+            do { try await Task.sleep(for: .seconds(3)) } catch { return }
+            displayNotice = nil
         }
     }
 
@@ -211,6 +223,18 @@ struct SessionView<Video: View, Permissions: View>: View {
         .scrollBounceBehavior(.basedOnSize, axes: [.horizontal, .vertical])
         .scrollIndicators(allowsLocalPan ? .visible : .hidden)
         .background(.black)
+    }
+
+    @ViewBuilder private var displayChangeNotice: some View {
+        if controller.state.active, let notice = displayNotice {
+            Label(notice.title, systemImage: "display")
+                .font(.callout.weight(.medium))
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(.regularMaterial, in: Capsule())
+                .padding(.top, 12 + (presentation.fullScreenTopInset ?? 0))
+                .allowsHitTesting(false)
+        }
     }
 
     @ViewBuilder private var sessionMessage: some View {

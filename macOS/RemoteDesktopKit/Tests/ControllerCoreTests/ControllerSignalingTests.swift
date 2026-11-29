@@ -3774,6 +3774,90 @@ private let smallCursorPNG = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAIAAA
     #expect(channelOpen)
 }
 
+/// DKS-272: someone changes the Mac mini's resolution during the session. The picture changes shape, and the
+/// corners of the new picture still land on the corners of the host's new desktop.
+@Test(.timeLimit(.minutes(1))) @MainActor func webRTCLoopbackClicksFollowTheHostsNewResolution() async throws {
+    let connection = FakeSignalingConnection()
+    defer { connection.finish() }
+    let video = WebRTCVideo()
+    WebRTCSessionFactory.initializeWebRTC()
+    let vp8Factory = RTCPeerConnectionFactory(
+        encoderFactory: LoopbackVideoEncoderFactory(), decoderFactory: LoopbackVideoDecoderFactory()
+    )
+    let controllerPeer = try WebRTCSessionFactory(factory: vp8Factory, video: video).makePeer(iceServers: [], codec: .h264)
+    let hostPeer = try WebRTCSessionFactory(factory: vp8Factory).makePeer(iceServers: [], codec: .h264)
+    let controller = ControllerSessionEngine(
+        name: "MacBook", installationID: "controller", makePeer: { _, _ in controllerPeer },
+        access: FakeControllerPermissionAccess(), makeConnection: { _ in connection }, keyboard: FakeKeyboardTap()
+    )
+    video.onPictureReadyChanged = { [weak controller] ready in controller?.setSessionPictureReady(ready) }
+    var posted: [PostedMouseEvent] = []
+    let capture = InputTestCapture(size: CGSize(width: 640, height: 480))
+    let host = HostSessionEngine(
+        capture: capture, access: GrantedHostPermissionAccess(), sleepWhileDisplaySwitches: { _ in },
+        inject: {
+            posted.append($0)
+            return true
+        },
+        makePeer: { _, _ in hostPeer }, send: connection.deliver
+    )
+    connection.forward = { [weak host] message in
+        try await host?.receive(message)
+    }
+
+    controller.connect(to: "loopback")
+    try await connection.waitForRegistration()
+    let device = Device(role: .host, name: "Mac mini", installationID: "host", online: true)
+    try await connection.deliver(SignalingMessage(.deviceList([device])))
+    try #require(await controller.requestSession(with: device))
+    let start = SignalingMessage(.sessionStarted(sessionID: "loopback", iceServers: []))
+    try await connection.deliver(start)
+    try await host.receive(start)
+    try #require(await waitFor(.seconds(8)) { host.state == .direct && controller.state == .direct })
+
+    func showPicture(width: Int, height: Int) async throws {
+        let frame = try makeTestFrame(width: width, height: height)
+        let ratio = CGFloat(width) / CGFloat(height)
+        try #require(try await waitFor(.seconds(5), interval: .milliseconds(33)) {
+            if video.frameAspectRatio == ratio { return true }
+            try capture.deliverFrame(frame)
+            return false
+        })
+    }
+    try await showPicture(width: 640, height: 480)
+    let mouse = SessionMouseInput(controller: controller, frameAspectRatio: { video.frameAspectRatio })
+    mouse.updateFocus(.focused)
+    try #require(await waitFor(.seconds(3)) { controller.keyboardCaptureActive })
+
+    // A 4:3 picture fills this view; the 16:9 one after the change leaves bars above and below it.
+    let bounds = CGRect(x: 0, y: 0, width: 800, height: 600)
+    capture.changeDisplay(to: CGSize(width: 1280, height: 720))
+    try #require(await waitFor(.seconds(5)) { capture.isCapturing && !host.isSwitchingDisplay })
+    try await showPicture(width: 1280, height: 720)
+    #expect(host.state == .direct)
+
+    #expect(mouse.forward(.down(.left, 1), at: CGPoint(x: 1, y: 1), in: bounds, focus: .focused))
+    let corners: [(view: CGPoint, host: CGPoint)] = [
+        (CGPoint(x: 1, y: 76), CGPoint(x: 0, y: 0)), (CGPoint(x: 799, y: 76), CGPoint(x: 1279, y: 0)),
+        (CGPoint(x: 1, y: 524), CGPoint(x: 0, y: 719)), (CGPoint(x: 799, y: 524), CGPoint(x: 1279, y: 719)),
+    ]
+    for corner in corners {
+        #expect(mouse.forward(.down(.left, 1), at: corner.view, in: bounds, focus: .focused))
+        #expect(mouse.forward(.up(.left, 1), at: corner.view, in: bounds, focus: .focused))
+    }
+    try #require(try await waitFor(.seconds(3)) { posted.count == 8 })
+    // The click in the new black bar never reached the host.
+    for (index, corner) in corners.enumerated() {
+        for event in posted[(index * 2)...(index * 2 + 1)] {
+            #expect(abs(event.point.x - corner.host.x) <= 2 && abs(event.point.y - corner.host.y) <= 2,
+                    "\(event.point) is not the host's corner \(corner.host)")
+        }
+    }
+
+    await controller.disconnect()
+    await host.close()
+}
+
 @Test(.timeLimit(.minutes(1))) @MainActor func webRTCLoopbackInjectsHoverAndReliableDragWithoutMetal() async throws {
     let connection = FakeSignalingConnection()
     defer { connection.finish() }
@@ -5964,9 +6048,10 @@ private final class SlowHostPasteboard: NSObject, SystemPasteboardAccess, NSPast
     var onDisplayConfigurationChange: (@MainActor () -> Void)?
     var onCaptureStopped: (@MainActor (any Error) -> Void)?
     func checkScreenRecording() async throws {}
-    let displayBounds: CGRect?
+    private(set) var displayBounds: CGRect?
     private(set) var sample: ((CursorShape) async -> Void)?
     private var videoSink: (any SharedDisplayVideoSink)?
+    var isCapturing: Bool { videoSink != nil }
 
     init(size: CGSize = CGSize(width: 800, height: 450)) {
         mainDisplay = SharedDisplayConfiguration(id: 1, logicalSize: size, pixelSize: size)
@@ -5976,7 +6061,17 @@ private final class SlowHostPasteboard: NSObject, SystemPasteboardAccess, NSPast
     func start(
         displayID: CGDirectDisplayID, configuration: SharedDisplayVideoConfiguration,
         sendingTo sink: any SharedDisplayVideoSink
-    ) async throws { videoSink = sink }
+    ) async throws {
+        // Like ScreenCaptureKit, a start captures the display as it is now.
+        if let mainDisplay { displayBounds = CGRect(origin: .zero, size: mainDisplay.logicalSize) }
+        videoSink = sink
+    }
+
+    /// Changes the display the way someone at the Mac mini would, then lets AppKit report it.
+    func changeDisplay(to size: CGSize) {
+        mainDisplay = SharedDisplayConfiguration(id: 1, logicalSize: size, pixelSize: size)
+        onDisplayConfigurationChange?()
+    }
     func refreshStaticFrame() {}
     func stop() async { videoSink = nil }
     func deliverFrame(_ buffer: CVPixelBuffer) throws {
@@ -7687,6 +7782,23 @@ private enum RestoreWindowOpening: CaseIterable { case pending, automatic, manua
 
     try await fixture.connection.deliver(SignalingMessage(.sessionEnded(sessionID: "session-1", reason: .peerEnded)))
     #expect(fixture.controller.hostCaptureInterruption == nil)
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func hostDisplayChangeShowsWhileTheHostSwitchesAndClearsWithTheSession() async throws {
+    let fixture = try await ControllerFixture()
+    defer { fixture.connection.finish() }
+    try await fixture.startSession(openInput: true)
+    let controller = fixture.controller
+
+    fixture.peer.onInput?(.hostCaptureStatus(HostCaptureStatus(interruption: nil, displayChange: .display)))
+    #expect(controller.hostDisplayChange == .display)
+    #expect(controller.hostCaptureInterruption == nil)
+    fixture.peer.onInput?(.hostCaptureStatus(HostCaptureStatus(interruption: nil)))
+    #expect(controller.hostDisplayChange == nil)
+
+    fixture.peer.onInput?(.hostCaptureStatus(HostCaptureStatus(interruption: nil, displayChange: .resolution)))
+    try await fixture.connection.deliver(SignalingMessage(.sessionEnded(sessionID: "session-1", reason: .peerEnded)))
+    #expect(controller.hostDisplayChange == nil)
 }
 
 @Test(.timeLimit(.minutes(1))) @MainActor func hostCaptureStatusBeforeTheInputChannelOpensIsIgnored() async throws {
