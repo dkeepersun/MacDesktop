@@ -6,6 +6,7 @@ public enum HostGoServiceConnectionState: Equatable {
     case connecting, connected
     case reconnecting(reason: String), unavailable(reason: String)
     case accessDenied
+    case upgradeRequired(minimumAppVersion: String?)
 
     static let invalidAccessKey = "访问密钥无效"
 }
@@ -137,10 +138,14 @@ public enum HostGoServiceConnectionState: Equatable {
                 switch exit {
                 case .deviceRemoved:
                     failureReason = "设备已被机主移除"
-                case .accessDenied, .replaced:
+                case .accessDenied, .replaced, .upgradeRequired:
                     connection = nil
                     guard !Task.isCancelled, shutdownTask == nil else { return }
-                    connectionState = exit == .accessDenied ? .accessDenied : .unavailable(reason: "同一主机已从另一处连接")
+                    connectionState = switch exit {
+                    case .accessDenied: .accessDenied
+                    case let .upgradeRequired(minimumAppVersion): .upgradeRequired(minimumAppVersion: minimumAppVersion)
+                    default: .unavailable(reason: "同一主机已从另一处连接")
+                    }
                     return
                 }
             } catch {

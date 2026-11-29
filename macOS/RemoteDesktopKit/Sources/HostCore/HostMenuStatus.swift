@@ -36,6 +36,8 @@ extension HostGoServiceConnectionState {
         case .reconnecting(let reason): .init("正在重连 · 上次：\(reason)", action: .retryGoService)
         case .unavailable(let reason): .init("连不上 · \(reason)", action: .retryGoService)
         case .accessDenied: .init("连不上 · \(Self.invalidAccessKey)", action: .openSettings)
+        case .upgradeRequired(let minimumAppVersion):
+            .init("连不上 · \(SignalingExit.upgradePrompt(minimumAppVersion: minimumAppVersion))", action: .retryGoService)
         }
     }
 }

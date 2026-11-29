@@ -313,7 +313,7 @@ private final class HostStartup: NSObject, NSApplicationDelegate, NSWindowDelega
     func connect() {
         let address = serverAddress
         signaling.connect(engine: engine, name: identity.name, installationID: identity.id) {
-            SignalingSocket(serverAddress: address)
+            SignalingSocket(serverAddress: address, logSubsystem: "com.dkeepersun.macdesktop.host")
         }
     }
 

@@ -130,6 +130,17 @@ Go 服务是信令 JSON 的唯一校验点。入站文本报文先校验原始�
 
 主机和控制端共用 Swift 信令接收路径。收到含无效 UTF-8 的文本报文时，接收循环以错误结束，报文不会交给会话引擎。
 
+### 信令协议版本（DKS-257）
+
+主机和控制端的登记消息（包括控制端的连接测试）带整数 `protocolVersion`（当前为 1）和 App 版本号 `appVersion`。不带 `protocolVersion` 的登记来自 DKS-257 之前的 App，按协议 0 处理。Go 服务把两者记在设备表里，管理台的设备表显示「App 版本」和协议版本。负数协议版本、超过 64 字节或含控制字符的 App 版本按畸形信令以 1008 关闭。
+
+Go 服务从 `MAC_DESKTOP_MIN_PROTOCOL_VERSION` 读取最低协议版本，默认 0：过渡期内旧 App 照常登记，因为它们不认识下面的关闭码，被拒后只会反复重连。最低版本大于 0 时必须同时设置 `MAC_DESKTOP_MIN_APP_VERSION`，即第一个支持该协议的 App 版本（例如 `0.2`，最多 32 个字符），否则 Go 服务启动报错。低于最低版本的登记在校验访问密钥之前就以 `4006` 关闭，关闭原因是 `{"minimumProtocolVersion":2,"minimumAppVersion":"0.2"}`。主机菜单和控制端主窗口显示「请升级到 0.2 或更高版本」（关闭原因里没有可用的版本号时显示「请升级到最新版本」），不再自动重连；主机菜单保留手动重试。`deploy/install.sh` 还不接受这两个变量。
+
+协议版本只在新 App 依赖 Go 服务的新行为、旧 App 无法正常工作时才加一。新增字段、新增消息类型和新增断开原因不需要加版本：
+- 两端忽略未知字段。Go 服务忽略已登记设备发来的未知 `type`，记一条日志，不转发；登记之前的未知消息仍按畸形信令处理。
+- 主机和控制端跳过未知 `type` 的信令并记一条 notice 日志，接收循环和会话不受影响。未知断开原因按「其他原因」显示（「已断开（其他原因）」）。
+- Go 服务仍是断开原因的校验点，只接受它认识、且允许该角色发送的原因。新 App 要发送新原因时，先升级 Go 服务。
+
 阶段 1 的 Go 服务跑在 Mac mini 本机，控制端和管理台在局域网内用 http 访问，ICE 服务器列表为空。首版上线时把 Go 服务、HTTPS 入口和 coturn 部署到机主现有的公网机器上，App 只内置一个域名入口，其余配置由 Go 服务下发（见 ADR 0003）。Mac mini 主动发起网络连接，家里的路由器无需开放屏幕共享端口。对 TURN 配置短期凭证、配额和流量监控。中继承载实际画面流量，带宽和出站流量是部署时要单独核算的部分。
 
 Go 服务启动时从 `TURN_URLS` 读取逗号分隔的 URI，例如 `turn:relay.example.test:3478?transport=udp,turn:relay.example.test:3478?transport=tcp,turns:relay.example.test:5349?transport=tcp`。`TURN_SHARED_SECRET` 使用 coturn 的 `static-auth-secret`，coturn 须开启 `use-auth-secret`。两个环境变量均为空时，Go 服务下发空的 ICE 服务器列表。只配置其中一个时，Go 服务会报告配置错误并退出。

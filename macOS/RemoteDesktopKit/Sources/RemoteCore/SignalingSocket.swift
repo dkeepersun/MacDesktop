@@ -1,5 +1,6 @@
 import Foundation
 import Network
+import OSLog
 
 public protocol SignalingConnection: AnyObject {
     @MainActor func send(_ message: SignalingMessage) async throws
@@ -18,7 +19,15 @@ public extension SignalingConnection {
     }
 }
 
-public enum SignalingExit: Error, Equatable { case replaced, accessDenied, deviceRemoved }
+public enum SignalingExit: Error, Equatable {
+    case replaced, accessDenied, deviceRemoved
+    /// The Go service requires a newer protocol. `nil` when its close reason names no usable App version.
+    case upgradeRequired(minimumAppVersion: String?)
+
+    public static func upgradePrompt(minimumAppVersion: String?) -> String {
+        minimumAppVersion.map { "请升级到 \($0) 或更高版本" } ?? "请升级到最新版本"
+    }
+}
 
 package struct SignalingCloseError: LocalizedError {
     let reason: String
@@ -30,7 +39,9 @@ public final class SignalingSocket: SignalingConnection, Sendable {
     private static let replacedInstallationCode = NWProtocolWebSocket.CloseCode.privateCode(4001)
     private static let accessDeniedCode = NWProtocolWebSocket.CloseCode.privateCode(4003)
     private static let deviceRemovedCode = NWProtocolWebSocket.CloseCode.privateCode(4005)
+    private static let upgradeRequiredCode = NWProtocolWebSocket.CloseCode.privateCode(4006)
     private let socket: NWConnection
+    private let logger: Logger
     private let queue = DispatchQueue(label: "com.dkeepersun.macdesktop.signaling")
     private let heartbeatInterval: Duration
     private let pongTimeout: Duration
@@ -39,13 +50,17 @@ public final class SignalingSocket: SignalingConnection, Sendable {
     )
     @MainActor private var closeTask: Task<Void, Never>?
 
-    public convenience init?(serverAddress: String) {
-        self.init(serverAddress: serverAddress, heartbeatInterval: .seconds(15), pongTimeout: .seconds(10))
+    /// Pass the App's own `logSubsystem`, so diagnostic exports include signaling notices.
+    public convenience init?(serverAddress: String, logSubsystem: String = "com.dkeepersun.macdesktop") {
+        self.init(serverAddress: serverAddress, heartbeatInterval: .seconds(15), pongTimeout: .seconds(10),
+                  logSubsystem: logSubsystem)
     }
 
-    package init?(serverAddress: String, heartbeatInterval: Duration, pongTimeout: Duration) {
+    package init?(serverAddress: String, heartbeatInterval: Duration, pongTimeout: Duration,
+                  logSubsystem: String = "com.dkeepersun.macdesktop") {
         self.heartbeatInterval = heartbeatInterval
         self.pongTimeout = pongTimeout
+        logger = Logger(subsystem: logSubsystem, category: "Signaling")
         guard let url = ServerAddress.webSocketURL(for: serverAddress) else { return nil }
         let parameters: NWParameters = url.scheme == "wss" ? .tls : .tcp
 
@@ -128,9 +143,15 @@ public final class SignalingSocket: SignalingConnection, Sendable {
             guard try await states.next() != nil else { throw CancellationError() }
             try await register()
             while true {
-                if let data = try await receiveFrame() {
-                    try await receive(JSONDecoder().decode(SignalingMessage.self, from: data))
+                guard let data = try await receiveFrame() else { continue }
+                let message: SignalingMessage
+                do {
+                    message = try JSONDecoder().decode(SignalingMessage.self, from: data)
+                } catch let unknown as SignalingMessage.UnknownType {
+                    logger.notice("Ignored unknown signaling message type \(unknown.type.prefix(64), privacy: .public)")
+                    continue
                 }
+                try await receive(message)
             }
         } onCancel: {
             Task { await close(with: .goingAway) }
@@ -150,6 +171,10 @@ public final class SignalingSocket: SignalingConnection, Sendable {
                         continuation.resume(throwing: SignalingExit.accessDenied)
                     } else if metadata.closeCode == Self.deviceRemovedCode {
                         continuation.resume(throwing: SignalingExit.deviceRemoved)
+                    } else if metadata.closeCode == Self.upgradeRequiredCode {
+                        continuation.resume(throwing: SignalingExit.upgradeRequired(
+                            minimumAppVersion: Self.minimumAppVersion(inCloseReason: data)
+                        ))
                     } else if let data, let reason = String(data: data, encoding: .utf8), !reason.isEmpty {
                         continuation.resume(throwing: SignalingCloseError(reason: reason, code: metadata.closeCode))
                     } else if metadata.closeCode == .protocolCode(.internalServerError) {
@@ -170,6 +195,14 @@ public final class SignalingSocket: SignalingConnection, Sendable {
                 }
             }
         }
+    }
+
+    /// The version is shown to people, so only a plain version number from the close reason is used.
+    private static func minimumAppVersion(inCloseReason data: Data?) -> String? {
+        struct Requirement: Decodable { let minimumAppVersion: String? }
+        guard let data, let version = try? JSONDecoder().decode(Requirement.self, from: data).minimumAppVersion,
+              version.wholeMatch(of: /[0-9][0-9A-Za-z.+\-]{0,31}/) != nil else { return nil }
+        return version
     }
 
     private func send(_ data: Data, metadata: NWProtocolWebSocket.Metadata) async throws {

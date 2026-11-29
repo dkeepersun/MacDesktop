@@ -1,3 +1,5 @@
+import Foundation
+
 public enum DisconnectReason: String, Codable, Sendable {
     case peerEnded
     case hostDisconnected
@@ -10,6 +12,12 @@ public enum DisconnectReason: String, Codable, Sendable {
     case hostPermissionsMissing
     case hostAccessibilityMissing
     case hostScreenRecordingMissing
+    /// A reason this build does not know, such as one a newer Go service or peer sends.
+    case other
+
+    public init(from decoder: Decoder) throws {
+        self = Self(rawValue: try decoder.singleValueContainer().decode(String.self)) ?? .other
+    }
 }
 
 public struct Device: Codable, Equatable, Sendable {
@@ -96,8 +104,14 @@ public struct SessionResume: Codable, Equatable, Sendable {
 }
 
 public struct SignalingMessage: Codable, Equatable, Sendable {
-    // DKS-257 defines unversioned registration as protocol 0.
-    package static let currentProtocolVersion = 0
+    /// Registrations carry it. Unversioned registrations predate DKS-257 and count as protocol 0.
+    package static let currentProtocolVersion = 1
+    package static let appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+
+    /// A well-formed message whose `type` this build does not know. The receive loop skips it.
+    package struct UnknownType: Error {
+        package let type: String
+    }
 
     public enum Kind: String, Codable, CaseIterable, Sendable {
         case registerHost
@@ -133,6 +147,13 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
         case iceCandidate(sessionID: String, candidate: ICECandidate)
         case sessionEnded(sessionID: String, reason: DisconnectReason)
 
+        fileprivate var isRegistration: Bool {
+            switch self {
+            case .registerHost, .registerController, .registerControllerTest: true
+            default: false
+            }
+        }
+
         fileprivate var kind: Kind {
             switch self {
             case .registerHost: .registerHost
@@ -155,17 +176,22 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
     public let payload: Payload
     public let authorization: String?
     public let sessionResume: SessionResume?
+    public let protocolVersion: Int?
+    public let appVersion: String?
     public var kind: Kind { payload.kind }
 
     public init(_ payload: Payload, authorization: String? = nil, sessionResume: SessionResume? = nil) {
         self.payload = payload
         self.authorization = authorization
         self.sessionResume = sessionResume
+        protocolVersion = payload.isRegistration ? Self.currentProtocolVersion : nil
+        appVersion = payload.isRegistration ? Self.appVersion : nil
     }
 
     private enum CodingKeys: String, CodingKey {
         case type, authorization, name, devices, iceServers, reason, sdp, candidate
         case controllerName, accessKey, reconnecting, sessionResume, confirmInputChannel, open
+        case protocolVersion, appVersion
         case installationID = "installationId"
         case hostInstallationID = "hostInstallationId"
         case controllerInstallationID = "controllerInstallationId"
@@ -176,7 +202,11 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
         let fields = try decoder.container(keyedBy: CodingKeys.self)
         authorization = try fields.decodeIfPresent(String.self, forKey: .authorization)
         sessionResume = try fields.decodeIfPresent(SessionResume.self, forKey: .sessionResume)
-        switch try fields.decode(Kind.self, forKey: .type) {
+        protocolVersion = try fields.decodeIfPresent(Int.self, forKey: .protocolVersion)
+        appVersion = try fields.decodeIfPresent(String.self, forKey: .appVersion)
+        let type = try fields.decode(String.self, forKey: .type)
+        guard let kind = Kind(rawValue: type) else { throw UnknownType(type: type) }
+        switch kind {
         case .registerHost:
             payload = .registerHost(
                 name: try fields.decode(String.self, forKey: .name),
@@ -248,6 +278,8 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
         try fields.encode(kind, forKey: .type)
         try fields.encodeIfPresent(authorization, forKey: .authorization)
         try fields.encodeIfPresent(sessionResume, forKey: .sessionResume)
+        try fields.encodeIfPresent(protocolVersion, forKey: .protocolVersion)
+        try fields.encodeIfPresent(appVersion, forKey: .appVersion)
         switch payload {
         case let .registerHost(name, installationID, accessKey),
              let .registerController(name, installationID, accessKey),

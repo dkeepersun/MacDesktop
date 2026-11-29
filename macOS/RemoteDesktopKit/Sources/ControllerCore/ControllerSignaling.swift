@@ -12,6 +12,7 @@ public enum ServerConnectionStatus: Equatable {
 public enum ServerConnectionFailure: LocalizedError, Equatable {
     case invalidAddress, addressResolution, certificate, accessDenied
     case connectionRefused, timeout, interrupted, replaced, deviceRemoved
+    case upgradeRequired(minimumAppVersion: String?)
     case other(String)
 
     public var errorDescription: String? {
@@ -25,6 +26,7 @@ public enum ServerConnectionFailure: LocalizedError, Equatable {
         case .interrupted: "网络连接已中断"
         case .replaced: "控制端已在另一处连接"
         case .deviceRemoved: "设备已被机主移除"
+        case let .upgradeRequired(minimumAppVersion): SignalingExit.upgradePrompt(minimumAppVersion: minimumAppVersion)
         case let .other(reason): reason
         }
     }
@@ -34,6 +36,7 @@ public enum ServerConnectionFailure: LocalizedError, Equatable {
         case .accessDenied: self = .accessDenied
         case .replaced: self = .replaced
         case .deviceRemoved: self = .deviceRemoved
+        case let .upgradeRequired(minimumAppVersion): self = .upgradeRequired(minimumAppVersion: minimumAppVersion)
         case nil:
             switch error as? NWError {
             case .dns: self = .addressResolution
