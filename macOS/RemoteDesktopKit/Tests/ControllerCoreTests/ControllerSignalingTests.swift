@@ -6977,17 +6977,17 @@ private func goSessionStart(_ id: String, iceServers: [ICEServer] = [], serviceP
     return try JSONDecoder().decode(SignalingMessage.self, from: JSONSerialization.data(withJSONObject: json))
 }
 
-/// The session end reasons the controller logged since `date`, as a diagnostics export reads them.
-private func loggedSessionEnds(since date: Date) async throws -> [String] {
+/// Whether the controller logged `message` since `date`, as a diagnostics export reads the log.
+/// Tests run in parallel, so other sessions' lines may arrive first.
+private func loggedSession(_ message: String, since date: Date) async throws -> Bool {
     let predicate = NSPredicate(format: "subsystem == %@ AND category == %@", "com.dkeepersun.macdesktop.controller", "session")
     for _ in 0..<50 {
         let store = try OSLogStore(scope: .currentProcessIdentifier)
-        let messages = try store.getEntries(at: store.position(date: date), matching: predicate)
-            .compactMap { ($0 as? OSLogEntryLog)?.composedMessage }
-        if !messages.isEmpty { return messages }
+        if try store.getEntries(at: store.position(date: date), matching: predicate)
+            .contains(where: { ($0 as? OSLogEntryLog)?.composedMessage == message }) { return true }
         try await Task.sleep(for: .milliseconds(100))
     }
-    return []
+    return false
 }
 
 private extension FakeSignalingConnection {
@@ -7019,7 +7019,7 @@ private extension FakeSignalingConnection {
     // A Go service before protocol 2 closes the connection with 1008 for a reason it does not know.
     let sent: DisconnectReason = serviceProtocol == 2 ? reason : .networkInterrupted
     try #require(await waitFor(.seconds(1)) { fixture.connection.sentEndReasons == [sent] })
-    #expect(try await loggedSessionEnds(since: since).contains("Session ended reason=\(reason.rawValue)"))
+    #expect(try await loggedSession("Session ended reason=\(reason.rawValue)", since: since))
 }
 
 @Test(.timeLimit(.minutes(1))) @MainActor func iceFailureOfAnEstablishedSessionStillReconnects() async throws {
@@ -7075,7 +7075,19 @@ private extension FakeSignalingConnection {
     #expect(fixture.controller.state == .disconnected(.hostOffline))
     #expect(fixture.controller.state.label == "已断开（Mac mini 已离线，可能已休眠或断网）")
     #expect(fixture.connection.sentEndReasons.allSatisfy { $0 == .networkInterrupted })
-    #expect(try await loggedSessionEnds(since: since).contains("Session ended reason=hostOffline"))
+    #expect(try await loggedSession("Session ended reason=hostOffline", since: since))
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func sessionRequestThatCannotReachTheGoServiceSaysSo() async throws {
+    struct WriteFailed: Error {}
+    let fixture = try await ControllerFixture()
+    defer { fixture.connection.finish() }
+    fixture.connection.forward = { message in
+        if message.kind == .sessionRequest { throw WriteFailed() }
+    }
+    await #expect(throws: WriteFailed.self) { try await fixture.controller.requestSession(with: fixture.host) }
+    #expect(fixture.controller.state == .disconnected(.serverUnreachable))
+    #expect(fixture.controller.state.label == "已断开（连不上服务器，请检查本机网络）")
 }
 
 @Test(.timeLimit(.minutes(1))) @MainActor func recoveredReconnectLogsHowLongItTook() async throws {

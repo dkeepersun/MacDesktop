@@ -258,7 +258,7 @@ func (p *peer) prepareSessionEnd(sender deviceID, message sessionEnded) sessionE
 	if message.Reason == reasonNetworkPathChanged && !p.supportsResume {
 		message.Reason = reasonNetworkInterrupted
 	}
-	if message.Reason.interrupted() && p.protocolVersion < serviceProtocolVersion {
+	if message.Reason.interrupted() && p.protocolVersion < relayReasonsProtocolVersion {
 		message.Reason = reasonNetworkInterrupted
 	}
 	return message

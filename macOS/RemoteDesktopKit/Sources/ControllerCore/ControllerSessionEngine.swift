@@ -1222,9 +1222,14 @@ enum MouseInputDropReason: String {
             if reconnectStartedAt != nil { lastConnectedHostID = nil }
             stopReconnecting()
             if state.active {
-                // A transport failure is something to check on this Mac (DKS-273); refusals show in the
-                // Go service status.
-                state = .disconnected(signedOut ? .controllerDisconnected : shouldRetry ? .serverUnreachable : .networkInterrupted)
+                let reason: DisconnectReason = switch failure {
+                case _ where signedOut: .controllerDisconnected
+                // The network between this Mac and the Go service failed (DKS-273). Refusals, certificates
+                // and addresses show in the Go service status instead.
+                case .addressResolution, .connectionRefused, .timeout, .interrupted: .serverUnreachable
+                default: .networkInterrupted
+                }
+                state = .disconnected(reason)
             }
             clearSession()
             if shouldRetry {
@@ -1411,7 +1416,7 @@ enum MouseInputDropReason: String {
             return self.socket === socket
         } catch {
             if self.socket === socket {
-                state = .disconnected(.networkInterrupted)
+                state = .disconnected(.serverUnreachable)
                 selectedHostID = nil
                 sessionRestore = nil
                 logger.error("控制端会话请求失败：\(error.localizedDescription)")

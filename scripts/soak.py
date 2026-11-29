@@ -31,10 +31,10 @@ HOST_SUBSYSTEM = "com.dkeepersun.macdesktop.host"
 STATISTICS_FILE = Path("Library/Caches") / CONTROLLER_SUBSYSTEM / "DiagnosticDebugLog/previous-run.json"
 # 控制端每 60 秒写一次检查点；更旧的文件说明会话已结束或来自以前的运行，不再采用。
 STATISTICS_MAX_AGE = 180
-# 内存斜率至少要覆盖这么长才参与判定：几分钟的短跑里启动和预热的几 MB 就能折算成上百 MB/小时。
-MIN_SLOPE_SPAN = 30 * 60
+# 采样跨度不到这么长时，斜率受预热和抖动影响大，摘要里提醒一句（仍按阈值判定）。
+NOISY_SLOPE_SPAN = 30 * 60
 NETWORK_PROFILES = ("off", "lan-wifi", "wan-good", "wan-fair", "wan-poor")
-EXIT_PASS, EXIT_FAIL, EXIT_USAGE, EXIT_SETUP = 0, 1, 2, 3
+EXIT_PASS, EXIT_FAIL, EXIT_USAGE, EXIT_SETUP, EXIT_INTERRUPTED = 0, 1, 2, 3, 130
 
 CSV_COLUMNS = (
     "timestamp", "elapsed_s",
@@ -108,8 +108,8 @@ CSV 列：timestamp 采样时间，elapsed_s 已运行秒数；host_/controller_
   1  FAIL：任一 App 的内存增长斜率（最小二乘，MB/小时）超过 --max-memory-slope
      （默认 50）；结束时主机上有按着的键或鼠标按钮；或者有 App 没找到、中途退出、
      崩溃或重启（进程号变化）。
-     斜率只在采样跨度达到 30 分钟时参与判定：短跑（如 5m）里启动和预热的几 MB
-     就会折算成上百 MB/小时，只打印出来作参考，短跑只判卡键和 App 是否还活着。
+     短跑（如 5m）也按同一阈值判定，但几 MB 的预热就能折算成几十 MB/小时：
+     先建立会话、操作一两分钟再启动脚本；短跑 FAIL 时用长跑确认。
   2  参数错误。
   3  准备失败（例如拿不到 sudo、弱网没能开启）。
   被 Ctrl+C 中断时照样写出已采集的数据和摘要；结果不是 FAIL 时退出码为 130。
@@ -297,6 +297,7 @@ class LogReader:
     OVERLAP = 2.0
 
     def __init__(self, side: Side, subsystem: str, start: float):
+        # 只读这个 App 进程的日志：同一子系统也会出现在 swift test 等进程里。
         self.side, self.subsystem, self.start = side, subsystem, start
         self.since = start
         self.seen: set = set()
@@ -306,7 +307,7 @@ class LogReader:
         since = datetime.fromtimestamp(min(self.since, now) - self.OVERLAP).strftime("%Y-%m-%d %H:%M:%S")
         code, output = self.side.run([
             "log", "show", "--style", "ndjson", "--info",
-            "--predicate", f'subsystem == "{self.subsystem}"', "--start", since,
+            "--predicate", f'subsystem == "{self.subsystem}" AND process == "{self.side.process}"', "--start", since,
         ], timeout=300)
         if code != 0:
             # 失败时保留起点，下次把这段时间一起读回来。
@@ -384,15 +385,16 @@ def read_statistics(path: Path, now: float) -> Dict[str, Optional[float]]:
 
 
 class InputDriver:
-    def __init__(self, seconds: float, log_path: Path):
-        self.seconds, self.log_path = seconds, log_path
+    def __init__(self, seconds: float, owner: str, log_path: Path):
+        self.seconds, self.owner, self.log_path = seconds, owner, log_path
         self.process: Optional[subprocess.Popen] = None
+        self.log_file = None
         self.early_exit: Optional[int] = None
 
     def start(self):
         self.log_file = open(self.log_path, "w", encoding="utf-8")
         command = ["xcrun", "swift", str(REPO / "scripts/soak_input.swift"), "drive",
-                   "--seconds", str(int(self.seconds) + 1)]
+                   "--seconds", str(int(self.seconds) + 1), "--owner", self.owner]
         try:
             # 单独的进程组，结束时连同 swift 解释器一起停掉。
             self.process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=self.log_file,
@@ -427,9 +429,9 @@ class InputDriver:
 
 
 class WeakNetwork:
-    def __init__(self, profile: str, host_ip: str, peer_ip: str, log_path: Path, clock: Clock):
+    def __init__(self, profile: str, host_ip: str, peer_ip: str, log_path: Path):
         self.profile, self.host_ip, self.peer_ip = profile, host_ip, peer_ip
-        self.log_path, self.clock = log_path, clock
+        self.log_path = log_path
         self.script = str(REPO / "scripts/weak-network.sh")
         self.process: Optional[subprocess.Popen] = None
         self.active = threading.Event()
@@ -608,12 +610,12 @@ def summarize(rows: Sequence[dict], info: dict) -> Tuple[str, List[str]]:
         span = points[-1][0] - points[0][0]
         if slope is None:
             slope_text = "样本不足 2 个，无法计算斜率"
-        elif span < MIN_SLOPE_SPAN:
-            slope_text = f"斜率 {slope:+.1f} MB/小时（采样不足 {MIN_SLOPE_SPAN // 60} 分钟，只作参考，不参与判定）"
+        elif span < NOISY_SLOPE_SPAN:
+            slope_text = f"斜率 {slope:+.1f} MB/小时（采样不足 {NOISY_SLOPE_SPAN // 60} 分钟，受预热影响大）"
         else:
             slope_text = f"斜率 {slope:+.1f} MB/小时"
         lines.append(f"  {name}：起 {points[0][1]:.1f} MB → 止 {points[-1][1]:.1f} MB，{slope_text}")
-        if slope is not None and span >= MIN_SLOPE_SPAN and slope > threshold:
+        if slope is not None and slope > threshold:
             failures.append(f"{name} 内存每小时增长 {slope:.1f} MB，超过 {threshold:g} MB")
     for title, column in (("线程数", "threads"), ("文件描述符数", "fds")):
         parts = []
@@ -706,10 +708,10 @@ def soak(arguments: argparse.Namespace, clock: Clock) -> int:
         try:
             if arguments.network != "off":
                 network = WeakNetwork(arguments.network, arguments.network_host_ip, arguments.network_peer_ip,
-                                      output / "network.log", clock)
+                                      output / "network.log")
                 network.start()
             if not arguments.no_input:
-                driver = InputDriver(arguments.duration, output / "input.log")
+                driver = InputDriver(arguments.duration, arguments.controller_process, output / "input.log")
                 driver.start()
             end = started + arguments.duration
             next_sample = started
@@ -767,7 +769,7 @@ def soak(arguments: argparse.Namespace, clock: Clock) -> int:
     print(text, end="", flush=True)
     if failures:
         return EXIT_FAIL
-    return 130 if interrupted else EXIT_PASS
+    return EXIT_INTERRUPTED if interrupted else EXIT_PASS
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:

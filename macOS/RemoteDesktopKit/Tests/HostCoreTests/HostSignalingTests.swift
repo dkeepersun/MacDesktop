@@ -345,17 +345,17 @@ private func goSessionStart(_ id: String, iceServers: [ICEServer] = [], serviceP
     return try JSONDecoder().decode(SignalingMessage.self, from: JSONSerialization.data(withJSONObject: json))
 }
 
-/// The session end reasons the engine logged since `date`, as a diagnostics export reads them.
-func loggedSessionEnds(subsystem: String, since date: Date) async throws -> [String] {
-    let predicate = NSPredicate(format: "subsystem == %@ AND category == %@", subsystem, "session")
+/// Whether the engine logged `message` since `date`, as a diagnostics export reads the log.
+/// Tests run in parallel, so other sessions' lines may arrive first.
+private func loggedSession(_ message: String, since date: Date) async throws -> Bool {
+    let predicate = NSPredicate(format: "subsystem == %@ AND category == %@", "com.dkeepersun.macdesktop.host", "session")
     for _ in 0..<50 {
         let store = try OSLogStore(scope: .currentProcessIdentifier)
-        let messages = try store.getEntries(at: store.position(date: date), matching: predicate)
-            .compactMap { ($0 as? OSLogEntryLog)?.composedMessage }
-        if !messages.isEmpty { return messages }
+        if try store.getEntries(at: store.position(date: date), matching: predicate)
+            .contains(where: { ($0 as? OSLogEntryLog)?.composedMessage == message }) { return true }
         try await Task.sleep(for: .milliseconds(100))
     }
-    return []
+    return false
 }
 
 @Test(arguments: [nil, 1, 2] as [Int?], [false, true])
@@ -381,8 +381,7 @@ func loggedSessionEnds(subsystem: String, since date: Date) async throws -> [Str
     // A Go service before protocol 2 closes the connection with 1008 for a reason it does not know.
     let sent: DisconnectReason = serviceProtocol == 2 ? reason : .networkInterrupted
     try await waitFor { connection.sent.contains(SignalingMessage(.sessionEnded(sessionID: "s", reason: sent))) }
-    #expect(try await loggedSessionEnds(subsystem: "com.dkeepersun.macdesktop.host", since: since)
-            .contains("Session ended reason=\(reason.rawValue)"))
+    #expect(try await loggedSession("Session ended reason=\(reason.rawValue)", since: since))
 
     // Registering again reaches a Go service of unknown version.
     let next = HostSignalingConnection()
@@ -394,6 +393,7 @@ func loggedSessionEnds(subsystem: String, since date: Date) async throws -> [Str
 }
 
 @Test @MainActor func hostKeepsNetworkInterruptedWhenICEFailsAfterTheInputChannelOpened() async throws {
+    let since = Date.now
     let peer = OfferPeer()
     let connection = HostSignalingConnection()
     let host = HostSessionEngine(
@@ -407,6 +407,30 @@ func loggedSessionEnds(subsystem: String, since date: Date) async throws -> [Str
     #expect(host.state == .disconnected(.networkInterrupted))
     try await waitFor {
         connection.sent.contains(SignalingMessage(.sessionEnded(sessionID: "s", reason: .networkInterrupted)))
+    }
+
+    // The controller's explicit end replaces the provisional reason: still one disconnect in the log.
+    try await host.receive(SignalingMessage(.sessionEnded(sessionID: "s", reason: .peerEnded)))
+    #expect(host.state == .disconnected(.peerEnded))
+    #expect(try await loggedSession("Session end reason corrected from=networkInterrupted reason=peerEnded", since: since))
+}
+
+@Test @MainActor func hostLeavesAFailedReconnectAttemptToTheController() async throws {
+    let peer = OfferPeer()
+    let connection = HostSignalingConnection()
+    let host = HostSessionEngine(
+        capture: Capture(), access: grantedHostPermissions(), makePeer: { _, _ in peer }, send: connection.send
+    )
+    var json = try #require(try JSONSerialization.jsonObject(with: JSONEncoder().encode(
+        SignalingMessage(.sessionStarted(sessionID: "attempt", iceServers: [], controllerInstallationID: "controller-1",
+                                         reconnecting: true))
+    )) as? [String: Any])
+    json["protocolVersion"] = 2
+    try await host.receive(JSONDecoder().decode(SignalingMessage.self, from: JSONSerialization.data(withJSONObject: json)))
+    await peer.onPathChange?(.iceFailed)
+    #expect(host.state == .disconnected(.networkInterrupted))
+    try await waitFor {
+        connection.sent.contains(SignalingMessage(.sessionEnded(sessionID: "attempt", reason: .networkInterrupted)))
     }
 }
 

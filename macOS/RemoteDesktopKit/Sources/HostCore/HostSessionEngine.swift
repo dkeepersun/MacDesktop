@@ -471,7 +471,8 @@ public enum HostSessionState: Equatable, Sendable {
             interruptedController = nil
             let task = Task {
                 do {
-                    try await startSession(id: id, iceServers: iceServers, replacingInterruptedSession: replacingInterruptedSession)
+                    try await startSession(id: id, iceServers: iceServers, reconnecting: reconnecting,
+                                           replacingInterruptedSession: replacingInterruptedSession)
                 } catch {
                     guard admission?.id == id, !Task.isCancelled else { throw error }
                     if session != nil {
@@ -513,7 +514,9 @@ public enum HostSessionState: Equatable, Sendable {
         return nil
     }
 
-    private func startSession(id: String, iceServers: [ICEServer], replacingInterruptedSession: Bool) async throws {
+    private func startSession(
+        id: String, iceServers: [ICEServer], reconnecting: Bool, replacingInterruptedSession: Bool
+    ) async throws {
         try Task.checkCancellation()
         schedulePermissionCheck()
         if let sessionCleanup {
@@ -555,7 +558,8 @@ public enum HostSessionState: Equatable, Sendable {
                 let reason: DisconnectReason = switch path {
                 case .networkPathChanged: .networkPathChanged
                 // Before the input channel opens, ICE failing means no direct or relayed path worked (DKS-273).
-                case .iceFailed where !self.inputChannelReady: .iceFailed(iceServers: iceServers)
+                // A reconnect attempt leaves the verdict to the controller's 60-second budget.
+                case .iceFailed where !self.inputChannelReady && !reconnecting: .iceFailed(iceServers: iceServers)
                 default: .networkInterrupted
                 }
                 await self.finish(reason, notify: true, awaitRemoteEnd: reason == .networkInterrupted)?.value
@@ -1143,7 +1147,10 @@ public enum HostSessionState: Equatable, Sendable {
                 ? "\(controller) 已断开" : "\(controller) \(SessionState.disconnected(reason).label)")
         }
         sessionTiming = nil
-        if state != .disconnected(reason) {
+        if case let .disconnected(previous) = state, previous != reason {
+            // The peer's explicit reason replaced a provisional one: still one disconnect.
+            sessionLogger.notice("Session end reason corrected from=\(previous.rawValue, privacy: .public) reason=\(reason.rawValue, privacy: .public)")
+        } else if state != .disconnected(reason) {
             sessionLogger.notice("Session ended reason=\(reason.rawValue, privacy: .public)")
         }
         state = .disconnected(reason)

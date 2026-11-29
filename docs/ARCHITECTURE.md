@@ -161,15 +161,15 @@ Go 服务从 `MAC_DESKTOP_MIN_PROTOCOL_VERSION` 读取最低协议版本，默�
 
 | 原因码 | 显示 | 谁判定、依据什么 | 经过 Go 服务 |
 | --- | --- | --- | --- |
-| `relayNotConfigured` | 已断开（无法建立连接：中继服务器不可用，Go 服务没有配置 TURN） | 主机或控制端：输入通道打开前 ICE `failed`（DKS-252 的失败分类），本次 `sessionStarted` 没有 `turn:`/`turns:` 地址 | 是，转发给对端 |
+| `relayNotConfigured` | 已断开（无法建立连接：中继服务器不可用，Go 服务没有配置 TURN） | 主机或控制端：会话还没建立时 ICE `failed`（DKS-252 的失败分类），本次 `sessionStarted` 没有 `turn:`/`turns:` 地址。主机不对自动重连的尝试（`reconnecting`）下这个结论，交给控制端的 60 秒期限 | 是，转发给对端 |
 | `relayUnreachable` | 已断开（无法建立连接：中继服务器不可用，连不上 TURN 服务器） | 同上，下发了 TURN 地址 | 是，转发给对端 |
 | `hostOffline` | 已断开（Mac mini 已离线，可能已休眠或断网） | 控制端：60 秒重连到期时，设备列表里主机离线，或最近一次请求被 Go 服务以「主机不在线」拒绝 | 否，发出的是 `networkInterrupted` |
-| `serverUnreachable` | 已断开（连不上服务器，请检查本机网络） | 控制端：60 秒重连到期时信令没连上；或输入通道没打开时信令断开、会话又不能自动重连（还没建立，或关了自动重连）。访问密钥、凭证、升级等拒绝不算，仍按原状态显示 | 否 |
+| `serverUnreachable` | 已断开（连不上服务器，请检查本机网络） | 控制端：60 秒重连到期时信令没连上；输入通道没打开时信令因解析失败、拒绝连接、超时或中断而断开，会话又不能自动重连（还没建立，或关了自动重连）；发会话请求时写入失败。访问密钥、凭证、证书、地址和升级问题不算，仍显示「网络中断」，原因看 Go 服务状态行 | 否 |
 | `reconnectTimedOut` | 已断开（网络中断，重连超时） | 控制端：60 秒重连到期，信令正常、主机在线 | 否 |
 
 主机菜单对两个中继原因给出处理办法：没有配置 TURN 时请机主配置 TURN；连不上时请机主确认 TURN 服务在运行、端口可达。Go 服务把两个中继原因当作 `networkInterrupted` 的细分：临时原因、迟到原因和重试失败的判断都和 `networkInterrupted` 一样，只是转发时保留原值。输入通道打开之后的 ICE 失败仍报 `networkInterrupted`，由控制端的 60 秒重连决定最终原因。
 
-两端每次进入「已断开」都记一条 notice 日志 `Session ended reason=<原因码>`（子系统 `com.dkeepersun.macdesktop.host` / `.controller`，类别 `session`），控制端自动重连成功时记 `Session reconnect recovered after=<秒>s`。诊断导出（DKS-259）带着这些日志和时间；`scripts/soak.sh` 也读它们统计断线。
+两端每次进入「已断开」都记一条 notice 日志 `Session ended reason=<原因码>`（子系统 `com.dkeepersun.macdesktop.host` / `.controller`，类别 `session`）；主机等到对端的明确原因、替换掉临时原因时记 `Session end reason corrected from=<旧码> reason=<新码>`，仍算同一次断开。控制端自动重连成功时记 `Session reconnect recovered after=<秒>s`（类别 `Signaling`，和 `Session reconnect reason=` 一起）。诊断导出（DKS-259）带着这些日志和时间；`scripts/soak.sh` 也读它们统计断线。
 
 阶段 1 的 Go 服务跑在 Mac mini 本机，控制端和管理台在局域网内用 http 访问，ICE 服务器列表为空。首版上线时把 Go 服务、HTTPS 入口和 coturn 部署到机主现有的公网机器上，App 只内置一个域名入口，其余配置由 Go 服务下发（见 ADR 0003）。Mac mini 主动发起网络连接，家里的路由器无需开放屏幕共享端口。对 TURN 配置短期凭证、配额和流量监控。中继承载实际画面流量，带宽和出站流量是部署时要单独核算的部分。
 

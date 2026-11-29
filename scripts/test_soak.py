@@ -170,14 +170,14 @@ class UnitTest(unittest.TestCase):
         self.assertIn("样本数：0", text)
         self.assertIn("被中断", text)
 
-    def test_short_runs_report_the_slope_without_judging_it(self):
-        # 5 MB in 5 minutes is 60 MB per hour, mostly start-up warm-up.
+    def test_short_runs_judge_the_slope_and_flag_it_as_noisy(self):
+        # 5 MB in 5 minutes is 60 MB per hour: a 5m run fails on it too, as the ticket asks.
         text, failures = soak.summarize(self.summary_rows([100, 102, 105], step=150), self.summary_info())
+        self.assertEqual(failures, ["主机 Host 内存每小时增长 60.0 MB，超过 50 MB"])
+        self.assertIn("斜率 +60.0 MB/小时（采样不足 30 分钟，受预热影响大）", text)
+        text, failures = soak.summarize(self.summary_rows([100, 101, 102], step=150), self.summary_info())
         self.assertEqual(failures, [])
-        self.assertIn("斜率 +60.0 MB/小时（采样不足 30 分钟，只作参考，不参与判定）", text)
         self.assertEqual(text.splitlines()[-1], "PASS")
-        text, failures = soak.summarize(self.summary_rows([100, 130, 160], step=900), self.summary_info())
-        self.assertEqual(failures, ["主机 Host 内存每小时增长 120.0 MB，超过 50 MB"])
 
     def test_an_app_that_quits_or_restarts_fails(self):
         rows = self.summary_rows([100, 100, 100])
@@ -302,11 +302,17 @@ class SoakRunTest(unittest.TestCase):
         calls = self.calls()
         self.assertFalse(any(call[0] in ("ssh", "sudo") for call in calls))
         drive = [call for call in calls if call[:1] == ["xcrun"] and "drive" in call]
-        self.assertEqual(drive, [["xcrun", "swift", str(REPO / "scripts/soak_input.swift"), "drive", "--seconds", "4"]])
+        self.assertEqual(drive, [["xcrun", "swift", str(REPO / "scripts/soak_input.swift"), "drive", "--seconds", "4",
+                                  "--owner", "Controller"]])
         self.assertTrue((self.root / "drive-stopped").exists())
         self.assertIn(["xcrun", "swift", str(REPO / "scripts/soak_input.swift"), "held"], calls)
         log_calls = [call for call in calls if call[0] == "log"]
         self.assertEqual(log_calls[0][:6], ["log", "show", "--style", "ndjson", "--info", "--predicate"])
+        # Only the App's own lines: test runners log under the same subsystem.
+        self.assertEqual(sorted(call[6] for call in log_calls[:2]), [
+            'subsystem == "com.dkeepersun.macdesktop.controller" AND process == "Controller"',
+            'subsystem == "com.dkeepersun.macdesktop.host" AND process == "Host"',
+        ])
         self.assertIn("--start", log_calls[0])
 
     def test_memory_growth_over_threshold_fails(self):

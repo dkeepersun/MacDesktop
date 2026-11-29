@@ -44,10 +44,13 @@ const (
 	reasonRelayUnreachable   disconnectReason = "relayUnreachable"
 )
 
-// serviceProtocolVersion goes out in every session start. Protocol 2 (DKS-273) adds the relay
-// reasons: Apps send them only to a Go service that announces 2 or later, and Go turns them
-// back into networkInterrupted for devices that registered with an older protocol.
-const serviceProtocolVersion = 2
+// serviceProtocolVersion goes out in every session start. Apps send the relay reasons (DKS-273)
+// only to a Go service that announces relayReasonsProtocolVersion or later, and Go turns them back
+// into networkInterrupted for devices that registered with an older protocol.
+const (
+	serviceProtocolVersion      = 2
+	relayReasonsProtocolVersion = 2
+)
 
 // interrupted reports the reasons Go treats as a network interruption: a provisional end that
 // a later explicit reason can replace. The relay reasons only say why the network failed.

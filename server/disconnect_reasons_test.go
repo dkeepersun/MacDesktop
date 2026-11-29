@@ -2,6 +2,7 @@ package main
 
 import (
 	"net/http/httptest"
+	"strconv"
 	"testing"
 
 	"github.com/coder/websocket"
@@ -67,7 +68,7 @@ func TestRelayFailureReasonsReachPeersThatKnowThem(t *testing.T) {
 func TestRelayFailureReasonsReachOlderPeersAsNetworkInterrupted(t *testing.T) {
 	for _, version := range []int{0, 1} {
 		for _, sender := range []deviceRole{roleHost, roleController} {
-			t.Run(string(sender)+"/protocol "+string(rune('0'+version)), func(t *testing.T) {
+			t.Run(string(sender)+"/protocol "+strconv.Itoa(version), func(t *testing.T) {
 				hostVersion, controllerVersion := 2, version
 				if sender == roleController {
 					hostVersion, controllerVersion = version, 2
@@ -87,7 +88,7 @@ func TestRelayFailureReasonsReachOlderPeersAsNetworkInterrupted(t *testing.T) {
 
 func TestRelayFailureReportedOnRegistrationIsForwarded(t *testing.T) {
 	for _, version := range []int{1, 2} {
-		t.Run("controller protocol "+string(rune('0'+version)), func(t *testing.T) {
+		t.Run("controller protocol "+strconv.Itoa(version), func(t *testing.T) {
 			server := httptest.NewServer(newSignalingHandler(""))
 			t.Cleanup(server.Close)
 			hostDevice := device{Role: roleHost, InstallationID: "host-1", Name: "Mac mini", Online: true}
