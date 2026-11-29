@@ -61,6 +61,8 @@ private let macBook = ControllerScreen(width: 1512, height: 950, scale: 2)
     private(set) var frameCounts = CaptureFrameCounts()
     var onDisplayConfigurationChange: (@MainActor () -> Void)?
     var onCaptureStopped: (@MainActor (any Error) -> Void)?
+    /// Runs inside each stop, while the stream being replaced still counts as the current one.
+    var whileStopping: (@MainActor () -> Void)?
     /// The stream size of every capture start, as the ScreenCaptureKit adapter would configure it.
     private(set) var startedSizes: [CGSize] = []
     private(set) var stops = 0
@@ -92,6 +94,7 @@ private let macBook = ControllerScreen(width: 1512, height: 950, scale: 2)
     }
     func stop() async {
         stops += 1
+        whileStopping?()
         capturing = false
     }
     func refreshStaticFrame() {}
@@ -156,6 +159,13 @@ private final class MatchSink: SharedDisplayVideoSink {
     func openSettings(_ url: URL) {}
 }
 
+@MainActor private final class MatchScreenLock: HostScreenLock {
+    var isLocked = false {
+        didSet { onChange?() }
+    }
+    var onChange: (@MainActor () -> Void)?
+}
+
 private func temporaryRecordURL() -> URL {
     URL.temporaryDirectory.appending(path: "DisplayModeTests-\(UUID().uuidString)").appending(path: "restore.json")
 }
@@ -178,13 +188,16 @@ private func temporaryRecordURL() -> URL {
     var clicks: [PostedMouseEvent] = []
     private(set) var engine: HostSessionEngine!
 
-    init(display: FakeDisplay = FakeDisplay(), recordURL: URL = temporaryRecordURL()) async throws {
+    init(
+        display: FakeDisplay = FakeDisplay(), recordURL: URL = temporaryRecordURL(), screenLock: MatchScreenLock? = nil
+    ) async throws {
         self.display = display
         self.recordURL = recordURL
         capture = MatchCapture(display: display)
         engine = HostSessionEngine(
             capture: capture, access: MatchAccess(),
             displayModes: SessionDisplayModes(control: display, recordURL: recordURL),
+            screenLock: screenLock,
             inject: { [unowned self] event in
                 clicks.append(event)
                 return true
@@ -331,6 +344,58 @@ private func temporaryRecordURL() -> URL {
     try await eventually { host.clicks.count == 2 }
     #expect(host.clicks.map(\.point) == [CGPoint(x: 1439, y: 899), CGPoint(x: 0, y: 0)])
     await host.engine.close()
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func switchWhileTheMacMiniIsLockedCapturesTheNewModeOnceUnlocked() async throws {
+    let lock = MatchScreenLock()
+    let host = try await MatchHost(screenLock: lock)
+    lock.isLocked = true
+    try await eventually { !host.capture.capturing }
+    #expect(host.engine.captureInterruption == .screenLocked)
+
+    host.peer.request(macBook)
+    host.capture.reportConfigurationChange()
+    #expect(host.display.current == retina1440)
+    try await Task.sleep(for: .milliseconds(100))
+    #expect(host.capture.startedSizes.count == 1, "Capture stays paused while the Mac mini is locked")
+    #expect(!host.capture.capturing)
+    #expect(host.engine.state == .direct)
+
+    lock.isLocked = false
+    try await host.waitForCapture(starts: 2)
+    #expect(host.capture.startedSizes.last == CGSize(width: 1728, height: 1080))
+    #expect(host.engine.captureInterruption == nil)
+    #expect(host.engine.state == .direct)
+    await host.engine.close()
+    #expect(host.display.current == native)
+}
+
+private struct StreamGone: Error {}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func oldStreamFailingDuringTheSessionsOwnRestartShowsNoReasonAndKeepsTheSession()
+    async throws {
+    let host = try await MatchHost()
+    let stopped = try #require(host.capture.onCaptureStopped)
+    // macOS reports the stream being replaced as stopped, as it can when the display mode changes.
+    host.capture.whileStopping = { stopped(StreamGone()) }
+
+    host.peer.request(macBook)
+    host.capture.reportConfigurationChange()
+    try await host.waitForCapture(starts: 2)
+    host.capture.whileStopping = nil
+    #expect(host.engine.captureInterruption == nil)
+    #expect(host.peer.captureStatuses.isEmpty)
+    #expect(host.engine.state == .direct)
+    #expect(!host.sent.contains { $0.kind == .sessionEnded })
+
+    // A stream that stops after the session ended changes nothing either.
+    try await host.engine.receive(SignalingMessage(.sessionEnded(sessionID: "session", reason: .peerEnded)))
+    stopped(StreamGone())
+    #expect(host.engine.captureInterruption == nil)
+    #expect(host.peer.captureStatuses.isEmpty)
+    #expect(host.engine.state == .disconnected(.peerEnded))
+    await host.engine.close()
+    #expect(host.display.current == native)
 }
 
 @Test(.timeLimit(.minutes(1))) @MainActor func displayChangedOutsideTheSessionStillEndsItAndKeepsTheNewMode() async throws {

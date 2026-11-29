@@ -44,8 +44,9 @@ import Synchronization
 
     public override init() { super.init() }
 
-    private func streamDidStop(_ stream: ObjectIdentifier, error: any Error) {
-        guard let capture, ObjectIdentifier(capture.stream) == stream else { return }
+    private func streamDidStop(_ stopped: StreamStopObserver.StoppedStream, error: any Error) {
+        // A stream this adapter already stopped or replaced is not the current capture any more.
+        guard let capture, capture.stream === stopped.stream else { return }
         onCaptureStopped?(error)
     }
 

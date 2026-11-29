@@ -578,6 +578,12 @@ public enum HostSessionState: Equatable, Sendable {
         }
         capture.onCaptureStopped = { [weak self, weak current] error in
             guard let self, let current, session === current else { return }
+            // While the host itself stops, restarts or starts capture, the stream being replaced may report its
+            // stop; the operation reports its own failure.
+            guard captureOperation == nil, captureStartup == nil else {
+                logger.notice("Ignored a stop of the stream being replaced: \(String(describing: error), privacy: .public)")
+                return
+            }
             logger.error("System stopped capture: \(String(describing: error), privacy: .public)")
             captureFailed(error)
         }
