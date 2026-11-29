@@ -169,6 +169,7 @@ struct SessionView<Video: View, Permissions: View>: View {
             if !controller.state.active {
                 presentation.resetForNextSession()
                 resetToolbar()
+                displayNotice = nil
             }
         }
         .onChange(of: controller.isVideoPaused, initial: true) {

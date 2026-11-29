@@ -44,6 +44,7 @@ func hostCaptureStatusFixturesRoundTripThroughTheInputChannel(name: String, expe
         return
     }
     #expect(status == HostCaptureStatus(interruption: nil, displayChange: .other))
+    #expect(HostDisplayChange.other.title == "Mac mini 的显示器有变化")
     #expect(HostDisplayChange.display.title == "Mac mini 的显示器已切换")
 }
 

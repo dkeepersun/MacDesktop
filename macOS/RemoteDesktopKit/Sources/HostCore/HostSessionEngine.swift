@@ -749,11 +749,11 @@ public enum HostSessionState: Equatable, Sendable {
 
     /// Shares `display` from now on and restarts capture at its size, or lets a paused capture resume with it.
     private func followSharedDisplay(_ display: SharedDisplayConfiguration, for current: SignalingSession) {
-        logger.notice("Shared display changed on the Mac mini to display=\(display.id, privacy: .public) \(Int(display.logicalSize.width), privacy: .public)×\(Int(display.logicalSize.height), privacy: .public) pt")
         // The display can report the session's own mode a little differently from the mode list; that is no change
         // made on the Mac mini.
         let sessionMode = displayModes?.runsSessionMode(on: display.id) == true
         let change: HostDisplayChange = display.id == sharedDisplay?.id ? .resolution : .display
+        logger.notice("Shared display now display=\(display.id, privacy: .public) \(Int(display.logicalSize.width), privacy: .public)×\(Int(display.logicalSize.height), privacy: .public) pt change=\(sessionMode ? "sessionMode" : change.rawValue, privacy: .public)")
         sharedDisplay = display
         // A mode the session chose was replaced. Restoring checks the mode again and leaves the owner's choice.
         if !sessionMode, displayMatch?.result == .switched { displayMatch = HostDisplayMatch(.changedOnHost) }
@@ -1105,7 +1105,9 @@ public enum HostSessionState: Equatable, Sendable {
             permissions: permissions.menuRow(notification: notificationPermissionStatus),
             session: state.menuRow(controller: controllerName, elapsed: elapsed,
                                    captureInterruption: captureInterruption, installationID: controllerInstallationID),
-            displayAdjustment: displayModes?.isAdjusted == true ? HostMenuStatus.displayAdjustedNotice : nil
+            // After someone picked another mode on the Mac mini, the session's mode is no longer in effect.
+            displayAdjustment: displayModes?.isAdjusted == true && displayMatch?.result != .changedOnHost
+                ? HostMenuStatus.displayAdjustedNotice : nil
         )
     }
 

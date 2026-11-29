@@ -447,6 +447,7 @@ private struct StreamGone: Error {}
     #expect(host.capture.startedSizes.last == CGSize(width: 1280, height: 800))
     #expect(host.engine.state == .direct)
     #expect(host.engine.displayMatch == HostDisplayMatch(.changedOnHost))
+    #expect(host.engine.menuStatus(goService: .connected).displayAdjustment == nil)
 
     // Leaving full screen afterwards leaves the Mac mini's own choice alone.
     host.peer.request(nil)
@@ -585,13 +586,15 @@ private let otherDisplay = SharedDisplayConfiguration(
     host.capture.reportConfigurationChange()
     try await eventually { host.capture.startedSizes.count == 2 }
     #expect(host.engine.isSwitchingDisplay)
+    #expect(host.peer.captureStatuses == [HostCaptureStatus(interruption: nil, displayChange: .resolution)])
 
     try await host.engine.receive(SignalingMessage(.sessionEnded(sessionID: "session", reason: .peerEnded)))
     #expect(!host.engine.isSwitchingDisplay)
     try await host.engine.receive(SignalingMessage(.sessionStarted(sessionID: "next", iceServers: [])))
     await host.peer.onPathChange?(.direct)
     host.peer.onInput?(.opened)
-    #expect(host.peer.captureStatuses.last == HostCaptureStatus(interruption: nil, displayChange: .resolution))
+    // The next session's controller is not told about the last session's change.
+    #expect(host.peer.captureStatuses.count == 1)
     host.peer.onInput?(.message(InputMessage(1, .down(.left, 1, CGPoint(x: 1, y: 1)))))
     try await eventually { host.clicks.count == 1 }
     #expect(host.clicks.map(\.point) == [CGPoint(x: 2559, y: 1439)])
