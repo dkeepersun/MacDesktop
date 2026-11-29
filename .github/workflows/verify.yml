@@ -18,8 +18,14 @@ concurrency:
 jobs:
   verify:
     # Self-hosted runner on the Mac mini (service actions.runner.dkeepersun-mac_desktop.mac-mini,
-    # installed under ~/actions-runner/mac_desktop). GitHub-hosted macOS minutes for this
-    # private repo ran out, which left every job unstarted.
+    # installed under ~/actions-runner/mac_desktop). GitHub-hosted macOS minutes ran out while
+    # the repo was private, which left every job unstarted.
+    #
+    # The repo is public now. A pull request from a fork would run its own code on the
+    # Mac mini, which also runs the Host app and holds its credentials, so this job runs
+    # only for pushes to main and for pull requests whose branch lives in this repo.
+    # A fork PR gets no result here; a maintainer verifies it locally before landing.
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, macOS, ARM64, mac-mini]
     env:
       # Match the toolchains used in local development on the Mac mini.
