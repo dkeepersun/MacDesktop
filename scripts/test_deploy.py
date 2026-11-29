@@ -398,7 +398,6 @@ class DeploymentTest(unittest.TestCase):
             (self.inputs / binary).write_text(binary)
             (self.inputs / binary).chmod(0o755)
         inputs = (self.deploy / "env.example").read_text()
-        inputs = inputs.replace("MAC_DESKTOP_ACCESS_KEY=\n", f"MAC_DESKTOP_ACCESS_KEY={'0' * 64}\n")
         inputs = inputs.replace("TURN_SHARED_SECRET=\n", f"TURN_SHARED_SECRET={'1' * 64}\n")
         (self.inputs / "deploy.env").write_text(inputs)
         self.deploy_env_template = inputs
@@ -605,9 +604,8 @@ class DeploymentTest(unittest.TestCase):
 
         settings = dict(line.split("=", 1) for line in (self.config / "deploy.env").read_text().splitlines()
                         if line and not line.startswith("#"))
-        self.assertRegex(settings["MAC_DESKTOP_ACCESS_KEY"], r"^[0-9a-f]{64}$")
+        self.assertNotIn("MAC_DESKTOP_ACCESS_KEY", settings)
         self.assertRegex(settings["TURN_SHARED_SECRET"], r"^[0-9a-f]{64}$")
-        self.assertNotEqual(settings["MAC_DESKTOP_ACCESS_KEY"], settings["TURN_SHARED_SECRET"])
         self.assertEqual(settings["TURN_REALM"], "desktop.dkeepersun.com")
         self.assertIn("ACME_EMAIL=\n", self.acme.read_text())
         self.assertFalse((self.config / "server.env").exists())
@@ -627,7 +625,8 @@ class DeploymentTest(unittest.TestCase):
         self.assertTrue((self.installed / "install.sh").exists())
         self.assertFalse((self.installed / ".upgrade-in-progress").exists())
         server_env = (self.config / "server.env").read_text()
-        self.assertIn(f"MAC_DESKTOP_ACCESS_KEY={settings['MAC_DESKTOP_ACCESS_KEY']}\n", server_env)
+        self.assertIn(f"TURN_SHARED_SECRET={settings['TURN_SHARED_SECRET']}\n", server_env)
+        self.assertNotIn("MAC_DESKTOP_ACCESS_KEY", server_env)
 
     def test_bundle_rejects_unchecked_dependency_download(self):
         self.make_bundle()
@@ -647,6 +646,15 @@ class DeploymentTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("scripts/build-deploy-bundle.sh", result.stderr)
         self.assertFalse((self.config / "deploy.env").exists())
+
+    def test_upgrade_ignores_the_access_key_left_in_the_env_file(self):
+        # deploy.env from before DKS-266 still has the access key; the upgrade must not fail on it.
+        self.set_deploy_env(f"MAC_DESKTOP_ACCESS_KEY={'0' * 64}")
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("ignoring MAC_DESKTOP_ACCESS_KEY", result.stderr)
+        self.assertNotIn("MAC_DESKTOP_ACCESS_KEY", self.server_env())
+        self.assertNotIn("0" * 64, (self.config / "server.env").read_text())
 
     def test_minimum_versions_are_written_to_the_service_environment(self):
         self.set_deploy_env("MAC_DESKTOP_MIN_PROTOCOL_VERSION=1", "MAC_DESKTOP_MIN_APP_VERSION=0.2")
