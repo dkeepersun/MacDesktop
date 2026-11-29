@@ -145,6 +145,13 @@ package func averageMilliseconds(_ seconds: Double?, count: Double?) -> Double? 
     return average.isFinite ? average : nil
 }
 
+package extension Duration {
+    var inMilliseconds: Double {
+        let (seconds, attoseconds) = components
+        return Double(seconds) * 1_000 + Double(attoseconds) / 1e15
+    }
+}
+
 package func diagnosticValue(_ number: Double?, unit: String = "") -> String {
     guard let number, number.isFinite else { return "—" }
     let value = number.formatted(.number.precision(.fractionLength(0...2)).grouping(.never))

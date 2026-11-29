@@ -73,6 +73,19 @@ private struct StallTimeline {
     #expect(timeline.stalls() == VideoStalls(count: 1, duration: .seconds(2)))
 }
 
+@Test func aFewPacketsLostAroundAStillPeriodAreNotAStall() {
+    var timeline = StallTimeline()
+    timeline.stream(for: .milliseconds(1_504))
+    // The end of a drag loses two packets, and the first frame after nine still seconds loses one more.
+    timeline.packetsLost += 2
+    timeline.stream(for: .milliseconds(496))
+    timeline.advance(to: timeline.now + .milliseconds(8_990))
+    timeline.packetsLost += 1
+    timeline.frame(captured: .seconds(9), received: .milliseconds(10))
+    timeline.stream(for: .seconds(1))
+    #expect(timeline.stalls() == VideoStalls(count: 0, duration: .zero))
+}
+
 @Test func shortFrameGapsAreNotStalls() {
     var timeline = StallTimeline()
     timeline.stream(for: .seconds(1))

@@ -13,11 +13,11 @@ public struct VideoStalls: Equatable, Sendable {
 
 /// Watches the decoded frames of the shared display.
 ///
-/// A still screen sends no frames, so a gap between frames is a stall only when the host captured
-/// something in between. The RTP timestamps show how far apart the host captured two frames:
-/// a gap longer than that means frames arrived late. A gap that matches the host's own spacing is
-/// either a still screen or frames lost on the way; only lost packets tell the two apart. Key frame
-/// requests do not: WebRTC also sends them when a still screen has sent nothing for three seconds.
+/// A still shared display sends no frames, so a gap between frames is a stall only when the host
+/// captured something in between. The RTP timestamps show how far apart the host captured two frames:
+/// a gap longer than that means frames arrived late. A gap that matches the host's own spacing means
+/// the shared display was still or the frames were lost on the way, and only lost packets tell the two
+/// apart. Key frame requests do not: WebRTC also sends them after three seconds without frames.
 package final class VideoStallMonitor: Sendable {
     private struct State {
         struct Gap {
@@ -35,7 +35,10 @@ package final class VideoStallMonitor: Sendable {
     }
 
     // WebRTC counts a freeze once a frame is 150 ms later than the average frame interval.
-    package static let threshold = Duration.milliseconds(150)
+    private static let threshold = Duration.milliseconds(150)
+    // A host that keeps sending puts at least one packet in every frame, tens of frames a second.
+    // A packet or two lost around a still period stays below this rate and does not count.
+    private static let lostPacketInterval = Duration.milliseconds(100)
     private static let unresolvedLimit = 64
     private let state = Mutex(State())
 
@@ -72,8 +75,9 @@ package final class VideoStallMonitor: Sendable {
         state.withLock { state in
             if let packetsLost {
                 for gap in state.unresolved {
-                    // Packets lost after the frame before the gap were frames the host sent.
-                    guard let before = gap.lostBefore, packetsLost > before else { continue }
+                    // Packets lost since the read before the gap are frames the host sent during it.
+                    guard let before = gap.lostBefore,
+                          packetsLost - before >= (gap.duration / Self.lostPacketInterval).rounded(.up) else { continue }
                     state.count += 1
                     state.duration += gap.duration
                 }

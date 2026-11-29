@@ -60,7 +60,6 @@ struct HostInputTimingWindow {
 
     // Hundredths of a millisecond keep the diagnostics frame well under its 1 KB limit.
     private static func milliseconds(_ duration: Duration) -> Double {
-        let (seconds, attoseconds) = duration.components
-        return ((Double(seconds) * 1_000 + Double(attoseconds) / 1e15) * 100).rounded() / 100
+        (duration.inMilliseconds * 100).rounded() / 100
     }
 }
