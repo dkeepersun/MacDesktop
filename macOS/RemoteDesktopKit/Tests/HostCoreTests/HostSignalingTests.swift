@@ -4166,6 +4166,132 @@ private enum HostRemovalOrder: CaseIterable { case removalFirst, inputClosesFirs
     await signaling.shutdown(engine: host)
 }
 
+@Test(.timeLimit(.minutes(1)))
+@MainActor func hostEndsTheSessionWhenTheControllerEndsItOverInputWhileSignalingIsDown() async throws {
+    let original = HostSignalingConnection()
+    let restored = HostSignalingConnection()
+    var sockets = [original, restored].makeIterator()
+    let retry = AsyncStream<Void>.makeStream()
+    var retries = 0
+    let signaling = HostSignaling(loadAccessKey: { "" }, persistAccessKey: { _ in false }, sleep: { _ in
+        retries += 1
+        var waiting = retry.stream.makeAsyncIterator()
+        _ = await waiting.next()
+    })
+    let peer = OfferPeer()
+    let replacement = OfferPeer()
+    var peers = [peer, replacement].makeIterator()
+    let capture = Capture()
+    var keys: [Bool] = []
+    var logs: [String] = []
+    let host = HostSessionEngine(
+        capture: capture, access: grantedHostPermissions(),
+        injectKey: { keys.append($0.isDown); return true },
+        logSessionEnd: { logs.append($0) },
+        makePeer: { _, _ in
+            let next = peers.next()
+            return try #require(next)
+        }, send: signaling.send
+    )
+    defer {
+        retry.continuation.finish()
+        original.incoming.continuation.finish()
+        restored.incoming.continuation.finish()
+    }
+    signaling.connect(engine: host, name: "mini", installationID: "host-1") { sockets.next() }
+    original.incoming.continuation.yield(SignalingMessage(.sessionStarted(
+        sessionID: "original", iceServers: [], controllerInstallationID: "controller-1"
+    )))
+    try await waitFor { original.sent.last?.kind == .offer }
+    peer.onInput?(.opened)
+    await peer.onPathChange?(.direct)
+    peer.onInput?(.message(InputMessage(1, .keyDown("KeyA"))))
+    try await waitFor { keys == [true] }
+    original.incoming.continuation.finish()
+    try await waitFor { retries == 1 }
+    try #require(host.state == .direct)
+    let originalInput = try #require(peer.onInput)
+
+    originalInput(.sessionEnded)
+    try await waitFor { keys == [true, false] && capture.sink == nil }
+    #expect(keys == [true, false])
+    #expect(capture.sink == nil)
+    #expect(peer.closed)
+    #expect(host.state == .disconnected(.peerEnded))
+    #expect(host.menuIcon == .idle)
+    let normalEnd = ["Input channel end classification=normal reason=peerEnded"]
+    #expect(logs == normalEnd)
+    originalInput(.sessionEnded)
+    #expect(logs == normalEnd)
+
+    // The Go service hears about the end once signaling recovers; its own late copy changes nothing.
+    retry.continuation.yield(())
+    try await waitFor { restored.sent.first?.kind == .registerHost }
+    #expect(restored.sent.first?.sessionResume == SessionResume(
+        sessionID: "original", peerInstallationID: "controller-1", endReason: .peerEnded
+    ))
+    let lateEnd = SignalingMessage(.sessionEnded(sessionID: "original", reason: .peerEnded))
+    restored.incoming.continuation.yield(lateEnd)
+    try await waitFor { restored.delivered.contains(lateEnd) }
+    #expect(host.state == .disconnected(.peerEnded))
+    #expect(logs == normalEnd)
+
+    restored.incoming.continuation.yield(SignalingMessage(.sessionStarted(
+        sessionID: "next", iceServers: [], controllerInstallationID: "controller-1"
+    )))
+    try await waitFor { restored.sent.last?.kind == .offer }
+    replacement.onInput?(.opened)
+    await replacement.onPathChange?(.direct)
+    originalInput(.sessionEnded)
+    #expect(host.state == .direct)
+    #expect(capture.sink != nil)
+    #expect(!replacement.closed)
+    #expect(logs == normalEnd)
+    await signaling.shutdown(engine: host)
+}
+
+@Test(.timeLimit(.minutes(1)))
+@MainActor func hostKeepsSharingUntilWebRTCFailsWhenInputClosesWithoutAnEndNotice() async throws {
+    let socket = HostSignalingConnection()
+    let peer = OfferPeer()
+    let capture = Capture()
+    var keys: [Bool] = []
+    var logs: [String] = []
+    let host = HostSessionEngine(
+        capture: capture, access: grantedHostPermissions(),
+        injectKey: { keys.append($0.isDown); return true },
+        logSessionEnd: { logs.append($0) },
+        makePeer: { _, _ in peer }, send: socket.send
+    )
+    try await host.receive(SignalingMessage(.sessionStarted(
+        sessionID: "s", iceServers: [], controllerInstallationID: "controller-1"
+    )))
+    peer.onInput?(.opened)
+    await peer.selectICEPair(.host, .host)
+    peer.onInput?(.message(InputMessage(1, .keyDown("KeyA"))))
+    try await waitFor { keys == [true] }
+
+    // A short ICE interruption keeps the session.
+    peer.selectedPair = nil
+    await peer.simulateICEInterruption()
+    #expect(host.state == .connecting)
+    await peer.selectICEPair(.host, .host)
+    #expect(host.state == .direct)
+    #expect(capture.sink != nil)
+
+    // A controller that quits abnormally sends no notice: input is released, the picture stays until WebRTC fails.
+    peer.onInput?(.closed)
+    try await waitFor { keys == [true, false] }
+    #expect(keys == [true, false])
+    #expect(host.state == .inputChannelClosed(installationID: "controller-1"))
+    #expect(capture.sink != nil)
+    await peer.onPathChange?(.failed)
+    try await waitFor { capture.sink == nil }
+    #expect(host.state == .disconnected(.networkInterrupted))
+    #expect(logs.isEmpty)
+    await host.close()
+}
+
 @Test @MainActor func hostRetriesWithBackoffAndRegistersOnRecovery() async throws {
     let socket = RetrySocket()
     var delays = [Duration]()
@@ -5755,6 +5881,47 @@ private struct StreamFailure: Error {}
     fixture.lock.isLocked = false
     try await Task.sleep(for: .milliseconds(50))
     #expect(fixture.capture.startCount == 1)
+    await fixture.finish()
+}
+
+enum PausedCapture: String, CaseIterable, Sendable {
+    case screenLocked, streamFailedAwaitingRetry
+}
+
+/// DKS-470 with DKS-271: the controller's session-end notice over the input channel goes through the same
+/// teardown as any other end, so a paused capture and its pending retry stop with the session.
+@Test(.timeLimit(.minutes(1)), arguments: PausedCapture.allCases)
+@MainActor func sessionEndOverInputDuringPausedCaptureEndsTheSessionWithoutARetry(paused: PausedCapture) async throws {
+    let fixture = CaptureFixture()
+    try await fixture.startSession()
+    let (host, capture, peer) = (fixture.host, fixture.capture, fixture.peer)
+    switch paused {
+    case .screenLocked:
+        fixture.lock.isLocked = true
+        try await waitFor { capture.sink == nil }
+        try #require(host.captureInterruption == .screenLocked)
+    case .streamFailedAwaitingRetry:
+        let stopped = try #require(capture.onCaptureStopped)
+        stopped(StreamFailure())
+        try #require(host.captureInterruption == .captureFailed)
+    }
+
+    peer.onInput?(.sessionEnded)
+    #expect(host.state == .disconnected(.peerEnded))
+    #expect(host.captureInterruption == nil)
+    #expect(host.menuIcon == .idle)
+    try await waitFor { fixture.sent.contains(SignalingMessage(.sessionEnded(sessionID: "s", reason: .peerEnded))) }
+
+    // Nothing that blocked capture is left, and the retry backoff has long passed: nothing restarts capture.
+    fixture.lock.isLocked = false
+    fixture.clock.now += .seconds(60)
+    try await Task.sleep(for: .milliseconds(2_200))
+    #expect(capture.startCount == 1)
+    #expect(capture.sink == nil)
+    #expect(capture.onCaptureStopped == nil)
+    #expect(host.state == .disconnected(.peerEnded))
+    #expect(peer.captureStatuses == [HostCaptureStatus(interruption: paused == .screenLocked ? .screenLocked : .captureFailed)])
+    #expect(fixture.sent.filter { $0.kind == .sessionEnded }.count == 1)
     await fixture.finish()
 }
 

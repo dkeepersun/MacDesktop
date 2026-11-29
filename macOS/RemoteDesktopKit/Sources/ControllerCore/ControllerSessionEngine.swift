@@ -242,6 +242,7 @@ enum MouseInputDropReason: String {
     private var localButtons: Set<MouseButton> = []
     private var nextInputID: UInt64 = 1
     @ObservationIgnored private var shutdownRelease: (eventID: UInt64, completion: AsyncStream<Void>.Continuation)?
+    @ObservationIgnored private var shutdownSessionEnd: AsyncStream<Void>.Continuation?
     private let now: () -> ContinuousClock.Instant
     @ObservationIgnored private var inputEchoes = InputEchoTracker()
     public var inputEchoRTT: InputEchoRTT? { inputEchoes.summary(at: now()) }
@@ -855,6 +856,7 @@ enum MouseInputDropReason: String {
         videoRequestRetry?.cancel()
         videoRequestRetry = nil
         shutdownRelease?.completion.finish()
+        shutdownSessionEnd?.finish()
         inputEchoes = InputEchoTracker()
         captureSuspended = false
         stopKeyboardTap()
@@ -1668,6 +1670,7 @@ enum MouseInputDropReason: String {
         pendingSessionEnd = nil
         stopReconnecting()
         if state.active { state = .disconnected(.peerEnded) }
+        sendSessionEndToHost()
         clearSession()
         let connection = socket
         let task = connectionTask
@@ -1687,12 +1690,14 @@ enum MouseInputDropReason: String {
         if !isLastWindow {
             _ = endUserSession()
         } else if reconnection != nil {
+            sendSessionEndToHost()
             // Cancel before a late frame can mark this session for restoration.
             finishReconnect(.peerEnded)
         }
     }
 
     private func endUserSession() -> Task<Void, Never>? {
+        sendSessionEndToHost()
         resumeHostID = nil
         lastConnectedHostID = nil
         if reconnectStartedAt != nil {
@@ -1724,6 +1729,7 @@ enum MouseInputDropReason: String {
         transferPresentation.reset()
         if state.active { state = .disconnected(.controllerDisconnected) }
         if !wasReconnecting, inputChannelState == .open { await releaseInputBeforeShutdown() }
+        if sendSessionEndToHost() { await waitForHostToEndSession() }
         clearSession()
         await connection?.close(with: .goingAway, finalMessage: finalMessage)
         connectionTask?.cancel()
@@ -1747,6 +1753,34 @@ enum MouseInputDropReason: String {
         _ = await waiting.next()
         timeout.cancel()
         shutdownRelease = nil
+    }
+
+    /// Tells the host over the open input channel that the user ended the session, so the host ends it
+    /// right away even while the Go service is unreachable. Delivery is best effort: if the notice is
+    /// lost, the host falls back to ending the session when WebRTC fails.
+    @discardableResult
+    private func sendSessionEndToHost() -> Bool {
+        guard inputChannelState == .open, let peer = session?.peer as? any ControllerSessionPeer else { return false }
+        let sent = peer.sendSessionEnd()
+        inputLogger.notice("Sent session end over the input channel accepted=\(sent, privacy: .public)")
+        return sent
+    }
+
+    /// The app exits right after shutdown, so keep the peer open until the host closes its side, which lets
+    /// SCTP retransmit a lost notice. A host that predates the notice never closes, so the wait is short.
+    private func waitForHostToEndSession() async {
+        guard inputChannelState == .open else { return }
+        let (hostClosed, completion) = AsyncStream.makeStream(of: Void.self)
+        shutdownSessionEnd = completion
+        let deadline = now() + .milliseconds(300)
+        let timeout = Task { [sleepUntil] in
+            do { try await sleepUntil(deadline) } catch { return }
+            completion.finish()
+        }
+        var waiting = hostClosed.makeAsyncIterator()
+        _ = await waiting.next()
+        timeout.cancel()
+        shutdownSessionEnd = nil
     }
 
     private func end(_ reason: DisconnectReason) -> Task<Void, Never>? {

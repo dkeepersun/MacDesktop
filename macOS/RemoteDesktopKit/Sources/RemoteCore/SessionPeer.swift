@@ -11,7 +11,22 @@ public enum InputChannelEvent: Sendable {
     case hostVideoDiagnostics(HostVideoDiagnostics)
     case sessionVideo(SessionVideoRequest)
     case hostCaptureStatus(HostCaptureStatus)
+    /// The controller ended the session on purpose and is closing its peer.
+    case sessionEnded
     case closed
+}
+
+/// Sent by the controller on the input channel just before it closes the peer for a session the user ended.
+///
+/// The peer belongs to one session, so the notice needs no session ID. It reaches the host while the
+/// Go service is unreachable. A host that predates this message drops it like any other unknown
+/// input-channel message.
+package struct SessionEndNotice: Codable, Sendable {
+    private enum Kind: String, Codable { case sessionEnd }
+    package static let maxFrameBytes = 64
+    private var type = Kind.sessionEnd
+
+    package init() {}
 }
 
 package enum InputChannelMessage {
@@ -20,6 +35,7 @@ package enum InputChannelMessage {
     case hostVideoDiagnostics(HostVideoDiagnostics)
     case sessionVideo(SessionVideoRequest)
     case hostCaptureStatus(HostCaptureStatus)
+    case sessionEnd
 }
 
 package struct InputChannelReceiver {
@@ -43,6 +59,9 @@ package struct InputChannelReceiver {
         if data.count <= HostCaptureStatus.maxFrameBytes,
            let status = try? decoder.decode(HostCaptureStatus.self, from: data) {
             return .hostCaptureStatus(status)
+        }
+        if data.count <= SessionEndNotice.maxFrameBytes, (try? decoder.decode(SessionEndNotice.self, from: data)) != nil {
+            return .sessionEnd
         }
         return cursorReceiver.receive(data).map(InputChannelMessage.cursor)
     }
@@ -132,10 +151,12 @@ public enum ICEConnectivityChange: Equatable, Sendable { case disconnected, rest
     var isPointerChannelOpen: Bool { get }
     func sendPointer(_ message: InputMessage) -> Bool
     func sendSessionVideo(_ request: SessionVideoRequest) -> Bool
+    func sendSessionEnd() -> Bool
 }
 
 public extension ControllerSessionPeer {
     func sendSessionVideo(_ request: SessionVideoRequest) -> Bool { false }
+    func sendSessionEnd() -> Bool { false }
 }
 
 public typealias MakeHostPeer = @MainActor ([ICEServer], VideoCodec) throws -> any HostSessionPeer

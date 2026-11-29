@@ -442,7 +442,7 @@ private struct StreamGone: Error {}
 }
 
 enum DisplayModeSessionEnd: String, CaseIterable, Sendable {
-    case controllerEnded, networkInterrupted, inputChannelClosed, hostQuit
+    case controllerEnded, controllerEndedOverInput, networkInterrupted, inputChannelClosed, hostQuit
 }
 
 @Test(.timeLimit(.minutes(1)), arguments: DisplayModeSessionEnd.allCases)
@@ -458,6 +458,10 @@ enum DisplayModeSessionEnd: String, CaseIterable, Sendable {
         try await host.engine.receive(SignalingMessage(.sessionEnded(sessionID: "session", reason: .peerEnded)))
     case .networkInterrupted:
         await host.peer.onPathChange?(.failed)
+    case .controllerEndedOverInput:
+        // DKS-470: the controller's notice over the peer, without signaling.
+        host.peer.onInput?(.sessionEnded)
+        #expect(host.display.current == native)
     case .inputChannelClosed:
         host.peer.onInput?(.closed)
     case .hostQuit:
