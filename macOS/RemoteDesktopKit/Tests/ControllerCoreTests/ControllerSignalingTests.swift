@@ -510,8 +510,8 @@ private struct TestSessionVideoSurface: NSViewRepresentable {
             dragEnd = CGPoint(x: 197, y: 280)
             releasedPoint = CGPoint(x: 277.0 / 800, y: 140.0 / 600)
         }
-        func send(_ type: NSEvent.EventType, at position: CGPoint, count: Int = 1) throws {
-            try sendMouse(type, to: window, at: position, count: count)
+        func send(_ type: NSEvent.EventType, at position: CGPoint, count: Int = 1, button: Int? = nil) throws {
+            try sendMouse(type, to: window, at: position, count: count, button: button)
         }
 
         var pictureClicksBeforeMainSequence: [InputMessage.Action] = []
@@ -520,6 +520,11 @@ private struct TestSessionVideoSurface: NSViewRepresentable {
         try send(.leftMouseUp, at: handle)
         try send(.rightMouseDown, at: handle)
         try send(.rightMouseUp, at: handle)
+        // The toolbar handle keeps middle and side buttons local like right clicks.
+        for button in [2, 3, 4] {
+            try send(.otherMouseDown, at: handle, button: button)
+            try send(.otherMouseUp, at: handle, button: button)
+        }
         #expect(fixture.peer.inputSent.isEmpty)
         if zoom == .original {
             let clipboardButton = CGPoint(x: 197, y: 261)
@@ -560,11 +565,24 @@ private struct TestSessionVideoSurface: NSViewRepresentable {
         try send(.leftMouseDown, at: position)
         try send(.leftMouseDragged, at: position)
         try send(.leftMouseUp, at: dragEnd)
+        try send(.otherMouseDown, at: position, button: 2)
+        try send(.otherMouseUp, at: position, button: 2)
+        try send(.otherMouseDown, at: position, button: 3)
+        try send(.otherMouseDragged, at: position, button: 3)
+        try send(.otherMouseUp, at: dragEnd, button: 3)
+        try send(.otherMouseDown, at: position, button: 4)
+        try send(.otherMouseUp, at: position, button: 4)
+        // A sixth button stays local.
+        try send(.otherMouseDown, at: position, button: 5)
+        try send(.otherMouseUp, at: position, button: 5)
         #expect(fixture.peer.inputSent.map(\.action) == pictureClicksBeforeMainSequence + [
             .down(.left, 1, point), .up(.left, 1, point),
             .down(.left, 2, point), .up(.left, 2, point),
             .down(.right, 1, point), .up(.right, 1, point),
             .down(.left, 1, point), .move(point), .up(.left, 1, releasedPoint),
+            .down(.middle, 1, point), .up(.middle, 1, point),
+            .down(.back, 1, point), .move(point), .up(.back, 1, releasedPoint),
+            .down(.forward, 1, point), .up(.forward, 1, point),
         ])
         if zoom == .fit {
             let inputCount = fixture.peer.inputSent.count
@@ -842,12 +860,20 @@ private struct TestSessionVideoSurface: NSViewRepresentable {
 }
 
 @MainActor private func sendMouse(
-    _ type: NSEvent.EventType, to window: NSWindow, at position: CGPoint, count: Int = 1
+    _ type: NSEvent.EventType, to window: NSWindow, at position: CGPoint, count: Int = 1, button: Int? = nil
 ) throws {
-    let event = try #require(NSEvent.mouseEvent(with: type, location: position, modifierFlags: [],
+    var event = try #require(NSEvent.mouseEvent(with: type, location: position, modifierFlags: [],
                                                timestamp: ProcessInfo.processInfo.systemUptime,
                                                windowNumber: window.windowNumber, context: nil,
                                                eventNumber: 1, clickCount: count, pressure: 1))
+    if let button {
+        // AppKit's factory cannot set the button number of an otherMouse event; Quartz can.
+        let quartz = try #require(event.cgEvent)
+        quartz.setIntegerValueField(.mouseEventButtonNumber, value: Int64(button))
+        event = try #require(NSEvent(cgEvent: quartz))
+        try #require(event.buttonNumber == button && event.windowNumber == window.windowNumber
+                     && event.locationInWindow == position)
+    }
     window.sendEvent(event)
 }
 

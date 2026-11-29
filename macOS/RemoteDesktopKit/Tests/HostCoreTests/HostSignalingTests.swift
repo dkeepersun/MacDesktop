@@ -1237,6 +1237,32 @@ private enum SessionPowerEnd: CaseIterable {
     await host.close()
 }
 
+@Test(.timeLimit(.minutes(1)), arguments: [
+    ([MouseButton.left, .back], MouseButton.left),
+    ([.back, .left], .left),
+    ([.middle, .right], .right),
+    ([.right, .left], .left),
+    ([.middle, .forward], .forward),
+])
+@MainActor func dragWithSeveralButtonsHeldPrefersLeftThenRight(held: [MouseButton], dragged: MouseButton) async throws {
+    let peer = OfferPeer()
+    var posted: [PostedMouseEvent] = []
+    let host = HostSessionEngine(capture: Capture(), access: grantedHostPermissions(), inject: { event in
+        posted.append(event)
+        return true
+    }, makePeer: { _, _ in peer }, send: { _ in })
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
+    let deliver = try #require(peer.onInput)
+    for (index, button) in held.enumerated() {
+        deliver(.message(InputMessage(UInt64(index + 1), .down(button, 1, CGPoint(x: 0.5, y: 0.5)))))
+    }
+    let moveID = UInt64(held.count + 1)
+    deliver(.message(InputMessage(moveID, .move(CGPoint(x: 1, y: 1)))))
+    #expect(await echoIDs(through: moveID, from: peer.echoes.stream).last == moveID)
+    #expect(posted.last?.kind == .drag(dragged))
+    await host.close()
+}
+
 @Test(arguments: MouseButton.allCases)
 func quartzMouseEventsCarryTheirButtonNumber(button: MouseButton) throws {
     let point = CGPoint(x: 12, y: 34)
