@@ -73,7 +73,7 @@ private struct GeneralSettingsPane: View {
             Section("全屏时") {
                 Toggle("隐藏程序坞", isOn: $preferences.fullScreenHidesDock)
                 Toggle("隐藏菜单栏", isOn: $preferences.fullScreenHidesMenuBar)
-                Toggle("显示工具栏把手", isOn: Binding(get: { showsToolbarByDefault }, set: toolbarDefaultChanged))
+                Toggle("显示工具栏把手", isOn: Binding(get: { showsToolbarByDefault }, set: { toolbarDefaultChanged($0) }))
                 Text("隐藏菜单栏时，macOS 会同时隐藏程序坞。按 ⌃⌘F 退出全屏，⌃⌘T 显示或隐藏工具栏把手。")
                     .font(.caption)
                     .foregroundStyle(.secondary)

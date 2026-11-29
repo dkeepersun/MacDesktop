@@ -134,7 +134,7 @@ public struct ControllerSessionSettings: Equatable, Sendable {
         self.defaults = defaults
         func flag(_ key: String, _ fallback: Bool) -> Bool { defaults.object(forKey: key) as? Bool ?? fallback }
         func choice<T: RawRepresentable<String>>(_ key: String, _ fallback: T) -> T {
-            defaults.string(forKey: key).flatMap(T.init(rawValue:)) ?? fallback
+            defaults.string(forKey: key).flatMap { T(rawValue: $0) } ?? fallback
         }
         fullScreenMode = choice(Key.fullScreenMode, .separateSpace)
         fullScreenHidesDock = flag(Key.fullScreenHidesDock, false)
