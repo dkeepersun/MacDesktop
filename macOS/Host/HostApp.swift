@@ -152,6 +152,7 @@ private struct HostSetup: View {
     let account: AccountSignIn
     let signaling: HostSignaling
     let loginItem: HostLoginItemSettings
+    let autoLogin: HostAutoLogin
     let signOut: () -> Void
 
     var body: some View {
@@ -195,6 +196,15 @@ private struct HostSetup: View {
             }
             section("3. 开机自动启动", done: loginItem.isEnabled) {
                 HostLoginItemRows(loginItem: loginItem)
+            }
+            section("4. 开机自动登录", done: autoLogin.isEnabled) {
+                Text(autoLogin.detail)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                if let title = autoLogin.settingsButtonTitle {
+                    Button(title, action: autoLogin.openSettings)
+                }
             }
             if !engine.permissions.requiresGuidance, account.credential != nil, loginItem.isEnabled,
                signaling.connectionState == .connected {
@@ -298,6 +308,7 @@ private struct HostPermissionRows: View {
 private final class HostStartup: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let diagnostics = DiagnosticExporter(role: .host)
     private let loginItem = HostLoginItemSettings()
+    private let autoLogin = HostAutoLogin()
     private lazy var identity = InstallationIdentity(name: UserDefaults.standard.string(forKey: "hostName"))
     private lazy var serverAddress = ServerAddress.resolve()
     lazy var account = AccountSignIn(
@@ -309,7 +320,8 @@ private final class HostStartup: NSObject, NSApplicationDelegate, NSWindowDelega
         makeCapture: { ScreenCaptureKitDisplay() }, permissionProbe: ScreenCaptureKitDisplay(),
         power: SystemHostPowerManagement(),
         notifications: SystemHostNotifications(),
-        access: SystemHostPermissionAccess(), diagnosticDebugLog: diagnostics.debugLog,
+        access: SystemHostPermissionAccess(), screenLock: SystemHostScreenLock(),
+        diagnosticDebugLog: diagnostics.debugLog,
         cursorSource: SystemCursorSource(),
         clipboard: SystemClipboard.general,
         fileTransfers: FileTransferConfiguration(receivingFolder: LocalReceivingFolder.standard(for: .host),
@@ -351,12 +363,14 @@ private final class HostStartup: NSObject, NSApplicationDelegate, NSWindowDelega
 
     private func startRefreshingLoginItem() {
         loginItem.refresh()
+        autoLogin.refresh()
         if loginItemStatusTask == nil {
-            loginItemStatusTask = Task { [loginItem] in
+            loginItemStatusTask = Task { [loginItem, autoLogin] in
                 while !Task.isCancelled {
                     do { try await Task.sleep(for: .seconds(1)) }
                     catch { return }
                     loginItem.refresh()
+                    autoLogin.refresh()
                 }
             }
         }
@@ -374,7 +388,7 @@ private final class HostStartup: NSObject, NSApplicationDelegate, NSWindowDelega
         if guide == nil {
             let content = HostWindowLayout.permissionGuide(
                 HostSetup(engine: engine, account: account, signaling: signaling, loginItem: loginItem,
-                          signOut: { [weak self] in self?.signOut() })
+                          autoLogin: autoLogin, signOut: { [weak self] in self?.signOut() })
             )
             guide = makeWindow(title: "设置主机", content: content)
             guide?.delegate = self
