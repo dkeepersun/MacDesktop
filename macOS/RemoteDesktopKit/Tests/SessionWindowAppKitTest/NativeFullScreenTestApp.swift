@@ -23,7 +23,7 @@ struct NativeFullScreenTestApp {
 @MainActor
 private final class NativeFullScreenCheck: NSObject, NSApplicationDelegate {
     private(set) var passed = false
-    private var enteredFullScreen = false
+    private var timeline = ""
     private let resultURL: URL
 
     init(resultURL: URL) { self.resultURL = resultURL }
@@ -37,6 +37,7 @@ private final class NativeFullScreenCheck: NSObject, NSApplicationDelegate {
                 let result = """
                 SessionWindowAppKitTest: native Space covers \(size), with menu and Dock auto-hide.
                 SessionWindowAppKitTest: native Space entry and exit verified.
+                SessionWindowAppKitTest: \(timeline)
                 """
                 try result.write(to: resultURL, atomically: true, encoding: .utf8)
                 passed = true
@@ -55,8 +56,11 @@ private final class NativeFullScreenCheck: NSObject, NSApplicationDelegate {
         let controller = ControllerSessionEngine(name: "控制端", installationID: "appkit-test", makePeer: { _, _ in
             throw CheckFailure("The window test does not start a peer.")
         })
-        let window = SessionWindow(contentRect: CGRect(x: 0, y: 0, width: 480, height: 300), controller: controller)
+        let window = ObservedSessionWindow(contentRect: CGRect(x: 0, y: 0, width: 480, height: 300),
+                                           controller: controller)
         defer { window.close() }
+        let events = WindowEvents(window: window)
+        defer { events.stop() }
         window.center()
         window.installContent(Color.black)
         window.makeKeyAndOrderFront(nil)
@@ -71,27 +75,40 @@ private final class NativeFullScreenCheck: NSObject, NSApplicationDelegate {
         let originalFrame = window.frame
         window.presentation.zoom = .original
         window.presentation.showsStatistics = true
-
-        let center = NotificationCenter.default
-        let didEnter = center.addObserver(forName: NSWindow.didEnterFullScreenNotification, object: window,
-                                          queue: nil) { [weak self] _ in
-            MainActor.assumeIsolated { self?.enteredFullScreen = true }
+        func details() -> String {
+            "\(activationDetails(window)), visible=\(window.occlusionState.contains(.visible)), " +
+                "fullScreen=\(window.styleMask.contains(.fullScreen)), frame=\(window.frame), " +
+                "display=\(screen.frame), options=\(NSApp.presentationOptions.rawValue), \(events.summary)"
         }
-        defer { center.removeObserver(didEnter) }
+        func stage(started: String) -> String {
+            events.saw(started) ? "AppKit started the transition but did not finish it."
+                : "AppKit did not start a transition after the green button click."
+        }
+
+        // Activation and ordering front finish asynchronously; a person only
+        // clicks the green button on a window that is already on screen.
+        try await events.wait("The test window did not become the visible key window of the active app.",
+                              details: details) {
+            NSApp.isActive && window.isKeyWindow && window.occlusionState.contains(.visible)
+        }
+        events.record("click")
         greenButton.performClick(nil)
-        try await waitUntil("The window did not enter the screen-sized native Space with both auto-hide options.", details: {
-            "\(activationDetails(window)), entered=\(enteredFullScreen), frame=\(window.frame), " +
-                "display=\(screen.frame), options=\(NSApp.presentationOptions.rawValue)"
-        }) {
-            // The system reports only `.fullScreen` for a native Space; the
-            // options the active app applies carry the auto-hide choices.
-            enteredFullScreen && window.styleMask.contains(.fullScreen) && window.frame == screen.frame &&
-                NSApp.presentationOptions.contains([.fullScreen, .autoHideDock, .autoHideMenuBar])
+        try await events.wait("The window did not finish entering the native Space.", details: {
+            "\(stage(started: "willEnter")) \(details())"
+        }) { events.saw("didEnter") || events.saw("didFailToEnter") }
+        guard !events.saw("didFailToEnter") else {
+            throw CheckFailure("AppKit failed to enter the native Space. \(details())")
+        }
+        // The system reports only `.fullScreen` for a native Space; the
+        // options the active app applies carry the auto-hide choices.
+        guard window.styleMask.contains(.fullScreen), window.frame == screen.frame,
+              NSApp.presentationOptions.contains([.fullScreen, .autoHideDock, .autoHideMenuBar]) else {
+            throw CheckFailure("The native Space does not cover the display with both auto-hide options. \(details())")
         }
         guard window.contentView?.bounds.size == screen.frame.size, window.titleVisibility == .hidden,
               window.standardWindowButton(.closeButton)?.isHidden != false, !window.presentation.showsStatistics,
               window.presentation.effectiveZoom == .fit else {
-            throw CheckFailure("Full-screen content, chrome, or viewport state did not match the display.")
+            throw CheckFailure("Full-screen content, chrome, or viewport state did not match the display. \(details())")
         }
         // Esc belongs to the host, so the native Space must stay put.
         for type in [NSEvent.EventType.keyDown, .keyUp] {
@@ -103,26 +120,111 @@ private final class NativeFullScreenCheck: NSObject, NSApplicationDelegate {
             window.sendEvent(escape)
         }
         try await Task.sleep(for: .seconds(1))
-        guard window.styleMask.contains(.fullScreen), window.frame == screen.frame else {
-            throw CheckFailure("Esc left the native Space. frame=\(window.frame)")
+        guard window.styleMask.contains(.fullScreen), window.frame == screen.frame, !events.saw("willExit") else {
+            throw CheckFailure("Esc left the native Space. \(details())")
         }
         guard let exitButton = window.standardWindowButton(.zoomButton), exitButton.isEnabled else {
-            throw CheckFailure("The native full-screen exit button is unavailable.")
+            throw CheckFailure("The native full-screen exit button is unavailable. \(details())")
         }
+        events.record("exitClick")
         exitButton.performClick(nil)
-        try await waitUntil("Leaving the native Space did not restore the window and zoom.") {
-            !window.styleMask.contains(.fullScreen) && window.frame == originalFrame &&
-                window.presentation.effectiveZoom == .original
+        try await events.wait("The window did not finish leaving the native Space.", details: {
+            "\(stage(started: "willExit")) \(details())"
+        }) { events.saw("didExit") || events.saw("didFailToExit") }
+        guard !events.saw("didFailToExit"), !window.styleMask.contains(.fullScreen), window.frame == originalFrame,
+              window.presentation.effectiveZoom == .original else {
+            throw CheckFailure("Leaving the native Space did not restore the window and zoom. " +
+                               "original=\(originalFrame), zoom=\(window.presentation.effectiveZoom), \(details())")
         }
+        timeline = events.summary
         return screen.frame.size
     }
+}
 
-    private func waitUntil(_ message: String, details: () -> String = { "" }, _ condition: () -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(8)
-        while !condition() {
-            guard .now < deadline else { throw CheckFailure("\(message) \(details())") }
-            try await Task.sleep(for: .milliseconds(10))
+/// Only keeps a lost AppKit event from hanging the test app: every wait ends on
+/// the event itself. On a loaded machine each step can take seconds (DKS-494);
+/// the three waits and the Esc check stay inside the caller's wait for the app.
+private let nativeSpaceHangLimit: Duration = .seconds(15)
+
+/// Notes each activation, window and full-screen event with its time, so a
+/// failure shows whether AppKit never started, never finished or refused a transition.
+@MainActor
+private final class WindowEvents {
+    private let start = ContinuousClock.now
+    private var timeline: [(label: String, at: Duration)] = []
+    private var observers: [NSObjectProtocol] = []
+    private var wake: CheckedContinuation<Void, Never>?
+
+    init(window: ObservedSessionWindow) {
+        let watched: [(Notification.Name, String, AnyObject)] = [
+            (NSApplication.didBecomeActiveNotification, "active", NSApp),
+            (NSWindow.didBecomeKeyNotification, "key", window),
+            (NSWindow.didChangeOcclusionStateNotification, "occlusion", window),
+            (NSWindow.willEnterFullScreenNotification, "willEnter", window),
+            (NSWindow.didEnterFullScreenNotification, "didEnter", window),
+            (NSWindow.willExitFullScreenNotification, "willExit", window),
+            (NSWindow.didExitFullScreenNotification, "didExit", window),
+        ]
+        for (name, label, object) in watched {
+            observers.append(NotificationCenter.default.addObserver(forName: name, object: object, queue: nil) {
+                [weak self] _ in MainActor.assumeIsolated { self?.record(label) }
+            })
         }
+        window.onFullScreenFailure = { [weak self] in self?.record($0) }
+    }
+
+    func stop() {
+        observers.forEach(NotificationCenter.default.removeObserver)
+        observers = []
+    }
+
+    func record(_ label: String) {
+        timeline.append((label, .now - start))
+        resume()
+    }
+
+    func saw(_ label: String) -> Bool { timeline.contains { $0.label == label } }
+
+    var summary: String {
+        let entries = timeline.map { "\($0.label)@\(Int($0.at / .milliseconds(1)))ms" }
+        return "events=[\(entries.joined(separator: ", "))]"
+    }
+
+    /// Re-checks `condition` after each recorded event. The waiting task resumes
+    /// only after the notification's poster returns, so the window delegate has run.
+    func wait(_ message: String, details: () -> String, until condition: () -> Bool) async throws {
+        let deadline = ContinuousClock.now + nativeSpaceHangLimit
+        let timer = Task { [weak self] in
+            try? await Task.sleep(until: deadline)
+            self?.resume()
+        }
+        defer { timer.cancel() }
+        while !condition() {
+            guard .now < deadline else {
+                throw CheckFailure("\(message) Waited \(nativeSpaceHangLimit). \(details())")
+            }
+            await withCheckedContinuation { wake = $0 }
+        }
+    }
+
+    private func resume() {
+        wake?.resume()
+        wake = nil
+    }
+}
+
+/// Reports AppKit's refusals, which arrive only as delegate callbacks.
+private final class ObservedSessionWindow: SessionWindow {
+    var onFullScreenFailure: (String) -> Void = { _ in }
+
+    override func windowDidFailToEnterFullScreen(_ window: NSWindow) {
+        super.windowDidFailToEnterFullScreen(window)
+        onFullScreenFailure("didFailToEnter")
+    }
+
+    override func windowDidFailToExitFullScreen(_ window: NSWindow) {
+        super.windowDidFailToExitFullScreen(window)
+        onFullScreenFailure("didFailToExit")
     }
 }
 
@@ -130,9 +232,10 @@ private final class NativeFullScreenCheck: NSObject, NSApplicationDelegate {
     let session = CGSessionCopyCurrentDictionary() as? [String: Any]
     let onConsole = (session?["kCGSSessionOnConsoleKey"] as? Bool).map { String($0) } ?? "unavailable"
     let loginDone = (session?["kCGSessionLoginDoneKey"] as? Bool).map { String($0) } ?? "unavailable"
+    let locked = (session?["CGSSessionScreenIsLocked"] as? Bool).map { String($0) } ?? "false"
     let key = window.map { String($0.isKeyWindow) } ?? "unavailable"
     return "active=\(NSApp.isActive), key=\(key), policy=\(NSApp.activationPolicy().rawValue), " +
-        "onConsole=\(onConsole), loginDone=\(loginDone)"
+        "onConsole=\(onConsole), loginDone=\(loginDone), locked=\(locked)"
 }
 
 private struct CheckFailure: Error, CustomStringConvertible {
