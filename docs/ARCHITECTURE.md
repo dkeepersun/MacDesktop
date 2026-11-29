@@ -144,7 +144,7 @@ Go 服务是信令 JSON 的唯一校验点。入站文本报文先校验原始�
 
 ### 信令协议版本（DKS-257）
 
-主机和控制端的登记消息（包括控制端的连接测试）带整数 `protocolVersion`（当前为 1）和 App 版本号 `appVersion`。不带 `protocolVersion` 的登记来自 DKS-257 之前的 App，按协议 0 处理。Go 服务把两者记在设备表里，管理台的设备表显示「App 版本」和协议版本。负数协议版本、超过 64 字节或含控制字符的 App 版本按畸形信令以 1008 关闭。
+主机和控制端的登记消息（包括控制端的连接测试）带整数 `protocolVersion`（当前为 2）和 App 版本号 `appVersion`。不带 `protocolVersion` 的登记来自 DKS-257 之前的 App，按协议 0 处理。Go 服务把两者记在设备表里，管理台的设备表显示「App 版本」和协议版本。负数协议版本、超过 64 字节或含控制字符的 App 版本按畸形信令以 1008 关闭。
 
 Go 服务从 `MAC_DESKTOP_MIN_PROTOCOL_VERSION` 读取最低协议版本，默认 0：过渡期内旧 App 照常登记，因为它们不认识下面的关闭码，被拒后只会反复重连。最低版本大于 0 时必须同时设置 `MAC_DESKTOP_MIN_APP_VERSION`，即第一个支持该协议的 App 版本（例如 `0.2`，最多 32 个字符），否则 Go 服务启动报错。低于最低版本的登记在校验访问密钥之前就以 `4006` 关闭，关闭原因就是提示文字「请升级到 0.2 或更高版本」：DKS-257 之前的 App 会把关闭原因原样显示出来（但仍会重连）。新 App 从中取出版本号，主机菜单和控制端主窗口显示「请升级到 0.2 或更高版本」（取不到可用的版本号时显示「请升级到最新版本」），不再自动重连；主机菜单保留手动重试。EC2 上在 `/etc/mac-desktop/deploy.env` 里设置这两个变量，安装脚本按同样的规则校验后写进 `server.env`，见 [docs/deploy.md](deploy.md) 的「最低协议版本」。
 
@@ -152,6 +152,24 @@ Go 服务从 `MAC_DESKTOP_MIN_PROTOCOL_VERSION` 读取最低协议版本，默�
 - 两端忽略未知字段。Go 服务忽略已登记设备发来的未知 `type`，记一条日志，不转发；登记之前的未知消息仍按畸形信令处理。
 - 主机和控制端跳过未知 `type` 的信令并记一条 notice 日志，接收循环和会话不受影响。未知断开原因按「其他原因」显示（「已断开（其他原因）」）。
 - Go 服务仍是断开原因的校验点，只接受它认识、且允许该角色发送的原因。新 App 要发送新原因时，先升级 Go 服务。
+
+协议 2（DKS-273）加了两个中继失败原因，见下一节。Go 服务在 `sessionStarted` 里带自己的 `protocolVersion`（2）：两端只在本次会话开始时看到 2 或更高才发送新原因，否则发 `networkInterrupted`（旧 Go 服务会以 1008 关闭不认识的原因）；登记里的 `sessionResume.endReason` 发出时还不知道 Go 服务的版本，也发 `networkInterrupted`。Go 服务转发新原因时，对登记协议低于 2 的接收方改成 `networkInterrupted`，旧 App 照旧按网络中断重连，不会显示「其他原因」。发布顺序仍是先升级 Go 服务（`scripts/deploy-ec2.sh self`），再发新 App；顺序反了也不出错，只是看不到细分原因。
+
+### 断开原因（DKS-273）
+
+`networkInterrupted` 按用户能做的事拆开。新原因在两端的会话引擎里都按网络中断处理（`DisconnectReason.isInterruption`）：一样触发自动重连，一样不结束正在进行的重连，只有最终显示的文案不同。主机菜单「当前会话」行、主机断开通知（「控制端名 已断开（原因）」，正常结束仍是「控制端名 已断开」）和控制端主窗口、会话窗口用同一套 `SessionState.label`。
+
+| 原因码 | 显示 | 谁判定、依据什么 | 经过 Go 服务 |
+| --- | --- | --- | --- |
+| `relayNotConfigured` | 已断开（无法建立连接：中继服务器不可用，Go 服务没有配置 TURN） | 主机或控制端：输入通道打开前 ICE `failed`（DKS-252 的失败分类），本次 `sessionStarted` 没有 `turn:`/`turns:` 地址 | 是，转发给对端 |
+| `relayUnreachable` | 已断开（无法建立连接：中继服务器不可用，连不上 TURN 服务器） | 同上，下发了 TURN 地址 | 是，转发给对端 |
+| `hostOffline` | 已断开（Mac mini 已离线，可能已休眠或断网） | 控制端：60 秒重连到期时，设备列表里主机离线，或最近一次请求被 Go 服务以「主机不在线」拒绝 | 否，发出的是 `networkInterrupted` |
+| `serverUnreachable` | 已断开（连不上服务器，请检查本机网络） | 控制端：60 秒重连到期时信令没连上；或输入通道没打开时信令断开、会话又不能自动重连（还没建立，或关了自动重连）。访问密钥、凭证、升级等拒绝不算，仍按原状态显示 | 否 |
+| `reconnectTimedOut` | 已断开（网络中断，重连超时） | 控制端：60 秒重连到期，信令正常、主机在线 | 否 |
+
+主机菜单对两个中继原因给出处理办法：没有配置 TURN 时请机主配置 TURN；连不上时请机主确认 TURN 服务在运行、端口可达。Go 服务把两个中继原因当作 `networkInterrupted` 的细分：临时原因、迟到原因和重试失败的判断都和 `networkInterrupted` 一样，只是转发时保留原值。输入通道打开之后的 ICE 失败仍报 `networkInterrupted`，由控制端的 60 秒重连决定最终原因。
+
+两端每次进入「已断开」都记一条 notice 日志 `Session ended reason=<原因码>`（子系统 `com.dkeepersun.macdesktop.host` / `.controller`，类别 `session`），控制端自动重连成功时记 `Session reconnect recovered after=<秒>s`。诊断导出（DKS-259）带着这些日志和时间；`scripts/soak.sh` 也读它们统计断线。
 
 阶段 1 的 Go 服务跑在 Mac mini 本机，控制端和管理台在局域网内用 http 访问，ICE 服务器列表为空。首版上线时把 Go 服务、HTTPS 入口和 coturn 部署到机主现有的公网机器上，App 只内置一个域名入口，其余配置由 Go 服务下发（见 ADR 0003）。Mac mini 主动发起网络连接，家里的路由器无需开放屏幕共享端口。对 TURN 配置短期凭证、配额和流量监控。中继承载实际画面流量，带宽和出站流量是部署时要单独核算的部分。
 

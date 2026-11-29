@@ -145,8 +145,18 @@ enum MouseInputDropReason: String {
     private let inputLogger = Logger(subsystem: "com.dkeepersun.macdesktop.controller", category: "input")
     private let diagnosticDebugLog: RollingDebugLog?
     public private(set) var state = SessionState.idle {
-        didSet { updateDisplaySleep() }
+        didSet {
+            updateDisplaySleep()
+            if case let .disconnected(reason) = state, state != oldValue {
+                // Diagnostics exports and `scripts/soak.sh` read the reason codes from here (DKS-273).
+                sessionLogger.notice("Session ended reason=\(reason.rawValue, privacy: .public)")
+            }
+        }
     }
+    private let sessionLogger = Logger(subsystem: "com.dkeepersun.macdesktop.controller", category: "session")
+    /// The protocol version the Go service announced with the current session start; `nil` until then and
+    /// after signaling reconnects. It decides whether the relay reasons may be sent (DKS-273).
+    private var serviceProtocolVersion: Int?
     public var name: String
     private let installationID: String
     private let makePeer: MakeControllerPeer
@@ -179,6 +189,8 @@ enum MouseInputDropReason: String {
         var sessionIDToEnd: String?
         var awaitingSessionReply = false
         var path: SessionState?
+        /// The Go service answered the latest request with 「主机不在线」.
+        var hostOffline = false
     }
     private var reconnection: Reconnection?
     @ObservationIgnored private var priorSessionIDsUntilInput: Set<String> = []
@@ -414,6 +426,9 @@ enum MouseInputDropReason: String {
                 reconnectInputResetPending = true
                 if inputChannelState != .open { priorSessionIDsUntilInput = reconnection.sessionIDs }
                 markSessionEstablished()
+                let recovery = reconnection.startedAt.duration(to: now()).components
+                let seconds = Double(recovery.seconds) + Double(recovery.attoseconds) / 1e18
+                logSessionReconnect("Session reconnect recovered after=\(String(format: "%.1f", seconds))s")
                 stopReconnecting()
                 state = reconnection.path ?? .connecting
                 flushOrderedInput()
@@ -1101,6 +1116,7 @@ enum MouseInputDropReason: String {
         if signalingReady { recordOnlineHosts(in: hosts) }
         socket = nil
         signalingReady = false
+        serviceProtocolVersion = nil
         if !keepingHosts { hosts = [] }
         cancelReconnectRequest()
     }
@@ -1206,7 +1222,9 @@ enum MouseInputDropReason: String {
             if reconnectStartedAt != nil { lastConnectedHostID = nil }
             stopReconnecting()
             if state.active {
-                state = .disconnected(signedOut ? .controllerDisconnected : .networkInterrupted)
+                // A transport failure is something to check on this Mac (DKS-273); refusals show in the
+                // Go service status.
+                state = .disconnected(signedOut ? .controllerDisconnected : shouldRetry ? .serverUnreachable : .networkInterrupted)
             }
             clearSession()
             if shouldRetry {
@@ -1268,7 +1286,7 @@ enum MouseInputDropReason: String {
                 guard let self, !Task.isCancelled else { return }
                 let time = now()
                 if time >= limit {
-                    _ = endReconnect(.networkInterrupted)
+                    _ = endReconnect(expiredReconnectReason)
                     return
                 }
                 delay = min(delay * 2, .seconds(8))
@@ -1278,6 +1296,15 @@ enum MouseInputDropReason: String {
             }
         }
         return true
+    }
+
+    /// What the user can check when the 60-second reconnect budget runs out (DKS-273).
+    private var expiredReconnectReason: DisconnectReason {
+        if !signalingReady { return .serverUnreachable }
+        if reconnection?.hostOffline == true || selectedHostID.map({ onlineHost(withID: $0) == nil }) == true {
+            return .hostOffline
+        }
+        return .reconnectTimedOut
     }
 
     private func attemptReconnect(to hostID: String) {
@@ -1343,12 +1370,12 @@ enum MouseInputDropReason: String {
         finishReconnect(reason)
         // Keep the host list usable after the session budget ends. Registration here is
         // independent of session requests, including when an unknown reply requires a new socket.
-        let shouldRestoreHostList = pendingRequest || reason == .peerEnded || reason == .networkInterrupted
+        let shouldRestoreHostList = pendingRequest || reason == .peerEnded || reason.isInterruption
         if pendingRequest || socket == nil { discardConnection() }
         if shouldRestoreHostList, socket == nil, let address {
             startConnection(address: address, accessKey: accessKey)
         }
-        let endReason: DisconnectReason = reason == .networkInterrupted ? .networkInterrupted : .peerEnded
+        let endReason: DisconnectReason = reason.isInterruption ? .networkInterrupted : .peerEnded
         return id.flatMap { notifyEnd(id: $0, reason: endReason) }
     }
 
@@ -1425,6 +1452,7 @@ enum MouseInputDropReason: String {
             if let attempt = reconnection {
                 guard attempt.awaitingSessionReply else { return }
                 reconnection?.awaitingSessionReply = false
+                reconnection?.hostOffline = false
                 reconnection?.sessionIDs.insert(id)
                 guard activeReconnectDeadline != nil else {
                     reconnection?.sessionIDToEnd = id
@@ -1435,6 +1463,7 @@ enum MouseInputDropReason: String {
                 let peer = try makePeer(iceServers, .h264)
                 let current = SignalingSession(id: id, peer: peer)
                 session = current
+                serviceProtocolVersion = message.protocolVersion
                 pendingSessionEnd = nil
                 current.installClipboardTransfer(clipboard: clipboard, role: .controller,
                                                  enabled: clipboardSyncEnabled, sleep: transferSleep, files: fileTransfers) {
@@ -1511,7 +1540,7 @@ enum MouseInputDropReason: String {
                     case .relay: setPeerState(.relay)
                     case .connecting: setPeerState(.connecting)
                     case .failed: await peerFailed(.peerFailed)
-                    case .iceFailed: await peerFailed(.iceFailed)
+                    case .iceFailed: await peerFailed(.iceFailed, iceServers: iceServers)
                     case .networkPathChanged: await peerFailed(.networkPathChanged)
                     }
                 }
@@ -1529,7 +1558,11 @@ enum MouseInputDropReason: String {
             if reconnectStartedAt != nil {
                 guard reconnection?.awaitingSessionReply == true else { return }
                 reconnection?.awaitingSessionReply = false
-                if reason != .hostDisconnected { _ = endReconnect(reason) }
+                if reason == .hostDisconnected {
+                    reconnection?.hostOffline = true
+                } else {
+                    _ = endReconnect(reason)
+                }
             } else if state.active {
                 finishSession(reason)
             } else {
@@ -1547,12 +1580,12 @@ enum MouseInputDropReason: String {
             try await connection.send(SignalingMessage(.inputChannelReady(sessionID: id, open: open)))
         case let .sessionEnded(id, reason) where priorSessionIDsUntilInput.contains(id) && session?.id != id:
             // A restored picture can precede input. Still honor a definitive end of the old session.
-            if reason != .networkInterrupted && reason != .networkPathChanged {
+            if !reason.isInterruption {
                 _ = endReconnect(reason)
             }
         case let .sessionEnded(id, reason) where session?.id == id || reconnection?.sessionIDs.contains(id) == true:
             if id == reconnection?.sessionIDToEnd { reconnection?.sessionIDToEnd = nil }
-            if reason == .networkInterrupted || reason == .networkPathChanged {
+            if reason.isInterruption {
                 let trigger: ReconnectReason = reason == .networkPathChanged ? .networkPathChanged : .remoteSessionInterrupted
                 if session?.id == id, !beginReconnect(trigger) { finishSession(reason) }
             } else if reconnectStartedAt != nil {
@@ -1587,9 +1620,11 @@ enum MouseInputDropReason: String {
         }
     }
 
-    private func peerFailed(_ reason: ReconnectReason) async {
+    private func peerFailed(_ reason: ReconnectReason, iceServers: [ICEServer] = []) async {
         if !beginReconnect(reason, endSessionOnService: true) {
-            await end(.networkInterrupted)?.value
+            // Before the session was established, ICE failing means no direct or relayed path worked (DKS-273).
+            let neverConnected = reason == .iceFailed && sessionEstablishedAt == nil
+            await end(neverConnected ? .iceFailed(iceServers: iceServers) : .networkInterrupted)?.value
         }
     }
 
@@ -1641,11 +1676,11 @@ enum MouseInputDropReason: String {
     private func finishSession(_ reason: DisconnectReason) {
         let restoringHostID = sessionRestore == nil ? nil : selectedHostID
         let hostWentOffline = restoringHostID.map {
-            reason == .hostDisconnected || (reason == .networkInterrupted && onlineHost(withID: $0) == nil)
+            reason == .hostDisconnected || (reason.isInterruption && onlineHost(withID: $0) == nil)
         } ?? false
         state = hostWentOffline ? .idle : .disconnected(reason)
         clearSession()
-        if let restoringHostID, reason == .networkInterrupted, !hostWentOffline {
+        if let restoringHostID, reason.isInterruption, !hostWentOffline {
             // The device list may confirm that the host went offline after either peer reported a failure.
             sessionRestore = .interrupted(hostID: restoringHostID)
         }
@@ -1804,7 +1839,8 @@ enum MouseInputDropReason: String {
         guard let socket else { return nil }
         return Task { [weak self] in
             guard self?.socket === socket else { return }
-            try? await socket.send(SignalingMessage(.sessionEnded(sessionID: id, reason: reason)))
+            let reported = reason.reported(toServiceProtocol: self?.serviceProtocolVersion)
+            try? await socket.send(SignalingMessage(.sessionEnded(sessionID: id, reason: reported)))
         }
     }
 
