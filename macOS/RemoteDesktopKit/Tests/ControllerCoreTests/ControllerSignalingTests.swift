@@ -7087,7 +7087,7 @@ private extension FakeSignalingConnection {
     }
     await #expect(throws: WriteFailed.self) { try await fixture.controller.requestSession(with: fixture.host) }
     #expect(fixture.controller.state == .disconnected(.serverUnreachable))
-    #expect(fixture.controller.state.label == "已断开（连不上服务器，请检查本机网络）")
+    #expect(fixture.controller.state.label == "已断开（连不上 Go 服务，请检查本机网络）")
 }
 
 @Test(.timeLimit(.minutes(1))) @MainActor func recoveredReconnectLogsHowLongItTook() async throws {

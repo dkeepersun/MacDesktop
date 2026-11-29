@@ -5,7 +5,7 @@ import Testing
 @Test func detailedReasonsTellTheUserWhatToCheck() {
     let labels: [DisconnectReason: String] = [
         .hostOffline: "已断开（Mac mini 已离线，可能已休眠或断网）",
-        .serverUnreachable: "已断开（连不上服务器，请检查本机网络）",
+        .serverUnreachable: "已断开（连不上 Go 服务，请检查本机网络）",
         .relayNotConfigured: "已断开（无法建立连接：中继服务器不可用，Go 服务没有配置 TURN）",
         .relayUnreachable: "已断开（无法建立连接：中继服务器不可用，连不上 TURN 服务器）",
         .reconnectTimedOut: "已断开（网络中断，重连超时）",
