@@ -243,6 +243,7 @@ public enum HostSessionState: Equatable, Sendable {
     private let postScroll: @MainActor (PostedScrollEvent) -> Bool
     /// When the host last posted a controller's input. macOS counts it as input on the Mac mini too.
     @ObservationIgnored private var lastRemoteInputAt: ContinuousClock.Instant?
+    /// Reads how long ago the Mac mini's keyboard or mouse was used. Only a host given it reports its state.
     private let secondsSinceLocalInput: (@MainActor () -> TimeInterval)?
     /// What the Go service last got from this host on the current signaling connection (DKS-276); nil until
     /// the host registers there, and while it reports nothing.
@@ -1965,6 +1966,8 @@ public enum HostSessionState: Equatable, Sendable {
     private func stopReportingStatus() {
         reportsStatus = false
         reportedStatus = nil
+        // The next connection's reports do not wait for a write to the closed one.
+        statusReport = nil
     }
 
     /// Sends the host's state when it changed. A newly registered host leaves out an empty one, so it looks like

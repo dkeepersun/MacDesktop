@@ -8402,3 +8402,50 @@ private let accountHost = Device(role: .host, name: "Mac mini", installationID: 
     #expect(controller.signInNotice == .usingAccessKey)
     #expect(!controller.needsSignIn)
 }
+
+// MARK: - Host state on the host cards (DKS-276)
+
+@Test(.timeLimit(.minutes(1))) @MainActor func hostCardShowsWhatTheHostReportedUntilItClears() async throws {
+    let connection = FakeSignalingConnection()
+    let controller = ControllerSessionEngine(
+        name: "MacBook", installationID: "install-1", makePeer: { _, _ in AnswerPeer() },
+        makeConnection: { _ in connection }
+    )
+    defer { connection.finish() }
+    controller.connect(to: "server")
+    try await connection.waitForRegistration()
+    func host(_ status: [HostStatus], inUseBy: DeviceReference? = nil, online: Bool = true) -> Device {
+        Device(role: .host, name: "Mac mini", installationID: "mini-1", online: online, status: status, inUseBy: inUseBy)
+    }
+    func labels() -> [String] { controller.hosts.flatMap { controller.hostCardStatus(for: $0).map(\.label) } }
+
+    for (status, label) in [
+        (HostStatus.localUserActive, "有人在用"), (.screenLocked, "已锁屏"),
+        (.screenRecordingMissing, "无法显示画面"), (.accessibilityMissing, "只能看"),
+    ] {
+        try await connection.deliver(SignalingMessage(.deviceList([host([status])])))
+        #expect(labels() == [label])
+    }
+    try await connection.deliver(SignalingMessage(.deviceList([host([.inSession], inUseBy: DeviceReference(
+        name: "MacBook Air", installationID: "controller-2"
+    ))])))
+    #expect(labels() == ["正被 MacBook Air 使用"])
+    // This controller's own session needs no warning on its own card.
+    try await connection.deliver(SignalingMessage(.deviceList([host([.inSession], inUseBy: DeviceReference(
+        name: "MacBook", installationID: "install-1"
+    ))])))
+    #expect(labels() == [])
+
+    // Several at once: the one that matters most first, each with what to do about it.
+    try await connection.deliver(SignalingMessage(.deviceList([host([.accessibilityMissing, .screenLocked])])))
+    let card = controller.hostCardStatus(for: try #require(controller.hosts.first))
+    #expect(card.map(\.label) == ["已锁屏", "只能看"])
+    #expect(card.first?.hint == HostCaptureInterruption.screenLocked.guidance)
+    #expect(card.last?.hint.contains("辅助功能") == true)
+
+    try await connection.deliver(SignalingMessage(.deviceList([host([])])))
+    #expect(labels() == [])
+    // A host that predates DKS-276, or went offline, shows only its online state.
+    try await connection.deliver(SignalingMessage(.deviceList([host([.screenLocked], online: false)])))
+    #expect(labels() == [])
+}

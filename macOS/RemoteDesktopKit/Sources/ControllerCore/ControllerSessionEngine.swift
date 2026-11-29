@@ -51,6 +51,10 @@ enum MouseInputDropReason: String {
     public func hostActivity(for host: Device) -> ControllerHostActivity {
         hostHistory[host.installationID, default: ControllerHostActivity()]
     }
+    /// The labels the host's card shows next to its online state (DKS-276).
+    public func hostCardStatus(for host: Device) -> [HostCardStatus] {
+        host.cardStatus(viewedBy: installationID)
+    }
 
     public private(set) var serverStatus = ServerConnectionStatus.reconnecting
     public var accessKeyError: String? {

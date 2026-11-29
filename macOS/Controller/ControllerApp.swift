@@ -284,6 +284,7 @@ struct ControllerApp: App {
 
     private func hostCard(_ host: Device, at date: Date) -> some View {
         let activity = controller.hostActivity(for: host)
+        let hostStatus = controller.hostCardStatus(for: host)
         let serverReady = switch controller.serverStatus {
         case .connected: true
         case .reconnecting, .failed: false
@@ -304,6 +305,16 @@ struct ControllerApp: App {
                 HStack(spacing: 6) {
                     statusDot(host.online ? .green : .gray)
                     Text(activity.statusLabel(online: host.online, at: date))
+                    if !hostStatus.isEmpty {
+                        Text(hostStatus.map(\.label).joined(separator: " · "))
+                            .foregroundStyle(.orange)
+                    }
+                }
+                .help(hostStatus.map(\.hint).joined(separator: "\n"))
+                if let first = hostStatus.first {
+                    Text(first.hint)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 if let lastConnected = activity.lastConnected {
                     Text("上次连接 \(lastConnected.formatted(date: .abbreviated, time: .shortened))")
