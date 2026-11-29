@@ -165,7 +165,7 @@ func TestCursorFixtures(t *testing.T) {
 }
 
 func TestHostVideoDiagnosticsFixture(t *testing.T) {
-	for _, name := range []string{"hostVideoDiagnostics", "hostVideoDiagnostics-no-encoded-frames"} {
+	for _, name := range []string{"hostVideoDiagnostics", "hostVideoDiagnostics-no-encoded-frames", "hostVideoDiagnostics-input-timing"} {
 		t.Run(name, func(t *testing.T) { assertHostVideoDiagnosticsFixture(t, name) })
 	}
 }
@@ -221,6 +221,15 @@ type hostVideoDiagnostics struct {
 	EncoderAcceleration               *string              `json:"encoderAcceleration,omitempty"`
 	PowerEfficientEncoder             *bool                `json:"powerEfficientEncoder,omitempty"`
 	NetworkInterface                  *string              `json:"networkInterface,omitempty"`
+	InputTiming                       *hostInputTiming     `json:"inputTiming,omitempty"`
+}
+
+type hostInputTiming struct {
+	Echoes              *int     `json:"echoes"`
+	QueueMilliseconds   *float64 `json:"queueMilliseconds,omitempty"`
+	InjectMilliseconds  *float64 `json:"injectMilliseconds"`
+	EchoMilliseconds    *float64 `json:"echoMilliseconds"`
+	MaximumMilliseconds *float64 `json:"maximumMilliseconds"`
 }
 
 // The input channel is peer-to-peer. Go validates its shared fixtures here.
@@ -263,6 +272,19 @@ func decodeHostVideoDiagnostics(input []byte) (hostVideoDiagnostics, error) {
 		case "hardware", "software", "unknown":
 		default:
 			return message, errors.New("invalid encoder acceleration")
+		}
+	}
+	if timing := message.InputTiming; timing != nil {
+		if timing.Echoes == nil || *timing.Echoes <= 0 || timing.InjectMilliseconds == nil ||
+			timing.EchoMilliseconds == nil || timing.MaximumMilliseconds == nil {
+			return message, errors.New("missing host input timing fields")
+		}
+		for _, value := range []*float64{
+			timing.QueueMilliseconds, timing.InjectMilliseconds, timing.EchoMilliseconds, timing.MaximumMilliseconds,
+		} {
+			if value != nil && *value < 0 {
+				return message, errors.New("negative host input timing")
+			}
 		}
 	}
 	return message, nil

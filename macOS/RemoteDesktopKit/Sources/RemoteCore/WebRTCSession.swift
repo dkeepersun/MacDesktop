@@ -380,6 +380,7 @@ enum WebRTCError: Error {
     nonisolated func dataChannel(_ channel: RTCDataChannel, didReceiveMessageWith buffer: RTCDataBuffer) {
         let data = buffer.data
         let isBinary = buffer.isBinary
+        let receivedAt = ContinuousClock.now
         DispatchQueue.main.async { [weak self] in
             guard let self, !closed else { return }
             if rtcTransferChannel === channel {
@@ -396,7 +397,9 @@ enum WebRTCError: Error {
             }
             guard inputChannel === channel else { return }
             switch receiver.receive(data) {
-            case .input(let message): onInput?(.message(message))
+            case .input(var message):
+                message.receivedAt = receivedAt
+                onInput?(.message(message))
             case .cursor(let shape): onCursor?(shape)
             case .hostVideoDiagnostics(let sample): onInput?(.hostVideoDiagnostics(sample))
             case nil: break

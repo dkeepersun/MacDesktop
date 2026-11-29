@@ -28,6 +28,44 @@ public enum VideoEncoderAcceleration: String, Codable, Sendable {
     }
 }
 
+/// How long the host spent on the reliable inputs it echoed during one diagnostics interval.
+public struct HostInputTiming: Codable, Equatable, Sendable {
+    public let echoes: Int
+    /// From WebRTC delivering the input until the main thread starts executing it. Nil without a delivery time.
+    public let queueMilliseconds: Double?
+    public let injectMilliseconds: Double
+    /// From the injection finishing until the input channel accepts the echo.
+    public let echoMilliseconds: Double
+    public let maximumMilliseconds: Double
+
+    public init(
+        echoes: Int, queueMilliseconds: Double?, injectMilliseconds: Double, echoMilliseconds: Double,
+        maximumMilliseconds: Double
+    ) {
+        self.echoes = echoes
+        self.queueMilliseconds = queueMilliseconds
+        self.injectMilliseconds = injectMilliseconds
+        self.echoMilliseconds = echoMilliseconds
+        self.maximumMilliseconds = maximumMilliseconds
+    }
+
+    /// The host's average share of one echo round trip.
+    public var averageMilliseconds: Double { (queueMilliseconds ?? 0) + injectMilliseconds + echoMilliseconds }
+
+    var isValid: Bool {
+        echoes > 0 && [queueMilliseconds, injectMilliseconds, echoMilliseconds, maximumMilliseconds].allSatisfy {
+            $0.map { $0.isFinite && $0 >= 0 } ?? true
+        }
+    }
+
+    package var diagnosticLine: String {
+        "主机输入回显：\(echoes) 次，排队 \(diagnosticValue(queueMilliseconds, unit: "ms"))，"
+            + "注入 \(diagnosticValue(injectMilliseconds, unit: "ms"))，"
+            + "发送回显 \(diagnosticValue(echoMilliseconds, unit: "ms"))，"
+            + "最长 \(diagnosticValue(maximumMilliseconds, unit: "ms"))"
+    }
+}
+
 public struct HostVideoDiagnostics: Codable, Sendable {
     private enum Kind: String, Codable { case hostVideoDiagnostics }
     private var type = Kind.hostVideoDiagnostics
@@ -44,6 +82,7 @@ public struct HostVideoDiagnostics: Codable, Sendable {
     public let encoderAcceleration: VideoEncoderAcceleration?
     public let powerEfficientEncoder: Bool?
     public let networkInterface: VideoNetworkInterface?
+    public package(set) var inputTiming: HostInputTiming?
 
     package init(
         captureFramesPerSecond: Double? = nil, idleFrames: UInt64 = 0,
@@ -83,7 +122,7 @@ public struct HostVideoDiagnostics: Codable, Sendable {
             "编码器：\((encoderAcceleration ?? .unknown).label)",
             "编码器实现：\(encoderImplementation ?? "—")",
             "编码器能效标志：\(powerEfficientEncoder.map { $0 ? "是" : "否" } ?? "—")",
-        ]
+        ] + (inputTiming.map { [$0.diagnosticLine] } ?? [])
     }
 
     var isValid: Bool {
@@ -94,6 +133,7 @@ public struct HostVideoDiagnostics: Codable, Sendable {
         let durations = qualityLimitationDurationsSeconds ?? [:]
         let strings = [encoderImplementation, qualityLimitationReason].compactMap { $0 } + durations.keys
         return (numbers + durations.values).allSatisfy { $0.isFinite && $0 >= 0 }
+            && inputTiming?.isValid != false
             && strings.allSatisfy { !$0.isEmpty && $0.rangeOfCharacter(from: .controlCharacters) == nil }
     }
 }
