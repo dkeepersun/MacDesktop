@@ -195,13 +195,9 @@ final class H264VideoQuality: Sendable {
                     state.lastMappedCapture = mappedCapture
                 }
             }
-            // Use two consecutive samples so a single low-QP inter frame does not hide a poor first frame.
-            state.averageQP = frame.sample.map { sample in
-                let qp = sample.qp
-                return state.qp.map { Double($0 + qp) / 2 } ?? Double(qp)
-            }
+            state.averageQP = frame.sample.map { SharedDisplayClarity.averageQP(previous: state.qp, newest: $0.qp) }
             state.qp = frame.sample?.qp
-            if state.clearAt == nil, let average = state.averageQP, average < SharedDisplayClarity.clearAverageQP {
+            if state.clearAt == nil, let average = state.averageQP, SharedDisplayClarity.isClear(averageQP: average) {
                 state.clearAt = now
             }
             return frame.sample?.receiptID

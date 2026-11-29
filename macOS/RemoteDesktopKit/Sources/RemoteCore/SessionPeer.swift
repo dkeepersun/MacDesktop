@@ -56,6 +56,13 @@ public enum SharedDisplayClarity {
     /// quality-scaling threshold of WebRTC's VideoToolbox H.264 encoder. The controller reports clarity and
     /// the host stops refining at the same value.
     public static let clearAverageQP = 28.0
+
+    /// Two consecutive frames, so a single low-QP inter frame does not hide a poor first frame.
+    public static func averageQP(previous: Int?, newest: Int) -> Double {
+        previous.map { Double($0 + newest) / 2 } ?? Double(newest)
+    }
+
+    public static func isClear(averageQP: Double) -> Bool { averageQP < clearAverageQP }
 }
 
 public struct SharedDisplayFrameOptions: Sendable {
