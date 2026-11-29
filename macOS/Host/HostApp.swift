@@ -170,17 +170,24 @@ private struct HostSetup: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 } else {
-                    Text("用机主邀请你的账号登录。服务器上还没有账号时，选「注册新账号」并填机主设置码。")
+                    Text("用机主邀请你的账号登录。Go 服务上还没有账号时，选「注册新账号」并填机主设置码。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                    if signaling.connectionState == .accountRequired {
-                        Text("这台主机之前登录过账号，Go 服务不再接受它的访问密钥。请重新登录；要改用访问密钥，请机主先在管理台移除这台主机。")
-                            .font(.caption)
-                            .foregroundStyle(.red)
-                    } else if !signaling.accessKey.isEmpty {
-                        Text("现在用访问密钥连接，可以先不登录。登录后，只有登录同一账号的控制端能看到这台主机；以后要改回访问密钥，得先请机主在管理台移除这台主机。")
+                    switch signaling.signInNotice {
+                    case .usingAccessKey:
+                        Text("现在用访问密钥连接，可以先不登录：控制端登录还没上线。登录后，只有登录同一账号的控制端能看到这台主机；以后要改回访问密钥，得先请机主在管理台移除这台主机。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
+                    case .offline:
+                        Text("主机现在离线，重新登录后自动上线。要改用访问密钥，请机主先在管理台移除这台主机，然后重新启动主机。")
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    case .accountRequired:
+                        Text("这台主机之前登录过账号，Go 服务不再接受它的访问密钥。请重新登录；要改用访问密钥，请机主先在管理台移除这台主机，然后重新启动主机。")
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    case nil:
+                        EmptyView()
                     }
                     AccountSignInForm(account)
                         .frame(minHeight: 220)
@@ -189,7 +196,8 @@ private struct HostSetup: View {
             section("3. 开机自动启动", done: loginItem.isEnabled) {
                 HostLoginItemRows(loginItem: loginItem)
             }
-            if !engine.permissions.requiresGuidance, account.credential != nil, signaling.connectionState == .connected {
+            if !engine.permissions.requiresGuidance, account.credential != nil, loginItem.isEnabled,
+               signaling.connectionState == .connected {
                 Label("主机已就绪，控制端登录同一账号即可连接。", systemImage: "checkmark.circle.fill")
                     .foregroundStyle(.green)
             }

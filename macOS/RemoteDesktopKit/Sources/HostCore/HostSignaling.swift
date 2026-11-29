@@ -16,6 +16,16 @@ public enum HostGoServiceConnectionState: Equatable {
     static let invalidAccessKey = "访问密钥无效"
 }
 
+/// What the setup window says about the account while the host is not signed in.
+public enum HostSignInNotice: Equatable, Sendable {
+    /// Registering with the access key, so signing in is optional for now.
+    case usingAccessKey
+    /// Signed out, or its credential was refused: the host is offline until it signs in again.
+    case offline
+    /// The access key was refused because the host signed in to an account before.
+    case accountRequired
+}
+
 @MainActor @Observable public final class HostSignaling {
     public private(set) var connectionState = HostGoServiceConnectionState.connecting
     public var accessKeyError: String? {
@@ -85,6 +95,18 @@ public enum HostGoServiceConnectionState: Equatable {
         )
     }
 
+    /// `nil` while signed in, or when there is nothing to explain (for example a wrong access key).
+    public var signInNotice: HostSignInNotice? {
+        guard account?.credential == nil else { return nil }
+        switch connectionState {
+        case .accountRequired: return .accountRequired
+        case .signedOut: return .offline
+        case .accessDenied, .upgradeRequired: return nil
+        case .connecting, .connected, .reconnecting, .unavailable:
+            return lastConnect != nil && registeredCredential == nil && !accessKey.isEmpty ? .usingAccessKey : nil
+        }
+    }
+
     public func saveAccessKey(_ newKey: String, reconnect: () -> Void) -> Bool {
         let changed = !accessKey.utf8.elementsEqual(newKey.utf8)
         if changed {
@@ -129,16 +151,14 @@ public enum HostGoServiceConnectionState: Equatable {
         guard shutdownTask == nil else { return }
         account?.signOut()
         registeredCredential = nil
+        connectionState = .signedOut
         let task = connectionTask
         connectionTask = nil
-        if let ending = engine.endForSignOut() {
-            await completeShutdownStep { await ending.value }
-        }
         task?.cancel()
-        if let connection {
-            await completeShutdownStep { await connection.close(with: .goingAway) }
-        }
+        await endSessionAndClose(engine.endForSignOut(), connection)
         await task?.value
+        // A sign-in during the teardown already started a new connection; leave it alone.
+        guard connectionTask == nil else { return }
         connection = nil
         connectionState = .signedOut
     }
@@ -146,16 +166,21 @@ public enum HostGoServiceConnectionState: Equatable {
     public func shutdown(engine: HostSessionEngine) async {
         if shutdownTask == nil {
             shutdownTask = Task { [connection] in
-                if let ending = engine.endForShutdown() {
-                    await completeShutdownStep { await ending.value }
-                }
-                if let connection {
-                    await completeShutdownStep { await connection.close(with: .goingAway) }
-                }
+                await endSessionAndClose(engine.endForShutdown(), connection)
             }
         }
         await shutdownTask?.value
         connectionTask?.cancel()
+    }
+
+    /// Lets the session end reach the controller, then closes signaling; each step is bounded.
+    private func endSessionAndClose(_ ending: Task<Void, Never>?, _ connection: (any SignalingConnection)?) async {
+        if let ending {
+            await completeShutdownStep { await ending.value }
+        }
+        if let connection {
+            await completeShutdownStep { await connection.close(with: .goingAway) }
+        }
     }
 
     private func completeShutdownStep(_ action: @escaping @MainActor () async -> Void) async {

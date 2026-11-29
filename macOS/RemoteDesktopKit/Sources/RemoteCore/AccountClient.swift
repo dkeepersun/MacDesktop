@@ -68,7 +68,7 @@ public enum AccountError: Error, Equatable, Sendable {
         case .invalidDevice: "这台设备的信息不完整，请重新启动 App 再试。"
         case .deviceInUse: "这台设备已登录在另一个账号下。请机主先在管理台移除它。"
         case .emailTaken: "这个邮箱已经注册过了，请直接登录。"
-        case .inviteRequired: "注册需要邀请码。服务器上还没有账号时，填机主设置码。"
+        case .inviteRequired: "注册需要邀请码。Go 服务上还没有账号时，填机主设置码。"
         case .inviteInvalid: "邀请码不对、已用过或已过期。"
         case .invalidCredentials: "邮箱或密码不对。"
         case let .tooManyAttempts(seconds):
