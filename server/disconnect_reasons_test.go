@@ -13,13 +13,14 @@ func registerVersioned(t *testing.T, socket *websocket.Conn, kind messageType, i
 	t.Helper()
 	send(t, socket, registration{
 		envelope: envelope{Type: kind}, Name: name, InstallationID: id, ProtocolVersion: version, AppVersion: "0.2",
+		DeviceCredential: testCredential(registrationRole(kind), id),
 	})
 }
 
 // startVersionedSession registers both devices with the given protocol versions and starts a session.
 func startVersionedSession(t *testing.T, hostVersion, controllerVersion int) (*websocket.Conn, *websocket.Conn, string) {
 	t.Helper()
-	server := httptest.NewServer(newSignalingHandler(""))
+	server := httptest.NewServer(newSignalingHandler())
 	t.Cleanup(server.Close)
 	host, controller := dialPeer(t, server), dialPeer(t, server)
 	registerVersioned(t, controller, typeRegisterController, "controller-1", "MacBook", controllerVersion)
@@ -30,7 +31,7 @@ func startVersionedSession(t *testing.T, hostVersion, controllerVersion int) (*w
 }
 
 func TestSessionStartAnnouncesTheServiceProtocolVersion(t *testing.T) {
-	server := httptest.NewServer(newSignalingHandler(""))
+	server := httptest.NewServer(newSignalingHandler())
 	t.Cleanup(server.Close)
 	host, controller := dialPeer(t, server), dialPeer(t, server)
 	registerVersioned(t, controller, typeRegisterController, "controller-1", "MacBook", 1)
@@ -89,7 +90,7 @@ func TestRelayFailureReasonsReachOlderPeersAsNetworkInterrupted(t *testing.T) {
 func TestRelayFailureReportedOnRegistrationIsForwarded(t *testing.T) {
 	for _, version := range []int{1, 2} {
 		t.Run("controller protocol "+strconv.Itoa(version), func(t *testing.T) {
-			server := httptest.NewServer(newSignalingHandler(""))
+			server := httptest.NewServer(newSignalingHandler())
 			t.Cleanup(server.Close)
 			hostDevice := device{Role: roleHost, InstallationID: "host-1", Name: "Mac mini", Online: true}
 			controllerDevice := device{Role: roleController, InstallationID: "controller-1", Name: "MacBook", Online: true}
@@ -101,14 +102,14 @@ func TestRelayFailureReportedOnRegistrationIsForwarded(t *testing.T) {
 			controller.CloseNow()
 			controller = dialPeer(t, server)
 			send(t, controller, map[string]any{
-				"type": typeRegisterController, "name": "MacBook", "installationId": "controller-1",
+				"type": typeRegisterController, "name": "MacBook", "installationId": "controller-1", "deviceCredential": testCredential(roleController, "controller-1"),
 				"protocolVersion": version, "sessionResume": map[string]any{},
 			})
 			receive[deviceList](t, controller)
 
 			host = dialPeer(t, server)
 			send(t, host, map[string]any{
-				"type": typeRegisterHost, "name": "Mac mini", "installationId": "host-1", "protocolVersion": 2,
+				"type": typeRegisterHost, "name": "Mac mini", "installationId": "host-1", "deviceCredential": testCredential(roleHost, "host-1"), "protocolVersion": 2,
 				"sessionResume": map[string]any{"sessionId": id, "peerInstallationId": "controller-1", "endReason": reasonRelayUnreachable},
 			})
 			want := reasonRelayUnreachable
@@ -125,7 +126,7 @@ func TestRelayFailureReportedOnRegistrationIsForwarded(t *testing.T) {
 func TestExplicitReasonFollowsARetryThatFailedOnTheRelay(t *testing.T) {
 	for _, reason := range []disconnectReason{reasonNetworkInterrupted, reasonRelayUnreachable, reasonRelayNotConfigured} {
 		t.Run(string(reason), func(t *testing.T) {
-			server := httptest.NewServer(newSignalingHandler(""))
+			server := httptest.NewServer(newSignalingHandler())
 			t.Cleanup(server.Close)
 			host, controller := dialPeer(t, server), dialPeer(t, server)
 			const id = "open-before-restart"

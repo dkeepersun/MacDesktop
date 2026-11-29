@@ -602,15 +602,6 @@ func (s *accountStore) authenticate(credential string) (authenticatedDevice, boo
 	}, true
 }
 
-// hasCredential reports whether an installation holds a device credential in any account.
-func (s *accountStore) hasCredential(role deviceRole, installationID string) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return slices.ContainsFunc(s.data.Devices, func(d storedDeviceCredential) bool {
-		return d.Role == role && d.InstallationID == installationID
-	})
-}
-
 // removeDevice revokes a device's credential. It reports whether the device was found.
 func (s *accountStore) removeDevice(role deviceRole, installationID string) (bool, error) {
 	s.mu.Lock()

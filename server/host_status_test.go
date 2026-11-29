@@ -82,7 +82,7 @@ func TestHostStateFixtureDecodes(t *testing.T) {
 }
 
 func TestHostStateDropsCodesItCannotPassOn(t *testing.T) {
-	server := httptest.NewServer(newSignalingHandler(""))
+	server := httptest.NewServer(newSignalingHandler())
 	t.Cleanup(server.Close)
 	host, controller := connectTestDevices(t, server.URL)
 	codes := []string{"", "screen locked", strings.Repeat("a", 65), "screenLocked"}
@@ -104,7 +104,7 @@ func TestMalformedHostStateClosesWithPolicyViolation(t *testing.T) {
 		"not a string": {"type": "hostState", "status": []any{1}},
 	} {
 		t.Run(name, func(t *testing.T) {
-			server := httptest.NewServer(newSignalingHandler(""))
+			server := httptest.NewServer(newSignalingHandler())
 			t.Cleanup(server.Close)
 			host, controller := connectTestDevices(t, server.URL)
 			send(t, host, message)
@@ -116,7 +116,7 @@ func TestMalformedHostStateClosesWithPolicyViolation(t *testing.T) {
 	}
 
 	t.Run("from a controller", func(t *testing.T) {
-		server := httptest.NewServer(newSignalingHandler(""))
+		server := httptest.NewServer(newSignalingHandler())
 		t.Cleanup(server.Close)
 		_, controller := connectTestDevices(t, server.URL)
 		sendHostState(t, controller, "screenLocked")
@@ -125,7 +125,7 @@ func TestMalformedHostStateClosesWithPolicyViolation(t *testing.T) {
 }
 
 func TestHostInSessionNamesItsControllerToTheOtherControllers(t *testing.T) {
-	server := httptest.NewServer(newSignalingHandler(""))
+	server := httptest.NewServer(newSignalingHandler())
 	t.Cleanup(server.Close)
 	host, first := connectTestDevices(t, server.URL)
 	firstDevice := device{Role: roleController, InstallationID: "controller-1", Name: "MacBook", Online: true}
@@ -199,7 +199,7 @@ func TestHostEndingTheSessionClearsInUseByWhicheverReportArrivesFirst(t *testing
 
 	start := func(t *testing.T) (host, second *websocket.Conn, ended sessionEnded) {
 		t.Helper()
-		server := httptest.NewServer(newSignalingHandler(""))
+		server := httptest.NewServer(newSignalingHandler())
 		t.Cleanup(server.Close)
 		host, first := connectTestDevices(t, server.URL)
 		second = dialPeer(t, server)
@@ -231,7 +231,7 @@ func TestHostEndingTheSessionClearsInUseByWhicheverReportArrivesFirst(t *testing
 }
 
 func TestUnknownHostStatusCodesPassThroughOnce(t *testing.T) {
-	server := httptest.NewServer(newSignalingHandler(""))
+	server := httptest.NewServer(newSignalingHandler())
 	t.Cleanup(server.Close)
 	host, controller := connectTestDevices(t, server.URL)
 	sendHostState(t, host, "somethingNewer", "screenLocked", "somethingNewer")

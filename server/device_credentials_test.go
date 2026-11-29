@@ -18,9 +18,7 @@ import (
 	"golang.org/x/crypto/bcrypt"
 )
 
-const credentialTestAccessKey = "credential-test-access-key"
-
-// credentialTest is a signaling service that accepts both device credentials and the access key.
+// credentialTest is a signaling service whose devices sign in to accounts of an account store.
 type credentialTest struct {
 	t         *testing.T
 	accounts  *accountStore
@@ -32,7 +30,7 @@ func newCredentialTest(t *testing.T) *credentialTest {
 	t.Helper()
 	accounts := newMemoryAccountStore()
 	accounts.passwordCost = bcrypt.MinCost
-	signaling := newSignaling(turnConfig{}, credentialTestAccessKey)
+	signaling := newSignaling(turnConfig{})
 	signaling.accounts = accounts
 	server := httptest.NewServer(signaling.handler())
 	t.Cleanup(server.Close)
@@ -66,17 +64,13 @@ func registrationType(role deviceRole) messageType {
 	return typeRegisterController
 }
 
-// connect registers a device with a credential, or with the access key when credential is empty.
+// connect registers a device with its credential.
 func (c *credentialTest) connect(role deviceRole, installationID, name, credential string) *websocket.Conn {
 	c.t.Helper()
 	connection := dialPeer(c.t, c.server)
-	message := map[string]any{"type": registrationType(role), "installationId": installationID, "name": name}
-	if credential != "" {
-		message["deviceCredential"] = credential
-	} else {
-		message["accessKey"] = credentialTestAccessKey
-	}
-	send(c.t, connection, message)
+	send(c.t, connection, map[string]any{
+		"type": registrationType(role), "installationId": installationID, "name": name, "deviceCredential": credential,
+	})
 	return connection
 }
 
@@ -116,7 +110,7 @@ func expectClose(t *testing.T, connection *websocket.Conn, want websocket.Status
 	}
 }
 
-func TestDeviceCredentialRegistersWithoutTheAccessKey(t *testing.T) {
+func TestDeviceCredentialRegistersTheDeviceAndItsConnectionTest(t *testing.T) {
 	c := newCredentialTest(t)
 	c.account("owner@example.com")
 	host := c.connect(roleHost, "host-1", "Mac mini", c.signIn("owner@example.com", roleHost, "host-1", "Mac mini"))
@@ -133,6 +127,30 @@ func TestDeviceCredentialRegistersWithoutTheAccessKey(t *testing.T) {
 		"deviceCredential": c.signIn("owner@example.com", roleController, "controller-1", "MacBook"),
 	})
 	expectDevicesEventually(t, tester)
+}
+
+// Apps registered with the access key until D-10. A registration without a device credential,
+// from an App that predates accounts or one that has not signed in, is told to sign in. 4006 is
+// the close status every App since DKS-257 stops on; those that predate accounts show 「请升级到
+// 最新版本」, and Apps that predate DKS-257 show the reason as is.
+func TestARegistrationWithoutADeviceCredentialIsToldToSignIn(t *testing.T) {
+	c := newCredentialTest(t)
+	for name, message := range map[string]map[string]any{
+		"host with the access key": {"type": typeRegisterHost, "accessKey": "old-access-key"},
+		"controller with the access key": {"type": typeRegisterController, "accessKey": "old-access-key",
+			"protocolVersion": 2, "appVersion": "0.2.0"},
+		"connection test with the access key": {"type": typeRegisterControllerTest, "accessKey": "old-access-key"},
+		"host without any key":                {"type": typeRegisterHost},
+		"controller with an empty credential": {"type": typeRegisterController, "deviceCredential": ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			message["installationId"], message["name"] = "device-1", "Device"
+			connection := dialPeer(t, c.server)
+			send(t, connection, message)
+			expectUpgradeRequired(t, connection, "需要登录账号：请升级到最新版本并登录")
+		})
+	}
+	waitForDevices(t, c.signaling, func(devices []registeredDeviceSnapshot) bool { return len(devices) == 0 })
 }
 
 func TestRejectedDeviceCredentialsCloseWithTheirOwnStatus(t *testing.T) {
@@ -154,11 +172,11 @@ func TestRejectedDeviceCredentialsCloseWithTheirOwnStatus(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			// The access key does not rescue a rejected credential: the app must sign in again.
+			// The access key an older App sends next to it does not rescue a rejected credential.
 			connection := dialPeer(t, c.server)
 			send(t, connection, map[string]any{
 				"type": registrationType(tc.role), "installationId": tc.installationID, "name": "Device",
-				"deviceCredential": tc.credential, "accessKey": credentialTestAccessKey,
+				"deviceCredential": tc.credential, "accessKey": "old-access-key",
 			})
 			expectClose(t, connection, invalidDeviceCredential, 5*time.Second)
 		})
@@ -176,7 +194,7 @@ func TestRejectedDeviceCredentialsCloseWithTheirOwnStatus(t *testing.T) {
 	})
 
 	t.Run("no account store", func(t *testing.T) {
-		server := httptest.NewServer(newSignalingHandler(""))
+		server := httptest.NewServer(newSignaling(turnConfig{}).handler())
 		t.Cleanup(server.Close)
 		connection := dialPeer(t, server)
 		send(t, connection, map[string]any{
@@ -198,8 +216,6 @@ func TestAccountsSeeOnlyTheirOwnDevicesAndCannotStartSessionsAcross(t *testing.T
 		c.signIn("friend@example.com", roleController, "controller-friend", "Friend MacBook"))
 	c.connect(roleHost, "host-friend", "Friend Mac mini",
 		c.signIn("friend@example.com", roleHost, "host-friend", "Friend Mac mini"))
-	legacyController := c.connect(roleController, "controller-legacy", "Legacy MacBook", "")
-	c.connect(roleHost, "host-legacy", "Legacy Mac mini", "")
 
 	expectDevicesEventually(t, ownerController,
 		device{Role: roleController, InstallationID: "controller-owner", Name: "Owner MacBook", Online: true},
@@ -207,24 +223,17 @@ func TestAccountsSeeOnlyTheirOwnDevicesAndCannotStartSessionsAcross(t *testing.T
 	expectDevicesEventually(t, friendController,
 		device{Role: roleController, InstallationID: "controller-friend", Name: "Friend MacBook", Online: true},
 		device{Role: roleHost, InstallationID: "host-friend", Name: "Friend Mac mini", Online: true})
-	// Devices that registered with the access key only see each other until they sign in (D-10).
-	expectDevicesEventually(t, legacyController,
-		device{Role: roleController, InstallationID: "controller-legacy", Name: "Legacy MacBook", Online: true},
-		device{Role: roleHost, InstallationID: "host-legacy", Name: "Legacy Mac mini", Online: true})
-
-	for _, controller := range []*websocket.Conn{friendController, legacyController} {
-		send(t, controller, sessionRequest{envelope: envelope{Type: typeSessionRequest}, HostInstallationID: "host-owner"})
-		for {
-			rejected := receive[sessionRejected](t, controller)
-			if rejected.Type == typeDeviceList {
-				continue
-			}
-			// Reported like an unknown host, so another account cannot tell the host exists.
-			if rejected.Type != typeSessionRejected || rejected.Reason != reasonHostDisconnected {
-				t.Fatalf("cross-account request got %#v; want a hostDisconnected rejection", rejected)
-			}
-			break
+	send(t, friendController, sessionRequest{envelope: envelope{Type: typeSessionRequest}, HostInstallationID: "host-owner"})
+	for {
+		rejected := receive[sessionRejected](t, friendController)
+		if rejected.Type == typeDeviceList {
+			continue
 		}
+		// Reported like an unknown host, so another account cannot tell the host exists.
+		if rejected.Type != typeSessionRejected || rejected.Reason != reasonHostDisconnected {
+			t.Fatalf("cross-account request got %#v; want a hostDisconnected rejection", rejected)
+		}
+		break
 	}
 
 	send(t, ownerController, sessionRequest{envelope: envelope{Type: typeSessionRequest}, HostInstallationID: "host-owner"})
@@ -277,7 +286,6 @@ func TestPasswordResetSignsOutControllersButKeepsHosts(t *testing.T) {
 	host := c.connect(roleHost, "host-1", "Mac mini", c.signIn("owner@example.com", roleHost, "host-1", "Mac mini"))
 	credential := c.signIn("owner@example.com", roleController, "controller-1", "MacBook")
 	controller := c.connect(roleController, "controller-1", "MacBook", credential)
-	legacy := c.connect(roleController, "controller-legacy", "Legacy MacBook", "")
 	expectDevicesEventually(t, controller,
 		device{Role: roleController, InstallationID: "controller-1", Name: "MacBook", Online: true},
 		device{Role: roleHost, InstallationID: "host-1", Name: "Mac mini", Online: true})
@@ -296,21 +304,17 @@ func TestPasswordResetSignsOutControllersButKeepsHosts(t *testing.T) {
 	again := c.connect(roleController, "controller-1", "MacBook", credential)
 	expectClose(t, again, invalidDeviceCredential, 5*time.Second)
 
-	// The host and the access-key controller stay connected.
-	for _, connection := range []*websocket.Conn{host, legacy} {
-		ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
-		for {
-			if _, _, err := connection.Read(ctx); err != nil {
-				if !errors.Is(err, context.DeadlineExceeded) {
-					t.Fatalf("connection closed after the reset: %v", err)
-				}
-				break
+	// The host stays connected.
+	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+	defer cancel()
+	for {
+		if _, _, err := host.Read(ctx); err != nil {
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("host closed after the reset: %v", err)
 			}
+			break
 		}
-		cancel()
 	}
-	// signOutControllers for an empty account must not touch access-key controllers.
-	c.signaling.signOutControllers("")
 }
 
 func TestRestartKeepsOfflineDevicesWithTheirAccount(t *testing.T) {
@@ -338,7 +342,7 @@ func TestRestartKeepsOfflineDevicesWithTheirAccount(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	restarted := newSignaling(turnConfig{}, credentialTestAccessKey)
+	restarted := newSignaling(turnConfig{})
 	restarted.accounts = c.accounts
 	if err := restarted.loadDeviceRegistry(dir); err != nil {
 		t.Fatal(err)
@@ -347,9 +351,6 @@ func TestRestartKeepsOfflineDevicesWithTheirAccount(t *testing.T) {
 	t.Cleanup(server.Close)
 	c.server = server
 
-	legacy := c.connect(roleController, "controller-legacy", "Legacy MacBook", "")
-	expectDevicesEventually(t, legacy,
-		device{Role: roleController, InstallationID: "controller-legacy", Name: "Legacy MacBook", Online: true})
 	stale := c.connect(roleController, "controller-1", "MacBook", controllerCredential)
 	expectClose(t, stale, invalidDeviceCredential, 5*time.Second)
 	renewed, _, err := c.accounts.login("owner@example.com", temporary,
@@ -363,7 +364,6 @@ func TestRestartKeepsOfflineDevicesWithTheirAccount(t *testing.T) {
 		device{Role: roleHost, InstallationID: "host-1", Name: "Mac mini"})
 
 	// Disconnects save the registry; let them finish before the temporary directory is removed.
-	legacy.Close(websocket.StatusGoingAway, "")
 	owner.Close(websocket.StatusGoingAway, "")
 	waitForDevices(t, restarted, func(devices []registeredDeviceSnapshot) bool {
 		return !slices.ContainsFunc(devices, func(d registeredDeviceSnapshot) bool { return d.Online })
@@ -400,7 +400,7 @@ func TestDeviceCredentialFixtureDecodes(t *testing.T) {
 		}
 		registration, ok := message.(*registration)
 		if !ok || registration.Type != fixture.kind || registration.InstallationID != fixture.installationID ||
-			registration.DeviceCredential != "DEVICECREDENTIALISSUEDBYTHEGOSERVICE" || registration.AccessKey != "" {
+			registration.DeviceCredential != "DEVICECREDENTIALISSUEDBYTHEGOSERVICE" {
 			t.Fatalf("%s decoded %#v", fixture.file, message)
 		}
 	}
@@ -461,9 +461,9 @@ func receiveType[T any](t *testing.T, connection *websocket.Conn, kind messageTy
 	panic("unreachable")
 }
 
-func TestAccessKeyCannotTakeOverASignedInInstallation(t *testing.T) {
+func TestARegistrationWithoutItsCredentialDoesNotReplaceTheSignedInDevice(t *testing.T) {
 	c := newCredentialTest(t)
-	accountID := c.account("owner@example.com")
+	c.account("owner@example.com")
 	host := c.connect(roleHost, "host-1", "Mac mini", c.signIn("owner@example.com", roleHost, "host-1", "Mac mini"))
 	controller := c.connect(roleController, "controller-1", "MacBook",
 		c.signIn("owner@example.com", roleController, "controller-1", "MacBook"))
@@ -471,23 +471,14 @@ func TestAccessKeyCannotTakeOverASignedInInstallation(t *testing.T) {
 		device{Role: roleController, InstallationID: "controller-1", Name: "MacBook", Online: true},
 		device{Role: roleHost, InstallationID: "host-1", Name: "Mac mini", Online: true})
 
-	intruder := c.connect(roleHost, "host-1", "Mac mini", "")
-	expectClose(t, intruder, invalidDeviceCredential, 5*time.Second)
+	// An older App on the same installation still registers with the access key.
+	intruder := dialPeer(t, c.server)
+	send(t, intruder, map[string]any{
+		"type": typeRegisterHost, "installationId": "host-1", "name": "Mac mini", "accessKey": "old-access-key",
+	})
+	expectUpgradeRequired(t, intruder, "需要登录账号：请升级到最新版本并登录")
 	// The signed-in host was not replaced and still takes sessions.
 	startSession(t, host, controller)
-
-	// After a password reset the controller holds no credential, but its installation still
-	// belongs to the account until the owner removes it.
-	if _, err := c.accounts.resetToTemporaryPassword(accountID); err != nil {
-		t.Fatal(err)
-	}
-	c.signaling.signOutControllers(accountID)
-	expectClose(t, controller, invalidDeviceCredential, time.Second)
-	waitForDevices(t, c.signaling, func(devices []registeredDeviceSnapshot) bool {
-		return len(devices) == 2 && !devices[0].Online
-	})
-	again := c.connect(roleController, "controller-1", "MacBook", "")
-	expectClose(t, again, invalidDeviceCredential, 5*time.Second)
 }
 
 func TestSigningOutEndsASessionKeptForSignalingRecovery(t *testing.T) {

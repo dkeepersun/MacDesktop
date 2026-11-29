@@ -20,7 +20,10 @@ func registerResumable(t *testing.T, socket *websocket.Conn, kind messageType, i
 		resume["sessionId"] = sessionID
 		resume["peerInstallationId"] = peerID
 	}
-	send(t, socket, map[string]any{"type": kind, "name": name, "installationId": id, "sessionResume": resume})
+	send(t, socket, map[string]any{
+		"type": kind, "name": name, "installationId": id, "sessionResume": resume,
+		"deviceCredential": testCredential(registrationRole(kind), id),
+	})
 }
 
 func startResumableSession(t *testing.T, server *httptest.Server, hostDevice, controllerDevice device) (*websocket.Conn, *websocket.Conn, string) {
@@ -49,13 +52,13 @@ func TestSignalingRecoveryKeepsEstablishedSession(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()
 			boot := func() (*signaling, *httptest.Server) {
-				service := newSignaling(turnConfig{}, "")
+				service := newTestSignaling(turnConfig{})
 				if restart {
 					if err := service.loadDeviceRegistry(dir); err != nil {
 						t.Fatal(err)
 					}
 				}
-				server := httptest.NewServer(service.handler())
+				server := serveConsole(t, service)
 				t.Cleanup(func() {
 					server.Close()
 				})
@@ -79,14 +82,14 @@ func TestSignalingRecoveryKeepsEstablishedSession(t *testing.T) {
 				service, server = boot()
 				controller = dialPeer(t, server)
 				send(t, controller, map[string]any{
-					"type": typeRegisterController, "name": "MacBook", "installationId": "controller-1",
+					"type": typeRegisterController, "name": "MacBook", "installationId": "controller-1", "deviceCredential": testCredential(roleController, "controller-1"),
 					"sessionResume": map[string]any{"sessionId": id, "peerInstallationId": "host-1", "elapsedSeconds": 120},
 				})
 			}
 			expectDeviceList(t, controller, controllerDevice, offline)
 			host = dialPeer(t, server)
 			send(t, host, map[string]any{
-				"type": typeRegisterHost, "name": "Mac mini", "installationId": "host-1",
+				"type": typeRegisterHost, "name": "Mac mini", "installationId": "host-1", "deviceCredential": testCredential(roleHost, "host-1"),
 				"sessionResume": map[string]any{"sessionId": id, "peerInstallationId": "controller-1", "elapsedSeconds": 120},
 			})
 			expectDeviceList(t, controller, controllerDevice, hostDevice)
@@ -125,7 +128,7 @@ func TestUnconfirmedSessionStillEndsOnSocketLoss(t *testing.T) {
 
 func testUnconfirmedSessionSocketLoss(t *testing.T, answered bool) {
 	t.Helper()
-	server := httptest.NewServer(newSignalingHandler(""))
+	server := httptest.NewServer(newSignalingHandler())
 	t.Cleanup(server.Close)
 	host, controller := dialPeer(t, server), dialPeer(t, server)
 	registerResumable(t, controller, typeRegisterController, "controller-1", "MacBook", "", "")
@@ -152,7 +155,7 @@ func testUnconfirmedSessionSocketLoss(t *testing.T, answered bool) {
 }
 
 func TestOpenInputSurvivesLossBeforeTheControllerConfirmation(t *testing.T) {
-	server := httptest.NewServer(newSignalingHandler(""))
+	server := httptest.NewServer(newSignalingHandler())
 	t.Cleanup(server.Close)
 	host, controller := dialPeer(t, server), dialPeer(t, server)
 	registerResumable(t, controller, typeRegisterController, "controller-1", "MacBook", "", "")
@@ -180,7 +183,7 @@ func TestOpenInputSurvivesLossBeforeTheControllerConfirmation(t *testing.T) {
 }
 
 func TestDelayedRegistrationCannotReplaceRecoveredSignaling(t *testing.T) {
-	server := httptest.NewServer(newSignalingHandler(""))
+	server := httptest.NewServer(newSignalingHandler())
 	t.Cleanup(server.Close)
 	hostDevice := device{Role: roleHost, InstallationID: "host-1", Name: "Mac mini", Online: true}
 	controllerDevice := device{Role: roleController, InstallationID: "controller-1", Name: "MacBook", Online: true}
@@ -210,7 +213,7 @@ func TestDelayedRegistrationCannotReplaceRecoveredSignaling(t *testing.T) {
 
 func TestRegistrationDeliversAllRetainedSessionEnds(t *testing.T) {
 	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
-	server := httptest.NewServer(newSignalingHandler(""))
+	server := httptest.NewServer(newSignalingHandler())
 	t.Cleanup(server.Close)
 	host := dialPeer(t, server)
 	registerResumable(t, host, typeRegisterHost, "host-1", "Mac mini", "", "")
@@ -219,9 +222,11 @@ func TestRegistrationDeliversAllRetainedSessionEnds(t *testing.T) {
 	for i := range count {
 		id := fmt.Sprintf("session-%d", i)
 		controller := dialPeer(t, server)
+		installationID := fmt.Sprintf("controller-%d", i)
 		send(t, controller, map[string]any{
-			"type": typeRegisterController, "name": "MacBook", "installationId": fmt.Sprintf("controller-%d", i),
-			"sessionResume": map[string]any{"sessionId": id, "peerInstallationId": "host-1", "endReason": reasonPeerEnded},
+			"type": typeRegisterController, "name": "MacBook", "installationId": installationID,
+			"deviceCredential": testCredential(roleController, installationID),
+			"sessionResume":    map[string]any{"sessionId": id, "peerInstallationId": "host-1", "endReason": reasonPeerEnded},
 		})
 		expect(t, host, sessionEnded{envelope: envelope{Type: typeSessionEnded}, SessionID: id, Reason: reasonPeerEnded})
 		receive[deviceList](t, controller)
@@ -254,7 +259,7 @@ func expectReplacementClose(t *testing.T, socket *websocket.Conn) {
 }
 
 func TestEndWhileSignalingDetachedIsDeliveredOnRegistration(t *testing.T) {
-	server := httptest.NewServer(newSignalingHandler(""))
+	server := httptest.NewServer(newSignalingHandler())
 	t.Cleanup(server.Close)
 	hostDevice := device{Role: roleHost, InstallationID: "host-1", Name: "Mac mini", Online: true}
 	controllerDevice := device{Role: roleController, InstallationID: "controller-1", Name: "MacBook", Online: true}
@@ -278,7 +283,7 @@ func TestEndWhileSignalingDetachedIsDeliveredOnRegistration(t *testing.T) {
 }
 
 func TestExplicitEndCanFollowTheOtherPeersInterruption(t *testing.T) {
-	server := httptest.NewServer(newSignalingHandler(""))
+	server := httptest.NewServer(newSignalingHandler())
 	t.Cleanup(server.Close)
 	hostDevice := device{Role: roleHost, InstallationID: "host-1", Name: "Mac mini", Online: true}
 	controllerDevice := device{Role: roleController, InstallationID: "controller-1", Name: "MacBook", Online: true}
@@ -301,7 +306,7 @@ func TestExplicitEndCanFollowTheOtherPeersInterruption(t *testing.T) {
 }
 
 func TestSharedDisplayChangeCanFollowTheControllersEmptyRegistration(t *testing.T) {
-	server := httptest.NewServer(newSignalingHandler(""))
+	server := httptest.NewServer(newSignalingHandler())
 	t.Cleanup(server.Close)
 	hostDevice := device{Role: roleHost, InstallationID: "host-1", Name: "Mac mini", Online: true}
 	controllerDevice := device{Role: roleController, InstallationID: "controller-1", Name: "MacBook", Online: true}
@@ -327,7 +332,7 @@ func TestSharedDisplayChangeCanFollowTheControllersEmptyRegistration(t *testing.
 }
 
 func TestSharedDisplayChangeSurvivesEmptyRegistrationAfterServiceRestart(t *testing.T) {
-	server := httptest.NewServer(newSignalingHandler(""))
+	server := httptest.NewServer(newSignalingHandler())
 	t.Cleanup(server.Close)
 	host, controller := dialPeer(t, server), dialPeer(t, server)
 	const id = "open-before-restart"
@@ -346,7 +351,7 @@ func TestSharedDisplayChangeSurvivesEmptyRegistrationAfterServiceRestart(t *test
 }
 
 func TestFreshServiceRejectsUncorroboratedSession(t *testing.T) {
-	server := httptest.NewServer(newSignalingHandler(""))
+	server := httptest.NewServer(newSignalingHandler())
 	t.Cleanup(server.Close)
 	host, controller := dialPeer(t, server), dialPeer(t, server)
 	// The host claims an open channel. The controller has already lost that peer.
@@ -367,7 +372,7 @@ func TestHostCanEndSessionWhileItsOwnSignalingIsOffline(t *testing.T) {
 			name = "service restart"
 		}
 		t.Run(name, func(t *testing.T) {
-			server := httptest.NewServer(newSignalingHandler(""))
+			server := serveConsole(t, newTestSignaling(turnConfig{}))
 			t.Cleanup(server.Close)
 			hostDevice := device{Role: roleHost, InstallationID: "host-1", Name: "Mac mini", Online: true}
 			controllerDevice := device{Role: roleController, InstallationID: "controller-1", Name: "MacBook", Online: true}
@@ -375,7 +380,7 @@ func TestHostCanEndSessionWhileItsOwnSignalingIsOffline(t *testing.T) {
 			host.CloseNow()
 			if restart {
 				controller.CloseNow()
-				server = httptest.NewServer(newSignalingHandler(""))
+				server = serveConsole(t, newTestSignaling(turnConfig{}))
 				t.Cleanup(server.Close)
 			} else {
 				offline := hostDevice
@@ -384,7 +389,7 @@ func TestHostCanEndSessionWhileItsOwnSignalingIsOffline(t *testing.T) {
 			}
 			host = dialPeer(t, server)
 			send(t, host, map[string]any{
-				"type": typeRegisterHost, "name": "Mac mini", "installationId": "host-1",
+				"type": typeRegisterHost, "name": "Mac mini", "installationId": "host-1", "deviceCredential": testCredential(roleHost, "host-1"),
 				"sessionResume": map[string]any{"sessionId": id, "peerInstallationId": "controller-1", "endReason": reasonPeerEnded},
 			})
 			if restart {
@@ -401,13 +406,13 @@ func TestHostCanEndSessionWhileItsOwnSignalingIsOffline(t *testing.T) {
 }
 
 func TestLateEndReportSurvivesANewSessionWithAnotherController(t *testing.T) {
-	server := httptest.NewServer(newSignalingHandler(""))
+	server := httptest.NewServer(newSignalingHandler())
 	t.Cleanup(server.Close)
 	host, original, replacement := dialPeer(t, server), dialPeer(t, server), dialPeer(t, server)
 	registerResumable(t, replacement, typeRegisterController, "controller-2", "Second MacBook", "", "")
 	receive[deviceList](t, replacement)
 	send(t, host, map[string]any{
-		"type": typeRegisterHost, "name": "Mac mini", "installationId": "host-1",
+		"type": typeRegisterHost, "name": "Mac mini", "installationId": "host-1", "deviceCredential": testCredential(roleHost, "host-1"),
 		"sessionResume": map[string]any{"sessionId": "old", "peerInstallationId": "controller-1", "endReason": reasonPeerEnded},
 	})
 	receive[deviceList](t, replacement)
@@ -435,7 +440,7 @@ func TestSharedDisplayChangeFollowsTheHostsOwnInterruptionAfterServiceRestart(t 
 		{name: "controller is retrying", retrying: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			server := httptest.NewServer(newSignalingHandler(""))
+			server := serveConsole(t, newTestSignaling(turnConfig{}))
 			t.Cleanup(server.Close)
 			hostDevice := device{Role: roleHost, InstallationID: "host-1", Name: "Mac mini", Online: true}
 			controllerDevice := device{Role: roleController, InstallationID: "controller-1", Name: "MacBook", Online: true}
@@ -475,7 +480,7 @@ func TestSharedDisplayChangeFollowsTheHostsOwnInterruptionAfterServiceRestart(t 
 // Once the replacement's input channel opens, the original session's reason
 // no longer applies, so Go stops forwarding it.
 func TestLateEndOfTheOriginalSessionStopsAfterTheReplacementInputOpens(t *testing.T) {
-	server := httptest.NewServer(newSignalingHandler(""))
+	server := httptest.NewServer(newSignalingHandler())
 	t.Cleanup(server.Close)
 	hostDevice := device{Role: roleHost, InstallationID: "host-1", Name: "Mac mini", Online: true}
 	controllerDevice := device{Role: roleController, InstallationID: "controller-1", Name: "MacBook", Online: true}

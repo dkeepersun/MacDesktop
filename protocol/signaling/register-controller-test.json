@@ -2,5 +2,5 @@
   "type": "registerControllerTest",
   "name": "MacBook",
   "installationId": "controller-1",
-  "accessKey": "example-key"
+  "deviceCredential": "DEVICECREDENTIALISSUEDBYTHEGOSERVICE"
 }

@@ -26,7 +26,6 @@ func configureTestRegistry(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
 	t.Setenv("MAC_DESKTOP_DATA_DIR", dir)
-	t.Setenv("MAC_DESKTOP_ACCESS_KEY", "")
 	t.Setenv("TLS_CERT_FILE", "")
 	t.Setenv("TLS_KEY_FILE", "")
 	t.Setenv("TLS_TRUST_ROOTS_FILE", "")
@@ -45,6 +44,7 @@ func startRegistryTestServer(t *testing.T) *httptest.Server {
 	// dummy hash before comparing. At the default cost each one takes seconds under -race on a
 	// loaded machine, longer than the admin client's timeout.
 	server.accounts.passwordCost = bcrypt.MinCost
+	server.signaling.accounts = testDeviceAccounts{next: server.accounts}
 	var requests sync.WaitGroup
 	testServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests.Add(1)
@@ -56,6 +56,29 @@ func startRegistryTestServer(t *testing.T) *httptest.Server {
 		requests.Wait() // httptest does not wait for hijacked WebSockets.
 	})
 	return testServer
+}
+
+// signInInDataDir creates a user in the accounts of the data directory and signs the devices in,
+// for a Go service process that the test cannot give test credentials. It returns their credentials.
+func signInInDataDir(t *testing.T, dir string, devices ...deviceInfo) []string {
+	t.Helper()
+	store, err := openAccountStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.passwordCost = bcrypt.MinCost
+	if _, err := store.createAccount("test@example.com", "test password"); err != nil {
+		t.Fatal(err)
+	}
+	var credentials []string
+	for _, device := range devices {
+		credential, _, err := store.login("test@example.com", "test password", device)
+		if err != nil {
+			t.Fatal(err)
+		}
+		credentials = append(credentials, credential)
+	}
+	return credentials
 }
 
 func startRegistryProcess(t *testing.T) (string, *bufio.Reader, func()) {
@@ -119,8 +142,10 @@ func blockRegistryReplacement(t *testing.T, path string) func() {
 
 func TestSignalingPreservesLastSeenOnNormalRestart(t *testing.T) {
 	dir := configureTestRegistry(t)
+	credentials := signInInDataDir(t, dir, deviceInfo{Role: roleHost, InstallationID: "host-1", Name: "Mac mini"},
+		deviceInfo{Role: roleController, InstallationID: "controller-1", Name: "MacBook"})
 	baseURL, _, stop := startRegistryProcess(t)
-	host, controller := connectTestDevices(t, baseURL)
+	host, controller := connectSignedInDevices(t, baseURL, credentials[0], credentials[1])
 	controllerDevice := device{Role: roleController, InstallationID: "controller-1", Name: "MacBook", Online: true}
 	hostDevice := device{Role: roleHost, InstallationID: "host-1", Name: "Mac mini", Online: true}
 	oldSession := startSession(t, host, controller)
@@ -157,10 +182,10 @@ func TestSignalingPreservesLastSeenOnNormalRestart(t *testing.T) {
 	}
 	host, controller = dialPeer(t, restarted), dialPeer(t, restarted)
 	hostDevice.Online = false
-	registerPeer(t, controller, typeRegisterController, controllerDevice.InstallationID, controllerDevice.Name)
+	registerSignedIn(t, controller, typeRegisterController, controllerDevice.InstallationID, controllerDevice.Name, credentials[1])
 	expectDeviceList(t, controller, controllerDevice, hostDevice)
 	hostDevice.Online = true
-	registerPeer(t, host, typeRegisterHost, hostDevice.InstallationID, hostDevice.Name)
+	registerSignedIn(t, host, typeRegisterHost, hostDevice.InstallationID, hostDevice.Name, credentials[0])
 	expectDeviceList(t, controller, controllerDevice, hostDevice)
 	if newSession := startSession(t, host, controller); newSession == oldSession {
 		t.Fatal("a session from before restart was reused")
@@ -169,9 +194,10 @@ func TestSignalingPreservesLastSeenOnNormalRestart(t *testing.T) {
 
 func TestSignalingRetriesFailedDisconnectSaveOnShutdown(t *testing.T) {
 	dir := configureTestRegistry(t)
+	credentials := signInInDataDir(t, dir, deviceInfo{Role: roleController, InstallationID: "controller-1", Name: "MacBook"})
 	baseURL, logs, stop := startRegistryProcess(t)
 	controller := dialWebSocketPeer(t, baseURL, nil)
-	registerPeer(t, controller, typeRegisterController, "controller-1", "MacBook")
+	registerSignedIn(t, controller, typeRegisterController, "controller-1", "MacBook", credentials[0])
 	expectDeviceList(t, controller, device{Role: roleController, InstallationID: "controller-1", Name: "MacBook", Online: true})
 
 	path := filepath.Join(dir, "devices.json")
@@ -364,7 +390,7 @@ func TestSignalingRejectsCorruptRegistryAtStartup(t *testing.T) {
 
 func TestSignalingRestoresAndResavesDeviceWithUnicodeNameAndOffsetTimestamp(t *testing.T) {
 	path := filepath.Join(configureTestRegistry(t), "devices.json")
-	const data = `[{"role":"host","installationId":"host-1","name":"主机 \uD83D\uDE80 \uFFFD \\uD800","lastSeen":"2026-01-01T00:00:00.123456789+05:30"}]`
+	const data = `[{"role":"host","installationId":"host-1","accountId":"` + testAccountID + `","name":"主机 \uD83D\uDE80 \uFFFD \\uD800","lastSeen":"2026-01-01T00:00:00.123456789+05:30"}]`
 	if err := os.WriteFile(path, []byte(data), 0600); err != nil {
 		t.Fatal(err)
 	}

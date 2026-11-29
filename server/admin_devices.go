@@ -122,7 +122,7 @@ func (s *signaling) teardownDevice(id deviceID, entry *registeredDevice) {
 // account and its credentials. When saving the registry or revoke fails, nothing changes.
 func (s *signaling) dropAccount(accountID string, revoke func() error) error {
 	if accountID == "" {
-		return errUnknownAccount // devices registered with the access key belong to no account
+		return errUnknownAccount // devices registered with the access key before D-10 belong to no account
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
