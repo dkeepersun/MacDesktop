@@ -57,6 +57,7 @@ import Testing
         echoes.append(message)
         return true
     }
+    func sendCaptureStatus(_ status: HostCaptureStatus) -> Bool { true }
     func sendVideoDiagnostics(_ sample: HostVideoDiagnostics) -> Bool {
         videoDiagnostics.append(sample)
         return true
@@ -87,6 +88,7 @@ private final class TimingVideoSink: SharedDisplayVideoSink {
         id: 1, logicalSize: CGSize(width: 800, height: 450), pixelSize: CGSize(width: 800, height: 450)
     )
     var onDisplayConfigurationChange: (@MainActor () -> Void)?
+    var onCaptureStopped: (@MainActor (any Error) -> Void)?
     let displayBounds: CGRect? = CGRect(x: 0, y: 0, width: 800, height: 450)
     func checkScreenRecording() async throws {}
     func start(
