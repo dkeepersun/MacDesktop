@@ -7,7 +7,7 @@ import SwiftUI
 struct ControllerApp: App {
     @NSApplicationDelegateAdaptor(ControllerAppDelegate.self) private var appDelegate
     @Environment(\.openWindow) private var openWindow
-    @Environment(\.openSettings) private var openSettings
+    @Environment(\.dismissWindow) private var dismissWindow
     @State private var serverAddressOverride = ServerAddress.override()
     @State private var showsPermissions = false
     @State private var focusedSessionWindow: SessionWindow?
@@ -19,6 +19,8 @@ struct ControllerApp: App {
 
     var body: some Scene {
         Group {
+            // The first window scene is the one that opens at launch (DKS-509).
+            signInWindow
             mainWindow
             settings
         }
@@ -34,6 +36,43 @@ struct ControllerApp: App {
         }
     }
 
+    private var isReady: Bool { controller.startupPhase == .ready }
+
+    /// Signs in and registers before anything else (DKS-509). Each window closes the other one once it is on
+    /// screen, so there is always a window open and the app does not quit in between.
+    private var signInWindow: some Scene {
+        Window("登录", id: "signIn") {
+            ControllerSignInWindow(controller: controller, account: account, serverAddress: serverAddressOverride,
+                                   saveServerAddress: saveServerAddress)
+                .onAppear {
+                    controller.connect(to: ServerAddress.resolve(override: serverAddressOverride))
+                    if isReady {
+                        openWindow(id: "controller")
+                    } else {
+                        closeMainWindows()
+                    }
+                }
+                .onChange(of: isReady) { _, ready in
+                    if !ready { closeMainWindows() }
+                }
+        }
+        .windowResizability(.contentSize)
+        .defaultPosition(.center)
+        .defaultLaunchBehavior(.presented)
+        .onChange(of: isReady) { _, ready in
+            // Ready after registering; back to the sign-in only for a rejected credential, signing out, or
+            // another Go service. Network loss in the main window keeps it (DKS-509).
+            guard !appDelegate.isTerminating else { return }
+            openWindow(id: ready ? "controller" : "signIn")
+        }
+    }
+
+    /// Called with the sign-in window on screen. The session already ended when the credential went away.
+    private func closeMainWindows() {
+        dismissWindow(id: "controller")
+        appDelegate.sessionWindow?.close()
+    }
+
     private var mainWindow: some Scene {
         Window("控制端", id: "controller") {
             VStack(spacing: 0) {
@@ -43,11 +82,7 @@ struct ControllerApp: App {
                 Divider()
                 permissionPanel
                 Divider()
-                if controller.needsSignIn {
-                    signInPanel
-                } else {
-                    hostCards
-                }
+                hostCards
                 if case .disconnected = controller.state {
                     Divider()
                     Text(controller.state.label)
@@ -58,19 +93,26 @@ struct ControllerApp: App {
             }
             .frame(minWidth: 360, minHeight: 300)
             .onAppear {
-                controller.connect(to: ServerAddress.resolve(override: serverAddressOverride))
+                // It shows only after signing in, also if something else opens it first.
+                if isReady {
+                    dismissWindow(id: "signIn")
+                } else {
+                    openWindow(id: "signIn")
+                }
+            }
+            .onChange(of: isReady) { _, ready in
+                if ready { dismissWindow(id: "signIn") }
             }
         }
         .defaultSize(width: 660, height: 400)
         .windowResizability(.contentMinSize)
+        // Launch opens the sign-in window; the main window follows once registered.
+        .defaultLaunchBehavior(.suppressed)
+        .restorationBehavior(.disabled)
         .onChange(of: controller.hasRestoredSessionWindowRequest) {
             if !appDelegate.isTerminating, controller.takeRestoredSessionWindowRequest() {
                 showSessionWindow()
             }
-        }
-        .onChange(of: controller.needsSignIn) { _, needsSignIn in
-            // For example the owner removed this controller during a session: show why, and the sign-in.
-            if needsSignIn, !appDelegate.isTerminating { openWindow(id: "controller") }
         }
     }
 
@@ -86,44 +128,10 @@ struct ControllerApp: App {
                     .help(signedIn.email)
                 Spacer(minLength: 0)
                 Button("退出登录") { ControllerAccountText.signOut(controller) }
-            } else {
-                Text("未登录账号")
-                    .font(.callout)
-                Spacer(minLength: 0)
-                if !controller.needsSignIn {
-                    Button("登录…", action: showAccountSettings)
-                }
             }
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 9)
-    }
-
-    private var signInPanel: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("登录账号").font(.headline)
-            Text("登录后直接看到同一账号下的主机，点击即可连接，不用填地址。")
-                .font(.callout)
-            if let notice = ControllerAccountText.notice(controller.signInNotice) {
-                Text(notice)
-                    .font(.caption)
-                    .foregroundStyle(.red)
-            }
-            // The form scrolls by itself; it takes the height that is left.
-            AccountSignInForm(account)
-                .frame(minHeight: 200)
-            HStack(alignment: .firstTextBaseline) {
-                Text(ControllerAccountText.signInEffect)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Spacer(minLength: 8)
-                Button("Go 服务设置…", action: showAccountSettings)
-                    .buttonStyle(.link)
-            }
-        }
-        .frame(maxWidth: 480, maxHeight: .infinity, alignment: .topLeading)
-        .padding(16)
-        .frame(maxWidth: .infinity)
     }
 
     /// The account's host list arrived and it is empty, rather than not having arrived yet.
@@ -132,15 +140,29 @@ struct ControllerApp: App {
         return true
     }
 
-    private func showAccountSettings() {
-        UserDefaults.standard.set(ControllerSettingsPane.accountAndServer.rawValue, forKey: ControllerSettingsPane.storageKey)
-        openSettings()
-    }
-
     private var settings: some Scene {
         Settings {
-            ControllerSettingsView(controller: controller, preferences: appDelegate.preferences, account: accountSettings)
+            if isReady {
+                ControllerSettingsView(controller: controller, preferences: appDelegate.preferences, account: accountSettings)
+            } else {
+                // Before signing in, the settings hold only the Go service address (DKS-509).
+                ServerAddressSettings(controller: controller, serverAddress: serverAddressOverride, save: saveServerAddress)
+                    .frame(width: 440)
+            }
         }
+    }
+
+    /// Saves the Go service address the sign-in window or the settings before sign-in edited. Saving the same
+    /// address again after a failed registration tries again.
+    private func saveServerAddress(_ newAddress: String) {
+        let trimmed = newAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed != serverAddressOverride.trimmingCharacters(in: .whitespacesAndNewlines) else {
+            controller.retryConnection()
+            return
+        }
+        ServerAddress.saveOverride(trimmed, replacing: serverAddressOverride)
+        serverAddressOverride = trimmed
+        controller.connect(to: ServerAddress.resolve(override: trimmed))
     }
 
     private var accountSettings: AccountServerSettings {

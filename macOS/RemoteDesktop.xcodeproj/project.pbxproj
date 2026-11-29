@@ -18,6 +18,7 @@
 		BA000000000000000000002F /* SessionView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BA0000000000000000000030 /* SessionView.swift */; };
 		BA0000000000000000000031 /* SessionWindow.swift in Sources */ = {isa = PBXBuildFile; fileRef = BA0000000000000000000032 /* SessionWindow.swift */; };
 		BA0000000000000000000033 /* ControllerSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BA0000000000000000000034 /* ControllerSettingsView.swift */; };
+		BA0000000000000000000035 /* ControllerSignInWindow.swift in Sources */ = {isa = PBXBuildFile; fileRef = BA0000000000000000000036 /* ControllerSignInWindow.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -33,6 +34,7 @@
 		BA0000000000000000000030 /* SessionView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionView.swift; sourceTree = "<group>"; };
 		BA0000000000000000000032 /* SessionWindow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionWindow.swift; sourceTree = "<group>"; };
 		BA0000000000000000000034 /* ControllerSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ControllerSettingsView.swift; sourceTree = "<group>"; };
+		BA0000000000000000000036 /* ControllerSignInWindow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ControllerSignInWindow.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -78,6 +80,7 @@
 				BA0000000000000000000030 /* SessionView.swift */,
 				BA0000000000000000000032 /* SessionWindow.swift */,
 				BA0000000000000000000034 /* ControllerSettingsView.swift */,
+				BA0000000000000000000036 /* ControllerSignInWindow.swift */,
 				BA0000000000000000000026 /* InfoPlist.strings */,
 				BA000000000000000000002C /* Assets.xcassets */,
 			);
@@ -189,6 +192,7 @@
 				BA000000000000000000002F /* SessionView.swift in Sources */,
 				BA0000000000000000000031 /* SessionWindow.swift in Sources */,
 				BA0000000000000000000033 /* ControllerSettingsView.swift in Sources */,
+				BA0000000000000000000035 /* ControllerSignInWindow.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

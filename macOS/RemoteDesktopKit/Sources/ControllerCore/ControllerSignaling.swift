@@ -40,6 +40,17 @@ public enum ServerConnectionFailure: LocalizedError, Equatable {
         }
     }
 
+    /// What the sign-in window says when registering failed (DKS-509). Network failures use the wording of a
+    /// session that lost the Go service (DKS-273), so the user knows to check this Mac's network.
+    public var startupExplanation: String {
+        switch self {
+        case .addressResolution, .connectionRefused, .timeout, .interrupted:
+            "连不上 Go 服务，请检查本机网络（\(localizedDescription)）"
+        case .upgradeRequired: "控制端版本过低，\(localizedDescription)"
+        default: localizedDescription
+        }
+    }
+
     init(_ error: any Error) {
         switch error as? SignalingExit {
         // `4003` comes from a Go service that predates D-10 and wants the access key.
@@ -96,10 +107,17 @@ public enum ControllerSignaling {
     }
 }
 
-/// What the controller says about the account while it is not signed in.
-public enum ControllerSignInNotice: Equatable, Sendable {
-    /// Signed out, or its credential was refused: the controller is offline until it signs in again.
-    case offline
-    /// The controller has not signed in yet, so the Go service does not register it.
-    case accountRequired
+/// Which window the controller shows (DKS-509). It opens in the sign-in window and shows the main window only
+/// after it registered with the Go service with its device credential.
+public enum ControllerStartupPhase: Equatable, Sendable {
+    /// No device credential: the sign-in window asks for the email and password.
+    case signIn
+    /// Registering with the device credential: the sign-in window shows 「正在连接 Go 服务…」.
+    case connecting
+    /// The registration with the device credential failed before the main window opened: the sign-in window
+    /// shows why, with 「重试」 and 「修改服务器地址」. The controller keeps trying by itself where that can help.
+    case failed(ServerConnectionFailure)
+    /// Registered: the main window. Losing the network later keeps it; only a rejected credential (`4007`),
+    /// signing out or another Go service address returns to the sign-in window.
+    case ready
 }

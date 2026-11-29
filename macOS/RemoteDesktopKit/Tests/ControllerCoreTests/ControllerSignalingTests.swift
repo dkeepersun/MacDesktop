@@ -8359,8 +8359,7 @@ private let accountHost = Device(role: .host, name: "Mac mini", installationID: 
     try await connection.deliver(SignalingMessage(.deviceList([accountHost])))
     #expect(controller.hosts == [accountHost])
     #expect(controller.serverStatus == .connected("desktop.example"))
-    #expect(controller.signInNotice == nil)
-    #expect(!controller.needsSignIn)
+    #expect(controller.startupPhase == .ready)
 }
 
 /// Signs in, connects, receives the host and starts a session on the first connection.
@@ -8401,8 +8400,7 @@ private let accountHost = Device(role: .host, name: "Mac mini", installationID: 
     #expect(controller.state == .disconnected(.controllerDisconnected))
     #expect(peer.closed)
     #expect(controller.hosts.isEmpty)
-    #expect(controller.needsSignIn)
-    #expect(controller.signInNotice == .offline)
+    #expect(controller.startupPhase == .signIn)
 
     // Reopening the main window must not retry and replace the explanation.
     controller.connect(to: accountServer)
@@ -8433,8 +8431,7 @@ private let accountHost = Device(role: .host, name: "Mac mini", installationID: 
     // Nothing was registered with a credential, so the one in the keychain is kept.
     #expect(keychain.credential?.credential == "CREDENTIAL-1")
     #expect(account.state == .signedOut(reason: nil))
-    #expect(controller.signInNotice == .accountRequired)
-    #expect(controller.needsSignIn)
+    #expect(controller.startupPhase == .signIn)
     #expect(ServerConnectionFailure.accountRequired.localizedDescription == "需要登录账号")
     clock.advance(to: 120)
     try await Task.sleep(for: .milliseconds(200))
@@ -8457,7 +8454,7 @@ private let accountHost = Device(role: .host, name: "Mac mini", installationID: 
     controller.connect(to: accountServer)
     try #require(await waitFor(loopbackHangLimit) { controller.serverStatus == .failed(.accountsUnsupported) })
     #expect(keychain.credential != nil)
-    #expect(!controller.needsSignIn)
+    #expect(controller.startupPhase == .failed(.accountsUnsupported))
     clock.advance(to: 120)
     try await Task.sleep(for: .milliseconds(200))
     #expect(connections == 1)
@@ -8485,8 +8482,7 @@ private let accountHost = Device(role: .host, name: "Mac mini", installationID: 
     #expect(sockets[0].sent.first?.deviceCredential == nil)
     sockets[0].finish(throwing: .accountRequired)
     try #require(await waitFor(loopbackHangLimit) { controller.serverStatus == .failed(.accountRequired) })
-    #expect(controller.needsSignIn)
-    #expect(controller.signInNotice == .accountRequired)
+    #expect(controller.startupPhase == .signIn)
     clock.advance(to: 120)
     try await Task.sleep(for: .milliseconds(200))
     #expect(sockets.count == 1)
@@ -8500,8 +8496,7 @@ private let accountHost = Device(role: .host, name: "Mac mini", installationID: 
     )])
     try await sockets[1].deliver(SignalingMessage(.deviceList([accountHost])))
     #expect(controller.hosts == [accountHost])
-    #expect(controller.signInNotice == nil)
-    #expect(!controller.needsSignIn)
+    #expect(controller.startupPhase == .ready)
 }
 
 @Test(.timeLimit(.minutes(1))) @MainActor func signingOutForgetsTheCredentialEndsTheSessionAndStaysOffline() async throws {
@@ -8522,8 +8517,7 @@ private let accountHost = Device(role: .host, name: "Mac mini", installationID: 
     try #require(await waitFor(loopbackHangLimit) { connection.ended })
     #expect(controller.serverStatus == .failed(.signedOut))
     #expect(controller.hosts.isEmpty)
-    #expect(controller.needsSignIn)
-    #expect(controller.signInNotice == .offline)
+    #expect(controller.startupPhase == .signIn)
 
     // It does not reconnect until the next sign-in.
     controller.connect(to: accountServer)
@@ -8643,7 +8637,7 @@ private let accountHost = Device(role: .host, name: "Mac mini", installationID: 
     try #require(await waitFor(loopbackHangLimit) { controller.serverStatus == .failed(.credentialRejected) })
     #expect(revoked.sent.first?.deviceCredential == "CREDENTIAL-1")
     #expect(keychain.credential == nil)
-    #expect(controller.needsSignIn)
+    #expect(controller.startupPhase == .signIn)
     clock.advance(to: 120)
     try await Task.sleep(for: .milliseconds(200))
     #expect(connections == 2)
@@ -8902,4 +8896,266 @@ private let sharedHost = Device(role: .host, name: "Office Mac", installationID:
     clock.advance(to: 11)
     try #require(await waitFor(loopbackHangLimit) { controller.pendingShareCodes.isEmpty })
     #expect(controller.shareCodeNotice == "Go 服务没有回应分享码，可能还不支持分享码，请升级 Go 服务。")
+}
+
+// MARK: - Sign-in first (DKS-509)
+
+/// The signaling connections a controller opens, observable so a test waits for the next one without polling.
+@MainActor @Observable private final class StartupSockets {
+    private(set) var created: [FakeSignalingConnection] = []
+
+    func make() -> FakeSignalingConnection {
+        let socket = FakeSignalingConnection()
+        created.append(socket)
+        return socket
+    }
+
+    func finishAll() { created.forEach { $0.finish() } }
+}
+
+/// Waits until `ready` holds, woken by changes of the observable state it reads; false after `timeout`.
+@MainActor private func eventually(
+    _ timeout: Duration = loopbackHangLimit, _ ready: @escaping @MainActor () -> Bool
+) async -> Bool {
+    let deadline = ContinuousClock.now + timeout
+    while true {
+        let (changes, change) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let satisfied = withObservationTracking { ready() } onChange: { change.yield() }
+        if satisfied { return true }
+        let timer = Task {
+            try? await Task.sleep(until: deadline)
+            change.finish()
+        }
+        var iterator = changes.makeAsyncIterator()
+        let changed = await iterator.next() != nil
+        timer.cancel()
+        guard changed else { return ready() }
+    }
+}
+
+@MainActor private func signedInKeychain() async -> ControllerCredentialStorage {
+    let keychain = ControllerCredentialStorage()
+    await makeControllerAccount(keychain).signIn(email: "owner@example.com", password: "correct horse battery")
+    return keychain
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func withoutACredentialTheControllerStartsAtSignInAndNeverShowsTheMainWindow() async throws {
+    let account = makeControllerAccount(ControllerCredentialStorage())
+    let sockets = StartupSockets()
+    defer { sockets.finishAll() }
+    let controller = makeAccountController(account) { sockets.make() }
+    #expect(controller.startupPhase == .signIn)
+
+    controller.connect(to: accountServer)
+    #expect(controller.startupPhase == .signIn)
+    try #require(await eventually { sockets.created.count == 1 })
+    try await sockets.created[0].waitForRegistration()
+    // Even a host list for a registration without a credential does not open the main window.
+    try await sockets.created[0].deliver(SignalingMessage(.deviceList([accountHost])))
+    #expect(controller.startupPhase == .signIn)
+    sockets.created[0].finish(throwing: .accountRequired)
+    try #require(await eventually { controller.serverStatus == .failed(.accountRequired) })
+    #expect(controller.startupPhase == .signIn)
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func signingInEntersTheMainWindowOnlyAfterRegisteringWithTheCredential() async throws {
+    let account = makeControllerAccount(ControllerCredentialStorage())
+    let sockets = StartupSockets()
+    defer { sockets.finishAll() }
+    let controller = makeAccountController(account) { sockets.make() }
+    controller.connect(to: accountServer)
+    try #require(await eventually { sockets.created.count == 1 })
+    sockets.created[0].finish(throwing: .accountRequired)
+    try #require(await eventually { controller.serverStatus == .failed(.accountRequired) })
+
+    await account.signIn(email: "owner@example.com", password: "correct horse battery")
+    #expect(controller.startupPhase == .connecting)
+    try #require(await eventually { sockets.created.count == 2 })
+    try await sockets.created[1].waitForRegistration()
+    #expect(sockets.created[1].sent.first?.deviceCredential == "CREDENTIAL-1")
+    #expect(controller.startupPhase == .connecting)
+
+    try await sockets.created[1].deliver(SignalingMessage(.deviceList([accountHost])))
+    #expect(controller.startupPhase == .ready)
+    #expect(controller.hosts == [accountHost])
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func aStoredCredentialRegistersAndGoesStraightToTheMainWindow() async throws {
+    let account = makeControllerAccount(await signedInKeychain())
+    let sockets = StartupSockets()
+    defer { sockets.finishAll() }
+    let controller = makeAccountController(account) { sockets.make() }
+    #expect(controller.startupPhase == .connecting)
+
+    controller.connect(to: accountServer)
+    try #require(await eventually { sockets.created.count == 1 })
+    try await sockets.created[0].waitForRegistration()
+    #expect(controller.startupPhase == .connecting)
+    try await sockets.created[0].deliver(SignalingMessage(.deviceList([accountHost])))
+    #expect(controller.startupPhase == .ready)
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: [
+    (NWError.posix(.ECONNREFUSED) as any Error, ServerConnectionFailure.connectionRefused),
+    (SignalingExit.upgradeRequired(minimumAppVersion: "2.0") as any Error, .upgradeRequired(minimumAppVersion: "2.0")),
+    (SignalingExit.accessDenied as any Error, .accountsUnsupported),
+])
+@MainActor func aStoredCredentialThatCannotRegisterStaysAtSignInWithTheReasonUntilARetryWorks(
+    error: any Error, failure: ServerConnectionFailure
+) async throws {
+    let clock = ReconnectClock()
+    let account = makeControllerAccount(await signedInKeychain())
+    let sockets = StartupSockets()
+    defer { sockets.finishAll() }
+    let controller = makeAccountController(account, clock: clock) { sockets.make() }
+    controller.connect(to: accountServer)
+    try #require(await eventually { sockets.created.count == 1 })
+    try await sockets.created[0].waitForRegistration()
+    sockets.created[0].finish(throwing: error)
+    try #require(await eventually { controller.startupPhase == .failed(failure) })
+    #expect(controller.hosts.isEmpty)
+    #expect(account.credential != nil, "only a rejected credential is forgotten")
+
+    controller.retryConnection()
+    #expect(controller.startupPhase == .connecting)
+    try #require(await eventually { sockets.created.count == 2 })
+    try await sockets.created[1].waitForRegistration()
+    try await sockets.created[1].deliver(SignalingMessage(.deviceList([accountHost])))
+    #expect(controller.startupPhase == .ready)
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func automaticRetriesKeepTheReasonOnScreenInsteadOfFlickering() async throws {
+    let clock = ReconnectClock()
+    let account = makeControllerAccount(await signedInKeychain())
+    let sockets = StartupSockets()
+    defer { sockets.finishAll() }
+    let controller = makeAccountController(account, clock: clock) { sockets.make() }
+    controller.connect(to: accountServer)
+    try #require(await eventually { sockets.created.count == 1 })
+    sockets.created[0].finish(throwing: NWError.posix(.ECONNREFUSED))
+    try #require(await eventually { controller.startupPhase == .failed(.connectionRefused) })
+
+    // The controller still tries again by itself every 8 seconds; the window keeps the last reason meanwhile.
+    clock.advance(to: 8)
+    try #require(await eventually { sockets.created.count == 2 })
+    try await sockets.created[1].waitForRegistration()
+    #expect(controller.serverStatus == .reconnecting)
+    #expect(controller.startupPhase == .failed(.connectionRefused))
+    sockets.created[1].finish(throwing: NWError.posix(.ETIMEDOUT))
+    try #require(await eventually { controller.startupPhase == .failed(.timeout) })
+
+    // Retrying again while it is connecting does not open a second connection.
+    controller.retryConnection()
+    controller.retryConnection()
+    try #require(await eventually { sockets.created.count == 3 })
+    try await sockets.created[2].waitForRegistration()
+    #expect(sockets.created.count == 3)
+    try await sockets.created[2].deliver(SignalingMessage(.deviceList([])))
+    #expect(controller.startupPhase == .ready)
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func aRejectedCredentialAtStartupReturnsToEmailAndPassword() async throws {
+    let keychain = await signedInKeychain()
+    let account = makeControllerAccount(keychain)
+    let sockets = StartupSockets()
+    defer { sockets.finishAll() }
+    let controller = makeAccountController(account) { sockets.make() }
+    controller.connect(to: accountServer)
+    try #require(await eventually { sockets.created.count == 1 })
+    try await sockets.created[0].waitForRegistration()
+    sockets.created[0].finish(throwing: .credentialRejected)
+    try #require(await eventually { controller.startupPhase == .signIn })
+    #expect(keychain.credential == nil)
+    guard case .signedOut(reason: .some) = account.state else {
+        Issue.record("the sign-in should say the sign-in expired: \(account.state)")
+        return
+    }
+
+    // Signing in again waits for the new registration before the main window.
+    await account.signIn(email: "owner@example.com", password: "correct horse battery")
+    #expect(controller.startupPhase == .connecting)
+    try #require(await eventually { sockets.created.count == 2 })
+    try await sockets.created[1].waitForRegistration()
+    try await sockets.created[1].deliver(SignalingMessage(.deviceList([accountHost])))
+    #expect(controller.startupPhase == .ready)
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func losingTheNetworkInTheMainWindowKeepsItUntilTheCredentialIsRejected() async throws {
+    let clock = ReconnectClock()
+    let account = makeControllerAccount(await signedInKeychain())
+    let sockets = StartupSockets()
+    defer { sockets.finishAll() }
+    let controller = makeAccountController(account, clock: clock) { sockets.make() }
+    controller.connect(to: accountServer)
+    try #require(await eventually { sockets.created.count == 1 })
+    try await sockets.created[0].waitForRegistration()
+    try await sockets.created[0].deliver(SignalingMessage(.deviceList([accountHost])))
+    try #require(controller.startupPhase == .ready)
+
+    sockets.created[0].finish(throwing: NWError.posix(.ETIMEDOUT))
+    try #require(await eventually { controller.serverStatus == .reconnecting && sockets.created.count == 1 })
+    #expect(controller.startupPhase == .ready)
+    clock.advance(to: 1)
+    try #require(await eventually { sockets.created.count == 2 })
+    sockets.created[1].finish(throwing: NWError.posix(.ECONNREFUSED))
+    try #require(await eventually { controller.serverStatus == .failed(.connectionRefused) })
+    #expect(controller.startupPhase == .ready)
+    // 「重试」 belongs to the sign-in window: in the main window it changes nothing.
+    controller.retryConnection()
+    #expect(controller.serverStatus == .failed(.connectionRefused))
+
+    clock.advance(to: 9)
+    try #require(await eventually { sockets.created.count == 3 })
+    sockets.created[2].finish(throwing: .credentialRejected)
+    try #require(await eventually { controller.startupPhase == .signIn })
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func signingOutReturnsToSignInAndTheNextSignInConnectsFirst() async throws {
+    let keychain = ControllerCredentialStorage()
+    let clock = ReconnectClock()
+    let (controller, account, connection, _) = try await signedInSession(keychain, clock: clock, peer: AnswerPeer())
+    defer { connection.finish() }
+    try #require(controller.startupPhase == .ready)
+
+    await controller.signOut()
+    #expect(controller.startupPhase == .signIn)
+    await account.signIn(email: "owner@example.com", password: "correct horse battery")
+    #expect(controller.startupPhase == .connecting)
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func changingTheGoServiceAddressAsksForASignInThere() async throws {
+    let account = makeControllerAccount(await signedInKeychain())
+    let sockets = StartupSockets()
+    defer { sockets.finishAll() }
+    let controller = makeAccountController(account) { sockets.make() }
+    controller.connect(to: accountServer)
+    try #require(await eventually { sockets.created.count == 1 })
+    try await sockets.created[0].waitForRegistration()
+    try await sockets.created[0].deliver(SignalingMessage(.deviceList([accountHost])))
+    try #require(controller.startupPhase == .ready)
+
+    controller.connect(to: "https://other.example:9443")
+    #expect(controller.startupPhase == .signIn)
+    try #require(await eventually { sockets.created.count == 2 })
+    try await sockets.created[1].waitForRegistration()
+    // Back on the credential's own Go service, it registers again before the main window.
+    controller.connect(to: accountServer)
+    #expect(controller.startupPhase == .connecting)
+    try #require(await eventually { sockets.created.count == 3 })
+    try await sockets.created[2].waitForRegistration()
+    try await sockets.created[2].deliver(SignalingMessage(.deviceList([accountHost])))
+    #expect(controller.startupPhase == .ready)
+}
+
+@Test(arguments: [
+    (ServerConnectionFailure.timeout, "连不上 Go 服务，请检查本机网络（连接超时）"),
+    (.connectionRefused, "连不上 Go 服务，请检查本机网络（Go 服务拒绝连接）"),
+    (.addressResolution, "连不上 Go 服务，请检查本机网络（地址解析失败）"),
+    (.interrupted, "连不上 Go 服务，请检查本机网络（网络连接已中断）"),
+    (.upgradeRequired(minimumAppVersion: "2.0"), "控制端版本过低，请升级到 2.0 或更高版本"),
+    (.upgradeRequired(minimumAppVersion: nil), "控制端版本过低，请升级到最新版本"),
+    (.certificate, "证书验证失败"),
+])
+func theSignInWindowExplainsWhyTheControllerCannotRegister(failure: ServerConnectionFailure, shown: String) {
+    #expect(failure.startupExplanation == shown)
 }
