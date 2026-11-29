@@ -6169,6 +6169,43 @@ private func hostStates(in sent: [SignalingMessage]) -> [[HostStatus]] {
     await signaling.value
 }
 
+@Test(.timeLimit(.minutes(1))) @MainActor func hostStateQueuedForAClosedConnectionDoesNotReachTheNextOne() async throws {
+    let lock = FakeScreenLock()
+    let first = HostSignalingConnection()
+    let release = AsyncStream.makeStream(of: Void.self)
+    first.beforeReturningFromSend = { message in
+        guard case .hostState = message.payload else { return }
+        for await _ in release.stream { break }
+    }
+    var current = first
+    let host = HostSessionEngine(
+        capture: Capture(), access: grantedHostPermissions(), screenLock: lock, secondsSinceLocalInput: { 600 },
+        makePeer: { _, _ in OfferPeer() }, send: { try await current.send($0) }
+    )
+    let firstRun = Task { try? await host.runSignaling(on: first, name: "Mac mini", installationID: "host") }
+    try await waitFor { !first.sent.isEmpty }
+    // The first report hangs on a dying connection and the next one waits behind it.
+    lock.isLocked = true
+    try await waitFor { hostStates(in: first.sent) == [[.screenLocked]] }
+    lock.isLocked = false
+    first.abort()
+    await firstRun.value
+
+    let second = HostSignalingConnection()
+    current = second
+    let secondRun = Task { try? await host.runSignaling(on: second, name: "Mac mini", installationID: "host") }
+    try await waitFor { !second.sent.isEmpty }
+    release.continuation.finish()
+    try await Task.sleep(for: .milliseconds(200))
+    #expect(hostStates(in: second.sent) == [])
+    lock.isLocked = true
+    try await waitFor { hostStates(in: second.sent) == [[.screenLocked]] }
+    #expect(second.sent.first?.kind == .registerHost)
+
+    second.abort()
+    await secondRun.value
+}
+
 @Test(.timeLimit(.minutes(1))) @MainActor func remoteInputDuringASessionIsNotLocalUse() async throws {
     var clock = ContinuousClock.now
     var lastInput = clock - .seconds(600)

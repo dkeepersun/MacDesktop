@@ -245,11 +245,11 @@ public enum HostSessionState: Equatable, Sendable {
     @ObservationIgnored private var lastRemoteInputAt: ContinuousClock.Instant?
     /// Reads how long ago the Mac mini's keyboard or mouse was used. Only a host given it reports its state.
     private let secondsSinceLocalInput: (@MainActor () -> TimeInterval)?
-    /// What the Go service last got from this host on the current signaling connection (DKS-276); nil until
-    /// the host registers there, and while it reports nothing.
-    @ObservationIgnored private var reportedStatus: [HostStatus]?
-    @ObservationIgnored private var reportsStatus = false
-    @ObservationIgnored private var statusReport: Task<Void, Never>?
+    /// The signaling connection the host has registered on, which its state reports go to (DKS-276), and what
+    /// it last reported there: nil while it reports nothing.
+    @ObservationIgnored private var statusReports: (
+        connection: any SignalingConnection, reported: [HostStatus]?, last: Task<Void, Never>?
+    )?
     private let sleepBeforeReleaseRetry: @MainActor (ReleaseRetryPhase, Duration) async -> Void
     private let now: @MainActor () -> ContinuousClock.Instant
     private var capture: (any DisplayCapture)?
@@ -1091,7 +1091,7 @@ public enum HostSessionState: Equatable, Sendable {
                 try await connection.send(SignalingMessage(registration.payload, authorization: registration.authorization,
                                                             sessionResume: resume,
                                                             deviceCredential: registration.deviceCredential))
-                self.startReportingStatus()
+                self.startReportingStatus(on: connection)
                 didRegister()
             }, receiving: { message in
                 guard !Task.isCancelled, shouldReceive(), let admission = self.handle(message) else { return }
@@ -1956,31 +1956,28 @@ public enum HostSessionState: Equatable, Sendable {
         return status
     }
 
-    private func startReportingStatus() {
+    private func startReportingStatus(on connection: any SignalingConnection) {
         guard secondsSinceLocalInput != nil else { return }
-        reportsStatus = true
-        reportedStatus = nil
+        statusReports = (connection, nil, nil)
         reportStatus()
     }
 
+    /// Reports still queued for the closed connection go nowhere else, so the next one only gets fresh ones.
     private func stopReportingStatus() {
-        reportsStatus = false
-        reportedStatus = nil
-        // The next connection's reports do not wait for a write to the closed one.
-        statusReport = nil
+        statusReports = nil
     }
 
     /// Sends the host's state when it changed. A newly registered host leaves out an empty one, so it looks like
     /// a host that predates DKS-276 until there is something to show.
     private func reportStatus() {
-        guard reportsStatus, !isShuttingDown else { return }
+        guard let reports = statusReports, !isShuttingDown else { return }
         let status = currentStatus
-        guard status != reportedStatus ?? [] else { return }
-        reportedStatus = status
-        // Each report waits for the one before, so the Go service ends with the latest.
-        statusReport = Task { [send, previous = statusReport] in
+        guard status != reports.reported ?? [] else { return }
+        // Each report waits for the one before on the same connection, so the Go service ends with the latest.
+        let report = Task { [connection = reports.connection, previous = reports.last] in
             await previous?.value
-            try? await send(SignalingMessage(.hostState(status: status)))
+            try? await connection.send(SignalingMessage(.hostState(status: status)))
         }
+        statusReports = (reports.connection, status, report)
     }
 }

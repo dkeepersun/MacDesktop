@@ -144,21 +144,18 @@ const maxHostStatusCodes = 16
 
 var hostStatusCodePattern = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9]{0,63}$`)
 
-// normalizedStatus reports whether every code is a short identifier, and returns the codes without duplicates.
-func (state *hostState) normalizedStatus() ([]string, bool) {
-	if len(state.Status) > maxHostStatusCodes {
-		return nil, false
-	}
-	var codes []string
+// normalizedStatus keeps the first codes that are short identifiers, without duplicates. The state is
+// only a hint, so a newer host's codes this service cannot pass on are dropped instead of closing it.
+func (state *hostState) normalizedStatus() (codes []string, dropped int) {
 	for _, code := range state.Status {
-		if !hostStatusCodePattern.MatchString(code) {
-			return nil, false
-		}
-		if !slices.Contains(codes, code) {
+		switch {
+		case !hostStatusCodePattern.MatchString(code) || len(codes) == maxHostStatusCodes:
+			dropped++
+		case !slices.Contains(codes, code):
 			codes = append(codes, code)
 		}
 	}
-	return codes, true
+	return codes, dropped
 }
 
 type deviceList struct {

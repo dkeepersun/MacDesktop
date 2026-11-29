@@ -43,14 +43,18 @@ type registeredDevice struct {
 	reportsState    bool
 	endReports      map[deviceID]sessionEnded
 	removedPeerEnds map[deviceID]sessionEnded
-	// The host's last ended session, which an automatic reconnect from the same controller continues.
-	lastSession *endedSession
+	// The host's last interrupted session, which an automatic reconnect from the same controller continues.
+	lastSession *interruptedSessionStart
 }
 
-type endedSession struct {
+type interruptedSessionStart struct {
 	controller deviceID
-	since      time.Time
+	shownStart time.Time
+	endedAt    time.Time
 }
+
+// A controller retries for 60 seconds after an interruption; allow for the time its requests take.
+const reconnectKeepsStartFor = 90 * time.Second
 
 var errInvalidSignalingMessage = errors.New("invalid signaling message")
 var errSignalingStopped = errors.New("signaling stopped")
@@ -101,9 +105,9 @@ type session struct {
 	host       deviceID
 	controller deviceID
 	startedAt  time.Time
-	// since is the start the admin console shows. An automatic reconnect keeps the interrupted
+	// shownStart is the start the admin console shows. An automatic reconnect keeps the interrupted
 	// session's (DKS-276); startedAt still dates the TURN credentials.
-	since      time.Time
+	shownStart time.Time
 	resumable  bool
 	answered   bool
 	inputReady bool
@@ -381,9 +385,12 @@ func (s *signaling) handle(p *peer, message any) error {
 			s.relay(current, p.id, message)
 		}
 	case *hostState:
-		status, ok := message.normalizedStatus()
-		if p.id.role != roleHost || !ok {
+		if p.id.role != roleHost {
 			return errInvalidSignalingMessage
+		}
+		status, dropped := message.normalizedStatus()
+		if dropped > 0 {
+			log.Printf("dropped %d host status codes from %s", dropped, p.id.installationID)
 		}
 		if !entry.reportsState || !slices.Equal(status, entry.status) {
 			entry.status, entry.reportsState = status, true
@@ -570,9 +577,10 @@ func (s *signaling) startSession(controller *peer, hostInstallationID string, re
 		id: rand.Text(), host: host.id, controller: controller.id, startedAt: time.Now(),
 		resumable: host.supportsResume && controller.supportsResume,
 	}
-	current.since = current.startedAt
-	if last := device.lastSession; reconnecting && last != nil && last.controller == controller.id {
-		current.since = last.since
+	current.shownStart = current.startedAt
+	if last := device.lastSession; reconnecting && last != nil && last.controller == controller.id &&
+		current.startedAt.Sub(last.endedAt) <= reconnectKeepsStartFor {
+		current.shownStart = last.shownStart
 	}
 	device.lastSession = nil
 	if current.resumable && s.registryPath != "" {
@@ -699,7 +707,6 @@ func (s *signaling) filteredDeviceList(include func(*registeredDevice) bool) []d
 	return devices
 }
 
-// sessionController names the controller in a session with the host, or returns nil.
 func (s *signaling) sessionController(host *registeredDevice) *deviceRef {
 	var controller *deviceRef
 	for _, current := range host.sessions {

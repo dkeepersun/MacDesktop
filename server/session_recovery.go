@@ -115,7 +115,7 @@ func (s *signaling) reconcileSessionResume(p *peer) {
 	}
 	other.peer.resume = nil
 	s.addSession(&session{
-		id: id, host: hostID, controller: controllerID, startedAt: startedAt, since: startedAt,
+		id: id, host: hostID, controller: controllerID, startedAt: startedAt, shownStart: startedAt,
 		resumable: true, inputReady: true,
 	})
 }
@@ -126,7 +126,6 @@ func (s *signaling) addSession(current *session) {
 }
 
 func (s *signaling) removeSession(current *session) {
-	s.devices[current.host].lastSession = &endedSession{controller: current.controller, since: current.since}
 	delete(s.devices[current.host].sessions, current.id)
 	delete(s.devices[current.controller].sessions, current.id)
 }
@@ -196,6 +195,15 @@ func (s *signaling) relay(current *session, sender deviceID, message any) {
 
 func (s *signaling) endSession(current *session, sender deviceID, message sessionEnded) {
 	s.removeSession(current)
+	// The reasons the apps reconnect after; the host menu keeps counting for the same ones (DKS-276).
+	host := s.devices[current.host]
+	host.lastSession = nil
+	if message.Reason.interrupted() || message.Reason == reasonNetworkPathChanged ||
+		message.Reason == reasonControllerDisconnected {
+		host.lastSession = &interruptedSessionStart{
+			controller: current.controller, shownStart: current.shownStart, endedAt: time.Now(),
+		}
+	}
 	other := current.other(sender)
 	if current.resumable {
 		previous := s.devices[sender].endReports[other]

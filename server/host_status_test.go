@@ -79,18 +79,27 @@ func TestHostStateFixtureDecodes(t *testing.T) {
 	}
 }
 
-func TestMalformedHostStateClosesWithPolicyViolation(t *testing.T) {
-	tooMany := make([]string, maxHostStatusCodes+1)
-	for i := range tooMany {
-		tooMany[i] = "code" + strconv.Itoa(i)
+func TestHostStateDropsCodesItCannotPassOn(t *testing.T) {
+	server := httptest.NewServer(newSignalingHandler(""))
+	t.Cleanup(server.Close)
+	host, controller := connectTestDevices(t, server.URL)
+	codes := []string{"", "screen locked", strings.Repeat("a", 65), "screenLocked"}
+	for i := range maxHostStatusCodes {
+		codes = append(codes, "code"+strconv.Itoa(i))
 	}
+	sendHostState(t, host, codes...)
+
+	// A newer host's state is only a hint: it keeps its connection and the first 16 codes that fit.
+	want := append([]string{"screenLocked"}, codes[4:4+maxHostStatusCodes-1]...)
+	expectDeviceList(t, controller,
+		device{Role: roleController, InstallationID: "controller-1", Name: "MacBook", Online: true},
+		device{Role: roleHost, InstallationID: "host-1", Name: "Mac mini", Online: true, Status: want})
+}
+
+func TestMalformedHostStateClosesWithPolicyViolation(t *testing.T) {
 	for name, message := range map[string]map[string]any{
-		"not an array":      {"type": "hostState", "status": "screenLocked"},
-		"not a string":      {"type": "hostState", "status": []any{1}},
-		"empty code":        {"type": "hostState", "status": []string{""}},
-		"code with a space": {"type": "hostState", "status": []string{"screen locked"}},
-		"too long a code":   {"type": "hostState", "status": []string{strings.Repeat("a", 65)}},
-		"too many codes":    {"type": "hostState", "status": tooMany},
+		"not an array": {"type": "hostState", "status": "screenLocked"},
+		"not a string": {"type": "hostState", "status": []any{1}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			server := httptest.NewServer(newSignalingHandler(""))
@@ -143,24 +152,6 @@ func TestHostInSessionNamesItsControllerToTheOtherControllers(t *testing.T) {
 	expect(t, host, ended)
 	sendHostState(t, host)
 	expectDeviceList(t, second, firstDevice, secondDevice, thirdDevice, hostDevice)
-}
-
-func TestConsoleShowsWhenEachSessionStarted(t *testing.T) {
-	c := newConsoleTest(t)
-	owner := c.signInOwner()
-	host, controller := connectTestDevices(t, c.server.URL)
-	before := time.Now().Truncate(time.Millisecond)
-	startSession(t, host, controller)
-	after := time.Now()
-
-	_, page := c.get(owner, "/")
-	if !strings.Contains(page, `<th scope="col">开始时间</th>`) {
-		t.Fatal("the session table has no start time column")
-	}
-	rows := adminSessionRows(t, page)
-	if len(rows) != 1 || rows[0].startedAt.Before(before) || rows[0].startedAt.After(after) {
-		t.Fatalf("console sessions = %+v; want one that started in [%v, %v]", rows, before, after)
-	}
 }
 
 func TestUnknownHostStatusCodesPassThroughOnce(t *testing.T) {

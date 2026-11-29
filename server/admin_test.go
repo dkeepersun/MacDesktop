@@ -298,13 +298,35 @@ func TestAdminSessionKeepsItsStartAcrossAnAutomaticReconnect(t *testing.T) {
 		t.Fatalf("automatic reconnect shows %+v; want the original start %v", rows, originalStart)
 	}
 
-	// Starting again by hand is a new session, timed from zero.
+	// After a session that ended normally, even a request marked as a reconnect is a new session,
+	// as on the host's menu.
 	ended.SessionID, ended.Reason = replacement.SessionID, reasonPeerEnded
 	send(t, controller, ended)
 	expect(t, host, ended)
-	startSession(t, host, controller)
+	send(t, controller, sessionRequest{
+		envelope: envelope{Type: typeSessionRequest}, HostInstallationID: "host-1", Reconnecting: true,
+	})
+	expect(t, host, receive[sessionStarted](t, controller))
 	if rows := adminSessionRows(t, readAdminPage(t, server)); len(rows) != 1 || !rows[0].startedAt.After(originalStart) {
 		t.Fatalf("new session shows %+v; want a start after %v", rows, originalStart)
+	}
+}
+
+func TestConsoleShowsWhenEachSessionStarted(t *testing.T) {
+	c := newConsoleTest(t)
+	owner := c.signInOwner()
+	host, controller := connectTestDevices(t, c.server.URL)
+	before := time.Now().Truncate(time.Millisecond)
+	startSession(t, host, controller)
+	after := time.Now()
+
+	_, page := c.get(owner, "/")
+	if !strings.Contains(page, `<th scope="col">开始时间</th>`) {
+		t.Fatal("the session table has no start time column")
+	}
+	rows := adminSessionRows(t, page)
+	if len(rows) != 1 || rows[0].startedAt.Before(before) || rows[0].startedAt.After(after) {
+		t.Fatalf("console sessions = %+v; want one that started in [%v, %v]", rows, before, after)
 	}
 }
 

@@ -66,10 +66,10 @@ func (s *signaling) adminSnapshot() adminPage {
 		hostID := deviceID{role: host.Role, installationID: host.InstallationID}
 		for _, current := range s.devices[hostID].sessions {
 			item := adminSession{
-				ControllerName: s.devices[current.controller].name, HostName: host.Name, StartedAt: current.since,
+				ControllerName: s.devices[current.controller].name, HostName: host.Name, StartedAt: current.shownStart,
 			}
-			if !current.since.IsZero() {
-				elapsed := int64(now.Sub(current.since) / time.Second)
+			if !current.shownStart.IsZero() {
+				elapsed := int64(now.Sub(current.shownStart) / time.Second)
 				item.ElapsedSeconds = &elapsed
 			}
 			page.Sessions = append(page.Sessions, item)

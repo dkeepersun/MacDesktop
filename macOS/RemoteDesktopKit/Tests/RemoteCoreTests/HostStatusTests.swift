@@ -28,6 +28,23 @@ import Testing
     #expect(devices.map(\.online) == [true, true])
 }
 
+/// The device as controllers that predate DKS-276 decode it.
+private struct DeviceBeforeHostStatus: Decodable, Equatable {
+    let role: String
+    let name: String
+    let installationId: String
+    let online: Bool
+}
+
+@Test func controllersThatPredateHostStatusStillReadTheDeviceList() throws {
+    struct List: Decodable { let devices: [DeviceBeforeHostStatus] }
+    let data = try Data(contentsOf: protocolFixtureRoot.appending(path: "signaling/device-list-host-status.json"))
+    let list = try JSONDecoder().decode(List.self, from: data)
+    #expect(list.devices.last == DeviceBeforeHostStatus(
+        role: "host", name: "Mac mini", installationId: "host-1", online: true
+    ))
+}
+
 @Test func hostStateCarriesTheStatusCodes() throws {
     let message = SignalingMessage(.hostState(status: [.localUserActive, .screenRecordingMissing]))
     let json = try JSONSerialization.jsonObject(with: JSONEncoder().encode(message)) as? [String: Any]
