@@ -160,6 +160,9 @@ public enum HostSessionState: Equatable, Sendable {
     private var sessionAwaitingEndReasonID: String?
     private var selectedSessionPath: ICEConnectionPath?
     private var inputChannelReady = false
+    /// The protocol version the Go service announced with the current session start; `nil` until then and
+    /// after signaling reconnects. It decides whether the relay reasons may be sent (DKS-273).
+    private var serviceProtocolVersion: Int?
     /// Why the shared display is not being captured while the session continues; nil while capture works.
     public private(set) var captureInterruption: HostCaptureInterruption?
     /// Set from a change of the shared display until the new picture has had time to reach the controller.
@@ -209,6 +212,8 @@ public enum HostSessionState: Equatable, Sendable {
     private var sessionDiagnosticsLines: [String]?
     public var sessionDiagnosticsText: String? { sessionDiagnosticsLines?.joined(separator: "\n") }
     private let permissionLogger = Logger(subsystem: "com.dkeepersun.macdesktop.host", category: "permissions")
+    /// Diagnostics exports and `scripts/soak.sh` read the reason codes from here (DKS-273).
+    private let sessionLogger = Logger(subsystem: "com.dkeepersun.macdesktop.host", category: "session")
     private let logInjectionResult: @MainActor (OSLogType, UInt64, String) -> Void
     private let logVideoDiagnostics: @MainActor (String) -> Void
     private let logSessionEnd: @MainActor (String) -> Void
@@ -476,6 +481,7 @@ public enum HostSessionState: Equatable, Sendable {
             sessionAwaitingEndReasonID = nil
             selectedSessionPath = nil
             inputChannelReady = false
+            serviceProtocolVersion = message.protocolVersion
             state = .connecting
             let replacingInterruptedSession = reconnecting && installationID != nil
                 && installationID == interruptedController?.installationID
@@ -484,7 +490,8 @@ public enum HostSessionState: Equatable, Sendable {
             interruptedController = nil
             let task = Task {
                 do {
-                    try await startSession(id: id, iceServers: iceServers, replacingInterruptedSession: replacingInterruptedSession)
+                    try await startSession(id: id, iceServers: iceServers, reconnecting: reconnecting,
+                                           replacingInterruptedSession: replacingInterruptedSession)
                 } catch {
                     guard admission?.id == id, !Task.isCancelled else { throw error }
                     if session != nil {
@@ -526,7 +533,9 @@ public enum HostSessionState: Equatable, Sendable {
         return nil
     }
 
-    private func startSession(id: String, iceServers: [ICEServer], replacingInterruptedSession: Bool) async throws {
+    private func startSession(
+        id: String, iceServers: [ICEServer], reconnecting: Bool, replacingInterruptedSession: Bool
+    ) async throws {
         try Task.checkCancellation()
         schedulePermissionCheck()
         if let sessionCleanup {
@@ -565,7 +574,13 @@ public enum HostSessionState: Equatable, Sendable {
             case .connecting: self.selectedSessionPath = nil
             case .failed, .iceFailed, .networkPathChanged:
                 self.logger.notice("Session interrupted reason=\(path.rawValue, privacy: .public)")
-                let reason: DisconnectReason = path == .networkPathChanged ? .networkPathChanged : .networkInterrupted
+                let reason: DisconnectReason = switch path {
+                case .networkPathChanged: .networkPathChanged
+                // Before the input channel opens, ICE failing means no direct or relayed path worked (DKS-273).
+                // A reconnect attempt leaves the verdict to the controller's 60-second budget.
+                case .iceFailed where !self.inputChannelReady && !reconnecting: .iceFailed(iceServers: iceServers)
+                default: .networkInterrupted
+                }
                 await self.finish(reason, notify: true, awaitRemoteEnd: reason == .networkInterrupted)?.value
                 return
             }
@@ -1018,7 +1033,9 @@ public enum HostSessionState: Equatable, Sendable {
         guard !Task.isCancelled else { return }
         // The service can accept the next session before this write returns.
         admission = nil
-        try await send(SignalingMessage(.sessionEnded(sessionID: id, reason: reason)))
+        try await send(SignalingMessage(.sessionEnded(
+            sessionID: id, reason: reason.reported(toServiceProtocol: serviceProtocolVersion)
+        )))
     }
 
     public func runSignaling(on connection: any SignalingConnection, name: String, installationID: String) async throws {
@@ -1041,6 +1058,8 @@ public enum HostSessionState: Equatable, Sendable {
                 } else {
                     resume = self.pendingSessionEnd ?? registration.sessionResume
                 }
+                // This connection may reach another Go service: wait for its session start to learn its version.
+                self.serviceProtocolVersion = nil
                 try await connection.send(SignalingMessage(registration.payload, authorization: registration.authorization,
                                                             sessionResume: resume,
                                                             deviceCredential: registration.deviceCredential))
@@ -1155,15 +1174,18 @@ public enum HostSessionState: Equatable, Sendable {
         permissionWait?.updates.finish()
         permissionWait = nil
         if notify, let controllerInstallationID {
-            pendingSessionEnd = SessionResume(sessionID: id, peerInstallationID: controllerInstallationID, endReason: reason)
+            // A registration reaches a Go service of unknown version.
+            pendingSessionEnd = SessionResume(sessionID: id, peerInstallationID: controllerInstallationID,
+                                              endReason: reason.reported(toServiceProtocol: nil))
         }
         sessionDisconnected(reason)
         let previousCleanup = cleanupTask
         let captureStop = stopSession()
         if notify {
+            let reported = reason.reported(toServiceProtocol: serviceProtocolVersion)
             let task = Task { [send] in
                 let notification = Task {
-                    try? await send(SignalingMessage(.sessionEnded(sessionID: id, reason: reason)))
+                    try? await send(SignalingMessage(.sessionEnded(sessionID: id, reason: reported)))
                 }
                 await captureStop?.value
                 await previousCleanup?.value
@@ -1199,17 +1221,25 @@ public enum HostSessionState: Equatable, Sendable {
 
     private func sessionDisconnected(_ reason: DisconnectReason) {
         if sessionTiming != nil {
-            postSessionNotification("\(controllerName ?? unknownControllerName) 已断开")
+            let controller = controllerName ?? unknownControllerName
+            // The same reason and wording as the menu and the controller (DKS-273).
+            postSessionNotification(reason.endedNormally
+                ? "\(controller) 已断开" : "\(controller) \(SessionState.disconnected(reason).label)")
         }
         sessionTiming = nil
+        if case let .disconnected(previous) = state, previous != reason {
+            // The peer's explicit reason replaced a provisional one: still one disconnect.
+            sessionLogger.notice("Session end reason corrected from=\(previous.rawValue, privacy: .public) reason=\(reason.rawValue, privacy: .public)")
+        } else if state != .disconnected(reason) {
+            sessionLogger.notice("Session ended reason=\(reason.rawValue, privacy: .public)")
+        }
         state = .disconnected(reason)
         controllerName = nil
-        switch reason {
-        case .networkInterrupted, .networkPathChanged, .controllerDisconnected:
+        if reason.isInterruption || reason == .controllerDisconnected {
             if let controllerInstallationID {
                 interruptedController = (controllerInstallationID, now() + Self.interruptedSessionMenuDuration)
             }
-        default:
+        } else {
             interruptedController = nil
         }
         controllerInstallationID = nil
@@ -1218,7 +1248,7 @@ public enum HostSessionState: Equatable, Sendable {
     private func logInputChannelEnd(_ reason: DisconnectReason) {
         let classification = switch reason {
         case _ where reason.endedNormally: "normal"
-        case .networkInterrupted, .networkPathChanged: "interrupted"
+        case _ where reason.isInterruption: "interrupted"
         default: "unconfirmed"
         }
         logSessionEnd("Input channel end classification=\(classification) reason=\(reason.rawValue)")

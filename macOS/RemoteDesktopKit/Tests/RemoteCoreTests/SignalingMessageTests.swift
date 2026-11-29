@@ -33,7 +33,7 @@ var protocolFixtureRoot: URL {
 ])
 func registrationCarriesProtocolVersion(payload: SignalingMessage.Payload) throws {
     let json = try JSONSerialization.jsonObject(with: JSONEncoder().encode(SignalingMessage(payload))) as? [String: Any]
-    #expect(json?["protocolVersion"] as? Int == 1)
+    #expect(json?["protocolVersion"] as? Int == 2)
 }
 
 @Test func appVersionIsTheBundlesShortVersion() throws {

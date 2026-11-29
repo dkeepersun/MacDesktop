@@ -8,120 +8,125 @@ import RemoteCore
 import Testing
 @preconcurrency import WebRTC
 
-@Test(.timeLimit(.minutes(1))) @MainActor func webRTCLoopbackEchoesTwoHundredClicksQuickly() async throws {
-    // In-process WebRTC echoes in about 1 ms; the limits are the targets for two Macs on Wi-Fi.
-    // A loaded test machine can hold up the main actor past the limit in any one session,
-    // while a slow path in the input code would fail every session.
-    var sessions: [InputEchoRTT] = []
-    while sessions.count < 3 {
-        let rtt = try await echoTwoHundredClicks()
-        sessions.append(rtt)
-        if rtt.average < .milliseconds(30), rtt.maximum < .milliseconds(80) { break }
+/// The loopback tests run a real in-process WebRTC session and measure time on the main actor, which the host
+/// and controller engines share here. These tests run one at a time, in a test target of their own, so no other
+/// test holds the main actor while they measure (DKS-486). On two Macs each engine has its own main thread.
+@Suite(.serialized) @MainActor struct InputLatencyTests {
+    @Test(.timeLimit(.minutes(1))) func webRTCLoopbackEchoesTwoHundredClicksQuickly() async throws {
+        // In-process WebRTC echoes in about 1 ms; the limits are the targets for two Macs on Wi-Fi.
+        // A loaded test machine can hold up the main actor past the limit in any one session,
+        // while a slow path in the input code would fail every session.
+        var sessions: [InputEchoRTT] = []
+        while sessions.count < 3 {
+            let rtt = try await echoTwoHundredClicks()
+            sessions.append(rtt)
+            if rtt.average < .milliseconds(30), rtt.maximum < .milliseconds(80) { break }
+        }
+        let best = try #require(sessions.min { $0.maximum < $1.maximum })
+        #expect(best.average < .milliseconds(30), "\(sessions.map(\.average))")
+        #expect(best.maximum < .milliseconds(80), "\(sessions.map(\.maximum))")
     }
-    let best = try #require(sessions.min { $0.maximum < $1.maximum })
-    #expect(best.average < .milliseconds(30), "\(sessions.map(\.average))")
-    #expect(best.maximum < .milliseconds(80), "\(sessions.map(\.maximum))")
-}
 
-@MainActor private func echoTwoHundredClicks() async throws -> InputEchoRTT {
-    let loopback = try await LatencyLoopback()
-    defer { loopback.close() }
-    loopback.controller.setPointerOverVideo(true)
-    // The host sends a new cursor shape the size of the uncompressed system arrow while the clicks arrive.
-    let shape = CursorShape(hash: "arrow", hotSpotX: 4, hotSpotY: 4, image: try latencyCursorImage())
-    let sample = try #require(loopback.capture.sample)
-    let cursor = Task { await sample(shape) }
-    defer { cursor.cancel() }
-    let picture = CGRect(x: 0, y: 0, width: 640, height: 480)
-    for index in 0..<200 {
-        let point = CGPoint(x: 20 + index, y: 240)
-        loopback.controller.mouse(.down(.left, 1), at: point, in: picture)
-        loopback.controller.mouse(.up(.left, 1), at: point, in: picture)
-        try await Task.sleep(for: .milliseconds(5))
+    private func echoTwoHundredClicks() async throws -> InputEchoRTT {
+        let loopback = try await LatencyLoopback()
+        defer { loopback.close() }
+        loopback.controller.setPointerOverVideo(true)
+        // The host sends a new cursor shape the size of the uncompressed system arrow while the clicks arrive.
+        let shape = CursorShape(hash: "arrow", hotSpotX: 4, hotSpotY: 4, image: try latencyCursorImage())
+        let sample = try #require(loopback.capture.sample)
+        let cursor = Task { await sample(shape) }
+        defer { cursor.cancel() }
+        let picture = CGRect(x: 0, y: 0, width: 640, height: 480)
+        for index in 0..<200 {
+            let point = CGPoint(x: 20 + index, y: 240)
+            loopback.controller.mouse(.down(.left, 1), at: point, in: picture)
+            loopback.controller.mouse(.up(.left, 1), at: point, in: picture)
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        try #require(try await latencyWait(.seconds(10)) { loopback.posted.count == 400 })
+        var expected: [PostedMouseEvent] = []
+        for index in 0..<200 {
+            // The 640 × 480 shared display matches the picture, so points map one to one.
+            let point = CGPoint(x: 20 + index, y: 240)
+            expected.append(PostedMouseEvent(kind: .down(.left), point: point, clickCount: 1))
+            expected.append(PostedMouseEvent(kind: .up(.left), point: point, clickCount: 1))
+        }
+        #expect(loopback.posted == expected)
+        let rtt = try #require(loopback.controller.inputEchoRTT)
+        #expect(try await latencyWait(.seconds(10)) { loopback.controller.videoCursor?.image.size == NSSize(width: 28, height: 28) })
+        return rtt
     }
-    try #require(try await latencyWait(.seconds(10)) { loopback.posted.count == 400 })
-    var expected: [PostedMouseEvent] = []
-    for index in 0..<200 {
-        // The 640 × 480 shared display matches the picture, so points map one to one.
-        let point = CGPoint(x: 20 + index, y: 240)
-        expected.append(PostedMouseEvent(kind: .down(.left), point: point, clickCount: 1))
-        expected.append(PostedMouseEvent(kind: .up(.left), point: point, clickCount: 1))
+
+    @Test(.timeLimit(.minutes(1))) func webRTCLoopbackDoesNotCountAStillSharedDisplayAsAStall() async throws {
+        let loopback = try await LatencyLoopback()
+        defer { loopback.close() }
+        try await Task.sleep(for: .seconds(1))
+        loopback.sendsFrames = false
+        try await Task.sleep(for: .seconds(3))
+        loopback.sendsFrames = true
+        try await Task.sleep(for: .seconds(1))
+        // The engine reads the statistics every second, which resolves the gap.
+        try await Task.sleep(for: .seconds(1))
+        let video = try #require(await loopback.controllerPeer.readStatistics().inboundVideo)
+        let stalls = try #require(video.stalls)
+        // Counting the still period would add three seconds. A loaded machine may still delay a frame or two.
+        #expect(stalls.duration < .seconds(1), "\(stalls)")
+        #expect((video.framesDecoded ?? 0) > 60)
     }
-    #expect(loopback.posted == expected)
-    let rtt = try #require(loopback.controller.inputEchoRTT)
-    #expect(try await latencyWait(.seconds(10)) { loopback.controller.videoCursor?.image.size == NSSize(width: 28, height: 28) })
-    return rtt
-}
 
-@Test(.timeLimit(.minutes(1))) @MainActor func webRTCLoopbackDoesNotCountAStillSharedDisplayAsAStall() async throws {
-    let loopback = try await LatencyLoopback()
-    defer { loopback.close() }
-    try await Task.sleep(for: .seconds(1))
-    loopback.sendsFrames = false
-    try await Task.sleep(for: .seconds(3))
-    loopback.sendsFrames = true
-    try await Task.sleep(for: .seconds(1))
-    // The engine reads the statistics every second, which resolves the gap.
-    try await Task.sleep(for: .seconds(1))
-    let video = try #require(await loopback.controllerPeer.readStatistics().inboundVideo)
-    let stalls = try #require(video.stalls)
-    // Counting the still period would add three seconds. A loaded machine may still delay a frame or two.
-    #expect(stalls.duration < .seconds(1), "\(stalls)")
-    #expect((video.framesDecoded ?? 0) > 60)
-}
+    @Test(.timeLimit(.minutes(1))) func statisticsShowWhereTheInputEchoSpentItsTime() async throws {
+        var now = ContinuousClock.now
+        let peer = LatencyControllerPeer { now += .milliseconds(1) }
+        let connection = LatencySignalingConnection()
+        defer { connection.finish() }
+        let controller = ControllerSessionEngine(
+            name: "MacBook", installationID: "controller", makePeer: { _, _ in peer },
+            access: LatencyControllerAccess(), makeConnection: { _ in connection },
+            keyboard: LatencyKeyboardTap(), keyboardCapturePreferred: false, now: { now }
+        )
+        controller.connect(to: "server")
+        try await connection.waitForRegistration()
+        let device = Device(role: .host, name: "Mac mini", installationID: "host", online: true)
+        try await connection.deliver(SignalingMessage(.deviceList([device])))
+        try #require(await controller.requestSession(with: device))
+        try await connection.deliver(SignalingMessage(.sessionStarted(sessionID: "timing", iceServers: [])))
+        peer.onInput?(.opened)
+        controller.setSessionWindowFocused(true)
+        controller.setSessionPictureReady(true)
 
-@Test(.timeLimit(.minutes(1))) @MainActor func statisticsShowWhereTheInputEchoSpentItsTime() async throws {
-    var now = ContinuousClock.now
-    let peer = LatencyControllerPeer { now += .milliseconds(1) }
-    let connection = LatencySignalingConnection()
-    defer { connection.finish() }
-    let controller = ControllerSessionEngine(
-        name: "MacBook", installationID: "controller", makePeer: { _, _ in peer },
-        access: LatencyControllerAccess(), makeConnection: { _ in connection },
-        keyboard: LatencyKeyboardTap(), keyboardCapturePreferred: false, now: { now }
-    )
-    controller.connect(to: "server")
-    try await connection.waitForRegistration()
-    let device = Device(role: .host, name: "Mac mini", installationID: "host", online: true)
-    try await connection.deliver(SignalingMessage(.deviceList([device])))
-    try #require(await controller.requestSession(with: device))
-    try await connection.deliver(SignalingMessage(.sessionStarted(sessionID: "timing", iceServers: [])))
-    peer.onInput?(.opened)
-    controller.setSessionWindowFocused(true)
-    controller.setSessionPictureReady(true)
+        let picture = CGRect(x: 0, y: 0, width: 200, height: 100)
+        for (eventID, event) in [(UInt64(1), ControllerMouseEvent.down(.left, 1)), (2, .up(.left, 1))] {
+            // Sending takes 1 ms, then the echo is on the way for 20 ms.
+            controller.mouse(event, at: CGPoint(x: 100, y: 50), in: picture)
+            now += .milliseconds(20)
+            var echo = InputMessage(eventID, .echo)
+            echo.receivedAt = now
+            // The main thread handles the echo 2 ms after WebRTC delivered it.
+            now += .milliseconds(2)
+            peer.onInput?(.message(echo))
+        }
+        #expect(peer.inputSent.map(\.eventID) == [1, 2])
+        var diagnostics = HostVideoDiagnostics(idleFrames: 0)
+        diagnostics.inputTiming = HostInputTiming(echoes: 2, queueMilliseconds: 3, injectMilliseconds: 1,
+                                                  echoMilliseconds: 0.5, maximumMilliseconds: 6)
+        peer.onInput?(.hostVideoDiagnostics(diagnostics))
 
-    let picture = CGRect(x: 0, y: 0, width: 200, height: 100)
-    for (eventID, event) in [(UInt64(1), ControllerMouseEvent.down(.left, 1)), (2, .up(.left, 1))] {
-        // Sending takes 1 ms, then the echo is on the way for 20 ms.
-        controller.mouse(event, at: CGPoint(x: 100, y: 50), in: picture)
-        now += .milliseconds(20)
-        var echo = InputMessage(eventID, .echo)
-        echo.receivedAt = now
-        // The main thread handles the echo 2 ms after WebRTC delivered it.
-        now += .milliseconds(2)
-        peer.onInput?(.message(echo))
+        let statistics = try #require(await controller.sampleStatistics())
+        let fields = Dictionary(statistics.connectionFields(inputEchoRTT: controller.inputEchoRTT).map { ($0.label, $0.value) },
+                                uniquingKeysWith: { first, _ in first })
+        // Each round trip is 1 ms sending, 20 ms away and 2 ms waiting for the main thread.
+        #expect(fields["输入回显平均"] == "23 毫秒")
+        #expect(fields["回显·控制端发送"] == "1 毫秒")
+        #expect(fields["回显·主机排队"] == "3 毫秒")
+        #expect(fields["回显·主机注入"] == "1 毫秒")
+        #expect(fields["回显·主机发送回显"] == "\(0.5.formatted()) 毫秒")
+        #expect(fields["回显·控制端排队"] == "2 毫秒")
+        // What remains of the 20 ms after the host's 4.5 ms is the network and the data channel.
+        #expect(fields["回显·网络往返"] == "\(15.5.formatted()) 毫秒")
+        let text = try #require(controller.sessionDiagnosticsText)
+        #expect(text.contains("回显·网络往返：\(15.5.formatted()) ms"))
+        #expect(text.contains("主机输入回显：2 次，排队 3 ms，注入 1 ms，发送回显 \(0.5.formatted()) ms，最长 6 ms"))
     }
-    #expect(peer.inputSent.map(\.eventID) == [1, 2])
-    var diagnostics = HostVideoDiagnostics(idleFrames: 0)
-    diagnostics.inputTiming = HostInputTiming(echoes: 2, queueMilliseconds: 3, injectMilliseconds: 1,
-                                              echoMilliseconds: 0.5, maximumMilliseconds: 6)
-    peer.onInput?(.hostVideoDiagnostics(diagnostics))
-
-    let statistics = try #require(await controller.sampleStatistics())
-    let fields = Dictionary(statistics.connectionFields(inputEchoRTT: controller.inputEchoRTT).map { ($0.label, $0.value) },
-                            uniquingKeysWith: { first, _ in first })
-    // Each round trip is 1 ms sending, 20 ms away and 2 ms waiting for the main thread.
-    #expect(fields["输入回显平均"] == "23 毫秒")
-    #expect(fields["回显·控制端发送"] == "1 毫秒")
-    #expect(fields["回显·主机排队"] == "3 毫秒")
-    #expect(fields["回显·主机注入"] == "1 毫秒")
-    #expect(fields["回显·主机发送回显"] == "\(0.5.formatted()) 毫秒")
-    #expect(fields["回显·控制端排队"] == "2 毫秒")
-    // What remains of the 20 ms after the host's 4.5 ms is the network and the data channel.
-    #expect(fields["回显·网络往返"] == "\(15.5.formatted()) 毫秒")
-    let text = try #require(controller.sessionDiagnosticsText)
-    #expect(text.contains("回显·网络往返：\(15.5.formatted()) ms"))
-    #expect(text.contains("主机输入回显：2 次，排队 3 ms，注入 1 ms，发送回显 \(0.5.formatted()) ms，最长 6 ms"))
 }
 
 @MainActor private final class LatencyLoopback {

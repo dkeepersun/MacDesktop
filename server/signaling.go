@@ -79,6 +79,7 @@ type peer struct {
 	accountID       string
 	signedOut       bool // its credential was revoked; the connection is closing
 	supportsResume  bool
+	protocolVersion int
 	resume          *sessionResume
 	outbox          chan any
 	cancel          context.CancelFunc
@@ -383,7 +384,7 @@ func (s *signaling) handle(p *peer, message any) error {
 			other := p.resume.other(p.id)
 			p.resume = nil
 			s.recordSessionEnd(p.id, other, *message)
-		} else if message.Reason != reasonNetworkInterrupted {
+		} else if !message.Reason.interrupted() {
 			s.recordLateEnd(p.id, *message)
 		}
 	default:
@@ -459,6 +460,7 @@ func (s *signaling) register(p *peer, message *registration) error {
 	}
 	p.id = id
 	p.supportsResume = resume != nil
+	p.protocolVersion = message.ProtocolVersion
 	if resume != nil && resume.SessionID != "" && resume.EndReason == nil {
 		p.resume = resume
 	}
@@ -555,6 +557,7 @@ func (s *signaling) startSession(controller *peer, hostInstallationID string, re
 		ControllerInstallationID: controller.id.installationID,
 		Reconnecting:             reconnecting,
 		ConfirmInputChannel:      current.resumable,
+		ProtocolVersion:          serviceProtocolVersion,
 		envelope:                 envelope{Type: typeSessionStarted},
 		SessionID:                current.id,
 	}

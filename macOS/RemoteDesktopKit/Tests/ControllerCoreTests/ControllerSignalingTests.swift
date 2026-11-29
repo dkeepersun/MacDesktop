@@ -5,6 +5,7 @@ import CoreVideo
 import Foundation
 import HostCore
 import Network
+import OSLog
 import RemoteCore
 import Security
 import Synchronization
@@ -3211,7 +3212,7 @@ private enum InputCancellation: CaseIterable {
     first.finish()
     var closure = firstPeer.closure.stream.makeAsyncIterator()
     _ = await closure.next()
-    #expect(controller.state == .disconnected(.networkInterrupted))
+    #expect(controller.state == .disconnected(.serverUnreachable))
     #expect(controller.hosts.isEmpty)
     #expect(try await !controller.requestSession(with: host))
 
@@ -6343,7 +6344,7 @@ private final class InputTestVideoSink: SharedDisplayVideoSink {
     #expect(fixture.controller.state == .reconnecting)
     clock.advance(to: 60)
     try #require(await waitFor(.seconds(1)) { !fixture.controller.state.active })
-    #expect(fixture.controller.state == .disconnected(.networkInterrupted))
+    #expect(fixture.controller.state == .disconnected(.hostOffline))
     #expect(fixture.controller.sessionHostID == nil)
     #expect(fixture.connection.requestedHosts.count == 10)
 }
@@ -6375,7 +6376,7 @@ private final class InputTestVideoSink: SharedDisplayVideoSink {
     clock.advance(to: 60)
     let lastEnd = SignalingMessage(.sessionEnded(sessionID: stalledID, reason: .networkInterrupted))
     try #require(await waitFor(.seconds(1)) { fixture.connection.sent.last == lastEnd })
-    #expect(fixture.controller.state == .disconnected(.networkInterrupted))
+    #expect(fixture.controller.state == .disconnected(.reconnectTimedOut))
     #expect(fixture.controller.sessionHostID == nil)
 }
 
@@ -6629,7 +6630,7 @@ private final class InputTestVideoSink: SharedDisplayVideoSink {
     #expect(controller.state == (recovers ? .direct : .reconnecting))
     clock.advance(to: 60)
     if !recovers {
-        try #require(await waitFor(.seconds(1)) { controller.state == .disconnected(.networkInterrupted) })
+        try #require(await waitFor(.seconds(1)) { controller.state == .disconnected(.serverUnreachable) })
         #expect(controller.sessionHostID == nil)
         try #require(await waitFor(.seconds(1)) { !listConnection.sent.isEmpty })
         try await listConnection.deliver(list)
@@ -7063,11 +7064,151 @@ private final class InputTestVideoSink: SharedDisplayVideoSink {
     })
     clock.advance(to: 60)
     try #require(await waitFor(.seconds(1)) { !fixture.controller.state.active })
-    #expect(fixture.controller.state == .disconnected(.networkInterrupted))
+    #expect(fixture.controller.state == .disconnected(.reconnectTimedOut))
     #expect(fixture.controller.sessionHostID == nil)
     clock.advance(to: 90)
     await Task.yield()
     #expect(fixture.connection.sent.filter { $0.kind == .sessionRequest }.count == 2)
+}
+
+/// What the Go service sends: protocol 2 or later understands the relay reasons (DKS-273).
+private func goSessionStart(_ id: String, iceServers: [ICEServer] = [], serviceProtocol: Int?) throws -> SignalingMessage {
+    let start = SignalingMessage(.sessionStarted(sessionID: id, iceServers: iceServers))
+    var json = try #require(try JSONSerialization.jsonObject(with: JSONEncoder().encode(start)) as? [String: Any])
+    json["protocolVersion"] = serviceProtocol
+    return try JSONDecoder().decode(SignalingMessage.self, from: JSONSerialization.data(withJSONObject: json))
+}
+
+/// Whether the controller logged `message` since `date`, as a diagnostics export reads the log.
+/// Tests run in parallel, so other sessions' lines may arrive first.
+private func loggedSession(_ message: String, since date: Date) async throws -> Bool {
+    let predicate = NSPredicate(format: "subsystem == %@ AND category == %@", "com.dkeepersun.macdesktop.controller", "session")
+    for _ in 0..<50 {
+        let store = try OSLogStore(scope: .currentProcessIdentifier)
+        if try store.getEntries(at: store.position(date: date), matching: predicate)
+            .contains(where: { ($0 as? OSLogEntryLog)?.composedMessage == message }) { return true }
+        try await Task.sleep(for: .milliseconds(100))
+    }
+    return false
+}
+
+private extension FakeSignalingConnection {
+    /// Reasons the App derives itself never reach the Go service.
+    var sentEndReasons: [DisconnectReason] {
+        sent.compactMap { if case let .sessionEnded(_, reason) = $0.payload { reason } else { nil } }
+    }
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: [nil, 1, 2] as [Int?], [false, true])
+@MainActor func controllerNamesTheRelayWhenICEFailsBeforeTheSessionIsEstablished(
+    serviceProtocol: Int?, issuesRelay: Bool
+) async throws {
+    let since = Date.now
+    let fixture = try await ControllerFixture()
+    defer { fixture.connection.finish() }
+    let relay = [ICEServer(urls: ["turns:relay.example.test:5349?transport=tcp"], username: "u", credential: "c")]
+    try #require(await fixture.controller.requestSession(with: fixture.host))
+    try await fixture.connection.deliver(goSessionStart(
+        "session-1", iceServers: issuesRelay ? relay : [], serviceProtocol: serviceProtocol
+    ))
+    await fixture.peer.onPathChange?(.iceFailed)
+
+    let reason: DisconnectReason = issuesRelay ? .relayUnreachable : .relayNotConfigured
+    #expect(fixture.controller.state == .disconnected(reason))
+    #expect(fixture.controller.state.label == (issuesRelay
+        ? "已断开（无法建立连接：中继服务器不可用，连不上 TURN 服务器）"
+        : "已断开（无法建立连接：中继服务器不可用，Go 服务没有配置 TURN）"))
+    // A Go service before protocol 2 closes the connection with 1008 for a reason it does not know.
+    let sent: DisconnectReason = serviceProtocol == 2 ? reason : .networkInterrupted
+    try #require(await waitFor(.seconds(1)) { fixture.connection.sentEndReasons == [sent] })
+    #expect(try await loggedSession("Session ended reason=\(reason.rawValue)", since: since))
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func iceFailureOfAnEstablishedSessionStillReconnects() async throws {
+    let fixture = try await ControllerFixture()
+    defer { fixture.connection.finish() }
+    try #require(await fixture.controller.requestSession(with: fixture.host))
+    let relay = [ICEServer(urls: ["turn:relay.example.test:3478"], username: "u", credential: "c")]
+    try await fixture.connection.deliver(goSessionStart("session-1", iceServers: relay, serviceProtocol: 2))
+    fixture.peer.onInput?(.opened)
+    await fixture.peer.onPathChange?(.iceFailed)
+    #expect(fixture.controller.state == .reconnecting)
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func controllerShowsTheRelayReasonTheHostReports() async throws {
+    let fixture = try await ControllerFixture()
+    defer { fixture.connection.finish() }
+    try #require(await fixture.controller.requestSession(with: fixture.host))
+    try await fixture.connection.deliver(goSessionStart("session-1", serviceProtocol: 2))
+    try await fixture.connection.deliver(SignalingMessage(.sessionEnded(sessionID: "session-1", reason: .relayNotConfigured)))
+    #expect(fixture.controller.state == .disconnected(.relayNotConfigured))
+    #expect(fixture.controller.hosts == [fixture.host])
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func relayReasonOfAReconnectAttemptKeepsReconnecting() async throws {
+    let clock = ReconnectClock()
+    let fixture = try await ControllerFixture(now: { clock.now }, sleepUntil: clock.sleep)
+    defer { fixture.connection.finish() }
+    try await fixture.startSession(openInput: true)
+    await fixture.peer.onPathChange?(.failed)
+    clock.advance(to: 1)
+    try #require(await waitFor(.seconds(1)) { fixture.connection.requestedHosts.count == 2 })
+    try await fixture.connection.deliver(goSessionStart("attempt-1", serviceProtocol: 2))
+
+    // Neither the replacement nor the original session failing on the relay ends the 60-second budget.
+    try await fixture.connection.deliver(SignalingMessage(.sessionEnded(sessionID: "attempt-1", reason: .relayUnreachable)))
+    #expect(fixture.controller.state == .reconnecting)
+    try await fixture.connection.deliver(SignalingMessage(.sessionEnded(sessionID: "session-1", reason: .relayNotConfigured)))
+    #expect(fixture.controller.state == .reconnecting)
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func reconnectDeadlineNamesTheMacMiniWhenItWentOffline() async throws {
+    let since = Date.now
+    let clock = ReconnectClock()
+    let fixture = try await ControllerFixture(now: { clock.now }, sleepUntil: clock.sleep)
+    defer { fixture.connection.finish() }
+    try await fixture.startSession(openInput: true)
+    await fixture.peer.onPathChange?(.failed)
+    let offline = Device(role: .host, name: "Mac mini", installationID: "mini-1", online: false)
+    try await fixture.connection.deliver(SignalingMessage(.deviceList([offline])))
+
+    clock.advance(to: 60)
+    try #require(await waitFor(.seconds(1)) { !fixture.controller.state.active })
+    #expect(fixture.controller.state == .disconnected(.hostOffline))
+    #expect(fixture.controller.state.label == "已断开（Mac mini 已离线，可能已休眠或断网）")
+    #expect(fixture.connection.sentEndReasons.allSatisfy { $0 == .networkInterrupted })
+    #expect(try await loggedSession("Session ended reason=hostOffline", since: since))
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func sessionRequestThatCannotReachTheGoServiceSaysSo() async throws {
+    struct WriteFailed: Error {}
+    let fixture = try await ControllerFixture()
+    defer { fixture.connection.finish() }
+    fixture.connection.forward = { message in
+        if message.kind == .sessionRequest { throw WriteFailed() }
+    }
+    await #expect(throws: WriteFailed.self) { try await fixture.controller.requestSession(with: fixture.host) }
+    #expect(fixture.controller.state == .disconnected(.serverUnreachable))
+    #expect(fixture.controller.state.label == "已断开（连不上 Go 服务，请检查本机网络）")
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func recoveredReconnectLogsHowLongItTook() async throws {
+    let clock = ReconnectClock()
+    var logs: [String] = []
+    let fixture = try await ControllerFixture(
+        now: { clock.now }, sleepUntil: clock.sleep, logSessionReconnect: { logs.append($0) }
+    )
+    defer { fixture.connection.finish() }
+    try await fixture.startSession(openInput: true)
+    clock.advance(to: .milliseconds(500))
+    await fixture.peer.onPathChange?(.failed)
+    clock.advance(to: .milliseconds(1_500))
+    try #require(await waitFor(.seconds(1)) { fixture.connection.requestedHosts.count == 2 })
+    try await fixture.connection.deliver(SignalingMessage(.sessionStarted(sessionID: "attempt-1", iceServers: [])))
+    clock.advance(to: .milliseconds(3_000))
+    fixture.controller.setSessionPictureReady(true)
+    #expect(fixture.controller.reconnectStartedAt == nil)
+    #expect(logs.last == "Session reconnect recovered after=2.5s")
 }
 
 @Test(.timeLimit(.minutes(1)), arguments: [true, false])
@@ -7110,7 +7251,7 @@ private final class InputTestVideoSink: SharedDisplayVideoSink {
         await controller.disconnect()
     }
     try #require(await waitFor(.seconds(1)) { !controller.state.active })
-    #expect(controller.state == .disconnected(timesOut ? .networkInterrupted : .peerEnded))
+    #expect(controller.state == .disconnected(timesOut ? .serverUnreachable : .peerEnded))
 
     try #require(await waitFor(.seconds(1)) { offlineListConnection.sent.first?.kind == .registerController })
     offlineListConnection.finish()
