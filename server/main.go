@@ -58,7 +58,7 @@ type signalingServer struct {
 }
 
 func newSignalingServer(turn turnConfig) (*signalingServer, error) {
-	tlsConfig, err := loadTLSConfig()
+	tlsConfig, certificateExpiry, err := loadTLSConfig()
 	if err != nil {
 		return nil, err
 	}
@@ -86,7 +86,9 @@ func newSignalingServer(turn turnConfig) (*signalingServer, error) {
 	signaling.shareCodes = accounts
 	handler := http.NewServeMux()
 	handler.Handle("/api/accounts/", newAccountsHandler(accounts))
-	newAdminConsole(signaling, accounts).register(handler)
+	console := newAdminConsole(signaling, accounts)
+	console.certificateExpiry = certificateExpiry
+	console.register(handler)
 	handler.Handle("/", signaling.handler())
 	return &signalingServer{
 		Server: &http.Server{

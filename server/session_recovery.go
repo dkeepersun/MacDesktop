@@ -205,6 +205,7 @@ func (s *signaling) relay(current *session, sender deviceID, message any) {
 }
 
 func (s *signaling) endSession(current *session, sender deviceID, message sessionEnded) {
+	s.rememberEndedSession(current, message.Reason)
 	s.removeSession(current)
 	// The reasons the apps reconnect after; the host menu keeps counting for the same ones (DKS-276).
 	if host := s.devices[current.host]; host != nil {

@@ -121,6 +121,9 @@ type registration struct {
 	// Registrations without a version predate DKS-257 and count as protocol 0.
 	ProtocolVersion int    `json:"protocolVersion,omitempty"`
 	AppVersion      string `json:"appVersion,omitempty"`
+	// The macOS version, as ProcessInfo.operatingSystemVersionString words it (DKS-511). Apps before
+	// it send none; the admin console then shows —.
+	OSVersion string `json:"osVersion,omitempty"`
 }
 
 // An empty object opts in. A report identifies an open or recently ended session.

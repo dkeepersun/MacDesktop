@@ -43,6 +43,11 @@ type registeredDevice struct {
 	removedPeerEnds map[deviceID]sessionEnded
 	// The host's last interrupted session, which an automatic reconnect from the same controller continues.
 	lastSession *interruptedSessionStart
+	// What the admin console shows about the device's connection (DKS-511). They live in memory only,
+	// so a restarted Go service shows — until the device registers again.
+	osVersion      string
+	source         sourceEndpoint // where it last connected from
+	lastDisconnect *deviceDisconnect
 	// The hosts of other accounts a signed-in controller may see and control with their share codes
 	// (DKS-508), by host installation ID, with the ID of the code that granted each. They last while
 	// the controller is connected: it sends its codes again after it registers.
@@ -134,6 +139,7 @@ type peer struct {
 	id              deviceID
 	accountID       string
 	address         string // clientAddress, which wrong share codes count against
+	source          sourceEndpoint
 	// A host's credential digest, which its share code belongs to.
 	credentialDigest string
 	// A host that said it offers share codes (registration.SupportsShareCodes).
@@ -158,6 +164,8 @@ type session struct {
 	answered   bool
 	inputReady bool
 	inputCheck *deviceID
+	// What the controller reports about the session's path and quality (DKS-512); nil until then.
+	quality *sessionQuality
 }
 
 func (s *session) other(id deviceID) deviceID {
@@ -180,6 +188,7 @@ type signaling struct {
 	registryPath      string
 	offlineDevices    []deviceID // oldest disconnect first
 	stopping          bool
+	recentSessions    []endedSession // oldest first, at most maxRecentSessions
 	revision          string
 	changed           chan struct{}
 }
@@ -247,6 +256,7 @@ func (s *signaling) connect(w http.ResponseWriter, r *http.Request) {
 		conn:            conn,
 		connectionOrder: order,
 		address:         clientAddress(r),
+		source:          sourceAddress(r),
 		outbox:          make(chan any, 32),
 		cancel:          cancel,
 	}
@@ -486,12 +496,14 @@ func (s *signaling) register(p *peer, message *registration) error {
 	entry := &registeredDevice{
 		name: message.Name, accountID: p.accountID,
 		protocolVersion: message.ProtocolVersion, appVersion: message.AppVersion,
+		osVersion: shownOSVersion(message), source: p.source,
 		lastSeen: time.Now().UTC(), peer: p,
 		connectionOrder: p.connectionOrder, sessions: make(map[string]*session),
 	}
 	// An installation that signed in to another account keeps nothing from the old one.
 	sameAccount := previous == nil || previous.accountID == entry.accountID
 	if previous != nil {
+		entry.lastDisconnect = previous.lastDisconnect
 		if previous.sessions != nil {
 			entry.sessions = previous.sessions
 		}
@@ -523,6 +535,7 @@ func (s *signaling) register(p *peer, message *registration) error {
 	for _, current := range entry.sessions {
 		if sameAccount && resume != nil && resume.SessionID == current.id && resume.other(id) == current.other(id) {
 			if resume.EndReason != nil {
+				s.rememberEndedSession(current, *resume.EndReason)
 				s.removeSession(current)
 				continue
 			}
@@ -657,6 +670,7 @@ func (s *signaling) disconnect(p *peer, interrupted bool) {
 	if interrupted {
 		reason = reasonNetworkInterrupted
 	}
+	entry.lastDisconnect = &deviceDisconnect{reason: reason, at: entry.lastSeen}
 	for _, current := range entry.sessions {
 		if interrupted && current.resumable && s.checkInputAfterDisconnect(current, p.id) {
 			continue

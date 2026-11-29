@@ -22,6 +22,17 @@ type registeredDeviceSnapshot struct {
 	ProtocolVersion int
 	Online          bool
 	LastSeen        time.Time
+	OSVersion       string
+	Source          sourceEndpoint
+	// What an online host last reported (DKS-276), labeled for the console.
+	HostStatus     []consoleHostStatus
+	LastDisconnect *consoleDisconnect
+}
+
+// consoleDisconnect is a device's last disconnect as the console shows it.
+type consoleDisconnect struct {
+	Text string
+	At   time.Time
 }
 
 func (s *signaling) registeredDevices() []registeredDeviceSnapshot {
@@ -29,10 +40,22 @@ func (s *signaling) registeredDevices() []registeredDeviceSnapshot {
 	defer s.mu.Unlock()
 	devices := make([]registeredDeviceSnapshot, 0, len(s.devices))
 	for id, entry := range s.devices {
-		devices = append(devices, registeredDeviceSnapshot{
+		snapshot := registeredDeviceSnapshot{
 			Role: id.role, InstallationID: id.installationID, Name: entry.name, AppVersion: entry.appVersion,
 			ProtocolVersion: entry.protocolVersion, Online: entry.peer != nil, LastSeen: entry.lastSeen,
-		})
+			OSVersion: entry.osVersion, Source: entry.source,
+		}
+		if snapshot.Online && entry.reportsState {
+			var inUseBy string
+			if controller := s.sessionController(entry); controller != nil {
+				inUseBy = controller.Name
+			}
+			snapshot.HostStatus = hostStatusShown(entry.status, inUseBy)
+		}
+		if last := entry.lastDisconnect; last != nil {
+			snapshot.LastDisconnect = &consoleDisconnect{Text: endReasonText(last.reason), At: last.at}
+		}
+		devices = append(devices, snapshot)
 	}
 	sort.Slice(devices, func(i, j int) bool {
 		if devices[i].Role != devices[j].Role {
@@ -117,6 +140,10 @@ func (s *signaling) teardownDevice(id deviceID, entry *registeredDevice, status 
 		}
 	}
 	s.offlineDevices = slices.DeleteFunc(s.offlineDevices, func(offline deviceID) bool { return offline == id })
+	// The console lists a removed device nowhere, its ended sessions included.
+	s.recentSessions = slices.DeleteFunc(s.recentSessions, func(ended endedSession) bool {
+		return ended.host == id || ended.controller == id
+	})
 	if p := entry.peer; p != nil {
 		// The connection's own disconnect finds the device gone and leaves the registry alone.
 		go p.conn.Close(status, reason)
