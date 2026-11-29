@@ -11,22 +11,29 @@ public enum InputChannelEvent: Sendable {
     case hostVideoDiagnostics(HostVideoDiagnostics)
     case sessionVideo(SessionVideoRequest)
     case hostCaptureStatus(HostCaptureStatus)
-    /// The controller ended the session on purpose and is closing its peer.
-    case sessionEnded
+    /// The other end ended the session on purpose and is closing its peer. A host gives its reason, either
+    /// `peerEnded` or `hostDisconnected` (DKS-483); a controller gives none.
+    case sessionEnded(DisconnectReason?)
     case closed
 }
 
-/// Sent by the controller on the input channel just before it closes the peer for a session the user ended.
+/// Sent on the input channel just before a peer closes for a session ended on purpose: by the controller
+/// when the user ends it (DKS-470), by the host when someone disconnects it on the Mac mini, signs out or
+/// quits the host (DKS-483).
 ///
-/// The peer belongs to one session, so the notice needs no session ID. It reaches the host while the
-/// Go service is unreachable. A host that predates this message drops it like any other unknown
-/// input-channel message.
+/// The peer belongs to one session, so the notice needs no session ID. It reaches the other end while the
+/// Go service is unreachable. An App that predates this message drops it like any other unknown
+/// input-channel message, and controllers before DKS-483 ignore it.
 package struct SessionEndNotice: Codable, Sendable {
     private enum Kind: String, Codable { case sessionEnd }
     package static let maxFrameBytes = 64
     private var type = Kind.sessionEnd
+    /// Only the host sends one.
+    package let reason: DisconnectReason?
 
-    package init() {}
+    package init(reason: DisconnectReason? = nil) {
+        self.reason = reason
+    }
 }
 
 package enum InputChannelMessage {
@@ -35,7 +42,7 @@ package enum InputChannelMessage {
     case hostVideoDiagnostics(HostVideoDiagnostics)
     case sessionVideo(SessionVideoRequest)
     case hostCaptureStatus(HostCaptureStatus)
-    case sessionEnd
+    case sessionEnd(SessionEndNotice)
 }
 
 package struct InputChannelReceiver {
@@ -60,8 +67,8 @@ package struct InputChannelReceiver {
            let status = try? decoder.decode(HostCaptureStatus.self, from: data) {
             return .hostCaptureStatus(status)
         }
-        if data.count <= SessionEndNotice.maxFrameBytes, (try? decoder.decode(SessionEndNotice.self, from: data)) != nil {
-            return .sessionEnd
+        if data.count <= SessionEndNotice.maxFrameBytes, let notice = try? decoder.decode(SessionEndNotice.self, from: data) {
+            return .sessionEnd(notice)
         }
         return cursorReceiver.receive(data).map(InputChannelMessage.cursor)
     }
@@ -152,11 +159,14 @@ public extension SharedDisplayVideoSink {
     /// Applies the controller's picture settings to the shared display sender without renegotiating.
     func applySessionVideo(_ request: SessionVideoRequest)
     func closeWithFinalStatistics() -> Task<PeerStatistics?, Never>
+    /// Tells the controller over the input channel why the host ends the session (DKS-483).
+    func sendSessionEnd(reason: DisconnectReason) -> Bool
 }
 
 public extension HostSessionPeer {
     var encoderAcceleration: VideoEncoderAcceleration { .unknown }
     func applySessionVideo(_ request: SessionVideoRequest) {}
+    func sendSessionEnd(reason: DisconnectReason) -> Bool { false }
 }
 
 public enum ICEConnectivityChange: Equatable, Sendable { case disconnected, restored }

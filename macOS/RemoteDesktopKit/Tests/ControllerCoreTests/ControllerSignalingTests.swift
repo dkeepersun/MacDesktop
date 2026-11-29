@@ -4019,6 +4019,7 @@ private let smallCursorPNG = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAIAAA
 
 /// Only keeps a lost message from hanging the test. The real WebRTC loopback runs on its own threads and reports
 /// to the main actor, so a loaded machine can delay each step by seconds; three waits stay inside the time limit.
+/// Tests on fake adapters use it for the same reason: a loaded machine can starve the main actor too.
 private let loopbackHangLimit: Duration = .seconds(15)
 
 @Test(.timeLimit(.minutes(1)), arguments: [false, true])
@@ -4077,6 +4078,63 @@ private let loopbackHangLimit: Duration = .seconds(15)
     }
     #expect(try await waitFor(loopbackHangLimit) { host.state == .disconnected(.peerEnded) })
     #expect(logs == ["Input channel end classification=normal reason=peerEnded"])
+    await host.close()
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: [false, true])
+@MainActor func webRTCLoopbackEndsTheControllerSessionWhenTheHostEndsItWithoutSignaling(quits: Bool) async throws {
+    let connection = FakeSignalingConnection()
+    defer { connection.finish() }
+    WebRTCSessionFactory.initializeWebRTC()
+    let factory = RTCPeerConnectionFactory(
+        encoderFactory: LoopbackVideoEncoderFactory(), decoderFactory: LoopbackVideoDecoderFactory()
+    )
+    let controllerPeer = try WebRTCSessionFactory(factory: factory).makePeer(iceServers: [], codec: .h264)
+    let hostPeer = try WebRTCSessionFactory(factory: factory).makePeer(iceServers: [], codec: .h264)
+    let controller = ControllerSessionEngine(
+        name: "MacBook", installationID: "controller", makePeer: { _, _ in controllerPeer },
+        access: FakeControllerPermissionAccess(), makeConnection: { _ in connection }, keyboard: FakeKeyboardTap()
+    )
+    var signalingUp = true
+    // Never connected, so it reads no access key; it only ends the session the way quitting the host does.
+    let hostSignaling = HostSignaling()
+    let host = HostSessionEngine(
+        capture: InputTestCapture(size: CGSize(width: 640, height: 480)), access: GrantedHostPermissionAccess(),
+        makePeer: { _, _ in hostPeer }, send: { message in
+            guard signalingUp else { throw CancellationError() }
+            try await connection.deliver(message)
+        }
+    )
+    connection.forward = { [weak host] message in
+        guard signalingUp else { throw CancellationError() }
+        try await host?.receive(message)
+    }
+
+    controller.connect(to: "loopback")
+    try await connection.waitForRegistration()
+    let device = Device(role: .host, name: "Mac mini", installationID: "host", online: true)
+    try await connection.deliver(SignalingMessage(.deviceList([device])))
+    try #require(await controller.requestSession(with: device))
+    let start = SignalingMessage(.sessionStarted(sessionID: "loopback", iceServers: []))
+    try await connection.deliver(start)
+    try await host.receive(start)
+    try #require(await waitFor(loopbackHangLimit) {
+        host.state == .direct && controller.state == .direct && controller.canSendShortcuts
+    })
+
+    signalingUp = false
+    if quits {
+        await hostSignaling.shutdown(engine: host)
+        #expect(host.state == .disconnected(.hostDisconnected))
+    } else {
+        await host.disconnect()
+        #expect(host.state == .disconnected(.peerEnded))
+    }
+    let reason: DisconnectReason = quits ? .hostDisconnected : .peerEnded
+    // Before DKS-483 the controller reconnected here for up to 60 seconds.
+    try #require(await waitFor(loopbackHangLimit) { !controller.state.active })
+    #expect(controller.state == .disconnected(reason))
+    #expect(controller.reconnectStartedAt == nil)
     await host.close()
 }
 
@@ -6466,6 +6524,47 @@ private final class InputTestVideoSink: SharedDisplayVideoSink {
     #expect(connection.requestedHosts.count == 2)
 }
 
+@Test(.timeLimit(.minutes(1)))
+@MainActor func lateEndOfTheOriginalSessionKeepsAReplacementWhoseInputOpenedBeforeItsFirstFrame() async throws {
+    let clock = ReconnectClock()
+    let connection = FakeSignalingConnection()
+    let original = AnswerPeer()
+    let replacement = AnswerPeer()
+    var peers = [original, replacement]
+    let host = Device(role: .host, name: "Mac mini", installationID: "mini-1", online: true)
+    let controller = ControllerSessionEngine(
+        name: "MacBook", installationID: "install-1", makePeer: { _, _ in peers.removeFirst() },
+        access: FakeControllerPermissionAccess(), makeConnection: { _ in connection }, keyboard: FakeKeyboardTap(),
+        now: { clock.now }, sleepUntil: clock.sleep
+    )
+    defer { connection.finish() }
+    controller.connect(to: "server")
+    try await connection.waitForRegistration()
+    try await connection.deliver(SignalingMessage(.deviceList([host])))
+    try #require(await controller.requestSession(with: host))
+    try await connection.deliver(SignalingMessage(.sessionStarted(sessionID: "original", iceServers: [])))
+    controller.setSessionPictureReady(true)
+    original.onInput?(.opened)
+    await original.onPathChange?(.failed)
+    clock.advance(to: 1)
+    try #require(await waitFor(loopbackHangLimit) { connection.requestedHosts.count == 2 })
+    try await connection.deliver(SignalingMessage(.sessionStarted(sessionID: "replacement", iceServers: [])))
+    await replacement.onPathChange?(.direct)
+
+    // The replacement's input opens before its first frame, then the original session's end arrives late.
+    replacement.onInput?(.opened)
+    try await connection.deliver(SignalingMessage(.sessionEnded(sessionID: "original", reason: .sharedDisplayChanged)))
+    #expect(!replacement.closed)
+    #expect(controller.state == .reconnecting)
+
+    controller.setSessionPictureReady(true)
+    #expect(controller.state == .direct)
+    #expect(controller.reconnectStartedAt == nil)
+    #expect(!replacement.closed)
+    #expect(!connection.sent.contains(SignalingMessage(.sessionEnded(sessionID: "replacement", reason: .peerEnded))))
+    #expect(connection.requestedHosts.count == 2)
+}
+
 @Test(.timeLimit(.minutes(1)), arguments: [true, false])
 @MainActor func reconnectWaitsForTheGoServiceCloseReplyOrAbortsAfterOneSecond(closesEarly: Bool) async throws {
     let clock = ReconnectClock()
@@ -7405,6 +7504,146 @@ private enum OfflineSessionEnd: CaseIterable { case closeWindow, disconnect, clo
     }
     _ = await shutdown.value
     #expect(fixture.peer.closed)
+}
+
+private enum HostSessionEnd: CaseIterable {
+    case disconnectFromMenu, quitOrSignOut, unknownReason, disconnectDuringReconnect, quitDuringReconnect
+
+    var duringReconnect: Bool { self == .disconnectDuringReconnect || self == .quitDuringReconnect }
+
+    /// What the host puts in its notice, and what the controller then shows.
+    var notice: (sent: DisconnectReason, shown: DisconnectReason) {
+        switch self {
+        case .disconnectFromMenu, .disconnectDuringReconnect: (.peerEnded, .peerEnded)
+        case .quitOrSignOut, .quitDuringReconnect: (.hostDisconnected, .hostDisconnected)
+        case .unknownReason: (.other, .peerEnded)
+        }
+    }
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: HostSessionEnd.allCases)
+@MainActor private func hostEndingTheSessionOverInputWhileSignalingIsDownEndsItWithoutReconnecting(
+    end: HostSessionEnd
+) async throws {
+    let clock = ReconnectClock()
+    let original = FakeSignalingConnection()
+    let restored = FakeSignalingConnection()
+    let peer = AnswerPeer()
+    let replacement = AnswerPeer()
+    var peers = [peer, replacement]
+    var connections = [original, restored].makeIterator()
+    let host = Device(role: .host, name: "Mac mini", installationID: "mini-1", online: true)
+    let controller = ControllerSessionEngine(
+        name: "MacBook", installationID: "install-1", makePeer: { _, _ in peers.removeFirst() },
+        makeConnection: { _ in connections.next() }, now: { clock.now }, sleepUntil: clock.sleep
+    )
+    defer {
+        original.finish()
+        restored.finish()
+    }
+    controller.connect(to: "server")
+    try await original.waitForRegistration()
+    try await original.deliver(SignalingMessage(.deviceList([host])))
+    try #require(await controller.requestSession(with: host))
+    try await original.deliver(SignalingMessage(.sessionStarted(sessionID: "original", iceServers: [])))
+    controller.setSessionPictureReady(true)
+    peer.onInput?(.opened)
+    await peer.onPathChange?(.direct)
+
+    var ending = (peer: peer, sessionID: "original")
+    if end.duringReconnect {
+        // The replacement's input opened, its first frame has not arrived yet.
+        await peer.onPathChange?(.failed)
+        clock.advance(to: 1)
+        try #require(await waitFor(loopbackHangLimit) { original.requestedHosts.count == 2 })
+        try await original.deliver(SignalingMessage(.sessionStarted(sessionID: "replacement", iceServers: [])))
+        replacement.onInput?(.opened)
+        try #require(controller.state == .reconnecting)
+        ending = (replacement, "replacement")
+    }
+    original.finish()
+    try #require(await waitFor(loopbackHangLimit) { controller.serverStatus == .reconnecting })
+    let sentBefore = original.sent
+
+    let input = try #require(ending.peer.onInput)
+    input(.sessionEnded(end.notice.sent))
+    // The host closes its peer right after the notice.
+    input(.closed)
+    input(.sessionEnded(end.notice.sent))
+    await ending.peer.onPathChange?(.failed)
+
+    #expect(controller.state == .disconnected(end.notice.shown))
+    #expect(controller.reconnectStartedAt == nil)
+    #expect(ending.peer.closed)
+    clock.advance(to: 61)
+    await mainQueueTurn(afterMilliseconds: 25)
+    #expect(controller.state == .disconnected(end.notice.shown))
+    #expect(original.sent == sentBefore)
+    // Signaling comes back for the host list and reports the end, without asking for the session again.
+    try #require(await waitFor(loopbackHangLimit) { restored.sent.first?.kind == .registerController })
+    #expect(restored.sent.first?.sessionResume == SessionResume(
+        sessionID: ending.sessionID, peerInstallationID: host.installationID, endReason: .peerEnded
+    ))
+    try await restored.deliver(SignalingMessage(.deviceList([host])))
+    #expect(restored.requestedHosts.isEmpty)
+    #expect(controller.state == .disconnected(end.notice.shown))
+}
+
+@Test(.timeLimit(.minutes(1)))
+@MainActor func hostEndingTheSessionOverInputIsReportedToTheGoServiceRightAway() async throws {
+    let fixture = try await ControllerFixture()
+    defer { fixture.connection.finish() }
+    try await fixture.startSession(openInput: true)
+    await fixture.peer.onPathChange?(.direct)
+
+    fixture.peer.onInput?(.sessionEnded(.hostDisconnected))
+    #expect(fixture.controller.state == .disconnected(.hostDisconnected))
+    let end = SignalingMessage(.sessionEnded(sessionID: "session-1", reason: .peerEnded))
+    try #require(await waitFor(loopbackHangLimit) { fixture.connection.sent.last == end })
+    // The Go service's copy of the host's own report arrives later and changes nothing.
+    try await fixture.connection.deliver(SignalingMessage(.sessionEnded(sessionID: "session-1", reason: .hostDisconnected)))
+    #expect(fixture.controller.state == .disconnected(.hostDisconnected))
+    #expect(fixture.connection.sent.filter { $0.kind == .sessionEnded } == [end])
+}
+
+@Test(.timeLimit(.minutes(1)))
+@MainActor func endNoticeFromThePeerOfAnEarlierSessionLeavesTheReplacementReconnecting() async throws {
+    let clock = ReconnectClock()
+    let connection = FakeSignalingConnection()
+    let original = AnswerPeer()
+    let replacement = AnswerPeer()
+    var peers = [original, replacement]
+    let host = Device(role: .host, name: "Mac mini", installationID: "mini-1", online: true)
+    let controller = ControllerSessionEngine(
+        name: "MacBook", installationID: "install-1", makePeer: { _, _ in peers.removeFirst() },
+        makeConnection: { _ in connection }, now: { clock.now }, sleepUntil: clock.sleep
+    )
+    defer { connection.finish() }
+    controller.connect(to: "server")
+    try await connection.waitForRegistration()
+    try await connection.deliver(SignalingMessage(.deviceList([host])))
+    try #require(await controller.requestSession(with: host))
+    try await connection.deliver(SignalingMessage(.sessionStarted(sessionID: "original", iceServers: [])))
+    controller.setSessionPictureReady(true)
+    original.onInput?(.opened)
+    await original.onPathChange?(.direct)
+    let originalInput = try #require(original.onInput)
+
+    // A network failure without a notice still reconnects.
+    originalInput(.closed)
+    await original.onPathChange?(.failed)
+    #expect(controller.state == .reconnecting)
+    clock.advance(to: 1)
+    try #require(await waitFor(loopbackHangLimit) { connection.requestedHosts.count == 2 })
+    try await connection.deliver(SignalingMessage(.sessionStarted(sessionID: "replacement", iceServers: [])))
+    replacement.onInput?(.opened)
+
+    originalInput(.sessionEnded(.peerEnded))
+    #expect(controller.state == .reconnecting)
+    #expect(!replacement.closed)
+    controller.setSessionPictureReady(true)
+    await replacement.onPathChange?(.direct)
+    #expect(controller.state == .direct)
 }
 
 private enum NoSessionEndNotice: CaseIterable { case iceBlip, peerFails, quitBeforeInputOpens }

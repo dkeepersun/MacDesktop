@@ -1376,11 +1376,11 @@ enum MouseInputDropReason: String {
         let id = session?.id ?? reconnection?.sessionIDToEnd
         finishReconnect(reason)
         // Keep the host list usable after the session budget ends. Registration here is
-        // independent of session requests, including when an unknown reply requires a new socket.
-        let shouldRestoreHostList = pendingRequest || reason == .peerEnded || reason.isInterruption
-        if pendingRequest || socket == nil { discardConnection() }
-        if shouldRestoreHostList, socket == nil, let address {
-            startConnection(address: address, accessKey: accessKey)
+        // independent of session requests, including when an unknown reply requires a new socket, or when
+        // the host ended the session over the peer while signaling was down (DKS-483).
+        if pendingRequest || socket == nil {
+            discardConnection()
+            if let address { startConnection(address: address, accessKey: accessKey) }
         }
         let endReason: DisconnectReason = reason.isInterruption ? .networkInterrupted : .peerEnded
         return id.flatMap { notifyEnd(id: $0, reason: endReason) }
@@ -1489,6 +1489,9 @@ enum MouseInputDropReason: String {
                     case .opened where inputChannelState == .connecting:
                         inputChannelState = .open
                         priorSessionIDsUntilInput.removeAll()
+                        // The replacement's input can open before its first frame. From now on a late end of an
+                        // earlier session no longer ends this one (DKS-483).
+                        reconnection?.sessionIDs = [id]
                         if reconnection == nil { markSessionEstablished() }
                         inputLogger.notice("Input channel opened")
                         sendVideoRequest()
@@ -1508,6 +1511,19 @@ enum MouseInputDropReason: String {
                         hostDisplayChange = nil
                         inputEchoRTTAtChannelClose = inputEchoRTT ?? inputEchoRTTAtChannelClose
                         clearInput()
+                    case .sessionEnded(let notice) where inputChannelState == .open && !isShuttingDown:
+                        // The host ended the session on purpose. This arrives over the peer even while the Go
+                        // service is unreachable, so nothing reconnects (DKS-483). Report the end too, now or
+                        // once signaling recovers: a host that quits may never get to report it.
+                        let reason: DisconnectReason = notice == .hostDisconnected ? .hostDisconnected : .peerEnded
+                        inputLogger.notice("Host ended the session over the input channel reason=\(reason.rawValue, privacy: .public)")
+                        rememberSessionEnd(id)
+                        if reconnectStartedAt != nil {
+                            _ = endReconnect(reason)
+                        } else {
+                            finishSession(reason)
+                            _ = notifyEnd(id: id, reason: .peerEnded)
+                        }
                     case .hostVideoDiagnostics(let sample) where inputChannelState == .open:
                         hostVideoSample = (sample, now())
                     case .hostCaptureStatus(let status) where inputChannelState == .open:
@@ -1746,7 +1762,7 @@ enum MouseInputDropReason: String {
         lastConnectedHostID = nil
         if reconnectStartedAt != nil {
             if let id = session?.id ?? reconnection?.sessionIDToEnd {
-                rememberUserEnd(id)
+                rememberSessionEnd(id)
             }
             return endReconnect(.peerEnded)
         }
@@ -1834,12 +1850,12 @@ enum MouseInputDropReason: String {
             state = .disconnected(reason)
             return nil
         }
-        if reason == .peerEnded { rememberUserEnd(id) }
+        if reason == .peerEnded { rememberSessionEnd(id) }
         finishSession(reason)
         return notifyEnd(id: id, reason: reason)
     }
 
-    private func rememberUserEnd(_ id: String) {
+    private func rememberSessionEnd(_ id: String) {
         guard let selectedHostID else { return }
         pendingSessionEnd = SessionResume(sessionID: id, peerInstallationID: selectedHostID, endReason: .peerEnded)
     }

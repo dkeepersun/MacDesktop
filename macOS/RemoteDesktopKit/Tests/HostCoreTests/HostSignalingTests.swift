@@ -3060,6 +3060,13 @@ private enum ReleaseTrigger: CaseIterable {
         return selectedPair
     }
 
+    private(set) var sessionEndsSent: [DisconnectReason] = []
+    func sendSessionEnd(reason: DisconnectReason) -> Bool {
+        guard !closed else { return false }
+        sessionEndsSent.append(reason)
+        return true
+    }
+
     private(set) var closed = false
     func close() {
         pathMonitor.close()
@@ -4326,7 +4333,7 @@ private enum HostRemovalOrder: CaseIterable { case removalFirst, inputClosesFirs
     try #require(host.state == .direct)
     let originalInput = try #require(peer.onInput)
 
-    originalInput(.sessionEnded)
+    originalInput(.sessionEnded(nil))
     try await waitFor { keys == [true, false] && capture.sink == nil }
     #expect(keys == [true, false])
     #expect(capture.sink == nil)
@@ -4335,7 +4342,7 @@ private enum HostRemovalOrder: CaseIterable { case removalFirst, inputClosesFirs
     #expect(host.menuIcon == .idle)
     let normalEnd = ["Input channel end classification=normal reason=peerEnded"]
     #expect(logs == normalEnd)
-    originalInput(.sessionEnded)
+    originalInput(.sessionEnded(nil))
     #expect(logs == normalEnd)
 
     // The Go service hears about the end once signaling recovers; its own late copy changes nothing.
@@ -4356,12 +4363,80 @@ private enum HostRemovalOrder: CaseIterable { case removalFirst, inputClosesFirs
     try await waitFor { restored.sent.last?.kind == .offer }
     replacement.onInput?(.opened)
     await replacement.onPathChange?(.direct)
-    originalInput(.sessionEnded)
+    originalInput(.sessionEnded(nil))
     #expect(host.state == .direct)
     #expect(capture.sink != nil)
     #expect(!replacement.closed)
     #expect(logs == normalEnd)
     await signaling.shutdown(engine: host)
+}
+
+private enum HostEndWhileSignalingIsDown: CaseIterable {
+    case disconnectFromMenu, signOut, quit, controllerEnded, inputCloses
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: HostEndWhileSignalingIsDown.allCases)
+@MainActor private func hostTellsTheControllerOverInputOnlyWhenItEndsTheSessionItself(
+    end: HostEndWhileSignalingIsDown
+) async throws {
+    let original = HostSignalingConnection()
+    var sockets = [original].makeIterator()
+    let retry = AsyncStream<Void>.makeStream()
+    var retries = 0
+    let signaling = HostSignaling(loadAccessKey: { "" }, persistAccessKey: { _ in false }, sleep: { _ in
+        retries += 1
+        var waiting = retry.stream.makeAsyncIterator()
+        _ = await waiting.next()
+    })
+    let peer = OfferPeer()
+    let capture = Capture()
+    let host = HostSessionEngine(
+        capture: capture, access: grantedHostPermissions(), makePeer: { _, _ in peer }, send: signaling.send
+    )
+    defer {
+        retry.continuation.finish()
+        original.incoming.continuation.finish()
+    }
+    signaling.connect(engine: host, name: "mini", installationID: "host-1") { sockets.next() }
+    original.incoming.continuation.yield(SignalingMessage(.sessionStarted(
+        sessionID: "original", iceServers: [], controllerInstallationID: "controller-1"
+    )))
+    try await waitFor(timeout: .seconds(15)) { original.sent.last?.kind == .offer }
+    peer.onInput?(.opened)
+    await peer.onPathChange?(.direct)
+    original.incoming.continuation.finish()
+    try await waitFor(timeout: .seconds(15)) { retries == 1 }
+    try #require(host.state == .direct)
+
+    // The fake drops a notice sent after the peer closed.
+    switch end {
+    case .disconnectFromMenu: host.disconnectFromMenu(installationID: "controller-1")
+    case .signOut: await signaling.signOut(engine: host)
+    case .quit: await signaling.shutdown(engine: host)
+    case .controllerEnded: peer.onInput?(.sessionEnded(nil))
+    case .inputCloses:
+        peer.onInput?(.closed)
+        await host.close()
+    }
+
+    try await waitFor(timeout: .seconds(15)) { peer.closed }
+    try #require(peer.closed)
+    switch end {
+    case .disconnectFromMenu:
+        #expect(peer.sessionEndsSent == [.peerEnded])
+        #expect(host.state == .disconnected(.peerEnded))
+    case .signOut, .quit:
+        #expect(peer.sessionEndsSent == [.hostDisconnected])
+        #expect(host.state == .disconnected(.hostDisconnected))
+    case .controllerEnded:
+        #expect(peer.sessionEndsSent.isEmpty)
+        #expect(host.state == .disconnected(.peerEnded))
+    case .inputCloses:
+        #expect(peer.sessionEndsSent.isEmpty)
+        #expect(host.state == .disconnected(.networkInterrupted))
+    }
+    await signaling.shutdown(engine: host)
+    #expect(peer.sessionEndsSent.count <= 1)
 }
 
 @Test(.timeLimit(.minutes(1)))
@@ -6028,7 +6103,7 @@ enum PausedCapture: String, CaseIterable, Sendable {
         try #require(host.captureInterruption == .captureFailed)
     }
 
-    peer.onInput?(.sessionEnded)
+    peer.onInput?(.sessionEnded(nil))
     #expect(host.state == .disconnected(.peerEnded))
     #expect(host.captureInterruption == nil)
     #expect(host.menuIcon == .idle)
