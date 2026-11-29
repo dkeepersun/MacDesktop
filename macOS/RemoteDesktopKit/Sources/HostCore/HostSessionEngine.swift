@@ -204,6 +204,13 @@ public enum HostSessionState: Equatable, Sendable {
     private let now: @MainActor () -> ContinuousClock.Instant
     private var capture: (any DisplayCapture)?
     @ObservationIgnored private var captureSink: SessionVideoSink?
+    /// The display the session shares, as capture reports it. Only a mode switch for the session changes it.
+    @ObservationIgnored private var sharedDisplay: SharedDisplayConfiguration?
+    private let displayModes: SessionDisplayModes?
+    /// The controller's full screen the shared display was last matched to.
+    @ObservationIgnored private var matchedScreen: ControllerScreen?
+    /// What the host did with the controller's request to match its full screen, for the statistics.
+    public private(set) var displayMatch: HostDisplayMatch?
     private var session: SignalingSession?
     @ObservationIgnored private var videoSampling: HostVideoSampling?
     @ObservationIgnored private var videoSamplingTask: Task<Void, Never>?
@@ -242,6 +249,7 @@ public enum HostSessionState: Equatable, Sendable {
         power: (any HostPowerManagement)? = nil,
         notifications: (any HostNotificationAccess)? = nil,
         access: any HostPermissionAccess,
+        displayModes: SessionDisplayModes? = nil,
         inject: (@MainActor (PostedMouseEvent) -> Bool)? = nil,
         injectKey: (@MainActor (PostedKeyEvent) -> Bool)? = nil,
         injectScroll: (@MainActor (PostedScrollEvent) -> Bool)? = nil,
@@ -263,6 +271,9 @@ public enum HostSessionState: Equatable, Sendable {
         self.power = power
         self.notifications = notifications
         self.access = access
+        self.displayModes = displayModes
+        // A host that crashed while a session had switched the display mode puts it back first.
+        displayModes?.restoreAfterRelaunch()
         self.makeCapture = makeCapture
         self.permissionProbe = permissionProbe
         self.cursorSource = cursorSource
@@ -367,6 +378,7 @@ public enum HostSessionState: Equatable, Sendable {
     public convenience init(
         capture: any DisplayCapture, power: (any HostPowerManagement)? = nil,
         notifications: (any HostNotificationAccess)? = nil, access: any HostPermissionAccess,
+        displayModes: SessionDisplayModes? = nil,
         inject: (@MainActor (PostedMouseEvent) -> Bool)? = nil,
         injectKey: (@MainActor (PostedKeyEvent) -> Bool)? = nil,
         injectScroll: (@MainActor (PostedScrollEvent) -> Bool)? = nil,
@@ -382,7 +394,7 @@ public enum HostSessionState: Equatable, Sendable {
         makePeer: @escaping MakeHostPeer, send: @escaping SendSignalingMessage
     ) {
         self.init(makeCapture: { capture }, permissionProbe: capture, power: power,
-                  notifications: notifications, access: access,
+                  notifications: notifications, access: access, displayModes: displayModes,
                   inject: inject, injectKey: injectKey, injectScroll: injectScroll,
                   logInjectionResult: logInjectionResult, logVideoDiagnostics: logVideoDiagnostics,
                   logSessionEnd: logSessionEnd, diagnosticDebugLog: diagnosticDebugLog,
@@ -523,11 +535,14 @@ public enum HostSessionState: Equatable, Sendable {
             transferPresentation.receive(event)
         }
         try peer.createDataChannel(label: SessionDataChannelLabel.transfer.rawValue)
+        // Retry a restore macOS refused at the end of the last session, before the display is shared again.
+        _ = displayModes?.restore()
         guard let sharedDisplay = capture.mainDisplay else { throw DisplayCaptureError.mainDisplayUnavailable }
         self.capture = capture
+        self.sharedDisplay = sharedDisplay
         capture.onDisplayConfigurationChange = { [weak self, weak current] in
             guard let current else { return }
-            _ = self?.checkSharedDisplay(sharedDisplay, for: current)
+            _ = self?.checkSharedDisplay(for: current)
         }
         startCursorSync(for: current, peer: peer)
         if replacingInterruptedSession, case let .background(mode, task) = inputReleaseRetry {
@@ -569,6 +584,7 @@ public enum HostSessionState: Equatable, Sendable {
                       )
                 else { return }
                 sample.inputTiming = inputTiming.take()
+                sample.displayMatch = displayMatch
                 recordVideoDiagnostics(
                     "主机画面采样", sample: sample, largestKeyFrameBytes: report.outboundVideo?.largestKeyFrameBytes
                 )
@@ -631,7 +647,7 @@ public enum HostSessionState: Equatable, Sendable {
             captureStartup = startup
             let result = await startup.result
             // A display can disappear before AppKit delivers its change notification.
-            guard !Task.isCancelled, checkSharedDisplay(sharedDisplay, for: session) else { return false }
+            guard !Task.isCancelled, checkSharedDisplay(for: session) else { return false }
             captureStartup = nil
             switch result {
             case .success:
@@ -653,11 +669,54 @@ public enum HostSessionState: Equatable, Sendable {
         }
     }
 
-    private func checkSharedDisplay(_ sharedDisplay: SharedDisplayConfiguration, for current: SignalingSession) -> Bool {
+    private func checkSharedDisplay(for current: SignalingSession) -> Bool {
         guard session === current else { return false }
-        if capture?.mainDisplay == sharedDisplay { return true }
+        if let sharedDisplay, capture?.mainDisplay == sharedDisplay { return true }
         _ = finish(.sharedDisplayChanged, notify: true)
         return false
+    }
+
+    /// Switches the shared display to a mode shaped like `requested`, or back to its own mode for `nil`.
+    private func matchDisplay(_ requested: ControllerScreen?, for current: SignalingSession) {
+        guard let displayModes, let display = sharedDisplay else { return }
+        let screen = requested?.isValid == true ? requested : nil
+        guard screen != matchedScreen else { return }
+        matchedScreen = screen
+        let changed: DisplayMode?
+        if let screen {
+            (displayMatch, changed) = displayModes.match(screen, on: display.id)
+        } else {
+            displayMatch = nil
+            changed = displayModes.restore().flatMap { $0.display == display.id ? $0.mode : nil }
+        }
+        guard let changed else { return }
+        // The switch comes from this session, so the display change it causes is expected.
+        sharedDisplay = changed.sharedDisplay(display.id)
+        restartCapture(for: current)
+    }
+
+    /// Restarts capture at the shared display's new size. The video track and its encoder follow the new frames.
+    private func restartCapture(for current: SignalingSession) {
+        guard let capture, let sink = captureSink, let display = sharedDisplay else { return }
+        let previous = captureStartup
+        let restart = Task { [videoConfiguration] in
+            _ = await previous?.result
+            try Task.checkCancellation()
+            await capture.stop()
+            try Task.checkCancellation()
+            try await capture.start(displayID: display.id, configuration: videoConfiguration, sendingTo: sink)
+        }
+        captureStartup = restart
+        Task { [weak self, weak current] in
+            let result = await restart.result
+            guard let self, let current, session === current, captureStartup == restart else { return }
+            captureStartup = nil
+            guard checkSharedDisplay(for: current) else { return }
+            if case .failure(let error) = result {
+                logger.error("Capture restart after a display mode switch failed: \(String(describing: error), privacy: .public)")
+                _ = finish(.networkInterrupted, notify: true)
+            }
+        }
     }
 
     private func canContinueStarting(_ session: SignalingSession) async throws -> Bool {
@@ -776,7 +835,8 @@ public enum HostSessionState: Equatable, Sendable {
         return HostMenuStatus(
             goService: goService.menuRow,
             permissions: permissions.menuRow(notification: notificationPermissionStatus),
-            session: state.menuRow(controller: controllerName, elapsed: elapsed)
+            session: state.menuRow(controller: controllerName, elapsed: elapsed),
+            displayAdjustment: displayModes?.isAdjusted == true ? HostMenuStatus.displayAdjustedNotice : nil
         )
     }
 
@@ -914,6 +974,10 @@ public enum HostSessionState: Equatable, Sendable {
         let sampling = videoSampling
         videoSampling = nil
         capture?.onDisplayConfigurationChange = nil
+        _ = displayModes?.restore()
+        sharedDisplay = nil
+        matchedScreen = nil
+        displayMatch = nil
         let startup = captureStartup
         startup?.cancel()
         captureStartup = nil
@@ -978,13 +1042,16 @@ public enum HostSessionState: Equatable, Sendable {
                 inputChannelReady = false
                 state = .inputChannelClosed(installationID: controllerInstallationID)
                 stopReceivingInput(on: session)
+                // Without the input channel the controller can no longer ask for its mode back.
+                matchDisplay(nil, for: session)
             case .message(let message):
                 logInputDebug("Received type=\(message.typeName) eventID=\(message.eventID)",
                               logger: logger, rollingLog: diagnosticDebugLog)
                 enqueueInput(message, on: session)
             case .sessionVideo(let request):
-                logger.notice("Session video priority=\(request.priority.rawValue, privacy: .public) paused=\(request.paused, privacy: .public)")
+                logger.notice("Session video priority=\(request.priority.rawValue, privacy: .public) paused=\(request.paused, privacy: .public) matchScreen=\(request.matchScreen != nil, privacy: .public)")
                 (session.peer as? any HostSessionPeer)?.applySessionVideo(request)
+                matchDisplay(request.matchScreen, for: session)
             case .hostVideoDiagnostics:
                 break
             }

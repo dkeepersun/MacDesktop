@@ -156,7 +156,8 @@ public struct ControllerSessionStatistics: Sendable {
             ("连接路径", pathLabel),
             ("输入回显平均", Self.format(inputEchoRTT?.average, unit: milliseconds)),
             ("输入回显最大", Self.format(inputEchoRTT?.maximum, unit: milliseconds)),
-        ] + echoSegmentFields(inputEchoRTT, unit: milliseconds)
+        ] + (hostVideo?.displayMatch.map { [("主机分辨率匹配", $0.label)] } ?? [])
+            + echoSegmentFields(inputEchoRTT, unit: milliseconds)
     }
 
     /// Splits the average echo round trip into the parts each side measured. The rest is the network and the channel.
