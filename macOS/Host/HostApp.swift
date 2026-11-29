@@ -153,6 +153,7 @@ private struct HostSetup: View {
     let signaling: HostSignaling
     let loginItem: HostLoginItemSettings
     let autoLogin: HostAutoLogin
+    let screenLockSetting: HostScreenLockSetting
     let signOut: () -> Void
 
     var body: some View {
@@ -204,6 +205,15 @@ private struct HostSetup: View {
                     .fixedSize(horizontal: false, vertical: true)
                 if let title = autoLogin.settingsButtonTitle {
                     Button(title, action: autoLogin.openSettings)
+                }
+            }
+            section("5. 不自动锁屏", done: screenLockSetting.isOff) {
+                Text(screenLockSetting.detail)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                if let title = screenLockSetting.settingsButtonTitle {
+                    Button(title, action: screenLockSetting.openSettings)
                 }
             }
             if !engine.permissions.requiresGuidance, account.credential != nil, loginItem.isEnabled,
@@ -309,6 +319,7 @@ private final class HostStartup: NSObject, NSApplicationDelegate, NSWindowDelega
     private let diagnostics = DiagnosticExporter(role: .host)
     private let loginItem = HostLoginItemSettings()
     private let autoLogin = HostAutoLogin()
+    private let screenLockSetting = HostScreenLockSetting()
     private lazy var identity = InstallationIdentity(name: UserDefaults.standard.string(forKey: "hostName"))
     private lazy var serverAddress = ServerAddress.resolve()
     lazy var account = AccountSignIn(
@@ -364,13 +375,16 @@ private final class HostStartup: NSObject, NSApplicationDelegate, NSWindowDelega
     private func startRefreshingLoginItem() {
         loginItem.refresh()
         autoLogin.refresh()
+        Task { await screenLockSetting.refresh() }
         if loginItemStatusTask == nil {
-            loginItemStatusTask = Task { [loginItem, autoLogin] in
+            loginItemStatusTask = Task { [loginItem, autoLogin, screenLockSetting] in
                 while !Task.isCancelled {
                     do { try await Task.sleep(for: .seconds(1)) }
                     catch { return }
                     loginItem.refresh()
                     autoLogin.refresh()
+                    // A slow read must not hold up the other checks.
+                    Task { await screenLockSetting.refresh() }
                 }
             }
         }
@@ -388,7 +402,8 @@ private final class HostStartup: NSObject, NSApplicationDelegate, NSWindowDelega
         if guide == nil {
             let content = HostWindowLayout.permissionGuide(
                 HostSetup(engine: engine, account: account, signaling: signaling, loginItem: loginItem,
-                          autoLogin: autoLogin, signOut: { [weak self] in self?.signOut() })
+                          autoLogin: autoLogin, screenLockSetting: screenLockSetting,
+                          signOut: { [weak self] in self?.signOut() })
             )
             guide = makeWindow(title: "设置主机", content: content)
             guide?.delegate = self
