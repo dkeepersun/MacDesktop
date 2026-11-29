@@ -471,23 +471,24 @@ private func smallTextPage(dark: Bool) throws -> CVPixelBuffer {
     #expect(sink.timestamps.count == 1 + 5 + 3)
 }
 
-@Test @MainActor func screenCaptureResendsAtMostThreeFramesForAMissingReceiptWhileTheQPStaysHigh() throws {
+@Test @MainActor func screenCaptureResendsAtMostThreeFramesARoundWhileReceiptsStayLostAndTheQPStaysHigh() throws {
     let clock = CaptureClock()
     let sink = RecordingVideoSink()
     sink.confirmsDelivery.withLock { $0 = true }
     sink.encodedQPs.withLock { $0 = [34] }
-    // The eighth refinement's receipt is lost; every other receipt arrives at once.
-    sink.lostReceipts.withLock { $0 = [9] }
+    // From the eighth startup refinement on, receipts are lost; the earlier ones arrive at once. Only the first
+    // resent key frame gets through, which does not show that its round's refinements did.
+    sink.lostReceipts.withLock { $0 = Set(9...100).subtracting([10]) }
     let output = ScreenCaptureKitDisplay().makeStreamOutput(sendingTo: sink, now: clock.now)
     let idle = try screenSample(.idle, at: .invalid)
     output.receiveScreenSample(try screenSample(.complete, at: CMTime(value: 1, timescale: 1), pixel: 42))
-    for _ in 0..<500 {
+    for _ in 0..<1_500 {
         clock.advance(by: .milliseconds(10))
         output.receiveScreenSample(idle)
     }
-    // Eight refinements at startup, then a single resent round of a key frame and two refinements.
-    #expect(sink.keyFrameTimestamps.count == 1)
-    #expect(sink.timestamps.count == 1 + 8 + 3)
+    // Eight refinements at startup, then eight resent rounds of a key frame and two refinements each.
+    #expect(sink.keyFrameTimestamps.count == 8)
+    #expect(sink.timestamps.count == 1 + 8 + 8 * 3)
 }
 
 @Test @MainActor func screenCaptureResendsOnlyTheKeyFrameForAMissingReceiptOnceTheQPIsClear() throws {
@@ -506,6 +507,57 @@ private func smallTextPage(dark: Bool) throws -> CVPixelBuffer {
     }
     #expect(sink.keyFrameTimestamps == [1_000_000_000 + 90_000_000 + 750_000_000])
     #expect(sink.timestamps.count == 1 + 1 + 1)
+}
+
+// The startup image is clear after one refinement, (30 + 20) / 2, but that refinement's receipt is lost. The resent
+// key frame starts over at 34, and its round of three frames ends at (32 + 30) / 2 = 31, still not clear. The round's
+// receipt shows the link works again, so the host refines on without another key frame: either until
+// (28 + 27) / 2 = 27.5, or, while the QP stays at 34, up to eight frames from the key frame, as after ICE recovery.
+@Test(arguments: [([30, 20, 34, 32, 30, 29, 28, 27], 6), ([30, 20, 34], 8)])
+@MainActor func screenCaptureKeepsRefiningAResentRoundOnceItsReceiptArrivesWhileTheQPIsHigh(
+    qps: [Int], resentFrames: Int
+) throws {
+    let clock = CaptureClock()
+    let sink = RecordingVideoSink()
+    sink.confirmsDelivery.withLock { $0 = true }
+    sink.encodedQPs.withLock { $0 = qps }
+    sink.lostReceipts.withLock { $0 = [2] }
+    let output = ScreenCaptureKitDisplay().makeStreamOutput(sendingTo: sink, now: clock.now)
+    let idle = try screenSample(.idle, at: .invalid)
+    output.receiveScreenSample(try screenSample(.complete, at: CMTime(value: 1, timescale: 1), pixel: 42))
+    for _ in 0..<500 {
+        clock.advance(by: .milliseconds(10))
+        output.receiveScreenSample(idle)
+    }
+    let resentAt: Int64 = 1_000_000_000 + 90_000_000 + 750_000_000
+    #expect(sink.keyFrameTimestamps == [resentAt])
+    let resent = (0..<Int64(resentFrames)).map { resentAt + $0 * 90_000_000 }
+    #expect(sink.timestamps == [1_000_000_000, 1_090_000_000] + resent)
+    #expect(sink.encodedPixels == Array(repeating: 42, count: 2 + resentFrames))
+
+    clock.advance(by: .seconds(10))
+    output.receiveScreenSample(idle)
+    #expect(sink.timestamps.count == 2 + resentFrames)
+}
+
+@Test @MainActor func screenCaptureStillResendsAtMostEightRoundsWhenOnlyTheLastRefinementOfEachRoundIsLost() throws {
+    let clock = CaptureClock()
+    let sink = RecordingVideoSink()
+    sink.confirmsDelivery.withLock { $0 = true }
+    sink.encodedQPs.withLock { $0 = [34] }
+    // The QP stays high, so startup ends after eight refinements (frame 9) and each resent round, once its first
+    // three frames are delivered, after eight frames from its key frame (frames 10–17, 18–25, …). The receipt
+    // of each last refinement is lost.
+    sink.lostReceipts.withLock { $0 = Set(stride(from: 9, through: 100, by: 8)) }
+    let output = ScreenCaptureKitDisplay().makeStreamOutput(sendingTo: sink, now: clock.now)
+    let idle = try screenSample(.idle, at: .invalid)
+    output.receiveScreenSample(try screenSample(.complete, at: CMTime(value: 1, timescale: 1), pixel: 42))
+    for _ in 0..<3_000 {
+        clock.advance(by: .milliseconds(10))
+        output.receiveScreenSample(idle)
+    }
+    #expect(sink.keyFrameTimestamps.count == 8)
+    #expect(sink.timestamps.count == 1 + 8 + 8 * 8)
 }
 
 @Test @MainActor func screenCaptureIgnoresReceiptsHeldUpByAnICEInterruptionWhenTimingResends() throws {
