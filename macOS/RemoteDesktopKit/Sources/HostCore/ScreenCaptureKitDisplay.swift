@@ -129,12 +129,19 @@ private final class DisplayFrameCounter: Sendable {
 final class DisplayStreamOutput: NSObject, SCStreamOutput, @unchecked Sendable {
     private static let refinementInterval = Duration.milliseconds(90)
     private static let deliveryRetryInterval = Duration.milliseconds(750)
+    // About 6 s: a longer loss makes ICE report a disconnection, and its recovery starts a new refresh.
+    private static let deliveryRetryLimit = 8
     private static let refinementCount = 3
     private static let startupRefinementCount = 5
 
     private final class RefreshCompletion: Sendable {
         let encoded = Mutex(false)
-        let delivered = Mutex(false)
+        // Each refinement is finer than the last, so only a receipt for the newest one ends the retries.
+        private let submissions = Mutex((sent: 0, delivered: 0))
+        var newestIsDelivered: Bool { submissions.withLock { $0.delivered >= $0.sent } }
+        var nextSubmission: Int { submissions.withLock { $0.sent + 1 } }
+        func sent(_ submission: Int) { submissions.withLock { $0.sent = submission } }
+        func delivered(_ submission: Int) { submissions.withLock { $0.delivered = max($0.delivered, submission) } }
     }
 
     private struct PendingFrame {
@@ -145,6 +152,7 @@ final class DisplayStreamOutput: NSObject, SCStreamOutput, @unchecked Sendable {
         var refinementLimit: Int
         var refresh: RefreshCompletion?
         var refinementAttempts = 0
+        var deliveryRetries = 0
     }
 
     let queue = DispatchQueue(label: "com.dkeepersun.macdesktop.display-capture")
@@ -176,6 +184,7 @@ final class DisplayStreamOutput: NSObject, SCStreamOutput, @unchecked Sendable {
             guard let self, let sink else { return }
             recovery = RefreshCompletion()
             pendingFrame?.refinementAttempts = 0
+            pendingFrame?.deliveryRetries = 0
             pendingFrame?.refinementLimit = Self.refinementCount
             pendingFrame?.refresh = nil
             refreshIfIdle(sendingTo: sink, immediately: true)
@@ -226,9 +235,9 @@ final class DisplayStreamOutput: NSObject, SCStreamOutput, @unchecked Sendable {
         guard var pendingFrame, let lastTimestamp else { return }
         let encoded = pendingFrame.refresh?.encoded.withLock { $0 } == true
         let burstFinished = pendingFrame.refinementAttempts >= pendingFrame.refinementLimit
-        let needsReceipt = sink.confirmsRefinementDelivery && pendingFrame.refresh?.delivered.withLock { $0 } != true
+        let needsReceipt = sink.confirmsRefinementDelivery && pendingFrame.refresh?.newestIsDelivered != true
         let retryDelivery = burstFinished && encoded && needsReceipt
-        if burstFinished, encoded, !needsReceipt { return }
+        if burstFinished, encoded, !needsReceipt || pendingFrame.deliveryRetries >= Self.deliveryRetryLimit { return }
 
         let sampledAt = now()
         let idleTime = pendingFrame.lastSubmission.duration(to: sampledAt)
@@ -255,19 +264,22 @@ final class DisplayStreamOutput: NSObject, SCStreamOutput, @unchecked Sendable {
                 recovery?.encoded.withLock { $0 = true }
             }
         }
+        let submission = pendingFrame.refresh?.nextSubmission ?? 0
         let onDelivered = pendingFrame.refresh.map { refresh in
-            { @Sendable in refresh.delivered.withLock { $0 = true } }
+            { @Sendable in refresh.delivered(submission) }
         }
         let refinementAge = pendingFrame.capturedAt.duration(to: sampledAt)
         guard sink.capture(pendingFrame.buffer, timestampNanoseconds: timestamp, options: .init(
             refinementAge: refinementAge, forceKeyFrame: recovery != nil || retryDelivery,
             onEncoded: onEncoded, onDelivered: onDelivered
         )) else { return }
+        pendingFrame.refresh?.sent(submission)
         self.lastTimestamp = timestamp
         pendingFrame.lastSubmission = sampledAt
         if onEncoded != nil, pendingFrame.refinementAttempts < pendingFrame.refinementLimit {
             pendingFrame.refinementAttempts += 1
         }
+        if retryDelivery { pendingFrame.deliveryRetries += 1 }
         hasSubmittedFrame = true
         pendingFrame.submitted = true
         self.pendingFrame = pendingFrame
