@@ -1,0 +1,5 @@
+{
+  "type": "sessionVideo",
+  "priority": "smoothness",
+  "paused": true
+}

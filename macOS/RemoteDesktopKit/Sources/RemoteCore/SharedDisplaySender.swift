@@ -13,10 +13,16 @@ import Foundation
         encoding.networkPriority = .high
         encoding.bitratePriority = 4
         encoding.scaleResolutionDownBy = 1
-        switch configuration.degradationPreference {
-        case .maintainResolution:
-            parameters.degradationPreference = NSNumber(value: RTCDegradationPreference.maintainResolution.rawValue)
-        }
+        parameters.degradationPreference = configuration.degradationPreference.rtcValue
+        sender.parameters = parameters
+    }
+
+    /// Updates the running sender in place; neither change needs a new offer.
+    package func apply(_ request: SessionVideoRequest) {
+        let parameters = sender.parameters
+        guard let encoding = parameters.encodings.first else { return }
+        encoding.isActive = !request.paused
+        parameters.degradationPreference = SharedDisplayVideoConfiguration.DegradationPreference(request.priority).rtcValue
         sender.parameters = parameters
     }
 
@@ -54,5 +60,14 @@ import Foundation
             lines[index] = "\(formatPrefix)\(format[0]) \(parameters.joined(separator: ";"))"[...]
         }
         return lines.joined(separator: "\r\n")
+    }
+}
+
+private extension SharedDisplayVideoConfiguration.DegradationPreference {
+    var rtcValue: NSNumber {
+        switch self {
+        case .maintainResolution: NSNumber(value: RTCDegradationPreference.maintainResolution.rawValue)
+        case .maintainFramerate: NSNumber(value: RTCDegradationPreference.maintainFramerate.rawValue)
+        }
     }
 }
