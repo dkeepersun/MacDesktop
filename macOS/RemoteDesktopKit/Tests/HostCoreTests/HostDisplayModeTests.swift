@@ -821,7 +821,7 @@ enum DisplayModeSessionEnd: String, CaseIterable, Sendable {
         await host.peer.onPathChange?(.failed)
     case .controllerEndedOverInput:
         // DKS-470: the controller's notice over the peer, without signaling.
-        host.peer.onInput?(.sessionEnded)
+        host.peer.onInput?(.sessionEnded(nil))
         #expect(host.display.current == native)
     case .inputChannelClosed:
         host.peer.onInput?(.closed)

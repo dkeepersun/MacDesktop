@@ -5,15 +5,37 @@ import Testing
 @Test func sessionEndFixtureRoundTripsThroughTheInputChannel() throws {
     let data = try Data(contentsOf: protocolFixtureRoot.appending(path: "input/sessionEnd.json"))
     var receiver = InputChannelReceiver()
-    guard case .sessionEnd? = receiver.receive(data) else {
+    guard case .sessionEnd(let notice)? = receiver.receive(data) else {
         Issue.record("Expected a session end on the input channel")
         return
     }
+    #expect(notice.reason == nil)
     let encoded = try JSONEncoder().encode(SessionEndNotice())
     #expect(try JSONSerialization.jsonObject(with: encoded) as? [String: String] == ["type": "sessionEnd"])
     // A host that predates the notice tries these decoders on input-channel frames and drops the rest.
     #expect(throws: DecodingError.self) { try JSONDecoder().decode(InputMessage.self, from: data) }
     #expect(throws: DecodingError.self) { try JSONDecoder().decode(SessionVideoRequest.self, from: data) }
+}
+
+@Test func hostSessionEndFixtureCarriesTheReasonAndOlderDecodersDropIt() throws {
+    let data = try Data(contentsOf: protocolFixtureRoot.appending(path: "input/sessionEnd-host.json"))
+    var receiver = InputChannelReceiver()
+    guard case .sessionEnd(let notice)? = receiver.receive(data) else {
+        Issue.record("Expected a session end on the input channel")
+        return
+    }
+    #expect(notice.reason == .hostDisconnected)
+    let encoded = try JSONEncoder().encode(SessionEndNotice(reason: .hostDisconnected))
+    #expect(try JSONSerialization.jsonObject(with: encoded) as? [String: String]
+        == ["type": "sessionEnd", "reason": "hostDisconnected"])
+    #expect(encoded.count <= SessionEndNotice.maxFrameBytes)
+    // A controller that predates the notice tries these decoders on input-channel frames and drops the rest.
+    #expect(throws: DecodingError.self) { try JSONDecoder().decode(InputMessage.self, from: data) }
+    #expect(throws: DecodingError.self) { try JSONDecoder().decode(HostVideoDiagnostics.self, from: data) }
+    #expect(throws: DecodingError.self) { try JSONDecoder().decode(SessionVideoRequest.self, from: data) }
+    #expect(throws: DecodingError.self) { try JSONDecoder().decode(HostCaptureStatus.self, from: data) }
+    var cursor = CursorShapeReceiver()
+    #expect(cursor.receive(data) == nil)
 }
 
 @Test(arguments: [

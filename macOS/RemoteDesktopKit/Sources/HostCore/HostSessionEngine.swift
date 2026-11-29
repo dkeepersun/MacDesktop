@@ -1153,7 +1153,18 @@ public enum HostSessionState: Equatable, Sendable {
             if interruptedController?.installationID == installationID { interruptedController = nil }
         }
         guard state.active, controllerInstallationID == installationID else { return nil }
-        return finish(.peerEnded, notify: true)
+        return endOnPurpose(.peerEnded)
+    }
+
+    /// Ends a session the host ends itself. The controller hears it over the input channel even while the
+    /// Go service is unreachable, and stops instead of reconnecting (DKS-483). Delivery is best effort: a lost
+    /// notice leaves the controller to the WebRTC failure, as before.
+    private func endOnPurpose(_ reason: DisconnectReason) -> Task<Void, Never>? {
+        if inputChannelReady, let peer = session?.peer as? any HostSessionPeer {
+            let sent = peer.sendSessionEnd(reason: reason)
+            logger.notice("Sent session end over the input channel reason=\(reason.rawValue, privacy: .public) accepted=\(sent, privacy: .public)")
+        }
+        return finish(reason, notify: true)
     }
 
     public func menuStatus(goService: HostGoServiceConnectionState, now: ContinuousClock.Instant = .now) -> HostMenuStatus {
@@ -1177,13 +1188,13 @@ public enum HostSessionState: Equatable, Sendable {
 
     /// Ends the current session before the host signs out. Unlike shutdown, the engine keeps running.
     func endForSignOut() -> Task<Void, Never>? {
-        finish(.hostDisconnected, notify: true)
+        endOnPurpose(.hostDisconnected)
     }
 
     func endForShutdown() -> Task<Void, Never>? {
         guard !isShuttingDown else { return cleanupTask }
         isShuttingDown = true
-        _ = finish(.hostDisconnected, notify: true)
+        _ = endOnPurpose(.hostDisconnected)
         power?.allowSystemSleep()
         if let delivery = notificationDelivery {
             let previousCleanup = cleanupTask
