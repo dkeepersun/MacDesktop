@@ -199,6 +199,10 @@ func (s *signaling) clearPreviousEnds(current *session) {
 }
 
 func (s *signaling) relay(current *session, sender deviceID, message any) {
+	if !s.sessionAllowed(current) {
+		s.endDisallowedSession(current)
+		return
+	}
 	if counterpart := s.devices[current.other(sender)].peer; counterpart != nil {
 		counterpart.send(message)
 	}

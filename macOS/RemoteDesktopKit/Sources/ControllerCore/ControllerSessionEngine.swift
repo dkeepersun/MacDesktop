@@ -1485,9 +1485,10 @@ enum MouseInputDropReason: String {
                 codes.entries.removeAll { $0.code == code || $0.hostInstallationID == hostInstallationID }
                 codes.entries.append(SharedHostCodes.Entry(code: code, hostInstallationID: hostInstallationID))
             }
-        case let .shareCodeRejected(code, reason):
+        case let .shareCodeRejected(code, reason, temporary):
             pendingShareCodes.remove(code)
-            updateSharedHostCodes { $0.entries.removeAll { $0.code == code } }
+            // A temporary refusal is no reason to forget a code that may still work (DKS-520).
+            if !temporary { updateSharedHostCodes { $0.entries.removeAll { $0.code == code } } }
             shareCodeNotice = reason
         case let .shareCodeRevoked(hostInstallationID, reason):
             updateSharedHostCodes { $0.entries.removeAll { $0.hostInstallationID == hostInstallationID } }
@@ -1819,10 +1820,10 @@ enum MouseInputDropReason: String {
         }
     }
 
-    /// The codes of this sign-in; codes kept for another account or Go service do not count.
+    /// The codes of this sign-in; codes kept for another sign-in, account or Go service do not count.
     private func storedSharedHostCodes(for credential: StoredDeviceCredential) -> SharedHostCodes {
         if let stored = sharedHostCodes?.load(), stored.belong(to: credential) { return stored }
-        return SharedHostCodes(accountID: credential.accountID, serverAddress: credential.serverAddress)
+        return SharedHostCodes(for: credential)
     }
 
     private func updateSharedHostCodes(_ change: (inout SharedHostCodes) -> Void) {

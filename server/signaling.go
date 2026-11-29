@@ -283,6 +283,10 @@ func (s *signaling) connect(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 			case message := <-p.outbox:
+				if request, ok := message.(closeRequest); ok {
+					conn.Close(request.status, request.reason)
+					return
+				}
 				if ends, ok := message.([]sessionEnded); ok {
 					for _, ended := range ends {
 						if write(ended) != nil {
@@ -390,7 +394,9 @@ func (s *signaling) handle(p *peer, message any) error {
 		if message.SessionID == "" {
 			return errInvalidSignalingMessage
 		}
-		if current := entry.sessions[message.SessionID]; current != nil && current.resumable {
+		if current := entry.sessions[message.SessionID]; current != nil && !s.sessionAllowed(current) {
+			s.endDisallowedSession(current)
+		} else if current != nil && current.resumable {
 			s.receiveInputReadiness(current, p.id, message.Open)
 		}
 	case *iceCandidate:
@@ -493,6 +499,12 @@ func (s *signaling) register(p *peer, message *registration) error {
 	if previous != nil && previous.connectionOrder > p.connectionOrder {
 		return errStaleRegistration
 	}
+	if previous != nil && role == roleController {
+		// Share code grants belong to the connection (DKS-508), and the new one starts without any. End
+		// the sessions they allowed now, while they still stand so both ends are told, as disconnect
+		// does: carried over, they would outlive the grant and no revocation could find them (DKS-520).
+		s.endSharedSessions(id, previous, "")
+	}
 	entry := &registeredDevice{
 		name: message.Name, accountID: p.accountID,
 		protocolVersion: message.ProtocolVersion, appVersion: message.AppVersion,
@@ -533,6 +545,10 @@ func (s *signaling) register(p *peer, message *registration) error {
 		p.resume = resume
 	}
 	for _, current := range entry.sessions {
+		if !s.sessionAllowed(current) {
+			s.endDisallowedSession(current)
+			continue
+		}
 		if sameAccount && resume != nil && resume.SessionID == current.id && resume.other(id) == current.other(id) {
 			if resume.EndReason != nil {
 				s.rememberEndedSession(current, *resume.EndReason)
@@ -610,6 +626,8 @@ func (s *signaling) startSession(controller *peer, hostInstallationID string, re
 		return
 	}
 	host := device.peer
+	// A session whose controller no longer sees the host must not keep it busy.
+	s.endDisallowedSessions(device)
 	if len(device.sessions) > 0 || host.resume != nil {
 		rejected.Reason = reasonHostBusy
 		controller.send(rejected)
@@ -760,9 +778,9 @@ func (s *signaling) accountDeviceList(accountID string) []device {
 
 // controllerSeesHost is the one place that decides which hosts a controller may see and control:
 // the hosts of its own account, and the hosts of other accounts its share codes grant while it is
-// connected (DKS-508). Device lists, session requests, resume claims and end reports go through it;
-// anything new a controller learns about a host (thumbnails, overviews) should too. The caller holds
-// s.mu.
+// connected (DKS-508). Device lists, session requests, resume claims and end reports go through it,
+// and so does every session in the routing (sessionAllowed, DKS-520); anything new a controller learns
+// about a host (thumbnails, overviews) should too. The caller holds s.mu.
 func (s *signaling) controllerSeesHost(controller *registeredDevice, hostID deviceID) bool {
 	host := s.devices[hostID]
 	if controller == nil || host == nil || hostID.role != roleHost {
@@ -849,5 +867,21 @@ func (p *peer) send(message any) {
 	default:
 		// Disconnect a stalled peer instead of blocking all signaling.
 		p.cancel()
+	}
+}
+
+// closeRequest, queued in a peer's outbox, closes the connection after the messages queued before it.
+type closeRequest struct {
+	status websocket.StatusCode
+	reason string
+}
+
+// closeAfterQueued closes the connection with status once the messages already queued are written, so
+// a removed device still learns its session ended (DKS-520). A full outbox closes it at once.
+func (p *peer) closeAfterQueued(status websocket.StatusCode, reason string) {
+	select {
+	case p.outbox <- closeRequest{status: status, reason: reason}:
+	default:
+		go p.conn.Close(status, reason)
 	}
 }
