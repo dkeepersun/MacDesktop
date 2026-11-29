@@ -32,6 +32,8 @@ import Testing
     #expect(preferences.session.keyRemaps.isEmpty)
     #expect(preferences.session.scrollDirection == .followsSystem)
     #expect(preferences.session.scrollSpeed == 1)
+    // Matching changes the Mac mini's own display, so it stays off until the owner turns it on.
+    #expect(!preferences.session.matchesHostResolutionInFullScreen)
 }
 
 @Test @MainActor func controllerPreferencesPersistEachSettingAcrossLaunches() {
@@ -58,8 +60,9 @@ import Testing
         preferences.session.keyRemaps = [remap]
         preferences.session.scrollDirection = .reversed
         preferences.session.scrollSpeed = 2.5
+        preferences.session.matchesHostResolutionInFullScreen = true
     }
-    #expect(changes == 16)
+    #expect(changes == 17)
 
     let relaunched = ControllerPreferences(defaults: defaults)
     #expect(relaunched.fullScreenMode == .currentSpace)
@@ -73,7 +76,8 @@ import Testing
     #expect(relaunched.largeFileConfirmationBytes == 512 * 1024 * 1024)
     #expect(relaunched.session == ControllerSessionSettings(
         reconnectsAutomatically: false, preventsDisplaySleep: true, pausesHiddenVideo: false,
-        sendsSystemShortcuts: false, keyRemaps: [remap], scrollDirection: .reversed, scrollSpeed: 2.5
+        sendsSystemShortcuts: false, keyRemaps: [remap], scrollDirection: .reversed, scrollSpeed: 2.5,
+        matchesHostResolutionInFullScreen: true
     ))
 }
 
@@ -559,6 +563,81 @@ import Testing
     #expect(session.peer.videoRequests == [SessionVideoRequest(priority: .quality, paused: false)])
 }
 
+// MARK: - Matching the host's resolution in full screen
+
+private let fullScreenPicture = ControllerScreen(width: 1512, height: 950, scale: 2)
+
+@Test(.timeLimit(.minutes(1))) @MainActor func fullScreenAsksTheHostToMatchOnlyWithTheSettingOn() async throws {
+    let session = try await SettingsSession()
+    defer { session.finish() }
+    try await session.start()
+    let controller = session.controller
+    let peer = session.peer
+
+    // Off by default: full screen keeps the host's own mode.
+    controller.setFullScreenPicture(fullScreenPicture)
+    #expect(peer.videoRequests == [SessionVideoRequest(priority: .quality, paused: false)])
+
+    controller.sessionSettings.matchesHostResolutionInFullScreen = true
+    #expect(peer.videoRequests.last == SessionVideoRequest(priority: .quality, paused: false,
+                                                           matchScreen: fullScreenPicture))
+    // Other picture changes keep asking for the match.
+    controller.setVideoPriority(.smoothness)
+    #expect(peer.videoRequests.last == SessionVideoRequest(priority: .smoothness, paused: false,
+                                                           matchScreen: fullScreenPicture))
+
+    controller.setFullScreenPicture(nil)
+    #expect(peer.videoRequests.last == SessionVideoRequest(priority: .smoothness, paused: false))
+
+    controller.setFullScreenPicture(fullScreenPicture)
+    controller.sessionSettings.matchesHostResolutionInFullScreen = false
+    #expect(peer.videoRequests.suffix(2) == [
+        SessionVideoRequest(priority: .smoothness, paused: false, matchScreen: fullScreenPicture),
+        SessionVideoRequest(priority: .smoothness, paused: false),
+    ])
+    #expect(peer.videoRequests.count == 6)
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func sessionStartedInFullScreenAsksForTheMatchWhenInputOpens() async throws {
+    let session = try await SettingsSession(settings: ControllerSessionSettings(matchesHostResolutionInFullScreen: true))
+    defer { session.finish() }
+    session.controller.setFullScreenPicture(fullScreenPicture)
+    try await session.start()
+
+    #expect(session.peer.videoRequests == [
+        SessionVideoRequest(priority: .quality, paused: false, matchScreen: fullScreenPicture),
+    ])
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func closingAFullScreenWindowForgetsItsScreenForTheNextSession() async throws {
+    let session = try await SettingsSession(settings: ControllerSessionSettings(matchesHostResolutionInFullScreen: true))
+    defer { session.finish() }
+    // A window closed in full screen does not always report leaving it.
+    session.controller.setFullScreenPicture(fullScreenPicture)
+    session.controller.sessionWindowClosed(isLastWindow: true)
+    try await session.start()
+
+    #expect(session.peer.videoRequests == [SessionVideoRequest(priority: .quality, paused: false)])
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func statisticsShowWhyTheHostKeptItsResolution() async throws {
+    let session = try await SettingsSession()
+    defer { session.finish() }
+    try await session.start()
+    func matchField(after frame: String) async throws -> String? {
+        let sample = try JSONDecoder().decode(HostVideoDiagnostics.self, from: Data(frame.utf8))
+        session.peer.onInput?(.hostVideoDiagnostics(sample))
+        let statistics = try #require(await session.controller.sampleStatistics())
+        return statistics.connectionFields(inputEchoRTT: nil).first { $0.label == "主机分辨率匹配" }?.value
+    }
+
+    #expect(try await matchField(
+        after: #"{"type":"hostVideoDiagnostics","idleFrames":0,"displayMatch":{"result":"noSuitableMode"}}"#
+    ) == "共享显示器没有宽高比相差 3% 以内的模式，保持原分辨率")
+    // Outside full screen, or with a host that predates the match, the row stays out of the overlay.
+    #expect(try await matchField(after: #"{"type":"hostVideoDiagnostics","idleFrames":0}"#) == nil)
+}
+
 // MARK: - Original-size panning
 
 private let panViewport = CGSize(width: 400, height: 300)
@@ -764,6 +843,30 @@ private let panPicture = CGSize(width: 1000, height: 900)
     presentation.zoom = .original
     presentation.resetForNextSession()
     #expect(presentation.zoom == .fit)
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func fullScreenWindowReportsThePictureAreaBelowItsTopInset() async throws {
+    let defaults = isolatedDefaults()
+    let preferences = ControllerPreferences(defaults: defaults)
+    preferences.fullScreenMode = .currentSpace
+    let session = try await SettingsSession(settings: ControllerSessionSettings(matchesHostResolutionInFullScreen: true))
+    defer { session.finish() }
+    try await session.start()
+    _ = NSApplication.shared
+    let window = SessionWindow(contentRect: CGRect(x: 0, y: 0, width: 480, height: 270), controller: session.controller,
+                               defaults: defaults, preferences: preferences)
+    defer { window.close() }
+    window.orderFront(nil)
+    let screen = try #require(window.screen)
+
+    window.perform(.fullScreen)
+    let inset = try #require(window.presentation.fullScreenTopInset)
+    #expect(session.peer.videoRequests.last?.matchScreen == ControllerScreen(
+        width: screen.frame.width, height: screen.frame.height - inset, scale: screen.backingScaleFactor
+    ))
+
+    window.perform(.fullScreen)
+    #expect(session.peer.videoRequests.last == SessionVideoRequest(priority: .quality, paused: false))
 }
 
 @Test func settingsWindowHasTheFivePanesInOrder() {

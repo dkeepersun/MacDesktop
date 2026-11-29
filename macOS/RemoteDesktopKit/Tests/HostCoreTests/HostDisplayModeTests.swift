@@ -1,0 +1,531 @@
+import CoreGraphics
+import CoreVideo
+import Foundation
+import HostCore
+import RemoteCore
+import Testing
+
+// MARK: - Fakes
+
+private func mode(_ id: Int32, _ width: Int, _ height: Int, scale: Int = 1, hz: Double = 60) -> DisplayMode {
+    DisplayMode(id: id, width: width, height: height, pixelWidth: width * scale, pixelHeight: height * scale,
+                refreshRate: hz)
+}
+
+private let native = mode(1, 1920, 1080)
+private let wide1680 = mode(2, 1680, 1050)
+private let retina1440 = mode(3, 1440, 900, scale: 2)
+private let small1280 = mode(4, 1280, 800)
+private let tinyRetina840 = mode(5, 840, 525, scale: 2)
+private let threeByTwo = mode(6, 1512, 1008)
+private let fourByThree = mode(7, 1600, 1200)
+private let retina1080 = mode(8, 1920, 1080, scale: 2)
+private let macBook = ControllerScreen(width: 1512, height: 950, scale: 2)
+
+/// The shared display as CoreGraphics and ScreenCaptureKit see it. Switching a mode changes what capture reports.
+@MainActor private final class FakeDisplay: DisplayModeControl {
+    let id: CGDirectDisplayID = 1
+    var modes: [DisplayMode]
+    var current: DisplayMode? {
+        didSet { capture?.mainDisplay = current.map(Self.configuration) }
+    }
+    var acceptsSwitches = true
+    private(set) var switches: [DisplayMode] = []
+    weak var capture: MatchCapture?
+
+    init(modes: [DisplayMode] = [native, wide1680, retina1440, small1280, tinyRetina840, threeByTwo, fourByThree],
+         current: DisplayMode = native) {
+        self.modes = modes
+        self.current = current
+    }
+
+    static func configuration(_ mode: DisplayMode) -> SharedDisplayConfiguration {
+        SharedDisplayConfiguration(id: 1, logicalSize: CGSize(width: mode.width, height: mode.height),
+                                   pixelSize: CGSize(width: mode.pixelWidth, height: mode.pixelHeight))
+    }
+
+    func currentMode(of display: CGDirectDisplayID) -> DisplayMode? { display == id ? current : nil }
+    func modes(of display: CGDirectDisplayID) -> [DisplayMode] { display == id ? modes : [] }
+    func setMode(_ mode: DisplayMode, of display: CGDirectDisplayID) -> Bool {
+        guard acceptsSwitches, display == id, modes.contains(mode) else { return false }
+        switches.append(mode)
+        current = mode
+        return true
+    }
+}
+
+@MainActor private final class MatchCapture: DisplayCapture {
+    var mainDisplay: SharedDisplayConfiguration?
+    private(set) var displayBounds: CGRect?
+    let frameCounts = CaptureFrameCounts()
+    var onDisplayConfigurationChange: (@MainActor () -> Void)?
+    /// The stream size of every capture start, as the ScreenCaptureKit adapter would configure it.
+    private(set) var startedSizes: [CGSize] = []
+    private(set) var stops = 0
+    private(set) var capturing = false
+    /// Holds a capture start until the test lets it finish.
+    var beforeStarting: (@MainActor () async -> Void)?
+    var failsToStart = false
+
+    init(display: FakeDisplay) {
+        mainDisplay = display.current.map(FakeDisplay.configuration)
+        display.capture = self
+    }
+
+    func checkScreenRecording() async throws {}
+    func start(
+        displayID: CGDirectDisplayID, configuration: SharedDisplayVideoConfiguration,
+        sendingTo sink: any SharedDisplayVideoSink
+    ) async throws {
+        guard let display = mainDisplay, display.id == displayID,
+              let size = configuration.captureSize(for: display.pixelSize) else {
+            throw DisplayCaptureError.mainDisplayUnavailable
+        }
+        await beforeStarting?()
+        if failsToStart { throw DisplayCaptureError.mainDisplayUnavailable }
+        startedSizes.append(size)
+        displayBounds = CGRect(origin: CGPoint(x: 0, y: 0), size: display.logicalSize)
+        capturing = true
+    }
+    func stop() async {
+        stops += 1
+        capturing = false
+    }
+    func refreshStaticFrame() {}
+
+    /// macOS posts its screen-parameters notification after the switch has finished.
+    func reportConfigurationChange() { onDisplayConfigurationChange?() }
+}
+
+@MainActor private final class MatchPeer: HostSessionPeer {
+    var onPathChange: PeerPathHandler?
+    var onICEConnectivityChange: ((ICEConnectivityChange) -> Void)?
+    let localCandidates = AsyncStream<ICECandidate> { $0.finish() }
+    var onInput: ((InputChannelEvent) -> Void)?
+    var onPointer: ((InputChannelEvent) -> Void)?
+    let hasInputBufferCapacity = true
+    let transferChannel: (any TransferChannel)? = nil
+    private(set) var diagnostics: [HostVideoDiagnostics] = []
+    private(set) var closed = false
+
+    func sendInput(_ message: InputMessage) -> Bool { true }
+    func addSharedDisplayTrack(configuration: SharedDisplayVideoConfiguration) throws -> any SharedDisplayVideoSink {
+        MatchSink()
+    }
+    func createDataChannel(label: String) throws {}
+    func makeOffer() async throws -> String { "offer" }
+    func sendCursor(_ shape: CursorShape) async -> Bool { true }
+    func sendVideoDiagnostics(_ sample: HostVideoDiagnostics) -> Bool {
+        diagnostics.append(sample)
+        return true
+    }
+    func closeWithFinalStatistics() -> Task<PeerStatistics?, Never> {
+        close()
+        return Task { nil }
+    }
+    func setRemoteDescription(_ sdp: String, type: SessionDescriptionType) async throws {}
+    func makeAnswer() async throws -> String { "" }
+    func addRemoteCandidate(_ candidate: ICECandidate) async throws {}
+    func readStatistics() async -> PeerStatistics { PeerStatistics() }
+    func close() { closed = true }
+
+    func request(_ screen: ControllerScreen?) {
+        onInput?(.sessionVideo(SessionVideoRequest(priority: .quality, paused: false, matchScreen: screen)))
+    }
+}
+
+private final class MatchSink: SharedDisplayVideoSink {
+    func capture(_ buffer: CVPixelBuffer, timestampNanoseconds: Int64, options: SharedDisplayFrameOptions) -> Bool {
+        true
+    }
+}
+
+@MainActor private struct MatchAccess: HostPermissionAccess {
+    let screenRecordingGranted = true
+    let accessibilityGranted = true
+    func requestAuthorization(_ permission: PrivacySettings) {}
+    func resetAccessibility() async -> AccessibilityResetResult { .reset }
+    func openSettings(_ url: URL) {}
+}
+
+private func temporaryRecordURL() -> URL {
+    URL.temporaryDirectory.appending(path: "DisplayModeTests-\(UUID().uuidString)").appending(path: "restore.json")
+}
+
+@MainActor private func eventually(_ condition: () -> Bool) async throws {
+    let deadline = ContinuousClock.now + .seconds(5)
+    while !condition() {
+        try #require(ContinuousClock.now < deadline, "Timed out waiting for the condition")
+        try await Task.sleep(for: .milliseconds(5))
+    }
+}
+
+/// A host with one session whose input channel is open.
+@MainActor private final class MatchHost {
+    let display: FakeDisplay
+    let capture: MatchCapture
+    let peer = MatchPeer()
+    let recordURL: URL
+    var sent: [SignalingMessage] = []
+    var clicks: [PostedMouseEvent] = []
+    private(set) var engine: HostSessionEngine!
+
+    init(display: FakeDisplay = FakeDisplay(), recordURL: URL = temporaryRecordURL()) async throws {
+        self.display = display
+        self.recordURL = recordURL
+        capture = MatchCapture(display: display)
+        engine = HostSessionEngine(
+            capture: capture, access: MatchAccess(),
+            displayModes: SessionDisplayModes(control: display, recordURL: recordURL),
+            inject: { [unowned self] event in
+                clicks.append(event)
+                return true
+            },
+            makePeer: { [peer] _, _ in peer }, send: { [unowned self] in sent.append($0) }
+        )
+        try await engine.receive(SignalingMessage(.sessionStarted(sessionID: "session", iceServers: [])))
+        await peer.onPathChange?(.direct)
+        peer.onInput?(.opened)
+    }
+
+    /// Waits until the capture restarted after a switch.
+    func waitForCapture(starts: Int) async throws {
+        try await eventually { capture.startedSizes.count == starts && capture.capturing }
+    }
+}
+
+// MARK: - CoreGraphics adapter (read only: tests never switch this Mac's display)
+
+@Test @MainActor func coreGraphicsListsTheCurrentModeAsOneItCanSwitchBackTo() throws {
+    let control = CoreGraphicsDisplayModes()
+    // A runner without an online display has nothing to read.
+    guard let current = control.currentMode(of: CGMainDisplayID()) else { return }
+    #expect(control.modes(of: CGMainDisplayID()).contains(current))
+    #expect(current.width > 0 && current.height > 0 && current.pixelWidth >= current.width)
+}
+
+// MARK: - Choosing a mode
+
+@Test(arguments: [
+    // The 3:2 mode has the controller's width, but the 16:10 ones fit its full screen.
+    ([native, wide1680, retina1440, small1280, tinyRetina840, threeByTwo], retina1440 as DisplayMode?),
+    // A HiDPI mode far smaller than the controller's screen would blow the host's interface up.
+    ([native, wide1680, small1280, tinyRetina840], wide1680),
+    ([native, tinyRetina840], tinyRetina840),
+    // Within 3 %, the closest shape wins over the closest size.
+    ([native, mode(9, 1600, 1000), mode(10, 1512, 970)], mode(9, 1600, 1000)),
+    ([native, mode(11, 1680, 1050, hz: 30), mode(12, 1680, 1050, hz: 60)], mode(12, 1680, 1050, hz: 60)),
+])
+@MainActor func hostSwitchesToTheModeShapedMostLikeTheControllersFullScreen(
+    modes: [DisplayMode], expected: DisplayMode?
+) async throws {
+    let host = try await MatchHost(display: FakeDisplay(modes: modes))
+    host.peer.request(macBook)
+
+    #expect(host.display.switches == [expected].compactMap { $0 })
+    let chosen = try #require(expected)
+    #expect(host.engine.displayMatch == HostDisplayMatch(.switched, width: chosen.width, height: chosen.height,
+                                                         hiDPI: chosen.isHiDPI))
+    await host.engine.close()
+}
+
+@Test(arguments: [
+    // 4:3 and 16:9 are both more than 3 % off 1512×950.
+    ([native, fourByThree, retina1080], native, HostDisplayMatch(.noSuitableMode)),
+    ([native, wide1680], wide1680, HostDisplayMatch(.alreadyMatching)),
+] as [([DisplayMode], DisplayMode, HostDisplayMatch)])
+@MainActor func hostKeepsItsModeWhenNoneFitsBetterAndSaysWhy(
+    modes: [DisplayMode], current: DisplayMode, reason: HostDisplayMatch
+) async throws {
+    let host = try await MatchHost(display: FakeDisplay(modes: modes, current: current))
+    host.peer.request(macBook)
+
+    #expect(host.display.switches.isEmpty)
+    #expect(host.display.current == current)
+    #expect(host.engine.displayMatch == reason)
+    #expect(host.capture.startedSizes.count == 1)
+    #expect(!FileManager.default.fileExists(atPath: host.recordURL.path(percentEncoded: false)))
+    await host.engine.close()
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func unusableScreenFromTheControllerRestoresInsteadOfSwitching() async throws {
+    let host = try await MatchHost()
+    host.peer.request(macBook)
+    try await host.waitForCapture(starts: 2)
+
+    host.peer.request(ControllerScreen(width: 1512, height: .nan, scale: 2))
+    try await host.waitForCapture(starts: 3)
+    #expect(host.display.current == native)
+    #expect(host.engine.displayMatch == nil)
+    // Repeating the request while nothing changed leaves the display alone.
+    host.peer.request(nil)
+    #expect(host.display.switches == [retina1440, native])
+    await host.engine.close()
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func sessionEndingWhileCaptureRestartsLeavesTheDisplayRestoredAndCaptureStopped()
+    async throws {
+    let host = try await MatchHost()
+    let (gate, opener) = AsyncStream.makeStream(of: Void.self)
+    host.capture.beforeStarting = {
+        var iterator = gate.makeAsyncIterator()
+        _ = await iterator.next()
+    }
+    // Full screen on and off within one moment, then the controller disconnects mid-restart.
+    host.peer.request(macBook)
+    host.peer.request(nil)
+    host.peer.request(macBook)
+    try await host.engine.receive(SignalingMessage(.sessionEnded(sessionID: "session", reason: .peerEnded)))
+    let closing = Task { await host.engine.close() }
+    for _ in 0..<4 { opener.yield() }
+    await closing.value
+
+    #expect(host.display.current == native)
+    #expect(host.display.switches == [retina1440, native, retina1440, native])
+    #expect(!host.capture.capturing)
+    #expect(!FileManager.default.fileExists(atPath: host.recordURL.path(percentEncoded: false)))
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func captureThatCannotRestartAfterTheSwitchEndsTheSessionAndRestores() async throws {
+    let host = try await MatchHost()
+    host.capture.failsToStart = true
+    host.peer.request(macBook)
+
+    try await eventually { !host.engine.state.active }
+    await host.engine.close()
+    #expect(host.engine.state == .disconnected(.networkInterrupted))
+    #expect(host.sent.last == SignalingMessage(.sessionEnded(sessionID: "session", reason: .networkInterrupted)))
+    #expect(host.display.current == native)
+    #expect(!FileManager.default.fileExists(atPath: host.recordURL.path(percentEncoded: false)))
+}
+
+// MARK: - Switching during the session
+
+@Test(.timeLimit(.minutes(1))) @MainActor func sessionSwitchKeepsTheSessionAndStreamsTheNewModeWithMatchingClicks() async throws {
+    let host = try await MatchHost()
+    #expect(host.capture.startedSizes == [CGSize(width: 1920, height: 1080)])
+
+    host.peer.request(macBook)
+    host.capture.reportConfigurationChange()
+    try await host.waitForCapture(starts: 2)
+    host.capture.reportConfigurationChange()
+
+    // 2880×1800 pixels, scaled into the 1920×1080 stream ceiling without changing shape.
+    #expect(host.capture.startedSizes.last == CGSize(width: 1728, height: 1080))
+    #expect(host.capture.stops == 1)
+    #expect(host.engine.state == .direct)
+    #expect(!host.peer.closed)
+    #expect(!host.sent.contains { $0.kind == .sessionEnded })
+
+    // The controller's corners land on the corners of the new 1440×900 desktop.
+    host.peer.onInput?(.message(InputMessage(1, .down(.left, 1, CGPoint(x: 1, y: 1)))))
+    host.peer.onInput?(.message(InputMessage(2, .up(.left, 1, CGPoint(x: 0, y: 0)))))
+    try await eventually { host.clicks.count == 2 }
+    #expect(host.clicks.map(\.point) == [CGPoint(x: 1439, y: 899), CGPoint(x: 0, y: 0)])
+    await host.engine.close()
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func displayChangedOutsideTheSessionStillEndsItAndKeepsTheNewMode() async throws {
+    let host = try await MatchHost()
+    host.peer.request(macBook)
+    try await host.waitForCapture(starts: 2)
+
+    // Someone at the Mac mini picks another mode while the session runs.
+    host.display.current = small1280
+    host.capture.reportConfigurationChange()
+
+    #expect(host.engine.state == .disconnected(.sharedDisplayChanged))
+    await host.engine.close()
+    #expect(host.sent.last == SignalingMessage(.sessionEnded(sessionID: "session", reason: .sharedDisplayChanged)))
+    #expect(host.display.current == small1280)
+    #expect(host.display.switches == [retina1440])
+    #expect(!FileManager.default.fileExists(atPath: host.recordURL.path(percentEncoded: false)))
+}
+
+// MARK: - Restoring the original mode
+
+@Test(.timeLimit(.minutes(1))) @MainActor func leavingFullScreenRestoresTheModeAndKeepsStreaming() async throws {
+    let host = try await MatchHost()
+    host.peer.request(macBook)
+    try await host.waitForCapture(starts: 2)
+    #expect(host.engine.menuStatus(goService: .connected).displayAdjustment == "已为远程会话调整分辨率")
+
+    host.peer.request(nil)
+    host.capture.reportConfigurationChange()
+    try await host.waitForCapture(starts: 3)
+
+    #expect(host.display.current == native)
+    #expect(host.capture.startedSizes.last == CGSize(width: 1920, height: 1080))
+    #expect(host.engine.state == .direct)
+    #expect(host.engine.displayMatch == nil)
+    #expect(host.engine.menuStatus(goService: .connected).displayAdjustment == nil)
+    #expect(!FileManager.default.fileExists(atPath: host.recordURL.path(percentEncoded: false)))
+
+    // Entering full screen again switches again.
+    host.peer.request(macBook)
+    #expect(host.display.switches == [retina1440, native, retina1440])
+    await host.engine.close()
+    #expect(host.display.current == native)
+}
+
+enum DisplayModeSessionEnd: String, CaseIterable, Sendable {
+    case controllerEnded, networkInterrupted, inputChannelClosed, hostQuit
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: DisplayModeSessionEnd.allCases)
+@MainActor func everyWayASessionEndsRestoresTheOriginalMode(end: DisplayModeSessionEnd) async throws {
+    let host = try await MatchHost()
+    host.peer.request(macBook)
+    try await host.waitForCapture(starts: 2)
+    #expect(host.display.current == retina1440)
+    #expect(FileManager.default.fileExists(atPath: host.recordURL.path(percentEncoded: false)))
+
+    switch end {
+    case .controllerEnded:
+        try await host.engine.receive(SignalingMessage(.sessionEnded(sessionID: "session", reason: .peerEnded)))
+    case .networkInterrupted:
+        await host.peer.onPathChange?(.failed)
+    case .inputChannelClosed:
+        host.peer.onInput?(.closed)
+    case .hostQuit:
+        await HostSignaling().shutdown(engine: host.engine)
+    }
+    await host.engine.close()
+
+    #expect(host.display.current == native)
+    #expect(host.display.switches == [retina1440, native])
+    #expect(host.engine.menuStatus(goService: .connected).displayAdjustment == nil)
+    #expect(!FileManager.default.fileExists(atPath: host.recordURL.path(percentEncoded: false)))
+    #expect(!host.sent.contains(SignalingMessage(.sessionEnded(sessionID: "session", reason: .sharedDisplayChanged))))
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func hostThatCrashedMidSessionRestoresTheModeOnItsNextLaunch() async throws {
+    let display = FakeDisplay()
+    let recordURL = temporaryRecordURL()
+    let crashed = try await MatchHost(display: display, recordURL: recordURL)
+    crashed.peer.request(macBook)
+    #expect(display.current == retina1440)
+
+    // The next launch finds the display still in the session's mode.
+    let relaunched = HostSessionEngine(
+        capture: MatchCapture(display: display), access: MatchAccess(),
+        displayModes: SessionDisplayModes(control: display, recordURL: recordURL),
+        makePeer: { _, _ in MatchPeer() }, send: { _ in }
+    )
+    #expect(display.current == native)
+    #expect(display.switches == [retina1440, native])
+    #expect(!FileManager.default.fileExists(atPath: recordURL.path(percentEncoded: false)))
+    await relaunched.close()
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func refusedRestoreKeepsTheOriginalAndRetriesWhenTheNextSessionStarts() async throws {
+    let host = try await MatchHost()
+    host.peer.request(macBook)
+    try await host.waitForCapture(starts: 2)
+
+    // macOS refuses to switch back when the session ends.
+    host.display.acceptsSwitches = false
+    await host.engine.close()
+    #expect(host.display.current == retina1440)
+    #expect(host.engine.menuStatus(goService: .connected).displayAdjustment == "已为远程会话调整分辨率")
+    #expect(FileManager.default.fileExists(atPath: host.recordURL.path(percentEncoded: false)))
+
+    // The next session puts the original mode back before sharing the display, and remembers which one it was.
+    host.display.acceptsSwitches = true
+    let next = MatchPeer()
+    let engine = HostSessionEngine(
+        capture: host.capture, access: MatchAccess(),
+        displayModes: SessionDisplayModes(control: host.display, recordURL: host.recordURL),
+        makePeer: { _, _ in next }, send: { _ in }
+    )
+    #expect(host.display.current == native)
+    #expect(!FileManager.default.fileExists(atPath: host.recordURL.path(percentEncoded: false)))
+    await engine.close()
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func refusedRestoreIsRetriedByTheSameHostBeforeTheNextSession() async throws {
+    let host = try await MatchHost()
+    host.peer.request(macBook)
+    try await host.waitForCapture(starts: 2)
+    host.display.acceptsSwitches = false
+    try await host.engine.receive(SignalingMessage(.sessionEnded(sessionID: "session", reason: .peerEnded)))
+    #expect(host.display.current == retina1440)
+
+    host.display.acceptsSwitches = true
+    try await host.engine.receive(SignalingMessage(.sessionStarted(sessionID: "next", iceServers: [])))
+    #expect(host.display.current == native)
+    #expect(host.capture.startedSizes.last == CGSize(width: 1920, height: 1080))
+    #expect(host.engine.menuStatus(goService: .connected).displayAdjustment == nil)
+
+    // A later switch still records the user's own mode, not the one the failed restore left behind.
+    await host.peer.onPathChange?(.direct)
+    host.peer.onInput?(.opened)
+    host.peer.request(ControllerScreen(width: 1680, height: 1050, scale: 1))
+    try await host.engine.receive(SignalingMessage(.sessionEnded(sessionID: "next", reason: .peerEnded)))
+    #expect(host.display.current == native)
+    await host.engine.close()
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func displayUnpluggedMidSessionGetsItsModeBackWhenItReturns() async throws {
+    let host = try await MatchHost()
+    host.peer.request(macBook)
+    try await host.waitForCapture(starts: 2)
+
+    host.display.current = nil
+    host.capture.reportConfigurationChange()
+    #expect(host.engine.state == .disconnected(.sharedDisplayChanged))
+    #expect(FileManager.default.fileExists(atPath: host.recordURL.path(percentEncoded: false)))
+
+    // Plugged back in, still in the session's mode: the next session restores it before sharing.
+    host.display.current = retina1440
+    try await host.engine.receive(SignalingMessage(.sessionStarted(sessionID: "next", iceServers: [])))
+    #expect(host.display.current == native)
+    #expect(!FileManager.default.fileExists(atPath: host.recordURL.path(percentEncoded: false)))
+    await host.engine.close()
+}
+
+@Test @MainActor func nextLaunchLeavesAModeThatMacOSOrSomeoneAlreadyChanged() async throws {
+    let display = FakeDisplay()
+    let recordURL = temporaryRecordURL()
+    let crashed = try await MatchHost(display: display, recordURL: recordURL)
+    crashed.peer.request(macBook)
+    // macOS puts the user's mode back when the host process ends; then someone picks another one.
+    display.current = small1280
+
+    let relaunched = HostSessionEngine(
+        capture: MatchCapture(display: display), access: MatchAccess(),
+        displayModes: SessionDisplayModes(control: display, recordURL: recordURL),
+        makePeer: { _, _ in MatchPeer() }, send: { _ in }
+    )
+    #expect(display.current == small1280)
+    #expect(display.switches == [retina1440])
+    #expect(!FileManager.default.fileExists(atPath: recordURL.path(percentEncoded: false)))
+    await relaunched.close()
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func controllerStatisticsLearnWhyTheHostKeptItsMode() async throws {
+    let host = try await MatchHost(display: FakeDisplay(modes: [native, fourByThree]))
+    host.peer.request(macBook)
+
+    let deadline = ContinuousClock.now + .seconds(8)
+    while host.peer.diagnostics.isEmpty, ContinuousClock.now < deadline {
+        try await Task.sleep(for: .milliseconds(20))
+    }
+    #expect(host.peer.diagnostics.last?.displayMatch == HostDisplayMatch(.noSuitableMode))
+    #expect(host.engine.sessionDiagnosticsText?.contains("主机分辨率匹配：共享显示器没有宽高比相差 3% 以内的模式") == true)
+    await host.engine.close()
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func refusedSwitchKeepsTheModeAndSaysWhy() async throws {
+    let display = FakeDisplay()
+    display.acceptsSwitches = false
+    let host = try await MatchHost(display: display)
+    host.peer.request(macBook)
+
+    #expect(host.engine.displayMatch == HostDisplayMatch(.switchFailed))
+    #expect(display.current == native)
+    #expect(host.capture.startedSizes.count == 1)
+    #expect(host.engine.menuStatus(goService: .connected).displayAdjustment == nil)
+    #expect(!FileManager.default.fileExists(atPath: host.recordURL.path(percentEncoded: false)))
+    await host.engine.close()
+}
