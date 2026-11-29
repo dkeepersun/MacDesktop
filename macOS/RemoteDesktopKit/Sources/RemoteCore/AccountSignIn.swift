@@ -1,9 +1,8 @@
 import Foundation
 import Observation
 
-/// Registers and signs in with the Go service. `AccountClient` is the real one; tests use a fake.
+/// Signs in with the Go service. `AccountClient` is the real one; tests use a fake.
 public protocol AccountService: Sendable {
-    func register(email: String, password: String, inviteCode: String) async throws(AccountError) -> Account
     func login(email: String, password: String, device: AccountDevice) async throws(AccountError) -> SignedInAccount
 }
 
@@ -51,19 +50,6 @@ extension AccountClient: AccountService {}
 
     public func signIn(email: String, password: String) async {
         guard begin() else { return }
-        await finishSignIn(email: email, password: password)
-    }
-
-    /// Creates the account, then signs in with it. `inviteCode` is an invite from the admin console,
-    /// or the owner setup code when the server has no account yet.
-    public func register(email: String, password: String, inviteCode: String) async {
-        guard begin() else { return }
-        do {
-            _ = try await makeService(serverAddress).register(email: email, password: password, inviteCode: inviteCode)
-        } catch {
-            state = .signedOut(reason: error.message)
-            return
-        }
         await finishSignIn(email: email, password: password)
     }
 

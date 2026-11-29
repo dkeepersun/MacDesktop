@@ -32,7 +32,6 @@ func newCredentialTest(t *testing.T) *credentialTest {
 	t.Helper()
 	accounts := newMemoryAccountStore()
 	accounts.passwordCost = bcrypt.MinCost
-	accounts.setupCode = "owner-setup-code"
 	signaling := newSignaling(turnConfig{}, credentialTestAccessKey)
 	signaling.accounts = accounts
 	server := httptest.NewServer(signaling.handler())
@@ -40,18 +39,10 @@ func newCredentialTest(t *testing.T) *credentialTest {
 	return &credentialTest{t: t, accounts: accounts, signaling: signaling, server: server}
 }
 
-// account registers an account (the first becomes the owner) and returns its ID.
+// account creates a user, as the admin does in the console, and returns its ID.
 func (c *credentialTest) account(email string) string {
 	c.t.Helper()
-	code := "owner-setup-code"
-	if c.accounts.hasAccounts() {
-		invite, _, err := c.accounts.createInvite(0)
-		if err != nil {
-			c.t.Fatal(err)
-		}
-		code = invite
-	}
-	account, err := c.accounts.register(email, "correct horse battery", code)
+	account, err := c.accounts.createAccount(email, "correct horse battery")
 	if err != nil {
 		c.t.Fatal(err)
 	}
@@ -539,12 +530,11 @@ func TestSigningOutEndsASessionKeptForSignalingRecovery(t *testing.T) {
 	}
 }
 
-func TestConsolePasswordChangesSignOutTheAccountsControllers(t *testing.T) {
+func TestConsolePasswordResetSignsOutTheUsersControllers(t *testing.T) {
 	c := newConsoleTest(t)
 	c.signaling.accounts = c.store
-	owner := c.signInOwner()
-	code, _, _ := c.store.createInvite(0)
-	friend, err := c.store.register("friend@example.com", "friend password", code)
+	admin := c.signInAdmin()
+	friend, err := c.store.createAccount("friend@example.com", "friend password")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -564,16 +554,18 @@ func TestConsolePasswordChangesSignOutTheAccountsControllers(t *testing.T) {
 	expectDevicesEventually(t, ownerController,
 		device{Role: roleController, InstallationID: "controller-owner", Name: "Owner MacBook", Online: true})
 
-	c.post(owner, "/admin/accounts/reset-password", url.Values{"accountId": {friend.ID}})
+	c.post(admin, "/admin/accounts/reset-password", url.Values{"accountId": {friend.ID}})
 	expectClose(t, friendController, invalidDeviceCredential, time.Second)
 	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
 	defer cancel()
 	if _, _, err := friendHost.Read(ctx); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("the friend's host was disconnected by the reset: %v", err)
 	}
-
-	c.post(owner, "/admin/password", url.Values{"current": {"owner password"}, "password": {"new owner password"}})
-	expectClose(t, ownerController, invalidDeviceCredential, time.Second)
+	ctx, cancel = context.WithTimeout(t.Context(), 200*time.Millisecond)
+	defer cancel()
+	if _, _, err := ownerController.Read(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("another user's controller was signed out by the reset: %v", err)
+	}
 }
 
 func TestAnInstallationSignedInToAnotherAccountSeesOnlyThatAccount(t *testing.T) {

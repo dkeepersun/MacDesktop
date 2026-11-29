@@ -38,19 +38,18 @@ func TestSignalingServesHTTPSAndWSS(t *testing.T) {
 	baseURL := "https://" + startGoService(t)
 	client := trustedHTTPClient(t, nil, cert)
 
-	t.Run("HTTPS admin asks for the owner account and sets a secure cookie", func(t *testing.T) {
+	t.Run("HTTPS admin asks the admin to sign in and sets a secure cookie", func(t *testing.T) {
 		response, err := client.Get(baseURL + "/")
 		if err != nil {
 			t.Fatal(err)
 		}
 		body, _ := io.ReadAll(response.Body)
 		response.Body.Close()
-		if response.StatusCode != http.StatusOK || !strings.Contains(string(body), "创建机主账号") {
-			t.Fatalf("unauthenticated HTTPS admin returned %s without the owner setup form", response.Status)
+		if response.StatusCode != http.StatusOK || !strings.Contains(string(body), "管理员登录") {
+			t.Fatalf("unauthenticated HTTPS admin returned %s without the admin login form", response.Status)
 		}
-		// Without a data directory, the access key is the owner setup code.
-		form := url.Values{"email": {"owner@example.com"}, "password": {"owner password"}, "setupCode": {"wrong"}}
-		request, _ := http.NewRequest(http.MethodPost, baseURL+"/admin/setup", strings.NewReader(form.Encode()))
+		form := url.Values{"username": {adminUsername}, "password": {"wrong password"}}
+		request, _ := http.NewRequest(http.MethodPost, baseURL+"/admin/login", strings.NewReader(form.Encode()))
 		request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 		request.Header.Set("Origin", baseURL)
 		response, err = client.Do(request)
@@ -58,11 +57,11 @@ func TestSignalingServesHTTPSAndWSS(t *testing.T) {
 			t.Fatal(err)
 		}
 		response.Body.Close()
-		if response.StatusCode != http.StatusBadRequest {
-			t.Fatalf("owner setup with a wrong code: %s", response.Status)
+		if response.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("admin sign-in with a wrong password: %s", response.Status)
 		}
-		form.Set("setupCode", accessKey)
-		request, _ = http.NewRequest(http.MethodPost, baseURL+"/admin/setup", strings.NewReader(form.Encode()))
+		form.Set("password", initialAdminPassword)
+		request, _ = http.NewRequest(http.MethodPost, baseURL+"/admin/login", strings.NewReader(form.Encode()))
 		request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 		request.Header.Set("Origin", baseURL)
 		noRedirect := *client
@@ -75,7 +74,7 @@ func TestSignalingServesHTTPSAndWSS(t *testing.T) {
 		cookies := response.Cookies()
 		if response.StatusCode != http.StatusSeeOther || len(cookies) != 1 || !cookies[0].Secure ||
 			!cookies[0].HttpOnly || cookies[0].SameSite != http.SameSiteStrictMode {
-			t.Fatalf("owner setup over HTTPS: %s, cookies %+v", response.Status, cookies)
+			t.Fatalf("admin sign-in over HTTPS: %s, cookies %+v", response.Status, cookies)
 		}
 		signedIn, _ := http.NewRequest(http.MethodGet, baseURL+"/", nil)
 		signedIn.AddCookie(cookies[0])
@@ -86,7 +85,7 @@ func TestSignalingServesHTTPSAndWSS(t *testing.T) {
 		body, _ = io.ReadAll(response.Body)
 		response.Body.Close()
 		if !strings.Contains(string(body), `action="/admin/logout"`) {
-			t.Fatal("the owner's HTTPS session does not open the console")
+			t.Fatal("the admin's HTTPS session does not open the console")
 		}
 	})
 	t.Run("WSS rejects registration without an access key", func(t *testing.T) {
@@ -475,7 +474,7 @@ func startGoService(t *testing.T) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Owner setup hashes the password. At the default cost that takes seconds under -race on a
+	// The admin sign-in hashes the password. At the default cost that takes seconds under -race on a
 	// loaded machine, longer than the test clients' timeout.
 	server.accounts.passwordCost = bcrypt.MinCost
 	listener, err := net.Listen("tcp", "127.0.0.1:0")

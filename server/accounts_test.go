@@ -86,26 +86,20 @@ func (a *accountsTest) postFrom(address, path string, body any) (int, map[string
 	return recorder.Code, decoded
 }
 
-func (a *accountsTest) register(email, password, invite string) (int, map[string]any) {
+// createAccount adds a user the way the admin console does.
+func (a *accountsTest) createAccount(email, password string) accountView {
 	a.t.Helper()
-	body, _ := json.Marshal(registerRequest{Email: email, Password: password, InviteCode: invite})
-	status, _, decoded := a.post("/api/accounts/register", string(body))
-	return status, decoded
+	account, err := a.store.createAccount(email, password)
+	if err != nil {
+		a.t.Fatalf("create %s: %v", email, err)
+	}
+	return account
 }
 
 func (a *accountsTest) login(email, password string, device deviceInfo) (int, http.Header, map[string]any) {
 	a.t.Helper()
 	body, _ := json.Marshal(loginRequest{Email: email, Password: password, Device: device})
 	return a.post("/api/accounts/login", string(body))
-}
-
-func (a *accountsTest) invite() string {
-	a.t.Helper()
-	code, _, err := a.store.createInvite(0)
-	if err != nil {
-		a.t.Fatal(err)
-	}
-	return code
 }
 
 var (
@@ -120,81 +114,55 @@ func expectError(t *testing.T, status int, body map[string]any, wantStatus int, 
 	}
 }
 
-func TestFirstAccountIsOwnerAndLaterAccountsNeedAOneTimeInvite(t *testing.T) {
+func TestAppsCannotRegisterAccounts(t *testing.T) {
 	a := newAccountsTest(t)
-
-	status, body := a.register("Owner@Example.com", "owner password", "")
-	if status != http.StatusCreated {
-		t.Fatalf("owner registration: %d %v", status, body)
+	for _, body := range []string{
+		`{"email":"owner@example.com","password":"long enough"}`,
+		`{"email":"friend@example.com","password":"long enough","inviteCode":"code"}`,
+		`not even JSON`,
+	} {
+		status, _, decoded := a.post("/api/accounts/register", body)
+		expectError(t, status, decoded, http.StatusForbidden, codeRegistrationClosed)
 	}
-	owner := body["account"].(map[string]any)
-	if owner["email"] != "owner@example.com" || owner["owner"] != true {
-		t.Fatalf("owner account = %v", owner)
-	}
-
-	status, body = a.register("friend@example.com", "friend password", "")
-	expectError(t, status, body, http.StatusForbidden, codeInviteRequired)
-	status, body = a.register("friend@example.com", "friend password", "made-up-code")
-	expectError(t, status, body, http.StatusForbidden, codeInviteInvalid)
-
-	invite := a.invite()
-	status, body = a.register("friend@example.com", "friend password", invite)
-	if status != http.StatusCreated || body["account"].(map[string]any)["owner"] != false {
-		t.Fatalf("invited registration: %d %v", status, body)
-	}
-	status, body = a.register("second@example.com", "second password", invite)
-	expectError(t, status, body, http.StatusForbidden, codeInviteInvalid)
-}
-
-func TestInviteExpiresAfterSevenDays(t *testing.T) {
-	a := newAccountsTest(t)
-	a.register("owner@example.com", "owner password", "")
-	stale, fresh := a.invite(), ""
-	a.clock.advance(defaultInviteLifetime - time.Second)
-	fresh = a.invite()
-	a.clock.advance(time.Second)
-
-	status, body := a.register("late@example.com", "late password", stale)
-	expectError(t, status, body, http.StatusForbidden, codeInviteInvalid)
-	if status, body := a.register("ontime@example.com", "ontime password", fresh); status != http.StatusCreated {
-		t.Fatalf("fresh invite: %d %v", status, body)
+	if len(a.store.accounts()) != 0 {
+		t.Fatal("a registration request created an account")
 	}
 }
 
 func TestEmailIsCaseInsensitiveAndUnique(t *testing.T) {
 	a := newAccountsTest(t)
-	a.register("owner@example.com", "owner password", "")
-	invite := a.invite()
-	status, body := a.register(" OWNER@example.COM ", "another password", invite)
-	expectError(t, status, body, http.StatusConflict, codeEmailTaken)
-
-	// The rejected registration did not consume the invite.
-	if status, body := a.register("friend@example.com", "friend password", invite); status != http.StatusCreated {
-		t.Fatalf("invite after a rejected registration: %d %v", status, body)
+	created := a.createAccount(" Owner@Example.COM ", "owner password")
+	if created.Email != "owner@example.com" || created.Owner {
+		t.Fatalf("created account = %+v", created)
+	}
+	if _, err := a.store.createAccount(" OWNER@example.COM ", "another password"); err != errEmailTaken {
+		t.Fatalf("duplicate email: %v", err)
 	}
 	if status, _, body := a.login("Owner@Example.com", "owner password", testController); status != http.StatusOK {
 		t.Fatalf("login with different case: %d %v", status, body)
 	}
 }
 
-func TestRegistrationValidatesEmailAndPassword(t *testing.T) {
+func TestCreatingAnAccountValidatesEmailAndPassword(t *testing.T) {
 	a := newAccountsTest(t)
-	for _, email := range []string{"", "no-at-sign", "@example.com", "a@b@example.com", "user@localhost", "us er@example.com"} {
-		status, body := a.register(email, "long enough", "")
-		expectError(t, status, body, http.StatusBadRequest, codeInvalidEmail)
+	for _, email := range []string{"", "no-at-sign", "@example.com", "a@b@example.com", "user@localhost", "us er@example.com", adminUsername} {
+		if _, err := a.store.createAccount(email, "long enough"); err != errInvalidEmail {
+			t.Errorf("email %q: %v", email, err)
+		}
 	}
-	for _, password := range []string{"short", strings.Repeat("x", maxPasswordBytes+1)} {
-		status, body := a.register("owner@example.com", password, "")
-		expectError(t, status, body, http.StatusBadRequest, codeWeakPassword)
+	for _, password := range []string{"short", initialAdminPassword, strings.Repeat("x", maxPasswordBytes+1)} {
+		if _, err := a.store.createAccount("owner@example.com", password); err != errWeakPassword {
+			t.Errorf("password %q: %v", password, err)
+		}
 	}
 	if len(a.store.accounts()) != 0 {
-		t.Fatal("a rejected registration created an account")
+		t.Fatal("a rejected account was created")
 	}
 }
 
 func TestLoginIssuesADeviceCredentialThatReplacesTheInstallationsOldOne(t *testing.T) {
 	a := newAccountsTest(t)
-	a.register("owner@example.com", "owner password", "")
+	a.createAccount("owner@example.com", "owner password")
 
 	status, _, body := a.login("owner@example.com", "owner password", testController)
 	if status != http.StatusOK {
@@ -205,7 +173,7 @@ func TestLoginIssuesADeviceCredentialThatReplacesTheInstallationsOldOne(t *testi
 		t.Fatalf("credential %q is too short", first)
 	}
 	device, ok := a.store.authenticate(first)
-	if !ok || device.Device != testController || device.Account.Email != "owner@example.com" || !device.Account.Owner {
+	if !ok || device.Device != testController || device.Account.Email != "owner@example.com" || device.Account.Owner {
 		t.Fatalf("authenticate(first) = %+v, %v", device, ok)
 	}
 
@@ -232,7 +200,7 @@ func TestLoginIssuesADeviceCredentialThatReplacesTheInstallationsOldOne(t *testi
 
 func TestLoginRejectsWrongPasswordUnknownEmailAndBadDevice(t *testing.T) {
 	a := newAccountsTest(t)
-	a.register("owner@example.com", "owner password", "")
+	a.createAccount("owner@example.com", "owner password")
 
 	status, _, body := a.login("owner@example.com", "wrong password", testController)
 	expectError(t, status, body, http.StatusUnauthorized, codeInvalidCredentials)
@@ -249,7 +217,7 @@ func TestLoginRejectsWrongPasswordUnknownEmailAndBadDevice(t *testing.T) {
 
 func TestRepeatedLoginFailuresAreLimitedPerEmailAndAddress(t *testing.T) {
 	a := newAccountsTest(t)
-	a.register("owner@example.com", "owner password", "")
+	a.createAccount("owner@example.com", "owner password")
 	login := func(address, email, password string) (int, map[string]any) {
 		return a.postFrom(address, "/api/accounts/login", loginRequest{Email: email, Password: password, Device: testController})
 	}
@@ -289,7 +257,7 @@ func TestRepeatedLoginFailuresAreLimitedPerEmailAndAddress(t *testing.T) {
 
 func TestConcurrentWrongPasswordsDoNotExceedTheLimit(t *testing.T) {
 	a := newAccountsTest(t)
-	a.register("owner@example.com", "owner password", "")
+	a.createAccount("owner@example.com", "owner password")
 	statuses := make(chan int, 40)
 	var wg sync.WaitGroup
 	for range cap(statuses) {
@@ -313,73 +281,10 @@ func TestConcurrentWrongPasswordsDoNotExceedTheLimit(t *testing.T) {
 	}
 }
 
-func TestGuessingInviteCodesIsLimitedPerAddress(t *testing.T) {
-	a := newAccountsTest(t)
-	a.register("owner@example.com", "owner password", "")
-	invite := a.invite()
-	for range maxFailuresPerAddress {
-		a.register("guess@example.com", "guess password", "wrong")
-	}
-	status, body := a.register("friend@example.com", "friend password", invite)
-	expectError(t, status, body, http.StatusTooManyRequests, codeTooManyAttempts)
-}
-
-func TestRegistrationWithoutAValidCodeRevealsNothingAboutEmails(t *testing.T) {
-	a := newAccountsTest(t)
-	a.register("owner@example.com", "owner password", "")
-	for _, email := range []string{"owner@example.com", "nobody@example.com"} {
-		status, body := a.register(email, "long enough", "")
-		expectError(t, status, body, http.StatusForbidden, codeInviteRequired)
-		status, body = a.register(email, "long enough", "made-up-code")
-		expectError(t, status, body, http.StatusForbidden, codeInviteInvalid)
-	}
-}
-
-func TestConcurrentRegistrationsCreateOneOwnerAndUseAnInviteOnce(t *testing.T) {
-	a := newAccountsTest(t)
-	register := func(count int, invite string) []int {
-		statuses := make([]int, count)
-		var wg sync.WaitGroup
-		for i := range count {
-			wg.Go(func() {
-				statuses[i], _ = a.register(fmt.Sprintf("user%d-%s@example.com", i, invite), "long enough", invite)
-			})
-		}
-		wg.Wait()
-		return statuses
-	}
-	count := func(statuses []int, status int) (n int) {
-		for _, s := range statuses {
-			if s == status {
-				n++
-			}
-		}
-		return n
-	}
-
-	first := register(10, "")
-	if count(first, http.StatusCreated) != 1 || count(first, http.StatusForbidden) != 9 {
-		t.Fatalf("concurrent first registrations: %v", first)
-	}
-	owners := 0
-	for _, account := range a.store.accounts() {
-		if account.Owner {
-			owners++
-		}
-	}
-	if owners != 1 {
-		t.Fatalf("%d owners", owners)
-	}
-	invited := register(10, a.invite())
-	if count(invited, http.StatusCreated) != 1 || count(invited, http.StatusForbidden) != 9 {
-		t.Fatalf("concurrent registrations with one invite: %v", invited)
-	}
-}
-
 func TestAnInstallationCannotMoveToAnotherAccountByLoggingIn(t *testing.T) {
 	a := newAccountsTest(t)
-	a.register("owner@example.com", "owner password", "")
-	a.register("friend@example.com", "friend password", a.invite())
+	a.createAccount("owner@example.com", "owner password")
+	a.createAccount("friend@example.com", "friend password")
 	_, _, body := a.login("owner@example.com", "owner password", testHost)
 	ownerHost := body["deviceCredential"].(string)
 
@@ -398,7 +303,7 @@ func TestAnInstallationCannotMoveToAnotherAccountByLoggingIn(t *testing.T) {
 func TestPasswordsLongerThanBcryptReadsNeverLogIn(t *testing.T) {
 	a := newAccountsTest(t)
 	password := strings.Repeat("p", maxPasswordBytes)
-	a.register("owner@example.com", password, "")
+	a.createAccount("owner@example.com", password)
 	status, _, body := a.login("owner@example.com", password+"anything", testController)
 	expectError(t, status, body, http.StatusUnauthorized, codeInvalidCredentials)
 	if status, _, body := a.login("owner@example.com", password, testController); status != http.StatusOK {
@@ -406,55 +311,9 @@ func TestPasswordsLongerThanBcryptReadsNeverLogIn(t *testing.T) {
 	}
 }
 
-func TestOwnerRegistrationNeedsTheSetupCodeFromTheDataDirectory(t *testing.T) {
-	dir := t.TempDir()
-	store, err := openAccountStore(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	store.passwordCost = bcrypt.MinCost
-	path := filepath.Join(dir, ownerSetupFilename)
-	info, err := os.Stat(path)
-	if err != nil || info.Mode().Perm() != 0o600 {
-		t.Fatalf("setup code file: %v, %v", info, err)
-	}
-	code, _ := readOwnerSetupCode(path)
-
-	// Restarting before the owner registers keeps the same code.
-	if _, err := openAccountStore(dir); err != nil {
-		t.Fatal(err)
-	}
-	if again, _ := readOwnerSetupCode(path); again != code {
-		t.Fatal("the setup code changed on restart")
-	}
-
-	if _, err := store.register("owner@example.com", "owner password", ""); err != errInviteRequired {
-		t.Fatalf("without the code: %v", err)
-	}
-	if _, err := store.register("owner@example.com", "owner password", "wrong"); err != errInviteInvalid {
-		t.Fatalf("with a wrong code: %v", err)
-	}
-	owner, err := store.register("owner@example.com", "owner password", code)
-	if err != nil || !owner.Owner {
-		t.Fatalf("with the code: %+v, %v", owner, err)
-	}
-	if _, err := os.Stat(path); !os.IsNotExist(err) {
-		t.Fatalf("the setup code is still on disk: %v", err)
-	}
-	if _, err := store.register("second@example.com", "second password", code); err != errInviteInvalid {
-		t.Fatalf("reusing the setup code: %v", err)
-	}
-	if _, err := openAccountStore(dir); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(path); !os.IsNotExist(err) {
-		t.Fatal("a restart with an owner wrote a new setup code")
-	}
-}
-
 func TestRemovingADeviceRevokesItsCredential(t *testing.T) {
 	a := newAccountsTest(t)
-	a.register("owner@example.com", "owner password", "")
+	a.createAccount("owner@example.com", "owner password")
 	_, _, body := a.login("owner@example.com", "owner password", testController)
 	credential := body["deviceCredential"].(string)
 
@@ -472,7 +331,7 @@ func TestRemovingADeviceRevokesItsCredential(t *testing.T) {
 
 func TestResettingAPasswordRevokesControllersButKeepsHosts(t *testing.T) {
 	a := newAccountsTest(t)
-	a.register("owner@example.com", "owner password", "")
+	a.createAccount("owner@example.com", "owner password")
 	_, _, body := a.login("owner@example.com", "owner password", testController)
 	controller := body["deviceCredential"].(string)
 	_, _, body = a.login("owner@example.com", "owner password", testHost)
@@ -508,12 +367,9 @@ func TestAccountRequestsMustBeOneStrictJSONObject(t *testing.T) {
 		"invalid syntax": `{"email":`,
 	} {
 		t.Run(name, func(t *testing.T) {
-			status, _, decoded := a.post("/api/accounts/register", body)
+			status, _, decoded := a.post("/api/accounts/login", body)
 			expectError(t, status, decoded, http.StatusBadRequest, codeInvalidRequest)
 		})
-	}
-	if len(a.store.accounts()) != 0 {
-		t.Fatal("a malformed request created an account")
 	}
 	response, err := http.Get(a.server.URL + "/api/accounts/login")
 	if err != nil {
@@ -538,21 +394,18 @@ func TestAccountProtocolFixtures(t *testing.T) {
 			t.Fatalf("%s: %v", name, err)
 		}
 	}
-	var register registerRequest
-	read("register-request.json", &register)
 	var login loginRequest
 	read("login-request.json", &login)
 	if err := login.Device.validate(); err != nil {
 		t.Fatalf("login-request.json device: %v", err)
 	}
-	var registered registerResponse
-	read("register-response.json", &registered)
 	var loggedIn loginResponse
 	read("login-response.json", &loggedIn)
-	var failure accountErrorBody
+	var failure, closed accountErrorBody
 	read("error-invalid-credentials.json", &failure)
-	if failure.Error != codeInvalidCredentials || loggedIn.DeviceCredential == "" || registered.Account.Email == "" {
-		t.Fatalf("fixtures decoded to %+v %+v %+v", failure, loggedIn, registered)
+	read("error-registration-closed.json", &closed)
+	if failure.Error != codeInvalidCredentials || closed.Error != codeRegistrationClosed || loggedIn.DeviceCredential == "" {
+		t.Fatalf("fixtures decoded to %+v %+v %+v", failure, closed, loggedIn)
 	}
 
 	// The service's own responses have exactly the fixtures' keys.
@@ -578,24 +431,24 @@ func TestAccountProtocolFixtures(t *testing.T) {
 		return decoded
 	}
 	a := newAccountsTest(t)
-	invite := a.invite()
-	_, owner := a.register("owner@example.com", "owner password", "")
-	_, invited := a.register(register.Email, register.Password, invite)
+	a.createAccount(login.Email, login.Password)
 	_, _, loggedInBody := a.login(login.Email, login.Password, login.Device)
 	_, _, failed := a.login(login.Email, "wrong password", login.Device)
+	_, _, refused := a.post("/api/accounts/register", `{"email":"friend@example.com","password":"long enough"}`)
 	for name, actual := range map[string]map[string]any{
-		"register-response.json": invited, "login-response.json": loggedInBody, "error-invalid-credentials.json": failed,
+		"login-response.json": loggedInBody, "error-invalid-credentials.json": failed, "error-registration-closed.json": refused,
 	} {
 		if !slices.Equal(keys(fixture(name)), keys(actual)) {
 			t.Errorf("%s keys %v, service returned %v", name, keys(fixture(name)), keys(actual))
 		}
 	}
-	if !slices.Equal(keys(owner), keys(invited)) {
-		t.Errorf("owner registration keys %v differ from %v", keys(owner), keys(invited))
+	// Apps released before DKS-487 require the owner field.
+	if account := loggedInBody["account"].(map[string]any); account["owner"] != false {
+		t.Errorf("login account = %v, want owner false", account)
 	}
 }
 
-func TestAccountsDevicesAndInvitesSurviveARestartWithoutPlaintextSecrets(t *testing.T) {
+func TestAccountsDevicesAndTheAdminSurviveARestartWithoutPlaintextSecrets(t *testing.T) {
 	dir := configureTestRegistry(t)
 	first, err := newSignalingServer(turnConfig{})
 	if err != nil {
@@ -604,16 +457,12 @@ func TestAccountsDevicesAndInvitesSurviveARestartWithoutPlaintextSecrets(t *test
 	first.accounts.passwordCost = bcrypt.MinCost
 	server := httptest.NewServer(first.Handler)
 	a := &accountsTest{t: t, store: first.accounts, server: server}
-	setupCode, err := readOwnerSetupCode(filepath.Join(dir, ownerSetupFilename))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if status, body := a.register("owner@example.com", "owner password", setupCode); status != http.StatusCreated {
-		t.Fatalf("register through the signaling server: %d %v", status, body)
-	}
+	a.createAccount("owner@example.com", "owner password")
 	_, _, body := a.login("owner@example.com", "owner password", testHost)
 	credential := body["deviceCredential"].(string)
-	invite := a.invite()
+	if err := first.accounts.changeAdminPassword(initialAdminPassword, "admin password"); err != nil {
+		t.Fatal(err)
+	}
 	server.Close()
 
 	path := filepath.Join(dir, accountStoreFilename)
@@ -625,7 +474,7 @@ func TestAccountsDevicesAndInvitesSurviveARestartWithoutPlaintextSecrets(t *test
 		t.Fatalf("%s has mode %v", path, info.Mode().Perm())
 	}
 	saved, _ := os.ReadFile(path)
-	for _, secret := range []string{"owner password", credential, invite} {
+	for _, secret := range []string{"owner password", credential, "admin password"} {
 		if bytes.Contains(saved, []byte(secret)) {
 			t.Fatalf("%s contains a plaintext secret", path)
 		}
@@ -645,23 +494,67 @@ func TestAccountsDevicesAndInvitesSurviveARestartWithoutPlaintextSecrets(t *test
 	if status, _, body := a.login("owner@example.com", "owner password", testController); status != http.StatusOK {
 		t.Fatalf("login after restart: %d %v", status, body)
 	}
-	if status, body := a.register("friend@example.com", "friend password", invite); status != http.StatusCreated {
-		t.Fatalf("invite after restart: %d %v", status, body)
+	if must, err := second.accounts.checkAdmin(adminUsername, "admin password"); err != nil || must {
+		t.Fatalf("admin after restart: %v, must change %v", err, must)
+	}
+	if _, err := second.accounts.checkAdmin(adminUsername, initialAdminPassword); err != errInvalidCredentials {
+		t.Fatalf("initial admin password after the change and a restart: %v", err)
+	}
+}
+
+func TestAccountStoreFromBeforeDKS487KeepsTheOwnerAsAnOrdinaryUser(t *testing.T) {
+	dir := configureTestRegistry(t)
+	hash, _ := bcrypt.GenerateFromPassword([]byte("owner password"), bcrypt.MinCost)
+	credential := "device-credential"
+	old := `{"accounts":[` +
+		`{"id":"A","email":"owner@example.com","passwordHash":"` + string(hash) + `","owner":true,"createdAt":"2026-11-29T00:00:00Z"},` +
+		`{"id":"B","email":"friend@example.com","passwordHash":"` + string(hash) + `","owner":false,"createdAt":"2026-11-29T00:00:00Z"}],` +
+		`"invites":[{"id":"I","codeDigest":"` + strings.Repeat("b", 64) + `","createdAt":"2026-11-29T00:00:00Z","expiresAt":"2026-12-06T00:00:00Z"}],` +
+		`"devices":[{"credentialDigest":"` + digest(credential) + `","accountId":"A","role":"host","installationId":"host-1","name":"Mac mini","issuedAt":"2026-11-29T00:00:00Z"}]}`
+	path := filepath.Join(dir, accountStoreFilename)
+	if err := os.WriteFile(path, []byte(old), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	server, err := newSignalingServer(turnConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	server.accounts.passwordCost = bcrypt.MinCost
+	device, ok := server.accounts.authenticate(credential)
+	if !ok || device.Account.Email != "owner@example.com" || device.Account.Owner {
+		t.Fatalf("the former owner's host = %+v, %v", device, ok)
+	}
+	if _, err := server.accounts.checkPassword("owner@example.com", "owner password"); err != nil {
+		t.Fatalf("the former owner's password: %v", err)
+	}
+	if !server.accounts.adminMustChangePassword() {
+		t.Fatal("a store without an admin did not start with the initial admin password")
+	}
+	// The next save writes the current format: no owner flag, no invites.
+	if _, err := server.accounts.createAccount("new@example.com", "new password"); err != nil {
+		t.Fatal(err)
+	}
+	saved, _ := os.ReadFile(path)
+	if bytes.Contains(saved, []byte(`"owner"`)) || bytes.Contains(saved, []byte(`"invites"`)) {
+		t.Fatalf("saved store still has owner or invites:\n%s", saved)
+	}
+	if _, err := openAccountStore(dir); err != nil {
+		t.Fatalf("reopen the saved store: %v", err)
 	}
 }
 
 func TestSignalingServerRejectsACorruptAccountStore(t *testing.T) {
 	const hash = "$2a$04$abcdefghijklmnopqrstuuMRxnMDGzFLX0N1ECCYm6Ty4eUj2aUYG"
-	account := func(id string, owner bool) string {
+	account := func(id string) string {
 		return `{"id":"` + id + `","email":"` + strings.ToLower(id) + `@example.com","passwordHash":"` + hash +
-			`","owner":` + map[bool]string{true: "true", false: "false"}[owner] + `,"createdAt":"2026-11-29T00:00:00Z"}`
+			`","createdAt":"2026-11-29T00:00:00Z"}`
 	}
 	for name, test := range map[string]struct{ contents, reason string }{
-		"syntax":        {`{"accounts":`, "EOF"},
-		"unknown field": {`{"accounts":[],"invites":[],"devices":[],"extra":1}`, "unknown field"},
-		"two owners":    {`{"accounts":[` + account("A", true) + `,` + account("B", true) + `],"invites":[],"devices":[]}`, "exactly one owner"},
-		"no owner":      {`{"accounts":[` + account("A", false) + `],"invites":[],"devices":[]}`, "exactly one owner"},
-		"device of unknown account": {`{"accounts":[` + account("A", true) + `],"invites":[],"devices":[` +
+		"syntax":          {`{"accounts":`, "EOF"},
+		"unknown field":   {`{"accounts":[],"devices":[],"extra":1}`, "unknown field"},
+		"duplicate email": {`{"accounts":[` + account("A") + `,` + strings.Replace(account("A"), `"id":"A"`, `"id":"B"`, 1) + `],"devices":[]}`, "duplicate email"},
+		"admin hash":      {`{"admin":{"passwordHash":"x","changedAt":"2026-11-29T00:00:00Z"},"accounts":[],"devices":[]}`, "admin"},
+		"device of unknown account": {`{"accounts":[` + account("A") + `],"devices":[` +
 			`{"credentialDigest":"` + strings.Repeat("a", 64) + `","accountId":"missing","role":"host","installationId":"h","name":"n","issuedAt":"2026-11-29T00:00:00Z"}]}`,
 			"unknown account"},
 	} {
@@ -692,11 +585,93 @@ func TestFailedSaveLeavesTheStoreUnchanged(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { os.Chmod(dir, 0o700) })
-	code, _ := readOwnerSetupCode(filepath.Join(dir, ownerSetupFilename))
-	if _, err := store.register("owner@example.com", "owner password", code); err == nil {
-		t.Fatal("register succeeded although the store could not be saved")
+	if _, err := store.createAccount("owner@example.com", "owner password"); err == nil {
+		t.Fatal("createAccount succeeded although the store could not be saved")
 	}
 	if len(store.accounts()) != 0 {
-		t.Fatal("the failed registration is visible in memory")
+		t.Fatal("the failed account is visible in memory")
+	}
+	if err := store.changeAdminPassword(initialAdminPassword, "admin password"); err == nil || !store.adminMustChangePassword() {
+		t.Fatalf("changeAdminPassword with a read-only store: %v", err)
+	}
+}
+
+func TestTheAdminStartsWithTheInitialPasswordAndMustChangeIt(t *testing.T) {
+	a := newAccountsTest(t)
+	if must, err := a.store.checkAdmin(" Admin ", initialAdminPassword); err != nil || !must {
+		t.Fatalf("initial admin sign-in: %v, must change %v", err, must)
+	}
+	for _, attempt := range []struct{ username, password string }{
+		{"admin", "wrong password"}, {"root", initialAdminPassword}, {"", initialAdminPassword},
+		{"admin", initialAdminPassword + strings.Repeat("x", maxPasswordBytes)},
+	} {
+		if _, err := a.store.checkAdmin(attempt.username, attempt.password); err != errInvalidCredentials {
+			t.Errorf("checkAdmin(%q, %q) = %v", attempt.username, attempt.password, err)
+		}
+	}
+	for _, replacement := range []string{"short", initialAdminPassword} {
+		if err := a.store.changeAdminPassword(initialAdminPassword, replacement); err != errWeakPassword {
+			t.Errorf("change to %q: %v, want %v", replacement, err, errWeakPassword)
+		}
+	}
+	if err := a.store.changeAdminPassword("wrong password", "admin password"); err != errInvalidCredentials {
+		t.Fatalf("change with a wrong current password: %v", err)
+	}
+	if !a.store.adminMustChangePassword() {
+		t.Fatal("a rejected change cleared the initial password")
+	}
+	if err := a.store.changeAdminPassword(initialAdminPassword, "admin password"); err != nil {
+		t.Fatal(err)
+	}
+	if a.store.adminMustChangePassword() {
+		t.Fatal("still must change the password after changing it")
+	}
+	if _, err := a.store.checkAdmin(adminUsername, initialAdminPassword); err != errInvalidCredentials {
+		t.Fatalf("initial password after the change: %v", err)
+	}
+	if must, err := a.store.checkAdmin(adminUsername, "admin password"); err != nil || must {
+		t.Fatalf("new admin password: %v, must change %v", err, must)
+	}
+}
+
+func TestTheAdminCannotSignInToTheApps(t *testing.T) {
+	a := newAccountsTest(t)
+	for _, password := range []string{initialAdminPassword, "admin password"} {
+		status, _, body := a.login(adminUsername, password, testHost)
+		expectError(t, status, body, http.StatusUnauthorized, codeInvalidCredentials)
+		a.store.changeAdminPassword(initialAdminPassword, "admin password")
+	}
+	if len(a.store.credentialedDevices()) != 0 {
+		t.Fatal("the admin got a device credential")
+	}
+}
+
+func TestDeletingAnAccountRevokesItsDevicesAndFreesItsEmail(t *testing.T) {
+	a := newAccountsTest(t)
+	owner := a.createAccount("owner@example.com", "owner password")
+	a.createAccount("friend@example.com", "friend password")
+	_, _, body := a.login("owner@example.com", "owner password", testHost)
+	host := body["deviceCredential"].(string)
+	_, _, body = a.login("friend@example.com", "friend password", testController)
+	friend := body["deviceCredential"].(string)
+
+	if err := a.store.deleteAccount(owner.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := a.store.authenticate(host); ok {
+		t.Fatal("the deleted account's host still authenticates")
+	}
+	if _, ok := a.store.authenticate(friend); !ok {
+		t.Fatal("deleting one account revoked another account's device")
+	}
+	status, _, body := a.login("owner@example.com", "owner password", testController)
+	expectError(t, status, body, http.StatusUnauthorized, codeInvalidCredentials)
+	if err := a.store.deleteAccount(owner.ID); err != errUnknownAccount {
+		t.Fatalf("deleting twice: %v", err)
+	}
+	// The installation and the email can be used again.
+	a.createAccount("owner@example.com", "another password")
+	if status, _, body := a.login("owner@example.com", "another password", testHost); status != http.StatusOK {
+		t.Fatalf("login after recreating the account: %d %v", status, body)
 	}
 }

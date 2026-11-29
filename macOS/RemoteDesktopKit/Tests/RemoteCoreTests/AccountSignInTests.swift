@@ -37,19 +37,13 @@ private final class MemoryCredentialStorage: DeviceCredentialStorage, @unchecked
 private final class FakeAccountService: AccountService, @unchecked Sendable {
     private let lock = NSLock()
     private var calls: [String] = []
-    var registerResult: Result<Account, AccountError> = .success(Account(id: "A", email: "owner@example.com", owner: true))
     var loginResult: Result<SignedInAccount, AccountError> = .success(SignedInAccount(
-        account: Account(id: "A", email: "owner@example.com", owner: true), deviceCredential: "credential-1"
+        account: Account(id: "A", email: "owner@example.com"), deviceCredential: "credential-1"
     ))
     var gate: AsyncStream<Void>?
 
     var recorded: [String] {
         lock.withLock { calls }
-    }
-
-    func register(email: String, password: String, inviteCode: String) async throws(AccountError) -> Account {
-        lock.withLock { calls.append("register \(email) \(inviteCode)") }
-        return try registerResult.get()
     }
 
     func login(email: String, password: String, device: AccountDevice) async throws(AccountError) -> SignedInAccount {
@@ -88,17 +82,6 @@ private let server = "https://desktop.example:9443"
     #expect(restarted.state == .signedIn(expected))
 }
 
-@Test @MainActor private func registeringSignsInWithTheNewAccount() async {
-    let storage = MemoryCredentialStorage()
-    let service = FakeAccountService()
-    let signIn = makeSignIn(storage: storage, service: service)
-
-    await signIn.register(email: "owner@example.com", password: "owner password", inviteCode: "SETUPCODE")
-
-    #expect(service.recorded == ["register owner@example.com SETUPCODE", "login owner@example.com host host-1"])
-    #expect(signIn.credential?.credential == "credential-1")
-}
-
 @Test @MainActor private func failuresShowTheReasonAndStoreNothing() async {
     let storage = MemoryCredentialStorage()
     let service = FakeAccountService()
@@ -107,11 +90,6 @@ private let server = "https://desktop.example:9443"
     await signIn.signIn(email: "owner@example.com", password: "wrong password")
     #expect(signIn.state == .signedOut(reason: AccountError.invalidCredentials.message))
     #expect(storage.current == nil)
-
-    service.registerResult = .failure(.inviteRequired)
-    await signIn.register(email: "friend@example.com", password: "friend password", inviteCode: "")
-    #expect(signIn.state == .signedOut(reason: AccountError.inviteRequired.message))
-    #expect(service.recorded.last == "register friend@example.com ", "a failed registration must not try to sign in")
 }
 
 @Test @MainActor private func aKeychainFailureIsReportedInsteadOfPretendingToBeSignedIn() async {
@@ -168,7 +146,6 @@ private let server = "https://desktop.example:9443"
     while service.recorded.isEmpty { await Task.yield() }
     #expect(signIn.isWorking)
     await signIn.signIn(email: "owner@example.com", password: "owner password")
-    await signIn.register(email: "x@example.com", password: "long enough", inviteCode: "code")
     #expect(service.recorded.count == 1)
 
     release.yield()

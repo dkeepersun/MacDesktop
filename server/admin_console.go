@@ -16,9 +16,10 @@ import (
 	"time"
 )
 
-// The admin console signs the owner in with their account (ADR 0004, DKS-262) and replaces
-// the access-key gate on "/" and "/events". Every page is server-rendered; every change is a
-// POST form that redirects back to "/".
+// The admin console signs in the admin (ADR 0005, DKS-487), who creates and manages the users,
+// and replaces the access-key gate on "/" and "/events". Every page is server-rendered; every
+// change is a POST form that redirects back to "/". While the admin still has the initial
+// password, the console only lets them change it or sign out.
 
 const (
 	adminCookieName      = "mac_desktop_admin"
@@ -59,19 +60,16 @@ type adminConsole struct {
 }
 
 type consoleSession struct {
-	accountID string
-	csrf      string
-	expires   time.Time
-	flash     *consoleFlash
-	notice    string
+	csrf    string
+	expires time.Time
+	flash   *consoleFlash
+	notice  string
 }
 
-// consoleFlash is a secret shown exactly once: a new invite code or a temporary password.
+// consoleFlash is a secret shown exactly once: a temporary password.
 type consoleFlash struct {
-	Kind    string // "invite" or "password"
 	Value   string
 	Subject string
-	Expires time.Time
 }
 
 type consoleDevice struct {
@@ -92,18 +90,21 @@ type consoleDeviceGroup struct {
 }
 
 type consolePage struct {
-	Mode     string // "setup", "login" or "console"
+	Mode     string // "login", "changePassword" or "console"
 	Error    string
-	Email    string
+	Username string
 	CSRF     string
-	Owner    accountView
 	Flash    *consoleFlash
 	Notice   string
 	Groups   []consoleDeviceGroup
 	Sessions []adminSession
-	Accounts []accountView
-	Invites  []inviteView
+	Accounts []consoleAccount
 	Revision string
+}
+
+type consoleAccount struct {
+	accountView
+	Devices int
 }
 
 func newAdminConsole(signaling *signaling, accounts *accountStore) *adminConsole {
@@ -122,29 +123,20 @@ func newAdminConsole(signaling *signaling, accounts *accountStore) *adminConsole
 func (c *adminConsole) register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /{$}", c.servePage)
 	mux.HandleFunc("GET /events", c.serveEvents)
-	mux.HandleFunc("POST /admin/setup", c.setup)
 	mux.HandleFunc("POST /admin/login", c.login)
-	mux.HandleFunc("POST /admin/logout", c.changeAction(c.logout))
-	mux.HandleFunc("POST /admin/invites", c.changeAction(c.createInvite))
-	mux.HandleFunc("POST /admin/invites/revoke", c.changeAction(c.revokeInvite))
-	mux.HandleFunc("POST /admin/accounts/reset-password", c.changeAction(c.resetPassword))
-	mux.HandleFunc("POST /admin/password", c.changeAction(c.changePassword))
-	mux.HandleFunc("POST /admin/devices/remove", c.changeAction(c.removeDevice))
+	// Allowed while the admin still has the initial password.
+	mux.HandleFunc("POST /admin/logout", c.changeAction(c.logout, true))
+	mux.HandleFunc("POST /admin/password", c.changeAction(c.changePassword, true))
+	// Everything else needs the password changed first.
+	mux.HandleFunc("POST /admin/accounts", c.changeAction(c.createAccount, false))
+	mux.HandleFunc("POST /admin/accounts/reset-password", c.changeAction(c.resetPassword, false))
+	mux.HandleFunc("POST /admin/accounts/delete", c.changeAction(c.deleteAccount, false))
+	mux.HandleFunc("POST /admin/devices/remove", c.changeAction(c.removeDevice, false))
 }
 
 func (c *adminConsole) servePage(w http.ResponseWriter, r *http.Request) {
-	if !c.accounts.hasAccounts() {
-		c.render(w, http.StatusOK, consolePage{Mode: "setup"})
-		return
-	}
-	token, session := c.session(r)
+	_, session := c.session(r)
 	if session == nil {
-		c.render(w, http.StatusOK, consolePage{Mode: "login"})
-		return
-	}
-	owner, ok := c.accounts.account(session.accountID)
-	if !ok || !owner.Owner {
-		c.endSession(token)
 		c.render(w, http.StatusOK, consolePage{Mode: "login"})
 		return
 	}
@@ -153,18 +145,24 @@ func (c *adminConsole) servePage(w http.ResponseWriter, r *http.Request) {
 	session.flash, session.notice = nil, ""
 	csrf := session.csrf
 	c.mu.Unlock()
+	if c.accounts.adminMustChangePassword() {
+		c.render(w, http.StatusOK, consolePage{Mode: "changePassword", CSRF: csrf, Error: notice})
+		return
+	}
 
 	snapshot := c.signaling.adminSnapshot()
+	var accounts []consoleAccount
+	for _, account := range c.accounts.accounts() {
+		accounts = append(accounts, consoleAccount{accountView: account, Devices: len(c.accounts.accountDevices(account.ID))})
+	}
 	page := consolePage{
 		Mode:     "console",
 		CSRF:     csrf,
-		Owner:    owner,
 		Flash:    flash,
 		Notice:   notice,
 		Groups:   c.deviceGroups(),
 		Sessions: snapshot.Sessions,
-		Accounts: c.accounts.accounts(),
-		Invites:  c.accounts.pendingInvites(),
+		Accounts: accounts,
 		Revision: snapshot.Revision,
 	}
 	c.render(w, http.StatusOK, page)
@@ -256,7 +254,7 @@ func (c *adminConsole) session(r *http.Request) (string, *consoleSession) {
 	return cookie.Value, session
 }
 
-func (c *adminConsole) startSession(w http.ResponseWriter, r *http.Request, accountID string) {
+func (c *adminConsole) startSession(w http.ResponseWriter, r *http.Request) {
 	token := rand.Text() + rand.Text()
 	c.mu.Lock()
 	now := c.now()
@@ -274,7 +272,7 @@ func (c *adminConsole) startSession(w http.ResponseWriter, r *http.Request, acco
 		}
 		delete(c.sessions, oldest)
 	}
-	c.sessions[token] = &consoleSession{accountID: accountID, csrf: rand.Text(), expires: now.Add(adminSessionLifetime)}
+	c.sessions[token] = &consoleSession{csrf: rand.Text(), expires: now.Add(adminSessionLifetime)}
 	c.mu.Unlock()
 	http.SetCookie(w, &http.Cookie{
 		Name:     adminCookieName,
@@ -293,31 +291,28 @@ func (c *adminConsole) endSession(token string) {
 	delete(c.sessions, token)
 }
 
-// endOtherSessions signs an account out everywhere except the given session.
-func (c *adminConsole) endOtherSessions(accountID, keep string) {
+// endOtherSessions signs the admin out everywhere except the given session.
+func (c *adminConsole) endOtherSessions(keep string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for key, session := range c.sessions {
-		if session.accountID == accountID && key != keep {
+	for key := range c.sessions {
+		if key != keep {
 			delete(c.sessions, key)
 		}
 	}
 }
 
-// signedInOwner reports whether the request's session still belongs to the owner account.
-func (c *adminConsole) signedInOwner(r *http.Request) bool {
+// signedInAdmin reports whether the request is signed in and the admin's password is no longer
+// the initial one.
+func (c *adminConsole) signedInAdmin(r *http.Request) bool {
 	_, session := c.session(r)
-	if session == nil {
-		return false
-	}
-	owner, ok := c.accounts.account(session.accountID)
-	return ok && owner.Owner
+	return session != nil && !c.accounts.adminMustChangePassword()
 }
 
 // serveEvents streams the signaling revision like serveAdminEvents, and ends the stream once
 // the session is signed out or expires, so an open page cannot keep receiving updates.
 func (c *adminConsole) serveEvents(w http.ResponseWriter, r *http.Request) {
-	if !c.signedInOwner(r) {
+	if !c.signedInAdmin(r) {
 		http.Error(w, "Unauthorized", http.StatusUnauthorized)
 		return
 	}
@@ -345,7 +340,7 @@ func (c *adminConsole) serveEvents(w http.ResponseWriter, r *http.Request) {
 				waiting = false
 			case <-recheck.C:
 			}
-			if !c.signedInOwner(r) {
+			if !c.signedInAdmin(r) {
 				return
 			}
 		}
@@ -380,9 +375,10 @@ func parseConsoleForm(w http.ResponseWriter, r *http.Request) bool {
 
 type consoleAction func(w http.ResponseWriter, r *http.Request, token string, session *consoleSession)
 
-// changeAction runs a signed-in owner's form post after checking its origin and CSRF token,
-// then redirects back to the console.
-func (c *adminConsole) changeAction(action consoleAction) http.HandlerFunc {
+// changeAction runs a signed-in admin's form post after checking its origin and CSRF token,
+// then redirects back to the console. Unless allowedBeforePasswordChange, it refuses while the
+// admin still has the initial password.
+func (c *adminConsole) changeAction(action consoleAction, allowedBeforePasswordChange bool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if !sameOrigin(r) {
 			http.Error(w, "Forbidden", http.StatusForbidden)
@@ -403,9 +399,8 @@ func (c *adminConsole) changeAction(action consoleAction) http.HandlerFunc {
 			http.Error(w, "Forbidden", http.StatusForbidden)
 			return
 		}
-		if owner, ok := c.accounts.account(session.accountID); !ok || !owner.Owner {
-			c.endSession(token)
-			http.Error(w, "Unauthorized", http.StatusUnauthorized)
+		if !allowedBeforePasswordChange && c.accounts.adminMustChangePassword() {
+			http.Error(w, "Change the initial admin password first", http.StatusForbidden)
 			return
 		}
 		action(w, r, token, session)
@@ -420,40 +415,6 @@ func (c *adminConsole) setNotice(session *consoleSession, notice string, flash *
 	session.flash = flash
 }
 
-func (c *adminConsole) setup(w http.ResponseWriter, r *http.Request) {
-	if !sameOrigin(r) {
-		http.Error(w, "Forbidden", http.StatusForbidden)
-		return
-	}
-	if !parseConsoleForm(w, r) {
-		return
-	}
-	email := r.PostForm.Get("email")
-	attempt, wait := c.failures.begin(clientAddress(r))
-	if wait > 0 {
-		c.render(w, http.StatusTooManyRequests, consolePage{Mode: "setup", Email: email, Error: "尝试次数过多，请稍后再试。"})
-		return
-	}
-	if c.accounts.hasAccounts() {
-		attempt.cancel()
-		http.Redirect(w, r, "/", http.StatusSeeOther)
-		return
-	}
-	account, err := c.accounts.register(email, r.PostForm.Get("password"), strings.TrimSpace(r.PostForm.Get("setupCode")))
-	if !errors.Is(err, errInviteInvalid) && !errors.Is(err, errInviteRequired) {
-		attempt.cancel()
-	}
-	if err == nil && !account.Owner {
-		err = errInviteInvalid
-	}
-	if err != nil {
-		c.render(w, http.StatusBadRequest, consolePage{Mode: "setup", Email: email, Error: consoleErrorText(err)})
-		return
-	}
-	c.startSession(w, r, account.ID)
-	http.Redirect(w, r, "/", http.StatusSeeOther)
-}
-
 func (c *adminConsole) login(w http.ResponseWriter, r *http.Request) {
 	if !sameOrigin(r) {
 		http.Error(w, "Forbidden", http.StatusForbidden)
@@ -462,26 +423,23 @@ func (c *adminConsole) login(w http.ResponseWriter, r *http.Request) {
 	if !parseConsoleForm(w, r) {
 		return
 	}
-	email := r.PostForm.Get("email")
+	username := r.PostForm.Get("username")
 	address := clientAddress(r)
-	key := strings.TrimSpace(email)
-	if normalized, err := normalizeEmail(email); err == nil {
-		key = normalized
-	}
-	attempt, wait := c.failures.begin(address, "account:"+key+"|"+address)
+	// Count per address, and for the admin from this address, like the account API's logins.
+	attempt, wait := c.failures.begin(address, "account:"+adminUsername+"|"+address)
 	if wait > 0 {
-		c.render(w, http.StatusTooManyRequests, consolePage{Mode: "login", Email: email, Error: "尝试次数过多，请稍后再试。"})
+		c.render(w, http.StatusTooManyRequests, consolePage{Mode: "login", Username: username, Error: "尝试次数过多，请稍后再试。"})
 		return
 	}
-	owner, err := c.accounts.verifyOwner(email, r.PostForm.Get("password"))
+	_, err := c.accounts.checkAdmin(username, r.PostForm.Get("password"))
 	if !errors.Is(err, errInvalidCredentials) {
 		attempt.cancel()
 	}
 	if err != nil {
-		c.render(w, http.StatusUnauthorized, consolePage{Mode: "login", Email: email, Error: consoleErrorText(err)})
+		c.render(w, http.StatusUnauthorized, consolePage{Mode: "login", Username: username, Error: consoleErrorText(err)})
 		return
 	}
-	c.startSession(w, r, owner.ID)
+	c.startSession(w, r)
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
@@ -491,38 +449,11 @@ func (c *adminConsole) logout(w http.ResponseWriter, r *http.Request, token stri
 		Secure: r.TLS != nil, SameSite: http.SameSiteStrictMode})
 }
 
-func (c *adminConsole) createInvite(_ http.ResponseWriter, _ *http.Request, _ string, session *consoleSession) {
-	code, expires, err := c.accounts.createInvite(0)
-	if err != nil {
-		log.Printf("create invite: %v", err)
-		c.setNotice(session, "没能生成邀请码，请重试。", nil)
-		return
-	}
-	c.setNotice(session, "", &consoleFlash{Kind: "invite", Value: code, Expires: expires})
-}
-
-func (c *adminConsole) revokeInvite(_ http.ResponseWriter, r *http.Request, _ string, session *consoleSession) {
-	revoked, err := c.accounts.revokeInvite(r.PostForm.Get("id"))
-	switch {
-	case err != nil:
-		log.Printf("revoke invite: %v", err)
-		c.setNotice(session, "没能作废邀请码，请重试。", nil)
-	case revoked:
-		c.setNotice(session, "邀请码已作废。", nil)
-	default:
-		c.setNotice(session, "这个邀请码已经用掉或过期了。", nil)
-	}
-}
-
 func (c *adminConsole) resetPassword(_ http.ResponseWriter, r *http.Request, _ string, session *consoleSession) {
 	accountID := r.PostForm.Get("accountId")
 	account, ok := c.accounts.account(accountID)
 	if !ok {
-		c.setNotice(session, "找不到这个账号。", nil)
-		return
-	}
-	if accountID == session.accountID {
-		c.setNotice(session, "修改自己的密码请用下面的「修改密码」。", nil)
+		c.setNotice(session, "找不到这个使用者。", nil)
 		return
 	}
 	password, err := c.accounts.resetToTemporaryPassword(accountID)
@@ -532,19 +463,49 @@ func (c *adminConsole) resetPassword(_ http.ResponseWriter, r *http.Request, _ s
 		return
 	}
 	c.signaling.signOutControllers(accountID)
-	c.setNotice(session, "", &consoleFlash{Kind: "password", Value: password, Subject: account.Email})
+	c.setNotice(session, "", &consoleFlash{Value: password, Subject: account.Email})
+}
+
+func (c *adminConsole) createAccount(_ http.ResponseWriter, r *http.Request, _ string, session *consoleSession) {
+	account, err := c.accounts.createAccount(r.PostForm.Get("email"), r.PostForm.Get("password"))
+	if err != nil {
+		c.setNotice(session, consoleErrorText(err), nil)
+		return
+	}
+	c.setNotice(session, "已创建使用者 "+account.Email+"。把邮箱和初始密码交给对方，在主机和控制端登录。", nil)
+}
+
+func (c *adminConsole) deleteAccount(_ http.ResponseWriter, r *http.Request, _ string, session *consoleSession) {
+	accountID := r.PostForm.Get("accountId")
+	account, ok := c.accounts.account(accountID)
+	if !ok {
+		c.setNotice(session, "这个使用者已经不在了。", nil)
+		return
+	}
+	// A failed write leaves the account, its devices and their sessions as they were.
+	err := c.signaling.dropAccount(accountID, func() error { return c.accounts.deleteAccount(accountID) })
+	if err != nil {
+		log.Printf("delete account: %v", err)
+		c.setNotice(session, "没能删除使用者，请重试。", nil)
+		return
+	}
+	c.setNotice(session, "已删除使用者 "+account.Email+"，它的主机和控制端都已断开。", nil)
 }
 
 func (c *adminConsole) changePassword(_ http.ResponseWriter, r *http.Request, token string, session *consoleSession) {
-	owner, _ := c.accounts.account(session.accountID)
 	address := clientAddress(r)
 	// Guessing the current password counts like a failed sign-in.
-	attempt, wait := c.failures.begin(address, "account:"+owner.Email+"|"+address)
+	attempt, wait := c.failures.begin(address, "account:"+adminUsername+"|"+address)
 	if wait > 0 {
 		c.setNotice(session, "尝试次数过多，请稍后再试。", nil)
 		return
 	}
-	err := c.accounts.changePassword(session.accountID, r.PostForm.Get("current"), r.PostForm.Get("password"))
+	if r.PostForm.Get("password") != r.PostForm.Get("confirm") {
+		attempt.cancel()
+		c.setNotice(session, "两次输入的新密码不一样。", nil)
+		return
+	}
+	err := c.accounts.changeAdminPassword(r.PostForm.Get("current"), r.PostForm.Get("password"))
 	if !errors.Is(err, errInvalidCredentials) {
 		attempt.cancel()
 	}
@@ -552,9 +513,8 @@ func (c *adminConsole) changePassword(_ http.ResponseWriter, r *http.Request, to
 		c.setNotice(session, consoleErrorText(err), nil)
 		return
 	}
-	c.endOtherSessions(session.accountID, token)
-	c.signaling.signOutControllers(session.accountID)
-	c.setNotice(session, "密码已修改。其他浏览器里的管理台已退出，这个账号的控制端要重新登录。", nil)
+	c.endOtherSessions(token)
+	c.setNotice(session, "admin 的密码已修改。其他浏览器里的管理台已退出。", nil)
 }
 
 func (c *adminConsole) removeDevice(_ http.ResponseWriter, r *http.Request, _ string, session *consoleSession) {
@@ -584,17 +544,13 @@ func (c *adminConsole) removeDevice(_ http.ResponseWriter, r *http.Request, _ st
 func consoleErrorText(err error) string {
 	switch {
 	case errors.Is(err, errInvalidCredentials):
-		return "邮箱或密码不对。"
-	case errors.Is(err, errNotOwner):
-		return "只有机主账号能登录管理台。"
+		return "用户名或密码不对。"
 	case errors.Is(err, errInvalidEmail):
 		return "邮箱格式不对。"
 	case errors.Is(err, errWeakPassword):
 		return "密码至少 8 个字符，最多 72 字节。"
-	case errors.Is(err, errInviteRequired), errors.Is(err, errInviteInvalid):
-		return "机主设置码不对。在 Go 服务的数据目录里查看 owner-setup-code。"
 	case errors.Is(err, errEmailTaken):
-		return "这个邮箱已经注册过了。"
+		return "这个邮箱已经有使用者了。"
 	default:
 		log.Printf("admin console: %v", err)
 		return "出错了，请重试。"

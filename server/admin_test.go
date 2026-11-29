@@ -11,8 +11,6 @@ import (
 	"net/http/cookiejar"
 	"net/http/httptest"
 	"net/url"
-	"os"
-	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -106,17 +104,14 @@ func TestAdminRequiresAccessKey(t *testing.T) {
 	}
 }
 
-// Test owner account used when a test reaches the account-based admin console of the full Go service.
-const (
-	testOwnerEmail    = "owner@example.com"
-	testOwnerPassword = "owner password"
-)
+// The admin password a test sets when it reaches the admin console of the full Go service.
+const testAdminConsolePassword = "admin password"
 
 var adminClients sync.Map // *httptest.Server → *http.Client signed in to its admin console
 
-// adminClient returns a client for the server's admin console. For the full Go service it
-// creates the owner account (with the setup code from MAC_DESKTOP_DATA_DIR) or signs in.
-// The bare signaling handler still uses the access-key gate and needs no sign-in.
+// adminClient returns a client signed in to the server's admin console. For the full Go service
+// it signs the admin in and, the first time, replaces the initial password, as the console
+// requires. The bare signaling handler still uses the access-key gate and needs no sign-in.
 func adminClient(t *testing.T, server *httptest.Server) *http.Client {
 	t.Helper()
 	if client, ok := adminClients.Load(server); ok {
@@ -126,28 +121,16 @@ func adminClient(t *testing.T, server *httptest.Server) *http.Client {
 	client := *server.Client()
 	client.Timeout = 5 * time.Second
 	client.Jar = jar
-	response, err := client.Get(server.URL + "/")
-	if err != nil {
-		t.Fatal(err)
-	}
-	body, _ := io.ReadAll(response.Body)
-	response.Body.Close()
-	form := url.Values{"email": {testOwnerEmail}, "password": {testOwnerPassword}}
-	action := ""
-	switch {
-	case strings.Contains(string(body), `action="/admin/setup"`):
-		action = "/admin/setup"
-		if dir := os.Getenv("MAC_DESKTOP_DATA_DIR"); dir != "" {
-			code, err := readOwnerSetupCode(filepath.Join(dir, ownerSetupFilename))
-			if err != nil {
-				t.Fatal(err)
-			}
-			form.Set("setupCode", code)
+	page := func() string {
+		response, err := client.Get(server.URL + "/")
+		if err != nil {
+			t.Fatal(err)
 		}
-	case strings.Contains(string(body), `action="/admin/login"`):
-		action = "/admin/login"
+		body, _ := io.ReadAll(response.Body)
+		response.Body.Close()
+		return string(body)
 	}
-	if action != "" {
+	submit := func(action string, form url.Values) int {
 		request, _ := http.NewRequest(http.MethodPost, server.URL+action, strings.NewReader(form.Encode()))
 		request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 		request.Header.Set("Origin", server.URL)
@@ -156,8 +139,21 @@ func adminClient(t *testing.T, server *httptest.Server) *http.Client {
 			t.Fatal(err)
 		}
 		response.Body.Close()
-		if response.StatusCode != http.StatusOK {
-			t.Fatalf("admin %s returned %s", action, response.Status)
+		return response.StatusCode
+	}
+	if strings.Contains(page(), `action="/admin/login"`) {
+		submit("/admin/login", url.Values{"username": {adminUsername}, "password": {initialAdminPassword}})
+		body := page()
+		if strings.Contains(body, `action="/admin/login"`) {
+			submit("/admin/login", url.Values{"username": {adminUsername}, "password": {testAdminConsolePassword}})
+			body = page()
+		}
+		if match := csrfField.FindStringSubmatch(body); match != nil && strings.Contains(body, "先修改 admin 的密码") {
+			submit("/admin/password", url.Values{"csrf": {match[1]}, "current": {initialAdminPassword},
+				"password": {testAdminConsolePassword}, "confirm": {testAdminConsolePassword}})
+		}
+		if body := page(); !strings.Contains(body, `action="/admin/logout"`) || strings.Contains(body, "先修改 admin 的密码") {
+			t.Fatal("could not sign in to the admin console")
 		}
 	}
 	adminClients.Store(server, &client)

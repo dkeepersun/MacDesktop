@@ -46,7 +46,7 @@ sudoedit /etc/mac-desktop/acme.env
 
 `deploy.env` 使用无引号、无空格的 `KEY=value`。脚本从 `ip -4 route get <TURN_PUBLIC_IP>` 的 `src` 字段读取 EC2 网卡私网 IPv4，并生成 `external-ip=<公网 IPv4>/<私网 IPv4>`。旧配置若包含 `TURN_PRIVATE_IP`，可以删掉该行，或确保它与探测结果一致。保留示例中的证书路径。`acme.env` 使用 systemd `EnvironmentFile` 语法。
 
-账号功能上线后，第一次注册机主账号需要 Go 服务生成的机主设置码：`sudo cat /var/lib/mac-desktop/owner-setup-code`。注册成功后这个文件自动删除。
+**部署后立即登录管理台修改 admin 的密码**：用户名 `admin`，初始密码 `123qwe`（ADR 0005）。改密码之前，任何知道初始密码的人都能登录管理台。
 
 主机和控制端需要的访问密钥在 EC2 上这样查看：
 
@@ -203,13 +203,13 @@ sudo journalctl -u mac-desktop.service -u mac-desktop-turn.service \
   -u mac-desktop-certificate.service -n 80 --no-pager
 ```
 
-从 EC2 以外的网络用浏览器打开 `https://desktop.dkeepersun.com:9443/`。管理台用**机主**账号登录（DKS-262），不再用访问密钥：
+从 EC2 以外的网络用浏览器打开 `https://desktop.dkeepersun.com:9443/`。管理台用**管理员**登录（DKS-487），不再用访问密钥：
 
-- 还没有账号时显示「创建机主账号」。机主设置码在 EC2 上用 `sudo cat /var/lib/mac-desktop/owner-setup-code` 查看，填好邮箱、密码和设置码后直接登录。设置码用过即删除。
-- 已有机主时显示登录表单。只有机主账号能登录，同一邮箱从同一地址连续输错 5 次后要等 15 分钟。
-- 登录后可以按账号查看设备、移除设备（立即断开）、生成和作废邀请码、给别的账号重置密码、修改自己的密码。浏览器会话 12 小时后过期。
+- 登录表单填用户名 `admin`。第一次用初始密码 `123qwe` 登录后，管理台只显示「先修改 admin 的密码」，改完才能做别的。同一地址连续输错 5 次后要等 15 分钟。
+- 登录后可以按账号查看设备、移除设备（立即断开），创建使用者（邮箱和初始密码）、重置使用者的密码、删除使用者（它的主机和控制端立即断开），以及修改 admin 的密码。浏览器会话 12 小时后过期。
+- 使用者用管理员给的邮箱和密码在主机和控制端登录，App 里不能注册。
 
-不登录时，下面的命令应返回 HTTP `200` 和只含登录或创建表单的「管理台」页面，`/events` 应返回 `401`：
+不登录时，下面的命令应返回 HTTP `200` 和只含登录表单的「管理台」页面，`/events` 应返回 `401`：
 
 ```bash
 domain=desktop.dkeepersun.com

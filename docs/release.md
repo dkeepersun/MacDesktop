@@ -35,11 +35,11 @@ launchctl print "gui/$(id -u)/com.dkeepersun.macdesktop.server"
 
 安装脚本也可以接受二进制的路径，例如 `./install-macos-server.sh /path/to/mac-desktop-server`。全新安装默认监听 TCP 8080。把开发用 App 的地址指向 Mac mini 的局域网地址，例如 `http://192.168.1.23:8080`。主机可用启动参数 `-serverAddress` 覆盖地址，控制端可在设置中保存地址。
 
-账号、邀请码、设备凭证和设备登记保存在 `~/Library/Application Support/mac-desktop-server/data/`（LaunchAgent 的环境变量 `MAC_DESKTOP_DATA_DIR`，权限 `0700`）。Go 服务或 Mac mini 重启后，机主仍用原来的邮箱和密码登录，主机和控制端用钥匙串里的设备凭证自动登记，不用重新登录。
+管理员、账号、设备凭证和设备登记保存在 `~/Library/Application Support/mac-desktop-server/data/`（LaunchAgent 的环境变量 `MAC_DESKTOP_DATA_DIR`，权限 `0700`）。Go 服务或 Mac mini 重启后，使用者仍用原来的邮箱和密码登录，主机和控制端用钥匙串里的设备凭证自动登记，不用重新登录。
 
-第一次安装时还没有账号，Go 服务在数据目录里生成机主设置码，安装脚本在最后一行显示它。在控制端或主机的登录窗口选「注册新账号」，把设置码填在「邀请码」里，注册的账号就是机主。也可以在管理台注册。之后安装脚本就不再显示设置码。以后用 `cat ~/Library/Application\ Support/mac-desktop-server/data/owner-setup-code` 也能查看，机主注册后这个文件会删除。
+安装脚本最后显示管理台的地址，例如 `http://192.168.1.23:8080/`。在浏览器打开它，用户名 `admin`、初始密码 `123qwe` 登录，先改密码，再给每个使用者创建账号（邮箱和初始密码）。使用者在主机和控制端的登录窗口用这个账号登录，App 里不能注册（ADR 0005）。改过 admin 的密码后，安装脚本不再提示初始密码。
 
-早期版本装的 LaunchAgent 没有设置 `MAC_DESKTOP_DATA_DIR`，账号只存在内存里。用新版安装脚本升级时会补上默认数据目录。旧的账号在上次重启时就已丢失，升级后需要重新注册机主，主机和控制端也要重新登录。已经把 `MAC_DESKTOP_DATA_DIR` 设成其他目录的安装，升级时继续用原目录。把它设成空字符串可以保留只用内存的开发配置，安装脚本会提示重启后账号会丢失。
+早期版本装的 LaunchAgent 没有设置 `MAC_DESKTOP_DATA_DIR`，账号只存在内存里。用新版安装脚本升级时会补上默认数据目录。旧的账号在上次重启时就已丢失，升级后由管理员重新创建使用者，主机和控制端也要重新登录。已经把 `MAC_DESKTOP_DATA_DIR` 设成其他目录的安装，升级时继续用原目录。把它设成空字符串可以保留只用内存的开发配置，安装脚本会提示重启后账号会丢失。
 
 脚本将二进制放进 `~/Library/Application Support/mac-desktop-server/`，通过当前账号的 `com.dkeepersun.macdesktop.server` LaunchAgent 在登录时启动并保持运行。标准输出和错误写到 `~/Library/Logs/mac-desktop-server.log`。
 

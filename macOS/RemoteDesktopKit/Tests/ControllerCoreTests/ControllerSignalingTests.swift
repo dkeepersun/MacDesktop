@@ -7981,27 +7981,22 @@ private final class ControllerCredentialStorage: DeviceCredentialStorage, @unche
     }
 }
 
-/// Issues a new credential on every login, like the Go service, and records registrations.
+/// Issues a new credential on every login, like the Go service.
 private final class ControllerAccountService: AccountService, @unchecked Sendable {
     private let lock = NSLock()
     private var logins = 0
-    private var registered: [String] = []
+    private var signedIn: [String] = []
 
-    var registrations: [String] { lock.withLock { registered } }
-
-    func register(email: String, password: String, inviteCode: String) async throws(AccountError) -> Account {
-        lock.withLock { registered.append("\(email) \(inviteCode)") }
-        guard !inviteCode.isEmpty else { throw .inviteRequired }
-        return Account(id: "ACCOUNT", email: email, owner: false)
-    }
+    var signIns: [String] { lock.withLock { signedIn } }
 
     func login(email: String, password: String, device: AccountDevice) async throws(AccountError) -> SignedInAccount {
         guard device.role == .controller, device.installationID == "install-1" else { throw .invalidDevice }
         let number = lock.withLock {
             logins += 1
+            signedIn.append(email)
             return logins
         }
-        return SignedInAccount(account: Account(id: "ACCOUNT", email: email, owner: true),
+        return SignedInAccount(account: Account(id: "ACCOUNT", email: email),
                                deviceCredential: "CREDENTIAL-\(number)")
     }
 }
@@ -8348,27 +8343,20 @@ private let accountHost = Device(role: .host, name: "Mac mini", installationID: 
     #expect(connections == 2)
 }
 
-@Test @MainActor func registeringAsksForTheInviteCodeAndSubmitsIt() async {
+@Test @MainActor func theSignInFormOnlySignsInWithAnAccountFromTheAdmin() async {
     let keychain = ControllerCredentialStorage()
     let service = ControllerAccountService()
     let account = makeControllerAccount(keychain, service: service)
     var form = AccountSignInDraft()
-    form.email = "friend@example.com"
+    #expect(!form.canSubmit)
+    form.email = " friend@example.com "
+    #expect(!form.canSubmit)
     form.password = "friend password"
-    #expect(!form.showsInviteCode)
     #expect(form.canSubmit)
-
-    // Registering shows the invite code field. A local Go service without accounts may not need one,
-    // so the Go service decides; when it asks for one, the form says so and sends the code next time.
-    form.registering = true
-    #expect(form.showsInviteCode)
+    // There is no registration: accounts are created by the admin, and the form says where to get one.
+    #expect(AccountSignInForm.accountNote.contains("管理员"))
     await form.submit(to: account)
-    #expect(account.state == .signedOut(reason: AccountError.inviteRequired.message))
-    #expect(form.showsInviteCode)
-    form.inviteCode = " INVITE-1 "
-    #expect(form.canSubmit)
-    await form.submit(to: account)
-    #expect(service.registrations == ["friend@example.com ", "friend@example.com INVITE-1"])
+    #expect(service.signIns == ["friend@example.com"])
     #expect(keychain.credential?.credential == "CREDENTIAL-1")
     #expect(account.credential?.email == "friend@example.com")
 }

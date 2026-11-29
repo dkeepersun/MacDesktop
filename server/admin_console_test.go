@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/cookiejar"
@@ -104,67 +106,72 @@ func (c *consoleTest) csrf(client *http.Client) string {
 	return match[1]
 }
 
-// signInOwner creates the owner account through the setup form and returns a signed-in browser.
-func (c *consoleTest) signInOwner() *http.Client {
+const testAdminPassword = "admin password"
+
+// signInAdmin creates the user owner@example.com, signs the admin in with the initial password,
+// changes it to testAdminPassword and returns the signed-in browser.
+func (c *consoleTest) signInAdmin() *http.Client {
 	c.t.Helper()
-	client := c.browser()
-	response, _ := c.postForm(client, "/admin/setup", c.server.URL,
-		url.Values{"email": {"owner@example.com"}, "password": {"owner password"}})
+	if _, err := c.store.createAccount("owner@example.com", "owner password"); err != nil {
+		c.t.Fatal(err)
+	}
+	client, response, _ := c.signIn(adminUsername, initialAdminPassword)
 	if response.StatusCode != http.StatusSeeOther {
-		c.t.Fatalf("owner setup returned %s", response.Status)
+		c.t.Fatalf("admin sign-in returned %s", response.Status)
+	}
+	c.post(client, "/admin/password", url.Values{"current": {initialAdminPassword},
+		"password": {testAdminPassword}, "confirm": {testAdminPassword}})
+	if c.store.adminMustChangePassword() {
+		c.t.Fatal("the initial admin password was not changed")
 	}
 	return client
 }
 
-func (c *consoleTest) signIn(email, password string) (*http.Client, *http.Response, string) {
+func (c *consoleTest) signIn(username, password string) (*http.Client, *http.Response, string) {
 	c.t.Helper()
 	client := c.browser()
-	response, body := c.postForm(client, "/admin/login", c.server.URL, url.Values{"email": {email}, "password": {password}})
+	response, body := c.postForm(client, "/admin/login", c.server.URL, url.Values{"username": {username}, "password": {password}})
 	return client, response, body
 }
 
-func TestConsoleAsksForTheOwnerAndHidesEverythingElse(t *testing.T) {
+func TestConsoleAsksForTheAdminAndHidesEverythingElse(t *testing.T) {
 	c := newConsoleTest(t)
 	connectTestDevices(t, c.server.URL)
 	stranger := c.browser()
 
 	_, page := c.get(stranger, "/")
-	if !strings.Contains(page, `action="/admin/setup"`) || strings.Contains(page, "Mac mini") {
-		t.Fatal("before the owner exists, the console must show only the setup form")
-	}
-	owner := c.signInOwner()
-	_, page = c.get(stranger, "/")
 	if !strings.Contains(page, `action="/admin/login"`) || strings.Contains(page, "Mac mini") {
 		t.Fatal("a signed-out visitor must see only the login form")
 	}
 	if status, _ := c.get(stranger, "/events"); status != http.StatusUnauthorized {
 		t.Fatalf("GET /events without a session = %d", status)
 	}
-	for _, path := range []string{"/admin/invites", "/admin/invites/revoke", "/admin/accounts/reset-password",
+	for _, path := range []string{"/admin/accounts", "/admin/accounts/delete", "/admin/accounts/reset-password",
 		"/admin/password", "/admin/devices/remove", "/admin/logout"} {
-		response, _ := c.postForm(stranger, path, c.server.URL, url.Values{"csrf": {"guess"}})
+		response, _ := c.postForm(stranger, path, c.server.URL, url.Values{"csrf": {"guess"},
+			"email": {"stranger@example.com"}, "password": {"long enough"}})
 		if response.StatusCode != http.StatusUnauthorized {
 			t.Errorf("POST %s without a session = %s", path, response.Status)
 		}
 	}
-	if len(c.store.pendingInvites()) != 0 {
-		t.Fatal("a signed-out request created an invite")
+	if len(c.store.accounts()) != 0 {
+		t.Fatal("a signed-out request created an account")
 	}
-	// A second setup does nothing once the owner exists.
-	c.postForm(stranger, "/admin/setup", c.server.URL, url.Values{"email": {"second@example.com"}, "password": {"long enough"}})
-	if len(c.store.accounts()) != 1 {
-		t.Fatal("setup created a second account")
+	// The setup form of the owner-account console is gone.
+	if response, _ := c.postForm(stranger, "/admin/setup", c.server.URL, url.Values{"email": {"x@example.com"},
+		"password": {"long enough"}}); response.StatusCode == http.StatusSeeOther || len(c.store.accounts()) != 0 {
+		t.Fatalf("POST /admin/setup = %s", response.Status)
 	}
-	_, page = c.get(owner, "/")
+	admin := c.signInAdmin()
+	_, page = c.get(admin, "/")
 	if !strings.Contains(page, "Mac mini") || !strings.Contains(page, "owner@example.com") {
-		t.Fatal("the signed-in owner does not see devices")
+		t.Fatal("the signed-in admin does not see devices and users")
 	}
 }
 
 func TestConsoleCookieIsHttpOnlyAndStrict(t *testing.T) {
 	c := newConsoleTest(t)
-	response, _ := c.postForm(c.browser(), "/admin/setup", c.server.URL,
-		url.Values{"email": {"owner@example.com"}, "password": {"owner password"}})
+	_, response, _ := c.signIn(adminUsername, initialAdminPassword)
 	cookies := response.Cookies()
 	if len(cookies) != 1 || cookies[0].Name != adminCookieName || !cookies[0].HttpOnly ||
 		cookies[0].SameSite != http.SameSiteStrictMode || cookies[0].Secure {
@@ -172,41 +179,199 @@ func TestConsoleCookieIsHttpOnlyAndStrict(t *testing.T) {
 	}
 }
 
-func TestOnlyTheOwnerCanSignIn(t *testing.T) {
+func TestOnlyTheAdminCanSignIn(t *testing.T) {
 	c := newConsoleTest(t)
-	c.signInOwner()
-	code, _, _ := c.store.createInvite(0)
-	if _, err := c.store.register("friend@example.com", "friend password", code); err != nil {
-		t.Fatal(err)
+	c.signInAdmin()
+	for _, attempt := range []struct{ username, password string }{
+		{"owner@example.com", "owner password"}, {adminUsername, "wrong password"}, {adminUsername, initialAdminPassword},
+	} {
+		_, response, body := c.signIn(attempt.username, attempt.password)
+		if response.StatusCode != http.StatusUnauthorized || !strings.Contains(body, "用户名或密码不对") {
+			t.Fatalf("sign-in as %q: %s", attempt.username, response.Status)
+		}
+		if len(response.Cookies()) != 0 {
+			t.Fatal("a failed sign-in set a cookie")
+		}
 	}
-
-	_, response, body := c.signIn("friend@example.com", "friend password")
-	if response.StatusCode != http.StatusUnauthorized || !strings.Contains(body, "只有机主账号能登录管理台") {
-		t.Fatalf("invited account sign-in: %s", response.Status)
-	}
-	_, response, body = c.signIn("owner@example.com", "wrong password")
-	if response.StatusCode != http.StatusUnauthorized || !strings.Contains(body, "邮箱或密码不对") {
-		t.Fatalf("wrong password: %s", response.Status)
-	}
-	if len(response.Cookies()) != 0 {
-		t.Fatal("a failed sign-in set a cookie")
-	}
-	client, response, _ := c.signIn("Owner@Example.com", "owner password")
+	client, response, _ := c.signIn(" Admin ", testAdminPassword)
 	if response.StatusCode != http.StatusSeeOther {
-		t.Fatalf("owner sign-in: %s", response.Status)
+		t.Fatalf("admin sign-in: %s", response.Status)
 	}
-	if _, page := c.get(client, "/"); !strings.Contains(page, "friend@example.com") {
-		t.Fatal("the owner console does not list accounts")
+	if _, page := c.get(client, "/"); !strings.Contains(page, "owner@example.com") {
+		t.Fatal("the admin console does not list users")
 	}
 }
 
-func TestOwnerSignInFailuresAreLimited(t *testing.T) {
+func TestTheInitialAdminPasswordMustBeChangedBeforeAnythingElse(t *testing.T) {
 	c := newConsoleTest(t)
-	c.signInOwner()
-	for range maxFailuresPerAccount {
-		c.signIn("owner@example.com", "wrong password")
+	connectTestDevices(t, c.server.URL)
+	admin, response, _ := c.signIn(adminUsername, initialAdminPassword)
+	if response.StatusCode != http.StatusSeeOther {
+		t.Fatalf("sign-in with the initial password: %s", response.Status)
 	}
-	_, response, body := c.signIn("owner@example.com", "owner password")
+	other, _, _ := c.signIn(adminUsername, initialAdminPassword)
+	_, page := c.get(admin, "/")
+	if !strings.Contains(page, "先修改 admin 的密码") || strings.Contains(page, "Mac mini") || strings.Contains(page, `action="/admin/accounts"`) {
+		t.Fatal("with the initial password the console must show only the password form")
+	}
+	if status, _ := c.get(admin, "/events"); status != http.StatusUnauthorized {
+		t.Fatalf("GET /events before the change = %d", status)
+	}
+	for _, path := range []string{"/admin/accounts", "/admin/accounts/delete", "/admin/accounts/reset-password", "/admin/devices/remove"} {
+		response, _ := c.post(admin, path, url.Values{"email": {"friend@example.com"}, "password": {"long enough"},
+			"role": {"host"}, "installationId": {"host-1"}})
+		if response.StatusCode != http.StatusForbidden {
+			t.Errorf("POST %s before the change = %s", path, response.Status)
+		}
+	}
+	if len(c.store.accounts()) != 0 || len(c.signaling.registeredDevices()) != 2 {
+		t.Fatal("an action ran before the initial password was changed")
+	}
+
+	for _, form := range []url.Values{
+		{"current": {initialAdminPassword}, "password": {"admin password"}, "confirm": {"other password"}},
+		{"current": {initialAdminPassword}, "password": {"short"}, "confirm": {"short"}},
+		{"current": {"wrong password"}, "password": {"admin password"}, "confirm": {"admin password"}},
+	} {
+		c.post(admin, "/admin/password", form)
+		if _, page := c.get(admin, "/"); !strings.Contains(page, "先修改 admin 的密码") || !strings.Contains(page, `class="error"`) {
+			t.Fatalf("a rejected change %v did not show an error on the password form", form)
+		}
+	}
+	c.post(admin, "/admin/password", url.Values{"current": {initialAdminPassword},
+		"password": {"admin password"}, "confirm": {"admin password"}})
+	if _, page := c.get(admin, "/"); !strings.Contains(page, "admin 的密码已修改") || !strings.Contains(page, "Mac mini") {
+		t.Fatal("after the change the console does not open")
+	}
+	if _, page := c.get(other, "/"); !strings.Contains(page, `action="/admin/login"`) {
+		t.Fatal("the other browser is still signed in with the initial password")
+	}
+	if _, response, _ := c.signIn(adminUsername, initialAdminPassword); response.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("the initial password still signs in: %s", response.Status)
+	}
+}
+
+func TestConsoleCreatesUsersWhoSignInToTheApps(t *testing.T) {
+	c := newConsoleTest(t)
+	admin := c.signInAdmin()
+	c.post(admin, "/admin/accounts", url.Values{"email": {" Friend@Example.com "}, "password": {"friend password"}})
+	if _, page := c.get(admin, "/"); !strings.Contains(page, "已创建使用者 friend@example.com") {
+		t.Fatal("no notice after creating a user")
+	}
+	a := &accountsTest{t: t, store: c.store, server: c.server}
+	if status, _, body := a.login("friend@example.com", "friend password", testHost); status != http.StatusOK {
+		t.Fatalf("the new user cannot sign in: %d %v", status, body)
+	}
+	for form, notice := range map[[2]string]string{
+		{"friend@example.com", "another password"}: "这个邮箱已经有使用者了",
+		{"not-an-email", "long enough"}:            "邮箱格式不对",
+		{"third@example.com", "short"}:             "密码至少 8 个字符",
+	} {
+		c.post(admin, "/admin/accounts", url.Values{"email": {form[0]}, "password": {form[1]}})
+		if _, page := c.get(admin, "/"); !strings.Contains(page, notice) {
+			t.Errorf("creating %q did not show %q", form[0], notice)
+		}
+	}
+	if len(c.store.accounts()) != 2 {
+		t.Fatalf("users: %+v", c.store.accounts())
+	}
+}
+
+func TestDeletingAUserDisconnectsItsDevicesAndRevokesTheirCredentials(t *testing.T) {
+	c := newConsoleTest(t)
+	c.signaling.accounts = c.store
+	admin := c.signInAdmin()
+	friend, err := c.store.createAccount("friend@example.com", "friend password")
+	if err != nil {
+		t.Fatal(err)
+	}
+	login := func(email, password string, role deviceRole, id, name string) (*websocket.Conn, string) {
+		credential, _, err := c.store.login(email, password, deviceInfo{Role: role, InstallationID: id, Name: name})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return connectDevice(t, c.server.URL, role, id, name, credential, false), credential
+	}
+	friendHost, hostCredential := login("friend@example.com", "friend password", roleHost, "host-1", "Friend Mac mini")
+	friendController, _ := login("friend@example.com", "friend password", roleController, "controller-1", "Friend MacBook")
+	ownerController, _ := login("owner@example.com", "owner password", roleController, "controller-owner", "Owner MacBook")
+	expectDevicesEventually(t, friendController,
+		device{Role: roleController, InstallationID: "controller-1", Name: "Friend MacBook", Online: true},
+		device{Role: roleHost, InstallationID: "host-1", Name: "Friend Mac mini", Online: true})
+	expectDevicesEventually(t, ownerController,
+		device{Role: roleController, InstallationID: "controller-owner", Name: "Owner MacBook", Online: true})
+	id := startSession(t, friendHost, friendController)
+
+	c.post(admin, "/admin/accounts/delete", url.Values{"accountId": {friend.ID}})
+	expectClose(t, friendHost, deviceRemoved, time.Second)
+	expectClose(t, friendController, deviceRemoved, time.Second)
+	if _, ok := c.store.authenticate(hostCredential); ok {
+		t.Fatal("the deleted user's host credential still authenticates")
+	}
+	_, page := c.get(admin, "/")
+	if !strings.Contains(page, "已删除使用者 friend@example.com") || strings.Contains(page, "Friend Mac mini") {
+		t.Fatal("the deleted user or its devices are still listed")
+	}
+	if devices := c.signaling.registeredDevices(); len(devices) != 1 || devices[0].InstallationID != "controller-owner" {
+		t.Fatalf("devices left: %+v", devices)
+	}
+	if sessions := c.signaling.adminSnapshot().Sessions; len(sessions) != 0 {
+		t.Fatalf("session %s still listed: %+v", id, sessions)
+	}
+	// Another user's controller stays connected.
+	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+	defer cancel()
+	if _, _, err := ownerController.Read(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("another user's controller was affected: %v", err)
+	}
+	// The host cannot come back with its old credential.
+	expectClose(t, connectDevice(t, c.server.URL, roleHost, "host-1", "Friend Mac mini", hostCredential, false),
+		invalidDeviceCredential, time.Second)
+	c.post(admin, "/admin/accounts/delete", url.Values{"accountId": {friend.ID}})
+	if _, page := c.get(admin, "/"); !strings.Contains(page, "这个使用者已经不在了") {
+		t.Fatal("deleting twice did not say the user is gone")
+	}
+}
+
+func TestDeletingAUserChangesNothingWhenTheAccountsCannotBeSaved(t *testing.T) {
+	c := newConsoleTest(t)
+	c.signaling.accounts = c.store
+	dir := t.TempDir()
+	accountsPath := filepath.Join(dir, accountStoreFilename)
+	c.store.path = accountsPath
+	admin := c.signInAdmin()
+	friend, _ := c.store.createAccount("friend@example.com", "friend password")
+	credential, _, err := c.store.login("friend@example.com", "friend password", testHost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	host := connectDevice(t, c.server.URL, roleHost, testHost.InstallationID, testHost.Name, credential, false)
+	waitForDevices(t, c.signaling, func(devices []registeredDeviceSnapshot) bool { return len(devices) == 1 && devices[0].Online })
+
+	restore := blockRegistryReplacement(t, accountsPath)
+	c.post(admin, "/admin/accounts/delete", url.Values{"accountId": {friend.ID}})
+	if _, page := c.get(admin, "/"); !strings.Contains(page, "没能删除使用者") || !strings.Contains(page, "friend@example.com") {
+		t.Fatal("the console did not report the failed deletion")
+	}
+	if _, ok := c.store.authenticate(credential); !ok {
+		t.Fatal("the failed deletion revoked the credential")
+	}
+	// A read that times out would close the connection, so check the registry instead.
+	if devices := c.signaling.registeredDevices(); len(devices) != 1 || !devices[0].Online {
+		t.Fatalf("the failed deletion disconnected the host: %+v", devices)
+	}
+	restore()
+	c.post(admin, "/admin/accounts/delete", url.Values{"accountId": {friend.ID}})
+	expectClose(t, host, deviceRemoved, time.Second)
+}
+
+func TestAdminSignInFailuresAreLimited(t *testing.T) {
+	c := newConsoleTest(t)
+	c.signInAdmin()
+	for range maxFailuresPerAccount {
+		c.signIn(adminUsername, "wrong password")
+	}
+	_, response, body := c.signIn(adminUsername, testAdminPassword)
 	if response.StatusCode != http.StatusTooManyRequests || !strings.Contains(body, "尝试次数过多") {
 		t.Fatalf("sign-in after repeated failures: %s", response.Status)
 	}
@@ -214,7 +379,7 @@ func TestOwnerSignInFailuresAreLimited(t *testing.T) {
 
 func TestConsoleRejectsCrossSiteAndTokenlessWrites(t *testing.T) {
 	c := newConsoleTest(t)
-	owner := c.signInOwner()
+	owner := c.signInAdmin()
 	token := c.csrf(owner)
 
 	for name, origin := range map[string]string{
@@ -222,29 +387,33 @@ func TestConsoleRejectsCrossSiteAndTokenlessWrites(t *testing.T) {
 		"other port":     strings.Replace(c.server.URL, "127.0.0.1:", "127.0.0.1:1", 1),
 		"no origin":      "",
 	} {
-		response, _ := c.postForm(owner, "/admin/invites", origin, url.Values{"csrf": {token}})
+		response, _ := c.postForm(owner, "/admin/accounts", origin, url.Values{"csrf": {token},
+			"email": {"friend@example.com"}, "password": {"long enough"}})
 		if response.StatusCode != http.StatusForbidden {
 			t.Errorf("%s: %s", name, response.Status)
 		}
 	}
 	for name, form := range map[string]url.Values{"missing token": {}, "wrong token": {"csrf": {"x" + token}}} {
-		response, _ := c.postForm(owner, "/admin/invites", c.server.URL, form)
+		form.Set("email", "friend@example.com")
+		form.Set("password", "long enough")
+		response, _ := c.postForm(owner, "/admin/accounts", c.server.URL, form)
 		if response.StatusCode != http.StatusForbidden {
 			t.Errorf("%s: %s", name, response.Status)
 		}
 	}
-	// Sign-in and setup forms check the origin too (login CSRF).
+	// The sign-in form checks the origin too (login CSRF).
 	response, _ := c.postForm(c.browser(), "/admin/login", "https://evil.example",
-		url.Values{"email": {"owner@example.com"}, "password": {"owner password"}})
+		url.Values{"username": {adminUsername}, "password": {testAdminPassword}})
 	if response.StatusCode != http.StatusForbidden {
 		t.Errorf("cross-site sign-in: %s", response.Status)
 	}
-	if len(c.store.pendingInvites()) != 0 {
-		t.Fatal("a rejected request created an invite")
+	if len(c.store.accounts()) != 1 {
+		t.Fatal("a rejected request created an account")
 	}
 
 	// A Referer works when Origin is missing.
-	request, _ := http.NewRequest(http.MethodPost, c.server.URL+"/admin/invites", strings.NewReader("csrf="+url.QueryEscape(token)))
+	request, _ := http.NewRequest(http.MethodPost, c.server.URL+"/admin/accounts", strings.NewReader("csrf="+url.QueryEscape(token)+
+		"&email=friend%40example.com&password=long+enough"))
 	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	request.Header.Set("Referer", c.server.URL+"/")
 	if response, err := owner.Do(request); err != nil || response.StatusCode != http.StatusSeeOther {
@@ -252,64 +421,17 @@ func TestConsoleRejectsCrossSiteAndTokenlessWrites(t *testing.T) {
 	}
 }
 
-var inviteCodeShown = regexp.MustCompile(`新的邀请码[^<]*</p>\s*<p><code>([^<]+)</code>`)
-
-func TestConsoleInviteIsShownOnceAndRegistersOneAccount(t *testing.T) {
-	c := newConsoleTest(t)
-	owner := c.signInOwner()
-	if response, _ := c.post(owner, "/admin/invites", nil); response.StatusCode != http.StatusSeeOther {
-		t.Fatalf("create invite: %s", response.Status)
-	}
-	_, page := c.get(owner, "/")
-	match := inviteCodeShown.FindStringSubmatch(page)
-	if match == nil {
-		t.Fatal("the new invite code is not shown")
-	}
-	code := match[1]
-	if _, again := c.get(owner, "/"); strings.Contains(again, code) {
-		t.Fatal("the invite code is shown a second time")
-	}
-	if len(c.store.pendingInvites()) != 1 {
-		t.Fatal("the invite is not listed")
-	}
-
-	a := &accountsTest{t: t, store: c.store, server: c.server}
-	if status, body := a.register("friend@example.com", "friend password", code); status != http.StatusCreated {
-		t.Fatalf("register with the console's invite: %d %v", status, body)
-	}
-	status, body := a.register("second@example.com", "second password", code)
-	expectError(t, status, body, http.StatusForbidden, codeInviteInvalid)
-	if len(c.store.pendingInvites()) != 0 {
-		t.Fatal("a used invite is still listed")
-	}
-}
-
-func TestConsoleRevokesAnInvite(t *testing.T) {
-	c := newConsoleTest(t)
-	owner := c.signInOwner()
-	code, _, _ := c.store.createInvite(0)
-	id := c.store.pendingInvites()[0].ID
-	c.post(owner, "/admin/invites/revoke", url.Values{"id": {id}})
-	if _, page := c.get(owner, "/"); !strings.Contains(page, "邀请码已作废") {
-		t.Fatal("no notice after revoking")
-	}
-	if _, err := c.store.register("friend@example.com", "friend password", code); err != errInviteInvalid {
-		t.Fatalf("register with a revoked invite: %v", err)
-	}
-}
-
-var temporaryPasswordShown = regexp.MustCompile(`的临时密码[^<]*</p>\s*<p><code>([^<]+)</code>`)
+var temporaryPasswordShown = regexp.MustCompile(`的新密码[^<]*</p>\s*<p><code>([^<]+)</code>`)
 
 func TestConsoleResetsAnotherAccountsPassword(t *testing.T) {
 	c := newConsoleTest(t)
-	owner := c.signInOwner()
-	code, _, _ := c.store.createInvite(0)
-	friend, _ := c.store.register("friend@example.com", "friend password", code)
+	owner := c.signInAdmin()
+	friend, _ := c.store.createAccount("friend@example.com", "friend password")
 
 	c.post(owner, "/admin/accounts/reset-password", url.Values{"accountId": {friend.ID}})
 	_, page := c.get(owner, "/")
 	match := temporaryPasswordShown.FindStringSubmatch(page)
-	if match == nil || !strings.Contains(page, "friend@example.com 的临时密码") {
+	if match == nil || !strings.Contains(page, "friend@example.com 的新密码") {
 		t.Fatal("the temporary password is not shown")
 	}
 	if _, err := c.store.checkPassword("friend@example.com", "friend password"); err == nil {
@@ -319,41 +441,32 @@ func TestConsoleResetsAnotherAccountsPassword(t *testing.T) {
 		t.Fatalf("the temporary password does not work: %v", err)
 	}
 
-	// The owner changes their own password in the password form, not with a reset.
-	ownerAccount := c.store.accounts()[0]
-	c.post(owner, "/admin/accounts/reset-password", url.Values{"accountId": {ownerAccount.ID}})
-	if _, page := c.get(owner, "/"); !strings.Contains(page, "修改自己的密码请用") {
-		t.Fatal("resetting the owner's own password was not refused")
-	}
-	if _, err := c.store.checkPassword("owner@example.com", "owner password"); err != nil {
-		t.Fatal("the owner's password changed")
-	}
 }
 
-func TestOwnerChangesTheirPasswordAndOtherConsolesSignOut(t *testing.T) {
+func TestAdminChangesTheirPasswordAndOtherConsolesSignOut(t *testing.T) {
 	c := newConsoleTest(t)
-	owner := c.signInOwner()
-	other, _, _ := c.signIn("owner@example.com", "owner password")
+	admin := c.signInAdmin()
+	other, _, _ := c.signIn(adminUsername, testAdminPassword)
 
-	c.post(owner, "/admin/password", url.Values{"current": {"wrong password"}, "password": {"new password"}})
-	if _, page := c.get(owner, "/"); !strings.Contains(page, "邮箱或密码不对") {
+	c.post(admin, "/admin/password", url.Values{"current": {"wrong password"}, "password": {"new password"}, "confirm": {"new password"}})
+	if _, page := c.get(admin, "/"); !strings.Contains(page, "用户名或密码不对") {
 		t.Fatal("a wrong current password was accepted")
 	}
-	c.post(owner, "/admin/password", url.Values{"current": {"owner password"}, "password": {"new password"}})
-	if _, page := c.get(owner, "/"); !strings.Contains(page, "密码已修改") {
+	c.post(admin, "/admin/password", url.Values{"current": {testAdminPassword}, "password": {"new password"}, "confirm": {"new password"}})
+	if _, page := c.get(admin, "/"); !strings.Contains(page, "admin 的密码已修改") {
 		t.Fatal("no notice after changing the password")
 	}
 	if _, page := c.get(other, "/"); !strings.Contains(page, `action="/admin/login"`) {
 		t.Fatal("the other console is still signed in")
 	}
-	if _, response, _ := c.signIn("owner@example.com", "new password"); response.StatusCode != http.StatusSeeOther {
+	if _, response, _ := c.signIn(adminUsername, "new password"); response.StatusCode != http.StatusSeeOther {
 		t.Fatalf("sign-in with the new password: %s", response.Status)
 	}
 }
 
 func TestRemovingADeviceInTheConsoleClosesItsConnectionAndRevokesItsCredential(t *testing.T) {
 	c := newConsoleTest(t)
-	owner := c.signInOwner()
+	owner := c.signInAdmin()
 	host, controller := connectTestDevices(t, c.server.URL)
 	startSession(t, host, controller)
 	_, _, body := (&accountsTest{t: t, store: c.store, server: c.server}).login("owner@example.com", "owner password", testHost)
@@ -396,7 +509,7 @@ func TestDeviceRemovalLeavesCredentialAndSessionIntactWhenTheRegistryCannotBeWri
 	if err := console.signaling.loadDeviceRegistry(dir); err != nil {
 		t.Fatal(err)
 	}
-	owner := console.signInOwner()
+	owner := console.signInAdmin()
 	host, controller := connectTestDevices(t, console.server.URL)
 	id := startSession(t, host, controller)
 	_, _, body := (&accountsTest{t: t, store: console.store, server: console.server}).login(
@@ -447,7 +560,7 @@ func TestDeviceRemovalLeavesRegistrationAndSessionIntactWhenTheCredentialCannotB
 	}
 	accountsPath := filepath.Join(dir, accountStoreFilename)
 	console.store.path = accountsPath
-	owner := console.signInOwner()
+	owner := console.signInAdmin()
 	host, controller := connectTestDevices(t, console.server.URL)
 	id := startSession(t, host, controller)
 	_, _, body := (&accountsTest{t: t, store: console.store, server: console.server}).login(
@@ -518,7 +631,7 @@ func TestConsoleRemovalEndsAResumableSessionAcrossSignalingLoss(t *testing.T) {
 func consoleRemovalEndsAResumableSession(t *testing.T, controllerOffline bool) {
 	t.Helper()
 	c := newConsoleTest(t)
-	owner := c.signInOwner()
+	owner := c.signInAdmin()
 	hostDevice := device{Role: roleHost, InstallationID: "host-1", Name: "Mac mini", Online: true}
 	controllerDevice := device{Role: roleController, InstallationID: "controller-1", Name: "MacBook", Online: true}
 	host, controller, id := startResumableSession(t, c.server, hostDevice, controllerDevice)
@@ -593,7 +706,7 @@ func testConsoleRemovalAcrossRestart(t *testing.T, removed deviceRole, restartFi
 		if err := console.signaling.loadDeviceRegistry(dir); err != nil {
 			t.Fatal(err)
 		}
-		return console, console.signInOwner()
+		return console, console.signInAdmin()
 	}
 	hostDevice := device{Role: roleHost, InstallationID: "host-1", Name: "Mac mini", Online: true}
 	controllerDevice := device{Role: roleController, InstallationID: "controller-1", Name: "MacBook", Online: true}
@@ -644,7 +757,7 @@ func testConsoleRemovalAcrossRestart(t *testing.T, removed deviceRole, restartFi
 func consoleRemovalRejectsAWaitingSessionResume(t *testing.T, removed deviceRole) {
 	t.Helper()
 	c := newConsoleTest(t)
-	owner := c.signInOwner()
+	owner := c.signInAdmin()
 	host := dialPeer(t, c.server)
 	controller := dialPeer(t, c.server)
 	hostDevice := device{Role: roleHost, InstallationID: "host-1", Name: "Mac mini", Online: true}
@@ -682,7 +795,7 @@ func consoleRemovalRejectsAWaitingSessionResume(t *testing.T, removed deviceRole
 
 func TestConsoleGroupsDevicesByAccount(t *testing.T) {
 	c := newConsoleTest(t)
-	owner := c.signInOwner()
+	owner := c.signInAdmin()
 	connectTestDevices(t, c.server.URL)
 	a := &accountsTest{t: t, store: c.store, server: c.server}
 	a.login("owner@example.com", "owner password", deviceInfo{Role: roleController, InstallationID: "laptop", Name: "Owner laptop"})
@@ -699,7 +812,7 @@ func TestConsoleGroupsDevicesByAccount(t *testing.T) {
 
 func TestConsoleShowsTheAppVersionOfEachDevice(t *testing.T) {
 	c := newConsoleTest(t)
-	owner := c.signInOwner()
+	owner := c.signInAdmin()
 	controller := dialWebSocketPeer(t, c.server.URL, nil)
 	send(t, controller, registration{
 		envelope: envelope{Type: typeRegisterController}, Name: "MacBook", InstallationID: "controller-1",
@@ -733,12 +846,12 @@ func TestConsoleShowsTheAppVersionOfEachDevice(t *testing.T) {
 
 func TestConsoleSessionsExpireAndSignOut(t *testing.T) {
 	c := newConsoleTest(t)
-	owner := c.signInOwner()
+	owner := c.signInAdmin()
 	c.post(owner, "/admin/logout", nil)
 	if _, page := c.get(owner, "/"); !strings.Contains(page, `action="/admin/login"`) {
 		t.Fatal("still signed in after signing out")
 	}
-	owner, _, _ = c.signIn("owner@example.com", "owner password")
+	owner, _, _ = c.signIn(adminUsername, testAdminPassword)
 	c.clock.advance(adminSessionLifetime)
 	if _, page := c.get(owner, "/"); !strings.Contains(page, `action="/admin/login"`) {
 		t.Fatal("still signed in after the session lifetime")
@@ -747,7 +860,7 @@ func TestConsoleSessionsExpireAndSignOut(t *testing.T) {
 
 func TestConsoleEscapesNamesAndEmails(t *testing.T) {
 	c := newConsoleTest(t)
-	owner := c.signInOwner()
+	owner := c.signInAdmin()
 	peer := dialWebSocketPeer(t, c.server.URL, nil)
 	registerPeer(t, peer, typeRegisterHost, "host-x", `<script>alert(1)</script>`)
 	expectDeviceListEventually(t, c)
@@ -769,68 +882,46 @@ func expectDeviceListEventually(t *testing.T, c *consoleTest) {
 	t.Fatal("the device did not register")
 }
 
-func TestConsoleSetupNeedsTheOwnerSetupCode(t *testing.T) {
+func TestConsoleAndAPIShareTheSignInLimitPerAddress(t *testing.T) {
 	c := newConsoleTest(t)
-	c.store.setupCode = "access-key-as-setup-code"
-	for _, code := range []string{"", "wrong"} {
-		response, body := c.postForm(c.browser(), "/admin/setup", c.server.URL,
-			url.Values{"email": {"owner@example.com"}, "password": {"owner password"}, "setupCode": {code}})
-		if response.StatusCode != http.StatusBadRequest || !strings.Contains(body, "机主设置码不对") {
-			t.Fatalf("setup with code %q: %s", code, response.Status)
-		}
-	}
-	if c.store.hasAccounts() {
-		t.Fatal("setup without the right code created the owner")
-	}
-	response, _ := c.postForm(c.browser(), "/admin/setup", c.server.URL, url.Values{"email": {"owner@example.com"},
-		"password": {"owner password"}, "setupCode": {" access-key-as-setup-code "}})
-	if response.StatusCode != http.StatusSeeOther {
-		t.Fatalf("setup with the right code: %s", response.Status)
-	}
-}
-
-func TestConsoleAndAPIShareTheSignInLimit(t *testing.T) {
-	c := newConsoleTest(t)
-	c.signInOwner()
+	c.signInAdmin()
 	a := &accountsTest{t: t, store: c.store, server: c.server}
-	for range maxFailuresPerAccount {
-		a.login("owner@example.com", "wrong password", testController)
+	for i := range maxFailuresPerAddress {
+		a.login(fmt.Sprintf("guess%d@example.com", i), "wrong password", testController)
 	}
-	_, response, _ := c.signIn("owner@example.com", "owner password")
+	_, response, _ := c.signIn(adminUsername, testAdminPassword)
 	if response.StatusCode != http.StatusTooManyRequests {
-		t.Fatalf("console sign-in after API failures: %s", response.Status)
+		t.Fatalf("console sign-in after API failures from the same address: %s", response.Status)
 	}
 }
 
-func TestChangingThePasswordSignsOutControllersAndLimitsGuesses(t *testing.T) {
+func TestChangingTheAdminPasswordLimitsGuessesAndKeepsUsersSignedIn(t *testing.T) {
 	c := newConsoleTest(t)
-	owner := c.signInOwner()
+	admin := c.signInAdmin()
 	a := &accountsTest{t: t, store: c.store, server: c.server}
 	_, _, body := a.login("owner@example.com", "owner password", testController)
 	controller := body["deviceCredential"].(string)
-	_, _, body = a.login("owner@example.com", "owner password", testHost)
-	host := body["deviceCredential"].(string)
 
 	for range maxFailuresPerAccount {
-		c.post(owner, "/admin/password", url.Values{"current": {"guess password"}, "password": {"new password"}})
+		c.post(admin, "/admin/password", url.Values{"current": {"guess password"}, "password": {"new password"}, "confirm": {"new password"}})
 	}
-	c.post(owner, "/admin/password", url.Values{"current": {"owner password"}, "password": {"new password"}})
-	if _, page := c.get(owner, "/"); !strings.Contains(page, "尝试次数过多") {
+	c.post(admin, "/admin/password", url.Values{"current": {testAdminPassword}, "password": {"new password"}, "confirm": {"new password"}})
+	if _, page := c.get(admin, "/"); !strings.Contains(page, "尝试次数过多") {
 		t.Fatal("current-password guesses are not limited")
 	}
 	c.clock.advance(failureWindow)
-	c.post(owner, "/admin/password", url.Values{"current": {"owner password"}, "password": {"new password"}})
-	if _, ok := c.store.authenticate(controller); ok {
-		t.Fatal("a controller signed in with the old password still authenticates")
+	c.post(admin, "/admin/password", url.Values{"current": {testAdminPassword}, "password": {"new password"}, "confirm": {"new password"}})
+	if _, err := c.store.checkAdmin(adminUsername, "new password"); err != nil {
+		t.Fatalf("the admin password did not change: %v", err)
 	}
-	if _, ok := c.store.authenticate(host); !ok {
-		t.Fatal("the host credential was revoked")
+	if _, ok := c.store.authenticate(controller); !ok {
+		t.Fatal("changing the admin password signed a user's controller out")
 	}
 }
 
 func TestOpenEventStreamsEndWhenTheSessionSignsOut(t *testing.T) {
 	c := newConsoleTest(t)
-	owner := c.signInOwner()
+	owner := c.signInAdmin()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	request, _ := http.NewRequestWithContext(ctx, http.MethodGet, c.server.URL+"/events", nil)
@@ -855,32 +946,35 @@ func TestOpenEventStreamsEndWhenTheSessionSignsOut(t *testing.T) {
 
 func TestConsoleRejectsNullOriginForeignRefererAndAnotherSessionsToken(t *testing.T) {
 	c := newConsoleTest(t)
-	owner := c.signInOwner()
-	other, _, _ := c.signIn("owner@example.com", "owner password")
+	owner := c.signInAdmin()
+	other, _, _ := c.signIn(adminUsername, testAdminPassword)
 	otherToken := c.csrf(other)
 
-	response, _ := c.postForm(owner, "/admin/invites", "null", url.Values{"csrf": {c.csrf(owner)}})
+	create := url.Values{"email": {"friend@example.com"}, "password": {"long enough"}}
+	create.Set("csrf", c.csrf(owner))
+	response, _ := c.postForm(owner, "/admin/accounts", "null", create)
 	if response.StatusCode != http.StatusForbidden {
 		t.Errorf("null origin: %s", response.Status)
 	}
-	request, _ := http.NewRequest(http.MethodPost, c.server.URL+"/admin/invites", strings.NewReader("csrf="+url.QueryEscape(c.csrf(owner))))
+	request, _ := http.NewRequest(http.MethodPost, c.server.URL+"/admin/accounts", strings.NewReader(create.Encode()))
 	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	request.Header.Set("Referer", "https://evil.example/"+c.server.URL)
 	if response, err := owner.Do(request); err != nil || response.StatusCode != http.StatusForbidden {
 		t.Errorf("foreign Referer: %v %v", response, err)
 	}
-	response, _ = c.postForm(owner, "/admin/invites", c.server.URL, url.Values{"csrf": {otherToken}})
+	create.Set("csrf", otherToken)
+	response, _ = c.postForm(owner, "/admin/accounts", c.server.URL, create)
 	if response.StatusCode != http.StatusForbidden {
 		t.Errorf("another session's token: %s", response.Status)
 	}
-	if len(c.store.pendingInvites()) != 0 {
-		t.Fatal("a rejected request created an invite")
+	if len(c.store.accounts()) != 1 {
+		t.Fatal("a rejected request created an account")
 	}
 }
 
 func TestConsoleRemovesAControllerAndAnOfflineDevice(t *testing.T) {
 	c := newConsoleTest(t)
-	owner := c.signInOwner()
+	owner := c.signInAdmin()
 	host, controller := connectTestDevices(t, c.server.URL)
 	if err := host.CloseNow(); err != nil {
 		t.Fatal(err)
@@ -910,9 +1004,8 @@ func TestConsoleRemovesAControllerAndAnOfflineDevice(t *testing.T) {
 
 func TestConsoleEscapesAccountEmails(t *testing.T) {
 	c := newConsoleTest(t)
-	owner := c.signInOwner()
-	code, _, _ := c.store.createInvite(0)
-	if _, err := c.store.register(`x"><b>y@example.com`, "friend password", code); err != nil {
+	owner := c.signInAdmin()
+	if _, err := c.store.createAccount(`x"><b>y@example.com`, "friend password"); err != nil {
 		t.Fatal(err)
 	}
 	_, page := c.get(owner, "/")

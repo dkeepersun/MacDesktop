@@ -9,7 +9,7 @@ import (
 	"github.com/coder/websocket"
 )
 
-// deviceRemoved closes the connection of a device the owner removed in the admin console.
+// deviceRemoved closes the connection of a device the admin removed in the admin console.
 const deviceRemoved websocket.StatusCode = 4005
 
 // registeredDeviceSnapshot is one entry of the signaling device registry for the admin console.
@@ -46,7 +46,7 @@ func (s *signaling) registeredDevices() []registeredDeviceSnapshot {
 // sessions and closes its connection. It reports whether the device was registered and whether
 // revoke found a credential. Both writes happen under the signaling lock, so the device cannot
 // reconnect with its credential in between, and when either fails the device keeps its
-// registration, sessions and connection, so the owner can retry.
+// registration, sessions and connection, so the admin can retry.
 func (s *signaling) dropDevice(id deviceID, revoke func() (bool, error)) (dropped, revoked bool, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -71,6 +71,16 @@ func (s *signaling) dropDevice(id deviceID, revoke func() (bool, error)) (droppe
 		}
 		return false, false, err
 	}
+	s.teardownDevice(id, entry)
+	s.broadcastDevices(entry.accountID)
+	s.notifyAdmin()
+	return true, revoked, nil
+}
+
+// teardownDevice ends a removed device's sessions, tells its peers, forgets it and closes its
+// connection. The caller holds s.mu, has already revoked its credential and saved the registry
+// without it, and broadcasts the device lists afterwards.
+func (s *signaling) teardownDevice(id deviceID, entry *registeredDevice) {
 	reason := reasonHostDisconnected
 	if id.role == roleController {
 		reason = reasonControllerDisconnected
@@ -104,11 +114,55 @@ func (s *signaling) dropDevice(id deviceID, revoke func() (bool, error)) (droppe
 	s.offlineDevices = slices.DeleteFunc(s.offlineDevices, func(offline deviceID) bool { return offline == id })
 	if p := entry.peer; p != nil {
 		// The connection's own disconnect finds the device gone and leaves the registry alone.
-		go p.conn.Close(deviceRemoved, "device removed by the owner")
+		go p.conn.Close(deviceRemoved, "device removed by the admin")
 	}
-	s.broadcastDevices(entry.accountID)
+}
+
+// dropAccount removes every device of a deleted user like dropDevice, with revoke deleting the
+// account and its credentials. When saving the registry or revoke fails, nothing changes.
+func (s *signaling) dropAccount(accountID string, revoke func() error) error {
+	if accountID == "" {
+		return errUnknownAccount // devices registered with the access key belong to no account
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	removed := make(map[deviceID]*registeredDevice)
+	for id, entry := range s.devices {
+		if entry.accountID == accountID {
+			removed[id] = entry
+		}
+	}
+	restore := func() {
+		for id, entry := range removed {
+			s.devices[id] = entry
+		}
+	}
+	for id := range removed {
+		delete(s.devices, id)
+	}
+	if len(removed) > 0 {
+		if err := s.writeDeviceRegistry(true); err != nil {
+			restore()
+			return err
+		}
+	}
+	if err := revoke(); err != nil {
+		restore()
+		if len(removed) > 0 {
+			if restoreErr := s.writeDeviceRegistry(true); restoreErr != nil {
+				log.Printf("restore device registry after a failed account deletion: %v", restoreErr)
+			}
+		}
+		return err
+	}
+	// Tear the devices down one at a time with all of them still known, as dropDevice does.
+	restore()
+	for id, entry := range removed {
+		s.teardownDevice(id, entry)
+	}
+	s.broadcastDevices(accountID)
 	s.notifyAdmin()
-	return true, revoked, nil
+	return nil
 }
 
 // Removing the sender must not drop the notice when the recipient replaces its socket.

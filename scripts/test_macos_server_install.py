@@ -64,26 +64,26 @@ class ServerInstallTest(unittest.TestCase):
         self.assertEqual(self.environment(), {"MAC_DESKTOP_DATA_DIR": str(self.data)})
         self.assertEqual(self.data.stat().st_mode & 0o777, 0o700)
         self.assertIn(f"Accounts and device data: {self.data}\n", result.stdout)
-        self.assertIn("Register the owner with this owner setup code: setup-1234\n", result.stdout)
+        self.assertRegex(result.stdout, r"Admin console: http://[^\s/]+:8080/\n")
+        self.assertIn("Sign in as admin with the initial password 123qwe and change it", result.stdout)
 
-        # The owner registers: the Go service saves accounts and removes the setup code.
-        (self.data / "owner-setup-code").unlink()
+        # The admin changes the initial password: the Go service saves the admin and the users.
         accounts = self.data / "accounts.json"
-        accounts.write_text('{"accounts": ["owner"]}')
+        accounts.write_text('{"admin": {"passwordHash": "x"}, "accounts": ["friend"]}')
         result = self.install()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertNotIn("owner setup code", result.stdout)
+        self.assertNotIn("initial password", result.stdout)
         self.assertEqual(self.environment(), {"MAC_DESKTOP_DATA_DIR": str(self.data)})
 
         result = self.uninstall()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(f"Accounts and device data are retained in {self.data}.\n", result.stdout)
-        self.assertEqual(accounts.read_text(), '{"accounts": ["owner"]}')
+        self.assertEqual(accounts.read_text(), '{"admin": {"passwordHash": "x"}, "accounts": ["friend"]}')
 
         result = self.install()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(accounts.read_text(), '{"accounts": ["owner"]}')
-        self.assertNotIn("owner setup code", result.stdout)
+        self.assertEqual(accounts.read_text(), '{"admin": {"passwordHash": "x"}, "accounts": ["friend"]}')
+        self.assertNotIn("initial password", result.stdout)
 
     def test_upgrade_adds_the_data_directory_to_an_earlier_in_memory_install(self):
         self.write_earlier_install({"MAC_DESKTOP_ACCESS_KEY": "lan-key"})
@@ -102,12 +102,13 @@ class ServerInstallTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.environment(), {"MAC_DESKTOP_DATA_DIR": str(custom), "MAC_DESKTOP_PORT": "9090"})
         self.assertFalse(self.data.exists())
-        self.assertIn("owner setup code: setup-1234\n", result.stdout)
+        self.assertIn("initial password 123qwe", result.stdout)
 
+        (custom / "accounts.json").write_text('{"admin": {}}')
         result = self.uninstall()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(f"Accounts and device data are retained in {custom}.\n", result.stdout)
-        self.assertTrue((custom / "owner-setup-code").exists())
+        self.assertTrue((custom / "accounts.json").exists())
 
     def test_empty_data_directory_keeps_the_in_memory_setup(self):
         self.write_earlier_install({"MAC_DESKTOP_DATA_DIR": ""})
@@ -116,6 +117,7 @@ class ServerInstallTest(unittest.TestCase):
         self.assertEqual(self.environment(), {"MAC_DESKTOP_DATA_DIR": ""})
         self.assertFalse(self.data.exists())
         self.assertIn("MAC_DESKTOP_DATA_DIR is empty: accounts and device credentials are lost", result.stdout)
+        self.assertIn("initial password 123qwe", result.stdout)
 
     def test_data_directory_that_is_not_a_string_is_rejected_before_anything_changes(self):
         self.write_earlier_install({"MAC_DESKTOP_DATA_DIR": 7})
@@ -274,12 +276,10 @@ elif command == "bootstrap":
     payload = plistlib.loads(Path(args[0]).read_bytes())
     assert payload["Label"] == label and os.access(payload["ProgramArguments"][0], os.X_OK), payload
     running.touch()
-    # Like the Go service: with a data directory and no account yet, write a setup code.
+    # The Go service needs its data directory to exist.
     data = payload.get("EnvironmentVariables", {}).get("MAC_DESKTOP_DATA_DIR")
     if data:
         assert Path(data).is_dir(), data
-        if not (Path(data) / "accounts.json").exists():
-            (Path(data) / "owner-setup-code").write_text("setup-1234\n")
     failure = home / "fail-listener"
     if failure.exists():
         failure.unlink()

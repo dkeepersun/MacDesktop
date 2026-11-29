@@ -17,8 +17,8 @@ import (
 
 // HTTP API for accounts, used by the host and controller apps (D-08, D-09):
 //
-//	POST /api/accounts/register  {"email", "password", "inviteCode"?}       → 201 {"account"}
 //	POST /api/accounts/login     {"email", "password", "device": {...}}     → 200 {"account", "deviceCredential"}
+//	POST /api/accounts/register  → 403 {"error": "registrationClosed"}: the admin creates users (ADR 0005)
 //
 // Errors return {"error": "<code>"}; the codes are listed in accountErrorCodes.
 
@@ -37,8 +37,7 @@ const (
 	codeInvalidEmail       accountErrorCode = "invalidEmail"
 	codeWeakPassword       accountErrorCode = "weakPassword"
 	codeEmailTaken         accountErrorCode = "emailTaken"
-	codeInviteRequired     accountErrorCode = "inviteRequired"
-	codeInviteInvalid      accountErrorCode = "inviteInvalid"
+	codeRegistrationClosed accountErrorCode = "registrationClosed"
 	codeInvalidCredentials accountErrorCode = "invalidCredentials"
 	codeInvalidDevice      accountErrorCode = "invalidDevice"
 	codeDeviceInUse        accountErrorCode = "deviceInUse"
@@ -48,16 +47,6 @@ const (
 
 type accountErrorBody struct {
 	Error accountErrorCode `json:"error"`
-}
-
-type registerRequest struct {
-	Email      string `json:"email"`
-	Password   string `json:"password"`
-	InviteCode string `json:"inviteCode,omitempty"`
-}
-
-type registerResponse struct {
-	Account accountView `json:"account"`
 }
 
 type loginRequest struct {
@@ -84,27 +73,10 @@ func newAccountsHandler(store *accountStore) http.Handler {
 	return mux
 }
 
-func (api *accountsAPI) register(w http.ResponseWriter, r *http.Request) {
-	var request registerRequest
-	if !decodeAccountRequest(w, r, &request) {
-		return
-	}
-	// Count the attempt before checking the code, so concurrent guesses cannot all slip through.
-	attempt, wait := api.failures.begin(clientAddress(r))
-	if wait > 0 {
-		writeTooManyAttempts(w, wait)
-		return
-	}
-	account, err := api.store.register(request.Email, request.Password, request.InviteCode)
-	// Only wrong or missing codes count as failures; anything else gives the attempt back.
-	if !errors.Is(err, errInviteInvalid) && !errors.Is(err, errInviteRequired) {
-		attempt.cancel()
-	}
-	if err != nil {
-		writeAccountError(w, err)
-		return
-	}
-	writeAccountJSON(w, http.StatusCreated, registerResponse{Account: account})
+// register answers apps released before DKS-487, which still offer to register: accounts are
+// created by the admin in the admin console.
+func (api *accountsAPI) register(w http.ResponseWriter, _ *http.Request) {
+	writeAccountError(w, errRegistrationClosed)
 }
 
 func (api *accountsAPI) login(w http.ResponseWriter, r *http.Request) {
@@ -113,7 +85,7 @@ func (api *accountsAPI) login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	address := clientAddress(r)
-	// Count per email and address together: someone elsewhere cannot lock the owner out,
+	// Count per email and address together: someone elsewhere cannot lock a user out,
 	// and the limit behaves the same whether or not the email has an account.
 	email, err := normalizeEmail(request.Email)
 	if err != nil {
@@ -169,10 +141,8 @@ func writeAccountError(w http.ResponseWriter, err error) {
 		status, code = http.StatusConflict, codeDeviceInUse
 	case errors.Is(err, errEmailTaken):
 		status, code = http.StatusConflict, codeEmailTaken
-	case errors.Is(err, errInviteRequired):
-		status, code = http.StatusForbidden, codeInviteRequired
-	case errors.Is(err, errInviteInvalid):
-		status, code = http.StatusForbidden, codeInviteInvalid
+	case errors.Is(err, errRegistrationClosed):
+		status, code = http.StatusForbidden, codeRegistrationClosed
 	case errors.Is(err, errInvalidCredentials):
 		status, code = http.StatusUnauthorized, codeInvalidCredentials
 	default:
