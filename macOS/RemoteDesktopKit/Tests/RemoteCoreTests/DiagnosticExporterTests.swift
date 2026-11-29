@@ -8,7 +8,7 @@ import Testing
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
     defer { try? FileManager.default.removeItem(at: directory) }
     let now = Date(timeIntervalSince1970: 1_750_000_000)
-    let accessKey = "access-key-12345"
+    let querySecret = "query-secret-12345"
     let credential = "test-device-credential-654"
     let password = "test-password-987"
     let subsystem = "com.dkeepersun.macdesktop.controller"
@@ -20,8 +20,6 @@ import Testing
         return .system([
             .init(date: now, subsystem: subsystem, category: "Signaling", level: "info", message: "connected"),
             .init(date: now, subsystem: subsystem, category: "input", level: "debug", message: "inputEcho eventID=42"),
-            .init(date: now, subsystem: subsystem, category: "Signaling", level: "info",
-                  message: "received \(accessKey)"),
             .init(date: now, subsystem: subsystem, category: "Signaling", level: "info",
                   message: "{\"deviceCredential\":\"\(credential)\",\n\"password\":\"\(password)\"}"),
             .init(date: now, subsystem: subsystem, category: "Signaling", level: "info",
@@ -37,15 +35,14 @@ import Testing
         exporter.startExport(
             to: directory, version: "1.2.3", build: "42", sessionStatistics: "输入回显 RTT：14 ms",
             permissions: ["辅助功能：已开启"],
-            serverAddress: "https://user:\(password)@example.test:9443/\(credential)?key=\(accessKey)#fragment",
-            accessKey: accessKey
+            serverAddress: "https://user:\(password)@example.test:9443/\(credential)?key=\(querySecret)#fragment"
         ) { result = $0 }
         await exporter.finishPendingWork()
         let completed = try #require(result).get()
         var exportedWhileClosing = false
         exporter.startExport(
             to: directory, version: "1.2.3", build: "42", sessionStatistics: nil,
-            permissions: [], serverAddress: "localhost", accessKey: accessKey
+            permissions: [], serverAddress: "localhost"
         ) { _ in exportedWhileClosing = true }
         await exporter.finishPendingWork()
         #expect(!exportedWhileClosing)
@@ -87,7 +84,7 @@ import Testing
     #expect(!unified.contains("other app"))
     #expect(!unified.contains("expired log"))
     #expect(try read("debug-input.log").contains("mouseDown eventID=42"))
-    for secret in [accessKey, credential, password] {
+    for secret in [querySecret, credential, password] {
         for name in contents { #expect(try !read(name).contains(secret)) }
     }
 }
@@ -130,9 +127,9 @@ import Testing
         switch checkpointCount {
         case 1:
             #expect(!FileManager.default.fileExists(atPath: cache.path))
-            return ("主机画面会话汇总\n平均编码耗时：6 ms", "")
+            return "主机画面会话汇总\n平均编码耗时：6 ms"
         case 2:
-            return (nil, "")
+            return String?.none
         default:
             return nil
         }
@@ -157,7 +154,7 @@ import Testing
     let archive: URL = try await withCheckedThrowingContinuation { continuation in
         relaunched.startExport(
             to: directory, version: "1.0", build: "1", sessionStatistics: nil,
-            permissions: [], serverAddress: "localhost", accessKey: ""
+            permissions: [], serverAddress: "localhost"
         ) { continuation.resume(with: $0) }
     }
     let session = try await readArchiveFile("session.txt", in: archive)
@@ -169,7 +166,7 @@ import Testing
     #expect(!logs.contains("fake-secret"))
 }
 
-@Test @MainActor func shortAccessKeyLeavesVersionsStatisticsAndInputIDsIntact() async throws {
+@Test @MainActor func maskingSecretFieldsLeavesVersionsStatisticsAndInputIDsIntact() async throws {
     let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
     defer { try? FileManager.default.removeItem(at: directory) }
@@ -186,7 +183,7 @@ import Testing
     let archive: URL = try await withCheckedThrowingContinuation { continuation in
         exporter.startExport(
             to: directory, version: "0.1.0", build: "10", sessionStatistics: statistics,
-            permissions: [], serverAddress: "https://127.0.0.1:9000", accessKey: "0"
+            permissions: [], serverAddress: "https://127.0.0.1:9000"
         ) { continuation.resume(with: $0) }
     }
     let metadata = try await readArchiveFile("app.txt", in: archive)
@@ -225,7 +222,7 @@ private func readArchiveFile(_ name: String, in archive: URL) async throws -> St
     var errorPresented = false
     exporter.startExport(
         to: cache.appending(path: "missing-desktop"), version: "1.0", build: "1",
-        sessionStatistics: nil, permissions: [], serverAddress: "localhost", accessKey: ""
+        sessionStatistics: nil, permissions: [], serverAddress: "localhost"
     ) { result in
         if case .failure = result { errorPresented = true }
     }

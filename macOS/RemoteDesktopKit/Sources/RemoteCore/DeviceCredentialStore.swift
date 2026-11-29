@@ -43,7 +43,7 @@ public protocol DeviceCredentialStorage: Sendable {
     @discardableResult func clear() -> Bool
 }
 
-/// The device credential in the login keychain, one item per role (like `AccessKeyStore`).
+/// The device credential in the login keychain, one item per role.
 /// It stays readable after the first unlock following a restart, so the unattended host can register on its own.
 public struct KeychainDeviceCredentialStore: DeviceCredentialStorage {
     private let service: String

@@ -208,9 +208,9 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
     }
 
     public enum Payload: Equatable, Sendable {
-        case registerHost(name: String, installationID: String, accessKey: String? = nil)
-        case registerController(name: String, installationID: String, accessKey: String? = nil)
-        case registerControllerTest(name: String, installationID: String, accessKey: String? = nil)
+        case registerHost(name: String, installationID: String)
+        case registerController(name: String, installationID: String)
+        case registerControllerTest(name: String, installationID: String)
         case deviceList([Device])
         case sessionRequest(hostInstallationID: String, reconnecting: Bool = false)
         case sessionStarted(
@@ -257,7 +257,7 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
     public let payload: Payload
     public let authorization: String?
     public let sessionResume: SessionResume?
-    /// The device credential an account sign-in issued, sent with a registration instead of the access key.
+    /// The device credential an account sign-in issued, sent with a registration (D-10).
     public let deviceCredential: String?
     public let protocolVersion: Int?
     public let appVersion: String?
@@ -277,7 +277,7 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case type, authorization, name, devices, iceServers, reason, sdp, candidate
-        case controllerName, accessKey, reconnecting, sessionResume, confirmInputChannel, open
+        case controllerName, reconnecting, sessionResume, confirmInputChannel, open
         case protocolVersion, appVersion, deviceCredential, status
         case installationID = "installationId"
         case hostInstallationID = "hostInstallationId"
@@ -298,20 +298,17 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
         case .registerHost:
             payload = .registerHost(
                 name: try fields.decode(String.self, forKey: .name),
-                installationID: try fields.decode(String.self, forKey: .installationID),
-                accessKey: try fields.decodeIfPresent(String.self, forKey: .accessKey)
+                installationID: try fields.decode(String.self, forKey: .installationID)
             )
         case .registerController:
             payload = .registerController(
                 name: try fields.decode(String.self, forKey: .name),
-                installationID: try fields.decode(String.self, forKey: .installationID),
-                accessKey: try fields.decodeIfPresent(String.self, forKey: .accessKey)
+                installationID: try fields.decode(String.self, forKey: .installationID)
             )
         case .registerControllerTest:
             payload = .registerControllerTest(
                 name: try fields.decode(String.self, forKey: .name),
-                installationID: try fields.decode(String.self, forKey: .installationID),
-                accessKey: try fields.decodeIfPresent(String.self, forKey: .accessKey)
+                installationID: try fields.decode(String.self, forKey: .installationID)
             )
         case .deviceList:
             payload = .deviceList(try fields.decode([Device].self, forKey: .devices))
@@ -372,12 +369,11 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
         try fields.encodeIfPresent(protocolVersion, forKey: .protocolVersion)
         try fields.encodeIfPresent(appVersion, forKey: .appVersion)
         switch payload {
-        case let .registerHost(name, installationID, accessKey),
-             let .registerController(name, installationID, accessKey),
-             let .registerControllerTest(name, installationID, accessKey):
+        case let .registerHost(name, installationID),
+             let .registerController(name, installationID),
+             let .registerControllerTest(name, installationID):
             try fields.encode(name, forKey: .name)
             try fields.encode(installationID, forKey: .installationID)
-            try fields.encodeIfPresent(accessKey, forKey: .accessKey)
             try fields.encodeIfPresent(deviceCredential, forKey: .deviceCredential)
         case let .deviceList(devices):
             try fields.encode(devices, forKey: .devices)

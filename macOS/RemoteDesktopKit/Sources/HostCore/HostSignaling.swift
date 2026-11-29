@@ -5,40 +5,28 @@ import RemoteCore
 public enum HostGoServiceConnectionState: Equatable {
     case connecting, connected
     case reconnecting(reason: String), unavailable(reason: String)
-    case accessDenied
     case upgradeRequired(minimumAppVersion: String?)
     /// Not registered: the owner signed this host out, or the Go service refused its device credential.
     case signedOut
-    /// The access key no longer registers this host: it signed in to an account before. It has to sign in
-    /// again, or the owner removes it in the admin console to use the access key.
+    /// Not registered: the host has not signed in, and the Go service registers only signed-in devices (D-10).
     case accountRequired
-
-    static let invalidAccessKey = "访问密钥无效"
 }
 
 /// What the setup window says about the account while the host is not signed in.
 public enum HostSignInNotice: Equatable, Sendable {
-    /// Registering with the access key, so signing in is optional for now.
-    case usingAccessKey
     /// Signed out, or its credential was refused: the host is offline until it signs in again.
     case offline
-    /// The access key was refused because the host signed in to an account before.
+    /// The host has not signed in yet, so the Go service does not register it.
     case accountRequired
 }
 
 @MainActor @Observable public final class HostSignaling {
     public private(set) var connectionState = HostGoServiceConnectionState.connecting
-    public var accessKeyError: String? {
-        connectionState == .accessDenied ? HostGoServiceConnectionState.invalidAccessKey : nil
-    }
-    @ObservationIgnored public private(set) lazy var accessKey = loadAccessKey()
-    /// The account sign-in. While signed in, the host registers with its device credential instead of
-    /// the access key (which stays available until D-10).
+    /// The account sign-in. The host registers with the device credential of its sign-in.
     public let account: AccountSignIn?
-    /// Called after the Go service refused the device credential, so the App can show the sign-in step.
-    @ObservationIgnored public var onCredentialRejected: (@MainActor () -> Void)?
-    private let loadAccessKey: () -> String
-    private let persistAccessKey: (String) -> Bool
+    /// Called after the Go service refused to register the host without an account or with its device
+    /// credential, so the App can show the sign-in step.
+    @ObservationIgnored public var onSignInRequired: (@MainActor () -> Void)?
     private let sleep: @MainActor (Duration) async throws -> Void
     private var connection: (any SignalingConnection)?
     private var connectionTask: Task<Void, Never>?
@@ -49,18 +37,11 @@ public enum HostSignInNotice: Equatable, Sendable {
     private var registeredCredential: String?
 
     public convenience init(account: AccountSignIn? = nil) {
-        let store = AccessKeyStore(for: .host)
-        self.init(loadAccessKey: store.load, persistAccessKey: store.save, account: account)
+        self.init(account: account, sleep: { try await Task.sleep(for: $0) })
     }
 
-    init(
-        loadAccessKey: @escaping () -> String, persistAccessKey: @escaping (String) -> Bool,
-        account: AccountSignIn? = nil,
-        sleep: @escaping @MainActor (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
-    ) {
+    init(account: AccountSignIn? = nil, sleep: @escaping @MainActor (Duration) async throws -> Void) {
         self.account = account
-        self.loadAccessKey = loadAccessKey
-        self.persistAccessKey = persistAccessKey
         self.sleep = sleep
         followAccount()
     }
@@ -84,39 +65,20 @@ public enum HostSignInNotice: Equatable, Sendable {
         }
     }
 
-    public nonisolated static func registration(
-        name: String, installationID: String, accessKey: String? = nil, deviceCredential: String? = nil
-    ) -> SignalingMessage {
-        // The Go service ignores the access key next to a credential; leave it out.
-        SignalingMessage(
-            .registerHost(name: name, installationID: installationID,
-                          accessKey: deviceCredential == nil ? accessKey : nil),
-            sessionResume: SessionResume(), deviceCredential: deviceCredential
-        )
+    public nonisolated static func registration(name: String, installationID: String,
+                                                deviceCredential: String? = nil) -> SignalingMessage {
+        SignalingMessage(.registerHost(name: name, installationID: installationID),
+                         sessionResume: SessionResume(), deviceCredential: deviceCredential)
     }
 
-    /// `nil` while signed in, or when there is nothing to explain (for example a wrong access key).
+    /// `nil` while signed in, or when there is nothing to explain about the account.
     public var signInNotice: HostSignInNotice? {
         guard account?.credential == nil else { return nil }
-        switch connectionState {
-        case .accountRequired: return .accountRequired
-        case .signedOut: return .offline
-        case .accessDenied, .upgradeRequired: return nil
-        case .connecting, .connected, .reconnecting, .unavailable:
-            return lastConnect != nil && registeredCredential == nil && !accessKey.isEmpty ? .usingAccessKey : nil
+        return switch connectionState {
+        case .accountRequired: .accountRequired
+        case .signedOut: .offline
+        default: nil
         }
-    }
-
-    public func saveAccessKey(_ newKey: String, reconnect: () -> Void) -> Bool {
-        let changed = !accessKey.utf8.elementsEqual(newKey.utf8)
-        if changed {
-            guard persistAccessKey(newKey) else { return false }
-            accessKey = newKey
-        }
-        if changed || accessKeyError != nil {
-            reconnect()
-        }
-        return true
     }
 
     public func connect(
@@ -126,10 +88,8 @@ public enum HostSignInNotice: Equatable, Sendable {
         guard shutdownTask == nil else { return }
         lastConnect = (engine, name, installationID, makeConnection)
         registeredCredential = account?.credential?.credential
-        let registration = Self.registration(
-            name: name, installationID: installationID, accessKey: accessKey.isEmpty ? nil : accessKey,
-            deviceCredential: registeredCredential
-        )
+        let registration = Self.registration(name: name, installationID: installationID,
+                                             deviceCredential: registeredCredential)
         connectionState = .connecting
         let previous = connectionTask
         previous?.cancel()
@@ -226,10 +186,16 @@ public enum HostSignInNotice: Equatable, Sendable {
                 switch exit {
                 case .deviceRemoved:
                     failureReason = "设备已被管理员移除"
-                case .accessDenied:
+                case .accessDenied where registration.deviceCredential != nil:
                     // A Go service that predates accounts ignores the credential and asks for the access key.
-                    stopRetrying(registration.deviceCredential == nil ? .accessDenied
-                        : .unavailable(reason: "Go 服务不支持账号登录，请升级 Go 服务"))
+                    stopRetrying(.unavailable(reason: "Go 服务不支持账号登录，请升级 Go 服务"))
+                    return
+                case .accessDenied, .accountRequired:
+                    // Not signed in. A Go service that predates D-10 asks for the access key instead (4003),
+                    // which this App no longer has.
+                    guard !Task.isCancelled, shutdownTask == nil else { return }
+                    stopRetrying(.accountRequired)
+                    onSignInRequired?()
                     return
                 case .replaced:
                     stopRetrying(.unavailable(reason: "同一主机已从另一处连接"))
@@ -245,11 +211,12 @@ public enum HostSignInNotice: Equatable, Sendable {
                         if account?.credential?.credential == rejected { account?.credentialRejected() }
                         stopRetrying(.signedOut)
                     } else {
-                        // The access key was refused because the host signed in before. There is no
-                        // credential to forget (a failed keychain read must not delete a valid one).
+                        // A Go service that predates D-10 refused a registration without a credential because
+                        // the host signed in before. There is no credential to forget (a failed keychain read
+                        // must not delete a valid one).
                         stopRetrying(.accountRequired)
                     }
-                    onCredentialRejected?()
+                    onSignInRequired?()
                     return
                 }
             } catch {

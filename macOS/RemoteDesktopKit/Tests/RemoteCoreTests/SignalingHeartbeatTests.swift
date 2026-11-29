@@ -241,6 +241,15 @@ private func sendFrame(_ data: Data, opcode: NWProtocolWebSocket.Opcode = .text,
     await #expect(throws: SignalingExit.upgradeRequired(minimumAppVersion: minimumAppVersion)) { try await run.value }
 }
 
+/// Since D-10 the Go service closes a registration without a device credential with 4006 and this reason.
+@Test(.timeLimit(.minutes(1)))
+@MainActor private func signalingSocketReportsThatTheGoServiceRequiresAnAccount() async throws {
+    let (run, server, cleanup) = try await startSignalingExchange(role: .host) { _ in }
+    defer { cleanup() }
+    try await sendFrame(Data("需要登录账号：请升级到最新版本并登录".utf8), opcode: .close, closeCode: 4006, on: server)
+    await #expect(throws: SignalingExit.accountRequired) { try await run.value }
+}
+
 private func readFrame(from server: NWConnection) async -> (Data?, NWProtocolWebSocket.Metadata?) {
     await withCheckedContinuation { continuation in
         server.receiveMessage { data, context, _, _ in
