@@ -31,6 +31,7 @@ import Testing
         return "offer"
     }
     func sendCursor(_ shape: CursorShape) async -> Bool { true }
+    func sendCaptureStatus(_ status: HostCaptureStatus) -> Bool { true }
     func sendVideoDiagnostics(_ sample: HostVideoDiagnostics) -> Bool { true }
     func closeWithFinalStatistics() -> Task<PeerStatistics?, Never> {
         close()
@@ -56,6 +57,7 @@ private final class DiscardingSink: SharedDisplayVideoSink {
     )
     let frameCounts = CaptureFrameCounts()
     var onDisplayConfigurationChange: (@MainActor () -> Void)?
+    var onCaptureStopped: (@MainActor (any Error) -> Void)?
     private(set) var starts = 0
 
     func checkScreenRecording() async throws {}

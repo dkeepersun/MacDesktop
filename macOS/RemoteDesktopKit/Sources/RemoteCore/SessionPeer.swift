@@ -100,7 +100,6 @@ public extension SharedDisplayVideoSink {
 
 public extension HostSessionPeer {
     var encoderAcceleration: VideoEncoderAcceleration { .unknown }
-    func sendCaptureStatus(_ status: HostCaptureStatus) -> Bool { false }
     func applySessionVideo(_ request: SessionVideoRequest) {}
 }
 

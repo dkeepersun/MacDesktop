@@ -77,7 +77,12 @@ extension HostSessionState {
         captureInterruption: HostCaptureInterruption? = nil, installationID: String? = nil
     ) -> HostMenuStatus.Row {
         let controller = controller ?? unknownControllerName
-        if active, let captureInterruption {
+        // A closed input channel keeps its own recovery hint.
+        let shownInterruption: HostCaptureInterruption? = switch self {
+        case .connecting, .direct, .relay: captureInterruption
+        case .idle, .inputChannelClosed, .disconnected: nil
+        }
+        if let captureInterruption = shownInterruption {
             let action: HostMenuStatus.Action = switch captureInterruption {
             case .screenRecordingRevoked, .screenRecordingNeedsRestart: .openPermissions
             default: .showSessionRecovery(captureInterruption.guidance, disconnectInstallationID: installationID)

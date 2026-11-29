@@ -5801,6 +5801,7 @@ private final class SlowHostPasteboard: NSObject, SystemPasteboardAccess, NSPast
     let clipboardChannel = SessionTransferChannel()
     var transferChannel: (any TransferChannel)? { clipboardChannel }
     func readStatistics() async -> PeerStatistics { PeerStatistics() }
+    func sendCaptureStatus(_ status: HostCaptureStatus) -> Bool { true }
     func sendVideoDiagnostics(_ sample: HostVideoDiagnostics) -> Bool { false }
     var beforeFinalStatistics: (() -> Void)?
     func closeWithFinalStatistics() -> Task<PeerStatistics?, Never> {
@@ -5871,6 +5872,7 @@ private final class SlowHostPasteboard: NSObject, SystemPasteboardAccess, NSPast
     let frameCounts = CaptureFrameCounts()
     var mainDisplay: SharedDisplayConfiguration?
     var onDisplayConfigurationChange: (@MainActor () -> Void)?
+    var onCaptureStopped: (@MainActor (any Error) -> Void)?
     func checkScreenRecording() async throws {}
     let displayBounds: CGRect?
     private(set) var sample: ((CursorShape) async -> Void)?

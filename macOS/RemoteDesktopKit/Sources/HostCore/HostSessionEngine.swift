@@ -69,13 +69,6 @@ public enum HostSessionState: Equatable, Sendable {
     func stop() async
 }
 
-public extension DisplayCapture {
-    var onCaptureStopped: (@MainActor (any Error) -> Void)? {
-        get { nil }
-        set {}
-    }
-}
-
 @MainActor @Observable public final class HostSessionEngine {
     public enum ReleaseRetryPhase: Sendable {
         case short
@@ -139,6 +132,8 @@ public extension DisplayCapture {
     private static let inputResultQueueLimit = 256
     private static let interruptedSessionMenuDuration: Duration = .seconds(60)
     private static let firstFrameTimeout: Duration = .seconds(2)
+    private static let firstCaptureRetryDelay: Duration = .seconds(2)
+    private static let longestCaptureRetryDelay: Duration = .seconds(30)
 
     public private(set) var state = HostSessionState.idle
     public private(set) var controllerName: String?
@@ -250,6 +245,8 @@ public extension DisplayCapture {
     /// Set while capture is not running; the reason shows once nothing currently blocks capture.
     @ObservationIgnored private var captureStopped: HostCaptureInterruption?
     @ObservationIgnored private var captureNoFrames = false
+    /// After the stream fails, restarts back off so a pending system prompt is not hit every two seconds.
+    @ObservationIgnored private var captureRetry: (at: ContinuousClock.Instant, delay: Duration)?
     @ObservationIgnored private var deliveredFramesAtStart: UInt64 = 0
     @ObservationIgnored private var captureOperation: (id: UInt64, task: Task<Void, Never>)?
     @ObservationIgnored private var lastCaptureOperationID: UInt64 = 0
@@ -556,6 +553,7 @@ public extension DisplayCapture {
             guard let self, let current, session === current else { return }
             logger.error("System stopped capture: \(String(describing: error), privacy: .public)")
             captureStopped = Self.captureInterruption(for: error)
+            scheduleCaptureRetry()
             refreshCaptureInterruption(restart: false)
         }
         startCursorSync(for: current, peer: peer)
@@ -721,11 +719,16 @@ public extension DisplayCapture {
     private func refreshCaptureInterruption(restart: Bool) {
         guard let current = session, let sharedDisplay = establishedDisplay, let capture, let sink = captureSink
         else { return }
+        if capture.mainDisplay.map({ $0 != sharedDisplay }) == true {
+            _ = checkSharedDisplay(sharedDisplay, for: current)
+            return
+        }
         let blocker = captureBlocker(capture)
         if let blocker {
             if captureStopped == nil { stopCapture(capture, for: current) }
             captureStopped = blocker
-        } else if restart, captureStopped != nil, captureOperation == nil, permissions.screenRecording == .available {
+        } else if restart, captureStopped != nil, captureOperation == nil, permissions.screenRecording == .available,
+                  captureRetry.map({ now() >= $0.at }) ?? true {
             restartCapture(capture, sharing: sharedDisplay, for: current, sendingTo: sink, wakingDisplay: false)
         }
         if captureNoFrames, capture.frameCounts.delivered > deliveredFramesAtStart { captureNoFrames = false }
@@ -778,14 +781,20 @@ public extension DisplayCapture {
             case .success:
                 logger.notice("Capture restarted")
                 captureStopped = nil
+                captureRetry = nil
                 checkFirstFrame(after: deliveredBeforeStart, restartedOnce: wakingDisplay)
             case .failure(let error):
                 logger.error("Capture restart failed: \(String(describing: error), privacy: .public)")
                 captureStopped = Self.captureInterruption(for: error)
+                scheduleCaptureRetry()
             }
-            // A failed start waits for the next permission check instead of retrying at once.
             refreshCaptureInterruption(restart: false)
         }
+    }
+
+    private func scheduleCaptureRetry() {
+        let delay = captureRetry.map { min($0.delay * 2, Self.longestCaptureRetryDelay) } ?? Self.firstCaptureRetryDelay
+        captureRetry = (now() + delay, delay)
     }
 
     /// A display that slept for hours can start capture without delivering frames.
@@ -1100,6 +1109,7 @@ public extension DisplayCapture {
         establishedDisplay = nil
         captureStopped = nil
         captureNoFrames = false
+        captureRetry = nil
         captureInterruption = nil
         transferPresentation.reset()
         session = nil

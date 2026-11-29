@@ -4662,6 +4662,7 @@ private enum StalledShutdownStep: CaseIterable {
     let frameCounts = CaptureFrameCounts()
     var mainDisplay: SharedDisplayConfiguration? = Capture.initialDisplay
     var onDisplayConfigurationChange: (@MainActor () -> Void)?
+    var onCaptureStopped: (@MainActor (any Error) -> Void)?
     func checkScreenRecording() async throws {}
     let displayBounds: CGRect? = nil
     let starting = AsyncStream.makeStream(of: Void.self)
@@ -5155,6 +5156,7 @@ private let accountServerAddress = "https://desktop.example:9443"
     let lock = FakeScreenLock()
     let power = RecordingHostPower()
     let sleeps = FrameCheckSleeps()
+    let clock = ManualClock()
     let host: HostSessionEngine
     private let sentMessages = SentMessages()
     var sent: [SignalingMessage] { sentMessages.messages }
@@ -5163,9 +5165,11 @@ private let accountServerAddress = "https://desktop.example:9443"
         capture.deliversFrameOnStart = deliversFrames
         let peer = peer
         let sentMessages = sentMessages
+        let clock = clock
         host = HostSessionEngine(
-            capture: capture, power: power, access: access, screenLock: lock,
-            sleepBeforeFrameCheck: sleeps.sleep, makePeer: { _, _ in peer }, send: { sentMessages.messages.append($0) }
+            makeCapture: { [capture] in capture }, permissionProbe: capture, power: power, access: access,
+            screenLock: lock, sleepBeforeFrameCheck: sleeps.sleep, now: { clock.now },
+            makePeer: { _, _ in peer }, send: { sentMessages.messages.append($0) }
         )
     }
 
@@ -5185,6 +5189,10 @@ private let accountServerAddress = "https://desktop.example:9443"
 
 @MainActor private final class SentMessages {
     var messages: [SignalingMessage] = []
+}
+
+@MainActor private final class ManualClock {
+    var now = ContinuousClock.now
 }
 
 @Test(.timeLimit(.minutes(1))) @MainActor func lockingTheMacMiniReportsTheReasonAndResumesCaptureAfterUnlocking() async throws {
@@ -5262,10 +5270,20 @@ private struct StreamFailure: Error {}
     stopped(error)
     #expect(host.captureInterruption == interruption)
     #expect(peer.captureStatuses == [HostCaptureStatus(interruption: interruption)])
-    try await waitFor { capture.startCount >= 2 }
+    // The next permission check comes within 2 s, but the first retry waits 2 s on the host clock.
+    try await Task.sleep(for: .milliseconds(2_200))
+    #expect(capture.startCount == 1)
+
+    fixture.clock.now += .seconds(2)
+    try await waitFor { capture.startCount == 2 }
+    #expect(capture.startCount == 2)
     #expect(host.captureInterruption == interruption)
 
     capture.startError = nil
+    fixture.clock.now += .seconds(2)
+    try await Task.sleep(for: .milliseconds(2_200))
+    #expect(capture.startCount == 2, "A second failure doubles the wait")
+    fixture.clock.now += .seconds(2)
     try await waitFor { host.captureInterruption == nil }
     try capture.expectFrameDelivered(to: peer.video)
     #expect(peer.captureStatuses.last == HostCaptureStatus(interruption: nil))
@@ -5419,5 +5437,36 @@ private struct StreamFailure: Error {}
     #expect(capture.startCount == 3)
     #expect(capture.sink != nil)
     #expect(fixture.host.captureInterruption == nil)
+    await fixture.finish()
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func displayReturningWithAnotherConfigurationEndsTheSessionWithoutANotification() async throws {
+    let fixture = CaptureFixture()
+    try await fixture.startSession()
+    let capture = fixture.capture
+    let reportChange = try #require(capture.onDisplayConfigurationChange)
+
+    capture.mainDisplay = nil
+    reportChange()
+    #expect(fixture.host.captureInterruption == .displayDisconnected)
+    // AppKit can report the change before the display is back online.
+    capture.mainDisplay = SharedDisplayConfiguration(
+        id: 1, logicalSize: CGSize(width: 1600, height: 900), pixelSize: CGSize(width: 1600, height: 900)
+    )
+    try await waitFor { !fixture.host.state.active }
+    #expect(fixture.host.state == .disconnected(.sharedDisplayChanged))
+    #expect(capture.startCount == 1)
+    await fixture.finish()
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func closedInputChannelKeepsItsRecoveryHintDuringACaptureInterruption() async throws {
+    let fixture = CaptureFixture()
+    try await fixture.startSession()
+    fixture.lock.isLocked = true
+    fixture.peer.onInput?(.closed)
+
+    let row = fixture.host.menuStatus(goService: .connected).session
+    #expect(row.detail.contains("输入通道已关闭"))
+    #expect(fixture.host.menuIcon == .error)
     await fixture.finish()
 }

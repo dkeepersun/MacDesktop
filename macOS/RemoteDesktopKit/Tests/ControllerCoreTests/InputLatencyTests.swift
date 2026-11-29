@@ -190,6 +190,7 @@ import Testing
     let frameCounts = CaptureFrameCounts()
     var mainDisplay: SharedDisplayConfiguration?
     var onDisplayConfigurationChange: (@MainActor () -> Void)?
+    var onCaptureStopped: (@MainActor (any Error) -> Void)?
     let displayBounds: CGRect?
     private(set) var sample: ((CursorShape) async -> Void)?
     private var videoSink: (any SharedDisplayVideoSink)?
