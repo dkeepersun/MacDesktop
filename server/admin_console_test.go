@@ -26,6 +26,8 @@ type consoleTest struct {
 	store     *accountStore
 	signaling *signaling
 	clock     *testClock
+	// The expiry of the TLS certificate the console reports; unset serves without TLS.
+	certificateExpiry atomic.Pointer[time.Time]
 	// Runs inside a sign-in between its password check and its session (adminConsole.signInChecked).
 	signInChecked atomic.Pointer[func()]
 }
@@ -43,6 +45,12 @@ func newConsoleTest(t *testing.T) *consoleTest {
 	console := newAdminConsole(signaling, store)
 	console.eventsCheck = 20 * time.Millisecond
 	c := &consoleTest{t: t, store: store, signaling: signaling, clock: clock}
+	console.certificateExpiry = func() time.Time {
+		if expiry := c.certificateExpiry.Load(); expiry != nil {
+			return *expiry
+		}
+		return time.Time{}
+	}
 	// Set before the server starts; tests swap the hook atomically while it runs.
 	console.signInChecked = func() {
 		if hook := c.signInChecked.Swap(nil); hook != nil {

@@ -611,3 +611,26 @@ func (cert testCertificate) withCorruptSignature(t *testing.T) []byte {
 	block.Bytes[len(block.Bytes)-1] ^= 1
 	return pem.EncodeToMemory(block)
 }
+
+func TestTheConsoleSeesTheExpiryOfTheCertificateBeingServed(t *testing.T) {
+	now := time.Now()
+	first := issueTestCertificateWithValidity(t, 1, false, nil, now.Add(-time.Hour), now.Add(10*24*time.Hour))
+	second := issueTestCertificateWithValidity(t, 2, false, nil, now.Add(-time.Hour), now.Add(90*24*time.Hour))
+	certPath, keyPath := configureTLSFiles(t, first.pem, first.keyPEM(t))
+	config, expiry, err := loadTLSConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := first.template.NotAfter.Truncate(time.Second); !expiry().Equal(want) {
+		t.Fatalf("expiry = %v; want %v", expiry(), want)
+	}
+	// A renewal counts once a handshake has loaded it.
+	replaceTLSFile(t, certPath, second.pem)
+	replaceTLSFile(t, keyPath, second.keyPEM(t))
+	if _, err := config.GetCertificate(&tls.ClientHelloInfo{}); err != nil {
+		t.Fatal(err)
+	}
+	if want := second.template.NotAfter.Truncate(time.Second); !expiry().Equal(want) {
+		t.Fatalf("expiry after renewal = %v; want %v", expiry(), want)
+	}
+}

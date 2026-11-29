@@ -56,6 +56,10 @@ type adminConsole struct {
 	eventsCheck time.Duration
 	// Tests run this after a sign-in's password check, before its session is created.
 	signInChecked func()
+	// certificateExpiry reports when the TLS certificate the Go service presents expires; nil, or a
+	// zero time, when it serves plain HTTP.
+	certificateExpiry func() time.Time
+	startedAt         time.Time
 
 	mu       sync.Mutex
 	sessions map[string]*consoleSession // keyed by the cookie's token
@@ -86,6 +90,10 @@ type consoleDevice struct {
 	ProtocolVersion int
 	Online          bool
 	LastSeen        time.Time
+	OSVersion       string
+	Source          sourceEndpoint
+	HostStatus      []consoleHostStatus
+	LastDisconnect  *consoleDisconnect
 }
 
 type consoleDeviceGroup struct {
@@ -101,8 +109,10 @@ type consolePage struct {
 	CSRF     string
 	Flash    *consoleFlash
 	Notice   string
+	Overview consoleOverview
 	Groups   []consoleDeviceGroup
 	Sessions []adminSession
+	Recent   []consoleEndedSession
 	Accounts []consoleAccount
 	Revision string
 }
@@ -119,6 +129,7 @@ func newAdminConsole(signaling *signaling, accounts *accountStore) *adminConsole
 		failures:    accounts.failures,
 		now:         accounts.now,
 		eventsCheck: eventsSessionCheck,
+		startedAt:   accounts.now(),
 		sessions:    make(map[string]*consoleSession),
 	}
 }
@@ -159,13 +170,16 @@ func (c *adminConsole) servePage(w http.ResponseWriter, r *http.Request) {
 	for _, account := range c.accounts.accounts() {
 		accounts = append(accounts, consoleAccount{accountView: account, Devices: len(c.accounts.accountDevices(account.ID))})
 	}
+	groups := c.deviceGroups()
 	page := consolePage{
 		Mode:     "console",
 		CSRF:     csrf,
 		Flash:    flash,
 		Notice:   notice,
-		Groups:   c.deviceGroups(),
+		Overview: c.overview(groups, len(snapshot.Sessions), len(accounts)),
+		Groups:   groups,
 		Sessions: snapshot.Sessions,
+		Recent:   snapshot.Recent,
 		Accounts: accounts,
 		Revision: snapshot.Revision,
 	}
@@ -191,6 +205,7 @@ func (c *adminConsole) deviceGroups() []consoleDeviceGroup {
 		device := consoleDevice{
 			Role: d.Role, InstallationID: d.InstallationID, Name: d.Name, AppVersion: d.AppVersion,
 			ProtocolVersion: d.ProtocolVersion, Online: d.Online, LastSeen: d.LastSeen,
+			OSVersion: d.OSVersion, Source: d.Source, HostStatus: d.HostStatus, LastDisconnect: d.LastDisconnect,
 		}
 		if _, linked := owners[id]; linked {
 			byID[id] = device

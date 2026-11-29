@@ -186,6 +186,9 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
     package static let detailedReasonsProtocolVersion = 2
     package static let appVersion = appVersion(of: .main)
 
+    /// Registrations carry it for the admin console (DKS-511), such as "Version 26.1 (Build 25B78)".
+    package static let osVersion = ProcessInfo.processInfo.operatingSystemVersionString
+
     package static func appVersion(of bundle: Bundle) -> String? {
         bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
     }
@@ -304,6 +307,7 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
     public let supportsShareCodes: Bool
     public let protocolVersion: Int?
     public let appVersion: String?
+    public let osVersion: String?
     public var kind: Kind { payload.kind }
 
     public init(
@@ -317,12 +321,13 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
         self.supportsShareCodes = payload.isRegistration && supportsShareCodes
         protocolVersion = payload.isRegistration ? Self.currentProtocolVersion : nil
         appVersion = payload.isRegistration ? Self.appVersion : nil
+        osVersion = payload.isRegistration ? Self.osVersion : nil
     }
 
     private enum CodingKeys: String, CodingKey {
         case type, authorization, name, devices, iceServers, reason, sdp, candidate
         case controllerName, reconnecting, sessionResume, confirmInputChannel, open
-        case protocolVersion, appVersion, deviceCredential, status, code, failed, supportsShareCodes
+        case protocolVersion, appVersion, osVersion, deviceCredential, status, code, failed, supportsShareCodes
         case codeID = "codeId"
         case installationID = "installationId"
         case hostInstallationID = "hostInstallationId"
@@ -338,6 +343,7 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
         supportsShareCodes = try fields.decodeIfPresent(Bool.self, forKey: .supportsShareCodes) ?? false
         protocolVersion = try fields.decodeIfPresent(Int.self, forKey: .protocolVersion)
         appVersion = try fields.decodeIfPresent(String.self, forKey: .appVersion)
+        osVersion = try fields.decodeIfPresent(String.self, forKey: .osVersion)
         let type = try fields.decode(String.self, forKey: .type)
         guard let kind = Kind(rawValue: type) else { throw UnknownType(type: type) }
         switch kind {
@@ -437,6 +443,7 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
         try fields.encodeIfPresent(sessionResume, forKey: .sessionResume)
         try fields.encodeIfPresent(protocolVersion, forKey: .protocolVersion)
         try fields.encodeIfPresent(appVersion, forKey: .appVersion)
+        try fields.encodeIfPresent(osVersion, forKey: .osVersion)
         switch payload {
         case let .registerHost(name, installationID),
              let .registerController(name, installationID),

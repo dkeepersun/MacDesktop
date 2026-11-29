@@ -13,39 +13,46 @@ import (
 	"time"
 )
 
-func loadTLSConfig() (*tls.Config, error) {
+// loadTLSConfig also returns when the certificate it serves expires, for the admin console; both are
+// nil without TLS.
+func loadTLSConfig() (*tls.Config, func() time.Time, error) {
 	certPath := os.Getenv("TLS_CERT_FILE")
 	keyPath := os.Getenv("TLS_KEY_FILE")
 	rootsPath := os.Getenv("TLS_TRUST_ROOTS_FILE")
 	if certPath == "" && keyPath == "" {
 		if rootsPath != "" {
-			return nil, errors.New("TLS_TRUST_ROOTS_FILE requires TLS_CERT_FILE and TLS_KEY_FILE")
+			return nil, nil, errors.New("TLS_TRUST_ROOTS_FILE requires TLS_CERT_FILE and TLS_KEY_FILE")
 		}
-		return nil, nil
+		return nil, nil, nil
 	}
 	if certPath == "" || keyPath == "" {
-		return nil, errors.New("TLS_CERT_FILE and TLS_KEY_FILE must be configured together")
+		return nil, nil, errors.New("TLS_CERT_FILE and TLS_KEY_FILE must be configured together")
 	}
 
 	var roots *x509.CertPool
 	if rootsPath != "" {
 		rootsPEM, err := os.ReadFile(rootsPath)
 		if err != nil {
-			return nil, fmt.Errorf("read TLS_TRUST_ROOTS_FILE %q: %w", rootsPath, err)
+			return nil, nil, fmt.Errorf("read TLS_TRUST_ROOTS_FILE %q: %w", rootsPath, err)
 		}
 		roots = x509.NewCertPool()
 		if !roots.AppendCertsFromPEM(rootsPEM) {
-			return nil, fmt.Errorf("load TLS_TRUST_ROOTS_FILE %q: no valid PEM certificates", rootsPath)
+			return nil, nil, fmt.Errorf("load TLS_TRUST_ROOTS_FILE %q: no valid PEM certificates", rootsPath)
 		}
 	}
 
 	certificate, err := loadTLSCertificate(certPath, keyPath, roots)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	var mu sync.Mutex
 	var lastError string
+	expiry := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return certificate.Leaf.NotAfter
+	}
 	return &tls.Config{
 		// A resumed TLS session can skip certificate selection.
 		SessionTicketsDisabled: true,
@@ -65,7 +72,7 @@ func loadTLSConfig() (*tls.Config, error) {
 			}
 			return certificate, nil
 		},
-	}, nil
+	}, expiry, nil
 }
 
 func loadTLSCertificate(certPath, keyPath string, roots *x509.CertPool) (*tls.Certificate, error) {
@@ -130,6 +137,7 @@ func loadTLSCertificate(certPath, keyPath string, roots *x509.CertPool) (*tls.Ce
 	}
 
 	leaf := chain[0]
+	certificate.Leaf = leaf
 	now := time.Now()
 	var reason string
 	switch {

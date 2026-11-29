@@ -36,6 +36,18 @@ func registrationCarriesProtocolVersion(payload: SignalingMessage.Payload) throw
     #expect(json?["protocolVersion"] as? Int == 2)
 }
 
+@Test(arguments: [
+    SignalingMessage.Payload.registerHost(name: "Mac mini", installationID: "host-1"),
+    .registerController(name: "MacBook", installationID: "controller-1"),
+    .registerControllerTest(name: "MacBook", installationID: "controller-1"),
+])
+func registrationCarriesTheOSVersion(payload: SignalingMessage.Payload) throws {
+    let json = try JSONSerialization.jsonObject(with: JSONEncoder().encode(SignalingMessage(payload))) as? [String: Any]
+    let version = ProcessInfo.processInfo.operatingSystemVersionString
+    #expect(version.hasPrefix("Version "))
+    #expect(json?["osVersion"] as? String == version)
+}
+
 @Test func appVersionIsTheBundlesShortVersion() throws {
     let app = FileManager.default.temporaryDirectory.appending(path: "\(UUID().uuidString).app")
     defer { try? FileManager.default.removeItem(at: app) }
@@ -57,6 +69,7 @@ func registrationCarriesProtocolVersion(payload: SignalingMessage.Payload) throw
     )) as? [String: Any]
     #expect(json?.keys.contains("protocolVersion") == false)
     #expect(json?.keys.contains("appVersion") == false)
+    #expect(json?.keys.contains("osVersion") == false)
 }
 
 @Test func unknownEndReasonInSessionResumeIsOther() throws {

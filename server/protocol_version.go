@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"log"
 	"os"
 	"regexp"
 	"strconv"
@@ -16,6 +17,9 @@ import (
 const upgradeRequired websocket.StatusCode = 4006
 
 const maxAppVersionBytes = 64
+
+// maxOSVersionBytes bounds the OS version a registration reports; "Version 26.1 (Build 25B78)" is 26.
+const maxOSVersionBytes = 64
 
 // The minimum App version is shown to people as 「请升级到 x.y 或更高版本」.
 var minimumAppVersionPattern = regexp.MustCompile(`^[0-9][0-9A-Za-z.+-]{0,31}$`)
@@ -61,4 +65,18 @@ func (requirement versionRequirement) closeReason() string {
 func validRegistrationVersion(message *registration) bool {
 	return message.ProtocolVersion >= 0 && len(message.AppVersion) <= maxAppVersionBytes &&
 		!strings.ContainsFunc(message.AppVersion, unicode.IsControl)
+}
+
+// shownOSVersion is the OS version of a registration as the admin console may show it. It is only a
+// hint, so one that is too long or holds control or formatting characters (such as a bidi override)
+// is dropped rather than closing the connection.
+func shownOSVersion(message *registration) string {
+	version := message.OSVersion
+	if len(version) > maxOSVersionBytes || strings.ContainsFunc(version, func(r rune) bool {
+		return unicode.IsControl(r) || unicode.Is(unicode.Cf, r)
+	}) {
+		log.Printf("dropped the OS version of %s %s: it cannot be shown", registrationRole(message.Type), message.InstallationID)
+		return ""
+	}
+	return version
 }

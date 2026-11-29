@@ -1,0 +1,256 @@
+package main
+
+import (
+	"fmt"
+	"net/http"
+	"net/netip"
+	"runtime/debug"
+	"slices"
+	"strings"
+	"time"
+)
+
+// What the admin console's overview, device table and recent sessions show about the Go service's
+// connections (DKS-511). None of it is a secret: the console never shows device credentials, share
+// codes or their digests, TURN secrets or password hashes.
+
+// maxRecentSessions bounds 最近会话. They are kept in memory only and a restart clears them.
+const maxRecentSessions = 50
+
+// certificateAlertWithin turns the certificate's overview card red.
+const certificateAlertWithin = 14 * 24 * time.Hour
+
+// sourceEndpoint is the address a device connects from, as the admin console shows it. Port is empty
+// when a reverse proxy reported the address.
+type sourceEndpoint struct {
+	IP   string
+	Port string
+}
+
+// sourceAddress is where a request comes from. The Go service is reached directly (docs/deploy.md:
+// port 9443 on EC2), so the connection's own address is the client's. X-Forwarded-For is believed only
+// when the connection comes from this machine, where only a reverse proxy the operator runs can be,
+// and then only its last entry: the address that proxy saw. Entries before it are whatever the client
+// sent. Anywhere else the header is ignored, because any client can send it. The address only informs
+// the admin; sign-in limits keep using clientAddress, which ignores the header.
+func sourceAddress(r *http.Request) sourceEndpoint {
+	remote, err := netip.ParseAddrPort(r.RemoteAddr)
+	if err != nil {
+		return sourceEndpoint{IP: r.RemoteAddr}
+	}
+	if remote.Addr().Unmap().IsLoopback() {
+		forwarded := r.Header.Values("X-Forwarded-For")
+		if len(forwarded) > 0 {
+			entries := strings.Split(forwarded[len(forwarded)-1], ",")
+			if client, err := netip.ParseAddr(strings.TrimSpace(entries[len(entries)-1])); err == nil {
+				return sourceEndpoint{IP: client.Unmap().String()}
+			}
+		}
+	}
+	return sourceEndpoint{IP: remote.Addr().Unmap().String(), Port: fmt.Sprint(remote.Port())}
+}
+
+// deviceDisconnect is a device's last disconnect: its session ending or its own connection dropping.
+type deviceDisconnect struct {
+	reason disconnectReason
+	at     time.Time
+}
+
+// sessionQuality is what the controller will report about a session's path and quality (DKS-512).
+type sessionQuality struct{}
+
+// endedSession is a session under 最近会话.
+type endedSession struct {
+	host, controller deviceID
+	ControllerName   string
+	HostName         string
+	ViaShareCode     bool
+	// StartedAt is zero when a restarted Go service restored the session without its duration.
+	StartedAt time.Time
+	EndedAt   time.Time
+	Reason    disconnectReason
+	Quality   *sessionQuality
+}
+
+// rememberEndedSession records a session that is ending, before its routing is removed, under
+// 最近会话 and as both devices' last disconnect. A session already gone from the routing was
+// recorded when it ended. The caller holds s.mu.
+func (s *signaling) rememberEndedSession(current *session, reason disconnectReason) {
+	host, controller := s.devices[current.host], s.devices[current.controller]
+	if host == nil || controller == nil || host.sessions[current.id] != current {
+		return
+	}
+	now := time.Now()
+	host.lastDisconnect = &deviceDisconnect{reason: reason, at: now}
+	controller.lastDisconnect = &deviceDisconnect{reason: reason, at: now}
+	s.recentSessions = append(s.recentSessions, endedSession{
+		host: current.host, controller: current.controller,
+		ControllerName: s.controllerName(current.controller, current.host), HostName: host.name,
+		ViaShareCode: host.accountID != controller.accountID,
+		StartedAt:    current.shownStart, EndedAt: now, Reason: reason, Quality: current.quality,
+	})
+	if excess := len(s.recentSessions) - maxRecentSessions; excess > 0 {
+		s.recentSessions = slices.Delete(s.recentSessions, 0, excess)
+	}
+}
+
+// endReasonText is the App's label for a reason without its 「已断开（…）」 frame, which the console's
+// column heading already says: 「会话已结束」, 「无法建立连接：中继服务器不可用，连不上 TURN 服务器」.
+func endReasonText(reason disconnectReason) string {
+	label, ok := appDisconnectReasonLabels[reason]
+	if !ok {
+		label = appDisconnectReasonLabels["other"]
+	}
+	if inner, framed := strings.CutPrefix(label, "已断开（"); framed {
+		return strings.TrimSuffix(inner, "）")
+	}
+	return label
+}
+
+// The controller's host card labels (DKS-276, ControllerCore's HostCardStatus.swift), in its order.
+const hostInUseLabel = "正被 %s 使用"
+
+var hostStatusOrder = []string{"screenRecordingMissing", "screenLocked", "accessibilityMissing", "localUserActive"}
+
+var hostStatusLabels = map[string]string{
+	"screenRecordingMissing": "无法显示画面",
+	"screenLocked":           "已锁屏",
+	"accessibilityMissing":   "只能看",
+	"localUserActive":        "有人在用",
+}
+
+// consoleHostStatus is one code a host reported, as the console shows it.
+type consoleHostStatus struct {
+	Code  string
+	Label string
+}
+
+// hostStatusShown labels what a host reported like the controller's host card, and keeps codes it
+// does not know as they are. inUseBy names the controller of its session, if it has one.
+func hostStatusShown(status []string, inUseBy string) []consoleHostStatus {
+	var shown []consoleHostStatus
+	if slices.Contains(status, hostStatusInSession) && inUseBy != "" {
+		shown = append(shown, consoleHostStatus{Code: hostStatusInSession, Label: fmt.Sprintf(hostInUseLabel, inUseBy)})
+	}
+	for _, code := range hostStatusOrder {
+		if slices.Contains(status, code) {
+			shown = append(shown, consoleHostStatus{Code: code, Label: hostStatusLabels[code]})
+		}
+	}
+	for _, code := range status {
+		if _, known := hostStatusLabels[code]; !known && code != hostStatusInSession {
+			shown = append(shown, consoleHostStatus{Code: code, Label: code})
+		}
+	}
+	return shown
+}
+
+// serviceVersion names the build of this Go service: the commit it was built from, when the build
+// recorded one.
+func serviceVersion() string {
+	info, ok := debug.ReadBuildInfo()
+	if !ok {
+		return "未知版本"
+	}
+	var revision string
+	var modified bool
+	for _, setting := range info.Settings {
+		switch setting.Key {
+		case "vcs.revision":
+			revision = setting.Value
+		case "vcs.modified":
+			modified = setting.Value == "true"
+		}
+	}
+	switch {
+	case revision != "":
+		if len(revision) > 12 {
+			revision = revision[:12]
+		}
+		if modified {
+			revision += "（含未提交的改动）"
+		}
+		return revision
+	case info.Main.Version != "" && info.Main.Version != "(devel)":
+		return info.Main.Version
+	default:
+		return "开发版本"
+	}
+}
+
+// durationText words a duration as the host menu does (「不到 1 分钟」「12 分钟」「1 小时 12 分」), with
+// days for the service's uptime.
+func durationText(elapsed time.Duration) string {
+	minutes := int(elapsed / time.Minute)
+	days, hours := minutes/(24*60), minutes/60%24
+	switch {
+	case days > 0 && hours > 0:
+		return fmt.Sprintf("%d 天 %d 小时", days, hours)
+	case days > 0:
+		return fmt.Sprintf("%d 天", days)
+	case hours > 0 && minutes%60 > 0:
+		return fmt.Sprintf("%d 小时 %d 分", hours, minutes%60)
+	case hours > 0:
+		return fmt.Sprintf("%d 小时", hours)
+	case minutes > 0:
+		return fmt.Sprintf("%d 分钟", minutes)
+	default:
+		return "不到 1 分钟"
+	}
+}
+
+// consoleOverview is the overview at the top of the console.
+type consoleOverview struct {
+	HostsOnline, Hosts             int
+	ControllersOnline, Controllers int
+	Sessions                       int
+	// RelayedSessions comes with the session quality reports (DKS-512); nil shows —.
+	RelayedSessions *int
+	Users           int
+	// CertificateExpiry is zero when the Go service serves plain HTTP.
+	CertificateExpiry   time.Time
+	CertificateLeft     string
+	CertificateExpiring bool
+	ServiceVersion      string
+	ProtocolVersion     int
+	Uptime              string
+}
+
+func (c *adminConsole) overview(groups []consoleDeviceGroup, sessions int, users int) consoleOverview {
+	now := c.now()
+	overview := consoleOverview{
+		Sessions: sessions, Users: users, ServiceVersion: serviceVersion(),
+		ProtocolVersion: serviceProtocolVersion, Uptime: durationText(now.Sub(c.startedAt)),
+	}
+	for _, group := range groups {
+		for _, d := range group.Devices {
+			online := 0
+			if d.Online {
+				online = 1
+			}
+			if d.Role == roleHost {
+				overview.Hosts++
+				overview.HostsOnline += online
+			} else {
+				overview.Controllers++
+				overview.ControllersOnline += online
+			}
+		}
+	}
+	if c.certificateExpiry != nil {
+		overview.CertificateExpiry = c.certificateExpiry()
+	}
+	if expiry := overview.CertificateExpiry; !expiry.IsZero() {
+		left := expiry.Sub(now)
+		overview.CertificateExpiring = left < certificateAlertWithin
+		switch {
+		case left <= 0:
+			overview.CertificateLeft = "已过期"
+		case left < 24*time.Hour:
+			overview.CertificateLeft = "不到 1 天"
+		default:
+			overview.CertificateLeft = fmt.Sprintf("还剩 %d 天", int(left/(24*time.Hour)))
+		}
+	}
+	return overview
+}
