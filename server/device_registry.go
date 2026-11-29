@@ -212,14 +212,16 @@ func (s *signaling) writeDeviceRegistry(publish bool) error {
 	}
 	records := make([]savedDevice, 0, len(s.devices))
 	// A restart makes the previously connected devices offline after the existing queue.
+	// Share-code controllers are not saved: after a restart they register with their code again,
+	// and a Go service that predates share codes would take them for the account's own controllers.
 	for _, id := range s.offlineDevices {
-		if entry := s.devices[id]; entry != nil && entry.peer == nil {
+		if entry := s.devices[id]; entry != nil && entry.peer == nil && entry.sharedHost == "" {
 			records = append(records, entry.registryRecord(id))
 		}
 	}
 	offlineCount := len(records)
 	for id, entry := range s.devices {
-		if entry.peer != nil {
+		if entry.peer != nil && entry.sharedHost == "" {
 			records = append(records, entry.registryRecord(id))
 		}
 	}

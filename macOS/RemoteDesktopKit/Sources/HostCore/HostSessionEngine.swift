@@ -1070,10 +1070,12 @@ public enum HostSessionState: Equatable, Sendable {
         try await runSignaling(on: connection, registration: HostSignaling.registration(name: name, installationID: installationID))
     }
 
+    /// `receiveShareCode` gets the share code messages (DKS-488), which `HostSignaling` handles.
     func runSignaling(
         on connection: any SignalingConnection, registration: SignalingMessage,
         didRegister: @escaping @MainActor () -> Void = {},
-        shouldReceive: @escaping @MainActor () -> Bool = { true }
+        shouldReceive: @escaping @MainActor () -> Bool = { true },
+        receiveShareCode: @escaping @MainActor (SignalingMessage) -> Void = { _ in }
     ) async throws {
         var sendError: (any Error)?
         var reader: Task<Void, Error>?
@@ -1090,11 +1092,20 @@ public enum HostSessionState: Equatable, Sendable {
                 self.serviceProtocolVersion = nil
                 try await connection.send(SignalingMessage(registration.payload, authorization: registration.authorization,
                                                             sessionResume: resume,
-                                                            deviceCredential: registration.deviceCredential))
+                                                            deviceCredential: registration.deviceCredential,
+                                                            supportsShareCodes: registration.supportsShareCodes))
                 self.startReportingStatus(on: connection)
                 didRegister()
             }, receiving: { message in
-                guard !Task.isCancelled, shouldReceive(), let admission = self.handle(message) else { return }
+                guard !Task.isCancelled, shouldReceive() else { return }
+                switch message.kind {
+                case .shareCode, .shareCodeState:
+                    receiveShareCode(message)
+                    return
+                default:
+                    break
+                }
+                guard let admission = self.handle(message) else { return }
                 Task {
                     do { try await admission.value }
                     catch {

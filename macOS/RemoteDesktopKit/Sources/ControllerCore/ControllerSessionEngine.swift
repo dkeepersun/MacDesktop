@@ -57,23 +57,22 @@ enum MouseInputDropReason: String {
     }
 
     public private(set) var serverStatus = ServerConnectionStatus.reconnecting
-    /// `nil` while signed in, or when there is nothing to explain about the account.
+    /// `nil` while signed in or connecting with a share code, or when there is nothing to explain about the account.
     public var signInNotice: ControllerSignInNotice? {
-        guard let account, account.credential == nil else { return nil }
+        guard let account, account.registrationAuthorization == nil else { return nil }
         return switch serverStatus {
         case .failed(.accountRequired): .accountRequired
-        case .failed(.credentialRejected), .failed(.signedOut): .offline
+        case .failed(.credentialRejected), .failed(.signedOut), .failed(.shareCodeEnded),
+             .failed(.shareCodesUnsupported): .offline
         default: nil
         }
     }
-    /// Not signed in, and the Go service does not register this controller without an account: the main
-    /// window shows the sign-in form instead of the host cards.
+    /// Neither signed in nor connecting with a share code, and the Go service does not register this controller
+    /// without one: the main window shows the sign-in form instead of the host cards.
     public var needsSignIn: Bool {
-        guard let account, account.credential == nil else { return false }
-        return switch serverStatus {
-        case .failed(.accountRequired), .failed(.credentialRejected), .failed(.signedOut): true
-        default: false
-        }
+        guard let account, account.registrationAuthorization == nil else { return false }
+        if case let .failed(failure) = serverStatus { return failure.needsNewAuthorization }
+        return false
     }
     public var hostPermissionError: String? {
         guard case let .disconnected(reason) = state else { return nil }
@@ -165,8 +164,9 @@ enum MouseInputDropReason: String {
     private var address: String?
     /// The account sign-in. The controller registers with the device credential of its sign-in.
     private let account: AccountSignIn?
-    /// The credential the current connection registers with; `nil` before the controller signs in.
-    private var registeredCredential: String?
+    /// What the current connection registers with: the device credential or a share code (DKS-488); `nil` before
+    /// the controller signs in or gets a share code.
+    private var registeredAuthorization: RegistrationAuthorization?
     private var connectionTask: Task<Void, Never>?
     @ObservationIgnored private var closingConnection: Task<Void, Never>?
     @ObservationIgnored private var lastReplacementAt: ContinuousClock.Instant?
@@ -990,8 +990,8 @@ enum MouseInputDropReason: String {
         } onChange: { [weak self] in
             Task { @MainActor in
                 guard let self else { return }
-                if let credential = self.account?.credential?.credential, credential != self.registeredCredential,
-                   let address = self.address {
+                if let authorization = self.account?.registrationAuthorization,
+                   authorization != self.registeredAuthorization, let address = self.address {
                     self.connect(to: address)
                 }
                 self.followAccount()
@@ -1003,10 +1003,17 @@ enum MouseInputDropReason: String {
         try Task.checkCancellation()
         guard let connection = makeConnection(address) else { throw ServerConnectionFailure.invalidAddress }
 
-        // A credential only works on its own Go service.
-        let credential = account?.credential.flatMap { $0.belongs(to: address) ? $0.credential : nil }
+        // A credential or share code only works on its own Go service.
+        let authorization: RegistrationAuthorization? = if let credential = account?.credential {
+            credential.belongs(to: address) ? .deviceCredential(credential.credential) : nil
+        } else if let shareCode = account?.shareCode {
+            shareCode.belongs(to: address) ? .shareCode(shareCode.code) : nil
+        } else {
+            nil
+        }
         let registration = SignalingMessage(.registerControllerTest(name: name, installationID: installationID),
-                                            deviceCredential: credential)
+                                            deviceCredential: authorization?.deviceCredential,
+                                            shareCode: authorization?.shareCode)
         let outcomes = AsyncStream<Result<Void, ServerConnectionFailure>>.makeStream(bufferingPolicy: .bufferingOldest(1))
         let deadline = now() + Self.registrationLimit
         let timeout = Task { [sleepUntil] in
@@ -1026,7 +1033,7 @@ enum MouseInputDropReason: String {
                 if (error as? SignalingCloseError)?.code == .protocolCode(.policyViolation) {
                     failure = .other("Go 服务拒绝测试登记，请确认 Go 服务支持连接测试")
                 } else {
-                    failure = ServerConnectionFailure(error).interpreted(registeredWithCredential: credential != nil)
+                    failure = ServerConnectionFailure(error).interpreted(registeredWith: authorization)
                 }
                 outcomes.continuation.yield(.failure(failure))
             }
@@ -1048,16 +1055,17 @@ enum MouseInputDropReason: String {
         let retrying = switch serverStatus {
         case .failed(.invalidAddress), .failed(.replaced): reconnectStartedAt == nil
         // Saving the settings tries again, for example after the admin upgraded the Go service.
-        case .failed(.accountRequired), .failed(.credentialRejected), .failed(.signedOut), .failed(.accountsUnsupported):
+        case .failed(.accountRequired), .failed(.credentialRejected), .failed(.signedOut), .failed(.accountsUnsupported),
+             .failed(.shareCodeEnded), .failed(.shareCodesUnsupported):
             retryRejectedRegistration
         default: false
         }
         let addressChanged = self.address != address
         // A credential from another Go service does not count there.
         if addressChanged { account?.serverAddressChanged(to: address) }
-        let credential = account?.credential?.credential
-        guard retrying || addressChanged || credential != registeredCredential else { return }
-        registeredCredential = credential
+        let authorization = account?.registrationAuthorization
+        guard retrying || addressChanged || authorization != registeredAuthorization else { return }
+        registeredAuthorization = authorization
         if addressChanged, self.address != nil {
             resumeHostID = nil
             lastConnectedHostID = nil
@@ -1125,7 +1133,7 @@ enum MouseInputDropReason: String {
             }
             guard let self, !Task.isCancelled, !isShuttingDown else { return }
             if reconnection != nil, activeReconnectDeadline == nil { return }
-            let credential = registeredCredential
+            let authorization = registeredAuthorization
             serverStatus = .reconnecting
             guard let connection = makeConnection(address) else {
                 serverStatus = .failed(.invalidAddress)
@@ -1153,7 +1161,7 @@ enum MouseInputDropReason: String {
                         resume = self.pendingSessionEnd ?? SessionResume()
                     }
                     try await connection.send(ControllerSignaling.registration(
-                        name: self.name, installationID: self.installationID, deviceCredential: credential,
+                        name: self.name, installationID: self.installationID, authorization: authorization,
                         sessionResume: resume
                     ))
                 }, receiving: { message in
@@ -1171,12 +1179,23 @@ enum MouseInputDropReason: String {
             guard !Task.isCancelled, socket === connection else { return }
             if registrationTimedOut { failure = .timeout }
             // A 4007 without a credential leaves the keychain alone: a failed keychain read must not delete a valid one.
-            failure = failure.interpreted(registeredWithCredential: credential != nil)
-            if failure == .credentialRejected, let credential {
+            failure = failure.interpreted(registeredWith: authorization)
+            if failure == .credentialRejected, let authorization, authorization.deviceCredential != nil {
                 // Retrying with the same credential would be refused forever: sign in again instead.
                 // Forget only that credential; a sign-in may have replaced it meanwhile.
-                if account?.credential?.credential == credential { account?.credentialRejected() }
-                if registeredCredential == credential { registeredCredential = nil }
+                if account?.registrationAuthorization == authorization { account?.credentialRejected() }
+                if registeredAuthorization == authorization { registeredAuthorization = nil }
+            }
+            if case .shareCodeEnded = failure, let authorization, authorization.shareCode != nil {
+                // The same for a share code that stopped working: ask for a new one, with the Go service's reason.
+                if account?.registrationAuthorization == authorization {
+                    account?.shareCodeEnded(reason: failure.localizedDescription)
+                }
+                if registeredAuthorization == authorization { registeredAuthorization = nil }
+            }
+            if failure == .shareCodesUnsupported, let authorization, account?.registrationAuthorization == authorization {
+                account?.shareCodeEnded(reason: failure.localizedDescription)
+                registeredAuthorization = nil
             }
             if failure == .replaced {
                 handleSignalingReplacement(address: address)
@@ -1184,12 +1203,13 @@ enum MouseInputDropReason: String {
             }
             let wasReady = signalingReady
             let shouldRetry = switch failure {
-            // A rejected credential needs a new sign-in (D-09), not another attempt with it.
-            case .upgradeRequired, .credentialRejected, .accountRequired, .accountsUnsupported: false
+            // A rejected credential or share code needs a new sign-in (D-09) or code, not another attempt with it.
+            case .upgradeRequired, .credentialRejected, .accountRequired, .accountsUnsupported, .shareCodeEnded,
+                 .shareCodesUnsupported: false
             default: true
             }
             // This installation may no longer register: nothing of its sessions is resumed.
-            let signedOut = failure == .deviceRemoved || failure == .credentialRejected || failure == .accountRequired
+            let signedOut = failure == .deviceRemoved || failure.needsNewAuthorization
             let shouldRecoverSession = shouldRetry && failure != .deviceRemoved
             serverStatus = wasReady && shouldRetry ? .reconnecting : .failed(failure)
             let retryAt = now() + .seconds(wasReady ? 1 : 8)
@@ -1710,7 +1730,7 @@ enum MouseInputDropReason: String {
     public func signOut() async {
         guard let account, !isShuttingDown else { return }
         account.signOut()
-        registeredCredential = nil
+        registeredAuthorization = nil
         // Like quitting: the session end goes out with the close, and nothing reconnects or resumes it.
         let finalMessage = (session?.id ?? reconnection?.sessionIDToEnd).map {
             SignalingMessage(.sessionEnded(sessionID: $0, reason: .peerEnded))

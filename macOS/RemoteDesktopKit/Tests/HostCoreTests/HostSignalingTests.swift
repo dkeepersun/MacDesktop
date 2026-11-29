@@ -4493,7 +4493,8 @@ private enum HostEndWhileSignalingIsDown: CaseIterable {
     signaling.connect(engine: engine, name: "mini", installationID: "h") { socket }
     try await waitFor { delays.count == 4 }
     #expect(delays == [.seconds(1), .seconds(2), .seconds(4), .seconds(1)])
-    let registration = SignalingMessage(.registerHost(name: "mini", installationID: "h"), sessionResume: .init())
+    let registration = SignalingMessage(.registerHost(name: "mini", installationID: "h"), sessionResume: .init(),
+                                        supportsShareCodes: true)
     #expect(socket.sent == [registration, registration, registration])
     #expect(engine.state == .disconnected(.networkInterrupted))
     #expect(engine.menuStatus(goService: signaling.connectionState).goService.detail == "连不上 · 连接已中断")
@@ -6298,4 +6299,134 @@ private func hostStates(in sent: [SignalingMessage]) -> [[HostStatus]] {
     clock += .seconds(72 * 60)
     #expect(sessionRow() == "工作电脑 · 直连 · 已连接 1 小时 12 分")
     await host.disconnect()
+}
+
+// MARK: - Share codes (DKS-488)
+
+/// A Go service that offers share codes: after the registration it says which code is current, and it answers a
+/// `createShareCode` with the next code from `codes`.
+@MainActor private final class ShareCodeSocket: SignalingConnection {
+    private let incoming = AsyncStream.makeStream(of: SignalingMessage.self)
+    private(set) var sent: [SignalingMessage] = []
+    private let currentCodeID: String?
+    private var codes: [HostShareCode]
+    var failsNextCreation = false
+
+    init(currentCodeID: String?, codes: [HostShareCode] = []) {
+        self.currentCodeID = currentCodeID
+        self.codes = codes
+    }
+
+    func send(_ message: SignalingMessage) async throws {
+        sent.append(message)
+        guard message.kind == .createShareCode else { return }
+        if failsNextCreation || codes.isEmpty {
+            failsNextCreation = false
+            incoming.continuation.yield(SignalingMessage(.shareCodeState(codeID: currentCodeID, failed: true)))
+        } else {
+            let next = codes.removeFirst()
+            incoming.continuation.yield(SignalingMessage(.shareCode(code: next.code, codeID: next.codeID)))
+        }
+    }
+
+    func close(with _: NWProtocolWebSocket.CloseCode.Defined, finalMessage _: SignalingMessage?) async {
+        incoming.continuation.finish()
+    }
+
+    func abort() { incoming.continuation.finish() }
+
+    func run(registering register: @MainActor () async throws -> Void,
+             receiving receive: @MainActor (SignalingMessage) async throws -> Void) async throws {
+        try await register()
+        try await receive(SignalingMessage(.shareCodeState(codeID: currentCodeID)))
+        for await message in incoming.stream { try await receive(message) }
+        throw CancellationError()
+    }
+}
+
+@MainActor private func signedInHost() async -> AccountSignIn {
+    let account = makeAccount(MemoryCredentialStorage())
+    await account.signIn(email: "owner@example.com", password: "correct horse battery")
+    return account
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func aHostCreatesAShareCodeAndShowsItAgainAfterARestart() async throws {
+    let keychain = MemoryShareCodeStore<HostShareCode>()
+    let account = await signedInHost()
+    let socket = ShareCodeSocket(currentCodeID: nil, codes: [HostShareCode(code: "7K3M-Q9TD-2XWB", codeID: "code-1")])
+    let signaling = HostSignaling(account: account, shareCodes: keychain)
+    let engine = makeEngine(signaling)
+    #expect(signaling.shareCode == HostShareCodeStatus())
+    signaling.connect(engine: engine, name: "Mac mini", installationID: "host-1") { socket }
+    try await waitUntil { signaling.shareCode.available }
+    #expect(signaling.shareCode.code == nil)
+    #expect(socket.sent.first?.supportsShareCodes == true)
+
+    signaling.createShareCode()
+    try await waitUntil { signaling.shareCode.code != nil }
+    #expect(signaling.shareCode == HostShareCodeStatus(available: true, code: "7K3M-Q9TD-2XWB"))
+    #expect(socket.sent.filter { $0.kind == .createShareCode }.count == 1)
+    #expect(keychain.load() == HostShareCode(code: "7K3M-Q9TD-2XWB", codeID: "code-1"))
+    await signaling.shutdown(engine: engine)
+
+    // The next launch shows the kept code, and keeps it while the Go service says it is still current.
+    let restarted = HostSignaling(account: account, shareCodes: keychain)
+    #expect(restarted.shareCode.code == "7K3M-Q9TD-2XWB")
+    let restartedEngine = makeEngine(restarted)
+    restarted.connect(engine: restartedEngine, name: "Mac mini", installationID: "host-1") {
+        ShareCodeSocket(currentCodeID: "code-1")
+    }
+    try await waitUntil { restarted.shareCode.available }
+    #expect(restarted.shareCode.code == "7K3M-Q9TD-2XWB")
+    await restarted.shutdown(engine: restartedEngine)
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func aHostForgetsAShareCodeTheGoServiceNoLongerHas() async throws {
+    let keychain = MemoryShareCodeStore(HostShareCode(code: "7K3M-Q9TD-2XWB", codeID: "code-1"))
+    let signaling = HostSignaling(account: await signedInHost(), shareCodes: keychain)
+    let engine = makeEngine(signaling)
+    // For example the host signed in again, so the code of its old credential stopped working.
+    signaling.connect(engine: engine, name: "Mac mini", installationID: "host-1") { ShareCodeSocket(currentCodeID: nil) }
+    try await waitUntil { signaling.shareCode.available }
+    #expect(signaling.shareCode.code == nil)
+    #expect(keychain.load() == nil)
+    await signaling.shutdown(engine: engine)
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func aShareCodeThatCouldNotBeCreatedSaysSoAndKeepsTheOldOne() async throws {
+    let keychain = MemoryShareCodeStore(HostShareCode(code: "7K3M-Q9TD-2XWB", codeID: "code-1"))
+    let socket = ShareCodeSocket(currentCodeID: "code-1")
+    socket.failsNextCreation = true
+    let signaling = HostSignaling(account: await signedInHost(), shareCodes: keychain)
+    let engine = makeEngine(signaling)
+    signaling.connect(engine: engine, name: "Mac mini", installationID: "host-1") { socket }
+    try await waitUntil { signaling.shareCode.available }
+    signaling.createShareCode()
+    try await waitUntil { signaling.shareCode.failed }
+    #expect(signaling.shareCode == HostShareCodeStatus(available: true, code: "7K3M-Q9TD-2XWB", failed: true))
+    await signaling.shutdown(engine: engine)
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func aGoServiceWithoutShareCodesOffersNone() async throws {
+    let signaling = HostSignaling(account: await signedInHost(), shareCodes: MemoryShareCodeStore())
+    let engine = makeEngine(signaling)
+    let socket = AccountSocket()
+    signaling.connect(engine: engine, name: "Mac mini", installationID: "host-1") { socket }
+    try await waitUntil { signaling.connectionState == .connected }
+    signaling.createShareCode()
+    try await Task.sleep(for: .milliseconds(100))
+    #expect(!signaling.shareCode.available)
+    #expect(!socket.sent.contains { $0.kind == .createShareCode })
+    await signaling.shutdown(engine: engine)
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func signingOutForgetsTheShareCode() async throws {
+    let keychain = MemoryShareCodeStore(HostShareCode(code: "7K3M-Q9TD-2XWB", codeID: "code-1"))
+    let signaling = HostSignaling(account: await signedInHost(), shareCodes: keychain)
+    let engine = makeEngine(signaling)
+    signaling.connect(engine: engine, name: "Mac mini", installationID: "host-1") { ShareCodeSocket(currentCodeID: "code-1") }
+    try await waitUntil { signaling.shareCode.available }
+    await signaling.signOut(engine: engine)
+    #expect(signaling.shareCode == HostShareCodeStatus())
+    #expect(keychain.load() == nil)
 }

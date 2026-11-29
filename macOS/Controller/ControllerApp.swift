@@ -85,6 +85,12 @@ struct ControllerApp: App {
                     .help(signedIn.email)
                 Spacer(minLength: 0)
                 Button("退出登录") { ControllerAccountText.signOut(controller) }
+            } else if let shared = account.shareCode {
+                Text(verbatim: "分享码 \(shared.code)")
+                    .font(.callout.monospaced())
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+                Button("停止使用分享码", action: stopUsingShareCode)
             } else {
                 Text("未登录账号")
                     .font(.callout)
@@ -108,9 +114,12 @@ struct ControllerApp: App {
                     .font(.caption)
                     .foregroundStyle(.red)
             }
-            // The form scrolls by itself; it takes the height that is left.
+            // The forms scroll by themselves; they take the height that is left.
             AccountSignInForm(account)
                 .frame(minHeight: 200)
+            Text("没有账号？用分享码连接").font(.headline)
+            ShareCodeForm(account)
+                .frame(minHeight: 130)
             HStack(alignment: .firstTextBaseline) {
                 Text(ControllerAccountText.signInEffect)
                     .font(.caption)
@@ -129,6 +138,17 @@ struct ControllerApp: App {
     private var signedInAndConnected: Bool {
         guard account.credential != nil, case .connected = controller.serverStatus else { return false }
         return true
+    }
+
+    /// Asks before giving up the share code (DKS-488), since that ends the current session.
+    private func stopUsingShareCode() {
+        let alert = NSAlert()
+        alert.messageText = "停止使用分享码？"
+        alert.informativeText = "会结束当前会话。之后要再输入分享码，或登录账号，才能连接。"
+        alert.addButton(withTitle: "停止使用")
+        alert.addButton(withTitle: "取消")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        Task { await controller.signOut() }
     }
 
     private func showAccountSettings() {
@@ -254,7 +274,8 @@ struct ControllerApp: App {
                 ContentUnavailableView {
                     Label("暂无主机", systemImage: "desktopcomputer")
                 } description: {
-                    Text(signedInAndConnected ? "在 Mac mini 上安装主机并登录同一账号。"
+                    Text(account.shareCode != nil ? "分享这台主机的 Mac 现在不在线。"
+                         : signedInAndConnected ? "在 Mac mini 上安装主机并登录同一账号。"
                          : "主机连接到同一 Go 服务后会出现在这里。")
                 } actions: {
                     SettingsLink { Text("打开设置") }
@@ -448,7 +469,8 @@ private final class ControllerAppDelegate: NSObject, NSApplicationDelegate {
         let account = AccountSignIn(
             device: AccountDevice(role: .controller, installationID: identity.id, name: identity.name),
             serverAddress: ServerAddress.resolve(override: ServerAddress.override()),
-            storage: KeychainDeviceCredentialStore(for: .controller)
+            storage: KeychainDeviceCredentialStore(for: .controller),
+            shareCodes: KeychainShareCodeStore<StoredShareCode>(for: .controller)
         )
         self.account = account
         let controller = ControllerSessionEngine(
