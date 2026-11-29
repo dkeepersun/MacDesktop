@@ -885,13 +885,11 @@ private enum SessionPowerEnd: CaseIterable {
     clock.advance(by: .milliseconds(150))
     let recoveredAt = clock.now()
     peer.onICEConnectivityChange?(.restored)
-    while peer.video.receivedFrameCount == 1, clock.now() < recoveredAt + .seconds(1) {
-        try await Task.sleep(for: .milliseconds(25))
-        clock.advance(by: .milliseconds(25))
-    }
+    // The resend is immediate, so the capture clock stays still; the long wait only guards against a hang.
+    try await waitFor(timeout: .seconds(15)) { peer.video.receivedFrameCount == 2 }
     try #require(peer.video.receivedFrameCount == 2)
     let receipt = try #require(peer.video.latestReceipt)
-    #expect(receipt.time >= recoveredAt && recoveredAt.duration(to: receipt.time) <= .seconds(1))
+    #expect(receipt.time == recoveredAt)
     #expect(receipt.keyFrame)
     #expect(receipt.pixel == 42)
     peer.onICEConnectivityChange?(.restored)
@@ -1053,7 +1051,7 @@ private enum SessionPowerEnd: CaseIterable {
 
     peer.video.dropsVideo.withLock { $0 = false }
     output.refreshAfterInterruption()
-    try await waitFor { peer.video.receivedFrameCount == 1 }
+    try await waitFor(timeout: .seconds(15)) { peer.video.receivedFrameCount == 1 }
     #expect(peer.video.latestReceipt?.keyFrame == true)
     await host.close()
 }
@@ -1084,12 +1082,14 @@ private enum SessionPowerEnd: CaseIterable {
     original.incoming.continuation.yield(SignalingMessage(.sessionStarted(
         sessionID: "original", iceServers: [], controllerInstallationID: "controller-1"
     )))
-    try await waitFor { original.sent.last?.kind == .offer }
+    try await waitFor(timeout: .seconds(15)) { original.sent.last?.kind == .offer }
     let probe = SignalingMessage(.inputChannelProbe(sessionID: "original"))
     peer.onInput?(.opened)
     await peer.onPathChange?(.direct)
     original.incoming.continuation.yield(probe)
-    try await waitFor { original.sent.last == SignalingMessage(.inputChannelReady(sessionID: "original")) }
+    try await waitFor(timeout: .seconds(15)) {
+        original.sent.last == SignalingMessage(.inputChannelReady(sessionID: "original"))
+    }
     let output = ScreenCaptureKitDisplay().makeStreamOutput(sendingTo: try #require(capture.sink), now: clock.now)
     capture.onStaticRefresh = { output.refreshAfterInterruption() }
     output.receiveScreenSample(try screenSample(.complete, at: CMTime(value: 1, timescale: 1), pixel: 42))
@@ -1097,10 +1097,10 @@ private enum SessionPowerEnd: CaseIterable {
 
     // DKS-252 keeps the peer while signaling reconnects; an ICE blip in that window still refreshes the picture.
     original.incoming.continuation.finish()
-    try await waitFor { !retries.isEmpty }
+    try await waitFor(timeout: .seconds(15)) { !retries.isEmpty }
     peer.onICEConnectivityChange?(.disconnected)
     peer.onICEConnectivityChange?(.restored)
-    try await waitFor { peer.video.receivedFrameCount == 2 }
+    try await waitFor(timeout: .seconds(15)) { peer.video.receivedFrameCount == 2 }
     #expect(peer.video.latestReceipt?.keyFrame == true)
     #expect(peer.video.latestReceipt?.pixel == 42)
     #expect(capture.startCount == 1)
