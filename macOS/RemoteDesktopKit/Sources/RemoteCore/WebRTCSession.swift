@@ -259,7 +259,7 @@ enum WebRTCError: Error {
         sendRefinementReceipts = Task { [receipts = decodedQuality.refinementReceipts.stream] in
             for await id in receipts {
                 guard !Task.isCancelled else { return }
-                guard channel.readyState == .open, channel.bufferedAmount == 0 else { continue }
+                guard channel.readyState == .open else { continue }
                 let data = withUnsafeBytes(of: id.bigEndian) { Data($0) }
                 _ = channel.sendData(RTCDataBuffer(data: data, isBinary: true))
             }

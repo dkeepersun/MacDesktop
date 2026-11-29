@@ -938,9 +938,16 @@ private enum SessionPowerEnd: CaseIterable {
     #expect(receipt.keyFrame)
     #expect(receipt.pixel == 42)
 
+    // The resent key frame is refined again; the final refinement's receipt ends the retries.
+    for _ in 0..<10 {
+        clock.advance(by: .milliseconds(90))
+        output.receiveScreenSample(idle)
+    }
+    #expect(peer.video.receipts.dropFirst().map(\.keyFrame) == [true, false, false])
+    #expect(peer.video.receipts.allSatisfy { $0.pixel == 42 })
     clock.advance(by: .seconds(30))
     output.receiveScreenSample(idle)
-    #expect(peer.video.receivedFrameCount == 2)
+    #expect(peer.video.receivedFrameCount == 4)
     await host.close()
 }
 
@@ -980,9 +987,41 @@ private enum SessionPowerEnd: CaseIterable {
     #expect(receipt.keyFrame)
     #expect(receipt.pixel == 42)
 
+    for _ in 0..<10 {
+        clock.advance(by: .milliseconds(90))
+        output.receiveScreenSample(idle)
+    }
+    #expect(peer.video.receipts.dropFirst(2).map(\.keyFrame) == [true, false, false])
     clock.advance(by: .seconds(30))
     output.receiveScreenSample(idle)
-    #expect(peer.video.receivedFrameCount == 3)
+    #expect(peer.video.receivedFrameCount == 5)
+    await host.close()
+}
+
+@Test @MainActor func hostDoesNotResendRefinementsSentBeforeTheControllerCouldConfirmThem() async throws {
+    let clock = CaptureClock()
+    let peer = OfferPeer(video: VideoSink(now: clock.now))
+    let capture = Capture()
+    let host = HostSessionEngine(capture: capture, access: grantedHostPermissions(),
+                                 makePeer: { _, _ in peer }, send: { _ in })
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "s", iceServers: [])))
+    let output = ScreenCaptureKitDisplay().makeStreamOutput(sendingTo: try #require(capture.sink), now: clock.now)
+    let idle = try screenSample(.idle, at: .invalid)
+    peer.onICEConnectivityChange?(.restored)
+    output.receiveScreenSample(try screenSample(.complete, at: CMTime(value: 1, timescale: 1), pixel: 42))
+    for _ in 0..<5 {
+        clock.advance(by: .milliseconds(90))
+        output.receiveScreenSample(idle)
+    }
+    #expect(peer.video.receivedFrameCount == 6)
+
+    // On a long round trip the receipt channel opens after the startup refinements were already delivered.
+    peer.video.confirmsDelivery.withLock { $0 = true }
+    for _ in 0..<30 {
+        clock.advance(by: .milliseconds(100))
+        output.receiveScreenSample(idle)
+    }
+    #expect(peer.video.frameCount == 6)
     await host.close()
 }
 
@@ -1005,7 +1044,7 @@ private enum SessionPowerEnd: CaseIterable {
         output.receiveScreenSample(idle)
     }
     let sent = peer.video.frameCount
-    #expect(sent == 1 + 5 + 8)
+    #expect(sent == 1 + 5 + 8 * 3)
     for _ in 0..<300 {
         clock.advance(by: .milliseconds(100))
         output.receiveScreenSample(idle)
@@ -2824,7 +2863,9 @@ private enum ReleaseTrigger: CaseIterable {
 private final class VideoSink: SharedDisplayVideoSink {
     private let beforeCapture: @Sendable () -> Void
     private let now: @Sendable () -> ContinuousClock.Instant
-    let confirmsRefinementDelivery: Bool
+    // Like the encoder, a frame carries a receipt only while the controller's receipt channel is open.
+    let confirmsDelivery: Mutex<Bool>
+    var confirmsRefinementDelivery: Bool { confirmsDelivery.withLock { $0 } }
     private let frames = Mutex(0)
     var frameCount: Int { frames.withLock { $0 } }
     let dropsVideo = Mutex(false)
@@ -2836,13 +2877,14 @@ private final class VideoSink: SharedDisplayVideoSink {
     private let received = Mutex<[Receipt]>([])
     var receivedFrameCount: Int { received.withLock { $0.count } }
     var latestReceipt: Receipt? { received.withLock { $0.last } }
+    var receipts: [Receipt] { received.withLock { $0 } }
 
     init(now: @escaping @Sendable () -> ContinuousClock.Instant = { .now },
          confirmsRefinementDelivery: Bool = false,
          beforeCapture: @escaping @Sendable () -> Void = {}) {
         self.beforeCapture = beforeCapture
         self.now = now
-        self.confirmsRefinementDelivery = confirmsRefinementDelivery
+        confirmsDelivery = Mutex(confirmsRefinementDelivery)
     }
 
     func capture(
@@ -2858,7 +2900,7 @@ private final class VideoSink: SharedDisplayVideoSink {
                 CVPixelBufferUnlockBaseAddress(buffer, .readOnly)
             }
             received.withLock { $0.append(.init(time: now(), keyFrame: options.forceKeyFrame, pixel: pixel)) }
-            options.onDelivered?()
+            if confirmsRefinementDelivery { options.onDelivered?() }
         }
         return true
     }

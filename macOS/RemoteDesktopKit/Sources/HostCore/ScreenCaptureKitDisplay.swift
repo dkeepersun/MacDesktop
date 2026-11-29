@@ -129,7 +129,7 @@ private final class DisplayFrameCounter: Sendable {
 final class DisplayStreamOutput: NSObject, SCStreamOutput, @unchecked Sendable {
     private static let refinementInterval = Duration.milliseconds(90)
     private static let deliveryRetryInterval = Duration.milliseconds(750)
-    // About 6 s: a longer loss makes ICE report a disconnection, and its recovery starts a new refresh.
+    // About 7 s: a longer loss makes ICE report a disconnection, and its recovery starts a new refresh.
     private static let deliveryRetryLimit = 8
     private static let refinementCount = 3
     private static let startupRefinementCount = 5
@@ -140,7 +140,13 @@ final class DisplayStreamOutput: NSObject, SCStreamOutput, @unchecked Sendable {
         private let submissions = Mutex((sent: 0, delivered: 0))
         var newestIsDelivered: Bool { submissions.withLock { $0.delivered >= $0.sent } }
         var nextSubmission: Int { submissions.withLock { $0.sent + 1 } }
-        func sent(_ submission: Int) { submissions.withLock { $0.sent = submission } }
+        func sent(_ submission: Int, awaitingReceipt: Bool) {
+            submissions.withLock {
+                $0.sent = submission
+                // Before the receipt channel opens, the encoder attaches no receipt ID, so none will come back.
+                if !awaitingReceipt { $0.delivered = max($0.delivered, submission) }
+            }
+        }
         func delivered(_ submission: Int) { submissions.withLock { $0.delivered = max($0.delivered, submission) } }
     }
 
@@ -250,6 +256,14 @@ final class DisplayStreamOutput: NSObject, SCStreamOutput, @unchecked Sendable {
             }
             guard idleTime >= interval else { return }
         }
+        if retryDelivery {
+            // Resend a key frame and refine it again, as after an ICE interruption.
+            recovery = RefreshCompletion()
+            pendingFrame.refinementAttempts = 0
+            pendingFrame.refinementLimit = Self.refinementCount
+            pendingFrame.refresh = nil
+            pendingFrame.deliveryRetries += 1
+        }
         let elapsed = idleTime.components
         let nanoseconds = elapsed.seconds * 1_000_000_000 + elapsed.attoseconds / 1_000_000_000
         let timestamp = lastTimestamp + max(1, nanoseconds)
@@ -270,16 +284,15 @@ final class DisplayStreamOutput: NSObject, SCStreamOutput, @unchecked Sendable {
         }
         let refinementAge = pendingFrame.capturedAt.duration(to: sampledAt)
         guard sink.capture(pendingFrame.buffer, timestampNanoseconds: timestamp, options: .init(
-            refinementAge: refinementAge, forceKeyFrame: recovery != nil || retryDelivery,
+            refinementAge: refinementAge, forceKeyFrame: recovery != nil,
             onEncoded: onEncoded, onDelivered: onDelivered
         )) else { return }
-        pendingFrame.refresh?.sent(submission)
+        pendingFrame.refresh?.sent(submission, awaitingReceipt: sink.confirmsRefinementDelivery)
         self.lastTimestamp = timestamp
         pendingFrame.lastSubmission = sampledAt
         if onEncoded != nil, pendingFrame.refinementAttempts < pendingFrame.refinementLimit {
             pendingFrame.refinementAttempts += 1
         }
-        if retryDelivery { pendingFrame.deliveryRetries += 1 }
         hasSubmittedFrame = true
         pendingFrame.submitted = true
         self.pendingFrame = pendingFrame
