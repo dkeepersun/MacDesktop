@@ -7771,8 +7771,8 @@ private enum QueuedShutdownRelease: CaseIterable { case echoed, timesOut, channe
 
 @Test(.timeLimit(.minutes(1)), arguments: QueuedShutdownRelease.allCases)
 @MainActor private func quittingWaitsForTheQueuedRelease(outcome: QueuedShutdownRelease) async throws {
-    // The 300 ms wait for the host to end the session runs on this clock; the 500 ms wait for the echo
-    // uses the real clock.
+    // Both shutdown waits run on this clock: 500 ms for the echo of the release, then 300 ms for the host
+    // to end the session.
     let clock = ReconnectClock()
     let fixture = try await ControllerFixture(now: { clock.now }, sleepUntil: clock.sleep)
     defer { fixture.connection.finish() }
@@ -7781,36 +7781,46 @@ private enum QueuedShutdownRelease: CaseIterable { case echoed, timesOut, channe
     fixture.connection.onClose = { signalingClosed = true }
     var queuedRelease: InputMessage?
     fixture.peer.forwardInput = { if $0.action == .releaseAll { queuedRelease = $0 } }
-    let started = ContinuousClock.now
     let shutdown = Task { await fixture.controller.shutdown(afterLastWindowClosed: true) }
+    // Longer than the 500 ms in real time, so a wait that still followed the real clock would have ended.
+    let releaseWaitOutlasted = 600
 
-    // Shutdown queues the release before its first suspension, within its 500 ms wait for the echo.
+    // Shutdown queues the release before its first suspension.
     await mainQueueTurn()
     let release = try #require(queuedRelease)
     #expect(!fixture.peer.closed)
     #expect(!signalingClosed)
+    let releaseWaitEnded: Duration
     switch outcome {
     case .echoed:
+        // Only the echo of the release ends the wait, never an echo of other input or a not-executed reply.
         fixture.peer.onInput?(.message(InputMessage(release.eventID + 1, .echo)))
         fixture.peer.onInput?(.message(InputMessage(release.eventID, .notExecuted)))
-        // A wait these replies ended would have sent the session end on this turn. Once the real 500 ms
-        // deadline has passed, it may have ended the wait instead.
-        await mainQueueTurn()
-        #expect(fixture.peer.sessionEndsSent.isEmpty || started.duration(to: .now) >= .milliseconds(500))
+        clock.advance(to: .milliseconds(499))
+        await mainQueueTurn(afterMilliseconds: releaseWaitOutlasted)
+        #expect(fixture.peer.sessionEndsSent.isEmpty)
         fixture.peer.onInput?(.message(echo(for: release)))
+        releaseWaitEnded = .milliseconds(499)
     case .timesOut:
-        break
+        clock.advance(to: .milliseconds(499))
+        await mainQueueTurn(afterMilliseconds: releaseWaitOutlasted)
+        #expect(fixture.peer.sessionEndsSent.isEmpty)
+        clock.advance(to: .milliseconds(500))
+        releaseWaitEnded = .milliseconds(500)
     case .channelCloses:
         fixture.peer.onInput?(.closed)
+        releaseWaitEnded = .zero
     }
 
     if outcome != .channelCloses {
-        // The wait ends on the echo or at its deadline; then quitting tells the host and waits for its peer to close.
+        // Then quitting tells the host and waits up to 300 ms for its peer to close.
         try #require(await waitFor(loopbackHangLimit) { !fixture.peer.sessionEndsSent.isEmpty })
-        if outcome == .timesOut { #expect(started.duration(to: .now) >= .milliseconds(500)) }
+        #expect(fixture.peer.sessionEndsSent.count == 1)
+        clock.advance(to: releaseWaitEnded + .milliseconds(299))
+        await mainQueueTurn(afterMilliseconds: 25)
         #expect(!fixture.peer.closed)
         #expect(!signalingClosed)
-        clock.advance(to: .milliseconds(300))
+        clock.advance(to: releaseWaitEnded + .milliseconds(300))
     }
     _ = await shutdown.value
     #expect(fixture.peer.closed)
