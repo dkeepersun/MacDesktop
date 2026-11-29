@@ -1652,6 +1652,7 @@ enum MouseInputDropReason: String {
         pendingSessionEnd = nil
         stopReconnecting()
         if state.active { state = .disconnected(.peerEnded) }
+        sendSessionEndToHost()
         clearSession()
         let connection = socket
         let task = connectionTask
@@ -1670,12 +1671,14 @@ enum MouseInputDropReason: String {
         if !isLastWindow {
             _ = endUserSession()
         } else if reconnection != nil {
+            sendSessionEndToHost()
             // Cancel before a late frame can mark this session for restoration.
             finishReconnect(.peerEnded)
         }
     }
 
     private func endUserSession() -> Task<Void, Never>? {
+        sendSessionEndToHost()
         resumeHostID = nil
         lastConnectedHostID = nil
         if reconnectStartedAt != nil {
@@ -1707,6 +1710,7 @@ enum MouseInputDropReason: String {
         transferPresentation.reset()
         if state.active { state = .disconnected(.controllerDisconnected) }
         if !wasReconnecting, inputChannelState == .open { await releaseInputBeforeShutdown() }
+        sendSessionEndToHost()
         clearSession()
         await connection?.close(with: .goingAway, finalMessage: finalMessage)
         connectionTask?.cancel()
@@ -1730,6 +1734,15 @@ enum MouseInputDropReason: String {
         _ = await waiting.next()
         timeout.cancel()
         shutdownRelease = nil
+    }
+
+    /// Tells the host over the open input channel that the user ended the session. The host ends it
+    /// right away even while the Go service is unreachable; on the same ordered channel it follows
+    /// any release still in flight.
+    private func sendSessionEndToHost() {
+        guard inputChannelState == .open, let peer = session?.peer as? any ControllerSessionPeer else { return }
+        let sent = peer.sendSessionEnd()
+        inputLogger.notice("Sent session end over the input channel accepted=\(sent, privacy: .public)")
     }
 
     private func end(_ reason: DisconnectReason) -> Task<Void, Never>? {

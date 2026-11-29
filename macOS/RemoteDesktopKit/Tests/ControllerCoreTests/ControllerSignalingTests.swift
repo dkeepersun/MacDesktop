@@ -3627,6 +3627,15 @@ enum ControllerMouseEventCase: Equatable, Sendable {
         await pathMonitor.refreshAfterDisconnection { await readStatistics().selectedCandidatePair }
     }
 
+    /// The input sent before each session end notice.
+    private(set) var sessionEndsSent: [[InputMessage.Action]] = []
+
+    func sendSessionEnd() -> Bool {
+        guard !closed else { return false }
+        sessionEndsSent.append(inputSent.map(\.action))
+        return true
+    }
+
     func sendInput(_ message: InputMessage) -> Bool {
         inputAttempts.append(message)
         guard acceptInput, rejectedAction != message.action else { return false }
@@ -3921,6 +3930,62 @@ private let smallCursorPNG = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAIAAA
     #expect(host.state == .disconnected(.peerEnded))
 }
 
+@Test(.timeLimit(.minutes(1)), arguments: [false, true])
+@MainActor func webRTCLoopbackEndsTheHostSessionWithoutSignaling(quits: Bool) async throws {
+    let connection = FakeSignalingConnection()
+    defer { connection.finish() }
+    WebRTCSessionFactory.initializeWebRTC()
+    let factory = RTCPeerConnectionFactory(
+        encoderFactory: LoopbackVideoEncoderFactory(), decoderFactory: LoopbackVideoDecoderFactory()
+    )
+    let controllerPeer = try WebRTCSessionFactory(factory: factory).makePeer(iceServers: [], codec: .h264)
+    let hostPeer = try WebRTCSessionFactory(factory: factory).makePeer(iceServers: [], codec: .h264)
+    let controller = ControllerSessionEngine(
+        name: "MacBook", installationID: "controller", makePeer: { _, _ in controllerPeer },
+        access: FakeControllerPermissionAccess(), makeConnection: { _ in connection }, keyboard: FakeKeyboardTap()
+    )
+    var signalingUp = true
+    var keys: [Bool] = []
+    var logs: [String] = []
+    let host = HostSessionEngine(
+        capture: InputTestCapture(size: CGSize(width: 640, height: 480)), access: GrantedHostPermissionAccess(),
+        injectKey: { keys.append($0.isDown); return true }, logSessionEnd: { logs.append($0) },
+        makePeer: { _, _ in hostPeer }, send: { message in
+            guard signalingUp else { throw CancellationError() }
+            try await connection.deliver(message)
+        }
+    )
+    connection.forward = { [weak host] message in
+        guard signalingUp else { throw CancellationError() }
+        try await host?.receive(message)
+    }
+
+    controller.connect(to: "loopback")
+    try await connection.waitForRegistration()
+    let device = Device(role: .host, name: "Mac mini", installationID: "host", online: true)
+    try await connection.deliver(SignalingMessage(.deviceList([device])))
+    try #require(await controller.requestSession(with: device))
+    let start = SignalingMessage(.sessionStarted(sessionID: "loopback", iceServers: []))
+    try await connection.deliver(start)
+    try await host.receive(start)
+    try #require(await waitFor(.seconds(8)) { host.state == .direct && controller.state == .direct })
+    controller.sendShortcut(.spotlight)
+    try #require(await waitFor(.seconds(3)) { keys == [true, true, false, false] })
+
+    signalingUp = false
+    if quits {
+        controller.sessionWindowClosed(isLastWindow: true)
+        _ = await controller.shutdown(afterLastWindowClosed: true)
+        #expect(controller.state == .disconnected(.controllerDisconnected))
+    } else {
+        await controller.disconnect()
+        #expect(controller.state == .disconnected(.peerEnded))
+    }
+    #expect(try await waitFor(.seconds(3)) { host.state == .disconnected(.peerEnded) })
+    #expect(logs == ["Input channel end classification=normal reason=peerEnded"])
+    await host.close()
+}
+
 private final class LoopbackVideoEncoderFactory: RTCDefaultVideoEncoderFactory {
     override func supportedCodecs() -> [RTCVideoCodecInfo] { RTCVideoEncoderVP8.supportedCodecs() }
 }
@@ -4008,7 +4073,7 @@ private func makeTestFrame(width: Int, height: Int) throws -> CVPixelBuffer {
             fixture.peer.onCursor?(shape)
         case .hostVideoDiagnostics(let sample):
             fixture.peer.onInput?(.hostVideoDiagnostics(sample))
-        case .sessionVideo, nil: break
+        case .sessionVideo, .sessionEnd, nil: break
         }
     }
     fixture.peer.forwardInput = { [weak hostPeer] message in hostPeer?.onInput?(.message(message)) }
@@ -7009,6 +7074,88 @@ private final class InputTestVideoSink: SharedDisplayVideoSink {
     try #require(await fixture.controller.requestSession(with: fixture.host))
 }
 
+private enum OfflineSessionEnd: CaseIterable { case closeWindow, disconnect, closeLastWindow, quit }
+
+@Test(.timeLimit(.minutes(1)), arguments: OfflineSessionEnd.allCases)
+@MainActor private func endingTheSessionWhileSignalingIsDownTellsTheHostOverInput(end: OfflineSessionEnd) async throws {
+    let clock = ReconnectClock()
+    let original = FakeSignalingConnection()
+    let restored = FakeSignalingConnection()
+    let peer = AnswerPeer()
+    var connections = [original, restored].makeIterator()
+    let host = Device(role: .host, name: "Mac mini", installationID: "mini-1", online: true)
+    let controller = ControllerSessionEngine(
+        name: "MacBook", installationID: "install-1", makePeer: { _, _ in peer },
+        makeConnection: { _ in connections.next() }, now: { clock.now }, sleepUntil: clock.sleep
+    )
+    defer {
+        original.finish()
+        restored.finish()
+    }
+    controller.connect(to: "server")
+    try await original.waitForRegistration()
+    try await original.deliver(SignalingMessage(.deviceList([host])))
+    try #require(await controller.requestSession(with: host))
+    try await original.deliver(SignalingMessage(.sessionStarted(sessionID: "original", iceServers: [])))
+    peer.onInput?(.opened)
+    await peer.onPathChange?(.direct)
+    original.finish()
+    try #require(await waitFor(.seconds(1)) { controller.serverStatus == .reconnecting })
+    try #require(controller.state == .direct)
+    peer.forwardInput = { [weak peer] message in
+        guard message.action == .releaseAll else { return }
+        peer?.onInput?(.message(echo(for: message)))
+    }
+
+    switch end {
+    case .closeWindow: controller.sessionWindowClosed()
+    case .disconnect: await controller.disconnect()
+    case .closeLastWindow:
+        controller.sessionWindowClosed(isLastWindow: true)
+        _ = await controller.shutdown(afterLastWindowClosed: true)
+    case .quit: _ = await controller.shutdown(afterLastWindowClosed: false)
+    }
+
+    #expect(peer.closed)
+    switch end {
+    case .closeWindow, .disconnect:
+        #expect(peer.sessionEndsSent == [[]])
+        #expect(controller.state == .disconnected(.peerEnded))
+    case .closeLastWindow, .quit:
+        // The host executes the release before it ends the session.
+        #expect(peer.sessionEndsSent == [[.releaseAll]])
+        #expect(controller.state == .disconnected(.controllerDisconnected))
+    }
+}
+
+private enum SessionKeptOrLost: CaseIterable { case iceBlip, peerFails, quitBeforeInputOpens }
+
+@Test(.timeLimit(.minutes(1)), arguments: SessionKeptOrLost.allCases)
+@MainActor private func onlyAnEndTheUserChoseTellsTheHostOverInput(event: SessionKeptOrLost) async throws {
+    let clock = ReconnectClock()
+    let fixture = try await ControllerFixture(now: { clock.now }, sleepUntil: clock.sleep)
+    defer { fixture.connection.finish() }
+    try await fixture.startSession(openInput: event != .quitBeforeInputOpens)
+    await fixture.peer.onPathChange?(.direct)
+
+    switch event {
+    case .iceBlip:
+        fixture.peer.onICEConnectivityChange?(.disconnected)
+        clock.advance(to: 9)
+        fixture.peer.onICEConnectivityChange?(.restored)
+        #expect(fixture.controller.state == .direct)
+        #expect(!fixture.peer.closed)
+    case .peerFails:
+        await fixture.peer.onPathChange?(.failed)
+        #expect(fixture.controller.state == .reconnecting)
+        #expect(fixture.peer.closed)
+    case .quitBeforeInputOpens:
+        _ = await fixture.controller.shutdown(afterLastWindowClosed: false)
+        #expect(fixture.peer.closed)
+    }
+    #expect(fixture.peer.sessionEndsSent.isEmpty)
+}
+
 private enum ShutdownReleaseDelivery: CaseIterable { case immediate, rejected }
 
 @Test(.timeLimit(.minutes(1)), arguments: ShutdownReleaseDelivery.allCases)
@@ -7709,8 +7856,10 @@ private let accountHost = Device(role: .host, name: "Mac mini", installationID: 
     let peer = AnswerPeer()
     let (controller, account, connection, connections) = try await signedInSession(keychain, clock: clock, peer: peer)
     defer { connection.finish() }
+    peer.onInput?(.opened)
 
     await controller.signOut()
+    #expect(peer.sessionEndsSent == [[]])
     #expect(keychain.credential == nil)
     #expect(account.state == .signedOut(reason: nil))
     #expect(connection.sent.contains(SignalingMessage(.sessionEnded(sessionID: "session-1", reason: .peerEnded))))
