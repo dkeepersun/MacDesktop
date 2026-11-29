@@ -93,7 +93,7 @@ public struct ControllerSessionSettings: Equatable, Sendable {
         public static let scrollSpeed = "sessionScrollSpeed"
     }
 
-    public static let defaultLargeFileConfirmationBytes = 2 * 1024 * 1024 * 1024
+    public static let defaultLargeFileConfirmationBytes = FileTransferConfiguration.defaultConfirmationThresholdBytes
 
     public var fullScreenMode: SessionFullScreenMode {
         didSet { save(fullScreenMode.rawValue, Key.fullScreenMode) }

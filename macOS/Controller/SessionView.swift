@@ -721,19 +721,20 @@ private final class MouseSurface: NSView {
         }
     }
 
+    // Pan first, so the host receives the pointer's position in the scrolled picture.
     override func mouseMoved(with event: NSEvent) {
-        forward(.move, event)
         panPicture(following: event)
+        forward(.move, event)
     }
 
     override func mouseDragged(with event: NSEvent) {
-        forward(.drag, event)
         panPicture(following: event)
+        forward(.drag, event)
     }
 
     override func rightMouseDragged(with event: NSEvent) {
-        forward(.drag, event)
         panPicture(following: event)
+        forward(.drag, event)
     }
 
     /// Scrolls an original-size picture larger than the window as the pointer moves.

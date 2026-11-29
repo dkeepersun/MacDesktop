@@ -96,7 +96,7 @@ private struct KeyboardMouseSettingsPane: View {
     var body: some View {
         Form {
             Section("键盘") {
-                Toggle("连接后自动捕获键盘", isOn: Binding(get: { controller.automaticKeyboardCapture },
+                Toggle("会话开始后自动捕获键盘", isOn: Binding(get: { controller.automaticKeyboardCapture },
                                                     set: controller.setAutomaticKeyboardCapture))
                 Toggle("把系统快捷键发给主机", isOn: $preferences.session.sendsSystemShortcuts)
                 Text("包括 \(SessionShortcut.systemShortcutLabels)。关闭后这些快捷键留在本机。按 ⌃⌥⌘⎋ 随时释放或恢复键盘捕获。")
