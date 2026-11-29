@@ -1,6 +1,7 @@
 import CoreVideo
 import Foundation
 import Network
+import OSLog
 import Synchronization
 @preconcurrency import WebRTC
 
@@ -133,7 +134,11 @@ enum WebRTCError: Error {
     package func refreshAfterRemoteRelayCandidate(
         readSelectedPair: () async -> PeerStatistics.CandidatePair?
     ) async {
-        while !closed, !Task.isCancelled, path != .failed {
+        while !closed, !Task.isCancelled {
+            switch path {
+            case .failed, .iceFailed, .networkPathChanged: return
+            case .direct, .relay, .connecting: break
+            }
             let previousRevision = revision
             let pair = await readSelectedPair()
             guard !closed, !Task.isCancelled else { return }
@@ -154,6 +159,10 @@ enum WebRTCError: Error {
     private static let movementBufferLimit: UInt64 = 1024
 
     private let pathMonitor = ICEPathMonitor()
+    private let iceLogger = Logger(subsystem: "com.dkeepersun.macdesktop", category: "ICE")
+    private var lastICEState: RTCIceConnectionState?
+    private var networkMonitor: NWPathMonitor?
+    private var networkInterface: NWInterface?
     var onICEConnectivityChange: ((ICEConnectivityChange) -> Void)?
     private var iceDisconnectionCheck: Task<Void, Never>?
     private var remoteRelayCheck: Task<Void, Never>?
@@ -466,9 +475,32 @@ enum WebRTCError: Error {
                 return
             }
             guard inputChannel === channel else { return }
-            if case .closed = event { receiver = InputChannelReceiver() }
+            switch event {
+            case .opened: startNetworkMonitor()
+            case .closed: receiver = InputChannelReceiver()
+            default: break
+            }
             onInput?(event)
         }
+    }
+
+    private func startNetworkMonitor() {
+        guard networkMonitor == nil else { return }
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { [weak self] path in
+            guard path.status == .satisfied,
+                  let interface = path.availableInterfaces.first(where: { path.usesInterfaceType($0.type) }) else { return }
+            Task { @MainActor [weak self] in
+                guard let self, !closed else { return }
+                let previous = networkInterface
+                networkInterface = interface
+                if let previous, previous != interface {
+                    await pathMonitor.report(.networkPathChanged)
+                }
+            }
+        }
+        networkMonitor = monitor
+        monitor.start(queue: .main)
     }
 
     func sendCursor(_ shape: CursorShape) async -> Bool {
@@ -534,6 +566,8 @@ enum WebRTCError: Error {
     private func beginClose() -> Bool {
         guard !closed else { return false }
         closed = true
+        networkMonitor?.cancel()
+        networkMonitor = nil
         videoTransport.update(.closed)
         recoveryLog?.stop()
         videoBitrateFloorTask?.cancel()
@@ -633,15 +667,33 @@ enum WebRTCError: Error {
     nonisolated func peerConnection(_ connection: RTCPeerConnection, didRemove stream: RTCMediaStream) {}
     nonisolated func peerConnectionShouldNegotiate(_ connection: RTCPeerConnection) {}
     nonisolated func peerConnection(_ connection: RTCPeerConnection, didChange state: RTCIceConnectionState) {
-        if state == .failed { reportFailure() }
+        if state == .failed { reportFailure(.iceFailed) }
     }
 
     @objc(peerConnection:didChangeStandardizedIceConnectionState:)
     nonisolated func peerConnection(_ connection: RTCPeerConnection, didChangeStandardizedIceConnectionState state: RTCIceConnectionState) {
-        DispatchQueue.main.async { [weak self] in
-            guard let self, !closed else { return }
+        Task { @MainActor [weak self] in
+            guard let self, state != lastICEState else { return }
+            lastICEState = state
+            let label: String = switch state {
+            case .new: "new"
+            case .checking: "checking"
+            case .connected: "connected"
+            case .completed: "completed"
+            case .failed: "failed"
+            case .disconnected: "disconnected"
+            case .closed: "closed"
+            case .count: "count"
+            @unknown default: "unknown(\(state.rawValue))"
+            }
+            iceLogger.notice("ICE state=\(label, privacy: .public)")
+            guard !closed else { return }
             iceDisconnectionCheck?.cancel()
             iceDisconnectionCheck = nil
+            if state == .failed {
+                await pathMonitor.report(.iceFailed)
+                return
+            }
             if state == .connected || state == .completed {
                 onICEConnectivityChange?(.restored)
             }
@@ -661,11 +713,11 @@ enum WebRTCError: Error {
     nonisolated func peerConnection(_ connection: RTCPeerConnection, didChange state: RTCPeerConnectionState) {
         videoTransport.update(state)
         decodedQuality.connectionChanged(state)
-        if state == .failed { reportFailure() }
+        if state == .failed { reportFailure(.failed) }
     }
 
-    private nonisolated func reportFailure() {
-        Task { @MainActor [weak self] in await self?.pathMonitor.report(.failed) }
+    private nonisolated func reportFailure(_ path: PeerPath) {
+        Task { @MainActor [weak self] in await self?.pathMonitor.report(path) }
     }
 
     nonisolated func peerConnection(

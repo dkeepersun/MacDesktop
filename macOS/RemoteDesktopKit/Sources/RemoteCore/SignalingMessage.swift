@@ -4,6 +4,7 @@ public enum DisconnectReason: String, Codable, Sendable {
     case hostEndedSession
     case controllerDisconnected
     case networkInterrupted
+    case networkPathChanged
     case sharedDisplayChanged
     case hostBusy
     case hostPermissionsMissing
@@ -59,6 +60,41 @@ public struct ICECandidate: Codable, Equatable, Sendable {
     }
 }
 
+public struct SessionResume: Codable, Equatable, Sendable {
+    public let sessionID: String?
+    public let peerInstallationID: String?
+    public let elapsedSeconds: Int64?
+    public let endReason: DisconnectReason?
+
+    // An empty object advertises support without claiming an existing session.
+    public init() {
+        sessionID = nil
+        peerInstallationID = nil
+        elapsedSeconds = nil
+        endReason = nil
+    }
+
+    public init(sessionID: String, peerInstallationID: String, elapsedSeconds: Int64) {
+        self.sessionID = sessionID
+        self.peerInstallationID = peerInstallationID
+        self.elapsedSeconds = elapsedSeconds
+        endReason = nil
+    }
+
+    public init(sessionID: String, peerInstallationID: String, endReason: DisconnectReason) {
+        self.sessionID = sessionID
+        self.peerInstallationID = peerInstallationID
+        elapsedSeconds = nil
+        self.endReason = endReason
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case sessionID = "sessionId"
+        case peerInstallationID = "peerInstallationId"
+        case elapsedSeconds, endReason
+    }
+}
+
 public struct SignalingMessage: Codable, Equatable, Sendable {
     // DKS-257 defines unversioned registration as protocol 0.
     package static let currentProtocolVersion = 0
@@ -70,6 +106,8 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
         case deviceList
         case sessionRequest
         case sessionStarted
+        case inputChannelReady
+        case inputChannelProbe
         case sessionRejected
         case offer
         case answer
@@ -85,8 +123,10 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
         case sessionRequest(hostInstallationID: String, reconnecting: Bool = false)
         case sessionStarted(
             sessionID: String, iceServers: [ICEServer], controllerName: String? = nil,
-            controllerInstallationID: String? = nil, reconnecting: Bool = false
+            controllerInstallationID: String? = nil, reconnecting: Bool = false, confirmInputChannel: Bool = false
         )
+        case inputChannelReady(sessionID: String, open: Bool = true)
+        case inputChannelProbe(sessionID: String)
         case sessionRejected(reason: DisconnectReason)
         case offer(sessionID: String, sdp: String)
         case answer(sessionID: String, sdp: String)
@@ -101,6 +141,8 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
             case .deviceList: .deviceList
             case .sessionRequest: .sessionRequest
             case .sessionStarted: .sessionStarted
+            case .inputChannelReady: .inputChannelReady
+            case .inputChannelProbe: .inputChannelProbe
             case .sessionRejected: .sessionRejected
             case .offer: .offer
             case .answer: .answer
@@ -112,16 +154,18 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
 
     public let payload: Payload
     public let authorization: String?
+    public let sessionResume: SessionResume?
     public var kind: Kind { payload.kind }
 
-    public init(_ payload: Payload, authorization: String? = nil) {
+    public init(_ payload: Payload, authorization: String? = nil, sessionResume: SessionResume? = nil) {
         self.payload = payload
         self.authorization = authorization
+        self.sessionResume = sessionResume
     }
 
     private enum CodingKeys: String, CodingKey {
         case type, authorization, name, devices, iceServers, reason, sdp, candidate
-        case controllerName, accessKey, reconnecting
+        case controllerName, accessKey, reconnecting, sessionResume, confirmInputChannel, open
         case installationID = "installationId"
         case hostInstallationID = "hostInstallationId"
         case controllerInstallationID = "controllerInstallationId"
@@ -131,6 +175,7 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
     public init(from decoder: Decoder) throws {
         let fields = try decoder.container(keyedBy: CodingKeys.self)
         authorization = try fields.decodeIfPresent(String.self, forKey: .authorization)
+        sessionResume = try fields.decodeIfPresent(SessionResume.self, forKey: .sessionResume)
         switch try fields.decode(Kind.self, forKey: .type) {
         case .registerHost:
             payload = .registerHost(
@@ -163,8 +208,16 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
                 iceServers: try fields.decode([ICEServer].self, forKey: .iceServers),
                 controllerName: try fields.decodeIfPresent(String.self, forKey: .controllerName),
                 controllerInstallationID: try fields.decodeIfPresent(String.self, forKey: .controllerInstallationID),
-                reconnecting: try fields.decodeIfPresent(Bool.self, forKey: .reconnecting) ?? false
+                reconnecting: try fields.decodeIfPresent(Bool.self, forKey: .reconnecting) ?? false,
+                confirmInputChannel: try fields.decodeIfPresent(Bool.self, forKey: .confirmInputChannel) ?? false
             )
+        case .inputChannelReady:
+            payload = .inputChannelReady(
+                sessionID: try fields.decode(String.self, forKey: .sessionID),
+                open: try fields.decodeIfPresent(Bool.self, forKey: .open) ?? true
+            )
+        case .inputChannelProbe:
+            payload = .inputChannelProbe(sessionID: try fields.decode(String.self, forKey: .sessionID))
         case .sessionRejected:
             payload = .sessionRejected(reason: try fields.decode(DisconnectReason.self, forKey: .reason))
         case .offer:
@@ -194,6 +247,7 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
         var fields = encoder.container(keyedBy: CodingKeys.self)
         try fields.encode(kind, forKey: .type)
         try fields.encodeIfPresent(authorization, forKey: .authorization)
+        try fields.encodeIfPresent(sessionResume, forKey: .sessionResume)
         switch payload {
         case let .registerHost(name, installationID, accessKey),
              let .registerController(name, installationID, accessKey),
@@ -206,12 +260,19 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
         case let .sessionRequest(hostInstallationID, reconnecting):
             try fields.encode(hostInstallationID, forKey: .hostInstallationID)
             if reconnecting { try fields.encode(true, forKey: .reconnecting) }
-        case let .sessionStarted(sessionID, iceServers, controllerName, controllerInstallationID, reconnecting):
+        case let .sessionStarted(sessionID, iceServers, controllerName, controllerInstallationID, reconnecting,
+                                 confirmInputChannel):
             try fields.encodeIfPresent(controllerName, forKey: .controllerName)
             try fields.encodeIfPresent(controllerInstallationID, forKey: .controllerInstallationID)
             try fields.encode(sessionID, forKey: .sessionID)
             try fields.encode(iceServers, forKey: .iceServers)
             if reconnecting { try fields.encode(true, forKey: .reconnecting) }
+            if confirmInputChannel { try fields.encode(true, forKey: .confirmInputChannel) }
+        case let .inputChannelReady(sessionID, open):
+            try fields.encode(sessionID, forKey: .sessionID)
+            if !open { try fields.encode(false, forKey: .open) }
+        case let .inputChannelProbe(sessionID):
+            try fields.encode(sessionID, forKey: .sessionID)
         case let .sessionRejected(reason):
             try fields.encode(reason, forKey: .reason)
         case let .offer(sessionID, sdp), let .answer(sessionID, sdp):
