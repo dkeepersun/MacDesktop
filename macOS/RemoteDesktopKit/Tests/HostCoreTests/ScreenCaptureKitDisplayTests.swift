@@ -574,8 +574,9 @@ private func smallTextPage(dark: Bool) throws -> CVPixelBuffer {
 // receipt shows the link works again, so the host refines on without another key frame: either until
 // (28 + 27) / 2 = 27.5, or, while the QP stays at 34, up to eight frames from the key frame, as after ICE recovery.
 // The round's coarser 35 and 36 do not count toward those eight, so the third case refines on to (28 + 26) / 2.
+// When every frame after the key frame is coarser than the last, refinement still stops at sixteen frames.
 @Test(arguments: [([30, 20, 34, 32, 30, 29, 28, 27], 6), ([30, 20, 34], 8),
-                  ([30, 20, 34, 35, 36, 33, 31, 30, 29, 28, 26], 9)])
+                  ([30, 20, 34, 35, 36, 33, 31, 30, 29, 28, 26], 9), ([30, 20] + Array(34...51), 16)])
 @MainActor func screenCaptureKeepsRefiningAResentRoundOnceItsReceiptArrivesWhileTheQPIsHigh(
     qps: [Int], resentFrames: Int
 ) throws {
