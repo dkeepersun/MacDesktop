@@ -13,9 +13,10 @@ import Synchronization
             // The ICE socket also carries SCTP, which has no DSCP setting in the ObjC API.
             "WebRTC-DscpFieldTrial": "override_dscp:34", // AF41
             "WebRTC-ForceSendPlayoutDelay": "min_ms:0,max_ms:100",
-            // Screen content otherwise paces at about 1.1x the bandwidth estimate, so after an idle period a page of
-            // sharp text (about 300 KB) needs about 0.4 s to leave the host. libwebrtc's default 2.5x halves that.
-            // Fields: pacing factor, max paced queue ms, ALR usage %, ALR start and stop budget %, group.
+            // libwebrtc's built-in screenshare setting paces at 1.0x the bandwidth estimate, so after an idle period
+            // a page of sharp text (about 300 KB) needs about 0.4 s to leave the host. The pacer's general 2.5x
+            // default cuts that to about 0.15 s. The other fields keep the built-in values:
+            // max paced queue ms, ALR usage %, ALR start and stop budget %, group.
             "WebRTC-ProbingScreenshareBwe": "2.5,2875,80,40,-60,3",
         ])
     }()
