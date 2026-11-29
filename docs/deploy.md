@@ -82,9 +82,9 @@ MAC_DESKTOP_MIN_APP_VERSION=0.2
 scripts/deploy-ec2.sh ec2-user@desktop.dkeepersun.com
 ```
 
-安装脚本把两个值写进 `/etc/mac-desktop/server.env`，然后重启 Go 服务。脚本按 Go 服务的规则检查取值：最低协议版本是非负整数；App 版本以数字开头，只含数字、字母、`.`、`+`、`-`，最多 32 个字符；最低协议版本大于 `0` 时必须设置 App 版本。只要有一项不符，脚本就报出变量名和原因并退出。这时还没有备份、没有改文件、也没有重启服务，正在运行的 Go 服务不受影响。App 版本即使在最低协议版本为 `0` 时也会检查格式，以免以后调高时才发现写错。
+安装脚本把两个值写进 `/etc/mac-desktop/server.env`，然后重启 Go 服务。脚本按 Go 服务启动时的规则检查取值：最低协议版本是非负整数（脚本另限最多 9 位）；最低协议版本大于 `0` 时必须设置 App 版本，它以数字开头，只含数字、字母、`.`、`+`、`-`，最多 32 个字符。最低协议版本为 `0` 时，和 Go 服务一样不检查 App 版本。只要有一项不符，脚本就报出变量名和原因并退出。这时还没有备份、没有改文件、也没有重启服务，正在运行的 Go 服务不受影响。
 
-升级时，`deploy.env` 里两个变量都没写，就沿用 `server.env` 里原来的值，包括以前直接手改 `server.env` 设置的值，脚本会打印「keeping … from /etc/mac-desktop/server.env」。只要写了其中一个，两个都以 `deploy.env` 为准，免得新的协议版本配上旧协议的 App 版本、提示升级到错误的版本。要撤销限制，在 `deploy.env` 里写 `MAC_DESKTOP_MIN_PROTOCOL_VERSION=0`，再部署一次；只删掉这一行不会撤销。
+升级时，`deploy.env` 里没写的值沿用 `server.env` 里原来的值，包括以前直接手改 `server.env` 设置的值，脚本会打印「keeping … from /etc/mac-desktop/server.env」。`deploy.env` 里写了的值以它为准。只有一个例外：`deploy.env` 写了最低协议版本，就不再沿用原来的 App 版本，免得新的协议版本配上旧协议的 App 版本、提示升级到错误的版本，所以调高协议版本时要两行一起写。只改提示里的 App 版本时，只写 `MAC_DESKTOP_MIN_APP_VERSION` 一行即可。要撤销限制，在 `deploy.env` 里写 `MAC_DESKTOP_MIN_PROTOCOL_VERSION=0`，再部署一次；只删掉这一行不会撤销。
 
 确认当前生效的值：
 

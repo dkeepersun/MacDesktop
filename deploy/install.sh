@@ -15,7 +15,7 @@ From a deploy bundle without arguments: on first run, create /etc/mac-desktop/de
 and an acme.env template, and stop until acme.env is filled in.
 Validate the Go, coturn, and lego binaries and local environment files.
 Check MAC_DESKTOP_MIN_PROTOCOL_VERSION and MAC_DESKTOP_MIN_APP_VERSION the way the Go service does;
-an upgrade keeps both values in server.env unless the environment file sets either.
+an upgrade keeps their values in server.env unless the environment file sets them.
 Check Go HTTPS TCP (default 9443), coturn TCP/UDP 3478, TCP 5349, and UDP 61000–61099 for conflicts.
 From a deploy bundle: download lego and build coturn at pinned, checksum-verified versions (cached for upgrades).
 Before upgrading an existing installation, back up its configuration, binaries, units, and data directories
@@ -214,31 +214,36 @@ done
     fail 'use different values for the access key and TURN secret'
 
 # An upgrade keeps the minimum versions already in server.env (they may have been edited there by
-# hand) unless ENV_FILE sets either of them. They are kept or replaced together, so a new protocol
-# version is never paired with the App version of an older one. As in systemd, the last assignment counts.
-if [[ -f $config_dir/server.env && -z ${cfg_MAC_DESKTOP_MIN_PROTOCOL_VERSION:-}${cfg_MAC_DESKTOP_MIN_APP_VERSION:-} ]]; then
-    for key in MAC_DESKTOP_MIN_PROTOCOL_VERSION MAC_DESKTOP_MIN_APP_VERSION; do
-        setting=cfg_$key
-        value=$(sed -n "s/^$key=//p" "$config_dir/server.env" | tail -n 1)
+# hand) unless ENV_FILE sets them. A protocol version from ENV_FILE never takes the kept App version,
+# which names the first App for an older protocol. As in systemd, the last assignment counts.
+kept_keys=()
+if [[ -z ${cfg_MAC_DESKTOP_MIN_PROTOCOL_VERSION:-} ]]; then
+    kept_keys+=(MAC_DESKTOP_MIN_PROTOCOL_VERSION)
+    [[ -n ${cfg_MAC_DESKTOP_MIN_APP_VERSION:-} ]] || kept_keys+=(MAC_DESKTOP_MIN_APP_VERSION)
+fi
+if [[ -f $config_dir/server.env && ${#kept_keys[@]} -gt 0 ]]; then
+    for key in "${kept_keys[@]}"; do
+        value=$(sed -n "s/^[[:space:]]*$key=//p" "$config_dir/server.env" | tail -n 1)
         if [[ -n $value ]]; then
-            printf -v "$setting" '%s' "$value"
+            printf -v "cfg_$key" '%s' "$value"
             printf 'install: keeping %s=%s from %s\n' "$key" "$value" "$config_dir/server.env" >&2
         fi
     done
 fi
 
-# The Go service refuses to start with these combinations (server/protocol_version.go), so stop here
-# instead of installing a service that cannot start.
+# The Go service refuses to start without a valid App version for a minimum above 0
+# (server/protocol_version.go), so stop here instead of installing a service that cannot start.
 min_protocol=${cfg_MAC_DESKTOP_MIN_PROTOCOL_VERSION:-0}
 [[ $min_protocol =~ ^[0-9]{1,9}$ ]] ||
-    fail "MAC_DESKTOP_MIN_PROTOCOL_VERSION must be a non-negative integer, got $min_protocol"
-if [[ -n ${cfg_MAC_DESKTOP_MIN_APP_VERSION:-} && ! $cfg_MAC_DESKTOP_MIN_APP_VERSION =~ ^[0-9][0-9A-Za-z.+-]{0,31}$ ]]; then
-    fail "MAC_DESKTOP_MIN_APP_VERSION must be an App version such as 0.2" \
-        "(starting with a digit; digits, letters, '.', '+' or '-'; at most 32 characters), got $cfg_MAC_DESKTOP_MIN_APP_VERSION"
-fi
-if [[ ! $min_protocol =~ ^0+$ && -z ${cfg_MAC_DESKTOP_MIN_APP_VERSION:-} ]]; then
-    fail "MAC_DESKTOP_MIN_PROTOCOL_VERSION=$min_protocol requires MAC_DESKTOP_MIN_APP_VERSION," \
-        "the first App version that speaks protocol $min_protocol (for example 0.2)"
+    fail "MAC_DESKTOP_MIN_PROTOCOL_VERSION must be a non-negative integer (at most 9 digits), got $min_protocol"
+if [[ ! $min_protocol =~ ^0+$ ]]; then
+    [[ -n ${cfg_MAC_DESKTOP_MIN_APP_VERSION:-} ]] ||
+        fail "MAC_DESKTOP_MIN_PROTOCOL_VERSION=$min_protocol requires MAC_DESKTOP_MIN_APP_VERSION," \
+            "the first App version that speaks protocol $min_protocol (for example 0.2)"
+    [[ $cfg_MAC_DESKTOP_MIN_APP_VERSION =~ ^[0-9][0-9A-Za-z.+-]{0,31}$ ]] ||
+        fail "MAC_DESKTOP_MIN_APP_VERSION must be an App version such as 0.2" \
+            "(starting with a digit; digits, letters, '.', '+' or '-'; at most 32 characters)," \
+            "got $cfg_MAC_DESKTOP_MIN_APP_VERSION"
 fi
 
 turn_template="$deploy_dir/turnserver.conf.template"
