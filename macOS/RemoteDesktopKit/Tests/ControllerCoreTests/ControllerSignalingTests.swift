@@ -2083,7 +2083,7 @@ private let qualitySamples: [(Double?, Double?, Double?, ControllerSessionStatis
             id: "receive", timestampSeconds: 5, framesPerSecond: 60, framesDecoded: 50,
             bytesReceived: nil, packetsReceived: nil, packetsLost: nil,
             jitterBufferDelay: 0.8, jitterBufferEmittedCount: 100, totalDecodeTime: 0.2, totalProcessingDelay: 1,
-            framesDropped: 7, freezeCount: 2, totalFreezesDuration: 0.75, decoderImplementation: "VideoToolbox",
+            framesDropped: 7, stalls: VideoStalls(count: 2, duration: .milliseconds(750)), decoderImplementation: "VideoToolbox",
             jitterBufferTargetDelay: 1.2, frameWidth: 1280, frameHeight: 720,
             recovery: .init(nackCount: 12, pliCount: 3, firCount: 0, retransmittedPackets: 9,
                             fecPacketsReceived: 40, observedFECRecoveries: 2)
@@ -5747,7 +5747,7 @@ private final class SlowHostPasteboard: NSObject, SystemPasteboardAccess, NSPast
 
     func sendCursor(_ shape: CursorShape) async -> Bool {
         await shape.send(bufferedAmount: {
-            if buffered > 224 * 1024 { backpressure.continuation.yield() }
+            if buffered > 1_024 { backpressure.continuation.yield() }
             return buffered
         }, write: write)
     }

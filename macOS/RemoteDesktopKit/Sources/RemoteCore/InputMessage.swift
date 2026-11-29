@@ -63,6 +63,8 @@ public struct InputMessage: Codable, Equatable, Sendable {
     public let eventID: UInt64
     public let action: Action
     public let modifierFlags: CGEventFlags?
+    /// When the WebRTC thread delivered the message, before it waited for the main thread. Not sent.
+    package var receivedAt: ContinuousClock.Instant?
 
     public init(_ eventID: UInt64, _ action: Action) {
         self.eventID = eventID
@@ -74,6 +76,10 @@ public struct InputMessage: Codable, Equatable, Sendable {
         self.eventID = eventID
         action = .move(point)
         self.modifierFlags = modifierFlags
+    }
+
+    public static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.eventID == rhs.eventID && lhs.action == rhs.action && lhs.modifierFlags == rhs.modifierFlags
     }
 
     private enum Field: String, CodingKey {

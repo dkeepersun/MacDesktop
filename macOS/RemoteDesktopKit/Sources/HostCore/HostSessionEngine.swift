@@ -210,6 +210,7 @@ public enum HostSessionState: Equatable, Sendable {
     private var lastHoverID: UInt64?
     private var pendingInputResults: [InputMessage] = []
     @ObservationIgnored private var pendingVideoDiagnostics: HostVideoDiagnostics?
+    @ObservationIgnored private var inputTiming = HostInputTimingWindow()
     private var inputSendRetry: Task<Void, Never>?
     private var cleanupTask: Task<Void, Never>?
     private var sessionCleanup: Task<Void, Never>?
@@ -551,10 +552,11 @@ public enum HostSessionState: Equatable, Sendable {
                 guard !Task.isCancelled, let current, self?.session === current else { return }
                 let report = await peer.readStatistics()
                 guard !Task.isCancelled, let self, self.session === current,
-                      let sample = videoSampling?.sample(
+                      var sample = videoSampling?.sample(
                         report, encoderAcceleration: peer.encoderAcceleration, counts: capture.frameCounts, at: clock.now
                       )
                 else { return }
+                sample.inputTiming = inputTiming.take()
                 recordVideoDiagnostics(
                     "主机画面采样", sample: sample, largestKeyFrameBytes: report.outboundVideo?.largestKeyFrameBytes
                 )
@@ -942,6 +944,7 @@ public enum HostSessionState: Equatable, Sendable {
 
     private func startInput(for session: SignalingSession) {
         inputOpen = true
+        inputTiming.reset()
         lastInputID = nil
         lastHoverID = nil
         highestPostedMouseEventID = nil
@@ -1013,9 +1016,14 @@ public enum HostSessionState: Equatable, Sendable {
         inputTask = Task { [weak self, capture] in
             guard let self else { return }
             while inputOpen, let message = queuedInput.popFirst() {
+                let startedAt = now()
                 let executed = await apply(message, capture: capture)
                 let outcome = executed.map { $0 ? "executed" : "not executed" } ?? "no immediate result"
                 logInjectionResult(.debug, message.eventID, outcome)
+                if executed == true {
+                    inputTiming.executed(message.eventID, receivedAt: message.receivedAt,
+                                         startedAt: startedAt, injectedAt: now())
+                }
                 if let executed, inputOpen {
                     sendInputResult(InputMessage(message.eventID, executed ? .echo : .notExecuted), on: session)
                 }
@@ -1093,6 +1101,7 @@ public enum HostSessionState: Equatable, Sendable {
         let sent = peer.sendInput(result)
         logInputDebug("sendInput type=\(result.typeName) eventID=\(result.eventID) accepted=\(sent)",
                       logger: logger, rollingLog: diagnosticDebugLog)
+        if sent, result.action == .echo { inputTiming.echoSent(result.eventID, at: now()) }
         return sent
     }
 

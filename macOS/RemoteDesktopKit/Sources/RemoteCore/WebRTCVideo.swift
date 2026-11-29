@@ -21,6 +21,7 @@ import Synchronization
         return 1.0 / Double(metalView.preferredFramesPerSecond)
     }
     @ObservationIgnored public var onPictureReadyChanged: ((Bool) -> Void)?
+    @ObservationIgnored package nonisolated let stalls = VideoStallMonitor()
     @ObservationIgnored private var track: RTCVideoTrack?
     @ObservationIgnored private weak var renderer: SharedDisplayRenderer?
     @ObservationIgnored private var frameObserver: VideoFrameObserver?
@@ -33,8 +34,9 @@ import Synchronization
         if let renderer { self.track?.remove(renderer) }
         self.track = track
         frameSize = nil
+        stalls.reset()
         frameObserver = track.map { track in
-            let observer = VideoFrameObserver { [weak self] observer, size in
+            let observer = VideoFrameObserver(stalls: stalls) { [weak self] observer, size in
                 guard let self, frameObserver === observer else { return }
                 frameSize = size
             }
@@ -82,9 +84,11 @@ import Synchronization
 
 @MainActor private final class VideoFrameObserver: NSObject, RTCVideoRenderer {
     private let latestSize = Mutex<CGSize?>(nil)
+    private let stalls: VideoStallMonitor
     private let sizeChanged: @MainActor (VideoFrameObserver, CGSize) -> Void
 
-    init(sizeChanged: @escaping @MainActor (VideoFrameObserver, CGSize) -> Void) {
+    init(stalls: VideoStallMonitor, sizeChanged: @escaping @MainActor (VideoFrameObserver, CGSize) -> Void) {
+        self.stalls = stalls
         self.sizeChanged = sizeChanged
     }
 
@@ -92,6 +96,7 @@ import Synchronization
 
     nonisolated func renderFrame(_ frame: RTCVideoFrame?) {
         guard let frame, frame.width > 0, frame.height > 0 else { return }
+        stalls.frame(rtpTimestamp: UInt32(bitPattern: frame.timeStamp), at: .now)
         let rotated = frame.rotation == ._90 || frame.rotation == ._270
         let size = CGSize(width: Int(rotated ? frame.height : frame.width),
                           height: Int(rotated ? frame.width : frame.height))
