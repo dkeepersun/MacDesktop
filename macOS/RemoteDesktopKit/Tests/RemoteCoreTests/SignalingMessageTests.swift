@@ -31,10 +31,24 @@ var protocolFixtureRoot: URL {
     .registerController(name: "MacBook", installationID: "controller-1", accessKey: "key"),
     .registerControllerTest(name: "MacBook", installationID: "controller-1"),
 ])
-func registrationCarriesProtocolAndAppVersion(payload: SignalingMessage.Payload) throws {
+func registrationCarriesProtocolVersion(payload: SignalingMessage.Payload) throws {
     let json = try JSONSerialization.jsonObject(with: JSONEncoder().encode(SignalingMessage(payload))) as? [String: Any]
     #expect(json?["protocolVersion"] as? Int == 1)
-    #expect(json?["appVersion"] as? String == Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String)
+}
+
+@Test func appVersionIsTheBundlesShortVersion() throws {
+    let app = FileManager.default.temporaryDirectory.appending(path: "\(UUID().uuidString).app")
+    defer { try? FileManager.default.removeItem(at: app) }
+    let contents = app.appending(path: "Contents")
+    try FileManager.default.createDirectory(at: contents, withIntermediateDirectories: true)
+    let info: [String: Any] = [
+        "CFBundleIdentifier": "com.dkeepersun.macdesktop.test", "CFBundleShortVersionString": "0.3.1",
+        "CFBundleVersion": "42",
+    ]
+    try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
+        .write(to: contents.appending(path: "Info.plist"))
+    let bundle = try #require(Bundle(url: app))
+    #expect(SignalingMessage.appVersion(of: bundle) == "0.3.1")
 }
 
 @Test func otherMessagesCarryNoProtocolVersion() throws {

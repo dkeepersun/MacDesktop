@@ -225,10 +225,12 @@ private func sendFrame(_ data: Data, opcode: NWProtocolWebSocket.Opcode = .text,
 }
 
 @Test(.timeLimit(.minutes(1)), arguments: [
-    (#"{"minimumProtocolVersion":2,"minimumAppVersion":"0.2"}"#, "0.2" as String?),
-    (#"{"minimumProtocolVersion":2}"#, nil),
+    ("请升级到 0.2 或更高版本", "0.2" as String?),
+    ("请升级到 1.10.3-beta+45 或更高版本", "1.10.3-beta+45"),
+    ("", nil),
     ("upgrade required", nil),
-    (#"{"minimumProtocolVersion":2,"minimumAppVersion":"0.2\n请下载"}"#, nil),
+    ("请升级到 0.2\n请下载 或更高版本", nil),
+    ("请升级到  或更高版本", nil),
 ])
 @MainActor private func signalingSocketReportsUpgradeRequired(reason: String, minimumAppVersion: String?) async throws {
     let (run, server, cleanup) = try await startSignalingExchange(role: .host) { _ in }

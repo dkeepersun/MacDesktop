@@ -197,12 +197,12 @@ public final class SignalingSocket: SignalingConnection, Sendable {
         }
     }
 
-    /// The version is shown to people, so only a plain version number from the close reason is used.
+    /// The Go service's close reason is the prompt 「请升级到 x.y 或更高版本」, which older Apps show as is.
+    /// Only a plain version number is taken from it, the same form the Go service accepts as its minimum.
     private static func minimumAppVersion(inCloseReason data: Data?) -> String? {
-        struct Requirement: Decodable { let minimumAppVersion: String? }
-        guard let data, let version = try? JSONDecoder().decode(Requirement.self, from: data).minimumAppVersion,
-              version.wholeMatch(of: /[0-9][0-9A-Za-z.+\-]{0,31}/) != nil else { return nil }
-        return version
+        guard let data, let reason = String(data: data, encoding: .utf8),
+              let match = reason.wholeMatch(of: /请升级到 ([0-9][0-9A-Za-z.+\-]{0,31}) 或更高版本/) else { return nil }
+        return String(match.1)
     }
 
     private func send(_ data: Data, metadata: NWProtocolWebSocket.Metadata) async throws {

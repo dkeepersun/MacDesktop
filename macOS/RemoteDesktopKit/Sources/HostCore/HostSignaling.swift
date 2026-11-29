@@ -138,14 +138,14 @@ public enum HostGoServiceConnectionState: Equatable {
                 switch exit {
                 case .deviceRemoved:
                     failureReason = "设备已被机主移除"
-                case .accessDenied, .replaced, .upgradeRequired:
-                    connection = nil
-                    guard !Task.isCancelled, shutdownTask == nil else { return }
-                    connectionState = switch exit {
-                    case .accessDenied: .accessDenied
-                    case let .upgradeRequired(minimumAppVersion): .upgradeRequired(minimumAppVersion: minimumAppVersion)
-                    default: .unavailable(reason: "同一主机已从另一处连接")
-                    }
+                case .accessDenied:
+                    stopRetrying(.accessDenied)
+                    return
+                case .replaced:
+                    stopRetrying(.unavailable(reason: "同一主机已从另一处连接"))
+                    return
+                case let .upgradeRequired(minimumAppVersion):
+                    stopRetrying(.upgradeRequired(minimumAppVersion: minimumAppVersion))
                     return
                 }
             } catch {
@@ -165,5 +165,11 @@ public enum HostGoServiceConnectionState: Equatable {
             }
             delay = min(delay * 2, 30)
         }
+    }
+
+    private func stopRetrying(_ state: HostGoServiceConnectionState) {
+        connection = nil
+        guard !Task.isCancelled, shutdownTask == nil else { return }
+        connectionState = state
     }
 }

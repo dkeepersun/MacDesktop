@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -19,7 +18,8 @@ func startVersionTestServer(t *testing.T, minimumProtocol, minimumApp string) st
 	return startRegistryTestServer(t).URL
 }
 
-func expectUpgradeRequired(t *testing.T, connection *websocket.Conn, wantProtocol int, wantApp string) {
+// Apps that predate DKS-257 show a close reason's text as is, so the reason is the prompt itself.
+func expectUpgradeRequired(t *testing.T, connection *websocket.Conn, wantReason string) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
@@ -28,15 +28,8 @@ func expectUpgradeRequired(t *testing.T, connection *websocket.Conn, wantProtoco
 	if !errors.As(err, &closeErr) || closeErr.Code != upgradeRequired {
 		t.Fatalf("registration closed with %v; want upgrade required (4006)", err)
 	}
-	var reason struct {
-		MinimumProtocolVersion int    `json:"minimumProtocolVersion"`
-		MinimumAppVersion      string `json:"minimumAppVersion"`
-	}
-	if err := json.Unmarshal([]byte(closeErr.Reason), &reason); err != nil {
-		t.Fatalf("close reason %q is not the upgrade requirement: %v", closeErr.Reason, err)
-	}
-	if reason.MinimumProtocolVersion != wantProtocol || reason.MinimumAppVersion != wantApp {
-		t.Fatalf("close reason = %+v; want protocol %d, app %q", reason, wantProtocol, wantApp)
+	if closeErr.Reason != wantReason {
+		t.Fatalf("close reason = %q; want %q", closeErr.Reason, wantReason)
 	}
 }
 
@@ -63,7 +56,7 @@ func TestRegistrationBelowMinimumProtocolVersionIsToldToUpgrade(t *testing.T) {
 			}
 			old := dialWebSocketPeer(t, baseURL, nil)
 			send(t, old, message)
-			expectUpgradeRequired(t, old, 2, "0.2")
+			expectUpgradeRequired(t, old, "请升级到 0.2 或更高版本")
 		})
 	}
 

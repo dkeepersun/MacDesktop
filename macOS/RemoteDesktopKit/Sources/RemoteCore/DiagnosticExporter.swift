@@ -56,7 +56,7 @@ public final class DiagnosticExporter: Sendable {
     @MainActor public func exportToDesktop(
         sessionStatistics: String?, permissions: [String], serverAddress: String, accessKey: String
     ) {
-        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "未知"
+        let version = SignalingMessage.appVersion ?? "未知"
         let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "未知"
         startExport(to: nil, version: version, build: build, sessionStatistics: sessionStatistics,
                     permissions: permissions, serverAddress: serverAddress, accessKey: accessKey) { result in

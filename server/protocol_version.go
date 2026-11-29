@@ -1,7 +1,6 @@
 package main
 
 import (
-	"encoding/json"
 	"fmt"
 	"os"
 	"regexp"
@@ -13,7 +12,6 @@ import (
 )
 
 // upgradeRequired closes a registration whose protocol version is below the Go service's minimum.
-// The close reason is a JSON object with minimumProtocolVersion and minimumAppVersion.
 const upgradeRequired websocket.StatusCode = 4006
 
 const maxAppVersionBytes = 64
@@ -52,13 +50,11 @@ func (requirement versionRequirement) rejects(message *registration) bool {
 	return message.ProtocolVersion >= 0 && message.ProtocolVersion < requirement.protocol
 }
 
-// closeReason fits the 123-byte WebSocket limit because the App version is at most 32 bytes.
+// closeReason is the prompt itself: Apps that predate DKS-257 show a close reason's text as is.
+// Newer Apps read the version back from it. It fits the 123-byte WebSocket limit because the
+// App version is at most 32 bytes.
 func (requirement versionRequirement) closeReason() string {
-	reason, _ := json.Marshal(struct {
-		MinimumProtocolVersion int    `json:"minimumProtocolVersion"`
-		MinimumAppVersion      string `json:"minimumAppVersion"`
-	}{requirement.protocol, requirement.app})
-	return string(reason)
+	return "请升级到 " + requirement.app + " 或更高版本"
 }
 
 func validRegistrationVersion(message *registration) bool {

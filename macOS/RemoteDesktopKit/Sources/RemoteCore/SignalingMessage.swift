@@ -106,7 +106,11 @@ public struct SessionResume: Codable, Equatable, Sendable {
 public struct SignalingMessage: Codable, Equatable, Sendable {
     /// Registrations carry it. Unversioned registrations predate DKS-257 and count as protocol 0.
     package static let currentProtocolVersion = 1
-    package static let appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+    package static let appVersion = appVersion(of: .main)
+
+    package static func appVersion(of bundle: Bundle) -> String? {
+        bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+    }
 
     /// A well-formed message whose `type` this build does not know. The receive loop skips it.
     package struct UnknownType: Error {
