@@ -1786,9 +1786,9 @@ enum MouseInputDropReason: String {
         let (releaseFinished, completion) = AsyncStream.makeStream(of: Void.self)
         shutdownRelease = (nextInputID, completion)
         // A successful send can still be queued in SCTP. Leave time for the host to echo execution.
-        let deadline = ContinuousClock.now + .milliseconds(500)
-        let timeout = Task {
-            do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
+        let deadline = now() + .milliseconds(500)
+        let timeout = Task { [sleepUntil] in
+            do { try await sleepUntil(deadline) } catch { return }
             completion.finish()
         }
         clearInputQueue(enqueueRelease: true)

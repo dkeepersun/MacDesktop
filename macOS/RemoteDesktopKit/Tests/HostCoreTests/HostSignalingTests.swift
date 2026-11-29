@@ -561,6 +561,73 @@ private func loggedSession(_ message: String, since date: Date) async throws -> 
     #expect(summary.contains("平均编码耗时：4 ms"))
 }
 
+/// Each shutdown step waits for the injected one-second budget and no longer, so a stuck end notification or a
+/// signaling close that ignores cancellation cannot keep the host from quitting.
+@Test(.timeLimit(.minutes(1))) @MainActor func quittingHostGivesEachStuckShutdownStepItsOneSecondBudget() async throws {
+    let budgets = SuspendedAdapterCalls()
+    let stuck = SuspendedAdapterCalls()
+    var budgetsRequested: [Duration] = []
+    let signaling = HostSignaling()
+    signaling.shutdownStepSleep = { budget in
+        budgetsRequested.append(budget)
+        try await budgets.start()
+    }
+    let notifications = RecordingHostNotifications()
+    notifications.beforePost = { body in
+        if body == "工作电脑 已断开" { try? await stuck.start() }
+    }
+    let socket = HostSignalingConnection()
+    var closes = 0
+    socket.beforeClosing = {
+        closes += 1
+        try? await stuck.start()
+    }
+    let peer = OfferPeer()
+    let host = HostSessionEngine(
+        capture: Capture(), notifications: notifications, access: grantedHostPermissions(),
+        makePeer: { _, _ in peer }, send: signaling.send
+    )
+    defer {
+        budgets.finishPending()
+        stuck.finishPending()
+    }
+    signaling.connect(engine: host, name: "主机", installationID: "h") { socket }
+    try await waitFor { signaling.connectionState == .connected }
+    try #require(signaling.connectionState == .connected)
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "s", iceServers: [], controllerName: "工作电脑")))
+    peer.onInput?(.opened)
+    try await waitFor { notifications.bodies.count == 1 }
+    try #require(notifications.bodies.count == 1)
+
+    var finished = false
+    let shutdown = Task {
+        await signaling.shutdown(engine: host)
+        finished = true
+    }
+    var stuckSteps = stuck.started.stream.makeAsyncIterator()
+    var budgetStarts = budgets.started.stream.makeAsyncIterator()
+
+    // The end notification is stuck: quitting waits for its budget before closing signaling.
+    _ = try #require(await stuckSteps.next())
+    let notificationBudget = try #require(await budgetStarts.next())
+    #expect(budgetsRequested == [.seconds(1)])
+    try await Task.sleep(for: .milliseconds(50))
+    #expect(!finished)
+    #expect(closes == 0)
+    budgets.finish(notificationBudget)
+
+    // The close is stuck as well and gets a budget of its own; quitting returns once that budget ends.
+    _ = try #require(await stuckSteps.next())
+    let closeBudget = try #require(await budgetStarts.next())
+    #expect(budgetsRequested == [.seconds(1), .seconds(1)])
+    #expect(closes == 1)
+    try await Task.sleep(for: .milliseconds(50))
+    #expect(!finished)
+    budgets.finish(closeBudget)
+    await shutdown.value
+    #expect(finished)
+}
+
 @MainActor private final class RecordingHostNotifications: HostNotificationAccess {
     var authorization = HostNotificationAuthorization.authorized
     var bodies: [String] = []
@@ -4003,6 +4070,7 @@ private enum ProbeFailure: Error {
     var beforeReturningFromSend: @MainActor (SignalingMessage) async throws -> Void = { _ in }
     var beforeReceiving: @MainActor (SignalingMessage) -> Void = { _ in }
     var afterReceiving: @MainActor () throws -> Void = {}
+    var beforeClosing: @MainActor () async -> Void = {}
 
     func send(_ message: SignalingMessage) async throws {
         sent.append(message)
@@ -4010,6 +4078,7 @@ private enum ProbeFailure: Error {
     }
 
     func close(with code: NWProtocolWebSocket.CloseCode.Defined, finalMessage _: SignalingMessage?) async {
+        await beforeClosing()
         incoming.continuation.finish()
     }
 
