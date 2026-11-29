@@ -76,7 +76,8 @@ func TestInputFixturesRoundTrip(t *testing.T) {
 		MomentumPhase *uint32   `json:"momentumPhase,omitempty"`
 	}
 	fixtures := []string{
-		"input/mouseMove", "input/mouseDown", "input/mouseUp", "input/keyDown", "input/keyDown-repeat",
+		"input/mouseMove", "input/mouseDown", "input/mouseDown-middle", "input/mouseUp", "input/mouseUp-forward",
+		"input/keyDown", "input/keyDown-repeat",
 		"input/keyDown-macOSAuxiliary", "input/keyUp", "input/keyUp-macOSVirtual", "input/releaseAll",
 		"input/inputEcho", "input/inputNotExecuted", "input/scroll-trackpad", "input/scroll-momentum",
 		"input/scroll-wheel", "pointer/mouseMove",

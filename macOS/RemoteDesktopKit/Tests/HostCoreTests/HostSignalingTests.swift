@@ -1136,7 +1136,7 @@ private enum SessionPowerEnd: CaseIterable {
     #expect(posted.count == 4)
 }
 
-@Test(.timeLimit(.minutes(1)), arguments: [MouseButton.left, .right])
+@Test(.timeLimit(.minutes(1)), arguments: MouseButton.allCases)
 @MainActor func hostDiscardsLateHoverWhileAMouseButtonIsHeld(button: MouseButton) async throws {
     let peer = OfferPeer()
     var posted: [PostedMouseEvent] = []
@@ -1202,6 +1202,58 @@ private enum SessionPowerEnd: CaseIterable {
         PostedMouseEvent(kind: .up(.right), point: centerOnDisplay, clickCount: 1),
     ])
     await host.close()
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func hostDragsAndReleasesMiddleAndSideButtonsWhenTheSessionEnds() async throws {
+    let peer = OfferPeer()
+    var posted: [PostedMouseEvent] = []
+    let host = HostSessionEngine(capture: Capture(), access: grantedHostPermissions(), inject: { event in
+        posted.append(event)
+        return true
+    }, makePeer: { _, _ in peer }, send: { _ in })
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
+    let deliver = try #require(peer.onInput)
+    let center = CGPoint(x: 0.5, y: 0.5)
+    deliver(.message(InputMessage(1, .down(.middle, 1, center))))
+    deliver(.message(InputMessage(2, .move(CGPoint(x: 1, y: 1)))))
+    deliver(.message(InputMessage(3, .up(.middle, 1, center))))
+    deliver(.message(InputMessage(4, .down(.back, 1, center))))
+    deliver(.message(InputMessage(5, .down(.forward, 1, center))))
+    #expect(await echoIDs(through: 5, from: peer.echoes.stream) == [1, 2, 3, 4, 5])
+
+    try await host.receive(SignalingMessage(.sessionEnded(sessionID: "session-1", reason: .controllerDisconnected)))
+    try await waitFor { posted.count == 7 }
+    let centerOnDisplay = CGPoint(x: 0, y: 275)
+    let corner = CGPoint(x: 399, y: 499)
+    #expect(posted == [
+        PostedMouseEvent(kind: .down(.middle), point: centerOnDisplay, clickCount: 1),
+        PostedMouseEvent(kind: .drag(.middle), point: corner, clickCount: 1),
+        PostedMouseEvent(kind: .up(.middle), point: centerOnDisplay, clickCount: 1),
+        PostedMouseEvent(kind: .down(.back), point: centerOnDisplay, clickCount: 1),
+        PostedMouseEvent(kind: .down(.forward), point: centerOnDisplay, clickCount: 1),
+        PostedMouseEvent(kind: .up(.forward), point: centerOnDisplay, clickCount: 1),
+        PostedMouseEvent(kind: .up(.back), point: centerOnDisplay, clickCount: 1),
+    ])
+    await host.close()
+}
+
+@Test(arguments: MouseButton.allCases)
+func quartzMouseEventsCarryTheirButtonNumber(button: MouseButton) throws {
+    let point = CGPoint(x: 12, y: 34)
+    let (down, up, drag): (CGEventType, CGEventType, CGEventType) = switch button {
+    case .left: (.leftMouseDown, .leftMouseUp, .leftMouseDragged)
+    case .right: (.rightMouseDown, .rightMouseUp, .rightMouseDragged)
+    case .middle, .back, .forward: (.otherMouseDown, .otherMouseUp, .otherMouseDragged)
+    }
+    for (kind, type) in [(PostedMouseEvent.Kind.down(button), down), (.up(button), up), (.drag(button), drag)] {
+        let event = try #require(QuartzInputInjector.makeEvent(
+            PostedMouseEvent(kind: kind, point: point, clickCount: 2, flags: .maskShift)))
+        #expect(event.type == type)
+        #expect(event.getIntegerValueField(.mouseEventButtonNumber) == Int64(button.buttonNumber))
+        #expect(event.getIntegerValueField(.mouseEventClickState) == 2)
+        #expect(event.location == point)
+        #expect(event.flags.contains(.maskShift))
+    }
 }
 
 @Test(.timeLimit(.minutes(1))) @MainActor func hostPostsPixelScrollEventsWithTheirPhases() async throws {
@@ -1857,7 +1909,7 @@ private enum ReleaseTrigger: CaseIterable {
     await host.close()
 }
 
-@Test(.timeLimit(.minutes(1)), arguments: [MouseButton.left, .right])
+@Test(.timeLimit(.minutes(1)), arguments: MouseButton.allCases)
 @MainActor func hostRecoversARejectedMouseUpWithoutMoreInput(button: MouseButton) async throws {
     let peer = OfferPeer()
     let mouse = RecordingMouseInjector(blockedReleases: [button])

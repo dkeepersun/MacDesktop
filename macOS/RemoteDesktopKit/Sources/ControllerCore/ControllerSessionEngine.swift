@@ -11,6 +11,31 @@ public enum ControllerMouseEvent {
     case scroll(ScrollInput)
 }
 
+public extension ControllerMouseEvent {
+    /// The press or release an AppKit mouse button event forwards; nil for other events and for buttons past the fifth.
+    init?(buttonEvent event: NSEvent) {
+        let (button, isDown): (MouseButton?, Bool) = switch event.type {
+        case .leftMouseDown: (.left, true)
+        case .leftMouseUp: (.left, false)
+        case .rightMouseDown: (.right, true)
+        case .rightMouseUp: (.right, false)
+        case .otherMouseDown: (MouseButton(otherButtonNumber: event.buttonNumber), true)
+        case .otherMouseUp: (MouseButton(otherButtonNumber: event.buttonNumber), false)
+        default: (nil, false)
+        }
+        guard let button else { return nil }
+        self = isDown ? .down(button, event.clickCount) : .up(button, event.clickCount)
+    }
+}
+
+public extension MouseButton {
+    /// The button of an AppKit `otherMouse` event: the middle or a side button, never left or right.
+    init?(otherButtonNumber number: Int) {
+        guard let button = MouseButton(buttonNumber: number), button != .left, button != .right else { return nil }
+        self = button
+    }
+}
+
 enum MouseInputDropReason: String {
     case noPicture, windowNotKey, applicationInactive, localControl, outsidePicture, fileDrag
     case inputUnavailable, invalidClickCount, duplicateDown, unmatchedUp
