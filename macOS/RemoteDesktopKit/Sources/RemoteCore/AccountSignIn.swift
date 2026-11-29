@@ -112,7 +112,7 @@ extension AccountClient: AccountService {}
     private static func restoredState(_ stored: StoredDeviceCredential?, serverAddress: String) -> State {
         guard let stored else { return .signedOut(reason: nil) }
         guard stored.belongs(to: serverAddress) else {
-            return .signedOut(reason: "服务器地址变了，请重新登录。")
+            return .signedOut(reason: "Go 服务地址变了，请重新登录。")
         }
         return .signedIn(stored)
     }

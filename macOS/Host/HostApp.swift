@@ -176,7 +176,7 @@ private struct HostSetup: View {
                         .foregroundStyle(.secondary)
                     switch signaling.signInNotice {
                     case .usingAccessKey:
-                        Text("现在用访问密钥连接，可以先不登录：控制端登录还没上线。登录后，只有登录同一账号的控制端能看到这台主机；以后要改回访问密钥，得先请机主在管理台移除这台主机。")
+                        Text("现在用访问密钥连接，可以先不登录。登录后，只有登录同一账号的控制端能看到这台主机；以后要改回访问密钥，得先请机主在管理台移除这台主机。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     case .offline:

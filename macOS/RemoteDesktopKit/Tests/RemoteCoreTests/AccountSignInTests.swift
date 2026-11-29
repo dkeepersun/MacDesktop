@@ -150,7 +150,7 @@ private let server = "https://desktop.example:9443"
     let stored = StoredDeviceCredential(credential: "old", accountID: "A", email: "owner@example.com",
                                         serverAddress: "https://old.example:9443")
     let signIn = makeSignIn(storage: MemoryCredentialStorage(stored))
-    #expect(signIn.state == .signedOut(reason: "服务器地址变了，请重新登录。"))
+    #expect(signIn.state == .signedOut(reason: "Go 服务地址变了，请重新登录。"))
 
     signIn.serverAddressChanged(to: " wss://old.example:9443 ")
     #expect(signIn.state == .signedIn(stored))
@@ -189,6 +189,6 @@ private let server = "https://desktop.example:9443"
     release.yield()
     await pending.value
 
-    #expect(signIn.state == .signedOut(reason: "服务器地址变了，请重新登录。"))
+    #expect(signIn.state == .signedOut(reason: "Go 服务地址变了，请重新登录。"))
     #expect(storage.current?.serverAddress == server)
 }
