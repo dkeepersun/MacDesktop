@@ -155,6 +155,8 @@ private struct HostSetup: View {
     let account: AccountSignIn
     let signaling: HostSignaling
     let loginItem: HostLoginItemSettings
+    let autoLogin: HostAutoLogin
+    let screenLockSetting: HostScreenLockSetting
     let signOut: () -> Void
 
     var body: some View {
@@ -198,6 +200,24 @@ private struct HostSetup: View {
             }
             section("3. 开机自动启动", done: loginItem.isEnabled) {
                 HostLoginItemRows(loginItem: loginItem)
+            }
+            section("4. 开机自动登录", done: autoLogin.isEnabled) {
+                Text(autoLogin.detail)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                if let title = autoLogin.settingsButtonTitle {
+                    Button(title, action: autoLogin.openSettings)
+                }
+            }
+            section("5. 不自动锁屏", done: screenLockSetting.isOff) {
+                Text(screenLockSetting.detail)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                if let title = screenLockSetting.settingsButtonTitle {
+                    Button(title, action: screenLockSetting.openSettings)
+                }
             }
             if !engine.permissions.requiresGuidance, account.credential != nil, loginItem.isEnabled,
                signaling.connectionState == .connected {
@@ -301,6 +321,8 @@ private struct HostPermissionRows: View {
 private final class HostStartup: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let diagnostics = DiagnosticExporter(role: .host)
     private let loginItem = HostLoginItemSettings()
+    private let autoLogin = HostAutoLogin()
+    private let screenLockSetting = HostScreenLockSetting()
     private lazy var identity = InstallationIdentity(name: UserDefaults.standard.string(forKey: "hostName"))
     private lazy var serverAddress = ServerAddress.resolve()
     lazy var account = AccountSignIn(
@@ -314,6 +336,7 @@ private final class HostStartup: NSObject, NSApplicationDelegate, NSWindowDelega
         notifications: SystemHostNotifications(),
         access: SystemHostPermissionAccess(),
         displayModes: SessionDisplayModes(control: CoreGraphicsDisplayModes()),
+        screenLock: SystemHostScreenLock(),
         diagnosticDebugLog: diagnostics.debugLog,
         cursorSource: SystemCursorSource(),
         clipboard: SystemClipboard.general,
@@ -356,12 +379,17 @@ private final class HostStartup: NSObject, NSApplicationDelegate, NSWindowDelega
 
     private func startRefreshingLoginItem() {
         loginItem.refresh()
+        autoLogin.refresh()
+        Task { await screenLockSetting.refresh() }
         if loginItemStatusTask == nil {
-            loginItemStatusTask = Task { [loginItem] in
+            loginItemStatusTask = Task { [loginItem, autoLogin, screenLockSetting] in
                 while !Task.isCancelled {
                     do { try await Task.sleep(for: .seconds(1)) }
                     catch { return }
                     loginItem.refresh()
+                    autoLogin.refresh()
+                    // A slow read must not hold up the other checks.
+                    Task { await screenLockSetting.refresh() }
                 }
             }
         }
@@ -379,6 +407,7 @@ private final class HostStartup: NSObject, NSApplicationDelegate, NSWindowDelega
         if guide == nil {
             let content = HostWindowLayout.permissionGuide(
                 HostSetup(engine: engine, account: account, signaling: signaling, loginItem: loginItem,
+                          autoLogin: autoLogin, screenLockSetting: screenLockSetting,
                           signOut: { [weak self] in self?.signOut() })
             )
             guide = makeWindow(title: "设置主机", content: content)

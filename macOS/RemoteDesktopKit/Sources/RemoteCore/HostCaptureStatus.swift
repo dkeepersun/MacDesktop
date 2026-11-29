@@ -1,0 +1,69 @@
+import Foundation
+
+/// Why the host is not sending new pictures of the shared display, although the session continues.
+public enum HostCaptureInterruption: String, Codable, CaseIterable, Sendable {
+    /// Screen recording was revoked, or macOS is waiting for someone on the Mac mini to confirm it again.
+    case screenRecordingRevoked
+    /// Screen recording was granted again, but macOS only applies it after the host restarts.
+    case screenRecordingNeedsRestart
+    /// ScreenCaptureKit stopped the stream or could not start it.
+    case captureFailed
+    case displayDisconnected
+    case screenLocked
+    /// Capture runs but delivers no frames, even after waking the display and restarting capture once.
+    case noFrames
+    /// A reason this build does not know, such as one a newer host sends.
+    case other
+
+    public init(from decoder: Decoder) throws {
+        self = Self(rawValue: try decoder.singleValueContainer().decode(String.self)) ?? .other
+    }
+
+    public var title: String {
+        switch self {
+        case .screenRecordingRevoked: "Mac mini 上需要重新确认屏幕录制授权"
+        case .screenRecordingNeedsRestart: "Mac mini 上的屏幕录制授权要重启主机才生效"
+        case .captureFailed: "Mac mini 的画面采集出错"
+        case .displayDisconnected: "Mac mini 的共享显示器已断开"
+        case .screenLocked: "Mac mini 已锁定"
+        case .noFrames: "Mac mini 没有送出新画面"
+        case .other: "Mac mini 暂时没有画面"
+        }
+    }
+
+    public var guidance: String {
+        switch self {
+        case .screenRecordingRevoked:
+            "请在 Mac mini 上点「允许」，或在「系统设置 > 隐私与安全性 > 录屏与系统录音」里打开「主机」。授权恢复后画面自动恢复。"
+        case .screenRecordingNeedsRestart:
+            "请在 Mac mini 上重启主机（菜单栏「设置主机」里的「重启主机」），然后从控制端重新连接。"
+        case .captureFailed:
+            "主机会自动重试。一直没有画面时，请在 Mac mini 上重启主机。"
+        case .displayDisconnected:
+            "请接回 Mac mini 的显示器或显示器转接头，接回后画面自动恢复。"
+        case .screenLocked:
+            "锁屏时主机拿不到画面，远程也无法解锁，有人在 Mac mini 上解锁后画面自动恢复。"
+                + "为免无人值守的 Mac mini 被锁住，请在它的「系统设置 › 锁屏」里把「屏幕保护程序启动或显示器关闭后需要密码」设为「永不」，"
+                + "并关掉自动锁屏（「不活跃时启动屏幕保护程序」也设为「永不」）。"
+        case .noFrames:
+            "主机已唤醒显示器并重启采集，仍然没有画面。请检查 Mac mini 的显示器或转接头，有新画面时自动恢复。"
+        case .other:
+            "主机报告了这个版本不认识的原因。请把控制端升级到最新版本。"
+        }
+    }
+}
+
+/// The host's capture state, sent on the input channel when it changes and when the channel opens.
+///
+/// A missing `interruption` means capture works again. A controller that predates this message
+/// drops it like any other unknown input-channel message.
+public struct HostCaptureStatus: Codable, Equatable, Sendable {
+    private enum Kind: String, Codable { case hostCaptureStatus }
+    package static let maxFrameBytes = 256
+    private var type = Kind.hostCaptureStatus
+    public let interruption: HostCaptureInterruption?
+
+    public init(interruption: HostCaptureInterruption?) {
+        self.interruption = interruption
+    }
+}

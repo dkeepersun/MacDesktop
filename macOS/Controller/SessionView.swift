@@ -230,6 +230,13 @@ struct SessionView<Video: View, Permissions: View>: View {
             .foregroundStyle(.white)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(.black.opacity(0.62))
+        } else if controller.state.active, let interruption = controller.hostCaptureInterruption {
+            ContentUnavailableView(interruption.title, systemImage: "exclamationmark.triangle",
+                                   description: Text(interruption.guidance))
+                .foregroundStyle(.white)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(.black.opacity(0.62))
+                .allowsHitTesting(false)
         } else if video.frameSize == nil || !controller.state.active {
             Text(controller.accessKeyError ?? controller.state.label)
                 .foregroundStyle(.white)

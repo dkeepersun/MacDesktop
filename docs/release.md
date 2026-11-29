@@ -103,6 +103,19 @@ scripts/package.sh --development
 
 产物在 `dist/<版本>-dev/`，用 Apple Development 签名，不提交公证。这种 DMG 只能用来检查打包流程，发到别的 Mac 下载后会被 Gatekeeper 拦下。
 
+### 购买开发者计划后：持续屏幕采集授权
+
+macOS 15 起，系统会定期（15.0 正式版起约每月一次）要求在本机重新确认用 ScreenCaptureKit 录屏的 App。提示弹在 Mac mini 上，无人值守时没人点，主机就采集不到画面。主机现在会把这个原因发给控制端显示（DKS-271），但不能替人确认。
+
+Apple 为远程桌面类 App 提供受限 entitlement `com.apple.developer.persistent-content-capture`（Persistent Content Capture）。调研结论（2026-11，DKS-271）：
+
+- 用途：Apple 文档说明它表示「VNC 类 App 需要持续的屏幕采集权限」，适用 macOS 14.4 及以后。Apple DTS 在开发者论坛里说这个例外是给屏幕共享 App 的。
+- 条件：使用前必须提交 Apple 的「Persistent Content Capture Entitlement Request」表单，经 Apple 审批。受限 entitlement 要随 App ID 的描述文件下发，所以要付费的 Apple Developer Program 团队，免费的个人团队用不了。
+- 效果未证实：Apple 没有正式说明获批后能否完全不再弹每月确认。论坛里有开发者报告有效，没有官方确认。
+- 本单不申请。机主购买开发者计划后另开工单：提交申请表（说明主机是远程桌面的被控端），获批后在 developer.apple.com 给主机的 App ID 打开这项能力，在主机的 entitlements 文件里加这个键并重新生成描述文件，然后在 Mac mini 上验证一个多月不再弹出确认。新增 entitlement 是签名改动，不在没有审批的情况下提交。
+
+参考：[Apple 文档：Persistent Content Capture](https://developer.apple.com/documentation/bundleresources/entitlements/com.apple.developer.persistent-content-capture)、[开发者论坛：ScreenCaptureKit 与这个 entitlement](https://developer.apple.com/forums/thread/761641)、[TidBITS：Sequoia 改为每月确认](https://tidbits.com/2024/08/19/apple-reduces-excessive-sequoia-permission-requests-shifts-to-monthly)。
+
 ### 安装后用户仍要做的事
 
 签名和公证解决的是「能不能打开」。屏幕录制、辅助功能和本地网络这些系统权限，任何安装包都无法预先授予，用户首次启动时仍要授权一次：

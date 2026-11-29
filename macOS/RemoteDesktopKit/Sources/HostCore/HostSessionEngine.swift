@@ -63,6 +63,8 @@ public enum HostSessionState: Equatable, Sendable {
     var mainDisplay: SharedDisplayConfiguration? { get }
     var frameCounts: CaptureFrameCounts { get }
     var onDisplayConfigurationChange: (@MainActor () -> Void)? { get set }
+    /// Called when the system stops a running capture stream, not when `stop()` does.
+    var onCaptureStopped: (@MainActor (any Error) -> Void)? { get set }
     func checkScreenRecording() async throws
     func start(
         displayID: CGDirectDisplayID, configuration: SharedDisplayVideoConfiguration,
@@ -134,6 +136,9 @@ public enum HostSessionState: Equatable, Sendable {
     private static let inputQueueLimit = 256
     private static let inputResultQueueLimit = 256
     private static let interruptedSessionMenuDuration: Duration = .seconds(60)
+    private static let firstFrameTimeout: Duration = .seconds(2)
+    private static let firstCaptureRetryDelay: Duration = .seconds(2)
+    private static let longestCaptureRetryDelay: Duration = .seconds(30)
 
     public private(set) var state = HostSessionState.idle
     public private(set) var controllerName: String?
@@ -145,7 +150,11 @@ public enum HostSessionState: Equatable, Sendable {
     private var sessionAwaitingEndReasonID: String?
     private var selectedSessionPath: ICEConnectionPath?
     private var inputChannelReady = false
-    public var menuIcon: HostMenuIcon { state.menuIcon }
+    /// Why the shared display is not being captured while the session continues; nil while capture works.
+    public private(set) var captureInterruption: HostCaptureInterruption?
+    public var menuIcon: HostMenuIcon {
+        state.active && captureInterruption != nil ? .error : state.menuIcon
+    }
     public var canDisconnectSession: Bool {
         state.active || interruptedController.map { now() < $0.menuDisconnectExpiresAt } == true
     }
@@ -174,6 +183,8 @@ public enum HostSessionState: Equatable, Sendable {
         accessibilityRecovery.actions(granted: permissions.accessibility)
     }
     private let power: (any HostPowerManagement)?
+    private let screenLock: (any HostScreenLock)?
+    private let sleepBeforeFrameCheck: @MainActor (Duration) async throws -> Void
     private let notifications: (any HostNotificationAccess)?
     @ObservationIgnored private var notificationDelivery: Task<Void, Never>?
     @ObservationIgnored private var notificationPermissionCheck: Task<Void, Never>?
@@ -222,6 +233,7 @@ public enum HostSessionState: Equatable, Sendable {
     private var lastHoverID: UInt64?
     private var pendingInputResults: [InputMessage] = []
     @ObservationIgnored private var pendingVideoDiagnostics: HostVideoDiagnostics?
+    @ObservationIgnored private var pendingCaptureStatus: HostCaptureStatus?
     @ObservationIgnored private var inputTiming = HostInputTimingWindow()
     private var inputSendRetry: Task<Void, Never>?
     private var cleanupTask: Task<Void, Never>?
@@ -240,6 +252,17 @@ public enum HostSessionState: Equatable, Sendable {
     @ObservationIgnored private var screenCheckGeneration: UInt64 = 0
     @ObservationIgnored private var captureCheckGeneration: UInt64?
     @ObservationIgnored private var captureStartup: Task<Void, Error>?
+    /// Set once the session's own capture startup finished; from then on capture pauses instead of ending the session.
+    @ObservationIgnored private var captureEstablished = false
+    /// Set while capture is not running; the reason shows once nothing currently blocks capture.
+    @ObservationIgnored private var captureStopped: HostCaptureInterruption?
+    @ObservationIgnored private var captureNoFrames = false
+    /// After the stream fails, restarts back off so a pending system prompt is not hit every two seconds.
+    @ObservationIgnored private var captureRetry: (at: ContinuousClock.Instant, delay: Duration)?
+    @ObservationIgnored private var deliveredFramesAtStart: UInt64 = 0
+    @ObservationIgnored private var captureOperation: (id: UInt64, task: Task<Void, Never>)?
+    @ObservationIgnored private var lastCaptureOperationID: UInt64 = 0
+    @ObservationIgnored private var firstFrameCheck: Task<Void, Never>?
     @ObservationIgnored private var permissionWait: (
         sessionID: String, updates: AsyncStream<Void>.Continuation
     )?
@@ -250,6 +273,8 @@ public enum HostSessionState: Equatable, Sendable {
         notifications: (any HostNotificationAccess)? = nil,
         access: any HostPermissionAccess,
         displayModes: SessionDisplayModes? = nil,
+        screenLock: (any HostScreenLock)? = nil,
+        sleepBeforeFrameCheck: @escaping @MainActor (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
         inject: (@MainActor (PostedMouseEvent) -> Bool)? = nil,
         injectKey: (@MainActor (PostedKeyEvent) -> Bool)? = nil,
         injectScroll: (@MainActor (PostedScrollEvent) -> Bool)? = nil,
@@ -269,6 +294,8 @@ public enum HostSessionState: Equatable, Sendable {
         makePeer: @escaping MakeHostPeer, send: @escaping SendSignalingMessage
     ) {
         self.power = power
+        self.screenLock = screenLock
+        self.sleepBeforeFrameCheck = sleepBeforeFrameCheck
         self.notifications = notifications
         self.access = access
         self.displayModes = displayModes
@@ -322,8 +349,10 @@ public enum HostSessionState: Equatable, Sendable {
                 catch { return }
                 self?.schedulePermissionCheck()
                 self?.scheduleNotificationPermissionCheck()
+                self?.refreshCaptureInterruption(restart: true)
             }
         }
+        screenLock?.onChange = { [weak self] in self?.refreshCaptureInterruption(restart: true) }
     }
 
     deinit {
@@ -379,6 +408,8 @@ public enum HostSessionState: Equatable, Sendable {
         capture: any DisplayCapture, power: (any HostPowerManagement)? = nil,
         notifications: (any HostNotificationAccess)? = nil, access: any HostPermissionAccess,
         displayModes: SessionDisplayModes? = nil,
+        screenLock: (any HostScreenLock)? = nil,
+        sleepBeforeFrameCheck: @escaping @MainActor (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
         inject: (@MainActor (PostedMouseEvent) -> Bool)? = nil,
         injectKey: (@MainActor (PostedKeyEvent) -> Bool)? = nil,
         injectScroll: (@MainActor (PostedScrollEvent) -> Bool)? = nil,
@@ -395,6 +426,7 @@ public enum HostSessionState: Equatable, Sendable {
     ) {
         self.init(makeCapture: { capture }, permissionProbe: capture, power: power,
                   notifications: notifications, access: access, displayModes: displayModes,
+                  screenLock: screenLock, sleepBeforeFrameCheck: sleepBeforeFrameCheck,
                   inject: inject, injectKey: injectKey, injectScroll: injectScroll,
                   logInjectionResult: logInjectionResult, logVideoDiagnostics: logVideoDiagnostics,
                   logSessionEnd: logSessionEnd, diagnosticDebugLog: diagnosticDebugLog,
@@ -544,6 +576,17 @@ public enum HostSessionState: Equatable, Sendable {
             guard let current else { return }
             _ = self?.checkSharedDisplay(for: current)
         }
+        capture.onCaptureStopped = { [weak self, weak current] error in
+            guard let self, let current, session === current else { return }
+            // While the host itself stops, restarts or starts capture, the stream being replaced may report its
+            // stop; the operation reports its own failure.
+            guard captureOperation == nil, captureStartup == nil else {
+                logger.notice("Ignored a stop of the stream being replaced: \(String(describing: error), privacy: .public)")
+                return
+            }
+            logger.error("System stopped capture: \(String(describing: error), privacy: .public)")
+            captureFailed(error)
+        }
         startCursorSync(for: current, peer: peer)
         if replacingInterruptedSession, case let .background(mode, task) = inputReleaseRetry {
             task.cancel()
@@ -551,6 +594,7 @@ public enum HostSessionState: Equatable, Sendable {
         }
         startInput(for: current)
         videoSampling = HostVideoSampling(at: .now, counts: capture.frameCounts)
+        let deliveredBeforeStart = capture.frameCounts.delivered
         guard try await startCapture(capture, sharing: sharedDisplay, for: current, sendingTo: sink) else { return }
         startVideoSampling(for: current, peer: peer, capture: capture)
 
@@ -564,6 +608,9 @@ public enum HostSessionState: Equatable, Sendable {
                 capture, sharing: sharedDisplay, for: current, sendingTo: sink, replacingCapture: true
             ) else { return }
         }
+        captureEstablished = true
+        checkFirstFrame(after: deliveredBeforeStart, restartedOnce: false)
+        refreshCaptureInterruption(restart: true)
         try await current.announce(sdp, type: .offer, send: send)
     }
 
@@ -671,9 +718,177 @@ public enum HostSessionState: Equatable, Sendable {
 
     private func checkSharedDisplay(for current: SignalingSession) -> Bool {
         guard session === current else { return false }
-        if let sharedDisplay, capture?.mainDisplay == sharedDisplay { return true }
+        let mainDisplay = capture?.mainDisplay
+        // After startup, a display that goes offline pauses capture until it comes back.
+        if let sharedDisplay, mainDisplay == sharedDisplay || (mainDisplay == nil && captureEstablished) {
+            refreshCaptureInterruption(restart: true)
+            return true
+        }
         _ = finish(.sharedDisplayChanged, notify: true)
         return false
+    }
+
+    private static func captureInterruption(for error: any Error) -> HostCaptureInterruption {
+        switch error as? DisplayCaptureError {
+        case .screenRecordingDenied: .screenRecordingNeedsRestart
+        case .mainDisplayUnavailable: .displayDisconnected
+        case nil: .captureFailed
+        }
+    }
+
+    /// What currently keeps the shared display from being captured, apart from the capture stream itself.
+    private func captureBlocker(_ capture: any DisplayCapture) -> HostCaptureInterruption? {
+        switch permissions.screenRecording {
+        case .missing: return .screenRecordingRevoked
+        case .needsRestart: return .screenRecordingNeedsRestart
+        case .checking, .available: break
+        }
+        if screenLock?.isLocked == true { return .screenLocked }
+        return capture.mainDisplay == nil ? .displayDisconnected : nil
+    }
+
+    /// Pauses capture while something blocks it and restarts it once nothing does, without ending the session.
+    private func refreshCaptureInterruption(restart: Bool) {
+        guard let current = session, captureEstablished, let sharedDisplay, let capture, let sink = captureSink
+        else { return }
+        if capture.mainDisplay.map({ $0 != sharedDisplay }) == true {
+            _ = checkSharedDisplay(for: current)
+            return
+        }
+        let blocker = captureBlocker(capture)
+        if let blocker {
+            if captureStopped == nil { stopCapture(capture, for: current) }
+            captureStopped = blocker
+        } else if restart, captureStopped != nil, captureOperation == nil, permissions.screenRecording == .available,
+                  captureRetry.map({ now() >= $0.at }) ?? true {
+            restartCapture(capture, sharing: sharedDisplay, for: current, sendingTo: sink, wakingDisplay: false)
+        }
+        if captureNoFrames, capture.frameCounts.delivered > deliveredFramesAtStart { captureNoFrames = false }
+        publishCaptureInterruption(blocker ?? captureStopped ?? (captureNoFrames ? .noFrames : nil))
+    }
+
+    private func stopCapture(_ capture: any DisplayCapture, for current: SignalingSession) {
+        firstFrameCheck?.cancel()
+        firstFrameCheck = nil
+        let previous = captureOperation?.task
+        runCaptureOperation { [weak self] isCurrent in
+            await previous?.value
+            await capture.stop()
+            guard let self, session === current, !Task.isCancelled, isCurrent() else { return }
+            captureOperation = nil
+            refreshCaptureInterruption(restart: true)
+        }
+    }
+
+    /// Runs one capture stop or restart. A later operation supersedes it, and `isCurrent` then reports false.
+    private func runCaptureOperation(_ body: @escaping @MainActor (_ isCurrent: @escaping @MainActor () -> Bool) async -> Void) {
+        lastCaptureOperationID &+= 1
+        let id = lastCaptureOperationID
+        let isCurrent: @MainActor () -> Bool = { [weak self] in self?.captureOperation?.id == id }
+        captureOperation = (id, Task { await body(isCurrent) })
+    }
+
+    private func restartCapture(
+        _ capture: any DisplayCapture, sharing sharedDisplay: SharedDisplayConfiguration, for current: SignalingSession,
+        sendingTo sink: any SharedDisplayVideoSink, wakingDisplay: Bool, afterModeSwitch: Bool = false
+    ) {
+        firstFrameCheck?.cancel()
+        firstFrameCheck = nil
+        if wakingDisplay { power?.declareUserActivity() }
+        let deliveredBeforeStart = capture.frameCounts.delivered
+        let previous = captureOperation?.task
+        runCaptureOperation { [weak self, videoConfiguration] isCurrent in
+            // Mode switches can follow each other faster than the adapter restarts.
+            await previous?.value
+            await capture.stop()
+            let result: Result<Void, any Error>
+            do {
+                try Task.checkCancellation()
+                try await capture.start(displayID: sharedDisplay.id, configuration: videoConfiguration, sendingTo: sink)
+                result = .success(())
+            } catch {
+                result = .failure(error)
+            }
+            // A stop queued behind this restart decides what happens next.
+            guard let self, session === current, !Task.isCancelled, isCurrent() else { return }
+            captureOperation = nil
+            switch result {
+            case .success:
+                logger.notice("Capture restarted")
+                captureStopped = nil
+                captureRetry = nil
+                checkFirstFrame(after: deliveredBeforeStart, restartedOnce: wakingDisplay)
+                refreshCaptureInterruption(restart: false)
+            case .failure(let error) where afterModeSwitch:
+                guard checkSharedDisplay(for: current) else { return }
+                logger.error("Capture restart after a display mode switch failed: \(String(describing: error), privacy: .public)")
+                _ = finish(.networkInterrupted, notify: true)
+            case .failure(let error):
+                logger.error("Capture restart failed: \(String(describing: error), privacy: .public)")
+                captureStopped = nil
+                captureFailed(error)
+            }
+        }
+    }
+
+    /// Records why the stream stopped. A stream that stops while capture is already paused needs no retry of its
+    /// own, so the restart after the pause does not wait for a backoff.
+    private func captureFailed(_ error: any Error) {
+        let declined = (error as? DisplayCaptureError) == .screenRecordingDenied
+        if captureStopped == nil {
+            captureStopped = Self.captureInterruption(for: error)
+            if !declined { scheduleCaptureRetry() }
+        }
+        if declined { recordScreenRecordingDenied() }
+        refreshCaptureInterruption(restart: false)
+    }
+
+    private func scheduleCaptureRetry() {
+        let delay = captureRetry.map { min($0.delay * 2, Self.longestCaptureRetryDelay) } ?? Self.firstCaptureRetryDelay
+        captureRetry = (now() + delay, delay)
+    }
+
+    /// A display that slept for hours can start capture without delivering frames.
+    private func checkFirstFrame(after deliveredBeforeStart: UInt64, restartedOnce: Bool) {
+        guard let current = session, let capture else { return }
+        deliveredFramesAtStart = deliveredBeforeStart
+        firstFrameCheck?.cancel()
+        firstFrameCheck = Task { [weak self, sleepBeforeFrameCheck] in
+            do { try await sleepBeforeFrameCheck(Self.firstFrameTimeout) } catch { return }
+            guard let self, session === current, !Task.isCancelled else { return }
+            firstFrameCheck = nil
+            guard captureStopped == nil, captureOperation == nil,
+                  capture.frameCounts.delivered == deliveredBeforeStart,
+                  captureEstablished, let sharedDisplay, let sink = captureSink else { return }
+            if restartedOnce {
+                logger.error("No captured frame after waking the display and restarting capture")
+                captureNoFrames = true
+                refreshCaptureInterruption(restart: false)
+            } else {
+                logger.notice("No captured frame yet; waking the display and restarting capture")
+                restartCapture(capture, sharing: sharedDisplay, for: current, sendingTo: sink, wakingDisplay: true)
+            }
+        }
+    }
+
+    private func publishCaptureInterruption(_ interruption: HostCaptureInterruption?) {
+        guard interruption != captureInterruption else { return }
+        captureInterruption = interruption
+        logger.notice("Capture interruption=\(interruption?.rawValue ?? "none", privacy: .public)")
+        sendCaptureStatus()
+    }
+
+    private func sendCaptureStatus() {
+        guard inputOpen, inputChannelReady, let session else { return }
+        pendingCaptureStatus = HostCaptureStatus(interruption: captureInterruption)
+        flushPendingCaptureStatus(on: session.peer)
+        if pendingCaptureStatus != nil { retryInputSends(on: session) }
+    }
+
+    private func flushPendingCaptureStatus(on peer: any SessionPeer) {
+        guard let status = pendingCaptureStatus, let peer = peer as? any HostSessionPeer,
+              peer.sendCaptureStatus(status) else { return }
+        pendingCaptureStatus = nil
     }
 
     /// Switches the shared display to a mode shaped like `requested`, or back to its own mode for `nil`.
@@ -692,31 +907,15 @@ public enum HostSessionState: Equatable, Sendable {
         guard let changed else { return }
         // The switch comes from this session, so the display change it causes is expected.
         sharedDisplay = changed.sharedDisplay(display.id)
-        restartCapture(for: current)
+        restartCaptureAfterModeSwitch(for: current)
     }
 
     /// Restarts capture at the shared display's new size. The video track and its encoder follow the new frames.
-    private func restartCapture(for current: SignalingSession) {
-        guard let capture, let sink = captureSink, let display = sharedDisplay else { return }
-        let previous = captureStartup
-        let restart = Task { [videoConfiguration] in
-            _ = await previous?.result
-            try Task.checkCancellation()
-            await capture.stop()
-            try Task.checkCancellation()
-            try await capture.start(displayID: display.id, configuration: videoConfiguration, sendingTo: sink)
-        }
-        captureStartup = restart
-        Task { [weak self, weak current] in
-            let result = await restart.result
-            guard let self, let current, session === current, captureStartup == restart else { return }
-            captureStartup = nil
-            guard checkSharedDisplay(for: current) else { return }
-            if case .failure(let error) = result {
-                logger.error("Capture restart after a display mode switch failed: \(String(describing: error), privacy: .public)")
-                _ = finish(.networkInterrupted, notify: true)
-            }
-        }
+    /// While capture is paused, the restart after the pause uses the new size instead.
+    private func restartCaptureAfterModeSwitch(for current: SignalingSession) {
+        guard captureEstablished, captureStopped == nil, let capture, let sink = captureSink, let display = sharedDisplay
+        else { return }
+        restartCapture(capture, sharing: display, for: current, sendingTo: sink, wakingDisplay: false, afterModeSwitch: true)
     }
 
     private func canContinueStarting(_ session: SignalingSession) async throws -> Bool {
@@ -835,7 +1034,8 @@ public enum HostSessionState: Equatable, Sendable {
         return HostMenuStatus(
             goService: goService.menuRow,
             permissions: permissions.menuRow(notification: notificationPermissionStatus),
-            session: state.menuRow(controller: controllerName, elapsed: elapsed),
+            session: state.menuRow(controller: controllerName, elapsed: elapsed,
+                                   captureInterruption: captureInterruption, installationID: controllerInstallationID),
             displayAdjustment: displayModes?.isAdjusted == true ? HostMenuStatus.displayAdjustedNotice : nil
         )
     }
@@ -912,6 +1112,7 @@ public enum HostSessionState: Equatable, Sendable {
         let now = ContinuousClock.now
         sessionTiming = SessionTiming(startedAt: now)
         refreshSessionPath(at: now)
+        if captureInterruption != nil { sendCaptureStatus() }
         let controller = controllerName.map { "控制端 \($0)" } ?? unknownControllerName
         postSessionNotification("\(controller) 正在查看并控制这台 Mac")
     }
@@ -974,6 +1175,7 @@ public enum HostSessionState: Equatable, Sendable {
         let sampling = videoSampling
         videoSampling = nil
         capture?.onDisplayConfigurationChange = nil
+        capture?.onCaptureStopped = nil
         _ = displayModes?.restore()
         sharedDisplay = nil
         matchedScreen = nil
@@ -982,6 +1184,16 @@ public enum HostSessionState: Equatable, Sendable {
         startup?.cancel()
         captureStartup = nil
         captureCheckGeneration = nil
+        let operation = captureOperation?.task
+        operation?.cancel()
+        captureOperation = nil
+        firstFrameCheck?.cancel()
+        firstFrameCheck = nil
+        captureEstablished = false
+        captureStopped = nil
+        captureNoFrames = false
+        captureRetry = nil
+        captureInterruption = nil
         transferPresentation.reset()
         session = nil
         self.capture = nil
@@ -1012,6 +1224,7 @@ public enum HostSessionState: Equatable, Sendable {
             await previousInput?.value
             // The adapter can complete startup after cancellation.
             _ = await startup?.result
+            await operation?.value
             await capture.stop()
             await finalStatistics?.value
         }
@@ -1058,7 +1271,7 @@ public enum HostSessionState: Equatable, Sendable {
                 logger.notice("Controller ended the session over the input channel")
                 logInputChannelEnd(.peerEnded)
                 _ = finish(.peerEnded, notify: true)
-            case .hostVideoDiagnostics:
+            case .hostVideoDiagnostics, .hostCaptureStatus:
                 break
             }
         }
@@ -1073,7 +1286,7 @@ public enum HostSessionState: Equatable, Sendable {
                 lastHoverID = message.eventID
             case .closed:
                 session.peer.onPointer = nil
-            case .opened, .hostVideoDiagnostics, .sessionVideo, .sessionEnded:
+            case .opened, .hostVideoDiagnostics, .sessionVideo, .hostCaptureStatus, .sessionEnded:
                 break
             }
         }
@@ -1139,6 +1352,7 @@ public enum HostSessionState: Equatable, Sendable {
         inputSendRetry = nil
         pendingInputResults = []
         pendingVideoDiagnostics = nil
+        pendingCaptureStatus = nil
         deferredReleaseEchoes = []
         drainInput(on: session)
     }
@@ -1166,7 +1380,8 @@ public enum HostSessionState: Equatable, Sendable {
                 guard let self, let session, self.session === session, inputOpen else { return }
                 flushPendingInputResults(on: session.peer)
                 flushPendingVideoDiagnostics(on: session.peer)
-                if pendingInputResults.isEmpty, pendingVideoDiagnostics == nil {
+                flushPendingCaptureStatus(on: session.peer)
+                if pendingInputResults.isEmpty, pendingVideoDiagnostics == nil, pendingCaptureStatus == nil {
                     inputSendRetry = nil
                     return
                 }
@@ -1527,6 +1742,13 @@ public enum HostSessionState: Equatable, Sendable {
         screenCheck = nil
     }
 
+    /// The stream and the permission probe start capture the same way, so a declined stream answers the probe too:
+    /// the session row and the permissions row then show one state, during a session as at its start.
+    private func recordScreenRecordingDenied() {
+        invalidateScreenCheck()
+        recordCaptureResult(.needsRestart, generation: screenCheckGeneration)
+    }
+
     private func recordCaptureResult(_ outcome: HostPermissions.ScreenRecording, generation: UInt64) {
         guard generation == screenCheckGeneration else { return }
         if access.screenRecordingGranted {
@@ -1543,6 +1765,7 @@ public enum HostSessionState: Equatable, Sendable {
             accessibilityRecovery = .initial
         }
         permissions = current
+        refreshCaptureInterruption(restart: true)
         permissionLogger.notice("Host permissions changed screenRecording=\(String(describing: current.screenRecording), privacy: .public) accessibilityGranted=\(current.accessibility, privacy: .public)")
         permissionWait?.updates.yield()
     }

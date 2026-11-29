@@ -36,7 +36,19 @@ import Synchronization
         }
     }
 
+    public var onCaptureStopped: (@MainActor (any Error) -> Void)?
+    // One delegate serves every stream; only a stop of the current capture stream is reported.
+    private lazy var streamStops = StreamStopObserver { [weak self] stream, error in
+        Task { @MainActor in self?.streamDidStop(stream, error: error) }
+    }
+
     public override init() { super.init() }
+
+    private func streamDidStop(_ stopped: StreamStopObserver.StoppedStream, error: any Error) {
+        // A stream this adapter already stopped or replaced is not the current capture any more.
+        guard let capture, capture.stream === stopped.stream else { return }
+        onCaptureStopped?(error)
+    }
 
     @objc private func displayConfigurationDidChange(_ notification: Notification) {
         onDisplayConfigurationChange?()
@@ -106,7 +118,7 @@ import Synchronization
 
             let filter = SCContentFilter(display: display, excludingWindows: [])
             let bounds = CGDisplayBounds(display.displayID)
-            let stream = SCStream(filter: filter, configuration: try configure(filter), delegate: nil)
+            let stream = SCStream(filter: filter, configuration: try configure(filter), delegate: streamStops)
             try stream.addStreamOutput(output, type: .screen, sampleHandlerQueue: output.queue)
             try await stream.startCapture()
             return (stream, bounds)
