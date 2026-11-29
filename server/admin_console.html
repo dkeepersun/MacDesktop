@@ -141,12 +141,13 @@
       <h2 id="sessions">当前会话</h2>
       {{if .Sessions}}
       <table>
-        <thead><tr><th scope="col">控制端</th><th scope="col">主机</th><th scope="col">已持续</th></tr></thead>
+        <thead><tr><th scope="col">控制端</th><th scope="col">主机</th><th scope="col">开始时间</th><th scope="col">已持续</th></tr></thead>
         <tbody>
           {{range .Sessions}}
           <tr>
             <td>{{.ControllerName}}</td>
             <td>{{.HostName}}</td>
+            <td>{{if .StartedAt.IsZero}}—{{else}}<time datetime="{{.StartedAt.UTC.Format "2006-01-02T15:04:05.000Z07:00"}}" data-started>{{.StartedAt.UTC.Format "2006-01-02 15:04:05"}} UTC</time>{{end}}</td>
             <td><time datetime="PT{{.ElapsedSeconds}}S" data-elapsed="{{.ElapsedSeconds}}">{{.ElapsedSeconds}} 秒</time></td>
           </tr>
           {{end}}
@@ -242,6 +243,11 @@
         location.reload();
       }
     };
+
+    // Session starts are rendered in UTC; show them in the viewer's time zone.
+    for (const start of document.querySelectorAll("time[data-started]")) {
+      start.textContent = new Date(start.dateTime).toLocaleString("zh-CN", { hour12: false });
+    }
 
     const clocks = Array.from(document.querySelectorAll("time[data-elapsed]"), clock => ({
       element: clock,

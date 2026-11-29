@@ -24,6 +24,8 @@ type adminPage struct {
 type adminSession struct {
 	ControllerName string
 	HostName       string
+	// StartedAt is zero when a restarted Go service restored the session without its duration.
+	StartedAt      time.Time
 	ElapsedSeconds *int64
 }
 
@@ -63,9 +65,11 @@ func (s *signaling) adminSnapshot() adminPage {
 		}
 		hostID := deviceID{role: host.Role, installationID: host.InstallationID}
 		for _, current := range s.devices[hostID].sessions {
-			item := adminSession{ControllerName: s.devices[current.controller].name, HostName: host.Name}
-			if !current.startedAt.IsZero() {
-				elapsed := int64(now.Sub(current.startedAt) / time.Second)
+			item := adminSession{
+				ControllerName: s.devices[current.controller].name, HostName: host.Name, StartedAt: current.since,
+			}
+			if !current.since.IsZero() {
+				elapsed := int64(now.Sub(current.since) / time.Second)
 				item.ElapsedSeconds = &elapsed
 			}
 			page.Sessions = append(page.Sessions, item)

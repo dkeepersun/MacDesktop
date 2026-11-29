@@ -115,7 +115,7 @@ func (s *signaling) reconcileSessionResume(p *peer) {
 	}
 	other.peer.resume = nil
 	s.addSession(&session{
-		id: id, host: hostID, controller: controllerID, startedAt: startedAt,
+		id: id, host: hostID, controller: controllerID, startedAt: startedAt, since: startedAt,
 		resumable: true, inputReady: true,
 	})
 }
@@ -126,6 +126,7 @@ func (s *signaling) addSession(current *session) {
 }
 
 func (s *signaling) removeSession(current *session) {
+	s.devices[current.host].lastSession = &endedSession{controller: current.controller, since: current.since}
 	delete(s.devices[current.host].sessions, current.id)
 	delete(s.devices[current.controller].sessions, current.id)
 }
