@@ -968,9 +968,8 @@ private enum SessionPowerEnd: CaseIterable {
     SharedDisplayConfiguration(
         id: 2, logicalSize: CGSize(width: 800, height: 450), pixelSize: CGSize(width: 800, height: 450)
     ),
-    nil,
-] as [SharedDisplayConfiguration?])
-@MainActor func changingSharedDisplayConfigurationEndsHostSession(newMainDisplay: SharedDisplayConfiguration?) async throws {
+])
+@MainActor func changingSharedDisplayConfigurationEndsHostSession(newMainDisplay: SharedDisplayConfiguration) async throws {
     let peer = OfferPeer()
     let capture = Capture()
     var sent: [SignalingMessage] = []
@@ -2584,6 +2583,12 @@ private enum ReleaseTrigger: CaseIterable {
         videoDiagnostics.append(sample)
         return true
     }
+    private(set) var captureStatuses: [HostCaptureStatus] = []
+    func sendCaptureStatus(_ status: HostCaptureStatus) -> Bool {
+        guard hasInputBufferCapacity else { return false }
+        captureStatuses.append(status)
+        return true
+    }
     var beforeFinalStatistics: (() -> Void)?
     func closeWithFinalStatistics() -> Task<PeerStatistics?, Never> {
         let final = report
@@ -2732,9 +2737,12 @@ private func testVideoBuffer() throws -> CVPixelBuffer {
     )
     var mainDisplay: SharedDisplayConfiguration? = initialDisplay
     var onDisplayConfigurationChange: (@MainActor () -> Void)?
+    var onCaptureStopped: (@MainActor (any Error) -> Void)?
     var check: @MainActor () async throws -> Void = {}
     var begin: @MainActor () async throws -> Void = {}
     var startError: Error?
+    /// Counts the first frame ScreenCaptureKit delivers after each successful start.
+    var deliversFrameOnStart = false
     var sink: (any SharedDisplayVideoSink)?
     private(set) var outputSize: CGSize?
     private(set) var videoConfiguration: SharedDisplayVideoConfiguration?
@@ -2759,6 +2767,7 @@ private func testVideoBuffer() throws -> CVPixelBuffer {
         if let startError { throw startError }
         try await begin()
         self.sink = sink
+        if deliversFrameOnStart { frameCounts.delivered += 1 }
     }
 
     func stop() async {
@@ -5108,4 +5117,307 @@ private let accountServerAddress = "https://desktop.example:9443"
     await signingOut.value
     try await waitUntil { sockets.count == 2 && signaling.connectionState == .connected }
     await signaling.shutdown(engine: engine)
+}
+
+@MainActor private final class FakeScreenLock: HostScreenLock {
+    var isLocked = false {
+        didSet { onChange?() }
+    }
+    var onChange: (@MainActor () -> Void)?
+}
+
+/// Holds each first-frame check until the test lets it run.
+@MainActor private final class FrameCheckSleeps {
+    private var waiting: [CheckedContinuation<Void, any Error>] = []
+    let started = AsyncStream.makeStream(of: Duration.self)
+
+    func sleep(_ duration: Duration) async throws {
+        try await withCheckedThrowingContinuation { continuation in
+            waiting.append(continuation)
+            started.continuation.yield(duration)
+        }
+    }
+
+    func fire() {
+        waiting.removeFirst().resume()
+    }
+
+    func cancelAll() {
+        for continuation in waiting { continuation.resume(throwing: CancellationError()) }
+        waiting = []
+    }
+}
+
+@MainActor private struct CaptureFixture {
+    let peer = OfferPeer()
+    let capture = Capture()
+    let access = grantedHostPermissions()
+    let lock = FakeScreenLock()
+    let power = RecordingHostPower()
+    let sleeps = FrameCheckSleeps()
+    let host: HostSessionEngine
+    private let sentMessages = SentMessages()
+    var sent: [SignalingMessage] { sentMessages.messages }
+
+    @MainActor init(deliversFrames: Bool = true) {
+        capture.deliversFrameOnStart = deliversFrames
+        let peer = peer
+        let sentMessages = sentMessages
+        host = HostSessionEngine(
+            capture: capture, power: power, access: access, screenLock: lock,
+            sleepBeforeFrameCheck: sleeps.sleep, makePeer: { _, _ in peer }, send: { sentMessages.messages.append($0) }
+        )
+    }
+
+    @MainActor func startSession(openInput: Bool = true) async throws {
+        try await host.receive(SignalingMessage(.sessionStarted(sessionID: "s", iceServers: [])))
+        await peer.onPathChange?(.direct)
+        if openInput { peer.onInput?(.opened) }
+        try #require(capture.startCount == 1)
+        try #require(capture.sink != nil)
+    }
+
+    @MainActor func finish() async {
+        await host.close()
+        sleeps.cancelAll()
+    }
+}
+
+@MainActor private final class SentMessages {
+    var messages: [SignalingMessage] = []
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func lockingTheMacMiniReportsTheReasonAndResumesCaptureAfterUnlocking() async throws {
+    let fixture = CaptureFixture()
+    try await fixture.startSession()
+    let (host, capture, peer) = (fixture.host, fixture.capture, fixture.peer)
+
+    fixture.lock.isLocked = true
+    try await waitFor { capture.sink == nil }
+    #expect(capture.sink == nil)
+    #expect(host.captureInterruption == .screenLocked)
+    #expect(peer.captureStatuses == [HostCaptureStatus(interruption: .screenLocked)])
+    #expect(host.state == .direct)
+    #expect(host.menuIcon == .error)
+    let row = host.menuStatus(goService: .connected).session
+    #expect(row.detail.contains("Mac mini 已锁定"))
+    #expect(row.action != nil)
+
+    fixture.lock.isLocked = false
+    try await waitFor { capture.sink != nil }
+    #expect(capture.startCount == 2)
+    try capture.expectFrameDelivered(to: peer.video)
+    #expect(host.captureInterruption == nil)
+    #expect(peer.captureStatuses.last == HostCaptureStatus(interruption: nil))
+    #expect(host.menuIcon == .active)
+    #expect(fixture.sent == [SignalingMessage(.offer(sessionID: "s", sdp: "local-offer"))])
+    await fixture.finish()
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: [false, true])
+@MainActor func revokingScreenRecordingReportsTheReasonAndResumesOnceGrantedAgain(needsRestart: Bool) async throws {
+    let fixture = CaptureFixture()
+    try await fixture.startSession()
+    let (host, capture, peer) = (fixture.host, fixture.capture, fixture.peer)
+
+    fixture.access.screenRecordingGranted = false
+    try await waitFor { host.captureInterruption != nil }
+    #expect(host.captureInterruption == .screenRecordingRevoked)
+    #expect(capture.sink == nil)
+    #expect(peer.captureStatuses == [HostCaptureStatus(interruption: .screenRecordingRevoked)])
+    #expect(host.state == .direct)
+
+    if needsRestart { capture.check = { throw DisplayCaptureError.screenRecordingDenied } }
+    fixture.access.screenRecordingGranted = true
+    if needsRestart {
+        try await waitFor { host.captureInterruption == .screenRecordingNeedsRestart }
+        #expect(host.captureInterruption == .screenRecordingNeedsRestart)
+        #expect(peer.captureStatuses.last == HostCaptureStatus(interruption: .screenRecordingNeedsRestart))
+        #expect(capture.startCount == 1)
+    } else {
+        try await waitFor { capture.sink != nil && host.captureInterruption == nil }
+        #expect(capture.startCount == 2)
+        try capture.expectFrameDelivered(to: peer.video)
+        #expect(peer.captureStatuses.last == HostCaptureStatus(interruption: nil))
+    }
+    #expect(fixture.sent == [SignalingMessage(.offer(sessionID: "s", sdp: "local-offer"))])
+    await fixture.finish()
+}
+
+private struct StreamFailure: Error {}
+
+@Test(.timeLimit(.minutes(1)), arguments: [
+    (StreamFailure() as any Error, HostCaptureInterruption.captureFailed),
+    (DisplayCaptureError.screenRecordingDenied as any Error, HostCaptureInterruption.screenRecordingRevoked),
+])
+@MainActor func captureStoppedBySystemReportsTheReasonAndRestarts(
+    error: any Error, interruption: HostCaptureInterruption
+) async throws {
+    let fixture = CaptureFixture()
+    try await fixture.startSession()
+    let (host, capture, peer) = (fixture.host, fixture.capture, fixture.peer)
+    let stopped = try #require(capture.onCaptureStopped)
+
+    capture.startError = error
+    stopped(error)
+    #expect(host.captureInterruption == interruption)
+    #expect(peer.captureStatuses == [HostCaptureStatus(interruption: interruption)])
+    try await waitFor { capture.startCount >= 2 }
+    #expect(host.captureInterruption == interruption)
+
+    capture.startError = nil
+    try await waitFor { host.captureInterruption == nil }
+    try capture.expectFrameDelivered(to: peer.video)
+    #expect(peer.captureStatuses.last == HostCaptureStatus(interruption: nil))
+    #expect(host.state == .direct)
+    await fixture.finish()
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func disconnectedSharedDisplayKeepsTheSessionUntilItReturns() async throws {
+    let fixture = CaptureFixture()
+    try await fixture.startSession()
+    let (host, capture, peer) = (fixture.host, fixture.capture, fixture.peer)
+    let reportChange = try #require(capture.onDisplayConfigurationChange)
+
+    capture.mainDisplay = nil
+    reportChange()
+    try await waitFor { capture.sink == nil }
+    #expect(host.captureInterruption == .displayDisconnected)
+    #expect(peer.captureStatuses == [HostCaptureStatus(interruption: .displayDisconnected)])
+    #expect(host.state == .direct)
+    #expect(!peer.closed)
+
+    capture.mainDisplay = Capture.initialDisplay
+    reportChange()
+    try await waitFor { capture.sink != nil }
+    #expect(capture.startedDisplayIDs == [1, 1])
+    #expect(host.captureInterruption == nil)
+    #expect(peer.captureStatuses.last == HostCaptureStatus(interruption: nil))
+    #expect(fixture.sent == [SignalingMessage(.offer(sessionID: "s", sdp: "local-offer"))])
+    await fixture.finish()
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func displayReturningWithAnotherConfigurationEndsTheSession() async throws {
+    let fixture = CaptureFixture()
+    try await fixture.startSession()
+    let capture = fixture.capture
+    let reportChange = try #require(capture.onDisplayConfigurationChange)
+
+    capture.mainDisplay = nil
+    reportChange()
+    #expect(fixture.host.captureInterruption == .displayDisconnected)
+    capture.mainDisplay = SharedDisplayConfiguration(
+        id: 1, logicalSize: CGSize(width: 1600, height: 900), pixelSize: CGSize(width: 1600, height: 900)
+    )
+    reportChange()
+    #expect(fixture.host.state == .disconnected(.sharedDisplayChanged))
+    #expect(fixture.host.captureInterruption == nil)
+    await fixture.finish()
+    #expect(fixture.sent.last == SignalingMessage(.sessionEnded(sessionID: "s", reason: .sharedDisplayChanged)))
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func missingFirstFrameWakesTheDisplayAndRestartsCaptureOnce() async throws {
+    let fixture = CaptureFixture(deliversFrames: false)
+    var checks = fixture.sleeps.started.stream.makeAsyncIterator()
+    try await fixture.startSession()
+    let (host, capture, peer) = (fixture.host, fixture.capture, fixture.peer)
+    #expect(await checks.next() == .seconds(2))
+    let activityBeforeCheck = fixture.power.events.filter { $0 == .declareUserActivity }.count
+
+    fixture.sleeps.fire()
+    try await waitFor { capture.startCount == 2 }
+    #expect(capture.startCount == 2)
+    #expect(fixture.power.events.filter { $0 == .declareUserActivity }.count == activityBeforeCheck + 1)
+    #expect(host.captureInterruption == nil)
+    #expect(await checks.next() == .seconds(2))
+
+    fixture.sleeps.fire()
+    try await waitFor { host.captureInterruption != nil }
+    #expect(host.captureInterruption == .noFrames)
+    #expect(peer.captureStatuses == [HostCaptureStatus(interruption: .noFrames)])
+    #expect(capture.startCount == 2)
+
+    capture.frameCounts.delivered += 1
+    try await waitFor { host.captureInterruption == nil }
+    #expect(peer.captureStatuses.last == HostCaptureStatus(interruption: nil))
+    await fixture.finish()
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func firstFrameInTimeNeedsNoRestart() async throws {
+    let fixture = CaptureFixture()
+    var checks = fixture.sleeps.started.stream.makeAsyncIterator()
+    try await fixture.startSession()
+    _ = await checks.next()
+    fixture.sleeps.fire()
+    try await Task.sleep(for: .milliseconds(50))
+    #expect(fixture.capture.startCount == 1)
+    #expect(fixture.host.captureInterruption == nil)
+    #expect(fixture.peer.captureStatuses.isEmpty)
+    await fixture.finish()
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func captureInterruptionIsSentWhenTheInputChannelOpens() async throws {
+    let fixture = CaptureFixture()
+    try await fixture.startSession(openInput: false)
+    fixture.lock.isLocked = true
+    #expect(fixture.host.captureInterruption == .screenLocked)
+    #expect(fixture.peer.captureStatuses.isEmpty)
+
+    fixture.peer.onInput?(.opened)
+    #expect(fixture.peer.captureStatuses == [HostCaptureStatus(interruption: .screenLocked)])
+    await fixture.finish()
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func captureStatusWaitsForInputChannelCapacity() async throws {
+    let fixture = CaptureFixture()
+    try await fixture.startSession()
+    fixture.peer.hasInputBufferCapacity = false
+    fixture.lock.isLocked = true
+    #expect(fixture.peer.captureStatuses.isEmpty)
+
+    fixture.peer.hasInputBufferCapacity = true
+    try await waitFor { !fixture.peer.captureStatuses.isEmpty }
+    #expect(fixture.peer.captureStatuses == [HostCaptureStatus(interruption: .screenLocked)])
+    await fixture.finish()
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func endingTheSessionClearsTheCaptureInterruption() async throws {
+    let fixture = CaptureFixture()
+    try await fixture.startSession()
+    fixture.lock.isLocked = true
+    try #require(fixture.host.captureInterruption == .screenLocked)
+
+    await fixture.host.disconnect()
+    #expect(fixture.host.captureInterruption == nil)
+    #expect(fixture.host.menuIcon == .idle)
+    fixture.lock.isLocked = false
+    try await Task.sleep(for: .milliseconds(50))
+    #expect(fixture.capture.startCount == 1)
+    await fixture.finish()
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func lockAndUnlockDuringACaptureRestartLeavesCaptureRunning() async throws {
+    let fixture = CaptureFixture(deliversFrames: false)
+    let starting = SuspendedAdapterCalls()
+    defer { starting.finishPending() }
+    var checks = fixture.sleeps.started.stream.makeAsyncIterator()
+    try await fixture.startSession()
+    let capture = fixture.capture
+    _ = await checks.next()
+
+    capture.begin = starting.start
+    var starts = starting.started.stream.makeAsyncIterator()
+    fixture.sleeps.fire()
+    let restart = try #require(await starts.next())
+    capture.begin = {}
+    fixture.lock.isLocked = true
+    #expect(fixture.host.captureInterruption == .screenLocked)
+    fixture.lock.isLocked = false
+    starting.finish(restart)
+
+    try await waitFor { capture.startCount == 3 && capture.sink != nil }
+    #expect(capture.startCount == 3)
+    #expect(capture.sink != nil)
+    #expect(fixture.host.captureInterruption == nil)
+    await fixture.finish()
 }

@@ -72,8 +72,18 @@ extension HostSessionState {
         }
     }
 
-    func menuRow(controller: String?, elapsed: Duration) -> HostMenuStatus.Row {
+    func menuRow(
+        controller: String?, elapsed: Duration,
+        captureInterruption: HostCaptureInterruption? = nil, installationID: String? = nil
+    ) -> HostMenuStatus.Row {
         let controller = controller ?? unknownControllerName
+        if active, let captureInterruption {
+            let action: HostMenuStatus.Action = switch captureInterruption {
+            case .screenRecordingRevoked, .screenRecordingNeedsRestart: .openPermissions
+            default: .showSessionRecovery(captureInterruption.guidance, disconnectInstallationID: installationID)
+            }
+            return .init("\(controller) · \(captureInterruption.title)", action: action)
+        }
         switch self {
         case .idle:
             return .init("空闲")

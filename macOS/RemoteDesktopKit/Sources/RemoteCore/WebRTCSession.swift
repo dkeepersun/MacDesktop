@@ -266,6 +266,12 @@ enum WebRTCError: Error {
         return inputChannel.sendData(RTCDataBuffer(data: data, isBinary: false))
     }
 
+    func sendCaptureStatus(_ status: HostCaptureStatus) -> Bool {
+        guard let inputChannel, inputChannel.readyState == .open,
+              let data = try? JSONEncoder().encode(status) else { return false }
+        return inputChannel.sendData(RTCDataBuffer(data: data, isBinary: false))
+    }
+
     func sendSessionVideo(_ request: SessionVideoRequest) -> Bool {
         guard let inputChannel, inputChannel.readyState == .open,
               let data = try? JSONEncoder().encode(request) else { return false }

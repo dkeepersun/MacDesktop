@@ -92,6 +92,7 @@ public extension SharedDisplayVideoSink {
     func makeOffer() async throws -> String
     func sendCursor(_ shape: CursorShape) async -> Bool
     func sendVideoDiagnostics(_ sample: HostVideoDiagnostics) -> Bool
+    func sendCaptureStatus(_ status: HostCaptureStatus) -> Bool
     /// Applies the controller's picture settings to the shared display sender without renegotiating.
     func applySessionVideo(_ request: SessionVideoRequest)
     func closeWithFinalStatistics() -> Task<PeerStatistics?, Never>
@@ -99,6 +100,7 @@ public extension SharedDisplayVideoSink {
 
 public extension HostSessionPeer {
     var encoderAcceleration: VideoEncoderAcceleration { .unknown }
+    func sendCaptureStatus(_ status: HostCaptureStatus) -> Bool { false }
     func applySessionVideo(_ request: SessionVideoRequest) {}
 }
 
