@@ -62,7 +62,12 @@ func newSignalingServer(turn turnConfig) (*signalingServer, error) {
 	if err != nil {
 		return nil, err
 	}
+	minimumVersion, err := loadVersionRequirement()
+	if err != nil {
+		return nil, err
+	}
 	signaling := newSignaling(turn, os.Getenv("MAC_DESKTOP_ACCESS_KEY"))
+	signaling.minimumVersion = minimumVersion
 	accounts := newMemoryAccountStore()
 	accounts.setupCode = os.Getenv("MAC_DESKTOP_ACCESS_KEY")
 	if dir := os.Getenv("MAC_DESKTOP_DATA_DIR"); dir != "" {

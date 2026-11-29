@@ -1,0 +1,6 @@
+{
+  "type": "hostStatus",
+  "sessionId": "session-1",
+  "screenLocked": true,
+  "detail": {"since": "2026-11-29T00:00:00Z"}
+}
