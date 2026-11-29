@@ -15,7 +15,7 @@ import Testing
 )
 @MainActor func sharedDisplayTextBecomesClearAtConnectionAndAfterThirtySecondsIdle() async throws {
     let host = try WebRTCSessionFactory.monitoringHostEncoder().makePeer(iceServers: [], codec: .h264)
-    let controller = try WebRTCSessionFactory().makePeer(iceServers: [], codec: .h264)
+    let controller = try WebRTCSessionFactory(video: WebRTCVideo()).makePeer(iceServers: [], codec: .h264)
     defer { host.close(); controller.close() }
 
     let capture = ScreenCaptureKitDisplay()
@@ -124,6 +124,9 @@ import Testing
     try submit(second)
     try await waitForClearFrame(since: changedAt, budget: .milliseconds(500), after: decodedFrames,
                                 previousMeasurement: startupMeasurement)
+    // DKS-256 counts a gap as a stall only when the host captured something during it, not the still period.
+    let stalls = try #require(await controller.readStatistics().inboundVideo?.stalls)
+    #expect(stalls.duration < .seconds(1), "\(stalls)")
 }
 
 // Like ScreenCaptureKit, delivers every sample on the output's queue and an idle sample each display frame.

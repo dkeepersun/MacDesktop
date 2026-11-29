@@ -259,6 +259,8 @@ struct SessionToolbarHandle: NSViewRepresentable {
         override func mouseExited(with event: NSEvent) { hover(false) }
         override func rightMouseDown(with event: NSEvent) {}
         override func rightMouseUp(with event: NSEvent) {}
+        override func otherMouseDown(with event: NSEvent) {}
+        override func otherMouseUp(with event: NSEvent) {}
 
         override func accessibilityPerformPress() -> Bool {
             expand()

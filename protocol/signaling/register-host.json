@@ -2,5 +2,7 @@
   "type": "registerHost",
   "name": "Mac mini",
   "installationId": "host-1",
-  "accessKey": "example-access-key"
+  "accessKey": "example-access-key",
+  "protocolVersion": 1,
+  "appVersion": "0.1.0"
 }

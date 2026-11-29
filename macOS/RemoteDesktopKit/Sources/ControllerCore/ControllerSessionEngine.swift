@@ -11,6 +11,31 @@ public enum ControllerMouseEvent {
     case scroll(ScrollInput)
 }
 
+public extension ControllerMouseEvent {
+    /// The press or release an AppKit mouse button event forwards; nil for other events and for buttons past the fifth.
+    init?(buttonEvent event: NSEvent) {
+        let (button, isDown): (MouseButton?, Bool) = switch event.type {
+        case .leftMouseDown: (.left, true)
+        case .leftMouseUp: (.left, false)
+        case .rightMouseDown: (.right, true)
+        case .rightMouseUp: (.right, false)
+        case .otherMouseDown: (MouseButton(otherButtonNumber: event.buttonNumber), true)
+        case .otherMouseUp: (MouseButton(otherButtonNumber: event.buttonNumber), false)
+        default: (nil, false)
+        }
+        guard let button else { return nil }
+        self = isDown ? .down(button, event.clickCount) : .up(button, event.clickCount)
+    }
+}
+
+public extension MouseButton {
+    /// The button of an AppKit `otherMouse` event: the middle or a side button, never left or right.
+    init?(otherButtonNumber number: Int) {
+        guard let button = MouseButton(buttonNumber: number), button != .left, button != .right else { return nil }
+        self = button
+    }
+}
+
 enum MouseInputDropReason: String {
     case noPicture, windowNotKey, applicationInactive, localControl, outsidePicture, fileDrag
     case inputUnavailable, invalidClickCount, duplicateDown, unmatchedUp
@@ -662,7 +687,7 @@ enum MouseInputDropReason: String {
         let message = InputMessage(id, action)
         inputEchoes.beginSend(message, at: now())
         let sent = peer.sendInput(message)
-        inputEchoes.finishSend(accepted: sent)
+        inputEchoes.finishSend(accepted: sent, at: now())
         logInputDebug("sendInput type=\(message.typeName) eventID=\(id) accepted=\(sent)",
                       logger: inputLogger, rollingLog: diagnosticDebugLog)
         guard sent else { return false }
@@ -696,7 +721,9 @@ enum MouseInputDropReason: String {
     public init(
         name: String, installationID: String, makePeer: @escaping MakeControllerPeer,
         access: any ControllerPermissionAccess = SystemControllerPermissionAccess(),
-        makeConnection: @escaping (String) -> (any SignalingConnection)? = SignalingSocket.init(serverAddress:),
+        makeConnection: @escaping (String) -> (any SignalingConnection)? = {
+            SignalingSocket(serverAddress: $0, logSubsystem: "com.dkeepersun.macdesktop.controller")
+        },
         keyboard: any KeyboardEventTap = QuartzKeyboardEventTap(),
         keyboardCapturePreferred: Bool = true,
         saveKeyboardCapturePreference: @escaping (Bool) -> Void = { _ in },
@@ -936,7 +963,10 @@ enum MouseInputDropReason: String {
                 return
             }
             let wasReady = signalingReady
-            let shouldRetry = failure != .accessDenied
+            let shouldRetry = switch failure {
+            case .accessDenied, .upgradeRequired: false
+            default: true
+            }
             let shouldRecoverSession = shouldRetry && failure != .deviceRemoved
             serverStatus = wasReady && shouldRetry ? .reconnecting : .failed(failure)
             let retryAt = now() + .seconds(wasReady ? 1 : 8)
@@ -1231,7 +1261,7 @@ enum MouseInputDropReason: String {
                         case .echo:
                             logInputDebug("Received inputEcho eventID=\(message.eventID)",
                                           logger: inputLogger, rollingLog: diagnosticDebugLog)
-                            inputEchoes.receive(message.eventID, at: now())
+                            inputEchoes.receive(message.eventID, at: now(), deliveredAt: message.receivedAt)
                             if let shutdownRelease, shutdownRelease.eventID == message.eventID {
                                 shutdownRelease.completion.finish()
                             }

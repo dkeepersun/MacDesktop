@@ -17,10 +17,9 @@ public struct CursorShape: Codable, Equatable, Sendable {
 
     @MainActor package func send(bufferedAmount: () -> UInt64?, write: (Data) -> Bool) async -> Bool {
         func sendFrame(_ frame: Data) async -> Bool {
-            // Keep headroom in the reliable input channel for other messages.
-            let availableBeforeWrite = UInt64(256 * 1024 - frame.count)
+            // Input and echoes share this ordered channel, so they never wait behind more than one cursor frame.
             while !Task.isCancelled, let buffered = bufferedAmount() {
-                if buffered <= availableBeforeWrite { return write(frame) }
+                if buffered <= CursorShapePart.idleBufferLimit { return write(frame) }
                 try? await Task.sleep(for: .milliseconds(10))
             }
             return false
@@ -29,10 +28,10 @@ public struct CursorShape: Codable, Equatable, Sendable {
         let encoder = JSONEncoder()
         encoder.outputFormatting = .withoutEscapingSlashes
         guard let message = try? encoder.encode(self), message.count <= CursorShapePart.maxTotal else { return false }
-        if message.count <= CursorShapePart.maxFrame { return await sendFrame(message) }
+        if message.count <= CursorShapePart.payloadSize { return await sendFrame(message) }
 
-        for start in stride(from: 0, to: message.count, by: 32_768) {
-            let end = min(start + 32_768, message.count)
+        for start in stride(from: 0, to: message.count, by: CursorShapePart.payloadSize) {
+            let end = min(start + CursorShapePart.payloadSize, message.count)
             let part = CursorShapePart(offset: start, total: message.count, payload: message.subdata(in: start..<end))
             guard let frame = try? encoder.encode(part), frame.count <= CursorShapePart.maxFrame, await sendFrame(frame)
             else { return false }
@@ -46,6 +45,9 @@ public struct CursorShape: Codable, Equatable, Sendable {
 package struct CursorShapePart: Codable {
     static let maxFrame = 65_536
     static let maxTotal = 16 * 1024 * 1024
+    // About 22 KB per frame after base64, a few milliseconds of Wi-Fi airtime.
+    static let payloadSize = 16_384
+    static let idleBufferLimit: UInt64 = 1_024
     private enum Kind: String, Codable { case cursorShapePart }
     private var type = Kind.cursorShapePart
     let offset: Int

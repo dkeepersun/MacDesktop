@@ -1,7 +1,28 @@
 import CoreGraphics
 import Foundation
 
-public enum MouseButton: String, Codable, Sendable { case left, right }
+/// A mouse button on the wire. Hosts that predate a button cannot decode its messages and drop them,
+/// so the session keeps working without it.
+public enum MouseButton: String, Codable, CaseIterable, Sendable {
+    case left, right, middle, back, forward
+
+    /// The AppKit and Quartz button number: 0 left, 1 right, 2 middle, 3 back, 4 forward.
+    public var buttonNumber: Int {
+        switch self {
+        case .left: 0
+        case .right: 1
+        case .middle: 2
+        case .back: 3
+        case .forward: 4
+        }
+    }
+
+    /// The button for an AppKit or Quartz button number, or nil for buttons past the fifth.
+    public init?(buttonNumber: Int) {
+        guard let button = Self.allCases.first(where: { $0.buttonNumber == buttonNumber }) else { return nil }
+        self = button
+    }
+}
 
 public struct ScrollInput: Equatable, Sendable {
     // Pixel deltas in the direction reported by the controller's OS.
@@ -63,6 +84,8 @@ public struct InputMessage: Codable, Equatable, Sendable {
     public let eventID: UInt64
     public let action: Action
     public let modifierFlags: CGEventFlags?
+    /// When the WebRTC thread delivered the message, before it waited for the main thread. Not sent.
+    package var receivedAt: ContinuousClock.Instant?
 
     public init(_ eventID: UInt64, _ action: Action) {
         self.eventID = eventID
@@ -74,6 +97,10 @@ public struct InputMessage: Codable, Equatable, Sendable {
         self.eventID = eventID
         action = .move(point)
         self.modifierFlags = modifierFlags
+    }
+
+    public static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.eventID == rhs.eventID && lhs.action == rhs.action && lhs.modifierFlags == rhs.modifierFlags
     }
 
     private enum Field: String, CodingKey {

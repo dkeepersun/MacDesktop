@@ -31,8 +31,7 @@ public struct ControllerSessionStatistics: Sendable {
     private let frameSize: String?
     private let recovery: PeerStatistics.VideoRecovery?
     private let framesDropped: Double?
-    private let freezeCount: Double?
-    private let totalFreezesDuration: Double?
+    private let stalls: VideoStalls?
     private let decoderImplementation: String?
     private let decodedVideoQuality: PeerStatistics.DecodedVideoQuality?
     private let hostVideo: HostVideoDiagnostics?
@@ -84,8 +83,7 @@ public struct ControllerSessionStatistics: Sendable {
         decodeMilliseconds = averageMilliseconds(video?.totalDecodeTime, count: video?.framesDecoded)
         processingMilliseconds = averageMilliseconds(video?.totalProcessingDelay, count: video?.framesDecoded)
         framesDropped = video?.framesDropped
-        freezeCount = video?.freezeCount
-        totalFreezesDuration = video?.totalFreezesDuration
+        stalls = video?.stalls
         decoderImplementation = video?.decoderImplementation
         renderIntervalMilliseconds = renderIntervalSeconds.flatMap {
             let milliseconds = $0 * 1_000
@@ -158,6 +156,26 @@ public struct ControllerSessionStatistics: Sendable {
             ("连接路径", pathLabel),
             ("输入回显平均", Self.format(inputEchoRTT?.average, unit: milliseconds)),
             ("输入回显最大", Self.format(inputEchoRTT?.maximum, unit: milliseconds)),
+        ] + echoSegmentFields(inputEchoRTT, unit: milliseconds)
+    }
+
+    /// Splits the average echo round trip into the parts each side measured. The rest is the network and the channel.
+    /// The host reports its last 5-second interval, so the remainder is an estimate.
+    private func echoSegmentFields(_ rtt: InputEchoRTT?, unit: String) -> [(label: String, value: String)] {
+        let host = hostVideo?.inputTiming
+        let controllerQueue = rtt?.queueAverage?.inMilliseconds
+        var network: Double?
+        if let rtt, let host {
+            network = max(0, rtt.average.inMilliseconds - rtt.sendAverage.inMilliseconds
+                - (controllerQueue ?? 0) - host.averageMilliseconds)
+        }
+        return [
+            ("回显·控制端发送", Self.format(rtt?.sendAverage, unit: unit)),
+            ("回显·网络往返", diagnosticValue(network, unit: unit)),
+            ("回显·主机排队", diagnosticValue(host?.queueMilliseconds, unit: unit)),
+            ("回显·主机注入", diagnosticValue(host?.injectMilliseconds, unit: unit)),
+            ("回显·主机发送回显", diagnosticValue(host?.echoMilliseconds, unit: unit)),
+            ("回显·控制端排队", diagnosticValue(controllerQueue, unit: unit)),
         ]
     }
 
@@ -183,8 +201,9 @@ public struct ControllerSessionStatistics: Sendable {
             ("处理", diagnosticValue(processingMilliseconds, unit: milliseconds)),
             ("渲染一帧估算", diagnosticValue(renderIntervalMilliseconds, unit: milliseconds)),
             ("累计丢帧", diagnosticValue(framesDropped)),
-            ("卡顿次数", diagnosticValue(freezeCount)),
-            ("卡顿总时长", diagnosticValue(totalFreezesDuration, unit: output == .overlay ? "秒" : "s")),
+            ("卡顿次数", diagnosticValue(stalls.map { Double($0.count) })),
+            ("卡顿总时长", diagnosticValue(stalls.map { $0.duration.inMilliseconds / 1_000 },
+                                       unit: output == .overlay ? "秒" : "s")),
             ("NACK", diagnosticValue(recovery?.nackCount)),
             ("RTX 重传包", diagnosticValue(recovery?.retransmittedPackets)),
             ("FEC 冗余包", diagnosticValue(recovery?.fecPacketsReceived)),
@@ -212,8 +231,6 @@ public struct ControllerSessionStatistics: Sendable {
     }
 
     private static func format(_ duration: Duration?, unit: String) -> String {
-        guard let duration else { return "—" }
-        let (seconds, attoseconds) = duration.components
-        return diagnosticValue(Double(seconds) * 1_000 + Double(attoseconds) / 1e15, unit: unit)
+        diagnosticValue(duration?.inMilliseconds, unit: unit)
     }
 }

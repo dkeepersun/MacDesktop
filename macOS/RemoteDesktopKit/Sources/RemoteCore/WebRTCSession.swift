@@ -317,12 +317,16 @@ enum WebRTCError: Error {
         stream: AsyncStream<PeerStatistics>, continuation: AsyncStream<PeerStatistics>.Continuation
     ) {
         let response = AsyncStream.makeStream(of: PeerStatistics.self, bufferingPolicy: .bufferingNewest(1))
-        connection.statistics { @Sendable [weak self, recoveryLog, encoderLog, decodedQuality] report in
+        connection.statistics { @Sendable [weak self, recoveryLog, encoderLog, decodedQuality, stalls = video?.stalls] report in
             let candidates = self?.candidateInterfaces.withLock { $0 } ?? LocalICECandidates()
-            response.continuation.yield(Self.statistics(
+            var statistics = Self.statistics(
                 from: report, localCandidates: candidates, recoveryLog: recoveryLog,
                 largestKeyFrameBytes: encoderLog?.largestKeyFrameBytes, decodedQuality: decodedQuality.snapshot
-            ))
+            )
+            if let stalls, let video = statistics.inboundVideo {
+                statistics.inboundVideo?.stalls = stalls.read(packetsLost: video.packetsLost)
+            }
+            response.continuation.yield(statistics)
             response.continuation.finish()
         }
         return response
@@ -362,8 +366,7 @@ enum WebRTCError: Error {
                 jitterBufferDelay: video.number("jitterBufferDelay"),
                 jitterBufferEmittedCount: video.number("jitterBufferEmittedCount"),
                 totalDecodeTime: video.number("totalDecodeTime"), totalProcessingDelay: video.number("totalProcessingDelay"),
-                framesDropped: video.number("framesDropped"), freezeCount: video.number("freezeCount"),
-                totalFreezesDuration: video.number("totalFreezesDuration"),
+                framesDropped: video.number("framesDropped"),
                 decoderImplementation: video.values["decoderImplementation"] as? String,
                 jitterBufferTargetDelay: video.number("jitterBufferTargetDelay"),
                 frameWidth: video.number("frameWidth"), frameHeight: video.number("frameHeight"),
@@ -424,6 +427,7 @@ enum WebRTCError: Error {
     nonisolated func dataChannel(_ channel: RTCDataChannel, didReceiveMessageWith buffer: RTCDataBuffer) {
         let data = buffer.data
         let isBinary = buffer.isBinary
+        let receivedAt = ContinuousClock.now
         DispatchQueue.main.async { [weak self] in
             guard let self, !closed else { return }
             if rtcTransferChannel === channel {
@@ -446,7 +450,9 @@ enum WebRTCError: Error {
             }
             guard inputChannel === channel else { return }
             switch receiver.receive(data) {
-            case .input(let message): onInput?(.message(message))
+            case .input(var message):
+                message.receivedAt = receivedAt
+                onInput?(.message(message))
             case .cursor(let shape): onCursor?(shape)
             case .hostVideoDiagnostics(let sample): onInput?(.hostVideoDiagnostics(sample))
             case nil: break

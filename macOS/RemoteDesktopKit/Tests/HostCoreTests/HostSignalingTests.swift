@@ -133,6 +133,21 @@ import Testing
     #expect(notifications.bodies.isEmpty)
 }
 
+@Test @MainActor func hostShowsAnUnknownSessionEndReasonAsAGenericReason() async throws {
+    let peer = OfferPeer()
+    let host = HostSessionEngine(capture: Capture(), access: grantedHostPermissions(),
+                                 makePeer: { _, _ in peer }, send: { _ in })
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "s", iceServers: [], controllerName: "工作电脑")))
+    await peer.onPathChange?(.direct)
+    let ended = #"{"type":"sessionEnded","sessionId":"s","reason":"controllerQuitUnexpectedly"}"#
+    try await host.receive(JSONDecoder().decode(SignalingMessage.self, from: Data(ended.utf8)))
+    #expect(host.state == .disconnected(.other))
+    let row = host.menuStatus(goService: .connected).session
+    #expect(row.detail == "已断开（其他原因）")
+    #expect(row.action == .showSessionRecovery("检查主机和控制端的网络连接后，从控制端重新连接。"))
+    await host.close()
+}
+
 @Test(arguments: [false, true])
 @MainActor func hostShowsAnInputChannelErrorWhileVideoIsStillShared(controlBegan: Bool) async throws {
     let notifications = RecordingHostNotifications()
@@ -1373,7 +1388,7 @@ private enum SessionPowerEnd: CaseIterable {
     #expect(posted.count == 4)
 }
 
-@Test(.timeLimit(.minutes(1)), arguments: [MouseButton.left, .right])
+@Test(.timeLimit(.minutes(1)), arguments: MouseButton.allCases)
 @MainActor func hostDiscardsLateHoverWhileAMouseButtonIsHeld(button: MouseButton) async throws {
     let peer = OfferPeer()
     var posted: [PostedMouseEvent] = []
@@ -1439,6 +1454,84 @@ private enum SessionPowerEnd: CaseIterable {
         PostedMouseEvent(kind: .up(.right), point: centerOnDisplay, clickCount: 1),
     ])
     await host.close()
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func hostDragsAndReleasesMiddleAndSideButtonsWhenTheSessionEnds() async throws {
+    let peer = OfferPeer()
+    var posted: [PostedMouseEvent] = []
+    let host = HostSessionEngine(capture: Capture(), access: grantedHostPermissions(), inject: { event in
+        posted.append(event)
+        return true
+    }, makePeer: { _, _ in peer }, send: { _ in })
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
+    let deliver = try #require(peer.onInput)
+    let center = CGPoint(x: 0.5, y: 0.5)
+    deliver(.message(InputMessage(1, .down(.middle, 1, center))))
+    deliver(.message(InputMessage(2, .move(CGPoint(x: 1, y: 1)))))
+    deliver(.message(InputMessage(3, .up(.middle, 1, center))))
+    deliver(.message(InputMessage(4, .down(.back, 1, center))))
+    deliver(.message(InputMessage(5, .down(.forward, 1, center))))
+    #expect(await echoIDs(through: 5, from: peer.echoes.stream) == [1, 2, 3, 4, 5])
+
+    try await host.receive(SignalingMessage(.sessionEnded(sessionID: "session-1", reason: .controllerDisconnected)))
+    try await waitFor { posted.count == 7 }
+    let centerOnDisplay = CGPoint(x: 0, y: 275)
+    let corner = CGPoint(x: 399, y: 499)
+    #expect(posted == [
+        PostedMouseEvent(kind: .down(.middle), point: centerOnDisplay, clickCount: 1),
+        PostedMouseEvent(kind: .drag(.middle), point: corner, clickCount: 1),
+        PostedMouseEvent(kind: .up(.middle), point: centerOnDisplay, clickCount: 1),
+        PostedMouseEvent(kind: .down(.back), point: centerOnDisplay, clickCount: 1),
+        PostedMouseEvent(kind: .down(.forward), point: centerOnDisplay, clickCount: 1),
+        PostedMouseEvent(kind: .up(.forward), point: centerOnDisplay, clickCount: 1),
+        PostedMouseEvent(kind: .up(.back), point: centerOnDisplay, clickCount: 1),
+    ])
+    await host.close()
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: [
+    ([MouseButton.left, .back], MouseButton.left),
+    ([.back, .left], .left),
+    ([.middle, .right], .right),
+    ([.right, .left], .left),
+    ([.middle, .forward], .forward),
+])
+@MainActor func dragWithSeveralButtonsHeldPrefersLeftThenRight(held: [MouseButton], dragged: MouseButton) async throws {
+    let peer = OfferPeer()
+    var posted: [PostedMouseEvent] = []
+    let host = HostSessionEngine(capture: Capture(), access: grantedHostPermissions(), inject: { event in
+        posted.append(event)
+        return true
+    }, makePeer: { _, _ in peer }, send: { _ in })
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
+    let deliver = try #require(peer.onInput)
+    for (index, button) in held.enumerated() {
+        deliver(.message(InputMessage(UInt64(index + 1), .down(button, 1, CGPoint(x: 0.5, y: 0.5)))))
+    }
+    let moveID = UInt64(held.count + 1)
+    deliver(.message(InputMessage(moveID, .move(CGPoint(x: 1, y: 1)))))
+    #expect(await echoIDs(through: moveID, from: peer.echoes.stream).last == moveID)
+    #expect(posted.last?.kind == .drag(dragged))
+    await host.close()
+}
+
+@Test(arguments: MouseButton.allCases)
+func quartzMouseEventsCarryTheirButtonNumber(button: MouseButton) throws {
+    let point = CGPoint(x: 12, y: 34)
+    let (down, up, drag): (CGEventType, CGEventType, CGEventType) = switch button {
+    case .left: (.leftMouseDown, .leftMouseUp, .leftMouseDragged)
+    case .right: (.rightMouseDown, .rightMouseUp, .rightMouseDragged)
+    case .middle, .back, .forward: (.otherMouseDown, .otherMouseUp, .otherMouseDragged)
+    }
+    for (kind, type) in [(PostedMouseEvent.Kind.down(button), down), (.up(button), up), (.drag(button), drag)] {
+        let event = try #require(QuartzInputInjector.makeEvent(
+            PostedMouseEvent(kind: kind, point: point, clickCount: 2, flags: .maskShift)))
+        #expect(event.type == type)
+        #expect(event.getIntegerValueField(.mouseEventButtonNumber) == Int64(button.buttonNumber))
+        #expect(event.getIntegerValueField(.mouseEventClickState) == 2)
+        #expect(event.location == point)
+        #expect(event.flags.contains(.maskShift))
+    }
 }
 
 @Test(.timeLimit(.minutes(1))) @MainActor func hostPostsPixelScrollEventsWithTheirPhases() async throws {
@@ -2094,7 +2187,7 @@ private enum ReleaseTrigger: CaseIterable {
     await host.close()
 }
 
-@Test(.timeLimit(.minutes(1)), arguments: [MouseButton.left, .right])
+@Test(.timeLimit(.minutes(1)), arguments: MouseButton.allCases)
 @MainActor func hostRecoversARejectedMouseUpWithoutMoreInput(button: MouseButton) async throws {
     let peer = OfferPeer()
     let mouse = RecordingMouseInjector(blockedReleases: [button])
@@ -4102,6 +4195,33 @@ private enum HostRemovalOrder: CaseIterable { case removalFirst, inputClosesFirs
     try await Task.sleep(for: .seconds(2))
     #expect(connectionCount == 1)
     #expect(socket.sent.map(\.payload) == [.registerHost(name: "mini", installationID: "h")])
+}
+
+@Test(arguments: [("0.2" as String?, "连不上 · 请升级到 0.2 或更高版本"), (nil, "连不上 · 请升级到最新版本")])
+@MainActor func hostShowsUpgradePromptAndStopsRetrying(minimumAppVersion: String?, detail: String) async throws {
+    let socket = HostSignalingConnection()
+    socket.incoming.continuation.finish()
+    socket.afterReceiving = { throw SignalingExit.upgradeRequired(minimumAppVersion: minimumAppVersion) }
+    var delays: [Duration] = []
+    let signaling = HostSignaling(loadAccessKey: { "" }, persistAccessKey: { _ in false }, sleep: { delays.append($0) })
+    let engine = HostSessionEngine(capture: Capture(), access: grantedHostPermissions(),
+                                   makePeer: { _, _ in OfferPeer() }, send: signaling.send)
+    var connectionCount = 0
+
+    signaling.connect(engine: engine, name: "mini", installationID: "h") {
+        connectionCount += 1
+        return socket
+    }
+
+    try await waitFor { signaling.connectionState == .upgradeRequired(minimumAppVersion: minimumAppVersion) }
+    let row = engine.menuStatus(goService: signaling.connectionState).goService
+    #expect(row.detail == detail)
+    // Only a manual retry reconnects, for example after the owner lowers the minimum version.
+    #expect(row.action == .retryGoService)
+    #expect(signaling.accessKeyError == nil)
+    await Task.yield()
+    #expect(delays.isEmpty)
+    #expect(connectionCount == 1)
 }
 
 @Test @MainActor func hostRegistersAgainWithEditedAccessKeyAfterRejection() async throws {

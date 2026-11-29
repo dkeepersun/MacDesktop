@@ -78,8 +78,11 @@ type consoleDevice struct {
 	Role           deviceRole
 	InstallationID string
 	Name           string
-	Online         bool
-	LastSeen       time.Time
+	AppVersion     string
+	// ProtocolVersion is 0 for apps that predate DKS-257 and for devices not seen since a restart.
+	ProtocolVersion int
+	Online          bool
+	LastSeen        time.Time
 }
 
 type consoleDeviceGroup struct {
@@ -183,7 +186,10 @@ func (c *adminConsole) deviceGroups() []consoleDeviceGroup {
 	var unlinked []consoleDevice
 	for _, d := range registered {
 		id := deviceID{role: d.Role, installationID: d.InstallationID}
-		device := consoleDevice{Role: d.Role, InstallationID: d.InstallationID, Name: d.Name, Online: d.Online, LastSeen: d.LastSeen}
+		device := consoleDevice{
+			Role: d.Role, InstallationID: d.InstallationID, Name: d.Name, AppVersion: d.AppVersion,
+			ProtocolVersion: d.ProtocolVersion, Online: d.Online, LastSeen: d.LastSeen,
+		}
 		if _, linked := owners[id]; linked {
 			byID[id] = device
 		} else {
@@ -525,6 +531,7 @@ func (c *adminConsole) resetPassword(_ http.ResponseWriter, r *http.Request, _ s
 		c.setNotice(session, "没能重置密码，请重试。", nil)
 		return
 	}
+	c.signaling.signOutControllers(accountID)
 	c.setNotice(session, "", &consoleFlash{Kind: "password", Value: password, Subject: account.Email})
 }
 
@@ -546,6 +553,7 @@ func (c *adminConsole) changePassword(_ http.ResponseWriter, r *http.Request, to
 		return
 	}
 	c.endOtherSessions(session.accountID, token)
+	c.signaling.signOutControllers(session.accountID)
 	c.setNotice(session, "密码已修改。其他浏览器里的管理台已退出，这个账号的控制端要重新登录。", nil)
 }
 
@@ -557,7 +565,8 @@ func (c *adminConsole) removeDevice(_ http.ResponseWriter, r *http.Request, _ st
 		return
 	}
 	// Invalidate resumable sessions before committing account credential revocation.
-	dropped, err := c.signaling.dropDevice(deviceID{role: role, installationID: installationID})
+	id := deviceID{role: role, installationID: installationID}
+	dropped, err := c.signaling.dropDevice(id)
 	if err != nil {
 		log.Printf("save device registry after removing a device: %v", err)
 		c.setNotice(session, "没能移除设备，请重试。", nil)
@@ -568,6 +577,13 @@ func (c *adminConsole) removeDevice(_ http.ResponseWriter, r *http.Request, _ st
 		log.Printf("remove device credential: %v", err)
 		c.setNotice(session, "没能移除设备，请重试。", nil)
 		return
+	}
+	if revoked {
+		// The device may have reconnected with its credential between the two steps. Registration
+		// checks credentials under the signaling lock, so it has registered by now and this drops it.
+		if _, err := c.signaling.dropDevice(id); err != nil {
+			log.Printf("save device registry after removing a reconnected device: %v", err)
+		}
 	}
 	if revoked || dropped {
 		c.setNotice(session, "设备已移除。", nil)

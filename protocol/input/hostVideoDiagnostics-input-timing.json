@@ -1,0 +1,22 @@
+{
+  "type": "hostVideoDiagnostics",
+  "captureFramesPerSecond": 57.5,
+  "idleFrames": 20,
+  "sendFramesPerSecond": 50,
+  "encodeMilliseconds": 6,
+  "targetBitrateBitsPerSecond": 3000000,
+  "bitrateBitsPerSecond": 2000000,
+  "qualityLimitationReason": "none",
+  "qualityLimitationDurationsSeconds": {"bandwidth": 0.25, "cpu": 0.5, "none": 4.25},
+  "encoderImplementation": "VideoToolbox",
+  "encoderAcceleration": "hardware",
+  "powerEfficientEncoder": true,
+  "networkInterface": "wifi",
+  "inputTiming": {
+    "echoes": 42,
+    "queueMilliseconds": 0.35,
+    "injectMilliseconds": 0.12,
+    "echoMilliseconds": 0.08,
+    "maximumMilliseconds": 4.5
+  }
+}
