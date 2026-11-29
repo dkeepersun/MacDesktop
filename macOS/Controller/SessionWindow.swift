@@ -63,7 +63,8 @@ class SessionWindow: NSWindow, NSWindowDelegate {
     private let controller: ControllerSessionEngine
     private var preferences: ControllerPreferences { presentation.preferences }
     private var transitioningFullScreen = false
-    private var currentSpaceRestore: (frame: CGRect, options: NSApplication.PresentationOptions)?
+    private var currentSpaceRestore: (frame: CGRect, options: NSApplication.PresentationOptions,
+                                      autosaveName: NSWindow.FrameAutosaveName)?
     /// Full screen that covers the screen in the current Space instead of a new one.
     var fillsCurrentSpace: Bool { currentSpaceRestore != nil }
 
@@ -137,7 +138,9 @@ class SessionWindow: NSWindow, NSWindowDelegate {
 
     private func enterCurrentSpaceFullScreen() {
         guard let screen else { return }
-        currentSpaceRestore = (frame, NSApp.presentationOptions)
+        currentSpaceRestore = (frame, NSApp.presentationOptions, frameAutosaveName)
+        // Keep the remembered frame from before filling, even if the app quits or crashes while filled.
+        setFrameAutosaveName("")
         presentation.showsKeyboardPermissions = false
         presentation.showsStatistics = false
         presentation.fullScreenTopInset = fullScreenTopInset(on: screen)
@@ -151,6 +154,7 @@ class SessionWindow: NSWindow, NSWindowDelegate {
         NSApp.presentationOptions = restore.options
         presentation.fullScreenTopInset = nil
         setFrame(restore.frame, display: true)
+        if !restore.autosaveName.isEmpty { setFrameAutosaveName(restore.autosaveName) }
     }
 
     override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {

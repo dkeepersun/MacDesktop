@@ -652,10 +652,23 @@ private let panPicture = CGSize(width: 1000, height: 900)
     #expect(window.presentation.effectiveZoom == .fit)
     #expect(NSApp.presentationOptions == [.hideDock, .autoHideMenuBar])
 
+    // Switching to another window gives the Dock and menu bar back until the session window is key again.
+    window.windowDidResignKey(Notification(name: NSWindow.didResignKeyNotification, object: window))
+    #expect(NSApp.presentationOptions == originalOptions)
+    window.windowDidBecomeKey(Notification(name: NSWindow.didBecomeKeyNotification, object: window))
+    #expect(NSApp.presentationOptions == [.hideDock, .autoHideMenuBar])
+
     window.perform(.fullScreen)
     #expect(!window.fillsCurrentSpace)
     #expect(window.frame == original)
     #expect(!window.presentation.isFullScreen)
+    #expect(NSApp.presentationOptions == originalOptions)
+
+    // Closing a filled window gives the Dock and menu bar back too.
+    window.perform(.fullScreen)
+    window.close()
+    #expect(!window.fillsCurrentSpace)
+    #expect(window.frame == original)
     #expect(NSApp.presentationOptions == originalOptions)
 }
 
@@ -693,6 +706,45 @@ private let panPicture = CGSize(width: 1000, height: 900)
     again.applyFramePreference(autosaveName: name)
     #expect(again.frame.size == CGSize(width: 480, height: 270))
     again.close()
+}
+
+@Test(.enabled(if: NSScreen.main != nil, "Filling the screen needs a display"))
+@MainActor func currentSpaceFullScreenKeepsTheRememberedFrameOfTheWindow() throws {
+    let defaults = isolatedDefaults()
+    let preferences = ControllerPreferences(defaults: defaults)
+    preferences.fullScreenMode = .currentSpace
+    let name = "ControllerSettingsTests-\(UUID().uuidString)"
+    defer { NSWindow.removeFrame(usingName: name) }
+    /// The size a session window opens at on the next launch.
+    func nextLaunchSize() -> CGSize {
+        let next = settingsWindow(preferences, defaults: defaults)
+        defer { next.setFrameAutosaveName(""); next.close() }
+        next.applyFramePreference(autosaveName: name)
+        return next.frame.size
+    }
+
+    let window = settingsWindow(preferences, defaults: defaults, key: true)
+    defer { window.setFrameAutosaveName(""); window.close() }
+    window.applyFramePreference(autosaveName: name)
+    window.orderFront(nil)
+    let screen = try #require(window.screen)
+    window.setFrame(CGRect(x: screen.frame.minX + 40, y: screen.frame.minY + 60, width: 640, height: 360), display: false)
+    let original = window.frame
+
+    // Leaving the filled screen keeps remembering later moves and resizes.
+    window.perform(.fullScreen)
+    #expect(window.frame == screen.frame)
+    window.perform(.fullScreen)
+    #expect(window.frame == original)
+    #expect(window.frameAutosaveName == name)
+    window.setFrame(CGRect(origin: original.origin, size: CGSize(width: 600, height: 340)), display: false)
+    let resized = window.frame
+
+    // Quitting or crashing while the screen is filled leaves the frame from before filling.
+    window.perform(.fullScreen)
+    #expect(window.frame == screen.frame)
+    window.setFrameAutosaveName("")
+    #expect(nextLaunchSize() == resized.size)
 }
 
 @Test @MainActor func sessionPictureStartsAndResetsAtTheDefaultZoom() {
