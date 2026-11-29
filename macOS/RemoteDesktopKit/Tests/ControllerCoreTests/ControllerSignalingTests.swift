@@ -34,11 +34,11 @@ import Testing
     #expect(controller.serverStatus == .connected("remote.example"))
 
     original.finish()
-    try #require(await waitFor(.seconds(1)) { controller.serverStatus == .reconnecting })
+    try #require(await waitFor(loopbackHangLimit) { controller.serverStatus == .reconnecting })
     clock.advance(to: 1)
     try await refused.waitForRegistration()
     refused.finish(throwing: NWError.posix(.ECONNREFUSED))
-    try #require(await waitFor(.seconds(1)) { controller.serverStatus == .failed(.connectionRefused) })
+    try #require(await waitFor(loopbackHangLimit) { controller.serverStatus == .failed(.connectionRefused) })
     clock.advance(to: 9)
     try await recovered.waitForRegistration()
     #expect(controller.serverStatus == .reconnecting)
@@ -128,7 +128,7 @@ private enum PreviousAddressState: CaseIterable {
         break
     case .replacedBeforeRestoring:
         first.finish(throwing: .replaced)
-        try #require(await waitFor(.seconds(1)) { !firstRetry.sent.isEmpty })
+        try #require(await waitFor(loopbackHangLimit) { !firstRetry.sent.isEmpty })
     }
 
     controller.connect(to: "second")
@@ -185,7 +185,7 @@ private enum PreviousAddressState: CaseIterable {
     controller.connect(to: "old")
     try await oldAddress.waitForRegistration()
     controller.connect(to: "new")
-    try #require(await waitFor(.seconds(1)) { waitingForClose })
+    try #require(await waitFor(loopbackHangLimit) { waitingForClose })
     #expect(newAddress.sent.isEmpty)
     clock.advance(to: 1)
     try await newAddress.waitForRegistration()
@@ -198,7 +198,7 @@ private enum PreviousAddressState: CaseIterable {
     clock.advance(to: 30)
     // The Go service handles the old address's registration after the new address's.
     newAddress.finish(throwing: .replaced)
-    try #require(await waitFor(.seconds(1)) { !retry.sent.isEmpty })
+    try #require(await waitFor(loopbackHangLimit) { !retry.sent.isEmpty })
     #expect(controller.serverStatus == .reconnecting)
     #expect(controller.hosts == [host])
     #expect(try await controller.requestSession(with: host) == false)
@@ -227,7 +227,7 @@ private enum PreviousAddressState: CaseIterable {
     controller.connect(to: "server")
     try await connection.waitForRegistration()
     connection.finish(throwing: error)
-    try #require(await waitFor(.seconds(1)) { controller.serverStatus == .failed(expected) })
+    try #require(await waitFor(loopbackHangLimit) { controller.serverStatus == .failed(expected) })
     #expect(controller.hosts.isEmpty)
 }
 
@@ -250,7 +250,7 @@ private enum PreviousAddressState: CaseIterable {
     try await connection.waitForRegistration()
     connection.finish(throwing: .upgradeRequired(minimumAppVersion: minimumAppVersion))
     let failure = ServerConnectionFailure.upgradeRequired(minimumAppVersion: minimumAppVersion)
-    try #require(await waitFor(.seconds(1)) { controller.serverStatus == .failed(failure) })
+    try #require(await waitFor(loopbackHangLimit) { controller.serverStatus == .failed(failure) })
     // The main window's server row shows this reason.
     #expect(failure.localizedDescription == shown)
 
@@ -293,7 +293,7 @@ private enum PreviousAddressState: CaseIterable {
     probe.finish(throwing: error)
 
     controller.connect(to: "live")
-    try #require(await waitFor(.seconds(1)) {
+    try #require(await waitFor(loopbackHangLimit) {
         if case .failed = controller.serverStatus { return true }
         return false
     })
@@ -325,7 +325,7 @@ private enum PreviousAddressState: CaseIterable {
     try #require(await attempts.next() != nil)
     #expect(controller.serverStatus == .reconnecting)
     clock.advance(to: 8)
-    try #require(await waitFor(.seconds(1)) { controller.serverStatus == .failed(.timeout) })
+    try #require(await waitFor(loopbackHangLimit) { controller.serverStatus == .failed(.timeout) })
     if case let .failed(reason) = controller.serverStatus {
         #expect(reason.localizedDescription == "连接超时")
     }
@@ -449,7 +449,7 @@ private struct TestSessionVideoSurface: NSViewRepresentable {
         defer { senderICE.cancel(); receiverICE.cancel() }
 
         let frame = try makeTestFrame(width: 800, height: 600)
-        try #require(await waitFor(.seconds(8), interval: .milliseconds(33)) {
+        try #require(await waitFor(loopbackHangLimit, interval: .milliseconds(33)) {
             if video.frameSize == CGSize(width: 800, height: 600) { return true }
             sink.capture(frame, timestampNanoseconds: Int64(DispatchTime.now().uptimeNanoseconds))
             return false
@@ -716,7 +716,7 @@ private struct TestSessionVideoSurface: NSViewRepresentable {
         window.contentView?.layoutSubtreeIfNeeded()
         await Task.yield()
         await fixture.controller.disconnect()
-        try #require(await waitFor(.seconds(2)) {
+        try #require(await waitFor(loopbackHangLimit) {
             window.contentView?.layoutSubtreeIfNeeded()
             return returnedToList == 1
         })
@@ -758,7 +758,7 @@ private struct TestSessionVideoSurface: NSViewRepresentable {
         #expect(fullScreenRequests == 0)
 
         try sendMouse(.leftMouseDown, to: window, at: blank)
-        try #require(await waitFor(.seconds(2)) { fullScreenRequests == 1 })
+        try #require(await waitFor(loopbackHangLimit) { fullScreenRequests == 1 })
         try sendMouse(.leftMouseUp, to: window, at: blank)
     }
 
@@ -796,16 +796,16 @@ private struct TestSessionVideoSurface: NSViewRepresentable {
         try sendMouse(.leftMouseDown, to: first, at: handle)
         try sendMouse(.leftMouseDragged, to: first, at: drop)
         try sendMouse(.leftMouseUp, to: first, at: drop)
-        try #require(await waitFor(.seconds(2)) { hitsHandle(in: first, at: snapped) })
+        try #require(await waitFor(loopbackHangLimit) { hitsHandle(in: first, at: snapped) })
         #expect(!hitsHandle(in: first, at: handle))
         first.contentView = nil
         first.close()
 
         let second = open()
         defer { second.contentView = nil; second.close() }
-        try #require(await waitFor(.seconds(2)) { hitsHandle(in: second, at: snapped) })
+        try #require(await waitFor(loopbackHangLimit) { hitsHandle(in: second, at: snapped) })
         try sendKey("t", code: 0x11, to: second)
-        try #require(await waitFor(.seconds(2)) { !hitsHandle(in: second, at: snapped) })
+        try #require(await waitFor(loopbackHangLimit) { !hitsHandle(in: second, at: snapped) })
         try sendMouse(.mouseMoved, to: second, at: snapped, count: 0)
         #expect(!hitsHandle(in: second, at: snapped))
         second.contentView = nil
@@ -849,7 +849,7 @@ private struct TestSessionVideoSurface: NSViewRepresentable {
         #expect(try key(down: true))
         #expect(try key(down: true, repeated: true))
         #expect(try key(down: false, flags: []))
-        try #require(await waitFor(.seconds(2)) {
+        try #require(await waitFor(loopbackHangLimit) {
             fixture.connection.sent.contains(SignalingMessage(.sessionEnded(sessionID: "session-1", reason: .peerEnded)))
         })
         #expect(fixture.controller.state == .disconnected(.peerEnded))
@@ -903,7 +903,7 @@ private struct TestSessionVideoSurface: NSViewRepresentable {
     window.setContentSize(screenSize)
     #expect(!window.presentation.showsStatistics)
     let content = try #require(window.contentView)
-    try #require(await waitFor(.seconds(2)) {
+    try #require(await waitFor(loopbackHangLimit) {
         content.layoutSubtreeIfNeeded()
         return findScrollView(in: content)?.bounds.size == screenSize
     })
@@ -1142,7 +1142,7 @@ private struct TestSessionVideoSurface: NSViewRepresentable {
     date = lastObservedAt
     if afterSignalingLoss {
         first.finish()
-        try #require(await waitFor(.seconds(1)) { controller.hosts.isEmpty })
+        try #require(await waitFor(loopbackHangLimit) { controller.hosts.isEmpty })
         date = lastObservedAt.addingTimeInterval(60)
     }
     _ = await controller.shutdown(afterLastWindowClosed: false)
@@ -1489,7 +1489,7 @@ private func echo(for input: InputMessage) -> InputMessage {
     fixture.controller.displayFrame()
     #expect(fixture.peer.pointerSent.isEmpty)
     #expect(fixture.peer.inputSent == [InputMessage(1, .move(point))])
-    try #require(try await waitFor(.seconds(2)) { fixture.controller.inputEchoRTT != nil })
+    try #require(try await waitFor(loopbackHangLimit) { fixture.controller.inputEchoRTT != nil })
     #expect(posted == [PostedMouseEvent(kind: .move, point: CGPoint(x: 400, y: 225))])
     await host.close()
 }
@@ -1537,7 +1537,7 @@ private func echo(for input: InputMessage) -> InputMessage {
     controller.mouse(.down(.left, 1), at: .zero, in: picture)
     fixture.peer.acceptInput = false
     #expect(keyboard.key("KeyA"))
-    try #require(try await waitFor(.seconds(2)) {
+    try #require(try await waitFor(loopbackHangLimit) {
         fixture.peer.inputAttempts.contains { $0.action == .releaseAll }
     })
 
@@ -1579,7 +1579,7 @@ private func echo(for input: InputMessage) -> InputMessage {
     #expect(posted.last?.flags.contains(.maskShift) == true)
 
     controller.mouse(.move, at: CGPoint(x: 0.5, y: 0.5), in: picture)
-    try #require(try await waitFor(.seconds(2)) {
+    try #require(try await waitFor(loopbackHangLimit) {
         fixture.peer.inputAttempts.contains { $0.action == .releaseAll }
     })
     controller.displayFrame()
@@ -1633,7 +1633,7 @@ private func echo(for input: InputMessage) -> InputMessage {
     #expect(fixture.peer.pointerSent.count == 1_025)
     #expect(fixture.peer.inputSent == [key])
     receiveInput(.message(key))
-    try #require(try await waitFor(.seconds(2)) { echoed == [echo(for: key)] })
+    try #require(try await waitFor(loopbackHangLimit) { echoed == [echo(for: key)] })
     #expect(fixture.controller.inputEchoRTT?.average == .zero)
 
     fixture.peer.forwardInput = { receiveInput(.message($0)) }
@@ -1644,7 +1644,7 @@ private func echo(for input: InputMessage) -> InputMessage {
     #expect(fixture.peer.inputSent.map(\.action) == [
         .keyDown("KeyA"), .keyDown("KeyB"), .down(.left, 1, click), .up(.left, 1, click),
     ])
-    try #require(try await waitFor(.seconds(2)) { echoed.count == 4 })
+    try #require(try await waitFor(loopbackHangLimit) { echoed.count == 4 })
     #expect(echoed == fixture.peer.inputSent.map(echo(for:)))
     #expect(pressedKeys == ["KeyA", "KeyB"])
     let clickLocation = CGPoint(x: 400, y: 225)
@@ -3813,12 +3813,12 @@ private let smallCursorPNG = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAIAAA
     let start = SignalingMessage(.sessionStarted(sessionID: "loopback", iceServers: []))
     try await connection.deliver(start)
     try await host.receive(start)
-    try #require(await waitFor(.seconds(8)) { host.state == .direct && controller.state == .direct })
+    try #require(await waitFor(loopbackHangLimit) { host.state == .direct && controller.state == .direct })
 
     func showPicture(width: Int, height: Int) async throws {
         let frame = try makeTestFrame(width: width, height: height)
         let ratio = CGFloat(width) / CGFloat(height)
-        try #require(try await waitFor(.seconds(5), interval: .milliseconds(33)) {
+        try #require(try await waitFor(loopbackHangLimit, interval: .milliseconds(33)) {
             if video.frameAspectRatio == ratio { return true }
             try capture.deliverFrame(frame)
             return false
@@ -3827,12 +3827,12 @@ private let smallCursorPNG = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAIAAA
     try await showPicture(width: 640, height: 480)
     let mouse = SessionMouseInput(controller: controller, frameAspectRatio: { video.frameAspectRatio })
     mouse.updateFocus(.focused)
-    try #require(await waitFor(.seconds(3)) { controller.keyboardCaptureActive })
+    try #require(await waitFor(loopbackHangLimit) { controller.keyboardCaptureActive })
 
     // A 4:3 picture fills this view; the 16:9 one after the change leaves bars above and below it.
     let bounds = CGRect(x: 0, y: 0, width: 800, height: 600)
     capture.changeDisplay(to: CGSize(width: 1280, height: 720))
-    try #require(await waitFor(.seconds(5)) { capture.isCapturing && !host.isSwitchingDisplay })
+    try #require(await waitFor(loopbackHangLimit) { capture.isCapturing && !host.isSwitchingDisplay })
     try await showPicture(width: 1280, height: 720)
     #expect(host.state == .direct)
 
@@ -3845,7 +3845,7 @@ private let smallCursorPNG = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAIAAA
         #expect(mouse.forward(.down(.left, 1), at: corner.view, in: bounds, focus: .focused))
         #expect(mouse.forward(.up(.left, 1), at: corner.view, in: bounds, focus: .focused))
     }
-    try #require(try await waitFor(.seconds(3)) { posted.count == 8 })
+    try #require(try await waitFor(loopbackHangLimit) { posted.count == 8 })
     // The click in the new black bar never reached the host.
     for (index, corner) in corners.enumerated() {
         for event in posted[(index * 2)...(index * 2 + 1)] {
@@ -3904,8 +3904,8 @@ private let smallCursorPNG = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAIAAA
     try await connection.deliver(start)
     try await host.receive(start)
 
-    try #require(await waitFor(.seconds(8)) { host.state == .direct && controller.state == .direct })
-    try #require(await waitFor(.seconds(3)) { hostPeer.isPointerChannelOpen && controllerPeer.isPointerChannelOpen })
+    try #require(await waitFor(loopbackHangLimit) { host.state == .direct && controller.state == .direct })
+    try #require(await waitFor(loopbackHangLimit) { hostPeer.isPointerChannelOpen && controllerPeer.isPointerChannelOpen })
     var receivedHovers: [InputMessage] = []
     let receivePointer = try #require(hostPeer.onPointer)
     hostPeer.onPointer = { event in
@@ -3927,7 +3927,7 @@ private let smallCursorPNG = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAIAAA
     click(focus: .focused, passesForwardingGuards: false)
 
     let frame = try makeTestFrame(width: 640, height: 480)
-    _ = try await waitFor(.seconds(8), interval: .milliseconds(33)) {
+    _ = try await waitFor(loopbackHangLimit, interval: .milliseconds(33)) {
         if video.frameAspectRatio != nil { return true }
         try capture.deliverFrame(frame)
         return false
@@ -3935,7 +3935,7 @@ private let smallCursorPNG = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAIAAA
     let expectedRatio: CGFloat = 4.0 / 3.0
     #expect(video.frameAspectRatio == expectedRatio)
     #expect(video.frameSize == CGSize(width: 640, height: 480))
-    #expect(try await waitFor(.seconds(3)) { controller.keyboardCaptureActive })
+    #expect(try await waitFor(loopbackHangLimit) { controller.keyboardCaptureActive })
     #expect(posted.isEmpty)
     #expect(controller.inputEchoRTT == nil)
 
@@ -3968,14 +3968,14 @@ private let smallCursorPNG = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAIAAA
     let hover = CGPoint(x: 325, y: 225)
     #expect(mouse.forward(.move, at: hover, in: bounds, focus: .focused))
     controller.displayFrame()
-    try #require(try await waitFor(.seconds(3)) { !posted.isEmpty })
+    try #require(try await waitFor(loopbackHangLimit) { !posted.isEmpty })
     #expect(controller.inputEchoRTT == nil)
     click(focus: .focused, passesForwardingGuards: true)
 
     #expect(mouse.forward(.down(.left, 1), at: CGPoint(x: 250, y: 112.5), in: bounds, focus: .focused))
     #expect(mouse.forward(.drag, at: hover, in: bounds, focus: .focused))
     #expect(mouse.forward(.up(.left, 1), at: hover, in: bounds, focus: .focused))
-    try #require(try await waitFor(.seconds(3)) { posted.count >= 6 && controller.inputEchoRTT != nil })
+    try #require(try await waitFor(loopbackHangLimit) { posted.count >= 6 && controller.inputEchoRTT != nil })
     let sharedDisplayPoint = CGPoint(x: 160, y: 120)
     let hoverPoint = CGPoint(x: 240, y: 240)
     #expect(posted == [
@@ -3990,7 +3990,7 @@ private let smallCursorPNG = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAIAAA
     #expect(controller.inputEchoRTT != nil)
 
     let nextFrame = try makeTestFrame(width: 480, height: 640)
-    try #require(try await waitFor(.seconds(5), interval: .milliseconds(33)) {
+    try #require(try await waitFor(loopbackHangLimit, interval: .milliseconds(33)) {
         if video.frameAspectRatio == 0.75 { return true }
         try capture.deliverFrame(nextFrame)
         return false
@@ -4018,7 +4018,8 @@ private let smallCursorPNG = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAIAAA
 
 /// Only keeps a lost message from hanging the test. The real WebRTC loopback runs on its own threads and reports
 /// to the main actor, so a loaded machine can delay each step by seconds; three waits stay inside the time limit.
-/// Tests on fake adapters use it for the same reason: a loaded machine can starve the main actor too.
+/// Tests on fake adapters use it for the same reason: a loaded machine can starve the main actor and the
+/// cooperative thread pool too, so a wait that must succeed relies on its condition, never on a short limit.
 private let loopbackHangLimit: Duration = .seconds(15)
 
 @Test(.timeLimit(.minutes(1)), arguments: [false, true])
@@ -4168,7 +4169,7 @@ private final class LoopbackVideoDecoderFactory: RTCDefaultVideoDecoderFactory {
 
     func receivePicture(width: Int, height: Int, aspectRatio: CGFloat) async throws -> Bool {
         let frame = try makeTestFrame(width: width, height: height)
-        return try await waitFor(.seconds(5), interval: .milliseconds(33)) {
+        return try await waitFor(loopbackHangLimit, interval: .milliseconds(33)) {
             if video.frameAspectRatio == aspectRatio { return true }
             sink.capture(frame, timestampNanoseconds: Int64(DispatchTime.now().uptimeNanoseconds))
             return false
@@ -4416,7 +4417,7 @@ private func largeCursorImage() throws -> Data {
     controller.mouse(.down(.left, 1), at: .zero, in: CGRect(x: 0, y: 0, width: 100, height: 100))
     #expect(fixture.peer.inputSent.contains { $0.action == .keyDown(key) })
     #expect(fixture.peer.inputSent.contains { $0.action == .down(.left, 1, .zero) })
-    try #require(await waitFor(.seconds(2)) {
+    try #require(await waitFor(loopbackHangLimit) {
         postedKeys.contains { $0.code == "KeyA" && $0.isDown } &&
             postedMouse.contains { $0.kind == .down(.left) }
     })
@@ -4538,7 +4539,7 @@ private func largeCursorImage() throws -> Data {
     #expect(!channel.controls().contains { $0.type == .fileStart })
     try #require(fixture.controller.dropFiles([sample]))
     #expect(!fixture.controller.dropFiles([sample]))
-    try #require(await waitFor(.seconds(2)) { channel.sent.contains { $0.isBinary } })
+    try #require(await waitFor(loopbackHangLimit) { channel.sent.contains { $0.isBinary } })
     let start = try #require(channel.controls().first(where: { $0.type == .fileStart }))
     #expect(start.byteCount == 4)
     #expect(start.destination == .finder)
@@ -4565,7 +4566,7 @@ private func largeCursorImage() throws -> Data {
 
     try #require(controller.beginFileDrag())
     try #require(controller.dropFiles([sample]))
-    try #require(await waitFor(.seconds(2)) { !controller.transferPresentation.activeFiles.isEmpty })
+    try #require(await waitFor(loopbackHangLimit) { !controller.transferPresentation.activeFiles.isEmpty })
     let id = try #require(controller.transferPresentation.activeFiles.first?.id)
     controller.setClipboardSyncEnabled(true)
     try channel.acknowledgeClipboardPolicy()
@@ -4575,9 +4576,9 @@ private func largeCursorImage() throws -> Data {
     #expect(!channel.controls().contains { $0.type == .fileStart })
 
     channel.bufferedAmount = 0
-    try #require(await waitFor(.seconds(2)) { channel.sent.contains { $0.isBinary } })
+    try #require(await waitFor(loopbackHangLimit) { channel.sent.contains { $0.isBinary } })
     try channel.receive(TransferControl(.fileProgress, id: id, nextSequence: 1))
-    try #require(await waitFor(.seconds(2)) {
+    try #require(await waitFor(loopbackHangLimit) {
         channel.controls().contains { $0.type == .fileEnd && $0.transferID == id }
     })
     try channel.receive(TransferControl(.fileAck, id: id))
@@ -4603,7 +4604,7 @@ private func largeCursorImage() throws -> Data {
     channel.open()
     try channel.acknowledgeClipboardPolicy()
     clipboard.copy([.fileURL: Data(copied.absoluteString.utf8)])
-    try #require(await waitFor(.seconds(2)) { channel.sent.contains { $0.isBinary } })
+    try #require(await waitFor(loopbackHangLimit) { channel.sent.contains { $0.isBinary } })
     let copy = try #require(channel.controls().last)
     try #require(copy.type == .fileStart && copy.revision != nil)
 
@@ -4614,12 +4615,12 @@ private func largeCursorImage() throws -> Data {
     try #require(channel.controls().map(\.type) == [.clipboardSync, .fileStart])
 
     try channel.receive(TransferControl(.fileProgress, id: copy.transferID, nextSequence: 1))
-    try #require(await waitFor(.seconds(2)) {
+    try #require(await waitFor(loopbackHangLimit) {
         channel.controls().contains { $0.type == .fileEnd && $0.transferID == copy.transferID }
     })
     #expect(channel.controls().map(\.type) == [.clipboardSync, .fileStart, .fileEnd])
     try channel.receive(TransferControl(.fileAck, id: copy.transferID))
-    try #require(await waitFor(.seconds(2)) { channel.controls().contains { $0.destination == .finder } })
+    try #require(await waitFor(loopbackHangLimit) { channel.controls().contains { $0.destination == .finder } })
     #expect(channel.controls().map(\.type) == [.clipboardSync, .fileStart, .fileEnd, .fileStart])
     #expect(channel.controls().last?.byteCount == 2)
 }
@@ -4651,7 +4652,7 @@ private func largeCursorImage() throws -> Data {
     channel.open()
     try channel.acknowledgeClipboardPolicy()
     clipboard.copy([.fileURL: Data(copied.absoluteString.utf8)])
-    try #require(await waitFor(.seconds(2)) { confirmation?.byteCount == copySize })
+    try #require(await waitFor(loopbackHangLimit) { confirmation?.byteCount == copySize })
 
     try #require(controller.beginFileDrag())
     try #require(controller.dropFiles([dropped]))
@@ -4660,12 +4661,12 @@ private func largeCursorImage() throws -> Data {
     decision.yield(approve)
 
     if approve {
-        try #require(await waitFor(.seconds(2)) { channel.controls().contains { $0.type == .fileStart } })
+        try #require(await waitFor(loopbackHangLimit) { channel.controls().contains { $0.type == .fileStart } })
         let copy = try #require(channel.controls().last)
         try #require(copy.revision != nil && copy.byteCount == copySize)
         controller.cancelFileTransfer(copy.transferID)
     }
-    try #require(await waitFor(.seconds(2)) { channel.controls().contains { $0.destination == .finder } })
+    try #require(await waitFor(loopbackHangLimit) { channel.controls().contains { $0.destination == .finder } })
     let expected: [TransferControl.Kind] = approve
         ? [.clipboardSync, .fileStart, .fileCancel, .fileStart]
         : [.clipboardSync, .fileStart]
@@ -4690,11 +4691,11 @@ private func largeCursorImage() throws -> Data {
     let initialPolicy = try #require(channel.controls().first)
     try channel.receive(TransferControl(.ack, id: initialPolicy.transferID))
     clipboard.copy([.fileURL: Data(sample.absoluteString.utf8)])
-    try #require(await waitFor(.seconds(2)) { channel.sent.contains { $0.isBinary } })
+    try #require(await waitFor(loopbackHangLimit) { channel.sent.contains { $0.isBinary } })
     let copy = try #require(channel.controls().first(where: { $0.type == .fileStart }))
     if copySentEnd {
         try channel.receive(TransferControl(.fileProgress, id: copy.transferID, nextSequence: 1))
-        try #require(await waitFor(.seconds(2)) { channel.controls().contains { $0.type == .fileEnd } })
+        try #require(await waitFor(loopbackHangLimit) { channel.controls().contains { $0.type == .fileEnd } })
     }
 
     try #require(controller.beginFileDrag())
@@ -4706,14 +4707,14 @@ private func largeCursorImage() throws -> Data {
     try #require(channel.controls().isEmpty)
 
     channel.rejectedControl = nil
-    try #require(await waitFor(.seconds(2)) { channel.controls().contains { $0.type == .clipboardSync } })
+    try #require(await waitFor(loopbackHangLimit) { channel.controls().contains { $0.type == .clipboardSync } })
     try channel.receive(TransferControl(.ack, id: initialPolicy.transferID))
     controller.setSessionWindowFocused(true)
     _ = try await waitFor(.milliseconds(500)) { channel.controls().contains { $0.destination == .finder } }
     #expect(channel.controls().map(\.type) == [.clipboardSync])
     let newPolicy = try #require(channel.controls().first(where: { $0.type == .clipboardSync }))
     try channel.receive(TransferControl(.ack, id: newPolicy.transferID))
-    try #require(await waitFor(.seconds(2)) { channel.controls().contains { $0.destination == .finder } })
+    try #require(await waitFor(loopbackHangLimit) { channel.controls().contains { $0.destination == .finder } })
     #expect(channel.controls().map(\.type) == [.clipboardSync, .fileStart])
 }
 
@@ -4749,7 +4750,7 @@ private func largeCursorImage() throws -> Data {
     try channel.acknowledgeClipboardPolicy()
 
     clipboard.copy([.fileURL: Data(firstCopy.absoluteString.utf8)])
-    try #require(await waitFor(.seconds(2)) {
+    try #require(await waitFor(loopbackHangLimit) {
         clock.tick()
         return channel.sent.contains { $0.isBinary }
     })
@@ -4758,7 +4759,7 @@ private func largeCursorImage() throws -> Data {
     _ = channel.takeChunks()
 
     clipboard.copy([.fileURL: Data(replacement.absoluteString.utf8)])
-    try #require(await waitFor(.seconds(2)) {
+    try #require(await waitFor(loopbackHangLimit) {
         clock.tick()
         return confirmation?.byteCount == replacementSize
     })
@@ -4770,7 +4771,7 @@ private func largeCursorImage() throws -> Data {
     decision.yield(true)
 
     func awaitStart(byteCount: Int, destination: TransferControl.FileDestination?) async throws -> TransferControl {
-        try #require(await waitFor(.seconds(2)) {
+        try #require(await waitFor(loopbackHangLimit) {
             clock.tick()
             return channel.controls().contains { $0.type == .fileStart && $0.byteCount == byteCount }
         })
@@ -4847,11 +4848,11 @@ private func writeSparseFile(at url: URL, byteCount: Int) throws {
     let controller = fixture.controller
     let channel = fixture.peer.clipboardChannel
     func finishTransfer(_ id: UUID) async throws {
-        try #require(await waitFor(.seconds(2)) {
+        try #require(await waitFor(loopbackHangLimit) {
             channel.sent.contains { data, isBinary in isBinary && TransferChunk(packet: data)?.id == id }
         })
         try channel.receive(TransferControl(.fileProgress, id: id, nextSequence: 1))
-        try #require(await waitFor(.seconds(2)) {
+        try #require(await waitFor(loopbackHangLimit) {
             channel.controls().contains { $0.type == .fileEnd && $0.transferID == id }
         })
         try channel.receive(TransferControl(.fileAck, id: id))
@@ -4862,7 +4863,7 @@ private func writeSparseFile(at url: URL, byteCount: Int) throws {
 
     try #require(controller.beginFileDrag())
     try #require(controller.dropFiles([first]))
-    try #require(await waitFor(.seconds(2)) { !controller.transferPresentation.activeFiles.isEmpty })
+    try #require(await waitFor(loopbackHangLimit) { !controller.transferPresentation.activeFiles.isEmpty })
     let firstID = try #require(controller.transferPresentation.activeFiles.first?.id)
     clipboard.copy([.fileURL: Data(copied.absoluteString.utf8)])
     controller.setSessionWindowFocused(true)
@@ -4873,12 +4874,12 @@ private func writeSparseFile(at url: URL, byteCount: Int) throws {
 
     channel.bufferedAmount = 0
     try await finishTransfer(firstID)
-    try #require(await waitFor(.seconds(2)) {
+    try #require(await waitFor(loopbackHangLimit) {
         channel.controls().filter { $0.type == .fileStart }.count == 2
     })
     let secondStart = try #require(channel.controls().last(where: { $0.type == .fileStart }))
     try await finishTransfer(secondStart.transferID)
-    try #require(await waitFor(.seconds(2)) {
+    try #require(await waitFor(loopbackHangLimit) {
         channel.controls().filter { $0.type == .fileStart }.count == 3
     })
     let starts = channel.controls().filter { $0.type == .fileStart }
@@ -4928,11 +4929,11 @@ private func writeSparseFile(at url: URL, byteCount: Int) throws {
 
     try #require(fixture.controller.beginFileDrag())
     try #require(fixture.controller.dropFiles([first, second, folder]))
-    try #require(await waitFor(.seconds(2)) { sender.sent.contains { $0.isBinary } })
+    try #require(await waitFor(loopbackHangLimit) { sender.sent.contains { $0.isBinary } })
     sender.deliver(to: receiver)
     #expect(reveals.isEmpty)
     var end: TransferControl?
-    try #require(await waitFor(.seconds(2)) {
+    try #require(await waitFor(loopbackHangLimit) {
         end = sender.controls().first(where: { $0.type == .fileEnd }) ?? end
         sender.deliver(to: receiver)
         receiver.deliver(to: sender)
@@ -5029,7 +5030,7 @@ private func writeSparseFile(at url: URL, byteCount: Int) throws {
     #expect(controller.updateFileDrag(allowsCopy: true))
     #expect(controller.dropFiles([source]))
     #expect(controller.fileDrag == nil)
-    try #require(await waitFor(.seconds(2)) { channel.controls().contains { $0.destination == .finder } })
+    try #require(await waitFor(loopbackHangLimit) { channel.controls().contains { $0.destination == .finder } })
 }
 
 @Test(.timeLimit(.minutes(1))) @MainActor func networkInterruptionCancelsTheFileDragBeforeTheReplacementSession() async throws {
@@ -5064,7 +5065,7 @@ private func writeSparseFile(at url: URL, byteCount: Int) throws {
     #expect(!controller.isFileDragTargeted)
 
     clock.advance(to: 1)
-    try #require(await waitFor(.seconds(1)) { connection.requestedHosts.count == 2 })
+    try #require(await waitFor(loopbackHangLimit) { connection.requestedHosts.count == 2 })
     try await connection.deliver(SignalingMessage(.sessionStarted(sessionID: "replacement", iceServers: [])))
     await replacement.onPathChange?(.direct)
     replacement.onInput?(.opened)
@@ -5133,7 +5134,7 @@ private func writeSparseFile(at url: URL, byteCount: Int) throws {
     let target = fromHost ? controllerClipboard : hostClipboard
     let senderClock = fromHost ? hostClock : controllerClock
     source.copy([.fileURL: Data(sample.absoluteString.utf8)])
-    try #require(await waitFor(.seconds(2)) {
+    try #require(await waitFor(loopbackHangLimit) {
         senderClock.tick()
         return sender.sent.contains { $0.isBinary }
     })
@@ -5155,7 +5156,7 @@ private func writeSparseFile(at url: URL, byteCount: Int) throws {
     controller.mouse(.down(.left, 1), at: .zero, in: picture)
     #expect(fixture.peer.inputSent.contains { $0.action == .keyDown(key) })
     #expect(fixture.peer.inputSent.contains { $0.action == .down(.left, 1, .zero) })
-    try #require(await waitFor(.seconds(2)) {
+    try #require(await waitFor(loopbackHangLimit) {
         postedKeys.contains { $0.code == "KeyA" && $0.isDown } &&
             postedMouse.contains { $0.kind == .down(.left) }
     })
@@ -5233,7 +5234,7 @@ private func writeSparseFile(at url: URL, byteCount: Int) throws {
     source.copy([script, note].map { [.init(.fileURL, Data($0.absoluteString.utf8))] })
     let received = [script, note].map { destination.appending(path: $0.lastPathComponent) }
     let expectedClipboard = received.map { [ClipboardRepresentation(.fileURL, Data($0.absoluteString.utf8))] }
-    try #require(await waitFor(.seconds(5)) {
+    try #require(await waitFor(loopbackHangLimit) {
         hostClock.tick()
         controllerClock.tick()
         hostChannel.deliver(to: controllerChannel)
@@ -5287,8 +5288,8 @@ private func writeSparseFile(at url: URL, byteCount: Int) throws {
         clipboard: SessionTestClipboard(), fileTransfers: role == .host ? files : nil,
         makePeer: { _, _ in peer }, send: { _ in }
     )
-    #expect(try await waitFor(.seconds(2)) { !FileManager.default.fileExists(atPath: startupStale.path) })
-    #expect(try await waitFor(.seconds(2)) { !FileManager.default.fileExists(atPath: interrupted.path) })
+    #expect(try await waitFor(loopbackHangLimit) { !FileManager.default.fileExists(atPath: startupStale.path) })
+    #expect(try await waitFor(loopbackHangLimit) { !FileManager.default.fileExists(atPath: interrupted.path) })
 
     let sessionStale = try makeStaleDirectory(for: role)
     let sessionInterrupted = directory.appendingPathComponent(prefix + UUID().uuidString, isDirectory: true)
@@ -5303,8 +5304,8 @@ private func writeSparseFile(at url: URL, byteCount: Int) throws {
     } else {
         try await host.receive(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
     }
-    #expect(try await waitFor(.seconds(2)) { !FileManager.default.fileExists(atPath: sessionStale.path) })
-    #expect(try await waitFor(.seconds(2)) { !FileManager.default.fileExists(atPath: sessionInterrupted.path) })
+    #expect(try await waitFor(loopbackHangLimit) { !FileManager.default.fileExists(atPath: sessionStale.path) })
+    #expect(try await waitFor(loopbackHangLimit) { !FileManager.default.fileExists(atPath: sessionInterrupted.path) })
     #expect(try Data(contentsOf: activeChild) == Data([4]))
     #expect(try Data(contentsOf: finished) == Data([2]))
     #expect(try Data(contentsOf: finishedChild) == Data([3]))
@@ -5349,7 +5350,7 @@ private func writeSparseFile(at url: URL, byteCount: Int) throws {
     let chunk = TransferChunk(kind: .file, id: id, sequence: 0, payload: manifest + Data([7]))
     receiver.onTransfer?(.message(try JSONEncoder().encode(start), isBinary: false))
     receiver.onTransfer?(.message(chunk.encode(), isBinary: true))
-    try #require(await waitFor(.seconds(2)) {
+    try #require(await waitFor(loopbackHangLimit) {
         (try? FileManager.default.contentsOfDirectory(atPath: directory.path).count) == 1
     })
 
@@ -5366,13 +5367,13 @@ private func writeSparseFile(at url: URL, byteCount: Int) throws {
         else { _ = await fixture.controller.shutdown(afterLastWindowClosed: false) }
         didShutDown = true
     }
-    try #require(await waitFor(.seconds(2)) { receiver.onTransfer == nil })
-    // Hold the write beyond the host's one-second signaling shutdown budget.
-    let returnedWhileWriting = try await waitFor(.milliseconds(1200)) { didShutDown }
+    try #require(await waitFor(loopbackHangLimit) { receiver.onTransfer == nil })
+    // Shutdown returns while the write is still held, even past the host's one-second signaling shutdown budget.
+    let returnedWhileWriting = try await waitFor(loopbackHangLimit) { didShutDown } && folder.isHoldingWrite
     #expect(returnedWhileWriting)
     folder.resumeWrite()
     await shutdown.value
-    #expect(try await waitFor(.seconds(2)) {
+    #expect(try await waitFor(loopbackHangLimit) {
         try FileManager.default.contentsOfDirectory(atPath: directory.path).isEmpty
     })
     await host.close()
@@ -5381,14 +5382,21 @@ private func writeSparseFile(at url: URL, byteCount: Int) throws {
 private final class BlockingReceivingFolder: FileReceivingFolder {
     private let folder: LocalReceivingFolder
     private let writeGate = DispatchSemaphore(value: 0)
+    private let holding = Mutex(false)
 
     init(directory: URL, owner: Device.Role) {
         folder = LocalReceivingFolder(directory: directory, owner: owner)
     }
 
+    /// Whether a write is inside `makeStagingDirectory`, held until `resumeWrite()` or the hang limit.
+    var isHoldingWrite: Bool { holding.withLock { $0 } }
+
     func makeStagingDirectory() throws -> URL {
+        holding.withLock { $0 = true }
+        defer { holding.withLock { $0 = false } }
         let staging = try folder.makeStagingDirectory()
-        _ = writeGate.wait(timeout: .now() + .seconds(8))
+        // A shutdown that waits for the write still ends, after the write is released.
+        _ = writeGate.wait(timeout: .now() + .seconds(Int(loopbackHangLimit.components.seconds)))
         return staging
     }
 
@@ -5439,7 +5447,7 @@ private enum HostClipboardReadInterruption: CaseIterable, Sendable {
     let hostChannel = hostPeer.clipboardChannel
     let controllerChannel = fixture.peer.clipboardChannel
     func waitForClipboardSync() async throws {
-        try #require(await waitFor(.seconds(2)) {
+        try #require(await waitFor(loopbackHangLimit) {
             controllerChannel.deliver(to: hostChannel)
             #expect(hostChannel.sent.allSatisfy { !$0.isBinary })
             #expect(hostChannel.controls().allSatisfy { $0.type == .ack })
@@ -5452,14 +5460,14 @@ private enum HostClipboardReadInterruption: CaseIterable, Sendable {
     try await waitForClipboardSync()
 
     board.copyNextSample()
-    try #require(await waitFor(.seconds(2)) {
+    try #require(await waitFor(loopbackHangLimit) {
         hostClock.tick()
         return board.isWaiting
     })
     let key: PhysicalKey = "KeyA"
     _ = keyboard.key(key)
     controller.mouse(.down(.left, 1), at: .zero, in: CGRect(x: 0, y: 0, width: 100, height: 100))
-    try #require(await waitFor(.seconds(1)) { echoed.count == 2 })
+    try #require(await waitFor(loopbackHangLimit) { echoed.count == 2 })
     #expect(echoed == fixture.peer.inputSent.map(echo(for:)))
     #expect(keys.contains { $0.code == "KeyA" && $0.isDown })
     #expect(buttons == [.down(.left)])
@@ -5579,7 +5587,8 @@ private final class SlowHostPasteboard: NSObject, SystemPasteboardAccess, NSPast
     defer { writeReady.signal() }
     let hostClipboard = SessionTestClipboard(writer: ClipboardWriter { _, count, operation in
         began.continuation.yield()
-        let canWrite = writeReady.wait(timeout: .now() + .seconds(5)) == .success &&
+        // Longer than the input wait below, so input queued behind this write cannot pass that wait.
+        let canWrite = writeReady.wait(timeout: .now() + .seconds(30)) == .success &&
             operation.beginWrite() && operation.claimWriteCommit()
         admitted.continuation.yield(canWrite)
         return canWrite ? .written(changeCount: count + 1) : .changed
@@ -5614,7 +5623,7 @@ private final class SlowHostPasteboard: NSObject, SystemPasteboardAccess, NSPast
     try #require(await writes.next() != nil)
     hostPeer.onInput?(.message(InputMessage(1, .keyDown("KeyA"))))
     hostPeer.onInput?(.message(InputMessage(2, .down(.left, 1, .zero))))
-    try #require(await waitFor(.seconds(1)) {
+    try #require(await waitFor(loopbackHangLimit) {
         postedKeys.contains { $0.code == "KeyA" && $0.isDown } &&
             postedMouse.contains { $0.kind == .down(.left) }
     })
@@ -5626,7 +5635,7 @@ private final class SlowHostPasteboard: NSObject, SystemPasteboardAccess, NSPast
     if closeWhileWaiting {
         #expect(hostClipboard.changeCount == 0)
     } else {
-        try #require(await waitFor(.seconds(2)) { hostClipboard.changeCount == 1 })
+        try #require(await waitFor(loopbackHangLimit) { hostClipboard.changeCount == 1 })
         #expect(hostClipboard.firstItemContents[.png] == image)
         await host.close()
     }
@@ -5653,7 +5662,7 @@ private final class SlowHostPasteboard: NSObject, SystemPasteboardAccess, NSPast
 
     source.copy("触发读取")
     host.checkClipboard()
-    try #require(await waitFor(.seconds(2)) { source.completedReads == 1 })
+    try #require(await waitFor(loopbackHangLimit) { source.completedReads == 1 })
     host.checkClipboard()
     #expect(hostChannel.sent.count == 1)
     #expect(hostChannel.controls().first?.reason == .invalidContent)
@@ -5694,14 +5703,14 @@ private final class SlowHostPasteboard: NSObject, SystemPasteboardAccess, NSPast
     let notice = tooManyItems ? "剪贴板项目过多，未同步" : "剪贴板内容超过 20 MB，未同步"
     clipboard.copy(oversized)
     controller.setSessionWindowFocused(true)
-    try #require(await waitFor(.seconds(2)) { controller.clipboardNotice == notice })
+    try #require(await waitFor(loopbackHangLimit) { controller.clipboardNotice == notice })
     #expect(controllerChannel.sent.isEmpty)
     noticeClock.tick()
-    try #require(await waitFor(.seconds(2)) { controller.clipboardNotice == nil })
+    try #require(await waitFor(loopbackHangLimit) { controller.clipboardNotice == nil })
 
     hostClipboard.copy(oversized)
     hostTransfer.checkClipboard()
-    try #require(await waitFor(.seconds(2)) {
+    try #require(await waitFor(loopbackHangLimit) {
         hostChannel.deliver(to: controllerChannel)
         return controller.clipboardNotice == notice
     })
@@ -5731,7 +5740,11 @@ private final class SlowHostPasteboard: NSObject, SystemPasteboardAccess, NSPast
 @MainActor func shutdownStopsClipboardSyncWhileWaitingForInputRelease(afterLastWindowClosed: Bool) async throws {
     let clipboard = SessionTestClipboard()
     let clock = SessionTransferClock()
-    let fixture = try await ControllerFixture(clipboard: clipboard, transferSleep: clock.sleep)
+    // Holds the 300 ms wait for the host to end the session until the test has checked the shutdown.
+    let shutdownClock = ReconnectClock()
+    let fixture = try await ControllerFixture(
+        now: { shutdownClock.now }, sleepUntil: shutdownClock.sleep, clipboard: clipboard, transferSleep: clock.sleep
+    )
     defer { fixture.connection.finish() }
     try await fixture.startSession(openInput: true)
     clipboard.copy("关窗前的本机文本")
@@ -5775,6 +5788,8 @@ private final class SlowHostPasteboard: NSObject, SystemPasteboardAccess, NSPast
     #expect(!fixture.peer.closed)
     #expect(!signalingClosed)
     fixture.peer.onInput?(.message(echo(for: release)))
+    try #require(await waitFor(loopbackHangLimit) { !fixture.peer.sessionEndsSent.isEmpty })
+    shutdownClock.advance(to: .milliseconds(300))
 
     let hostID = await shutdown.value
     #expect(hostID == (afterLastWindowClosed ? fixture.host.installationID : nil))
@@ -5937,7 +5952,7 @@ private final class SlowHostPasteboard: NSObject, SystemPasteboardAccess, NSPast
         var nextSequence = 0
         while nextSequence < chunkCount {
             let creditedSequence = min(nextSequence + 32, chunkCount)
-            let receivedBatch = try await waitFor(.seconds(2), interval: .milliseconds(1)) {
+            let receivedBatch = try await waitFor(loopbackHangLimit, interval: .milliseconds(1)) {
                 clock.tick()
                 for chunk in takeChunks() {
                     try #require(chunk.kind == .file && chunk.id == id && chunk.sequence == UInt32(nextSequence))
@@ -5948,7 +5963,7 @@ private final class SlowHostPasteboard: NSObject, SystemPasteboardAccess, NSPast
             try #require(receivedBatch)
             try receive(TransferControl(.fileProgress, id: id, nextSequence: creditedSequence))
         }
-        try #require(await waitFor(.seconds(2)) {
+        try #require(await waitFor(loopbackHangLimit) {
             clock.tick()
             return controls().contains { $0.type == .fileEnd && $0.transferID == id }
         })
@@ -5957,7 +5972,7 @@ private final class SlowHostPasteboard: NSObject, SystemPasteboardAccess, NSPast
     }
 
     func waitForTransferEnd(ticking clock: SessionTransferClock) async throws {
-        try #require(await waitFor(.seconds(2)) {
+        try #require(await waitFor(loopbackHangLimit) {
             if controls().contains(where: { $0.type == .end }) { return true }
             clock.tick()
             return false
@@ -6338,7 +6353,7 @@ private final class InputTestVideoSink: SharedDisplayVideoSink {
     } else {
         await fixture.peer.onPathChange?(.failed)
     }
-    try #require(await waitFor(.seconds(1)) { fixture.controller.state == .reconnecting })
+    try #require(await waitFor(loopbackHangLimit) { fixture.controller.state == .reconnecting })
     #expect(fixture.controller.sessionHostID == fixture.host.installationID)
     #expect(fixture.peer.closed)
     #expect(fixture.peer.inputSent.isEmpty)
@@ -6389,7 +6404,7 @@ private final class InputTestVideoSink: SharedDisplayVideoSink {
         #expect(fixture.connection.requestedHosts.count == count)
         clock.advance(to: time)
         count += 1
-        try #require(await waitFor(.seconds(1)) {
+        try #require(await waitFor(loopbackHangLimit) {
             fixture.connection.requestedHosts.count == count
         })
         #expect(fixture.connection.sent.last == request)
@@ -6400,7 +6415,7 @@ private final class InputTestVideoSink: SharedDisplayVideoSink {
     await Task.yield()
     #expect(fixture.controller.state == .reconnecting)
     clock.advance(to: 60)
-    try #require(await waitFor(.seconds(1)) { !fixture.controller.state.active })
+    try #require(await waitFor(loopbackHangLimit) { !fixture.controller.state.active })
     #expect(fixture.controller.state == .disconnected(.hostOffline))
     #expect(fixture.controller.sessionHostID == nil)
     #expect(fixture.connection.requestedHosts.count == 10)
@@ -6421,7 +6436,7 @@ private final class InputTestVideoSink: SharedDisplayVideoSink {
         #expect(fixture.connection.requestedHosts.count == attempt + 1)
         clock.advance(to: time)
         let end = SignalingMessage(.sessionEnded(sessionID: stalledID, reason: .networkInterrupted))
-        try #require(await waitFor(.seconds(1)) {
+        try #require(await waitFor(loopbackHangLimit) {
             Array(fixture.connection.sent.suffix(2)) == [end, request] &&
                 fixture.connection.requestedHosts.count == attempt + 2
         })
@@ -6432,7 +6447,7 @@ private final class InputTestVideoSink: SharedDisplayVideoSink {
 
     clock.advance(to: 60)
     let lastEnd = SignalingMessage(.sessionEnded(sessionID: stalledID, reason: .networkInterrupted))
-    try #require(await waitFor(.seconds(1)) { fixture.connection.sent.last == lastEnd })
+    try #require(await waitFor(loopbackHangLimit) { fixture.connection.sent.last == lastEnd })
     #expect(fixture.controller.state == .disconnected(.reconnectTimedOut))
     #expect(fixture.controller.sessionHostID == nil)
 }
@@ -6444,7 +6459,7 @@ private final class InputTestVideoSink: SharedDisplayVideoSink {
     try await fixture.startSession(openInput: true)
     await fixture.peer.onPathChange?(.failed)
     clock.advance(to: 1)
-    try #require(await waitFor(.seconds(1)) { fixture.connection.requestedHosts.count == 2 })
+    try #require(await waitFor(loopbackHangLimit) { fixture.connection.requestedHosts.count == 2 })
     try await fixture.connection.deliver(SignalingMessage(.sessionStarted(sessionID: "late-frame", iceServers: [])))
     fixture.peer.onInput?(.opened)
     await fixture.peer.onPathChange?(.direct)
@@ -6455,7 +6470,7 @@ private final class InputTestVideoSink: SharedDisplayVideoSink {
     #expect(fixture.peer.inputSent.isEmpty)
 
     clock.advance(to: 3)
-    try #require(await waitFor(.seconds(1)) { fixture.connection.requestedHosts.count == 3 })
+    try #require(await waitFor(loopbackHangLimit) { fixture.connection.requestedHosts.count == 3 })
 }
 
 @Test(.timeLimit(.minutes(1)), arguments: [false, true])
@@ -6483,7 +6498,7 @@ private final class InputTestVideoSink: SharedDisplayVideoSink {
     original.onInput?(.opened)
     await original.onPathChange?(.failed)
     clock.advance(to: 1)
-    try #require(await waitFor(.seconds(1)) { connection.requestedHosts.count == 2 })
+    try #require(await waitFor(loopbackHangLimit) { connection.requestedHosts.count == 2 })
 
     try await connection.deliver(SignalingMessage(.sessionStarted(sessionID: "replacement", iceServers: [])))
     await replacement.onPathChange?(.direct)
@@ -6498,7 +6513,7 @@ private final class InputTestVideoSink: SharedDisplayVideoSink {
         #expect(controller.state == .disconnected(.sharedDisplayChanged))
         #expect(replacement.closed)
         let end = SignalingMessage(.sessionEnded(sessionID: "replacement", reason: .peerEnded))
-        try #require(await waitFor(.seconds(1)) { connection.sent.last == end })
+        try #require(await waitFor(loopbackHangLimit) { connection.sent.last == end })
         #expect(connection.requestedHosts.count == 2)
         return
     }
@@ -6574,6 +6589,8 @@ private final class InputTestVideoSink: SharedDisplayVideoSink {
         var replies = closeReply.stream.makeAsyncIterator()
         _ = await replies.next()
     }
+    var stalledClosing = false
+    stalled.onClose = { stalledClosing = true }
     let replacement = FakeSignalingConnection {
         #expect(closesEarly ? stalled.ended : stalled.aborted)
     }
@@ -6607,15 +6624,17 @@ private final class InputTestVideoSink: SharedDisplayVideoSink {
     try await original.deliver(SignalingMessage(.sessionStarted(sessionID: "original", iceServers: [])))
     controller.setSessionPictureReady(true)
     original.finish()
-    try #require(await waitFor(.seconds(1)) { controller.state == .reconnecting })
+    try #require(await waitFor(loopbackHangLimit) { controller.state == .reconnecting })
     clock.advance(to: 1)
-    try #require(await waitFor(.seconds(1)) { registration != nil })
+    try #require(await waitFor(loopbackHangLimit) { registration != nil })
 
+    #expect(!stalledClosing)
     clock.advance(to: 3)
-    try await Task.sleep(for: .milliseconds(50))
+    // The registration answers only after the next attempt has started closing the stalled connection.
+    try #require(await waitFor(loopbackHangLimit) { stalledClosing })
     registration?.resume()
     registration = nil
-    try #require(await waitFor(.seconds(1)) { stalled.ended })
+    try #require(await waitFor(loopbackHangLimit) { stalled.ended })
 
     clock.advance(to: .milliseconds(3_999))
     try await Task.sleep(for: .milliseconds(50))
@@ -6630,7 +6649,7 @@ private final class InputTestVideoSink: SharedDisplayVideoSink {
     #expect(stalled.aborted == !closesEarly)
     #expect(controller.state == .reconnecting)
     try await replacement.deliver(SignalingMessage(.deviceList([host])))
-    try #require(await waitFor(.seconds(1)) { replacement.requestedHosts == [host.installationID] })
+    try #require(await waitFor(loopbackHangLimit) { replacement.requestedHosts == [host.installationID] })
     try await replacement.deliver(SignalingMessage(.sessionStarted(sessionID: "replacement", iceServers: [])))
     await newPeer.onPathChange?(.direct)
     controller.setSessionPictureReady(true)
@@ -6681,21 +6700,21 @@ private final class InputTestVideoSink: SharedDisplayVideoSink {
     try await original.deliver(SignalingMessage(.sessionStarted(sessionID: "original", iceServers: [])))
     controller.setSessionPictureReady(true)
     original.finish()
-    try #require(await waitFor(.seconds(1)) { controller.state == .reconnecting })
+    try #require(await waitFor(loopbackHangLimit) { controller.state == .reconnecting })
     let startedAt = try #require(controller.reconnectStartedAt)
 
     clock.advance(to: 1)
     try await stalled.waitForRegistration()
     clock.advance(to: 3)
-    try #require(await waitFor(.seconds(1)) { waitingForClose })
+    try #require(await waitFor(loopbackHangLimit) { waitingForClose })
     clock.advance(to: 4)
-    try #require(await waitFor(.seconds(1)) { !replaced.sent.isEmpty })
+    try #require(await waitFor(loopbackHangLimit) { !replaced.sent.isEmpty })
     #expect(stalled.aborted)
     try await replaced.deliver(list)
-    try #require(await waitFor(.seconds(1)) { replaced.sent.last == request })
+    try #require(await waitFor(loopbackHangLimit) { replaced.sent.last == request })
     // A's registration reaches the Go service after B's, so B receives 4001.
     replaced.finish(throwing: .replaced)
-    try #require(await waitFor(.seconds(1)) { replaced.ended })
+    try #require(await waitFor(loopbackHangLimit) { replaced.ended })
 
     for (time, connection) in zip(retryTimes, retries) {
         clock.advance(to: time - 1)
@@ -6707,9 +6726,9 @@ private final class InputTestVideoSink: SharedDisplayVideoSink {
         #expect(controller.hosts == [host])
 
         clock.advance(to: time)
-        try #require(await waitFor(.seconds(1)) { !connection.sent.isEmpty })
+        try #require(await waitFor(loopbackHangLimit) { !connection.sent.isEmpty })
         try await connection.deliver(list)
-        try #require(await waitFor(.seconds(1)) { connection.sent.last == request })
+        try #require(await waitFor(loopbackHangLimit) { connection.sent.last == request })
         if recovers {
             try await connection.deliver(SignalingMessage(.sessionStarted(sessionID: "recovered", iceServers: [])))
             await newPeer.onPathChange?(.direct)
@@ -6719,7 +6738,7 @@ private final class InputTestVideoSink: SharedDisplayVideoSink {
             #expect(controller.reconnectStartedAt == nil)
         } else {
             connection.finish(throwing: .replaced)
-            try #require(await waitFor(.seconds(1)) { connection.ended })
+            try #require(await waitFor(loopbackHangLimit) { connection.ended })
         }
     }
 
@@ -6728,9 +6747,9 @@ private final class InputTestVideoSink: SharedDisplayVideoSink {
     #expect(controller.state == (recovers ? .direct : .reconnecting))
     clock.advance(to: 60)
     if !recovers {
-        try #require(await waitFor(.seconds(1)) { controller.state == .disconnected(.serverUnreachable) })
+        try #require(await waitFor(loopbackHangLimit) { controller.state == .disconnected(.serverUnreachable) })
         #expect(controller.sessionHostID == nil)
-        try #require(await waitFor(.seconds(1)) { !listConnection.sent.isEmpty })
+        try #require(await waitFor(loopbackHangLimit) { !listConnection.sent.isEmpty })
         try await listConnection.deliver(list)
         #expect(listConnection.requestedHosts.isEmpty)
     }
@@ -6765,7 +6784,7 @@ private final class InputTestVideoSink: SharedDisplayVideoSink {
     }
 
     original.finish(throwing: .replaced)
-    try #require(await waitFor(.seconds(1)) { !retry.sent.isEmpty })
+    try #require(await waitFor(loopbackHangLimit) { !retry.sent.isEmpty })
     #expect(controller.serverStatus == .reconnecting)
     #expect(controller.hosts == [host])
     #expect(controller.state == (hasSession ? .disconnected(.networkInterrupted) : .idle))
@@ -6779,13 +6798,13 @@ private final class InputTestVideoSink: SharedDisplayVideoSink {
     clock.advance(to: repeatedAt)
     retry.finish(throwing: .replaced)
     if repeatedAt == 10 {
-        try #require(await waitFor(.seconds(1)) { !laterRetry.sent.isEmpty })
+        try #require(await waitFor(loopbackHangLimit) { !laterRetry.sent.isEmpty })
         try await laterRetry.deliver(list)
         #expect(controller.serverStatus == .connected("server"))
         #expect(laterRetry.requestedHosts.isEmpty)
         laterRetry.finish(throwing: .replaced)
     }
-    try #require(await waitFor(.seconds(1)) { controller.serverStatus == .failed(.replaced) })
+    try #require(await waitFor(loopbackHangLimit) { controller.serverStatus == .failed(.replaced) })
     #expect(ServerConnectionFailure.replaced.localizedDescription == "控制端已在另一处连接")
     clock.advance(to: 60)
     await Task.yield()
@@ -6822,11 +6841,11 @@ private final class InputTestVideoSink: SharedDisplayVideoSink {
     #expect(!original.sent.contains(inputReady))
     peer.onInput?(.opened)
     peer.onInput?(.opened)
-    try #require(await waitFor(.seconds(1)) { original.sent.last == inputReady })
+    try #require(await waitFor(loopbackHangLimit) { original.sent.last == inputReady })
     #expect(original.sent.filter { $0 == inputReady }.count == 1)
     await peer.onPathChange?(.direct)
     original.finish()
-    try #require(await waitFor(.seconds(1)) { controller.serverStatus == .reconnecting })
+    try #require(await waitFor(loopbackHangLimit) { controller.serverStatus == .reconnecting })
     #expect(controller.state == .direct)
     #expect(!peer.closed)
     let picture = CGRect(x: 0, y: 0, width: 1, height: 1)
@@ -6890,7 +6909,7 @@ private final class InputTestVideoSink: SharedDisplayVideoSink {
     peer.onInput?(.opened)
     await peer.onPathChange?(.direct)
     original.finish()
-    try #require(await waitFor(.seconds(1)) { controller.serverStatus == .reconnecting })
+    try #require(await waitFor(loopbackHangLimit) { controller.serverStatus == .reconnecting })
     peer.onInput?(.closed)
     clock.advance(to: 1)
     try await restored.waitForRegistration()
@@ -6935,7 +6954,7 @@ private final class InputTestVideoSink: SharedDisplayVideoSink {
     await peer.onPathChange?(.direct)
     original.finish(throwing: .deviceRemoved)
 
-    try #require(await waitFor(.seconds(1)) { peer.closed })
+    try #require(await waitFor(loopbackHangLimit) { peer.closed })
     #expect(controller.state == .disconnected(.controllerDisconnected))
     #expect(controller.serverStatus == .reconnecting)
     clock.advance(to: 1)
@@ -6978,7 +6997,7 @@ private final class InputTestVideoSink: SharedDisplayVideoSink {
     controller.setKeyboardCapture(false)
     controller.setClipboardSyncEnabled(false)
     original.finish()
-    try #require(await waitFor(.seconds(1)) { controller.serverStatus == .reconnecting })
+    try #require(await waitFor(loopbackHangLimit) { controller.serverStatus == .reconnecting })
     await oldPeer.onPathChange?(.failed)
     #expect(controller.state == .reconnecting)
     #expect(oldPeer.closed)
@@ -6989,7 +7008,7 @@ private final class InputTestVideoSink: SharedDisplayVideoSink {
     #expect(replacement.sent == [ControllerSignaling.registration(name: "MacBook", installationID: "install-1")])
     if toldToSignIn {
         replacement.finish(throwing: .accountRequired)
-        try #require(await waitFor(.seconds(1)) { controller.serverStatus == .failed(.accountRequired) })
+        try #require(await waitFor(loopbackHangLimit) { controller.serverStatus == .failed(.accountRequired) })
         #expect(!controller.state.active)
         clock.advance(to: 60)
         await Task.yield()
@@ -6999,7 +7018,7 @@ private final class InputTestVideoSink: SharedDisplayVideoSink {
 
     try await replacement.deliver(SignalingMessage(.deviceList([host])))
     let request = SignalingMessage(.sessionRequest(hostInstallationID: host.installationID, reconnecting: true))
-    try #require(await waitFor(.seconds(1)) { replacement.sent.last == request })
+    try #require(await waitFor(loopbackHangLimit) { replacement.sent.last == request })
     try await replacement.deliver(SignalingMessage(.sessionStarted(sessionID: "new", iceServers: [])))
     clock.advance(to: 2)
     newPeer.isPointerChannelOpen = true
@@ -7024,7 +7043,7 @@ private final class InputTestVideoSink: SharedDisplayVideoSink {
     controller.displayFrame()
     #expect(newPeer.pointerSent.isEmpty)
     newPeer.rejectedAction = nil
-    try #require(await waitFor(.seconds(1)) { controller.keyboardCaptureAvailable })
+    try #require(await waitFor(loopbackHangLimit) { controller.keyboardCaptureAvailable })
     #expect(controller.sessionHostID == host.installationID)
     #expect(controller.keyboardCaptureAvailable)
     #expect(!controller.keyboardCaptureActive)
@@ -7066,7 +7085,7 @@ private final class InputTestVideoSink: SharedDisplayVideoSink {
     await Task.yield()
     #expect(fixture.controller.state == .direct)
     clock.advance(to: 20)
-    try #require(await waitFor(.seconds(1)) { fixture.controller.state == .reconnecting })
+    try #require(await waitFor(loopbackHangLimit) { fixture.controller.state == .reconnecting })
     #expect(fixture.peer.closed)
     #expect(!fixture.controller.isNetworkUnstable)
     #expect(logs == ["Session reconnect reason=iceDisconnectedTimeout elapsed=\(Duration.seconds(20))"])
@@ -7125,7 +7144,7 @@ private final class InputTestVideoSink: SharedDisplayVideoSink {
     try await fixture.startSession(openInput: true)
     await fixture.peer.onPathChange?(.failed)
     clock.advance(to: 1)
-    try #require(await waitFor(.seconds(1)) {
+    try #require(await waitFor(loopbackHangLimit) {
         fixture.connection.sent.filter { $0.kind == .sessionRequest }.count == 2
     })
     if reason == .hostBusy {
@@ -7155,11 +7174,11 @@ private final class InputTestVideoSink: SharedDisplayVideoSink {
     }
     await fixture.peer.onPathChange?(.failed)
     clock.advance(to: 1)
-    try #require(await waitFor(.seconds(1)) {
+    try #require(await waitFor(loopbackHangLimit) {
         fixture.connection.sent.filter { $0.kind == .sessionRequest }.count == 2
     })
     clock.advance(to: 60)
-    try #require(await waitFor(.seconds(1)) { !fixture.controller.state.active })
+    try #require(await waitFor(loopbackHangLimit) { !fixture.controller.state.active })
     #expect(fixture.controller.state == .disconnected(.reconnectTimedOut))
     #expect(fixture.controller.sessionHostID == nil)
     clock.advance(to: 90)
@@ -7216,7 +7235,7 @@ private extension FakeSignalingConnection {
         : "已断开（无法建立连接：中继服务器不可用，Go 服务没有配置 TURN）"))
     // A Go service before protocol 2 closes the connection with 1008 for a reason it does not know.
     let sent: DisconnectReason = serviceProtocol == 2 ? reason : .networkInterrupted
-    try #require(await waitFor(.seconds(1)) { fixture.connection.sentEndReasons == [sent] })
+    try #require(await waitFor(loopbackHangLimit) { fixture.connection.sentEndReasons == [sent] })
     #expect(try await loggedSession("Session ended reason=\(reason.rawValue)", since: since))
 }
 
@@ -7248,7 +7267,7 @@ private extension FakeSignalingConnection {
     try await fixture.startSession(openInput: true)
     await fixture.peer.onPathChange?(.failed)
     clock.advance(to: 1)
-    try #require(await waitFor(.seconds(1)) { fixture.connection.requestedHosts.count == 2 })
+    try #require(await waitFor(loopbackHangLimit) { fixture.connection.requestedHosts.count == 2 })
     try await fixture.connection.deliver(goSessionStart("attempt-1", serviceProtocol: 2))
 
     // Neither the replacement nor the original session failing on the relay ends the 60-second budget.
@@ -7269,7 +7288,7 @@ private extension FakeSignalingConnection {
     try await fixture.connection.deliver(SignalingMessage(.deviceList([offline])))
 
     clock.advance(to: 60)
-    try #require(await waitFor(.seconds(1)) { !fixture.controller.state.active })
+    try #require(await waitFor(loopbackHangLimit) { !fixture.controller.state.active })
     #expect(fixture.controller.state == .disconnected(.hostOffline))
     #expect(fixture.controller.state.label == "已断开（Mac mini 已离线，可能已休眠或断网）")
     #expect(fixture.connection.sentEndReasons.allSatisfy { $0 == .networkInterrupted })
@@ -7299,7 +7318,7 @@ private extension FakeSignalingConnection {
     clock.advance(to: .milliseconds(500))
     await fixture.peer.onPathChange?(.failed)
     clock.advance(to: .milliseconds(1_500))
-    try #require(await waitFor(.seconds(1)) { fixture.connection.requestedHosts.count == 2 })
+    try #require(await waitFor(loopbackHangLimit) { fixture.connection.requestedHosts.count == 2 })
     try await fixture.connection.deliver(SignalingMessage(.sessionStarted(sessionID: "attempt-1", iceServers: [])))
     clock.advance(to: .milliseconds(3_000))
     fixture.controller.setSessionPictureReady(true)
@@ -7335,25 +7354,25 @@ private extension FakeSignalingConnection {
     try await original.deliver(SignalingMessage(.sessionStarted(sessionID: "old", iceServers: [])))
     controller.setSessionPictureReady(true)
     original.finish()
-    try #require(await waitFor(.seconds(1)) { controller.state == .reconnecting })
+    try #require(await waitFor(loopbackHangLimit) { controller.state == .reconnecting })
 
     clock.advance(to: 1)
     try await lastAttempt.waitForRegistration()
     lastAttempt.finish()
-    try #require(await waitFor(.seconds(1)) { lastAttempt.ended })
+    try #require(await waitFor(loopbackHangLimit) { lastAttempt.ended })
     if timesOut {
         clock.advance(to: 60)
     } else {
         await controller.disconnect()
     }
-    try #require(await waitFor(.seconds(1)) { !controller.state.active })
+    try #require(await waitFor(loopbackHangLimit) { !controller.state.active })
     #expect(controller.state == .disconnected(timesOut ? .serverUnreachable : .peerEnded))
 
-    try #require(await waitFor(.seconds(1)) { offlineListConnection.sent.first?.kind == .registerController })
+    try #require(await waitFor(loopbackHangLimit) { offlineListConnection.sent.first?.kind == .registerController })
     offlineListConnection.finish()
-    try #require(await waitFor(.seconds(1)) { offlineListConnection.ended })
+    try #require(await waitFor(loopbackHangLimit) { offlineListConnection.ended })
     clock.advance(to: 90)
-    try #require(await waitFor(.seconds(1)) { onlineListConnection.sent.first?.kind == .registerController })
+    try #require(await waitFor(loopbackHangLimit) { onlineListConnection.sent.first?.kind == .registerController })
     try await onlineListConnection.deliver(SignalingMessage(.deviceList([host])))
     #expect(controller.hosts == [host])
     #expect(!controller.state.active)
@@ -7369,7 +7388,7 @@ private extension FakeSignalingConnection {
     try await fixture.startSession(openInput: true)
     await fixture.peer.onPathChange?(.failed)
     clock.advance(to: 1)
-    try #require(await waitFor(.seconds(1)) {
+    try #require(await waitFor(loopbackHangLimit) {
         fixture.connection.sent.filter { $0.kind == .sessionRequest }.count == 2
     })
     if let acceptedEndReason {
@@ -7445,7 +7464,7 @@ private enum OfflineSessionEnd: CaseIterable { case closeWindow, disconnect, clo
     peer.onInput?(.opened)
     await peer.onPathChange?(.direct)
     original.finish()
-    try #require(await waitFor(.seconds(1)) { controller.serverStatus == .reconnecting })
+    try #require(await waitFor(loopbackHangLimit) { controller.serverStatus == .reconnecting })
     try #require(controller.state == .direct)
     peer.forwardInput = { [weak peer] message in
         guard message.action == .releaseAll else { return }
@@ -7486,7 +7505,7 @@ private enum OfflineSessionEnd: CaseIterable { case closeWindow, disconnect, clo
         peer?.onInput?(.message(echo(for: message)))
     }
     let shutdown = Task { await fixture.controller.shutdown(afterLastWindowClosed: true) }
-    try #require(try await waitFor(.seconds(5)) { !fixture.peer.sessionEndsSent.isEmpty })
+    try #require(try await waitFor(loopbackHangLimit) { !fixture.peer.sessionEndsSent.isEmpty })
     await mainQueueTurn(afterMilliseconds: 25)
     // Keeping the peer open lets SCTP retransmit a lost notice.
     #expect(!fixture.peer.closed)
@@ -7711,7 +7730,10 @@ private enum QueuedShutdownRelease: CaseIterable { case echoed, timesOut, channe
 
 @Test(.timeLimit(.minutes(1)), arguments: QueuedShutdownRelease.allCases)
 @MainActor private func quittingWaitsForTheQueuedRelease(outcome: QueuedShutdownRelease) async throws {
-    let fixture = try await ControllerFixture()
+    // The 300 ms wait for the host to end the session runs on this clock; the 500 ms wait for the echo
+    // uses the real clock.
+    let clock = ReconnectClock()
+    let fixture = try await ControllerFixture(now: { clock.now }, sleepUntil: clock.sleep)
     defer { fixture.connection.finish() }
     try await fixture.startSession(openInput: true)
     var signalingClosed = false
@@ -7730,8 +7752,10 @@ private enum QueuedShutdownRelease: CaseIterable { case echoed, timesOut, channe
     case .echoed:
         fixture.peer.onInput?(.message(InputMessage(release.eventID + 1, .echo)))
         fixture.peer.onInput?(.message(InputMessage(release.eventID, .notExecuted)))
-        await mainQueueTurn(afterMilliseconds: 25)
-        #expect(!fixture.peer.closed)
+        // A wait these replies ended would have sent the session end on this turn. Once the real 500 ms
+        // deadline has passed, it may have ended the wait instead.
+        await mainQueueTurn()
+        #expect(fixture.peer.sessionEndsSent.isEmpty || started.duration(to: .now) >= .milliseconds(500))
         fixture.peer.onInput?(.message(echo(for: release)))
     case .timesOut:
         break
@@ -7739,10 +7763,17 @@ private enum QueuedShutdownRelease: CaseIterable { case echoed, timesOut, channe
         fixture.peer.onInput?(.closed)
     }
 
+    if outcome != .channelCloses {
+        // The wait ends on the echo or at its deadline; then quitting tells the host and waits for its peer to close.
+        try #require(await waitFor(loopbackHangLimit) { !fixture.peer.sessionEndsSent.isEmpty })
+        if outcome == .timesOut { #expect(started.duration(to: .now) >= .milliseconds(500)) }
+        #expect(!fixture.peer.closed)
+        #expect(!signalingClosed)
+        clock.advance(to: .milliseconds(300))
+    }
     _ = await shutdown.value
     #expect(fixture.peer.closed)
     #expect(signalingClosed)
-    #expect(started.duration(to: .now) < .seconds(2))
 }
 
 @Test(.timeLimit(.minutes(1)), arguments: [true, false])
@@ -7788,7 +7819,7 @@ private enum QueuedShutdownRelease: CaseIterable { case echoed, timesOut, channe
     controller.setSessionPictureReady(true)
     await original.onPathChange?(.failed)
     clock.advance(to: 1)
-    try #require(await waitFor(.seconds(1)) { connection.requestedHosts.count == 2 })
+    try #require(await waitFor(loopbackHangLimit) { connection.requestedHosts.count == 2 })
     try await connection.deliver(SignalingMessage(.sessionStarted(sessionID: "replacement", iceServers: [])))
     await replacement.onPathChange?(.direct)
     try #require(controller.state == .reconnecting)
@@ -8014,13 +8045,13 @@ private enum RestoreWindowOpening: CaseIterable { case pending, automatic, manua
     #expect(access.settingsURLs == Array(repeating: PrivacySettings.accessibility.url, count: 2))
 
     access.accessibilityGranted = true
-    try #require(await waitFor(.seconds(3)) { controller.keyboardCaptureActive })
+    try #require(await waitFor(loopbackHangLimit) { controller.keyboardCaptureActive })
     #expect(controller.accessibilityGranted)
     #expect(controller.accessibilityActions.isEmpty)
     #expect(keyboard.key("KeyA"))
 
     access.accessibilityGranted = false
-    try #require(await waitFor(.seconds(3)) { !controller.accessibilityGranted })
+    try #require(await waitFor(loopbackHangLimit) { !controller.accessibilityGranted })
     #expect(!controller.keyboardCaptureActive)
     #expect(controller.accessibilityActions == [.authorize, .resetAccessibility])
     #expect(!keyboard.key("KeyB"))
@@ -8046,12 +8077,12 @@ private enum RestoreWindowOpening: CaseIterable { case pending, automatic, manua
     #expect(!controller.keyboardCaptureNeedsRestart)
 
     access.accessibilityGranted = true
-    try #require(await waitFor(.seconds(3)) { controller.keyboardCaptureNeedsRestart })
+    try #require(await waitFor(loopbackHangLimit) { controller.keyboardCaptureNeedsRestart })
     #expect(controller.keyboardCaptureStatus == .captureFailed)
     #expect(controller.accessibilityActions == [.resetAccessibility])
 
     keyboard.permitted = true
-    try #require(await waitFor(.seconds(3)) { controller.keyboardCaptureActive })
+    try #require(await waitFor(loopbackHangLimit) { controller.keyboardCaptureActive })
     #expect(!controller.keyboardCaptureNeedsRestart)
     #expect(controller.accessibilityActions.isEmpty)
 
@@ -8311,7 +8342,7 @@ private let accountHost = Device(role: .host, name: "Mac mini", installationID: 
     defer { connection.finish() }
 
     connection.finish(throwing: .credentialRejected)
-    try #require(await waitFor(.seconds(1)) { controller.serverStatus == .failed(.credentialRejected) })
+    try #require(await waitFor(loopbackHangLimit) { controller.serverStatus == .failed(.credentialRejected) })
     #expect(keychain.credential == nil)
     guard case .signedOut(reason: .some) = account.state else {
         Issue.record("the sign-in should explain why it signed out: \(account.state)")
@@ -8347,7 +8378,7 @@ private let accountHost = Device(role: .host, name: "Mac mini", installationID: 
         return refused
     }
     controller.connect(to: accountServer)
-    try #require(await waitFor(.seconds(1)) { controller.serverStatus == .failed(.accountRequired) })
+    try #require(await waitFor(loopbackHangLimit) { controller.serverStatus == .failed(.accountRequired) })
 
     // Nothing was registered with a credential, so the one in the keychain is kept.
     #expect(keychain.credential?.credential == "CREDENTIAL-1")
@@ -8374,7 +8405,7 @@ private let accountHost = Device(role: .host, name: "Mac mini", installationID: 
         return refused
     }
     controller.connect(to: accountServer)
-    try #require(await waitFor(.seconds(1)) { controller.serverStatus == .failed(.accountsUnsupported) })
+    try #require(await waitFor(loopbackHangLimit) { controller.serverStatus == .failed(.accountsUnsupported) })
     #expect(keychain.credential != nil)
     #expect(!controller.needsSignIn)
     clock.advance(to: 120)
@@ -8383,7 +8414,7 @@ private let accountHost = Device(role: .host, name: "Mac mini", installationID: 
 
     // After the admin upgrades the Go service, saving the settings tries again with the credential.
     controller.connect(to: accountServer, retryRejectedRegistration: true)
-    try #require(await waitFor(.seconds(1)) { connections == 2 })
+    try #require(await waitFor(loopbackHangLimit) { connections == 2 })
 }
 
 /// An upgraded controller that registered with the access key starts without a credential: the Go service tells it
@@ -8399,11 +8430,11 @@ private let accountHost = Device(role: .host, name: "Mac mini", installationID: 
     }
     defer { sockets.forEach { $0.finish() } }
     controller.connect(to: accountServer)
-    try #require(await waitFor(.seconds(1)) { sockets.count == 1 })
+    try #require(await waitFor(loopbackHangLimit) { sockets.count == 1 })
     try await sockets[0].waitForRegistration()
     #expect(sockets[0].sent.first?.deviceCredential == nil)
     sockets[0].finish(throwing: .accountRequired)
-    try #require(await waitFor(.seconds(1)) { controller.serverStatus == .failed(.accountRequired) })
+    try #require(await waitFor(loopbackHangLimit) { controller.serverStatus == .failed(.accountRequired) })
     #expect(controller.needsSignIn)
     #expect(controller.signInNotice == .accountRequired)
     clock.advance(to: 120)
@@ -8411,7 +8442,7 @@ private let accountHost = Device(role: .host, name: "Mac mini", installationID: 
     #expect(sockets.count == 1)
 
     await account.signIn(email: "owner@example.com", password: "correct horse battery")
-    try #require(await waitFor(.seconds(1)) { sockets.count == 2 })
+    try #require(await waitFor(loopbackHangLimit) { sockets.count == 2 })
     try await sockets[1].waitForRegistration()
     #expect(sockets[0].ended)
     #expect(sockets[1].sent == [ControllerSignaling.registration(
@@ -8438,7 +8469,7 @@ private let accountHost = Device(role: .host, name: "Mac mini", installationID: 
     #expect(connection.sent.contains(SignalingMessage(.sessionEnded(sessionID: "session-1", reason: .peerEnded))))
     #expect(controller.state == .disconnected(.peerEnded))
     #expect(peer.closed)
-    try #require(await waitFor(.seconds(1)) { connection.ended })
+    try #require(await waitFor(loopbackHangLimit) { connection.ended })
     #expect(controller.serverStatus == .failed(.signedOut))
     #expect(controller.hosts.isEmpty)
     #expect(controller.needsSignIn)
@@ -8450,7 +8481,7 @@ private let accountHost = Device(role: .host, name: "Mac mini", installationID: 
     try await Task.sleep(for: .milliseconds(200))
     #expect(connections() == 1)
     await account.signIn(email: "owner@example.com", password: "correct horse battery")
-    try #require(await waitFor(.seconds(1)) { connections() == 2 })
+    try #require(await waitFor(loopbackHangLimit) { connections() == 2 })
 }
 
 @Test(.timeLimit(.minutes(1))) @MainActor func signingOutDuringASessionReconnectStopsItWithoutRegisteringAgain() async throws {
@@ -8464,7 +8495,7 @@ private let accountHost = Device(role: .host, name: "Mac mini", installationID: 
     try #require(controller.state == .reconnecting)
 
     await controller.signOut()
-    try #require(await waitFor(.seconds(1)) { connection.ended })
+    try #require(await waitFor(loopbackHangLimit) { connection.ended })
     #expect(controller.state == .disconnected(.peerEnded))
     #expect(controller.reconnectStartedAt == nil)
     clock.advance(to: 120)
@@ -8474,7 +8505,7 @@ private let accountHost = Device(role: .host, name: "Mac mini", installationID: 
 
     // Signing in again does not resume the old session.
     await account.signIn(email: "owner@example.com", password: "correct horse battery")
-    try #require(await waitFor(.seconds(1)) { connections() == 2 })
+    try #require(await waitFor(loopbackHangLimit) { connections() == 2 })
     #expect(controller.state == .disconnected(.peerEnded))
 }
 
@@ -8556,10 +8587,10 @@ private let accountHost = Device(role: .host, name: "Mac mini", installationID: 
 
     // The Go service closes with 4005 and then refuses the revoked credential with 4007.
     first.finish(throwing: .deviceRemoved)
-    try #require(await waitFor(.seconds(1)) { controller.state == .disconnected(.controllerDisconnected) })
+    try #require(await waitFor(loopbackHangLimit) { controller.state == .disconnected(.controllerDisconnected) })
     #expect(peer.closed)
     clock.advance(to: 8)
-    try #require(await waitFor(.seconds(1)) { controller.serverStatus == .failed(.credentialRejected) })
+    try #require(await waitFor(loopbackHangLimit) { controller.serverStatus == .failed(.credentialRejected) })
     #expect(revoked.sent.first?.deviceCredential == "CREDENTIAL-1")
     #expect(keychain.credential == nil)
     #expect(controller.needsSignIn)
