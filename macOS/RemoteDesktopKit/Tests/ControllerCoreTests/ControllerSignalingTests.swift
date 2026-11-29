@@ -554,8 +554,18 @@ private struct TestSessionVideoSurface: NSViewRepresentable {
         }
     }
 
+    // A native Space needs a frontmost app on an unlocked console. When the
+    // Mac mini locks after idling, loginwindow stays frontmost and AppKit
+    // cannot enter full screen, so the test is skipped with that reason.
+    nonisolated private static var consoleIsUnlocked: Bool {
+        let session = CGSessionCopyCurrentDictionary() as? [String: Any]
+        return session?["kCGSSessionOnConsoleKey"] as? Bool == true
+            && session?["CGSSessionScreenIsLocked"] as? Bool != true
+    }
+
     @Test(.timeLimit(.minutes(1)), .enabled(if: ProcessInfo.processInfo.environment["CODEX_SANDBOX"] != "seatbelt",
-                                          "Seatbelt provides AppKit windows without an NSScreen"))
+                                          "Seatbelt provides AppKit windows without an NSScreen"),
+          .enabled(if: consoleIsUnlocked, "A native full-screen Space needs an unlocked console session"))
     func sessionWindowEntersAndExitsNativeSpace() async throws {
         let products = Bundle(for: FocusedSessionTestWindow.self).bundleURL.deletingLastPathComponent()
         let directory = products.appending(path: "SessionWindowAppKitTest-\(UUID())")
