@@ -388,13 +388,7 @@ func TestHostCanEndSessionWhileItsOwnSignalingIsOffline(t *testing.T) {
 				"sessionResume": map[string]any{"sessionId": id, "peerInstallationId": "controller-1", "endReason": reasonPeerEnded},
 			})
 			if restart {
-				deadline := time.Now().Add(5 * time.Second)
-				for !strings.Contains(readAdminPage(t, server), hostDevice.Name) {
-					if time.Now().After(deadline) {
-						t.Fatal("host did not finish re-registering")
-					}
-					time.Sleep(10 * time.Millisecond)
-				}
+				waitForAdminPage(t, server, hostDevice.Name)
 				controller = dialPeer(t, server)
 				// Media may already have failed while the Go service was down.
 				registerResumable(t, controller, typeRegisterController, "controller-1", "MacBook", "", "")
