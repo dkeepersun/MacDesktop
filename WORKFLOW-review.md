@@ -23,7 +23,7 @@ workspace:
   root: ~/code/symphony-workspaces/mac_desktop-review
 hooks:
   after_create: |
-    git clone git@github.com:dkeepersun/mac_desktop.git .
+    git clone git@github.com:dkeepersun/MacDesktop.git .
 agent:
   max_concurrent_agents: 2
   max_turns: 10
