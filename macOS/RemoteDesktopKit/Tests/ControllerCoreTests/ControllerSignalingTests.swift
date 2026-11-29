@@ -7783,7 +7783,7 @@ private enum QueuedShutdownRelease: CaseIterable { case echoed, timesOut, channe
     fixture.peer.forwardInput = { if $0.action == .releaseAll { queuedRelease = $0 } }
     let shutdown = Task { await fixture.controller.shutdown(afterLastWindowClosed: true) }
     // Longer than the 500 ms in real time, so a wait that still followed the real clock would have ended.
-    let releaseWaitOutlasted = 600
+    let pastRealReleaseDeadline = 600
 
     // Shutdown queues the release before its first suspension.
     await mainQueueTurn()
@@ -7797,13 +7797,13 @@ private enum QueuedShutdownRelease: CaseIterable { case echoed, timesOut, channe
         fixture.peer.onInput?(.message(InputMessage(release.eventID + 1, .echo)))
         fixture.peer.onInput?(.message(InputMessage(release.eventID, .notExecuted)))
         clock.advance(to: .milliseconds(499))
-        await mainQueueTurn(afterMilliseconds: releaseWaitOutlasted)
+        await mainQueueTurn(afterMilliseconds: pastRealReleaseDeadline)
         #expect(fixture.peer.sessionEndsSent.isEmpty)
         fixture.peer.onInput?(.message(echo(for: release)))
         releaseWaitEnded = .milliseconds(499)
     case .timesOut:
         clock.advance(to: .milliseconds(499))
-        await mainQueueTurn(afterMilliseconds: releaseWaitOutlasted)
+        await mainQueueTurn(afterMilliseconds: pastRealReleaseDeadline)
         #expect(fixture.peer.sessionEndsSent.isEmpty)
         clock.advance(to: .milliseconds(500))
         releaseWaitEnded = .milliseconds(500)
