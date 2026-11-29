@@ -510,8 +510,8 @@ private struct TestSessionVideoSurface: NSViewRepresentable {
             dragEnd = CGPoint(x: 197, y: 280)
             releasedPoint = CGPoint(x: 277.0 / 800, y: 140.0 / 600)
         }
-        func send(_ type: NSEvent.EventType, at position: CGPoint, count: Int = 1) throws {
-            try sendMouse(type, to: window, at: position, count: count)
+        func send(_ type: NSEvent.EventType, at position: CGPoint, count: Int = 1, button: Int? = nil) throws {
+            try sendMouse(type, to: window, at: position, count: count, button: button)
         }
 
         var pictureClicksBeforeMainSequence: [InputMessage.Action] = []
@@ -520,6 +520,11 @@ private struct TestSessionVideoSurface: NSViewRepresentable {
         try send(.leftMouseUp, at: handle)
         try send(.rightMouseDown, at: handle)
         try send(.rightMouseUp, at: handle)
+        // The toolbar handle keeps middle and side buttons local like right clicks.
+        for button in [2, 3, 4] {
+            try send(.otherMouseDown, at: handle, button: button)
+            try send(.otherMouseUp, at: handle, button: button)
+        }
         #expect(fixture.peer.inputSent.isEmpty)
         if zoom == .original {
             let clipboardButton = CGPoint(x: 197, y: 261)
@@ -560,11 +565,24 @@ private struct TestSessionVideoSurface: NSViewRepresentable {
         try send(.leftMouseDown, at: position)
         try send(.leftMouseDragged, at: position)
         try send(.leftMouseUp, at: dragEnd)
+        try send(.otherMouseDown, at: position, button: 2)
+        try send(.otherMouseUp, at: position, button: 2)
+        try send(.otherMouseDown, at: position, button: 3)
+        try send(.otherMouseDragged, at: position, button: 3)
+        try send(.otherMouseUp, at: dragEnd, button: 3)
+        try send(.otherMouseDown, at: position, button: 4)
+        try send(.otherMouseUp, at: position, button: 4)
+        // A sixth button stays local.
+        try send(.otherMouseDown, at: position, button: 5)
+        try send(.otherMouseUp, at: position, button: 5)
         #expect(fixture.peer.inputSent.map(\.action) == pictureClicksBeforeMainSequence + [
             .down(.left, 1, point), .up(.left, 1, point),
             .down(.left, 2, point), .up(.left, 2, point),
             .down(.right, 1, point), .up(.right, 1, point),
             .down(.left, 1, point), .move(point), .up(.left, 1, releasedPoint),
+            .down(.middle, 1, point), .up(.middle, 1, point),
+            .down(.back, 1, point), .move(point), .up(.back, 1, releasedPoint),
+            .down(.forward, 1, point), .up(.forward, 1, point),
         ])
         if zoom == .fit {
             let inputCount = fixture.peer.inputSent.count
@@ -842,12 +860,20 @@ private struct TestSessionVideoSurface: NSViewRepresentable {
 }
 
 @MainActor private func sendMouse(
-    _ type: NSEvent.EventType, to window: NSWindow, at position: CGPoint, count: Int = 1
+    _ type: NSEvent.EventType, to window: NSWindow, at position: CGPoint, count: Int = 1, button: Int? = nil
 ) throws {
-    let event = try #require(NSEvent.mouseEvent(with: type, location: position, modifierFlags: [],
+    var event = try #require(NSEvent.mouseEvent(with: type, location: position, modifierFlags: [],
                                                timestamp: ProcessInfo.processInfo.systemUptime,
                                                windowNumber: window.windowNumber, context: nil,
                                                eventNumber: 1, clickCount: count, pressure: 1))
+    if let button {
+        // AppKit's factory cannot set the button number of an otherMouse event; Quartz can.
+        let quartz = try #require(event.cgEvent)
+        quartz.setIntegerValueField(.mouseEventButtonNumber, value: Int64(button))
+        event = try #require(NSEvent(cgEvent: quartz))
+        try #require(event.buttonNumber == button && event.windowNumber == window.windowNumber
+                     && event.locationInWindow == position)
+    }
     window.sendEvent(event)
 }
 
@@ -3300,6 +3326,64 @@ private enum InputCancellation: CaseIterable {
     #expect(fixture.peer.inputSent.count == 4)
 }
 
+@Test(.timeLimit(.minutes(1))) @MainActor func middleAndSideButtonsForwardTheirPressDragAndRelease() async throws {
+    let fixture = try await ControllerFixture()
+    defer { fixture.connection.finish() }
+    try await fixture.startFocusedSession(hasPointer: true)
+    let controller = fixture.controller
+    let picture = CGRect(x: 0, y: 0, width: 200, height: 100)
+    let start = CGPoint(x: 50, y: 50)
+    let end = CGPoint(x: 100, y: 25)
+    for button in [MouseButton.middle, .back, .forward] {
+        controller.mouse(.down(button, 1), at: start, in: picture)
+        controller.mouse(.drag, at: end, in: picture)
+        // The release follows the press even outside the picture.
+        controller.mouse(.up(button, 1), at: CGPoint(x: 300, y: 25), in: picture)
+    }
+    controller.displayFrame()
+    #expect(fixture.peer.inputSent.map(\.action) == [MouseButton.middle, .back, .forward].flatMap { button in
+        [InputMessage.Action.down(button, 1, CGPoint(x: 0.25, y: 0.5)), .move(CGPoint(x: 0.5, y: 0.25)),
+         .up(button, 1, CGPoint(x: 1, y: 0.25))]
+    })
+
+    // A side button still held when input is released is covered by releaseAll.
+    controller.mouse(.down(.back, 1), at: start, in: picture)
+    controller.releaseInput()
+    #expect(fixture.peer.inputSent.suffix(2).map(\.action) == [.down(.back, 1, CGPoint(x: 0.25, y: 0.5)), .releaseAll])
+}
+
+@Test(arguments: [
+    (CGEventType.leftMouseDown, Int64(0), ControllerMouseEventCase?.some(.down(.left))),
+    (.rightMouseUp, 1, .up(.right)),
+    (.otherMouseDown, 2, .down(.middle)),
+    (.otherMouseUp, 2, .up(.middle)),
+    (.otherMouseDown, 3, .down(.back)),
+    (.otherMouseUp, 4, .up(.forward)),
+    (.otherMouseDown, 5, nil),
+    (.otherMouseDown, 0, nil),
+    (.mouseMoved, 0, nil),
+])
+@MainActor func appKitButtonEventsMapToTheirButton(
+    type: CGEventType, number: Int64, expected: ControllerMouseEventCase?
+) throws {
+    let quartz = try #require(CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: .zero,
+                                      mouseButton: CGMouseButton(rawValue: UInt32(number)) ?? .center))
+    quartz.setIntegerValueField(.mouseEventButtonNumber, value: number)
+    quartz.setIntegerValueField(.mouseEventClickState, value: 1)
+    let event = try #require(NSEvent(cgEvent: quartz))
+    let mapped: ControllerMouseEventCase? = switch ControllerMouseEvent(buttonEvent: event) {
+    case let .down(button, 1)?: .down(button)
+    case let .up(button, 1)?: .up(button)
+    case nil: nil
+    default: .unexpected
+    }
+    #expect(mapped == expected)
+}
+
+enum ControllerMouseEventCase: Equatable, Sendable {
+    case down(MouseButton), up(MouseButton), unexpected
+}
+
 @Test(.timeLimit(.minutes(1))) @MainActor func sessionControlsKeepClicksAndScrollLocalWithCaptureOn() async throws {
     let fixture = try await ControllerFixture()
     defer { fixture.connection.finish() }
@@ -3309,7 +3393,7 @@ private enum InputCancellation: CaseIterable {
     let picture = CGRect(x: 0, y: 0, width: 200, height: 100)
     let toolbar = CGPoint(x: 100, y: 10)
     let video = CGPoint(x: 100, y: 50)
-    for button in [MouseButton.left, .right] {
+    for button in MouseButton.allCases {
         controller.mouse(.down(button, 1), at: toolbar, in: picture, blocksForwarding: true)
         controller.mouse(.up(button, 1), at: toolbar, in: picture, blocksForwarding: true)
     }

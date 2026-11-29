@@ -73,7 +73,7 @@ private func canonicalJSON(_ data: Data) throws -> Data {
 }
 
 @Test(arguments: [
-    "mouseMove", "mouseDown", "mouseUp", "keyDown", "keyDown-repeat", "keyDown-macOSAuxiliary",
+    "mouseMove", "mouseDown", "mouseDown-middle", "mouseUp", "mouseUp-forward", "keyDown", "keyDown-repeat", "keyDown-macOSAuxiliary",
     "keyUp", "keyUp-macOSVirtual", "releaseAll", "inputEcho", "inputNotExecuted",
     "scroll-trackpad", "scroll-momentum", "scroll-wheel",
 ])
@@ -109,7 +109,7 @@ func sharedInputResultIsRecognizedByTheInputChannel(kind: String, eventID: UInt6
     #"{"type":"mouseMove","eventID":1,"modifierFlags":-1,"x":0,"y":1}"#,
     #"{"type":"mouseMove","eventID":1,"modifierFlags":9223372036854775808,"x":0,"y":1}"#,
     #"{"type":"keyDown","eventID":1,"modifierFlags":0,"code":"KeyA"}"#,
-    #"{"type":"mouseDown","eventID":2,"button":"middle","clickCount":1,"x":0,"y":0}"#,
+    #"{"type":"mouseDown","eventID":2,"button":"button6","clickCount":1,"x":0,"y":0}"#,
     #"{"type":"mouseUp","eventID":3,"button":"left","clickCount":0,"x":0,"y":0}"#,
     #"{"type":"inputEcho","eventID":-1}"#,
     #"{"type":"inputNotExecuted","eventID":-1}"#,
@@ -129,6 +129,27 @@ func rejectsMalformedInput(json: String) {
     #expect(throws: DecodingError.self) {
         try JSONDecoder().decode(InputMessage.self, from: Data(json.utf8))
     }
+}
+
+@Test func mouseButtonsUseTheAppKitAndQuartzButtonNumbers() {
+    #expect(MouseButton.allCases.map(\.buttonNumber) == [0, 1, 2, 3, 4])
+    #expect((0...4).compactMap(MouseButton.init(buttonNumber:)) == MouseButton.allCases)
+    #expect(MouseButton(buttonNumber: 5) == nil)
+    #expect(MouseButton(buttonNumber: -1) == nil)
+}
+
+/// A host that predates a button cannot decode its messages. The input channel drops them
+/// without failing, so the session and the input after them keep working.
+@Test func inputChannelDropsAButtonItDoesNotKnowAndKeepsReading() throws {
+    var receiver = InputChannelReceiver()
+    let unknown = Data(#"{"type":"mouseDown","eventID":7,"button":"button6","clickCount":1,"x":0.5,"y":0.5}"#.utf8)
+    #expect(receiver.receive(unknown) == nil)
+    let next = Data(#"{"type":"mouseUp","eventID":8,"button":"left","clickCount":1,"x":0.5,"y":0.5}"#.utf8)
+    guard case .input(let message)? = receiver.receive(next) else {
+        Issue.record("Expected the following input to decode")
+        return
+    }
+    #expect(message == InputMessage(8, .up(.left, 1, CGPoint(x: 0.5, y: 0.5))))
 }
 
 @Test func cursorFixturesRoundTrip() throws {

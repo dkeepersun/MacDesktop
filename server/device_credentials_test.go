@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -369,6 +370,13 @@ func TestRestartKeepsOfflineDevicesWithTheirAccount(t *testing.T) {
 	expectDevicesEventually(t, owner,
 		device{Role: roleController, InstallationID: "controller-1", Name: "MacBook", Online: true},
 		device{Role: roleHost, InstallationID: "host-1", Name: "Mac mini"})
+
+	// Disconnects save the registry; let them finish before the temporary directory is removed.
+	legacy.Close(websocket.StatusGoingAway, "")
+	owner.Close(websocket.StatusGoingAway, "")
+	waitForDevices(t, restarted, func(devices []registeredDeviceSnapshot) bool {
+		return !slices.ContainsFunc(devices, func(d registeredDeviceSnapshot) bool { return d.Online })
+	})
 }
 
 func waitForDevices(t *testing.T, s *signaling, done func([]registeredDeviceSnapshot) bool) {

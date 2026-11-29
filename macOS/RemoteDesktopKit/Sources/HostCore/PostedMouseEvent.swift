@@ -58,22 +58,30 @@ public typealias QuartzMouseInjector = QuartzInputInjector
     }
 
     public func post(_ input: PostedMouseEvent) -> Bool {
-        guard canPost() else { return false }
-        let (type, button): (CGEventType, CGMouseButton) = switch input.kind {
-        case .move: (.mouseMoved, .left)
-        case .down(.left): (.leftMouseDown, .left)
-        case .down(.right): (.rightMouseDown, .right)
-        case .up(.left): (.leftMouseUp, .left)
-        case .up(.right): (.rightMouseUp, .right)
-        case .drag(.left): (.leftMouseDragged, .left)
-        case .drag(.right): (.rightMouseDragged, .right)
-        }
-        guard let event = CGEvent(mouseEventSource: nil, mouseType: type,
-                                  mouseCursorPosition: input.point, mouseButton: button) else { return false }
-        event.flags = event.flags.subtracting(KeyboardModifier.allFlags).union(input.flags)
-        event.setIntegerValueField(.mouseEventClickState, value: Int64(input.clickCount))
+        guard canPost(), let event = Self.makeEvent(input) else { return false }
         event.post(tap: .cghidEventTap)
         return true
+    }
+
+    /// The Quartz event for a mouse input. Buttons past the right one become `otherMouse` events
+    /// carrying their button number, which is how apps tell the middle and side buttons apart.
+    nonisolated package static func makeEvent(_ input: PostedMouseEvent) -> CGEvent? {
+        let (type, button): (CGEventType, MouseButton) = switch input.kind {
+        case .move: (.mouseMoved, .left)
+        case .down(let button):
+            (button == .left ? .leftMouseDown : button == .right ? .rightMouseDown : .otherMouseDown, button)
+        case .up(let button):
+            (button == .left ? .leftMouseUp : button == .right ? .rightMouseUp : .otherMouseUp, button)
+        case .drag(let button):
+            (button == .left ? .leftMouseDragged : button == .right ? .rightMouseDragged : .otherMouseDragged, button)
+        }
+        guard let quartzButton = CGMouseButton(rawValue: UInt32(button.buttonNumber)),
+              let event = CGEvent(mouseEventSource: nil, mouseType: type,
+                                  mouseCursorPosition: input.point, mouseButton: quartzButton) else { return nil }
+        event.flags = event.flags.subtracting(KeyboardModifier.allFlags).union(input.flags)
+        event.setIntegerValueField(.mouseEventButtonNumber, value: Int64(button.buttonNumber))
+        event.setIntegerValueField(.mouseEventClickState, value: Int64(input.clickCount))
+        return event
     }
 
     func post(_ input: PostedScrollEvent) -> Bool {

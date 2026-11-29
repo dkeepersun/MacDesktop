@@ -1198,7 +1198,11 @@ public enum HostSessionState: Equatable, Sendable {
             updateReleaseRetry(.allInput)
             return nil
         case .move(let point):
-            if let held = pressed.last(where: { !isMouseReleasePending($0.button) }) {
+            // Like macOS, a drag with several buttons held is a left drag, then a right drag, and only
+            // otherwise a drag of the latest middle or side button.
+            let held = pressed.filter { !isMouseReleasePending($0.button) }
+            if let held = held.first(where: { $0.button == .left }) ?? held.first(where: { $0.button == .right })
+                ?? held.last {
                 return post(.drag(held.button), at: point, eventID: eventID,
                             clickCount: held.clickCount, capture: capture)
             }
