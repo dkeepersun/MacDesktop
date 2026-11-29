@@ -54,12 +54,12 @@ public final class DiagnosticExporter: Sendable {
     }
 
     @MainActor public func exportToDesktop(
-        sessionStatistics: String?, permissions: [String], serverAddress: String, accessKey: String
+        sessionStatistics: String?, permissions: [String], serverAddress: String
     ) {
         let version = SignalingMessage.appVersion ?? "未知"
         let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "未知"
         startExport(to: nil, version: version, build: build, sessionStatistics: sessionStatistics,
-                    permissions: permissions, serverAddress: serverAddress, accessKey: accessKey) { result in
+                    permissions: permissions, serverAddress: serverAddress) { result in
             switch result {
             case .success(let archive):
                 NSWorkspace.shared.activateFileViewerSelecting([archive])
@@ -75,7 +75,7 @@ public final class DiagnosticExporter: Sendable {
 
     @MainActor package func startExport(
         to directory: URL?, version: String, build: String, sessionStatistics: String?,
-        permissions: [String], serverAddress: String, accessKey: String,
+        permissions: [String], serverAddress: String,
         completion: @escaping @MainActor (Result<URL, any Error>) -> Void
     ) {
         guard !isClosing, pendingExport == nil else { return }
@@ -84,7 +84,7 @@ public final class DiagnosticExporter: Sendable {
             do {
                 completion(.success(try await writeArchive(
                     to: directory, version: version, build: build, sessionStatistics: sessionStatistics,
-                    permissions: permissions, serverAddress: serverAddress, accessKey: accessKey
+                    permissions: permissions, serverAddress: serverAddress
                 )))
             } catch {
                 if !isClosing { completion(.failure(error)) }
@@ -92,15 +92,14 @@ public final class DiagnosticExporter: Sendable {
         }
     }
 
-    @MainActor public func startCheckpointing(
-        snapshot: @escaping @MainActor () -> (sessionStatistics: String?, accessKey: String)?
-    ) {
+    /// `sessionStatistics` returns the current session statistics, or `nil` to stop checkpointing.
+    @MainActor public func startCheckpointing(sessionStatistics: @escaping @MainActor () -> String??) {
         guard !isClosing, periodicCheckpoint == nil else { return }
         periodicCheckpoint = Task { [weak self, checkpointInterval] in
             while !Task.isCancelled {
                 do { try await Task.sleep(for: checkpointInterval) } catch { return }
-                guard let self, let snapshot = snapshot() else { return }
-                await self.checkpoint(sessionStatistics: snapshot.sessionStatistics, accessKey: snapshot.accessKey)
+                guard let self, let statistics = sessionStatistics() else { return }
+                await self.checkpoint(sessionStatistics: statistics)
             }
         }
     }
@@ -110,18 +109,18 @@ public final class DiagnosticExporter: Sendable {
         periodicCheckpoint?.cancel()
     }
 
-    @MainActor public func finishPendingWork(sessionStatistics: String? = nil, accessKey: String = "") async {
+    @MainActor public func finishPendingWork(sessionStatistics: String? = nil) async {
         startClosing()
         await periodicCheckpoint?.value
         await pendingExport?.value
         await debugLog.persist()
-        await checkpoint(sessionStatistics: sessionStatistics, accessKey: accessKey)
+        await checkpoint(sessionStatistics: sessionStatistics)
     }
 
-    private func checkpoint(sessionStatistics: String?, accessKey: String) async {
+    private func checkpoint(sessionStatistics: String?) async {
         await withCheckedContinuation { continuation in
             queue.async {
-                self.saveCheckpoint(sessionStatistics: sessionStatistics, accessKey: accessKey)
+                self.saveCheckpoint(sessionStatistics: sessionStatistics)
                 continuation.resume()
             }
         }
@@ -129,7 +128,7 @@ public final class DiagnosticExporter: Sendable {
 
     private func writeArchive(
         to directory: URL?, version: String, build: String, sessionStatistics: String?,
-        permissions: [String], serverAddress: String, accessKey: String
+        permissions: [String], serverAddress: String
     ) async throws -> URL {
         let debug = try? await debugLog.snapshot()
         return try await withCheckedThrowingContinuation { continuation in
@@ -137,7 +136,7 @@ public final class DiagnosticExporter: Sendable {
                 continuation.resume(with: Result {
                     let date = self.now()
                     let saved = self.loadCheckpoint()
-                    let logs = self.recentLogs(through: date, saved: saved.logEntries, accessKey: accessKey)
+                    let logs = self.recentLogs(through: date, saved: saved.logEntries)
                     let metadata = [
                         "App：\(self.appName)",
                         "App 版本：\(version)",
@@ -149,16 +148,15 @@ public final class DiagnosticExporter: Sendable {
                         "异常退出后，从上次运行恢复的诊断数据最多可能缺少退出前约 1 分钟的记录。",
                     ] + permissions
                     let files = [
-                        "app.txt": Self.sanitizeLines(metadata.joined(separator: "\n") + "\n", accessKey: accessKey),
+                        "app.txt": Self.sanitizeLines(metadata.joined(separator: "\n") + "\n"),
                         "session.txt": Self.sanitizeLines(
-                            (sessionStatistics ?? saved.sessionStatistics ?? "暂无会话统计。") + "\n", accessKey: accessKey
+                            (sessionStatistics ?? saved.sessionStatistics ?? "暂无会话统计。") + "\n"
                         ),
                         "unified.log": logs.note + logs.entries.map {
                             "\($0.date.ISO8601Format()) \($0.level) \($0.category) \($0.message)\n"
                         }.joined(),
                         "debug-input.log": Self.sanitizeLines(
-                            debug.map { String(decoding: $0, as: UTF8.self) } ?? "无法读取本地输入日志。\n",
-                            accessKey: accessKey
+                            debug.map { String(decoding: $0, as: UTF8.self) } ?? "无法读取本地输入日志。\n"
                         ),
                     ]
                     let timestamp = date.ISO8601Format().replacingOccurrences(of: ":", with: "-")
@@ -180,12 +178,12 @@ public final class DiagnosticExporter: Sendable {
         (try? JSONDecoder().decode(SavedDiagnostics.self, from: Data(contentsOf: checkpointURL))) ?? SavedDiagnostics()
     }
 
-    private func saveCheckpoint(sessionStatistics: String?, accessKey: String) {
+    private func saveCheckpoint(sessionStatistics: String?) {
         var saved = loadCheckpoint()
         if let sessionStatistics {
-            saved.sessionStatistics = Self.sanitizeLines(sessionStatistics, accessKey: accessKey)
+            saved.sessionStatistics = Self.sanitizeLines(sessionStatistics)
         }
-        let logs = recentLogs(through: now(), saved: saved.logEntries, accessKey: accessKey)
+        let logs = recentLogs(through: now(), saved: saved.logEntries)
         // Input debug messages are kept in the rolling log even if the app cannot exit cleanly.
         saved.logEntries = logs.entries.filter { $0.level != "debug" }
         do {
@@ -202,7 +200,7 @@ public final class DiagnosticExporter: Sendable {
     }
 
     private func recentLogs(
-        through date: Date, saved: [DiagnosticLogEntry], accessKey: String
+        through date: Date, saved: [DiagnosticLogEntry]
     ) -> (note: String, entries: [DiagnosticLogEntry]) {
         let since = date.addingTimeInterval(-RollingDebugLog.retention)
         let note: String
@@ -223,8 +221,8 @@ public final class DiagnosticExporter: Sendable {
             guard entry.subsystem == subsystem, (since...date).contains(entry.date) else { return nil }
             let sanitized = DiagnosticLogEntry(
                 date: entry.date, subsystem: subsystem,
-                category: Self.sanitize(entry.category, accessKey: accessKey), level: entry.level,
-                message: Self.sanitize(entry.message, accessKey: accessKey)
+                category: Self.sanitize(entry.category), level: entry.level,
+                message: Self.sanitize(entry.message)
             )
             return seen.insert(sanitized).inserted ? sanitized : nil
         }.sorted { $0.date < $1.date })
@@ -255,18 +253,14 @@ public final class DiagnosticExporter: Sendable {
         pattern: #"(?i)(?:(?:access[ _-]*key|api[ _-]*key|(?:device[ _-]*)?credential|password|token|authorization|访问密钥|设备凭证|密码)["']?\s*[:：=]|\bbearer\s+|://[^/\s@]+@)"#
     )
 
-    private static func sanitize(_ text: String, accessKey: String) -> String {
+    private static func sanitize(_ text: String) -> String {
         // Mask the whole message when a credential field could span multiple lines.
-        if sensitiveFields.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil {
-            return "[已隐藏]"
-        }
-        guard accessKey.count >= 16 else { return text }
-        return text.replacingOccurrences(of: accessKey, with: "[已隐藏]")
+        sensitiveFields.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) == nil ? text : "[已隐藏]"
     }
 
-    private static func sanitizeLines(_ text: String, accessKey: String) -> String {
+    private static func sanitizeLines(_ text: String) -> String {
         text.split(separator: "\n", omittingEmptySubsequences: false)
-            .map { sanitize(String($0), accessKey: accessKey) }.joined(separator: "\n")
+            .map { sanitize(String($0)) }.joined(separator: "\n")
     }
 
     private static func serverOrigin(_ address: String) -> String? {

@@ -2,11 +2,8 @@ package main
 
 import (
 	"bufio"
-	"bytes"
 	"context"
-	"encoding/base64"
 	"io"
-	"log"
 	"net/http"
 	"net/http/cookiejar"
 	"net/http/httptest"
@@ -19,99 +16,16 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"golang.org/x/crypto/bcrypt"
 )
-
-func TestAdminRequiresAccessKey(t *testing.T) {
-	const key = "configured:test-key"
-	const wrongKey = "configured:test-keY"
-	var logs bytes.Buffer
-	previousOutput := log.Writer()
-	log.SetOutput(&logs)
-	t.Cleanup(func() { log.SetOutput(previousOutput) })
-
-	server := httptest.NewServer(newSignalingHandler(key))
-	t.Cleanup(server.Close)
-	client := *server.Client()
-	client.Timeout = 5 * time.Second
-
-	for _, test := range []struct {
-		name     string
-		username string
-		password string
-		want     int
-	}{
-		{name: "missing credentials", want: http.StatusUnauthorized},
-		{name: "wrong password", username: "operator", password: wrongKey, want: http.StatusUnauthorized},
-		{name: "correct password", username: "operator", password: key, want: http.StatusOK},
-		{name: "empty username", password: key, want: http.StatusOK},
-	} {
-		for _, route := range []struct {
-			name string
-			path string
-		}{
-			{name: "page", path: "/"},
-			{name: "events", path: "/events"},
-		} {
-			t.Run(route.name+"/"+test.name, func(t *testing.T) {
-				request, err := http.NewRequestWithContext(t.Context(), http.MethodGet, server.URL+route.path, nil)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if test.password != "" {
-					request.SetBasicAuth(test.username, test.password)
-				}
-				response, err := client.Do(request)
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer response.Body.Close()
-				if response.StatusCode != test.want {
-					t.Fatalf("GET %s returned %s; want %d", route.path, response.Status, test.want)
-				}
-				if test.want == http.StatusUnauthorized {
-					if challenge := response.Header.Get("WWW-Authenticate"); !strings.HasPrefix(challenge, `Basic realm="`) {
-						t.Errorf("expected a Basic challenge; got %q", challenge)
-					}
-					return
-				}
-				if route.path == "/events" {
-					if contentType := response.Header.Get("Content-Type"); contentType != "text/event-stream" {
-						t.Errorf("Content-Type = %q; want text/event-stream", contentType)
-					}
-					readAdminRevision(t, bufio.NewReader(response.Body))
-					return
-				}
-				body, err := io.ReadAll(response.Body)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if !strings.Contains(string(body), "<h1>管理台</h1>") {
-					t.Error("authenticated response did not contain the admin page")
-				}
-			})
-		}
-	}
-
-	log.SetOutput(previousOutput)
-	logsText := logs.String()
-	entries := regexp.MustCompile(`(?m)^\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2} .*127\.0\.0\.1:\d+`).FindAllString(logsText, -1)
-	if len(entries) != 4 {
-		t.Errorf("expected four timestamped rejections with source addresses; found %d", len(entries))
-	}
-	if strings.Contains(logsText, key) || strings.Contains(logsText, wrongKey) ||
-		strings.Contains(logsText, base64.StdEncoding.EncodeToString([]byte("operator:"+wrongKey))) {
-		t.Error("admin access logs included credentials")
-	}
-}
 
 // The admin password a test sets when it reaches the admin console of the full Go service.
 const testAdminConsolePassword = "admin password"
 
 var adminClients sync.Map // *httptest.Server → *http.Client signed in to its admin console
 
-// adminClient returns a client signed in to the server's admin console. For the full Go service
-// it signs the admin in and, the first time, replaces the initial password, as the console
-// requires. The bare signaling handler still uses the access-key gate and needs no sign-in.
+// adminClient returns a client signed in to the server's admin console. It signs the admin in and,
+// the first time, replaces the initial password, as the console requires.
 func adminClient(t *testing.T, server *httptest.Server) *http.Client {
 	t.Helper()
 	if client, ok := adminClients.Load(server); ok {
@@ -192,10 +106,24 @@ func expectAdminRow(t *testing.T, page string, cells ...string) {
 	}
 }
 
+// serveConsole serves the admin console and the signaling of s, as the Go service does. Test
+// devices sign in to the test account.
+func serveConsole(t *testing.T, s *signaling) *httptest.Server {
+	t.Helper()
+	store := newMemoryAccountStore()
+	store.passwordCost = bcrypt.MinCost
+	s.accounts = testDeviceAccounts{next: store}
+	mux := http.NewServeMux()
+	newAdminConsole(s, store).register(mux)
+	mux.Handle("/", s.handler())
+	server := httptest.NewServer(mux)
+	t.Cleanup(server.Close)
+	return server
+}
+
 func newAdminTestDevices(t *testing.T) (*httptest.Server, *websocket.Conn, *websocket.Conn) {
 	t.Helper()
-	server := httptest.NewServer(newSignalingHandler(""))
-	t.Cleanup(server.Close)
+	server := newConsoleTest(t).server
 	host, controller := connectTestDevices(t, server.URL)
 	return server, host, controller
 }
@@ -370,8 +298,7 @@ func expectAdminUpdate(t *testing.T, server *httptest.Server, stream *bufio.Read
 }
 
 func TestAdminUpdatesOnDeviceAndSessionChanges(t *testing.T) {
-	server := httptest.NewServer(newSignalingHandler(""))
-	t.Cleanup(server.Close)
+	server := newConsoleTest(t).server
 	host := dialPeer(t, server)
 	controller := dialPeer(t, server)
 	stream := openAdminUpdates(t, server)

@@ -312,15 +312,13 @@ private struct FilesClipboardSettingsPane: View {
 
 /// What the controller says about signing in and out, shared by the main window and the settings.
 enum ControllerAccountText {
-    static let signInEffect = "登录后，控制端只看到同一账号下的主机，看不到用访问密钥连接的主机。以后要改回访问密钥，需要管理员在管理台移除这台控制端。"
-    static let signOutNote = "退出登录后控制端会断开，不会自动改用访问密钥。要改用访问密钥，请管理员先在管理台移除这台控制端，然后在设置里保存访问密钥。"
+    static let signInEffect = "登录后，控制端只看到同一账号下的主机。"
+    static let signOutNote = "退出登录后控制端会断开，重新登录后才会再连接 Go 服务。"
 
     static func notice(_ notice: ControllerSignInNotice?) -> String? {
         switch notice {
-        case .usingAccessKey: "现在用访问密钥连接 Go 服务，可以先不登录。"
         case .offline: "控制端现在离线，登录后自动连接。"
-        case .accountRequired:
-            "这台控制端之前登录过账号，Go 服务不再接受它的访问密钥。请重新登录；要改用访问密钥，请管理员先在管理台移除这台控制端，然后在设置里保存访问密钥。"
+        case .accountRequired: "Go 服务只接受登录了账号的控制端。登录后自动连接。"
         case nil: nil
         }
     }
@@ -341,15 +339,14 @@ enum ControllerAccountText {
 
 struct AccountServerSettings: View {
     @State var name: String
-    @State var accessKey: String
     @State var serverAddress: String
-    @State private var saveSucceeded: Bool? = nil
+    @State private var saved = false
     @State private var testResult: Result<Void, any Error>? = nil
     @State private var testTask: Task<Void, Never>? = nil
     @State private var showsSignIn = false
     let controller: ControllerSessionEngine
     let account: AccountSignIn
-    let save: (String, String, String) -> Bool
+    let save: (String, String) -> Void
 
     private var trimmedName: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
 
@@ -376,7 +373,7 @@ struct AccountServerSettings: View {
                     if let notice = ControllerAccountText.notice(controller.signInNotice) {
                         Text(notice)
                             .font(.caption)
-                            .foregroundStyle(controller.signInNotice == .usingAccessKey ? Color.secondary : .red)
+                            .foregroundStyle(.red)
                     }
                     Text(ControllerAccountText.signInEffect)
                         .font(.caption)
@@ -385,15 +382,6 @@ struct AccountServerSettings: View {
             }
             Section("Go 服务") {
                 TextField("控制端名称", text: $name)
-                SecureField("访问密钥", text: $accessKey)
-                if let error = controller.accessKeyError {
-                    Text("当前连接：\(error)").foregroundStyle(.red)
-                }
-                if account.credential != nil {
-                    Text("已登录账号，连接 Go 服务时不使用访问密钥。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
                 LabeledContent("Go 服务地址") {
                     HStack(spacing: 8) {
                         TextField("Go 服务地址", text: $serverAddress, prompt: Text(ServerAddress.builtIn))
@@ -414,13 +402,12 @@ struct AccountServerSettings: View {
                 }
                 HStack {
                     Button("保存") {
-                        saveSucceeded = save(trimmedName, accessKey,
-                                             serverAddress.trimmingCharacters(in: .whitespacesAndNewlines))
+                        save(trimmedName, serverAddress.trimmingCharacters(in: .whitespacesAndNewlines))
+                        saved = true
                     }
                     .disabled(trimmedName.isEmpty)
-                    if let saveSucceeded {
-                        Text(saveSucceeded ? "已保存" : "无法保存访问密钥。")
-                            .foregroundStyle(saveSucceeded ? Color.secondary : .red)
+                    if saved {
+                        Text("已保存").foregroundStyle(.secondary)
                     }
                 }
             }
@@ -452,7 +439,6 @@ struct AccountServerSettings: View {
             if signedIn { showsSignIn = false }
         }
         .onChange(of: name) { clearFeedback() }
-        .onChange(of: Array(accessKey.utf8)) { clearFeedback() }
         .onChange(of: serverAddress) { clearFeedback() }
         .onDisappear { clearFeedback() }
     }
@@ -460,12 +446,11 @@ struct AccountServerSettings: View {
     private func testConnection() {
         let address = ServerAddress.resolve(override: serverAddress)
         let name = trimmedName
-        let key = accessKey
         testResult = nil
         testTask = Task {
             let result: Result<Void, any Error>
             do {
-                try await controller.testConnection(to: address, name: name, accessKey: key)
+                try await controller.testConnection(to: address, name: name)
                 result = .success(())
             } catch {
                 result = .failure(error)
@@ -480,6 +465,6 @@ struct AccountServerSettings: View {
         testTask?.cancel()
         testTask = nil
         testResult = nil
-        saveSucceeded = nil
+        saved = false
     }
 }

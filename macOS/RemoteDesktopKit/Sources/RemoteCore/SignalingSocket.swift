@@ -20,7 +20,11 @@ public extension SignalingConnection {
 }
 
 public enum SignalingExit: Error, Equatable {
-    case replaced, accessDenied, deviceRemoved
+    case replaced, deviceRemoved
+    /// `4003` from a Go service that predates D-10: it wants the access key, which this App no longer has.
+    case accessDenied
+    /// The Go service registers only signed-in devices (D-10): the registration had no device credential.
+    case accountRequired
     /// The Go service refused the device credential: unknown, revoked, or issued to another installation.
     /// The App forgets it and asks to sign in again.
     case credentialRejected
@@ -177,6 +181,8 @@ public final class SignalingSocket: SignalingConnection, Sendable {
                         continuation.resume(throwing: SignalingExit.deviceRemoved)
                     } else if metadata.closeCode == Self.credentialRejectedCode {
                         continuation.resume(throwing: SignalingExit.credentialRejected)
+                    } else if metadata.closeCode == Self.upgradeRequiredCode, Self.requiresAccount(closeReason: data) {
+                        continuation.resume(throwing: SignalingExit.accountRequired)
                     } else if metadata.closeCode == Self.upgradeRequiredCode {
                         continuation.resume(throwing: SignalingExit.upgradeRequired(
                             minimumAppVersion: Self.minimumAppVersion(inCloseReason: data)
@@ -201,6 +207,12 @@ public final class SignalingSocket: SignalingConnection, Sendable {
                 }
             }
         }
+    }
+
+    /// The Go service closes a registration without a device credential with `4006` and a reason that starts with
+    /// 需要登录, so Apps that registered with the access key stop and ask to upgrade (D-10).
+    private static func requiresAccount(closeReason data: Data?) -> Bool {
+        data.flatMap { String(data: $0, encoding: .utf8) }?.hasPrefix("需要登录") == true
     }
 
     /// The Go service's close reason is the prompt 「请升级到 x.y 或更高版本」, which older Apps show as is.

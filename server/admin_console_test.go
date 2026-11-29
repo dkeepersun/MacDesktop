@@ -36,7 +36,8 @@ func newConsoleTest(t *testing.T) *consoleTest {
 	store := newMemoryAccountStore()
 	store.now = clock.Now
 	store.passwordCost = bcrypt.MinCost
-	signaling := newSignaling(turnConfig{}, "")
+	signaling := newSignaling(turnConfig{})
+	signaling.accounts = testDeviceAccounts{next: store}
 	mux := http.NewServeMux()
 	mux.Handle("/api/accounts/", newAccountsHandler(store))
 	console := newAdminConsole(signaling, store)
@@ -551,7 +552,7 @@ func TestDeviceRemovalLeavesCredentialAndSessionIntactWhenTheRegistryCannotBeWri
 	if _, _, err := host.Read(ctx); websocket.CloseStatus(err) != deviceRemoved {
 		t.Fatalf("expected the revoked host to be closed with %d, got %v", deviceRemoved, err)
 	}
-	reloaded := newSignaling(turnConfig{}, "")
+	reloaded := newTestSignaling(turnConfig{})
 	if err := reloaded.loadDeviceRegistry(dir); err != nil {
 		t.Fatal(err)
 	}
@@ -591,7 +592,7 @@ func TestDeviceRemovalLeavesRegistrationAndSessionIntactWhenTheCredentialCannotB
 	answer := sessionDescription{envelope: envelope{Type: typeAnswer}, SessionID: id, SDP: "retained"}
 	send(t, controller, answer)
 	expect(t, host, answer)
-	reloaded := newSignaling(turnConfig{}, "")
+	reloaded := newTestSignaling(turnConfig{})
 	if err := reloaded.loadDeviceRegistry(dir); err != nil {
 		t.Fatal(err)
 	}
@@ -613,7 +614,7 @@ func TestDeviceRemovalLeavesRegistrationAndSessionIntactWhenTheCredentialCannotB
 	if _, _, err := host.Read(ctx); websocket.CloseStatus(err) != deviceRemoved {
 		t.Fatalf("expected the removed host to be closed with %d, got %v", deviceRemoved, err)
 	}
-	reloaded = newSignaling(turnConfig{}, "")
+	reloaded = newTestSignaling(turnConfig{})
 	if err := reloaded.loadDeviceRegistry(dir); err != nil {
 		t.Fatal(err)
 	}
@@ -827,7 +828,7 @@ func TestConsoleShowsTheAppVersionOfEachDevice(t *testing.T) {
 	controller := dialWebSocketPeer(t, c.server.URL, nil)
 	send(t, controller, registration{
 		envelope: envelope{Type: typeRegisterController}, Name: "MacBook", InstallationID: "controller-1",
-		ProtocolVersion: 1, AppVersion: "0.1.0",
+		DeviceCredential: testCredential(roleController, "controller-1"), ProtocolVersion: 1, AppVersion: "0.1.0",
 	})
 	receive[deviceList](t, controller)
 	host := dialWebSocketPeer(t, c.server.URL, nil)

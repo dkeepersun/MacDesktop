@@ -57,26 +57,21 @@ enum MouseInputDropReason: String {
     }
 
     public private(set) var serverStatus = ServerConnectionStatus.reconnecting
-    public var accessKeyError: String? {
-        serverStatus == .failed(.accessDenied) ? ServerConnectionFailure.accessDenied.localizedDescription : nil
-    }
     /// `nil` while signed in, or when there is nothing to explain about the account.
     public var signInNotice: ControllerSignInNotice? {
         guard let account, account.credential == nil else { return nil }
-        switch serverStatus {
-        case .failed(.accountRequired): return .accountRequired
-        case .failed(.credentialRejected), .failed(.signedOut): return .offline
-        case .failed(.accessDenied), .failed(.accountsUnsupported), .failed(.upgradeRequired): return nil
-        case .connected, .reconnecting, .failed:
-            return address != nil && registeredCredential == nil ? .usingAccessKey : nil
+        return switch serverStatus {
+        case .failed(.accountRequired): .accountRequired
+        case .failed(.credentialRejected), .failed(.signedOut): .offline
+        default: nil
         }
     }
     /// Not signed in, and the Go service does not register this controller without an account: the main
-    /// window shows the sign-in form instead of the host cards. A working access key keeps the host cards.
+    /// window shows the sign-in form instead of the host cards.
     public var needsSignIn: Bool {
         guard let account, account.credential == nil else { return false }
         return switch serverStatus {
-        case .failed(.accessDenied), .failed(.accountRequired), .failed(.credentialRejected), .failed(.signedOut): true
+        case .failed(.accountRequired), .failed(.credentialRejected), .failed(.signedOut): true
         default: false
         }
     }
@@ -168,11 +163,9 @@ enum MouseInputDropReason: String {
     private let makePeer: MakeControllerPeer
     private let makeConnection: (String) -> (any SignalingConnection)?
     private var address: String?
-    @ObservationIgnored public private(set) var accessKey = ""
-    /// The account sign-in. While signed in, the controller registers with its device credential instead of
-    /// the access key (which stays available until D-10).
+    /// The account sign-in. The controller registers with the device credential of its sign-in.
     private let account: AccountSignIn?
-    /// The credential the current connection registers with; `nil` registers with the access key.
+    /// The credential the current connection registers with; `nil` before the controller signs in.
     private var registeredCredential: String?
     private var connectionTask: Task<Void, Never>?
     @ObservationIgnored private var closingConnection: Task<Void, Never>?
@@ -999,23 +992,21 @@ enum MouseInputDropReason: String {
                 guard let self else { return }
                 if let credential = self.account?.credential?.credential, credential != self.registeredCredential,
                    let address = self.address {
-                    self.connect(to: address, accessKey: self.accessKey)
+                    self.connect(to: address)
                 }
                 self.followAccount()
             }
         }
     }
 
-    public func testConnection(to address: String, name: String, accessKey: String) async throws {
+    public func testConnection(to address: String, name: String) async throws {
         try Task.checkCancellation()
         guard let connection = makeConnection(address) else { throw ServerConnectionFailure.invalidAddress }
 
-        // While signed in, the Go service no longer takes the access key; a credential only works on its own Go service.
+        // A credential only works on its own Go service.
         let credential = account?.credential.flatMap { $0.belongs(to: address) ? $0.credential : nil }
-        let registration = SignalingMessage(.registerControllerTest(
-            name: name, installationID: installationID,
-            accessKey: credential != nil || accessKey.isEmpty ? nil : accessKey
-        ), deviceCredential: credential)
+        let registration = SignalingMessage(.registerControllerTest(name: name, installationID: installationID),
+                                            deviceCredential: credential)
         let outcomes = AsyncStream<Result<Void, ServerConnectionFailure>>.makeStream(bufferingPolicy: .bufferingOldest(1))
         let deadline = now() + Self.registrationLimit
         let timeout = Task { [sleepUntil] in
@@ -1052,23 +1043,20 @@ enum MouseInputDropReason: String {
         try result.get()
     }
 
-    public func connect(to address: String, accessKey: String = "", retryRejectedAccessKey: Bool = false) {
+    public func connect(to address: String, retryRejectedRegistration: Bool = false) {
         guard !isShuttingDown else { return }
         let retrying = switch serverStatus {
         case .failed(.invalidAddress), .failed(.replaced): reconnectStartedAt == nil
-        // Saving the settings tries again, for example after the owner removed this controller in the
-        // admin console or upgraded the Go service.
-        case .failed(.accessDenied), .failed(.accountRequired), .failed(.credentialRejected), .failed(.signedOut),
-             .failed(.accountsUnsupported):
-            retryRejectedAccessKey
+        // Saving the settings tries again, for example after the admin upgraded the Go service.
+        case .failed(.accountRequired), .failed(.credentialRejected), .failed(.signedOut), .failed(.accountsUnsupported):
+            retryRejectedRegistration
         default: false
         }
         let addressChanged = self.address != address
         // A credential from another Go service does not count there.
         if addressChanged { account?.serverAddressChanged(to: address) }
         let credential = account?.credential?.credential
-        guard retrying || addressChanged || credential != registeredCredential ||
-              !self.accessKey.utf8.elementsEqual(accessKey.utf8) else { return }
+        guard retrying || addressChanged || credential != registeredCredential else { return }
         registeredCredential = credential
         if addressChanged, self.address != nil {
             resumeHostID = nil
@@ -1076,14 +1064,13 @@ enum MouseInputDropReason: String {
             pendingSessionEnd = nil
         }
         self.address = address
-        self.accessKey = accessKey
         lastReplacementAt = nil
         serverStatus = .reconnecting
         stopReconnecting()
         if state.active { state = .disconnected(.controllerDisconnected) }
         clearSession()
         discardConnection()
-        startConnection(address: address, accessKey: accessKey)
+        startConnection(address: address)
     }
 
     private func discardConnection() {
@@ -1128,7 +1115,7 @@ enum MouseInputDropReason: String {
     }
 
     private func startConnection(
-        address: String, accessKey: String, retryAt: ContinuousClock.Instant? = nil
+        address: String, retryAt: ContinuousClock.Instant? = nil
     ) {
         connectionTask = Task { [weak self, sleepUntil, closingConnection] in
             await closingConnection?.value
@@ -1166,8 +1153,7 @@ enum MouseInputDropReason: String {
                         resume = self.pendingSessionEnd ?? SessionResume()
                     }
                     try await connection.send(ControllerSignaling.registration(
-                        name: self.name, installationID: self.installationID,
-                        accessKey: accessKey.isEmpty ? nil : accessKey, deviceCredential: credential,
+                        name: self.name, installationID: self.installationID, deviceCredential: credential,
                         sessionResume: resume
                     ))
                 }, receiving: { message in
@@ -1184,7 +1170,7 @@ enum MouseInputDropReason: String {
 
             guard !Task.isCancelled, socket === connection else { return }
             if registrationTimedOut { failure = .timeout }
-            // A 4007 for the access key leaves the keychain alone: a failed keychain read must not delete a valid one.
+            // A 4007 without a credential leaves the keychain alone: a failed keychain read must not delete a valid one.
             failure = failure.interpreted(registeredWithCredential: credential != nil)
             if failure == .credentialRejected, let credential {
                 // Retrying with the same credential would be refused forever: sign in again instead.
@@ -1193,13 +1179,13 @@ enum MouseInputDropReason: String {
                 if registeredCredential == credential { registeredCredential = nil }
             }
             if failure == .replaced {
-                handleSignalingReplacement(address: address, accessKey: accessKey)
+                handleSignalingReplacement(address: address)
                 return
             }
             let wasReady = signalingReady
             let shouldRetry = switch failure {
             // A rejected credential needs a new sign-in (D-09), not another attempt with it.
-            case .accessDenied, .upgradeRequired, .credentialRejected, .accountRequired, .accountsUnsupported: false
+            case .upgradeRequired, .credentialRejected, .accountRequired, .accountsUnsupported: false
             default: true
             }
             // This installation may no longer register: nothing of its sessions is resumed.
@@ -1212,7 +1198,7 @@ enum MouseInputDropReason: String {
                     logger.notice("Signaling reconnect reason=signalingLost with input channel open")
                 }
                 clearSignaling(keepingHosts: true)
-                startConnection(address: address, accessKey: accessKey, retryAt: retryAt)
+                startConnection(address: address, retryAt: retryAt)
                 return
             }
             if shouldRecoverSession, beginReconnect(.signalingLost) {
@@ -1239,12 +1225,12 @@ enum MouseInputDropReason: String {
             }
             clearSession()
             if shouldRetry {
-                startConnection(address: address, accessKey: accessKey, retryAt: retryAt)
+                startConnection(address: address, retryAt: retryAt)
             }
         }
     }
 
-    private func handleSignalingReplacement(address: String, accessKey: String) {
+    private func handleSignalingReplacement(address: String) {
         connectionTask = nil
         if reconnection != nil, beginReconnect(.signalingReplaced) {
             // The existing session reconnect timer starts the next attempt.
@@ -1263,7 +1249,7 @@ enum MouseInputDropReason: String {
         stopReconnecting()
         if state.active { state = .disconnected(.networkInterrupted) }
         clearSession()
-        if shouldRetry { startConnection(address: address, accessKey: accessKey) }
+        if shouldRetry { startConnection(address: address) }
     }
 
     @discardableResult
@@ -1332,7 +1318,7 @@ enum MouseInputDropReason: String {
         if let socket, signalingReady {
             sendReconnectRequest(to: hostID, on: socket)
         } else if let address {
-            startConnection(address: address, accessKey: accessKey)
+            startConnection(address: address)
         }
     }
 
@@ -1384,7 +1370,7 @@ enum MouseInputDropReason: String {
         // the host ended the session over the peer while signaling was down (DKS-483).
         if pendingRequest || socket == nil {
             discardConnection()
-            if let address { startConnection(address: address, accessKey: accessKey) }
+            if let address { startConnection(address: address) }
         }
         let endReason: DisconnectReason = reason.isInterruption ? .networkInterrupted : .peerEnded
         return id.flatMap { notifyEnd(id: $0, reason: endReason) }

@@ -1117,7 +1117,7 @@ public enum HostSessionState: Equatable, Sendable {
         if case .failure(let error) = outcome, let exit = error as? SignalingExit {
             let wasAwaitingEndReason = sessionAwaitingEndReasonID != nil
             sessionAwaitingEndReasonID = nil
-            if exit == .deviceRemoved || exit == .credentialRejected {
+            if exit == .deviceRemoved || exit == .credentialRejected || exit == .accountRequired {
                 pendingSessionEnd = nil
                 if wasAwaitingEndReason { sessionDisconnected(.hostDisconnected) }
                 _ = finish(.hostDisconnected, notify: false)

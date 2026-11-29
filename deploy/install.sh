@@ -13,7 +13,8 @@ if [[ $# == 1 && $1 == --dry-run ]]; then
     cat <<'EOF'
 From a deploy bundle without arguments: on first run, create /etc/mac-desktop/deploy.env with generated secrets
 and an acme.env template, and stop until acme.env is filled in.
-Validate the Go, coturn, and lego binaries and local environment files.
+Validate the Go, coturn, and lego binaries and local environment files. A MAC_DESKTOP_ACCESS_KEY line left
+from before accounts (DKS-266) is ignored with a notice and not passed to the Go service.
 Check MAC_DESKTOP_MIN_PROTOCOL_VERSION and MAC_DESKTOP_MIN_APP_VERSION the way the Go service does;
 an upgrade keeps their values in server.env unless the environment file sets them.
 Check Go HTTPS TCP (default 9443), coturn TCP/UDP 3478, TCP 5349, and UDP 61000–61099 for conflicts.
@@ -136,13 +137,10 @@ first_run_setup() {
     local staged created=()
     install -d -m 0755 "$config_dir"
     if [[ ! -e $env_file ]]; then
-        local access_key turn_secret
-        access_key=$(openssl rand -hex 32)
+        local turn_secret
         turn_secret=$(openssl rand -hex 32)
         staged=$(mktemp "$config_dir/.deploy.env.XXXXXXXX")
-        sed -e "s/^MAC_DESKTOP_ACCESS_KEY=\$/MAC_DESKTOP_ACCESS_KEY=$access_key/" \
-            -e "s/^TURN_SHARED_SECRET=\$/TURN_SHARED_SECRET=$turn_secret/" \
-            "$deploy_dir/env.example" > "$staged"
+        sed -e "s/^TURN_SHARED_SECRET=\$/TURN_SHARED_SECRET=$turn_secret/" "$deploy_dir/env.example" > "$staged"
         mv -fT "$staged" "$env_file"
         created+=("$env_file")
     fi
@@ -180,7 +178,7 @@ grep -q '^ACME_EMAIL=.' "$acme_env" || [[ $missing == *" ACME_EMAIL"* ]] || miss
 [[ -z $missing ]] || fail "fill in$missing in $acme_env (see docs/deploy.md), then run the same command again"
 
 # Read the documented KEY=value subset of EnvironmentFile without executing it.
-config_keys=(MAC_DESKTOP_PORT MAC_DESKTOP_ACCESS_KEY MAC_DESKTOP_DATA_DIR
+config_keys=(MAC_DESKTOP_PORT MAC_DESKTOP_DATA_DIR
              TLS_CERT_FILE TLS_KEY_FILE TLS_TRUST_ROOTS_FILE TURN_URLS
              TURN_SHARED_SECRET TURN_REALM TURN_PRIVATE_IP TURN_PUBLIC_IP
              MAC_DESKTOP_MIN_PROTOCOL_VERSION MAC_DESKTOP_MIN_APP_VERSION)
@@ -191,6 +189,12 @@ while IFS= read -r line || [[ -n $line ]]; do
     [[ -z $line || $line == "#"* ]] && continue
     key=${line%%=*}
     value=${line#*=}
+    if [[ $key == MAC_DESKTOP_ACCESS_KEY ]]; then
+        # Devices sign in to accounts instead (DKS-266); the Go service no longer reads it.
+        printf 'install: ignoring MAC_DESKTOP_ACCESS_KEY in %s: devices now sign in to accounts; remove the line\n' \
+            "$env_file" >&2
+        continue
+    fi
     case " ${config_keys[*]} " in
         *" $key "*)
             setting=cfg_$key
@@ -206,12 +210,8 @@ cfg_MAC_DESKTOP_DATA_DIR=${cfg_MAC_DESKTOP_DATA_DIR:-$state_dir}
 [[ $cfg_MAC_DESKTOP_DATA_DIR == "$state_dir" ]] ||
     fail "MAC_DESKTOP_DATA_DIR must match systemd StateDirectory ($state_dir)"
 
-for key in MAC_DESKTOP_ACCESS_KEY TURN_SHARED_SECRET; do
-    setting=cfg_$key
-    [[ ${!setting:-} =~ ^[[:xdigit:]]{64}$ ]] || fail "$key must be generated with openssl rand -hex 32"
-done
-[[ ${cfg_MAC_DESKTOP_ACCESS_KEY:-} != "${cfg_TURN_SHARED_SECRET:-}" ]] ||
-    fail 'use different values for the access key and TURN secret'
+[[ ${cfg_TURN_SHARED_SECRET:-} =~ ^[[:xdigit:]]{64}$ ]] ||
+    fail 'TURN_SHARED_SECRET must be generated with openssl rand -hex 32'
 
 # An upgrade keeps the minimum versions already in server.env (they may have been edited there by
 # hand) unless ENV_FILE sets them. A protocol version from ENV_FILE never takes the kept App version,

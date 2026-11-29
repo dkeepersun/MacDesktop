@@ -2,7 +2,7 @@
   "type": "registerHost",
   "name": "Mac mini",
   "installationId": "host-1",
-  "accessKey": "example-access-key",
+  "deviceCredential": "DEVICECREDENTIALISSUEDBYTHEGOSERVICE",
   "protocolVersion": 1,
   "appVersion": "0.1.0"
 }

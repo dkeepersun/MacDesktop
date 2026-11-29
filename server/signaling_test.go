@@ -26,6 +26,54 @@ import (
 	"github.com/coder/websocket/wsjson"
 )
 
+// testAccountID is the account testDeviceAccounts signs every test device in to.
+const testAccountID = "test-account"
+
+// testCredential is the device credential of a test device in the test account.
+func testCredential(role deviceRole, installationID string) string {
+	return "test-credential/" + string(role) + "/" + installationID
+}
+
+// testDeviceAccounts signs test devices in to the test account, so signaling tests register with
+// a device credential as Apps do since D-10. Other credentials go to next, the account store of a
+// test that signs devices in to accounts of its own.
+type testDeviceAccounts struct{ next deviceAccounts }
+
+func (a testDeviceAccounts) authenticate(credential string) (authenticatedDevice, bool) {
+	if rest, ok := strings.CutPrefix(credential, "test-credential/"); ok {
+		role, installationID, ok := strings.Cut(rest, "/")
+		return authenticatedDevice{
+			Account: accountView{ID: testAccountID, Email: "test@example.com"},
+			Device:  deviceInfo{Role: deviceRole(role), InstallationID: installationID},
+		}, ok
+	}
+	if a.next == nil {
+		return authenticatedDevice{}, false
+	}
+	return a.next.authenticate(credential)
+}
+
+func newTestSignaling(turn turnConfig) *signaling {
+	s := newSignaling(turn)
+	s.accounts = testDeviceAccounts{}
+	return s
+}
+
+func newSignalingHandler() http.Handler {
+	return newTestSignaling(turnConfig{}).handler()
+}
+
+func newSignalingHandlerWithHeartbeat(interval, timeout time.Duration) http.Handler {
+	s := newTestSignaling(turnConfig{})
+	s.heartbeatInterval = interval
+	s.pongTimeout = timeout
+	return s.handler()
+}
+
+func newSignalingHandlerWithTURN(turn turnConfig) http.Handler {
+	return newTestSignaling(turn).handler()
+}
+
 func dialPeer(t *testing.T, server *httptest.Server) *websocket.Conn {
 	t.Helper()
 	return dialWebSocketPeer(t, server.URL, nil)
@@ -71,9 +119,15 @@ func expect[T any](t *testing.T, connection *websocket.Conn, want T) {
 	}
 }
 
+// registerPeer registers a test device signed in to the test account.
 func registerPeer(t *testing.T, connection *websocket.Conn, kind messageType, id, name string) {
 	t.Helper()
-	send(t, connection, registration{envelope: envelope{Type: kind}, Name: name, InstallationID: id})
+	registerSignedIn(t, connection, kind, id, name, testCredential(registrationRole(kind), id))
+}
+
+func registerSignedIn(t *testing.T, connection *websocket.Conn, kind messageType, id, name, credential string) {
+	t.Helper()
+	send(t, connection, registration{envelope: envelope{Type: kind}, Name: name, InstallationID: id, DeviceCredential: credential})
 }
 
 func expectDeviceList(t *testing.T, connection *websocket.Conn, devices ...device) {
@@ -83,13 +137,19 @@ func expectDeviceList(t *testing.T, connection *websocket.Conn, devices ...devic
 
 func connectTestDevices(t *testing.T, baseURL string) (*websocket.Conn, *websocket.Conn) {
 	t.Helper()
+	return connectSignedInDevices(t, baseURL, testCredential(roleHost, "host-1"), testCredential(roleController, "controller-1"))
+}
+
+// connectSignedInDevices registers the host host-1 and the controller controller-1 with the given credentials.
+func connectSignedInDevices(t *testing.T, baseURL, hostCredential, controllerCredential string) (*websocket.Conn, *websocket.Conn) {
+	t.Helper()
 	host := dialWebSocketPeer(t, baseURL, nil)
 	controller := dialWebSocketPeer(t, baseURL, nil)
 	controllerDevice := device{Role: roleController, InstallationID: "controller-1", Name: "MacBook", Online: true}
 	hostDevice := device{Role: roleHost, InstallationID: "host-1", Name: "Mac mini", Online: true}
-	registerPeer(t, controller, typeRegisterController, controllerDevice.InstallationID, controllerDevice.Name)
+	registerSignedIn(t, controller, typeRegisterController, controllerDevice.InstallationID, controllerDevice.Name, controllerCredential)
 	expectDeviceList(t, controller, controllerDevice)
-	registerPeer(t, host, typeRegisterHost, hostDevice.InstallationID, hostDevice.Name)
+	registerSignedIn(t, host, typeRegisterHost, hostDevice.InstallationID, hostDevice.Name, hostCredential)
 	expectDeviceList(t, controller, controllerDevice, hostDevice)
 	return host, controller
 }
@@ -110,86 +170,51 @@ func startSession(t *testing.T, host, controller *websocket.Conn) string {
 	return started.SessionID
 }
 
-func TestRegistrationRequiresConfiguredAccessKey(t *testing.T) {
-	const key = "configured-test-key"
-	const wrongKey = "configured-test-keY"
-
+func TestRejectedRegistrationsAreLoggedWithoutTheAccessKey(t *testing.T) {
+	const key = "old-access-key"
 	var logs bytes.Buffer
 	previousOutput := log.Writer()
 	log.SetOutput(&logs)
 	t.Cleanup(func() { log.SetOutput(previousOutput) })
 
-	server := httptest.NewServer(newSignalingHandler(key))
+	server := httptest.NewServer(newSignalingHandler())
 	t.Cleanup(server.Close)
-	controller := dialPeer(t, server)
-	controllerDevice := device{Role: roleController, InstallationID: "controller-1", Name: "MacBook", Online: true}
-	send(t, controller, map[string]any{
-		"type": "registerController", "installationId": controllerDevice.InstallationID,
-		"name": controllerDevice.Name, "accessKey": key,
-	})
-	expectDeviceList(t, controller, controllerDevice)
-
 	for _, kind := range []messageType{typeRegisterController, typeRegisterHost} {
-		for _, accessKey := range []string{"", wrongKey} {
-			t.Run(fmt.Sprintf("%s/hasKey=%t", kind, accessKey != ""), func(t *testing.T) {
-				rejected := dialPeer(t, server)
-				message := map[string]any{"type": kind, "installationId": "unknown", "name": "Unknown"}
-				if accessKey != "" {
-					message["accessKey"] = accessKey
-				}
-				send(t, rejected, message)
-				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-				defer cancel()
-				_, _, err := rejected.Read(ctx)
-				if got := websocket.CloseStatus(err); got != 4003 {
-					t.Fatalf("registration close status = %d; want 4003 (%v)", got, err)
-				}
-			})
-		}
+		rejected := dialPeer(t, server)
+		send(t, rejected, map[string]any{"type": kind, "installationId": "unknown", "name": "Unknown", "accessKey": key})
+		expectUpgradeRequired(t, rejected, signInRequiredReason)
 	}
-
-	host := dialPeer(t, server)
-	hostDevice := device{Role: roleHost, InstallationID: "host-1", Name: "Mac mini", Online: true}
-	send(t, host, map[string]any{
-		"type": "registerHost", "installationId": hostDevice.InstallationID,
-		"name": hostDevice.Name, "accessKey": key,
-	})
-	expectDeviceList(t, controller, controllerDevice, hostDevice)
 
 	log.SetOutput(previousOutput)
 	entries := regexp.MustCompile(`(?m)^\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2} .*127\.0\.0\.1:\d+`).FindAllString(logs.String(), -1)
-	if len(entries) != 4 || strings.Contains(logs.String(), key) || strings.Contains(logs.String(), wrongKey) {
-		t.Fatalf("expected four timestamped rejection logs with source addresses and no keys; found %d matching entries", len(entries))
+	if len(entries) != 2 || strings.Contains(logs.String(), key) {
+		t.Fatalf("expected two timestamped rejection logs with source addresses and no keys; found %d matching entries", len(entries))
 	}
 }
 
-func TestConnectionTestChecksAccessKeyWithoutRegisteringADevice(t *testing.T) {
-	const key = "configured-test-key"
-	server := httptest.NewServer(newSignalingHandler(key))
+func TestConnectionTestChecksTheCredentialWithoutRegisteringADevice(t *testing.T) {
+	server := httptest.NewServer(newSignalingHandler())
 	t.Cleanup(server.Close)
 	controller := dialPeer(t, server)
 	controllerDevice := device{Role: roleController, InstallationID: "controller-1", Name: "MacBook", Online: true}
-	send(t, controller, registration{
-		envelope: envelope{Type: typeRegisterController}, Name: controllerDevice.Name,
-		InstallationID: controllerDevice.InstallationID, AccessKey: key,
-	})
+	registerPeer(t, controller, typeRegisterController, controllerDevice.InstallationID, controllerDevice.Name)
 	expectDeviceList(t, controller, controllerDevice)
 
-	probe := func(accessKey string) *websocket.Conn {
+	probe := func(credential string) *websocket.Conn {
 		connection := dialPeer(t, server)
 		send(t, connection, map[string]any{
 			"type": "registerControllerTest", "installationId": controllerDevice.InstallationID,
-			"name": "Connection test", "accessKey": accessKey,
+			"name": "Connection test", "deviceCredential": credential,
 		})
 		return connection
 	}
-	rejected := probe("incorrect-test-key")
+	rejected := probe(testCredential(roleController, "controller-2"))
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	if _, _, err := rejected.Read(ctx); websocket.CloseStatus(err) != accessDenied {
-		t.Fatalf("connection test with the wrong key returned %v; want access denied", err)
+	if _, _, err := rejected.Read(ctx); websocket.CloseStatus(err) != invalidDeviceCredential {
+		t.Fatalf("connection test with another installation's credential returned %v; want 4007", err)
 	}
-	accepted := probe(key)
+	accepted := probe(testCredential(roleController, controllerDevice.InstallationID))
 	expect(t, accepted, deviceList{envelope: envelope{Type: typeDeviceList}, Devices: []device{}})
 	if err := accepted.Close(websocket.StatusGoingAway, ""); err != nil {
 		t.Fatal(err)
@@ -197,15 +222,12 @@ func TestConnectionTestChecksAccessKeyWithoutRegisteringADevice(t *testing.T) {
 
 	host := dialPeer(t, server)
 	hostDevice := device{Role: roleHost, InstallationID: "host-1", Name: "Mac mini", Online: true}
-	send(t, host, registration{
-		envelope: envelope{Type: typeRegisterHost}, Name: hostDevice.Name,
-		InstallationID: hostDevice.InstallationID, AccessKey: key,
-	})
+	registerPeer(t, host, typeRegisterHost, hostDevice.InstallationID, hostDevice.Name)
 	expectDeviceList(t, controller, controllerDevice, hostDevice)
 }
 
 func TestConnectionTestReportsRegistryWriteFailure(t *testing.T) {
-	service := newSignaling(turnConfig{}, "")
+	service := newTestSignaling(turnConfig{})
 	service.registryPath = filepath.Join(t.TempDir(), deviceRegistryFilename)
 	if err := os.Mkdir(service.registryPath, 0700); err != nil {
 		t.Fatal(err)
@@ -225,7 +247,7 @@ func TestConnectionTestReportsRegistryWriteFailure(t *testing.T) {
 }
 
 func TestConnectionTestDoesNotPublishADeviceRegistry(t *testing.T) {
-	service := newSignaling(turnConfig{}, "")
+	service := newTestSignaling(turnConfig{})
 	dir := t.TempDir()
 	service.registryPath = filepath.Join(dir, deviceRegistryFilename)
 	server := httptest.NewServer(service.handler())
@@ -245,7 +267,7 @@ func TestConnectionTestDoesNotPublishADeviceRegistry(t *testing.T) {
 }
 
 func TestSignalingSession(t *testing.T) {
-	server := httptest.NewServer(newSignalingHandler(""))
+	server := httptest.NewServer(newSignalingHandler())
 	t.Cleanup(server.Close)
 	host := dialPeer(t, server)
 	controller := dialPeer(t, server)
@@ -363,7 +385,7 @@ func TestSignalingSessionIssuesTURNCredentials(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	server := httptest.NewServer(newSignalingHandlerWithTURN(turn, ""))
+	server := httptest.NewServer(newSignalingHandlerWithTURN(turn))
 	t.Cleanup(server.Close)
 	host := dialPeer(t, server)
 	controller := dialPeer(t, server)
@@ -410,29 +432,16 @@ func TestSignalingSessionIssuesTURNCredentials(t *testing.T) {
 	}
 }
 
-func TestSignalingSessionRequiresAccessKeyWithTURN(t *testing.T) {
-	const key = "registration-test-key"
+func TestSignedInDevicesGetTURNCredentialsForTheirSession(t *testing.T) {
 	const relayURL = "turn:relay.example.test:3478"
 	turn := turnConfig{urls: []string{relayURL}, sharedSecret: "test TURN shared secret"}
-	server := httptest.NewServer(newSignalingHandlerWithTURN(turn, key))
+	server := httptest.NewServer(newSignalingHandlerWithTURN(turn))
 	t.Cleanup(server.Close)
 
-	rejected := dialPeer(t, server)
-	registerPeer(t, rejected, typeRegisterController, "controller-1", "MacBook")
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	if _, _, err := rejected.Read(ctx); websocket.CloseStatus(err) != 4003 {
-		t.Fatalf("controller without access key was not closed with 4003: %v", err)
-	}
-
 	host, controller := dialPeer(t, server), dialPeer(t, server)
-	send(t, controller, registration{
-		envelope: envelope{Type: typeRegisterController}, InstallationID: "controller-1", Name: "MacBook", AccessKey: key,
-	})
+	registerPeer(t, controller, typeRegisterController, "controller-1", "MacBook")
 	expectDeviceList(t, controller, device{Role: roleController, InstallationID: "controller-1", Name: "MacBook", Online: true})
-	send(t, host, registration{
-		envelope: envelope{Type: typeRegisterHost}, InstallationID: "host-1", Name: "Mac mini", AccessKey: key,
-	})
+	registerPeer(t, host, typeRegisterHost, "host-1", "Mac mini")
 	expectDeviceList(t, controller,
 		device{Role: roleController, InstallationID: "controller-1", Name: "MacBook", Online: true},
 		device{Role: roleHost, InstallationID: "host-1", Name: "Mac mini", Online: true},
@@ -456,7 +465,7 @@ func TestSignalingSessionRequiresAccessKeyWithTURN(t *testing.T) {
 }
 
 func TestHostReportsMissingPermissionsAndRemainsAvailable(t *testing.T) {
-	server := httptest.NewServer(newSignalingHandler(""))
+	server := httptest.NewServer(newSignalingHandler())
 	t.Cleanup(server.Close)
 	host, controller := dialPeer(t, server), dialPeer(t, server)
 	registerPeer(t, controller, typeRegisterController, "controller-1", "MacBook")
@@ -477,7 +486,7 @@ func TestHostReportsMissingPermissionsAndRemainsAvailable(t *testing.T) {
 }
 
 func TestHostCanRefuseARequestFromARecentlyDisconnectedController(t *testing.T) {
-	server := httptest.NewServer(newSignalingHandler(""))
+	server := httptest.NewServer(newSignalingHandler())
 	t.Cleanup(server.Close)
 	host, controller := connectTestDevices(t, server.URL)
 	original := startSession(t, host, controller)
@@ -508,7 +517,7 @@ func TestHostCanRefuseARequestFromARecentlyDisconnectedController(t *testing.T) 
 }
 
 func TestReconnectRequestMarksOnlyTheReplacementSession(t *testing.T) {
-	server := httptest.NewServer(newSignalingHandler(""))
+	server := httptest.NewServer(newSignalingHandler())
 	t.Cleanup(server.Close)
 	host, controller := connectTestDevices(t, server.URL)
 	original := startSession(t, host, controller)
@@ -652,7 +661,7 @@ func TestSignalingIgnoresUnknownMessageTypesFromRegisteredDevices(t *testing.T) 
 }
 
 func TestSignalingRequiresRegistrationBeforeUnknownMessageTypes(t *testing.T) {
-	server := httptest.NewServer(newSignalingHandler(""))
+	server := httptest.NewServer(newSignalingHandler())
 	t.Cleanup(server.Close)
 	connection := dialPeer(t, server)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
@@ -669,7 +678,7 @@ const maxJSONDepth = 10_000
 
 func startSignalingTestSession(t *testing.T) (*websocket.Conn, *websocket.Conn, string) {
 	t.Helper()
-	server := httptest.NewServer(newSignalingHandler(""))
+	server := httptest.NewServer(newSignalingHandler())
 	t.Cleanup(server.Close)
 	host, controller := dialPeer(t, server), dialPeer(t, server)
 	registerPeer(t, controller, typeRegisterController, "controller-1", "MacBook")
@@ -822,7 +831,7 @@ func TestSignalingRejectsDisallowedSessionEndReasons(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(string(tc.role)+"/"+string(tc.reason), func(t *testing.T) {
-			server := httptest.NewServer(newSignalingHandler(""))
+			server := httptest.NewServer(newSignalingHandler())
 			t.Cleanup(server.Close)
 			host := dialPeer(t, server)
 			controller := dialPeer(t, server)
@@ -855,7 +864,7 @@ func TestSignalingRejectsDisallowedSessionEndReasons(t *testing.T) {
 }
 
 func TestBusyHostAndDeviceUpdates(t *testing.T) {
-	server := httptest.NewServer(newSignalingHandler(""))
+	server := httptest.NewServer(newSignalingHandler())
 	t.Cleanup(server.Close)
 	host := dialPeer(t, server)
 	first := dialPeer(t, server)
@@ -922,7 +931,7 @@ func TestBusyHostAndDeviceUpdates(t *testing.T) {
 
 func TestSignalingKeepsNewestOfflineDevices(t *testing.T) {
 	const offlineLimit = 64
-	server := httptest.NewServer(newSignalingHandler(""))
+	server := httptest.NewServer(newSignalingHandler())
 	t.Cleanup(server.Close)
 	controller := dialPeer(t, server)
 	onlineController := device{Role: roleController, InstallationID: "controller-1", Name: "MacBook", Online: true}
@@ -999,13 +1008,14 @@ func TestHeartbeatTimeoutEndsSessionAndMarksHostOffline(t *testing.T) {
 }
 
 func TestReconnectReplacesLiveInstallation(t *testing.T) {
-	server := httptest.NewServer(newSignalingHandler(""))
+	server := httptest.NewServer(newSignalingHandler())
 	t.Cleanup(server.Close)
 	host := dialPeer(t, server)
 	controller := dialPeer(t, server)
 	registerPeer(t, controller, typeRegisterController, "c", "Controller")
 	receive[deviceList](t, controller)
-	reg := map[string]string{"type": "registerHost", "installationId": "host-1", "name": "Host"}
+	reg := map[string]string{"type": "registerHost", "installationId": "host-1", "name": "Host",
+		"deviceCredential": testCredential(roleHost, "host-1")}
 	send(t, host, reg)
 	receive[deviceList](t, controller)
 	id := startSession(t, host, controller)
@@ -1026,7 +1036,7 @@ func TestReconnectReplacesLiveInstallation(t *testing.T) {
 }
 
 func TestHostSendsSessionEndBeforeGoingAway(t *testing.T) {
-	server := httptest.NewServer(newSignalingHandler(""))
+	server := httptest.NewServer(newSignalingHandler())
 	t.Cleanup(server.Close)
 	host, controller := dialPeer(t, server), dialPeer(t, server)
 	registerPeer(t, controller, typeRegisterController, "c", "MacBook")
@@ -1051,7 +1061,7 @@ func TestHostSendsSessionEndBeforeGoingAway(t *testing.T) {
 func TestEmptyCloseFramePreservesRoleReason(t *testing.T) {
 	for _, role := range []deviceRole{roleHost, roleController} {
 		t.Run(string(role), func(t *testing.T) {
-			server := httptest.NewServer(newSignalingHandler(""))
+			server := httptest.NewServer(newSignalingHandler())
 			t.Cleanup(server.Close)
 			host, controller := dialPeer(t, server), dialPeer(t, server)
 			registerPeer(t, controller, typeRegisterController, "c", "MacBook")

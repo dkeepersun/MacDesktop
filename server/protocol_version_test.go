@@ -39,7 +39,7 @@ func TestRegistrationBelowMinimumProtocolVersionIsToldToUpgrade(t *testing.T) {
 	current := device{Role: roleController, InstallationID: "controller-1", Name: "MacBook", Online: true}
 	send(t, controller, registration{
 		envelope: envelope{Type: typeRegisterController}, Name: current.Name, InstallationID: current.InstallationID,
-		ProtocolVersion: 2, AppVersion: "0.2.1",
+		DeviceCredential: testCredential(roleController, current.InstallationID), ProtocolVersion: 2, AppVersion: "0.2.1",
 	})
 	expectDeviceList(t, controller, current)
 
@@ -65,7 +65,7 @@ func TestRegistrationBelowMinimumProtocolVersionIsToldToUpgrade(t *testing.T) {
 	host := dialWebSocketPeer(t, baseURL, nil)
 	send(t, host, registration{
 		envelope: envelope{Type: typeRegisterHost}, Name: newer.Name, InstallationID: newer.InstallationID,
-		ProtocolVersion: 3,
+		DeviceCredential: testCredential(roleHost, newer.InstallationID), ProtocolVersion: 3,
 	})
 	expectDeviceList(t, controller, current, newer)
 }
@@ -110,7 +110,8 @@ func TestRegistrationRejectsMalformedVersionFields(t *testing.T) {
 			connection := dialWebSocketPeer(t, baseURL, nil)
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
-			message := `{"type":"registerHost","name":"Mac mini","installationId":"host-1",` + fields + `}`
+			message := `{"type":"registerHost","name":"Mac mini","installationId":"host-1",` +
+				`"deviceCredential":"` + testCredential(roleHost, "host-1") + `",` + fields + `}`
 			if err := connection.Write(ctx, websocket.MessageText, []byte(message)); err != nil {
 				t.Fatal(err)
 			}

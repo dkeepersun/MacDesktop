@@ -28,7 +28,7 @@ var protocolFixtureRoot: URL {
 
 @Test(arguments: [
     SignalingMessage.Payload.registerHost(name: "Mac mini", installationID: "host-1"),
-    .registerController(name: "MacBook", installationID: "controller-1", accessKey: "key"),
+    .registerController(name: "MacBook", installationID: "controller-1"),
     .registerControllerTest(name: "MacBook", installationID: "controller-1"),
 ])
 func registrationCarriesProtocolVersion(payload: SignalingMessage.Payload) throws {

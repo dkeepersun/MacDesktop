@@ -82,7 +82,6 @@ struct HostApp: App {
         if let action {
             let (hint, perform): (String, () -> Void) = switch action {
             case .retryGoService: ("重新连接 Go 服务", startup.connect)
-            case .openSettings: ("打开主机设置", startup.showSettings)
             case .openPermissions: ("打开权限设置", startup.showSetup)
             case .openSignIn: ("登录账号", startup.showSetup)
             case .showSessionRecovery(let guidance, let disconnectInstallationID):
@@ -125,24 +124,10 @@ private extension HostMenuIcon {
 }
 
 private struct HostSettings: View {
-    let signaling: HostSignaling
     let loginItem: HostLoginItemSettings
-    @State var accessKey: String
-    @State private var saveFailed = false
-    let reconnect: () -> Void
 
     var body: some View {
         Form {
-            SecureField("访问密钥", text: $accessKey)
-            if let error = signaling.accessKeyError {
-                Text(error).foregroundStyle(.red)
-            }
-            if saveFailed {
-                Text("无法保存访问密钥。").foregroundStyle(.red)
-            }
-            Button("保存") {
-                saveFailed = !signaling.saveAccessKey(accessKey, reconnect: reconnect)
-            }
             HostLoginItemRows(loginItem: loginItem)
         }
         .padding()
@@ -180,16 +165,12 @@ private struct HostSetup: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     switch signaling.signInNotice {
-                    case .usingAccessKey:
-                        Text("现在用访问密钥连接，可以先不登录。登录后，只有登录同一账号的控制端能看到这台主机；以后要改回访问密钥，得先请管理员在管理台移除这台主机。")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
                     case .offline:
-                        Text("主机现在离线，重新登录后自动上线。要改用访问密钥，请管理员先在管理台移除这台主机，然后重新启动主机。")
+                        Text("主机现在离线，重新登录后自动上线。")
                             .font(.caption)
                             .foregroundStyle(.red)
                     case .accountRequired:
-                        Text("这台主机之前登录过账号，Go 服务不再接受它的访问密钥。请重新登录；要改用访问密钥，请管理员先在管理台移除这台主机，然后重新启动主机。")
+                        Text("Go 服务只接受登录了账号的主机。登录后自动上线，只有登录同一账号的控制端能看到这台主机。")
                             .font(.caption)
                             .foregroundStyle(.red)
                     case nil:
@@ -228,7 +209,7 @@ private struct HostSetup: View {
         }
     }
 
-    static let signOutNote = "退出登录后主机会离线，不会自动改用访问密钥。要改用访问密钥，请管理员先在管理台移除这台主机。"
+    static let signOutNote = "退出登录后主机会离线，重新登录后才会再上线。"
 
     @ViewBuilder private func section(
         _ title: String, done: Bool, @ViewBuilder content: () -> some View
@@ -362,16 +343,13 @@ private final class HostStartup: NSObject, NSApplicationDelegate, NSWindowDelega
                 "辅助功能：\(permissions.accessibilityStatus.label)",
                 "通知：\(engine.notificationPermissionStatus.label)",
             ],
-            serverAddress: serverAddress, accessKey: signaling.accessKey
+            serverAddress: serverAddress
         )
     }
 
     func showSettings() {
         if settings == nil {
-            settings = makeWindow(title: "主机设置", content: HostSettings(
-                signaling: signaling, loginItem: loginItem, accessKey: signaling.accessKey,
-                reconnect: { [weak self] in self?.connect() }
-            ))
+            settings = makeWindow(title: "主机设置", content: HostSettings(loginItem: loginItem))
             settings?.delegate = self
         }
         NSApp.activate(ignoringOtherApps: true)
@@ -456,10 +434,11 @@ private final class HostStartup: NSObject, NSApplicationDelegate, NSWindowDelega
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        signaling.onCredentialRejected = { [weak self] in self?.showSetup() }
-        // Until controllers can sign in (DKS-264), a host on the access key keeps working without an account:
-        // open the setup window for sign-in only when there is nothing else to register with.
-        if account.credential == nil && signaling.accessKey.isEmpty {
+        signaling.onSignInRequired = { [weak self] in self?.showSetup() }
+        // The host no longer registers with the access key (D-10): a host that is not signed in opens the setup
+        // window to sign in.
+        LegacyAccessKey.remove(for: .host)
+        if account.credential == nil {
             showSetup()
         } else {
             showGuideWhenPermissionStatusIsKnown()
@@ -468,7 +447,7 @@ private final class HostStartup: NSObject, NSApplicationDelegate, NSWindowDelega
         connect()
         diagnostics.startCheckpointing { [weak self] in
             guard let self else { return nil }
-            return (engine.sessionDiagnosticsText, signaling.accessKey)
+            return engine.sessionDiagnosticsText
         }
     }
 
@@ -499,7 +478,7 @@ private final class HostStartup: NSObject, NSApplicationDelegate, NSWindowDelega
         diagnostics.startClosing()
         Task {
             await signaling.shutdown(engine: engine)
-            await diagnostics.finishPendingWork(sessionStatistics: engine.sessionDiagnosticsText, accessKey: signaling.accessKey)
+            await diagnostics.finishPendingWork(sessionStatistics: engine.sessionDiagnosticsText)
             sender.reply(toApplicationShouldTerminate: true)
         }
         return .terminateLater

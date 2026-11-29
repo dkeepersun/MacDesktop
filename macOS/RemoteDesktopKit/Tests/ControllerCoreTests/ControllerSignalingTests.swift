@@ -213,7 +213,10 @@ private enum PreviousAddressState: CaseIterable {
 
 @Test(.timeLimit(.minutes(1)), arguments: [
     (NWError.dns(-65538) as any Error, ServerConnectionFailure.addressResolution),
-    (SignalingExit.accessDenied as any Error, .accessDenied),
+    // Not signed in: the Go service tells the controller to sign in (D-10); one that predates D-10 asks for the
+    // access key instead.
+    (SignalingExit.accountRequired as any Error, .accountRequired),
+    (SignalingExit.accessDenied as any Error, .accountRequired),
 ])
 @MainActor func serverStatusReportsTheRegistrationFailure(error: any Error, expected: ServerConnectionFailure) async throws {
     let connection = FakeSignalingConnection()
@@ -250,7 +253,6 @@ private enum PreviousAddressState: CaseIterable {
     try #require(await waitFor(loopbackHangLimit) { controller.serverStatus == .failed(failure) })
     // The main window's server row shows this reason.
     #expect(failure.localizedDescription == shown)
-    #expect(controller.accessKeyError == nil)
 
     // A retryable failure before the first device list would reconnect after 8 seconds.
     clock.advance(to: 60)
@@ -300,7 +302,7 @@ private enum PreviousAddressState: CaseIterable {
     }
 
     let reason = await #expect(throws: ServerConnectionFailure.self) {
-        try await controller.testConnection(to: "draft", name: "MacBook", accessKey: "")
+        try await controller.testConnection(to: "draft", name: "MacBook")
     }
     #expect(reason?.localizedDescription == expectedReason)
     #expect(probe.aborted)
@@ -346,12 +348,10 @@ private enum PreviousAddressState: CaseIterable {
     try await live.waitForRegistration()
     try await live.deliver(SignalingMessage(.deviceList([host])))
 
-    let result = Task { try await controller.testConnection(to: "draft", name: "Draft name", accessKey: "draft-key") }
+    let result = Task { try await controller.testConnection(to: "draft", name: "Draft name") }
     defer { result.cancel() }
     try await probe.waitForRegistration()
-    #expect(probe.sent == [SignalingMessage(.registerControllerTest(
-        name: "Draft name", installationID: "install-1", accessKey: "draft-key"
-    ))])
+    #expect(probe.sent == [SignalingMessage(.registerControllerTest(name: "Draft name", installationID: "install-1"))])
 
     try await probe.deliver(SignalingMessage(.sessionRejected(reason: .hostBusy)))
     #expect(!probe.aborted)
@@ -364,7 +364,7 @@ private enum PreviousAddressState: CaseIterable {
 }
 
 @Test(.timeLimit(.minutes(1)), arguments: [
-    ServerConnectionFailure.invalidAddress, .accessDenied, .timeout,
+    ServerConnectionFailure.invalidAddress, .accountRequired, .timeout,
 ])
 @MainActor func connectionTestReportsFailureAndClosesTheSocket(expected: ServerConnectionFailure) async throws {
     let clock = ReconnectClock()
@@ -375,11 +375,11 @@ private enum PreviousAddressState: CaseIterable {
         now: { clock.now }, sleepUntil: clock.sleep
     )
     defer { probe.finish() }
-    let result = Task { try await controller.testConnection(to: "draft", name: "MacBook", accessKey: "draft-key") }
+    let result = Task { try await controller.testConnection(to: "draft", name: "MacBook") }
     defer { result.cancel() }
     if expected != .invalidAddress {
         try await probe.waitForRegistration()
-        if expected == .accessDenied { probe.finish(throwing: .accessDenied) }
+        if expected == .accountRequired { probe.finish(throwing: .accountRequired) }
         else { clock.advance(to: 8) }
     }
     await #expect(throws: expected) { try await result.value }
@@ -1017,8 +1017,8 @@ private struct TestSessionVideoSurface: NSViewRepresentable {
     ])
 }
 
-@Test(.timeLimit(.minutes(1)), arguments: [false, true], [false, true])
-@MainActor func accessDeniedWaitsForNewSettingsOrAnExplicitRetry(retrySameKey: Bool, usesOverride: Bool) async throws {
+@Test(.timeLimit(.minutes(1)), arguments: [false, true])
+@MainActor func accountRequiredWaitsForASignInOrAnExplicitRetry(usesOverride: Bool) async throws {
     let suiteName = UUID().uuidString
     let defaults = try #require(UserDefaults(suiteName: suiteName))
     defer { defaults.removePersistentDomain(forName: suiteName) }
@@ -1044,28 +1044,24 @@ private struct TestSessionVideoSurface: NSViewRepresentable {
         restored.finish()
     }
 
-    controller.connect(to: address, accessKey: "incorrect-test-key")
+    controller.connect(to: address)
     try await rejected.waitForRegistration()
-    #expect(rejected.sent == [ControllerSignaling.registration(
-        name: "MacBook", installationID: "install-1", accessKey: "incorrect-test-key"
-    )])
-    rejected.finish(throwing: .accessDenied)
+    #expect(rejected.sent == [ControllerSignaling.registration(name: "MacBook", installationID: "install-1")])
+    rejected.finish(throwing: .accountRequired)
     while !rejected.ended { try await Task.sleep(for: .milliseconds(1)) }
 
-    #expect(controller.accessKeyError == "访问密钥无效")
+    #expect(controller.serverStatus == .failed(.accountRequired))
     #expect(controller.hosts.isEmpty)
-    controller.connect(to: address, accessKey: "incorrect-test-key")
+    controller.connect(to: address)
     try await Task.sleep(for: .milliseconds(50))
     try #require(attempts == 1)
 
-    let nextKey = retrySameKey ? "incorrect-test-key" : "correct-test-key"
-    controller.connect(to: address, accessKey: nextKey, retryRejectedAccessKey: retrySameKey)
+    // Saving the settings tries again.
+    controller.connect(to: address, retryRejectedRegistration: true)
     try await restored.waitForRegistration()
-    #expect(controller.accessKeyError == nil)
+    #expect(controller.serverStatus == .reconnecting)
     #expect(attempts == 2)
-    #expect(restored.sent == [ControllerSignaling.registration(
-        name: "MacBook", installationID: "install-1", accessKey: nextKey
-    )])
+    #expect(restored.sent == [ControllerSignaling.registration(name: "MacBook", installationID: "install-1")])
 }
 
 @Test(.timeLimit(.minutes(1))) @MainActor func hostActivityRecordsObservedPresenceAndEstablishedSessionsAcrossLaunches() async throws {
@@ -3958,7 +3954,7 @@ private let smallCursorPNG = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAIAAA
     let output = AsyncStream.makeStream(of: Result<URL, any Error>.self)
     exporter.startExport(
         to: destination, version: "1.0", build: "1", sessionStatistics: controller.sessionDiagnosticsText,
-        permissions: [], serverAddress: "loopback", accessKey: ""
+        permissions: [], serverAddress: "loopback"
     ) { result in
         output.continuation.yield(result)
         output.continuation.finish()
@@ -6969,7 +6965,7 @@ private final class InputTestVideoSink: SharedDisplayVideoSink {
 }
 
 @Test(.timeLimit(.minutes(1)), arguments: [true, false])
-@MainActor func mediaFailureDuringSignalingRecoveryRestoresSessionOrStopsOnAccessDenied(accessDenied: Bool) async throws {
+@MainActor func mediaFailureDuringSignalingRecoveryRestoresSessionOrStopsWhenToldToSignIn(toldToSignIn: Bool) async throws {
     let clock = ReconnectClock()
     let original = FakeSignalingConnection()
     let replacement = FakeSignalingConnection()
@@ -6989,7 +6985,7 @@ private final class InputTestVideoSink: SharedDisplayVideoSink {
         original.finish()
         replacement.finish()
     }
-    controller.connect(to: "server", accessKey: "test-key")
+    controller.connect(to: "server")
     try await original.waitForRegistration()
     try await original.deliver(SignalingMessage(.deviceList([host])))
     try #require(await controller.requestSession(with: host))
@@ -7009,12 +7005,10 @@ private final class InputTestVideoSink: SharedDisplayVideoSink {
 
     clock.advance(to: 1)
     try await replacement.waitForRegistration()
-    #expect(replacement.sent == [ControllerSignaling.registration(
-        name: "MacBook", installationID: "install-1", accessKey: "test-key"
-    )])
-    if accessDenied {
-        replacement.finish(throwing: .accessDenied)
-        try #require(await waitFor(loopbackHangLimit) { controller.accessKeyError != nil })
+    #expect(replacement.sent == [ControllerSignaling.registration(name: "MacBook", installationID: "install-1")])
+    if toldToSignIn {
+        replacement.finish(throwing: .accountRequired)
+        try #require(await waitFor(loopbackHangLimit) { controller.serverStatus == .failed(.accountRequired) })
         #expect(!controller.state.active)
         clock.advance(to: 60)
         await Task.yield()
@@ -8300,12 +8294,12 @@ private let accountHost = Device(role: .host, name: "Mac mini", installationID: 
     await firstLaunch.signIn(email: "owner@example.com", password: "correct horse battery")
     #expect(keychain.credential?.credential == "CREDENTIAL-1")
 
-    // A new launch finds the credential in the keychain and registers with it instead of the access key.
+    // A new launch finds the credential in the keychain and registers with it.
     let account = makeControllerAccount(keychain)
     let connection = FakeSignalingConnection()
     defer { connection.finish() }
     let controller = makeAccountController(account) { connection }
-    controller.connect(to: accountServer, accessKey: "legacy-access-key")
+    controller.connect(to: accountServer)
     try await connection.waitForRegistration()
     #expect(connection.sent == [ControllerSignaling.registration(
         name: "MacBook", installationID: "install-1", deviceCredential: "CREDENTIAL-1"
@@ -8331,7 +8325,7 @@ private let accountHost = Device(role: .host, name: "Mac mini", installationID: 
         connections += 1
         return connections == 1 ? first : FakeSignalingConnection()
     }
-    controller.connect(to: accountServer, accessKey: "legacy-access-key")
+    controller.connect(to: accountServer)
     try await first.waitForRegistration()
     try await first.deliver(SignalingMessage(.deviceList([accountHost])))
     try #require(await controller.requestSession(with: accountHost))
@@ -8360,16 +8354,17 @@ private let accountHost = Device(role: .host, name: "Mac mini", installationID: 
     #expect(controller.needsSignIn)
     #expect(controller.signInNotice == .offline)
 
-    // Reopening the main window must not retry with the access key and replace the explanation.
-    controller.connect(to: accountServer, accessKey: "legacy-access-key")
+    // Reopening the main window must not retry and replace the explanation.
+    controller.connect(to: accountServer)
     clock.advance(to: 120)
     try await Task.sleep(for: .milliseconds(200))
     #expect(connections() == 1)
     #expect(controller.serverStatus == .failed(.credentialRejected))
 }
 
-@Test(.timeLimit(.minutes(1))) @MainActor func accessKeyRefusedForASignedInControllerAsksToSignInAgain() async throws {
-    // The keychain holds a valid credential but cannot be read at launch, so the controller uses the access key.
+@Test(.timeLimit(.minutes(1))) @MainActor func aRefusedRegistrationWithoutTheCredentialKeepsTheKeychain() async throws {
+    // The keychain holds a valid credential but cannot be read at launch, so the controller registers without it. A Go
+    // service that predates D-10 refuses that for an installation that signed in before (4007).
     let keychain = ControllerCredentialStorage()
     await makeControllerAccount(keychain).signIn(email: "owner@example.com", password: "correct horse battery")
     keychain.failsToLoad = true
@@ -8382,7 +8377,7 @@ private let accountHost = Device(role: .host, name: "Mac mini", installationID: 
         refused.finish(throwing: .credentialRejected)
         return refused
     }
-    controller.connect(to: accountServer, accessKey: "legacy-access-key")
+    controller.connect(to: accountServer)
     try #require(await waitFor(loopbackHangLimit) { controller.serverStatus == .failed(.accountRequired) })
 
     // Nothing was registered with a credential, so the one in the keychain is kept.
@@ -8390,7 +8385,7 @@ private let accountHost = Device(role: .host, name: "Mac mini", installationID: 
     #expect(account.state == .signedOut(reason: nil))
     #expect(controller.signInNotice == .accountRequired)
     #expect(controller.needsSignIn)
-    #expect(ServerConnectionFailure.accountRequired.localizedDescription == "这台控制端登录过账号，请重新登录")
+    #expect(ServerConnectionFailure.accountRequired.localizedDescription == "需要登录账号")
     clock.advance(to: 120)
     try await Task.sleep(for: .milliseconds(200))
     #expect(connections == 1)
@@ -8409,34 +8404,42 @@ private let accountHost = Device(role: .host, name: "Mac mini", installationID: 
         refused.finish(throwing: .accessDenied)
         return refused
     }
-    controller.connect(to: accountServer, accessKey: "")
+    controller.connect(to: accountServer)
     try #require(await waitFor(loopbackHangLimit) { controller.serverStatus == .failed(.accountsUnsupported) })
-    #expect(controller.accessKeyError == nil)
     #expect(keychain.credential != nil)
     #expect(!controller.needsSignIn)
     clock.advance(to: 120)
     try await Task.sleep(for: .milliseconds(200))
     #expect(connections == 1)
 
-    // After the owner upgrades the Go service, saving the settings tries again with the credential.
-    controller.connect(to: accountServer, accessKey: "", retryRejectedAccessKey: true)
+    // After the admin upgrades the Go service, saving the settings tries again with the credential.
+    controller.connect(to: accountServer, retryRejectedRegistration: true)
     try #require(await waitFor(loopbackHangLimit) { connections == 2 })
 }
 
+/// An upgraded controller that registered with the access key starts without a credential: the Go service tells it
+/// to sign in (D-10), the main window shows the sign-in, and signing in connects it with the new credential.
 @Test(.timeLimit(.minutes(1))) @MainActor func signingInReconnectsWithTheNewCredential() async throws {
     let account = makeControllerAccount(ControllerCredentialStorage())
+    let clock = ReconnectClock()
     var sockets: [FakeSignalingConnection] = []
-    let controller = makeAccountController(account) {
+    let controller = makeAccountController(account, clock: clock) {
         let socket = FakeSignalingConnection()
         sockets.append(socket)
         return socket
     }
     defer { sockets.forEach { $0.finish() } }
-    controller.connect(to: accountServer, accessKey: "legacy-access-key")
+    controller.connect(to: accountServer)
     try #require(await waitFor(loopbackHangLimit) { sockets.count == 1 })
     try await sockets[0].waitForRegistration()
-    try await sockets[0].deliver(SignalingMessage(.deviceList([])))
     #expect(sockets[0].sent.first?.deviceCredential == nil)
+    sockets[0].finish(throwing: .accountRequired)
+    try #require(await waitFor(loopbackHangLimit) { controller.serverStatus == .failed(.accountRequired) })
+    #expect(controller.needsSignIn)
+    #expect(controller.signInNotice == .accountRequired)
+    clock.advance(to: 120)
+    try await Task.sleep(for: .milliseconds(200))
+    #expect(sockets.count == 1)
 
     await account.signIn(email: "owner@example.com", password: "correct horse battery")
     try #require(await waitFor(loopbackHangLimit) { sockets.count == 2 })
@@ -8448,6 +8451,7 @@ private let accountHost = Device(role: .host, name: "Mac mini", installationID: 
     try await sockets[1].deliver(SignalingMessage(.deviceList([accountHost])))
     #expect(controller.hosts == [accountHost])
     #expect(controller.signInNotice == nil)
+    #expect(!controller.needsSignIn)
 }
 
 @Test(.timeLimit(.minutes(1))) @MainActor func signingOutForgetsTheCredentialEndsTheSessionAndStaysOffline() async throws {
@@ -8471,8 +8475,8 @@ private let accountHost = Device(role: .host, name: "Mac mini", installationID: 
     #expect(controller.needsSignIn)
     #expect(controller.signInNotice == .offline)
 
-    // It does not reconnect, with the access key or otherwise, until the next sign-in.
-    controller.connect(to: accountServer, accessKey: "legacy-access-key")
+    // It does not reconnect until the next sign-in.
+    controller.connect(to: accountServer)
     clock.advance(to: 120)
     try await Task.sleep(for: .milliseconds(200))
     #expect(connections() == 1)
@@ -8505,20 +8509,6 @@ private let accountHost = Device(role: .host, name: "Mac mini", installationID: 
     #expect(controller.state == .disconnected(.peerEnded))
 }
 
-@Test(.timeLimit(.minutes(1))) @MainActor func savingTheSettingsAfterSigningOutTriesTheAccessKeyAgain() async throws {
-    // After the owner removes this controller in the admin console, the access key registers it again.
-    let keychain = ControllerCredentialStorage()
-    let (controller, _, connection, connections) = try await signedInSession(
-        keychain, clock: ReconnectClock(), peer: AnswerPeer()
-    )
-    defer { connection.finish() }
-    await controller.signOut()
-    controller.connect(to: accountServer, accessKey: "legacy-access-key", retryRejectedAccessKey: true)
-    try #require(await waitFor(loopbackHangLimit) { connections() == 2 })
-    #expect(controller.serverStatus == .reconnecting)
-    #expect(controller.signInNotice == .usingAccessKey)
-}
-
 @Test(.timeLimit(.minutes(1))) @MainActor func aCredentialFromTheOldGoServiceIsNotSentToTheNewAddress() async throws {
     let keychain = ControllerCredentialStorage()
     let account = makeControllerAccount(keychain)
@@ -8527,11 +8517,9 @@ private let accountHost = Device(role: .host, name: "Mac mini", installationID: 
     defer { connection.finish() }
     let controller = makeAccountController(account) { connection }
 
-    controller.connect(to: "https://other.example:9443", accessKey: "legacy-access-key")
+    controller.connect(to: "https://other.example:9443")
     try await connection.waitForRegistration()
-    #expect(connection.sent == [ControllerSignaling.registration(
-        name: "MacBook", installationID: "install-1", accessKey: "legacy-access-key"
-    )])
+    #expect(connection.sent == [ControllerSignaling.registration(name: "MacBook", installationID: "install-1")])
     #expect(account.credential == nil)
     #expect(keychain.credential != nil, "the credential still works after switching back to its Go service")
 }
@@ -8543,26 +8531,21 @@ private let accountHost = Device(role: .host, name: "Mac mini", installationID: 
     let probe = FakeSignalingConnection()
     defer { probe.finish() }
     let controller = makeAccountController(account) { probe }
-    let testing = Task { try await controller.testConnection(to: address, name: "MacBook", accessKey: "legacy-access-key") }
+    let testing = Task { try await controller.testConnection(to: address, name: "MacBook") }
     try await probe.waitForRegistration()
     try await probe.deliver(SignalingMessage(.deviceList([])))
     try await testing.value
 
     let registration = try #require(probe.sent.first)
-    if address == accountServer {
-        #expect(registration.payload == .registerControllerTest(name: "MacBook", installationID: "install-1"))
-        #expect(registration.deviceCredential == "CREDENTIAL-1")
-    } else {
-        #expect(registration.payload == .registerControllerTest(
-            name: "MacBook", installationID: "install-1", accessKey: "legacy-access-key"
-        ))
-        #expect(registration.deviceCredential == nil)
-    }
+    #expect(registration.payload == .registerControllerTest(name: "MacBook", installationID: "install-1"))
+    #expect(registration.deviceCredential == (address == accountServer ? "CREDENTIAL-1" : nil))
 }
 
 @Test(.timeLimit(.minutes(1)), arguments: [
     (true, SignalingExit.accessDenied, ServerConnectionFailure.accountsUnsupported),
     (false, .credentialRejected, .accountRequired),
+    (false, .accessDenied, .accountRequired),
+    (false, .accountRequired, .accountRequired),
 ])
 @MainActor func connectionTestExplainsAccountRefusals(
     signedIn: Bool, exit: SignalingExit, expected: ServerConnectionFailure
@@ -8576,7 +8559,7 @@ private let accountHost = Device(role: .host, name: "Mac mini", installationID: 
         return refused
     }
     await #expect(throws: expected) {
-        try await controller.testConnection(to: accountServer, name: "MacBook", accessKey: "legacy-access-key")
+        try await controller.testConnection(to: accountServer, name: "MacBook")
     }
     #expect(keychain.credential?.credential == (signedIn ? "CREDENTIAL-1" : nil), "a connection test forgets nothing")
 }
@@ -8639,29 +8622,13 @@ private let accountHost = Device(role: .host, name: "Mac mini", installationID: 
     let fixture = try Data(contentsOf: repository.appending(path: "protocol/signaling/register-controller-credential.json"))
     let decoded = try JSONDecoder().decode(SignalingMessage.self, from: fixture)
     let registration = ControllerSignaling.registration(
-        name: "MacBook", installationID: "controller-1", accessKey: "ignored-next-to-a-credential",
-        deviceCredential: "DEVICECREDENTIALISSUEDBYTHEGOSERVICE"
+        name: "MacBook", installationID: "controller-1", deviceCredential: "DEVICECREDENTIALISSUEDBYTHEGOSERVICE"
     )
     #expect(decoded.payload == registration.payload)
     #expect(decoded.deviceCredential == registration.deviceCredential)
     let encoded = try JSONSerialization.jsonObject(with: JSONEncoder().encode(registration)) as? [String: Any]
     #expect(encoded?["deviceCredential"] as? String == "DEVICECREDENTIALISSUEDBYTHEGOSERVICE")
     #expect(encoded?.keys.contains("accessKey") == false)
-}
-
-@Test(.timeLimit(.minutes(1))) @MainActor func controllerWithoutAnAccountKeepsUsingTheAccessKey() async throws {
-    let connection = FakeSignalingConnection()
-    defer { connection.finish() }
-    let controller = makeAccountController(makeControllerAccount(ControllerCredentialStorage())) { connection }
-    controller.connect(to: accountServer, accessKey: "legacy-access-key")
-    try await connection.waitForRegistration()
-    #expect(connection.sent == [ControllerSignaling.registration(
-        name: "MacBook", installationID: "install-1", accessKey: "legacy-access-key"
-    )])
-    try await connection.deliver(SignalingMessage(.deviceList([accountHost])))
-    #expect(controller.hosts == [accountHost])
-    #expect(controller.signInNotice == .usingAccessKey)
-    #expect(!controller.needsSignIn)
 }
 
 // MARK: - Host state on the host cards (DKS-276)

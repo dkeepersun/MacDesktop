@@ -70,7 +70,7 @@ public enum AccountError: Error, Equatable, Sendable {
         case let .tooManyAttempts(seconds):
             if let seconds { "尝试次数过多，请 \(max(1, (seconds + 59) / 60)) 分钟后再试。" } else { "尝试次数过多，请稍后再试。" }
         case .invalidServerAddress: "Go 服务地址不对。"
-        case .accountsUnsupported: "这台 Go 服务还不支持账号登录，请管理员先升级 Go 服务。升级前可以继续用访问密钥连接。"
+        case .accountsUnsupported: "这台 Go 服务还不支持账号登录，请管理员先升级 Go 服务。"
         case let .network(description): "连不上 Go 服务：\(description)"
         }
     }
