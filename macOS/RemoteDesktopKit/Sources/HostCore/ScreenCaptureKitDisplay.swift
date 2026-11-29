@@ -137,8 +137,8 @@ private final class DisplayFrameCounter: Sendable {
 // The stream callbacks and requests from the session engine run on queue.
 final class DisplayStreamOutput: NSObject, SCStreamOutput, @unchecked Sendable {
     private static let refinementInterval = Duration.milliseconds(90)
-    private static let deliveryRetryInterval = Duration.milliseconds(750)
-    // About 7 s: a longer loss makes ICE report a disconnection, and its recovery starts a new refresh.
+    // About 7 s at the minimum receipt timeout: a longer loss makes ICE report a disconnection, and its recovery
+    // starts a new refresh.
     private static let deliveryRetryLimit = 8
 
     // Refinements stop once the encoded QP is clear, at the latest after `maximum`. Without a QP from the
@@ -158,6 +158,31 @@ final class DisplayStreamOutput: NSObject, SCStreamOutput, @unchecked Sendable {
             case false?: maximum
             case nil: count
             }
+        }
+    }
+
+    // How long a refinement takes from submission to its decode receipt, smoothed like TCP's retransmission
+    // timer (RFC 6298). Late receipts of abandoned rounds still count, so a long round trip lengthens the
+    // timeout instead of using up the resends.
+    private final class ReceiptRoundTrip: Sendable {
+        private static let minimumTimeout = Duration.milliseconds(750)
+        private static let maximumTimeout = Duration.seconds(3)
+        private let estimate = Mutex<(smoothed: Duration, variation: Duration)?>(nil)
+
+        func record(_ sample: Duration) {
+            estimate.withLock { estimate in
+                guard let (smoothed, variation) = estimate else {
+                    estimate = (sample, sample / 2)
+                    return
+                }
+                let deviation = sample > smoothed ? sample - smoothed : smoothed - sample
+                estimate = (smoothed * 7 / 8 + sample / 8, variation * 3 / 4 + deviation / 4)
+            }
+        }
+
+        var timeout: Duration {
+            let estimated = estimate.withLock { $0.map { $0.smoothed + $0.variation * 4 } } ?? .zero
+            return min(Self.maximumTimeout, max(Self.minimumTimeout, estimated))
         }
     }
 
@@ -234,6 +259,7 @@ final class DisplayStreamOutput: NSObject, SCStreamOutput, @unchecked Sendable {
     private var recovery: KeyFrameRequest?
     private var lastTimestamp: Int64?
     private var hasSubmittedFrame = false
+    private let receiptRoundTrip = ReceiptRoundTrip()
 
     fileprivate init(
         sink: (any SharedDisplayVideoSink)?, counts: DisplayFrameCounter? = nil,
@@ -318,7 +344,7 @@ final class DisplayStreamOutput: NSObject, SCStreamOutput, @unchecked Sendable {
             // Back off if WebRTC suspended the encoder and discards every refinement.
             let suspended = (pendingFrame.refresh?.unencodedSubmissions ?? 0) >= pendingFrame.refinements.count
             let interval: Duration = if retryDelivery {
-                Self.deliveryRetryInterval
+                receiptRoundTrip.timeout
             } else if suspended {
                 .seconds(1)
             } else {
@@ -349,8 +375,11 @@ final class DisplayStreamOutput: NSObject, SCStreamOutput, @unchecked Sendable {
             refresh?.encoded(submission)
             recovery?.encoded.withLock { $0 = true }
         }
-        let onDelivered = pendingFrame.refresh.map { refresh in
-            { @Sendable in refresh.delivered(submission) }
+        let onDelivered = pendingFrame.refresh.map { [now, receiptRoundTrip] refresh in
+            { @Sendable in
+                refresh.delivered(submission)
+                receiptRoundTrip.record(sampledAt.duration(to: now()))
+            }
         }
         let refinementAge = pendingFrame.capturedAt.duration(to: sampledAt)
         guard sink.capture(pendingFrame.buffer, timestampNanoseconds: timestamp, options: .init(

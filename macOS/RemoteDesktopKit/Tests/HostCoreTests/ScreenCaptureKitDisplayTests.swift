@@ -365,6 +365,46 @@ private func smallTextPage(dark: Bool) throws -> CVPixelBuffer {
     #expect(sink.encodedPixels.suffix(5) == [43, 43, 43, 43, 43])
 }
 
+// Receipts that take longer than the 750 ms minimum timeout lengthen it, including late ones from a resent round.
+@Test(arguments: [(Duration.milliseconds(1_000), 0), (.milliseconds(1_500), 1)])
+@MainActor func screenCaptureWaitsLongerForReceiptsOnALongRoundTrip(receiptDelay: Duration, resentRounds: Int) throws {
+    let clock = CaptureClock()
+    let sink = RecordingVideoSink(clock: clock)
+    sink.confirmsDelivery.withLock { $0 = true }
+    sink.receiptDelay.withLock { $0 = receiptDelay }
+    let output = ScreenCaptureKitDisplay().makeStreamOutput(sendingTo: sink, now: clock.now)
+    let idle = try screenSample(.idle, at: .invalid)
+    output.receiveScreenSample(try screenSample(.complete, at: CMTime(value: 1, timescale: 1), pixel: 42))
+    for _ in 0..<2_000 {
+        clock.advance(by: .milliseconds(10))
+        sink.deliverDueReceipts()
+        output.receiveScreenSample(idle)
+    }
+    #expect(sink.keyFrameTimestamps.count == resentRounds)
+    #expect(sink.timestamps.count == 1 + 5 + 3 * resentRounds)
+}
+
+@Test @MainActor func screenCaptureWaitsAtMostThreeSecondsForAReceipt() throws {
+    let clock = CaptureClock()
+    let sink = RecordingVideoSink(clock: clock)
+    sink.confirmsDelivery.withLock { $0 = true }
+    sink.receiptDelay.withLock { $0 = .seconds(4) }
+    let output = ScreenCaptureKitDisplay().makeStreamOutput(sendingTo: sink, now: clock.now)
+    let idle = try screenSample(.idle, at: .invalid)
+    output.receiveScreenSample(try screenSample(.complete, at: CMTime(value: 1, timescale: 1), pixel: 42))
+    for _ in 0..<4_000 {
+        clock.advance(by: .milliseconds(10))
+        sink.deliverDueReceipts()
+        output.receiveScreenSample(idle)
+    }
+    // Each round's receipt comes after its timeout, so all eight resends go out, each 3 s after the previous
+    // round's last refinement once the first receipts are measured.
+    let keyFrames = sink.keyFrameTimestamps
+    #expect(keyFrames.count == 8)
+    let gaps = zip(keyFrames, keyFrames.dropFirst()).map { $1 - $0 }
+    #expect(gaps.max() == 3_180_000_000)
+}
+
 @Test @MainActor func screenCaptureRetriesTheLatestStaticFrameAfterTheEncoderRecovers() throws {
     let clock = CaptureClock()
     let sink = RecordingVideoSink()
@@ -553,6 +593,7 @@ private func testPixel(_ pixel: UInt8) throws -> CVPixelBuffer {
 }
 
 private final class RecordingVideoSink: SharedDisplayVideoSink {
+    private let clock: CaptureClock?
     let acceptsFrames = Mutex(true)
     let encoderPaused = Mutex(false)
     let rejectedFrames = Mutex(0)
@@ -564,6 +605,9 @@ private final class RecordingVideoSink: SharedDisplayVideoSink {
     let slowEncodes = Mutex<Set<Int>>([])
     // QPs the encoder reports, in encoding order; the last one repeats. None means the QP is unknown.
     let encodedQPs = Mutex<[Int]>([])
+    // How long after encoding the controller's receipt arrives; deliverDueReceipts() delivers it on the test clock.
+    let receiptDelay = Mutex<Duration?>(nil)
+    private let heldReceipts = Mutex<[(due: ContinuousClock.Instant, onDelivered: @Sendable () -> Void)]>([])
     private let unfinished = Mutex<[Int: (pixel: UInt8?, options: SharedDisplayFrameOptions)]>([:])
     private let received = Mutex<[(timestamp: Int64, pixel: UInt8?, keyFrame: Bool, refinementAge: Duration)]>([])
     private let encoded = Mutex<[UInt8?]>([])
@@ -572,6 +616,8 @@ private final class RecordingVideoSink: SharedDisplayVideoSink {
     var refinementAges: [Duration] { received.withLock { $0.map(\.refinementAge) } }
     var latestPixel: UInt8? { received.withLock { $0.last?.pixel } }
     var encodedPixels: [UInt8?] { encoded.withLock { $0 } }
+
+    init(clock: CaptureClock? = nil) { self.clock = clock }
 
     func capture(
         _ buffer: CVPixelBuffer, timestampNanoseconds: Int64, options: SharedDisplayFrameOptions
@@ -608,7 +654,22 @@ private final class RecordingVideoSink: SharedDisplayVideoSink {
         }
         let qp = encodedQPs.withLock { $0.isEmpty ? nil : $0[min(count, $0.count) - 1] }
         options.onEncoded?(qp)
-        if confirmsRefinementDelivery { options.onDelivered?() }
+        guard confirmsRefinementDelivery, let onDelivered = options.onDelivered else { return }
+        if let delay = receiptDelay.withLock({ $0 }), let clock {
+            heldReceipts.withLock { $0.append((clock.now() + delay, onDelivered)) }
+        } else {
+            onDelivered()
+        }
+    }
+
+    func deliverDueReceipts() {
+        guard let now = clock?.now() else { return }
+        let due = heldReceipts.withLock { held in
+            let due = held.filter { $0.due <= now }
+            held.removeAll { $0.due <= now }
+            return due
+        }
+        for receipt in due { receipt.onDelivered() }
     }
 }
 
