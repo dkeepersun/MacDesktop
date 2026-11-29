@@ -3629,10 +3629,12 @@ enum ControllerMouseEventCase: Equatable, Sendable {
 
     /// The input sent before each session end notice.
     private(set) var sessionEndsSent: [[InputMessage.Action]] = []
+    var afterSessionEnd: (() -> Void)?
 
     func sendSessionEnd() -> Bool {
         guard !closed else { return false }
         sessionEndsSent.append(inputSent.map(\.action))
+        afterSessionEnd?()
         return true
     }
 
@@ -7106,6 +7108,8 @@ private enum OfflineSessionEnd: CaseIterable { case closeWindow, disconnect, clo
         guard message.action == .releaseAll else { return }
         peer?.onInput?(.message(echo(for: message)))
     }
+    // The host closes its peer once it ends the session.
+    peer.afterSessionEnd = { [weak peer] in peer?.onInput?(.closed) }
 
     switch end {
     case .closeWindow: controller.sessionWindowClosed()
@@ -7122,16 +7126,44 @@ private enum OfflineSessionEnd: CaseIterable { case closeWindow, disconnect, clo
         #expect(peer.sessionEndsSent == [[]])
         #expect(controller.state == .disconnected(.peerEnded))
     case .closeLastWindow, .quit:
-        // The host executes the release before it ends the session.
+        // Quitting waits for the host to execute the release before it sends the notice.
         #expect(peer.sessionEndsSent == [[.releaseAll]])
         #expect(controller.state == .disconnected(.controllerDisconnected))
     }
 }
 
-private enum SessionKeptOrLost: CaseIterable { case iceBlip, peerFails, quitBeforeInputOpens }
+@Test(.timeLimit(.minutes(1)), arguments: [false, true])
+@MainActor func quittingClosesThePeerOnceTheHostEndsTheSessionOrAfterAShortWait(hostCloses: Bool) async throws {
+    let clock = ReconnectClock()
+    let fixture = try await ControllerFixture(now: { clock.now }, sleepUntil: clock.sleep)
+    defer { fixture.connection.finish() }
+    try await fixture.startSession(openInput: true)
+    fixture.peer.forwardInput = { [weak peer = fixture.peer] message in
+        guard message.action == .releaseAll else { return }
+        peer?.onInput?(.message(echo(for: message)))
+    }
+    let shutdown = Task { await fixture.controller.shutdown(afterLastWindowClosed: true) }
+    try #require(try await waitFor(.seconds(5)) { !fixture.peer.sessionEndsSent.isEmpty })
+    await mainQueueTurn(afterMilliseconds: 25)
+    // Keeping the peer open lets SCTP retransmit a lost notice.
+    #expect(!fixture.peer.closed)
+    if hostCloses {
+        fixture.peer.onInput?(.closed)
+    } else {
+        // A host that predates the notice never closes its peer.
+        clock.advance(to: .milliseconds(299))
+        await mainQueueTurn(afterMilliseconds: 25)
+        #expect(!fixture.peer.closed)
+        clock.advance(to: .milliseconds(300))
+    }
+    _ = await shutdown.value
+    #expect(fixture.peer.closed)
+}
 
-@Test(.timeLimit(.minutes(1)), arguments: SessionKeptOrLost.allCases)
-@MainActor private func onlyAnEndTheUserChoseTellsTheHostOverInput(event: SessionKeptOrLost) async throws {
+private enum NoSessionEndNotice: CaseIterable { case iceBlip, peerFails, quitBeforeInputOpens }
+
+@Test(.timeLimit(.minutes(1)), arguments: NoSessionEndNotice.allCases)
+@MainActor private func onlyAnEndTheUserChoseTellsTheHostOverInput(event: NoSessionEndNotice) async throws {
     let clock = ReconnectClock()
     let fixture = try await ControllerFixture(now: { clock.now }, sleepUntil: clock.sleep)
     defer { fixture.connection.finish() }
