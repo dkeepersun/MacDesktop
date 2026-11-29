@@ -706,7 +706,8 @@ public enum HostSessionState: Equatable, Sendable {
                     resume = self.pendingSessionEnd ?? registration.sessionResume
                 }
                 try await connection.send(SignalingMessage(registration.payload, authorization: registration.authorization,
-                                                            sessionResume: resume))
+                                                            sessionResume: resume,
+                                                            deviceCredential: registration.deviceCredential))
                 didRegister()
             }, receiving: { message in
                 guard !Task.isCancelled, shouldReceive(), let admission = self.handle(message) else { return }
@@ -731,7 +732,7 @@ public enum HostSessionState: Equatable, Sendable {
         if case .failure(let error) = outcome, let exit = error as? SignalingExit {
             let wasAwaitingEndReason = sessionAwaitingEndReasonID != nil
             sessionAwaitingEndReasonID = nil
-            if exit == .deviceRemoved {
+            if exit == .deviceRemoved || exit == .credentialRejected {
                 pendingSessionEnd = nil
                 if wasAwaitingEndReason { sessionDisconnected(.hostDisconnected) }
                 _ = finish(.hostDisconnected, notify: false)
@@ -783,6 +784,11 @@ public enum HostSessionState: Equatable, Sendable {
         sessionAwaitingEndReasonID = nil
         _ = finish(.networkInterrupted, notify: false)
         await cleanupTask?.value
+    }
+
+    /// Ends the current session before the host signs out. Unlike shutdown, the engine keeps running.
+    func endForSignOut() -> Task<Void, Never>? {
+        finish(.hostDisconnected, notify: true)
     }
 
     func endForShutdown() -> Task<Void, Never>? {
@@ -976,6 +982,9 @@ public enum HostSessionState: Equatable, Sendable {
                 logInputDebug("Received type=\(message.typeName) eventID=\(message.eventID)",
                               logger: logger, rollingLog: diagnosticDebugLog)
                 enqueueInput(message, on: session)
+            case .sessionVideo(let request):
+                logger.notice("Session video priority=\(request.priority.rawValue, privacy: .public) paused=\(request.paused, privacy: .public)")
+                (session.peer as? any HostSessionPeer)?.applySessionVideo(request)
             case .hostVideoDiagnostics:
                 break
             }
@@ -991,7 +1000,7 @@ public enum HostSessionState: Equatable, Sendable {
                 lastHoverID = message.eventID
             case .closed:
                 session.peer.onPointer = nil
-            case .opened, .hostVideoDiagnostics:
+            case .opened, .hostVideoDiagnostics, .sessionVideo:
                 break
             }
         }

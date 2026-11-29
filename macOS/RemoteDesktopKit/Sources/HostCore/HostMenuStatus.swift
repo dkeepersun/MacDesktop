@@ -9,7 +9,7 @@ public enum HostMenuIcon: Equatable {
 
 public struct HostMenuStatus {
     public enum Action: Equatable {
-        case retryGoService, openSettings, openPermissions
+        case retryGoService, openSettings, openPermissions, openSignIn
         case showSessionRecovery(String, disconnectInstallationID: String? = nil)
     }
 
@@ -38,6 +38,8 @@ extension HostGoServiceConnectionState {
         case .accessDenied: .init("连不上 · \(Self.invalidAccessKey)", action: .openSettings)
         case .upgradeRequired(let minimumAppVersion):
             .init("连不上 · \(SignalingExit.upgradePrompt(minimumAppVersion: minimumAppVersion))", action: .retryGoService)
+        case .signedOut: .init("未登录账号", action: .openSignIn)
+        case .accountRequired: .init("连不上 · 这台主机登录过账号，请重新登录", action: .openSignIn)
         }
     }
 }

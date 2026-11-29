@@ -7,8 +7,23 @@ public enum HostGoServiceConnectionState: Equatable {
     case reconnecting(reason: String), unavailable(reason: String)
     case accessDenied
     case upgradeRequired(minimumAppVersion: String?)
+    /// Not registered: the owner signed this host out, or the Go service refused its device credential.
+    case signedOut
+    /// The access key no longer registers this host: it signed in to an account before. It has to sign in
+    /// again, or the owner removes it in the admin console to use the access key.
+    case accountRequired
 
     static let invalidAccessKey = "访问密钥无效"
+}
+
+/// What the setup window says about the account while the host is not signed in.
+public enum HostSignInNotice: Equatable, Sendable {
+    /// Registering with the access key, so signing in is optional for now.
+    case usingAccessKey
+    /// Signed out, or its credential was refused: the host is offline until it signs in again.
+    case offline
+    /// The access key was refused because the host signed in to an account before.
+    case accountRequired
 }
 
 @MainActor @Observable public final class HostSignaling {
@@ -17,32 +32,79 @@ public enum HostGoServiceConnectionState: Equatable {
         connectionState == .accessDenied ? HostGoServiceConnectionState.invalidAccessKey : nil
     }
     @ObservationIgnored public private(set) lazy var accessKey = loadAccessKey()
+    /// The account sign-in. While signed in, the host registers with its device credential instead of
+    /// the access key (which stays available until D-10).
+    public let account: AccountSignIn?
+    /// Called after the Go service refused the device credential, so the App can show the sign-in step.
+    @ObservationIgnored public var onCredentialRejected: (@MainActor () -> Void)?
     private let loadAccessKey: () -> String
     private let persistAccessKey: (String) -> Bool
     private let sleep: @MainActor (Duration) async throws -> Void
     private var connection: (any SignalingConnection)?
     private var connectionTask: Task<Void, Never>?
     private var shutdownTask: Task<Void, Never>?
+    /// What the last `connect` registered with, so a sign-in can reconnect with its new credential.
+    private var lastConnect: (engine: HostSessionEngine, name: String, installationID: String,
+                              makeConnection: @MainActor () -> (any SignalingConnection)?)?
+    private var registeredCredential: String?
 
-    public convenience init() {
+    public convenience init(account: AccountSignIn? = nil) {
         let store = AccessKeyStore(for: .host)
-        self.init(loadAccessKey: store.load, persistAccessKey: store.save)
+        self.init(loadAccessKey: store.load, persistAccessKey: store.save, account: account)
     }
 
     init(
         loadAccessKey: @escaping () -> String, persistAccessKey: @escaping (String) -> Bool,
+        account: AccountSignIn? = nil,
         sleep: @escaping @MainActor (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
     ) {
+        self.account = account
         self.loadAccessKey = loadAccessKey
         self.persistAccessKey = persistAccessKey
         self.sleep = sleep
+        followAccount()
+    }
+
+    /// Reconnects once a sign-in stores a new credential. Signing out or a rejected credential leaves
+    /// the host offline instead.
+    private func followAccount() {
+        guard let account else { return }
+        withObservationTracking {
+            _ = account.state
+        } onChange: { [weak self] in
+            Task { @MainActor in
+                guard let self else { return }
+                if let credential = self.account?.credential?.credential, credential != self.registeredCredential,
+                   let last = self.lastConnect {
+                    self.connect(engine: last.engine, name: last.name, installationID: last.installationID,
+                                 makeConnection: last.makeConnection)
+                }
+                self.followAccount()
+            }
+        }
     }
 
     public nonisolated static func registration(
-        name: String, installationID: String, accessKey: String? = nil
+        name: String, installationID: String, accessKey: String? = nil, deviceCredential: String? = nil
     ) -> SignalingMessage {
-        SignalingMessage(.registerHost(name: name, installationID: installationID, accessKey: accessKey),
-                         sessionResume: SessionResume())
+        // The Go service ignores the access key next to a credential; leave it out.
+        SignalingMessage(
+            .registerHost(name: name, installationID: installationID,
+                          accessKey: deviceCredential == nil ? accessKey : nil),
+            sessionResume: SessionResume(), deviceCredential: deviceCredential
+        )
+    }
+
+    /// `nil` while signed in, or when there is nothing to explain (for example a wrong access key).
+    public var signInNotice: HostSignInNotice? {
+        guard account?.credential == nil else { return nil }
+        switch connectionState {
+        case .accountRequired: return .accountRequired
+        case .signedOut: return .offline
+        case .accessDenied, .upgradeRequired: return nil
+        case .connecting, .connected, .reconnecting, .unavailable:
+            return lastConnect != nil && registeredCredential == nil && !accessKey.isEmpty ? .usingAccessKey : nil
+        }
     }
 
     public func saveAccessKey(_ newKey: String, reconnect: () -> Void) -> Bool {
@@ -62,8 +124,11 @@ public enum HostGoServiceConnectionState: Equatable {
         makeConnection: @escaping @MainActor () -> (any SignalingConnection)?
     ) {
         guard shutdownTask == nil else { return }
+        lastConnect = (engine, name, installationID, makeConnection)
+        registeredCredential = account?.credential?.credential
         let registration = Self.registration(
-            name: name, installationID: installationID, accessKey: accessKey.isEmpty ? nil : accessKey
+            name: name, installationID: installationID, accessKey: accessKey.isEmpty ? nil : accessKey,
+            deviceCredential: registeredCredential
         )
         connectionState = .connecting
         let previous = connectionTask
@@ -80,19 +145,42 @@ public enum HostGoServiceConnectionState: Equatable {
         try await connection.send(message)
     }
 
+    /// Signs the host out: forgets its device credential, ends the current session and disconnects.
+    /// It stays offline until it signs in again and `connect` runs.
+    public func signOut(engine: HostSessionEngine) async {
+        guard shutdownTask == nil else { return }
+        account?.signOut()
+        registeredCredential = nil
+        connectionState = .signedOut
+        let task = connectionTask
+        connectionTask = nil
+        task?.cancel()
+        await endSessionAndClose(engine.endForSignOut(), connection)
+        await task?.value
+        // A sign-in during the teardown already started a new connection; leave it alone.
+        guard connectionTask == nil else { return }
+        connection = nil
+        connectionState = .signedOut
+    }
+
     public func shutdown(engine: HostSessionEngine) async {
         if shutdownTask == nil {
             shutdownTask = Task { [connection] in
-                if let ending = engine.endForShutdown() {
-                    await completeShutdownStep { await ending.value }
-                }
-                if let connection {
-                    await completeShutdownStep { await connection.close(with: .goingAway) }
-                }
+                await endSessionAndClose(engine.endForShutdown(), connection)
             }
         }
         await shutdownTask?.value
         connectionTask?.cancel()
+    }
+
+    /// Lets the session end reach the controller, then closes signaling; each step is bounded.
+    private func endSessionAndClose(_ ending: Task<Void, Never>?, _ connection: (any SignalingConnection)?) async {
+        if let ending {
+            await completeShutdownStep { await ending.value }
+        }
+        if let connection {
+            await completeShutdownStep { await connection.close(with: .goingAway) }
+        }
     }
 
     private func completeShutdownStep(_ action: @escaping @MainActor () async -> Void) async {
@@ -139,13 +227,29 @@ public enum HostGoServiceConnectionState: Equatable {
                 case .deviceRemoved:
                     failureReason = "设备已被机主移除"
                 case .accessDenied:
-                    stopRetrying(.accessDenied)
+                    // A Go service that predates accounts ignores the credential and asks for the access key.
+                    stopRetrying(registration.deviceCredential == nil ? .accessDenied
+                        : .unavailable(reason: "Go 服务不支持账号登录，请升级 Go 服务"))
                     return
                 case .replaced:
                     stopRetrying(.unavailable(reason: "同一主机已从另一处连接"))
                     return
                 case let .upgradeRequired(minimumAppVersion):
                     stopRetrying(.upgradeRequired(minimumAppVersion: minimumAppVersion))
+                    return
+                case .credentialRejected:
+                    guard !Task.isCancelled, shutdownTask == nil else { return }
+                    if let rejected = registration.deviceCredential {
+                        // Retrying with the same credential would be refused forever: sign in again instead.
+                        // Forget only that credential; a sign-in may have replaced it meanwhile.
+                        if account?.credential?.credential == rejected { account?.credentialRejected() }
+                        stopRetrying(.signedOut)
+                    } else {
+                        // The access key was refused because the host signed in before. There is no
+                        // credential to forget (a failed keychain read must not delete a valid one).
+                        stopRetrying(.accountRequired)
+                    }
+                    onCredentialRejected?()
                     return
                 }
             } catch {

@@ -40,7 +40,7 @@ private func listenForSignaling(autoReplyPing: Bool) async throws
 private let signalingExchangeLimit: Duration = .seconds(30)
 
 private enum SignalingSocketScenario: CaseIterable {
-    case stalled, replaced, accessDenied, deviceRemoved, goingAway, cancelled
+    case stalled, replaced, accessDenied, deviceRemoved, credentialRejected, goingAway, cancelled
 }
 
 @Test(.timeLimit(.minutes(1)), arguments: SignalingSocketScenario.allCases)
@@ -75,11 +75,12 @@ private enum SignalingSocketScenario: CaseIterable {
         let (_, ping) = await readFrame(from: server)
         try #require(ping?.opcode == .ping)
         await #expect(throws: (any Error).self) { try await run.value }
-    case .replaced, .accessDenied, .deviceRemoved:
+    case .replaced, .accessDenied, .deviceRemoved, .credentialRejected:
         let close = NWProtocolWebSocket.Metadata(opcode: .close)
         let (code, expected): (UInt16, SignalingExit) = switch scenario {
         case .replaced: (4001, .replaced)
         case .accessDenied: (4003, .accessDenied)
+        case .credentialRejected: (4007, .credentialRejected)
         default: (4005, .deviceRemoved)
         }
         close.closeCode = .privateCode(code)

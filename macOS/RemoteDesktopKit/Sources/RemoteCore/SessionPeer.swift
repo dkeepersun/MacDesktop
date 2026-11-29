@@ -9,6 +9,7 @@ public enum InputChannelEvent: Sendable {
     case opened
     case message(InputMessage)
     case hostVideoDiagnostics(HostVideoDiagnostics)
+    case sessionVideo(SessionVideoRequest)
     case closed
 }
 
@@ -16,6 +17,7 @@ package enum InputChannelMessage {
     case input(InputMessage)
     case cursor(CursorShape)
     case hostVideoDiagnostics(HostVideoDiagnostics)
+    case sessionVideo(SessionVideoRequest)
 }
 
 package struct InputChannelReceiver {
@@ -31,6 +33,10 @@ package struct InputChannelReceiver {
         if data.count <= HostVideoDiagnostics.maxFrameBytes,
            let sample = try? decoder.decode(HostVideoDiagnostics.self, from: data), sample.isValid {
             return .hostVideoDiagnostics(sample)
+        }
+        if data.count <= SessionVideoRequest.maxFrameBytes,
+           let request = try? decoder.decode(SessionVideoRequest.self, from: data) {
+            return .sessionVideo(request)
         }
         return cursorReceiver.receive(data).map(InputChannelMessage.cursor)
     }
@@ -102,11 +108,14 @@ public extension SharedDisplayVideoSink {
     func makeOffer() async throws -> String
     func sendCursor(_ shape: CursorShape) async -> Bool
     func sendVideoDiagnostics(_ sample: HostVideoDiagnostics) -> Bool
+    /// Applies the controller's picture settings to the shared display sender without renegotiating.
+    func applySessionVideo(_ request: SessionVideoRequest)
     func closeWithFinalStatistics() -> Task<PeerStatistics?, Never>
 }
 
 public extension HostSessionPeer {
     var encoderAcceleration: VideoEncoderAcceleration { .unknown }
+    func applySessionVideo(_ request: SessionVideoRequest) {}
 }
 
 public enum ICEConnectivityChange: Equatable, Sendable { case disconnected, restored }
@@ -115,6 +124,11 @@ public enum ICEConnectivityChange: Equatable, Sendable { case disconnected, rest
     var onCursor: ((CursorShape) -> Void)? { get set }
     var isPointerChannelOpen: Bool { get }
     func sendPointer(_ message: InputMessage) -> Bool
+    func sendSessionVideo(_ request: SessionVideoRequest) -> Bool
+}
+
+public extension ControllerSessionPeer {
+    func sendSessionVideo(_ request: SessionVideoRequest) -> Bool { false }
 }
 
 public typealias MakeHostPeer = @MainActor ([ICEServer], VideoCodec) throws -> any HostSessionPeer

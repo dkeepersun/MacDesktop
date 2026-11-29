@@ -64,25 +64,32 @@ struct ControllerApp: App {
 
     private var settings: some Scene {
         Settings {
-            ControllerSettings(
-                name: controller.name, accessKey: accessKey, serverAddress: serverAddressOverride, controller: controller,
+            ControllerSettingsView(
+                controller: controller, preferences: appDelegate.preferences,
+                account: accountSettings,
                 toolbarDefaultChanged: { visible in
                     SessionPresentation.setToolbarDefault(visible)
                     appDelegate.sessionWindow?.presentation.showsToolbar = visible
                 }
-            ) { name, newAccessKey, newAddress in
-                if !accessKey.utf8.elementsEqual(newAccessKey.utf8) {
-                    guard ControllerAccessKey.save(newAccessKey) else { return false }
-                    accessKey = newAccessKey
-                }
-                UserDefaults.standard.set(name, forKey: "controllerName")
-                ServerAddress.saveOverride(newAddress, replacing: serverAddressOverride)
-                controller.name = name
-                serverAddressOverride = newAddress
-                controller.connect(to: ServerAddress.resolve(override: newAddress), accessKey: newAccessKey,
-                                   retryRejectedAccessKey: true)
-                return true
+            )
+        }
+    }
+
+    private var accountSettings: AccountServerSettings {
+        AccountServerSettings(
+            name: controller.name, accessKey: accessKey, serverAddress: serverAddressOverride, controller: controller
+        ) { name, newAccessKey, newAddress in
+            if !accessKey.utf8.elementsEqual(newAccessKey.utf8) {
+                guard ControllerAccessKey.save(newAccessKey) else { return false }
+                accessKey = newAccessKey
             }
+            UserDefaults.standard.set(name, forKey: "controllerName")
+            ServerAddress.saveOverride(newAddress, replacing: serverAddressOverride)
+            controller.name = name
+            serverAddressOverride = newAddress
+            controller.connect(to: ServerAddress.resolve(override: newAddress), accessKey: newAccessKey,
+                               retryRejectedAccessKey: true)
+            return true
         }
     }
 
@@ -92,10 +99,10 @@ struct ControllerApp: App {
             return
         }
         let controller = controller
-        let window = SessionWindow(contentRect: CGRect(x: 0, y: 0, width: 960, height: 540), controller: controller)
+        let window = SessionWindow(contentRect: CGRect(x: 0, y: 0, width: 960, height: 540), controller: controller,
+                                   preferences: appDelegate.preferences)
         let presentation = window.presentation
-        window.center()
-        window.setFrameAutosaveName("会话")
+        window.applyFramePreference(autosaveName: "会话")
         window.onKeyChanged = { [weak window] isKey in
             if isKey {
                 focusedSessionWindow = window
@@ -329,6 +336,7 @@ private final class ControllerAppDelegate: NSObject, NSApplicationDelegate {
     let controller: ControllerSessionEngine
     let video: WebRTCVideo
     let diagnostics: DiagnosticExporter
+    let preferences: ControllerPreferences
     var sessionWindow: SessionWindow?
     private enum Termination { case running, closingLastWindow, quitting, ready }
     private var termination = Termination.running
@@ -343,7 +351,10 @@ private final class ControllerAppDelegate: NSObject, NSApplicationDelegate {
         let identity = InstallationIdentity(name: defaults.string(forKey: "controllerName"))
         let preferenceKey = "keyboardCapturePreferred"
         let clipboardPreferenceKey = "clipboardSyncEnabled"
+        let videoPriorityKey = "sessionVideoPriority"
         defaults.register(defaults: [preferenceKey: true, clipboardPreferenceKey: true])
+        let preferences = ControllerPreferences(defaults: defaults)
+        self.preferences = preferences
 
         let savedHostID = defaults.string(forKey: Self.resumeHostKey)
         defaults.removeObject(forKey: Self.resumeHostKey)
@@ -359,17 +370,32 @@ private final class ControllerAppDelegate: NSObject, NSApplicationDelegate {
             renderIntervalSeconds: { video.renderIntervalSeconds },
             diagnosticDebugLog: diagnostics.debugLog,
             clipboard: SystemClipboard.general,
-            fileTransfers: FileTransferConfiguration(receivingFolder: LocalReceivingFolder.standard(for: .controller),
-                                                     confirmLargeFiles: FileTransferConfirmation.ask),
+            fileTransfers: Self.fileTransfers(for: preferences),
             clipboardSyncEnabled: defaults.bool(forKey: clipboardPreferenceKey),
             saveClipboardSyncPreference: { defaults.set($0, forKey: clipboardPreferenceKey) },
-            hostHistoryDefaults: defaults
+            hostHistoryDefaults: defaults,
+            sessionSettings: preferences.session,
+            videoPriority: defaults.string(forKey: videoPriorityKey).flatMap(SessionVideoPriority.init(rawValue:)) ?? .quality,
+            saveVideoPriority: { defaults.set($0.rawValue, forKey: videoPriorityKey) }
         )
         self.controller = controller
         super.init()
+        preferences.onChange = { [weak controller, weak preferences] in
+            guard let controller, let preferences else { return }
+            controller.sessionSettings = preferences.session
+            controller.fileTransfers = Self.fileTransfers(for: preferences)
+        }
         video.onPictureReadyChanged = { [weak controller] ready in controller?.setSessionPictureReady(ready) }
         NotificationCenter.default.addObserver(self, selector: #selector(windowWillClose),
                                                name: NSWindow.willCloseNotification, object: nil)
+    }
+
+    private static func fileTransfers(for preferences: ControllerPreferences) -> FileTransferConfiguration {
+        let folder = preferences.receivingFolder.map { LocalReceivingFolder(directory: $0, owner: .controller) }
+            ?? LocalReceivingFolder.standard(for: .controller)
+        return FileTransferConfiguration(receivingFolder: folder,
+                                         confirmationThresholdBytes: preferences.largeFileConfirmationBytes,
+                                         confirmLargeFiles: FileTransferConfirmation.ask)
     }
 
     func restartForKeyboardCapture() {
@@ -430,95 +456,5 @@ private final class ControllerAppDelegate: NSObject, NSApplicationDelegate {
         await diagnostics.finishPendingWork(
             sessionStatistics: controller.sessionDiagnosticsText, accessKey: controller.accessKey
         )
-    }
-}
-
-private struct ControllerSettings: View {
-    @State var name: String
-    @State var accessKey: String
-    @State var serverAddress: String
-    @AppStorage(SessionPresentation.toolbarDefaultKey) private var showsToolbarByDefault = true
-    @State private var saveSucceeded: Bool? = nil
-    @State private var testResult: Result<Void, any Error>? = nil
-    @State private var testTask: Task<Void, Never>? = nil
-    let controller: ControllerSessionEngine
-    let toolbarDefaultChanged: (Bool) -> Void
-    let save: (String, String, String) -> Bool
-
-    private var trimmedName: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
-
-    var body: some View {
-        Form {
-            TextField("控制端名称", text: $name)
-            SecureField("访问密钥", text: $accessKey)
-            if let error = controller.accessKeyError {
-                Text("当前连接：\(error)").foregroundStyle(.red)
-            }
-            LabeledContent("服务器地址") {
-                HStack(spacing: 8) {
-                    TextField("服务器地址", text: $serverAddress, prompt: Text(ServerAddress.builtIn))
-                        .labelsHidden()
-                    Button("测试连接", action: testConnection)
-                        .disabled(trimmedName.isEmpty || testTask != nil)
-                }
-            }
-            if testTask != nil {
-                ProgressView("正在测试…").controlSize(.small)
-            } else if let testResult {
-                switch testResult {
-                case .success:
-                    Text("连接成功").foregroundStyle(.green)
-                case let .failure(error):
-                    Text("测试失败：\(error.localizedDescription)").foregroundStyle(.red)
-                }
-            }
-            Section("会话默认设置") {
-                Toggle("剪贴板同步", isOn: Binding(get: { controller.clipboardSyncEnabled },
-                                                 set: controller.setClipboardSyncEnabled))
-                Toggle("显示工具栏", isOn: Binding(get: { showsToolbarByDefault }, set: toolbarDefaultChanged))
-            }
-            HStack {
-                Button("保存") {
-                    saveSucceeded = save(trimmedName, accessKey, serverAddress.trimmingCharacters(in: .whitespacesAndNewlines))
-                }
-                .disabled(trimmedName.isEmpty)
-                if let saveSucceeded {
-                    Text(saveSucceeded ? "已保存" : "无法保存访问密钥。")
-                        .foregroundStyle(saveSucceeded ? Color.secondary : .red)
-                }
-            }
-        }
-        .padding()
-        .frame(width: 490)
-        .onChange(of: name) { clearFeedback() }
-        .onChange(of: Array(accessKey.utf8)) { clearFeedback() }
-        .onChange(of: serverAddress) { clearFeedback() }
-        .onDisappear { clearFeedback() }
-    }
-
-    private func testConnection() {
-        let address = ServerAddress.resolve(override: serverAddress)
-        let name = trimmedName
-        let key = accessKey
-        testResult = nil
-        testTask = Task {
-            let result: Result<Void, any Error>
-            do {
-                try await controller.testConnection(to: address, name: name, accessKey: key)
-                result = .success(())
-            } catch {
-                result = .failure(error)
-            }
-            guard !Task.isCancelled else { return }
-            testResult = result
-            testTask = nil
-        }
-    }
-
-    private func clearFeedback() {
-        testTask?.cancel()
-        testTask = nil
-        testResult = nil
-        saveSucceeded = nil
     }
 }

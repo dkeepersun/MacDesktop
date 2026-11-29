@@ -27,7 +27,7 @@ public struct AccountSignInForm: View {
                 .textContentType(registering ? .newPassword : .password)
             if registering {
                 TextField("邀请码", text: $inviteCode)
-                Text("向机主要邀请码。服务器上还没有账号时，填机主设置码，注册的账号成为机主。")
+                Text("向机主要邀请码。Go 服务上还没有账号时，填机主设置码，注册的账号成为机主。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
