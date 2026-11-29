@@ -5513,7 +5513,8 @@ private let accountServerAddress = "https://desktop.example:9443"
     let (host, capture, peer) = (fixture.host, fixture.capture, fixture.peer)
 
     fixture.access.screenRecordingGranted = false
-    try await waitFor { host.captureInterruption != nil }
+    // The reason goes out at once; stopping the stream finishes in its own task.
+    try await waitFor { host.captureInterruption != nil && capture.sink == nil }
     #expect(host.captureInterruption == .screenRecordingRevoked)
     #expect(capture.sink == nil)
     #expect(peer.captureStatuses == [HostCaptureStatus(interruption: .screenRecordingRevoked)])
@@ -5602,7 +5603,6 @@ private struct StreamFailure: Error {}
 
     capture.startError = DisplayCaptureError.screenRecordingDenied
     stopped(DisplayCaptureError.screenRecordingDenied)
-    try await waitFor { capture.sink == nil }
     #expect(host.captureInterruption == .screenRecordingNeedsRestart)
     #expect(peer.captureStatuses == [HostCaptureStatus(interruption: .screenRecordingNeedsRestart)])
     #expect(host.permissions.screenRecording == .needsRestart)
