@@ -8747,132 +8747,159 @@ private let accountHost = Device(role: .host, name: "Mac mini", installationID: 
     #expect(controller.hostCardStatus(for: host).map(\.label) == [])
 }
 
-// MARK: - Share codes (DKS-488)
+// MARK: - Share codes after signing in (DKS-508)
 
-@MainActor private func makeShareCodeAccount(_ codes: MemoryShareCodeStore<StoredShareCode>) -> AccountSignIn {
-    AccountSignIn(device: AccountDevice(role: .controller, installationID: "install-1", name: "MacBook"),
-                  serverAddress: accountServer, storage: ControllerCredentialStorage(), shareCodes: codes,
-                  makeService: { _ in ControllerAccountService() })
+private let sharedHost = Device(role: .host, name: "Office Mac", installationID: "shared-1", online: true, shared: true)
+
+@MainActor private func makeShareCodeController(
+    _ account: AccountSignIn, codes: MemoryShareCodeStore<SharedHostCodes>, clock: ReconnectClock = ReconnectClock(),
+    connections: @escaping () -> FakeSignalingConnection?
+) -> ControllerSessionEngine {
+    ControllerSessionEngine(
+        name: "MacBook", installationID: "install-1", makePeer: { _, _ in AnswerPeer() },
+        makeConnection: { _ in connections() }, account: account, now: { clock.now }, sleepUntil: clock.sleep,
+        sharedHostCodes: codes
+    )
 }
 
-@Test(.timeLimit(.minutes(1))) @MainActor func aShareCodeRegistersWithoutAnAccountAndSeesItsHost() async throws {
-    let codes = MemoryShareCodeStore<StoredShareCode>()
-    let account = makeShareCodeAccount(codes)
-    let refused = FakeSignalingConnection()
-    refused.finish(throwing: .accountRequired)
-    let connection = FakeSignalingConnection()
-    defer { connection.finish() }
-    var sockets = [refused, connection].makeIterator()
-    let controller = makeAccountController(account) { sockets.next() }
+/// Signs in, connects and receives the account's host list on the first connection.
+@MainActor private func connectedForShareCodes(
+    _ codes: MemoryShareCodeStore<SharedHostCodes>, connections: [FakeSignalingConnection],
+    clock: ReconnectClock = ReconnectClock()
+) async throws -> (ControllerSessionEngine, AccountSignIn) {
+    let account = makeControllerAccount(ControllerCredentialStorage())
+    await account.signIn(email: "guest@example.com", password: "correct horse battery")
+    var sockets = connections.makeIterator()
+    let controller = makeShareCodeController(account, codes: codes, clock: clock) { sockets.next() }
     controller.connect(to: accountServer)
-    try #require(await waitFor(loopbackHangLimit) { controller.needsSignIn })
-
-    // Typing the code connects right away, like signing in.
-    #expect(account.useShareCode("7k3m-q9td-2xwb"))
-    try await connection.waitForRegistration()
-    let registration = try #require(connection.sent.first)
-    #expect(registration.payload == .registerController(name: "MacBook", installationID: "install-1"))
-    #expect(registration.shareCode == "7K3M-Q9TD-2XWB")
-    #expect(registration.deviceCredential == nil)
-
-    try await connection.deliver(SignalingMessage(.deviceList([accountHost])))
-    #expect(controller.hosts == [accountHost])
-    #expect(!controller.needsSignIn)
-    #expect(controller.signInNotice == nil)
+    try await connections[0].waitForRegistration()
+    try await connections[0].deliver(SignalingMessage(.deviceList([accountHost])))
+    return (controller, account)
 }
 
-@Test(.timeLimit(.minutes(1))) @MainActor func aReplacedShareCodeEndsTheSessionAndAsksForANewOneWithoutRetrying() async throws {
-    let codes = MemoryShareCodeStore<StoredShareCode>()
-    let account = makeShareCodeAccount(codes)
-    account.useShareCode("7K3M-Q9TD-2XWB")
-    let clock = ReconnectClock()
-    let peer = AnswerPeer()
+@MainActor private func sentCodes(_ connection: FakeSignalingConnection) -> [String] {
+    connection.sent.compactMap { if case let .useShareCode(code) = $0.payload { code } else { nil } }
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func aShareCodeNeedsASignedInController() async throws {
+    let account = makeControllerAccount(ControllerCredentialStorage())
     let connection = FakeSignalingConnection()
     defer { connection.finish() }
-    var connections = 0
-    let controller = makeAccountController(account, clock: clock, peer: peer) {
-        connections += 1
-        return connections == 1 ? connection : FakeSignalingConnection()
-    }
-    controller.connect(to: accountServer)
-    try await connection.waitForRegistration()
-    try await connection.deliver(SignalingMessage(.deviceList([accountHost])))
-    try #require(await controller.requestSession(with: accountHost))
-    try await connection.deliver(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
-
-    connection.finish(throwing: .shareCodeEnded(reason: "主机已更换分享码"))
-    try #require(await waitFor(loopbackHangLimit) { controller.serverStatus == .failed(.shareCodeEnded("主机已更换分享码")) })
-    #expect(controller.state == .disconnected(.controllerDisconnected))
-    #expect(peer.closed)
+    let codes = MemoryShareCodeStore<SharedHostCodes>()
+    let controller = makeShareCodeController(account, codes: codes) { connection }
+    controller.addShareCode("7K3M-Q9TD-2XWB")
+    #expect(controller.shareCodeNotice == "登录账号并连上 Go 服务后才能添加分享码。")
     #expect(codes.load() == nil)
-    #expect(account.state == .signedOut(reason: "主机已更换分享码"))
-    #expect(controller.needsSignIn)
-    #expect(controller.signInNotice == .offline)
-    clock.advance(to: 120)
-    try await Task.sleep(for: .milliseconds(200))
-    #expect(connections == 1)
+    #expect(sentCodes(connection).isEmpty)
 }
 
-@Test(.timeLimit(.minutes(1))) @MainActor func aGoServiceWithoutShareCodesSaysSo() async throws {
-    let codes = MemoryShareCodeStore<StoredShareCode>()
-    let account = makeShareCodeAccount(codes)
-    account.useShareCode("7K3M-Q9TD-2XWB")
-    // A Go service before DKS-488 ignores the code and asks to sign in.
-    let controller = makeAccountController(account) {
-        let refused = FakeSignalingConnection()
-        refused.finish(throwing: .accountRequired)
-        return refused
-    }
-    controller.connect(to: accountServer)
-    try #require(await waitFor(loopbackHangLimit) { controller.serverStatus == .failed(.shareCodesUnsupported) })
-    #expect(account.state == .signedOut(reason: "Go 服务不支持分享码，请升级 Go 服务"))
-    #expect(codes.load() == nil)
-    #expect(controller.needsSignIn)
-}
-
-@Test(.timeLimit(.minutes(1))) @MainActor func aShareCodeTurnedAwayForNowIsKeptAndTriedAgainOnRequest() async throws {
-    let codes = MemoryShareCodeStore<StoredShareCode>()
-    let account = makeShareCodeAccount(codes)
-    account.useShareCode("7K3M-Q9TD-2XWB")
+@Test(.timeLimit(.minutes(1))) @MainActor func aShareCodeIsSentKeptAndSentAgainAfterReconnecting() async throws {
+    let codes = MemoryShareCodeStore<SharedHostCodes>()
     let clock = ReconnectClock()
-    let refused = FakeSignalingConnection()
-    refused.finish(throwing: .shareCodeRefused(reason: "用分享码连接这台主机的控制端太多，请稍后再试"))
+    let first = FakeSignalingConnection()
+    let second = FakeSignalingConnection()
+    defer { second.finish() }
+    let (controller, _) = try await connectedForShareCodes(codes, connections: [first, second], clock: clock)
+
+    controller.addShareCode("7k3m q9td 2xwb")
+    try #require(await waitFor(loopbackHangLimit) { sentCodes(first) == ["7K3M-Q9TD-2XWB"] })
+    #expect(controller.pendingShareCodes == ["7K3M-Q9TD-2XWB"])
+    try await first.deliver(SignalingMessage(.shareCodeAccepted(code: "7K3M-Q9TD-2XWB", hostInstallationID: "shared-1")))
+    try await first.deliver(SignalingMessage(.deviceList([accountHost, sharedHost])))
+    #expect(controller.hosts.contains(sharedHost))
+    #expect(controller.pendingShareCodes.isEmpty)
+    #expect(codes.load()?.entries == [.init(code: "7K3M-Q9TD-2XWB", hostInstallationID: "shared-1")])
+    #expect(codes.load()?.accountID == "ACCOUNT")
+
+    // The grant lasts only while connected: the next connection sends the code again.
+    first.finish(throwing: CancellationError())
+    try await Task.sleep(for: .milliseconds(50))
+    clock.advance(to: 2)
+    try await second.waitForRegistration()
+    try await second.deliver(SignalingMessage(.deviceList([accountHost])))
+    try #require(await waitFor(loopbackHangLimit) { sentCodes(second) == ["7K3M-Q9TD-2XWB"] })
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func aRejectedShareCodeIsForgottenAndExplained() async throws {
+    let codes = MemoryShareCodeStore<SharedHostCodes>()
     let connection = FakeSignalingConnection()
     defer { connection.finish() }
-    var sockets = [refused, connection].makeIterator()
-    var connections = 0
-    let controller = makeAccountController(account, clock: clock) {
-        connections += 1
-        return sockets.next()
-    }
-    controller.connect(to: accountServer)
+    let (controller, _) = try await connectedForShareCodes(codes, connections: [connection])
+    controller.addShareCode("ABCD-EFGH-JKMN")
+    try #require(await waitFor(loopbackHangLimit) { sentCodes(connection) == ["ABCD-EFGH-JKMN"] })
+    try await connection.deliver(SignalingMessage(.shareCodeRejected(code: "ABCD-EFGH-JKMN", reason: "分享码无效或已更换")))
+    #expect(controller.shareCodeNotice == "分享码无效或已更换")
+    #expect(codes.load()?.entries == [])
+    #expect(controller.pendingShareCodes.isEmpty)
+    controller.addShareCode("7K3M-Q9TD")
+    #expect(controller.shareCodeNotice == "分享码是 12 位字母和数字，例如 7K3M-Q9TD-2XWB。")
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func aRevokedSharedHostIsForgottenWithTheReason() async throws {
+    let codes = MemoryShareCodeStore(SharedHostCodes(
+        accountID: "ACCOUNT", serverAddress: accountServer, entries: [.init(code: "7K3M-Q9TD-2XWB", hostInstallationID: "shared-1")]
+    ))
+    let connection = FakeSignalingConnection()
+    defer { connection.finish() }
+    let (controller, _) = try await connectedForShareCodes(codes, connections: [connection])
+    try await connection.deliver(SignalingMessage(.deviceList([accountHost, sharedHost])))
+    try await connection.deliver(SignalingMessage(.shareCodeRevoked(hostInstallationID: "shared-1", reason: "主机已更换分享码")))
+    #expect(controller.shareCodeNotice == "「Office Mac」已不再分享给你：主机已更换分享码")
+    #expect(codes.load()?.entries == [])
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func removingASharedHostTellsTheGoServiceAndForgetsTheCode() async throws {
+    let codes = MemoryShareCodeStore(SharedHostCodes(
+        accountID: "ACCOUNT", serverAddress: accountServer, entries: [.init(code: "7K3M-Q9TD-2XWB", hostInstallationID: "shared-1")]
+    ))
+    let connection = FakeSignalingConnection()
+    defer { connection.finish() }
+    let (controller, _) = try await connectedForShareCodes(codes, connections: [connection])
+    try await connection.deliver(SignalingMessage(.deviceList([accountHost, sharedHost])))
+    controller.removeSharedHost(accountHost)
+    #expect(codes.load()?.entries.count == 1, "only a shared host can be removed")
+    controller.removeSharedHost(sharedHost)
+    #expect(codes.load()?.entries == [])
     try #require(await waitFor(loopbackHangLimit) {
-        controller.serverStatus == .failed(.shareCodeRefused("用分享码连接这台主机的控制端太多，请稍后再试"))
+        connection.sent.contains(SignalingMessage(.removeSharedHost(hostInstallationID: "shared-1")))
     })
-    // The code is not the problem: it stays, and the host cards stay instead of the sign-in form.
-    #expect(codes.load()?.code == "7K3M-Q9TD-2XWB")
-    #expect(account.registrationAuthorization == .shareCode("7K3M-Q9TD-2XWB"))
-    #expect(!controller.needsSignIn)
-    clock.advance(to: 120)
-    try await Task.sleep(for: .milliseconds(200))
-    #expect(connections == 1)
-
-    // 「重试」 tries again with the same code.
-    controller.connect(to: accountServer, retryRejectedRegistration: true)
-    try await connection.waitForRegistration()
-    #expect(connection.sent.first?.shareCode == "7K3M-Q9TD-2XWB")
 }
 
-@Test(.timeLimit(.minutes(1))) @MainActor func theConnectionTestUsesTheShareCode() async throws {
-    let account = makeShareCodeAccount(MemoryShareCodeStore())
-    account.useShareCode("7K3M-Q9TD-2XWB")
-    let probe = FakeSignalingConnection()
-    defer { probe.finish() }
-    let controller = makeAccountController(account) { probe }
-    let testing = Task { try await controller.testConnection(to: accountServer, name: "MacBook") }
-    try await probe.waitForRegistration()
-    try await probe.deliver(SignalingMessage(.deviceList([])))
-    try await testing.value
-    #expect(probe.sent.first?.shareCode == "7K3M-Q9TD-2XWB")
-    #expect(probe.sent.first?.deviceCredential == nil)
+@Test(.timeLimit(.minutes(1))) @MainActor func signingOutForgetsTheShareCodes() async throws {
+    let codes = MemoryShareCodeStore(SharedHostCodes(
+        accountID: "ACCOUNT", serverAddress: accountServer, entries: [.init(code: "7K3M-Q9TD-2XWB", hostInstallationID: "shared-1")]
+    ))
+    let connection = FakeSignalingConnection()
+    defer { connection.finish() }
+    let (controller, _) = try await connectedForShareCodes(codes, connections: [connection])
+    await controller.signOut()
+    #expect(codes.load() == nil)
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func codesKeptForAnotherAccountAreNotSent() async throws {
+    let codes = MemoryShareCodeStore(SharedHostCodes(
+        accountID: "SOMEONE-ELSE", serverAddress: accountServer, entries: [.init(code: "7K3M-Q9TD-2XWB")]
+    ))
+    let connection = FakeSignalingConnection()
+    defer { connection.finish() }
+    _ = try await connectedForShareCodes(codes, connections: [connection])
+    try await Task.sleep(for: .milliseconds(100))
+    #expect(sentCodes(connection).isEmpty)
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func aGoServiceThatDoesNotAnswerAShareCodeIsExplained() async throws {
+    // A Go service before DKS-488 ignores useShareCode as an unknown message.
+    let clock = ReconnectClock()
+    let codes = MemoryShareCodeStore<SharedHostCodes>()
+    let connection = FakeSignalingConnection()
+    defer { connection.finish() }
+    let (controller, _) = try await connectedForShareCodes(codes, connections: [connection], clock: clock)
+    controller.addShareCode("7K3M-Q9TD-2XWB")
+    try #require(await waitFor(loopbackHangLimit) { sentCodes(connection) == ["7K3M-Q9TD-2XWB"] })
+    clock.advance(to: 9)
+    try await Task.sleep(for: .milliseconds(50))
+    #expect(controller.pendingShareCodes == ["7K3M-Q9TD-2XWB"])
+    clock.advance(to: 11)
+    try #require(await waitFor(loopbackHangLimit) { controller.pendingShareCodes.isEmpty })
+    #expect(controller.shareCodeNotice == "Go 服务没有回应分享码，可能还不支持分享码，请升级 Go 服务。")
 }

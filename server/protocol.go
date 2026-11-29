@@ -31,6 +31,13 @@ const (
 	typeDeleteShareCode messageType = "deleteShareCode"
 	typeShareCode       messageType = "shareCode"
 	typeShareCodeState  messageType = "shareCodeState"
+	// A signed-in controller adds a host of another account with its share code, and can give it up
+	// again; the Go service answers, and tells it when the grant is revoked (DKS-508).
+	typeUseShareCode      messageType = "useShareCode"
+	typeRemoveSharedHost  messageType = "removeSharedHost"
+	typeShareCodeAccepted messageType = "shareCodeAccepted"
+	typeShareCodeRejected messageType = "shareCodeRejected"
+	typeShareCodeRevoked  messageType = "shareCodeRevoked"
 )
 
 type disconnectReason string
@@ -108,8 +115,6 @@ type registration struct {
 	// Issued by an account sign-in (POST /api/accounts/login). Registrations need it since D-10;
 	// the accessKey that older Apps send next to it is ignored.
 	DeviceCredential string `json:"deviceCredential,omitempty"`
-	// A controller without an account registers with a host's share code instead (DKS-488).
-	ShareCode string `json:"shareCode,omitempty"`
 	// A host that offers share codes says so, and is then told about its code after registering.
 	SupportsShareCodes bool           `json:"supportsShareCodes,omitempty"`
 	SessionResume      *sessionResume `json:"sessionResume,omitempty"`
@@ -134,6 +139,8 @@ type device struct {
 	// Only for an online host that reports its state (DKS-276); apps that predate it ignore both fields.
 	Status  []string   `json:"status,omitempty"`
 	InUseBy *deviceRef `json:"inUseBy,omitempty"`
+	// A host of another account that a share code grants this controller (DKS-508).
+	Shared bool `json:"shared,omitempty"`
 }
 
 // deviceRef names the controller in a session with a host.
@@ -196,6 +203,39 @@ type shareCodeState struct {
 	CodeID string `json:"codeId,omitempty"`
 	// Failed answers a createShareCode that did not work; CodeID is then the code that stays.
 	Failed bool `json:"failed,omitempty"`
+}
+
+// useShareCode asks for the host of a share code, from a signed-in controller (DKS-508).
+type useShareCode struct {
+	envelope
+	Code string `json:"code"`
+}
+
+// removeSharedHost gives up a shared host, from the controller that borrows it.
+type removeSharedHost struct {
+	envelope
+	HostInstallationID string `json:"hostInstallationId"`
+}
+
+// shareCodeAccepted answers useShareCode with the host the code grants.
+type shareCodeAccepted struct {
+	envelope
+	Code               string `json:"code"`
+	HostInstallationID string `json:"hostInstallationId"`
+}
+
+// shareCodeRejected answers useShareCode with the prompt to show.
+type shareCodeRejected struct {
+	envelope
+	Code   string `json:"code"`
+	Reason string `json:"reason"`
+}
+
+// shareCodeRevoked tells a controller it lost a shared host, and why.
+type shareCodeRevoked struct {
+	envelope
+	HostInstallationID string `json:"hostInstallationId"`
+	Reason             string `json:"reason"`
 }
 
 type deviceList struct {
@@ -328,6 +368,16 @@ func decodeMessage(data []byte) (any, error) {
 		message = new(shareCode)
 	case typeShareCodeState:
 		message = new(shareCodeState)
+	case typeUseShareCode:
+		message = new(useShareCode)
+	case typeRemoveSharedHost:
+		message = new(removeSharedHost)
+	case typeShareCodeAccepted:
+		message = new(shareCodeAccepted)
+	case typeShareCodeRejected:
+		message = new(shareCodeRejected)
+	case typeShareCodeRevoked:
+		message = new(shareCodeRevoked)
 	case "":
 		return nil, fmt.Errorf("missing message type")
 	default:

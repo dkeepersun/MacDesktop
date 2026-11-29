@@ -287,10 +287,6 @@ public enum HostSignInNotice: Equatable, Sendable {
                 case let .upgradeRequired(minimumAppVersion):
                     stopRetrying(.upgradeRequired(minimumAppVersion: minimumAppVersion))
                     return
-                case let .shareCodeEnded(reason), let .shareCodeRefused(reason):
-                    // Only controllers register with share codes; a Go service would not close a host with it.
-                    stopRetrying(.unavailable(reason: reason))
-                    return
                 case .credentialRejected:
                     guard !Task.isCancelled, shutdownTask == nil else { return }
                     // Retrying with the same credential would be refused forever: sign in again instead.

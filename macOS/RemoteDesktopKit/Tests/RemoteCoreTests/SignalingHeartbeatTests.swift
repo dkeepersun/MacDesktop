@@ -253,20 +253,6 @@ private func sendFrame(_ data: Data, opcode: NWProtocolWebSocket.Opcode = .text,
     await #expect(throws: SignalingExit.accountRequired) { try await run.value }
 }
 
-/// A share code that does not work closes with 4008, one turned away for now with 4009 (DKS-488); the reason is the prompt.
-@Test(.timeLimit(.minutes(1)), arguments: [
-    (UInt16(4008), "主机已更换分享码", SignalingExit.shareCodeEnded(reason: "主机已更换分享码")),
-    (4008, "", .shareCodeEnded(reason: "分享码无效或已更换")),
-    (4009, "用分享码连接这台主机的控制端太多，请稍后再试",
-     .shareCodeRefused(reason: "用分享码连接这台主机的控制端太多，请稍后再试")),
-])
-@MainActor private func signalingSocketReportsShareCodeCloses(code: UInt16, reason: String, expected: SignalingExit) async throws {
-    let (run, server, cleanup) = try await startSignalingExchange(role: .controller) { _ in }
-    defer { cleanup() }
-    try await sendFrame(Data(reason.utf8), opcode: .close, closeCode: code, on: server)
-    await #expect(throws: expected) { try await run.value }
-}
-
 private func readFrame(from server: NWConnection) async -> (Data?, NWProtocolWebSocket.Metadata?) {
     await withCheckedContinuation { continuation in
         server.receiveMessage { data, context, _, _ in
