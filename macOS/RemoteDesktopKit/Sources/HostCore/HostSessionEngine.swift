@@ -750,11 +750,14 @@ public enum HostSessionState: Equatable, Sendable {
     /// Shares `display` from now on and restarts capture at its size, or lets a paused capture resume with it.
     private func followSharedDisplay(_ display: SharedDisplayConfiguration, for current: SignalingSession) {
         logger.notice("Shared display changed on the Mac mini to display=\(display.id, privacy: .public) \(Int(display.logicalSize.width), privacy: .public)×\(Int(display.logicalSize.height), privacy: .public) pt")
+        // The display can report the session's own mode a little differently from the mode list; that is no change
+        // made on the Mac mini.
+        let sessionMode = displayModes?.runsSessionMode(on: display.id) == true
         let change: HostDisplayChange = display.id == sharedDisplay?.id ? .resolution : .display
         sharedDisplay = display
         // A mode the session chose was replaced. Restoring checks the mode again and leaves the owner's choice.
-        if displayMatch?.result == .switched { displayMatch = HostDisplayMatch(.changedOnHost) }
-        beginDisplaySwitch(change)
+        if !sessionMode, displayMatch?.result == .switched { displayMatch = HostDisplayMatch(.changedOnHost) }
+        beginDisplaySwitch(sessionMode ? nil : change)
         guard captureStopped == nil, let capture, let sink = captureSink else {
             refreshCaptureInterruption(restart: true)
             return
@@ -877,7 +880,7 @@ public enum HostSessionState: Equatable, Sendable {
         isSwitchingDisplay = true
         abandonPendingMouseReleases()
         if !releaseAll() { updateReleaseRetry(.allInput) }
-        guard let change else { return }
+        guard let change, change != displayChange else { return }
         displayChange = change
         sendCaptureStatus()
     }
