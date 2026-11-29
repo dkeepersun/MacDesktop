@@ -401,6 +401,7 @@ class DeploymentTest(unittest.TestCase):
         inputs = inputs.replace("MAC_DESKTOP_ACCESS_KEY=\n", f"MAC_DESKTOP_ACCESS_KEY={'0' * 64}\n")
         inputs = inputs.replace("TURN_SHARED_SECRET=\n", f"TURN_SHARED_SECRET={'1' * 64}\n")
         (self.inputs / "deploy.env").write_text(inputs)
+        self.deploy_env_template = inputs
 
         # Advance the script's existing readiness deadline without sleeping.
         bash_env = self.root / "bash-env"
@@ -451,6 +452,21 @@ class DeploymentTest(unittest.TestCase):
 
     def backup_archives(self):
         return sorted(self.backups.glob("mac-desktop-*.tar.gz")) if self.backups.exists() else []
+
+    def set_deploy_env(self, *lines):
+        """Write the test's deploy.env with these lines after the example's settings."""
+        (self.inputs / "deploy.env").write_text(self.deploy_env_template + "".join(line + "\n" for line in lines))
+
+    def server_env(self):
+        return dict(line.split("=", 1) for line in (self.config / "server.env").read_text().splitlines())
+
+    def assert_upgrade_refused(self, result, message):
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(message, result.stderr)
+        self.assertEqual(self.backup_archives(), [])
+        self.assertFalse((self.installed / ".upgrade-in-progress").exists())
+        self.assertFalse(any(call.split()[0] in ("restart", "stop", "start", "enable", "daemon-reload")
+                             for call in self.systemctl_calls()))
 
     def test_first_install_creates_no_backup(self):
         result = self.install()
@@ -628,6 +644,116 @@ class DeploymentTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("scripts/build-deploy-bundle.sh", result.stderr)
         self.assertFalse((self.config / "deploy.env").exists())
+
+    def test_minimum_versions_are_written_to_the_service_environment(self):
+        self.set_deploy_env("MAC_DESKTOP_MIN_PROTOCOL_VERSION=1", "MAC_DESKTOP_MIN_APP_VERSION=0.2")
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        settings = self.server_env()
+        self.assertEqual(settings["MAC_DESKTOP_MIN_PROTOCOL_VERSION"], "1")
+        self.assertEqual(settings["MAC_DESKTOP_MIN_APP_VERSION"], "0.2")
+
+    def test_raised_protocol_version_without_app_version_is_refused_before_any_change(self):
+        self.assertEqual(self.install().returncode, 0)
+        (self.root / "systemctl.log").unlink()
+        installed = (self.config / "server.env").read_text()
+        self.set_deploy_env("MAC_DESKTOP_MIN_PROTOCOL_VERSION=1")
+        result = self.install()
+        self.assert_upgrade_refused(result, "MAC_DESKTOP_MIN_APP_VERSION")
+        self.assertIn("MAC_DESKTOP_MIN_PROTOCOL_VERSION=1", result.stderr)
+        self.assertEqual((self.config / "server.env").read_text(), installed)
+
+    def test_invalid_minimum_versions_are_refused_by_name(self):
+        protocol, app = "MAC_DESKTOP_MIN_PROTOCOL_VERSION", "MAC_DESKTOP_MIN_APP_VERSION"
+        cases = {
+            "protocol not a number": (("one", "0.2"), protocol),
+            "negative protocol": (("-1", "0.2"), protocol),
+            "fractional protocol": (("1.5", "0.2"), protocol),
+            "protocol beyond the Go service's integer range": (("9" * 20, "0.2"), protocol),
+            "app version without a leading digit": (("1", "v0.2"), app),
+            "app version with a comma": (("1", "0.2,0.3"), app),
+            "app version longer than 32 characters": (("1", "1." * 16 + "0"), app),
+        }
+        for name, ((protocol_value, app_value), variable) in cases.items():
+            with self.subTest(name):
+                self.set_deploy_env(f"{protocol}={protocol_value}", f"{app}={app_value}")
+                result = self.install()
+                self.assert_upgrade_refused(result, variable)
+                self.assertFalse((self.config / "server.env").exists())
+
+    def test_app_version_is_not_checked_while_the_minimum_is_0(self):
+        # Like the Go service, which reads the App version only for a minimum above 0.
+        self.set_deploy_env("MAC_DESKTOP_MIN_PROTOCOL_VERSION=0", "MAC_DESKTOP_MIN_APP_VERSION=beta")
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_longest_valid_app_version_is_accepted(self):
+        version = "1." * 15 + "10"
+        self.assertEqual(len(version), 32)
+        self.set_deploy_env("MAC_DESKTOP_MIN_PROTOCOL_VERSION=1", f"MAC_DESKTOP_MIN_APP_VERSION={version}")
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.server_env()["MAC_DESKTOP_MIN_APP_VERSION"], version)
+
+    def test_upgrade_keeps_minimum_versions_the_env_file_does_not_set(self):
+        self.assertEqual(self.install().returncode, 0)
+        # The owner raised the minimum by editing server.env by hand, as before this script supported it.
+        server_env = self.config / "server.env"
+        server_env.write_text(server_env.read_text() +
+                              "MAC_DESKTOP_MIN_PROTOCOL_VERSION=1\nMAC_DESKTOP_MIN_APP_VERSION=0.2\n")
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("keeping MAC_DESKTOP_MIN_PROTOCOL_VERSION=1", result.stderr)
+        settings = self.server_env()
+        self.assertEqual(settings["MAC_DESKTOP_MIN_PROTOCOL_VERSION"], "1")
+        self.assertEqual(settings["MAC_DESKTOP_MIN_APP_VERSION"], "0.2")
+
+        # A value in the env file wins, so writing 0 there lowers the minimum again.
+        self.set_deploy_env("MAC_DESKTOP_MIN_PROTOCOL_VERSION=0")
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.server_env()["MAC_DESKTOP_MIN_PROTOCOL_VERSION"], "0")
+
+    def test_env_file_minimum_is_not_mixed_with_the_kept_app_version(self):
+        self.set_deploy_env("MAC_DESKTOP_MIN_PROTOCOL_VERSION=1", "MAC_DESKTOP_MIN_APP_VERSION=0.2")
+        self.assertEqual(self.install().returncode, 0)
+        (self.root / "systemctl.log").unlink()
+        # Raising the protocol alone must not prompt people to upgrade to the App version for protocol 1.
+        self.set_deploy_env("MAC_DESKTOP_MIN_PROTOCOL_VERSION=2")
+        result = self.install()
+        self.assert_upgrade_refused(result, "MAC_DESKTOP_MIN_APP_VERSION")
+        self.assertEqual(self.server_env()["MAC_DESKTOP_MIN_PROTOCOL_VERSION"], "1")
+
+    def test_env_file_app_version_alone_keeps_the_protocol_version(self):
+        self.set_deploy_env("MAC_DESKTOP_MIN_PROTOCOL_VERSION=1", "MAC_DESKTOP_MIN_APP_VERSION=0.2")
+        self.assertEqual(self.install().returncode, 0)
+        self.set_deploy_env("MAC_DESKTOP_MIN_APP_VERSION=0.3")
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        settings = self.server_env()
+        self.assertEqual(settings["MAC_DESKTOP_MIN_PROTOCOL_VERSION"], "1")
+        self.assertEqual(settings["MAC_DESKTOP_MIN_APP_VERSION"], "0.3")
+
+    def test_upgrade_keeps_an_indented_hand_edited_minimum(self):
+        self.assertEqual(self.install().returncode, 0)
+        server_env = self.config / "server.env"
+        server_env.write_text(server_env.read_text() +
+                              "  MAC_DESKTOP_MIN_PROTOCOL_VERSION=1\n\tMAC_DESKTOP_MIN_APP_VERSION=0.2\n")
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        settings = self.server_env()
+        self.assertEqual(settings["MAC_DESKTOP_MIN_PROTOCOL_VERSION"], "1")
+        self.assertEqual(settings["MAC_DESKTOP_MIN_APP_VERSION"], "0.2")
+
+    def test_upgrade_refuses_a_kept_protocol_version_without_app_version(self):
+        self.assertEqual(self.install().returncode, 0)
+        (self.root / "systemctl.log").unlink()
+        server_env = self.config / "server.env"
+        server_env.write_text(server_env.read_text() + "MAC_DESKTOP_MIN_PROTOCOL_VERSION=2\n")
+        installed = server_env.read_text()
+        result = self.install()
+        self.assert_upgrade_refused(result, "MAC_DESKTOP_MIN_APP_VERSION")
+        self.assertEqual(server_env.read_text(), installed)
 
     def test_reinstall_accepts_owned_listener_and_closed_connections(self):
         result = self.install(

@@ -62,6 +62,45 @@ sudo grep '^MAC_DESKTOP_ACCESS_KEY=' /etc/mac-desktop/deploy.env
 
 按旧版文档用四参数 `install.sh` 部署过的 EC2，直接执行上面的一条命令即可升级：已有的 `deploy.env` 和 `acme.env` 原样保留，`acme.env` 里不能有空白项；第一次升级时 coturn 会按固定版本重新编译一次到 `/var/cache/mac-desktop`；升级前照常备份。原来的部署工作目录（例如 `/root/mac-desktop-deploy`）不再使用，确认升级成功后可以自行删除。
 
+### 最低协议版本：让过时的 App 提示升级
+
+Go 服务用两个可选变量拒绝过时的 App 登记（DKS-257，规则见 [ARCHITECTURE.md](ARCHITECTURE.md) 的「信令协议版本」）：
+
+| 变量 | 默认 | 含义 |
+| --- | --- | --- |
+| `MAC_DESKTOP_MIN_PROTOCOL_VERSION` | `0` | Go 服务接受的最低信令协议版本。`0` 接受所有 App，包括不带协议版本的旧 App。 |
+| `MAC_DESKTOP_MIN_APP_VERSION` | 无 | 第一个支持该协议的 App 版本，例如 `0.2`。最低协议版本大于 `0` 时必填，用于提示「请升级到 0.2 或更高版本」。 |
+
+设置方法：登录 EC2，执行 `sudoedit /etc/mac-desktop/deploy.env`，加上两行，然后在 Mac 上再执行一次部署命令：
+
+```dotenv
+MAC_DESKTOP_MIN_PROTOCOL_VERSION=1
+MAC_DESKTOP_MIN_APP_VERSION=0.2
+```
+
+```bash
+scripts/deploy-ec2.sh ec2-user@desktop.dkeepersun.com
+```
+
+安装脚本把两个值写进 `/etc/mac-desktop/server.env`，然后重启 Go 服务。脚本按 Go 服务启动时的规则检查取值：最低协议版本是非负整数（脚本另限最多 9 位）；最低协议版本大于 `0` 时必须设置 App 版本，它以数字开头，只含数字、字母、`.`、`+`、`-`，最多 32 个字符。最低协议版本为 `0` 时，和 Go 服务一样不检查 App 版本。只要有一项不符，脚本就报出变量名和原因并退出。这时还没有备份、没有改文件、也没有重启服务，正在运行的 Go 服务不受影响。
+
+升级时，`deploy.env` 里没写的值沿用 `server.env` 里原来的值，包括以前直接手改 `server.env` 设置的值，脚本会打印「keeping … from /etc/mac-desktop/server.env」。`deploy.env` 里写了的值以它为准。只有一个例外：`deploy.env` 写了最低协议版本，就不再沿用原来的 App 版本，免得新的协议版本配上旧协议的 App 版本、提示升级到错误的版本，所以调高协议版本时要两行一起写。只改提示里的 App 版本时，只写 `MAC_DESKTOP_MIN_APP_VERSION` 一行即可。要撤销限制，在 `deploy.env` 里写 `MAC_DESKTOP_MIN_PROTOCOL_VERSION=0`，再部署一次；只删掉这一行不会撤销。
+
+确认当前生效的值：
+
+```bash
+sudo grep '^MAC_DESKTOP_MIN_' /etc/mac-desktop/server.env
+sudo journalctl -u mac-desktop.service -n 20 --no-pager
+```
+
+#### 发布顺序：先升级 Go 服务，再发新 App，最后才调高最低版本
+
+1. **先升级 Go 服务。** 新 App 可能会发送旧 Go 服务不认识的断开原因，旧 Go 服务会以 1008 关闭它的连接，App 反复重连，而且没有提示。所以先用上面的命令把 Go 服务升级到支持新 App 的版本。这一步保持 `MAC_DESKTOP_MIN_PROTOCOL_VERSION=0`。
+2. **再发新 App。** 把新的主机和控制端装到所有 Mac 上。旧 App 在这段时间照常可用。
+3. **最后才调高最低版本。** 只有当新 App 依赖 Go 服务的新行为、旧 App 已无法正常工作时才调高（协议版本什么时候加一，见 ARCHITECTURE.md）。确认所有主机和控制端都已升级，或者有意让剩下的旧 App 停用时，再按上面的方法设置。调高后，旧 App 登记时被 `4006` 拒绝：DKS-257 及以后的 App 显示「请升级到 0.2 或更高版本」，不再自动重连；更早的 App 会显示同样的文字，但仍会反复重连。
+
+调高之后发现还有设备没升级，在 `deploy.env` 里改回 `0` 再部署一次。之后控制端要重启 App 才会重新连接，主机可以在菜单里手动重试。
+
 ### 不经 Mac 脚本的安装
 
 也可以手动完成同样的步骤：在 Mac 上执行 `scripts/build-deploy-bundle.sh`，把输出的部署包复制到 EC2，然后在 EC2 上执行：
@@ -262,4 +301,4 @@ scripts/deploy-ec2.sh --rollback ec2-user@desktop.dkeepersun.com
 
 ## 仓库内验证
 
-在开发机安装 ShellCheck。从仓库根目录运行 `scripts/verify.sh`。部署检查会运行 ShellCheck、两个脚本的 dry-run 和部署入口回归。回归在临时目录模拟 Linux 服务和网络命令，覆盖首次运行生成配置、用部署包安装、升级保留数据目录并生成备份、只保留最近 5 份备份、失败重试不覆盖备份、备份失败、回滚（含数据目录和证书软链接）、依赖校验失败和端口冲突，并实际构建一次部署包，检查其中的文件清单和 Linux 程序。回归在 macOS 上运行，coturn 的实际下载和编译、GNU tar 的分支要在 EC2 上首次部署时验证。检查无需 root、systemd 或 DNS 凭证。[ShellCheck](https://github.com/koalaman/shellcheck/releases)
+在开发机安装 ShellCheck。从仓库根目录运行 `scripts/verify.sh`。部署检查会运行 ShellCheck、两个脚本的 dry-run 和部署入口回归。回归在临时目录模拟 Linux 服务和网络命令，覆盖首次运行生成配置、用部署包安装、最低协议版本的写入、沿用和校验、升级保留数据目录并生成备份、只保留最近 5 份备份、失败重试不覆盖备份、备份失败、回滚（含数据目录和证书软链接）、依赖校验失败和端口冲突，并实际构建一次部署包，检查其中的文件清单和 Linux 程序。回归在 macOS 上运行，coturn 的实际下载和编译、GNU tar 的分支要在 EC2 上首次部署时验证。检查无需 root、systemd 或 DNS 凭证。[ShellCheck](https://github.com/koalaman/shellcheck/releases)
