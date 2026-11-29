@@ -544,3 +544,13 @@ private final class RecordingVideoSink: SharedDisplayVideoSink {
         if confirmsRefinementDelivery { options.onDelivered?() }
     }
 }
+
+@Test @MainActor func captureUsesSRGBWithTheBT709MatrixWhateverTheDisplay() {
+    let configuration = ScreenCaptureKitDisplay.streamConfiguration(size: CGSize(width: 1920, height: 1080),
+                                                                    framesPerSecond: 60)
+    #expect(configuration.width == 1920 && configuration.height == 1080)
+    #expect(configuration.pixelFormat == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
+    #expect(configuration.colorSpaceName == CGColorSpace.sRGB)
+    #expect(configuration.colorMatrix == CGDisplayStream.yCbCrMatrix_ITU_R_709_2)
+    #expect(!configuration.showsCursor)
+}

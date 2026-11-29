@@ -83,6 +83,8 @@ public struct HostVideoDiagnostics: Codable, Sendable {
     public let powerEfficientEncoder: Bool?
     public let networkInterface: VideoNetworkInterface?
     public package(set) var inputTiming: HostInputTiming?
+    /// Present while the controller asks the host to match its full screen (DKS-269).
+    public package(set) var displayMatch: HostDisplayMatch?
 
     package init(
         captureFramesPerSecond: Double? = nil, idleFrames: UInt64 = 0,
@@ -123,6 +125,7 @@ public struct HostVideoDiagnostics: Codable, Sendable {
             "编码器实现：\(encoderImplementation ?? "—")",
             "编码器能效标志：\(powerEfficientEncoder.map { $0 ? "是" : "否" } ?? "—")",
         ] + (inputTiming.map { [$0.diagnosticLine] } ?? [])
+            + (displayMatch.map { ["主机分辨率匹配：\($0.label)"] } ?? [])
     }
 
     var isValid: Bool {

@@ -293,6 +293,8 @@ enum MouseInputDropReason: String {
     /// The session window stays hidden, so the controller stops drawing the picture and asks the host to pause.
     public var isVideoPaused: Bool { sessionSettings.pausesHiddenVideo && sessionWindowStaysHidden && session != nil }
     @ObservationIgnored private var sentVideoRequest: SessionVideoRequest?
+    /// The area the picture fills while the session window is in full screen.
+    @ObservationIgnored private var fullScreenPicture: ControllerScreen?
     @ObservationIgnored private var videoRequestRetry: Task<Void, Never>?
 
     /// Sets whether keyboard capture starts automatically in the next session window focus.
@@ -331,9 +333,17 @@ enum MouseInputDropReason: String {
         }
     }
 
+    /// Reports the area the picture fills in full screen, or `nil` when the session window leaves full screen.
+    public func setFullScreenPicture(_ screen: ControllerScreen?) {
+        guard fullScreenPicture != screen else { return }
+        fullScreenPicture = screen
+        sendVideoRequest()
+    }
+
     private func sendVideoRequest() {
         guard inputChannelState == .open, let peer = session?.peer as? any ControllerSessionPeer else { return }
-        let request = SessionVideoRequest(priority: videoPriority, paused: isVideoPaused)
+        let matchScreen = sessionSettings.matchesHostResolutionInFullScreen ? fullScreenPicture : nil
+        let request = SessionVideoRequest(priority: videoPriority, paused: isVideoPaused, matchScreen: matchScreen)
         guard request != sentVideoRequest else { return }
         if peer.sendSessionVideo(request) {
             sentVideoRequest = request
@@ -1673,6 +1683,7 @@ enum MouseInputDropReason: String {
         hiddenPictureTimer = nil
         sessionWindowVisible = true
         sessionWindowStaysHidden = false
+        fullScreenPicture = nil
         if !isLastWindow {
             _ = endUserSession()
         } else if reconnection != nil {

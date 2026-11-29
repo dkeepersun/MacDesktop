@@ -219,6 +219,13 @@ private struct PictureSettingsPane: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
+            Section("全屏") {
+                Toggle("全屏时让主机分辨率匹配本机屏幕", isOn: $preferences.session.matchesHostResolutionInFullScreen)
+                Text("进入全屏后，主机的共享显示器临时换成和本机屏幕宽高比相同的模式，画面铺满不留黑边。"
+                     + "共享显示器本身的分辨率会跟着变，退出全屏或会话结束时恢复。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
             Section("画面优先") {
                 Picker("网络变差时", selection: Binding(get: { controller.videoPriority }, set: controller.setVideoPriority)) {
                     ForEach(SessionVideoPriority.allCases, id: \.self) { Text($0.title).tag($0) }

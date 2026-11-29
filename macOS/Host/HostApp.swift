@@ -18,6 +18,9 @@ struct HostApp: App {
                             statusRow("Go 服务", status.goService)
                             statusRow("权限", status.permissions, defaultAction: .openPermissions)
                             statusRow("当前会话", status.session)
+                            if let notice = status.displayAdjustment {
+                                Text(verbatim: notice).foregroundStyle(.secondary)
+                            }
                         }
                     }
                     Divider()
@@ -331,7 +334,9 @@ private final class HostStartup: NSObject, NSApplicationDelegate, NSWindowDelega
         makeCapture: { ScreenCaptureKitDisplay() }, permissionProbe: ScreenCaptureKitDisplay(),
         power: SystemHostPowerManagement(),
         notifications: SystemHostNotifications(),
-        access: SystemHostPermissionAccess(), screenLock: SystemHostScreenLock(),
+        access: SystemHostPermissionAccess(),
+        displayModes: SessionDisplayModes(control: CoreGraphicsDisplayModes()),
+        screenLock: SystemHostScreenLock(),
         diagnosticDebugLog: diagnostics.debugLog,
         cursorSource: SystemCursorSource(),
         clipboard: SystemClipboard.general,

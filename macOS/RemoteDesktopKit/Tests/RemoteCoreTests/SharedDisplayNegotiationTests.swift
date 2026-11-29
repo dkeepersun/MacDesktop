@@ -88,10 +88,6 @@ import Testing
 
 @Test @MainActor func metalRendererUses60FPSBeforeItHasAScreen() throws {
     let renderer = SharedDisplayRenderer(frame: .zero)
-    if renderer.drawingView == nil {
-        // The sandbox can hide GPU devices from the native renderer.
-        renderer.addSubview(MTKView(frame: .zero, device: nil))
-    }
     let drawingView = try #require(renderer.drawingView)
     drawingView.preferredFramesPerSecond = 30
     renderer.viewDidMoveToWindow()

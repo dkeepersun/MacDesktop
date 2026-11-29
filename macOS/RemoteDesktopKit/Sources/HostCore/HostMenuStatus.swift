@@ -26,6 +26,10 @@ public struct HostMenuStatus {
     public let goService: Row
     public let permissions: Row
     public let session: Row
+    /// Shown while the shared display runs a mode chosen for the session's controller (DKS-269).
+    public let displayAdjustment: String?
+
+    static let displayAdjustedNotice = "已为远程会话调整分辨率"
 }
 
 extension HostGoServiceConnectionState {
