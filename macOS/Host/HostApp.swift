@@ -12,7 +12,8 @@ struct HostApp: App {
         MenuBarExtra {
             HostWindowLayout.menuPanel(
                 VStack(alignment: .leading, spacing: 12) {
-                    TimelineView(.animation(minimumInterval: 1, paused: startup.engine.menuIcon != .active)) { _ in
+                    // The session row counts whole minutes (DKS-276).
+                    TimelineView(.animation(minimumInterval: 60, paused: startup.engine.menuIcon != .active)) { _ in
                         let status = startup.engine.menuStatus(goService: startup.signaling.connectionState)
                         VStack(alignment: .leading, spacing: 8) {
                             statusRow("Go 服务", status.goService)
@@ -337,6 +338,7 @@ private final class HostStartup: NSObject, NSApplicationDelegate, NSWindowDelega
         access: SystemHostPermissionAccess(),
         displayModes: SessionDisplayModes(control: CoreGraphicsDisplayModes()),
         screenLock: SystemHostScreenLock(),
+        secondsSinceLocalInput: HostLocalInput.secondsSinceLastInput,
         diagnosticDebugLog: diagnostics.debugLog,
         cursorSource: SystemCursorSource(),
         clipboard: SystemClipboard.general,

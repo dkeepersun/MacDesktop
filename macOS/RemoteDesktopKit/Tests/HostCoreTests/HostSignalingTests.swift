@@ -77,10 +77,11 @@ import Testing
     let input = try #require(peer.onInput)
     input(.opened)
 
-    let connectedSample = ContinuousClock.now + .seconds(65)
+    // Just short of a minute, so a paused interruption that still counted would show as a whole minute.
+    let connectedSample = ContinuousClock.now + .seconds(59)
     let began = "控制端 工作电脑 正在查看并控制这台 Mac"
     #expect(host.menuIcon == .active)
-    #expect(host.menuStatus(goService: .connected, now: connectedSample).session.detail == "工作电脑 · 直连 · 已连接 0:01:05")
+    #expect(host.menuStatus(goService: .connected, now: connectedSample).session.detail == "工作电脑 · 直连 · 已连接 不到 1 分钟")
     try await waitFor { notifications.bodies == [began] }
 
     peer.selectedPair = nil
@@ -100,9 +101,9 @@ import Testing
     input(.opened)
     #expect(host.state == .relay)
     #expect(host.menuIcon == .active)
-    #expect(host.menuStatus(goService: .connected, now: recoveredSample).session.detail == "工作电脑 · 中继 · 已连接 0:01:05")
+    #expect(host.menuStatus(goService: .connected, now: recoveredSample).session.detail == "工作电脑 · 中继 · 已连接 不到 1 分钟")
     #expect(host.menuStatus(goService: .connected, now: recoveredSample + .seconds(1)).session.detail
-            == "工作电脑 · 中继 · 已连接 0:01:06")
+            == "工作电脑 · 中继 · 已连接 1 分钟")
 
     try await host.receive(SignalingMessage(.sessionEnded(sessionID: "s", reason: .peerEnded)))
     let signaling = HostSignaling(loadAccessKey: { "" }, persistAccessKey: { _ in false })
@@ -317,11 +318,11 @@ import Testing
     let now = ContinuousClock.now
     #expect(host.menuIcon == .active)
     #expect(host.menuStatus(goService: .connected, now: now + .seconds(65)).session.detail
-            == "工作电脑 · 直连 · 已连接 0:01:05")
+            == "工作电脑 · 直连 · 已连接 1 分钟")
     await peer.onPathChange?(.relay)
     #expect(host.menuIcon == .active)
-    #expect(host.menuStatus(goService: .connected, now: now + .seconds(66)).session.detail
-            == "工作电脑 · 中继 · 已连接 0:01:06")
+    #expect(host.menuStatus(goService: .connected, now: now + .seconds(125)).session.detail
+            == "工作电脑 · 中继 · 已连接 2 分钟")
 
     await host.disconnect()
     #expect(host.menuIcon == .idle)
@@ -6103,4 +6104,157 @@ enum PausedCapture: String, CaseIterable, Sendable {
     #expect(row.detail.contains("输入通道已关闭"))
     #expect(fixture.host.menuIcon == .error)
     await fixture.finish()
+}
+
+// MARK: - Host state on the controller's host card and the connected time in the menu (DKS-276)
+
+private func hostStates(in sent: [SignalingMessage]) -> [[HostStatus]] {
+    sent.compactMap { message in
+        if case let .hostState(status) = message.payload { status } else { nil }
+    }
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func hostReportsLocalUseAndTheLockedScreenToTheGoService() async throws {
+    var idle: TimeInterval = 600
+    let lock = FakeScreenLock()
+    let connection = HostSignalingConnection()
+    let host = HostSessionEngine(
+        capture: Capture(), access: grantedHostPermissions(), screenLock: lock,
+        secondsSinceLocalInput: { idle }, makePeer: { _, _ in OfferPeer() }, send: connection.send
+    )
+    let signaling = Task { try? await host.runSignaling(on: connection, name: "Mac mini", installationID: "host") }
+    try await waitFor { !connection.sent.isEmpty }
+    // Nothing to report yet: an idle, unlocked host looks like one that predates DKS-276.
+    #expect(hostStates(in: connection.sent) == [])
+
+    lock.isLocked = true
+    try await waitFor { hostStates(in: connection.sent).last == [.screenLocked] }
+    lock.isLocked = false
+    try await waitFor { hostStates(in: connection.sent).last == [] }
+
+    // The two-second check reads the idle time; two minutes without input clears it again.
+    idle = 3
+    try await waitFor { hostStates(in: connection.sent).last == [.localUserActive] }
+    idle = 121
+    try await waitFor { hostStates(in: connection.sent).last == [] }
+    #expect(hostStates(in: connection.sent) == [[.screenLocked], [], [.localUserActive], []])
+
+    connection.abort()
+    await signaling.value
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func hostReportsMissingPermissionsAndItsSession() async throws {
+    let access = PermissionAccess(screenRecording: false, accessibility: false)
+    let capture = Capture()
+    capture.check = { throw DisplayCaptureError.screenRecordingDenied }
+    let connection = HostSignalingConnection()
+    let host = HostSessionEngine(
+        capture: capture, access: access, secondsSinceLocalInput: { 600 },
+        makePeer: { _, _ in OfferPeer() }, send: connection.send
+    )
+    let signaling = Task { try? await host.runSignaling(on: connection, name: "Mac mini", installationID: "host") }
+    try await waitFor { hostStates(in: connection.sent).last == [.screenRecordingMissing, .accessibilityMissing] }
+
+    access.screenRecordingGranted = true
+    access.accessibilityGranted = true
+    capture.check = {}
+    try await waitFor { hostStates(in: connection.sent).last == [] }
+
+    connection.incoming.continuation.yield(try goSessionStart("s", serviceProtocol: 2))
+    try await waitFor { hostStates(in: connection.sent).last == [.inSession] }
+    connection.incoming.continuation.yield(SignalingMessage(.sessionEnded(sessionID: "s", reason: .peerEnded)))
+    try await waitFor { hostStates(in: connection.sent).last == [] }
+
+    connection.abort()
+    await signaling.value
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func remoteInputDuringASessionIsNotLocalUse() async throws {
+    var clock = ContinuousClock.now
+    var lastInput = clock - .seconds(600)
+    let peer = OfferPeer()
+    let connection = HostSignalingConnection()
+    let capture = Capture()
+    let host = HostSessionEngine(
+        makeCapture: { capture }, permissionProbe: capture, access: grantedHostPermissions(),
+        secondsSinceLocalInput: { (clock - lastInput) / .seconds(1) },
+        inject: { _ in
+            // macOS counts posted events as input too.
+            lastInput = clock
+            return true
+        },
+        now: { clock }, makePeer: { _, _ in peer }, send: connection.send
+    )
+    let signaling = Task { try? await host.runSignaling(on: connection, name: "Mac mini", installationID: "host") }
+    try await waitFor { !connection.sent.isEmpty }
+    connection.incoming.continuation.yield(try goSessionStart("s", serviceProtocol: 2))
+    try await waitFor { hostStates(in: connection.sent).last == [.inSession] }
+    await peer.onPathChange?(.direct)
+    let sendInput = try #require(peer.onInput)
+    sendInput(.opened)
+    clock += .seconds(30)
+    sendInput(.message(InputMessage(1, .move(CGPoint(x: 10, y: 10)))))
+    try await waitFor { lastInput == clock }
+
+    connection.incoming.continuation.yield(SignalingMessage(.sessionEnded(sessionID: "s", reason: .peerEnded)))
+    try await waitFor { hostStates(in: connection.sent).last == [] }
+    // The next checks still see the controller's last input as the latest one: nobody is at the Mac mini.
+    try await Task.sleep(for: .milliseconds(2_200))
+    #expect(hostStates(in: connection.sent) == [[.inSession], []])
+
+    // Someone moves the mouse on the Mac mini after the session.
+    clock += .seconds(5)
+    lastInput = clock
+    try await waitFor { hostStates(in: connection.sent).last == [.localUserActive] }
+
+    connection.abort()
+    await signaling.value
+}
+
+@MainActor private func openSession(
+    _ host: HostSessionEngine, _ peer: OfferPeer, id: String, reconnecting: Bool = false
+) async throws {
+    try await host.receive(SignalingMessage(.sessionStarted(
+        sessionID: id, iceServers: [], controllerName: "工作电脑", controllerInstallationID: "controller-1",
+        reconnecting: reconnecting
+    )))
+    await peer.onPathChange?(.direct)
+    peer.onInput?(.opened)
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func hostMenuShowsConnectedTimeInMinutesAcrossAnAutomaticReconnect() async throws {
+    var clock = ContinuousClock.now
+    var peer = OfferPeer()
+    let capture = Capture()
+    let host = HostSessionEngine(
+        makeCapture: { capture }, permissionProbe: capture, access: grantedHostPermissions(), now: { clock },
+        makePeer: { _, _ in peer }, send: { _ in }
+    )
+    func sessionRow() -> String { host.menuStatus(goService: .connected, now: clock).session.detail }
+
+    try await openSession(host, peer, id: "first")
+    #expect(sessionRow() == "工作电脑 · 直连 · 已连接 不到 1 分钟")
+    clock += .seconds(12 * 60 + 59)
+    #expect(sessionRow() == "工作电脑 · 直连 · 已连接 12 分钟")
+    clock += .seconds(60 * 60 - 12 * 60 - 59)
+    #expect(sessionRow() == "工作电脑 · 直连 · 已连接 1 小时")
+    clock += .seconds(12 * 60)
+    #expect(sessionRow() == "工作电脑 · 直连 · 已连接 1 小时 12 分")
+
+    // The network fails and the controller reconnects on its own: the time goes on from where it was.
+    await peer.onPathChange?(.failed)
+    clock += .seconds(20)
+    peer = OfferPeer()
+    try await openSession(host, peer, id: "replacement", reconnecting: true)
+    clock += .seconds(60)
+    #expect(sessionRow() == "工作电脑 · 直连 · 已连接 1 小时 13 分")
+
+    // Starting again by hand is a new session.
+    try await host.receive(SignalingMessage(.sessionEnded(sessionID: "replacement", reason: .peerEnded)))
+    peer = OfferPeer()
+    try await openSession(host, peer, id: "manual", reconnecting: true)
+    #expect(sessionRow() == "工作电脑 · 直连 · 已连接 不到 1 分钟")
+    clock += .seconds(72 * 60)
+    #expect(sessionRow() == "工作电脑 · 直连 · 已连接 1 小时 12 分")
+    await host.disconnect()
 }

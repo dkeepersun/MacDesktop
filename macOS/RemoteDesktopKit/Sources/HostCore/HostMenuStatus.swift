@@ -66,6 +66,18 @@ extension HostPermissions {
 }
 
 extension HostSessionState {
+    /// Whole minutes, as the menu shows them while it refreshes once a minute (DKS-276).
+    static func connectedTime(_ elapsed: Duration) -> String {
+        let minutes = Int(elapsed.components.seconds / 60)
+        let hours = minutes / 60
+        return switch (hours, minutes % 60) {
+        case (0, 0): "不到 1 分钟"
+        case (0, let minutes): "\(minutes) 分钟"
+        case (let hours, 0): "\(hours) 小时"
+        case (let hours, let minutes): "\(hours) 小时 \(minutes) 分"
+        }
+    }
+
     var menuIcon: HostMenuIcon {
         switch self {
         case .idle: .idle
@@ -99,8 +111,7 @@ extension HostSessionState {
         case .connecting:
             return .init("\(controller) · 连接中")
         case .direct, .relay:
-            let time = elapsed.formatted(.time(pattern: .hourMinuteSecond).locale(Locale(identifier: "zh-Hans-CN")))
-            return .init("\(controller) · \(label) · 已连接 \(time)")
+            return .init("\(controller) · \(label) · 已连接 \(Self.connectedTime(elapsed))")
         case .inputChannelClosed(let installationID):
             return .init("\(controller) · \(label)",
                          action: .showSessionRecovery("画面仍可能在共享。断开后可从控制端重新连接。",
