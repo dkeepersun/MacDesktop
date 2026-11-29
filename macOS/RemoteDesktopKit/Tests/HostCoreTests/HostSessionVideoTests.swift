@@ -7,6 +7,7 @@ import Testing
 
 @MainActor private final class PictureRequestPeer: HostSessionPeer {
     var onPathChange: PeerPathHandler?
+    var onICEConnectivityChange: ((ICEConnectivityChange) -> Void)?
     let localCandidates = AsyncStream<ICECandidate> { $0.finish() }
     var onInput: ((InputChannelEvent) -> Void)?
     var onPointer: ((InputChannelEvent) -> Void)?
@@ -44,7 +45,7 @@ import Testing
 }
 
 private final class DiscardingSink: SharedDisplayVideoSink {
-    func capture(_ buffer: CVPixelBuffer, timestampNanoseconds: Int64, onEncoded: (@Sendable () -> Void)?) -> Bool {
+    func capture(_ buffer: CVPixelBuffer, timestampNanoseconds: Int64, options: SharedDisplayFrameOptions) -> Bool {
         true
     }
 }
@@ -64,6 +65,7 @@ private final class DiscardingSink: SharedDisplayVideoSink {
         sendingTo sink: any SharedDisplayVideoSink
     ) async throws { starts += 1 }
     func stop() async {}
+    func refreshStaticFrame() {}
 }
 
 @MainActor private struct PictureRequestAccess: HostPermissionAccess {

@@ -40,6 +40,7 @@ import Testing
 
 @MainActor private final class TimingHostPeer: HostSessionPeer {
     var onPathChange: PeerPathHandler?
+    var onICEConnectivityChange: ((ICEConnectivityChange) -> Void)?
     let localCandidates = AsyncStream<ICECandidate> { $0.finish() }
     var onInput: ((InputChannelEvent) -> Void)?
     var onPointer: ((InputChannelEvent) -> Void)?
@@ -76,7 +77,7 @@ import Testing
 
 private final class TimingVideoSink: SharedDisplayVideoSink {
     func capture(
-        _ buffer: CVPixelBuffer, timestampNanoseconds: Int64, onEncoded: (@Sendable () -> Void)?
+        _ buffer: CVPixelBuffer, timestampNanoseconds: Int64, options: SharedDisplayFrameOptions
     ) -> Bool { true }
 }
 
@@ -92,6 +93,7 @@ private final class TimingVideoSink: SharedDisplayVideoSink {
         displayID: CGDirectDisplayID, configuration: SharedDisplayVideoConfiguration,
         sendingTo sink: any SharedDisplayVideoSink
     ) async throws {}
+    func refreshStaticFrame() {}
     func stop() async {}
 }
 

@@ -205,6 +205,8 @@ import Testing
         sendingTo sink: any SharedDisplayVideoSink
     ) async throws { videoSink = sink }
     func stop() async { videoSink = nil }
+    // The loopback keeps sending frames, so there is no still picture to resend.
+    func refreshStaticFrame() {}
     func deliverFrame(_ buffer: CVPixelBuffer) throws {
         _ = videoSink?.capture(buffer, timestampNanoseconds: Int64(DispatchTime.now().uptimeNanoseconds))
     }
