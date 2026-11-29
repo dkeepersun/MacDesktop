@@ -7,8 +7,8 @@ exit_status=0
 summary="Verification summary"
 verify_remaining_steps=no
 
-if [[ $# -gt 1 || (${1:-} != "" && ${1:-} != --signed) ]]; then
-    printf 'Usage: %s [--signed]\n' "$0" >&2
+if [[ $# -gt 1 || (${1:-} != "" && ${1:-} != --signed && ${1:-} != --release-ci) ]]; then
+    printf 'Usage: %s [--signed | --release-ci]\n' "$0" >&2
     exit 2
 fi
 
@@ -34,9 +34,20 @@ run_step() {
 
 test_package() (
     cd "$repo_root" &&
-        shellcheck scripts/package.sh &&
+        shellcheck scripts/package.sh scripts/release.sh scripts/{install,uninstall}-macos-server.sh &&
         bash scripts/package.sh --dry-run >/dev/null &&
-        python3 scripts/test_package.py
+        python3 scripts/test_package.py &&
+        python3 scripts/test_release.py &&
+        python3 scripts/test_macos_server_install.py
+)
+
+test_release_ci() (
+    set -e
+    work=$(mktemp -d "$repo_root/.build/release-check.XXXXXXXX") || exit
+    trap 'rm -rf "$work"' EXIT
+    "$repo_root/scripts/release.sh" --ci "$work" &&
+        cd "$repo_root" &&
+        python3 scripts/check_release.py "$work"
 )
 
 test_go() (
@@ -93,25 +104,6 @@ build_app() (
         xcodebuild "${args[@]}" "CODE_SIGNING_ALLOWED=$signing_allowed" build || exit $?
 
     app="$derived_data/Build/Products/$configuration/$1.app"
-    framework="$app/Contents/Frameworks/WebRTC.framework"
-    if [[ ! -d "$framework" ]]; then
-        printf 'Missing embedded framework: %s\n' "$framework" >&2
-        exit 1
-    fi
-
-    executable="$app/Contents/MacOS/$1"
-    framework_rpath="@executable_path/../Frameworks"
-    if ! otool -l "$executable" | awk -v rpath="$framework_rpath" '
-        $1 == "cmd" { load_command = $2 }
-        load_command == "LC_RPATH" && $1 == "path" && $2 == rpath && $3 == "(offset" && NF == 4 {
-            found = 1
-        }
-        END { exit !found }
-    '; then
-        printf 'Missing LC_RPATH %s in %s\n' "$framework_rpath" "$executable" >&2
-        exit 1
-    fi
-
     python3 "$repo_root/scripts/check_app_bundle.py" "$app"
 )
 
@@ -132,6 +124,10 @@ if [[ "${1:-}" == --signed ]]; then
     fi
     run_step "Host signed build" build_app Host Debug YES
     run_step "Controller signed build" build_app Controller Debug YES
+fi
+
+if [[ "${1:-}" == --release-ci ]]; then
+    run_step "Release DMGs and Go service" test_release_ci
 fi
 
 printf '%s | total=%ss\n' "$summary" "$((SECONDS - started_at))"
