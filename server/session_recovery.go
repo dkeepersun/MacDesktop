@@ -96,8 +96,8 @@ func (s *signaling) reconcileSessionResume(p *peer) {
 	}
 	p.resume = nil
 	if !s.mayShareSession(otherID, p.id) {
-		// Sessions only ever run within one account, and a share-code controller only with its own
-		// host; any other claim is never resumed.
+		// Sessions only run within one account, or with a host a share code grants; any other claim
+		// is never resumed.
 		p.send(interruptedSession(id))
 		return
 	}
@@ -235,8 +235,8 @@ func (s *signaling) endSession(current *session, sender deviceID, message sessio
 func (s *signaling) recordSessionEnd(sender, other deviceID, message sessionEnded) {
 	entry := s.devices[sender]
 	if counterpart := s.devices[other]; counterpart != nil && !s.mayShareSession(sender, other) {
-		// Sessions only run within one account, and a share-code controller only with its own host;
-		// a report naming any other device is ignored.
+		// Sessions only run within one account, or with a host a share code grants; a report naming
+		// any other device is ignored.
 		return
 	}
 	if entry.endReports == nil {

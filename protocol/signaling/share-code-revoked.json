@@ -1,0 +1,5 @@
+{
+  "type": "shareCodeRevoked",
+  "hostInstallationId": "host-1",
+  "reason": "主机已更换分享码"
+}

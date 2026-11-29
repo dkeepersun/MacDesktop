@@ -14,9 +14,10 @@ import (
 	"unicode/utf8"
 )
 
-// Share codes (DKS-488, ADR 0006) let someone without an account control one host. The host
-// creates its code over signaling; a controller registers with the code instead of a device
-// credential and sees and controls only that host. A code does not expire: it works until the
+// Share codes (DKS-488, ADR 0006) let a signed-in user of another account control one host. The
+// host creates its code over signaling; a controller of another account sends it on its own
+// signaling connection (DKS-508) and then sees and controls that host, and nothing else of its
+// account. A code does not expire: it works until the
 // host replaces it, or until the host's device credential is revoked (the host is removed, its
 // user deleted, or it signs in again).
 //
@@ -240,19 +241,17 @@ func (s *accountStore) shareCodeID(hostInstallationID, credentialDigest string) 
 	return ""
 }
 
-// hasDeviceCredential reports whether an installation holds a device credential of any account.
-func (s *accountStore) hasDeviceCredential(role deviceRole, installationID string) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return slices.ContainsFunc(s.data.Devices, func(d storedDeviceCredential) bool {
-		return d.Role == role && d.InstallationID == installationID
-	})
+// accountEmail is the email of an account, for naming its controllers where they borrow a host.
+func (s *accountStore) accountEmail(accountID string) string {
+	account, _ := s.account(accountID)
+	return account.Email
 }
 
-// admitShareCode checks a share code from a controller at address. Wrong codes count against the
-// address like failed sign-ins (maxFailuresPerAddress in failureWindow), so codes cannot be guessed.
-func (s *accountStore) admitShareCode(input, address string) (shareAdmission, error) {
-	attempt, wait := s.failures.begin(address)
+// admitShareCode checks a share code from a signed-in controller. Wrong codes count against each of
+// limits like failed sign-ins: the address and "account:<id>|<address>" (failureLimit), so codes
+// cannot be guessed.
+func (s *accountStore) admitShareCode(input string, limits ...string) (shareAdmission, error) {
+	attempt, wait := s.failures.begin(limits...)
 	if wait > 0 {
 		return shareAdmission{}, errTooManyShareCodeAttempts
 	}

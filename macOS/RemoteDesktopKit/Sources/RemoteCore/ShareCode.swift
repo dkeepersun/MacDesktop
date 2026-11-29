@@ -1,9 +1,9 @@
 import Foundation
 import Security
 
-/// A host's share code (DKS-488, ADR 0006): someone without an account enters it in the controller and can then see
-/// and control that one host. The host creates it and can replace it; it does not expire. It is 12 characters of
-/// Crockford's base32, shown as `XXXX-XXXX-XXXX`.
+/// A host's share code (DKS-488, ADR 0006): a signed-in user of another account adds it in the controller and can
+/// then see and control that one host (DKS-508). The host creates it and can replace it; it does not expire. It is 12
+/// characters of Crockford's base32, shown as `XXXX-XXXX-XXXX`.
 public enum ShareCode {
     static let alphabet = Set("0123456789ABCDEFGHJKMNPQRSTVWXYZ")
 
@@ -31,20 +31,43 @@ public enum ShareCode {
     }
 }
 
-/// The share code a controller connects with, and the Go service it belongs to.
-public struct StoredShareCode: Codable, Equatable, Sendable {
-    public let code: String
-    public let serverAddress: String
+/// The share codes a signed-in controller added hosts of other accounts with (DKS-508), for one account on one Go
+/// service. The controller sends them again each time it registers; they are dropped when it signs out.
+public struct SharedHostCodes: Codable, Equatable, Sendable {
+    public struct Entry: Codable, Equatable, Sendable {
+        public let code: String
+        /// The host the Go service said the code grants; `nil` until it answered.
+        public var hostInstallationID: String?
 
-    public init(code: String, serverAddress: String) {
-        self.code = code
-        self.serverAddress = serverAddress
+        public init(code: String, hostInstallationID: String? = nil) {
+            self.code = code
+            self.hostInstallationID = hostInstallationID
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case code
+            case hostInstallationID = "hostInstallationId"
+        }
     }
 
-    /// A code only works on the Go service its host is registered with.
-    public func belongs(to serverAddress: String) -> Bool {
-        StoredDeviceCredential(credential: "", accountID: "", email: "", serverAddress: self.serverAddress)
-            .belongs(to: serverAddress)
+    public let accountID: String
+    public let serverAddress: String
+    public var entries: [Entry]
+
+    public init(accountID: String, serverAddress: String, entries: [Entry] = []) {
+        self.accountID = accountID
+        self.serverAddress = serverAddress
+        self.entries = entries
+    }
+
+    /// The codes belong to this sign-in: the same account on the same Go service.
+    public func belong(to credential: StoredDeviceCredential) -> Bool {
+        accountID == credential.accountID && credential.belongs(to: serverAddress)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case accountID = "accountId"
+        case serverAddress, entries
     }
 }
 

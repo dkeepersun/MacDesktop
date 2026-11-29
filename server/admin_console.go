@@ -172,9 +172,8 @@ func (c *adminConsole) servePage(w http.ResponseWriter, r *http.Request) {
 	c.render(w, http.StatusOK, page)
 }
 
-// deviceGroups lists devices under the account their credential belongs to. Controllers admitted
-// with a share code (DKS-488) and devices that registered with the access key before D-10 hold no
-// credential and are listed in groups of their own.
+// deviceGroups lists devices under the account their credential belongs to. Devices that
+// registered with the access key before D-10 belong to no account and are listed separately.
 func (c *adminConsole) deviceGroups() []consoleDeviceGroup {
 	registered := c.signaling.registeredDevices()
 	credentialed := c.accounts.credentialedDevices()
@@ -186,16 +185,14 @@ func (c *adminConsole) deviceGroups() []consoleDeviceGroup {
 		// Not registered since signing in: never seen online.
 		byID[id] = consoleDevice{Role: d.Role, InstallationID: d.InstallationID, Name: d.Name}
 	}
-	var unlinked, shared []consoleDevice
+	var unlinked []consoleDevice
 	for _, d := range registered {
 		id := deviceID{role: d.Role, installationID: d.InstallationID}
 		device := consoleDevice{
 			Role: d.Role, InstallationID: d.InstallationID, Name: d.Name, AppVersion: d.AppVersion,
 			ProtocolVersion: d.ProtocolVersion, Online: d.Online, LastSeen: d.LastSeen,
 		}
-		if d.ViaShareCode {
-			shared = append(shared, device)
-		} else if _, linked := owners[id]; linked {
+		if _, linked := owners[id]; linked {
 			byID[id] = device
 		} else {
 			unlinked = append(unlinked, device)
@@ -211,13 +208,6 @@ func (c *adminConsole) deviceGroups() []consoleDeviceGroup {
 		}
 		sortConsoleDevices(group.Devices)
 		groups = append(groups, group)
-	}
-	if len(shared) > 0 {
-		groups = append(groups, consoleDeviceGroup{
-			Title:   "通过分享码连接",
-			Note:    "这些控制端没有账号，用主机的分享码连接，名字后面标着「（通过分享码）」。主机换码后它们立即断开；断开后不再列在这里。",
-			Devices: shared,
-		})
 	}
 	if len(unlinked) > 0 {
 		groups = append(groups, consoleDeviceGroup{

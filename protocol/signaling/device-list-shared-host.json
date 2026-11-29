@@ -1,0 +1,20 @@
+{
+  "type": "deviceList",
+  "devices": [
+    {
+      "role": "controller",
+      "name": "Guest MacBook",
+      "installationId": "guest-1",
+      "online": true
+    },
+    {
+      "role": "host",
+      "name": "Mac mini",
+      "installationId": "host-1",
+      "online": true,
+      "status": ["inSession"],
+      "inUseBy": {"name": "另一位使用者", "installationId": ""},
+      "shared": true
+    }
+  ]
+}

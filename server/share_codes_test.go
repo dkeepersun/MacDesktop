@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"slices"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -15,11 +15,13 @@ import (
 	"golang.org/x/crypto/bcrypt"
 )
 
-// shareTest is a credentialTest whose signaling offers share codes, with an owner whose host
-// host-1 ("Mac mini") is signed in and registered.
+// shareTest is a credentialTest whose signaling offers share codes. The owner's host host-1 ("Mac
+// mini") is signed in and registered; guest@example.com is another account, whose controllers borrow
+// it with its share code.
 type shareTest struct {
 	*credentialTest
 	ownerID        string
+	guestID        string
 	hostCredential string
 	host           *websocket.Conn
 }
@@ -28,7 +30,7 @@ func newShareTest(t *testing.T) *shareTest {
 	t.Helper()
 	c := newCredentialTest(t)
 	c.signaling.shareCodes = c.accounts
-	s := &shareTest{credentialTest: c, ownerID: c.account("owner@example.com")}
+	s := &shareTest{credentialTest: c, ownerID: c.account("owner@example.com"), guestID: c.account("guest@example.com")}
 	s.hostCredential = c.signIn("owner@example.com", roleHost, "host-1", "Mac mini")
 	s.host = s.connectHost(s.hostCredential)
 	if state := receiveType[shareCodeState](t, s.host, typeShareCodeState); state.CodeID != "" {
@@ -59,15 +61,68 @@ func (s *shareTest) createCode(host *websocket.Conn) shareCode {
 	return created
 }
 
-// connectGuest registers a controller without an account, with a share code.
-func (s *shareTest) connectGuest(installationID, code string) *websocket.Conn {
+// connectGuest signs a controller in to guest@example.com and registers it, and waits for its first
+// device list: only itself.
+func (s *shareTest) connectGuest(installationID string) *websocket.Conn {
 	s.t.Helper()
+	credential := s.signIn("guest@example.com", roleController, installationID, "Guest MacBook")
 	connection := dialPeer(s.t, s.server)
 	send(s.t, connection, map[string]any{
 		"type": typeRegisterController, "installationId": installationID, "name": "Guest MacBook",
-		"shareCode": code, "sessionResume": map[string]any{},
+		"deviceCredential": credential, "sessionResume": map[string]any{},
 	})
+	expectDevicesContaining(s.t, connection, guestSelf(installationID))
 	return connection
+}
+
+// expectDevicesContaining skips device lists until one holds want, and returns it.
+func expectDevicesContaining(t *testing.T, connection *websocket.Conn, want device) []device {
+	t.Helper()
+	for range 8 {
+		list := receiveType[deviceList](t, connection, typeDeviceList)
+		for _, d := range list.Devices {
+			if reflect.DeepEqual(d, want) {
+				return list.Devices
+			}
+		}
+	}
+	t.Fatalf("no device list held %#v", want)
+	panic("unreachable")
+}
+
+// useCode sends a share code on a signed-in controller's connection and returns the answer's type.
+func (s *shareTest) useCode(controller *websocket.Conn, code string) envelope {
+	s.t.Helper()
+	send(s.t, controller, map[string]any{"type": typeUseShareCode, "code": code})
+	for range 8 {
+		answer := receive[envelope](s.t, controller)
+		if answer.Type == typeShareCodeAccepted || answer.Type == typeShareCodeRejected {
+			return answer
+		}
+	}
+	s.t.Fatal("no answer to useShareCode")
+	panic("unreachable")
+}
+
+// expectRejected sends a share code and expects shareCodeRejected with reason; the connection stays.
+func (s *shareTest) expectRejected(controller *websocket.Conn, code, reason string) {
+	s.t.Helper()
+	send(s.t, controller, map[string]any{"type": typeUseShareCode, "code": code})
+	if rejected := receiveType[shareCodeRejected](s.t, controller, typeShareCodeRejected); rejected.Reason != reason || rejected.Code != code {
+		s.t.Fatalf("rejected %#v; want reason %q", rejected, reason)
+	}
+}
+
+// borrow signs a guest controller in and adds host-1 with code; its list then holds host-1, shared.
+func (s *shareTest) borrow(installationID, code string) *websocket.Conn {
+	s.t.Helper()
+	guest := s.connectGuest(installationID)
+	send(s.t, guest, map[string]any{"type": typeUseShareCode, "code": code})
+	if accepted := receiveType[shareCodeAccepted](s.t, guest, typeShareCodeAccepted); accepted.HostInstallationID != "host-1" || accepted.Code != code {
+		s.t.Fatalf("accepted %#v", accepted)
+	}
+	expectDevicesContaining(s.t, guest, sharedHostOne)
+	return guest
 }
 
 func expectCloseReason(t *testing.T, connection *websocket.Conn, status websocket.StatusCode, reason string) {
@@ -87,7 +142,51 @@ func expectCloseReason(t *testing.T, connection *websocket.Conn, status websocke
 	}
 }
 
-var guestSeesHost = device{Role: roleHost, InstallationID: "host-1", Name: "Mac mini", Online: true}
+// expectRevoked waits for the controller to lose host-1 with reason, and its list to drop it.
+func expectRevoked(t *testing.T, guest *websocket.Conn, installationID, reason string) {
+	t.Helper()
+	revoked := receiveType[shareCodeRevoked](t, guest, typeShareCodeRevoked)
+	if revoked.HostInstallationID != "host-1" || revoked.Reason != reason {
+		t.Fatalf("revoked %#v; want host-1 and %q", revoked, reason)
+	}
+	expectDevicesEventually(t, guest, guestSelf(installationID))
+}
+
+func guestSelf(installationID string) device {
+	return device{Role: roleController, InstallationID: installationID, Name: "Guest MacBook", Online: true}
+}
+
+var (
+	hostOne       = device{Role: roleHost, InstallationID: "host-1", Name: "Mac mini", Online: true}
+	sharedHostOne = device{Role: roleHost, InstallationID: "host-1", Name: "Mac mini", Online: true, Shared: true}
+)
+
+const guestLabel = "Guest MacBook（guest@example.com，通过分享码）"
+
+// startGuestSession starts a session between a borrowing controller and host-1.
+func (s *shareTest) startGuestSession(guest *websocket.Conn, host *websocket.Conn) string {
+	s.t.Helper()
+	requestSession(s.t, guest)
+	started := receiveType[sessionStarted](s.t, guest, typeSessionStarted)
+	atHost := receiveType[sessionStarted](s.t, host, typeSessionStarted)
+	if atHost.SessionID != started.SessionID {
+		s.t.Fatalf("host started %q; controller started %q", atHost.SessionID, started.SessionID)
+	}
+	return started.SessionID
+}
+
+// expectSharedSessionEnded checks that both ends were told the session ended.
+func expectSharedSessionEnded(t *testing.T, guest, host *websocket.Conn, sessionID string) {
+	t.Helper()
+	if ended := receiveType[sessionEnded](t, host, typeSessionEnded); ended.SessionID != sessionID || ended.Reason != reasonControllerDisconnected {
+		t.Fatalf("the host got %#v", ended)
+	}
+	if guest != nil {
+		if ended := receiveType[sessionEnded](t, guest, typeSessionEnded); ended.SessionID != sessionID || ended.Reason != reasonHostDisconnected {
+			t.Fatalf("the guest got %#v", ended)
+		}
+	}
+}
 
 func TestShareCodesAreRandomAndTypedForgivingly(t *testing.T) {
 	seen := make(map[string]bool)
@@ -113,67 +212,6 @@ func TestShareCodesAreRandomAndTypedForgivingly(t *testing.T) {
 			t.Errorf("normalizeShareCode(%q) = %q; want it refused", input, got)
 		}
 	}
-}
-
-func TestAShareCodeLetsAControllerWithoutAnAccountSeeAndControlOnlyItsHost(t *testing.T) {
-	s := newShareTest(t)
-	s.connect(roleHost, "host-2", "Office iMac", s.signIn("owner@example.com", roleHost, "host-2", "Office iMac"))
-	owner := s.connect(roleController, "controller-owner", "Owner MacBook",
-		s.signIn("owner@example.com", roleController, "controller-owner", "Owner MacBook"))
-	ownerDevices := []device{
-		{Role: roleController, InstallationID: "controller-owner", Name: "Owner MacBook", Online: true},
-		guestSeesHost,
-		{Role: roleHost, InstallationID: "host-2", Name: "Office iMac", Online: true},
-	}
-	expectDevicesEventually(t, owner, ownerDevices...)
-	code := s.createCode(s.host)
-
-	guest := s.connectGuest("guest-1", strings.ToLower(code.Code))
-	expectDevicesEventually(t, guest, guestSeesHost)
-	// The owner's list does not show the guest.
-	expectDevicesEventually(t, owner, ownerDevices...)
-
-	send(t, guest, sessionRequest{envelope: envelope{Type: typeSessionRequest}, HostInstallationID: "host-2"})
-	if rejected := receiveType[sessionRejected](t, guest, typeSessionRejected); rejected.Reason != reasonHostDisconnected {
-		t.Fatalf("a request for another host of the account got %#v", rejected)
-	}
-	requestSession(t, guest)
-	started := receiveType[sessionStarted](t, guest, typeSessionStarted)
-	atHost := receiveType[sessionStarted](t, s.host, typeSessionStarted)
-	if atHost.SessionID != started.SessionID || atHost.ControllerName != "Guest MacBook（通过分享码）" {
-		t.Fatalf("the host got %#v", atHost)
-	}
-	if sessions := s.signaling.adminSnapshot().Sessions; len(sessions) != 1 ||
-		sessions[0].ControllerName != "Guest MacBook（通过分享码）" {
-		t.Fatalf("the admin console shows %#v", sessions)
-	}
-	if devices := s.accounts.credentialedDevices(); len(devices) != 3 {
-		t.Fatalf("the guest got a device credential: %#v", devices)
-	}
-}
-
-func TestReplacingTheShareCodeDisconnectsItsControllersAndRetiresTheOldCode(t *testing.T) {
-	s := newShareTest(t)
-	old := s.createCode(s.host)
-	guest := s.connectGuest("guest-1", old.Code)
-	expectDevicesEventually(t, guest, guestSeesHost)
-	requestSession(t, guest)
-	started := receiveType[sessionStarted](t, guest, typeSessionStarted)
-	receiveType[sessionStarted](t, s.host, typeSessionStarted)
-
-	replaced := s.createCode(s.host)
-	if replaced.Code == old.Code || replaced.CodeID == old.CodeID {
-		t.Fatalf("the replacement %#v repeats %#v", replaced, old)
-	}
-	expectCloseReason(t, guest, shareCodeEnded, shareCodeReplacedReason)
-	ended := receiveType[sessionEnded](t, s.host, typeSessionEnded)
-	if ended.SessionID != started.SessionID || ended.Reason != reasonControllerDisconnected {
-		t.Fatalf("the host got %#v", ended)
-	}
-
-	expectCloseReason(t, s.connectGuest("guest-1", old.Code), shareCodeEnded, shareCodeRejectedReason)
-	again := s.connectGuest("guest-1", replaced.Code)
-	expectDevicesEventually(t, again, guestSeesHost)
 }
 
 func TestShareCodesSurviveARestartAndAreStoredOnlyAsDigests(t *testing.T) {
@@ -233,147 +271,12 @@ func TestAHostLearnsItsCurrentShareCodeWhenItRegisters(t *testing.T) {
 		s.signIn("owner@example.com", roleController, "controller-owner", "Owner MacBook"))
 	expectDevicesEventually(t, owner,
 		device{Role: roleController, InstallationID: "controller-owner", Name: "Owner MacBook", Online: true},
-		guestSeesHost,
+		hostOne,
 		device{Role: roleHost, InstallationID: "host-2", Name: "Office iMac", Online: true})
 	send(t, owner, sessionRequest{envelope: envelope{Type: typeSessionRequest}, HostInstallationID: "host-2"})
 	if first := receive[envelope](t, older); first.Type != typeSessionStarted {
 		t.Fatalf("a host that does not offer share codes first received %q", first.Type)
 	}
-}
-
-func TestWrongShareCodesCountAgainstTheAddressLikeFailedSignIns(t *testing.T) {
-	s := newShareTest(t)
-	code := s.createCode(s.host)
-	for range maxFailuresPerAddress {
-		if _, err := s.accounts.admitShareCode("ABCD-EFGH-JKMN", "address:192.0.2.1"); err != errShareCodeRejected {
-			t.Fatalf("a wrong code: %v", err)
-		}
-	}
-	if _, err := s.accounts.admitShareCode(code.Code, "address:192.0.2.1"); err != errTooManyShareCodeAttempts {
-		t.Fatalf("the right code after %d wrong ones: %v", maxFailuresPerAddress, err)
-	}
-	if _, err := s.accounts.admitShareCode(code.Code, "address:192.0.2.2"); err != nil {
-		t.Fatalf("another address: %v", err)
-	}
-	// Over signaling, the test server's 127.0.0.1 locks out the same way.
-	for range maxFailuresPerAddress {
-		s.accounts.admitShareCode("ABCD-EFGH-JKMN", "address:127.0.0.1")
-	}
-	expectCloseReason(t, s.connectGuest("guest-1", code.Code), shareCodeRefused, shareCodeAttemptsReason)
-}
-
-func TestAShareCodeStopsWorkingWhenItsHostIsRemoved(t *testing.T) {
-	s := newShareTest(t)
-	code := s.createCode(s.host)
-	guest := s.connectGuest("guest-1", code.Code)
-	expectDevicesEventually(t, guest, guestSeesHost)
-	dropped, revoked, err := s.signaling.dropDevice(deviceID{role: roleHost, installationID: "host-1"},
-		func() (bool, error) { return s.accounts.removeDevice(roleHost, "host-1") })
-	if err != nil || !dropped || !revoked {
-		t.Fatalf("drop host = %t, %t, %v", dropped, revoked, err)
-	}
-	expectCloseReason(t, guest, shareCodeEnded, shareHostRemovedReason)
-	expectCloseReason(t, s.connectGuest("guest-1", code.Code), shareCodeEnded, shareCodeRejectedReason)
-}
-
-func TestTheAdminDisconnectsAShareCodeControllerSoItForgetsTheCode(t *testing.T) {
-	s := newShareTest(t)
-	code := s.createCode(s.host)
-	guest := s.connectGuest("guest-1", code.Code)
-	expectDevicesEventually(t, guest, guestSeesHost)
-	dropped, revoked, err := s.signaling.dropDevice(deviceID{role: roleController, installationID: "guest-1"},
-		func() (bool, error) { return s.accounts.removeDevice(roleController, "guest-1") })
-	if err != nil || !dropped || revoked {
-		t.Fatalf("drop the guest = %t, %t, %v", dropped, revoked, err)
-	}
-	expectCloseReason(t, guest, shareCodeEnded, shareRemovedByAdminReason)
-}
-
-func TestAShareCodeStopsWorkingWhenItsUserIsDeleted(t *testing.T) {
-	s := newShareTest(t)
-	code := s.createCode(s.host)
-	guest := s.connectGuest("guest-1", code.Code)
-	expectDevicesEventually(t, guest, guestSeesHost)
-	if err := s.signaling.dropAccount(s.ownerID, func() error { return s.accounts.deleteAccount(s.ownerID) }); err != nil {
-		t.Fatal(err)
-	}
-	expectCloseReason(t, guest, shareCodeEnded, shareUserDeletedReason)
-	expectCloseReason(t, s.connectGuest("guest-1", code.Code), shareCodeEnded, shareCodeRejectedReason)
-}
-
-func TestAShareCodeStopsWorkingWhenItsHostSignsInAgain(t *testing.T) {
-	s := newShareTest(t)
-	code := s.createCode(s.host)
-	guest := s.connectGuest("guest-1", code.Code)
-	expectDevicesEventually(t, guest, guestSeesHost)
-	credential := s.signIn("owner@example.com", roleHost, "host-1", "Mac mini")
-	if state := receiveType[shareCodeState](t, s.connectHost(credential), typeShareCodeState); state.CodeID != "" {
-		t.Fatalf("after signing in again the host still has %q", state.CodeID)
-	}
-	expectCloseReason(t, guest, shareCodeEnded, shareHostSignedInReason)
-	expectCloseReason(t, s.connectGuest("guest-1", code.Code), shareCodeEnded, shareCodeRejectedReason)
-}
-
-func TestAPasswordResetKeepsTheShareCodeControllers(t *testing.T) {
-	s := newShareTest(t)
-	code := s.createCode(s.host)
-	guest := s.connectGuest("guest-1", code.Code)
-	expectDevicesEventually(t, guest, guestSeesHost)
-	owner := s.connect(roleController, "controller-owner", "Owner MacBook",
-		s.signIn("owner@example.com", roleController, "controller-owner", "Owner MacBook"))
-	if err := s.accounts.resetPassword(s.ownerID, "another password"); err != nil {
-		t.Fatal(err)
-	}
-	s.signaling.signOutControllers(s.ownerID)
-	expectClose(t, owner, invalidDeviceCredential, 5*time.Second)
-	requestSession(t, guest)
-	receiveType[sessionStarted](t, guest, typeSessionStarted)
-}
-
-func TestShareCodeRegistrationsAreOnlyForControllersAndAreNotSaved(t *testing.T) {
-	s := newShareTest(t)
-	code := s.createCode(s.host)
-	for name, message := range map[string]map[string]any{
-		"a host with a share code": {"type": typeRegisterHost, "installationId": "host-2", "name": "iMac", "shareCode": code.Code},
-		"a share code and a credential": {"type": typeRegisterController, "installationId": "guest-1", "name": "MacBook",
-			"shareCode": code.Code, "deviceCredential": s.hostCredential},
-	} {
-		connection := dialPeer(t, s.server)
-		send(t, connection, message)
-		t.Run(name, func(t *testing.T) { expectClose(t, connection, websocket.StatusPolicyViolation, 5*time.Second) })
-	}
-	// A controller asking for a share code is refused too: only hosts create them.
-	owner := s.connect(roleController, "controller-owner", "Owner MacBook",
-		s.signIn("owner@example.com", roleController, "controller-owner", "Owner MacBook"))
-	send(t, owner, map[string]any{"type": typeCreateShareCode})
-	expectClose(t, owner, websocket.StatusPolicyViolation, 5*time.Second)
-
-	// Save the registry from now on; the server is already running, so load it under the lock.
-	dir := t.TempDir()
-	s.signaling.mu.Lock()
-	err := s.signaling.loadDeviceRegistry(dir)
-	s.signaling.mu.Unlock()
-	if err != nil {
-		t.Fatal(err)
-	}
-	guest := s.connectGuest("guest-1", code.Code)
-	expectDevicesEventually(t, guest, guestSeesHost)
-	saved, err := os.ReadFile(filepath.Join(dir, deviceRegistryFilename))
-	if err != nil || !strings.Contains(string(saved), "controller-owner") {
-		t.Fatalf("devices.json: %s, %v", saved, err)
-	}
-	if strings.Contains(string(saved), "guest-1") {
-		t.Fatalf("devices.json holds the share-code controller: %s", saved)
-	}
-}
-
-func TestAGoServiceWithoutShareCodesRefusesThem(t *testing.T) {
-	c := newCredentialTest(t)
-	connection := dialPeer(t, c.server)
-	send(t, connection, map[string]any{
-		"type": typeRegisterController, "installationId": "guest-1", "name": "MacBook", "shareCode": "ABCD-EFGH-JKMN",
-	})
-	expectCloseReason(t, connection, shareCodeEnded, shareCodeRejectedReason)
 }
 
 func TestAShareCodeFileThatDoesNotDecodeStopsTheStart(t *testing.T) {
@@ -399,159 +302,318 @@ func TestAShareCodeFileThatDoesNotDecodeStopsTheStart(t *testing.T) {
 	}
 }
 
-func TestAShareCodeCannotTakeOverAnAccountsControllerInstallation(t *testing.T) {
+func TestARegistrationWithOnlyAShareCodeIsToldToSignIn(t *testing.T) {
 	s := newShareTest(t)
+	code := s.createCode(s.host)
+	connection := dialPeer(t, s.server)
+	send(t, connection, map[string]any{
+		"type": typeRegisterController, "installationId": "guest-1", "name": "Guest MacBook", "shareCode": code.Code,
+	})
+	expectCloseReason(t, connection, upgradeRequired, signInRequiredReason)
+}
+
+func TestASignedInControllerAddsOnlyTheHostOfItsShareCode(t *testing.T) {
+	s := newShareTest(t)
+	s.connect(roleHost, "host-2", "Office iMac", s.signIn("owner@example.com", roleHost, "host-2", "Office iMac"))
 	owner := s.connect(roleController, "controller-owner", "Owner MacBook",
 		s.signIn("owner@example.com", roleController, "controller-owner", "Owner MacBook"))
-	receiveType[deviceList](t, owner, typeDeviceList)
-	s.account("other@example.com")
-	other := s.connect(roleController, "controller-other", "Other MacBook",
-		s.signIn("other@example.com", roleController, "controller-other", "Other MacBook"))
-	receiveType[deviceList](t, other, typeDeviceList)
-	// Signed in once, offline now: its credential still counts.
-	s.signIn("other@example.com", roleController, "controller-offline", "Old MacBook")
+	ownerDevices := []device{
+		{Role: roleController, InstallationID: "controller-owner", Name: "Owner MacBook", Online: true},
+		hostOne,
+		{Role: roleHost, InstallationID: "host-2", Name: "Office iMac", Online: true},
+	}
+	expectDevicesEventually(t, owner, ownerDevices...)
 	code := s.createCode(s.host)
-	requestSession(t, owner)
-	started := receiveType[sessionStarted](t, owner, typeSessionStarted)
-	receiveType[sessionStarted](t, s.host, typeSessionStarted)
 
-	for _, installationID := range []string{"controller-owner", "controller-other", "controller-offline"} {
-		expectCloseReason(t, s.connectGuest(installationID, code.Code), shareCodeRefused, shareDeviceInUseReason)
+	// Before the code, the guest sees only its own account; it cannot reach the owner's host.
+	guest := s.connectGuest("guest-1")
+	requestSession(t, guest)
+	if rejected := receiveType[sessionRejected](t, guest, typeSessionRejected); rejected.Reason != reasonHostDisconnected {
+		t.Fatalf("a request before the code got %#v", rejected)
 	}
-	// The owner's session and both controllers are untouched.
-	send(t, owner, sessionEnded{envelope: envelope{Type: typeSessionEnded}, SessionID: started.SessionID, Reason: reasonPeerEnded})
-	if ended := receiveType[sessionEnded](t, s.host, typeSessionEnded); ended.SessionID != started.SessionID || ended.Reason != reasonPeerEnded {
-		t.Fatalf("the host got %#v", ended)
+	send(t, guest, map[string]any{"type": typeUseShareCode, "code": strings.ToLower(code.Code)})
+	if accepted := receiveType[shareCodeAccepted](t, guest, typeShareCodeAccepted); accepted.HostInstallationID != "host-1" {
+		t.Fatalf("accepted %#v", accepted)
 	}
-	if devices := s.signaling.registeredDevices(); slices.ContainsFunc(devices, func(d registeredDeviceSnapshot) bool { return d.ViaShareCode }) {
-		t.Fatalf("a share-code controller registered: %#v", devices)
+	expectDevicesEventually(t, guest, guestSelf("guest-1"), sharedHostOne)
+	// The owner's account does not see the guest.
+	s.signaling.mu.Lock()
+	ownerSees := s.signaling.accountDeviceList(s.ownerID)
+	s.signaling.mu.Unlock()
+	if !reflect.DeepEqual(ownerSees, ownerDevices) {
+		t.Fatalf("the owner's account sees %#v", ownerSees)
+	}
+
+	send(t, guest, sessionRequest{envelope: envelope{Type: typeSessionRequest}, HostInstallationID: "host-2"})
+	if rejected := receiveType[sessionRejected](t, guest, typeSessionRejected); rejected.Reason != reasonHostDisconnected {
+		t.Fatalf("a request for another host of the account got %#v", rejected)
+	}
+	requestSession(t, guest)
+	started := receiveType[sessionStarted](t, guest, typeSessionStarted)
+	atHost := receiveType[sessionStarted](t, s.host, typeSessionStarted)
+	if atHost.SessionID != started.SessionID || atHost.ControllerName != guestLabel {
+		t.Fatalf("the host got %#v", atHost)
+	}
+	if sessions := s.signaling.adminSnapshot().Sessions; len(sessions) != 1 || sessions[0].ControllerName != guestLabel {
+		t.Fatalf("the admin console shows %#v", sessions)
 	}
 }
 
-func TestAShareCodeControllerDoesNotLearnTheInstallationIDInUse(t *testing.T) {
+func TestAWrongShareCodeIsRejectedWithoutDisconnecting(t *testing.T) {
+	s := newShareTest(t)
+	code := s.createCode(s.host)
+	guest := s.connectGuest("guest-1")
+	s.expectRejected(guest, "ABCD-EFGH-JKMN", shareCodeRejectedReason)
+	s.expectRejected(guest, "not a code", shareCodeRejectedReason)
+	if answer := s.useCode(guest, code.Code); answer.Type != typeShareCodeAccepted {
+		t.Fatalf("the right code after wrong ones: %q", answer.Type)
+	}
+}
+
+func TestWrongShareCodesCountAgainstTheAccountAndTheAddress(t *testing.T) {
+	s := newShareTest(t)
+	code := s.createCode(s.host)
+	guest := s.connectGuest("guest-1")
+	for range maxFailuresPerAccount {
+		s.expectRejected(guest, "ABCD-EFGH-JKMN", shareCodeRejectedReason)
+	}
+	s.expectRejected(guest, code.Code, shareCodeAttemptsReason)
+	if _, err := s.accounts.admitShareCode(code.Code, "address:192.0.2.9", "account:other|address:192.0.2.9"); err != nil {
+		t.Fatalf("another account elsewhere: %v", err)
+	}
+}
+
+func TestReplacingTheShareCodeTakesTheHostAwayAndEndsTheSession(t *testing.T) {
+	s := newShareTest(t)
+	old := s.createCode(s.host)
+	guest := s.borrow("guest-1", old.Code)
+	id := s.startGuestSession(guest, s.host)
+
+	replaced := s.createCode(s.host)
+	expectSharedSessionEnded(t, guest, s.host, id)
+	expectRevoked(t, guest, "guest-1", shareCodeReplacedReason)
+	// The guest stays connected: the old code is refused, the new one works.
+	s.expectRejected(guest, old.Code, shareCodeRejectedReason)
+	if answer := s.useCode(guest, replaced.Code); answer.Type != typeShareCodeAccepted {
+		t.Fatalf("the new code: %q", answer.Type)
+	}
+}
+
+func TestTheHostSigningOutTakesItAwayFromItsGuests(t *testing.T) {
+	s := newShareTest(t)
+	code := s.createCode(s.host)
+	guest := s.borrow("guest-1", code.Code)
+	// The host sends it as the final message before it closes signaling.
+	send(t, s.host, map[string]any{"type": typeDeleteShareCode})
+	expectRevoked(t, guest, "guest-1", shareHostSignedOutReason)
+	s.expectRejected(guest, code.Code, shareCodeRejectedReason)
+	if id := s.accounts.shareCodeID("host-1", digest(s.hostCredential)); id != "" {
+		t.Fatalf("the code %q is still stored", id)
+	}
+}
+
+func TestTheHostSigningInAgainTakesItAwayFromItsGuests(t *testing.T) {
+	s := newShareTest(t)
+	code := s.createCode(s.host)
+	guest := s.borrow("guest-1", code.Code)
+	credential := s.signIn("owner@example.com", roleHost, "host-1", "Mac mini")
+	if state := receiveType[shareCodeState](t, s.connectHost(credential), typeShareCodeState); state.CodeID != "" {
+		t.Fatalf("after signing in again the host still has %q", state.CodeID)
+	}
+	expectRevoked(t, guest, "guest-1", shareHostSignedInReason)
+	s.expectRejected(guest, code.Code, shareCodeRejectedReason)
+}
+
+func TestRemovingTheHostTakesItAwayFromItsGuests(t *testing.T) {
+	s := newShareTest(t)
+	code := s.createCode(s.host)
+	guest := s.borrow("guest-1", code.Code)
+	id := s.startGuestSession(guest, s.host)
+	dropped, revoked, err := s.signaling.dropDevice(deviceID{role: roleHost, installationID: "host-1"},
+		func() (bool, error) { return s.accounts.removeDevice(roleHost, "host-1") })
+	if err != nil || !dropped || !revoked {
+		t.Fatalf("drop host = %t, %t, %v", dropped, revoked, err)
+	}
+	if ended := receiveType[sessionEnded](t, guest, typeSessionEnded); ended.SessionID != id {
+		t.Fatalf("the guest got %#v", ended)
+	}
+	if revoked := receiveType[shareCodeRevoked](t, guest, typeShareCodeRevoked); revoked.Reason != shareHostRemovedReason {
+		t.Fatalf("revoked %#v", revoked)
+	}
+	s.expectRejected(guest, code.Code, shareCodeRejectedReason)
+}
+
+func TestDeletingTheHostsUserTakesItAwayFromItsGuests(t *testing.T) {
+	s := newShareTest(t)
+	code := s.createCode(s.host)
+	guest := s.borrow("guest-1", code.Code)
+	if err := s.signaling.dropAccount(s.ownerID, func() error { return s.accounts.deleteAccount(s.ownerID) }); err != nil {
+		t.Fatal(err)
+	}
+	expectRevoked(t, guest, "guest-1", shareUserDeletedReason)
+	s.expectRejected(guest, code.Code, shareCodeRejectedReason)
+}
+
+func TestDeletingTheGuestsUserDropsItsControllerButNotTheHost(t *testing.T) {
+	s := newShareTest(t)
+	code := s.createCode(s.host)
+	guest := s.borrow("guest-1", code.Code)
+	id := s.startGuestSession(guest, s.host)
+	if err := s.signaling.dropAccount(s.guestID, func() error { return s.accounts.deleteAccount(s.guestID) }); err != nil {
+		t.Fatal(err)
+	}
+	expectClose(t, guest, deviceRemoved, 5*time.Second)
+	if ended := receiveType[sessionEnded](t, s.host, typeSessionEnded); ended.SessionID != id {
+		t.Fatalf("the host got %#v", ended)
+	}
+	if s.accounts.shareCodeID("host-1", digest(s.hostCredential)) != code.CodeID {
+		t.Fatal("deleting the guest's user changed the host's share code")
+	}
+}
+
+func TestAGuestThatLeavesSignalingEndsItsSharedSessionAndSendsItsCodeAgain(t *testing.T) {
+	s := newShareTest(t)
+	// A host that resumes sessions: an account controller's interrupted session would wait for it.
+	s.host.Close(websocket.StatusNormalClosure, "")
+	host := dialPeer(t, s.server)
+	send(t, host, map[string]any{
+		"type": typeRegisterHost, "installationId": "host-1", "name": "Mac mini",
+		"deviceCredential": s.hostCredential, "supportsShareCodes": true, "sessionResume": map[string]any{},
+	})
+	receiveType[shareCodeState](t, host, typeShareCodeState)
+	code := s.createCode(host)
+	guest := s.borrow("guest-1", code.Code)
+	id := s.startGuestSession(guest, host)
+	open := true
+	send(t, guest, inputChannelReady{envelope: envelope{Type: typeInputChannelReady}, SessionID: id, Open: &open})
+	send(t, host, inputChannelReady{envelope: envelope{Type: typeInputChannelReady}, SessionID: id, Open: &open})
+	// The signaling drops while P2P would carry on: the host is told at once, so no shared session
+	// outlives what the Go service can end when the code is replaced.
+	guest.CloseNow()
+	if ended := receiveType[sessionEnded](t, host, typeSessionEnded); ended.SessionID != id {
+		t.Fatalf("the host got %#v", ended)
+	}
+	// Reconnected, it sees only its own account until it sends the code again.
+	again := s.connectGuest("guest-1")
+	if answer := s.useCode(again, code.Code); answer.Type != typeShareCodeAccepted {
+		t.Fatalf("the code again: %q", answer.Type)
+	}
+	expectDevicesEventually(t, again, guestSelf("guest-1"), sharedHostOne)
+}
+
+func TestAShareCodeAdmitsAtMostFourControllersOfOtherAccounts(t *testing.T) {
+	s := newShareTest(t)
+	code := s.createCode(s.host)
+	var guests []*websocket.Conn
+	for i := range maxShareControllersPerHost {
+		guests = append(guests, s.borrow(fmt.Sprintf("guest-%d", i), code.Code))
+	}
+	extra := s.connectGuest("guest-extra")
+	s.expectRejected(extra, code.Code, shareHostFullReason)
+	// The owner's own controllers do not count, and the same guest asking again is fine.
+	if answer := s.useCode(guests[0], code.Code); answer.Type != typeShareCodeAccepted {
+		t.Fatalf("the same guest again: %q", answer.Type)
+	}
+	guests[1].Close(websocket.StatusNormalClosure, "")
+	waitForDevices(t, s.signaling, func(devices []registeredDeviceSnapshot) bool {
+		for _, d := range devices {
+			if d.InstallationID == "guest-1" {
+				return !d.Online
+			}
+		}
+		return false
+	})
+	if answer := s.useCode(extra, code.Code); answer.Type != typeShareCodeAccepted {
+		t.Fatalf("after a guest left: %q", answer.Type)
+	}
+}
+
+func TestAGuestCanGiveUpASharedHost(t *testing.T) {
+	s := newShareTest(t)
+	code := s.createCode(s.host)
+	guest := s.borrow("guest-1", code.Code)
+	id := s.startGuestSession(guest, s.host)
+	send(t, guest, map[string]any{"type": typeRemoveSharedHost, "hostInstallationId": "host-1"})
+	expectSharedSessionEnded(t, guest, s.host, id)
+	expectDevicesEventually(t, guest, guestSelf("guest-1"))
+}
+
+func TestAGuestSeesNeitherWhoUsesTheSharedHostNorTheirInstallation(t *testing.T) {
 	s := newShareTest(t)
 	owner := s.connect(roleController, "controller-owner", "Owner MacBook",
 		s.signIn("owner@example.com", roleController, "controller-owner", "Owner MacBook"))
 	receiveType[deviceList](t, owner, typeDeviceList)
 	code := s.createCode(s.host)
-	guest := s.connectGuest("guest-1", code.Code)
-	expectDevicesEventually(t, guest, guestSeesHost)
+	guest := s.borrow("guest-1", code.Code)
 	requestSession(t, owner)
 	receiveType[sessionStarted](t, owner, typeSessionStarted)
 	receiveType[sessionStarted](t, s.host, typeSessionStarted)
 	send(t, s.host, map[string]any{"type": typeHostState, "status": []string{hostStatusInSession}})
-	inUse := guestSeesHost
+	inUse := sharedHostOne
 	inUse.Status = []string{hostStatusInSession}
-	inUse.InUseBy = &deviceRef{Name: "Owner MacBook"}
-	expectDevicesEventually(t, guest, inUse)
+	inUse.InUseBy = &deviceRef{Name: otherUserName}
+	expectDevicesEventually(t, guest, guestSelf("guest-1"), inUse)
 }
 
-func TestAShareCodeAdmitsOnlyAFewControllersAtATimeAndForgetsThemWhenTheyLeave(t *testing.T) {
+func TestTheHostsAccountSeesTheGuestsEmail(t *testing.T) {
 	s := newShareTest(t)
-	s.account("other@example.com")
-	s.connect(roleHost, "other-host", "Other Mac", s.signIn("other@example.com", roleHost, "other-host", "Other Mac")).
-		Close(websocket.StatusNormalClosure, "")
-	code := s.createCode(s.host)
-	var guests []*websocket.Conn
-	for i := range maxShareControllersPerHost {
-		guest := s.connectGuest(fmt.Sprintf("guest-%d", i), code.Code)
-		receiveType[deviceList](t, guest, typeDeviceList)
-		guests = append(guests, guest)
-	}
-	expectCloseReason(t, s.connectGuest("guest-extra", code.Code), shareCodeRefused, shareHostFullReason)
-	// The same guest registering again replaces its own entry.
-	again := s.connectGuest("guest-0", code.Code)
-	receiveType[deviceList](t, again, typeDeviceList)
-
-	// Many registrations and disconnects leave nothing behind, so no account's offline device is pushed out.
-	again.Close(websocket.StatusNormalClosure, "")
-	for _, guest := range guests[1:] {
-		guest.Close(websocket.StatusNormalClosure, "")
-	}
-	waitForDevices(t, s.signaling, func(devices []registeredDeviceSnapshot) bool {
-		return !slices.ContainsFunc(devices, func(d registeredDeviceSnapshot) bool { return d.ViaShareCode })
-	})
-	for i := range maxOfflineDevices + 1 {
-		guest := s.connectGuest(fmt.Sprintf("flood-%d", i), code.Code)
-		receiveType[deviceList](t, guest, typeDeviceList)
-		guest.Close(websocket.StatusNormalClosure, "")
-		waitForDevices(t, s.signaling, func(devices []registeredDeviceSnapshot) bool {
-			return !slices.ContainsFunc(devices, func(d registeredDeviceSnapshot) bool { return d.ViaShareCode })
-		})
-	}
-	s.signaling.mu.Lock()
-	_, kept := s.signaling.devices[deviceID{role: roleHost, installationID: "other-host"}]
-	s.signaling.mu.Unlock()
-	if !kept {
-		t.Fatal("the other account's offline host was pushed out of the device table")
-	}
-}
-
-func TestAShareCodeControllerThatLeavesSignalingEndsItsSession(t *testing.T) {
-	s := newShareTest(t)
-	code := s.createCode(s.host)
-	guest := s.connectGuest("guest-1", code.Code)
-	expectDevicesEventually(t, guest, guestSeesHost)
-	requestSession(t, guest)
-	started := receiveType[sessionStarted](t, guest, typeSessionStarted)
-	receiveType[sessionStarted](t, s.host, typeSessionStarted)
-	open := true
-	send(t, guest, inputChannelReady{envelope: envelope{Type: typeInputChannelReady}, SessionID: started.SessionID, Open: &open})
-	// The signaling drops while P2P would carry on: the host is told at once, so no session outlives
-	// what the Go service can end when the code is replaced.
-	guest.CloseNow()
-	if ended := receiveType[sessionEnded](t, s.host, typeSessionEnded); ended.SessionID != started.SessionID {
-		t.Fatalf("the host got %#v", ended)
-	}
-}
-
-func TestShareCodeCloseReasonsFitAWebSocketClose(t *testing.T) {
-	for _, reason := range []string{
-		shareCodeRejectedReason, shareCodeAttemptsReason, shareCodeReplacedReason, shareHostRemovedReason,
-		shareUserDeletedReason, shareHostSignedInReason, shareRemovedByAdminReason, shareDeviceInUseReason,
-		shareHostFullReason, shareHostSignedOutReason,
-	} {
-		if len(reason) > 123 {
-			t.Errorf("%q is %d bytes; a close reason holds 123", reason, len(reason))
-		}
-	}
-}
-
-func TestTheAdminConsoleListsShareCodeControllersInTheirOwnGroup(t *testing.T) {
-	s := newShareTest(t)
-	code := s.createCode(s.host)
-	guest := s.connectGuest("guest-1", code.Code)
-	expectDevicesEventually(t, guest, guestSeesHost)
-	console := newAdminConsole(s.signaling, s.accounts)
-	var titles []string
-	for _, group := range console.deviceGroups() {
-		titles = append(titles, group.Title)
-		for _, d := range group.Devices {
-			if d.InstallationID == "guest-1" && group.Title != "通过分享码连接" {
-				t.Fatalf("the guest is listed under %q", group.Title)
-			}
-		}
-	}
-	if !slices.Equal(titles, []string{"owner@example.com", "通过分享码连接"}) {
-		t.Fatalf("groups %q", titles)
-	}
-}
-
-func TestSigningOutRetiresTheHostsShareCode(t *testing.T) {
-	s := newShareTest(t)
-	code := s.createCode(s.host)
-	guest := s.connectGuest("guest-1", code.Code)
-	expectDevicesEventually(t, guest, guestSeesHost)
-	// The host sends it as the final message before it closes signaling.
-	send(t, s.host, map[string]any{"type": typeDeleteShareCode})
-	expectCloseReason(t, guest, shareCodeEnded, shareHostSignedOutReason)
-	expectCloseReason(t, s.connectGuest("guest-1", code.Code), shareCodeEnded, shareCodeRejectedReason)
-	if id := s.accounts.shareCodeID("host-1", digest(s.hostCredential)); id != "" {
-		t.Fatalf("the code %q is still stored", id)
-	}
-	// Only hosts retire codes.
 	owner := s.connect(roleController, "controller-owner", "Owner MacBook",
 		s.signIn("owner@example.com", roleController, "controller-owner", "Owner MacBook"))
-	send(t, owner, map[string]any{"type": typeDeleteShareCode})
-	expectClose(t, owner, websocket.StatusPolicyViolation, 5*time.Second)
+	receiveType[deviceList](t, owner, typeDeviceList)
+	code := s.createCode(s.host)
+	guest := s.borrow("guest-1", code.Code)
+	s.startGuestSession(guest, s.host)
+	send(t, s.host, map[string]any{"type": typeHostState, "status": []string{hostStatusInSession}})
+	inUse := hostOne
+	inUse.Status = []string{hostStatusInSession}
+	inUse.InUseBy = &deviceRef{Name: guestLabel, InstallationID: "guest-1"}
+	expectDevicesEventually(t, owner,
+		device{Role: roleController, InstallationID: "controller-owner", Name: "Owner MacBook", Online: true}, inUse)
+}
+
+func TestShareCodeMessagesAreForTheirRoleOnly(t *testing.T) {
+	s := newShareTest(t)
+	code := s.createCode(s.host)
+	// Only hosts create or retire codes; only controllers use them.
+	for name, message := range map[string]map[string]any{
+		"a controller creating a code":   {"type": typeCreateShareCode},
+		"a controller retiring a code":   {"type": typeDeleteShareCode},
+		"a host using a code":            {"type": typeUseShareCode, "code": code.Code},
+		"a host giving up a shared host": {"type": typeRemoveSharedHost, "hostInstallationId": "host-1"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var connection *websocket.Conn
+			if message["type"] == typeUseShareCode || message["type"] == typeRemoveSharedHost {
+				credential := s.signIn("guest@example.com", roleHost, "guest-host", "Guest iMac")
+				connection = s.connect(roleHost, "guest-host", "Guest iMac", credential)
+			} else {
+				connection = s.connectGuest("guest-" + strings.ReplaceAll(name, " ", "-"))
+			}
+			send(t, connection, message)
+			expectClose(t, connection, websocket.StatusPolicyViolation, 5*time.Second)
+		})
+	}
+}
+
+func TestAGoServiceWithoutShareCodesRejectsThem(t *testing.T) {
+	c := newCredentialTest(t)
+	c.account("guest@example.com")
+	guest := c.connect(roleController, "guest-1", "Guest MacBook",
+		c.signIn("guest@example.com", roleController, "guest-1", "Guest MacBook"))
+	receiveType[deviceList](t, guest, typeDeviceList)
+	send(t, guest, map[string]any{"type": typeUseShareCode, "code": "ABCD-EFGH-JKMN"})
+	if rejected := receiveType[shareCodeRejected](t, guest, typeShareCodeRejected); rejected.Reason != shareCodeRejectedReason {
+		t.Fatalf("rejected %#v", rejected)
+	}
+}
+
+func TestShareCodeReasonsAreShortEnoughToShow(t *testing.T) {
+	for _, reason := range []string{
+		shareCodeRejectedReason, shareCodeAttemptsReason, shareCodeReplacedReason, shareHostRemovedReason,
+		shareUserDeletedReason, shareHostSignedInReason, shareHostSignedOutReason, shareHostFullReason,
+	} {
+		if len(reason) > 123 {
+			t.Errorf("%q is %d bytes", reason, len(reason))
+		}
+	}
 }

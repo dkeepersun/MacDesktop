@@ -11,6 +11,7 @@ struct ControllerApp: App {
     @State private var serverAddressOverride = ServerAddress.override()
     @State private var showsPermissions = false
     @State private var focusedSessionWindow: SessionWindow?
+    @State private var addsShareCode = false
 
     private var controller: ControllerSessionEngine { appDelegate.controller }
     private var account: AccountSignIn { appDelegate.account }
@@ -85,19 +86,6 @@ struct ControllerApp: App {
                     .help(signedIn.email)
                 Spacer(minLength: 0)
                 Button("退出登录") { ControllerAccountText.signOut(controller) }
-            } else if let shared = account.shareCode {
-                Text(verbatim: "分享码 \(shared.code)")
-                    .font(.callout.monospaced())
-                    .lineLimit(1)
-                Spacer(minLength: 0)
-                if case .failed(.shareCodeRefused) = controller.serverStatus {
-                    // Turned away for now (for example too many controllers on the host): the code is kept.
-                    Button("重试") {
-                        controller.connect(to: ServerAddress.resolve(override: serverAddressOverride),
-                                           retryRejectedRegistration: true)
-                    }
-                }
-                Button("停止使用分享码", action: stopUsingShareCode)
             } else {
                 Text("未登录账号")
                     .font(.callout)
@@ -121,12 +109,9 @@ struct ControllerApp: App {
                     .font(.caption)
                     .foregroundStyle(.red)
             }
-            // The forms scroll by themselves; they take the height that is left.
+            // The form scrolls by itself; it takes the height that is left.
             AccountSignInForm(account)
                 .frame(minHeight: 200)
-            Text("没有账号？用分享码连接").font(.headline)
-            ShareCodeForm(account)
-                .frame(minHeight: 130)
             HStack(alignment: .firstTextBaseline) {
                 Text(ControllerAccountText.signInEffect)
                     .font(.caption)
@@ -145,17 +130,6 @@ struct ControllerApp: App {
     private var signedInAndConnected: Bool {
         guard account.credential != nil, case .connected = controller.serverStatus else { return false }
         return true
-    }
-
-    /// Asks before giving up the share code (DKS-488), since that ends the current session.
-    private func stopUsingShareCode() {
-        let alert = NSAlert()
-        alert.messageText = "停止使用分享码？"
-        alert.informativeText = "会结束当前会话。之后要再输入分享码，或登录账号，才能连接。"
-        alert.addButton(withTitle: "停止使用")
-        alert.addButton(withTitle: "取消")
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
-        Task { await controller.signOut() }
     }
 
     private func showAccountSettings() {
@@ -273,13 +247,48 @@ struct ControllerApp: App {
     }
 
     private var hostCards: some View {
+        VStack(spacing: 0) {
+            if signedInAndConnected {
+                shareCodeRow
+                Divider()
+            }
+            hostList
+        }
+        .sheet(isPresented: $addsShareCode) {
+            AddShareCodeSheet { code in controller.addShareCode(code) }
+        }
+    }
+
+    /// Adding a host another user shared (DKS-508): only after signing in, like everything else.
+    private var shareCodeRow: some View {
+        HStack(spacing: 8) {
+            if let notice = controller.shareCodeNotice {
+                Text(notice)
+                    .font(.callout)
+                    .foregroundStyle(.red)
+                    .lineLimit(2)
+                Button("知道了", action: controller.dismissShareCodeNotice)
+                    .buttonStyle(.link)
+            } else if !controller.pendingShareCodes.isEmpty {
+                ProgressView().controlSize(.small)
+                Text("正在添加别人分享的主机…")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 0)
+            Button("用分享码添加主机…") { addsShareCode = true }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+    }
+
+    private var hostList: some View {
         Group {
             if controller.hosts.isEmpty {
                 ContentUnavailableView {
                     Label("暂无主机", systemImage: "desktopcomputer")
                 } description: {
-                    Text(account.shareCode != nil ? "分享这台主机的 Mac 现在不在线。"
-                         : signedInAndConnected ? "在 Mac mini 上安装主机并登录同一账号。"
+                    Text(signedInAndConnected ? "在 Mac mini 上安装主机并登录同一账号。"
                          : "主机连接到同一 Go 服务后会出现在这里。")
                 } actions: {
                     SettingsLink { Text("打开设置") }
@@ -315,11 +324,21 @@ struct ControllerApp: App {
                 .background(.quaternary, in: RoundedRectangle(cornerRadius: 8))
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 4) {
-                Text(host.name)
-                    .font(.headline)
-                    .foregroundStyle(.primary)
-                    .lineLimit(2)
-                    .help(host.name)
+                HStack(spacing: 6) {
+                    Text(host.name)
+                        .font(.headline)
+                        .foregroundStyle(.primary)
+                        .lineLimit(2)
+                        .help(host.name)
+                    if host.shared {
+                        Text("别人分享")
+                            .font(.caption2.weight(.medium))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(.quaternary, in: Capsule())
+                            .help("这台主机属于另一个账号，是对方用分享码分享给你的。")
+                    }
+                }
                 HStack(spacing: 6) {
                     statusDot(host.online ? .green : .gray)
                     Text(activity.statusLabel(online: host.online, at: date))
@@ -354,6 +373,11 @@ struct ControllerApp: App {
             .disabled(!serverReady || !host.online || controller.state == .reconnecting ||
                       (controller.state.active && controller.sessionHostID != host.installationID))
             .accessibilityLabel("连接 \(host.name)")
+            if host.shared {
+                Button("移除") { removeSharedHost(host) }
+                    .help("不再使用这台别人分享的主机，同时删掉存着的分享码")
+                    .accessibilityLabel("移除别人分享的 \(host.name)")
+            }
         }
         .padding(12)
         .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 11))
@@ -361,6 +385,16 @@ struct ControllerApp: App {
             RoundedRectangle(cornerRadius: 11).strokeBorder(.quaternary)
                 .allowsHitTesting(false)
         }
+    }
+
+    private func removeSharedHost(_ host: Device) {
+        let alert = NSAlert()
+        alert.messageText = "移除「\(host.name)」？"
+        alert.informativeText = "会结束和它的会话，并删掉存着的分享码。之后要再输入分享码才能使用。"
+        alert.addButton(withTitle: "移除")
+        alert.addButton(withTitle: "取消")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        controller.removeSharedHost(host)
     }
 
     private func statusDot(_ color: Color) -> some View {
@@ -473,8 +507,7 @@ private final class ControllerAppDelegate: NSObject, NSApplicationDelegate {
         let account = AccountSignIn(
             device: AccountDevice(role: .controller, installationID: identity.id, name: identity.name),
             serverAddress: ServerAddress.resolve(override: ServerAddress.override()),
-            storage: KeychainDeviceCredentialStore(for: .controller),
-            shareCodes: KeychainShareCodeStore<StoredShareCode>(for: .controller)
+            storage: KeychainDeviceCredentialStore(for: .controller)
         )
         self.account = account
         let controller = ControllerSessionEngine(
@@ -490,6 +523,7 @@ private final class ControllerAppDelegate: NSObject, NSApplicationDelegate {
             clipboardSyncEnabled: defaults.bool(forKey: clipboardPreferenceKey),
             saveClipboardSyncPreference: { defaults.set($0, forKey: clipboardPreferenceKey) },
             hostHistoryDefaults: defaults,
+            sharedHostCodes: KeychainShareCodeStore<SharedHostCodes>(for: .controller),
             sessionSettings: preferences.session,
             videoPriority: defaults.string(forKey: videoPriorityKey).flatMap(SessionVideoPriority.init(rawValue:)) ?? .quality,
             saveVideoPriority: { defaults.set($0.rawValue, forKey: videoPriorityKey) }
@@ -569,5 +603,39 @@ private final class ControllerAppDelegate: NSObject, NSApplicationDelegate {
         let hostID = await controller.shutdown(afterLastWindowClosed: afterLastWindowClosed)
         UserDefaults.standard.set(hostID, forKey: Self.resumeHostKey)
         await diagnostics.finishPendingWork(sessionStatistics: controller.sessionDiagnosticsText)
+    }
+}
+
+/// Asks for a share code someone gave you (DKS-508). The host it unlocks appears in the list, marked as shared.
+private struct AddShareCodeSheet: View {
+    let add: (String) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var code = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("用分享码添加主机").font(.headline)
+            Text("输入别人在主机设置里生成的分享码。添加后，你能连接并控制那一台主机，看不到对方账号里的其他设备。")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            TextField("分享码", text: $code, prompt: Text(verbatim: "XXXX-XXXX-XXXX"))
+                .font(.body.monospaced())
+                .onSubmit(submit)
+            HStack {
+                Spacer()
+                Button("取消", role: .cancel) { dismiss() }
+                Button("添加", action: submit)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(code.trimmingCharacters(in: .whitespaces).isEmpty)
+            }
+        }
+        .padding(20)
+        .frame(width: 380)
+    }
+
+    private func submit() {
+        add(code)
+        dismiss()
     }
 }

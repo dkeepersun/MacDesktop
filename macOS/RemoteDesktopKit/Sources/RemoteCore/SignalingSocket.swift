@@ -30,12 +30,6 @@ public enum SignalingExit: Error, Equatable {
     case credentialRejected
     /// The Go service requires a newer protocol. `nil` when its close reason names no usable App version.
     case upgradeRequired(minimumAppVersion: String?)
-    /// `4008`: the share code a controller registered with does not work (DKS-488): unknown, replaced, or its host
-    /// is gone. `reason` is the Go service's prompt, such as 「主机已更换分享码」.
-    case shareCodeEnded(reason: String)
-    /// `4009`: the Go service turns the share code away for now, for a reason that is not the code's, such as too many
-    /// controllers on the host. The App shows `reason` and keeps the code.
-    case shareCodeRefused(reason: String)
 
     public static func upgradePrompt(minimumAppVersion: String?) -> String {
         minimumAppVersion.map { "请升级到 \($0) 或更高版本" } ?? "请升级到最新版本"
@@ -54,8 +48,6 @@ public final class SignalingSocket: SignalingConnection, Sendable {
     private static let deviceRemovedCode = NWProtocolWebSocket.CloseCode.privateCode(4005)
     private static let upgradeRequiredCode = NWProtocolWebSocket.CloseCode.privateCode(4006)
     private static let credentialRejectedCode = NWProtocolWebSocket.CloseCode.privateCode(4007)
-    private static let shareCodeEndedCode = NWProtocolWebSocket.CloseCode.privateCode(4008)
-    private static let shareCodeRefusedCode = NWProtocolWebSocket.CloseCode.privateCode(4009)
     private let socket: NWConnection
     private let logger: Logger
     private let queue = DispatchQueue(label: "com.dkeepersun.macdesktop.signaling")
@@ -189,12 +181,6 @@ public final class SignalingSocket: SignalingConnection, Sendable {
                         continuation.resume(throwing: SignalingExit.deviceRemoved)
                     } else if metadata.closeCode == Self.credentialRejectedCode {
                         continuation.resume(throwing: SignalingExit.credentialRejected)
-                    } else if metadata.closeCode == Self.shareCodeEndedCode {
-                        let reason = data.flatMap { String(data: $0, encoding: .utf8) }.flatMap { $0.isEmpty ? nil : $0 }
-                        continuation.resume(throwing: SignalingExit.shareCodeEnded(reason: reason ?? "分享码无效或已更换"))
-                    } else if metadata.closeCode == Self.shareCodeRefusedCode {
-                        let reason = data.flatMap { String(data: $0, encoding: .utf8) }.flatMap { $0.isEmpty ? nil : $0 }
-                        continuation.resume(throwing: SignalingExit.shareCodeRefused(reason: reason ?? "暂时连不上这台主机，请稍后再试"))
                     } else if metadata.closeCode == Self.upgradeRequiredCode, Self.requiresAccount(closeReason: data) {
                         continuation.resume(throwing: SignalingExit.accountRequired)
                     } else if metadata.closeCode == Self.upgradeRequiredCode {

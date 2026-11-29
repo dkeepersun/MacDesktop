@@ -57,22 +57,23 @@ enum MouseInputDropReason: String {
     }
 
     public private(set) var serverStatus = ServerConnectionStatus.reconnecting
-    /// `nil` while signed in or connecting with a share code, or when there is nothing to explain about the account.
+    /// `nil` while signed in, or when there is nothing to explain about the account.
     public var signInNotice: ControllerSignInNotice? {
-        guard let account, account.registrationAuthorization == nil else { return nil }
+        guard let account, account.credential == nil else { return nil }
         return switch serverStatus {
         case .failed(.accountRequired): .accountRequired
-        case .failed(.credentialRejected), .failed(.signedOut), .failed(.shareCodeEnded),
-             .failed(.shareCodesUnsupported): .offline
+        case .failed(.credentialRejected), .failed(.signedOut): .offline
         default: nil
         }
     }
-    /// Neither signed in nor connecting with a share code, and the Go service does not register this controller
-    /// without one: the main window shows the sign-in form instead of the host cards.
+    /// Not signed in, and the Go service does not register this controller without an account: the main
+    /// window shows the sign-in form instead of the host cards.
     public var needsSignIn: Bool {
-        guard let account, account.registrationAuthorization == nil else { return false }
-        if case let .failed(failure) = serverStatus { return failure.needsNewAuthorization }
-        return false
+        guard let account, account.credential == nil else { return false }
+        return switch serverStatus {
+        case .failed(.accountRequired), .failed(.credentialRejected), .failed(.signedOut): true
+        default: false
+        }
     }
     public var hostPermissionError: String? {
         guard case let .disconnected(reason) = state else { return nil }
@@ -164,9 +165,14 @@ enum MouseInputDropReason: String {
     private var address: String?
     /// The account sign-in. The controller registers with the device credential of its sign-in.
     private let account: AccountSignIn?
-    /// What the current connection registers with: the device credential or a share code (DKS-488); `nil` before
-    /// the controller signs in or gets a share code.
-    private var registeredAuthorization: RegistrationAuthorization?
+    /// The credential the current connection registers with; `nil` before the controller signs in.
+    private var registeredCredential: String?
+    /// The share codes this sign-in added hosts of other accounts with (DKS-508), sent again after each registration.
+    private let sharedHostCodes: (any ShareCodeStorage<SharedHostCodes>)?
+    /// Why the last share code did not work, or why a shared host went away; `nil` when there is nothing to say.
+    public private(set) var shareCodeNotice: String?
+    /// Share codes sent and not answered yet.
+    public private(set) var pendingShareCodes: Set<String> = []
     private var connectionTask: Task<Void, Never>?
     @ObservationIgnored private var closingConnection: Task<Void, Never>?
     @ObservationIgnored private var lastReplacementAt: ContinuousClock.Instant?
@@ -917,6 +923,7 @@ enum MouseInputDropReason: String {
         clipboardSyncEnabled: Bool = true,
         saveClipboardSyncPreference: @escaping (Bool) -> Void = { _ in },
         hostHistoryDefaults: UserDefaults? = nil, wallClock: @escaping () -> Date = { .now },
+        sharedHostCodes: (any ShareCodeStorage<SharedHostCodes>)? = nil,
         sessionSettings: ControllerSessionSettings = ControllerSessionSettings(),
         displaySleep: any DisplaySleepPrevention = SystemDisplaySleepPrevention(),
         videoPriority: SessionVideoPriority = .quality,
@@ -933,6 +940,7 @@ enum MouseInputDropReason: String {
         self.makePeer = makePeer
         self.makeConnection = makeConnection
         self.account = account
+        self.sharedHostCodes = sharedHostCodes
         self.hostHistoryDefaults = hostHistoryDefaults
         self.wallClock = wallClock
         hostHistory = hostHistoryDefaults?.data(forKey: Self.hostHistoryKey).flatMap {
@@ -990,8 +998,8 @@ enum MouseInputDropReason: String {
         } onChange: { [weak self] in
             Task { @MainActor in
                 guard let self else { return }
-                if let authorization = self.account?.registrationAuthorization,
-                   authorization != self.registeredAuthorization, let address = self.address {
+                if let credential = self.account?.credential?.credential, credential != self.registeredCredential,
+                   let address = self.address {
                     self.connect(to: address)
                 }
                 self.followAccount()
@@ -1003,17 +1011,10 @@ enum MouseInputDropReason: String {
         try Task.checkCancellation()
         guard let connection = makeConnection(address) else { throw ServerConnectionFailure.invalidAddress }
 
-        // A credential or share code only works on its own Go service.
-        let authorization: RegistrationAuthorization? = if let credential = account?.credential {
-            credential.belongs(to: address) ? .deviceCredential(credential.credential) : nil
-        } else if let shareCode = account?.shareCode {
-            shareCode.belongs(to: address) ? .shareCode(shareCode.code) : nil
-        } else {
-            nil
-        }
+        // A credential only works on its own Go service.
+        let credential = account?.credential.flatMap { $0.belongs(to: address) ? $0.credential : nil }
         let registration = SignalingMessage(.registerControllerTest(name: name, installationID: installationID),
-                                            deviceCredential: authorization?.deviceCredential,
-                                            shareCode: authorization?.shareCode)
+                                            deviceCredential: credential)
         let outcomes = AsyncStream<Result<Void, ServerConnectionFailure>>.makeStream(bufferingPolicy: .bufferingOldest(1))
         let deadline = now() + Self.registrationLimit
         let timeout = Task { [sleepUntil] in
@@ -1033,7 +1034,7 @@ enum MouseInputDropReason: String {
                 if (error as? SignalingCloseError)?.code == .protocolCode(.policyViolation) {
                     failure = .other("Go 服务拒绝测试登记，请确认 Go 服务支持连接测试")
                 } else {
-                    failure = ServerConnectionFailure(error).interpreted(registeredWith: authorization)
+                    failure = ServerConnectionFailure(error).interpreted(registeredWithCredential: credential != nil)
                 }
                 outcomes.continuation.yield(.failure(failure))
             }
@@ -1055,17 +1056,16 @@ enum MouseInputDropReason: String {
         let retrying = switch serverStatus {
         case .failed(.invalidAddress), .failed(.replaced): reconnectStartedAt == nil
         // Saving the settings tries again, for example after the admin upgraded the Go service.
-        case .failed(.accountRequired), .failed(.credentialRejected), .failed(.signedOut), .failed(.accountsUnsupported),
-             .failed(.shareCodeEnded), .failed(.shareCodesUnsupported), .failed(.shareCodeRefused):
+        case .failed(.accountRequired), .failed(.credentialRejected), .failed(.signedOut), .failed(.accountsUnsupported):
             retryRejectedRegistration
         default: false
         }
         let addressChanged = self.address != address
         // A credential from another Go service does not count there.
         if addressChanged { account?.serverAddressChanged(to: address) }
-        let authorization = account?.registrationAuthorization
-        guard retrying || addressChanged || authorization != registeredAuthorization else { return }
-        registeredAuthorization = authorization
+        let credential = account?.credential?.credential
+        guard retrying || addressChanged || credential != registeredCredential else { return }
+        registeredCredential = credential
         if addressChanged, self.address != nil {
             resumeHostID = nil
             lastConnectedHostID = nil
@@ -1133,7 +1133,7 @@ enum MouseInputDropReason: String {
             }
             guard let self, !Task.isCancelled, !isShuttingDown else { return }
             if reconnection != nil, activeReconnectDeadline == nil { return }
-            let authorization = registeredAuthorization
+            let credential = registeredCredential
             serverStatus = .reconnecting
             guard let connection = makeConnection(address) else {
                 serverStatus = .failed(.invalidAddress)
@@ -1161,7 +1161,7 @@ enum MouseInputDropReason: String {
                         resume = self.pendingSessionEnd ?? SessionResume()
                     }
                     try await connection.send(ControllerSignaling.registration(
-                        name: self.name, installationID: self.installationID, authorization: authorization,
+                        name: self.name, installationID: self.installationID, deviceCredential: credential,
                         sessionResume: resume
                     ))
                 }, receiving: { message in
@@ -1179,23 +1179,12 @@ enum MouseInputDropReason: String {
             guard !Task.isCancelled, socket === connection else { return }
             if registrationTimedOut { failure = .timeout }
             // A 4007 without a credential leaves the keychain alone: a failed keychain read must not delete a valid one.
-            failure = failure.interpreted(registeredWith: authorization)
-            if failure == .credentialRejected, let authorization, authorization.deviceCredential != nil {
+            failure = failure.interpreted(registeredWithCredential: credential != nil)
+            if failure == .credentialRejected, let credential {
                 // Retrying with the same credential would be refused forever: sign in again instead.
                 // Forget only that credential; a sign-in may have replaced it meanwhile.
-                if account?.registrationAuthorization == authorization { account?.credentialRejected() }
-                if registeredAuthorization == authorization { registeredAuthorization = nil }
-            }
-            if case .shareCodeEnded = failure, let authorization, authorization.shareCode != nil {
-                // The same for a share code that stopped working: ask for a new one, with the Go service's reason.
-                if account?.registrationAuthorization == authorization {
-                    account?.shareCodeEnded(reason: failure.localizedDescription)
-                }
-                if registeredAuthorization == authorization { registeredAuthorization = nil }
-            }
-            if failure == .shareCodesUnsupported, let authorization, account?.registrationAuthorization == authorization {
-                account?.shareCodeEnded(reason: failure.localizedDescription)
-                registeredAuthorization = nil
+                if account?.credential?.credential == credential { account?.credentialRejected() }
+                if registeredCredential == credential { registeredCredential = nil }
             }
             if failure == .replaced {
                 handleSignalingReplacement(address: address)
@@ -1203,14 +1192,12 @@ enum MouseInputDropReason: String {
             }
             let wasReady = signalingReady
             let shouldRetry = switch failure {
-            // A rejected credential or share code needs a new sign-in (D-09) or code, not another attempt with it.
-            // A share code turned away for now waits for the user to try again (`connect(to:retryRejectedRegistration:)`).
-            case .upgradeRequired, .credentialRejected, .accountRequired, .accountsUnsupported, .shareCodeEnded,
-                 .shareCodesUnsupported, .shareCodeRefused: false
+            // A rejected credential needs a new sign-in (D-09), not another attempt with it.
+            case .upgradeRequired, .credentialRejected, .accountRequired, .accountsUnsupported: false
             default: true
             }
             // This installation may no longer register: nothing of its sessions is resumed.
-            let signedOut = failure == .deviceRemoved || failure.needsNewAuthorization
+            let signedOut = failure == .deviceRemoved || failure == .credentialRejected || failure == .accountRequired
             let shouldRecoverSession = shouldRetry && failure != .deviceRemoved
             serverStatus = wasReady && shouldRetry ? .reconnecting : .failed(failure)
             let retryAt = now() + .seconds(wasReady ? 1 : 8)
@@ -1446,6 +1433,8 @@ enum MouseInputDropReason: String {
             signalingReady = true
             if firstList, let address {
                 serverStatus = .connected(ServerAddress.webSocketURL(for: address)?.host() ?? address)
+                // Grants last only while connected: ask again for the hosts this sign-in added (DKS-508).
+                sendStoredShareCodes(on: connection)
             }
             updateHosts(from: devices, firstList: firstList)
             if firstList, let selectedHostID, reconnectStartedAt != nil {
@@ -1461,6 +1450,20 @@ enum MouseInputDropReason: String {
                     _ = try? await requestSession(with: host, restoring: true)
                 }
             }
+        case let .shareCodeAccepted(code, hostInstallationID):
+            pendingShareCodes.remove(code)
+            updateSharedHostCodes { codes in
+                codes.entries.removeAll { $0.code == code || $0.hostInstallationID == hostInstallationID }
+                codes.entries.append(SharedHostCodes.Entry(code: code, hostInstallationID: hostInstallationID))
+            }
+        case let .shareCodeRejected(code, reason):
+            pendingShareCodes.remove(code)
+            updateSharedHostCodes { $0.entries.removeAll { $0.code == code } }
+            shareCodeNotice = reason
+        case let .shareCodeRevoked(hostInstallationID, reason):
+            updateSharedHostCodes { $0.entries.removeAll { $0.hostInstallationID == hostInstallationID } }
+            let name = hosts.first { $0.installationID == hostInstallationID }?.name
+            shareCodeNotice = name.map { "「\($0)」已不再分享给你：\(reason)" } ?? reason
         case let .sessionStarted(id, iceServers, _, _, _, confirmInputChannel) where selectedHostID != nil && session == nil:
             guard state.active else {
                 clearSession()
@@ -1726,12 +1729,90 @@ enum MouseInputDropReason: String {
         await endUserSession()?.value
     }
 
+    /// Adds the host of another account's share code (DKS-508). Only a signed-in, connected controller can: every
+    /// device signs in first. The code is kept for this sign-in and sent again after each registration.
+    public func addShareCode(_ input: String) {
+        guard let credential = account?.credential, signalingReady, let socket else {
+            shareCodeNotice = "登录账号并连上 Go 服务后才能添加分享码。"
+            return
+        }
+        guard let code = ShareCode.formatted(input) else {
+            shareCodeNotice = "分享码是 12 位字母和数字，例如 7K3M-Q9TD-2XWB。"
+            return
+        }
+        shareCodeNotice = nil
+        var codes = storedSharedHostCodes(for: credential)
+        if !codes.entries.contains(where: { $0.code == code }) {
+            codes.entries.append(SharedHostCodes.Entry(code: code))
+            sharedHostCodes?.save(codes)
+        }
+        send(code, on: socket)
+    }
+
+    /// Gives up a host another account shared, and forgets its code.
+    public func removeSharedHost(_ host: Device) {
+        guard host.shared else { return }
+        updateSharedHostCodes { $0.entries.removeAll { $0.hostInstallationID == host.installationID } }
+        guard let socket, signalingReady else { return }
+        Task { try? await socket.send(SignalingMessage(.removeSharedHost(hostInstallationID: host.installationID))) }
+    }
+
+    public func dismissShareCodeNotice() {
+        shareCodeNotice = nil
+    }
+
+    private func sendStoredShareCodes(on connection: any SignalingConnection) {
+        guard let credential = account?.credential else { return }
+        for entry in storedSharedHostCodes(for: credential).entries {
+            send(entry.code, on: connection)
+        }
+    }
+
+    /// How long the Go service has to answer a share code. One that predates share codes ignores it.
+    static let shareCodeAnswerLimit: Duration = .seconds(10)
+
+    private func send(_ code: String, on connection: any SignalingConnection) {
+        pendingShareCodes.insert(code)
+        let deadline = now() + Self.shareCodeAnswerLimit
+        Task { [weak self, sleepUntil] in
+            do {
+                try await connection.send(SignalingMessage(.useShareCode(code: code)))
+            } catch {
+                self?.pendingShareCodes.remove(code)
+                return
+            }
+            do { try await sleepUntil(deadline) } catch { return }
+            guard let self, pendingShareCodes.remove(code) != nil else { return }
+            // The connection may have gone meanwhile; the next one sends the code again.
+            if socket === connection, signalingReady {
+                shareCodeNotice = "Go 服务没有回应分享码，可能还不支持分享码，请升级 Go 服务。"
+            }
+        }
+    }
+
+    /// The codes of this sign-in; codes kept for another account or Go service do not count.
+    private func storedSharedHostCodes(for credential: StoredDeviceCredential) -> SharedHostCodes {
+        if let stored = sharedHostCodes?.load(), stored.belong(to: credential) { return stored }
+        return SharedHostCodes(accountID: credential.accountID, serverAddress: credential.serverAddress)
+    }
+
+    private func updateSharedHostCodes(_ change: (inout SharedHostCodes) -> Void) {
+        guard let credential = account?.credential else { return }
+        var codes = storedSharedHostCodes(for: credential)
+        change(&codes)
+        sharedHostCodes?.save(codes)
+    }
+
     /// Signs the controller out: forgets its device credential, ends the current session and disconnects.
     /// It stays offline until it signs in again; the Go service no longer takes its access key.
     public func signOut() async {
         guard let account, !isShuttingDown else { return }
         account.signOut()
-        registeredAuthorization = nil
+        registeredCredential = nil
+        // The share codes belong to the sign-in (DKS-508).
+        sharedHostCodes?.clear()
+        pendingShareCodes = []
+        shareCodeNotice = nil
         // Like quitting: the session end goes out with the close, and nothing reconnects or resumes it.
         let finalMessage = (session?.id ?? reconnection?.sessionIDToEnd).map {
             SignalingMessage(.sessionEnded(sessionID: $0, reason: .peerEnded))
