@@ -143,6 +143,10 @@ public enum HostSessionState: Equatable, Sendable {
     private static let inputQueueLimit = 256
     private static let inputResultQueueLimit = 256
     private static let interruptedSessionMenuDuration: Duration = .seconds(60)
+    /// Keyboard or mouse input on the Mac mini in this window shows the host as used (DKS-276).
+    private static let localUseWindow: TimeInterval = 120
+    /// An input posted for a controller can reach the system's idle time a little after the host posted it.
+    private static let remoteInputTolerance: Duration = .seconds(1)
     private static let firstFrameTimeout: Duration = .seconds(2)
     private static let firstCaptureRetryDelay: Duration = .seconds(2)
     private static let longestCaptureRetryDelay: Duration = .seconds(30)
@@ -150,10 +154,16 @@ public enum HostSessionState: Equatable, Sendable {
     /// to the controller, a large key frame on a slow link included.
     private static let displaySwitchSettleTime: Duration = .seconds(1)
 
-    public private(set) var state = HostSessionState.idle
+    public private(set) var state = HostSessionState.idle {
+        didSet { if state.active != oldValue.active { reportStatus() } }
+    }
     public private(set) var controllerName: String?
     private var controllerInstallationID: String?
-    private var interruptedController: (installationID: String, menuDisconnectExpiresAt: ContinuousClock.Instant)?
+    private var interruptedController: (
+        installationID: String, menuDisconnectExpiresAt: ContinuousClock.Instant, timing: SessionTiming?
+    )?
+    /// The interrupted session's time, which the session replacing it continues once its input channel opens.
+    @ObservationIgnored private var replacedSessionTiming: SessionTiming?
     private var recentlyDisconnectedControllers: [String: ContinuousClock.Instant] = [:]
     private var sessionTiming: SessionTiming?
     private var pendingSessionEnd: SessionResume?
@@ -228,9 +238,18 @@ public enum HostSessionState: Equatable, Sendable {
     private let makePeer: MakeHostPeer
     private let videoConfiguration = SharedDisplayVideoConfiguration.lan
     private let send: SendSignalingMessage
-    private let inject: @MainActor (PostedMouseEvent) -> Bool
-    private let injectKey: @MainActor (PostedKeyEvent) -> Bool
-    private let injectScroll: @MainActor (PostedScrollEvent) -> Bool
+    private let postMouse: @MainActor (PostedMouseEvent) -> Bool
+    private let postKey: @MainActor (PostedKeyEvent) -> Bool
+    private let postScroll: @MainActor (PostedScrollEvent) -> Bool
+    /// When the host last posted a controller's input. macOS counts it as input on the Mac mini too.
+    @ObservationIgnored private var lastRemoteInputAt: ContinuousClock.Instant?
+    /// Reads how long ago the Mac mini's keyboard or mouse was used. Only a host given it reports its state.
+    private let secondsSinceLocalInput: (@MainActor () -> TimeInterval)?
+    /// The signaling connection the host has registered on, which its state reports go to (DKS-276), and what
+    /// it last reported there: nil while it reports nothing.
+    @ObservationIgnored private var statusReports: (
+        connection: any SignalingConnection, reported: [HostStatus]?, last: Task<Void, Never>?
+    )?
     private let sleepBeforeReleaseRetry: @MainActor (ReleaseRetryPhase, Duration) async -> Void
     private let now: @MainActor () -> ContinuousClock.Instant
     private var capture: (any DisplayCapture)?
@@ -294,6 +313,7 @@ public enum HostSessionState: Equatable, Sendable {
         access: any HostPermissionAccess,
         displayModes: SessionDisplayModes? = nil,
         screenLock: (any HostScreenLock)? = nil,
+        secondsSinceLocalInput: (@MainActor () -> TimeInterval)? = nil,
         sleepBeforeFrameCheck: @escaping @MainActor (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
         sleepWhileDisplaySwitches: @escaping @MainActor (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
         inject: (@MainActor (PostedMouseEvent) -> Bool)? = nil,
@@ -354,9 +374,10 @@ public enum HostSessionState: Equatable, Sendable {
             logger.notice("\(message, privacy: .public)")
         }
         let quartz = QuartzInputInjector()
-        self.inject = inject ?? quartz.post
-        self.injectKey = injectKey ?? quartz.post
-        self.injectScroll = injectScroll ?? quartz.post
+        postMouse = inject ?? quartz.post
+        postKey = injectKey ?? quartz.post
+        postScroll = injectScroll ?? quartz.post
+        self.secondsSinceLocalInput = secondsSinceLocalInput
         permissions = HostPermissions(
             screenRecording: access.screenRecordingGranted ? .checking : .missing,
             accessibility: access.accessibilityGranted
@@ -372,9 +393,13 @@ public enum HostSessionState: Equatable, Sendable {
                 self?.schedulePermissionCheck()
                 self?.scheduleNotificationPermissionCheck()
                 self?.refreshCaptureInterruption(restart: true)
+                self?.reportStatus()
             }
         }
-        screenLock?.onChange = { [weak self] in self?.refreshCaptureInterruption(restart: true) }
+        screenLock?.onChange = { [weak self] in
+            self?.refreshCaptureInterruption(restart: true)
+            self?.reportStatus()
+        }
     }
 
     deinit {
@@ -431,6 +456,7 @@ public enum HostSessionState: Equatable, Sendable {
         notifications: (any HostNotificationAccess)? = nil, access: any HostPermissionAccess,
         displayModes: SessionDisplayModes? = nil,
         screenLock: (any HostScreenLock)? = nil,
+        secondsSinceLocalInput: (@MainActor () -> TimeInterval)? = nil,
         sleepBeforeFrameCheck: @escaping @MainActor (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
         sleepWhileDisplaySwitches: @escaping @MainActor (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
         inject: (@MainActor (PostedMouseEvent) -> Bool)? = nil,
@@ -449,7 +475,8 @@ public enum HostSessionState: Equatable, Sendable {
     ) {
         self.init(makeCapture: { capture }, permissionProbe: capture, power: power,
                   notifications: notifications, access: access, displayModes: displayModes,
-                  screenLock: screenLock, sleepBeforeFrameCheck: sleepBeforeFrameCheck,
+                  screenLock: screenLock, secondsSinceLocalInput: secondsSinceLocalInput,
+                  sleepBeforeFrameCheck: sleepBeforeFrameCheck,
                   sleepWhileDisplaySwitches: sleepWhileDisplaySwitches,
                   inject: inject, injectKey: injectKey, injectScroll: injectScroll,
                   logInjectionResult: logInjectionResult, logVideoDiagnostics: logVideoDiagnostics,
@@ -485,6 +512,7 @@ public enum HostSessionState: Equatable, Sendable {
             state = .connecting
             let replacingInterruptedSession = reconnecting && installationID != nil
                 && installationID == interruptedController?.installationID
+            replacedSessionTiming = replacingInterruptedSession ? interruptedController?.timing : nil
             controllerName = name
             controllerInstallationID = installationID
             interruptedController = nil
@@ -1053,7 +1081,7 @@ public enum HostSessionState: Equatable, Sendable {
             try await connection.run(registering: {
                 let resume: SessionResume?
                 if self.inputChannelReady, let session = self.session, let peerID = self.controllerInstallationID {
-                    let elapsed = self.sessionTiming?.startedAt.duration(to: .now).components.seconds ?? 0
+                    let elapsed = self.sessionTiming?.startedAt.duration(to: self.now()).components.seconds ?? 0
                     resume = SessionResume(sessionID: session.id, peerInstallationID: peerID, elapsedSeconds: elapsed)
                 } else {
                     resume = self.pendingSessionEnd ?? registration.sessionResume
@@ -1063,6 +1091,7 @@ public enum HostSessionState: Equatable, Sendable {
                 try await connection.send(SignalingMessage(registration.payload, authorization: registration.authorization,
                                                             sessionResume: resume,
                                                             deviceCredential: registration.deviceCredential))
+                self.startReportingStatus(on: connection)
                 didRegister()
             }, receiving: { message in
                 guard !Task.isCancelled, shouldReceive(), let admission = self.handle(message) else { return }
@@ -1083,6 +1112,7 @@ public enum HostSessionState: Equatable, Sendable {
             task.cancel()
         }
         reader = nil
+        stopReportingStatus()
         let outcome = sendError.map { Result<Void, any Error>.failure($0) } ?? result
         if case .failure(let error) = outcome, let exit = error as? SignalingExit {
             let wasAwaitingEndReason = sessionAwaitingEndReasonID != nil
@@ -1197,22 +1227,23 @@ public enum HostSessionState: Equatable, Sendable {
         return captureStop
     }
 
-    private func refreshSessionPath(at now: ContinuousClock.Instant = .now) {
+    private func refreshSessionPath(at now: ContinuousClock.Instant? = nil) {
         if case .inputChannelClosed = state { return }
         let nextState: HostSessionState = switch inputChannelReady ? selectedSessionPath : nil {
         case .direct: .direct
         case .relay: .relay
         case nil: .connecting
         }
-        sessionTiming?.update(isConnected: nextState != .connecting, at: now)
+        sessionTiming?.update(isConnected: nextState != .connecting, at: now ?? self.now())
         state = nextState
     }
 
     private func inputChannelOpened() {
         guard inputOpen, sessionTiming == nil else { return }
         inputChannelReady = true
-        let now = ContinuousClock.now
-        sessionTiming = SessionTiming(startedAt: now)
+        let now = self.now()
+        sessionTiming = replacedSessionTiming ?? SessionTiming(startedAt: now)
+        replacedSessionTiming = nil
         refreshSessionPath(at: now)
         if captureInterruption != nil || displaySwitch?.change != nil { sendCaptureStatus() }
         let controller = controllerName.map { "控制端 \($0)" } ?? unknownControllerName
@@ -1226,7 +1257,11 @@ public enum HostSessionState: Equatable, Sendable {
             postSessionNotification(reason.endedNormally
                 ? "\(controller) 已断开" : "\(controller) \(SessionState.disconnected(reason).label)")
         }
+        // A reconnect attempt that never opened its input channel still carries the interrupted session's time.
+        var endedTiming = sessionTiming ?? replacedSessionTiming
+        endedTiming?.update(isConnected: false, at: now())
         sessionTiming = nil
+        replacedSessionTiming = nil
         if case let .disconnected(previous) = state, previous != reason {
             // The peer's explicit reason replaced a provisional one: still one disconnect.
             sessionLogger.notice("Session end reason corrected from=\(previous.rawValue, privacy: .public) reason=\(reason.rawValue, privacy: .public)")
@@ -1237,7 +1272,8 @@ public enum HostSessionState: Equatable, Sendable {
         controllerName = nil
         if reason.isInterruption || reason == .controllerDisconnected {
             if let controllerInstallationID {
-                interruptedController = (controllerInstallationID, now() + Self.interruptedSessionMenuDuration)
+                interruptedController = (controllerInstallationID, now() + Self.interruptedSessionMenuDuration,
+                                         endedTiming)
             }
         } else {
             interruptedController = nil
@@ -1878,7 +1914,70 @@ public enum HostSessionState: Equatable, Sendable {
         }
         permissions = current
         refreshCaptureInterruption(restart: true)
+        reportStatus()
         permissionLogger.notice("Host permissions changed screenRecording=\(String(describing: current.screenRecording), privacy: .public) accessibilityGranted=\(current.accessibility, privacy: .public)")
         permissionWait?.updates.yield()
+    }
+
+    private func inject(_ event: PostedMouseEvent) -> Bool {
+        lastRemoteInputAt = now()
+        return postMouse(event)
+    }
+
+    private func injectKey(_ event: PostedKeyEvent) -> Bool {
+        lastRemoteInputAt = now()
+        return postKey(event)
+    }
+
+    private func injectScroll(_ event: PostedScrollEvent) -> Bool {
+        lastRemoteInputAt = now()
+        return postScroll(event)
+    }
+
+    /// No session, and the last keyboard or mouse input in the past two minutes came from the Mac mini itself:
+    /// later than the last input the host posted for a controller.
+    private var localUserActive: Bool {
+        guard !state.active, let seconds = secondsSinceLocalInput?(), seconds < Self.localUseWindow else { return false }
+        let lastInput = now() - .seconds(seconds)
+        return lastRemoteInputAt.map { lastInput > $0 + Self.remoteInputTolerance } ?? true
+    }
+
+    /// What the controllers' host cards show before anyone connects (DKS-276).
+    private var currentStatus: [HostStatus] {
+        var status: [HostStatus] = []
+        if localUserActive { status.append(.localUserActive) }
+        if screenLock?.isLocked == true { status.append(.screenLocked) }
+        switch permissions.screenRecording {
+        case .missing, .needsRestart: status.append(.screenRecordingMissing)
+        case .checking, .available: break
+        }
+        if !permissions.accessibility { status.append(.accessibilityMissing) }
+        if state.active { status.append(.inSession) }
+        return status
+    }
+
+    private func startReportingStatus(on connection: any SignalingConnection) {
+        guard secondsSinceLocalInput != nil else { return }
+        statusReports = (connection, nil, nil)
+        reportStatus()
+    }
+
+    /// Reports still queued for the closed connection go nowhere else, so the next one only gets fresh ones.
+    private func stopReportingStatus() {
+        statusReports = nil
+    }
+
+    /// Sends the host's state when it changed. A newly registered host leaves out an empty one, so it looks like
+    /// a host that predates DKS-276 until there is something to show.
+    private func reportStatus() {
+        guard let reports = statusReports, !isShuttingDown else { return }
+        let status = currentStatus
+        guard status != reports.reported ?? [] else { return }
+        // Each report waits for the one before on the same connection, so the Go service ends with the latest.
+        let report = Task { [connection = reports.connection, previous = reports.last] in
+            await previous?.value
+            try? await connection.send(SignalingMessage(.hostState(status: status)))
+        }
+        statusReports = (reports.connection, status, report)
     }
 }

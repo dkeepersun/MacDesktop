@@ -115,7 +115,7 @@ func (s *signaling) reconcileSessionResume(p *peer) {
 	}
 	other.peer.resume = nil
 	s.addSession(&session{
-		id: id, host: hostID, controller: controllerID, startedAt: startedAt,
+		id: id, host: hostID, controller: controllerID, startedAt: startedAt, shownStart: startedAt,
 		resumable: true, inputReady: true,
 	})
 }
@@ -126,8 +126,18 @@ func (s *signaling) addSession(current *session) {
 }
 
 func (s *signaling) removeSession(current *session) {
-	delete(s.devices[current.host].sessions, current.id)
-	delete(s.devices[current.controller].sessions, current.id)
+	host := s.devices[current.host]
+	if host != nil {
+		delete(host.sessions, current.id)
+	}
+	if controller := s.devices[current.controller]; controller != nil {
+		delete(controller.sessions, current.id)
+	}
+	if host != nil && host.peer != nil && host.reportsState {
+		// inUseBy comes from the session routing, so the account's cards drop it without waiting for
+		// the host's next report (DKS-276).
+		s.broadcastDevices(host.accountID)
+	}
 }
 
 func (s *signaling) confirmInputReady(current *session) {
@@ -195,6 +205,16 @@ func (s *signaling) relay(current *session, sender deviceID, message any) {
 
 func (s *signaling) endSession(current *session, sender deviceID, message sessionEnded) {
 	s.removeSession(current)
+	// The reasons the apps reconnect after; the host menu keeps counting for the same ones (DKS-276).
+	if host := s.devices[current.host]; host != nil {
+		host.lastSession = nil
+		if message.Reason.interrupted() || message.Reason == reasonNetworkPathChanged ||
+			message.Reason == reasonControllerDisconnected {
+			host.lastSession = &interruptedSessionStart{
+				controller: current.controller, shownStart: current.shownStart, endedAt: time.Now(),
+			}
+		}
+	}
 	other := current.other(sender)
 	if current.resumable {
 		previous := s.devices[sender].endReports[other]

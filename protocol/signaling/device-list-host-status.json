@@ -1,0 +1,25 @@
+{
+  "type": "deviceList",
+  "devices": [
+    {
+      "role": "controller",
+      "name": "MacBook",
+      "installationId": "controller-1",
+      "online": true
+    },
+    {
+      "role": "controller",
+      "name": "MacBook Air",
+      "installationId": "controller-2",
+      "online": true
+    },
+    {
+      "role": "host",
+      "name": "Mac mini",
+      "installationId": "host-1",
+      "online": true,
+      "status": ["screenLocked", "accessibilityMissing", "inSession"],
+      "inUseBy": {"name": "MacBook Air", "installationId": "controller-2"}
+    }
+  ]
+}

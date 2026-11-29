@@ -37,9 +37,24 @@ type registeredDevice struct {
 	connectionOrder uint64
 	peer            *peer
 	sessions        map[string]*session
+	// What an online host last reported about itself (DKS-276). reportsState stays false for hosts
+	// that predate it, whose entries in device lists keep only the online state.
+	status          []string
+	reportsState    bool
 	endReports      map[deviceID]sessionEnded
 	removedPeerEnds map[deviceID]sessionEnded
+	// The host's last interrupted session, which an automatic reconnect from the same controller continues.
+	lastSession *interruptedSessionStart
 }
+
+type interruptedSessionStart struct {
+	controller deviceID
+	shownStart time.Time
+	endedAt    time.Time
+}
+
+// A controller retries for 60 seconds after an interruption; allow for the time its requests take.
+const reconnectKeepsStartFor = 90 * time.Second
 
 var errInvalidSignalingMessage = errors.New("invalid signaling message")
 var errSignalingStopped = errors.New("signaling stopped")
@@ -90,6 +105,9 @@ type session struct {
 	host       deviceID
 	controller deviceID
 	startedAt  time.Time
+	// shownStart is the start the admin console shows. An automatic reconnect keeps the interrupted
+	// session's (DKS-276); startedAt still dates the TURN credentials.
+	shownStart time.Time
 	resumable  bool
 	answered   bool
 	inputReady bool
@@ -366,6 +384,18 @@ func (s *signaling) handle(p *peer, message any) error {
 		if current := entry.sessions[message.SessionID]; current != nil {
 			s.relay(current, p.id, message)
 		}
+	case *hostState:
+		if p.id.role != roleHost {
+			return errInvalidSignalingMessage
+		}
+		status, dropped := message.normalizedStatus()
+		if dropped > 0 {
+			log.Printf("dropped %d host status codes from %s", dropped, p.id.installationID)
+		}
+		if !entry.reportsState || !slices.Equal(status, entry.status) {
+			entry.status, entry.reportsState = status, true
+			s.broadcastDevices(entry.accountID)
+		}
 	case *unknownMessage:
 		kind := string(message.Type)
 		if len(kind) > 64 {
@@ -444,6 +474,7 @@ func (s *signaling) register(p *peer, message *registration) error {
 		if sameAccount {
 			entry.endReports = previous.endReports
 			entry.resumeKey = previous.resumeKey
+			entry.lastSession = previous.lastSession
 		}
 	}
 	if s.registryPath != "" && entry.resumeKey == "" {
@@ -546,6 +577,12 @@ func (s *signaling) startSession(controller *peer, hostInstallationID string, re
 		id: rand.Text(), host: host.id, controller: controller.id, startedAt: time.Now(),
 		resumable: host.supportsResume && controller.supportsResume,
 	}
+	current.shownStart = current.startedAt
+	if last := device.lastSession; reconnecting && last != nil && last.controller == controller.id &&
+		current.startedAt.Sub(last.endedAt) <= reconnectKeepsStartFor {
+		current.shownStart = last.shownStart
+	}
+	device.lastSession = nil
 	if current.resumable && s.registryPath != "" {
 		current.id += "." + s.resumeIDTag(current.id, host.id, controller.id)
 	}
@@ -648,12 +685,19 @@ func (s *signaling) filteredDeviceList(include func(*registeredDevice) bool) []d
 		if !include(entry) {
 			continue
 		}
-		devices = append(devices, device{
+		listed := device{
 			Role:           id.role,
 			Name:           entry.name,
 			InstallationID: id.installationID,
 			Online:         entry.peer != nil,
-		})
+		}
+		if listed.Online && entry.reportsState {
+			listed.Status = slices.Clone(entry.status)
+			if slices.Contains(entry.status, hostStatusInSession) {
+				listed.InUseBy = s.sessionController(entry)
+			}
+		}
+		devices = append(devices, listed)
 	}
 	sort.Slice(devices, func(i, j int) bool {
 		left, right := devices[i], devices[j]
@@ -663,6 +707,18 @@ func (s *signaling) filteredDeviceList(include func(*registeredDevice) bool) []d
 		return left.InstallationID < right.InstallationID
 	})
 	return devices
+}
+
+func (s *signaling) sessionController(host *registeredDevice) *deviceRef {
+	var controller *deviceRef
+	for _, current := range host.sessions {
+		// A host has one session at a time; pick the same one every time if routing briefly holds two.
+		if entry := s.devices[current.controller]; entry != nil &&
+			(controller == nil || current.controller.installationID < controller.InstallationID) {
+			controller = &deviceRef{Name: entry.name, InstallationID: current.controller.installationID}
+		}
+	}
+	return controller
 }
 
 func (p *peer) send(message any) {

@@ -224,24 +224,109 @@ func TestAdminListsRegisteredDevices(t *testing.T) {
 
 func TestAdminListsCurrentSessions(t *testing.T) {
 	server, host, controller := newAdminTestDevices(t)
+	before := time.Now().Truncate(time.Millisecond)
 	id := startSession(t, host, controller)
+	after := time.Now()
 	time.Sleep(time.Second)
 
-	sessionRow := regexp.MustCompile(`<tr>\s*<td>MacBook</td>\s*<td>Mac mini</td>\s*<td>\s*<time\b[^>]*>(\d+) 秒</time>\s*</td>\s*</tr>`)
-	rows := sessionRow.FindAllStringSubmatch(readAdminPage(t, server), -1)
+	rows := adminSessionRows(t, readAdminPage(t, server))
 	if len(rows) != 1 {
 		t.Fatalf("admin page has %d matching session rows; want 1", len(rows))
 	}
-	if seconds, err := strconv.Atoi(rows[0][1]); err != nil || seconds < 1 {
-		t.Errorf("displayed elapsed time = %q seconds; want at least 1", rows[0][1])
+	if started := rows[0].startedAt; started.Before(before) || started.After(after) {
+		t.Errorf("displayed start time %v is outside the session request [%v, %v]", started, before, after)
+	}
+	if rows[0].elapsedSeconds < 1 {
+		t.Errorf("displayed elapsed time = %d seconds; want at least 1", rows[0].elapsedSeconds)
 	}
 
 	ended := sessionEnded{envelope: envelope{Type: typeSessionEnded}, SessionID: id, Reason: reasonPeerEnded}
 	send(t, controller, ended)
 	expect(t, host, ended)
 	page := readAdminPage(t, server)
-	if sessionRow.MatchString(page) || !strings.Contains(page, "当前没有会话。") {
+	if len(adminSessionRows(t, page)) != 0 || !strings.Contains(page, "当前没有会话。") {
 		t.Error("admin page still displays a session after it ended")
+	}
+}
+
+type adminSessionRow struct {
+	startedAt      time.Time
+	elapsedSeconds int
+}
+
+var adminSessionRowPattern = regexp.MustCompile(`<tr>\s*<td>MacBook</td>\s*<td>Mac mini</td>\s*` +
+	`<td>\s*<time datetime="([^"]+)" data-started>[^<]+</time>\s*</td>\s*` +
+	`<td>\s*<time\b[^>]*>(\d+) 秒</time>\s*</td>\s*</tr>`)
+
+// adminSessionRows reads the current sessions of MacBook with Mac mini: when each started, and for how long.
+func adminSessionRows(t *testing.T, page string) []adminSessionRow {
+	t.Helper()
+	var rows []adminSessionRow
+	for _, match := range adminSessionRowPattern.FindAllStringSubmatch(page, -1) {
+		started, err := time.Parse(time.RFC3339Nano, match[1])
+		if err != nil {
+			t.Fatalf("session start %q: %v", match[1], err)
+		}
+		seconds, err := strconv.Atoi(match[2])
+		if err != nil {
+			t.Fatal(err)
+		}
+		rows = append(rows, adminSessionRow{startedAt: started, elapsedSeconds: seconds})
+	}
+	return rows
+}
+
+func TestAdminSessionKeepsItsStartAcrossAnAutomaticReconnect(t *testing.T) {
+	server, host, controller := newAdminTestDevices(t)
+	original := startSession(t, host, controller)
+	rows := adminSessionRows(t, readAdminPage(t, server))
+	if len(rows) != 1 {
+		t.Fatalf("admin page has %d session rows; want 1", len(rows))
+	}
+	originalStart := rows[0].startedAt
+	time.Sleep(20 * time.Millisecond)
+
+	ended := sessionEnded{envelope: envelope{Type: typeSessionEnded}, SessionID: original, Reason: reasonNetworkInterrupted}
+	send(t, controller, ended)
+	expect(t, host, ended)
+	send(t, controller, sessionRequest{
+		envelope: envelope{Type: typeSessionRequest}, HostInstallationID: "host-1", Reconnecting: true,
+	})
+	replacement := receive[sessionStarted](t, controller)
+	expect(t, host, replacement)
+	if rows := adminSessionRows(t, readAdminPage(t, server)); len(rows) != 1 || !rows[0].startedAt.Equal(originalStart) {
+		t.Fatalf("automatic reconnect shows %+v; want the original start %v", rows, originalStart)
+	}
+
+	// After a session that ended normally, even a request marked as a reconnect is a new session,
+	// as on the host's menu.
+	ended.SessionID, ended.Reason = replacement.SessionID, reasonPeerEnded
+	send(t, controller, ended)
+	expect(t, host, ended)
+	send(t, controller, sessionRequest{
+		envelope: envelope{Type: typeSessionRequest}, HostInstallationID: "host-1", Reconnecting: true,
+	})
+	expect(t, host, receive[sessionStarted](t, controller))
+	if rows := adminSessionRows(t, readAdminPage(t, server)); len(rows) != 1 || !rows[0].startedAt.After(originalStart) {
+		t.Fatalf("new session shows %+v; want a start after %v", rows, originalStart)
+	}
+}
+
+func TestConsoleShowsWhenEachSessionStarted(t *testing.T) {
+	c := newConsoleTest(t)
+	owner := c.signInOwner()
+	host, controller := connectTestDevices(t, c.server.URL)
+	before := time.Now().Truncate(time.Millisecond)
+	startSession(t, host, controller)
+	after := time.Now()
+
+	_, page := c.get(owner, "/")
+	if !strings.Contains(page, `<th scope="col">开始时间</th>`) {
+		t.Fatal("the session table has no start time column")
+	}
+	rows := adminSessionRows(t, page)
+	if len(rows) != 1 || rows[0].startedAt.Before(before) || rows[0].startedAt.After(after) {
+		t.Fatalf("console sessions = %+v; want one that started in [%v, %v]", rows, before, after)
 	}
 }
 

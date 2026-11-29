@@ -69,17 +69,48 @@ public struct Device: Codable, Equatable, Sendable {
     public let name: String
     public let installationID: String
     public let online: Bool
+    /// What an online host reported (DKS-276). Empty for controllers, offline hosts and hosts that predate it.
+    public let status: [HostStatus]
+    /// The controller in a session with this host, while the host reports its state.
+    public let inUseBy: DeviceReference?
 
-    public init(role: Role, name: String, installationID: String, online: Bool) {
+    public init(
+        role: Role, name: String, installationID: String, online: Bool,
+        status: [HostStatus] = [], inUseBy: DeviceReference? = nil
+    ) {
         self.role = role
         self.name = name
         self.installationID = installationID
         self.online = online
+        self.status = status
+        self.inUseBy = inUseBy
     }
 
     private enum CodingKeys: String, CodingKey {
-        case role, name, online
+        case role, name, online, status, inUseBy
         case installationID = "installationId"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        role = try fields.decode(Role.self, forKey: .role)
+        name = try fields.decode(String.self, forKey: .name)
+        installationID = try fields.decode(String.self, forKey: .installationID)
+        online = try fields.decode(Bool.self, forKey: .online)
+        // The host's state is a hint: a code this build does not know, or a malformed field, leaves it out.
+        let codes = (try? fields.decodeIfPresent([String].self, forKey: .status)) ?? nil
+        status = codes?.compactMap(HostStatus.init(rawValue:)) ?? []
+        inUseBy = (try? fields.decodeIfPresent(DeviceReference.self, forKey: .inUseBy)) ?? nil
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var fields = encoder.container(keyedBy: CodingKeys.self)
+        try fields.encode(role, forKey: .role)
+        try fields.encode(name, forKey: .name)
+        try fields.encode(installationID, forKey: .installationID)
+        try fields.encode(online, forKey: .online)
+        if !status.isEmpty { try fields.encode(status, forKey: .status) }
+        try fields.encodeIfPresent(inUseBy, forKey: .inUseBy)
     }
 }
 
@@ -173,6 +204,7 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
         case answer
         case iceCandidate
         case sessionEnded
+        case hostState
     }
 
     public enum Payload: Equatable, Sendable {
@@ -192,6 +224,8 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
         case answer(sessionID: String, sdp: String)
         case iceCandidate(sessionID: String, candidate: ICECandidate)
         case sessionEnded(sessionID: String, reason: DisconnectReason)
+        /// The host's state, sent after it registers and whenever it changes (DKS-276).
+        case hostState(status: [HostStatus])
 
         fileprivate var isRegistration: Bool {
             switch self {
@@ -215,6 +249,7 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
             case .answer: .answer
             case .iceCandidate: .iceCandidate
             case .sessionEnded: .sessionEnded
+            case .hostState: .hostState
             }
         }
     }
@@ -243,7 +278,7 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case type, authorization, name, devices, iceServers, reason, sdp, candidate
         case controllerName, accessKey, reconnecting, sessionResume, confirmInputChannel, open
-        case protocolVersion, appVersion, deviceCredential
+        case protocolVersion, appVersion, deviceCredential, status
         case installationID = "installationId"
         case hostInstallationID = "hostInstallationId"
         case controllerInstallationID = "controllerInstallationId"
@@ -323,6 +358,9 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
                 sessionID: try fields.decode(String.self, forKey: .sessionID),
                 reason: try fields.decode(DisconnectReason.self, forKey: .reason)
             )
+        case .hostState:
+            payload = .hostState(status: try fields.decode([String].self, forKey: .status)
+                .compactMap(HostStatus.init(rawValue:)))
         }
     }
 
@@ -370,6 +408,8 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
         case let .sessionEnded(sessionID, reason):
             try fields.encode(sessionID, forKey: .sessionID)
             try fields.encode(reason, forKey: .reason)
+        case let .hostState(status):
+            try fields.encode(status, forKey: .status)
         }
     }
 }

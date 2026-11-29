@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"regexp"
+	"slices"
 )
 
 type messageType string
@@ -22,6 +24,7 @@ const (
 	typeAnswer                 messageType = "answer"
 	typeICECandidate           messageType = "iceCandidate"
 	typeSessionEnded           messageType = "sessionEnded"
+	typeHostState              messageType = "hostState"
 )
 
 type disconnectReason string
@@ -118,6 +121,44 @@ type device struct {
 	Name           string     `json:"name"`
 	InstallationID string     `json:"installationId"`
 	Online         bool       `json:"online"`
+	// Only for an online host that reports its state (DKS-276); apps that predate it ignore both fields.
+	Status  []string   `json:"status,omitempty"`
+	InUseBy *deviceRef `json:"inUseBy,omitempty"`
+}
+
+// deviceRef names the controller in a session with a host.
+type deviceRef struct {
+	Name           string `json:"name"`
+	InstallationID string `json:"installationId"`
+}
+
+// hostState is what a host reports about itself when it registers and when that changes (DKS-276):
+// status codes such as "screenLocked". Codes this Go service does not know pass through to the
+// controllers, which ignore the ones they do not know.
+type hostState struct {
+	envelope
+	Status []string `json:"status"`
+}
+
+const maxHostStatusCodes = 16
+
+// hostStatusInSession is the one code Go reads itself: only then does a host entry name its controller.
+const hostStatusInSession = "inSession"
+
+var hostStatusCodePattern = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9]{0,63}$`)
+
+// normalizedStatus keeps the first codes that are short identifiers, without duplicates. The state is
+// only a hint, so a newer host's codes this service cannot pass on are dropped instead of closing it.
+func (state *hostState) normalizedStatus() (codes []string, dropped int) {
+	for _, code := range state.Status {
+		switch {
+		case !hostStatusCodePattern.MatchString(code) || len(codes) == maxHostStatusCodes:
+			dropped++
+		case !slices.Contains(codes, code):
+			codes = append(codes, code)
+		}
+	}
+	return codes, dropped
 }
 
 type deviceList struct {
@@ -240,6 +281,8 @@ func decodeMessage(data []byte) (any, error) {
 		return decodeNegotiationMessage(data, header)
 	case typeSessionEnded:
 		message = new(sessionEnded)
+	case typeHostState:
+		message = new(hostState)
 	case "":
 		return nil, fmt.Errorf("missing message type")
 	default:
