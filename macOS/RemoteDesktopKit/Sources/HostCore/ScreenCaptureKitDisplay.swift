@@ -156,11 +156,13 @@ final class DisplayStreamOutput: NSObject, SCStreamOutput, @unchecked Sendable {
     // Refinements stop once the encoded QP is clear, at the latest after `maximum`. Without a QP from the
     // encoder they stop after `fixedCount`, which is also how many unencoded submissions in a row mean WebRTC
     // suspended the encoder.
-    private struct Refinements {
+    private struct Refinements: Equatable {
         static let startup = Refinements(fixedCount: 5, maximum: 8)
         // After a change following idle, and after ICE recovers.
         static let refresh = Refinements(fixedCount: 3, maximum: 8)
-        // Rounds resent for a missing receipt repeat while the loss lasts, so they keep the short burst.
+        // Rounds resent for a missing receipt repeat while the loss lasts, so they keep the short burst. Once all
+        // of a round's frames are encoded and the newest is delivered, the link works again: the round goes on as a
+        // refresh, refining an image still not clear without another key frame.
         static let resend = Refinements(fixedCount: 3, maximum: 3)
         let fixedCount: Int
         let maximum: Int
@@ -363,6 +365,11 @@ final class DisplayStreamOutput: NSObject, SCStreamOutput, @unchecked Sendable {
     private func refreshIfIdle(sendingTo sink: any SharedDisplayVideoSink, immediately: Bool = false) {
         guard var pendingFrame, let lastTimestamp else { return }
         let encoded = pendingFrame.refresh?.encodedRefinements ?? (count: 0, clear: nil)
+        if pendingFrame.refinements == .resend, encoded.count >= Refinements.resend.maximum,
+           pendingFrame.refresh?.newestIsDelivered == true {
+            pendingFrame.refinements = .refresh
+            self.pendingFrame = pendingFrame
+        }
         let burstFinished = encoded.count >= pendingFrame.refinements.limit(clear: encoded.clear)
         let retryDelivery = burstFinished && sink.confirmsRefinementDelivery
             && pendingFrame.refresh?.newestIsDelivered != true
