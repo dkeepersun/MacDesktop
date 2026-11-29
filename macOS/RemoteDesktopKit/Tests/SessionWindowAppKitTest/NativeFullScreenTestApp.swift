@@ -37,7 +37,7 @@ private final class NativeFullScreenCheck: NSObject, NSApplicationDelegate {
                 let result = """
                 SessionWindowAppKitTest: native Space covers \(size), with menu and Dock auto-hide.
                 SessionWindowAppKitTest: native Space entry and exit verified.
-                SessionWindowAppKitTest: red, yellow and green buttons verified.
+                SessionWindowAppKitTest: green, yellow and red buttons verified; red closed the window inside the native Space.
                 SessionWindowAppKitTest: \(timeline)
                 """
                 try result.write(to: resultURL, atomically: true, encoding: .utf8)
@@ -181,12 +181,25 @@ private final class NativeFullScreenCheck: NSObject, NSApplicationDelegate {
             throw CheckFailure("Leaving the filled Space did not restore the window. \(details())")
         }
 
-        // The red button closes the window and hands the controller back its host list.
+        // In a native Space the title bar slides in at the top, and its red button
+        // closes the window and hands the controller back its host list.
+        preferences.fullScreenMode = .separateSpace
+        events.record("enterBeforeClose")
+        greenButton.performClick(nil)
+        try await events.wait("The window did not enter the native Space again.", details: details) {
+            events.saw("didEnter", after: "enterBeforeClose") || events.saw("didFailToEnter")
+        }
+        guard window.styleMask.contains(.fullScreen) else {
+            throw CheckFailure("AppKit failed to enter the native Space again. \(details())")
+        }
         var returnedToHostList = false
         window.onUserClose = { returnedToHostList = true }
         events.record("closeClick")
         redButton.performClick(nil)
-        guard returnedToHostList, !window.isVisible, events.saw("willClose") else {
+        try await events.wait("The red button did not close the full-screen window.", details: details) {
+            events.saw("willClose")
+        }
+        guard returnedToHostList, !window.isVisible else {
             throw CheckFailure("The red button did not close the session window. \(details())")
         }
         timeline = events.summary
@@ -240,6 +253,11 @@ private final class WindowEvents {
     }
 
     func saw(_ label: String) -> Bool { timeline.contains { $0.label == label } }
+
+    func saw(_ label: String, after earlier: String) -> Bool {
+        guard let start = timeline.firstIndex(where: { $0.label == earlier }) else { return false }
+        return timeline[start...].contains { $0.label == label }
+    }
 
     func saw(_ label: String, before later: String) -> Bool {
         guard let index = timeline.firstIndex(where: { $0.label == label }) else { return false }

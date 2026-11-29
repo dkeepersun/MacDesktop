@@ -138,7 +138,6 @@ private enum PreviousAddressState: CaseIterable {
     #expect(second.requestedHosts.isEmpty)
     if previousState == .establishedSession { #expect(peer.closed) }
 
-    controller.sessionWindowClosed(isLastWindow: true)
     let savedHost = await controller.shutdown(afterLastWindowClosed: true)
     #expect(savedHost == nil)
     let newController = ControllerSessionEngine(
@@ -686,7 +685,6 @@ private struct TestSessionVideoSurface: NSViewRepresentable {
         print(output)
         #expect(exited, "The AppKit test app was still running. \(output)")
         #expect(output.contains("SessionWindowAppKitTest: native Space entry and exit verified."), "\(output)")
-        #expect(output.contains("SessionWindowAppKitTest: red, yellow and green buttons verified."), "\(output)")
     }
 
     private func signAppKitTestBundle(_ application: URL) async throws {
@@ -833,7 +831,10 @@ private struct TestSessionVideoSurface: NSViewRepresentable {
         let window = openStandardWindow(fixture)
         defer { window.contentView = nil; window.close() }
 
-        try #require(window.standardWindowButton(.miniaturizeButton)).performClick(nil)
+        // Clicking the button for real leaves AppKit work behind that ends this process; its action is the same.
+        let yellow = try #require(window.standardWindowButton(.miniaturizeButton))
+        #expect(yellow.action == #selector(NSWindow.miniaturize(_:)))
+        #expect(NSApp.sendAction(try #require(yellow.action), to: yellow.target, from: yellow))
         try #require(window.isMiniaturized)
         // DKS-267: a window that stays hidden for 0.5 s pauses the picture; the session goes on.
         #expect(!fixture.controller.isVideoPaused)
@@ -851,7 +852,7 @@ private struct TestSessionVideoSurface: NSViewRepresentable {
     }
 
     @Test(.timeLimit(.minutes(1)))
-    func greenButtonTogglesFullScreen() async throws {
+    func fullScreenShortcutTogglesFullScreenWithoutReachingTheHost() async throws {
         let fixture = try await ControllerFixture()
         defer { fixture.connection.finish() }
         try await fixture.startSession(openInput: true)
@@ -860,11 +861,10 @@ private struct TestSessionVideoSurface: NSViewRepresentable {
         var fullScreenRequests = 0
         window.onToggleFullScreen = { fullScreenRequests += 1 }
 
-        // The separate AppKit test app follows the same click into a native Space and back.
-        try #require(window.standardWindowButton(.zoomButton)).performClick(nil)
-        #expect(fullScreenRequests == 1)
+        // The separate AppKit test app clicks the green button into a native Space and back:
+        // a click here leaves AppKit work behind that ends the Swift Testing process.
         try sendKey("f", code: 0x03, to: window)
-        #expect(fullScreenRequests == 2)
+        #expect(fullScreenRequests == 1)
         #expect(fixture.controller.state.active)
         #expect(fixture.peer.inputSent.isEmpty)
     }
@@ -2082,38 +2082,6 @@ private func echo(for input: InputMessage) -> InputMessage {
     ))
     let estimated = try #require(await fixture.controller.sampleStatistics())
     #expect(estimated.videoLatencyFields.contains { $0.label == "画面清晰用时" && $0.value == "\(150.formatted()) 毫秒（估算）" })
-}
-
-private let qualitySamples: [(Double?, Double?, Double?, ControllerSessionStatistics.ConnectionQuality)] = [
-    (59, 0, 30, .good),
-    (60, 0, 30, .fair), (59, 1, 30, .fair), (59, 0, 29, .fair),
-    (200, 0, 30, .fair), (59, 5, 30, .fair), (59, 0, 10, .fair),
-    (201, 0, 30, .poor), (59, 6, 30, .poor), (59, 0, 9, .poor),
-    (nil, 0, 30, .fair), (59, nil, 30, .fair), (59, 0, nil, .fair),
-    (201, nil, nil, .poor), (59, 0, .nan, .fair),
-]
-
-@Test(.timeLimit(.minutes(1)), arguments: qualitySamples)
-@MainActor func connectionQualityUsesSampledRTTLossAndFrameRate(
-    rtt: Double?, lost: Double?, fps: Double?, expected: ControllerSessionStatistics.ConnectionQuality
-) async throws {
-    let fixture = try await ControllerFixture()
-    defer { fixture.connection.finish() }
-    try await fixture.startSession()
-
-    fixture.peer.report = PeerStatistics(inboundVideo: .init(
-        id: "video", timestampSeconds: 1, framesPerSecond: nil, framesDecoded: nil, bytesReceived: nil,
-        packetsReceived: 0, packetsLost: 0
-    ))
-    _ = await fixture.controller.sampleStatistics()
-    fixture.peer.report = PeerStatistics(
-        inboundVideo: .init(id: "video", timestampSeconds: 2, framesPerSecond: fps, framesDecoded: nil, bytesReceived: nil,
-                            packetsReceived: lost.map { 100 - $0 }, packetsLost: lost),
-        selectedCandidatePair: .init(localType: .host, remoteType: .host,
-                                     roundTripTimeSeconds: rtt.map { $0 / 1_000 })
-    )
-    let statistics = try #require(await fixture.controller.sampleStatistics())
-    #expect(statistics.connectionQuality == expected)
 }
 
 @Test(.timeLimit(.minutes(1))) @MainActor func copiedDiagnosticsIdentifyTheInterfacesOfTheSelectedLocalTURNAllocations() async throws {
@@ -4150,8 +4118,7 @@ private let loopbackHangLimit: Duration = .seconds(15)
 
     signalingUp = false
     if quits {
-        controller.sessionWindowClosed(isLastWindow: true)
-        _ = await controller.shutdown(afterLastWindowClosed: true)
+        _ = await controller.shutdown(afterLastWindowClosed: false)
         #expect(controller.state == .disconnected(.controllerDisconnected))
     } else {
         await controller.disconnect()
@@ -7521,7 +7488,7 @@ private extension FakeSignalingConnection {
     try #require(await fixture.controller.requestSession(with: fixture.host))
 }
 
-private enum OfflineSessionEnd: CaseIterable { case closeWindow, disconnect, closeLastWindow, quit }
+private enum OfflineSessionEnd: CaseIterable { case closeWindow, disconnect, quit }
 
 @Test(.timeLimit(.minutes(1)), arguments: OfflineSessionEnd.allCases)
 @MainActor private func endingTheSessionWhileSignalingIsDownTellsTheHostOverInput(end: OfflineSessionEnd) async throws {
@@ -7559,9 +7526,6 @@ private enum OfflineSessionEnd: CaseIterable { case closeWindow, disconnect, clo
     switch end {
     case .closeWindow: controller.sessionWindowClosed()
     case .disconnect: await controller.disconnect()
-    case .closeLastWindow:
-        controller.sessionWindowClosed(isLastWindow: true)
-        _ = await controller.shutdown(afterLastWindowClosed: true)
     case .quit: _ = await controller.shutdown(afterLastWindowClosed: false)
     }
 
@@ -7570,7 +7534,7 @@ private enum OfflineSessionEnd: CaseIterable { case closeWindow, disconnect, clo
     case .closeWindow, .disconnect:
         #expect(peer.sessionEndsSent == [[]])
         #expect(controller.state == .disconnected(.peerEnded))
-    case .closeLastWindow, .quit:
+    case .quit:
         // Quitting waits for the host to execute the release before it sends the notice.
         #expect(peer.sessionEndsSent == [[.releaseAll]])
         #expect(controller.state == .disconnected(.controllerDisconnected))
@@ -7864,7 +7828,6 @@ private enum QueuedShutdownRelease: CaseIterable { case echoed, timesOut, channe
     let previous = try await ControllerFixture()
     defer { previous.connection.finish() }
     try await previous.startSession(openInput: true)
-    previous.controller.sessionWindowClosed(isLastWindow: true)
     let hostID = await previous.controller.shutdown(afterLastWindowClosed: true)
     #expect(hostID == previous.host.installationID)
 
@@ -7907,7 +7870,7 @@ private enum QueuedShutdownRelease: CaseIterable { case echoed, timesOut, channe
     await replacement.onPathChange?(.direct)
     try #require(controller.state == .reconnecting)
 
-    controller.sessionWindowClosed(isLastWindow: true)
+    controller.sessionWindowClosed()
     controller.setSessionPictureReady(true)
     #expect(controller.state == .disconnected(.peerEnded))
     #expect(replacement.closed)

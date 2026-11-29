@@ -2,15 +2,6 @@ import Foundation
 import RemoteCore
 
 public struct ControllerSessionStatistics: Sendable {
-    public enum ConnectionQuality: Sendable { case good, fair, poor }
-
-    private static let goodRTTMilliseconds = 60.0
-    private static let goodPacketLoss = 0.01
-    private static let goodFramesPerSecond = 30.0
-    private static let poorRTTMilliseconds = 200.0
-    private static let poorPacketLoss = 0.05
-    private static let poorFramesPerSecond = 10.0
-
     private enum Output {
         case overlay, diagnostics
 
@@ -36,28 +27,6 @@ public struct ControllerSessionStatistics: Sendable {
     private let decodedVideoQuality: PeerStatistics.DecodedVideoQuality?
     private let hostVideo: HostVideoDiagnostics?
     private let localNetworkInterface: VideoNetworkInterface?
-
-    public var connectionQuality: ConnectionQuality {
-        let rtt = Self.validMetric(roundTripTimeMilliseconds)
-        let loss = Self.validMetric(packetLoss)
-        let fps = Self.validMetric(framesPerSecond)
-        if rtt.map({ $0 > Self.poorRTTMilliseconds }) == true
-            || loss.map({ $0 > Self.poorPacketLoss }) == true
-            || fps.map({ $0 < Self.poorFramesPerSecond }) == true {
-            return .poor
-        }
-        if let rtt, rtt < Self.goodRTTMilliseconds,
-           let loss, loss < Self.goodPacketLoss,
-           let fps, fps >= Self.goodFramesPerSecond {
-            return .good
-        }
-        return .fair
-    }
-
-    private static func validMetric(_ value: Double?) -> Double? {
-        guard let value, value.isFinite, value >= 0 else { return nil }
-        return value
-    }
 
     init(
         report: PeerStatistics, previousVideo: PeerStatistics.InboundVideo?,

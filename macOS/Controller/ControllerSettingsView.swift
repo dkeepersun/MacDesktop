@@ -73,7 +73,7 @@ private struct GeneralSettingsPane: View {
             Section("全屏时") {
                 Toggle("隐藏程序坞", isOn: $preferences.fullScreenHidesDock)
                 Toggle("隐藏菜单栏", isOn: $preferences.fullScreenHidesMenuBar)
-                Text("隐藏菜单栏时，macOS 会同时隐藏程序坞。按 ⌃⌘F 退出全屏；系统全屏时把指针移到屏幕顶部，会出现标题栏和红黄绿三个按钮。")
+                Text("隐藏菜单栏时，macOS 会同时隐藏程序坞。按 ⌃⌘F 退出全屏；没隐藏菜单栏时，系统全屏中把指针移到屏幕顶部会出现标题栏和红黄绿三个按钮。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

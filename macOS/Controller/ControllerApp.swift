@@ -194,7 +194,7 @@ struct ControllerApp: App {
             ) {
                 WebRTCVideoView(video: video)
             } permissions: {
-                permissionRows(inSessionToolbar: true)
+                permissionRows(inSession: true)
             }
         )
         appDelegate.sessionWindow = window
@@ -238,7 +238,7 @@ struct ControllerApp: App {
 
     private var permissionPanel: some View {
         DisclosureGroup(isExpanded: $showsPermissions) {
-            permissionRows(inSessionToolbar: false)
+            permissionRows(inSession: false)
                 .padding(.vertical, 8)
         } label: {
             HStack(spacing: 8) {
@@ -349,16 +349,16 @@ struct ControllerApp: App {
             .accessibilityHidden(true)
     }
 
-    private func permissionRows(inSessionToolbar: Bool) -> some View {
+    private func permissionRows(inSession: Bool) -> some View {
         let forwardingLabel = controller.keyboardCaptureActive ? "转发中" : "转发已关闭"
         let captureStatus = controller.keyboardCaptureStatus
-        let permissionStatus = !inSessionToolbar && captureStatus == .disabled ? .sessionOnly : captureStatus
+        let permissionStatus = !inSession && captureStatus == .disabled ? .sessionOnly : captureStatus
         return VStack(alignment: .leading, spacing: 6) {
             PermissionRow("辅助功能", status: controller.accessibilityStatus) {
                 HStack(spacing: 6) {
                     ForEach(controller.accessibilityActions, id: \.self) { action in
                         if action == .authorize {
-                            if !inSessionToolbar { authorizeAccessibility(action.label) }
+                            if !inSession { authorizeAccessibility(action.label) }
                         } else {
                             Button(action.label) {
                                 Task { await controller.resetAccessibility() }
@@ -370,14 +370,14 @@ struct ControllerApp: App {
                 .disabled(controller.accessibilityResetInProgress)
             }
             PermissionRow("键盘截获", status: permissionStatus) {
-                if inSessionToolbar && !controller.accessibilityGranted {
+                if inSession && !controller.accessibilityGranted {
                     authorizeAccessibility("授权辅助功能")
                 } else if controller.keyboardCaptureNeedsRestart {
                     Button(PermissionAction.restart.label + "控制端") {
                         appDelegate.restartForKeyboardCapture()
                     }
                     .disabled(controller.accessibilityResetInProgress)
-                } else if inSessionToolbar {
+                } else if inSession {
                     HStack(spacing: 6) {
                         Text("⌃⌥⌘⎋")
                             .font(.caption)

@@ -532,7 +532,7 @@ import Testing
 
     // Closing a hidden window leaves the next window's picture running.
     controller.setSessionWindowVisible(false)
-    controller.sessionWindowClosed(isLastWindow: true)
+    controller.sessionWindowClosed()
     try await Task.sleep(for: .milliseconds(700))
     #expect(!controller.isVideoPaused)
 }
@@ -611,7 +611,7 @@ private let fullScreenPicture = ControllerScreen(width: 1512, height: 950, scale
     defer { session.finish() }
     // A window closed in full screen does not always report leaving it.
     session.controller.setFullScreenPicture(fullScreenPicture)
-    session.controller.sessionWindowClosed(isLastWindow: true)
+    session.controller.sessionWindowClosed()
     try await session.start()
 
     #expect(session.peer.videoRequests == [SessionVideoRequest(priority: .quality, paused: false)])

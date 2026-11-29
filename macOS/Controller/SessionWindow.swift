@@ -80,7 +80,7 @@ class SessionWindow: NSWindow, NSWindowDelegate {
             }
             let name = hostName ?? "会话"
             title = controller.isNetworkUnstable ? "\(name) · 网络不稳定" : name
-        } onChange: {
+        } onChange: { [weak self] in
             Task { @MainActor [weak self] in self?.updateTitle() }
         }
     }
@@ -189,9 +189,9 @@ class SessionWindow: NSWindow, NSWindowDelegate {
 
     /// Runs a「会话」menu command. Returns false when it does not apply now, so the key goes on as usual.
     @discardableResult func perform(_ shortcut: SessionLocalShortcut) -> Bool {
+        guard shortcut == .fullScreen || controller.state.active else { return false }
         switch shortcut {
         case .fullScreen: toggleFullScreen(nil)
-        case _ where !controller.state.active: return false
         case .disconnect: Task { await controller.disconnect() }
         case .statistics: presentation.showsStatistics.toggle()
         case .clipboardSync: controller.setClipboardSyncEnabled(!controller.clipboardSyncEnabled)
