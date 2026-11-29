@@ -227,6 +227,14 @@ func (s *signaling) recordSessionEnd(sender, other deviceID, message sessionEnde
 }
 
 func (s *signaling) recordLateEnd(sender deviceID, message sessionEnded) {
+	// A fresh service records an uncorroborated claim in the name of the peer
+	// that registered without one, so that peer's explicit reason replaces it.
+	for otherID, previous := range s.devices[sender].endReports {
+		if previous.SessionID == message.SessionID && previous.Reason == reasonNetworkInterrupted {
+			s.recordSessionEnd(sender, otherID, message)
+			return
+		}
+	}
 	for otherID, other := range s.devices {
 		previous, ok := other.endReports[sender]
 		if !ok || previous.SessionID != message.SessionID || previous.Reason != reasonNetworkInterrupted {
