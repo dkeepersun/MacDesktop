@@ -645,8 +645,9 @@ private final class MouseSurface: NSView {
         let link = displayLink(target: self, selector: #selector(displayFrame))
         link.add(to: .main, forMode: .common)
         frameLink = link
-        clickMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp]) {
-            [weak self] event in
+        let clicks: NSEvent.EventTypeMask = [.leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp,
+                                             .otherMouseDown, .otherMouseUp]
+        clickMonitor = NSEvent.addLocalMonitorForEvents(matching: clicks) { [weak self] event in
             MainActor.assumeIsolated { self?.observeClick(event) }
             return event
         }
@@ -701,24 +702,14 @@ private final class MouseSurface: NSView {
     }
 
     private func observeClick(_ event: NSEvent) {
-        guard let window, event.window === window, let action = Self.buttonAction(for: event) else { return }
+        guard let window, event.window === window, let action = ControllerMouseEvent(buttonEvent: event) else { return }
         let location = event.locationInWindow
         input.observeClick(action, at: convert(location, from: nil), in: bounds, focus: focus,
                            blocksForwarding: isOverLocalControl(at: location), visibleRect: visibleRect)
     }
 
     private func forwardButton(_ event: NSEvent) {
-        if let action = Self.buttonAction(for: event) { forward(action, event) }
-    }
-
-    private static func buttonAction(for event: NSEvent) -> ControllerMouseEvent? {
-        switch event.type {
-        case .leftMouseDown: .down(.left, event.clickCount)
-        case .leftMouseUp: .up(.left, event.clickCount)
-        case .rightMouseDown: .down(.right, event.clickCount)
-        case .rightMouseUp: .up(.right, event.clickCount)
-        default: nil
-        }
+        if let action = ControllerMouseEvent(buttonEvent: event) { forward(action, event) }
     }
 
     // Pan first, so the host receives the pointer's position in the scrolled picture.
@@ -733,6 +724,12 @@ private final class MouseSurface: NSView {
     }
 
     override func rightMouseDragged(with event: NSEvent) {
+        panPicture(following: event)
+        forward(.drag, event)
+    }
+
+    override func otherMouseDragged(with event: NSEvent) {
+        guard MouseButton(otherButtonNumber: event.buttonNumber) != nil else { return }
         panPicture(following: event)
         forward(.drag, event)
     }
@@ -755,10 +752,13 @@ private final class MouseSurface: NSView {
         clip.scroll(to: CGPoint(x: next.x, y: flipped ? next.y : content.height - bounds.height - next.y))
         scrollView.reflectScrolledClipView(clip)
     }
+
     override func mouseDown(with event: NSEvent) { forwardButton(event) }
     override func mouseUp(with event: NSEvent) { forwardButton(event) }
     override func rightMouseDown(with event: NSEvent) { forwardButton(event) }
     override func rightMouseUp(with event: NSEvent) { forwardButton(event) }
+    override func otherMouseDown(with event: NSEvent) { forwardButton(event) }
+    override func otherMouseUp(with event: NSEvent) { forwardButton(event) }
 
     override func scrollWheel(with event: NSEvent) {
         let location = event.locationInWindow

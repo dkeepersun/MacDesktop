@@ -103,8 +103,8 @@ public struct PeerStatistics: Sendable {
         public let totalDecodeTime: Double?
         public let totalProcessingDelay: Double?
         public let framesDropped: Double?
-        public let freezeCount: Double?
-        public let totalFreezesDuration: Double?
+        /// Measured from the decoded frames instead of WebRTC's freeze counters, which also count a still screen.
+        public package(set) var stalls: VideoStalls?
         public let decoderImplementation: String?
         public let jitterBufferTargetDelay: Double?
         public let frameWidth: Double?
@@ -115,8 +115,8 @@ public struct PeerStatistics: Sendable {
             id: String, timestampSeconds: Double, framesPerSecond: Double?, framesDecoded: Double?,
             bytesReceived: Double?, packetsReceived: Double?, packetsLost: Double?,
             jitterBufferDelay: Double? = nil, jitterBufferEmittedCount: Double? = nil, totalDecodeTime: Double? = nil,
-            totalProcessingDelay: Double? = nil, framesDropped: Double? = nil, freezeCount: Double? = nil,
-            totalFreezesDuration: Double? = nil, decoderImplementation: String? = nil,
+            totalProcessingDelay: Double? = nil, framesDropped: Double? = nil, stalls: VideoStalls? = nil,
+            decoderImplementation: String? = nil,
             jitterBufferTargetDelay: Double? = nil, frameWidth: Double? = nil, frameHeight: Double? = nil,
             recovery: VideoRecovery = .init()
         ) {
@@ -132,8 +132,7 @@ public struct PeerStatistics: Sendable {
             self.totalDecodeTime = totalDecodeTime
             self.totalProcessingDelay = totalProcessingDelay
             self.framesDropped = framesDropped
-            self.freezeCount = freezeCount
-            self.totalFreezesDuration = totalFreezesDuration
+            self.stalls = stalls
             self.decoderImplementation = decoderImplementation
             self.jitterBufferTargetDelay = jitterBufferTargetDelay
             self.frameWidth = frameWidth
@@ -170,7 +169,7 @@ public struct PeerStatistics: Sendable {
         }
     }
 
-    public let inboundVideo: InboundVideo?
+    public package(set) var inboundVideo: InboundVideo?
     public let outboundVideo: OutboundVideo?
     public let selectedCandidatePair: CandidatePair?
 

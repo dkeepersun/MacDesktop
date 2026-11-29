@@ -5,22 +5,29 @@ public struct InputEchoRTT {
 
     public let average: Duration
     public let maximum: Duration
+    /// Time the controller spent handing the input to the data channel.
+    public let sendAverage: Duration
+    /// Time the echo waited for the controller's main thread. Nil when the adapter reports no delivery time.
+    public let queueAverage: Duration?
 }
 
 struct InputEchoTracker {
     private struct PendingSend {
         let id: UInt64
         let sentAt: ContinuousClock.Instant
+        var sendDuration = Duration.zero
         let mayEchoOutOfOrder: Bool
     }
 
     private struct Sample {
         let receivedAt: ContinuousClock.Instant
         let rtt: Duration
+        let send: Duration
+        let queue: Duration?
     }
 
     private enum SynchronousResult {
-        case echo(ContinuousClock.Instant)
+        case echo(ContinuousClock.Instant, deliveredAt: ContinuousClock.Instant?)
         case notExecuted
     }
 
@@ -37,16 +44,17 @@ struct InputEchoTracker {
         sending = (PendingSend(id: message.eventID, sentAt: now, mayEchoOutOfOrder: mayEchoOutOfOrder), nil)
     }
 
-    mutating func finishSend(accepted: Bool) {
-        guard let sending else { return }
+    mutating func finishSend(accepted: Bool, at now: ContinuousClock.Instant) {
+        guard var sending else { return }
         self.sending = nil
         guard accepted else { return }
         if case .notExecuted = sending.result { return }
+        sending.input.sendDuration = sending.input.sentAt.duration(to: now)
         if pending.count == Self.pendingLimit { pending.removeFirst() }
         if pending.startIndex >= Self.pendingLimit { pending = Array(pending)[...] }
         pending.append(sending.input)
-        if case .echo(let echoedAt) = sending.result {
-            receive(sending.input.id, at: echoedAt)
+        if case let .echo(echoedAt, deliveredAt) = sending.result {
+            receive(sending.input.id, at: echoedAt, deliveredAt: deliveredAt)
         }
     }
 
@@ -61,11 +69,12 @@ struct InputEchoTracker {
         }
     }
 
-    mutating func receive(_ id: UInt64, at now: ContinuousClock.Instant) {
+    /// `deliveredAt` is when the data channel delivered the echo, before it waited for the main thread.
+    mutating func receive(_ id: UInt64, at now: ContinuousClock.Instant, deliveredAt: ContinuousClock.Instant?) {
         discardExpiredSends(at: now)
         if sending?.input.id == id {
             // Apply synchronous echoes only after the adapter accepts the send.
-            if sending?.result == nil { sending?.result = .echo(now) }
+            if sending?.result == nil { sending?.result = .echo(now, deliveredAt: deliveredAt) }
             return
         }
         guard let newest = pending.last, id <= newest.id,
@@ -85,7 +94,8 @@ struct InputEchoTracker {
         }
         // Reclaim the retained prefix once it is larger than the live samples.
         if samples.startIndex > samples.count { samples = Array(samples)[...] }
-        samples.append(Sample(receivedAt: now, rtt: rtt))
+        let queue = deliveredAt.map { min(max(.zero, $0.duration(to: now)), rtt) }
+        samples.append(Sample(receivedAt: now, rtt: rtt, send: min(sent.sendDuration, rtt), queue: queue))
     }
 
     private mutating func discardExpiredSends(at now: ContinuousClock.Instant) {
@@ -97,14 +107,23 @@ struct InputEchoTracker {
     func summary(at now: ContinuousClock.Instant) -> InputEchoRTT? {
         var total = Duration.zero
         var maximum = Duration.zero
+        var send = Duration.zero
+        var queue = Duration.zero
+        var queued = 0
         var count = 0
         for sample in samples.reversed() {
             guard sample.receivedAt.duration(to: now) <= Self.window else { break }
             total += sample.rtt
             maximum = max(maximum, sample.rtt)
+            send += sample.send
+            if let wait = sample.queue {
+                queue += wait
+                queued += 1
+            }
             count += 1
         }
         guard count > 0 else { return nil }
-        return InputEchoRTT(average: total / count, maximum: maximum)
+        return InputEchoRTT(average: total / count, maximum: maximum, sendAverage: send / count,
+                            queueAverage: queued > 0 ? queue / queued : nil)
     }
 }

@@ -22,8 +22,11 @@ import RemoteCore
         let representations = NSBitmapImageRep.imageReps(with: tiff)
         // AppKit may return pixel-sized TIFF representations for a point-sized NSImage.
         for representation in representations { representation.size = image.size }
-        guard let bytes = NSBitmapImageRep.representationOfImageReps(in: representations, using: .tiff, properties: [:])
-        else { return nil }
+        // Uncompressed system cursors reach 600 KB and would hold up input echoes on the shared channel.
+        let lzw = NSBitmapImageRep.TIFFCompression.lzw.rawValue
+        guard let bytes = NSBitmapImageRep.representationOfImageReps(
+            in: representations, using: .tiff, properties: [.compressionMethod: lzw]
+        ) else { return nil }
         let hash = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
         lastImage = (tiff, image.size, hash, bytes)
         return CursorShape(hash: hash, hotSpotX: cursor.hotSpot.x, hotSpotY: cursor.hotSpot.y, image: bytes)
