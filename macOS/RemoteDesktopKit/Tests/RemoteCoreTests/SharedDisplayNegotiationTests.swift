@@ -227,15 +227,17 @@ private final class RecordingPeerConnectionFactory: RTCPeerConnectionFactory {
         nil, 1920, 1080, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, nil, &frame
     ) == kCVReturnSuccess)
     let buffer = try #require(frame)
-    let encoded = Mutex(false)
+    // The host stops refining once the encoder reports a low enough QP, so the callback carries it.
+    let encodedQP = Mutex<Int??>(nil)
     let deadline = ContinuousClock.now + .seconds(8)
-    while !encoded.withLock({ $0 }), ContinuousClock.now < deadline {
-        sink.capture(buffer, timestampNanoseconds: Int64(DispatchTime.now().uptimeNanoseconds)) {
-            encoded.withLock { $0 = true }
+    while encodedQP.withLock({ $0 }) == nil, ContinuousClock.now < deadline {
+        sink.capture(buffer, timestampNanoseconds: Int64(DispatchTime.now().uptimeNanoseconds)) { qp in
+            encodedQP.withLock { $0 = qp }
         }
         try await Task.sleep(for: .milliseconds(100))
     }
-    #expect(encoded.withLock { $0 })
+    let qp = try #require(encodedQP.withLock { $0 })
+    #expect(qp.map { (0...51).contains($0) } == true)
 }
 
 @Test(.timeLimit(.minutes(1)), arguments: [false, true])

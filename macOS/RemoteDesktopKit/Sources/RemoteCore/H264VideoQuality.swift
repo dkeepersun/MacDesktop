@@ -89,8 +89,6 @@ enum H264FrameQP {
 }
 
 final class H264VideoQuality: Sendable {
-    // The low quality-scaling threshold of WebRTC's VideoToolbox H.264 encoder.
-    private static let clearQPThreshold = 28.0
     // H.264 RTP timestamps run at 90 kHz. Use the sender's clock to detect a 750 ms content gap.
     private static let idleContentGapTicks: Int32 = 67_500
     private static let ambiguousRTPGap = Duration.seconds(Int64(Int32.max) / 90_000)
@@ -203,7 +201,7 @@ final class H264VideoQuality: Sendable {
                 return state.qp.map { Double($0 + qp) / 2 } ?? Double(qp)
             }
             state.qp = frame.sample?.qp
-            if state.clearAt == nil, let average = state.averageQP, average < Self.clearQPThreshold {
+            if state.clearAt == nil, let average = state.averageQP, average < SharedDisplayClarity.clearAverageQP {
                 state.clearAt = now
             }
             return frame.sample?.receiptID

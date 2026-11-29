@@ -147,10 +147,11 @@ final class ObservedH264Encoder: RTCVideoEncoderH264 {
             }
             let meetsRequest = options?.forceKeyFrame != true || isKeyFrame
             let receiptID = meetsRequest ? options?.onDelivered.flatMap { refinementReceipts.register($0) } : nil
-            frame.buffer = H264FrameQP.attaching(frame.qp.intValue, refinementAge: options?.refinementAge ?? .zero,
+            let qp = frame.qp.intValue
+            frame.buffer = H264FrameQP.attaching(qp, refinementAge: options?.refinementAge ?? .zero,
                                                  receiptID: receiptID, to: frame.buffer)
             let accepted = callback(frame, info)
-            if accepted, meetsRequest { options?.onEncoded?() }
+            if accepted, meetsRequest { options?.onEncoded?((0...51).contains(qp) ? qp : nil) }
             return accepted
         }
     }

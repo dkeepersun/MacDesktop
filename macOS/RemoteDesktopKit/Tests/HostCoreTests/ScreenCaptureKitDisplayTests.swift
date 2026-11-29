@@ -304,6 +304,67 @@ private func smallTextPage(dark: Bool) throws -> CVPixelBuffer {
     #expect(sink.keyFrameTimestamps.isEmpty)
 }
 
+@Test @MainActor func screenCaptureKeepsRefiningTheFirstStaticFrameUpToEightTimesWhileItsQPStaysHigh() throws {
+    let clock = CaptureClock()
+    let sink = RecordingVideoSink()
+    sink.encodedQPs.withLock { $0 = [34, 31, 30, 29] }
+    let output = ScreenCaptureKitDisplay().makeStreamOutput(sendingTo: sink, now: clock.now)
+    let idle = try screenSample(.idle, at: .invalid)
+    output.receiveScreenSample(try screenSample(.complete, at: CMTime(value: 1, timescale: 1), pixel: 42))
+    for _ in 0..<12 {
+        clock.advance(by: .milliseconds(90))
+        output.receiveScreenSample(idle)
+    }
+    clock.advance(by: .seconds(10))
+    output.receiveScreenSample(idle)
+    #expect(sink.timestamps.count == 1 + 8)
+    #expect(sink.timestamps.last == 1_720_000_000)
+    #expect(sink.encodedPixels.count == 9)
+    #expect(sink.keyFrameTimestamps.isEmpty)
+}
+
+@Test @MainActor func screenCaptureStopsRefiningOnceTheEncodedQPIsClear() throws {
+    let clock = CaptureClock()
+    let sink = RecordingVideoSink()
+    // Like the controller, the host averages the two latest frames: (31 + 24) / 2 = 27.5 is below 28.
+    sink.encodedQPs.withLock { $0 = [31, 24] }
+    let output = ScreenCaptureKitDisplay().makeStreamOutput(sendingTo: sink, now: clock.now)
+    let idle = try screenSample(.idle, at: .invalid)
+    output.receiveScreenSample(try screenSample(.complete, at: CMTime(value: 1, timescale: 1), pixel: 42))
+    for _ in 0..<12 {
+        clock.advance(by: .milliseconds(90))
+        output.receiveScreenSample(idle)
+    }
+    clock.advance(by: .seconds(10))
+    output.receiveScreenSample(idle)
+    #expect(sink.timestamps == [1_000_000_000, 1_090_000_000])
+}
+
+@Test @MainActor func screenCaptureRefinesAChangeAfterIdleUntilItsQPIsClear() throws {
+    let clock = CaptureClock()
+    let sink = RecordingVideoSink()
+    sink.encodedQPs.withLock { $0 = [24] }
+    let output = ScreenCaptureKitDisplay().makeStreamOutput(sendingTo: sink, now: clock.now)
+    let idle = try screenSample(.idle, at: .invalid)
+    output.receiveScreenSample(try screenSample(.complete, at: CMTime(value: 1, timescale: 1), pixel: 42))
+    clock.advance(by: .milliseconds(90))
+    output.receiveScreenSample(idle)
+    #expect(sink.timestamps.count == 2)
+
+    // The older image's QPs do not count toward the new one: (36 + 33) / 2 = 34.5, 31.5, 29.5, then 27.
+    sink.encodedQPs.withLock { $0 = [24, 24, 36, 33, 30, 29, 25] }
+    clock.advance(by: .seconds(30))
+    output.receiveScreenSample(try screenSample(.complete, at: CMTime(value: 31, timescale: 1), pixel: 43))
+    for _ in 0..<12 {
+        clock.advance(by: .milliseconds(90))
+        output.receiveScreenSample(idle)
+    }
+    clock.advance(by: .seconds(10))
+    output.receiveScreenSample(idle)
+    #expect(sink.timestamps.count == 2 + 1 + 4)
+    #expect(sink.encodedPixels.suffix(5) == [43, 43, 43, 43, 43])
+}
+
 @Test @MainActor func screenCaptureRetriesTheLatestStaticFrameAfterTheEncoderRecovers() throws {
     let clock = CaptureClock()
     let sink = RecordingVideoSink()
@@ -501,6 +562,8 @@ private final class RecordingVideoSink: SharedDisplayVideoSink {
     let encoderQueueDrops = Mutex<Set<Int>>([])
     // Frames whose encoding finishes only when the test calls finishEncoding(_:).
     let slowEncodes = Mutex<Set<Int>>([])
+    // QPs the encoder reports, in encoding order; the last one repeats. None means the QP is unknown.
+    let encodedQPs = Mutex<[Int]>([])
     private let unfinished = Mutex<[Int: (pixel: UInt8?, options: SharedDisplayFrameOptions)]>([:])
     private let received = Mutex<[(timestamp: Int64, pixel: UInt8?, keyFrame: Bool, refinementAge: Duration)]>([])
     private let encoded = Mutex<[UInt8?]>([])
@@ -539,8 +602,12 @@ private final class RecordingVideoSink: SharedDisplayVideoSink {
     }
 
     private func encode(_ pixel: UInt8?, options: SharedDisplayFrameOptions) {
-        encoded.withLock { $0.append(pixel) }
-        options.onEncoded?()
+        let count = encoded.withLock {
+            $0.append(pixel)
+            return $0.count
+        }
+        let qp = encodedQPs.withLock { $0.isEmpty ? nil : $0[min(count, $0.count) - 1] }
+        options.onEncoded?(qp)
         if confirmsRefinementDelivery { options.onDelivered?() }
     }
 }
