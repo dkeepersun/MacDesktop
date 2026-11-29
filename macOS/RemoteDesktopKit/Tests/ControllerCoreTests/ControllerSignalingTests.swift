@@ -353,7 +353,10 @@ private struct TestSessionVideoSurface: NSViewRepresentable {
 
 @Test(.timeLimit(.minutes(1)), arguments: SessionZoom.allCases)
 @MainActor private func sessionWindowForwardsPictureClickToHost(zoom: SessionZoom) async throws {
-    let fixture = try await ControllerFixture(keyboardCapturePreferred: false)
+    let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    let log = RollingDebugLog(directory: directory)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let fixture = try await ControllerFixture(keyboardCapturePreferred: false, diagnosticDebugLog: log)
     defer { fixture.connection.finish() }
     try await fixture.startSession(openInput: true)
     let video = WebRTCVideo()
@@ -476,6 +479,19 @@ private struct TestSessionVideoSurface: NSViewRepresentable {
         .down(.right, 1, point), .up(.right, 1, point),
         .down(.left, 1, point), .move(point), .up(.left, 1, releasedPoint),
     ])
+    let loggedClicks = String(decoding: try await log.snapshot(), as: UTF8.self).split(separator: "\n").filter {
+        $0.contains("sendInput type=mouseDown ") || $0.contains("sendInput type=mouseUp ")
+    }
+    let forwardedClicks = fixture.peer.inputSent.filter { message in
+        switch message.action {
+        case .down, .up: true
+        default: false
+        }
+    }
+    #expect(loggedClicks.count == forwardedClicks.count)
+    for (line, click) in zip(loggedClicks, forwardedClicks) {
+        #expect(line.hasSuffix("sendInput type=\(click.typeName) eventID=\(click.eventID) accepted=true"))
+    }
 }
 
 @MainActor private func findScrollView(in view: NSView) -> NSScrollView? {
@@ -813,6 +829,7 @@ private struct TestSessionVideoSurface: NSViewRepresentable {
         hostOnline: Bool = true,
         renderIntervalSeconds: @escaping @MainActor () -> Double? = { nil },
         logVideoDiagnostics: (@MainActor (String) -> Void)? = nil,
+        diagnosticDebugLog: RollingDebugLog? = nil,
         clipboard: (any Clipboard)? = nil, fileTransfers: FileTransferConfiguration? = nil,
         transferSleep: @escaping TransferSleep = { try await Task.sleep(for: $0) },
         clipboardSyncEnabled: Bool = true, saveClipboardSyncPreference: @escaping (Bool) -> Void = { _ in }
@@ -826,7 +843,7 @@ private struct TestSessionVideoSurface: NSViewRepresentable {
             saveKeyboardCapturePreference: saveKeyboardCapturePreference, now: now,
             sleepUntil: sleepUntil, savedHostID: savedHostID, resumeHostID: resumeHostID,
             renderIntervalSeconds: renderIntervalSeconds, logVideoDiagnostics: logVideoDiagnostics,
-            clipboard: clipboard, fileTransfers: fileTransfers, transferSleep: transferSleep,
+            diagnosticDebugLog: diagnosticDebugLog, clipboard: clipboard, fileTransfers: fileTransfers, transferSleep: transferSleep,
             clipboardSyncEnabled: clipboardSyncEnabled, saveClipboardSyncPreference: saveClipboardSyncPreference
         )
         controller.connect(to: "server")
@@ -1121,7 +1138,11 @@ private func echo(for input: InputMessage) -> InputMessage {
 @Test(.timeLimit(.minutes(1))) @MainActor func lostHoverDoesNotAffectReliableInputEcho() async throws {
     let now = ContinuousClock.now
     let keyboard = FakeKeyboardTap()
-    let fixture = try await ControllerFixture(keyboard: keyboard, now: { now })
+    let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let controllerLog = RollingDebugLog(directory: directory.appending(path: "controller"))
+    let hostLog = RollingDebugLog(directory: directory.appending(path: "host"))
+    let fixture = try await ControllerFixture(keyboard: keyboard, now: { now }, diagnosticDebugLog: controllerLog)
     defer { fixture.connection.finish() }
     try await fixture.startFocusedSession(hasPointer: true)
 
@@ -1140,7 +1161,7 @@ private func echo(for input: InputMessage) -> InputMessage {
         }, injectKey: {
             if $0.isDown { pressedKeys.append($0.code) }
             return true
-        }, makePeer: { _, _ in hostPeer }, send: { _ in }
+        }, diagnosticDebugLog: hostLog, makePeer: { _, _ in hostPeer }, send: { _ in }
     )
     try await host.receive(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
     let receiveInput = try #require(hostPeer.onInput)
@@ -1175,6 +1196,14 @@ private func echo(for input: InputMessage) -> InputMessage {
         PostedMouseEvent(kind: .down(.left), point: clickLocation, clickCount: 1),
         PostedMouseEvent(kind: .up(.left), point: clickLocation, clickCount: 1),
     ])
+    let hostMessages = String(decoding: try await hostLog.snapshot(), as: UTF8.self)
+    let controllerMessages = String(decoding: try await controllerLog.snapshot(), as: UTF8.self)
+    #expect(hostMessages.contains("Received type=mouseDown eventID=3"))
+    #expect(hostMessages.contains("Injection result eventID=3 outcome=executed"))
+    #expect(controllerMessages.contains("sendInput type=mouseDown eventID=3 accepted=true"))
+    #expect(controllerMessages.contains("Received inputEcho eventID=3"))
+    #expect(!hostMessages.contains("KeyB"))
+    #expect(!controllerMessages.contains("KeyB"))
     await host.close()
 }
 
@@ -1688,9 +1717,18 @@ private let qualitySamples: [(Double?, Double?, Double?, ControllerSessionStatis
     #expect(expired.estimatedLatencyMilliseconds == nil)
     #expect(expired.decodeMilliseconds == 4)
     #expect(expired.diagnosticsText(inputEchoRTT: nil).contains("编码器：未知"))
+    let exported = try #require(fixture.controller.sessionDiagnosticsText)
+    #expect(exported == expired.diagnosticsText(inputEchoRTT: fixture.controller.inputEchoRTT))
 
     try await fixture.connection.deliver(SignalingMessage(.sessionEnded(sessionID: "session-1", reason: .peerEnded)))
     #expect(fixture.controller.sessionStatistics == nil)
+    #expect(fixture.controller.sessionDiagnosticsText == exported)
+
+    try #require(await fixture.controller.requestSession(with: fixture.host))
+    try await fixture.connection.deliver(SignalingMessage(.sessionStarted(sessionID: "session-2", iceServers: [])))
+    #expect(fixture.controller.sessionDiagnosticsText == "本次会话暂无统计。")
+    try await fixture.connection.deliver(SignalingMessage(.sessionEnded(sessionID: "session-2", reason: .peerEnded)))
+    #expect(fixture.controller.sessionDiagnosticsText == "本次会话暂无统计。")
 }
 
 @Test(.timeLimit(.minutes(1))) @MainActor func reconnectingStartsFreshAndDiscardsStatisticsFromTheClosedSession() async throws {
@@ -3204,6 +3242,11 @@ private let smallCursorPNG = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAIAAA
 @Test(.timeLimit(.minutes(1))) @MainActor func webRTCLoopbackInjectsHoverAndReliableDragWithoutMetal() async throws {
     let connection = FakeSignalingConnection()
     defer { connection.finish() }
+    let destination = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: false)
+    defer { try? FileManager.default.removeItem(at: destination) }
+    let controllerLog = RollingDebugLog(directory: destination.appending(path: "controller"))
+    let hostLog = RollingDebugLog(directory: destination.appending(path: "host"))
     let video = WebRTCVideo()
     // Use software VP8 so the test can send video frames in the developer sandbox.
     WebRTCSessionFactory.initializeWebRTC()
@@ -3215,7 +3258,8 @@ private let smallCursorPNG = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAIAAA
     let keyboard = FakeKeyboardTap()
     let controller = ControllerSessionEngine(
         name: "MacBook", installationID: "controller", makePeer: { _, _ in controllerPeer },
-        access: FakeControllerPermissionAccess(), makeConnection: { _ in connection }, keyboard: keyboard
+        access: FakeControllerPermissionAccess(), makeConnection: { _ in connection }, keyboard: keyboard,
+        diagnosticDebugLog: controllerLog
     )
     video.onPictureReadyChanged = { [weak controller] ready in controller?.setSessionPictureReady(ready) }
     var posted: [PostedMouseEvent] = []
@@ -3226,7 +3270,7 @@ private let smallCursorPNG = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAIAAA
             posted.append($0)
             return true
         },
-        makePeer: { _, _ in hostPeer }, send: connection.deliver
+        diagnosticDebugLog: hostLog, makePeer: { _, _ in hostPeer }, send: connection.deliver
     )
     connection.forward = { [weak host] message in
         try await host?.receive(message)
@@ -3275,6 +3319,30 @@ private let smallCursorPNG = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAIAAA
     #expect(try await waitFor(.seconds(3)) { controller.keyboardCaptureActive })
     #expect(posted.isEmpty)
     #expect(controller.inputEchoRTT == nil)
+
+    let entered = AsyncStream.makeStream(of: Bool.self)
+    let release = DispatchSemaphore(value: 0)
+    defer { release.signal() }
+    let logReaderTimedOut = Mutex(false)
+    let exporter = DiagnosticExporter(role: .controller, debugLog: controllerLog) { _, _ in
+        entered.continuation.yield(!Thread.isMainThread)
+        entered.continuation.finish()
+        if release.wait(timeout: .now() + .seconds(12)) == .timedOut {
+            logReaderTimedOut.withLock { $0 = true }
+        }
+        return .system([])
+    }
+    let output = AsyncStream.makeStream(of: Result<URL, any Error>.self)
+    exporter.startExport(
+        to: destination, version: "1.0", build: "1", sessionStatistics: controller.sessionDiagnosticsText,
+        permissions: [], serverAddress: "loopback", accessKey: ""
+    ) { result in
+        output.continuation.yield(result)
+        output.continuation.finish()
+    }
+    var readerStarted = entered.stream.makeAsyncIterator()
+    try #require(await readerStarted.next() == true)
+
     click(focus: .windowNotKey, passesForwardingGuards: false)
     click(focus: .applicationInactive, passesForwardingGuards: false)
     click(at: CGPoint(x: 50, y: 112.5), focus: .focused, passesForwardingGuards: true)
@@ -3301,6 +3369,22 @@ private let smallCursorPNG = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAIAAA
     ])
     #expect(receivedHovers == [InputMessage(1, hoverAt: CGPoint(x: 0.375, y: 0.5), modifierFlags: [])])
     #expect(controller.inputEchoRTT != nil)
+
+    let nextFrame = try makeTestFrame(width: 480, height: 640)
+    try #require(try await waitFor(.seconds(5), interval: .milliseconds(33)) {
+        if video.frameAspectRatio == 0.75 { return true }
+        try capture.deliverFrame(nextFrame)
+        return false
+    })
+    let controllerMessages = String(decoding: try await controllerLog.snapshot(), as: UTF8.self)
+    let hostMessages = String(decoding: try await hostLog.snapshot(), as: UTF8.self)
+    #expect(controllerMessages.contains("sendInput type=mouseDown eventID="))
+    #expect(hostMessages.contains("Received type=mouseDown eventID="))
+    release.signal()
+    var archiveOutput = output.stream.makeAsyncIterator()
+    let archive = try #require(await archiveOutput.next()).get()
+    #expect(!logReaderTimedOut.withLock { $0 })
+    #expect(FileManager.default.fileExists(atPath: archive.path))
 
     await controller.disconnect()
     #expect(!controllerPeer.isPointerChannelOpen && !controllerPeer.hasInputBufferCapacity)
