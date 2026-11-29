@@ -391,7 +391,7 @@ func waitForDevices(t *testing.T, s *signaling, done func([]registeredDeviceSnap
 }
 
 func TestDeviceCredentialFixtureDecodes(t *testing.T) {
-	data, err := os.ReadFile("../protocol/signaling/accounts/register-host-credential.json")
+	data, err := os.ReadFile("../protocol/signaling/register-host-credential.json")
 	if err != nil {
 		t.Fatal(err)
 	}

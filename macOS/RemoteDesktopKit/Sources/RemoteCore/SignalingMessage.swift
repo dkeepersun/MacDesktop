@@ -180,14 +180,20 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
     public let payload: Payload
     public let authorization: String?
     public let sessionResume: SessionResume?
+    /// The device credential an account sign-in issued, sent with a registration instead of the access key.
+    public let deviceCredential: String?
     public let protocolVersion: Int?
     public let appVersion: String?
     public var kind: Kind { payload.kind }
 
-    public init(_ payload: Payload, authorization: String? = nil, sessionResume: SessionResume? = nil) {
+    public init(
+        _ payload: Payload, authorization: String? = nil, sessionResume: SessionResume? = nil,
+        deviceCredential: String? = nil
+    ) {
         self.payload = payload
         self.authorization = authorization
         self.sessionResume = sessionResume
+        self.deviceCredential = payload.isRegistration ? deviceCredential : nil
         protocolVersion = payload.isRegistration ? Self.currentProtocolVersion : nil
         appVersion = payload.isRegistration ? Self.appVersion : nil
     }
@@ -195,7 +201,7 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case type, authorization, name, devices, iceServers, reason, sdp, candidate
         case controllerName, accessKey, reconnecting, sessionResume, confirmInputChannel, open
-        case protocolVersion, appVersion
+        case protocolVersion, appVersion, deviceCredential
         case installationID = "installationId"
         case hostInstallationID = "hostInstallationId"
         case controllerInstallationID = "controllerInstallationId"
@@ -206,6 +212,7 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
         let fields = try decoder.container(keyedBy: CodingKeys.self)
         authorization = try fields.decodeIfPresent(String.self, forKey: .authorization)
         sessionResume = try fields.decodeIfPresent(SessionResume.self, forKey: .sessionResume)
+        deviceCredential = try fields.decodeIfPresent(String.self, forKey: .deviceCredential)
         protocolVersion = try fields.decodeIfPresent(Int.self, forKey: .protocolVersion)
         appVersion = try fields.decodeIfPresent(String.self, forKey: .appVersion)
         let type = try fields.decode(String.self, forKey: .type)
@@ -291,6 +298,7 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
             try fields.encode(name, forKey: .name)
             try fields.encode(installationID, forKey: .installationID)
             try fields.encodeIfPresent(accessKey, forKey: .accessKey)
+            try fields.encodeIfPresent(deviceCredential, forKey: .deviceCredential)
         case let .deviceList(devices):
             try fields.encode(devices, forKey: .devices)
         case let .sessionRequest(hostInstallationID, reconnecting):

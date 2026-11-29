@@ -21,6 +21,9 @@ public extension SignalingConnection {
 
 public enum SignalingExit: Error, Equatable {
     case replaced, accessDenied, deviceRemoved
+    /// The Go service refused the device credential: unknown, revoked, or issued to another installation.
+    /// The App forgets it and asks to sign in again.
+    case credentialRejected
     /// The Go service requires a newer protocol. `nil` when its close reason names no usable App version.
     case upgradeRequired(minimumAppVersion: String?)
 
@@ -40,6 +43,7 @@ public final class SignalingSocket: SignalingConnection, Sendable {
     private static let accessDeniedCode = NWProtocolWebSocket.CloseCode.privateCode(4003)
     private static let deviceRemovedCode = NWProtocolWebSocket.CloseCode.privateCode(4005)
     private static let upgradeRequiredCode = NWProtocolWebSocket.CloseCode.privateCode(4006)
+    private static let credentialRejectedCode = NWProtocolWebSocket.CloseCode.privateCode(4007)
     private let socket: NWConnection
     private let logger: Logger
     private let queue = DispatchQueue(label: "com.dkeepersun.macdesktop.signaling")
@@ -171,6 +175,8 @@ public final class SignalingSocket: SignalingConnection, Sendable {
                         continuation.resume(throwing: SignalingExit.accessDenied)
                     } else if metadata.closeCode == Self.deviceRemovedCode {
                         continuation.resume(throwing: SignalingExit.deviceRemoved)
+                    } else if metadata.closeCode == Self.credentialRejectedCode {
+                        continuation.resume(throwing: SignalingExit.credentialRejected)
                     } else if metadata.closeCode == Self.upgradeRequiredCode {
                         continuation.resume(throwing: SignalingExit.upgradeRequired(
                             minimumAppVersion: Self.minimumAppVersion(inCloseReason: data)

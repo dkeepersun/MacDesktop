@@ -29,6 +29,12 @@ struct HostApp: App {
                     }
                     HostPermissionRows(engine: startup.engine)
                     Divider()
+                    if let signedIn = startup.account.credential {
+                        Text(verbatim: "账号：\(signedIn.email)").foregroundStyle(.secondary)
+                        Button("退出登录", action: startup.signOut)
+                    } else {
+                        Button("登录账号…", action: startup.showSetup)
+                    }
                     TimelineView(.periodic(from: .now, by: 1)) { _ in
                         if startup.engine.canDisconnectSession {
                             let installationID = startup.engine.menuDisconnectControllerInstallationID
@@ -73,7 +79,8 @@ struct HostApp: App {
             let (hint, perform): (String, () -> Void) = switch action {
             case .retryGoService: ("重新连接 Go 服务", startup.connect)
             case .openSettings: ("打开主机设置", startup.showSettings)
-            case .openPermissions: ("打开权限设置", startup.showPermissions)
+            case .openPermissions: ("打开权限设置", startup.showSetup)
+            case .openSignIn: ("登录账号", startup.showSetup)
             case .showSessionRecovery(let guidance, let disconnectInstallationID):
                 ("查看会话恢复方法", {
                     startup.showSessionRecovery(
@@ -150,6 +157,72 @@ private struct HostSettings: View {
     }
 }
 
+/// The setup window: shown on first launch, while signed out or missing a permission, and from the menu.
+private struct HostSetup: View {
+    let engine: HostSessionEngine
+    let account: AccountSignIn
+    let signaling: HostSignaling
+    let loginItem: HostLoginItemSettings
+    let signOut: () -> Void
+
+    var body: some View {
+        let approval = loginItem.approvalPrompt
+        VStack(alignment: .leading, spacing: 18) {
+            section("1. 权限", done: !engine.permissions.requiresGuidance) {
+                HostPermissionRows(engine: engine)
+            }
+            section("2. 账号", done: account.credential != nil) {
+                if let signedIn = account.credential {
+                    HStack {
+                        Text(verbatim: "已登录 \(signedIn.email)")
+                        Spacer()
+                        Button("退出登录", action: signOut)
+                    }
+                } else {
+                    Text("用机主邀请你的账号登录。服务器上还没有账号时，选「注册新账号」并填机主设置码。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    AccountSignInForm(account)
+                        .frame(minHeight: 220)
+                }
+            }
+            section("3. 开机自动启动", done: loginItem.isEnabled) {
+                Toggle("Mac 开机后自动启动主机", isOn: Binding(get: { loginItem.isEnabled }, set: loginItem.setEnabled))
+                    .disabled(approval != nil)
+                if let approval {
+                    HStack {
+                        Text(approval.message).foregroundStyle(.secondary)
+                        Button(approval.buttonTitle, action: approval.openSettings)
+                    }
+                }
+                if loginItem.updateFailed {
+                    Text("无法更新开机自动启动。").foregroundStyle(.red)
+                }
+            }
+            if !engine.permissions.requiresGuidance, account.credential != nil, signaling.connectionState == .connected {
+                Label("主机已就绪，控制端登录同一账号即可连接。", systemImage: "checkmark.circle.fill")
+                    .foregroundStyle(.green)
+            }
+        }
+    }
+
+    @ViewBuilder private func section(
+        _ title: String, done: Bool, @ViewBuilder content: () -> some View
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: done ? "checkmark.circle.fill" : "circle")
+                    .foregroundStyle(done ? Color.green : Color.secondary)
+                    .accessibilityHidden(true)
+                Text(title).font(.headline)
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityValue(done ? "已完成" : "未完成")
+            content()
+        }
+    }
+}
+
 private struct HostPermissionRows: View {
     let engine: HostSessionEngine
 
@@ -203,11 +276,17 @@ private struct HostPermissionRows: View {
 
 @MainActor
 private final class HostStartup: NSObject, NSApplicationDelegate, NSWindowDelegate {
-    let signaling = HostSignaling()
     private let diagnostics = DiagnosticExporter(role: .host)
     private let loginItem = HostLoginItemSettings()
     private lazy var identity = InstallationIdentity(name: UserDefaults.standard.string(forKey: "hostName"))
     private lazy var serverAddress = ServerAddress.resolve()
+    lazy var account = AccountSignIn(
+        device: AccountDevice(role: .host, installationID: identity.id, name: identity.name),
+        serverAddress: serverAddress, storage: KeychainDeviceCredentialStore(for: .host)
+    )
+    lazy var signaling = HostSignaling(account: account)
+    /// The credential the current connection registered with, to reconnect once a sign-in replaces it.
+    private var connectedCredential: String?
     lazy var engine = HostSessionEngine(
         makeCapture: { ScreenCaptureKitDisplay() }, permissionProbe: ScreenCaptureKitDisplay(),
         power: SystemHostPowerManagement(),
@@ -247,9 +326,13 @@ private final class HostStartup: NSObject, NSApplicationDelegate, NSWindowDelega
             ))
             settings?.delegate = self
         }
-        loginItem.refresh()
         NSApp.activate(ignoringOtherApps: true)
         settings?.makeKeyAndOrderFront(nil)
+        startRefreshingLoginItem()
+    }
+
+    private func startRefreshingLoginItem() {
+        loginItem.refresh()
         if loginItemStatusTask == nil {
             loginItemStatusTask = Task { [loginItem] in
                 while !Task.isCancelled {
@@ -262,22 +345,48 @@ private final class HostStartup: NSObject, NSApplicationDelegate, NSWindowDelega
     }
 
     func windowWillClose(_ notification: Notification) {
+        let closing = notification.object as? NSWindow
+        let stillOpen = [settings, guide].contains { $0 !== closing && $0?.isVisible == true }
+        guard !stillOpen else { return }
         loginItemStatusTask?.cancel()
         loginItemStatusTask = nil
     }
 
-    func showPermissions() {
+    func showSetup() {
         if guide == nil {
             let content = HostWindowLayout.permissionGuide(
-                VStack(alignment: .leading, spacing: 16) {
-                    Text("授权后，局域网内的控制端可查看共享显示器并操作主机键鼠。")
-                    HostPermissionRows(engine: engine)
-                }
+                HostSetup(engine: engine, account: account, signaling: signaling, loginItem: loginItem,
+                          signOut: { [weak self] in self?.signOut() })
             )
-            guide = makeWindow(title: "主机权限设置", content: content)
+            guide = makeWindow(title: "设置主机", content: content)
+            guide?.delegate = self
         }
         NSApp.activate(ignoringOtherApps: true)
         guide?.makeKeyAndOrderFront(nil)
+        startRefreshingLoginItem()
+    }
+
+    func signOut() {
+        Task {
+            await signaling.signOut(engine: engine)
+            connectedCredential = nil
+            showSetup()
+        }
+    }
+
+    /// Connects again whenever a sign-in stores a new credential.
+    private func reconnectAfterSignIn() {
+        withObservationTracking {
+            _ = account.state
+        } onChange: { [weak self] in
+            Task { @MainActor in
+                guard let self else { return }
+                if let credential = self.account.credential?.credential, credential != self.connectedCredential {
+                    self.connect()
+                }
+                self.reconnectAfterSignIn()
+            }
+        }
     }
 
     func showSessionRecovery(reason: String, guidance: String, disconnectInstallationID: String?) {
@@ -302,8 +411,17 @@ private final class HostStartup: NSObject, NSApplicationDelegate, NSWindowDelega
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        showGuideWhenPermissionStatusIsKnown()
+        signaling.onCredentialRejected = { [weak self] in
+            self?.connectedCredential = nil
+            self?.showSetup()
+        }
+        if account.credential == nil {
+            showSetup()
+        } else {
+            showGuideWhenPermissionStatusIsKnown()
+        }
         loginItem.registerOnFirstLaunch()
+        reconnectAfterSignIn()
         connect()
         diagnostics.startCheckpointing { [weak self] in
             guard let self else { return nil }
@@ -312,6 +430,7 @@ private final class HostStartup: NSObject, NSApplicationDelegate, NSWindowDelega
     }
 
     func connect() {
+        connectedCredential = account.credential?.credential
         let address = serverAddress
         signaling.connect(engine: engine, name: identity.name, installationID: identity.id) {
             SignalingSocket(serverAddress: address, logSubsystem: "com.dkeepersun.macdesktop.host")
@@ -321,7 +440,7 @@ private final class HostStartup: NSObject, NSApplicationDelegate, NSWindowDelega
     private func showGuideWhenPermissionStatusIsKnown() {
         let permissions = engine.permissions
         if permissions.requiresGuidance {
-            showPermissions()
+            showSetup()
             return
         }
         guard permissions.screenRecording == .checking else { return }
