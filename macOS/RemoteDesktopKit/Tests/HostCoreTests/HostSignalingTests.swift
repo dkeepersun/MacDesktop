@@ -1221,25 +1221,34 @@ private enum SessionPowerEnd: CaseIterable {
         id: 2, logicalSize: CGSize(width: 800, height: 450), pixelSize: CGSize(width: 800, height: 450)
     ),
 ])
-@MainActor func changingSharedDisplayConfigurationEndsHostSession(newMainDisplay: SharedDisplayConfiguration) async throws {
+@MainActor func changingSharedDisplayConfigurationKeepsTheSessionOnTheNewConfiguration(
+    newMainDisplay: SharedDisplayConfiguration
+) async throws {
     let peer = OfferPeer()
     let capture = Capture()
     var sent: [SignalingMessage] = []
     let host = HostSessionEngine(capture: capture, access: grantedHostPermissions(),
-                                 makePeer: { _, _ in peer }, send: { sent.append($0) })
+                                 sleepWhileDisplaySwitches: { _ in }, makePeer: { _, _ in peer }, send: { sent.append($0) })
     try await host.receive(SignalingMessage(.sessionStarted(sessionID: "s", iceServers: [])))
     await peer.onPathChange?(.direct)
+    peer.onInput?(.opened)
 
     let reportChange = try #require(capture.onDisplayConfigurationChange)
     capture.mainDisplay = newMainDisplay
     reportChange()
+    try await waitFor { capture.startCount == 2 && capture.sink != nil && !host.isSwitchingDisplay }
 
-    #expect(host.state == .disconnected(.sharedDisplayChanged))
-    #expect(host.state.label == "已断开（共享显示器已变化）")
-    #expect(peer.closed)
+    #expect(host.state == .direct)
+    #expect(!peer.closed)
+    #expect(capture.startedDisplayIDs == [1, newMainDisplay.id])
+    #expect(capture.outputSize == newMainDisplay.pixelSize)
+    try capture.expectFrameDelivered(to: peer.video)
+    let change: HostDisplayChange = newMainDisplay.id == 1 ? .resolution : .display
+    #expect(peer.captureStatuses == [
+        HostCaptureStatus(interruption: nil, displayChange: change), HostCaptureStatus(interruption: nil),
+    ])
+    #expect(sent == [SignalingMessage(.offer(sessionID: "s", sdp: "local-offer"))])
     await host.close()
-    #expect(sent.last == SignalingMessage(.sessionEnded(sessionID: "s", reason: .sharedDisplayChanged)))
-    #expect(capture.sink == nil)
 }
 
 @Test @MainActor func addingSecondaryDisplayKeepsHostSession() async throws {
@@ -1282,11 +1291,9 @@ private enum SessionPowerEnd: CaseIterable {
     #expect(sent == [SignalingMessage(.sessionEnded(sessionID: "s", reason: .sharedDisplayChanged))])
 }
 
-@Test(.timeLimit(.minutes(1))) @MainActor func displayChangeReleasesHeldInputAndReconnectsOnNewMainDisplay() async throws {
+@Test(.timeLimit(.minutes(1))) @MainActor func displayChangeReleasesHeldInputAndContinuesOnTheNewMainDisplay() async throws {
     let peer = OfferPeer()
-    let nextPeer = OfferPeer()
     let capture = Capture()
-    var peers = [peer, nextPeer]
     var posted: [PostedMouseEvent] = []
     var rejectFirstRelease = true
     var sent: [SignalingMessage] = []
@@ -1297,10 +1304,12 @@ private enum SessionPowerEnd: CaseIterable {
             return false
         }
         return true
-    }, makePeer: { _, _ in peers.removeFirst() }, send: { sent.append($0) })
+    }, makePeer: { _, _ in peer }, send: { sent.append($0) })
     try await host.receive(SignalingMessage(.sessionStarted(sessionID: "first", iceServers: [])))
+    await peer.onPathChange?(.direct)
     let reportChange = try #require(capture.onDisplayConfigurationChange)
     let sendInput = try #require(peer.onInput)
+    sendInput(.opened)
     sendInput(.message(InputMessage(1, .down(.left, 1, CGPoint(x: 1, y: 1)))))
     var echoes = peer.echoes.stream.makeAsyncIterator()
     #expect(await echoes.next() == InputMessage(1, .echo))
@@ -1310,24 +1319,16 @@ private enum SessionPowerEnd: CaseIterable {
     )
     reportChange()
     reportChange()
-    #expect(host.state == .disconnected(.sharedDisplayChanged))
-    await host.close()
+    // The release macOS rejected is retried in the background, so the button does not stay down.
+    try await waitFor { posted.count == 3 && capture.sink != nil }
 
     let point = CGPoint(x: 399, y: 499)
     let release = PostedMouseEvent(kind: .up(.left), point: point, clickCount: 1)
     #expect(posted == [PostedMouseEvent(kind: .down(.left), point: point, clickCount: 1), release, release])
-    #expect(sent.filter { $0.kind == .sessionEnded } == [
-        SignalingMessage(.sessionEnded(sessionID: "first", reason: .sharedDisplayChanged)),
-    ])
-
-    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "second", iceServers: [])))
-    await nextPeer.onPathChange?(.direct)
-    nextPeer.onInput?(.opened)
-    reportChange()
     #expect(host.state == .direct)
     #expect(capture.startedDisplayIDs == [1, 2])
-    try capture.expectFrameDelivered(to: nextPeer.video)
-    #expect(sent.last == SignalingMessage(.offer(sessionID: "second", sdp: "local-offer")))
+    try capture.expectFrameDelivered(to: peer.video)
+    #expect(!sent.contains { $0.kind == .sessionEnded })
     await host.close()
 }
 
@@ -5785,23 +5786,31 @@ private struct StreamFailure: Error {}
     await fixture.finish()
 }
 
-@Test(.timeLimit(.minutes(1))) @MainActor func displayReturningWithAnotherConfigurationEndsTheSession() async throws {
+/// DKS-272 replaces DKS-271's interim rule that a display coming back with another configuration ends the session.
+@Test(.timeLimit(.minutes(1))) @MainActor func displayReturningWithAnotherConfigurationResumesTheSessionAtIt() async throws {
     let fixture = CaptureFixture()
     try await fixture.startSession()
-    let capture = fixture.capture
+    let (host, capture, peer) = (fixture.host, fixture.capture, fixture.peer)
     let reportChange = try #require(capture.onDisplayConfigurationChange)
 
     capture.mainDisplay = nil
     reportChange()
-    #expect(fixture.host.captureInterruption == .displayDisconnected)
-    capture.mainDisplay = SharedDisplayConfiguration(
+    #expect(host.captureInterruption == .displayDisconnected)
+    try await waitFor { capture.sink == nil }
+    let returned = SharedDisplayConfiguration(
         id: 1, logicalSize: CGSize(width: 1600, height: 900), pixelSize: CGSize(width: 1600, height: 900)
     )
+    capture.mainDisplay = returned
     reportChange()
-    #expect(fixture.host.state == .disconnected(.sharedDisplayChanged))
-    #expect(fixture.host.captureInterruption == nil)
+    try await waitFor { capture.sink != nil && peer.captureStatuses.last == HostCaptureStatus(interruption: nil) }
+
+    #expect(host.state == .direct)
+    #expect(capture.startedDisplayIDs == [1, 1])
+    #expect(capture.outputSize == returned.pixelSize)
+    #expect(host.captureInterruption == nil)
+    #expect(peer.captureStatuses.contains { $0.displayChange == .resolution })
+    #expect(fixture.sent == [SignalingMessage(.offer(sessionID: "s", sdp: "local-offer"))])
     await fixture.finish()
-    #expect(fixture.sent.last == SignalingMessage(.sessionEnded(sessionID: "s", reason: .sharedDisplayChanged)))
 }
 
 @Test(.timeLimit(.minutes(1))) @MainActor func missingFirstFrameWakesTheDisplayAndRestartsCaptureOnce() async throws {
@@ -5951,7 +5960,7 @@ enum PausedCapture: String, CaseIterable, Sendable {
     await fixture.finish()
 }
 
-@Test(.timeLimit(.minutes(1))) @MainActor func displayReturningWithAnotherConfigurationEndsTheSessionWithoutANotification() async throws {
+@Test(.timeLimit(.minutes(1))) @MainActor func displayReturningWithAnotherConfigurationResumesWithoutANotification() async throws {
     let fixture = CaptureFixture()
     try await fixture.startSession()
     let capture = fixture.capture
@@ -5960,13 +5969,14 @@ enum PausedCapture: String, CaseIterable, Sendable {
     capture.mainDisplay = nil
     reportChange()
     #expect(fixture.host.captureInterruption == .displayDisconnected)
-    // AppKit can report the change before the display is back online.
+    // AppKit can report the change before the display is back online; the periodic check finds it.
     capture.mainDisplay = SharedDisplayConfiguration(
         id: 1, logicalSize: CGSize(width: 1600, height: 900), pixelSize: CGSize(width: 1600, height: 900)
     )
-    try await waitFor { !fixture.host.state.active }
-    #expect(fixture.host.state == .disconnected(.sharedDisplayChanged))
-    #expect(capture.startCount == 1)
+    try await waitFor { capture.startCount == 2 && capture.sink != nil }
+    #expect(fixture.host.state == .direct)
+    #expect(capture.outputSize == CGSize(width: 1600, height: 900))
+    #expect(fixture.host.captureInterruption == nil)
     await fixture.finish()
 }
 
