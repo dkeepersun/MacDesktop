@@ -142,6 +142,9 @@ type hostState struct {
 
 const maxHostStatusCodes = 16
 
+// hostStatusInSession is the one code Go reads itself: only then does a host entry name its controller.
+const hostStatusInSession = "inSession"
+
 var hostStatusCodePattern = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9]{0,63}$`)
 
 // normalizedStatus keeps the first codes that are short identifiers, without duplicates. The state is

@@ -13,7 +13,8 @@ extension Device {
     func cardStatus(viewedBy installationID: String) -> [HostCardStatus] {
         guard role == .host, online else { return [] }
         var shown: [HostCardStatus] = []
-        if let inUseBy, inUseBy.installationID != installationID {
+        // The host's own report decides whether a session is on; inUseBy only names its controller.
+        if status.contains(.inSession), let inUseBy, inUseBy.installationID != installationID {
             shown.append(.init(label: "正被 \(inUseBy.name) 使用", hint: "主机同时只接受一个控制端，等当前会话结束后再连接。"))
         }
         if status.contains(.screenRecordingMissing) {

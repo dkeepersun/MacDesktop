@@ -8449,3 +8449,22 @@ private let accountHost = Device(role: .host, name: "Mac mini", installationID: 
     try await connection.deliver(SignalingMessage(.deviceList([host([.screenLocked], online: false)])))
     #expect(labels() == [])
 }
+
+@Test(.timeLimit(.minutes(1))) @MainActor func hostCardDropsInUseOnceTheHostNoLongerReportsASession() async throws {
+    let connection = FakeSignalingConnection()
+    let controller = ControllerSessionEngine(
+        name: "MacBook", installationID: "install-1", makePeer: { _, _ in AnswerPeer() },
+        makeConnection: { _ in connection }
+    )
+    defer { connection.finish() }
+    controller.connect(to: "server")
+    try await connection.waitForRegistration()
+    let other = DeviceReference(name: "MacBook Air", installationID: "controller-2")
+
+    // A Go service that still names the controller after the host reported its session over.
+    try await connection.deliver(SignalingMessage(.deviceList([
+        Device(role: .host, name: "Mac mini", installationID: "mini-1", online: true, status: [], inUseBy: other),
+    ])))
+    let host = try #require(controller.hosts.first)
+    #expect(controller.hostCardStatus(for: host).map(\.label) == [])
+}

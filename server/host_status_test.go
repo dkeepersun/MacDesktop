@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http/httptest"
 	"os"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/coder/websocket/wsjson"
 )
 
 func sendHostState(t *testing.T, host *websocket.Conn, status ...string) {
@@ -150,8 +152,82 @@ func TestHostInSessionNamesItsControllerToTheOtherControllers(t *testing.T) {
 	ended := sessionEnded{envelope: envelope{Type: typeSessionEnded}, SessionID: id, Reason: reasonPeerEnded}
 	send(t, first, ended)
 	expect(t, host, ended)
+	// The other controllers stop seeing it in use as soon as the session ends, then get the host's report.
+	busy.InUseBy = nil
+	expectDeviceList(t, second, firstDevice, secondDevice, thirdDevice, busy)
 	sendHostState(t, host)
 	expectDeviceList(t, second, firstDevice, secondDevice, thirdDevice, hostDevice)
+}
+
+// expectLastDeviceList reads device lists until none arrives for a while and checks the last one. The
+// read timeout closes the connection, so it is a test's last read on it.
+func expectLastDeviceList(t *testing.T, connection *websocket.Conn, devices ...device) {
+	t.Helper()
+	var last *deviceList
+	for {
+		ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+		var list deviceList
+		err := wsjson.Read(ctx, connection, &list)
+		cancel()
+		if errors.Is(err, context.DeadlineExceeded) {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if list.Type != typeDeviceList {
+			t.Fatalf("received %#v; want a device list", list)
+		}
+		last = &list
+	}
+	want := deviceList{envelope: envelope{Type: typeDeviceList}, Devices: devices}
+	if last == nil || !reflect.DeepEqual(*last, want) {
+		t.Fatalf("last device list = %#v; want %#v", last, want)
+	}
+}
+
+// The host ends a session itself (its menu, a shared display change, a capture failure). HostSessionEngine
+// reports its state without inSession before it sends sessionEnded, but either can reach Go first.
+func TestHostEndingTheSessionClearsInUseByWhicheverReportArrivesFirst(t *testing.T) {
+	firstDevice := device{Role: roleController, InstallationID: "controller-1", Name: "MacBook", Online: true}
+	secondDevice := device{Role: roleController, InstallationID: "controller-2", Name: "MacBook Air", Online: true}
+	hostDevice := device{Role: roleHost, InstallationID: "host-1", Name: "Mac mini", Online: true}
+	inSession := hostDevice
+	inSession.Status = []string{"inSession"}
+	busy := inSession
+	busy.InUseBy = &deviceRef{Name: "MacBook", InstallationID: "controller-1"}
+
+	start := func(t *testing.T) (host, second *websocket.Conn, ended sessionEnded) {
+		t.Helper()
+		server := httptest.NewServer(newSignalingHandler(""))
+		t.Cleanup(server.Close)
+		host, first := connectTestDevices(t, server.URL)
+		second = dialPeer(t, server)
+		registerPeer(t, second, typeRegisterController, secondDevice.InstallationID, secondDevice.Name)
+		expectDeviceList(t, second, firstDevice, secondDevice, hostDevice)
+		expectDeviceList(t, first, firstDevice, secondDevice, hostDevice)
+		id := startSession(t, host, first)
+		sendHostState(t, host, "inSession")
+		expectDeviceList(t, second, firstDevice, secondDevice, busy)
+		return host, second, sessionEnded{envelope: envelope{Type: typeSessionEnded}, SessionID: id, Reason: reasonHostEndedSession}
+	}
+
+	t.Run("hostState first", func(t *testing.T) {
+		host, second, ended := start(t)
+		sendHostState(t, host)
+		expectDeviceList(t, second, firstDevice, secondDevice, hostDevice)
+		send(t, host, ended)
+		expectLastDeviceList(t, second, firstDevice, secondDevice, hostDevice)
+	})
+
+	t.Run("sessionEnded first", func(t *testing.T) {
+		host, second, ended := start(t)
+		send(t, host, ended)
+		// The card changes as soon as the session ends, before the host's next report.
+		expectDeviceList(t, second, firstDevice, secondDevice, inSession)
+		sendHostState(t, host)
+		expectLastDeviceList(t, second, firstDevice, secondDevice, hostDevice)
+	})
 }
 
 func TestUnknownHostStatusCodesPassThroughOnce(t *testing.T) {

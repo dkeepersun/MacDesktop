@@ -693,7 +693,9 @@ func (s *signaling) filteredDeviceList(include func(*registeredDevice) bool) []d
 		}
 		if listed.Online && entry.reportsState {
 			listed.Status = slices.Clone(entry.status)
-			listed.InUseBy = s.sessionController(entry)
+			if slices.Contains(entry.status, hostStatusInSession) {
+				listed.InUseBy = s.sessionController(entry)
+			}
 		}
 		devices = append(devices, listed)
 	}
