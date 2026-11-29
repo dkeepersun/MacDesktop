@@ -96,6 +96,19 @@ private final class NativeFullScreenCheck: NSObject, NSApplicationDelegate {
               window.presentation.effectiveZoom == .fit else {
             throw CheckFailure("Full-screen content, chrome, or viewport state did not match the display.")
         }
+        // Esc belongs to the host, so the native Space must stay put.
+        for type in [NSEvent.EventType.keyDown, .keyUp] {
+            guard let escape = NSEvent.keyEvent(with: type, location: .zero, modifierFlags: [],
+                                                timestamp: ProcessInfo.processInfo.systemUptime,
+                                                windowNumber: window.windowNumber, context: nil, characters: "\u{1b}",
+                                                charactersIgnoringModifiers: "\u{1b}", isARepeat: false,
+                                                keyCode: 53) else { throw CheckFailure("Could not create Esc.") }
+            window.sendEvent(escape)
+        }
+        try await Task.sleep(for: .seconds(1))
+        guard window.styleMask.contains(.fullScreen), window.frame == screen.frame else {
+            throw CheckFailure("Esc left the native Space. frame=\(window.frame)")
+        }
         guard let exitButton = window.standardWindowButton(.zoomButton), exitButton.isEnabled else {
             throw CheckFailure("The native full-screen exit button is unavailable.")
         }

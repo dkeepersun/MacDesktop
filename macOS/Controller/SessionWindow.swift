@@ -88,6 +88,12 @@ class SessionWindow: NSWindow, NSWindowDelegate {
         super.toggleFullScreen(sender)
     }
 
+    // AppKit leaves a native Space on Esc. In a session Esc belongs to the
+    // host, so only the green button, ⌃⌘F and the menu leave full screen.
+    override func cancelOperation(_ sender: Any?) {
+        if !styleMask.contains(.fullScreen) { super.cancelOperation(sender) }
+    }
+
     @discardableResult func perform(_ shortcut: SessionLocalShortcut) -> Bool {
         switch shortcut {
         case .fullScreen: toggleFullScreen(nil)
