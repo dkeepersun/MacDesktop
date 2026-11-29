@@ -588,3 +588,26 @@ func TestAnInstallationSignedInToAnotherAccountSeesOnlyThatAccount(t *testing.T)
 		t.Fatalf("request for the old account's host got %#v", rejected)
 	}
 }
+
+func TestAnEndReportNamingAnotherAccountsDeviceIsIgnored(t *testing.T) {
+	c := newCredentialTest(t)
+	c.account("owner@example.com")
+	c.account("friend@example.com")
+	host := connectDevice(t, c.server.URL, roleHost, "host-owner", "Owner Mac mini",
+		c.signIn("owner@example.com", roleHost, "host-owner", "Owner Mac mini"), true)
+	friend := dialPeer(t, c.server)
+	send(t, friend, map[string]any{
+		"type": typeRegisterController, "installationId": "controller-friend", "name": "Friend MacBook",
+		"deviceCredential": c.signIn("friend@example.com", roleController, "controller-friend", "Friend MacBook"),
+		"sessionResume": map[string]any{
+			"sessionId": "SESSION", "peerInstallationId": "host-owner", "endReason": reasonPeerEnded,
+		},
+	})
+	expectDevicesEventually(t, friend,
+		device{Role: roleController, InstallationID: "controller-friend", Name: "Friend MacBook", Online: true})
+	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+	defer cancel()
+	if _, data, err := host.Read(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("the other account's host received %s (%v)", data, err)
+	}
+}

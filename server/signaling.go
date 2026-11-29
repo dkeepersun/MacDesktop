@@ -56,7 +56,7 @@ const (
 // deviceAccounts is the part of the account store signaling needs.
 type deviceAccounts interface {
 	authenticate(credential string) (authenticatedDevice, bool)
-	credentialAccount(role deviceRole, installationID string) (string, bool)
+	hasCredential(role deviceRole, installationID string) bool
 }
 
 // registrationRejected closes a registration that does not authenticate.
@@ -190,7 +190,7 @@ func (s *signaling) authorizeRegistration(message *registration) (string, error)
 			return "", errDeviceCredentialRejected
 		}
 		if s.accounts != nil {
-			if _, signedIn := s.accounts.credentialAccount(role, message.InstallationID); signedIn {
+			if s.accounts.hasCredential(role, message.InstallationID) {
 				return "", errDeviceCredentialRejected
 			}
 		}

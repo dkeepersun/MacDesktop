@@ -72,13 +72,16 @@ func (s *signaling) dropDevice(id deviceID) (bool, error) {
 		s.recordSessionEnd(id, p.resume.other(id), end(p.resume.SessionID))
 	}
 	for otherID, ended := range entry.endReports {
-		if other := s.devices[otherID]; other != nil {
+		if other := s.devices[otherID]; other != nil && other.accountID == entry.accountID {
 			other.rememberRemovedPeerEnd(id, ended)
 		}
 	}
 	delete(s.devices, id)
 	for otherID, other := range s.devices {
 		delete(other.endReports, id)
+		if other.accountID != entry.accountID {
+			continue // another account's resume claim never matched this device
+		}
 		if p := other.peer; p != nil && p.resume != nil && p.resume.other(otherID) == id {
 			ended := end(p.resume.SessionID)
 			other.rememberRemovedPeerEnd(id, ended)

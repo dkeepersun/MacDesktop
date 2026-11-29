@@ -581,16 +581,13 @@ func (s *accountStore) authenticate(credential string) (authenticatedDevice, boo
 	}, true
 }
 
-// credentialAccount reports the account an installation holds a credential for.
-func (s *accountStore) credentialAccount(role deviceRole, installationID string) (string, bool) {
+// hasCredential reports whether an installation holds a device credential in any account.
+func (s *accountStore) hasCredential(role deviceRole, installationID string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for _, d := range s.data.Devices {
-		if d.Role == role && d.InstallationID == installationID {
-			return d.AccountID, true
-		}
-	}
-	return "", false
+	return slices.ContainsFunc(s.data.Devices, func(d storedDeviceCredential) bool {
+		return d.Role == role && d.InstallationID == installationID
+	})
 }
 
 // createInvite issues a one-time invite code for the admin console.

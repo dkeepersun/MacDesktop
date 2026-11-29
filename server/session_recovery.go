@@ -213,6 +213,10 @@ func (s *signaling) endSession(current *session, sender deviceID, message sessio
 // endpoint may reconnect with no active claim after its input channel closes.
 func (s *signaling) recordSessionEnd(sender, other deviceID, message sessionEnded) {
 	entry := s.devices[sender]
+	if counterpart := s.devices[other]; counterpart != nil && counterpart.accountID != entry.accountID {
+		// Sessions only run within one account; a report naming another account's device is ignored.
+		return
+	}
 	if entry.endReports == nil {
 		entry.endReports = make(map[deviceID]sessionEnded)
 	}
