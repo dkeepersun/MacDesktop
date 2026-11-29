@@ -15,10 +15,9 @@ struct NativeFullScreenTestApp {
         let application = NSApplication.shared
         let check = NativeFullScreenCheck(resultURL: resultURL)
         application.delegate = check
-        guard application.setActivationPolicy(.regular) else {
-            try? "AppKit test could not activate as a regular app.".write(to: resultURL, atomically: true, encoding: .utf8)
-            exit(1)
-        }
+        try? "The AppKit test process did not finish launching. \(activationDetails())".write(
+            to: resultURL, atomically: true, encoding: .utf8
+        )
         application.run()
         if !check.passed { exit(1) }
     }
@@ -65,9 +64,13 @@ private final class NativeFullScreenCheck: NSObject, NSApplicationDelegate {
         window.installContent(Color.black)
         window.makeKeyAndOrderFront(nil)
         NSApp.activate()
-        guard let screen = window.screen else { throw CheckFailure("The test app has no NSScreen.") }
+        guard let screen = window.screen else {
+            throw CheckFailure("The test app has no NSScreen. \(activationDetails(window))")
+        }
         guard let greenButton = window.standardWindowButton(.zoomButton), !greenButton.isHiddenOrHasHiddenAncestor,
-              greenButton.isEnabled else { throw CheckFailure("The green full-screen button is unavailable.") }
+              greenButton.isEnabled else {
+            throw CheckFailure("The green full-screen button is unavailable. \(activationDetails(window))")
+        }
         let originalFrame = window.frame
         window.presentation.zoom = .original
         window.presentation.showsStatistics = true
@@ -80,11 +83,13 @@ private final class NativeFullScreenCheck: NSObject, NSApplicationDelegate {
         defer { center.removeObserver(didEnter) }
         greenButton.performClick(nil)
         try await waitUntil("The window did not enter the screen-sized native Space with both auto-hide options.", details: {
-            "active=\(NSApp.isActive), key=\(window.isKeyWindow), entered=\(enteredFullScreen), " +
-                "frame=\(window.frame), display=\(screen.frame), options=\(NSApp.currentSystemPresentationOptions.rawValue)"
+            "\(activationDetails(window)), entered=\(enteredFullScreen), frame=\(window.frame), " +
+                "display=\(screen.frame), options=\(NSApp.presentationOptions.rawValue)"
         }) {
+            // The system reports only `.fullScreen` for a native Space; the
+            // options the active app applies carry the auto-hide choices.
             enteredFullScreen && window.styleMask.contains(.fullScreen) && window.frame == screen.frame &&
-                NSApp.currentSystemPresentationOptions.contains([.autoHideDock, .autoHideMenuBar])
+                NSApp.presentationOptions.contains([.fullScreen, .autoHideDock, .autoHideMenuBar])
         }
         guard window.contentView?.bounds.size == screen.frame.size, window.titleVisibility == .hidden,
               window.standardWindowButton(.closeButton)?.isHidden != false, !window.presentation.showsStatistics,
@@ -109,6 +114,15 @@ private final class NativeFullScreenCheck: NSObject, NSApplicationDelegate {
             try await Task.sleep(for: .milliseconds(10))
         }
     }
+}
+
+@MainActor private func activationDetails(_ window: NSWindow? = nil) -> String {
+    let session = CGSessionCopyCurrentDictionary() as? [String: Any]
+    let onConsole = (session?["kCGSSessionOnConsoleKey"] as? Bool).map { String($0) } ?? "unavailable"
+    let loginDone = (session?["kCGSessionLoginDoneKey"] as? Bool).map { String($0) } ?? "unavailable"
+    let key = window.map { String($0.isKeyWindow) } ?? "unavailable"
+    return "active=\(NSApp.isActive), key=\(key), policy=\(NSApp.activationPolicy().rawValue), " +
+        "onConsole=\(onConsole), loginDone=\(loginDone)"
 }
 
 private struct CheckFailure: Error, CustomStringConvertible {
