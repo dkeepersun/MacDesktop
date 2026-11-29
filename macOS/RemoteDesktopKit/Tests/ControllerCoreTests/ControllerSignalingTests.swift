@@ -6005,7 +6005,7 @@ private final class InputTestVideoSink: SharedDisplayVideoSink {
     #expect(fixture.peer.inputSent.isEmpty)
 }
 
-@MainActor private final class ReconnectClock {
+@MainActor final class ReconnectClock {
     private let origin = ContinuousClock.now
     private var elapsed = Duration.zero
     private var waiting: [(ContinuousClock.Instant, AsyncStream<Void>.Continuation)] = []

@@ -1469,7 +1469,7 @@ enum MouseInputDropReason: String {
             guard let self, let current, session === current, !Task.isCancelled else { return }
             iceDisconnection = nil
             isNetworkUnstable = false
-            _ = beginReconnect(.iceDisconnectedTimeout, endSessionOnService: true)
+            await peerFailed(.iceDisconnectedTimeout)
         }
     }
 

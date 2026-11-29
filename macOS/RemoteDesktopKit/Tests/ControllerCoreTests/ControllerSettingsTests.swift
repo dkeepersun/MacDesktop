@@ -245,12 +245,18 @@ import Testing
         settings: ControllerSessionSettings = ControllerSessionSettings(),
         videoPriority: SessionVideoPriority = .quality,
         saveVideoPriority: @escaping (SessionVideoPriority) -> Void = { _ in },
-        saveKeyboardCapture: @escaping (Bool) -> Void = { _ in }
+        saveKeyboardCapture: @escaping (Bool) -> Void = { _ in },
+        clock: ReconnectClock? = nil
     ) async throws {
         controller = ControllerSessionEngine(
             name: "MacBook", installationID: "install-1", makePeer: { [peer] _, _ in peer },
             access: SettingsAccess(), makeConnection: { [connection] _ in connection }, keyboard: keyboard,
             saveKeyboardCapturePreference: saveKeyboardCapture,
+            now: { clock?.now ?? .now },
+            sleepUntil: { deadline in
+                if let clock { try await clock.sleep(until: deadline) }
+                else { try await ContinuousClock().sleep(until: deadline) }
+            },
             sessionSettings: settings, displaySleep: displaySleep,
             videoPriority: videoPriority, saveVideoPriority: saveVideoPriority
         )
@@ -402,6 +408,30 @@ import Testing
         #expect(session.controller.reconnectStartedAt == nil)
     }
     #expect(session.peer.closed)
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: [true, false])
+@MainActor func automaticReconnectSettingDecidesWhatALongICEDisconnectionDoes(reconnects: Bool) async throws {
+    let clock = ReconnectClock()
+    let session = try await SettingsSession(
+        settings: ControllerSessionSettings(reconnectsAutomatically: reconnects), clock: clock
+    )
+    defer { session.finish() }
+    try await session.start()
+    let connectivityChanged = try #require(session.peer.onICEConnectivityChange)
+
+    connectivityChanged(.disconnected)
+    #expect(session.controller.isNetworkUnstable)
+    clock.advance(to: 11)
+    try await waitUntil { !session.controller.state.active || session.controller.state == .reconnecting }
+    if reconnects {
+        #expect(session.controller.state == .reconnecting)
+    } else {
+        #expect(session.controller.state == .disconnected(.networkInterrupted))
+        #expect(session.controller.reconnectStartedAt == nil)
+    }
+    #expect(session.peer.closed)
+    #expect(!session.controller.isNetworkUnstable)
 }
 
 @Test(.timeLimit(.minutes(1))) @MainActor func preventingDisplaySleepHoldsAnAssertionOnlyDuringTheSession() async throws {
