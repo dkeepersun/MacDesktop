@@ -23,11 +23,13 @@ import Testing
     let output = capture.makeStreamOutput(sendingTo: sink)
     let first = try smallTextPage(dark: false)
     let second = try smallTextPage(dark: true)
-    let idle = try screenSample(.idle, at: .invalid)
+    // The refinement cadence depends only on the capture queue, never on how fast the test reads statistics.
+    let feed = CaptureQueueFeed(output: output, idle: try screenSample(.idle, at: .invalid))
+    defer { feed.stop() }
 
     func submit(_ pixels: CVPixelBuffer) throws {
         let timestamp = CMTime(value: Int64(DispatchTime.now().uptimeNanoseconds), timescale: 1_000_000_000)
-        output.receiveScreenSample(try screenSample(.complete, at: timestamp, image: pixels))
+        feed.deliver(try screenSample(.complete, at: timestamp, image: pixels))
     }
 
     try submit(first)
@@ -44,7 +46,6 @@ import Testing
 
     let connectDeadline = ContinuousClock.now + .seconds(8)
     while established == nil, ContinuousClock.now < connectDeadline {
-        output.receiveScreenSample(idle)
         try await Task.sleep(for: .milliseconds(17))
     }
     let connectedAt = try #require(established)
@@ -57,7 +58,6 @@ import Testing
         let observationDeadline = start + budget + .milliseconds(300)
         var previous = baseline
         while ContinuousClock.now < observationDeadline {
-            output.receiveScreenSample(idle)
             let report = await controller.readStatistics()
             if let video = report.inboundVideo, let frames = video.framesDecoded, frames > previous,
                let quality = report.decodedVideoQuality {
@@ -89,25 +89,26 @@ import Testing
     try await waitForClearFrame(since: connectedAt, budget: .seconds(1), after: 0)
 
     // Allow the initial refinement, then clock thirty seconds of the settled screen.
-    let settleDeadline = ContinuousClock.now + .seconds(2)
-    while ContinuousClock.now < settleDeadline {
-        output.receiveScreenSample(idle)
-        try await Task.sleep(for: .milliseconds(17))
-    }
+    try await Task.sleep(for: .seconds(2))
     #expect(sink.confirmsRefinementDelivery)
-    let beforeIdle = try #require(await host.readStatistics().outboundVideo)
-    let idleDeadline = ContinuousClock.now + .seconds(30)
-    while ContinuousClock.now < idleDeadline {
-        output.receiveScreenSample(idle)
-        try await Task.sleep(for: .milliseconds(100))
-    }
-    let afterIdle = try #require(await host.readStatistics().outboundVideo)
+    let beforeIdleReport = await host.readStatistics()
+    let beforeIdle = try #require(beforeIdleReport.outboundVideo)
+    try await Task.sleep(for: .seconds(30))
+    let afterIdleReport = await host.readStatistics()
+    let afterIdle = try #require(afterIdleReport.outboundVideo)
     let sent = try #require(afterIdle.framesSent)
     #expect(sent > 0 && sent == beforeIdle.framesSent)
+    let idleSeconds = afterIdle.timestampSeconds - beforeIdle.timestampSeconds
     let bytes = try #require(afterIdle.bytesSent) - (try #require(beforeIdle.bytesSent))
-    let bitrate = bytes * 8 / (afterIdle.timestampSeconds - beforeIdle.timestampSeconds)
-    print("DKS-268 idle video payload=\(bitrate) bit/s, encoder target=\(afterIdle.targetBitrate ?? -1) bit/s")
+    let bitrate = bytes * 8 / idleSeconds
+    // Bandwidth probes, RTCP and data channels count only toward the whole candidate pair.
+    let pairBytes = try #require(afterIdleReport.selectedCandidatePair?.bytesSent)
+        - (try #require(beforeIdleReport.selectedCandidatePair?.bytesSent))
+    let pairBitrate = pairBytes * 8 / idleSeconds
+    print("DKS-268 idle video payload=\(bitrate) bit/s, all traffic on the ICE pair=\(pairBitrate) bit/s, "
+          + "encoder target=\(afterIdle.targetBitrate ?? -1) bit/s")
     #expect(bitrate >= 0 && bitrate < 500_000)
+    #expect(pairBitrate >= bitrate && pairBitrate < 500_000)
 
     let beforeChange = await controller.readStatistics()
     let decodedFrames = try #require(beforeChange.inboundVideo?.framesDecoded)
@@ -116,6 +117,29 @@ import Testing
     try submit(second)
     try await waitForClearFrame(since: changedAt, budget: .milliseconds(500), after: decodedFrames,
                                 previousMeasurement: startupMeasurement)
+}
+
+// Like ScreenCaptureKit, delivers every sample on the output's queue and an idle sample each display frame.
+private final class CaptureQueueFeed: Sendable {
+    private static let displayFrameInterval = DispatchTimeInterval.microseconds(16_667)
+    private let output: DisplayStreamOutput
+    private let timer: DispatchSourceTimer
+
+    init(output: DisplayStreamOutput, idle: CMSampleBuffer) {
+        self.output = output
+        timer = DispatchSource.makeTimerSource(queue: output.queue)
+        nonisolated(unsafe) let idle = idle
+        timer.setEventHandler { output.receiveScreenSample(idle) }
+        timer.schedule(deadline: .now(), repeating: Self.displayFrameInterval, leeway: .milliseconds(1))
+        timer.resume()
+    }
+
+    func deliver(_ sample: CMSampleBuffer) {
+        nonisolated(unsafe) let sample = sample
+        output.queue.async { [output] in output.receiveScreenSample(sample) }
+    }
+
+    func stop() { timer.cancel() }
 }
 
 private func smallTextPage(dark: Bool) throws -> CVPixelBuffer {
@@ -272,7 +296,7 @@ private func smallTextPage(dark: Bool) throws -> CVPixelBuffer {
     #expect(sink.keyFrameTimestamps.isEmpty)
 
     output.refreshAfterInterruption()
-    try await waitFor { !sink.keyFrameTimestamps.isEmpty }
+    try await waitFor(timeout: .seconds(15)) { !sink.keyFrameTimestamps.isEmpty }
     #expect(sink.timestamps.count == 7)
     #expect(sink.keyFrameTimestamps == [31_450_000_000])
     #expect(sink.latestPixel == 42)
@@ -286,7 +310,7 @@ private func smallTextPage(dark: Bool) throws -> CVPixelBuffer {
     output.receiveScreenSample(try screenSample(.complete, at: CMTime(value: 1, timescale: 1), pixel: 42))
     sink.acceptsFrames.withLock { $0 = false }
     output.refreshAfterInterruption()
-    try await waitFor { sink.rejectedFrames.withLock { $0 } == 1 }
+    try await waitFor(timeout: .seconds(15)) { sink.rejectedFrames.withLock { $0 } == 1 }
 
     sink.acceptsFrames.withLock { $0 = true }
     clock.advance(by: .seconds(1))

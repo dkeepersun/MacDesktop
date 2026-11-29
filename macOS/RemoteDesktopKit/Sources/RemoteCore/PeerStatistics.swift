@@ -169,6 +169,8 @@ public struct PeerStatistics: Sendable {
         public let remoteType: ICECandidateType?
         public let roundTripTimeSeconds: Double?
         public let localNetworkInterface: VideoNetworkInterface?
+        // Everything sent on the pair, including RTCP, data channels and bandwidth probes.
+        public let bytesSent: Double?
         package let qualifiesForLANBitrateFloor: Bool
         public var path: ICEConnectionPath? { ICEConnectionPath(local: localType, remote: remoteType) }
 
@@ -182,12 +184,13 @@ public struct PeerStatistics: Sendable {
 
         package init(
             localType: ICECandidateType?, remoteType: ICECandidateType?, roundTripTimeSeconds: Double?,
-            localNetworkInterface: VideoNetworkInterface?, qualifiesForLANBitrateFloor: Bool
+            localNetworkInterface: VideoNetworkInterface?, qualifiesForLANBitrateFloor: Bool, bytesSent: Double? = nil
         ) {
             self.localType = localType
             self.remoteType = remoteType
             self.roundTripTimeSeconds = roundTripTimeSeconds
             self.localNetworkInterface = localNetworkInterface
+            self.bytesSent = bytesSent
             self.qualifiesForLANBitrateFloor = qualifiesForLANBitrateFloor
         }
     }

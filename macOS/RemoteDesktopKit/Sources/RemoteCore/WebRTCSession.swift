@@ -13,6 +13,10 @@ import Synchronization
             // The ICE socket also carries SCTP, which has no DSCP setting in the ObjC API.
             "WebRTC-DscpFieldTrial": "override_dscp:34", // AF41
             "WebRTC-ForceSendPlayoutDelay": "min_ms:0,max_ms:100",
+            // Screen content otherwise paces at about 1.1x the bandwidth estimate, so after an idle period a page of
+            // sharp text (about 300 KB) needs about 0.4 s to leave the host. libwebrtc's default 2.5x halves that.
+            // Fields: pacing factor, max paced queue ms, ALR usage %, ALR start and stop budget %, group.
+            "WebRTC-ProbingScreenshareBwe": "2.5,2875,80,40,-60,3",
         ])
     }()
     private let factory: RTCPeerConnectionFactory?
@@ -408,7 +412,8 @@ enum WebRTCError: Error {
                 roundTripTimeSeconds: pair.number("currentRoundTripTime"),
                 localNetworkInterface: local.flatMap {
                     localCandidates.networkInterface(for: $0.values, matchingAddress: VideoNetworkInterface.matching)
-                }
+                },
+                bytesSent: pair.number("bytesSent")
             )
         }
         return PeerStatistics(inboundVideo: video, outboundVideo: sentVideo, selectedCandidatePair: pair,
@@ -746,7 +751,7 @@ private extension RTCStatistics {
 extension PeerStatistics.CandidatePair {
     package init(
         local: [String: NSObject]?, remote: [String: NSObject]?, roundTripTimeSeconds: Double?,
-        localNetworkInterface: VideoNetworkInterface? = nil
+        localNetworkInterface: VideoNetworkInterface? = nil, bytesSent: Double? = nil
     ) {
         let localType = (local?["candidateType"] as? String).flatMap(ICECandidateType.init(rawValue:))
         let remoteType = (remote?["candidateType"] as? String).flatMap(ICECandidateType.init(rawValue:))
@@ -755,7 +760,8 @@ extension PeerStatistics.CandidatePair {
             && Self.isLANAddress(remote?["address"] as? String)
         self.init(
             localType: localType, remoteType: remoteType, roundTripTimeSeconds: roundTripTimeSeconds,
-            localNetworkInterface: localNetworkInterface, qualifiesForLANBitrateFloor: qualifiesForLANBitrateFloor
+            localNetworkInterface: localNetworkInterface, qualifiesForLANBitrateFloor: qualifiesForLANBitrateFloor,
+            bytesSent: bytesSent
         )
     }
 
