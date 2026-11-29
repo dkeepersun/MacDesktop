@@ -110,9 +110,16 @@ enum MouseInputDropReason: String {
     private var socket: (any SignalingConnection)?
     private var signalingReady = false
     private var isShuttingDown = false
-    private var sessionEstablished = false
+    private var sessionEstablishedAt: ContinuousClock.Instant?
+    private var pendingSessionEnd: SessionResume?
+    private enum ReconnectReason: String {
+        case signalingLost, signalingReplaced, remoteSessionInterrupted, negotiationFailed
+        case iceDisconnectedTimeout, iceFailed, peerFailed, networkPathChanged
+    }
+    private let logSessionReconnect: @MainActor (String) -> Void
     private struct Reconnection {
         let startedAt: ContinuousClock.Instant
+        let sessionEstablishedAt: ContinuousClock.Instant
         var attemptDeadline: ContinuousClock.Instant?
         var sessionIDs: Set<String> = []
         var sessionIDToEnd: String?
@@ -120,6 +127,7 @@ enum MouseInputDropReason: String {
         var path: SessionState?
     }
     private var reconnection: Reconnection?
+    @ObservationIgnored private var priorSessionIDsUntilInput: Set<String> = []
     public var reconnectStartedAt: ContinuousClock.Instant? { reconnection?.startedAt }
     private var activeReconnectDeadline: ContinuousClock.Instant? {
         guard let deadline = reconnection?.attemptDeadline, now() < deadline else { return nil }
@@ -127,6 +135,7 @@ enum MouseInputDropReason: String {
     }
     private let sleepUntil: @MainActor (ContinuousClock.Instant) async throws -> Void
     @ObservationIgnored private var iceDisconnection: Task<Void, Never>?
+    public private(set) var isNetworkUnstable = false
     @ObservationIgnored private var reconnectTimer: Task<Void, Never>?
     @ObservationIgnored private var reconnectSend: Task<Void, Never>?
     private static let reconnectLimit: Duration = .seconds(60)
@@ -249,6 +258,7 @@ enum MouseInputDropReason: String {
             if let reconnection {
                 guard session != nil, activeReconnectDeadline != nil else { return }
                 reconnectInputResetPending = true
+                if inputChannelState != .open { priorSessionIDsUntilInput = reconnection.sessionIDs }
                 markSessionEstablished()
                 stopReconnecting()
                 state = reconnection.path ?? .connecting
@@ -692,6 +702,7 @@ enum MouseInputDropReason: String {
         resumeHostID: String? = nil,
         renderIntervalSeconds: @escaping @MainActor () -> Double? = { nil },
         logVideoDiagnostics: (@MainActor (String) -> Void)? = nil,
+        logSessionReconnect: (@MainActor (String) -> Void)? = nil,
         diagnosticDebugLog: RollingDebugLog? = nil,
         clipboard: (any Clipboard)? = nil,
         fileTransfers: FileTransferConfiguration? = nil,
@@ -721,6 +732,10 @@ enum MouseInputDropReason: String {
         let videoLogger = Logger(subsystem: "com.dkeepersun.macdesktop.controller", category: "video")
         self.logVideoDiagnostics = logVideoDiagnostics ?? { message in
             videoLogger.notice("\(message, privacy: .public)")
+        }
+        let signalingLogger = logger
+        self.logSessionReconnect = logSessionReconnect ?? { message in
+            signalingLogger.notice("\(message, privacy: .public)")
         }
         lastConnectedHostID = savedHostID
         self.resumeHostID = resumeHostID ?? savedHostID
@@ -802,6 +817,7 @@ enum MouseInputDropReason: String {
         if addressChanged, self.address != nil {
             resumeHostID = nil
             lastConnectedHostID = nil
+            pendingSessionEnd = nil
         }
         self.address = address
         self.accessKey = accessKey
@@ -882,9 +898,18 @@ enum MouseInputDropReason: String {
             var failure = ServerConnectionFailure.interrupted
             do {
                 try await connection.run(registering: {
+                    guard self.socket === connection else { throw CancellationError() }
+                    try Task.checkCancellation()
+                    let resume: SessionResume
+                    if self.inputChannelState == .open, let session = self.session, let hostID = self.selectedHostID {
+                        let elapsed = self.sessionEstablishedAt?.duration(to: self.now()).components.seconds ?? 0
+                        resume = SessionResume(sessionID: session.id, peerInstallationID: hostID, elapsedSeconds: elapsed)
+                    } else {
+                        resume = self.pendingSessionEnd ?? SessionResume()
+                    }
                     try await connection.send(ControllerSignaling.registration(
                         name: self.name, installationID: self.installationID,
-                        accessKey: accessKey.isEmpty ? nil : accessKey
+                        accessKey: accessKey.isEmpty ? nil : accessKey, sessionResume: resume
                     ))
                 }, receiving: { message in
                     if message.kind == .deviceList { registrationTimeout.cancel() }
@@ -906,25 +931,42 @@ enum MouseInputDropReason: String {
             }
             let wasReady = signalingReady
             let shouldRetry = failure != .accessDenied
+            let shouldRecoverSession = shouldRetry && failure != .deviceRemoved
             serverStatus = wasReady && shouldRetry ? .reconnecting : .failed(failure)
-            if shouldRetry, beginReconnect() {
+            let retryAt = now() + .seconds(wasReady ? 1 : 8)
+            if shouldRecoverSession, inputChannelState == .open {
+                if wasReady {
+                    logger.notice("Signaling reconnect reason=signalingLost with input channel open")
+                }
+                clearSignaling(keepingHosts: true)
+                startConnection(address: address, accessKey: accessKey, retryAt: retryAt)
+                return
+            }
+            if shouldRecoverSession, beginReconnect(.signalingLost) {
                 discardConnection()
                 return
             }
             clearSignaling()
+            if failure == .deviceRemoved {
+                pendingSessionEnd = nil
+                resumeHostID = nil
+                lastConnectedHostID = nil
+            }
             if reconnectStartedAt != nil { lastConnectedHostID = nil }
             stopReconnecting()
-            if state.active { state = .disconnected(.networkInterrupted) }
+            if state.active {
+                state = .disconnected(failure == .deviceRemoved ? .controllerDisconnected : .networkInterrupted)
+            }
             clearSession()
             if shouldRetry {
-                startConnection(address: address, accessKey: accessKey, retryAt: now() + .seconds(wasReady ? 1 : 8))
+                startConnection(address: address, accessKey: accessKey, retryAt: retryAt)
             }
         }
     }
 
     private func handleSignalingReplacement(address: String, accessKey: String) {
         connectionTask = nil
-        if reconnection != nil, beginReconnect() {
+        if reconnection != nil, beginReconnect(.signalingReplaced) {
             // The existing session reconnect timer starts the next attempt.
             serverStatus = .reconnecting
             clearSignaling(keepingHosts: true)
@@ -945,11 +987,19 @@ enum MouseInputDropReason: String {
     }
 
     @discardableResult
-    private func beginReconnect(endSessionOnService: Bool = false) -> Bool {
-        guard !isShuttingDown, let selectedHostID, sessionEstablished || reconnection != nil else { return false }
+    private func beginReconnect(_ reason: ReconnectReason, endSessionOnService: Bool = false) -> Bool {
+        guard !isShuttingDown, let selectedHostID,
+              let establishedAt = sessionEstablishedAt ?? reconnection?.sessionEstablishedAt else { return false }
+        let triggeredAt = now()
         let alreadyReconnecting = reconnection != nil
-        let startedAt = reconnectStartedAt ?? now()
-        if !alreadyReconnecting { reconnection = Reconnection(startedAt: startedAt) }
+        let startedAt = reconnectStartedAt ?? triggeredAt
+        let elapsed = establishedAt.duration(to: triggeredAt)
+        logSessionReconnect("Session reconnect reason=\(reason.rawValue) elapsed=\(elapsed)")
+        if !alreadyReconnecting {
+            reconnection = Reconnection(
+                startedAt: startedAt, sessionEstablishedAt: establishedAt, sessionIDs: priorSessionIDsUntilInput
+            )
+        }
         if let id = session?.id {
             reconnection?.sessionIDs.insert(id)
             if endSessionOnService { reconnection?.sessionIDToEnd = id }
@@ -1034,7 +1084,6 @@ enum MouseInputDropReason: String {
         reconnectSend?.cancel()
         reconnectSend = nil
         reconnection?.awaitingSessionReply = false
-        reconnection?.sessionIDToEnd = nil
     }
 
     private func endReconnect(_ reason: DisconnectReason) -> Task<Void, Never>? {
@@ -1116,7 +1165,7 @@ enum MouseInputDropReason: String {
                     _ = try? await requestSession(with: host, restoring: true)
                 }
             }
-        case let .sessionStarted(id, iceServers, _, _, _) where selectedHostID != nil && session == nil:
+        case let .sessionStarted(id, iceServers, _, _, _, confirmInputChannel) where selectedHostID != nil && session == nil:
             guard state.active else {
                 clearSession()
                 try await connection.send(SignalingMessage(.sessionEnded(sessionID: id, reason: .peerEnded)))
@@ -1135,6 +1184,7 @@ enum MouseInputDropReason: String {
                 let peer = try makePeer(iceServers, .h264)
                 let current = SignalingSession(id: id, peer: peer)
                 session = current
+                pendingSessionEnd = nil
                 current.installClipboardTransfer(clipboard: clipboard, role: .controller,
                                                  enabled: clipboardSyncEnabled, sleep: transferSleep, files: fileTransfers) {
                     [weak self, weak current] event in
@@ -1151,8 +1201,16 @@ enum MouseInputDropReason: String {
                     switch event {
                     case .opened where inputChannelState == .connecting:
                         inputChannelState = .open
+                        priorSessionIDsUntilInput.removeAll()
                         if reconnection == nil { markSessionEstablished() }
                         inputLogger.notice("Input channel opened")
+                        if confirmInputChannel {
+                            Task { [weak self, weak current] in
+                                guard let self, let current, session === current, socket === connection,
+                                      inputChannelState == .open else { return }
+                                try? await connection.send(SignalingMessage(.inputChannelReady(sessionID: id)))
+                            }
+                        }
                         flushOrderedInput()
                         startKeyboardTap()
                     case .closed:
@@ -1196,7 +1254,9 @@ enum MouseInputDropReason: String {
                     case .direct: setPeerState(.direct)
                     case .relay: setPeerState(.relay)
                     case .connecting: setPeerState(.connecting)
-                    case .failed: await peerFailed()
+                    case .failed: await peerFailed(.peerFailed)
+                    case .iceFailed: await peerFailed(.iceFailed)
+                    case .networkPathChanged: await peerFailed(.networkPathChanged)
                     }
                 }
                 startStatisticsSampling(for: current)
@@ -1222,14 +1282,23 @@ enum MouseInputDropReason: String {
         case let .offer(id, sdp) where session?.id == id:
             session?.receiveDescription(sdp, type: .offer, send: connection.send) { [weak self, weak current = session] in
                 guard let self, let current, session === current else { return }
-                await peerFailed()
+                await peerFailed(.negotiationFailed)
             }
         case let .iceCandidate(id, candidate) where session?.id == id:
             session?.addRemoteCandidate(candidate)
+        case let .inputChannelProbe(id):
+            let open = session?.id == id && inputChannelState == .open
+            try await connection.send(SignalingMessage(.inputChannelReady(sessionID: id, open: open)))
+        case let .sessionEnded(id, reason) where priorSessionIDsUntilInput.contains(id) && session?.id != id:
+            // A restored picture can precede input. Still honor a definitive end of the old session.
+            if reason != .networkInterrupted && reason != .networkPathChanged {
+                _ = endReconnect(reason)
+            }
         case let .sessionEnded(id, reason) where session?.id == id || reconnection?.sessionIDs.contains(id) == true:
             if id == reconnection?.sessionIDToEnd { reconnection?.sessionIDToEnd = nil }
-            if reason == .networkInterrupted {
-                if session?.id == id, !beginReconnect() { finishSession(reason) }
+            if reason == .networkInterrupted || reason == .networkPathChanged {
+                let trigger: ReconnectReason = reason == .networkPathChanged ? .networkPathChanged : .remoteSessionInterrupted
+                if session?.id == id, !beginReconnect(trigger) { finishSession(reason) }
             } else if reconnectStartedAt != nil {
                 if session?.id == id { clearPeer() }
                 _ = endReconnect(reason)
@@ -1245,22 +1314,25 @@ enum MouseInputDropReason: String {
         if event == .restored {
             iceDisconnection?.cancel()
             iceDisconnection = nil
+            isNetworkUnstable = false
             if reconnectInputResetPending { flushOrderedInput() }
             return
         }
         guard iceDisconnection == nil else { return }
-        let deadline = now() + .seconds(3)
+        isNetworkUnstable = true
+        let deadline = now() + .seconds(10)
         iceDisconnection = Task { [weak self, weak current, sleepUntil] in
             do { try await sleepUntil(deadline) }
             catch { return }
             guard let self, let current, session === current, !Task.isCancelled else { return }
             iceDisconnection = nil
-            _ = beginReconnect(endSessionOnService: true)
+            isNetworkUnstable = false
+            _ = beginReconnect(.iceDisconnectedTimeout, endSessionOnService: true)
         }
     }
 
-    private func peerFailed() async {
-        if !beginReconnect(endSessionOnService: true) {
+    private func peerFailed(_ reason: ReconnectReason) async {
+        if !beginReconnect(reason, endSessionOnService: true) {
             await end(.networkInterrupted)?.value
         }
     }
@@ -1274,8 +1346,8 @@ enum MouseInputDropReason: String {
     }
 
     private func markSessionEstablished() {
-        guard !sessionEstablished else { return }
-        sessionEstablished = true
+        guard sessionEstablishedAt == nil else { return }
+        sessionEstablishedAt = now()
         lastConnectedHostID = selectedHostID
         if let selectedHostID {
             hostHistory[selectedHostID, default: ControllerHostActivity()].lastConnected = wallClock()
@@ -1339,7 +1411,12 @@ enum MouseInputDropReason: String {
     private func endUserSession() -> Task<Void, Never>? {
         resumeHostID = nil
         lastConnectedHostID = nil
-        if reconnectStartedAt != nil { return endReconnect(.peerEnded) }
+        if reconnectStartedAt != nil {
+            if let id = session?.id ?? reconnection?.sessionIDToEnd {
+                rememberUserEnd(id)
+            }
+            return endReconnect(.peerEnded)
+        }
         return end(.peerEnded)
     }
 
@@ -1352,14 +1429,19 @@ enum MouseInputDropReason: String {
         permissionMonitor?.cancel()
         if signalingReady { recordOnlineHosts(in: hosts) }
         let connection = socket
+        let finalMessage: SignalingMessage?
+        if let session, sessionEstablishedAt != nil {
+            finalMessage = SignalingMessage(.sessionEnded(sessionID: session.id, reason: .peerEnded))
+        } else {
+            finalMessage = nil
+        }
         socket = nil
         session?.closeClipboardTransfer()
         transferPresentation.reset()
         if state.active { state = .disconnected(.controllerDisconnected) }
         if !wasReconnecting, inputChannelState == .open { await releaseInputBeforeShutdown() }
         clearSession()
-        // The Go service ends the session when the controller's WebSocket closes.
-        await connection?.close(with: .goingAway)
+        await connection?.close(with: .goingAway, finalMessage: finalMessage)
         connectionTask?.cancel()
         return hostToRestore
     }
@@ -1390,8 +1472,14 @@ enum MouseInputDropReason: String {
             state = .disconnected(reason)
             return nil
         }
+        if reason == .peerEnded { rememberUserEnd(id) }
         finishSession(reason)
         return notifyEnd(id: id, reason: reason)
+    }
+
+    private func rememberUserEnd(_ id: String) {
+        guard let selectedHostID else { return }
+        pendingSessionEnd = SessionResume(sessionID: id, peerInstallationID: selectedHostID, endReason: .peerEnded)
     }
 
     private func notifyEnd(id: String, reason: DisconnectReason) -> Task<Void, Never>? {
@@ -1412,8 +1500,10 @@ enum MouseInputDropReason: String {
         cancelFileDrag()
         iceDisconnection?.cancel()
         iceDisconnection = nil
-        sessionEstablished = false
+        isNetworkUnstable = false
+        sessionEstablishedAt = nil
         reconnection?.path = nil
+        priorSessionIDsUntilInput.removeAll()
         reconnectInputResetPending = false
         pictureReady = false
         statisticsTask?.cancel()

@@ -27,6 +27,7 @@ type savedDevice struct {
 	InstallationID string     `json:"installationId"`
 	Name           string     `json:"name"`
 	LastSeen       time.Time  `json:"lastSeen"`
+	ResumeKey      string     `json:"resumeKey,omitempty"`
 }
 
 func (d *savedDevice) decodeFields(fields map[string]json.RawMessage) error {
@@ -42,6 +43,8 @@ func (d *savedDevice) decodeFields(fields map[string]json.RawMessage) error {
 			destination = &d.Name
 		case "lastSeen":
 			destination = &lastSeen
+		case "resumeKey":
+			destination = &d.ResumeKey
 		default:
 			return fmt.Errorf("unknown field %q", key)
 		}
@@ -73,7 +76,9 @@ func (d *savedDevice) decodeFields(fields map[string]json.RawMessage) error {
 }
 
 func (d *registeredDevice) registryRecord(id deviceID) savedDevice {
-	return savedDevice{Role: id.role, InstallationID: id.installationID, Name: d.name, LastSeen: d.lastSeen}
+	return savedDevice{
+		Role: id.role, InstallationID: id.installationID, Name: d.name, LastSeen: d.lastSeen, ResumeKey: d.resumeKey,
+	}
 }
 
 func (s *signaling) loadDeviceRegistry(dir string) error {
@@ -125,7 +130,7 @@ func (s *signaling) loadDeviceRegistry(dir string) error {
 		if _, exists := s.devices[id]; exists {
 			return fmt.Errorf("decode device registry %q: duplicate device at entry %d", path, index+1)
 		}
-		s.devices[id] = &registeredDevice{name: record.Name, lastSeen: record.LastSeen}
+		s.devices[id] = &registeredDevice{name: record.Name, lastSeen: record.LastSeen, resumeKey: record.ResumeKey}
 		s.offlineDevices = append(s.offlineDevices, id)
 	}
 	s.registryPath = path
@@ -200,7 +205,7 @@ func (s *signaling) writeDeviceRegistry(publish bool) error {
 	records := make([]savedDevice, 0, len(s.devices))
 	// A restart makes the previously connected devices offline after the existing queue.
 	for _, id := range s.offlineDevices {
-		if entry := s.devices[id]; entry.peer == nil {
+		if entry := s.devices[id]; entry != nil && entry.peer == nil {
 			records = append(records, entry.registryRecord(id))
 		}
 	}

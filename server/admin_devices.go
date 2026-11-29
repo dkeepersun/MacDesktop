@@ -1,7 +1,6 @@
 package main
 
 import (
-	"log"
 	"slices"
 	"sort"
 	"time"
@@ -42,30 +41,62 @@ func (s *signaling) registeredDevices() []registeredDeviceSnapshot {
 
 // dropDevice removes a device from the registry, ends its sessions and closes its connection.
 // It reports whether the device was registered.
-func (s *signaling) dropDevice(id deviceID) bool {
+func (s *signaling) dropDevice(id deviceID) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	entry := s.devices[id]
 	if entry == nil {
-		return false
+		return false, nil
+	}
+	// Commit removal of the registration and its resume key before ending its
+	// live routes. Keep the entry available while notifying the other devices.
+	delete(s.devices, id)
+	err := s.writeDeviceRegistry(true)
+	s.devices[id] = entry
+	if err != nil {
+		return false, err
+	}
+	reason := reasonHostDisconnected
+	if id.role == roleController {
+		reason = reasonControllerDisconnected
+	}
+	end := func(sessionID string) sessionEnded {
+		return sessionEnded{envelope: envelope{Type: typeSessionEnded}, SessionID: sessionID, Reason: reason}
+	}
+	for _, current := range entry.sessions {
+		s.endSession(current, id, end(current.id))
+	}
+	if p := entry.peer; p != nil && p.resume != nil {
+		s.recordSessionEnd(id, p.resume.other(id), end(p.resume.SessionID))
+	}
+	for otherID, ended := range entry.endReports {
+		if other := s.devices[otherID]; other != nil {
+			other.rememberRemovedPeerEnd(id, ended)
+		}
 	}
 	delete(s.devices, id)
+	for otherID, other := range s.devices {
+		delete(other.endReports, id)
+		if p := other.peer; p != nil && p.resume != nil && p.resume.other(otherID) == id {
+			ended := end(p.resume.SessionID)
+			other.rememberRemovedPeerEnd(id, ended)
+			p.deliverSessionEnd(id, ended)
+		}
+	}
 	s.offlineDevices = slices.DeleteFunc(s.offlineDevices, func(offline deviceID) bool { return offline == id })
 	if p := entry.peer; p != nil {
-		reason := reasonHostDisconnected
-		if id.role == roleController {
-			reason = reasonControllerDisconnected
-		}
-		for _, current := range p.sessions {
-			current.end(p, sessionEnded{envelope: envelope{Type: typeSessionEnded}, SessionID: current.id, Reason: reason})
-		}
 		// The connection's own disconnect finds the device gone and leaves the registry alone.
 		go p.conn.Close(deviceRemoved, "device removed by the owner")
 	}
-	if err := s.writeDeviceRegistry(true); err != nil {
-		log.Printf("save device registry after removing a device: %v", err)
-	}
 	s.broadcastDevices()
 	s.notifyAdmin()
-	return true
+	return true, nil
+}
+
+// Removing the sender must not drop the notice when the recipient replaces its socket.
+func (entry *registeredDevice) rememberRemovedPeerEnd(sender deviceID, ended sessionEnded) {
+	if entry.removedPeerEnds == nil {
+		entry.removedPeerEnds = make(map[deviceID]sessionEnded)
+	}
+	entry.removedPeerEnds[sender] = ended
 }

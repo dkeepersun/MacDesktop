@@ -3,8 +3,8 @@ import Network
 
 public protocol SignalingConnection: AnyObject {
     @MainActor func send(_ message: SignalingMessage) async throws
-    /// Wait for the peer's close reply or force the connection closed after one second.
-    @MainActor func close(with code: NWProtocolWebSocket.CloseCode.Defined) async
+    /// Queue the final message before the close frame, then wait up to one second for the close reply.
+    @MainActor func close(with code: NWProtocolWebSocket.CloseCode.Defined, finalMessage: SignalingMessage?) async
     @MainActor func abort()
     @MainActor func run(
         registering register: @MainActor () async throws -> Void,
@@ -12,7 +12,13 @@ public protocol SignalingConnection: AnyObject {
     ) async throws
 }
 
-public enum SignalingExit: Error, Equatable { case replaced, accessDenied }
+public extension SignalingConnection {
+    @MainActor func close(with code: NWProtocolWebSocket.CloseCode.Defined) async {
+        await close(with: code, finalMessage: nil)
+    }
+}
+
+public enum SignalingExit: Error, Equatable { case replaced, accessDenied, deviceRemoved }
 
 package struct SignalingCloseError: LocalizedError {
     let reason: String
@@ -23,6 +29,7 @@ package struct SignalingCloseError: LocalizedError {
 public final class SignalingSocket: SignalingConnection, Sendable {
     private static let replacedInstallationCode = NWProtocolWebSocket.CloseCode.privateCode(4001)
     private static let accessDeniedCode = NWProtocolWebSocket.CloseCode.privateCode(4003)
+    private static let deviceRemovedCode = NWProtocolWebSocket.CloseCode.privateCode(4005)
     private let socket: NWConnection
     private let queue = DispatchQueue(label: "com.dkeepersun.macdesktop.signaling")
     private let heartbeatInterval: Duration
@@ -52,14 +59,16 @@ public final class SignalingSocket: SignalingConnection, Sendable {
         try await send(JSONEncoder().encode(message), metadata: NWProtocolWebSocket.Metadata(opcode: .text))
     }
 
-    public func close(with code: NWProtocolWebSocket.CloseCode.Defined) async {
+    public func close(with code: NWProtocolWebSocket.CloseCode.Defined, finalMessage: SignalingMessage?) async {
         if closeTask == nil {
-            closeTask = Task { await finishClose(with: code) }
+            closeTask = Task { await finishClose(with: code, finalMessage: finalMessage) }
         }
         await closeTask?.value
     }
 
-    @MainActor private func finishClose(with code: NWProtocolWebSocket.CloseCode.Defined) async {
+    @MainActor private func finishClose(
+        with code: NWProtocolWebSocket.CloseCode.Defined, finalMessage: SignalingMessage?
+    ) async {
         let frame = NWProtocolWebSocket.Metadata(opcode: .close)
         let expectedReply = NWProtocolWebSocket.CloseCode.protocolCode(code)
         frame.closeCode = expectedReply
@@ -71,6 +80,12 @@ public final class SignalingSocket: SignalingConnection, Sendable {
         defer {
             deadline.cancel()
             abort()
+        }
+        if let finalMessage, let data = try? JSONEncoder().encode(finalMessage) {
+            let context = NWConnection.ContentContext(
+                identifier: "signaling-final", metadata: [NWProtocolWebSocket.Metadata(opcode: .text)]
+            )
+            socket.send(content: data, contentContext: context, isComplete: true, completion: .contentProcessed { _ in })
         }
         // Local write completion cannot confirm that the Go service handled the preceding frames.
         let context = NWConnection.ContentContext(identifier: "signaling-close", metadata: [frame])
@@ -133,6 +148,8 @@ public final class SignalingSocket: SignalingConnection, Sendable {
                         continuation.resume(throwing: SignalingExit.replaced)
                     } else if metadata.closeCode == Self.accessDeniedCode {
                         continuation.resume(throwing: SignalingExit.accessDenied)
+                    } else if metadata.closeCode == Self.deviceRemovedCode {
+                        continuation.resume(throwing: SignalingExit.deviceRemoved)
                     } else if let data, let reason = String(data: data, encoding: .utf8), !reason.isEmpty {
                         continuation.resume(throwing: SignalingCloseError(reason: reason, code: metadata.closeCode))
                     } else if metadata.closeCode == .protocolCode(.internalServerError) {
