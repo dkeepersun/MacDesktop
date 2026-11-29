@@ -166,7 +166,8 @@ func TestCursorFixtures(t *testing.T) {
 }
 
 func TestHostVideoDiagnosticsFixture(t *testing.T) {
-	for _, name := range []string{"hostVideoDiagnostics", "hostVideoDiagnostics-no-encoded-frames", "hostVideoDiagnostics-input-timing"} {
+	for _, name := range []string{"hostVideoDiagnostics", "hostVideoDiagnostics-no-encoded-frames", "hostVideoDiagnostics-input-timing",
+		"hostVideoDiagnostics-display-match"} {
 		t.Run(name, func(t *testing.T) { assertHostVideoDiagnosticsFixture(t, name) })
 	}
 }
@@ -199,6 +200,7 @@ func TestRejectsMalformedHostVideoDiagnostics(t *testing.T) {
 		"control character in encoder implementation": `{"type":"hostVideoDiagnostics","idleFrames":0,"encoderImplementation":"unsafe\nline"}`,
 		"unknown network interface":                   `{"type":"hostVideoDiagnostics","idleFrames":0,"networkInterface":"cellular"}`,
 		"invalid encoder acceleration":                `{"type":"hostVideoDiagnostics","idleFrames":0,"encoderAcceleration":"unsupported"}`,
+		"display match without result":                `{"type":"hostVideoDiagnostics","idleFrames":0,"displayMatch":{"width":1440}}`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			if _, err := decodeHostVideoDiagnostics([]byte(input)); err == nil {
@@ -223,6 +225,15 @@ type hostVideoDiagnostics struct {
 	PowerEfficientEncoder             *bool                `json:"powerEfficientEncoder,omitempty"`
 	NetworkInterface                  *string              `json:"networkInterface,omitempty"`
 	InputTiming                       *hostInputTiming     `json:"inputTiming,omitempty"`
+	DisplayMatch                      *hostDisplayMatch    `json:"displayMatch,omitempty"`
+}
+
+// The host's answer to a controller asking it to match its full screen (DKS-269).
+type hostDisplayMatch struct {
+	Result *string `json:"result"`
+	Width  *int    `json:"width,omitempty"`
+	Height *int    `json:"height,omitempty"`
+	HiDPI  *bool   `json:"hiDPI,omitempty"`
 }
 
 type hostInputTiming struct {
@@ -274,6 +285,9 @@ func decodeHostVideoDiagnostics(input []byte) (hostVideoDiagnostics, error) {
 		default:
 			return message, errors.New("invalid encoder acceleration")
 		}
+	}
+	if match := message.DisplayMatch; match != nil && (match.Result == nil || !validDiagnosticString(*match.Result)) {
+		return message, errors.New("missing display match result")
 	}
 	if timing := message.InputTiming; timing != nil {
 		if timing.Echoes == nil || *timing.Echoes <= 0 || timing.InjectMilliseconds == nil ||

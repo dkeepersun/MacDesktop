@@ -1,0 +1,6 @@
+{
+  "type": "sessionVideo",
+  "priority": "quality",
+  "paused": false,
+  "matchScreen": {"width": 1512, "height": 950, "scale": 2}
+}

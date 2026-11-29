@@ -38,6 +38,9 @@ public struct ControllerSessionSettings: Equatable, Sendable {
     public var sendsSystemShortcuts: Bool
     public var keyRemaps: [KeyRemap]
     public var scrollDirection: SessionScrollDirection
+    /// Asks the host to switch its shared display to this screen's shape in full screen (DKS-269).
+    /// Off by default because it changes the Mac mini's own display until the session ends.
+    public var matchesHostResolutionInFullScreen: Bool
     public var scrollSpeed: Double {
         get { clampedScrollSpeed }
         set { clampedScrollSpeed = Self.clamp(newValue) }
@@ -47,7 +50,8 @@ public struct ControllerSessionSettings: Equatable, Sendable {
     public init(
         reconnectsAutomatically: Bool = true, preventsDisplaySleep: Bool = false, pausesHiddenVideo: Bool = true,
         sendsSystemShortcuts: Bool = true, keyRemaps: [KeyRemap] = [],
-        scrollDirection: SessionScrollDirection = .followsSystem, scrollSpeed: Double = 1
+        scrollDirection: SessionScrollDirection = .followsSystem, scrollSpeed: Double = 1,
+        matchesHostResolutionInFullScreen: Bool = false
     ) {
         self.reconnectsAutomatically = reconnectsAutomatically
         self.preventsDisplaySleep = preventsDisplaySleep
@@ -55,6 +59,7 @@ public struct ControllerSessionSettings: Equatable, Sendable {
         self.sendsSystemShortcuts = sendsSystemShortcuts
         self.keyRemaps = keyRemaps
         self.scrollDirection = scrollDirection
+        self.matchesHostResolutionInFullScreen = matchesHostResolutionInFullScreen
         clampedScrollSpeed = Self.clamp(scrollSpeed)
     }
 
@@ -91,6 +96,7 @@ public struct ControllerSessionSettings: Equatable, Sendable {
         public static let keyRemaps = "sessionKeyRemaps"
         public static let scrollDirection = "sessionScrollDirection"
         public static let scrollSpeed = "sessionScrollSpeed"
+        public static let matchesHostResolution = "sessionMatchesHostResolutionInFullScreen"
     }
 
     public static let defaultLargeFileConfirmationBytes = FileTransferConfiguration.defaultConfirmationThresholdBytes
@@ -156,7 +162,8 @@ public struct ControllerSessionSettings: Equatable, Sendable {
             sendsSystemShortcuts: flag(Key.sendsSystemShortcuts, true),
             keyRemaps: remaps ?? [],
             scrollDirection: choice(Key.scrollDirection, .followsSystem),
-            scrollSpeed: (defaults.object(forKey: Key.scrollSpeed) as? NSNumber)?.doubleValue ?? 1
+            scrollSpeed: (defaults.object(forKey: Key.scrollSpeed) as? NSNumber)?.doubleValue ?? 1,
+            matchesHostResolutionInFullScreen: flag(Key.matchesHostResolution, false)
         )
     }
 
@@ -178,6 +185,8 @@ public struct ControllerSessionSettings: Equatable, Sendable {
              session.keyRemaps != previous.keyRemaps),
             (Key.scrollDirection, session.scrollDirection.rawValue, session.scrollDirection != previous.scrollDirection),
             (Key.scrollSpeed, session.scrollSpeed, session.scrollSpeed != previous.scrollSpeed),
+            (Key.matchesHostResolution, session.matchesHostResolutionInFullScreen,
+             session.matchesHostResolutionInFullScreen != previous.matchesHostResolutionInFullScreen),
         ]
         for (key, value, changed) in values where changed { defaults.set(value, forKey: key) }
         onChange?()

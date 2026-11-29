@@ -14,6 +14,8 @@ if [[ $# == 1 && $1 == --dry-run ]]; then
 From a deploy bundle without arguments: on first run, create /etc/mac-desktop/deploy.env with generated secrets
 and an acme.env template, and stop until acme.env is filled in.
 Validate the Go, coturn, and lego binaries and local environment files.
+Check MAC_DESKTOP_MIN_PROTOCOL_VERSION and MAC_DESKTOP_MIN_APP_VERSION the way the Go service does;
+an upgrade keeps their values in server.env unless the environment file sets them.
 Check Go HTTPS TCP (default 9443), coturn TCP/UDP 3478, TCP 5349, and UDP 61000–61099 for conflicts.
 From a deploy bundle: download lego and build coturn at pinned, checksum-verified versions (cached for upgrades).
 Before upgrading an existing installation, back up its configuration, binaries, units, and data directories
@@ -180,7 +182,8 @@ grep -q '^ACME_EMAIL=.' "$acme_env" || [[ $missing == *" ACME_EMAIL"* ]] || miss
 # Read the documented KEY=value subset of EnvironmentFile without executing it.
 config_keys=(MAC_DESKTOP_PORT MAC_DESKTOP_ACCESS_KEY MAC_DESKTOP_DATA_DIR
              TLS_CERT_FILE TLS_KEY_FILE TLS_TRUST_ROOTS_FILE TURN_URLS
-             TURN_SHARED_SECRET TURN_REALM TURN_PRIVATE_IP TURN_PUBLIC_IP)
+             TURN_SHARED_SECRET TURN_REALM TURN_PRIVATE_IP TURN_PUBLIC_IP
+             MAC_DESKTOP_MIN_PROTOCOL_VERSION MAC_DESKTOP_MIN_APP_VERSION)
 for key in "${config_keys[@]}"; do
     unset "cfg_$key"
 done
@@ -209,6 +212,39 @@ for key in MAC_DESKTOP_ACCESS_KEY TURN_SHARED_SECRET; do
 done
 [[ ${cfg_MAC_DESKTOP_ACCESS_KEY:-} != "${cfg_TURN_SHARED_SECRET:-}" ]] ||
     fail 'use different values for the access key and TURN secret'
+
+# An upgrade keeps the minimum versions already in server.env (they may have been edited there by
+# hand) unless ENV_FILE sets them. A protocol version from ENV_FILE never takes the kept App version,
+# which names the first App for an older protocol. As in systemd, the last assignment counts.
+kept_keys=()
+if [[ -z ${cfg_MAC_DESKTOP_MIN_PROTOCOL_VERSION:-} ]]; then
+    kept_keys+=(MAC_DESKTOP_MIN_PROTOCOL_VERSION)
+    [[ -n ${cfg_MAC_DESKTOP_MIN_APP_VERSION:-} ]] || kept_keys+=(MAC_DESKTOP_MIN_APP_VERSION)
+fi
+if [[ -f $config_dir/server.env && ${#kept_keys[@]} -gt 0 ]]; then
+    for key in "${kept_keys[@]}"; do
+        value=$(sed -n "s/^[[:space:]]*$key=//p" "$config_dir/server.env" | tail -n 1)
+        if [[ -n $value ]]; then
+            printf -v "cfg_$key" '%s' "$value"
+            printf 'install: keeping %s=%s from %s\n' "$key" "$value" "$config_dir/server.env" >&2
+        fi
+    done
+fi
+
+# The Go service refuses to start without a valid App version for a minimum above 0
+# (server/protocol_version.go), so stop here instead of installing a service that cannot start.
+min_protocol=${cfg_MAC_DESKTOP_MIN_PROTOCOL_VERSION:-0}
+[[ $min_protocol =~ ^[0-9]{1,9}$ ]] ||
+    fail "MAC_DESKTOP_MIN_PROTOCOL_VERSION must be a non-negative integer (at most 9 digits), got $min_protocol"
+if [[ ! $min_protocol =~ ^0+$ ]]; then
+    [[ -n ${cfg_MAC_DESKTOP_MIN_APP_VERSION:-} ]] ||
+        fail "MAC_DESKTOP_MIN_PROTOCOL_VERSION=$min_protocol requires MAC_DESKTOP_MIN_APP_VERSION," \
+            "the first App version that speaks protocol $min_protocol (for example 0.2)"
+    [[ $cfg_MAC_DESKTOP_MIN_APP_VERSION =~ ^[0-9][0-9A-Za-z.+-]{0,31}$ ]] ||
+        fail "MAC_DESKTOP_MIN_APP_VERSION must be an App version such as 0.2" \
+            "(starting with a digit; digits, letters, '.', '+' or '-'; at most 32 characters)," \
+            "got $cfg_MAC_DESKTOP_MIN_APP_VERSION"
+fi
 
 turn_template="$deploy_dir/turnserver.conf.template"
 read -r turn_port turn_tls_port relay_min relay_max < <(
@@ -357,7 +393,9 @@ chgrp mac-desktop-turn "$config_stage/turnserver.conf"
 chmod 0640 "$config_stage/turnserver.conf"
 for key in "${config_keys[@]}"; do
     setting=cfg_$key
-    printf '%s=%s\n' "$key" "${!setting}"
+    if [[ -n ${!setting:-} ]]; then
+        printf '%s=%s\n' "$key" "${!setting}"
+    fi
 done > "$config_stage/server.env"
 install -m 0755 -o root -g root "$go_binary" "$binary_stage/server"
 install -m 0755 -o root -g root "$turn_binary" "$binary_stage/turnserver"

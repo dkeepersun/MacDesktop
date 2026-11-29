@@ -146,6 +146,18 @@ class SessionWindow: NSWindow, NSWindowDelegate {
         presentation.fullScreenTopInset = fullScreenTopInset(on: screen)
         if isKeyWindow { NSApp.presentationOptions = fullScreenPresentationOptions }
         setFrame(screen.frame, display: true)
+        reportFullScreenPicture()
+    }
+
+    /// Tells the session the area the picture fills in full screen, so the host can match its shape (DKS-269).
+    private func reportFullScreenPicture() {
+        guard let inset = presentation.fullScreenTopInset, let screen else {
+            controller.setFullScreenPicture(nil)
+            return
+        }
+        controller.setFullScreenPicture(ControllerScreen(
+            width: frame.width, height: frame.height - inset, scale: screen.backingScaleFactor
+        ))
     }
 
     private func leaveCurrentSpaceFullScreen() {
@@ -155,6 +167,7 @@ class SessionWindow: NSWindow, NSWindowDelegate {
         presentation.fullScreenTopInset = nil
         setFrame(restore.frame, display: true)
         if !restore.autosaveName.isEmpty { setFrameAutosaveName(restore.autosaveName) }
+        reportFullScreenPicture()
     }
 
     override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
@@ -208,11 +221,13 @@ class SessionWindow: NSWindow, NSWindowDelegate {
 
     func windowDidEnterFullScreen(_ notification: Notification) {
         transitioningFullScreen = false
+        reportFullScreenPicture()
     }
 
     func windowDidFailToEnterFullScreen(_ window: NSWindow) {
         transitioningFullScreen = false
         presentation.fullScreenTopInset = nil
+        reportFullScreenPicture()
     }
 
     func windowWillExitFullScreen(_ notification: Notification) {
@@ -222,6 +237,7 @@ class SessionWindow: NSWindow, NSWindowDelegate {
     func windowDidExitFullScreen(_ notification: Notification) {
         transitioningFullScreen = false
         presentation.fullScreenTopInset = nil
+        reportFullScreenPicture()
     }
 
     func windowDidFailToExitFullScreen(_ window: NSWindow) {
