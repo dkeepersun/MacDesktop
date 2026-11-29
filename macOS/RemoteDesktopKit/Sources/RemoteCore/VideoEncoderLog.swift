@@ -136,7 +136,11 @@ final class ObservedH264Encoder: RTCVideoEncoderH264 {
         }
         super.setCallback { [log, refinementReceipts, weak self] frame, info in
             let isKeyFrame = frame.frameType == .videoFrameKey
-            if isKeyFrame { log?.recordKeyFrame(bytes: frame.buffer.count) }
+            if isKeyFrame {
+                log?.recordKeyFrame(bytes: frame.buffer.count)
+                // Key frames carry the SPS; tell the decoder the colours the host captured.
+                frame.buffer = H264ColorVUI.rewriting(frame.buffer)
+            }
             let options = self?.pendingFrames.withLock { pending -> SharedDisplayFrameOptions? in
                 guard let index = pending.firstIndex(where: { $0.timestamp == frame.timeStamp }) else { return nil }
                 return pending.remove(at: index).options

@@ -6,6 +6,19 @@
 
 DKS-268 正在改下面几个文件，行号可能会变。
 
+## 修复后（DKS-275）
+
+下面的「总表」到「建议改法」记录的是修复前的状态，留作对照。按建议改完后，各段如下：
+
+| 段 | 现在 | 位置 | 测试 |
+| --- | --- | --- | --- |
+| 1. 采集 | `420v`，`colorSpaceName = sRGB`，`colorMatrix = ITU_R_709_2`，不再跟随主机显示器 | `ScreenCaptureKitDisplay.streamConfiguration` | `captureUsesSRGBWithTheBT709MatrixWhateverTheDisplay` |
+| 3. 编码 | 关键帧的 SPS 由 `H264ColorVUI` 重写：`video_signal_type_present_flag=1`；`video_full_range_flag` 沿用 VideoToolbox 写的值，没写时为 0（`420v`）；primaries 1（BT.709）、transfer 13（sRGB）、matrix 1（BT.709）。libwebrtc 的 `SpsVuiRewriter` 会原样保留这些值（据源码） | `ObservedH264Encoder` 的回调 | `hostEncoderDescribesVideoRangeCaptureAsBT709`、`rewriting…` |
+| 4. 解码 | 附件来自码流：matrix 和 primaries 是 BT.709，transfer 是 sRGB | libwebrtc，未改 | `controllerDecodesTheHostStreamWithBT709Attachments` |
+| 5. 渲染 | 自己写的 `SharedDisplayRenderer`（`MTKView`）：直接用解码出的 NV12 缓冲（IOSurface 纹理，不再在 CPU 上转 I420），按缓冲的矩阵附件（709 或 601）和像素格式（full 或 video）换算，色度中心取 128/255。`CAMetalLayer` 色彩空间为 sRGB | `RemoteCore/SharedDisplayRenderer.swift` | `rendererDrawsDecodedBT709ColoursCorrectly`（Metal 离屏，8 个测试色在两种范围下误差都不超过 2）、`conversion…` |
+
+发现 1（矩阵）、2（色彩空间）、3（VUI）都已解决。发现 4 中，原先着色器把色度中心当作 0.5 而造成的 ±1 误差，也一并消除了。真实采集（需要屏幕录制权限）和两端对比，仍按下面的「人工测试图」进行。
+
 ## 总表
 
 | 段 | 像素格式 | 色彩范围 | primaries / transfer / matrix | 决定位置 | 依据 |
