@@ -198,6 +198,9 @@ final class DisplayStreamOutput: NSObject, SCStreamOutput, @unchecked Sendable {
     }
 
     // QPs of the frames encoded from one image, in encoding order. A resend starts over from its key frame.
+    // record(_:) and RefreshCompletion.encoded(_:clear:) take separate locks, so a verdict belongs to the frame
+    // whose onEncoded stored it only because the encoder calls onEncoded serially, in encoding order, as
+    // WebRTC's H.264 encoder callback does.
     private final class EncodedQuality: Sendable {
         private let latest = Mutex<(previous: Int?, newest: Int?)>((nil, nil))
 

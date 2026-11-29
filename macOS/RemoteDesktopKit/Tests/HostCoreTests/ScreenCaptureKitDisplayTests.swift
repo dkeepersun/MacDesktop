@@ -340,6 +340,23 @@ private func smallTextPage(dark: Bool) throws -> CVPixelBuffer {
     #expect(sink.timestamps == [1_000_000_000, 1_090_000_000])
 }
 
+@Test @MainActor func screenCaptureCountsTheQPOfTheFirstSubmissionLikeTheController() throws {
+    let clock = CaptureClock()
+    let sink = RecordingVideoSink()
+    // The controller averages the first frame too: (40 + 20) / 2 = 30 is not clear yet, (20 + 20) / 2 is.
+    sink.encodedQPs.withLock { $0 = [40, 20] }
+    let output = ScreenCaptureKitDisplay().makeStreamOutput(sendingTo: sink, now: clock.now)
+    let idle = try screenSample(.idle, at: .invalid)
+    output.receiveScreenSample(try screenSample(.complete, at: CMTime(value: 1, timescale: 1), pixel: 42))
+    for _ in 0..<12 {
+        clock.advance(by: .milliseconds(90))
+        output.receiveScreenSample(idle)
+    }
+    clock.advance(by: .seconds(10))
+    output.receiveScreenSample(idle)
+    #expect(sink.timestamps == [1_000_000_000, 1_090_000_000, 1_180_000_000])
+}
+
 @Test @MainActor func screenCaptureRefinesAChangeAfterIdleUntilItsQPIsClear() throws {
     let clock = CaptureClock()
     let sink = RecordingVideoSink()
@@ -366,7 +383,7 @@ private func smallTextPage(dark: Bool) throws -> CVPixelBuffer {
     #expect(sink.encodedPixels == [42, 42, 43, 43, 43, 43])
 }
 
-@Test @MainActor func screenCaptureRefinesTheStaticFrameAfterICERecoveryUntilItsQPIsClear() async throws {
+@Test @MainActor func screenCaptureRefinesTheStaticFrameAfterICERecoveryUntilItsQPIsClear() throws {
     let clock = CaptureClock()
     let sink = RecordingVideoSink()
     // (30 + 20) / 2 is clear before the interruption. The resent key frame starts over: 35, then (35 + 31) / 2,
@@ -382,7 +399,9 @@ private func smallTextPage(dark: Bool) throws -> CVPixelBuffer {
     #expect(sink.timestamps.count == 2)
 
     output.refreshAfterInterruption()
-    try await waitFor(timeout: .seconds(15)) { !sink.keyFrameTimestamps.isEmpty }
+    // The capture queue still writes the pending frame back after the key frame reaches the sink, so let it
+    // finish before this thread sends samples.
+    output.queue.sync {}
     for _ in 0..<12 {
         clock.advance(by: .milliseconds(90))
         output.receiveScreenSample(idle)
@@ -452,7 +471,44 @@ private func smallTextPage(dark: Bool) throws -> CVPixelBuffer {
     #expect(sink.timestamps.count == 1 + 5 + 3)
 }
 
-@Test @MainActor func screenCaptureIgnoresReceiptsHeldUpByAnICEInterruptionWhenTimingResends() async throws {
+@Test @MainActor func screenCaptureResendsAtMostThreeFramesForAMissingReceiptWhileTheQPStaysHigh() throws {
+    let clock = CaptureClock()
+    let sink = RecordingVideoSink()
+    sink.confirmsDelivery.withLock { $0 = true }
+    sink.encodedQPs.withLock { $0 = [34] }
+    // The eighth refinement's receipt is lost; every other receipt arrives at once.
+    sink.lostReceipts.withLock { $0 = [9] }
+    let output = ScreenCaptureKitDisplay().makeStreamOutput(sendingTo: sink, now: clock.now)
+    let idle = try screenSample(.idle, at: .invalid)
+    output.receiveScreenSample(try screenSample(.complete, at: CMTime(value: 1, timescale: 1), pixel: 42))
+    for _ in 0..<500 {
+        clock.advance(by: .milliseconds(10))
+        output.receiveScreenSample(idle)
+    }
+    // Eight refinements at startup, then a single resent round of a key frame and two refinements.
+    #expect(sink.keyFrameTimestamps.count == 1)
+    #expect(sink.timestamps.count == 1 + 8 + 3)
+}
+
+@Test @MainActor func screenCaptureResendsOnlyTheKeyFrameForAMissingReceiptOnceTheQPIsClear() throws {
+    let clock = CaptureClock()
+    let sink = RecordingVideoSink()
+    sink.confirmsDelivery.withLock { $0 = true }
+    sink.encodedQPs.withLock { $0 = [20] }
+    // The only startup refinement's receipt is lost.
+    sink.lostReceipts.withLock { $0 = [2] }
+    let output = ScreenCaptureKitDisplay().makeStreamOutput(sendingTo: sink, now: clock.now)
+    let idle = try screenSample(.idle, at: .invalid)
+    output.receiveScreenSample(try screenSample(.complete, at: CMTime(value: 1, timescale: 1), pixel: 42))
+    for _ in 0..<500 {
+        clock.advance(by: .milliseconds(10))
+        output.receiveScreenSample(idle)
+    }
+    #expect(sink.keyFrameTimestamps == [1_000_000_000 + 90_000_000 + 750_000_000])
+    #expect(sink.timestamps.count == 1 + 1 + 1)
+}
+
+@Test @MainActor func screenCaptureIgnoresReceiptsHeldUpByAnICEInterruptionWhenTimingResends() throws {
     let clock = CaptureClock()
     let sink = RecordingVideoSink(clock: clock)
     sink.confirmsDelivery.withLock { $0 = true }
@@ -475,7 +531,9 @@ private func smallTextPage(dark: Bool) throws -> CVPixelBuffer {
 
     sink.receiptDelay.withLock { $0 = .milliseconds(50) }
     output.refreshAfterInterruption()
-    try await waitFor(timeout: .seconds(15)) { !sink.keyFrameTimestamps.isEmpty }
+    // The capture queue still writes the pending frame back after the key frame reaches the sink, so let it
+    // finish before this thread sends samples.
+    output.queue.sync {}
     run(for: .milliseconds(2_500))
     #expect(sink.timestamps.count == 1 + 5 + 3)
 
