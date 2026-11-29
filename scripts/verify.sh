@@ -74,8 +74,12 @@ test_swift() (
         args+=(--disable-sandbox)
     fi
 
-    cd "$repo_root/macOS/RemoteDesktopKit" &&
-        SWIFTPM_MODULECACHE_OVERRIDE="$repo_root/.cache/swiftpm-module-cache" swift test "${args[@]}"
+    cd "$repo_root" &&
+        shellcheck scripts/swift-test.sh &&
+        python3 scripts/test_swift_test.py &&
+        cd macOS/RemoteDesktopKit &&
+        SWIFTPM_MODULECACHE_OVERRIDE="$repo_root/.cache/swiftpm-module-cache" \
+        "$repo_root/scripts/swift-test.sh" "${args[@]}"
 )
 
 build_app() (

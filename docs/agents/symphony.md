@@ -17,6 +17,8 @@ This repo is a remote desktop for controlling a Mac mini from a MacBook: a Swift
 
 Run `scripts/verify.sh` from the repository root. It runs the Go tests, the Swift Package tests and both unsigned app builds in order, keeps every cache under the git-ignored `.cache/` and `.build/`, and adds the extra flags the Codex sandbox needs by itself when `CODEX_SANDBOX=seatbelt`. Do not hand-roll `go test`, `swift test` or `xcodebuild` invocations with your own cache paths or sandbox flags; if the script cannot do something a ticket needs, change the script in that ticket's PR so CI and the reviewer run the same thing.
 
+The Swift Package tests run one test target at a time (`scripts/swift-test.sh`). A target whose log shows a test run that started but never reported `Test run with N tests … passed/failed` fails the step even when `swift test` exited 0: the test process ended before its suite finished. The message names the target; look at the last test that started in its section of the log.
+
 To iterate faster on one component you may run its single command (for example `go test ./...` inside `server/` with `GOCACHE="$PWD/../.cache/go-build" GOMODCACHE="$PWD/../.cache/go-mod"`), but the evidence for gate 4 must come from a full `scripts/verify.sh` run.
 
 ### Git inside the sandbox
