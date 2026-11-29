@@ -24,5 +24,9 @@ let package = Package(
                           path: "Tests/SessionWindowAppKitTest"),
         .testTarget(name: "ControllerCoreTests",
                     dependencies: ["ControllerCore", "HostCore", "RemoteCore", "SessionWindowAppKitTest"]),
+        // The input echo benchmark (DKS-256) runs in its own test process: in ControllerCoreTests the other
+        // @MainActor tests hold the main actor long enough to fail it on a loaded machine (DKS-486).
+        .testTarget(name: "InputLatencyTests",
+                    dependencies: ["ControllerCore", "HostCore", "RemoteCore", .product(name: "WebRTC", package: "WebRTC")]),
     ]
 )
