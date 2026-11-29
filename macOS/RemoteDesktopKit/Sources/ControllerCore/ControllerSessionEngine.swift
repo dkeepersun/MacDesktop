@@ -56,24 +56,30 @@ enum MouseInputDropReason: String {
         host.cardStatus(viewedBy: installationID)
     }
 
-    public private(set) var serverStatus = ServerConnectionStatus.reconnecting
-    /// `nil` while signed in, or when there is nothing to explain about the account.
-    public var signInNotice: ControllerSignInNotice? {
-        guard let account, account.credential == nil else { return nil }
-        return switch serverStatus {
-        case .failed(.accountRequired): .accountRequired
-        case .failed(.credentialRejected), .failed(.signedOut): .offline
-        default: nil
+    public private(set) var serverStatus = ServerConnectionStatus.reconnecting {
+        didSet {
+            if case let .failed(failure) = serverStatus, let registeredCredential,
+               registeredCredential != mainWindowCredential {
+                startupFailure = StartupFailure(credential: registeredCredential, failure: failure)
+            }
         }
     }
-    /// Not signed in, and the Go service does not register this controller without an account: the main
-    /// window shows the sign-in form instead of the host cards.
-    public var needsSignIn: Bool {
-        guard let account, account.credential == nil else { return false }
-        return switch serverStatus {
-        case .failed(.accountRequired), .failed(.credentialRejected), .failed(.signedOut): true
-        default: false
-        }
+    /// The device credential that registered and opened the main window (DKS-509).
+    private var mainWindowCredential: String?
+    private struct StartupFailure {
+        let credential: String
+        let failure: ServerConnectionFailure
+    }
+    /// Why the latest registration with this credential failed before the main window opened. It stays while
+    /// the controller tries again by itself, so the sign-in window does not flicker between attempts.
+    private var startupFailure: StartupFailure?
+    /// Which window the controller shows. A controller without an account sign-in (tests) is always ready.
+    public var startupPhase: ControllerStartupPhase {
+        guard let account else { return .ready }
+        guard let credential = account.credential?.credential else { return .signIn }
+        if credential == mainWindowCredential { return .ready }
+        if let startupFailure, startupFailure.credential == credential { return .failed(startupFailure.failure) }
+        return .connecting
     }
     public var hostPermissionError: String? {
         guard case let .disconnected(reason) = state else { return nil }
@@ -1071,7 +1077,25 @@ enum MouseInputDropReason: String {
             lastConnectedHostID = nil
             pendingSessionEnd = nil
         }
+        if addressChanged {
+            // Another Go service: register there before the main window, even with the same credential.
+            mainWindowCredential = nil
+            startupFailure = nil
+        }
         self.address = address
+        restartConnection(to: address)
+    }
+
+    /// 「重试」 in the sign-in window: registers again right away instead of waiting for the next automatic attempt,
+    /// including after refusals the controller does not retry by itself (an outdated App or Go service).
+    public func retryConnection() {
+        guard !isShuttingDown, case .failed = startupPhase, let address else { return }
+        startupFailure = nil
+        registeredCredential = account?.credential?.credential
+        restartConnection(to: address)
+    }
+
+    private func restartConnection(to address: String) {
         lastReplacementAt = nil
         serverStatus = .reconnecting
         stopReconnecting()
@@ -1185,6 +1209,7 @@ enum MouseInputDropReason: String {
                 // Forget only that credential; a sign-in may have replaced it meanwhile.
                 if account?.credential?.credential == credential { account?.credentialRejected() }
                 if registeredCredential == credential { registeredCredential = nil }
+                if mainWindowCredential == credential { mainWindowCredential = nil }
             }
             if failure == .replaced {
                 handleSignalingReplacement(address: address)
@@ -1432,6 +1457,10 @@ enum MouseInputDropReason: String {
             let firstList = !signalingReady
             signalingReady = true
             if firstList, let address {
+                if let registeredCredential {
+                    mainWindowCredential = registeredCredential
+                    startupFailure = nil
+                }
                 serverStatus = .connected(ServerAddress.webSocketURL(for: address)?.host() ?? address)
                 // Grants last only while connected: ask again for the hosts this sign-in added (DKS-508).
                 sendStoredShareCodes(on: connection)
@@ -1809,6 +1838,7 @@ enum MouseInputDropReason: String {
         guard let account, !isShuttingDown else { return }
         account.signOut()
         registeredCredential = nil
+        mainWindowCredential = nil
         // The share codes belong to the sign-in (DKS-508).
         sharedHostCodes?.clear()
         pendingShareCodes = []

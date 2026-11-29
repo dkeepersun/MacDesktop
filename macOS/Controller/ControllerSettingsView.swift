@@ -303,20 +303,9 @@ private struct FilesClipboardSettingsPane: View {
     }
 }
 
-/// What the controller says about signing in and out, shared by the main window and the settings.
+/// What the controller says about signing out, shared by the main window and the settings.
 enum ControllerAccountText {
-    static let signInEffect = "登录后，控制端只看到同一账号下的主机。"
-    static let signOutNote = "退出登录后控制端会断开，重新登录后才会再连接 Go 服务。"
-
-    static func notice(_ notice: ControllerSignInNotice?) -> String? {
-        switch notice {
-        case .offline: "控制端现在离线，登录后自动连接。"
-        case .accountRequired: "Go 服务只接受登录了账号的控制端。登录后自动连接。"
-        case nil: nil
-        }
-    }
-
-    static let signInEndsSession = "登录后控制端用账号重新连接 Go 服务，正在进行的会话会结束。"
+    static let signOutNote = "退出登录后控制端会断开，回到登录窗口。"
 
     /// Asks before signing out, since signing out ends the current session.
     @MainActor static func signOut(_ controller: ControllerSessionEngine) {
@@ -336,7 +325,6 @@ struct AccountServerSettings: View {
     @State private var saved = false
     @State private var testResult: Result<Void, any Error>? = nil
     @State private var testTask: Task<Void, Never>? = nil
-    @State private var showsSignIn = false
     let controller: ControllerSessionEngine
     let account: AccountSignIn
     let save: (String, String) -> Void
@@ -345,8 +333,9 @@ struct AccountServerSettings: View {
 
     var body: some View {
         Form {
-            Section("账号") {
-                if let signedIn = account.credential {
+            // The full settings open only after signing in (DKS-509); signing out returns to the sign-in window.
+            if let signedIn = account.credential {
+                Section("账号") {
                     LabeledContent("当前账号") {
                         HStack {
                             Text(verbatim: signedIn.email)
@@ -354,21 +343,6 @@ struct AccountServerSettings: View {
                         }
                     }
                     Text(ControllerAccountText.signOutNote)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                } else {
-                    LabeledContent("当前账号") {
-                        HStack {
-                            Text("未登录")
-                            Button("登录或注册…") { showsSignIn = true }
-                        }
-                    }
-                    if let notice = ControllerAccountText.notice(controller.signInNotice) {
-                        Text(notice)
-                            .font(.caption)
-                            .foregroundStyle(.red)
-                    }
-                    Text(ControllerAccountText.signInEffect)
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -406,31 +380,6 @@ struct AccountServerSettings: View {
             }
         }
         .formStyle(.grouped)
-        .sheet(isPresented: $showsSignIn) {
-            VStack(alignment: .leading, spacing: 8) {
-                Text("登录账号").font(.headline)
-                Text(ControllerAccountText.signInEffect)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                if controller.state.active {
-                    Text(ControllerAccountText.signInEndsSession)
-                        .font(.caption)
-                        .foregroundStyle(.orange)
-                }
-                AccountSignInForm(account)
-                    .frame(minHeight: 240)
-                HStack {
-                    Spacer()
-                    Button("取消") { showsSignIn = false }
-                        .keyboardShortcut(.cancelAction)
-                }
-            }
-            .padding()
-            .frame(width: 440)
-        }
-        .onChange(of: account.credential != nil) { _, signedIn in
-            if signedIn { showsSignIn = false }
-        }
         .onChange(of: name) { clearFeedback() }
         .onChange(of: serverAddress) { clearFeedback() }
         .onDisappear { clearFeedback() }
