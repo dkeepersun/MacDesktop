@@ -1,6 +1,7 @@
 package main
 
 import (
+	"log"
 	"slices"
 	"sort"
 	"time"
@@ -41,22 +42,34 @@ func (s *signaling) registeredDevices() []registeredDeviceSnapshot {
 	return devices
 }
 
-// dropDevice removes a device from the registry, ends its sessions and closes its connection.
-// It reports whether the device was registered.
-func (s *signaling) dropDevice(id deviceID) (bool, error) {
+// dropDevice removes a device from the registry, revokes its credential with revoke, ends its
+// sessions and closes its connection. It reports whether the device was registered and whether
+// revoke found a credential. Both writes happen under the signaling lock, so the device cannot
+// reconnect with its credential in between, and when either fails the device keeps its
+// registration, sessions and connection, so the owner can retry.
+func (s *signaling) dropDevice(id deviceID, revoke func() (bool, error)) (dropped, revoked bool, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	entry := s.devices[id]
 	if entry == nil {
-		return false, nil
+		revoked, err = revoke()
+		return false, revoked, err
 	}
 	// Commit removal of the registration and its resume key before ending its
 	// live routes. Keep the entry available while notifying the other devices.
 	delete(s.devices, id)
-	err := s.writeDeviceRegistry(true)
+	if err := s.writeDeviceRegistry(true); err != nil {
+		s.devices[id] = entry
+		return false, false, err
+	}
+	revoked, err = revoke()
 	s.devices[id] = entry
 	if err != nil {
-		return false, err
+		// Keep the resume key on disk too, so the sessions still resume after a restart.
+		if restoreErr := s.writeDeviceRegistry(true); restoreErr != nil {
+			log.Printf("restore device registry after a failed credential revocation: %v", restoreErr)
+		}
+		return false, false, err
 	}
 	reason := reasonHostDisconnected
 	if id.role == roleController {
@@ -95,7 +108,7 @@ func (s *signaling) dropDevice(id deviceID) (bool, error) {
 	}
 	s.broadcastDevices(entry.accountID)
 	s.notifyAdmin()
-	return true, nil
+	return true, revoked, nil
 }
 
 // Removing the sender must not drop the notice when the recipient replaces its socket.

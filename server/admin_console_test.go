@@ -439,6 +439,68 @@ func TestDeviceRemovalLeavesCredentialAndSessionIntactWhenTheRegistryCannotBeWri
 	}
 }
 
+func TestDeviceRemovalLeavesRegistrationAndSessionIntactWhenTheCredentialCannotBeRevoked(t *testing.T) {
+	console := newConsoleTest(t)
+	dir := t.TempDir()
+	if err := console.signaling.loadDeviceRegistry(dir); err != nil {
+		t.Fatal(err)
+	}
+	accountsPath := filepath.Join(dir, accountStoreFilename)
+	console.store.path = accountsPath
+	owner := console.signInOwner()
+	host, controller := connectTestDevices(t, console.server.URL)
+	id := startSession(t, host, controller)
+	_, _, body := (&accountsTest{t: t, store: console.store, server: console.server}).login(
+		"owner@example.com", "owner password", testHost,
+	)
+	credential := body["deviceCredential"].(string)
+	restore := blockRegistryReplacement(t, accountsPath)
+	form := url.Values{"role": {"host"}, "installationId": {"host-1"}}
+	console.post(owner, "/admin/devices/remove", form)
+	if _, page := console.get(owner, "/"); !strings.Contains(page, "没能移除设备") || !strings.Contains(page, "Mac mini") {
+		t.Fatal("the console did not report that the host is still there")
+	}
+	if _, valid := console.store.authenticate(credential); !valid {
+		t.Fatal("the failed revocation still invalidated the credential")
+	}
+	// The session and the host's connection are untouched, so nothing reaches the controller.
+	answer := sessionDescription{envelope: envelope{Type: typeAnswer}, SessionID: id, SDP: "retained"}
+	send(t, controller, answer)
+	expect(t, host, answer)
+	reloaded := newSignaling(turnConfig{}, "")
+	if err := reloaded.loadDeviceRegistry(dir); err != nil {
+		t.Fatal(err)
+	}
+	if entries := reloaded.registeredDevices(); len(entries) != 2 {
+		t.Fatalf("the failed removal left the registry without the host: %+v", entries)
+	}
+
+	restore()
+	console.post(owner, "/admin/devices/remove", form)
+	if _, page := console.get(owner, "/"); !strings.Contains(page, "设备已移除") {
+		t.Fatal("the console did not report the successful retry")
+	}
+	if _, valid := console.store.authenticate(credential); valid {
+		t.Fatal("the successful retry did not revoke the credential")
+	}
+	expect(t, controller, sessionEnded{envelope: envelope{Type: typeSessionEnded}, SessionID: id, Reason: reasonHostDisconnected})
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if _, _, err := host.Read(ctx); websocket.CloseStatus(err) != deviceRemoved {
+		t.Fatalf("expected the removed host to be closed with %d, got %v", deviceRemoved, err)
+	}
+	reloaded = newSignaling(turnConfig{}, "")
+	if err := reloaded.loadDeviceRegistry(dir); err != nil {
+		t.Fatal(err)
+	}
+	if entries := reloaded.registeredDevices(); len(entries) != 1 || entries[0].Role != roleController {
+		t.Fatalf("the retry did not persist removal: %+v", entries)
+	}
+	if err := console.signaling.saveDeviceRegistryOnShutdown(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestConsoleRemovalEndsAResumableSessionAcrossSignalingLoss(t *testing.T) {
 	for _, test := range []struct {
 		name              string
