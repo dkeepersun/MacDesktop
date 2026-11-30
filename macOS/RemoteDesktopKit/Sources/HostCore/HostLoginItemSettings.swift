@@ -56,6 +56,24 @@ enum HostLoginItemStatus {
     }
     public private(set) var updateFailed = false
 
+    /// What the setup and settings windows show for a failed update (DKS-521): the login item did not register,
+    /// or did not turn off, and the button tries the same change again.
+    public struct UpdateFailure {
+        public let message: String
+        public let buttonTitle: String
+        public let retry: @MainActor () -> Void
+    }
+
+    public var updateFailure: UpdateFailure? {
+        guard updateFailed else { return nil }
+        let enable = !isEnabled
+        return UpdateFailure(
+            message: enable ? "开机自动启动没注册上。" : "没能关掉开机自动启动。",
+            buttonTitle: enable ? "重新注册开机自动启动" : "再试一次关掉",
+            retry: { [weak self] in self?.setEnabled(enable) }
+        )
+    }
+
     public convenience init() {
         self.init(access: SystemHostLoginItemAccess(), defaults: .standard, bundlePath: Bundle.main.bundleURL.path)
     }

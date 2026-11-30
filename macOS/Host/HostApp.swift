@@ -386,10 +386,10 @@ private struct HostLoginItemRows: View {
                 Button(approval.buttonTitle, action: approval.openSettings)
             }
         }
-        if loginItem.updateFailed {
-            Text("无法更新开机自动启动。").foregroundStyle(.red)
-            if !loginItem.isEnabled {
-                Button("重新注册开机自动启动") { loginItem.setEnabled(true) }
+        if let failure = loginItem.updateFailure {
+            HStack {
+                Text(failure.message).foregroundStyle(.red)
+                Button(failure.buttonTitle, action: failure.retry)
             }
         }
     }
@@ -542,26 +542,23 @@ private final class HostStartup: NSObject, NSApplicationDelegate, NSWindowDelega
     /// The last window closed: the host leaves the Dock and stays in the menu bar.
     func windowWillClose(_ notification: Notification) {
         let closing = notification.object as? NSWindow
-        let stillOpen = [settings, guide].contains {
-            $0 !== closing && ($0?.isVisible == true || $0?.isMiniaturized == true)
-        }
+        let stillOpen = windows.contains { $0 !== closing && ($0.isVisible || $0.isMiniaturized) }
         guard !stillOpen else { return }
         loginItemStatusTask?.cancel()
         loginItemStatusTask = nil
         NSApp.setActivationPolicy(.accessory)
     }
 
-    /// Clicking the Dock icon restores the minimized windows, or opens the host window when none is open.
+    /// Clicking the Dock icon restores the minimized windows, also while another one is open, and opens the host
+    /// window when none is open.
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        guard !flag else { return true }
-        let minimized = [guide, settings].compactMap { $0 }.filter(\.isMiniaturized)
-        if minimized.isEmpty {
-            showSetup()
-        } else {
-            minimized.forEach { $0.deminiaturize(nil) }
-        }
+        let minimized = windows.filter(\.isMiniaturized)
+        minimized.forEach { $0.deminiaturize(nil) }
+        if !flag, minimized.isEmpty { showSetup() }
         return false
     }
+
+    private var windows: [NSWindow] { [guide, settings].compactMap { $0 } }
 
     func showSetup() {
         if guide == nil {
