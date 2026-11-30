@@ -44,15 +44,21 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	events := server.signaling.events
+	recordServiceStarted(events)
 	served := make(chan error, 1)
 	go func() { served <- serveSignaling(server, listener) }()
 	select {
 	case err := <-served:
+		recordServiceStopped(events, false)
+		events.close()
 		log.Fatal(err)
 	case <-ctx.Done():
 		stop()
+		recordServiceStopped(events, true)
 		saveErr := server.signaling.saveDeviceRegistryOnShutdown()
 		closeErr := server.Close()
+		events.close()
 		serveErr := <-served
 		if errors.Is(serveErr, http.ErrServerClosed) {
 			serveErr = nil
@@ -60,6 +66,19 @@ func main() {
 		if err := errors.Join(saveErr, closeErr, serveErr); err != nil {
 			log.Fatal(err)
 		}
+	}
+}
+
+func recordServiceStarted(events *eventLog) {
+	events.record(event{Type: eventServiceStarted, Reason: "版本 " + serviceVersion()})
+}
+
+// recordServiceStopped records the Go service stopping, asked to or because it could not serve.
+func recordServiceStopped(events *eventLog, asked bool) {
+	if asked {
+		events.record(event{Type: eventServiceStopped, Reason: "收到停止信号"})
+	} else {
+		events.record(event{Type: eventServiceStopped, Result: resultFailed, Reason: "没能继续提供服务"})
 	}
 }
 
@@ -97,7 +116,9 @@ func newSignalingServer(turn turnConfig) (*signalingServer, error) {
 	signaling.accounts = accounts
 	signaling.shareCodes = accounts
 	handler := http.NewServeMux()
-	handler.Handle("/api/accounts/", newAccountsHandler(accounts))
+	signaling.events = newEventLog(os.Getenv("MAC_DESKTOP_DATA_DIR"))
+	signaling.events.alerted = signaling.notifyAdminOfAlert
+	handler.Handle("/api/accounts/", newAccountsHandler(accounts, signaling.events))
 	console := newAdminConsole(signaling, accounts)
 	console.certificateExpiry = certificateExpiry
 	console.register(handler)

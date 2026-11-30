@@ -63,10 +63,11 @@ type loginResponse struct {
 type accountsAPI struct {
 	store    *accountStore
 	failures *failureLimiter
+	events   *eventLog // nil records nothing
 }
 
-func newAccountsHandler(store *accountStore) http.Handler {
-	api := &accountsAPI{store: store, failures: store.failures}
+func newAccountsHandler(store *accountStore, events *eventLog) http.Handler {
+	api := &accountsAPI{store: store, failures: store.failures, events: events}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /api/accounts/register", api.register)
 	mux.HandleFunc("POST /api/accounts/login", api.login)
@@ -91,20 +92,57 @@ func (api *accountsAPI) login(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		email = strings.TrimSpace(request.Email)
 	}
+	// The event names the email only when it is one: never whatever else was typed in its place.
+	loginEvent := event{Device: request.Device.Name, Role: request.Device.Role, IP: sourceAddress(r).IP}
+	if normalized, err := normalizeEmail(request.Email); err == nil {
+		loginEvent.Account = normalized
+	}
+	if loginEvent.Role != roleHost && loginEvent.Role != roleController {
+		loginEvent.Role = ""
+	}
 	attempt, wait := api.failures.begin(address, "account:"+email+"|"+address)
 	if wait > 0 {
+		loginEvent.Type, loginEvent.Result, loginEvent.Reason = eventLoginFailed, resultFailed, loginRateLimited
+		api.events.record(loginEvent)
 		writeTooManyAttempts(w, wait)
 		return
 	}
+	// Signing a host in again retires the share code of its old credential (ADR 0006).
+	hadShareCode := request.Device.Role == roleHost && api.store.hostShareCodeID(request.Device.InstallationID) != ""
 	credential, account, err := api.store.login(request.Email, request.Password, request.Device)
 	if !errors.Is(err, errInvalidCredentials) {
 		attempt.cancel()
 	}
 	if err != nil {
+		loginEvent.Type, loginEvent.Result, loginEvent.Reason = eventLoginFailed, resultFailed, loginFailureReason(err)
+		api.events.record(loginEvent)
 		writeAccountError(w, err)
 		return
 	}
+	loginEvent.Type, loginEvent.Result, loginEvent.Account = eventLoginSucceeded, resultOK, account.Email
+	api.events.record(loginEvent)
+	if hadShareCode && api.store.hostShareCodeID(request.Device.InstallationID) == "" {
+		revoked := loginEvent
+		revoked.Type, revoked.Reason = eventShareCodeRevoked, shareHostSignedInReason
+		api.events.record(revoked)
+	}
 	writeAccountJSON(w, http.StatusOK, loginResponse{Account: account, DeviceCredential: credential})
+}
+
+// loginFailureReason words why a sign-in failed, for the event log.
+func loginFailureReason(err error) string {
+	switch {
+	case errors.Is(err, errInvalidCredentials):
+		return loginWrongPassword
+	case errors.Is(err, errInvalidEmail):
+		return "邮箱格式不对"
+	case errors.Is(err, errInvalidDevice):
+		return "设备信息不对"
+	case errors.Is(err, errDeviceInUse):
+		return "这台设备已登录在另一个账号下"
+	default:
+		return "Go 服务出错"
+	}
 }
 
 // decodeAccountRequest accepts exactly one JSON object with known fields and no duplicate keys.

@@ -17,7 +17,7 @@ import (
 )
 
 // The admin console signs in the admin (ADR 0005, DKS-487), who creates and manages the users.
-// It serves "/" and "/events". Every page is server-rendered; every
+// It serves "/", "/event-log" (DKS-513) and the update stream "/events". Every page is server-rendered; every
 // change is a POST form that redirects back to "/". While the admin still has the initial
 // password, the console only lets them change it or sign out.
 
@@ -103,7 +103,7 @@ type consoleDeviceGroup struct {
 }
 
 type consolePage struct {
-	Mode     string // "login", "changePassword" or "console"
+	Mode     string // "login", "changePassword", "console" or "events"
 	Error    string
 	Username string
 	CSRF     string
@@ -115,6 +115,7 @@ type consolePage struct {
 	Recent   []consoleEndedSession
 	Accounts []consoleAccount
 	Revision string
+	Events   *consoleEventsPage
 }
 
 type consoleAccount struct {
@@ -138,6 +139,8 @@ func newAdminConsole(signaling *signaling, accounts *accountStore) *adminConsole
 func (c *adminConsole) register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /{$}", c.servePage)
 	mux.HandleFunc("GET /events", c.serveEvents)
+	mux.HandleFunc("GET /event-log", c.serveEventLog)
+	mux.HandleFunc("GET /event-log.csv", c.serveEventCSV)
 	mux.HandleFunc("POST /admin/login", c.login)
 	// Allowed while the admin still has the initial password.
 	mux.HandleFunc("POST /admin/logout", c.changeAction(c.logout, true))
@@ -328,8 +331,9 @@ func (c *adminConsole) signedInAdmin(r *http.Request) bool {
 	return session != nil && !c.accounts.adminMustChangePassword()
 }
 
-// serveEvents streams the signaling revision, so an open page reloads after a change. It ends the
-// stream once the session is signed out or expires, so an open page cannot keep receiving updates.
+// serveEvents streams the signaling revision, so an open page reloads after a change, or with a "log"
+// parameter the new events of the event log (streamEventLog). It ends the stream once the session is
+// signed out or expires, so an open page cannot keep receiving updates.
 func (c *adminConsole) serveEvents(w http.ResponseWriter, r *http.Request) {
 	if !c.signedInAdmin(r) {
 		http.Error(w, "Unauthorized", http.StatusUnauthorized)
@@ -340,6 +344,10 @@ func (c *adminConsole) serveEvents(w http.ResponseWriter, r *http.Request) {
 	response := http.NewResponseController(w)
 	recheck := time.NewTicker(c.eventsCheck)
 	defer recheck.Stop()
+	if r.URL.Query().Has("log") {
+		c.streamEventLog(w, r, response, recheck)
+		return
+	}
 	s := c.signaling
 	for {
 		s.mu.Lock()
@@ -444,9 +452,17 @@ func (c *adminConsole) login(w http.ResponseWriter, r *http.Request) {
 	}
 	username := r.PostForm.Get("username")
 	address := clientAddress(r)
+	// The event names the admin only: never whatever else was typed as the username.
+	signIn := c.adminEvent(r, eventLoginFailed, "")
+	if username == adminUsername {
+		signIn.Account = adminUsername
+	}
+	signIn.Result = resultFailed
 	// Count per address, and for the admin from this address, like the account API's logins.
 	attempt, wait := c.failures.begin(address, "account:"+adminUsername+"|"+address)
 	if wait > 0 {
+		signIn.Reason = loginRateLimited
+		c.signaling.events.record(signIn)
 		c.render(w, http.StatusTooManyRequests, consolePage{Mode: "login", Username: username, Error: "尝试次数过多，请稍后再试。"})
 		return
 	}
@@ -455,9 +471,16 @@ func (c *adminConsole) login(w http.ResponseWriter, r *http.Request) {
 		attempt.cancel()
 	}
 	if err != nil {
+		signIn.Reason = "用户名或密码错误"
+		if !errors.Is(err, errInvalidCredentials) {
+			signIn.Reason = "Go 服务出错"
+		}
+		c.signaling.events.record(signIn)
 		c.render(w, http.StatusUnauthorized, consolePage{Mode: "login", Username: username, Error: consoleErrorText(err)})
 		return
 	}
+	signIn.Type, signIn.Result = eventLoginSucceeded, resultOK
+	c.signaling.events.record(signIn)
 	if c.signInChecked != nil {
 		c.signInChecked()
 	}
@@ -482,9 +505,11 @@ func (c *adminConsole) resetPassword(_ http.ResponseWriter, r *http.Request, _ s
 	password, err := c.accounts.resetToTemporaryPassword(accountID)
 	if err != nil {
 		log.Printf("reset password: %v", err)
+		c.recordAdminChange(r, eventPasswordReset, account.Email, resultFailed, "没能保存")
 		c.setNotice(session, "没能重置密码，请重试。", nil)
 		return
 	}
+	c.recordAdminChange(r, eventPasswordReset, account.Email, resultOK, "它的控制端都要重新登录")
 	c.signaling.signOutControllers(accountID)
 	c.setNotice(session, "", &consoleFlash{Value: password, Subject: account.Email})
 }
@@ -492,9 +517,13 @@ func (c *adminConsole) resetPassword(_ http.ResponseWriter, r *http.Request, _ s
 func (c *adminConsole) createAccount(_ http.ResponseWriter, r *http.Request, _ string, session *consoleSession) {
 	account, err := c.accounts.createAccount(r.PostForm.Get("email"), r.PostForm.Get("password"))
 	if err != nil {
-		c.setNotice(session, consoleErrorText(err), nil)
+		email, _ := normalizeEmail(r.PostForm.Get("email"))
+		text := consoleErrorText(err)
+		c.recordAdminChange(r, eventAccountCreated, email, resultFailed, text)
+		c.setNotice(session, text, nil)
 		return
 	}
+	c.recordAdminChange(r, eventAccountCreated, account.Email, resultOK, "")
 	c.setNotice(session, "已创建使用者 "+account.Email+"。把邮箱和初始密码交给对方，在主机和控制端登录。", nil)
 }
 
@@ -509,9 +538,11 @@ func (c *adminConsole) deleteAccount(_ http.ResponseWriter, r *http.Request, _ s
 	err := c.signaling.dropAccount(accountID, func() error { return c.accounts.deleteAccount(accountID) })
 	if err != nil {
 		log.Printf("delete account: %v", err)
+		c.recordAdminChange(r, eventAccountDeleted, account.Email, resultFailed, "没能保存")
 		c.setNotice(session, "没能删除使用者，请重试。", nil)
 		return
 	}
+	c.recordAdminChange(r, eventAccountDeleted, account.Email, resultOK, "")
 	c.setNotice(session, "已删除使用者 "+account.Email+"，它的主机和控制端都已断开。", nil)
 }
 
@@ -520,11 +551,13 @@ func (c *adminConsole) changePassword(_ http.ResponseWriter, r *http.Request, to
 	// Guessing the current password counts like a failed sign-in.
 	attempt, wait := c.failures.begin(address, "account:"+adminUsername+"|"+address)
 	if wait > 0 {
+		c.recordAdminChange(r, eventAdminPasswordChanged, adminUsername, resultFailed, loginRateLimited)
 		c.setNotice(session, "尝试次数过多，请稍后再试。", nil)
 		return
 	}
 	if r.PostForm.Get("password") != r.PostForm.Get("confirm") {
 		attempt.cancel()
+		c.recordAdminChange(r, eventAdminPasswordChanged, adminUsername, resultFailed, "两次输入的新密码不一样")
 		c.setNotice(session, "两次输入的新密码不一样。", nil)
 		return
 	}
@@ -533,9 +566,15 @@ func (c *adminConsole) changePassword(_ http.ResponseWriter, r *http.Request, to
 		attempt.cancel()
 	}
 	if err != nil {
+		text := consoleErrorText(err)
+		if errors.Is(err, errInvalidCredentials) {
+			text = "当前密码不对"
+		}
+		c.recordAdminChange(r, eventAdminPasswordChanged, adminUsername, resultFailed, text)
 		c.setNotice(session, consoleErrorText(err), nil)
 		return
 	}
+	c.recordAdminChange(r, eventAdminPasswordChanged, adminUsername, resultOK, "其他浏览器里的管理台已退出")
 	// This session moves to the new generation; every other one ends, including sessions
 	// still being created by a sign-in that checked the old password.
 	c.mu.Lock()
@@ -554,15 +593,21 @@ func (c *adminConsole) removeDevice(_ http.ResponseWriter, r *http.Request, _ st
 	}
 	// A failed write leaves the device, its sessions and its credential as they were.
 	id := deviceID{role: role, installationID: installationID}
+	removed := c.adminEvent(r, eventDeviceRemoved, "")
+	removed.Role = role
+	removed.Device, removed.Account = c.deviceOwner(id)
 	dropped, revoked, err := c.signaling.dropDevice(id, func() (bool, error) {
 		return c.accounts.removeDevice(role, installationID)
 	})
 	if err != nil {
 		log.Printf("remove device: %v", err)
+		removed.Result, removed.Reason = resultFailed, "没能保存"
+		c.signaling.events.record(removed)
 		c.setNotice(session, "没能移除设备，请重试。", nil)
 		return
 	}
 	if revoked || dropped {
+		c.signaling.events.record(removed)
 		c.setNotice(session, "设备已移除。", nil)
 	} else {
 		c.setNotice(session, "这台设备已经不在了。", nil)

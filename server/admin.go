@@ -93,6 +93,13 @@ func (ended endedSession) duration() string {
 	return durationText(ended.EndedAt.Sub(ended.StartedAt))
 }
 
+// notifyAdminOfAlert reloads open consoles when an address reaches the failed sign-in alert.
+func (s *signaling) notifyAdminOfAlert() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.notifyAdmin()
+}
+
 // notifyAdmin wakes waiting streams after a state change. The caller holds s.mu.
 func (s *signaling) notifyAdmin() {
 	s.revision = rand.Text()

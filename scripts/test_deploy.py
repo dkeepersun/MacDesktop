@@ -480,6 +480,9 @@ class DeploymentTest(unittest.TestCase):
         self.assertEqual(self.install().returncode, 0)
         self.state.mkdir(parents=True)
         (self.state / "devices.json").write_text('{"devices": ["mac-mini"]}')
+        # The admin console's event log (DKS-513) lives in the data directory too.
+        (self.state / "events").mkdir(mode=0o700)
+        (self.state / "events/2026-11-30.jsonl").write_text('{"type": "device.online"}\n')
         (self.inputs / "server").write_text("new server")
 
         (self.state / "accounts.json").write_text('{"admin": {"passwordHash": "x"}, "accounts": []}')
@@ -493,6 +496,7 @@ class DeploymentTest(unittest.TestCase):
         with tarfile.open(archive) as backup:
             names = {name.lstrip("/") for name in backup.getnames()}
             self.assertIn(str(self.state / "devices.json").lstrip("/"), names)
+            self.assertIn(str(self.state / "events/2026-11-30.jsonl").lstrip("/"), names)
             self.assertIn(str(self.config / "server.env").lstrip("/"), names)
             self.assertIn(str(self.installed / "server").lstrip("/"), names)
             self.assertIn(str(self.units / "mac-desktop.service").lstrip("/"), names)
@@ -519,6 +523,8 @@ class DeploymentTest(unittest.TestCase):
         self.assertEqual(self.install().returncode, 0)
         self.state.mkdir(parents=True)
         (self.state / "devices.json").write_text("devices at server 2")
+        (self.state / "events").mkdir()
+        (self.state / "events/2026-11-30.jsonl").write_text("events at server 2\n")
         (self.inputs / "server").write_text("broken server 3")
         self.assertEqual(self.install().returncode, 0)
         # A renewal after the last backup switched the certificate.
@@ -526,11 +532,16 @@ class DeploymentTest(unittest.TestCase):
         (tls / "current").unlink()
         (tls / "current").symlink_to("version.new")
         (self.state / "devices.json").write_text("devices at server 3")
+        (self.state / "events/2026-11-30.jsonl").write_text("events at server 2\nevents at server 3\n")
+        (self.state / "events/2026-12-01.jsonl").write_text("events after the backup\n")
 
         result = self.install_bundle("--rollback", TEST_TURN_ACTIVE="1")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual((self.installed / "server").read_text(), "server 2")
         self.assertEqual((self.state / "devices.json").read_text(), "devices at server 2")
+        # The event log goes back with the data directory; days that began after the backup stay.
+        self.assertEqual((self.state / "events/2026-11-30.jsonl").read_text(), "events at server 2\n")
+        self.assertEqual((self.state / "events/2026-12-01.jsonl").read_text(), "events after the backup\n")
         self.assertEqual(os.readlink(tls / "current"), "version.old")
         self.assertFalse((tls / "version.new").exists())
         self.assertFalse((self.installed / ".upgrade-in-progress").exists())

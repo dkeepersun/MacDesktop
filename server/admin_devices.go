@@ -35,6 +35,16 @@ type consoleDisconnect struct {
 	At   time.Time
 }
 
+// deviceName is the name a registered device registered with, or "".
+func (s *signaling) deviceName(id deviceID) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if entry := s.devices[id]; entry != nil {
+		return entry.name
+	}
+	return ""
+}
+
 func (s *signaling) registeredDevices() []registeredDeviceSnapshot {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -79,6 +89,7 @@ func (s *signaling) dropDevice(id deviceID, revoke func() (bool, error)) (droppe
 		revoked, err = revoke()
 		return false, revoked, err
 	}
+	hadShareCode := id.role == roleHost && s.hostShareCode(id.installationID)
 	// Commit removal of the registration and its resume key before ending its
 	// live routes. Keep the entry available while notifying the other devices.
 	delete(s.devices, id)
@@ -97,7 +108,13 @@ func (s *signaling) dropDevice(id deviceID, revoke func() (bool, error)) (droppe
 	}
 	if id.role == roleHost {
 		// Its share code went with its credential.
+		if hadShareCode {
+			s.recordShareCodeRevoked(id, entry, shareHostRemovedReason)
+		}
 		s.revokeShareGrants(id.installationID, "", shareHostRemovedReason)
+	}
+	if entry.peer != nil {
+		s.recordDevice(eventDeviceOffline, id, entry, entry.peer.source.IP, resultOK, offlineRemoved)
 	}
 	s.teardownDevice(id, entry, deviceRemoved, "device removed by the admin")
 	s.broadcastDevices(entry.accountID)
@@ -241,7 +258,13 @@ func (s *signaling) endSharedSessions(id deviceID, entry *registeredDevice, host
 // with the prompt, marked temporary when the code itself may still work, so the controller keeps it
 // (DKS-520); the connection stays either way. The caller holds s.mu.
 func (s *signaling) useShareCode(p *peer, entry *registeredDevice, code string) {
+	var admitted shareAdmission
 	reject := func(reason string, temporary bool) {
+		var host *shareAdmission
+		if admitted.HostInstallationID != "" {
+			host = &admitted
+		}
+		s.recordShareCodeUse(p, entry, host, resultRejected, reason)
 		p.send(shareCodeRejected{
 			envelope: envelope{Type: typeShareCodeRejected}, Code: code, Reason: reason, Temporary: temporary,
 		})
@@ -278,6 +301,11 @@ func (s *signaling) useShareCode(p *peer, entry *registeredDevice, code string) 
 		entry.sharedHosts[admitted.HostInstallationID] = admitted.CodeID
 	}
 	// A code for a host of its own account grants nothing new; the answer still names the host.
+	reason := ""
+	if admitted.AccountID == entry.accountID {
+		reason = shareCodeOwnAccount
+	}
+	s.recordShareCodeUse(p, entry, &admitted, resultOK, reason)
 	p.send(shareCodeAccepted{
 		envelope: envelope{Type: typeShareCodeAccepted}, Code: code, HostInstallationID: admitted.HostInstallationID,
 	})
@@ -304,8 +332,13 @@ func (s *signaling) replaceShareCode(p *peer) {
 		log.Printf("ignored a share code request from host %s: share codes are not available", p.id.installationID)
 		return
 	}
+	kind := eventShareCodeCreated
+	if s.shareCodes.shareCodeID(p.id.installationID, p.credentialDigest) != "" {
+		kind = eventShareCodeReplaced
+	}
 	code, codeID, err := s.shareCodes.createShareCode(p.id.installationID, p.credentialDigest)
 	if err != nil {
+		s.events.record(s.shareEvent(kind, p, resultFailed, shareCodeNotSaved))
 		log.Printf("create share code for host %s: %v", p.id.installationID, err)
 		p.send(shareCodeState{
 			envelope: envelope{Type: typeShareCodeState},
@@ -313,6 +346,7 @@ func (s *signaling) replaceShareCode(p *peer) {
 		})
 		return
 	}
+	s.events.record(s.shareEvent(kind, p, resultOK, ""))
 	p.send(shareCode{envelope: envelope{Type: typeShareCode}, Code: code, CodeID: codeID})
 	s.revokeShareGrants(p.id.installationID, codeID, shareCodeReplacedReason)
 }
@@ -323,10 +357,14 @@ func (s *signaling) removeShareCode(p *peer) {
 	if s.shareCodes == nil || p.credentialDigest == "" {
 		return
 	}
+	hadShareCode := s.shareCodes.shareCodeID(p.id.installationID, p.credentialDigest) != ""
 	if err := s.shareCodes.deleteShareCode(p.id.installationID, p.credentialDigest); err != nil {
 		// The code stays in the file, but works again only if this host registers with the
 		// credential it gave up by signing out.
 		log.Printf("delete share code for host %s: %v", p.id.installationID, err)
+		s.events.record(s.shareEvent(eventShareCodeRevoked, p, resultFailed, shareCodeNotSaved))
+	} else if hadShareCode {
+		s.events.record(s.shareEvent(eventShareCodeRevoked, p, resultOK, shareHostSignedOutReason))
 	}
 	s.revokeShareGrants(p.id.installationID, "", shareHostSignedOutReason)
 }
@@ -364,6 +402,10 @@ func (s *signaling) dropAccount(accountID string, revoke func() error) error {
 			s.devices[id] = entry
 		}
 	}
+	withShareCodes := make(map[deviceID]bool)
+	for id := range removed {
+		withShareCodes[id] = id.role == roleHost && s.hostShareCode(id.installationID)
+	}
 	for id := range removed {
 		delete(s.devices, id)
 	}
@@ -385,12 +427,18 @@ func (s *signaling) dropAccount(accountID string, revoke func() error) error {
 	// Tear the devices down one at a time with all of them still known, as dropDevice does. The
 	// controllers of other accounts that borrow one of its hosts lose it first.
 	restore()
-	for id := range removed {
+	for id, entry := range removed {
 		if id.role == roleHost {
+			if withShareCodes[id] {
+				s.recordShareCodeRevoked(id, entry, shareUserDeletedReason)
+			}
 			s.revokeShareGrants(id.installationID, "", shareUserDeletedReason)
 		}
 	}
 	for id, entry := range removed {
+		if entry.peer != nil {
+			s.recordDevice(eventDeviceOffline, id, entry, entry.peer.source.IP, resultOK, offlineUserDeleted)
+		}
 		s.teardownDevice(id, entry, deviceRemoved, "device removed by the admin")
 	}
 	s.broadcastDevices(accountID)

@@ -241,6 +241,21 @@ func (s *accountStore) shareCodeID(hostInstallationID, credentialDigest string) 
 	return ""
 }
 
+// hostShareCodeID is the ID of the host's current share code, whichever credential it belongs to, or ""
+// when the host has none that still works.
+func (s *accountStore) hostShareCodeID(hostInstallationID string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, c := range s.shareCodes {
+		if c.HostInstallationID == hostInstallationID {
+			if _, ok := s.hostCredential(c.HostInstallationID, c.HostCredentialDigest); ok {
+				return c.CodeID
+			}
+		}
+	}
+	return ""
+}
+
 // accountEmail is the email of an account, for naming its controllers where they borrow a host.
 func (s *accountStore) accountEmail(accountID string) string {
 	account, _ := s.account(accountID)

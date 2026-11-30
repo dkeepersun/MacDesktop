@@ -28,6 +28,7 @@ type deviceID struct {
 type registeredDevice struct {
 	name            string
 	accountID       string // empty for devices that registered with the access key before D-10
+	accountEmail    string // for the event log; empty until the device registers after a restart
 	protocolVersion int
 	appVersion      string
 	lastSeen        time.Time
@@ -115,6 +116,7 @@ type deviceAccounts interface {
 type shareCodeStore interface {
 	createShareCode(hostInstallationID, credentialDigest string) (code, codeID string, err error)
 	shareCodeID(hostInstallationID, credentialDigest string) string
+	hostShareCodeID(hostInstallationID string) string
 	admitShareCode(code string, limits ...string) (shareAdmission, error)
 	deleteShareCode(hostInstallationID, credentialDigest string) error
 	accountEmail(accountID string) string
@@ -138,6 +140,7 @@ type peer struct {
 	connectionOrder uint64
 	id              deviceID
 	accountID       string
+	accountEmail    string
 	address         string // clientAddress, which wrong share codes count against
 	source          sourceEndpoint
 	// A host's credential digest, which its share code belongs to.
@@ -191,8 +194,10 @@ type signaling struct {
 	recentSessions    []endedSession // oldest first, at most maxRecentSessions
 	// statsClock times session quality reports (DKS-512): their rate limit and how long they show.
 	statsClock func() time.Time
-	revision   string
-	changed    chan struct{}
+	// events is the event log (DKS-513); nil records nothing.
+	events   *eventLog
+	revision string
+	changed  chan struct{}
 }
 
 func newSignaling(turn turnConfig) *signaling {
@@ -239,6 +244,7 @@ func (s *signaling) authorizeRegistration(p *peer, message *registration) error 
 		return errDeviceCredentialRejected
 	}
 	p.accountID = signedIn.Account.ID
+	p.accountEmail = signedIn.Account.Email
 	p.credentialDigest = digest(message.DeviceCredential)
 	return nil
 }
@@ -334,6 +340,9 @@ func (s *signaling) connect(w http.ResponseWriter, r *http.Request) {
 			var rejected *registrationRejected
 			if errors.As(err, &rejected) {
 				log.Printf("signaling registration from %s rejected: %s", r.RemoteAddr, rejected.reason)
+				if registration, ok := message.(*registration); ok {
+					s.recordRejectedRegistration(p, registration, rejected)
+				}
 				conn.Close(rejected.status, rejected.reason)
 				return
 			}
@@ -520,7 +529,7 @@ func (s *signaling) register(p *peer, message *registration) error {
 		s.endSharedSessions(id, previous, "")
 	}
 	entry := &registeredDevice{
-		name: message.Name, accountID: p.accountID,
+		name: message.Name, accountID: p.accountID, accountEmail: p.accountEmail,
 		protocolVersion: message.ProtocolVersion, appVersion: message.AppVersion,
 		osVersion: shownOSVersion(message), source: p.source,
 		lastSeen: time.Now().UTC(), peer: p,
@@ -580,6 +589,7 @@ func (s *signaling) register(p *peer, message *registration) error {
 	var endNotices []sessionEnded
 	if previous != nil {
 		if old := previous.peer; old != nil {
+			s.recordDevice(eventDeviceOffline, id, previous, old.source.IP, resultOK, offlineReplaced)
 			go old.conn.Close(replacedInstallation, "installation reconnected")
 		}
 		s.offlineDevices = slices.DeleteFunc(s.offlineDevices, func(offlineID deviceID) bool {
@@ -624,17 +634,19 @@ func (s *signaling) register(p *peer, message *registration) error {
 	} else {
 		s.broadcastDevices(entry.accountID)
 	}
+	s.recordDevice(eventDeviceOnline, id, entry, p.source.IP, resultOK, "")
 	s.notifyAdmin()
 	return nil
 }
 
 func (s *signaling) startSession(controller *peer, hostInstallationID string, reconnecting bool) {
-	device := s.devices[deviceID{role: roleHost, installationID: hostInstallationID}]
+	hostID := deviceID{role: roleHost, installationID: hostInstallationID}
+	device := s.devices[hostID]
 	rejected := sessionRejected{envelope: envelope{Type: typeSessionRejected}}
 	// Another account's host, unless a share code grants it, is reported like an unknown one, so a
 	// controller cannot probe for it.
-	if device == nil || device.peer == nil ||
-		!s.mayShareSession(deviceID{role: roleHost, installationID: hostInstallationID}, controller.id) {
+	if device == nil || device.peer == nil || !s.mayShareSession(hostID, controller.id) {
+		s.recordSessionRequest(controller, hostID, resultRejected, sessionRejectedHostOffline)
 		rejected.Reason = reasonHostDisconnected
 		controller.send(rejected)
 		return
@@ -643,10 +655,12 @@ func (s *signaling) startSession(controller *peer, hostInstallationID string, re
 	// A session whose controller no longer sees the host must not keep it busy.
 	s.endDisallowedSessions(device)
 	if len(device.sessions) > 0 || host.resume != nil {
+		s.recordSessionRequest(controller, hostID, resultRejected, sessionRejectedHostBusy)
 		rejected.Reason = reasonHostBusy
 		controller.send(rejected)
 		return
 	}
+	s.recordSessionRequest(controller, hostID, resultOK, "")
 
 	current := &session{
 		id: rand.Text(), host: host.id, controller: controller.id, startedAt: time.Now(),
@@ -676,6 +690,7 @@ func (s *signaling) startSession(controller *peer, hostInstallationID string, re
 	host.send(started)
 	started.ICEServers = s.turn.iceServers(controller.id.installationID, current.startedAt)
 	controller.send(started)
+	s.recordSessionStart(current, reconnecting)
 	s.notifyAdmin()
 }
 
@@ -699,9 +714,15 @@ func (s *signaling) disconnect(p *peer, interrupted bool) {
 	if p.id.role == roleController {
 		reason = reasonControllerDisconnected
 	}
+	offline := offlineClosed
 	if interrupted {
 		reason = reasonNetworkInterrupted
+		offline = offlineInterrupted
 	}
+	if p.signedOut {
+		offline = offlineSignedOut
+	}
+	s.recordDevice(eventDeviceOffline, p.id, entry, p.source.IP, resultOK, offline)
 	entry.lastDisconnect = &deviceDisconnect{reason: reason, at: entry.lastSeen}
 	for _, current := range entry.sessions {
 		if interrupted && current.resumable && s.checkInputAfterDisconnect(current, p.id) {
