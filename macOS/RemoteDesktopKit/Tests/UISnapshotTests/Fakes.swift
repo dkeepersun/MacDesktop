@@ -199,9 +199,7 @@ struct FakeAccountService: AccountService {
     init(signedIn: Bool = true, answer: FakeAccountService.Answer = .signsIn, accessibilityGranted: Bool = true,
          failures: [(any Error)?] = [nil], history: [String: (online: Date?, connected: Date?)] = [:],
          settings: ControllerSessionSettings = ControllerSessionSettings()) {
-        let suite = "UISnapshotTests.\(UUID().uuidString)"
-        defaults = UserDefaults(suiteName: suite)!
-        defaults.removePersistentDomain(forName: suite)
+        defaults = MemoryDefaults()
         if !history.isEmpty {
             let entries = history.mapValues { entry in
                 ["lastSeenOnline": entry.online?.timeIntervalSinceReferenceDate,
@@ -392,9 +390,7 @@ final class MemoryShareCodes: ShareCodeStorage, @unchecked Sendable {
     private(set) var connections: [FakeConnection] = []
 
     init(_ setup: Setup = Setup()) async {
-        let suite = "UISnapshotTests.host.\(UUID().uuidString)"
-        defaults = UserDefaults(suiteName: suite)!
-        defaults.removePersistentDomain(forName: suite)
+        defaults = MemoryDefaults()
         defaults.set(true, forKey: "hostLoginItemInitialized")
         account = makeAccount(.host, signedIn: setup.signedIn, answer: setup.answer)
         let codes = setup.shareCode.map { MemoryShareCodes(HostShareCode(code: $0, codeID: "code-1")) } ?? MemoryShareCodes()

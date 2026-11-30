@@ -12,7 +12,7 @@ import WebRTC
 /// The address the release build has built in: the sign-in form shows it as its placeholder.
 private let builtInAddress = "https://desktop.dkeepersun.com:9443"
 
-@Suite(.serialized) @MainActor struct ControllerSnapshots {
+@Suite(.serialized, .snapshotSuite) @MainActor struct ControllerSnapshots {
     // MARK: Sign-in window
 
     @Test func signInWindow() async throws {
@@ -100,12 +100,13 @@ private let builtInAddress = "https://desktop.dkeepersun.com:9443"
 
         let many = ControllerFixture(history: Self.history)
         try await many.connect(hosts: Self.hosts)
-        // The card shows two lines of the hint and the rest on hover; the review reports it.
-        let hint = ["锁屏时主机拿不到画面"]
+        // The review reports both (DKS-516 B6, D4): the card shows two lines of the hint and the rest on hover,
+        // and the shared host's two buttons squeeze its name.
+        let known = ["锁屏时主机拿不到画面", "老张的 Mac mini"]
         try await Snapshot.take("controller-main-3-many-hosts", .window("控制端", resizable: true),
-                                size: CGSize(width: 660, height: 760), knownCutShort: hint) { main(many) }
+                                size: CGSize(width: 660, height: 760), knownCutShort: known) { main(many) }
         try await Snapshot.take("controller-main-4-minimum-size", .window("控制端", resizable: true),
-                                size: CGSize(width: 360, height: 300), knownCutShort: hint) { main(many) }
+                                size: CGSize(width: 360, height: 300), knownCutShort: known) { main(many) }
         many.finish()
 
         // Lost the Go service after the main window opened, and accessibility not granted.
@@ -233,7 +234,9 @@ private let builtInAddress = "https://desktop.dkeepersun.com:9443"
         presentation.receive(.file(.progress(FileTransferProgress(
             id: UUID(), receiving: true, fileName: "截屏 2026-11-30 15.42.18.png", transferredBytes: 2_100_000,
             totalBytes: 4_800_000, remainingSeconds: nil))))
-        try await Snapshot.take("controller-session-06-file-transfer", window: { sessionWindow(fixture, video: video, $0) })
+        // Long file names are shortened in the middle on purpose.
+        try await Snapshot.take("controller-session-06-file-transfer", knownCutShort: ["正在发送 ", "正在接收 "],
+                                window: { sessionWindow(fixture, video: video, $0) })
         presentation.reset()
 
         try await Snapshot.take("controller-session-07-large-file-confirmation", .window("文件传输")) {

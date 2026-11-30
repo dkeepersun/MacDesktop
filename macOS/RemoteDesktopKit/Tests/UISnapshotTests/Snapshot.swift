@@ -208,40 +208,50 @@ final class SnapshotWindow: NSWindow {
     @objc func hasMainAppearance() -> Bool { true }
 }
 
-/// SwiftUI builds its accessibility tree only for an assistive app; the snapshots read the text frames from it.
+/// SwiftUI builds its accessibility tree only for an assistive app; the snapshots read the texts from it.
 @MainActor enum Accessibility {
     struct StaticText {
+        /// What the text shows. A row combined into one element (`accessibilityElement(children: .combine)`)
+        /// joins its texts with 「, 」, about as wide as the spacing between them on screen.
         let value: String
         let frame: CGRect
+        /// The font SwiftUI reports for the text (`AXFont` in its attributed string), when it reports one.
+        let font: NSFont?
 
-        /// Whether the text needs more lines than its frame holds. SwiftUI does not say which font it used, so
-        /// this wraps the text at the frame's width in each system text size whose line height matches the frame,
-        /// in the regular weight: a text is cut short only if it needs more room at every size that matches. It
-        /// misses a bold text cut by less than the difference between bold and regular.
+        /// Whether the text needs more lines than its frame holds: it is wrapped at the frame's width in its own
+        /// font. A little slack absorbs the narrower Chinese punctuation SwiftUI sets.
         var isCutShort: Bool {
             guard frame.width >= 1, frame.height >= 1, !value.isEmpty else { return false }
+            if let font { return neededLines(font) > linesInFrame(font) }
+            // No font reported: try the system text sizes whose line height matches the frame, in the regular
+            // weight; the text is cut short only if it needs more room at every size that matches.
             var matched = false
             for pointSize in [10.0, 11, 12, 13, 15, 17, 20, 22, 26] {
                 let font = NSFont.systemFont(ofSize: pointSize)
-                let lineHeight = (font.ascender - font.descender + font.leading).rounded(.up)
-                let lines = (frame.height / lineHeight).rounded()
-                guard lines >= 1, abs(frame.height - lines * lineHeight) <= max(2, lines) else { continue }
+                let lines = frame.height / Self.lineHeight(font)
+                guard lines.rounded() >= 1, abs(lines - lines.rounded()) * Self.lineHeight(font) <= 2 else { continue }
                 matched = true
-                if neededHeight(font) <= frame.height + lineHeight / 2 { return false }
+                if neededLines(font) <= linesInFrame(font) { return false }
             }
-            if matched { return true }
-            // Shrunk with `minimumScaleFactor`, or a custom size: measure at the size the height suggests.
-            let font = NSFont.systemFont(ofSize: max(6, frame.height / 1.25))
-            return (value as NSString).size(withAttributes: [.font: font]).width > frame.width * 1.04
+            return matched
         }
 
-        /// The height the text needs when it wraps at the frame's width. A little slack absorbs the narrower
-        /// Chinese punctuation SwiftUI sets.
-        private func neededHeight(_ font: NSFont) -> Double {
-            (value as NSString).boundingRect(
-                with: CGSize(width: frame.width * 1.04 + 1, height: .greatestFiniteMagnitude),
-                options: [.usesLineFragmentOrigin], attributes: [.font: font]
-            ).height
+        private static func lineHeight(_ font: NSFont) -> Double {
+            (font.ascender - font.descender + font.leading).rounded(.up)
+        }
+
+        private func linesInFrame(_ font: NSFont) -> Int {
+            max(1, Int((frame.height / Self.lineHeight(font)).rounded()))
+        }
+
+        /// The lines the text needs when it wraps at the frame's width.
+        private func neededLines(_ font: NSFont) -> Int {
+            let text = value as NSString
+            let attributes: [NSAttributedString.Key: Any] = [.font: font]
+            let line = text.size(withAttributes: attributes).height
+            let wrapped = text.boundingRect(with: CGSize(width: frame.width * 1.02 + 1, height: .greatestFiniteMagnitude),
+                                            options: [.usesLineFragmentOrigin], attributes: attributes).height
+            return max(1, Int((wrapped / line).rounded()))
         }
     }
 
@@ -271,12 +281,33 @@ final class SnapshotWindow: NSWindow {
             // A text with its own accessibility label reports the label, not what it shows.
             if role == .staticText, label?.isEmpty ?? true, var value = anyValue as? String,
                let frame = object.accessibilityFrame?() {
+                let range = NSRange(location: 0, length: (value as NSString).length)
+                let attributed: NSAttributedString? = object.accessibilityAttributedString?(for: range) ?? nil
                 for prefix in labelPrefixes where value.hasPrefix(prefix) { value.removeFirst(prefix.count) }
-                texts.append(StaticText(value: value, frame: frame))
+                texts.append(StaticText(value: value, frame: frame, font: attributed.flatMap(font(of:))))
             }
             for child in (object.accessibilityChildren?() ?? nil) ?? [] { walk(child, depth: depth + 1) }
         }
         walk(view, depth: 0)
         return texts
+    }
+
+    /// The largest font in the text's `AXFont` runs, as the system font of that size and weight.
+    private static func font(of text: NSAttributedString) -> NSFont? {
+        var largest: NSFont?
+        let key = NSAttributedString.Key("AXFont")
+        text.enumerateAttribute(key, in: NSRange(location: 0, length: text.length)) { value, _, _ in
+            guard let description = value as? [String: Any], let size = description["AXFontSize"] as? Double else { return }
+            let name = description["AXFontName"] as? String ?? ""
+            let font = NSFont(name: name, size: size) ?? NSFont.systemFont(ofSize: size, weight: weight(named: name))
+            if font.pointSize > largest?.pointSize ?? 0 { largest = font }
+        }
+        return largest
+    }
+
+    private static func weight(named name: String) -> NSFont.Weight {
+        let weights: [(String, NSFont.Weight)] = [("Black", .black), ("Heavy", .heavy), ("Bold", .bold),
+                                                  ("Semibold", .semibold), ("Medium", .medium), ("Light", .light)]
+        return weights.first { name.hasSuffix($0.0) }?.1 ?? .regular
     }
 }

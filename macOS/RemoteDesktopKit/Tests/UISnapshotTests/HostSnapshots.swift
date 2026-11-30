@@ -8,7 +8,7 @@ import Testing
 
 // DKS-516: every screen of the host, light and dark, rendered off screen with fake data.
 
-@Suite(.serialized) @MainActor struct HostSnapshots {
+@Suite(.serialized, .snapshotSuite) @MainActor struct HostSnapshots {
     // MARK: Setup window
 
     @Test func setupWindow() async throws {
@@ -90,7 +90,9 @@ import Testing
         let session = FakeMenuSession(engine: idle.engine, goService: .connected, state: .direct,
                                       controller: "dk 的 MacBook Pro", elapsed: .seconds(25 * 60),
                                       roundTripMilliseconds: 12)
-        try await Snapshot.take("host-menu-3-in-session") { menu(idle, session: session) }
+        // The review reports the session row cut short (DKS-516 G2).
+        let sessionRow = ["当前会话"]
+        try await Snapshot.take("host-menu-3-in-session", knownCutShort: sessionRow) { menu(idle, session: session) }
 
         let transfers = idle.engine.transferPresentation
         transfers.receive(.file(.progress(FileTransferProgress(
@@ -99,7 +101,7 @@ import Testing
         transfers.receive(.file(.progress(FileTransferProgress(
             id: UUID(), receiving: false, fileName: "设计稿.sketch", transferredBytes: 0, totalBytes: 0,
             remainingSeconds: nil))))
-        try await Snapshot.take("host-menu-4-file-transfer") { menu(idle, session: session) }
+        try await Snapshot.take("host-menu-4-file-transfer", knownCutShort: sessionRow) { menu(idle, session: session) }
         transfers.reset()
 
         let problem = FakeMenuSession(engine: idle.engine, goService: .connected,
@@ -200,7 +202,7 @@ private struct MenuBarIcons: View {
 
 /// The alerts both apps show with `NSAlert`. Their text is copied from the code that shows them, which runs them
 /// modally and cannot render off screen.
-@Suite(.serialized) @MainActor struct AlertSnapshots {
+@Suite(.serialized, .snapshotSuite) @MainActor struct AlertSnapshots {
     @Test func hostAlerts() async throws {
         let recovery = HostSessionState.inputChannelClosed(installationID: "controller-1")
             .menuRow(controller: "dk 的 MacBook Pro", elapsed: .seconds(60))
