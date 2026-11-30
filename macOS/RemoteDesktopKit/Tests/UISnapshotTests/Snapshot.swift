@@ -1,0 +1,282 @@
+import AppKit
+import SwiftUI
+import Testing
+
+/// Renders a view off screen, light and dark, into `.build/ui-snapshots` at the repository root (DKS-516).
+///
+/// Nothing reaches the screen: the window is never ordered in, the app is never activated, and the window only
+/// claims to be key so controls draw as they do in the front window. Each snapshot checks that it rendered, that
+/// its size is reasonable, and that no text was cut short; it does not compare pixels.
+@MainActor enum Snapshot {
+    enum Chrome {
+        /// Only the content, for menu bar panels, sheets and popovers.
+        case none
+        /// A titled window with this title, like the app shows it.
+        case window(String, resizable: Bool = false)
+    }
+
+    static let directory: URL = {
+        // Tests/UISnapshotTests/Snapshot.swift → the repository root, five levels up.
+        var root = URL(filePath: #filePath)
+        for _ in 0..<5 { root.deleteLastPathComponent() }
+        return root.appending(path: ".build/ui-snapshots", directoryHint: .isDirectory)
+    }()
+
+    /// Every name rendered in this run, so the overview sheets know what exists.
+    private(set) static var rendered: [String] = []
+
+    /// Renders `content` as `<name>-light.png` and `<name>-dark.png`. With `size`, the content gets exactly that
+    /// size, like a window the user sized; without it, the size it asks for, like a window that fits its content.
+    ///
+    /// `knownCutShort` lists the beginnings of texts the screen cuts short on purpose, or that the review
+    /// (DKS-516) already reported; the check skips them.
+    static func take<Content: View>(
+        _ name: String, _ chrome: Chrome = .none, size: CGSize? = nil, knownCutShort: [String] = [],
+        settle: Duration = .milliseconds(60), sourceLocation: SourceLocation = #_sourceLocation,
+        @ViewBuilder _ content: () -> Content
+    ) async throws {
+        let view = content()
+        for appearance in [NSAppearance.Name.aqua, .darkAqua] {
+            // Without a window, the content needs its own background, or dark text sits on nothing.
+            let hosting = NSHostingView(rootView: view
+                .background(Color(nsColor: .windowBackgroundColor))
+                .environment(\.controlActiveState, .key)
+                .environment(\.locale, Locale(identifier: "zh-Hans")))
+            try await render(name, appearance: appearance, chrome: chrome, size: size, settle: settle,
+                             checksText: appearance == .aqua, knownCutShort: knownCutShort,
+                             sourceLocation: sourceLocation) { hosting }
+        }
+    }
+
+    /// Renders a window the app builds itself, such as the session window, with its title bar.
+    static func take(
+        _ name: String, knownCutShort: [String] = [], settle: Duration = .milliseconds(60),
+        sourceLocation: SourceLocation = #_sourceLocation, window makeWindow: (NSAppearance.Name) -> NSWindow
+    ) async throws {
+        for appearance in [NSAppearance.Name.aqua, .darkAqua] {
+            let window = makeWindow(appearance)
+            try await write(window: window, content: try #require(window.contentView), name: name,
+                            appearance: appearance, settle: settle, checksText: appearance == .aqua,
+                            knownCutShort: knownCutShort, sourceLocation: sourceLocation)
+        }
+    }
+
+    /// Renders an alert as `NSAlert` lays it out, with the app's icon. Its panel's content moves into a window that
+    /// draws as the front one.
+    static func takeAlert(
+        _ name: String, app: String, message: String, information: String, buttons: [String],
+        sourceLocation: SourceLocation = #_sourceLocation
+    ) async throws {
+        try await take(name, sourceLocation: sourceLocation) { _ in
+            let alert = NSAlert()
+            alert.messageText = message
+            alert.informativeText = information
+            alert.icon = appIcon(app)
+            for button in buttons { alert.addButton(withTitle: button) }
+            alert.layout()
+            let panel = alert.window
+            let content = panel.contentView
+            let size = content?.frame.size ?? panel.frame.size
+            panel.contentView = nil
+            let window = SnapshotWindow(contentRect: CGRect(origin: .zero, size: size), styleMask: [.borderless],
+                                        backing: .buffered, defer: true)
+            let background = WindowBackground(frame: CGRect(origin: .zero, size: size))
+            if let content {
+                content.frame = background.bounds
+                background.addSubview(content)
+            }
+            window.contentView = background
+            return window
+        }
+    }
+
+    /// The icon of `Host` or `Controller` from its asset catalog; the test process has none of its own.
+    static func appIcon(_ app: String) -> NSImage? {
+        var icons = directory.deletingLastPathComponent().deletingLastPathComponent()
+        icons.append(path: "macOS/\(app)/Assets.xcassets/AppIcon.appiconset")
+        let image = NSImage(size: NSSize(width: 128, height: 128))
+        for file in ["icon-128.png", "icon-256.png"] {
+            guard let rep = NSImageRep(contentsOf: icons.appending(path: file)) else { continue }
+            rep.size = image.size
+            image.addRepresentation(rep)
+        }
+        return image.representations.isEmpty ? nil : image
+    }
+
+    private static func render(
+        _ name: String, appearance: NSAppearance.Name, chrome: Chrome, size: CGSize?, settle: Duration,
+        checksText: Bool, knownCutShort: [String], sourceLocation: SourceLocation, hosting: () -> NSView
+    ) async throws {
+        let content = hosting()
+        let fitting = content.fittingSize
+        #expect(fitting.width > 0 && fitting.height > 0, "\(name) 没有内容", sourceLocation: sourceLocation)
+        let contentSize = size ?? fitting
+        let style: NSWindow.StyleMask = switch chrome {
+        case .none: [.borderless]
+        case let .window(_, resizable): resizable ? [.titled, .closable, .miniaturizable, .resizable]
+                                                  : [.titled, .closable, .miniaturizable]
+        }
+        let window = SnapshotWindow(contentRect: CGRect(origin: .zero, size: contentSize), styleMask: style,
+                                    backing: .buffered, defer: true)
+        if case let .window(title, _) = chrome { window.title = title }
+        window.contentView = content
+        try await write(window: window, content: content, name: name, appearance: appearance, settle: settle,
+                        checksText: checksText, knownCutShort: knownCutShort, sourceLocation: sourceLocation)
+    }
+
+    private static func write(
+        window: NSWindow, content: NSView, name: String, appearance: NSAppearance.Name, settle: Duration,
+        checksText: Bool, knownCutShort: [String], sourceLocation: SourceLocation
+    ) async throws {
+        Accessibility.enable()
+        window.appearance = NSAppearance(named: appearance)
+        window.isReleasedWhenClosed = false
+        content.layoutSubtreeIfNeeded()
+        // Lets `onAppear`, `task` and the AppKit controls inside SwiftUI settle.
+        try await Task.sleep(for: settle)
+        content.layoutSubtreeIfNeeded()
+        let canvas = window.styleMask.contains(.titled) ? content.superview ?? content : content
+        let bounds = canvas.bounds
+        #expect((120...2400).contains(bounds.width) && (40...1600).contains(bounds.height),
+                "\(name) 的尺寸 \(bounds.size) 不合理", sourceLocation: sourceLocation)
+
+        let scale = 2.0
+        let bitmap = try #require(NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: Int(bounds.width * scale), pixelsHigh: Int(bounds.height * scale),
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+            bytesPerRow: 0, bitsPerPixel: 0
+        ))
+        bitmap.size = bounds.size
+        try #require(NSAppearance(named: appearance)).performAsCurrentDrawingAppearance {
+            canvas.cacheDisplay(in: bounds, to: bitmap)
+        }
+        #expect(distinctColors(in: bitmap) > 8, "\(name) 渲染出来是空白的", sourceLocation: sourceLocation)
+
+        if checksText {
+            for text in Accessibility.staticTexts(in: content)
+            where text.isCutShort && !knownCutShort.contains(where: text.value.hasPrefix) {
+                Issue.record("\(name) 的文字被截断：「\(text.value)」只有 \(Int(text.frame.width))×\(Int(text.frame.height)) pt",
+                             sourceLocation: sourceLocation)
+            }
+        }
+
+        let suffix = appearance == .darkAqua ? "dark" : "light"
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let png = try #require(bitmap.representation(using: .png, properties: [:]))
+        try png.write(to: directory.appending(path: "\(name)-\(suffix).png"))
+        if suffix == "light" { rendered.append(name) }
+        window.contentView = nil
+    }
+
+    /// Counts colours on a coarse grid: a blank or single-colour picture has one or two.
+    private static func distinctColors(in bitmap: NSBitmapImageRep) -> Int {
+        var colors = Set<UInt32>()
+        let step = max(1, min(bitmap.pixelsWide, bitmap.pixelsHigh) / 60)
+        for y in stride(from: 0, to: bitmap.pixelsHigh, by: step) {
+            for x in stride(from: 0, to: bitmap.pixelsWide, by: step) {
+                guard let color = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB) else { continue }
+                let r = UInt32(color.redComponent * 31), g = UInt32(color.greenComponent * 31)
+                let b = UInt32(color.blueComponent * 31), a = UInt32(color.alphaComponent * 7)
+                colors.insert(r << 13 | g << 8 | b << 3 | a)
+            }
+        }
+        return colors.count
+    }
+}
+
+/// The window's background colour, which a borderless window does not draw into a cached image.
+final class WindowBackground: NSView {
+    override func draw(_ dirtyRect: NSRect) {
+        NSColor.windowBackgroundColor.setFill()
+        dirtyRect.fill()
+    }
+}
+
+/// Claims to be the key window of the active app, so controls, default buttons and the title bar draw as in
+/// the front window, without ever being ordered in.
+final class SnapshotWindow: NSWindow {
+    override var isKeyWindow: Bool { true }
+    override var isMainWindow: Bool { true }
+    override var isVisible: Bool { true }
+    override var occlusionState: NSWindow.OcclusionState { .visible }
+    @objc func _hasActiveAppearance() -> Bool { true }
+    @objc func _hasActiveAppearanceIgnoringKeyFocus() -> Bool { true }
+    @objc func _hasKeyAppearance() -> Bool { true }
+    @objc func _hasMainAppearance() -> Bool { true }
+    @objc func _hasActiveControls() -> Bool { true }
+    @objc func hasKeyAppearance() -> Bool { true }
+    @objc func hasMainAppearance() -> Bool { true }
+}
+
+/// SwiftUI builds its accessibility tree only for an assistive app; the snapshots read the text frames from it.
+@MainActor enum Accessibility {
+    struct StaticText {
+        let value: String
+        let frame: CGRect
+
+        /// Whether the text needs more lines than its frame holds. SwiftUI does not say which font it used, so
+        /// this wraps the text at the frame's width in each system text size whose line height matches the frame,
+        /// in the regular weight: a text is cut short only if it needs more room at every size that matches. It
+        /// misses a bold text cut by less than the difference between bold and regular.
+        var isCutShort: Bool {
+            guard frame.width >= 1, frame.height >= 1, !value.isEmpty else { return false }
+            var matched = false
+            for pointSize in [10.0, 11, 12, 13, 15, 17, 20, 22, 26] {
+                let font = NSFont.systemFont(ofSize: pointSize)
+                let lineHeight = (font.ascender - font.descender + font.leading).rounded(.up)
+                let lines = (frame.height / lineHeight).rounded()
+                guard lines >= 1, abs(frame.height - lines * lineHeight) <= max(2, lines) else { continue }
+                matched = true
+                if neededHeight(font) <= frame.height + lineHeight / 2 { return false }
+            }
+            if matched { return true }
+            // Shrunk with `minimumScaleFactor`, or a custom size: measure at the size the height suggests.
+            let font = NSFont.systemFont(ofSize: max(6, frame.height / 1.25))
+            return (value as NSString).size(withAttributes: [.font: font]).width > frame.width * 1.04
+        }
+
+        /// The height the text needs when it wraps at the frame's width. A little slack absorbs the narrower
+        /// Chinese punctuation SwiftUI sets.
+        private func neededHeight(_ font: NSFont) -> Double {
+            (value as NSString).boundingRect(
+                with: CGSize(width: frame.width * 1.04 + 1, height: .greatestFiniteMagnitude),
+                options: [.usesLineFragmentOrigin], attributes: [.font: font]
+            ).height
+        }
+    }
+
+    private static var enabled = false
+    /// What the apps put before a text in its accessibility label: SwiftUI reports the label as the value.
+    private static let labelPrefixes = ["出错："]
+
+    static func enable() {
+        guard !enabled else { return }
+        enabled = true
+        _ = NSApplication.shared
+        NSApp.perform(Selector(("accessibilitySetValue:forAttribute:")), with: NSNumber(value: true),
+                      with: "AXEnhancedUserInterface")
+        NSApp.perform(Selector(("accessibilitySetValue:forAttribute:")), with: NSNumber(value: true),
+                      with: "AXManualAccessibility")
+    }
+
+    static func staticTexts(in view: NSView) -> [StaticText] {
+        var texts: [StaticText] = []
+        var visited = Set<ObjectIdentifier>()
+        func walk(_ element: Any, depth: Int) {
+            let object = element as AnyObject
+            guard depth < 60, visited.insert(ObjectIdentifier(object)).inserted else { return }
+            let role: NSAccessibility.Role? = object.accessibilityRole?() ?? nil
+            let anyValue: Any? = object.accessibilityValue?() ?? nil
+            let label: String? = object.accessibilityLabel?() ?? nil
+            // A text with its own accessibility label reports the label, not what it shows.
+            if role == .staticText, label?.isEmpty ?? true, var value = anyValue as? String,
+               let frame = object.accessibilityFrame?() {
+                for prefix in labelPrefixes where value.hasPrefix(prefix) { value.removeFirst(prefix.count) }
+                texts.append(StaticText(value: value, frame: frame))
+            }
+            for child in (object.accessibilityChildren?() ?? nil) ?? [] { walk(child, depth: depth + 1) }
+        }
+        walk(view, depth: 0)
+        return texts
+    }
+}

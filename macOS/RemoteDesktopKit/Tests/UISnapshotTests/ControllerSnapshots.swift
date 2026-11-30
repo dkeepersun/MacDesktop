@@ -1,0 +1,350 @@
+import AppKit
+@testable import ControllerCore
+import Foundation
+import Network
+@testable import RemoteCore
+import SwiftUI
+import Testing
+import WebRTC
+
+// DKS-516: every screen of the controller, light and dark, rendered off screen with fake data.
+
+/// The address the release build has built in: the sign-in form shows it as its placeholder.
+private let builtInAddress = "https://desktop.dkeepersun.com:9443"
+
+@Suite(.serialized) @MainActor struct ControllerSnapshots {
+    // MARK: Sign-in window
+
+    @Test func signInWindow() async throws {
+        let blank = ControllerFixture(signedIn: false)
+        try await Snapshot.take("controller-signin-1-blank", .window("登录")) { signIn(blank) }
+
+        let working = ControllerFixture(signedIn: false, answer: .waits)
+        Task { await working.account.signIn(email: snapshotEmail, password: "password") }
+        try await waitUntil { working.account.isWorking }
+        try await Snapshot.take("controller-signin-2-working", .window("登录")) { signIn(working) }
+
+        let wrongPassword = ControllerFixture(signedIn: false, answer: .fails(.invalidCredentials))
+        await wrongPassword.account.signIn(email: snapshotEmail, password: "wrong")
+        try await Snapshot.take("controller-signin-3-wrong-password", .window("登录")) { signIn(wrongPassword) }
+
+        let unreachable = ControllerFixture(signedIn: false, answer: .fails(.network("未能连接到服务器。")))
+        await unreachable.account.signIn(email: snapshotEmail, password: "password")
+        try await Snapshot.take("controller-signin-4-network-error", .window("登录")) { signIn(unreachable) }
+
+        let revoked = ControllerFixture(signedIn: false)
+        revoked.account.credentialRejected()
+        try await Snapshot.take("controller-signin-5-credential-revoked", .window("登录")) { signIn(revoked) }
+
+        // Signed in, registering with the device credential.
+        let connecting = ControllerFixture(failures: [])
+        connecting.controller.connect(to: snapshotServer)
+        try await waitUntil { connecting.controller.startupPhase == .connecting }
+        try await Snapshot.take("controller-signin-6-connecting", .window("登录")) { signIn(connecting) }
+        connecting.finish()
+
+        let timedOut = ControllerFixture(failures: [NWError.posix(.ETIMEDOUT)])
+        timedOut.controller.connect(to: snapshotServer)
+        try await waitUntil { timedOut.controller.startupPhase == .failed(.timeout) }
+        try await Snapshot.take("controller-signin-7-unreachable", .window("登录")) { signIn(timedOut) }
+
+        let outdated = ControllerFixture(failures: [SignalingExit.upgradeRequired(minimumAppVersion: "0.9")])
+        outdated.controller.connect(to: snapshotServer)
+        try await waitUntil { if case .failed = outdated.controller.startupPhase { true } else { false } }
+        try await Snapshot.take("controller-signin-8-refused", .window("登录")) { signIn(outdated) }
+
+        try await Snapshot.take("controller-signin-9-server-address-sheet") {
+            ServerAddressSettings(controller: blank.controller, serverAddress: "", save: { _ in }, cancel: {})
+                .frame(width: 440)
+        }
+    }
+
+    private func signIn(_ fixture: ControllerFixture) -> some View {
+        ControllerSignInWindow(controller: fixture.controller, account: fixture.account,
+                               serverAddress: builtInAddress, saveServerAddress: { _ in })
+    }
+
+    // MARK: Main window
+
+    static let hosts: [Device] = [
+        .host("书房的 Mac mini", id: "mini-1"),
+        .host("客厅 Mac mini", id: "mini-2", status: [.localUserActive]),
+        .host("办公室 Mac mini", id: "mini-3", status: [.screenLocked]),
+        .host("机房 Mac mini（新装）", id: "mini-4", status: [.screenRecordingMissing, .accessibilityMissing]),
+        .host("设计组 Mac mini", id: "mini-5", status: [.inSession],
+              inUseBy: DeviceReference(name: "小王的 MacBook Air", installationID: "other-controller")),
+        .host("旧 Mac mini", id: "mini-6", online: false),
+        .host("老张的 Mac mini", id: "shared-1", shared: true),
+    ]
+
+    private static var history: [String: (online: Date?, connected: Date?)] {
+        let now = Date()
+        return [
+            "mini-1": (now, now.addingTimeInterval(-3_600 * 20)),
+            "mini-6": (now.addingTimeInterval(-3 * 86_400), now.addingTimeInterval(-5 * 86_400)),
+        ]
+    }
+
+    @Test func mainWindow() async throws {
+        let empty = ControllerFixture()
+        try await empty.connect(hosts: [])
+        try await Snapshot.take("controller-main-1-no-hosts", .window("控制端", resizable: true),
+                                size: CGSize(width: 660, height: 400)) { main(empty) }
+        empty.finish()
+
+        let one = ControllerFixture(history: Self.history)
+        try await one.connect(hosts: [Self.hosts[0]])
+        try await Snapshot.take("controller-main-2-one-online", .window("控制端", resizable: true),
+                                size: CGSize(width: 660, height: 400)) { main(one) }
+        one.finish()
+
+        let many = ControllerFixture(history: Self.history)
+        try await many.connect(hosts: Self.hosts)
+        // The card shows two lines of the hint and the rest on hover; the review reports it.
+        let hint = ["锁屏时主机拿不到画面"]
+        try await Snapshot.take("controller-main-3-many-hosts", .window("控制端", resizable: true),
+                                size: CGSize(width: 660, height: 760), knownCutShort: hint) { main(many) }
+        try await Snapshot.take("controller-main-4-minimum-size", .window("控制端", resizable: true),
+                                size: CGSize(width: 360, height: 300), knownCutShort: hint) { main(many) }
+        many.finish()
+
+        // Lost the Go service after the main window opened, and accessibility not granted.
+        let offline = ControllerFixture(accessibilityGranted: false, history: Self.history)
+        try await offline.connect(hosts: Array(Self.hosts.prefix(2)))
+        offline.connection.finish()
+        try await waitUntil { if case .connected = offline.controller.serverStatus { false } else { true } }
+        try await Snapshot.take("controller-main-5-offline-and-permissions", .window("控制端", resizable: true),
+                                size: CGSize(width: 660, height: 460)) { main(offline) }
+
+        try await Snapshot.take("controller-main-6-add-share-code-sheet") { AddShareCodeSheet(add: { _ in }) }
+    }
+
+    private func main(_ fixture: ControllerFixture) -> some View {
+        ControllerMainWindow(controller: fixture.controller, account: fixture.account, connect: { _ in },
+                             restartForKeyboardCapture: {})
+    }
+
+    // MARK: Settings window
+
+    @Test func settingsWindow() async throws {
+        let fixture = ControllerFixture()
+        try await fixture.connect(hosts: [])
+        let preferences = ControllerPreferences(defaults: fixture.defaults)
+        preferences.session.keyRemaps = [KeyRemap(local: KeyChord(.option, "ArrowLeft"), remote: KeyChord(.command, "ArrowLeft"))]
+        for (index, pane) in ControllerSettingsPane.allCases.enumerated() {
+            let slug = switch pane {
+            case .general: "general"
+            case .keyboardAndMouse: "keyboard-mouse"
+            case .picture: "picture"
+            case .filesAndClipboard: "files-clipboard"
+            case .accountAndServer: "account-go-service"
+            }
+            try await Snapshot.take("controller-settings-\(index + 1)-\(slug)", window: { _ in
+                settingsWindow(selecting: index) { pane in
+                    switch pane {
+                    case .general: AnyView(GeneralSettingsPane(preferences: preferences))
+                    case .keyboardAndMouse:
+                        AnyView(KeyboardMouseSettingsPane(controller: fixture.controller, preferences: preferences))
+                    case .picture: AnyView(PictureSettingsPane(controller: fixture.controller, preferences: preferences))
+                    case .filesAndClipboard:
+                        AnyView(FilesClipboardSettingsPane(controller: fixture.controller, preferences: preferences))
+                    case .accountAndServer:
+                        AnyView(AccountServerSettings(name: fixture.controller.name, serverAddress: "",
+                                                      controller: fixture.controller, account: fixture.account,
+                                                      save: { _, _ in }))
+                    }
+                }
+            })
+        }
+        fixture.finish()
+
+        let signedOut = ControllerFixture(signedIn: false)
+        try await Snapshot.take("controller-settings-6-before-sign-in", .window("设置")) {
+            ServerAddressSettings(controller: signedOut.controller, serverAddress: "", save: { _ in })
+                .frame(width: 440)
+        }
+    }
+
+    /// The settings scene: SwiftUI turns the panes into the toolbar of an `NSTabViewController`.
+    private func settingsWindow(selecting index: Int, pane: (ControllerSettingsPane) -> AnyView) -> NSWindow {
+        let tabs = NSTabViewController()
+        tabs.tabStyle = .toolbar
+        for item in ControllerSettingsPane.allCases {
+            let hosting = NSHostingController(rootView: pane(item)
+                .frame(width: 560)
+                .fixedSize(horizontal: false, vertical: true)
+                .environment(\.controlActiveState, .key))
+            hosting.sizingOptions = .preferredContentSize
+            let tab = NSTabViewItem(viewController: hosting)
+            tab.label = item.title
+            tab.image = NSImage(systemSymbolName: item.systemImage, accessibilityDescription: nil)
+            tabs.addTabViewItem(tab)
+        }
+        tabs.selectedTabViewItemIndex = index
+        let window = SnapshotWindow(contentViewController: tabs)
+        window.styleMask = [.titled, .closable]
+        window.title = ControllerSettingsPane.allCases[index].title
+        return window
+    }
+
+    // MARK: Session window
+
+    @Test func sessionWindow() async throws {
+        let host = Self.hosts[0]
+        let fixture = ControllerFixture(history: Self.history)
+        try await fixture.connect(hosts: Self.hosts)
+        try await fixture.startSession(with: host)
+        let video = try await pictureVideo()
+
+        try await Snapshot.take("controller-session-01-picture", window: { sessionWindow(fixture, video: video, $0) })
+
+        fixture.peer.statistics = Self.statistics(seconds: 1)
+        _ = await fixture.controller.sampleStatistics()
+        fixture.peer.statistics = Self.statistics(seconds: 2)
+        _ = await fixture.controller.sampleStatistics()
+        try await Snapshot.take("controller-session-02-statistics", window: {
+            let window = sessionWindow(fixture, video: video, $0)
+            window.presentation.showsStatistics = true
+            return window
+        })
+
+        try await Snapshot.take("controller-session-03-keyboard-popover") {
+            ControllerPermissionRows(controller: fixture.controller, inSession: true, restartForKeyboardCapture: {})
+                .padding(12)
+                .frame(width: 320)
+        }
+
+        fixture.peer.onICEConnectivityChange?(.disconnected)
+        fixture.peer.onInput?(.hostCaptureStatus(HostCaptureStatus(interruption: nil, displayChange: .display)))
+        try await waitUntil { fixture.controller.isNetworkUnstable && fixture.controller.hostDisplayChange != nil }
+        try await Snapshot.take("controller-session-04-network-unstable", window: { sessionWindow(fixture, video: video, $0) })
+        fixture.peer.onICEConnectivityChange?(.restored)
+
+        fixture.peer.onInput?(.hostCaptureStatus(HostCaptureStatus(interruption: .screenLocked)))
+        try await waitUntil { fixture.controller.hostCaptureInterruption != nil }
+        try await Snapshot.take("controller-session-05-host-locked", window: { sessionWindow(fixture, video: video, $0) })
+        fixture.peer.onInput?(.hostCaptureStatus(HostCaptureStatus(interruption: nil)))
+
+        // File transfer: two files on their way, then a file dragged over the window.
+        let presentation = fixture.controller.transferPresentation
+        presentation.receive(.file(.progress(FileTransferProgress(
+            id: UUID(), receiving: false, fileName: "季度报告-最终版（修订 3）.key", transferredBytes: 612_000_000,
+            totalBytes: 1_480_000_000, remainingSeconds: 95))))
+        presentation.receive(.file(.progress(FileTransferProgress(
+            id: UUID(), receiving: true, fileName: "截屏 2026-11-30 15.42.18.png", transferredBytes: 2_100_000,
+            totalBytes: 4_800_000, remainingSeconds: nil))))
+        try await Snapshot.take("controller-session-06-file-transfer", window: { sessionWindow(fixture, video: video, $0) })
+        presentation.reset()
+
+        try await Snapshot.take("controller-session-07-large-file-confirmation", .window("文件传输")) {
+            LargeFileConfirmationView(
+                request: LargeFileConfirmation(fileName: "Final Cut 素材.fcpbundle", byteCount: 7_800_000_000,
+                                               fileCount: 1, thresholdBytes: 2 * 1024 * 1024 * 1024),
+                cancel: {}, send: {})
+        }
+
+        // The network dropped: the session reconnects on its own.
+        await fixture.peer.report(.failed)
+        try await waitUntil { fixture.controller.reconnectStartedAt != nil }
+        try await Snapshot.take("controller-session-08-reconnecting", window: { sessionWindow(fixture, video: video, $0) })
+        fixture.finish()
+
+        // Someone disconnected the session on the Mac mini.
+        let ended = ControllerFixture()
+        try await ended.connect(hosts: [host])
+        try await ended.startSession(with: host)
+        ended.peer.onInput?(.sessionEnded(.hostDisconnected))
+        try await waitUntil { !ended.controller.state.active }
+        try await Snapshot.take("controller-session-09-ended", window: { sessionWindow(ended, video: video, $0) })
+        ended.finish()
+
+        // The host lacks screen recording and accessibility.
+        let refused = ControllerFixture()
+        try await refused.connect(hosts: [host])
+        try #require(await refused.controller.requestSession(with: host))
+        await refused.connection.deliver(SignalingMessage(.sessionRejected(reason: .hostPermissionsMissing)))
+        try await waitUntil { refused.controller.hostPermissionError != nil }
+        try await Snapshot.take("controller-session-10-host-permissions", window: { sessionWindow(refused, video: video, $0) })
+        refused.finish()
+    }
+
+    private func sessionWindow(_ fixture: ControllerFixture, video: WebRTCVideo, _ appearance: NSAppearance.Name)
+        -> SnapshotSessionWindow {
+        let window = SnapshotSessionWindow(contentRect: CGRect(x: 0, y: 0, width: 960, height: 540),
+                                           controller: fixture.controller, defaults: fixture.defaults)
+        // Without a session WebRTC has no track to draw: the window shows black.
+        let showsPicture = fixture.controller.state.active || fixture.controller.reconnectStartedAt != nil
+        window.installContent(
+            SessionWindowContent(controller: fixture.controller, video: video, presentation: window.presentation,
+                                 isApplicationActive: { true }, reconnectEnded: {}) {
+                if showsPicture { RemoteDesktopPicture() } else { Color.black }
+            } permissions: {
+                ControllerPermissionRows(controller: fixture.controller, inSession: true, restartForKeyboardCapture: {})
+            }
+            .environment(\.controlActiveState, .key)
+        )
+        return window
+    }
+
+    /// Feeds one 2560 × 1440 frame through WebRTC, so the session view has a picture size, as with a real host.
+    private func pictureVideo() async throws -> WebRTCVideo {
+        let video = WebRTCVideo()
+        let factory = RTCPeerConnectionFactory()
+        let source = factory.videoSource()
+        let track = factory.videoTrack(with: source, trackId: "snapshot")
+        video.setTrack(track)
+        var buffer: CVPixelBuffer?
+        CVPixelBufferCreate(nil, 2560, 1440, kCVPixelFormatType_32BGRA, nil, &buffer)
+        let frame = RTCVideoFrame(buffer: RTCCVPixelBuffer(pixelBuffer: try #require(buffer)), rotation: ._0,
+                                  timeStampNs: 1)
+        source.capturer(RTCVideoCapturer(delegate: source), didCapture: frame)
+        try await waitUntil { video.frameSize != nil }
+        return video
+    }
+
+    private static func statistics(seconds: Double) -> PeerStatistics {
+        PeerStatistics(
+            inboundVideo: .init(id: "video", timestampSeconds: seconds, framesPerSecond: 58,
+                                framesDecoded: 58 * seconds, bytesReceived: 1_500_000 * seconds,
+                                packetsReceived: 1_300 * seconds, packetsLost: 0, jitterBufferDelay: 0.02 * 58 * seconds,
+                                jitterBufferEmittedCount: 58 * seconds, totalDecodeTime: 0.004 * 58 * seconds,
+                                decoderImplementation: "VideoToolbox", frameWidth: 2560, frameHeight: 1440),
+            selectedCandidatePair: .init(localType: .host, remoteType: .host, roundTripTimeSeconds: 0.004)
+        )
+    }
+}
+
+/// A session window that draws as the front window without being ordered in.
+final class SnapshotSessionWindow: SessionWindow {
+    override var isKeyWindow: Bool { true }
+    override var isMainWindow: Bool { true }
+    override var isVisible: Bool { true }
+    @objc func _hasActiveAppearance() -> Bool { true }
+    @objc func _hasActiveAppearanceIgnoringKeyFocus() -> Bool { true }
+    @objc func _hasKeyAppearance() -> Bool { true }
+    @objc func _hasMainAppearance() -> Bool { true }
+    @objc func _hasActiveControls() -> Bool { true }
+}
+
+/// Stands in for the Mac mini's screen: a wallpaper, a menu bar and a window.
+struct RemoteDesktopPicture: View {
+    var body: some View {
+        GeometryReader { geometry in
+            let width = geometry.size.width
+            ZStack(alignment: .topLeading) {
+                LinearGradient(colors: [Color(red: 0.16, green: 0.32, blue: 0.62), Color(red: 0.55, green: 0.33, blue: 0.68)],
+                               startPoint: .topLeading, endPoint: .bottomTrailing)
+                Rectangle().fill(.white.opacity(0.55)).frame(height: width * 0.018)
+                RoundedRectangle(cornerRadius: width * 0.008)
+                    .fill(Color(white: 0.96))
+                    .overlay(alignment: .top) {
+                        Rectangle().fill(Color(white: 0.88)).frame(height: width * 0.03)
+                    }
+                    .frame(width: width * 0.52, height: geometry.size.height * 0.55)
+                    .offset(x: width * 0.12, y: geometry.size.height * 0.16)
+                    .shadow(radius: 8)
+            }
+        }
+        .accessibilityHidden(true)
+    }
+}
