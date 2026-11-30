@@ -272,7 +272,8 @@ func TestEndedSessionsStayInRecentSessionsWithTheirReason(t *testing.T) {
 	row := regexp.MustCompile(`<tr>\s*<td>MacBook</td>\s*<td>Mac mini</td>\s*` +
 		`<td>\s*<time datetime="([^"]+)" data-started>[^<]+</time>\s*</td>\s*` +
 		`<td>\s*<time datetime="([^"]+)" data-ended>[^<]+</time>\s*</td>\s*` +
-		`<td>不到 1 分钟</td>\s*<td>([^<]+)</td>\s*</tr>`).FindStringSubmatch(recent)
+		`<td>不到 1 分钟</td>\s*<td data-column="last-quality">—</td>\s*<td data-column="average-rtt">—</td>\s*` +
+		`<td>([^<]+)</td>\s*</tr>`).FindStringSubmatch(recent)
 	if row == nil {
 		t.Fatalf("recent sessions do not list the ended session: %s", recent)
 	}
@@ -456,7 +457,7 @@ func TestOverviewCountsDevicesSessionsAndUsers(t *testing.T) {
 			t.Errorf("overview %s = %q; want %q", name, cards[name].value, want)
 		}
 	}
-	// Session quality reports (DKS-512) will tell how many go through the relay.
+	// Until the controller reports its session's path (DKS-512), how many go through the relay is unknown.
 	if cards["sessions"].detail != "走中继 —" {
 		t.Errorf("relayed sessions = %q; want a placeholder", cards["sessions"].detail)
 	}

@@ -180,7 +180,8 @@ type adminSessionRow struct {
 
 var adminSessionRowPattern = regexp.MustCompile(`<tr>\s*<td>MacBook</td>\s*<td>Mac mini</td>\s*` +
 	`<td>\s*<time datetime="([^"]+)" data-started>[^<]+</time>\s*</td>\s*` +
-	`<td>\s*<time\b[^>]*>(\d+) 秒</time>\s*</td>\s*</tr>`)
+	`<td>\s*<time\b[^>]*>(\d+) 秒</time>\s*</td>\s*` +
+	`<td colspan="6" data-column="quality">[^<]*</td>\s*</tr>`)
 
 // adminSessionRows reads the current sessions of MacBook with Mac mini: when each started, and for how long.
 func adminSessionRows(t *testing.T, page string) []adminSessionRow {

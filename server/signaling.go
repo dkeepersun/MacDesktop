@@ -189,8 +189,10 @@ type signaling struct {
 	offlineDevices    []deviceID // oldest disconnect first
 	stopping          bool
 	recentSessions    []endedSession // oldest first, at most maxRecentSessions
-	revision          string
-	changed           chan struct{}
+	// statsClock times session quality reports (DKS-512): their rate limit and how long they show.
+	statsClock func() time.Time
+	revision   string
+	changed    chan struct{}
 }
 
 func newSignaling(turn turnConfig) *signaling {
@@ -199,6 +201,7 @@ func newSignaling(turn turnConfig) *signaling {
 		heartbeatInterval: 15 * time.Second,
 		pongTimeout:       10 * time.Second,
 		devices:           make(map[deviceID]*registeredDevice),
+		statsClock:        time.Now,
 		revision:          rand.Text(),
 		changed:           make(chan struct{}),
 	}
@@ -436,6 +439,17 @@ func (s *signaling) handle(p *peer, message any) error {
 			return errInvalidSignalingMessage
 		}
 		s.removeSharedHost(p.id, entry, message.HostInstallationID)
+	case *sessionStats:
+		// Only the session's own controller reports its quality. Anyone else's report, or one for a
+		// session that already ended, is dropped without closing the connection.
+		current := entry.sessions[message.SessionID]
+		switch {
+		case current == nil || current.controller != p.id:
+		case !s.sessionAllowed(current):
+			s.endDisallowedSession(current)
+		default:
+			s.receiveSessionStats(current, *message)
+		}
 	case *unknownMessage:
 		kind := string(message.Type)
 		if len(kind) > 64 {

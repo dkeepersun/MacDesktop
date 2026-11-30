@@ -9264,3 +9264,115 @@ func theSignInWindowExplainsWhyTheControllerCannotRegister(failure: ServerConnec
 func theSignInWindowTellsAnUnreachableGoServiceFromARefusal(failure: ServerConnectionFailure, title: String) {
     #expect(failure.startupTitle == title)
 }
+
+/// A relayed session whose video arrives steadily: every read is one second after the last, so the overlay's rates stay
+/// the same however often the real 1-second sampling also reads.
+@MainActor private func steadyRelayedSession() -> () async -> PeerStatistics {
+    var second = 0.0
+    return {
+        second += 1
+        return PeerStatistics(
+            inboundVideo: .init(
+                id: "video", timestampSeconds: second, framesPerSecond: 59.8, framesDecoded: second * 60,
+                bytesReceived: second * 1_026_250, packetsReceived: second * 996, packetsLost: second * 4,
+                frameWidth: 2560, frameHeight: 1440
+            ),
+            selectedCandidatePair: .init(localType: .relay, remoteType: .serverReflexive, roundTripTimeSeconds: 0.0185)
+        )
+    }
+}
+
+@MainActor private func sessionStatsSent(_ connection: FakeSignalingConnection) -> [SessionStats] {
+    connection.sent.compactMap {
+        if case let .sessionStats(stats) = $0.payload { stats } else { nil }
+    }
+}
+
+private func steadyRelayedReport(_ sessionID: String) -> SessionStats {
+    SessionStats(
+        sessionID: sessionID, path: .relay, localCandidateType: .relay, remoteCandidateType: .serverReflexive,
+        rttMs: 18.5, bitrateKbps: 8_210, fps: 59.8, packetLossPercent: 0.4, width: 2560, height: 1440
+    )
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func sessionReportsTheOverlaysNumbersEveryTenSecondsUntilItEnds() async throws {
+    let clock = ReconnectClock()
+    let fixture = try await ControllerFixture(now: { clock.now }, sleepUntil: clock.sleep)
+    defer { fixture.connection.finish() }
+    fixture.peer.onReadStatistics = steadyRelayedSession()
+    try await fixture.startSession(openInput: true)
+    _ = await fixture.controller.sampleStatistics()
+    _ = await fixture.controller.sampleStatistics()
+
+    clock.advance(to: 9)
+    await Task.yield()
+    #expect(sessionStatsSent(fixture.connection).isEmpty)
+    clock.advance(to: 10)
+    try #require(await waitFor(loopbackHangLimit) { sessionStatsSent(fixture.connection).count == 1 })
+    #expect(sessionStatsSent(fixture.connection) == [steadyRelayedReport("session-1")])
+    clock.advance(to: 20)
+    try #require(await waitFor(loopbackHangLimit) { sessionStatsSent(fixture.connection).count == 2 })
+    #expect(sessionStatsSent(fixture.connection).last == steadyRelayedReport("session-1"))
+
+    await fixture.controller.disconnect()
+    clock.advance(to: 30)
+    clock.advance(to: 40)
+    for _ in 0..<20 { await Task.yield() }
+    #expect(sessionStatsSent(fixture.connection).count == 2)
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func sessionKeepsReportingItsQualityAfterItReconnects() async throws {
+    let clock = ReconnectClock()
+    let connection = FakeSignalingConnection()
+    let original = AnswerPeer()
+    let replacement = AnswerPeer()
+    var peers = [original, replacement]
+    let host = Device(role: .host, name: "Mac mini", installationID: "mini-1", online: true)
+    let controller = ControllerSessionEngine(
+        name: "MacBook", installationID: "install-1", makePeer: { _, _ in peers.removeFirst() },
+        access: FakeControllerPermissionAccess(), makeConnection: { _ in connection }, keyboard: FakeKeyboardTap(),
+        now: { clock.now }, sleepUntil: clock.sleep
+    )
+    defer { connection.finish() }
+    controller.connect(to: "server")
+    try await connection.waitForRegistration()
+    try await connection.deliver(SignalingMessage(.deviceList([host])))
+    try #require(await controller.requestSession(with: host))
+    try await connection.deliver(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
+    original.onReadStatistics = steadyRelayedSession()
+    controller.setSessionPictureReady(true)
+    original.onInput?(.opened)
+    _ = await controller.sampleStatistics()
+    _ = await controller.sampleStatistics()
+    clock.advance(to: 10)
+    try #require(await waitFor(loopbackHangLimit) { sessionStatsSent(connection).count == 1 })
+
+    // The path fails and the controller reconnects a second later with a new session, which reports 10 seconds
+    // after it started; nothing is reported for the old one in between.
+    await original.onPathChange?(.failed)
+    #expect(controller.state == .reconnecting)
+    clock.advance(to: 11)
+    try #require(await waitFor(loopbackHangLimit) { connection.requestedHosts.count == 2 })
+    try await connection.deliver(SignalingMessage(.sessionStarted(sessionID: "session-2", iceServers: [])))
+    replacement.onReadStatistics = steadyRelayedSession()
+    await replacement.onPathChange?(.relay)
+    controller.setSessionPictureReady(true)
+    replacement.onInput?(.opened)
+    #expect(controller.state == .relay)
+    _ = await controller.sampleStatistics()
+    _ = await controller.sampleStatistics()
+
+    clock.advance(to: 20)
+    for _ in 0..<20 { await Task.yield() }
+    #expect(sessionStatsSent(connection).count == 1)
+    clock.advance(to: 21)
+    try #require(await waitFor(loopbackHangLimit) { sessionStatsSent(connection).count == 2 })
+    #expect(sessionStatsSent(connection).last == steadyRelayedReport("session-2"))
+}
+
+@Test func sessionStatsLeaveOutWhatTheOverlayDoesNotKnow() throws {
+    let json = try JSONSerialization.jsonObject(with: JSONEncoder().encode(
+        SignalingMessage(.sessionStats(SessionStats(sessionID: "session-1", path: .direct, rttMs: 3)))
+    )) as? [String: Any]
+    #expect(json?.keys.sorted() == ["path", "rttMs", "sessionId", "type"])
+}

@@ -87,7 +87,7 @@ extension HostSessionState {
     }
 
     func menuRow(
-        controller: String?, elapsed: Duration,
+        controller: String?, elapsed: Duration, roundTripMilliseconds: Double? = nil,
         captureInterruption: HostCaptureInterruption? = nil, installationID: String? = nil
     ) -> HostMenuStatus.Row {
         let controller = controller ?? unknownControllerName
@@ -109,7 +109,9 @@ extension HostSessionState {
         case .connecting:
             return .init("\(controller) · 连接中")
         case .direct, .relay:
-            return .init("\(controller) · \(label) · 已连接 \(Self.connectedTime(elapsed))")
+            // The network round trip, as the host's own WebRTC statistics last measured it (DKS-512).
+            let latency = roundTripMilliseconds.map { " · \(Int($0.rounded())) ms" } ?? ""
+            return .init("\(controller) · \(label)\(latency) · 已连接 \(Self.connectedTime(elapsed))")
         case .inputChannelClosed(let installationID):
             return .init("\(controller) · \(label)",
                          action: .showSessionRecovery("画面仍可能在共享。断开后可从控制端重新连接。",

@@ -1,6 +1,9 @@
 import Foundation
 import RemoteCore
 
+/// How often the controller reports its session's quality to the Go service (DKS-512).
+let sessionStatsInterval = Duration.seconds(10)
+
 public struct ControllerSessionStatistics: Sendable {
     private enum Output {
         case overlay, diagnostics
@@ -19,6 +22,8 @@ public struct ControllerSessionStatistics: Sendable {
     public let estimatedLatencyMilliseconds: Double?
     private let renderIntervalMilliseconds: Double?
     private let jitterBufferTargetMilliseconds: Double?
+    private let candidateTypes: (local: ICECandidateType?, remote: ICECandidateType?)
+    private let frameDimensions: (width: Int, height: Int)?
     private let frameSize: String?
     private let recovery: PeerStatistics.VideoRecovery?
     private let framesDropped: Double?
@@ -35,6 +40,7 @@ public struct ControllerSessionStatistics: Sendable {
         let pair = report.selectedCandidatePair
         roundTripTimeMilliseconds = pair?.roundTripTimeSeconds.map { $0 * 1_000 }
         path = pair?.path
+        candidateTypes = (pair?.localType, pair?.remoteType)
         localNetworkInterface = pair?.localNetworkInterface
         self.hostVideo = hostVideo
         decodedVideoQuality = report.decodedVideoQuality
@@ -46,8 +52,14 @@ public struct ControllerSessionStatistics: Sendable {
         recovery = video?.recovery
         if let width = video?.frameWidth, let height = video?.frameHeight, width > 0, height > 0 {
             frameSize = "\(diagnosticValue(width)) × \(diagnosticValue(height))"
+            if let width = Int(exactly: width.rounded()), let height = Int(exactly: height.rounded()) {
+                frameDimensions = (width, height)
+            } else {
+                frameDimensions = nil
+            }
         } else {
             frameSize = nil
+            frameDimensions = nil
         }
         decodeMilliseconds = averageMilliseconds(video?.totalDecodeTime, count: video?.framesDecoded)
         processingMilliseconds = averageMilliseconds(video?.totalProcessingDelay, count: video?.framesDecoded)
@@ -104,6 +116,27 @@ public struct ControllerSessionStatistics: Sendable {
 
     public func connectionFields(inputEchoRTT: InputEchoRTT?) -> [(label: String, value: String)] {
         connectionFields(inputEchoRTT: inputEchoRTT, for: .overlay)
+    }
+
+    /// The overlay's connection fields as the controller reports them for the admin console (DKS-512), rounded to the
+    /// two decimals the overlay shows.
+    func sessionStats(sessionID: String, inputEchoRTT: InputEchoRTT?) -> SessionStats {
+        func rounded(_ value: Double?) -> Double? {
+            value.flatMap { $0.isFinite ? ($0 * 100).rounded() / 100 : nil }
+        }
+        let relayed = path == .relay
+        return SessionStats(
+            sessionID: sessionID,
+            path: path.map { $0 == .relay ? .relay : .direct },
+            localCandidateType: relayed ? candidateTypes.local : nil,
+            remoteCandidateType: relayed ? candidateTypes.remote : nil,
+            rttMs: rounded(roundTripTimeMilliseconds),
+            bitrateKbps: rounded(bitrateBitsPerSecond.map { $0 / 1_000 }),
+            fps: rounded(framesPerSecond),
+            packetLossPercent: rounded(packetLoss.map { $0 * 100 }),
+            width: frameDimensions?.width, height: frameDimensions?.height,
+            inputEchoMs: rounded(inputEchoRTT?.average.inMilliseconds)
+        )
     }
 
     private func connectionFields(

@@ -176,7 +176,7 @@ func (c *adminConsole) servePage(w http.ResponseWriter, r *http.Request) {
 		CSRF:     csrf,
 		Flash:    flash,
 		Notice:   notice,
-		Overview: c.overview(groups, len(snapshot.Sessions), len(accounts)),
+		Overview: c.overview(groups, snapshot, len(accounts)),
 		Groups:   groups,
 		Sessions: snapshot.Sessions,
 		Recent:   snapshot.Recent,

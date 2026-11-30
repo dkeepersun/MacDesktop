@@ -56,9 +56,6 @@ type deviceDisconnect struct {
 	at     time.Time
 }
 
-// sessionQuality is what the controller will report about a session's path and quality (DKS-512).
-type sessionQuality struct{}
-
 // endedSession is a session under 最近会话.
 type endedSession struct {
 	host, controller deviceID
@@ -69,7 +66,8 @@ type endedSession struct {
 	StartedAt time.Time
 	EndedAt   time.Time
 	Reason    disconnectReason
-	Quality   *sessionQuality
+	// Quality is the controller's last report and the session's average latency; nil without reports.
+	Quality *sessionQuality
 }
 
 // rememberEndedSession records a session that is ending, before its routing is removed, under
@@ -83,12 +81,17 @@ func (s *signaling) rememberEndedSession(current *session, reason disconnectReas
 	now := time.Now()
 	host.lastDisconnect = &deviceDisconnect{reason: reason, at: now}
 	controller.lastDisconnect = &deviceDisconnect{reason: reason, at: now}
-	s.recentSessions = append(s.recentSessions, endedSession{
+	ended := endedSession{
 		host: current.host, controller: current.controller,
 		ControllerName: s.controllerName(current.controller, current.host), HostName: host.name,
 		ViaShareCode: host.accountID != controller.accountID,
-		StartedAt:    current.shownStart, EndedAt: now, Reason: reason, Quality: current.quality,
-	})
+		StartedAt:    current.shownStart, EndedAt: now, Reason: reason,
+	}
+	if quality := current.quality; quality != nil {
+		last := *quality
+		ended.Quality = &last
+	}
+	s.recentSessions = append(s.recentSessions, ended)
 	if excess := len(s.recentSessions) - maxRecentSessions; excess > 0 {
 		s.recentSessions = slices.Delete(s.recentSessions, 0, excess)
 	}
@@ -204,7 +207,8 @@ type consoleOverview struct {
 	HostsOnline, Hosts             int
 	ControllersOnline, Controllers int
 	Sessions                       int
-	// RelayedSessions comes with the session quality reports (DKS-512); nil shows —.
+	// RelayedSessions counts the sessions whose controller reported a relayed path in the last 30
+	// seconds (DKS-512). It is nil, shown as —, while sessions run and none of them reported a path.
 	RelayedSessions *int
 	Users           int
 	// CertificateExpiry is zero when the Go service serves plain HTTP.
@@ -216,11 +220,11 @@ type consoleOverview struct {
 	Uptime              string
 }
 
-func (c *adminConsole) overview(groups []consoleDeviceGroup, sessions int, users int) consoleOverview {
+func (c *adminConsole) overview(groups []consoleDeviceGroup, snapshot adminPage, users int) consoleOverview {
 	now := c.now()
 	overview := consoleOverview{
-		Sessions: sessions, Users: users, ServiceVersion: serviceVersion(),
-		ProtocolVersion: serviceProtocolVersion, Uptime: durationText(now.Sub(c.startedAt)),
+		Sessions: len(snapshot.Sessions), RelayedSessions: snapshot.RelayedSessions, Users: users,
+		ServiceVersion: serviceVersion(), ProtocolVersion: serviceProtocolVersion, Uptime: durationText(now.Sub(c.startedAt)),
 	}
 	for _, group := range groups {
 		for _, d := range group.Devices {

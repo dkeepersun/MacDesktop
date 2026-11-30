@@ -169,6 +169,9 @@ public enum HostSessionState: Equatable, Sendable {
     private var pendingSessionEnd: SessionResume?
     private var sessionAwaitingEndReasonID: String?
     private var selectedSessionPath: ICEConnectionPath?
+    /// The network round trip of the session's selected candidate pair, as the host's own WebRTC statistics measure it
+    /// every 5 seconds, for the menu (DKS-512). `nil` until the first sample.
+    private var sessionRoundTripMilliseconds: Double?
     private var inputChannelReady = false
     /// The protocol version the Go service announced with the current session start; `nil` until then and
     /// after signaling reconnects. It decides whether the relay reasons may be sent (DKS-273).
@@ -706,11 +709,13 @@ public enum HostSessionState: Equatable, Sendable {
                 catch { return }
                 guard !Task.isCancelled, let current, self?.session === current else { return }
                 let report = await peer.readStatistics()
-                guard !Task.isCancelled, let self, self.session === current,
-                      var sample = videoSampling?.sample(
-                        report, encoderAcceleration: peer.encoderAcceleration, counts: capture.frameCounts, at: clock.now
-                      )
-                else { return }
+                guard !Task.isCancelled, let self, self.session === current else { return }
+                sessionRoundTripMilliseconds = report.selectedCandidatePair?.roundTripTimeSeconds.flatMap {
+                    $0.isFinite && $0 >= 0 ? $0 * 1_000 : nil
+                }
+                guard var sample = videoSampling?.sample(
+                    report, encoderAcceleration: peer.encoderAcceleration, counts: capture.frameCounts, at: clock.now
+                ) else { return }
                 sample.inputTiming = inputTiming.take()
                 sample.displayMatch = displayMatch
                 recordVideoDiagnostics(
@@ -1205,6 +1210,7 @@ public enum HostSessionState: Equatable, Sendable {
                 ? permissions.menuRow(notification: notificationPermissionStatus)
                 : HostMenuStatus.Row("登录后检测", action: .openSignIn),
             session: state.menuRow(controller: controllerName, elapsed: elapsed,
+                                   roundTripMilliseconds: sessionRoundTripMilliseconds,
                                    captureInterruption: captureInterruption, installationID: controllerInstallationID),
             // After someone picked another mode on the Mac mini, the session's mode is no longer in effect.
             displayAdjustment: displayModes?.isAdjusted == true && displayMatch?.result != .changedOnHost
@@ -1361,6 +1367,7 @@ public enum HostSessionState: Equatable, Sendable {
         let capture = self.capture
         videoSamplingTask?.cancel()
         videoSamplingTask = nil
+        sessionRoundTripMilliseconds = nil
         let sampling = videoSampling
         videoSampling = nil
         capture?.onDisplayConfigurationChange = nil

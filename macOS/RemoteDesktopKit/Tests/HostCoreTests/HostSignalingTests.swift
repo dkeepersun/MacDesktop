@@ -65,6 +65,32 @@ import Testing
     #expect(notifications.bodies == ["工作电脑 已断开"])
 }
 
+@Test(.timeLimit(.minutes(1))) @MainActor func hostMenuShowsTheRoundTripItsOwnStatisticsMeasure() async throws {
+    let peer = OfferPeer()
+    // The fake capture sends no frames; the check that would report that waits until the session ends.
+    let host = HostSessionEngine(
+        capture: Capture(), access: grantedHostPermissions(),
+        sleepBeforeFrameCheck: { _ in try await Task.sleep(for: .seconds(60)) }, makePeer: { _, _ in peer }, send: { _ in }
+    )
+    peer.report = PeerStatistics(selectedCandidatePair: .init(
+        localType: .host, remoteType: .serverReflexive, roundTripTimeSeconds: 0.0184
+    ))
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "s", iceServers: [], controllerName: "MacBook")))
+    await peer.selectICEPair(.host, .serverReflexive)
+    let input = try #require(peer.onInput)
+    input(.opened)
+    let start = ContinuousClock.now
+    #expect(host.menuStatus(goService: .connected, now: start).session.detail == "MacBook · 直连 · 已连接 不到 1 分钟")
+
+    // The host samples its WebRTC statistics every 5 seconds.
+    let measured = "MacBook · 直连 · 18 ms · 已连接 不到 1 分钟"
+    try await waitFor(timeout: .seconds(8)) { host.menuStatus(goService: .connected, now: start).session.detail == measured }
+    #expect(host.menuStatus(goService: .connected, now: start).session.detail == measured)
+
+    try await host.receive(SignalingMessage(.sessionEnded(sessionID: "s", reason: .peerEnded)))
+    #expect(!host.menuStatus(goService: .connected).session.detail.contains("ms"))
+}
+
 @Test @MainActor func hostMenuShowsConnectionInProgressUntilTheSessionPathRecovers() async throws {
     let notifications = RecordingHostNotifications()
     let peer = OfferPeer()

@@ -40,6 +40,7 @@ func newConsoleTest(t *testing.T) *consoleTest {
 	store.passwordCost = bcrypt.MinCost
 	signaling := newSignaling(turnConfig{})
 	signaling.accounts = testDeviceAccounts{next: store}
+	signaling.statsClock = clock.Now
 	mux := http.NewServeMux()
 	mux.Handle("/api/accounts/", newAccountsHandler(store))
 	console := newAdminConsole(signaling, store)
