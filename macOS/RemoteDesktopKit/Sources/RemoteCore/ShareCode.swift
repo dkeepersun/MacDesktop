@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Security
 
@@ -31,8 +32,10 @@ public enum ShareCode {
     }
 }
 
-/// The share codes a signed-in controller added hosts of other accounts with (DKS-508), for one account on one Go
-/// service. The controller sends them again each time it registers; they are dropped when it signs out.
+/// The share codes a signed-in controller added hosts of other accounts with (DKS-508), for one sign-in: one device
+/// credential of one account on one Go service. The controller sends them again each time it registers; they are
+/// dropped when it signs out, and no longer count once the Go service refuses the credential (4007) and the controller
+/// signs in again with a new one (DKS-520).
 public struct SharedHostCodes: Codable, Equatable, Sendable {
     public struct Entry: Codable, Equatable, Sendable {
         public let code: String
@@ -52,22 +55,31 @@ public struct SharedHostCodes: Codable, Equatable, Sendable {
 
     public let accountID: String
     public let serverAddress: String
+    /// The SHA-256 of the device credential the codes were added with; the credential itself is not stored again.
+    let credentialDigest: String
     public var entries: [Entry]
 
-    public init(accountID: String, serverAddress: String, entries: [Entry] = []) {
-        self.accountID = accountID
-        self.serverAddress = serverAddress
+    public init(for credential: StoredDeviceCredential, entries: [Entry] = []) {
+        accountID = credential.accountID
+        serverAddress = credential.serverAddress
+        credentialDigest = Self.digest(credential.credential)
         self.entries = entries
     }
 
-    /// The codes belong to this sign-in: the same account on the same Go service.
+    /// The codes belong to this sign-in: the same device credential, of the same account on the same Go service.
+    /// Codes saved before DKS-520 have no credential digest; they no longer load, so a controller adds them again.
     public func belong(to credential: StoredDeviceCredential) -> Bool {
         accountID == credential.accountID && credential.belongs(to: serverAddress)
+            && credentialDigest == Self.digest(credential.credential)
+    }
+
+    private static func digest(_ credential: String) -> String {
+        SHA256.hash(data: Data(credential.utf8)).map { String(format: "%02x", $0) }.joined()
     }
 
     private enum CodingKeys: String, CodingKey {
         case accountID = "accountId"
-        case serverAddress, entries
+        case serverAddress, credentialDigest, entries
     }
 }
 

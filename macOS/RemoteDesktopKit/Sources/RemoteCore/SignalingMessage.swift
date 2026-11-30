@@ -258,7 +258,9 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
         case removeSharedHost(hostInstallationID: String)
         /// The Go service's answers to `useShareCode`: the host the code grants, or the prompt to show.
         case shareCodeAccepted(code: String, hostInstallationID: String)
-        case shareCodeRejected(code: String, reason: String)
+        /// `temporary` marks a refusal the code itself is not the cause of (too many wrong codes, too many controllers on
+        /// the host): the controller keeps the code then (DKS-520).
+        case shareCodeRejected(code: String, reason: String, temporary: Bool = false)
         /// The controller lost a shared host: its code was replaced, or the host is gone. `reason` is the prompt.
         case shareCodeRevoked(hostInstallationID: String, reason: String)
 
@@ -327,7 +329,7 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case type, authorization, name, devices, iceServers, reason, sdp, candidate
         case controllerName, reconnecting, sessionResume, confirmInputChannel, open
-        case protocolVersion, appVersion, osVersion, deviceCredential, status, code, failed, supportsShareCodes
+        case protocolVersion, appVersion, osVersion, deviceCredential, status, code, failed, temporary, supportsShareCodes
         case codeID = "codeId"
         case installationID = "installationId"
         case hostInstallationID = "hostInstallationId"
@@ -429,7 +431,8 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
                                          hostInstallationID: try fields.decode(String.self, forKey: .hostInstallationID))
         case .shareCodeRejected:
             payload = .shareCodeRejected(code: try fields.decode(String.self, forKey: .code),
-                                         reason: try fields.decode(String.self, forKey: .reason))
+                                         reason: try fields.decode(String.self, forKey: .reason),
+                                         temporary: try fields.decodeIfPresent(Bool.self, forKey: .temporary) ?? false)
         case .shareCodeRevoked:
             payload = .shareCodeRevoked(hostInstallationID: try fields.decode(String.self, forKey: .hostInstallationID),
                                         reason: try fields.decode(String.self, forKey: .reason))
@@ -498,9 +501,10 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
         case let .shareCodeAccepted(code, hostInstallationID):
             try fields.encode(code, forKey: .code)
             try fields.encode(hostInstallationID, forKey: .hostInstallationID)
-        case let .shareCodeRejected(code, reason):
+        case let .shareCodeRejected(code, reason, temporary):
             try fields.encode(code, forKey: .code)
             try fields.encode(reason, forKey: .reason)
+            if temporary { try fields.encode(true, forKey: .temporary) }
         case let .shareCodeRevoked(hostInstallationID, reason):
             try fields.encode(hostInstallationID, forKey: .hostInstallationID)
             try fields.encode(reason, forKey: .reason)

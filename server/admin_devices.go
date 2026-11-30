@@ -146,14 +146,15 @@ func (s *signaling) teardownDevice(id deviceID, entry *registeredDevice, status 
 	})
 	if p := entry.peer; p != nil {
 		// The connection's own disconnect finds the device gone and leaves the registry alone.
-		go p.conn.Close(status, reason)
+		p.closeAfterQueued(status, reason)
 	}
 }
 
 // revokeShareGrants takes the host away from the controllers whose share code grant is not for
 // currentCodeID ("" for any): their sessions with it end, and each is told why with
-// shareCodeRevoked and gets its new device list (DKS-508). The controllers stay connected. The caller
-// holds s.mu.
+// shareCodeRevoked and gets its new device list (DKS-508). The controllers stay connected. Any other
+// session of the host whose controller no longer sees it ends too, however it lost the grant
+// (DKS-520). The caller holds s.mu.
 func (s *signaling) revokeShareGrants(hostInstallationID, currentCodeID, reason string) {
 	for id, entry := range s.devices {
 		codeID, ok := entry.sharedHosts[hostInstallationID]
@@ -169,7 +170,48 @@ func (s *signaling) revokeShareGrants(hostInstallationID, currentCodeID, reason 
 			s.sendDeviceList(id, entry)
 		}
 	}
+	if host := s.devices[deviceID{role: roleHost, installationID: hostInstallationID}]; host != nil {
+		s.endDisallowedSessions(host)
+	}
 	s.notifyAdmin()
+}
+
+// sessionAllowed reports whether a session's two ends may still be in it: devices of one account, or a
+// host and a controller of another account that sees it on its current connection
+// (controllerSeesHost). Every session in the routing keeps to this (DKS-520). The caller holds s.mu.
+func (s *signaling) sessionAllowed(current *session) bool {
+	return s.mayShareSession(current.host, current.controller)
+}
+
+// endDisallowedSession ends a session that sessionAllowed refuses and tells both ends directly: the
+// recorded end that endSession keeps for recovery would be dropped, since the two may no longer share
+// a session. The caller holds s.mu.
+func (s *signaling) endDisallowedSession(current *session) {
+	s.rememberEndedSession(current, reasonControllerDisconnected)
+	s.removeSession(current)
+	if host := s.devices[current.host]; host != nil {
+		host.lastSession = nil
+		if p := host.peer; p != nil {
+			p.deliverSessionEnd(current.controller, sessionEnded{
+				envelope: envelope{Type: typeSessionEnded}, SessionID: current.id, Reason: reasonControllerDisconnected,
+			})
+		}
+	}
+	if controller := s.devices[current.controller]; controller != nil && controller.peer != nil {
+		controller.peer.deliverSessionEnd(current.host, sessionEnded{
+			envelope: envelope{Type: typeSessionEnded}, SessionID: current.id, Reason: reasonHostDisconnected,
+		})
+	}
+	s.notifyAdmin()
+}
+
+// endDisallowedSessions ends the host's sessions that sessionAllowed refuses. The caller holds s.mu.
+func (s *signaling) endDisallowedSessions(host *registeredDevice) {
+	for _, current := range host.sessions {
+		if !s.sessionAllowed(current) {
+			s.endDisallowedSession(current)
+		}
+	}
 }
 
 // endSharedSessions ends a controller's sessions with the hosts of other accounts, or only with
@@ -196,22 +238,25 @@ func (s *signaling) endSharedSessions(id deviceID, entry *registeredDevice, host
 // useShareCode grants a signed-in controller the host of a share code (DKS-508): the host appears in
 // its device list, marked shared, and it may start sessions with it. Wrong codes count against the
 // account and the address like failed sign-ins. The answer is shareCodeAccepted, or shareCodeRejected
-// with the prompt; the connection stays either way. The caller holds s.mu.
+// with the prompt, marked temporary when the code itself may still work, so the controller keeps it
+// (DKS-520); the connection stays either way. The caller holds s.mu.
 func (s *signaling) useShareCode(p *peer, entry *registeredDevice, code string) {
-	reject := func(reason string) {
-		p.send(shareCodeRejected{envelope: envelope{Type: typeShareCodeRejected}, Code: code, Reason: reason})
+	reject := func(reason string, temporary bool) {
+		p.send(shareCodeRejected{
+			envelope: envelope{Type: typeShareCodeRejected}, Code: code, Reason: reason, Temporary: temporary,
+		})
 	}
 	if s.shareCodes == nil {
-		reject(shareCodeRejectedReason)
+		reject(shareCodeRejectedReason, false)
 		return
 	}
 	admitted, err := s.shareCodes.admitShareCode(code, p.address, "account:"+p.accountID+"|"+p.address)
 	switch {
 	case errors.Is(err, errTooManyShareCodeAttempts):
-		reject(shareCodeAttemptsReason)
+		reject(shareCodeAttemptsReason, true)
 		return
 	case err != nil:
-		reject(shareCodeRejectedReason)
+		reject(shareCodeRejectedReason, false)
 		return
 	}
 	if admitted.AccountID != entry.accountID && !entry.sharesHost(admitted.HostInstallationID) {
@@ -222,7 +267,7 @@ func (s *signaling) useShareCode(p *peer, entry *registeredDevice, code string) 
 			}
 		}
 		if borrowers >= maxShareControllersPerHost {
-			reject(shareHostFullReason)
+			reject(shareHostFullReason, true)
 			return
 		}
 	}
@@ -251,9 +296,9 @@ func (s *signaling) removeSharedHost(id deviceID, entry *registeredDevice, hostI
 	s.notifyAdmin()
 }
 
-// replaceShareCode gives a host a new share code and disconnects the controllers admitted with the old
-// one. When the code cannot be created, the host is told its current one instead, marked failed.
-// The caller holds s.mu.
+// replaceShareCode gives a host a new share code and takes it away from the controllers admitted with
+// the old one (revokeShareGrants); they stay connected. When the code cannot be created, the host is
+// told its current one instead, marked failed. The caller holds s.mu.
 func (s *signaling) replaceShareCode(p *peer) {
 	if s.shareCodes == nil || p.credentialDigest == "" {
 		log.Printf("ignored a share code request from host %s: share codes are not available", p.id.installationID)
@@ -272,8 +317,8 @@ func (s *signaling) replaceShareCode(p *peer) {
 	s.revokeShareGrants(p.id.installationID, codeID, shareCodeReplacedReason)
 }
 
-// removeShareCode retires a host's share code as the host signs out, and disconnects the
-// controllers admitted with it. The caller holds s.mu.
+// removeShareCode retires a host's share code as the host signs out, and takes the host away from the
+// controllers admitted with it (revokeShareGrants). The caller holds s.mu.
 func (s *signaling) removeShareCode(p *peer) {
 	if s.shareCodes == nil || p.credentialDigest == "" {
 		return
@@ -286,9 +331,9 @@ func (s *signaling) removeShareCode(p *peer) {
 	s.revokeShareGrants(p.id.installationID, "", shareHostSignedOutReason)
 }
 
-// reportShareCode tells a host that just registered which share code is current, and disconnects the
-// controllers of a code that no longer works with its credential: it signed in again. Only hosts
-// that said they offer share codes are told. The caller holds s.mu.
+// reportShareCode tells a host that just registered which share code is current, and takes the host
+// away from the controllers of a code that no longer works with its credential: it signed in again
+// (revokeShareGrants). Only hosts that said they offer share codes are told. The caller holds s.mu.
 func (s *signaling) reportShareCode(p *peer) {
 	if s.shareCodes == nil || p.credentialDigest == "" {
 		return
@@ -374,7 +419,8 @@ func (s *signaling) signOutControllers(accountID string) {
 		return sessionEnded{envelope: envelope{Type: typeSessionEnded}, SessionID: sessionID, Reason: reasonControllerDisconnected}
 	}
 	for id, entry := range s.devices {
-		// A share-code controller holds no credential of the account: the host's code still works.
+		// Only this account's controllers: one of another account that borrows a host of this one with
+		// its share code signed in with its own account's credential, which still works.
 		if id.role != roleController || entry.accountID != accountID {
 			continue
 		}

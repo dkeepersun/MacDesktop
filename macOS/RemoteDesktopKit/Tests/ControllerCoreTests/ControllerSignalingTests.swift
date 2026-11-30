@@ -8745,6 +8745,11 @@ private let accountHost = Device(role: .host, name: "Mac mini", installationID: 
 
 private let sharedHost = Device(role: .host, name: "Office Mac", installationID: "shared-1", online: true, shared: true)
 
+/// The sign-in `connectedForShareCodes` makes: the first credential the fake account service issues.
+private let firstShareCodeSignIn = StoredDeviceCredential(
+    credential: "CREDENTIAL-1", accountID: "ACCOUNT", email: "guest@example.com", serverAddress: accountServer
+)
+
 @MainActor private func makeShareCodeController(
     _ account: AccountSignIn, codes: MemoryShareCodeStore<SharedHostCodes>, clock: ReconnectClock = ReconnectClock(),
     connections: @escaping () -> FakeSignalingConnection?
@@ -8829,9 +8834,56 @@ private let sharedHost = Device(role: .host, name: "Office Mac", installationID:
     #expect(controller.shareCodeNotice == "分享码是 12 位字母和数字，例如 7K3M-Q9TD-2XWB。")
 }
 
+@Test(.timeLimit(.minutes(1))) @MainActor func aTemporaryShareCodeRejectionKeepsTheCode() async throws {
+    let codes = MemoryShareCodeStore(SharedHostCodes(
+        for: firstShareCodeSignIn, entries: [.init(code: "7K3M-Q9TD-2XWB", hostInstallationID: "shared-1")]
+    ))
+    let connection = FakeSignalingConnection()
+    defer { connection.finish() }
+    let (controller, _) = try await connectedForShareCodes(codes, connections: [connection])
+    try #require(await waitFor(loopbackHangLimit) { sentCodes(connection) == ["7K3M-Q9TD-2XWB"] })
+    // Sent again after a reconnect, the code may meet a refusal that has nothing to do with it (DKS-520).
+    try await connection.deliver(SignalingMessage(.shareCodeRejected(
+        code: "7K3M-Q9TD-2XWB", reason: "分享码输错次数太多，请 15 分钟后再试", temporary: true
+    )))
+    #expect(controller.shareCodeNotice == "分享码输错次数太多，请 15 分钟后再试")
+    #expect(controller.pendingShareCodes.isEmpty)
+    #expect(codes.load()?.entries == [.init(code: "7K3M-Q9TD-2XWB", hostInstallationID: "shared-1")])
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func aRejectedCredentialTakesTheShareCodesWithIt() async throws {
+    // A password reset makes the Go service refuse the credential (4007). Signed in again, the controller does not send
+    // the codes of the old sign-in (DKS-520).
+    let codes = MemoryShareCodeStore(SharedHostCodes(
+        for: firstShareCodeSignIn, entries: [.init(code: "7K3M-Q9TD-2XWB", hostInstallationID: "shared-1")]
+    ))
+    let clock = ReconnectClock()
+    let first = FakeSignalingConnection()
+    let second = FakeSignalingConnection()
+    defer { second.finish() }
+    let (controller, account) = try await connectedForShareCodes(codes, connections: [first, second], clock: clock)
+    try #require(await waitFor(loopbackHangLimit) { sentCodes(first) == ["7K3M-Q9TD-2XWB"] })
+
+    first.finish(throwing: .credentialRejected)
+    try #require(await waitFor(loopbackHangLimit) { controller.serverStatus == .failed(.credentialRejected) })
+    await account.signIn(email: "guest@example.com", password: "correct horse battery")
+    #expect(account.credential?.credential == "CREDENTIAL-2")
+    controller.connect(to: accountServer)
+    clock.advance(to: 120)
+    try await second.waitForRegistration()
+    try await second.deliver(SignalingMessage(.deviceList([accountHost])))
+    try await Task.sleep(for: .milliseconds(100))
+    #expect(sentCodes(second).isEmpty)
+
+    // A code added in the new sign-in is kept for it.
+    controller.addShareCode("ABCD-EFGH-JKMN")
+    try #require(await waitFor(loopbackHangLimit) { sentCodes(second) == ["ABCD-EFGH-JKMN"] })
+    #expect(codes.load()?.entries == [.init(code: "ABCD-EFGH-JKMN")])
+}
+
 @Test(.timeLimit(.minutes(1))) @MainActor func aRevokedSharedHostIsForgottenWithTheReason() async throws {
     let codes = MemoryShareCodeStore(SharedHostCodes(
-        accountID: "ACCOUNT", serverAddress: accountServer, entries: [.init(code: "7K3M-Q9TD-2XWB", hostInstallationID: "shared-1")]
+        for: firstShareCodeSignIn, entries: [.init(code: "7K3M-Q9TD-2XWB", hostInstallationID: "shared-1")]
     ))
     let connection = FakeSignalingConnection()
     defer { connection.finish() }
@@ -8844,7 +8896,7 @@ private let sharedHost = Device(role: .host, name: "Office Mac", installationID:
 
 @Test(.timeLimit(.minutes(1))) @MainActor func removingASharedHostTellsTheGoServiceAndForgetsTheCode() async throws {
     let codes = MemoryShareCodeStore(SharedHostCodes(
-        accountID: "ACCOUNT", serverAddress: accountServer, entries: [.init(code: "7K3M-Q9TD-2XWB", hostInstallationID: "shared-1")]
+        for: firstShareCodeSignIn, entries: [.init(code: "7K3M-Q9TD-2XWB", hostInstallationID: "shared-1")]
     ))
     let connection = FakeSignalingConnection()
     defer { connection.finish() }
@@ -8861,7 +8913,7 @@ private let sharedHost = Device(role: .host, name: "Office Mac", installationID:
 
 @Test(.timeLimit(.minutes(1))) @MainActor func signingOutForgetsTheShareCodes() async throws {
     let codes = MemoryShareCodeStore(SharedHostCodes(
-        accountID: "ACCOUNT", serverAddress: accountServer, entries: [.init(code: "7K3M-Q9TD-2XWB", hostInstallationID: "shared-1")]
+        for: firstShareCodeSignIn, entries: [.init(code: "7K3M-Q9TD-2XWB", hostInstallationID: "shared-1")]
     ))
     let connection = FakeSignalingConnection()
     defer { connection.finish() }
@@ -8872,7 +8924,9 @@ private let sharedHost = Device(role: .host, name: "Office Mac", installationID:
 
 @Test(.timeLimit(.minutes(1))) @MainActor func codesKeptForAnotherAccountAreNotSent() async throws {
     let codes = MemoryShareCodeStore(SharedHostCodes(
-        accountID: "SOMEONE-ELSE", serverAddress: accountServer, entries: [.init(code: "7K3M-Q9TD-2XWB")]
+        for: StoredDeviceCredential(credential: "CREDENTIAL-1", accountID: "SOMEONE-ELSE", email: "other@example.com",
+                                    serverAddress: accountServer),
+        entries: [.init(code: "7K3M-Q9TD-2XWB")]
     ))
     let connection = FakeSignalingConnection()
     defer { connection.finish() }

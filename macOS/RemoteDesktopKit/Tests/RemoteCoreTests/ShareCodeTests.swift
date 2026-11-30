@@ -12,19 +12,36 @@ import Testing
     }
 }
 
-@Test func sharedHostCodesBelongToOneAccountOnOneGoService() {
-    let codes = SharedHostCodes(accountID: "B", serverAddress: "https://desktop.example:9443",
-                                entries: [.init(code: "7K3M-Q9TD-2XWB", hostInstallationID: "host-1")])
-    let credential = { (account: String, server: String) in
-        StoredDeviceCredential(credential: "c", accountID: account, email: "guest@example.com", serverAddress: server)
+@Test func sharedHostCodesBelongToOneSignIn() throws {
+    let credential = { (secret: String, account: String, server: String) in
+        StoredDeviceCredential(credential: secret, accountID: account, email: "guest@example.com", serverAddress: server)
     }
-    #expect(codes.belong(to: credential("B", "https://desktop.example:9443")))
-    #expect(!codes.belong(to: credential("A", "https://desktop.example:9443")))
-    #expect(!codes.belong(to: credential("B", "https://other.example:9443")))
-    // They keep across launches.
+    let codes = SharedHostCodes(for: credential("c", "B", "https://desktop.example:9443"),
+                                entries: [.init(code: "7K3M-Q9TD-2XWB", hostInstallationID: "host-1")])
+    #expect(codes.belong(to: credential("c", "B", "https://desktop.example:9443")))
+    #expect(!codes.belong(to: credential("c", "A", "https://desktop.example:9443")))
+    #expect(!codes.belong(to: credential("c", "B", "https://other.example:9443")))
+    // Signing in again after the Go service refused the credential (4007) gives a new one: the codes go with the old.
+    #expect(!codes.belong(to: credential("d", "B", "https://desktop.example:9443")))
+    // They keep across launches, without the credential in the clear.
     let store = MemoryShareCodeStore<SharedHostCodes>()
     store.save(codes)
     #expect(store.load() == codes)
+    let saved = try #require(String(data: JSONEncoder().encode(codes), encoding: .utf8))
+    #expect(saved.contains("credentialDigest"))
+    #expect(!saved.contains(#""c""#))
+    // Codes saved before DKS-520 carry no credential and no longer load.
+    let old = #"{"accountId":"B","serverAddress":"https://desktop.example:9443","entries":[{"code":"7K3M-Q9TD-2XWB"}]}"#
+    #expect((try? JSONDecoder().decode(SharedHostCodes.self, from: Data(old.utf8))) == nil)
+}
+
+@Test func aTemporaryShareCodeRejectionSaysSo() throws {
+    let json = #"{"type":"shareCodeRejected","code":"7K3M-Q9TD-2XWB","reason":"稍后再试","temporary":true}"#
+    let message = try JSONDecoder().decode(SignalingMessage.self, from: Data(json.utf8))
+    #expect(message.payload == .shareCodeRejected(code: "7K3M-Q9TD-2XWB", reason: "稍后再试", temporary: true))
+    let plain = #"{"type":"shareCodeRejected","code":"7K3M-Q9TD-2XWB","reason":"分享码无效或已更换"}"#
+    #expect(try JSONDecoder().decode(SignalingMessage.self, from: Data(plain.utf8)).payload
+        == .shareCodeRejected(code: "7K3M-Q9TD-2XWB", reason: "分享码无效或已更换"))
 }
 
 @Test func registrationsCarryNoShareCode() throws {

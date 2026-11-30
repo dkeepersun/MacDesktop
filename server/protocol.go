@@ -227,11 +227,14 @@ type shareCodeAccepted struct {
 	HostInstallationID string `json:"hostInstallationId"`
 }
 
-// shareCodeRejected answers useShareCode with the prompt to show.
+// shareCodeRejected answers useShareCode with the prompt to show. Temporary marks a refusal the code
+// itself is not the cause of (too many wrong codes, too many controllers on the host): the controller
+// keeps the code then (DKS-520).
 type shareCodeRejected struct {
 	envelope
-	Code   string `json:"code"`
-	Reason string `json:"reason"`
+	Code      string `json:"code"`
+	Reason    string `json:"reason"`
+	Temporary bool   `json:"temporary,omitempty"`
 }
 
 // shareCodeRevoked tells a controller it lost a shared host, and why.
