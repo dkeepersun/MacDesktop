@@ -190,9 +190,9 @@ func TestOutOfRangeQualityValuesAreDropped(t *testing.T) {
 	}))
 	settle(t, controller)
 	_, page := c.get(owner, "/")
-	want := map[string]string{"path": "—", "rtt": "—", "bitrate": "—", "fps": "—", "loss": "—", "resolution": "—"}
-	if got := currentSessionQuality(t, page); !mapsEqual(got, want) {
-		t.Errorf("out-of-range values show as %v", got)
+	// Nothing is left of the report, so the session still has none (DKS-528).
+	if got := currentSessionQuality(t, page); got != nil {
+		t.Errorf("a report whose values were all dropped shows as %v", got)
 	}
 
 	// The values in range of the next report are kept, those out of range dropped.
@@ -203,7 +203,7 @@ func TestOutOfRangeQualityValuesAreDropped(t *testing.T) {
 	}))
 	settle(t, controller)
 	_, page = c.get(owner, "/")
-	want = map[string]string{"path": "直连", "rtt": "0 ms", "bitrate": "0 Mb/s", "fps": "1000 fps", "loss": "100.0%", "resolution": "—"}
+	want := map[string]string{"path": "直连", "rtt": "0 ms", "bitrate": "0 Mb/s", "fps": "1000 fps", "loss": "100.0%", "resolution": "—"}
 	if got := currentSessionQuality(t, page); !mapsEqual(got, want) {
 		t.Errorf("values in range show as %v; want %v", got, want)
 	}
@@ -372,5 +372,110 @@ func TestSessionStatsWithFieldsOfTheWrongTypeKeepTheConnection(t *testing.T) {
 	}
 	if output, _ := json.Marshal(stats); !strings.Contains(string(output), `"fps":60`) {
 		t.Fatalf("encoded %s", output)
+	}
+}
+
+// sessionQualityOf is what the Go service keeps about the quality of a current session of controller-1.
+func sessionQualityOf(t *testing.T, s *signaling, id string) *sessionQuality {
+	t.Helper()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	current := s.devices[deviceID{role: roleController, installationID: "controller-1"}].sessions[id]
+	if current == nil {
+		t.Fatalf("no current session %s", id)
+	}
+	if current.quality == nil {
+		return nil
+	}
+	quality := *current.quality
+	return &quality
+}
+
+func TestQualityReportsAreKeptWithoutTheirAuthorization(t *testing.T) {
+	c := newConsoleTest(t)
+	host, controller := connectTestDevices(t, c.server.URL)
+	id := startSession(t, host, controller)
+	send(t, controller, statsReport(id, map[string]any{"authorization": "secret", "path": "direct", "rttMs": 12}))
+	settle(t, controller)
+	quality := sessionQualityOf(t, c.signaling, id)
+	if quality == nil || quality.last.RTTMs == nil || *quality.last.RTTMs != 12 {
+		t.Fatalf("the report was not kept: %+v", quality)
+	}
+	if quality.last.envelope != (envelope{}) {
+		t.Errorf("the current session keeps the report's envelope %+v", quality.last.envelope)
+	}
+
+	send(t, controller, sessionEnded{envelope: envelope{Type: typeSessionEnded}, SessionID: id, Reason: reasonPeerEnded})
+	receive[sessionEnded](t, host)
+	c.signaling.mu.Lock()
+	defer c.signaling.mu.Unlock()
+	recent := c.signaling.recentSessions
+	if len(recent) != 1 || recent[0].Quality == nil {
+		t.Fatalf("recent sessions = %+v", recent)
+	}
+	if recent[0].Quality.last.envelope != (envelope{}) {
+		t.Errorf("recent sessions keep the report's envelope %+v", recent[0].Quality.last.envelope)
+	}
+}
+
+func TestQualityReportsWithoutAnyValueAreIgnored(t *testing.T) {
+	c := newConsoleTest(t)
+	owner := c.signInAdmin()
+	host, controller := connectTestDevices(t, c.server.URL)
+	id := startSession(t, host, controller)
+	good := map[string]any{"path": "direct", "rttMs": 20, "bitrateKbps": 12000, "fps": 60, "packetLossPercent": 0,
+		"width": 1920, "height": 1080}
+	send(t, controller, statsReport(id, good))
+	settle(t, controller)
+	want := map[string]string{
+		"path": "直连", "rtt": "20 ms", "bitrate": "12 Mb/s", "fps": "60 fps", "loss": "0.0%", "resolution": "1920 × 1080",
+	}
+
+	// A report whose every value is dropped, and one without any value, change nothing: not the
+	// report shown, not when it came, and the console does not reload.
+	for _, fields := range []map[string]any{
+		{"path": "satellite", "rttMs": -1, "fps": "fast", "width": 0},
+		{},
+	} {
+		c.clock.advance(minSessionStatsInterval)
+		before := c.signaling.adminSnapshot().Revision
+		send(t, controller, statsReport(id, fields))
+		settle(t, controller)
+		if c.signaling.adminSnapshot().Revision != before {
+			t.Errorf("the report %v reloads the console", fields)
+		}
+		_, page := c.get(owner, "/")
+		if got := currentSessionQuality(t, page); !mapsEqual(got, want) {
+			t.Errorf("after the report %v, session quality = %v; want %v", fields, got, want)
+		}
+	}
+	if quality := sessionQualityOf(t, c.signaling, id); quality.rttReports != 1 {
+		t.Errorf("latency reports = %d; want 1", quality.rttReports)
+	}
+
+	// The good report is still the one that dates the quality: 30 seconds after it, 无数据.
+	c.clock.advance(sessionQualityFreshFor - 2*minSessionStatsInterval + time.Second)
+	_, page := c.get(owner, "/")
+	if quality := currentSessionQuality(t, page); quality != nil {
+		t.Errorf("31 seconds after the last report with values, the session shows %v", quality)
+	}
+
+	// An ignored report does not hold back the next one either.
+	send(t, controller, statsReport(id, map[string]any{}))
+	settle(t, controller)
+	send(t, controller, statsReport(id, map[string]any{"rttMs": 40}))
+	settle(t, controller)
+	_, page = c.get(owner, "/")
+	if rtt := currentSessionQuality(t, page)["rtt"]; rtt != "40 ms" {
+		t.Errorf("the report after an ignored one shows %q", rtt)
+	}
+
+	send(t, controller, sessionEnded{envelope: envelope{Type: typeSessionEnded}, SessionID: id, Reason: reasonPeerEnded})
+	receive[sessionEnded](t, host)
+	c.clock.advance(minSessionStatsInterval)
+	_, page = c.get(owner, "/")
+	last := regexp.MustCompile(`<td data-column="last-quality">([^<]*)</td>`).FindStringSubmatch(consoleSection(t, page, "recent-sessions"))
+	if last == nil || last[1] != "— · 40 ms · — · — · 丢包 — · —" {
+		t.Errorf("recent sessions show %v", last)
 	}
 }
