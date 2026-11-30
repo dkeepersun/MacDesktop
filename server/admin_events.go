@@ -19,6 +19,10 @@ import (
 
 const eventPageLimit = 200
 
+// eventCSVLimit bounds an export: the latest this many matching events, oldest first, then a note
+// when there were more.
+const eventCSVLimit = 100_000
+
 // consoleEvent is one event as the page, its stream and the CSV show it.
 type consoleEvent struct {
 	ID        string    `json:"id"`
@@ -62,6 +66,9 @@ func showEvent(e event) consoleEvent {
 	}
 	if e.Quality != "" {
 		details = append(details, "最后统计 "+e.Quality)
+	}
+	if e.Count > 0 {
+		details = append(details, fmt.Sprintf("同一分钟内又有 %d 次", e.Count))
 	}
 	return consoleEvent{
 		ID: e.ID, Time: e.Time, Type: e.Type, TypeLabel: e.Type.label(), Account: e.Account, Device: e.Device,
@@ -147,8 +154,14 @@ type consoleEventsPage struct {
 	CSVHref   template.URL
 	LiveQuery string
 	Filtered  bool
-	// Dropped counts the events a full write queue lost since the Go service started.
-	Dropped uint64
+	// Dropped counts the events a full write queue lost since the Go service started; OverLimit those
+	// a full day file did.
+	Dropped   uint64
+	OverLimit uint64
+	// CSVLimit is how many events an export holds at most.
+	CSVLimit int
+	// FileLimitMB is the limit of a day file.
+	FileLimitMB int64
 }
 
 func (c *adminConsole) serveEventLog(w http.ResponseWriter, r *http.Request) {
@@ -164,9 +177,11 @@ func (c *adminConsole) serveEventLog(w http.ResponseWriter, r *http.Request) {
 	events, at := c.signaling.events.query(filter, eventPageLimit)
 	page := &consoleEventsPage{
 		Filter: form, Limit: eventPageLimit, Position: at.String(), Filtered: len(form.query()) > 0,
+		CSVLimit: c.csvLimit,
 	}
-	if c.signaling.events != nil {
-		page.Dropped = c.signaling.events.dropped.Load()
+	if events := c.signaling.events; events != nil {
+		page.Dropped, page.OverLimit = events.dropped.Load(), events.overLimit.Load()
+		page.FileLimitMB = events.maxFileBytes >> 20
 	}
 	for _, category := range eventCategories {
 		page.Categories = append(page.Categories, eventTypeOption{
@@ -202,14 +217,14 @@ func csvCell(value string) string {
 
 var eventCSVHeader = []string{"时间（UTC）", "类型", "账号", "设备", "设备类型", "来源 IP", "结果", "原因", "详情"}
 
-// serveEventCSV exports every event the filter matches, the newest first.
+// serveEventCSV exports the latest csvLimit events the filter matches, oldest first, as it reads them,
+// and ends with a note when more matched.
 func (c *adminConsole) serveEventCSV(w http.ResponseWriter, r *http.Request) {
 	if !c.signedInAdmin(r) {
 		http.Error(w, "Unauthorized", http.StatusUnauthorized)
 		return
 	}
 	filter, _ := parseEventFilter(r.URL.Query())
-	events, _ := c.signaling.events.query(filter, 0)
 	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -221,19 +236,25 @@ func (c *adminConsole) serveEventCSV(w http.ResponseWriter, r *http.Request) {
 	}
 	out := csv.NewWriter(w)
 	out.Write(eventCSVHeader)
-	for _, e := range events {
+	total, err := c.signaling.events.export(filter, c.csvLimit, func(e event) error {
 		shown := showEvent(e)
 		row := []string{shown.Time.Format(time.RFC3339), shown.TypeLabel, shown.Account, shown.Device, shown.Role,
 			shown.IP, shown.Result, shown.Reason, shown.Detail}
 		for i := range row {
 			row[i] = csvCell(row[i])
 		}
-		if out.Write(row) != nil {
-			return
-		}
+		return out.Write(row)
+	})
+	if err == nil && total > c.csvLimit {
+		note := make([]string, len(eventCSVHeader))
+		note[0] = fmt.Sprintf("只导出了最新的 %d 条，符合条件的共有 %d 条。请缩小时间范围再导出。", c.csvLimit, total)
+		err = out.Write(note)
 	}
 	out.Flush()
-	if err := out.Error(); err != nil {
+	if err == nil {
+		err = out.Error()
+	}
+	if err != nil {
 		log.Printf("export events: %v", err)
 	}
 }

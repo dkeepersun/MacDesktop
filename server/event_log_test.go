@@ -273,12 +273,15 @@ func TestEveryKindOfEventIsRecordedAndNoneHoldsASecret(t *testing.T) {
 	}
 
 	for _, known := range eventTypes {
+		if known.Type == eventLogFull {
+			continue // TestADayFileStopsGrowingAtItsLimit
+		}
 		if _, ok := findEvent(recorded, known.Type, nil); !ok {
 			t.Errorf("no %s (%s) event was recorded", known.Type, known.Label)
 		}
 	}
 	allowed := []string{"id", "time", "type", "account", "device", "role", "ip", "result", "reason", "peer",
-		"peerRole", "peerAccount", "durationSeconds", "quality"}
+		"peerRole", "peerAccount", "durationSeconds", "quality", "count"}
 	for _, line := range lines {
 		for _, secret := range secrets {
 			if secret != "" && strings.Contains(line, secret) {
@@ -337,7 +340,7 @@ func TestEventFilesArePrivateDailyAndKeptFor30Days(t *testing.T) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"2026-10-29.jsonl", "2026-10-30.jsonl", "2025-01-01.jsonl", "notes.txt"} {
+	for _, name := range []string{"2026-10-30.jsonl", "2026-10-31.jsonl", "2025-01-01.jsonl", "notes.txt"} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte("{}\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
@@ -359,8 +362,8 @@ func TestEventFilesArePrivateDailyAndKeptFor30Days(t *testing.T) {
 		}
 		return names
 	}
-	if got, want := present(), []string{"2026-10-30.jsonl", "2026-11-29.jsonl", "notes.txt"}; !slices.Equal(got, want) {
-		t.Fatalf("event files = %v; want %v: the files from more than 30 days ago are gone", got, want)
+	if got, want := present(), []string{"2026-10-31.jsonl", "2026-11-29.jsonl", "notes.txt"}; !slices.Equal(got, want) {
+		t.Fatalf("event files = %v; want %v: only today's and the 29 days' before it are kept", got, want)
 	}
 	info, err := os.Stat(dir)
 	if err != nil || info.Mode().Perm() != 0o700 {
@@ -371,7 +374,7 @@ func TestEventFilesArePrivateDailyAndKeptFor30Days(t *testing.T) {
 		t.Fatalf("event file mode = %v (%v); want 0600", info.Mode().Perm(), err)
 	}
 
-	// The next day's event goes to a new file, and the day that turned 31 days old goes.
+	// The next day's event goes to a new file, and the day that fell out of the 30 goes.
 	clock.advance(2 * time.Minute)
 	events.record(event{Type: eventServiceStopped})
 	flushEvents(t, events)
@@ -613,7 +616,8 @@ func TestCSVExportHasTheFilteredEventsAndNoFormulas(t *testing.T) {
 	c := newConsoleTest(t)
 	owner := c.signInAdmin()
 	base := c.clock.Now()
-	c.recordAt(base.Add(time.Minute), event{Type: eventDeviceOnline, Account: "=1+1@example.com", Device: "+SUM(A1)", Role: roleHost, IP: "-2", Reason: "@cmd"})
+	c.recordAt(base.Add(time.Minute), event{Type: eventDeviceOnline, Account: "=1+1@example.com", Device: "+SUM(A1)", Role: roleHost, IP: "-2", Reason: "@cmd", Peer: "\t=1", PeerRole: roleHost})
+	c.recordAt(base.Add(90*time.Second), event{Type: eventDeviceOnline, Account: "a=1", Device: "1-2", Reason: "\r=1"})
 	c.recordAt(base.Add(2*time.Minute), event{Type: eventDeviceOnline, Account: "owner@example.com", Device: "Mac mini", Role: roleHost, IP: "203.0.113.7"})
 	c.recordAt(base.Add(3*time.Minute), event{Type: eventLoginFailed, Account: "owner@example.com", Device: "MacBook", Role: roleController, IP: "203.0.113.8", Result: resultFailed, Reason: loginRateLimited})
 	for i := range 250 {
@@ -623,8 +627,9 @@ func TestCSVExportHasTheFilteredEventsAndNoFormulas(t *testing.T) {
 	records := readCSV(t, c, owner, "/event-log.csv?type=device.online")
 	want := [][]string{
 		eventCSVHeader,
+		{base.Add(time.Minute).Format(time.RFC3339), "设备上线", "'=1+1@example.com", "'+SUM(A1)", "主机", "'-2", "成功", "'@cmd", "主机 \t=1"},
+		{base.Add(90 * time.Second).Format(time.RFC3339), "设备上线", "a=1", "1-2", "", "", "成功", "'\r=1", ""},
 		{base.Add(2 * time.Minute).Format(time.RFC3339), "设备上线", "owner@example.com", "Mac mini", "主机", "203.0.113.7", "成功", "", ""},
-		{base.Add(time.Minute).Format(time.RFC3339), "设备上线", "'=1+1@example.com", "'+SUM(A1)", "主机", "'-2", "成功", "'@cmd", ""},
 	}
 	if !slices.EqualFunc(records, want, slices.Equal) {
 		t.Fatalf("CSV = %q; want %q", records, want)
@@ -632,7 +637,7 @@ func TestCSVExportHasTheFilteredEventsAndNoFormulas(t *testing.T) {
 	if records := readCSV(t, c, owner, "/event-log.csv?ip=203.0.113.8"); len(records) != 2 || records[1][7] != loginRateLimited {
 		t.Fatalf("the IP filter exported %q", records)
 	}
-	// The export is not limited to the page's 200.
+	// The export is not limited to the page's 200 (TestTheCSVExportStopsAtItsLimitAndSaysSo).
 	if records := readCSV(t, c, owner, "/event-log.csv?type=session.requested"); len(records) != 251 {
 		t.Fatalf("exported %d session requests; want 250", len(records)-1)
 	}
@@ -640,17 +645,6 @@ func TestCSVExportHasTheFilteredEventsAndNoFormulas(t *testing.T) {
 	_, page := c.get(owner, "/event-log?type=login&ip=203.0.113.8")
 	if !strings.Contains(page, `href="/event-log.csv?ip=203.0.113.8&amp;type=login"`) {
 		t.Fatal("the page does not link the export of its filter")
-	}
-}
-
-func TestCSVCellsThatLookLikeFormulasAreQuoted(t *testing.T) {
-	for value, want := range map[string]string{
-		"=cmd": "'=cmd", "+1": "'+1", "-1": "'-1", "@SUM(A1)": "'@SUM(A1)", "\t=1": "'\t=1", "\r=1": "'\r=1",
-		"a=1": "a=1", "": "", "Mac mini": "Mac mini", "1-2": "1-2",
-	} {
-		if got := csvCell(value); got != want {
-			t.Errorf("csvCell(%q) = %q; want %q", value, got, want)
-		}
 	}
 }
 

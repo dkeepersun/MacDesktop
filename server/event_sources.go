@@ -7,7 +7,8 @@ import (
 
 // Where signaling records its events in the event log (event_log.go). Every helper builds the event
 // from the registry and the reason constants below, never from a message as a device sent it, so no
-// credential, share code, session ID or TURN secret can reach the log. The caller holds s.mu.
+// credential, share code, session ID or TURN secret can reach the log. The caller holds s.mu, except
+// where a helper says otherwise.
 
 // Why a device went offline.
 const (
@@ -28,9 +29,8 @@ const (
 
 // Results of share code changes that did not work.
 const (
-	shareCodeNotSaved     = "没能保存分享码"
-	shareCodeOwnAccount   = "主机属于同一账号"
-	shareCodesUnavailable = "Go 服务不提供分享码"
+	shareCodeNotSaved   = "没能保存分享码"
+	shareCodeOwnAccount = "主机属于同一账号"
 )
 
 // recordDevice records an event about a registered device.
@@ -89,9 +89,9 @@ func (s *signaling) recordSessionStart(current *session, reconnecting bool) {
 	s.events.record(e)
 }
 
-// logSessionEnd records a session that ended, with its reason, how long it lasted as 最近会话
+// recordEndedSession records a session that ended, with its reason, how long it lasted as 最近会话
 // shows it, and its controller's last quality report.
-func (s *signaling) logSessionEnd(current *session, ended endedSession) {
+func (s *signaling) recordEndedSession(current *session, ended endedSession) {
 	e := s.sessionEvent(eventSessionEnded, current.controller, current.host)
 	e.Time = ended.EndedAt
 	e.Reason = endReasonText(ended.Reason)

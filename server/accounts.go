@@ -673,6 +673,13 @@ func (s *accountStore) accounts() []accountView {
 }
 
 // account returns one account by ID.
+// hasAccountEmail reports whether a normalized email is an account's.
+func (s *accountStore) hasAccountEmail(email string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.ContainsFunc(s.data.Accounts, func(a storedAccount) bool { return a.Email == email })
+}
+
 func (s *accountStore) account(id string) (accountView, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

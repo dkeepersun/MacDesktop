@@ -92,9 +92,10 @@ func (api *accountsAPI) login(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		email = strings.TrimSpace(request.Email)
 	}
-	// The event names the email only when it is one: never whatever else was typed in its place.
-	loginEvent := event{Device: request.Device.Name, Role: request.Device.Role, IP: sourceAddress(r).IP}
-	if normalized, err := normalizeEmail(request.Email); err == nil {
+	// The event names the email only when it is an account's: whatever else was typed in its place,
+	// even shaped like an email, may be a password (DKS-530).
+	loginEvent := event{Account: unknownAccount, Device: request.Device.Name, Role: request.Device.Role, IP: sourceAddress(r).IP}
+	if normalized, err := normalizeEmail(request.Email); err == nil && api.store.hasAccountEmail(normalized) {
 		loginEvent.Account = normalized
 	}
 	if loginEvent.Role != roleHost && loginEvent.Role != roleController {
@@ -141,7 +142,7 @@ func loginFailureReason(err error) string {
 	case errors.Is(err, errDeviceInUse):
 		return "这台设备已登录在另一个账号下"
 	default:
-		return "Go 服务出错"
+		return reasonServiceError
 	}
 }
 

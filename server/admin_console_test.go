@@ -28,6 +28,7 @@ type consoleTest struct {
 	clock     *testClock
 	// dataDir holds the event log's events/.
 	dataDir string
+	console *adminConsole
 	// The expiry of the TLS certificate the console reports; unset serves without TLS.
 	certificateExpiry atomic.Pointer[time.Time]
 	// Runs inside a sign-in between its password check and its session (adminConsole.signInChecked).
@@ -57,7 +58,7 @@ func newConfiguredConsoleTest(t *testing.T, configure func(*signaling, *accountS
 	mux.Handle("/api/accounts/", newAccountsHandler(store, signaling.events))
 	console := newAdminConsole(signaling, store)
 	console.eventsCheck = 20 * time.Millisecond
-	c := &consoleTest{t: t, store: store, signaling: signaling, clock: clock, dataDir: dataDir}
+	c := &consoleTest{t: t, store: store, signaling: signaling, clock: clock, dataDir: dataDir, console: console}
 	console.certificateExpiry = func() time.Time {
 		if expiry := c.certificateExpiry.Load(); expiry != nil {
 			return *expiry
