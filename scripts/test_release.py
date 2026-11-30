@@ -190,6 +190,76 @@ class ReleaseTest(unittest.TestCase):
         self.assertFalse((self.root / "mounted-volume").exists())
 
 
+class PrepareEmbeddedSparkleTest(unittest.TestCase):
+    """Run the Sparkle build phase the way xcodebuild runs it for scripts/release.sh, with a fake codesign."""
+
+    APPLE_DEVELOPMENT = "F4001E28DF00A6C36CEC7CDA9BE72B7D018A4D9B"
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="sparkle test ")
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        tools.install(self.root / "bin", sys.executable)
+        products = self.root / "Products"
+        self.framework = products / "MacDesktop Host.app/Contents/Frameworks/Sparkle.framework"
+        version = self.framework / "Versions/B"
+        (version / "Updater.app/Contents/MacOS").mkdir(parents=True)
+        (version / "XPCServices/Installer.xpc").mkdir(parents=True)
+        (version / "Autoupdate").write_text("Autoupdate")
+        (self.framework / "Versions/Current").symlink_to("B")
+        (self.framework / "XPCServices").symlink_to("Versions/Current/XPCServices")
+        # release.sh runs xcodebuild with CFFIXED_USER_HOME, and xcodebuild hands it to build phases as HOME.
+        xcode_home = self.root / "xcode-home"
+        xcode_home.mkdir()
+        self.env = {**os.environ, "PATH": f"{self.root / 'bin'}:{os.environ['PATH']}",
+                    "TEST_ROOT": str(self.root), "HOME": str(xcode_home), "CFFIXED_USER_HOME": str(xcode_home),
+                    "TARGET_BUILD_DIR": str(products), "FULL_PRODUCT_NAME": "MacDesktop Host.app",
+                    "FRAMEWORKS_FOLDER_PATH": "MacDesktop Host.app/Contents/Frameworks",
+                    "CODE_SIGNING_ALLOWED": "YES", "OTHER_CODE_SIGN_FLAGS": ""}
+
+    def prepare(self, **env):
+        return subprocess.run(["bash", REPO / "scripts/prepare-embedded-sparkle.sh"],
+                              env={**self.env, **env}, capture_output=True, text=True, timeout=60)
+
+    def signed(self):
+        log = self.root / "calls.jsonl"
+        calls = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+        return [call[1:] for call in calls if call[0] == "codesign"]
+
+    def assert_signed(self, identity, timestamp):
+        current = f"{self.framework}/Versions/Current"
+        sign = ["--force", "--sign", identity, "--options", "runtime", timestamp]
+        self.assertEqual(self.signed(), [
+            [*sign, f"{current}/Autoupdate"],
+            [*sign, f"{current}/Updater.app"],
+            [*sign, "--preserve-metadata=identifier,entitlements", current],
+        ])
+        self.assertFalse((self.framework / "Versions/B/XPCServices").exists())
+        self.assertFalse((self.framework / "XPCServices").is_symlink())
+
+    # DKS-539: codesign looked for the keychain identity with the xcodebuild home and found none.
+    def test_apple_development_finds_the_identity_while_xcodebuild_has_its_own_home(self):
+        result = self.prepare(EXPANDED_CODE_SIGN_IDENTITY=self.APPLE_DEVELOPMENT)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_signed(self.APPLE_DEVELOPMENT, "--timestamp=none")
+
+    def test_developer_id_finds_the_identity_and_keeps_the_secure_timestamp(self):
+        result = self.prepare(EXPANDED_CODE_SIGN_IDENTITY=tools.APPLICATION, OTHER_CODE_SIGN_FLAGS="--timestamp")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_signed(tools.APPLICATION, "--timestamp")
+
+    def test_ci_signs_ad_hoc(self):
+        result = self.prepare(EXPANDED_CODE_SIGN_IDENTITY="-")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_signed("-", "--timestamp=none")
+
+    def test_unsigned_builds_only_remove_the_xpc_services(self):
+        result = self.prepare(CODE_SIGNING_ALLOWED="NO", EXPANDED_CODE_SIGN_IDENTITY="")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.signed(), [])
+        self.assertFalse((self.framework / "Versions/B/XPCServices").exists())
+
+
 class ServerPackageTest(unittest.TestCase):
     """Build the three Go service packages with the real Go toolchain."""
 

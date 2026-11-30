@@ -130,6 +130,15 @@ elif tool == "codesign":
             print(f"{args[-1]}: resource fork, Finder information, or similar detritus not allowed",
                   file=sys.stderr)
             sys.exit(1)
+    elif args[0] == "--force":
+        # scripts/prepare-embedded-sparkle.sh. Like the real codesign, a certificate is found only through
+        # the keychain search list of the home it runs with; another home lists just the System keychain.
+        identity = option("--sign")
+        import pwd
+        login_home = pwd.getpwuid(os.getuid()).pw_dir
+        if identity != "-" and (env("HOME") != login_home or env("CFFIXED_USER_HOME", login_home) != login_home):
+            print(f"{identity}: no identity found", file=sys.stderr)
+            sys.exit(1)
     else:
         assert args[0] == "--sign" and "--timestamp" in args, args
 elif tool == "go":

@@ -23,8 +23,20 @@ fi
 read -r -a flags <<<"${OTHER_CODE_SIGN_FLAGS:-}"
 [[ " ${flags[*]-} " == *" --timestamp"* ]] || flags+=(--timestamp=none)
 
+# scripts/release.sh and scripts/verify.sh give xcodebuild a home of its own (CFFIXED_USER_HOME), which Xcode
+# passes to build phases as HOME. codesign finds identities through the keychain search list in that home's
+# preferences, which then lists only the System keychain: "no identity found" (DKS-539). Xcode's own signing
+# searches the login user's keychains, so codesign runs with the login user's home as well.
+IFS=: read -r -a account <<<"$(id -P)"
+login_home=${account[8]-}
+if [[ -z $login_home ]]; then
+    printf 'error: cannot find the home directory of %s\n' "$(id -un)" >&2
+    exit 1
+fi
+
 sign() {
-    /usr/bin/codesign --force --sign "$identity" --options runtime "${flags[@]}" "$@"
+    env -u CFFIXED_USER_HOME HOME="$login_home" \
+        codesign --force --sign "$identity" --options runtime "${flags[@]}" "$@"
 }
 sign "$framework/Versions/Current/Autoupdate"
 sign "$framework/Versions/Current/Updater.app"
