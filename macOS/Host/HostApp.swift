@@ -46,6 +46,7 @@ struct HostApp: App {
                             Button("断开会话") { startup.engine.disconnectFromMenu(installationID: installationID) }
                         }
                     }
+                    openHostWindowButton
                     Button("导出诊断信息…", action: startup.exportDiagnostics)
                     Button("设置…") { startup.showSettings() }
                     Button("关于 MacDesktop Host") { AppAboutPanel.show() }
@@ -56,6 +57,23 @@ struct HostApp: App {
             startup.engine.menuIcon.label
         }
         .menuBarExtraStyle(.window)
+    }
+
+    /// Always there (DKS-521); the red dot marks something to handle in the window.
+    private var openHostWindowButton: some View {
+        let needsAttention = startup.onboarding.needsAttention
+        return Button(action: startup.showSetup) {
+            HStack(spacing: 6) {
+                Text("打开主机窗口…")
+                if needsAttention {
+                    Circle()
+                        .fill(Color.red)
+                        .frame(width: 7, height: 7)
+                        .accessibilityHidden(true)
+                }
+            }
+        }
+        .accessibilityValue(needsAttention ? "有需要处理的事" : "")
     }
 
     @ViewBuilder private func statusRow(
@@ -370,6 +388,9 @@ private struct HostLoginItemRows: View {
         }
         if loginItem.updateFailed {
             Text("无法更新开机自动启动。").foregroundStyle(.red)
+            if !loginItem.isEnabled {
+                Button("重新注册开机自动启动") { loginItem.setEnabled(true) }
+            }
         }
     }
 }
@@ -487,9 +508,7 @@ private final class HostStartup: NSObject, NSApplicationDelegate, NSWindowDelega
                                   content: HostSettings(loginItem: loginItem, account: account, signaling: signaling))
             settings?.delegate = self
         }
-        NSApp.activate(ignoringOtherApps: true)
-        settings?.makeKeyAndOrderFront(nil)
-        startRefreshingLoginItem()
+        bringToFront(settings)
     }
 
     private func startRefreshingLoginItem() {
@@ -512,12 +531,36 @@ private final class HostStartup: NSObject, NSApplicationDelegate, NSWindowDelega
         }
     }
 
+    /// While a window is open, the host shows in the Dock (DKS-521), so a minimized window can be restored from it.
+    private func bringToFront(_ window: NSWindow?) {
+        NSApp.setActivationPolicy(.regular)
+        NSApp.activate(ignoringOtherApps: true)
+        window?.makeKeyAndOrderFront(nil)
+        startRefreshingLoginItem()
+    }
+
+    /// The last window closed: the host leaves the Dock and stays in the menu bar.
     func windowWillClose(_ notification: Notification) {
         let closing = notification.object as? NSWindow
-        let stillOpen = [settings, guide].contains { $0 !== closing && $0?.isVisible == true }
+        let stillOpen = [settings, guide].contains {
+            $0 !== closing && ($0?.isVisible == true || $0?.isMiniaturized == true)
+        }
         guard !stillOpen else { return }
         loginItemStatusTask?.cancel()
         loginItemStatusTask = nil
+        NSApp.setActivationPolicy(.accessory)
+    }
+
+    /// Clicking the Dock icon restores the minimized windows, or opens the host window when none is open.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        guard !flag else { return true }
+        let minimized = [guide, settings].compactMap { $0 }.filter(\.isMiniaturized)
+        if minimized.isEmpty {
+            showSetup()
+        } else {
+            minimized.forEach { $0.deminiaturize(nil) }
+        }
+        return false
     }
 
     func showSetup() {
@@ -533,9 +576,7 @@ private final class HostStartup: NSObject, NSApplicationDelegate, NSWindowDelega
             guide = makeWindow(title: "设置主机", content: content)
             guide?.delegate = self
         }
-        NSApp.activate(ignoringOtherApps: true)
-        guide?.makeKeyAndOrderFront(nil)
-        startRefreshingLoginItem()
+        bringToFront(guide)
     }
 
     func signOut() {
@@ -546,10 +587,8 @@ private final class HostStartup: NSObject, NSApplicationDelegate, NSWindowDelega
         alert.addButton(withTitle: "取消")
         NSApp.activate(ignoringOtherApps: true)
         guard alert.runModal() == .alertFirstButtonReturn else { return }
-        Task {
-            await signaling.signOut(engine: engine)
-            showSetup()
-        }
+        // Signed out, `onboarding` opens the setup window at the sign-in step.
+        Task { await signaling.signOut(engine: engine) }
     }
 
     /// The sign-in step's Go service address. A credential from another Go service no longer counts.
@@ -582,7 +621,7 @@ private final class HostStartup: NSObject, NSApplicationDelegate, NSWindowDelega
     private func makeWindow(title: String, content: some View) -> NSWindow {
         let window = NSWindow(contentViewController: NSHostingController(rootView: content))
         window.title = title
-        window.styleMask = [.titled, .closable]
+        window.styleMask = [.titled, .closable, .miniaturizable]
         window.isReleasedWhenClosed = false
         window.center()
         return window
