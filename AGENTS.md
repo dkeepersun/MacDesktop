@@ -2,6 +2,8 @@
 
 Run `scripts/verify.sh` from the repository root as the single verification entry point.
 
+会弹窗口的测试默认不跑；代理只有在 dk 明确同意时才能运行 `scripts/verify.sh --window-tests`。
+
 ## Agent skills
 
 ### Issue tracker

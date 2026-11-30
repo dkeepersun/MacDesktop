@@ -385,10 +385,13 @@ private enum PreviousAddressState: CaseIterable {
     #expect(probe.aborted == (expected != .invalidAddress))
 }
 
+/// A session window that stands in for the key, visible window. Only tests gated by `WindowTests`
+/// put it on screen (DKS-526); the others send it keys and button actions while it stays off screen.
 @MainActor private final class FocusedSessionTestWindow: SessionWindow {
     var onToggleFullScreen: (() -> Void)?
     var onMoveWindow: (() -> Void)?
     var keepsRequestedFrame = false
+    private(set) var closed = false
 
     override var isKeyWindow: Bool { true }
 
@@ -414,12 +417,14 @@ private enum PreviousAddressState: CaseIterable {
         return super.constrainFrameRect(frameRect, to: screen)
     }
 
-    override func toggleFullScreen(_ sender: Any?) {
-        if let onToggleFullScreen { onToggleFullScreen() } else { super.toggleFullScreen(sender) }
-    }
+    // A real full-screen Space or window drag would take over the screen and the mouse.
+    override func toggleFullScreen(_ sender: Any?) { onToggleFullScreen?() }
 
-    override func performDrag(with event: NSEvent) {
-        if let onMoveWindow { onMoveWindow() } else { super.performDrag(with: event) }
+    override func performDrag(with event: NSEvent) { onMoveWindow?() }
+
+    override func close() {
+        closed = true
+        super.close()
     }
 }
 
@@ -431,7 +436,10 @@ private struct TestSessionVideoSurface: NSViewRepresentable {
 
 @Suite(.serialized)
 @MainActor private struct SessionWindowTests {
-    @Test(.timeLimit(.minutes(1)), arguments: SessionZoom.allCases)
+    // AppKit delivers mouse events only to a window on screen.
+    @Test(.timeLimit(.minutes(1)),
+          .enabled(if: WindowTests.enabled, "会在屏幕上打开窗口，默认不跑；要跑请设 MAC_DESKTOP_WINDOW_TESTS=1"),
+          arguments: SessionZoom.allCases)
     func sessionWindowForwardsPictureClickToHost(zoom: SessionZoom) async throws {
         let clock = ReconnectClock()
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
@@ -642,7 +650,9 @@ private struct TestSessionVideoSurface: NSViewRepresentable {
 
     // The app's three event waits stop at 15 s each only to keep a lost AppKit
     // event from hanging (DKS-494), so this waits longer than all of them.
-    @Test(.timeLimit(.minutes(2)), .enabled(if: ProcessInfo.processInfo.environment["CODEX_SANDBOX"] != "seatbelt",
+    @Test(.timeLimit(.minutes(2)),
+          .enabled(if: WindowTests.enabled, "会在屏幕上打开窗口，默认不跑；要跑请设 MAC_DESKTOP_WINDOW_TESTS=1"),
+          .enabled(if: ProcessInfo.processInfo.environment["CODEX_SANDBOX"] != "seatbelt",
                                           "Seatbelt provides AppKit windows without an NSScreen"),
           .enabled(if: consoleIsUnlocked, "A native full-screen Space needs an unlocked console session"))
     func sessionWindowEntersAndExitsNativeSpace() async throws {
@@ -722,7 +732,6 @@ private struct TestSessionVideoSurface: NSViewRepresentable {
         } permissions: {
             EmptyView()
         })
-        window.makeKeyAndOrderFront(nil)
         window.contentView?.layoutSubtreeIfNeeded()
 
         await fixture.peer.onPathChange?(.failed)
@@ -736,7 +745,9 @@ private struct TestSessionVideoSurface: NSViewRepresentable {
         })
     }
 
-    @Test(.timeLimit(.minutes(1)))
+    // AppKit delivers mouse events only to a window on screen.
+    @Test(.timeLimit(.minutes(1)),
+          .enabled(if: WindowTests.enabled, "会在屏幕上打开窗口，默认不跑；要跑请设 MAC_DESKTOP_WINDOW_TESTS=1"))
     func holdingOutsideThePictureEntersFullScreenAndDraggingMovesTheWindow() async throws {
         let fixture = try await ControllerFixture()
         defer { fixture.connection.finish() }
@@ -788,7 +799,6 @@ private struct TestSessionVideoSurface: NSViewRepresentable {
             EmptyView()
         })
         if NSScreen.main != nil { window.center() }
-        window.makeKeyAndOrderFront(nil)
         window.contentView?.layoutSubtreeIfNeeded()
         return window
     }
@@ -806,7 +816,7 @@ private struct TestSessionVideoSurface: NSViewRepresentable {
 
         try #require(window.standardWindowButton(.closeButton)).performClick(nil)
         #expect(returnedToHostList == 1)
-        #expect(!window.isVisible)
+        #expect(window.closed)
         // Like「断开」: the host hears it over the input channel and the Go service, and nothing reconnects.
         #expect(fixture.peer.sessionEndsSent.count == 1)
         try #require(await waitFor(loopbackHangLimit) {

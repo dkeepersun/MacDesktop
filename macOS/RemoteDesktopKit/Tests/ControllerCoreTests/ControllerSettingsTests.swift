@@ -706,7 +706,9 @@ private let panPicture = CGSize(width: 1000, height: 900)
     #expect(options.contains(.autoHideMenuBar) == !hidesMenuBar)
 }
 
-@Test(.enabled(if: NSScreen.main != nil, "Filling the screen needs a display"))
+// Fills the screen and hides the Dock for real, so it runs only when asked for.
+@Test(.enabled(if: WindowTests.enabled, "会在屏幕上打开窗口，默认不跑；要跑请设 MAC_DESKTOP_WINDOW_TESTS=1"),
+      .enabled(if: NSScreen.main != nil, "Filling the screen needs a display"))
 @MainActor func currentSpaceFullScreenCoversTheScreenAndRestoresTheWindow() throws {
     let defaults = isolatedDefaults()
     let preferences = ControllerPreferences(defaults: defaults)
@@ -797,7 +799,9 @@ private let panPicture = CGSize(width: 1000, height: 900)
     again.close()
 }
 
-@Test(.enabled(if: NSScreen.main != nil, "Filling the screen needs a display"))
+// Fills the screen for real, so it runs only when asked for.
+@Test(.enabled(if: WindowTests.enabled, "会在屏幕上打开窗口，默认不跑；要跑请设 MAC_DESKTOP_WINDOW_TESTS=1"),
+      .enabled(if: NSScreen.main != nil, "Filling the screen needs a display"))
 @MainActor func currentSpaceFullScreenKeepsTheRememberedFrameOfTheWindow() throws {
     let defaults = isolatedDefaults()
     let preferences = ControllerPreferences(defaults: defaults)
@@ -866,7 +870,7 @@ private let panPicture = CGSize(width: 1000, height: 900)
     let window = SessionWindow(contentRect: CGRect(x: 0, y: 0, width: 480, height: 270), controller: session.controller,
                                defaults: defaults, preferences: preferences)
     defer { window.close() }
-    window.orderFront(nil)
+    // The window is never put on screen (DKS-526): filling the screen only sets its frame.
     let screen = try #require(window.screen)
 
     window.perform(.fullScreen)
