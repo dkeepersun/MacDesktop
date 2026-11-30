@@ -125,7 +125,7 @@ public enum ControllerStartupPhase: Equatable, Sendable {
     /// Registering with the device credential: the sign-in window shows 「正在连接 Go 服务…」.
     case connecting
     /// The registration with the device credential failed before the main window opened: the sign-in window
-    /// shows why, with 「重试」 and 「修改服务器地址」. The controller keeps trying by itself where that can help.
+    /// shows why, with 「重试」 and 「修改 Go 服务地址」. The controller keeps trying by itself where that can help.
     case failed(ServerConnectionFailure)
     /// Registered: the main window. Losing the network later keeps it; only a rejected credential (`4007`),
     /// signing out or another Go service address returns to the sign-in window.

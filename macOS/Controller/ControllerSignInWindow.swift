@@ -66,7 +66,7 @@ struct ControllerSignInWindow: View {
                     .truncationMode(.middle)
             }
             HStack {
-                Button("修改服务器地址…") { editsServerAddress = true }
+                Button("修改 Go 服务地址…") { editsServerAddress = true }
                 if account.credential != nil {
                     // For example to sign in with another account when this one keeps being refused.
                     Button("退出登录") { Task { await controller.signOut() } }

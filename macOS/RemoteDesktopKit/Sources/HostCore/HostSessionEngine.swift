@@ -412,6 +412,15 @@ public enum HostSessionState: Equatable, Sendable {
         }
     }
 
+    /// Stops the checks `startPermissionChecks` began, after the host signed out (DKS-524).
+    public func stopPermissionChecks() {
+        guard permissionChecksStarted else { return }
+        permissionChecksStarted = false
+        permissionMonitor?.cancel()
+        permissionMonitor = nil
+        invalidateScreenCheck()
+    }
+
     deinit {
         permissionMonitor?.cancel()
         screenCheck?.cancel()

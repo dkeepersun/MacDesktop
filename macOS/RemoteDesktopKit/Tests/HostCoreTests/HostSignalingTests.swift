@@ -4594,7 +4594,7 @@ private enum HostEndWhileSignalingIsDown: CaseIterable {
     let row = engine.menuStatus(goService: signaling.connectionState).goService
     #expect(row.detail == "未登录 · 登录…")
     #expect(row.action == .openSignIn)
-    #expect(signaling.signInNotice == .accountRequired)
+    #expect(signaling.signInNotice == nil)
     #expect(signInRequests == 1)
     // A retryable initial close would start a second attempt after one second.
     try await Task.sleep(for: .seconds(2))
@@ -5646,7 +5646,7 @@ private let accountServerAddress = "https://desktop.example:9443"
         return socket
     }
     #expect(signaling.connectionState == .accountRequired)
-    #expect(signaling.signInNotice == .accountRequired)
+    #expect(signaling.signInNotice == nil)
 
     await account.signIn(email: "owner@example.com", password: "correct horse battery")
     try await waitUntil { sockets.count == 1 && signaling.connectionState == .connected }
@@ -5691,7 +5691,7 @@ private let accountServerAddress = "https://desktop.example:9443"
         AccountSocket(exit: .credentialRejected)
     }
     try await waitUntil { refused.connectionState == .accountRequired }
-    #expect(refused.signInNotice == .accountRequired)
+    #expect(refused.signInNotice == nil)
 }
 
 @Test(.timeLimit(.minutes(1))) @MainActor func signingInWhileSigningOutKeepsTheNewConnection() async throws {

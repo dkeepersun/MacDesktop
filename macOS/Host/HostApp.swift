@@ -284,7 +284,7 @@ private struct HostSetup: View {
         }
         HStack {
             Button("重试", action: onboarding.retry)
-            Button("修改服务器地址", action: signInAgain)
+            Button("修改 Go 服务地址", action: signInAgain)
         }
     }
 
