@@ -91,7 +91,7 @@ func (s *signaling) rememberEndedSession(current *session, reason disconnectReas
 		last := *quality
 		ended.Quality = &last
 	}
-	s.logSessionEnd(current, ended)
+	s.recordEndedSession(current, ended)
 	s.recentSessions = append(s.recentSessions, ended)
 	if excess := len(s.recentSessions) - maxRecentSessions; excess > 0 {
 		s.recentSessions = slices.Delete(s.recentSessions, 0, excess)

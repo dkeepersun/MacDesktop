@@ -1,20 +1,12 @@
 package main
 
 import (
-	"bufio"
 	"crypto/rand"
-	"encoding/json"
-	"errors"
-	"log"
-	"os"
 	"path/filepath"
-	"regexp"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 	"unicode/utf8"
 )
@@ -22,7 +14,7 @@ import (
 // The event log (DKS-513) records what the admin console's 「事件」 page shows: devices coming online
 // and going offline, sign-ins, sessions, share codes, the admin's changes and the Go service starting
 // and stopping. Events go to one JSONL file per UTC day in the data directory's events/ (0700, files
-// 0600), and files older than eventRetentionDays are deleted.
+// 0600), and only the files of the last eventRetentionDays days are kept (event_files.go).
 //
 // An event holds only the fields of event: times, names, emails, addresses and reasons. It never holds
 // a password, a device credential or its digest, a share code or its digest, a TURN secret, a session
@@ -31,9 +23,15 @@ import (
 // Signaling records events while it holds s.mu, so record never blocks: it hands the event to a
 // bounded queue that one goroutine writes out. A full queue drops the event and counts it; a failed
 // write is logged once and changes nothing else.
+//
+// Anyone who can reach the Go service can cause failed sign-ins without signing in (DKS-530), so what
+// they cost is bounded: the warning counts them in fixed buckets per address (event_alerts.go),
+// failures the sign-in limit does not count are folded into one line per address, reason and minute,
+// and each day file stops growing at maxEventFileBytes.
 
 const (
-	eventLogDirname    = "events"
+	eventLogDirname = "events"
+	// eventRetentionDays day files are kept: today's and the 29 before it.
 	eventRetentionDays = 30
 	eventQueueSize     = 1024
 	// recentEventsKept bounds the events kept in memory for the page's live updates.
@@ -41,10 +39,8 @@ const (
 	// maxEventFieldRunes bounds every text field: a device chooses its own name.
 	maxEventFieldRunes = 256
 	maxEventLineBytes  = 64 << 10
-	// A same-IP burst of failed sign-ins the overview warns about.
-	loginAlertWindow    = 5 * time.Minute
-	loginAlertThreshold = 10
-	maxTrackedAlertIPs  = 4096
+	// maxEventFileBytes bounds one day file; the events after it are counted, not written.
+	maxEventFileBytes = 50 << 20
 	// How long a page waits for the events recorded before it to reach the files.
 	eventQueryWait = 2 * time.Second
 	eventCloseWait = 5 * time.Second
@@ -72,6 +68,8 @@ const (
 	eventDeviceRemoved        eventType = "admin.deviceRemoved"
 	eventServiceStarted       eventType = "service.started"
 	eventServiceStopped       eventType = "service.stopped"
+	// eventLogFull is the last line of a day file that reached maxEventFileBytes.
+	eventLogFull eventType = "service.eventLogFull"
 )
 
 // eventTypes lists every type in the order the page's type filter offers them, with its label.
@@ -98,6 +96,7 @@ var eventTypes = []struct {
 	{eventDeviceRemoved, "移除设备"},
 	{eventServiceStarted, "Go 服务启动"},
 	{eventServiceStopped, "Go 服务停止"},
+	{eventLogFull, "事件文件已满"},
 }
 
 // eventCategories group the types by the part before the dot, for the type filter.
@@ -142,13 +141,25 @@ func (r eventResult) label() string {
 }
 
 // Reasons of failed sign-ins: a wrong password, the limit on failures, or a credential that no longer
-// works.
+// works. Only loginWrongPassword and loginAdminWrongPassword count against the sign-in limit, so only
+// they are written one line per failure; the others are folded (foldedFailure).
 const (
-	loginWrongPassword     = "邮箱或密码错误"
-	loginRateLimited       = "尝试次数过多，已限速"
-	loginCredentialRevoked = "设备凭证失效"
-	loginNoCredential      = "没有设备凭证，需要登录"
+	loginWrongPassword      = "邮箱或密码错误"
+	loginAdminWrongPassword = "用户名或密码错误"
+	loginRateLimited        = "尝试次数过多，已限速"
+	loginCredentialRevoked  = "设备凭证失效"
+	loginNoCredential       = "没有设备凭证，需要登录"
 )
+
+// Reasons several kinds of event share.
+const (
+	reasonNotSaved     = "没能保存"
+	reasonServiceError = "Go 服务出错"
+)
+
+// unknownAccount stands for the email of a failed sign-in that is no account's: it may be anything
+// that was typed, a password among them.
+const unknownAccount = "未知账号"
 
 // adminConsoleDevice is the device of the admin's own events.
 const adminConsoleDevice = "管理台"
@@ -172,6 +183,9 @@ type event struct {
 	DurationSeconds *int64 `json:"durationSeconds,omitempty"`
 	// Quality sums up the last report of an ended session (DKS-512).
 	Quality string `json:"quality,omitempty"`
+	// Count is how many more failures of the same address and reason the minute's first line left
+	// unwritten (foldedFailure).
+	Count int `json:"count,omitempty"`
 
 	seq uint64 // the position in this run's log, from ID
 }
@@ -189,16 +203,41 @@ func (e *event) truncate() {
 	}
 }
 
+// folds reports whether a failure is folded: one the sign-in limit does not count, which anyone can
+// repeat as fast as they can send requests.
+func (e event) folds() bool {
+	return e.Type == eventLoginFailed && e.Reason != loginWrongPassword && e.Reason != loginAdminWrongPassword
+}
+
+type foldKey struct {
+	address string // alertAddress
+	reason  string
+}
+
+// foldedFailure is the failures of one address and reason in one minute after the first, which was
+// written: they are written as one line with Count when the minute is over.
+type foldedFailure struct {
+	minute int64
+	count  int
+	last   event
+}
+
 type eventLog struct {
 	dir   string // "": memory only
 	now   func() time.Time
 	boot  string // tells this run's event IDs from earlier runs'
 	queue chan event
 	done  chan struct{}
-	// dropped counts the events a full queue turned away.
-	dropped atomic.Uint64
+	// dropped counts the events a full queue turned away; overLimit those a full day file did.
+	dropped   atomic.Uint64
+	overLimit atomic.Uint64
+	// maxFileBytes is maxEventFileBytes; tests make it smaller.
+	maxFileBytes int64
 	// alerted runs, on its own goroutine, when an address reaches loginAlertThreshold.
 	alerted func()
+	// Set while a failure is being logged, so it is logged once (event_files.go).
+	cleanupFailing atomic.Bool
+	readFailing    atomic.Bool
 
 	mu             sync.Mutex
 	closed         bool
@@ -207,7 +246,8 @@ type eventLog struct {
 	writtenChanged chan struct{}
 	recent         []event // the last recentEventsKept, oldest first
 	changed        chan struct{}
-	loginFailures  map[string][]time.Time
+	loginFailures  map[string]*failureBuckets
+	folded         map[foldKey]*foldedFailure
 	dropping       bool
 }
 
@@ -225,17 +265,14 @@ func startEventLog(dataDir string, queueSize int, now func() time.Time) *eventLo
 // newIdleEventLog is an event log whose writer has not started.
 func newIdleEventLog(dataDir string, queueSize int, now func() time.Time) *eventLog {
 	l := &eventLog{
-		now: now, boot: strings.ToLower(randomEventBoot()), queue: make(chan event, queueSize), done: make(chan struct{}),
-		writtenChanged: make(chan struct{}), changed: make(chan struct{}), loginFailures: make(map[string][]time.Time),
+		now: now, boot: strings.ToLower(rand.Text()[:10]), queue: make(chan event, queueSize), done: make(chan struct{}),
+		maxFileBytes: maxEventFileBytes, writtenChanged: make(chan struct{}), changed: make(chan struct{}),
+		loginFailures: make(map[string]*failureBuckets), folded: make(map[foldKey]*foldedFailure),
 	}
 	if dataDir != "" {
 		l.dir = filepath.Join(dataDir, eventLogDirname)
 	}
 	return l
-}
-
-func randomEventBoot() string {
-	return rand.Text()[:10]
 }
 
 // record adds an event, stamped with the current time unless it has one. It never blocks.
@@ -259,6 +296,65 @@ func (l *eventLog) record(e event) {
 	if e.Type == eventLoginFailed {
 		l.countLoginFailure(e.IP, e.Time)
 	}
+	if e.folds() && l.fold(e) {
+		return
+	}
+	l.enqueue(e)
+}
+
+// fold reports whether a folded failure is left unwritten for now: it is not the first of its address
+// and reason this minute. The caller holds l.mu.
+func (l *eventLog) fold(e event) bool {
+	key := foldKey{address: alertAddress(e.IP), reason: e.Reason}
+	minute := e.Time.Unix() / 60
+	if folded := l.folded[key]; folded != nil {
+		if folded.minute == minute {
+			folded.count++
+			folded.last = e
+			return true
+		}
+		l.writeFolded(key, folded)
+	}
+	if len(l.folded) >= maxTrackedAlertIPs {
+		l.flushFoldedBefore(minute)
+	}
+	if len(l.folded) < maxTrackedAlertIPs {
+		l.folded[key] = &foldedFailure{minute: minute}
+	}
+	return false
+}
+
+// writeFolded writes the failures a minute folded, if any, and forgets them. The caller holds l.mu.
+func (l *eventLog) writeFolded(key foldKey, folded *foldedFailure) {
+	delete(l.folded, key)
+	if folded.count > 0 {
+		summary := folded.last
+		summary.Count = folded.count
+		l.enqueue(summary)
+	}
+}
+
+// flushFoldedBefore writes what the minutes before minute folded. The caller holds l.mu.
+func (l *eventLog) flushFoldedBefore(minute int64) {
+	for key, folded := range l.folded {
+		if folded.minute < minute {
+			l.writeFolded(key, folded)
+		}
+	}
+}
+
+// flushFolded writes what the minutes that are over folded. The writer runs it every minute.
+func (l *eventLog) flushFolded() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if !l.closed {
+		l.flushFoldedBefore(l.now().Unix() / 60)
+	}
+}
+
+// enqueue gives the event its ID and queues it, or drops and counts it when the queue is full. The
+// caller holds l.mu.
+func (l *eventLog) enqueue(e event) {
 	e.seq = l.seq + 1
 	e.ID = l.boot + "-" + strconv.FormatUint(e.seq, 10)
 	select {
@@ -266,7 +362,7 @@ func (l *eventLog) record(e event) {
 	default:
 		if l.dropped.Add(1); !l.dropping {
 			l.dropping = true
-			log.Printf("event log: the write queue is full; dropping events until it drains")
+			logEventProblem("the write queue is full; dropping events until it drains")
 		}
 		return
 	}
@@ -274,76 +370,13 @@ func (l *eventLog) record(e event) {
 	l.seq = e.seq
 	l.recent = append(l.recent, e)
 	if excess := len(l.recent) - recentEventsKept; excess > 0 {
-		l.recent = slices.Delete(l.recent, 0, excess)
+		l.recent = l.recent[excess:]
 	}
 	close(l.changed)
 	l.changed = make(chan struct{})
 }
 
-// countLoginFailure keeps the failed sign-ins of the last loginAlertWindow by address. The caller
-// holds l.mu.
-func (l *eventLog) countLoginFailure(ip string, at time.Time) {
-	if ip == "" {
-		return
-	}
-	recent := l.recentFailures(ip, at)
-	if recent == nil && len(l.loginFailures) >= maxTrackedAlertIPs {
-		for key := range l.loginFailures {
-			l.recentFailures(key, at)
-		}
-		if len(l.loginFailures) >= maxTrackedAlertIPs {
-			return
-		}
-	}
-	l.loginFailures[ip] = append(recent, at)
-	if len(l.loginFailures[ip]) == loginAlertThreshold && l.alerted != nil {
-		go l.alerted()
-	}
-}
-
-// recentFailures drops an address's failures older than loginAlertWindow. The caller holds l.mu.
-func (l *eventLog) recentFailures(ip string, now time.Time) []time.Time {
-	cutoff := now.Add(-loginAlertWindow)
-	times := slices.DeleteFunc(l.loginFailures[ip], func(t time.Time) bool { return !t.After(cutoff) })
-	if len(times) == 0 {
-		delete(l.loginFailures, ip)
-		return nil
-	}
-	l.loginFailures[ip] = times
-	return times
-}
-
-// loginAlert is an address with too many failed sign-ins, as the overview shows it.
-type loginAlert struct {
-	IP       string
-	Failures int
-}
-
-// loginAlerts lists the addresses with at least loginAlertThreshold failed sign-ins in the last
-// loginAlertWindow, the most failures first.
-func (l *eventLog) loginAlerts() []loginAlert {
-	if l == nil {
-		return nil
-	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	now := l.now()
-	var alerts []loginAlert
-	for ip := range l.loginFailures {
-		if failures := len(l.recentFailures(ip, now)); failures >= loginAlertThreshold {
-			alerts = append(alerts, loginAlert{IP: ip, Failures: failures})
-		}
-	}
-	slices.SortFunc(alerts, func(a, b loginAlert) int {
-		if a.Failures != b.Failures {
-			return b.Failures - a.Failures
-		}
-		return strings.Compare(a.IP, b.IP)
-	})
-	return alerts
-}
-
-// close stops taking events and waits a while for the queued ones to be written.
+// close writes what is folded, stops taking events and waits a while for the queued ones to be written.
 func (l *eventLog) close() {
 	if l == nil {
 		return
@@ -352,6 +385,9 @@ func (l *eventLog) close() {
 	if l.closed {
 		l.mu.Unlock()
 		return
+	}
+	for key, folded := range l.folded {
+		l.writeFolded(key, folded)
 	}
 	l.closed = true
 	close(l.queue)
@@ -388,154 +424,6 @@ func (l *eventLog) waitWritten(seq uint64, wait time.Duration) {
 	}
 }
 
-var eventFilePattern = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}\.jsonl$`)
-
-func eventFileName(t time.Time) string {
-	return t.UTC().Format(time.DateOnly) + ".jsonl"
-}
-
-// write is the writer goroutine: it appends each queued event to its day's file.
-func (l *eventLog) write() {
-	defer close(l.done)
-	var file *os.File
-	var day string
-	failing := false
-	defer func() {
-		if file != nil {
-			file.Close()
-		}
-	}()
-	if l.dir != "" {
-		l.removeExpired()
-	}
-	cleanup := time.NewTicker(time.Hour)
-	defer cleanup.Stop()
-	for {
-		select {
-		case <-cleanup.C:
-			if l.dir != "" {
-				l.removeExpired()
-			}
-		case e, ok := <-l.queue:
-			if !ok {
-				return
-			}
-			if l.dir == "" {
-				l.markWritten(e.seq)
-				continue
-			}
-			name := eventFileName(e.Time)
-			if file != nil && name != day {
-				file.Close()
-				file = nil
-				l.removeExpired()
-			}
-			err := l.append(&file, name, e)
-			day = name
-			if err != nil {
-				if file != nil {
-					file.Close()
-					file = nil
-				}
-				if !failing {
-					log.Printf("event log: %v; events are not saved until writing works again", err)
-				}
-			} else if failing {
-				log.Printf("event log: writing to %s works again", l.dir)
-			}
-			failing = err != nil
-			l.markWritten(e.seq)
-		}
-	}
-}
-
-// append writes one event to the day's file, opening it first when needed.
-func (l *eventLog) append(file **os.File, name string, e event) error {
-	line, err := json.Marshal(e)
-	if err != nil {
-		return err
-	}
-	if *file == nil {
-		if err := os.MkdirAll(l.dir, 0o700); err != nil {
-			return err
-		}
-		if err := os.Chmod(l.dir, 0o700); err != nil {
-			return err
-		}
-		opened, err := os.OpenFile(filepath.Join(l.dir, name),
-			os.O_WRONLY|os.O_APPEND|os.O_CREATE|syscall.O_NOFOLLOW, 0o600)
-		if err != nil {
-			return err
-		}
-		if err := opened.Chmod(0o600); err != nil {
-			opened.Close()
-			return err
-		}
-		*file = opened
-	}
-	_, err = (*file).Write(append(line, '\n'))
-	return err
-}
-
-// removeExpired deletes the day files from before the retention period.
-func (l *eventLog) removeExpired() {
-	entries, err := os.ReadDir(l.dir)
-	if err != nil {
-		return
-	}
-	oldest := eventFileName(l.now().UTC().AddDate(0, 0, -eventRetentionDays))
-	for _, entry := range entries {
-		if name := entry.Name(); eventFilePattern.MatchString(name) && name < oldest {
-			if err := os.Remove(filepath.Join(l.dir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
-				log.Printf("event log: remove expired %s: %v", name, err)
-			}
-		}
-	}
-}
-
-// eventFilter is what the 「事件」 page filters by. Text fields match any part, ignoring case.
-type eventFilter struct {
-	// Type is a type, or a category: the part of the types before the dot.
-	Type    string
-	Account string
-	Device  string
-	IP      string
-	// From and To bound the time, both included; zero leaves that end open.
-	From, To time.Time
-}
-
-func containsFold(value, part string) bool {
-	return strings.Contains(strings.ToLower(value), strings.ToLower(part))
-}
-
-func (f eventFilter) matches(e event) bool {
-	if f.Type != "" && string(e.Type) != f.Type && !strings.HasPrefix(string(e.Type), f.Type+".") {
-		return false
-	}
-	if f.Account != "" && !containsFold(e.Account, f.Account) && !containsFold(e.PeerAccount, f.Account) {
-		return false
-	}
-	if f.Device != "" && !containsFold(e.Device, f.Device) && !containsFold(e.Peer, f.Device) {
-		return false
-	}
-	if f.IP != "" && !containsFold(e.IP, f.IP) {
-		return false
-	}
-	if !f.From.IsZero() && e.Time.Before(f.From) {
-		return false
-	}
-	return f.To.IsZero() || !e.Time.After(f.To)
-}
-
-// mayContain reports whether a day file can hold events the filter matches.
-func (f eventFilter) mayContain(name string) bool {
-	day := strings.TrimSuffix(name, ".jsonl")
-	if !f.From.IsZero() && day < f.From.UTC().Format(time.DateOnly) {
-		return false
-	}
-	return f.To.IsZero() || day <= f.To.UTC().Format(time.DateOnly)
-}
-
 // eventPosition is where the log stood: events after it are new.
 type eventPosition struct {
 	boot string
@@ -560,82 +448,6 @@ func (l *eventLog) position() eventPosition {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return eventPosition{boot: l.boot, seq: l.seq}
-}
-
-// query returns the events the filter matches, the latest first, at most limit of them (0: all), and
-// the position they go up to.
-func (l *eventLog) query(filter eventFilter, limit int) ([]event, eventPosition) {
-	if l == nil {
-		return nil, eventPosition{}
-	}
-	at := l.position()
-	l.waitWritten(at.seq, eventQueryWait)
-	if l.dir == "" {
-		l.mu.Lock()
-		defer l.mu.Unlock()
-		var matched []event
-		for _, e := range slices.Backward(l.recent) {
-			if e.seq <= at.seq && filter.matches(e) {
-				matched = append(matched, e)
-			}
-		}
-		if limit > 0 && len(matched) > limit {
-			matched = matched[:limit]
-		}
-		return matched, at
-	}
-	entries, err := os.ReadDir(l.dir)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		log.Printf("event log: read %s: %v", l.dir, err)
-	}
-	var names []string
-	for _, entry := range entries {
-		if eventFilePattern.MatchString(entry.Name()) && entry.Type().IsRegular() && filter.mayContain(entry.Name()) {
-			names = append(names, entry.Name())
-		}
-	}
-	slices.Sort(names)
-	var matched []event
-	for _, name := range slices.Backward(names) {
-		day := l.readDay(name, filter, at)
-		slices.SortStableFunc(day, func(a, b event) int { return b.Time.Compare(a.Time) })
-		matched = append(matched, day...)
-		if limit > 0 && len(matched) >= limit {
-			return matched[:limit], at
-		}
-	}
-	return matched, at
-}
-
-// readDay reads the matching events of one day file, skipping lines that do not decode and the events
-// this run recorded after at.
-func (l *eventLog) readDay(name string, filter eventFilter, at eventPosition) []event {
-	file, err := os.Open(filepath.Join(l.dir, name))
-	if err != nil {
-		log.Printf("event log: open %s: %v", name, err)
-		return nil
-	}
-	defer file.Close()
-	scanner := bufio.NewScanner(file)
-	scanner.Buffer(make([]byte, 0, 4096), maxEventLineBytes)
-	var matched []event
-	for scanner.Scan() {
-		var e event
-		if json.Unmarshal(scanner.Bytes(), &e) != nil || e.Type == "" {
-			continue
-		}
-		if position := parseEventPosition(e.ID); position.boot == at.boot {
-			if position.seq > at.seq {
-				continue
-			}
-			e.seq = position.seq
-		}
-		if filter.matches(e) {
-			matched = append(matched, e)
-		}
-	}
-	slices.Reverse(matched)
-	return matched
 }
 
 // since returns this run's events after the position, a channel closed at the next event, and the

@@ -39,12 +39,7 @@ var adminConsoleTemplate = template.Must(template.New("console").Funcs(template.
 		}
 		return t.Local().Format("2006-01-02 15:04")
 	},
-	"roleName": func(role deviceRole) string {
-		if role == roleHost {
-			return "主机"
-		}
-		return "控制端"
-	},
+	"roleName": roleLabel,
 }).Parse(adminConsoleSource))
 
 type adminConsole struct {
@@ -56,6 +51,8 @@ type adminConsole struct {
 	eventsCheck time.Duration
 	// Tests run this after a sign-in's password check, before its session is created.
 	signInChecked func()
+	// csvLimit is eventCSVLimit; tests make it smaller.
+	csvLimit int
 	// certificateExpiry reports when the TLS certificate the Go service presents expires; nil, or a
 	// zero time, when it serves plain HTTP.
 	certificateExpiry func() time.Time
@@ -130,6 +127,7 @@ func newAdminConsole(signaling *signaling, accounts *accountStore) *adminConsole
 		failures:    accounts.failures,
 		now:         accounts.now,
 		eventsCheck: eventsSessionCheck,
+		csvLimit:    eventCSVLimit,
 		startedAt:   accounts.now(),
 		sessions:    make(map[string]*consoleSession),
 	}
@@ -453,7 +451,7 @@ func (c *adminConsole) login(w http.ResponseWriter, r *http.Request) {
 	username := r.PostForm.Get("username")
 	address := clientAddress(r)
 	// The event names the admin only: never whatever else was typed as the username.
-	signIn := c.adminEvent(r, eventLoginFailed, "")
+	signIn := c.adminEvent(r, eventLoginFailed, unknownAccount)
 	if username == adminUsername {
 		signIn.Account = adminUsername
 	}
@@ -471,9 +469,9 @@ func (c *adminConsole) login(w http.ResponseWriter, r *http.Request) {
 		attempt.cancel()
 	}
 	if err != nil {
-		signIn.Reason = "用户名或密码错误"
+		signIn.Reason = loginAdminWrongPassword
 		if !errors.Is(err, errInvalidCredentials) {
-			signIn.Reason = "Go 服务出错"
+			signIn.Reason = reasonServiceError
 		}
 		c.signaling.events.record(signIn)
 		c.render(w, http.StatusUnauthorized, consolePage{Mode: "login", Username: username, Error: consoleErrorText(err)})
@@ -505,7 +503,7 @@ func (c *adminConsole) resetPassword(_ http.ResponseWriter, r *http.Request, _ s
 	password, err := c.accounts.resetToTemporaryPassword(accountID)
 	if err != nil {
 		log.Printf("reset password: %v", err)
-		c.recordAdminChange(r, eventPasswordReset, account.Email, resultFailed, "没能保存")
+		c.recordAdminChange(r, eventPasswordReset, account.Email, resultFailed, reasonNotSaved)
 		c.setNotice(session, "没能重置密码，请重试。", nil)
 		return
 	}
@@ -538,7 +536,7 @@ func (c *adminConsole) deleteAccount(_ http.ResponseWriter, r *http.Request, _ s
 	err := c.signaling.dropAccount(accountID, func() error { return c.accounts.deleteAccount(accountID) })
 	if err != nil {
 		log.Printf("delete account: %v", err)
-		c.recordAdminChange(r, eventAccountDeleted, account.Email, resultFailed, "没能保存")
+		c.recordAdminChange(r, eventAccountDeleted, account.Email, resultFailed, reasonNotSaved)
 		c.setNotice(session, "没能删除使用者，请重试。", nil)
 		return
 	}
@@ -601,7 +599,7 @@ func (c *adminConsole) removeDevice(_ http.ResponseWriter, r *http.Request, _ st
 	})
 	if err != nil {
 		log.Printf("remove device: %v", err)
-		removed.Result, removed.Reason = resultFailed, "没能保存"
+		removed.Result, removed.Reason = resultFailed, reasonNotSaved
 		c.signaling.events.record(removed)
 		c.setNotice(session, "没能移除设备，请重试。", nil)
 		return
