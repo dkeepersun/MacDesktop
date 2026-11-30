@@ -34,7 +34,8 @@ type sessionQuality struct {
 }
 
 // receiveSessionStats keeps a report from the session's own controller, which the caller checked,
-// unless it comes within minSessionStatsInterval of the last one. The caller holds s.mu.
+// unless it comes within minSessionStatsInterval of the last one or nothing is left of it once the
+// values out of range are dropped (DKS-528). The caller holds s.mu.
 func (s *signaling) receiveSessionStats(current *session, report sessionStats) {
 	now := s.statsClock()
 	if current.quality != nil && now.Sub(current.quality.receivedAt) < minSessionStatsInterval {
@@ -43,6 +44,11 @@ func (s *signaling) receiveSessionStats(current *session, report sessionStats) {
 	if dropped := report.keepValuesInRange(); dropped > 0 {
 		log.Printf("dropped %d session quality values from controller %s", dropped, current.controller.installationID)
 	}
+	if !report.hasValues() {
+		return
+	}
+	// The type and the authorization the controller sent are no part of the report (DKS-528).
+	report.envelope = envelope{}
 	if current.quality == nil {
 		current.quality = &sessionQuality{}
 	}
@@ -96,6 +102,13 @@ func (report *sessionStats) keepValuesInRange() int {
 	}
 	report.malformed = 0
 	return dropped
+}
+
+// hasValues reports whether the report carries any value besides its session.
+func (report *sessionStats) hasValues() bool {
+	return report.Path != "" || report.LocalCandidateType != "" || report.RemoteCandidateType != "" ||
+		report.RTTMs != nil || report.BitrateKbps != nil || report.FPS != nil || report.PacketLossPercent != nil ||
+		report.Width != nil || report.Height != nil || report.InputEchoMs != nil
 }
 
 // consoleQuality is a session's quality as the console shows it.
