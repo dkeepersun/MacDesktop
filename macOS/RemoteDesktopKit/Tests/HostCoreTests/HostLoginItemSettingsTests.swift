@@ -255,6 +255,41 @@ private extension HostLoginItemSettings {
     }
 }
 
+/// DKS-521: a login item that could not be registered, or could not be turned off, says which, and its button
+/// tries that again.
+@Test @MainActor func failedLoginItemUpdateOffersToTryTheSameChangeAgain() throws {
+    let suite = "HostLoginItemSettingsTests.\(UUID())"
+    let defaults = try #require(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let access = RecordingLoginItemAccess()
+    access.statusAfterRegister = .notRegistered
+    access.registrationFails = true
+    let settings = HostLoginItemSettings(access: access, defaults: defaults, bundlePath: installed)
+    #expect(settings.updateFailure == nil)
+
+    settings.setEnabled(true)
+    let notRegistered = try #require(settings.updateFailure)
+    #expect(notRegistered.message == "开机自动启动没注册上。")
+    #expect(notRegistered.buttonTitle == "重新注册开机自动启动")
+    access.statusAfterRegister = .enabled
+    access.registrationFails = false
+    notRegistered.retry()
+    #expect(settings.isEnabled)
+    #expect(settings.updateFailure == nil)
+
+    access.unregistrationFails = true
+    settings.setEnabled(false)
+    let stillOn = try #require(settings.updateFailure)
+    #expect(settings.isEnabled)
+    #expect(stillOn.message == "没能关掉开机自动启动。")
+    #expect(stillOn.buttonTitle == "再试一次关掉")
+    access.unregistrationFails = false
+    stillOn.retry()
+    #expect(!settings.isEnabled)
+    #expect(settings.updateFailure == nil)
+    #expect(access.actions == [.register, .register, .unregister, .unregister])
+}
+
 @MainActor private final class RecordingLoginItemAccess: HostLoginItemAccess {
     enum Action { case register, unregister, openSettings }
     enum RegistrationError: Error { case denied }

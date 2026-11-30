@@ -26,7 +26,8 @@ import RemoteCore
     /// wait for the Go service to set up the rest.
     private let restoredCredential: String?
     @ObservationIgnored private var lastStep: Step?
-    @ObservationIgnored private var waitsForPermissions = false
+    /// The problems the host had when it last looked: only a problem that is not in here opens the setup window.
+    @ObservationIgnored private var knownProblems: Set<Problem> = []
     /// The connecting step waited 15 seconds without an answer from the Go service.
     private var connectingTimedOut = false
     @ObservationIgnored private var connectingTimeout: Task<Void, Never>?
@@ -68,19 +69,44 @@ import RemoteCore
         }
     }
 
-    /// Opens the setup window once if anything needs it, and connects. A signed-in host registers in the
-    /// background and opens the window only for an old Host.app, a login item it could not register again
-    /// (DKS-506) or a missing permission.
+    /// Something the owner should handle in the setup window: the menu marks its 「打开主机窗口…」 item (DKS-521).
+    /// Signed out or missing a permission opens the window by itself; an old Host.app or a login item that could
+    /// not be registered (DKS-506) does not.
+    public var needsAttention: Bool {
+        step != .setUp || engine.permissions.requiresGuidance || legacyApp.isPresent || loginItem.updateFailed
+    }
+
+    /// What keeps the host from working until the owner acts, and so opens the setup window by itself.
+    private enum Problem: Hashable {
+        case signedOut, screenRecording, accessibility
+    }
+
+    /// While screen recording is being checked, it keeps the problem it had before the check.
+    private var problems: Set<Problem> {
+        switch step {
+        case .signIn: return [.signedOut]
+        case .connecting: return []
+        case .setUp: break
+        }
+        let permissions = engine.permissions
+        var problems: Set<Problem> = permissions.accessibility ? [] : [.accessibility]
+        switch permissions.screenRecording {
+        case .missing, .needsRestart: problems.insert(.screenRecording)
+        case .checking: if knownProblems.contains(.screenRecording) { problems.insert(.screenRecording) }
+        case .available: break
+        }
+        return problems
+    }
+
+    /// Opens the setup window if anything needs it, and connects. A signed-in host registers in the background and
+    /// opens the window only for a missing permission. From then on the window opens by itself only for a new
+    /// problem, so once the owner has closed it, it stays closed until a sign-out or a revoked permission.
     public func launch() {
-        signaling.onSignInRequired = { [weak self] in self?.showSetup() }
+        signaling.onSignInRequired = { [weak self] in self?.signInRequired() }
         loginItem.updateOnLaunch()
         lastStep = step
         if step == .setUp { beginSetUp() }
-        if step != .setUp || legacyApp.isPresent || loginItem.updateFailed {
-            showSetup()
-        } else {
-            showSetupOncePermissionsAreKnown()
-        }
+        showSetupForNewProblems()
         followStep()
         connect()
     }
@@ -108,41 +134,36 @@ import RemoteCore
         }
     }
 
+    /// Follows the step and the permissions.
     private func followStep() {
         withObservationTracking {
             _ = step
+            _ = engine.permissions
         } onChange: { [weak self] in
             Task { @MainActor in
                 guard let self else { return }
                 let current = self.step
                 if current != self.lastStep { self.waitForTheGoService() }
-                if current == .setUp, self.lastStep != .setUp {
-                    self.beginSetUp()
-                    if self.loginItem.updateFailed { self.showSetup() } else { self.showSetupOncePermissionsAreKnown() }
-                }
+                if current == .setUp, self.lastStep != .setUp { self.beginSetUp() }
                 // Signed out again: no permission checks until the next sign-in.
                 if current == .signIn, self.lastStep != .signIn { self.engine.stopPermissionChecks() }
                 self.lastStep = current
+                self.showSetupForNewProblems()
                 self.followStep()
             }
         }
     }
 
-    private func showSetupOncePermissionsAreKnown() {
-        let permissions = engine.permissions
-        if permissions.requiresGuidance {
-            showSetup()
-            return
-        }
-        guard permissions.screenRecording == .checking, !waitsForPermissions else { return }
-        waitsForPermissions = true
-        withObservationTracking {
-            _ = engine.permissions
-        } onChange: { [weak self] in
-            Task { @MainActor in
-                self?.waitsForPermissions = false
-                self?.showSetupOncePermissionsAreKnown()
-            }
-        }
+    /// The Go service refused the host's sign-in (`4007`): the window opens even when the host was signed out
+    /// already.
+    private func signInRequired() {
+        knownProblems.remove(.signedOut)
+        showSetupForNewProblems()
+    }
+
+    private func showSetupForNewProblems() {
+        let current = problems
+        if !current.isSubset(of: knownProblems) { showSetup() }
+        knownProblems = current
     }
 }
