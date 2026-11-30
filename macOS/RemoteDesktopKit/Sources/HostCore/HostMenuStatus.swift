@@ -41,8 +41,7 @@ extension HostGoServiceConnectionState {
         case .unavailable(let reason): .init("连不上 · \(reason)", action: .retryGoService)
         case .upgradeRequired(let minimumAppVersion):
             .init("连不上 · \(SignalingExit.upgradePrompt(minimumAppVersion: minimumAppVersion))", action: .retryGoService)
-        case .signedOut: .init("未登录账号", action: .openSignIn)
-        case .accountRequired: .init("连不上 · 需要登录账号", action: .openSignIn)
+        case .signedOut, .accountRequired: .init("未登录 · 登录…", action: .openSignIn)
         }
     }
 }

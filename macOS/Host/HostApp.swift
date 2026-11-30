@@ -1,6 +1,5 @@
 import AppKit
 import HostCore
-import Observation
 import RemoteCore
 import SwiftUI
 
@@ -31,13 +30,15 @@ struct HostApp: App {
                     if let notice = startup.engine.transferPresentation.notice {
                         Text(verbatim: notice).foregroundStyle(.secondary)
                     }
-                    HostPermissionRows(engine: startup.engine)
+                    // Permissions come after signing in (DKS-510).
+                    if startup.onboarding.step == .setUp {
+                        HostPermissionRows(engine: startup.engine)
+                    }
                     Divider()
+                    // While signed out, the Go service row reads 「未登录 · 登录…」 and opens the sign-in window.
                     if let signedIn = startup.account.credential {
                         Text(verbatim: "账号：\(signedIn.email)").foregroundStyle(.secondary)
                         Button("退出登录", action: startup.signOut)
-                    } else {
-                        Button("登录账号…", action: startup.showSetup)
                     }
                     TimelineView(.periodic(from: .now, by: 1)) { _ in
                         if startup.engine.canDisconnectSession {
@@ -81,7 +82,7 @@ struct HostApp: App {
 
         if let action {
             let (hint, perform): (String, () -> Void) = switch action {
-            case .retryGoService: ("重新连接 Go 服务", startup.connect)
+            case .retryGoService: ("重新连接 Go 服务", startup.onboarding.retry)
             case .openPermissions: ("打开权限设置", startup.showSetup)
             case .openSignIn: ("登录账号", startup.showSetup)
             case .showSessionRecovery(let guidance, let disconnectInstallationID):
@@ -204,8 +205,10 @@ private struct HostShareCodeRows: View {
     }
 }
 
-/// The setup window: shown on first launch, while signed out or missing a permission, and from the menu.
+/// The setup window: signing in comes first (DKS-510). Once the Go service accepts the host, it shows the rest:
+/// permissions, launch at login, automatic login and screen lock.
 private struct HostSetup: View {
+    let onboarding: HostOnboarding
     let engine: HostSessionEngine
     let account: AccountSignIn
     let signaling: HostSignaling
@@ -213,7 +216,10 @@ private struct HostSetup: View {
     let autoLogin: HostAutoLogin
     let screenLockSetting: HostScreenLockSetting
     let legacyApp: HostLegacyApp
+    let changeServerAddress: (String) -> Void
+    let signInAgain: () -> Void
     let signOut: () -> Void
+    @State private var serverAddress = ServerAddress.override()
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
@@ -231,70 +237,101 @@ private struct HostSetup: View {
                     }
                 }
             }
-            section("1. 权限", done: !engine.permissions.requiresGuidance) {
-                HostPermissionRows(engine: engine)
-            }
-            section("2. 账号", done: account.credential != nil) {
-                if let signedIn = account.credential {
-                    HStack {
-                        Text(verbatim: "已登录 \(signedIn.email)")
-                        Spacer()
-                        Button("退出登录", action: signOut)
-                    }
-                    Text(Self.signOutNote)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                } else {
-                    Text("用管理员给你开通的账号登录。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    switch signaling.signInNotice {
-                    case .offline:
-                        Text("主机现在离线，重新登录后自动上线。")
-                            .font(.caption)
-                            .foregroundStyle(.red)
-                    case .accountRequired:
-                        Text("Go 服务只接受登录了账号的主机。登录后自动上线，只有登录同一账号的控制端能看到这台主机。")
-                            .font(.caption)
-                            .foregroundStyle(.red)
-                    case nil:
-                        EmptyView()
-                    }
-                    AccountSignInForm(account)
-                        .frame(minHeight: 220)
+            section("1. 登录", done: onboarding.step == .setUp) {
+                switch onboarding.step {
+                case .signIn: signInStep
+                case .connecting: connectingStep
+                case .setUp: signedInStep
                 }
             }
-            section("3. 开机自动启动", done: loginItem.isEnabled) {
-                HostLoginItemRows(loginItem: loginItem)
+            if onboarding.step == .setUp {
+                setUpSteps
             }
-            section("4. 开机自动登录", done: autoLogin.isEnabled) {
-                Text(autoLogin.detail)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                if let title = autoLogin.settingsButtonTitle {
-                    Button(title, action: autoLogin.openSettings)
-                }
+        }
+    }
+
+    @ViewBuilder private var signInStep: some View {
+        Text("用管理员给你开通的账号登录。主机连上 Go 服务后，再设置权限和开机自动启动。")
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+        if signaling.signInNotice == .offline {
+            Text("主机现在离线，重新登录后自动上线。")
+                .font(.caption)
+                .foregroundStyle(.red)
+        }
+        LabeledContent("Go 服务地址") {
+            TextField("Go 服务地址", text: $serverAddress, prompt: Text(verbatim: ServerAddress.builtIn))
+                .textFieldStyle(.roundedBorder)
+                .disabled(account.isWorking)
+                .onChange(of: serverAddress) { changeServerAddress(serverAddress) }
+        }
+        AccountSignInForm(account)
+            .frame(minHeight: 220)
+    }
+
+    @ViewBuilder private var connectingStep: some View {
+        if let problem = onboarding.connectionProblem {
+            Text(problem)
+                .font(.caption)
+                .foregroundStyle(.red)
+                .fixedSize(horizontal: false, vertical: true)
+        } else {
+            HStack(spacing: 6) {
+                ProgressView().controlSize(.small)
+                Text("正在连接 Go 服务…").foregroundStyle(.secondary)
             }
-            section("5. 不自动锁屏", done: screenLockSetting.isOff) {
-                Text(screenLockSetting.detail)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                if let title = screenLockSetting.settingsButtonTitle {
-                    Button(title, action: screenLockSetting.openSettings)
-                }
+        }
+        HStack {
+            Button("重试", action: onboarding.retry)
+            Button("修改服务器地址", action: signInAgain)
+        }
+    }
+
+    @ViewBuilder private var signedInStep: some View {
+        if let signedIn = account.credential {
+            HStack {
+                Text(verbatim: "已登录 \(signedIn.email)")
+                Spacer()
+                Button("退出登录", action: signOut)
             }
-            if account.credential != nil {
-                section("分享给别人（可选）", done: signaling.shareCode.code != nil) {
-                    HostShareCodeRows(account: account, signaling: signaling)
-                }
+        }
+        Text(Self.signOutNote)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+    }
+
+    @ViewBuilder private var setUpSteps: some View {
+        section("2. 权限", done: !engine.permissions.requiresGuidance) {
+            HostPermissionRows(engine: engine)
+        }
+        section("3. 开机自动启动", done: loginItem.isEnabled) {
+            HostLoginItemRows(loginItem: loginItem)
+        }
+        section("4. 开机自动登录", done: autoLogin.isEnabled) {
+            Text(autoLogin.detail)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            if let title = autoLogin.settingsButtonTitle {
+                Button(title, action: autoLogin.openSettings)
             }
-            if !engine.permissions.requiresGuidance, account.credential != nil, loginItem.isEnabled,
-               signaling.connectionState == .connected {
-                Label("主机已就绪，控制端登录同一账号即可连接。", systemImage: "checkmark.circle.fill")
-                    .foregroundStyle(.green)
+        }
+        section("5. 不自动锁屏", done: screenLockSetting.isOff) {
+            Text(screenLockSetting.detail)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            if let title = screenLockSetting.settingsButtonTitle {
+                Button(title, action: screenLockSetting.openSettings)
             }
+        }
+        section("分享给别人（可选）", done: signaling.shareCode.code != nil) {
+            HostShareCodeRows(account: account, signaling: signaling)
+        }
+        if !engine.permissions.requiresGuidance, loginItem.isEnabled, signaling.connectionState == .connected {
+            Label("主机已就绪，控制端登录同一账号即可连接。", systemImage: "checkmark.circle.fill")
+                .foregroundStyle(.green)
         }
     }
 
@@ -396,7 +433,8 @@ private final class HostStartup: NSObject, NSApplicationDelegate, NSWindowDelega
     private let screenLockSetting = HostScreenLockSetting()
     private let legacyApp = HostLegacyApp()
     private lazy var identity = InstallationIdentity(name: UserDefaults.standard.string(forKey: "hostName"))
-    private lazy var serverAddress = ServerAddress.resolve()
+    private var serverAddressOverride = ServerAddress.override()
+    private lazy var serverAddress = ServerAddress.resolve(override: serverAddressOverride)
     lazy var account = AccountSignIn(
         device: AccountDevice(role: .host, installationID: identity.id, name: identity.name),
         serverAddress: serverAddress, storage: KeychainDeviceCredentialStore(for: .host)
@@ -407,6 +445,8 @@ private final class HostStartup: NSObject, NSApplicationDelegate, NSWindowDelega
         power: SystemHostPowerManagement(),
         notifications: SystemHostNotifications(),
         access: SystemHostPermissionAccess(),
+        // Not before the host signs in (DKS-510): `onboarding` starts them.
+        startsPermissionChecks: false,
         displayModes: SessionDisplayModes(control: CoreGraphicsDisplayModes()),
         screenLock: SystemHostScreenLock(),
         secondsSinceLocalInput: HostLocalInput.secondsSinceLastInput,
@@ -417,6 +457,10 @@ private final class HostStartup: NSObject, NSApplicationDelegate, NSWindowDelega
                                                  confirmLargeFiles: FileTransferConfirmation.ask),
         revealDroppedFiles: { NSWorkspace.shared.activateFileViewerSelecting($0) },
         makePeer: WebRTCSessionFactory.monitoringHostEncoder().makePeer, send: signaling.send
+    )
+    lazy var onboarding = HostOnboarding(
+        account: account, signaling: signaling, engine: engine, loginItem: loginItem, legacyApp: legacyApp,
+        connect: { [weak self] in self?.connect() }, showSetup: { [weak self] in self?.showSetup() }
     )
     private var guide: NSWindow?
     private var settings: NSWindow?
@@ -479,8 +523,11 @@ private final class HostStartup: NSObject, NSApplicationDelegate, NSWindowDelega
     func showSetup() {
         if guide == nil {
             let content = HostWindowLayout.permissionGuide(
-                HostSetup(engine: engine, account: account, signaling: signaling, loginItem: loginItem,
-                          autoLogin: autoLogin, screenLockSetting: screenLockSetting, legacyApp: legacyApp,
+                HostSetup(onboarding: onboarding, engine: engine, account: account, signaling: signaling,
+                          loginItem: loginItem, autoLogin: autoLogin, screenLockSetting: screenLockSetting,
+                          legacyApp: legacyApp,
+                          changeServerAddress: { [weak self] in self?.changeServerAddress(to: $0) },
+                          signInAgain: { [weak self] in self?.signInAgain() },
                           signOut: { [weak self] in self?.signOut() })
             )
             guide = makeWindow(title: "设置主机", content: content)
@@ -505,6 +552,21 @@ private final class HostStartup: NSObject, NSApplicationDelegate, NSWindowDelega
         }
     }
 
+    /// The sign-in step's Go service address. A credential from another Go service no longer counts.
+    private func changeServerAddress(to override: String) {
+        ServerAddress.saveOverride(override, replacing: serverAddressOverride)
+        serverAddressOverride = override.trimmingCharacters(in: .whitespacesAndNewlines)
+        serverAddress = ServerAddress.resolve(override: serverAddressOverride)
+        account.serverAddressChanged(to: serverAddress)
+        connect()
+    }
+
+    /// Back to the sign-in step, from a host that has not connected with its new credential yet, to change the Go
+    /// service address: the credential belongs to the old one.
+    private func signInAgain() {
+        Task { await signaling.signOut(engine: engine) }
+    }
+
     func showSessionRecovery(reason: String, guidance: String, disconnectInstallationID: String?) {
         let alert = NSAlert()
         alert.messageText = reason
@@ -527,18 +589,10 @@ private final class HostStartup: NSObject, NSApplicationDelegate, NSWindowDelega
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        signaling.onSignInRequired = { [weak self] in self?.showSetup() }
-        // The host no longer registers with the access key (D-10): a host that is not signed in opens the setup
-        // window to sign in.
+        // The host no longer registers with the access key (D-10).
         LegacyAccessKey.remove(for: .host)
-        loginItem.updateOnLaunch()
-        // The setup window also shows an old Host.app to remove and a login item that could not be registered.
-        if account.credential == nil || legacyApp.isPresent || loginItem.updateFailed {
-            showSetup()
-        } else {
-            showGuideWhenPermissionStatusIsKnown()
-        }
-        connect()
+        // Signed out, it opens the sign-in window; signed in, it registers in the background (DKS-510).
+        onboarding.launch()
         diagnostics.startCheckpointing { [weak self] in
             guard let self else { return nil }
             return engine.sessionDiagnosticsText
@@ -549,20 +603,6 @@ private final class HostStartup: NSObject, NSApplicationDelegate, NSWindowDelega
         let address = serverAddress
         signaling.connect(engine: engine, name: identity.name, installationID: identity.id) {
             SignalingSocket(serverAddress: address, logSubsystem: "com.dkeepersun.macdesktop.host")
-        }
-    }
-
-    private func showGuideWhenPermissionStatusIsKnown() {
-        let permissions = engine.permissions
-        if permissions.requiresGuidance {
-            showSetup()
-            return
-        }
-        guard permissions.screenRecording == .checking else { return }
-        withObservationTracking {
-            _ = engine.permissions
-        } onChange: { [weak self] in
-            Task { @MainActor in self?.showGuideWhenPermissionStatusIsKnown() }
         }
     }
 

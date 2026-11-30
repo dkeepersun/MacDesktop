@@ -43,6 +43,9 @@ public enum HostSignInNotice: Equatable, Sendable {
     public private(set) var connectionState = HostGoServiceConnectionState.connecting
     /// The share code someone without an account controls this host with (DKS-488).
     public private(set) var shareCode: HostShareCodeStatus
+    /// The last device credential the Go service accepted: it sent a message after the host registered with it.
+    /// It refuses a credential it does not know by closing the connection instead (`4007`).
+    public private(set) var acceptedCredential: String?
     /// The account sign-in. The host registers with the device credential of its sign-in.
     public let account: AccountSignIn?
     /// Called after the Go service refused to register the host without an account or with its device
@@ -155,12 +158,15 @@ public enum HostSignInNotice: Equatable, Sendable {
         registeredCredential = account?.credential?.credential
         let registration = Self.registration(name: name, installationID: installationID,
                                              deviceCredential: registeredCredential)
-        connectionState = .connecting
+        // The Go service registers only signed-in devices (D-10, DKS-508): a host that is not signed in waits
+        // for its sign-in, which connects it, instead of being refused (DKS-510).
+        let waitsForSignIn = account != nil && registeredCredential == nil
+        connectionState = waitsForSignIn ? .accountRequired : .connecting
         let previous = connectionTask
         previous?.cancel()
         connectionTask = Task {
             await previous?.value
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, !waitsForSignIn else { return }
             await run(engine: engine, registration: registration, makeConnection: makeConnection)
         }
     }
@@ -260,6 +266,9 @@ public enum HostSignInNotice: Equatable, Sendable {
                 }, shouldReceive: {
                     guard self.shutdownTask == nil else { return false }
                     delay = 1
+                    if let credential = registration.deviceCredential, self.acceptedCredential != credential {
+                        self.acceptedCredential = credential
+                    }
                     return true
                 }, receiveShareCode: { message in
                     guard self.connection === socket else { return }

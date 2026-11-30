@@ -285,6 +285,7 @@ public enum HostSessionState: Equatable, Sendable {
     private var lastPoint = CGPoint.zero
     private var highestPostedMouseEventID: UInt64?
     private var scrollRemainder = SIMD2<Double>.zero
+    private var permissionChecksStarted = false
     @ObservationIgnored private var permissionMonitor: Task<Void, Never>?
     @ObservationIgnored private var isShuttingDown = false
     @ObservationIgnored private var screenCheck: Task<Void, Never>?
@@ -311,6 +312,7 @@ public enum HostSessionState: Equatable, Sendable {
         power: (any HostPowerManagement)? = nil,
         notifications: (any HostNotificationAccess)? = nil,
         access: any HostPermissionAccess,
+        startsPermissionChecks: Bool = true,
         displayModes: SessionDisplayModes? = nil,
         screenLock: (any HostScreenLock)? = nil,
         secondsSinceLocalInput: (@MainActor () -> TimeInterval)? = nil,
@@ -384,6 +386,18 @@ public enum HostSessionState: Equatable, Sendable {
         )
         power?.preventSystemSleep()
         fileTransfers?.scheduleStagingCleanup()
+        if startsPermissionChecks { startPermissionChecks() }
+        screenLock?.onChange = { [weak self] in
+            self?.refreshCaptureInterruption(restart: true)
+            self?.reportStatus()
+        }
+    }
+
+    /// Checks the permissions now and every two seconds from then on. The host does not check them before it signs
+    /// in (DKS-510): the screen recording check captures the display once.
+    public func startPermissionChecks() {
+        guard !permissionChecksStarted else { return }
+        permissionChecksStarted = true
         schedulePermissionCheck()
         scheduleNotificationPermissionCheck()
         permissionMonitor = Task { [weak self] in
@@ -395,10 +409,6 @@ public enum HostSessionState: Equatable, Sendable {
                 self?.refreshCaptureInterruption(restart: true)
                 self?.reportStatus()
             }
-        }
-        screenLock?.onChange = { [weak self] in
-            self?.refreshCaptureInterruption(restart: true)
-            self?.reportStatus()
         }
     }
 
@@ -1182,7 +1192,9 @@ public enum HostSessionState: Equatable, Sendable {
         let elapsed = sessionTiming?.elapsed(at: now) ?? .zero
         return HostMenuStatus(
             goService: goService.menuRow,
-            permissions: permissions.menuRow(notification: notificationPermissionStatus),
+            permissions: permissionChecksStarted
+                ? permissions.menuRow(notification: notificationPermissionStatus)
+                : HostMenuStatus.Row("登录后检测", action: .openSignIn),
             session: state.menuRow(controller: controllerName, elapsed: elapsed,
                                    captureInterruption: captureInterruption, installationID: controllerInstallationID),
             // After someone picked another mode on the Mac mini, the session's mode is no longer in effect.
