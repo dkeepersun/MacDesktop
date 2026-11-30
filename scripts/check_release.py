@@ -52,7 +52,7 @@ def check_dmg(work, dmg, name, version, revision):
             raise ValueError(f"{dmg.name}: expected bundle version {version}")
         if info.get("MacDesktopSourceRevision") != revision:
             raise ValueError(f"{dmg.name}: expected Git revision {revision}")
-        check_app_bundle(app)
+        check_app_bundle(app, signed=True)
         build = info["CFBundleVersion"]
         if len(build) != 12:
             raise ValueError(f"{dmg.name}: expected a YYYYMMDDHHmm build, got {build!r}")

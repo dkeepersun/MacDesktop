@@ -19,5 +19,18 @@
 	</dict>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>连接局域网中的 Go 信令服务和会话对端。</string>
+	<key>SUAutomaticallyUpdate</key>
+	<true/>
+	<key>SUEnableAutomaticChecks</key>
+	<true/>
+	<key>SUFeedURL</key>
+	<string>https://github.com/dkeepersun/MacDesktop/releases/latest/download/appcast-controller.xml</string>
+	<key>SUPublicEDKey</key>
+	<string>$(SPARKLE_PUBLIC_ED_KEY)</string>
+	<key>SURequireSignedFeed</key>
+	<true/>
+	<key>SUVerifyUpdateBeforeExtraction</key>
+	<true/>
+
 </dict>
 </plist>

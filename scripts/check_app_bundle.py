@@ -1,5 +1,6 @@
-"""Check the resources macOS reads from a built app bundle."""
+"""Check the resources macOS reads from a built app bundle, and with --signed its Sparkle signatures."""
 
+import argparse
 import plistlib
 import re
 import subprocess
@@ -14,7 +15,34 @@ BUNDLE_IDENTIFIERS = {
 }
 
 
-def check_app_bundle(app: Path) -> None:
+def code_signature(path: Path) -> tuple[tuple[str, tuple[str, ...]], bool]:
+    """Who signed `path` (team, certificate chain or ad hoc) and whether Hardened Runtime is on."""
+    details = subprocess.run(["codesign", "--display", "--verbose=4", path], check=True, timeout=30,
+                             capture_output=True, text=True).stderr
+    team = re.search(r"^TeamIdentifier=(.*)$", details, re.MULTILINE)
+    flags = re.search(r"^CodeDirectory .*flags=0x[0-9a-f]+\(([^)]*)\)", details, re.MULTILINE)
+    if team is None or flags is None:
+        raise ValueError(f"{path} is not signed")
+    authorities = re.findall(r"^Authority=(.*)$", details, re.MULTILINE)
+    signer = tuple(authorities) or (("adhoc",) if "adhoc" in flags.group(1).split(",") else ())
+    return (team.group(1), signer), "runtime" in flags.group(1).split(",")
+
+
+def check_sparkle_signatures(app: Path) -> None:
+    """Sparkle's helpers carry the app's own signature and Hardened Runtime (DKS-503)."""
+    app_signer, app_runtime = code_signature(app)
+    if not app_runtime:
+        raise ValueError(f"{app.name} must be signed with Hardened Runtime")
+    sparkle = app / "Contents/Frameworks/Sparkle.framework/Versions/Current"
+    for path in (sparkle / "Autoupdate", sparkle / "Updater.app", sparkle):
+        signer, runtime = code_signature(path)
+        if signer != app_signer:
+            raise ValueError(f"{path.relative_to(app)} is signed by {signer}, the app by {app_signer}")
+        if not runtime:
+            raise ValueError(f"{path.relative_to(app)} must be signed with Hardened Runtime")
+
+
+def check_app_bundle(app: Path, signed: bool = False) -> None:
     name = app.stem
     if name not in BUNDLE_IDENTIFIERS:
         raise ValueError(f"app must be named one of {sorted(BUNDLE_IDENTIFIERS)}")
@@ -37,9 +65,14 @@ def check_app_bundle(app: Path) -> None:
     if not re.fullmatch(r"[1-9][0-9]*", info.get("CFBundleVersion", "")):
         raise ValueError("CFBundleVersion must be a positive build number")
 
-    framework = contents / "Frameworks/WebRTC.framework"
-    if not framework.is_dir():
-        raise ValueError(f"Missing embedded framework: {framework}")
+    for framework in (contents / "Frameworks/WebRTC.framework", contents / "Frameworks/Sparkle.framework"):
+        if not framework.is_dir():
+            raise ValueError(f"Missing embedded framework: {framework}")
+    # Neither app uses App Sandbox, so Sparkle installs without its XPC services (DKS-503).
+    sparkle = contents / "Frameworks/Sparkle.framework"
+    for path in (sparkle / "XPCServices", sparkle / "Versions/Current/XPCServices"):
+        if path.exists() or path.is_symlink():
+            raise ValueError(f"Sparkle's XPC services must be removed: {path.relative_to(app)}")
     executable = contents / "MacOS" / info["CFBundleExecutable"]
     load_commands = subprocess.check_output(["otool", "-l", executable], text=True)
     rpath = "@executable_path/../Frameworks"
@@ -62,10 +95,16 @@ def check_app_bundle(app: Path) -> None:
         if file.read(4) != b"icns":
             raise ValueError(f"{icon.name} is not an ICNS image")
 
+    if signed:
+        check_sparkle_signatures(app)
+
 
 if __name__ == "__main__":
-    app = Path(sys.argv[1])
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--signed", action="store_true", help="also check the signatures of Sparkle's helpers")
+    parser.add_argument("app", type=Path)
+    arguments = parser.parse_args()
     try:
-        check_app_bundle(app)
+        check_app_bundle(arguments.app, signed=arguments.signed)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
-        sys.exit(f"{app}: {error}")
+        sys.exit(f"{arguments.app}: {error}")

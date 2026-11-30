@@ -19,6 +19,9 @@
 		BA0000000000000000000031 /* SessionWindow.swift in Sources */ = {isa = PBXBuildFile; fileRef = BA0000000000000000000032 /* SessionWindow.swift */; };
 		BA0000000000000000000033 /* ControllerSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BA0000000000000000000034 /* ControllerSettingsView.swift */; };
 		BA0000000000000000000035 /* ControllerSignInWindow.swift in Sources */ = {isa = PBXBuildFile; fileRef = BA0000000000000000000036 /* ControllerSignInWindow.swift */; };
+		BA0000000000000000000037 /* Sparkle in Frameworks */ = {isa = PBXBuildFile; productRef = BA0000000000000000000039 /* Sparkle */; };
+		BA0000000000000000000038 /* Sparkle in Frameworks */ = {isa = PBXBuildFile; productRef = BA000000000000000000003A /* Sparkle */; };
+		BA0000000000000000000041 /* SparkleControllerUpdater.swift in Sources */ = {isa = PBXBuildFile; fileRef = BA0000000000000000000040 /* SparkleControllerUpdater.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -35,19 +38,27 @@
 		BA0000000000000000000032 /* SessionWindow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionWindow.swift; sourceTree = "<group>"; };
 		BA0000000000000000000034 /* ControllerSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ControllerSettingsView.swift; sourceTree = "<group>"; };
 		BA0000000000000000000036 /* ControllerSignInWindow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ControllerSignInWindow.swift; sourceTree = "<group>"; };
+		BA000000000000000000003B /* Updates.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Updates.xcconfig; sourceTree = "<group>"; };
+		BA0000000000000000000040 /* SparkleControllerUpdater.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SparkleControllerUpdater.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
 		BA0000000000000000000009 /* Frameworks */ = {
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
-			files = (BA0000000000000000000003 /* HostCore in Frameworks */,);
+			files = (
+				BA0000000000000000000003 /* HostCore in Frameworks */,
+				BA0000000000000000000037 /* Sparkle in Frameworks */,
+			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 		BA000000000000000000000A /* Frameworks */ = {
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
-			files = (BA0000000000000000000004 /* ControllerCore in Frameworks */,);
+			files = (
+				BA0000000000000000000004 /* ControllerCore in Frameworks */,
+				BA0000000000000000000038 /* Sparkle in Frameworks */,
+			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXFrameworksBuildPhase section */
@@ -58,8 +69,15 @@
 			children = (
 				BA000000000000000000000C /* Host */,
 				BA000000000000000000000D /* Controller */,
+				BA000000000000000000003C /* Config */,
 				BA000000000000000000000E /* Products */,
 			);
+			sourceTree = "<group>";
+		};
+		BA000000000000000000003C /* Config */ = {
+			isa = PBXGroup;
+			children = (BA000000000000000000003B /* Updates.xcconfig */,);
+			path = Config;
 			sourceTree = "<group>";
 		};
 		BA000000000000000000000C /* Host */ = {
@@ -81,6 +99,7 @@
 				BA0000000000000000000032 /* SessionWindow.swift */,
 				BA0000000000000000000034 /* ControllerSettingsView.swift */,
 				BA0000000000000000000036 /* ControllerSignInWindow.swift */,
+				BA0000000000000000000040 /* SparkleControllerUpdater.swift */,
 				BA0000000000000000000026 /* InfoPlist.strings */,
 				BA000000000000000000002C /* Assets.xcassets */,
 			);
@@ -106,11 +125,15 @@
 				BA0000000000000000000012 /* Sources */,
 				BA0000000000000000000009 /* Frameworks */,
 				BA0000000000000000000023 /* Resources */,
+				BA0000000000000000000042 /* Prepare embedded Sparkle */,
 			);
 			buildRules = ();
 			dependencies = ();
 			name = Host;
-			packageProductDependencies = (BA000000000000000000001F /* HostCore */,);
+			packageProductDependencies = (
+				BA000000000000000000001F /* HostCore */,
+				BA0000000000000000000039 /* Sparkle */,
+			);
 			productName = Host;
 			productReference = BA0000000000000000000007 /* MacDesktop Host.app */;
 			productType = "com.apple.product-type.application";
@@ -122,11 +145,15 @@
 				BA0000000000000000000013 /* Sources */,
 				BA000000000000000000000A /* Frameworks */,
 				BA0000000000000000000024 /* Resources */,
+				BA0000000000000000000043 /* Prepare embedded Sparkle */,
 			);
 			buildRules = ();
 			dependencies = ();
 			name = Controller;
-			packageProductDependencies = (BA0000000000000000000020 /* ControllerCore */,);
+			packageProductDependencies = (
+				BA0000000000000000000020 /* ControllerCore */,
+				BA000000000000000000003A /* Sparkle */,
+			);
 			productName = Controller;
 			productReference = BA0000000000000000000008 /* MacDesktop Controller.app */;
 			productType = "com.apple.product-type.application";
@@ -142,7 +169,10 @@
 			hasScannedForEncodings = 0;
 			knownRegions = ("zh-Hans", Base);
 			mainGroup = BA000000000000000000000B;
-			packageReferences = (BA000000000000000000001E /* XCLocalSwiftPackageReference "RemoteDesktopKit" */,);
+			packageReferences = (
+				BA000000000000000000001E /* XCLocalSwiftPackageReference "RemoteDesktopKit" */,
+				BA000000000000000000003F /* XCRemoteSwiftPackageReference "Sparkle" */,
+			);
 			productRefGroup = BA000000000000000000000E /* Products */;
 			projectDirPath = "";
 			projectRoot = "";
@@ -174,6 +204,37 @@
 		};
 /* End PBXResourcesBuildPhase section */
 
+/* Begin PBXShellScriptBuildPhase section */
+		BA0000000000000000000042 /* Prepare embedded Sparkle */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = ();
+			inputFileListPaths = ();
+			inputPaths = ("$(TARGET_BUILD_DIR)/$(FRAMEWORKS_FOLDER_PATH)/Sparkle.framework",);
+			name = "Prepare embedded Sparkle";
+			outputFileListPaths = ();
+			outputPaths = ();
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "exec \"$SRCROOT/../scripts/prepare-embedded-sparkle.sh\"\n";
+		};
+		BA0000000000000000000043 /* Prepare embedded Sparkle */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = ();
+			inputFileListPaths = ();
+			inputPaths = ("$(TARGET_BUILD_DIR)/$(FRAMEWORKS_FOLDER_PATH)/Sparkle.framework",);
+			name = "Prepare embedded Sparkle";
+			outputFileListPaths = ();
+			outputPaths = ();
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "exec \"$SRCROOT/../scripts/prepare-embedded-sparkle.sh\"\n";
+		};
+/* End PBXShellScriptBuildPhase section */
+
 /* Begin PBXSourcesBuildPhase section */
 		BA0000000000000000000012 /* Sources */ = {
 			isa = PBXSourcesBuildPhase;
@@ -193,6 +254,7 @@
 				BA0000000000000000000031 /* SessionWindow.swift in Sources */,
 				BA0000000000000000000033 /* ControllerSettingsView.swift in Sources */,
 				BA0000000000000000000035 /* ControllerSignInWindow.swift in Sources */,
+				BA0000000000000000000041 /* SparkleControllerUpdater.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -216,6 +278,7 @@
 /* Begin XCBuildConfiguration section */
 		BA0000000000000000000014 /* Debug */ = {
 			isa = XCBuildConfiguration;
+			baseConfigurationReference = BA000000000000000000003B /* Updates.xcconfig */;
 			buildSettings = {
 				INFOPLIST_KEY_LSUIElement = YES;
 				INFOPLIST_FILE = Host/Info.plist;
@@ -228,6 +291,7 @@
 		};
 		BA0000000000000000000015 /* Release */ = {
 			isa = XCBuildConfiguration;
+			baseConfigurationReference = BA000000000000000000003B /* Updates.xcconfig */;
 			buildSettings = {
 				INFOPLIST_KEY_LSUIElement = YES;
 				INFOPLIST_FILE = Host/Info.plist;
@@ -240,6 +304,7 @@
 		};
 		BA0000000000000000000016 /* Debug */ = {
 			isa = XCBuildConfiguration;
+			baseConfigurationReference = BA000000000000000000003B /* Updates.xcconfig */;
 			buildSettings = {
 				INFOPLIST_FILE = Controller/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/../Frameworks";
@@ -251,6 +316,7 @@
 		};
 		BA0000000000000000000017 /* Release */ = {
 			isa = XCBuildConfiguration;
+			baseConfigurationReference = BA000000000000000000003B /* Updates.xcconfig */;
 			buildSettings = {
 				INFOPLIST_FILE = Controller/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/../Frameworks";
@@ -336,6 +402,17 @@
 		};
 /* End XCLocalSwiftPackageReference section */
 
+/* Begin XCRemoteSwiftPackageReference section */
+		BA000000000000000000003F /* XCRemoteSwiftPackageReference "Sparkle" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/sparkle-project/Sparkle";
+			requirement = {
+				kind = exactVersion;
+				version = 2.10.1;
+			};
+		};
+/* End XCRemoteSwiftPackageReference section */
+
 /* Begin XCSwiftPackageProductDependency section */
 		BA000000000000000000001F /* HostCore */ = {
 			isa = XCSwiftPackageProductDependency;
@@ -346,6 +423,16 @@
 			isa = XCSwiftPackageProductDependency;
 			package = BA000000000000000000001E /* XCLocalSwiftPackageReference "RemoteDesktopKit" */;
 			productName = ControllerCore;
+		};
+		BA0000000000000000000039 /* Sparkle */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = BA000000000000000000003F /* XCRemoteSwiftPackageReference "Sparkle" */;
+			productName = Sparkle;
+		};
+		BA000000000000000000003A /* Sparkle */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = BA000000000000000000003F /* XCRemoteSwiftPackageReference "Sparkle" */;
+			productName = Sparkle;
 		};
 /* End XCSwiftPackageProductDependency section */
 	};
