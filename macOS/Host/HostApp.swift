@@ -121,24 +121,86 @@ struct HostApp: App {
 
 private extension HostMenuIcon {
     var label: some View {
-        let (symbol, color, description): (String, NSColor?, String) = switch self {
-        case .idle: ("display", nil, "主机，空闲")
-        case .connecting: ("hourglass", .systemYellow, "主机，正在连接会话")
-        case .active: ("play.display", .systemRed, "主机，会话进行中")
-        case .error: ("exclamationmark.triangle.fill", .systemOrange, "主机，会话出错")
+        let description = switch self {
+        case .idle: "主机，空闲"
+        case .connecting: "主机，正在连接会话"
+        case .active: "主机，会话进行中"
+        case .error: "主机，会话出错"
         }
-        return menuBarImage(symbol: symbol, color: color).accessibilityLabel(description)
+        return menuBarImage.accessibilityLabel(description)
     }
 
-    private func menuBarImage(symbol: String, color: NSColor?) -> Image {
-        guard let image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil) else {
-            return Image(systemName: "display")
+    private var menuBarImage: Image {
+        // The template comes from macOS/Icons/HostMenuBar.svg via scripts/generate_app_icons.py (DKS-522).
+        guard let glyph = NSImage(named: "MenuBarIcon") else { return Image(systemName: "display") }
+        guard let badge = HostMenuBadge(self) else { return Image(nsImage: glyph).renderingMode(.template) }
+        return Image(nsImage: badge.image(over: glyph)).renderingMode(.original)
+    }
+}
+
+/// A coloured mark at the lower right of the menu bar monitor for every state except idle.
+/// Shape tells the states apart as well as colour: a ring while connecting, a dot during a session,
+/// and a dot with an exclamation mark on error.
+private enum HostMenuBadge {
+    case connecting, active, error
+
+    init?(_ icon: HostMenuIcon) {
+        switch icon {
+        case .idle: return nil
+        case .connecting: self = .connecting
+        case .active: self = .active
+        case .error: self = .error
         }
-        if let color, let colored = image.withSymbolConfiguration(.init(paletteColors: [color])) {
-            colored.isTemplate = false
-            return Image(nsImage: colored).renderingMode(.original)
+    }
+
+    /// Geometry in the 18 pt template, measured from the top left.
+    private static let center = CGPoint(x: 14, y: 13.5)
+    private static let radius = 3.75
+    private static let gap = 1.25
+
+    /// Draws lazily so the monitor follows the menu bar's light or dark appearance like a template would.
+    func image(over glyph: NSImage) -> NSImage {
+        let image = NSImage(size: NSSize(width: 18, height: 18), flipped: true) { rect in
+            guard let context = NSGraphicsContext.current?.cgContext else { return false }
+            context.beginTransparencyLayer(auxiliaryInfo: nil)
+            glyph.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+            context.setBlendMode(.sourceAtop)
+            context.setFillColor(NSColor.labelColor.cgColor)
+            context.fill(rect)
+            context.setBlendMode(.destinationOut)
+            context.setFillColor(.black) // destination-out keeps 1 - alpha, so the cut needs an opaque fill
+            context.fillEllipse(in: Self.circle(Self.radius + Self.gap))
+            context.endTransparencyLayer()
+            context.setBlendMode(.normal)
+            draw(in: context)
+            return true
         }
-        return Image(nsImage: image).renderingMode(.template)
+        image.isTemplate = false
+        return image
+    }
+
+    private func draw(in context: CGContext) {
+        let disc = Self.circle(Self.radius)
+        switch self {
+        case .connecting:
+            context.setStrokeColor(NSColor.systemYellow.cgColor)
+            context.setLineWidth(1.5)
+            context.strokeEllipse(in: disc.insetBy(dx: 0.75, dy: 0.75))
+        case .active:
+            context.setFillColor(NSColor.systemRed.cgColor)
+            context.fillEllipse(in: disc)
+        case .error:
+            context.setFillColor(NSColor.systemOrange.cgColor)
+            context.fillEllipse(in: disc)
+            context.setFillColor(NSColor.white.cgColor)
+            let x = Self.center.x
+            context.fill(CGRect(x: x - 0.6, y: Self.center.y - 2.3, width: 1.2, height: 2.6))
+            context.fillEllipse(in: CGRect(x: x - 0.65, y: Self.center.y + 0.95, width: 1.3, height: 1.3))
+        }
+    }
+
+    private static func circle(_ radius: Double) -> CGRect {
+        CGRect(x: center.x - radius, y: center.y - radius, width: radius * 2, height: radius * 2)
     }
 }
 
