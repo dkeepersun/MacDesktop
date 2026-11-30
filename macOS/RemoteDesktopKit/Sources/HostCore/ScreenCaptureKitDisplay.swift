@@ -104,6 +104,26 @@ import Synchronization
         try? await stream.stopCapture()
     }
 
+    /// The main display for the controllers' host cards (DKS-515): one screenshot about 320 pixels wide, as a JPEG
+    /// of at most 30 KB. It starts no stream, so the session's capture and the permission probe are left alone.
+    public static func captureThumbnail() async throws -> HostThumbnailImage {
+        guard CGPreflightScreenCaptureAccess() else { throw DisplayCaptureError.screenRecordingDenied }
+        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        guard let display = content.displays.first(where: { $0.displayID == CGMainDisplayID() })
+        else { throw DisplayCaptureError.mainDisplayUnavailable }
+
+        let filter = SCContentFilter(display: display, excludingWindows: [])
+        let size = HostThumbnailEncoder.size(for: filter.contentRect.size)
+        let configuration = SCStreamConfiguration()
+        configuration.width = size.width
+        configuration.height = size.height
+        configuration.colorSpaceName = CGColorSpace.sRGB
+        configuration.showsCursor = false
+        let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration)
+        guard let jpeg = HostThumbnailEncoder.jpeg(image) else { throw DisplayCaptureError.mainDisplayUnavailable }
+        return HostThumbnailImage(jpeg: jpeg, width: image.width, height: image.height)
+    }
+
     private func startStream(
         displayID: CGDirectDisplayID? = nil, output: DisplayStreamOutput,
         configure: (SCContentFilter) throws -> SCStreamConfiguration

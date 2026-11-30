@@ -442,6 +442,10 @@ func decodeMessage(data []byte) (any, error) {
 		message = new(shareCodeRevoked)
 	case typeSessionStats:
 		message = new(sessionStats)
+	case typeHostThumbnail:
+		message = new(hostThumbnail)
+	case typeHostThumbnails:
+		message = new(hostThumbnails)
 	case "":
 		return nil, fmt.Errorf("missing message type")
 	default:

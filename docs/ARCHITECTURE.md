@@ -229,6 +229,15 @@ Go 服务只认这个会话的控制端发来的统计：按 `sessionId` 在发�
 
 主机菜单「当前会话」行的延迟不经过 Go 服务：主机每 5 秒读一次自己的 WebRTC 统计（`videoSamplingTask`，本来就在读），取选中候选对的 `currentRoundTripTime`，显示为「MacBook · 直连 · 18 ms · 已连接 5 分钟」，第一次采样前不显示延迟。
 
+### 主机缩略图（DKS-515）
+
+控制端的主机卡片顶部显示主机主显示器的缩略图，由主机定时上传：
+- 主机：登记后、没有会话、屏幕录制可用、没锁屏时，用 `SCScreenshotManager` 截一张主显示器（不开流，不碰会话采集和每 2 秒的权限检测），缩成 320 像素宽、保持比例，编成 JPEG（质量 0.6，超过 30 KB 时逐级降到 0.2，还超就不发），发 `hostThumbnail {imageBase64, capturedAt, width, height}`（样例 `protocol/signaling/host-thumbnail.json`）。之后每 60 秒一次；JPEG 的 SHA-256 和这条连接上一次发出的相同就不发。会话中、锁屏时、缺屏幕录制时不截，条件恢复（会话结束、解锁、权限恢复）后马上补一张，但离上一张不到 20 秒时等到满 20 秒。每次新登记都重新开始。主机设置里的「向控制端显示屏幕缩略图」默认打开（`showsScreenThumbnails` 偏好），关掉时马上发 `hostThumbnail {cleared: true}`（`host-thumbnail-cleared.json`），之后不再截。
+- Go 服务：只收主机发来的（控制端发来按畸形信令以 1008 关闭）。图片必须是 base64 的 JPEG，最多 64 KB，宽高最多 1024 且和消息里写的一致，`capturedAt` 是 RFC 3339；不符合、或离上一张收下的不到 20 秒（`cleared` 不重置这个间隔）时丢掉并记一条日志，不断开主机。每台主机只在内存里留最新一张，不写进设备登记，管理台不显示；主机下线、重新登记（发 `cleared` 给原来能看到它的控制端）或被移除时丢掉。转发用 `hostThumbnails {thumbnails: [{hostInstallationId, …}]}`（`host-thumbnails.json`，一条可带多台，也可带 `cleared`），收件人只由 `controllerSeesHost` 决定：同账号的在线控制端，以及这次连接的分享码授权里有这台主机的控制端。控制端登记后紧跟设备列表一次性收到它能看到的在线主机的缩略图（每条消息约 256 KB 以内）；分享码被接受后只补发那一台的。
+- 控制端：卡片顶部是 16:10 的容器，缩略图等比填充；没有图或主机关了开关时显示主机名首字母的占位图，`status` 含 `screenLocked` 时显示锁屏占位图（不显示锁屏前的画面），离线时占位图变淡并标「离线 · 上次在线 N 分钟前」。设备列表里不在线或不再出现的主机的缩略图立即丢掉，新连接的第一个设备列表清空全部，等 Go 服务重新下发。
+
+旧 Go 服务（`4bc9dac`、`02956a4` 实测）把 `hostThumbnail` 当作不认识的消息，只记一条「ignored unknown signaling message type」日志，不断开主机，会话照常；旧控制端跳过不认识的 `hostThumbnails`。所以没有发布顺序要求，也不提升协议版本；先发新 App 时卡片只显示占位图。
+
 ### 事件日志（DKS-513）
 
 Go 服务把下面这些事件记进事件日志（`server/event_log.go`），管理台的「事件」页（`/event-log`）显示它们：

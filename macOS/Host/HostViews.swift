@@ -226,10 +226,19 @@ struct HostSettings: View {
     let loginItem: HostLoginItemSettings
     let account: AccountSignIn
     let signaling: HostSignaling
+    let engine: HostSessionEngine
 
     var body: some View {
         Form {
             HostLoginItemRows(loginItem: loginItem)
+            Section("控制端") {
+                Toggle("向控制端显示屏幕缩略图",
+                       isOn: Binding(get: { engine.showsThumbnails }, set: engine.setShowsThumbnails))
+                Text("没有会话时，主机每分钟截一张主显示器的小图，经 Go 服务发给能看到这台主机的控制端（同一账号的，和用分享码添加了它的），显示在主机卡片上。Go 服务只把它放在内存里。关掉后卡片立即变回占位图。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             Section("分享码") {
                 HostShareCodeRows(account: account, signaling: signaling)
             }

@@ -162,13 +162,15 @@ import Testing
         try await shared.deliver(SignalingMessage(.shareCodeState(codeID: "code-1")))
         try await waitUntil { shared.signaling.shareCode.available }
         try await Snapshot.take("host-settings-1-share-code", .window("主机设置")) {
-            HostSettings(loginItem: shared.loginItem, account: shared.account, signaling: shared.signaling)
+            HostSettings(loginItem: shared.loginItem, account: shared.account, signaling: shared.signaling,
+                         engine: shared.engine)
         }
 
         let offline = await HostFixture(.init(loginItem: .requiresApproval, connects: false))
         try await offline.launch()
         try await Snapshot.take("host-settings-2-approval-and-offline", .window("主机设置")) {
-            HostSettings(loginItem: offline.loginItem, account: offline.account, signaling: offline.signaling)
+            HostSettings(loginItem: offline.loginItem, account: offline.account, signaling: offline.signaling,
+                         engine: offline.engine)
         }
         await shared.finish()
         await offline.finish()

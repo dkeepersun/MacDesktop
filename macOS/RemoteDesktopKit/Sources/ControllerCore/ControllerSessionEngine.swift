@@ -55,6 +55,12 @@ enum MouseInputDropReason: String {
     public func hostCardStatus(for host: Device) -> [HostCardStatus] {
         host.cardStatus(viewedBy: installationID)
     }
+    /// The latest screen thumbnail of each online host the Go service sent on this connection (DKS-515).
+    private var hostThumbnails: [String: HostThumbnail] = [:]
+    /// What the top of the host's card shows.
+    public func hostPreview(for host: Device) -> HostCardPreview {
+        HostCardPreview(host: host, thumbnail: hostThumbnails[host.installationID])
+    }
 
     public private(set) var serverStatus = ServerConnectionStatus.reconnecting {
         didSet {
@@ -1500,6 +1506,13 @@ enum MouseInputDropReason: String {
                     _ = try? await requestSession(with: host, restoring: true)
                 }
             }
+        case let .hostThumbnails(notices):
+            for notice in notices where onlineHost(withID: notice.hostInstallationID) != nil {
+                switch notice.update {
+                case let .image(thumbnail): hostThumbnails[notice.hostInstallationID] = thumbnail
+                case .cleared: hostThumbnails[notice.hostInstallationID] = nil
+                }
+            }
         case let .shareCodeAccepted(code, hostInstallationID):
             pendingShareCodes.remove(code)
             updateSharedHostCodes { codes in
@@ -1746,6 +1759,10 @@ enum MouseInputDropReason: String {
         let previous = firstList ? [] : hosts
         hosts = devices.filter { $0.role == .host }
         recordOnlineHosts(in: previous + hosts)
+        // A new connection sends the thumbnails afresh. A host that went offline, or that this controller no
+        // longer sees, sends a new one once it is back.
+        let online = Set(hosts.lazy.filter(\.online).map(\.installationID))
+        hostThumbnails = firstList ? [:] : hostThumbnails.filter { online.contains($0.key) }
     }
 
     private func recordOnlineHosts(in hosts: [Device]) {

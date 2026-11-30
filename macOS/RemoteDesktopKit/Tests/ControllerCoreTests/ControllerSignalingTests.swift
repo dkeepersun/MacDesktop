@@ -9376,3 +9376,58 @@ private func steadyRelayedReport(_ sessionID: String) -> SessionStats {
     )) as? [String: Any]
     #expect(json?.keys.sorted() == ["path", "rttMs", "sessionId", "type"])
 }
+
+// MARK: - Screen thumbnails on the host cards (DKS-515)
+
+@Test(.timeLimit(.minutes(1))) @MainActor func hostCardShowsTheThumbnailAPlaceholderOrThatTheHostIsOffline() async throws {
+    let connection = FakeSignalingConnection()
+    let controller = ControllerSessionEngine(
+        name: "MacBook", installationID: "install-1", makePeer: { _, _ in AnswerPeer() },
+        makeConnection: { _ in connection }
+    )
+    defer { connection.finish() }
+    controller.connect(to: "server")
+    try await connection.waitForRegistration()
+    func mini(online: Bool = true, status: [HostStatus] = []) -> Device {
+        Device(role: .host, name: "mac mini", installationID: "mini-1", online: online, status: status)
+    }
+    func preview() throws -> HostCardPreview { controller.hostPreview(for: try #require(controller.hosts.first)) }
+    func thumbnail(_ picture: UInt8) -> HostThumbnail {
+        HostThumbnail(jpeg: Data([0xFF, 0xD8, 0xFF, picture]), capturedAt: Date(timeIntervalSince1970: 1_800_000_000),
+                      width: 320, height: 200)
+    }
+    func deliver(_ notices: HostThumbnailNotice...) async throws {
+        try await connection.deliver(SignalingMessage(.hostThumbnails(notices)))
+    }
+
+    // No picture yet: the first letter of the host's name.
+    try await connection.deliver(SignalingMessage(.deviceList([mini()])))
+    #expect(try preview() == .placeholder(initial: "M"))
+
+    // A picture for a host the list does not hold is no use.
+    try await deliver(HostThumbnailNotice(hostInstallationID: "mini-1", update: .image(thumbnail(1))),
+                      HostThumbnailNotice(hostInstallationID: "elsewhere", update: .image(thumbnail(2))))
+    #expect(try preview() == .thumbnail(thumbnail(1)))
+    #expect(controller.hostPreview(for: Device(role: .host, name: "iMac", installationID: "elsewhere", online: true))
+        == .placeholder(initial: "I"))
+
+    // A locked host shows the lock, not the screen from before.
+    try await connection.deliver(SignalingMessage(.deviceList([mini(status: [.screenLocked])])))
+    #expect(try preview() == .screenLocked)
+    try await connection.deliver(SignalingMessage(.deviceList([mini()])))
+    #expect(try preview() == .thumbnail(thumbnail(1)))
+
+    // Turned off on the host.
+    try await deliver(HostThumbnailNotice(hostInstallationID: "mini-1", update: .cleared))
+    #expect(try preview() == .placeholder(initial: "M"))
+
+    // Offline: the placeholder, dimmed. Back online, the old picture is gone until the host sends a new one.
+    try await deliver(HostThumbnailNotice(hostInstallationID: "mini-1", update: .image(thumbnail(3))))
+    #expect(try preview() == .thumbnail(thumbnail(3)))
+    try await connection.deliver(SignalingMessage(.deviceList([mini(online: false)])))
+    #expect(try preview() == .offline(initial: "M"))
+    try await deliver(HostThumbnailNotice(hostInstallationID: "mini-1", update: .image(thumbnail(4))))
+    #expect(try preview() == .offline(initial: "M"))
+    try await connection.deliver(SignalingMessage(.deviceList([mini()])))
+    #expect(try preview() == .placeholder(initial: "M"))
+}

@@ -57,6 +57,7 @@ private final class HostStartup: NSObject, NSApplicationDelegate, NSWindowDelega
         displayModes: SessionDisplayModes(control: CoreGraphicsDisplayModes()),
         screenLock: SystemHostScreenLock(),
         secondsSinceLocalInput: HostLocalInput.secondsSinceLastInput,
+        thumbnails: HostThumbnailing(capture: ScreenCaptureKitDisplay.captureThumbnail),
         diagnosticDebugLog: diagnostics.debugLog,
         cursorSource: SystemCursorSource(),
         clipboard: SystemClipboard.general,
@@ -98,7 +99,8 @@ private final class HostStartup: NSObject, NSApplicationDelegate, NSWindowDelega
     func showSettings() {
         if settings == nil {
             settings = makeWindow(title: "主机设置",
-                                  content: HostSettings(loginItem: loginItem, account: account, signaling: signaling))
+                                  content: HostSettings(loginItem: loginItem, account: account, signaling: signaling,
+                                                        engine: engine))
             settings?.delegate = self
         }
         bringToFront(settings)

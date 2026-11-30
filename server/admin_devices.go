@@ -310,6 +310,7 @@ func (s *signaling) useShareCode(p *peer, entry *registeredDevice, code string) 
 		envelope: envelope{Type: typeShareCodeAccepted}, Code: code, HostInstallationID: admitted.HostInstallationID,
 	})
 	s.sendDeviceList(p.id, entry)
+	s.sendThumbnails(entry, admitted.HostInstallationID)
 }
 
 // removeSharedHost gives up a controller's grant for a shared host, at the user's request. The caller
