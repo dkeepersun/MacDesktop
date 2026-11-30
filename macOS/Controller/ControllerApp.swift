@@ -16,6 +16,7 @@ struct ControllerApp: App {
     private var controller: ControllerSessionEngine { appDelegate.controller }
     private var account: AccountSignIn { appDelegate.account }
     private var video: WebRTCVideo { appDelegate.video }
+    private var updates: ControllerUpdates { appDelegate.updates }
 
     var body: some Scene {
         Group {
@@ -28,6 +29,9 @@ struct ControllerApp: App {
             SessionCommands(controller: controller, window: focusedSessionWindow)
             CommandGroup(replacing: .appInfo) {
                 Button("关于 MacDesktop Controller") { AppAboutPanel.show() }
+                Button("检查更新…", action: updates.checkForUpdates)
+                    .disabled(!updates.canCheckForUpdates)
+                    .help(updates.unavailableReason ?? "")
                 Button("导出诊断信息…", action: exportDiagnostics)
             }
             CommandGroup(after: .help) {
@@ -507,6 +511,7 @@ private final class ControllerAppDelegate: NSObject, NSApplicationDelegate {
     let video: WebRTCVideo
     let diagnostics: DiagnosticExporter
     let preferences: ControllerPreferences
+    let updates: ControllerUpdates
     var sessionWindow: SessionWindow?
     private enum Termination { case running, closingLastWindow, quitting, ready }
     private var termination = Termination.running
@@ -558,6 +563,10 @@ private final class ControllerAppDelegate: NSObject, NSApplicationDelegate {
             saveVideoPriority: { defaults.set($0.rawValue, forKey: videoPriorityKey) }
         )
         self.controller = controller
+        updates = ControllerUpdates(
+            publicKey: Bundle.main.object(forInfoDictionaryKey: "SUPublicEDKey") as? String,
+            updater: SparkleControllerUpdater(), inSession: { controller.state.active }
+        )
         super.init()
         preferences.onChange = { [weak controller, weak preferences] in
             guard let controller, let preferences else { return }
@@ -589,6 +598,7 @@ private final class ControllerAppDelegate: NSObject, NSApplicationDelegate {
             guard let self else { return nil }
             return controller.sessionDiagnosticsText
         }
+        updates.start()
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -629,6 +639,7 @@ private final class ControllerAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func prepareToTerminate(afterLastWindowClosed: Bool) async {
+        updates.prepareToTerminate()
         let hostID = await controller.shutdown(afterLastWindowClosed: afterLastWindowClosed)
         UserDefaults.standard.set(hostID, forKey: Self.resumeHostKey)
         await diagnostics.finishPendingWork(sessionStatistics: controller.sessionDiagnosticsText)
