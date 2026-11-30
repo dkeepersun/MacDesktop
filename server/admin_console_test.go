@@ -51,7 +51,8 @@ func newConfiguredConsoleTest(t *testing.T, configure func(*signaling, *accountS
 	signaling.accounts = testDeviceAccounts{next: store}
 	signaling.statsClock = clock.Now
 	dataDir := t.TempDir()
-	signaling.events = startEventLog(dataDir, eventQueueSize, clock.Now)
+	// The writer starts after configure, which may change the log's limits.
+	signaling.events = newIdleEventLog(dataDir, eventQueueSize, clock.Now)
 	signaling.events.alerted = signaling.notifyAdminOfAlert
 	t.Cleanup(signaling.events.close)
 	mux := http.NewServeMux()
@@ -74,6 +75,7 @@ func newConfiguredConsoleTest(t *testing.T, configure func(*signaling, *accountS
 	if configure != nil {
 		configure(signaling, store)
 	}
+	go signaling.events.write()
 	console.register(mux)
 	mux.Handle("/", signaling.handler())
 	server := httptest.NewServer(mux)

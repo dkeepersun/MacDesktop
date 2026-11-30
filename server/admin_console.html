@@ -155,6 +155,7 @@
         </div>
       </form>
       {{if .Dropped}}<p class="alert-banner" role="status">写入队列满过：Go 服务这次启动以来有 {{.Dropped}} 条事件没有记下。</p>{{end}}
+      {{if .AnonymousOverLimit}}<p class="alert-banner" role="status" data-anonymous-over-limit>有一天的登录失败用完了 {{.AnonymousLimit}} 的份额：Go 服务这次启动以来有 {{.AnonymousOverLimit}} 次登录失败只计数、没有保存，其余事件照常保存。</p>{{end}}
       {{if .OverLimit}}<p class="alert-banner" role="status">有一天的事件文件达到了 {{.FileLimitMB}} MB 上限：Go 服务这次启动以来有 {{.OverLimit}} 条事件没有保存。</p>{{end}}
       <div class="table-scroll"><table>
         <thead><tr><th scope="col">时间</th><th scope="col">类型</th><th scope="col">账号</th><th scope="col">设备</th><th scope="col">来源 IP</th><th scope="col">结果</th><th scope="col">原因</th><th scope="col">详情</th></tr></thead>
@@ -174,7 +175,7 @@
         </tbody>
       </table></div>
       <p class="empty" data-no-events{{if .Rows}} hidden{{end}}>{{if .Filtered}}没有符合筛选条件的事件。{{else}}还没有事件。{{end}}</p>
-      <p class="muted">按时间倒序显示最近 {{.Limit}} 条，新事件会自动加在最上面。导出的 CSV 按时间顺序，最多导出最新的 {{.CSVLimit}} 条符合条件的事件。同一来源 IP 在同一分钟里重复的限速、凭证失效等失败只记第一条，下一分钟补一条带次数的记录。事件保存在 Go 服务数据目录的 events/ 里，保留 30 天（今天和之前 29 天），每天的文件最多 {{.FileLimitMB}} MB。</p>
+      <p class="muted">按时间倒序显示最近 {{.Limit}} 条，新事件会自动加在最上面。导出的 CSV 按时间顺序，最多导出最新的 {{.CSVLimit}} 条符合条件的事件。同一来源 IP 在同一分钟里重复的限速、凭证失效等失败只记第一条，下一分钟补一条带次数的记录。事件保存在 Go 服务数据目录的 events/ 里，保留 30 天（今天和之前 29 天），每天的文件最多 {{.FileLimitMB}} MB，其中登录失败最多占 {{.AnonymousLimit}}。</p>
     </section>
     {{end}}
   {{else}}
@@ -189,6 +190,9 @@
     {{with .Overview}}
     <section aria-labelledby="overview">
       <h2 id="overview">总览</h2>
+      {{if .LoginAlertsIncomplete}}
+      <p class="alert-banner" role="alert" data-login-alerts-incomplete>登录失败的来源地址过多（超过 4096 个），统计不完整：可能有地址的提示没有显示。<a href="/event-log?type=login.failed">查看事件</a></p>
+      {{end}}
       {{range .LoginAlerts}}
       <p class="alert-banner" role="alert" data-login-alert="{{.IP}}">登录失败过多：{{.IP}} 在 5 分钟内登录失败 {{.Failures}} 次。<a href="/event-log?type=login.failed&amp;ip={{.IP}}">查看事件</a></p>
       {{end}}

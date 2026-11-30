@@ -8,7 +8,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-	"unicode/utf8"
 )
 
 // The event log (DKS-513) records what the admin console's 「事件」 page shows: devices coming online
@@ -190,16 +189,14 @@ type event struct {
 	seq uint64 // the position in this run's log, from ID
 }
 
-func truncateRunes(value string) string {
-	if utf8.RuneCountInString(value) <= maxEventFieldRunes {
-		return value
-	}
-	return string([]rune(value)[:maxEventFieldRunes])
-}
-
-func (e *event) truncate() {
+// clean keeps every text field to printable characters and maxEventFieldRunes, and the device name a
+// failed sign-in's client chose to maxAnonymousDeviceRunes (DKS-540).
+func (e *event) clean() {
 	for _, field := range []*string{&e.Account, &e.Device, &e.IP, &e.Reason, &e.Peer, &e.PeerAccount, &e.Quality} {
-		*field = truncateRunes(strings.ToValidUTF8(*field, "�"))
+		*field = truncateTo(printable(strings.ToValidUTF8(*field, "?")), maxEventFieldRunes)
+	}
+	if e.anonymous() {
+		e.Device = truncateTo(e.Device, maxAnonymousDeviceRunes)
 	}
 }
 
@@ -247,8 +244,13 @@ type eventLog struct {
 	recent         []event // the last recentEventsKept, oldest first
 	changed        chan struct{}
 	loginFailures  map[string]*failureBuckets
-	folded         map[foldKey]*foldedFailure
-	dropping       bool
+	// alertEvicted is when a full table last forgot an address with failures (alertsIncomplete).
+	alertEvicted time.Time
+	folded       map[foldKey]*foldedFailure
+	// foldMinute is the latest minute folded; the entries of earlier minutes go when it changes.
+	foldMinute int64
+	dropping   bool
+	eventBudget
 }
 
 // newEventLog starts an event log in dataDir's events/, or in memory when dataDir is "".
@@ -266,7 +268,7 @@ func startEventLog(dataDir string, queueSize int, now func() time.Time) *eventLo
 func newIdleEventLog(dataDir string, queueSize int, now func() time.Time) *eventLog {
 	l := &eventLog{
 		now: now, boot: strings.ToLower(rand.Text()[:10]), queue: make(chan event, queueSize), done: make(chan struct{}),
-		maxFileBytes: maxEventFileBytes, writtenChanged: make(chan struct{}), changed: make(chan struct{}),
+		maxFileBytes: maxEventFileBytes, eventBudget: eventBudget{maxAnonymousBytes: maxAnonymousEventBytes}, writtenChanged: make(chan struct{}), changed: make(chan struct{}),
 		loginFailures: make(map[string]*failureBuckets), folded: make(map[foldKey]*foldedFailure),
 	}
 	if dataDir != "" {
@@ -280,7 +282,7 @@ func (l *eventLog) record(e event) {
 	if l == nil {
 		return
 	}
-	e.truncate()
+	e.clean()
 	if e.Result == "" {
 		e.Result = resultOK
 	}
@@ -303,11 +305,22 @@ func (l *eventLog) record(e event) {
 }
 
 // fold reports whether a folded failure is left unwritten for now: it is not the first of its address
-// and reason this minute. The caller holds l.mu.
+// and reason this minute. Once the table holds maxTrackedAlertIPs addresses, the addresses it does not
+// hold are folded together as otherAddresses, one entry per reason (DKS-540). A new minute writes
+// and forgets the earlier minutes' entries once, so each failure costs the same however full the table
+// is. The caller holds l.mu.
 func (l *eventLog) fold(e event) bool {
-	key := foldKey{address: alertAddress(e.IP), reason: e.Reason}
 	minute := e.Time.Unix() / 60
-	if folded := l.folded[key]; folded != nil {
+	if minute > l.foldMinute {
+		l.flushFoldedBefore(minute)
+	}
+	key := foldKey{address: alertAddress(e.IP), reason: e.Reason}
+	folded := l.folded[key]
+	if folded == nil && len(l.folded) >= maxTrackedAlertIPs {
+		key.address = otherAddresses
+		folded = l.folded[key]
+	}
+	if folded != nil {
 		if folded.minute == minute {
 			folded.count++
 			folded.last = e
@@ -315,27 +328,27 @@ func (l *eventLog) fold(e event) bool {
 		}
 		l.writeFolded(key, folded)
 	}
-	if len(l.folded) >= maxTrackedAlertIPs {
-		l.flushFoldedBefore(minute)
-	}
-	if len(l.folded) < maxTrackedAlertIPs {
-		l.folded[key] = &foldedFailure{minute: minute}
-	}
+	l.folded[key] = &foldedFailure{minute: minute}
 	return false
 }
 
-// writeFolded writes the failures a minute folded, if any, and forgets them. The caller holds l.mu.
+// writeFolded writes the failures a minute folded, if any, and forgets them. What otherAddresses folded
+// names no address or device. The caller holds l.mu.
 func (l *eventLog) writeFolded(key foldKey, folded *foldedFailure) {
 	delete(l.folded, key)
 	if folded.count > 0 {
 		summary := folded.last
 		summary.Count = folded.count
+		if key.address == otherAddresses {
+			summary.IP, summary.Device, summary.Role, summary.Account = otherAddresses, "", "", ""
+		}
 		l.enqueue(summary)
 	}
 }
 
 // flushFoldedBefore writes what the minutes before minute folded. The caller holds l.mu.
 func (l *eventLog) flushFoldedBefore(minute int64) {
+	l.foldMinute = max(l.foldMinute, minute)
 	for key, folded := range l.folded {
 		if folded.minute < minute {
 			l.writeFolded(key, folded)

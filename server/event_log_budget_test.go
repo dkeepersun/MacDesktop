@@ -1,0 +1,508 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+// DKS-540: the share of each day file that sign-ins from anyone may use, the fold table once it is
+// full, and the warning once its table is. Started from the adversarial tests of the DKS-530 review.
+
+// inSlash48 is an address in the /64 numbered sub of the /48 prefix48 ("2001:db8:aa").
+func inSlash48(prefix48 string, sub, host int) string {
+	return fmt.Sprintf("%s:%x::%x", prefix48, sub, host+1)
+}
+
+// eventFileStats counts the lines and bytes of the event files.
+func eventFileStats(t *testing.T, dataDir string) (lines int, size int64) {
+	t.Helper()
+	files, _ := filepath.Glob(filepath.Join(dataDir, eventLogDirname, "*.jsonl"))
+	for _, name := range files {
+		data, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lines += strings.Count(string(data), "\n")
+		size += int64(len(data))
+	}
+	return lines, size
+}
+
+// floodedName is the device name an anonymous client sends to make each line as long as it can.
+var floodedName = strings.Repeat("\u0001", 256)
+
+func anonymousFailure(ip, reason string) event {
+	return event{Type: eventLoginFailed, IP: ip, Device: floodedName, Role: roleController, Account: unknownAccount,
+		Reason: reason, Result: resultFailed}
+}
+
+func TestOneAddressFloodingRateLimitedSignInsWritesAFewLines(t *testing.T) {
+	clock := &testClock{now: time.Date(2026, 11, 29, 0, 0, 30, 0, time.UTC)}
+	dataDir := t.TempDir()
+	events := startEventLog(dataDir, eventQueueSize, clock.Now)
+	t.Cleanup(events.close)
+	for i := range 200_000 {
+		if i%20_000 == 0 {
+			clock.advance(time.Second)
+		}
+		events.record(anonymousFailure("203.0.113.9", loginRateLimited))
+	}
+	clock.advance(time.Minute)
+	events.flushFolded()
+	flushEvents(t, events)
+	if lines, size := eventFileStats(t, dataDir); lines != 2 || size > 1024 {
+		t.Fatalf("200000 rate-limited failures wrote %d lines, %d bytes; want the first and the folded rest", lines, size)
+	}
+	if alerts := events.loginAlerts(); len(alerts) != 1 || alerts[0].Failures != 200_000 {
+		t.Fatalf("the warning counts %+v", alerts)
+	}
+}
+
+func TestOneIPv4AddressCanWriteOnlyAFewLinesAMinuteAndShortOnes(t *testing.T) {
+	clock := &testClock{now: time.Date(2026, 11, 29, 0, 0, 1, 0, time.UTC)}
+	dataDir := t.TempDir()
+	events := startEventLog(dataDir, 1<<16, clock.Now)
+	t.Cleanup(events.close)
+	reasons := []string{loginRateLimited, loginNoCredential, loginCredentialRevoked, "邮箱格式不对"}
+	const minutes = 10
+	for range minutes * 60 {
+		for _, reason := range reasons {
+			for range 50 {
+				events.record(anonymousFailure("203.0.113.50", reason))
+			}
+		}
+		clock.advance(time.Second)
+	}
+	events.flushFolded()
+	flushEvents(t, events)
+	lines, size := eventFileStats(t, dataDir)
+	// The first of each reason a minute, and the folded rest.
+	if lines > (minutes+1)*len(reasons)*2 { // the first of each reason a minute and the folded rest, over 11 minutes
+		t.Fatalf("%d minutes wrote %d lines", minutes, lines)
+	}
+	// What a client names its device is cut short and stripped of control characters.
+	if perLine := size / int64(lines); perLine > 400 {
+		t.Fatalf("lines average %d bytes", perLine)
+	}
+	for _, line := range eventLines(t, dataDir) {
+		if strings.Contains(line, `\u0001`) {
+			t.Fatalf("a control character reached the log: %s", line)
+		}
+	}
+}
+
+func TestAnonymousSignInsCannotUseUpTheDayForEveryoneElse(t *testing.T) {
+	clock := &testClock{now: time.Date(2026, 11, 29, 0, 0, 1, 0, time.UTC)}
+	dataDir := t.TempDir()
+	events := newIdleEventLog(dataDir, 1<<16, clock.Now)
+	events.maxFileBytes, events.maxAnonymousBytes = 256<<10, 64<<10
+	go events.write()
+	t.Cleanup(events.close)
+	// One /48 rotating its /64s, a minute every 4000 so the fold table drains as over a real attack.
+	requests := 0
+	for sub := 0; events.anonymousOverLimit.Load() == 0 && sub < 200_000; sub++ {
+		if sub%4000 == 0 {
+			clock.advance(time.Minute)
+		}
+		events.record(anonymousFailure(inSlash48("2001:db8:bb", sub%65536, sub/65536), loginRateLimited))
+		if requests++; requests%500 == 0 {
+			flushEvents(t, events)
+		}
+	}
+	for range 1000 {
+		events.record(anonymousFailure("198.51.100.1", loginWrongPassword))
+	}
+	flushEvents(t, events)
+	if events.anonymousOverLimit.Load() == 0 {
+		t.Fatal("the anonymous share never filled")
+	}
+	// Everything else still has its share.
+	for _, e := range []event{
+		{Type: eventDeviceRemoved, Account: "owner@example.com", Device: adminConsoleDevice, IP: "192.0.2.1"},
+		{Type: eventLoginSucceeded, Account: "owner@example.com", Device: "MacBook", Role: roleController, IP: "192.0.2.2"},
+		{Type: eventDeviceOnline, Account: "owner@example.com", Device: "Mac mini", Role: roleHost, IP: "192.0.2.3"},
+	} {
+		events.record(e)
+	}
+	flushEvents(t, events)
+	for _, kind := range []eventType{eventDeviceRemoved, eventLoginSucceeded, eventDeviceOnline} {
+		if got, _ := events.query(eventFilter{Type: string(kind)}, 10); len(got) != 1 {
+			t.Errorf("after the anonymous flood, %s was saved %d times", kind, len(got))
+		}
+	}
+	recorded := decodeEvents(t, eventLines(t, dataDir))
+	anonymous, full := int64(0), 0
+	for _, line := range eventLines(t, dataDir) {
+		if strings.Contains(line, `"type":"login.failed"`) {
+			anonymous += int64(len(line)) + 1
+		}
+	}
+	for _, e := range recorded {
+		if e.Type == eventLogFull {
+			full++
+			if e.Reason != anonymousLimitReason(events.maxAnonymousBytes) {
+				t.Errorf("the full line says %q", e.Reason)
+			}
+		}
+	}
+	if anonymous > events.maxAnonymousBytes || full != 1 {
+		t.Fatalf("sign-in failures took %d bytes (share %d), %d full lines", anonymous, events.maxAnonymousBytes, full)
+	}
+}
+
+func TestThePageSaysHowManyFailedSignInsTheShareLeftOut(t *testing.T) {
+	c := newConfiguredConsoleTest(t, func(s *signaling, _ *accountStore) {
+		s.events.maxAnonymousBytes = 8 << 10
+	})
+	owner := c.signInAdmin()
+	for i := range 200 {
+		c.signaling.events.record(anonymousFailure(fmt.Sprintf("192.0.2.%d", i), loginWrongPassword))
+	}
+	flushEvents(t, c.signaling.events)
+	left := c.signaling.events.anonymousOverLimit.Load()
+	_, page := c.get(owner, "/event-log")
+	if left == 0 || !strings.Contains(page, fmt.Sprintf("有一天的登录失败用完了 8 KB 的份额：Go 服务这次启动以来有 %d 次登录失败只计数", left)) {
+		t.Fatalf("%d failures were left out; the page does not say so", left)
+	}
+}
+
+func TestTheAnonymousShareIsCountedAgainAfterARestart(t *testing.T) {
+	dataDir := t.TempDir()
+	clock := &testClock{now: time.Date(2026, 11, 29, 1, 0, 0, 0, time.UTC)}
+	open := func() *eventLog {
+		events := newIdleEventLog(dataDir, 1<<12, clock.Now)
+		events.maxFileBytes, events.maxAnonymousBytes = 128<<10, 32<<10
+		go events.write()
+		return events
+	}
+	for round := range 3 {
+		events := open()
+		for i := range 400 {
+			events.record(anonymousFailure(fmt.Sprintf("192.0.2.%d", i%250), loginWrongPassword))
+		}
+		events.record(event{Type: eventDeviceOnline, Device: fmt.Sprintf("round %d", round)})
+		flushEvents(t, events)
+		events.close()
+	}
+	anonymous, full, online := int64(0), 0, 0
+	for _, line := range eventLines(t, dataDir) {
+		switch {
+		case strings.Contains(line, `"type":"login.failed"`):
+			anonymous += int64(len(line)) + 1
+		case strings.Contains(line, `"type":"service.eventLogFull"`):
+			full++
+		case strings.Contains(line, `"type":"device.online"`):
+			online++
+		}
+	}
+	if anonymous > 32<<10 || full != 1 || online != 3 {
+		t.Fatalf("after restarts: %d bytes of sign-in failures, %d full lines, %d devices online", anonymous, full, online)
+	}
+}
+
+// openLimited starts a log over dataDir whose day file may hold 64 KB.
+func openLimited(dataDir string, clock *testClock) *eventLog {
+	events := newIdleEventLog(dataDir, 1024, clock.Now)
+	events.maxFileBytes = 64 << 10
+	go events.write()
+	return events
+}
+
+func TestAFullDayFileSaysSoOnceAcrossRestarts(t *testing.T) {
+	dataDir := t.TempDir()
+	clock := &testClock{now: time.Date(2026, 11, 29, 1, 0, 0, 0, time.UTC)}
+	events := openLimited(dataDir, clock)
+	// Lines as long as a registered device's name makes them, so the line that fills the file is long.
+	long := strings.Repeat("名", maxEventFieldRunes)
+	for i := range 100 {
+		events.record(event{Type: eventDeviceOnline, Device: long, Account: fmt.Sprintf("a%d@example.com", i)})
+	}
+	flushEvents(t, events)
+	events.close()
+	for range 3 {
+		events = openLimited(dataDir, clock)
+		for range 50 {
+			events.record(event{Type: eventDeviceOnline, Device: "x"})
+		}
+		flushEvents(t, events)
+		events.close()
+	}
+	data, err := os.ReadFile(filepath.Join(dataDir, eventLogDirname, eventFileName(clock.Now())))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if full := strings.Count(string(data), string(eventLogFull)); full != 1 || len(data) > 64<<10 {
+		t.Fatalf("after 3 restarts: %d bytes, %d full lines", len(data), full)
+	}
+}
+
+func TestTheLineThatReachesTheLimitNeverPassesIt(t *testing.T) {
+	for _, extra := range []int{-2, -1, 0, 1, 2} {
+		dataDir := t.TempDir()
+		clock := &testClock{now: time.Date(2026, 11, 29, 1, 0, 0, 0, time.UTC)}
+		events := newIdleEventLog(dataDir, 1024, clock.Now)
+		// Small enough that the edge falls within one device name.
+		const limit = eventFullReserve + 512
+		events.maxFileBytes = limit
+		go events.write()
+		events.record(event{Type: eventDeviceOnline, Device: "a"})
+		flushEvents(t, events)
+		_, size := eventFileStats(t, dataDir)
+		probe, _ := json.Marshal(event{ID: events.boot + "-2", Time: clock.Now().UTC(), Type: eventDeviceOnline, Result: resultOK, Device: "b"})
+		room := limit - eventFullReserve - int(size) - (len(probe) + 1) + extra
+		// One line at the edge: as many runes as fit, in the longest field there is.
+		events.record(event{Type: eventDeviceOnline, Device: strings.Repeat("b", max(1, 1+room))})
+		flushEvents(t, events)
+		events.close()
+		data, _ := os.ReadFile(filepath.Join(dataDir, eventLogDirname, eventFileName(clock.Now())))
+		full := strings.Count(string(data), string(eventLogFull))
+		if len(data) > limit || full > 1 || (full == 1) != (events.overLimit.Load() == 1) {
+			t.Errorf("extra %+d: %d bytes, %d full lines, %d over the limit", extra, len(data), full, events.overLimit.Load())
+		}
+	}
+}
+
+// recordSeconds times count records of the same failure from ip.
+func recordSeconds(events *eventLog, ip string, count int) time.Duration {
+	start := time.Now()
+	for range count {
+		events.record(event{Type: eventLoginFailed, IP: ip, Reason: loginRateLimited, Result: resultFailed})
+	}
+	return time.Since(start)
+}
+
+func TestAFullFoldTableFoldsTheOtherAddressesTogetherAtTheSameCost(t *testing.T) {
+	clock := &testClock{now: time.Date(2026, 11, 29, 0, 0, 1, 0, time.UTC)}
+	dataDir := t.TempDir()
+	events := startEventLog(dataDir, 1<<16, clock.Now)
+	t.Cleanup(events.close)
+	const failures = 20_000
+	empty := recordSeconds(events, "198.51.100.200", failures)
+	// The address above holds one entry; these fill the rest.
+	for i := range maxTrackedAlertIPs - 1 {
+		events.record(event{Type: eventLoginFailed, IP: inSlash48("2001:db8:aa", i, 0), Reason: loginRateLimited, Result: resultFailed})
+	}
+	flushEvents(t, events)
+	before, _ := eventFileStats(t, dataDir)
+	full := recordSeconds(events, "198.51.100.7", failures)
+	for i := range 100 {
+		events.record(event{Type: eventLoginFailed, IP: fmt.Sprintf("198.51.100.%d", i), Reason: loginRateLimited, Result: resultFailed})
+	}
+	flushEvents(t, events)
+	after, _ := eventFileStats(t, dataDir)
+	if after-before > 1 {
+		t.Fatalf("with the table full, %d more failures from other addresses wrote %d lines", failures+100, after-before)
+	}
+	// Each record costs about the same with the table full as with it empty.
+	if full > 5*empty+50*time.Millisecond {
+		t.Fatalf("%d records took %v with the table full, %v with it empty", failures, full, empty)
+	}
+	events.mu.Lock()
+	tracked := len(events.folded)
+	events.mu.Unlock()
+	if tracked > maxTrackedAlertIPs+len(eventTypes) {
+		t.Fatalf("the fold table holds %d entries", tracked)
+	}
+
+	// The next minute writes what the other addresses folded, as one line.
+	clock.advance(time.Minute)
+	events.flushFolded()
+	flushEvents(t, events)
+	recorded := decodeEvents(t, eventLines(t, dataDir))
+	other, ok := findEvent(recorded, eventLoginFailed, func(e event) bool { return e.IP == otherAddresses })
+	if !ok || other.Count != failures+100-1 {
+		t.Fatalf("the other addresses were written as %+v", other)
+	}
+}
+
+func TestAFloodOfAddressesShowsTheWarningIsIncomplete(t *testing.T) {
+	c := newConsoleTest(t)
+	owner := c.signInAdmin()
+	if _, page := c.get(owner, "/"); strings.Contains(page, "统计不完整") {
+		t.Fatal("the overview says the count is incomplete before anything happened")
+	}
+	for i := range maxTrackedAlertIPs + 1 {
+		c.signaling.events.record(event{Type: eventLoginFailed, IP: inSlash48("2001:db8:cc", i, 0), Reason: loginRateLimited, Result: resultFailed})
+	}
+	if _, page := c.get(owner, "/"); !strings.Contains(page, "登录失败的来源地址过多（超过 4096 个），统计不完整") {
+		t.Fatal("the overview does not say the count is incomplete")
+	}
+	c.clock.advance(loginAlertWindow + time.Minute)
+	if _, page := c.get(owner, "/"); strings.Contains(page, "统计不完整") {
+		t.Fatal("the notice outlives the window")
+	}
+}
+
+func TestAnAddressThatKeepsFailingIsWarnedAboutOrTheCountSaysItIsIncomplete(t *testing.T) {
+	for _, perSecond := range []int{1, 5, 20} {
+		clock := &testClock{now: time.Date(2026, 11, 29, 0, 0, 0, 0, time.UTC)}
+		events := newIdleEventLog("", 1<<22, clock.Now)
+		target := "198.51.100.66"
+		sub := 0
+		// The table is full of /64s just under the threshold, and 100 more come every second.
+		for ; sub < maxTrackedAlertIPs; sub++ {
+			for range loginAlertThreshold - 1 {
+				events.record(event{Type: eventLoginFailed, IP: inSlash48("2001:db8:cc", sub, 0), Reason: loginRateLimited})
+			}
+		}
+		for range 60 {
+			clock.advance(time.Second)
+			for range perSecond {
+				events.record(event{Type: eventLoginFailed, IP: target, Reason: loginRateLimited})
+			}
+			for range 100 {
+				ip := inSlash48("2001:db8:cc", sub%65536, sub/65536)
+				sub++
+				for range loginAlertThreshold - 1 {
+					events.record(event{Type: eventLoginFailed, IP: ip, Reason: loginRateLimited})
+				}
+			}
+		}
+		warned := false
+		for _, alert := range events.loginAlerts() {
+			warned = warned || alert.IP == target
+		}
+		if !warned && !events.alertsIncomplete() {
+			t.Errorf("%d failures a second: neither a warning nor a notice that the count is incomplete", perSecond)
+		}
+	}
+}
+
+func TestAFloodOfSingleFailuresDoesNotPushOutAWarning(t *testing.T) {
+	clock := &testClock{now: time.Date(2026, 11, 29, 0, 0, 0, 0, time.UTC)}
+	events := newIdleEventLog("", 1<<22, clock.Now)
+	const target = "198.51.100.66"
+	for range loginAlertThreshold {
+		events.record(event{Type: eventLoginFailed, IP: target, Reason: loginRateLimited})
+	}
+	for k := range 100_000 {
+		events.record(event{Type: eventLoginFailed, IP: inSlash48("2001:db8:dd", k%65536, k/65536), Reason: loginRateLimited})
+	}
+	warned := false
+	for _, alert := range events.loginAlerts() {
+		warned = warned || alert.IP == target
+	}
+	if !warned {
+		t.Fatal("100000 addresses with one failure each pushed out the warning")
+	}
+	// The hosts of one /64 are one address.
+	one := newIdleEventLog("", 1<<22, clock.Now)
+	for k := range 20_000 {
+		one.record(event{Type: eventLoginFailed, IP: inSlash48("2001:db8:ee", 7, k), Reason: loginRateLimited})
+	}
+	if alerts := one.loginAlerts(); len(alerts) != 1 || alerts[0].IP != "2001:db8:ee:7::/64" || alerts[0].Failures != 20_000 {
+		t.Fatalf("one /64's hosts are warned about as %+v", alerts)
+	}
+}
+
+func TestEmailsThatAreNoAccountAreNotRecordedHoweverTheyAreWritten(t *testing.T) {
+	c := newConsoleTest(t)
+	c.signInAdmin()
+	for _, typed := range []string{"Summer@2026.home", "OWNER@example.com.", "owner@example.com​"} {
+		c.apiLogin(typed, "whatever", deviceInfo{Role: roleController, InstallationID: "c", Name: "MacBook"})
+	}
+	c.apiLogin(" owner@example.com ", "whatever", deviceInfo{Role: roleController, InstallationID: "c", Name: "MacBook"})
+	recorded := waitForEvents(t, c, func(e event) bool { return e.Account == "owner@example.com" })
+	unknown := 0
+	for _, e := range recorded {
+		if e.Type == eventLoginFailed && e.Account == unknownAccount {
+			unknown++
+		}
+	}
+	for _, line := range eventLines(t, c.dataDir) {
+		for _, typed := range []string{"summer@2026.home", "example.com.\"", "​", `​`} {
+			if strings.Contains(strings.ToLower(line), typed) {
+				t.Errorf("an email that is no account was recorded: %s", line)
+			}
+		}
+	}
+	if unknown != 3 {
+		t.Fatalf("%d failures were recorded as an unknown account; want 3", unknown)
+	}
+}
+
+func TestThePageAndTheExportOfManyFullDaysKeepBoundedMemory(t *testing.T) {
+	c := newConsoleTest(t)
+	owner := c.signInAdmin()
+	now := c.clock.Now().UTC()
+	const days, linesPerDay = 4, 20_000 // about 30 MB in the test's temporary directory
+	for d := range days {
+		writeBigDay(t, c.dataDir, now.AddDate(0, 0, -d).Truncate(24*time.Hour), linesPerDay)
+	}
+	measure := func(name string, do func()) {
+		t.Helper()
+		runtime.GC()
+		var base runtime.MemStats
+		runtime.ReadMemStats(&base)
+		var peak atomic.Uint64
+		stop := make(chan struct{})
+		var sampling sync.WaitGroup
+		sampling.Go(func() {
+			var stats runtime.MemStats
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				runtime.ReadMemStats(&stats)
+				peak.Store(max(peak.Load(), stats.HeapInuse))
+				time.Sleep(time.Millisecond)
+			}
+		})
+		do()
+		close(stop)
+		sampling.Wait()
+		if grown := int64(peak.Load()) - int64(base.HeapInuse); grown > 48<<20 {
+			t.Errorf("%s: the heap grew %d MB over %d days of %d events", name, grown>>20, days, linesPerDay)
+		}
+	}
+	measure("the page", func() { c.get(owner, "/event-log") })
+	measure("a filter that matches nothing", func() { c.get(owner, "/event-log?ip=10.9.9.9") })
+	exported := int64(0)
+	measure("the export", func() {
+		client := *owner
+		client.Timeout = time.Minute
+		response, err := client.Get(c.server.URL + "/event-log.csv")
+		if err != nil {
+			t.Fatal(err)
+		}
+		exported, _ = io.Copy(io.Discard, response.Body)
+		response.Body.Close()
+	})
+	if exported < days*linesPerDay*50 {
+		t.Fatalf("the export is %d bytes", exported)
+	}
+}
+
+func TestAnExportReadsTheSameDaysTwiceWhileOneExpires(t *testing.T) {
+	today := time.Date(2026, 11, 29, 0, 0, 0, 0, time.UTC)
+	oldest := today.AddDate(0, 0, 1-eventRetentionDays)
+	// The oldest day expires between the two reads of the export.
+	c := newConfiguredConsoleTest(t, func(s *signaling, _ *accountStore) {
+		s.events.betweenExportReads = func() {
+			if err := os.Remove(filepath.Join(s.events.dir, eventFileName(oldest))); err != nil {
+				t.Error(err)
+			}
+		}
+	})
+	if !c.clock.Now().Equal(today) {
+		t.Fatalf("the test clock starts at %v", c.clock.Now())
+	}
+	owner := c.signInAdmin()
+	writeBigDay(t, c.dataDir, oldest, 10)
+	writeBigDay(t, c.dataDir, today, 10)
+	records := readCSV(t, c, owner, "/event-log.csv?type=login.failed")
+	if len(records) != 1+20 {
+		t.Fatalf("the export holds %d events; want the 20 its first read counted", len(records)-1)
+	}
+}

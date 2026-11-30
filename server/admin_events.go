@@ -158,6 +158,9 @@ type consoleEventsPage struct {
 	// a full day file did.
 	Dropped   uint64
 	OverLimit uint64
+	// AnonymousOverLimit counts the failed sign-ins their used-up share of a day left out.
+	AnonymousOverLimit uint64
+	AnonymousLimit     string
 	// CSVLimit is how many events an export holds at most.
 	CSVLimit int
 	// FileLimitMB is the limit of a day file.
@@ -181,6 +184,7 @@ func (c *adminConsole) serveEventLog(w http.ResponseWriter, r *http.Request) {
 	}
 	if events := c.signaling.events; events != nil {
 		page.Dropped, page.OverLimit = events.dropped.Load(), events.overLimit.Load()
+		page.AnonymousOverLimit, page.AnonymousLimit = events.anonymousOverLimit.Load(), sizeText(events.maxAnonymousBytes)
 		page.FileLimitMB = events.maxFileBytes >> 20
 	}
 	for _, category := range eventCategories {

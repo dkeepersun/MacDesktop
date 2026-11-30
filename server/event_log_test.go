@@ -627,8 +627,9 @@ func TestCSVExportHasTheFilteredEventsAndNoFormulas(t *testing.T) {
 	records := readCSV(t, c, owner, "/event-log.csv?type=device.online")
 	want := [][]string{
 		eventCSVHeader,
-		{base.Add(time.Minute).Format(time.RFC3339), "设备上线", "'=1+1@example.com", "'+SUM(A1)", "主机", "'-2", "成功", "'@cmd", "主机 \t=1"},
-		{base.Add(90 * time.Second).Format(time.RFC3339), "设备上线", "a=1", "1-2", "", "", "成功", "'\r=1", ""},
+		// A tab or carriage return never reaches the log (DKS-540), so neither can start a formula.
+		{base.Add(time.Minute).Format(time.RFC3339), "设备上线", "'=1+1@example.com", "'+SUM(A1)", "主机", "'-2", "成功", "'@cmd", "主机 ?=1"},
+		{base.Add(90 * time.Second).Format(time.RFC3339), "设备上线", "a=1", "1-2", "", "", "成功", "?=1", ""},
 		{base.Add(2 * time.Minute).Format(time.RFC3339), "设备上线", "owner@example.com", "Mac mini", "主机", "203.0.113.7", "成功", "", ""},
 	}
 	if !slices.EqualFunc(records, want, slices.Equal) {
