@@ -1,0 +1,20 @@
+#!/bin/bash
+# Installer runs this as root after it copies the app. scripts/package.sh fills in the app name.
+# Give the app to the user who is logged in at the console, as a drag install would, so that
+# Sparkle can update it later without an administrator password (DKS-501). $USER is root here,
+# so the console owner is the only reliable way to find that user.
+set -eu
+
+# $2 is the install location, /Applications on the startup disk.
+app="${2%/}/@APP_NAME@.app"
+user=$(stat -f %Su /dev/console)
+
+case $user in
+    ""|root|loginwindow|_mbsetupuser)
+        printf 'postinstall: nobody is logged in at the console (%s); %s stays owned by root\n' "$user" "$app"
+        exit 0
+        ;;
+esac
+
+chown -R "$user" "$app"
+printf 'postinstall: %s now belongs to %s\n' "$app" "$user"

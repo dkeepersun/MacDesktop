@@ -1,10 +1,9 @@
 #!/usr/bin/env bash
-# Build, sign, notarize and package the 主机 (Host) and 控制端 (Controller) apps as DMGs.
-# See docs/release.md.
+# Package one built 主机 (Host) or 控制端 (Controller) app as MacDesktop-<app>-<version>.dmg and .pkg.
+# scripts/release.sh calls this for both apps. See docs/release.md.
 set -euo pipefail
 
 repo_root="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
-schemes=(Host Controller)
 notary_profile="${NOTARY_PROFILE:-mac-desktop-notary}"
 
 fail() {
@@ -12,139 +11,173 @@ fail() {
     exit 1
 }
 
-step() {
-    printf '\n==> %s\n' "$*"
-}
+usage='Usage: scripts/package.sh --dry-run
+       scripts/package.sh [--developer-id APPLICATION_IDENTITY INSTALLER_IDENTITY] APP OUTPUT_DIRECTORY'
 
-mode=release
-case "$#:${1:-}" in
-    0:) ;;
-    1:--development) mode=development ;;
-    1:--dry-run)
+application_identity=
+installer_identity=
+case "${1:-}" in
+    --dry-run)
+        [[ $# == 1 ]] || fail "$usage"
         cat <<'EOF'
-Check for a Developer ID Application certificate of the project's team and the notarytool keychain profile.
-Archive Host and Controller in the Release configuration and export them with Developer ID signing.
-Verify each app: strict signature, the project's team, Hardened Runtime, and a re-signed WebRTC.framework.
-Put each app in a DMG with an Applications link, sign the DMG, notarize it and staple the ticket.
-Check both DMGs and the apps inside them with Gatekeeper.
-Write dist/<version>/MacDesktop-{Host,Controller}-<version>.dmg and SHA256SUMS.
-With --development: export with Apple Development signing, skip notarization, write dist/<version>-dev/.
+Check that the app's signature passes codesign --verify --deep --strict.
+Write MacDesktop-<app>-<version>.dmg: the app, an Applications link and the app's own background
+(packaging/dmg/background-<app>.png), laid out by scripts/dmg_layout.py.
+Write MacDesktop-<app>-<version>.pkg with pkgbuild and productbuild: the same app, installed to
+/Applications (not relocatable), a welcome page, the license, a preinstall script that stops while the
+app is running, and a postinstall script that gives the app to the user logged in at the console.
+Without --developer-id: leave the .pkg and the DMG unsigned (scripts/release.sh says so once).
+With --developer-id: check the app's Developer ID signature, Hardened Runtime and the team that signed
+WebRTC.framework, sign the DMG with codesign and the .pkg with productsign, notarize both with notarytool
+(keychain profile $NOTARY_PROFILE, default mac-desktop-notary), staple the tickets and check both with
+Gatekeeper.
 EOF
         exit 0
         ;;
-    *)
-        printf 'Usage: %s [--dry-run | --development]\n' "$0" >&2
-        exit 2
+    --developer-id)
+        [[ $# == 5 ]] || fail "$usage"
+        application_identity=$2
+        installer_identity=$3
+        shift 3
         ;;
 esac
+[[ $# == 2 ]] || fail "$usage"
+app=$1
+output=$2
 
 [[ "${CODEX_SANDBOX:-}" != seatbelt ]] ||
-    fail 'codesign hangs inside the Codex sandbox; run this outside it'
+    fail 'codesign and hdiutil cannot run inside the Codex sandbox; run this outside it'
 
-project_args=(-project "$repo_root/macOS/RemoteDesktop.xcodeproj"
-              -clonedSourcePackagesDirPath "$repo_root/.build/SourcePackages"
-              -packageCachePath "$repo_root/.cache/xcode-packages")
-
-step 'Read signing team'
-team=$(xcodebuild "${project_args[@]}" -scheme Host -configuration Release -showBuildSettings 2>/dev/null |
-    awk '$1 == "DEVELOPMENT_TEAM" && $2 == "=" && !found++ { print $3 }')
-[[ -n $team ]] || fail 'DEVELOPMENT_TEAM is not set in the Release configuration'
-printf 'Team %s\n' "$team"
-
-identity=
-if [[ $mode == release ]]; then
-    step 'Check Developer ID certificate and notary credentials'
-    identity=$(security find-identity -v -p codesigning |
-        awk -v team="($team)\"" '/"Developer ID Application: / && index($0, team) && !found++ { print $2 }')
-    [[ -n $identity ]] ||
-        fail "no \"Developer ID Application\" certificate for team $team in the keychain." \
-             'Create one in Xcode > Settings > Accounts > Manage Certificates (needs the Account Holder or Admin role), then rerun.'
-    xcrun notarytool history --keychain-profile "$notary_profile" >/dev/null 2>&1 ||
-        fail "notary credentials \"$notary_profile\" are missing or invalid. Store them once with:" \
-             "xcrun notarytool store-credentials $notary_profile --apple-id <Apple ID> --team-id $team" \
-             '(it asks for an app-specific password created at account.apple.com)'
-    method=developer-id
-    suffix=
-else
-    method=debugging
-    suffix=-dev
-fi
-
-work="$repo_root/.build/package"
-rm -rf "$work"
-mkdir -p "$work"
-cat >"$work/ExportOptions.plist" <<EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>method</key><string>$method</string>
-    <key>signingStyle</key><string>automatic</string>
-    <key>teamID</key><string>$team</string>
-</dict>
-</plist>
-EOF
+product=$(basename -- "$app")
+[[ $product =~ ^MacDesktop\ (Host|Controller)\.app$ && -d $app ]] ||
+    fail "expected a built MacDesktop Host.app or MacDesktop Controller.app, got $app"
+scheme=${BASH_REMATCH[1]}
+[[ -d $output ]] || fail "no output directory $output"
 
 plist_value() {
-    plutil -extract "$2" raw -o - "$1/Contents/Info.plist"
+    plutil -extract "$1" raw -o - "$app/Contents/Info.plist"
 }
-
-check_app() {
-    local app=$1 details framework
-    codesign --verify --deep --strict --verbose=2 "$app" || fail "$app failed signature verification"
-    details=$(codesign --display --verbose=4 "$app" 2>&1)
-    grep -qx "TeamIdentifier=$team" <<<"$details" || fail "$app is not signed by team $team"
-    grep -Eq '^CodeDirectory .*flags=0x[0-9a-f]+\([^)]*runtime' <<<"$details" ||
-        fail "$app is missing the Hardened Runtime"
-    if [[ $mode == release ]]; then
-        grep -q '^Authority=Developer ID Application: ' <<<"$details" ||
-            fail "$app is not signed with a Developer ID Application certificate"
-    fi
-    framework="$app/Contents/Frameworks/WebRTC.framework"
-    [[ -d $framework ]] || fail "missing embedded framework $framework"
-    # Capture first: grep -q closing the pipe early would fail the pipeline under pipefail.
-    details=$(codesign --display --verbose=4 "$framework" 2>&1)
-    grep -qx "TeamIdentifier=$team" <<<"$details" || fail "$framework is not re-signed by team $team"
-}
-
-version=
-for scheme in "${schemes[@]}"; do
-    step "Archive $scheme"
-    xcodebuild "${project_args[@]}" -scheme "$scheme" -configuration Release \
-        -destination generic/platform=macOS \
-        -derivedDataPath "$repo_root/.build/ReleaseDerivedData" \
-        -archivePath "$work/$scheme.xcarchive" -quiet archive
-
-    step "Export $scheme ($method)"
-    xcodebuild -exportArchive -archivePath "$work/$scheme.xcarchive" \
-        -exportPath "$work/$scheme-export" -exportOptionsPlist "$work/ExportOptions.plist" \
-        -allowProvisioningUpdates -quiet
-
-    app="$work/$scheme-export/MacDesktop $scheme.app"
-    [[ -d $app ]] || fail "export did not produce $app"
-    check_app "$app"
-
-    app_version=$(plist_value "$app" CFBundleShortVersionString)
-    if [[ -z $version ]]; then
-        version=$app_version
-    elif [[ $app_version != "$version" ]]; then
-        fail "$scheme version $app_version differs from Host version $version"
-    fi
-    printf '%s %s (%s) signed and verified\n' "$scheme" "$app_version" "$(plist_value "$app" CFBundleVersion)"
+version=$(plist_value CFBundleShortVersionString)
+volume=$(plist_value CFBundleDisplayName)
+bundle_id=$(plist_value CFBundleIdentifier)
+minimum_system=$(plist_value LSMinimumSystemVersion)
+dmg_name="MacDesktop-$scheme-$version.dmg"
+pkg_name="MacDesktop-$scheme-$version.pkg"
+for name in "$dmg_name" "$pkg_name"; do
+    [[ ! -e $output/$name ]] || fail "$output/$name already exists"
 done
 
-out="$repo_root/dist/$version$suffix"
-if [[ $mode == release ]]; then
-    for scheme in "${schemes[@]}"; do
-        dmg_name="MacDesktop-$scheme-$version.dmg"
-        [[ ! -e $out/$dmg_name ]] ||
-            fail "$out/$dmg_name already exists. Raise MARKETING_VERSION in the Xcode project for a new release."
-    done
+work=$(mktemp -d -t mac-desktop-package)
+image_mount="$work/mount"
+mkdir "$image_mount" "$work/dmg" "$work/pkg"
+
+cleanup() {
+    local image_device work_device
+    # Inspect the live mount even when attach was interrupted before returning.
+    image_device=$(stat -f %d "$image_mount") || return
+    work_device=$(stat -f %d "$work") || return
+    if [[ $image_device != "$work_device" ]]; then
+        hdiutil detach -quiet "$image_mount" || hdiutil detach -quiet -force "$image_mount" || return
+    fi
+    rm -rf "$work"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+codesign --verify --deep --strict --verbose=2 "$app" || fail "$product failed signature verification"
+if [[ -n $application_identity ]]; then
+    # Notarization rejects anything but a Developer ID signature with the Hardened Runtime.
+    team=${application_identity##*(}
+    team=${team%)}
+    details=$(codesign --display --verbose=4 "$app" 2>&1)
+    grep -qx "TeamIdentifier=$team" <<<"$details" || fail "$product is not signed by team $team"
+    grep -q '^Authority=Developer ID Application: ' <<<"$details" ||
+        fail "$product is not signed with a Developer ID Application certificate"
+    grep -Eq '^CodeDirectory .*flags=0x[0-9a-f]+\([^)]*runtime' <<<"$details" ||
+        fail "$product is missing the Hardened Runtime"
+    # The Hardened Runtime loads only frameworks signed by the app's own team.
+    framework="$app/Contents/Frameworks/WebRTC.framework"
+    details=$(codesign --display --verbose=4 "$framework" 2>&1)
+    grep -qx "TeamIdentifier=$team" <<<"$details" || fail "WebRTC.framework is not re-signed by team $team"
+fi
+
+printf '\n==> %s\n' "$dmg_name"
+staging="$work/dmg-staging"
+mkdir -p "$staging/.background"
+ditto "$app" "$staging/$product"
+ln -s /Applications "$staging/Applications"
+cp "$repo_root/packaging/dmg/background-$scheme.png" "$staging/.background/background.png"
+python3 "$repo_root/scripts/dmg_layout.py" "$staging" "$product" "$volume"
+image="$work/image.dmg"
+hdiutil makehybrid -quiet -hfs -hfs-volume-name "$volume" -hfs-openfolder "$staging" -o "$image" "$staging"
+hdiutil attach -quiet -readwrite -nobrowse -noautoopen -mountpoint "$image_mount" "$image"
+# makehybrid sets legacy Finder types on bundle resources. Strict signatures reject them.
+xattr -rs -d com.apple.FinderInfo "$image_mount/$product"
+codesign --verify --deep --strict --verbose=2 "$image_mount/$product"
+hdiutil detach -quiet "$image_mount"
+hdiutil convert "$image" -quiet -format UDZO -o "$work/dmg/$dmg_name"
+
+printf '\n==> %s\n' "$pkg_name"
+payload="$work/pkg-root"
+mkdir "$payload" "$work/pkg-scripts" "$work/pkg-resources" "$work/components"
+ditto "$app" "$payload/$product"
+# Install into /Applications even when another copy of the app exists elsewhere, such as on a mounted DMG.
+pkgbuild --analyze --root "$payload" "$work/components.plist"
+plutil -replace 0.BundleIsRelocatable -bool NO "$work/components.plist"
+for script in preinstall postinstall; do
+    sed "s/@APP_NAME@/MacDesktop $scheme/g" "$repo_root/packaging/pkg/$script" >"$work/pkg-scripts/$script"
+    chmod 755 "$work/pkg-scripts/$script"
+done
+pkgbuild --quiet --root "$payload" --component-plist "$work/components.plist" --identifier "$bundle_id.pkg" \
+    --version "$version" --install-location /Applications --scripts "$work/pkg-scripts" \
+    "$work/components/$scheme.pkg"
+
+case $scheme in
+    Host) role='主机装在被远程控制的 Mac 上。' ;;
+    Controller) role='控制端装在你用来操作的 Mac 上。' ;;
+esac
+sed -e "s/@APP_NAME@/MacDesktop $scheme/g" -e "s/@APP_ROLE@/$role/g" "$repo_root/packaging/pkg/welcome.html" \
+    >"$work/pkg-resources/welcome.html"
+cp "$repo_root/LICENSE" "$work/pkg-resources/LICENSE.txt"
+cat >"$work/distribution.xml" <<EOF
+<?xml version="1.0" encoding="utf-8"?>
+<installer-gui-script minSpecVersion="2">
+    <title>$volume</title>
+    <welcome file="welcome.html" mime-type="text/html"/>
+    <license file="LICENSE.txt" mime-type="text/plain"/>
+    <options customize="never" require-scripts="false" hostArchitectures="arm64,x86_64"/>
+    <domains enable_anywhere="false" enable_currentUserHome="false" enable_localSystem="true"/>
+    <volume-check>
+        <allowed-os-versions>
+            <os-version min="$minimum_system"/>
+        </allowed-os-versions>
+    </volume-check>
+    <choices-outline>
+        <line choice="default">
+            <line choice="$bundle_id.pkg"/>
+        </line>
+    </choices-outline>
+    <choice id="default"/>
+    <choice id="$bundle_id.pkg" visible="false">
+        <pkg-ref id="$bundle_id.pkg"/>
+    </choice>
+    <pkg-ref id="$bundle_id.pkg" version="$version" onConclusion="none">$scheme.pkg</pkg-ref>
+</installer-gui-script>
+EOF
+if [[ -n $installer_identity ]]; then
+    mkdir "$work/unsigned"
+    productbuild --quiet --distribution "$work/distribution.xml" --resources "$work/pkg-resources" \
+        --package-path "$work/components" "$work/unsigned/$pkg_name"
+    productsign --sign "$installer_identity" --timestamp "$work/unsigned/$pkg_name" "$work/pkg/$pkg_name"
+else
+    productbuild --quiet --distribution "$work/distribution.xml" --resources "$work/pkg-resources" \
+        --package-path "$work/components" "$work/pkg/$pkg_name"
 fi
 
 notarize() {
-    local dmg=$1 result="$work/notary.json" id status
-    xcrun notarytool submit "$dmg" --keychain-profile "$notary_profile" --wait --output-format json \
+    local file=$1 result="$work/notary.json" id status
+    xcrun notarytool submit "$file" --keychain-profile "$notary_profile" --wait --output-format json \
         >"$result" || true
     id=$(plutil -extract id raw -o - "$result" 2>/dev/null || true)
     status=$(plutil -extract status raw -o - "$result" 2>/dev/null || true)
@@ -153,65 +186,29 @@ notarize() {
         if [[ -n $id ]]; then
             xcrun notarytool log "$id" --keychain-profile "$notary_profile" >&2 || true
         fi
-        fail "notarization of $(basename "$dmg") ended with status ${status:-unknown}"
+        fail "notarization of $(basename "$file") ended with status ${status:-unknown}"
     fi
-    xcrun stapler staple "$dmg"
-    xcrun stapler validate "$dmg"
+    xcrun stapler staple "$file"
+    xcrun stapler validate "$file"
 }
 
 assess() {
-    local dmg=$1 app_name=$2 mount assessment
-    assessment=$(spctl --assess --type open --context context:primary-signature --verbose=2 "$dmg" 2>&1) ||
-        fail "Gatekeeper rejected $(basename "$dmg"): $assessment"
+    local file=$1 assessment
+    shift
+    assessment=$(spctl --assess "$@" --verbose=2 "$file" 2>&1) ||
+        fail "Gatekeeper rejected $(basename "$file"): $assessment"
     grep -q 'source=Notarized Developer ID' <<<"$assessment" ||
-        fail "Gatekeeper does not see $(basename "$dmg") as notarized: $assessment"
-
-    mount=$(hdiutil attach -nobrowse -readonly -noautoopen "$dmg" | awk -F'\t' '$NF ~ /^\// { print $NF }' | tail -n 1)
-    [[ -n $mount ]] || fail "could not mount $(basename "$dmg")"
-    assessment=$(spctl --assess --type execute --verbose=2 "$mount/$app_name" 2>&1) || {
-        hdiutil detach -quiet "$mount" || true
-        fail "Gatekeeper rejected $app_name inside $(basename "$dmg"): $assessment"
-    }
-    hdiutil detach -quiet "$mount"
-    grep -q 'source=Notarized Developer ID' <<<"$assessment" ||
-        fail "Gatekeeper does not see $app_name as notarized: $assessment"
+        fail "Gatekeeper does not see $(basename "$file") as notarized: $assessment"
 }
 
-mkdir -p "$work/dmg"
-for scheme in "${schemes[@]}"; do
-    app="$work/$scheme-export/MacDesktop $scheme.app"
-    dmg="$work/dmg/MacDesktop-$scheme-$version$suffix.dmg"
-    staging="$work/$scheme-staging"
-
-    step "Create $(basename "$dmg")"
-    mkdir -p "$staging"
-    ditto "$app" "$staging/MacDesktop $scheme.app"
-    ln -s /Applications "$staging/Applications"
-    hdiutil create -quiet -volname "$(plist_value "$app" CFBundleDisplayName)" -srcfolder "$staging" \
-        -fs HFS+ -format UDZO -ov "$dmg"
-
-    if [[ $mode == release ]]; then
-        step "Sign, notarize and staple $(basename "$dmg")"
-        codesign --sign "$identity" --timestamp "$dmg"
-        notarize "$dmg"
-        assess "$dmg" "MacDesktop $scheme.app"
-    fi
-done
-
-mkdir -p "$out"
-for scheme in "${schemes[@]}"; do
-    mv -f "$work/dmg/MacDesktop-$scheme-$version$suffix.dmg" "$out/"
-done
-(
-    cd "$out"
-    shasum -a 256 MacDesktop-*.dmg >SHA256SUMS
-)
-
-step 'Done'
-for scheme in "${schemes[@]}"; do
-    printf '%s\n' "$out/MacDesktop-$scheme-$version$suffix.dmg"
-done
-printf '%s\n' "$out/SHA256SUMS"
-if [[ $mode == development ]]; then
-    printf 'Development build: signed with Apple Development and not notarized. Gatekeeper blocks it once downloaded to another Mac.\n'
+if [[ -n $application_identity ]]; then
+    printf '\n==> Sign, notarize and staple %s\n' "$dmg_name"
+    codesign --sign "$application_identity" --timestamp "$work/dmg/$dmg_name"
+    notarize "$work/dmg/$dmg_name"
+    assess "$work/dmg/$dmg_name" --type open --context context:primary-signature
+    printf '\n==> Notarize and staple %s\n' "$pkg_name"
+    notarize "$work/pkg/$pkg_name"
+    assess "$work/pkg/$pkg_name" --type install
 fi
+
+mv "$work/dmg/$dmg_name" "$work/pkg/$pkg_name" "$output/"

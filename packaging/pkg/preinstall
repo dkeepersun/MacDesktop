@@ -1,0 +1,28 @@
+#!/bin/bash
+# Installer runs this as root before it copies the app. scripts/package.sh fills in the app name.
+# A running copy in the install location must not be replaced underneath itself: ask the user
+# to quit it and stop the installation. The app is never terminated from here.
+set -u
+
+app_name='@APP_NAME@'
+# $2 is the install location, /Applications on the startup disk.
+target="${2:-/Applications}"
+running="${target%/}/$app_name.app/Contents/MacOS/"
+
+if ! pgrep -f -- "$running" >/dev/null; then
+    exit 0
+fi
+
+title="${app_name} 正在运行"
+message="请先退出 ${app_name}（菜单栏或 Dock 里选「退出」），然后重新打开安装包。安装没有做任何改动。"
+printf 'preinstall: %s is running from %s; asking the user to quit it first\n' "$app_name" "$target"
+
+# Installer shows only a generic failure, so tell the person at the console why.
+user=$(stat -f %Su /dev/console)
+if [[ -n $user && $user != root && $user != loginwindow ]] && uid=$(id -u "$user"); then
+    launchctl asuser "$uid" sudo -u "$user" osascript \
+        -e 'on run argv' \
+        -e 'display alert (item 1 of argv) message (item 2 of argv) as critical giving up after 600' \
+        -e 'end run' "$title" "$message" >/dev/null 2>&1 || true
+fi
+exit 1
