@@ -1,0 +1,14 @@
+{
+  "type": "sessionStats",
+  "sessionId": "session-1",
+  "path": "relay",
+  "localCandidateType": "relay",
+  "remoteCandidateType": "srflx",
+  "rttMs": 18.5,
+  "bitrateKbps": 8210,
+  "fps": 59.8,
+  "packetLossPercent": 0.42,
+  "width": 2560,
+  "height": 1440,
+  "inputEchoMs": 24.25
+}

@@ -1,4 +1,4 @@
-public enum ICECandidateType: String, Sendable {
+public enum ICECandidateType: String, Codable, Sendable {
     case host
     case serverReflexive = "srflx"
     case peerReflexive = "prflx"

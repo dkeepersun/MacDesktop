@@ -38,6 +38,8 @@ const (
 	typeShareCodeAccepted messageType = "shareCodeAccepted"
 	typeShareCodeRejected messageType = "shareCodeRejected"
 	typeShareCodeRevoked  messageType = "shareCodeRevoked"
+	// A controller reports how its session goes every 10 seconds, for the admin console (DKS-512).
+	typeSessionStats messageType = "sessionStats"
 )
 
 type disconnectReason string
@@ -328,6 +330,60 @@ type sessionEnded struct {
 	Reason    disconnectReason `json:"reason"`
 }
 
+// sessionStats summarizes what the controller's statistics overlay shows about a session (DKS-512).
+// Every field but the session is optional. LocalCandidateType and RemoteCandidateType come with a
+// relayed path only: "host", "srflx", "prflx" or "relay".
+type sessionStats struct {
+	envelope
+	SessionID           string   `json:"sessionId"`
+	Path                string   `json:"path,omitempty"` // "direct" or "relay"
+	LocalCandidateType  string   `json:"localCandidateType,omitempty"`
+	RemoteCandidateType string   `json:"remoteCandidateType,omitempty"`
+	RTTMs               *float64 `json:"rttMs,omitempty"`
+	BitrateKbps         *float64 `json:"bitrateKbps,omitempty"`
+	FPS                 *float64 `json:"fps,omitempty"`
+	PacketLossPercent   *float64 `json:"packetLossPercent,omitempty"`
+	Width               *int     `json:"width,omitempty"`
+	Height              *int     `json:"height,omitempty"`
+	InputEchoMs         *float64 `json:"inputEchoMs,omitempty"`
+	malformed           int      // fields left out because their value had the wrong type
+}
+
+// UnmarshalJSON leaves out a field whose value has the wrong type instead of failing: the report is
+// only a hint, and a newer controller's report must not cost it its signaling connection.
+func (stats *sessionStats) UnmarshalJSON(data []byte) error {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	*stats = sessionStats{}
+	// Map lookup matches the protocol key exactly. Struct field matching also accepts other casing.
+	stats.malformed = readField(fields, "type", &stats.Type) + readField(fields, "authorization", &stats.Authorization) +
+		readField(fields, "sessionId", &stats.SessionID) + readField(fields, "path", &stats.Path) +
+		readField(fields, "localCandidateType", &stats.LocalCandidateType) +
+		readField(fields, "remoteCandidateType", &stats.RemoteCandidateType) +
+		readField(fields, "rttMs", &stats.RTTMs) + readField(fields, "bitrateKbps", &stats.BitrateKbps) +
+		readField(fields, "fps", &stats.FPS) + readField(fields, "packetLossPercent", &stats.PacketLossPercent) +
+		readField(fields, "width", &stats.Width) + readField(fields, "height", &stats.Height) +
+		readField(fields, "inputEchoMs", &stats.InputEchoMs)
+	return nil
+}
+
+// readField decodes the field name into destination, and leaves it empty and returns 1 when the value
+// has the wrong type.
+func readField[T any](fields map[string]json.RawMessage, name string, destination *T) int {
+	raw, ok := fields[name]
+	if !ok {
+		return 0
+	}
+	var value T
+	if err := json.Unmarshal(raw, &value); err != nil {
+		return 1
+	}
+	*destination = value
+	return 0
+}
+
 // unknownMessage is well-formed JSON with a type this Go service does not know yet,
 // such as one a newer App sends.
 type unknownMessage struct {
@@ -384,6 +440,8 @@ func decodeMessage(data []byte) (any, error) {
 		message = new(shareCodeRejected)
 	case typeShareCodeRevoked:
 		message = new(shareCodeRevoked)
+	case typeSessionStats:
+		message = new(sessionStats)
 	case "":
 		return nil, fmt.Errorf("missing message type")
 	default:

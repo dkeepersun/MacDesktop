@@ -173,27 +173,38 @@
     <section aria-labelledby="sessions">
       <h2 id="sessions">当前会话</h2>
       {{if .Sessions}}
-      <table>
-        <thead><tr><th scope="col">控制端</th><th scope="col">主机</th><th scope="col">开始时间</th><th scope="col">已持续</th></tr></thead>
+      <div class="table-scroll"><table>
+        <thead><tr><th scope="col">控制端</th><th scope="col">主机</th><th scope="col">开始时间</th><th scope="col">已持续</th><th scope="col">路径</th><th scope="col">延迟</th><th scope="col">码率</th><th scope="col">帧率</th><th scope="col">丢包</th><th scope="col">分辨率</th></tr></thead>
         <tbody>
           {{range .Sessions}}
-          <tr{{if .ViaShareCode}} class="shared"{{end}}>
+          <tr{{if .ViaShareCode}} class="shared"{{end}}{{with .Quality}} data-quality-stale-in="{{.StaleIn}}"{{end}}>
             <td>{{.ControllerName}}</td>
             <td>{{.HostName}}</td>
             <td>{{if .StartedAt.IsZero}}—{{else}}<time datetime="{{.StartedAt.UTC.Format "2006-01-02T15:04:05.000Z07:00"}}" data-started>{{.StartedAt.UTC.Format "2006-01-02 15:04:05"}} UTC</time>{{end}}</td>
             <td><time datetime="PT{{.ElapsedSeconds}}S" data-elapsed="{{.ElapsedSeconds}}">{{.ElapsedSeconds}} 秒</time></td>
+            {{with .Quality}}
+            <td data-column="path">{{.Path}}</td>
+            <td data-column="rtt">{{.RTT}}</td>
+            <td data-column="bitrate">{{.Bitrate}}</td>
+            <td data-column="fps">{{.FPS}}</td>
+            <td data-column="loss">{{.PacketLoss}}</td>
+            <td data-column="resolution">{{.Resolution}}</td>
+            {{else}}
+            <td colspan="6" data-column="quality">—（无数据）</td>
+            {{end}}
           </tr>
           {{end}}
         </tbody>
-      </table>
+      </table></div>
+      <p class="muted">路径、延迟、码率、帧率、丢包和分辨率由控制端每 10 秒上报一次，数值取自它的统计浮层；超过 30 秒没有新数据时显示「—（无数据）」。</p>
       {{else}}<p class="empty">当前没有会话。</p>{{end}}
     </section>
 
     <section aria-labelledby="recent-sessions">
       <h2 id="recent-sessions">最近会话</h2>
       {{if .Recent}}
-      <table>
-        <thead><tr><th scope="col">控制端</th><th scope="col">主机</th><th scope="col">开始时间</th><th scope="col">结束时间</th><th scope="col">时长</th><th scope="col">结束原因</th></tr></thead>
+      <div class="table-scroll"><table>
+        <thead><tr><th scope="col">控制端</th><th scope="col">主机</th><th scope="col">开始时间</th><th scope="col">结束时间</th><th scope="col">时长</th><th scope="col">最后统计</th><th scope="col">平均延迟</th><th scope="col">结束原因</th></tr></thead>
         <tbody>
           {{range .Recent}}
           <tr{{if .ViaShareCode}} class="shared"{{end}}>
@@ -202,11 +213,18 @@
             <td>{{if .StartedAt.IsZero}}—{{else}}<time datetime="{{.StartedAt.UTC.Format "2006-01-02T15:04:05.000Z07:00"}}" data-started>{{.StartedAt.UTC.Format "2006-01-02 15:04:05"}} UTC</time>{{end}}</td>
             <td><time datetime="{{.EndedAt.UTC.Format "2006-01-02T15:04:05.000Z07:00"}}" data-ended>{{.EndedAt.UTC.Format "2006-01-02 15:04:05"}} UTC</time></td>
             <td>{{.Duration}}</td>
+            {{with .LastQuality}}
+            <td data-column="last-quality">{{.Summary}}</td>
+            <td data-column="average-rtt">{{.AverageRTT}}</td>
+            {{else}}
+            <td data-column="last-quality">—</td>
+            <td data-column="average-rtt">—</td>
+            {{end}}
             <td>{{.ReasonText}}</td>
           </tr>
           {{end}}
         </tbody>
-      </table>
+      </table></div>
       <p class="muted">最多保留最近 50 条，Go 服务重启后清空。</p>
       {{else}}<p class="empty">还没有结束的会话。</p>{{end}}
     </section>
@@ -286,6 +304,21 @@
     // Session starts and ends are rendered in UTC; show them in the viewer's time zone.
     for (const start of document.querySelectorAll("time[data-started], time[data-ended]")) {
       start.textContent = new Date(start.dateTime).toLocaleString("zh-CN", { hour12: false });
+    }
+
+    // A session whose controller stops reporting shows 「—（无数据）」 once its last report is 30 seconds old.
+    for (const row of document.querySelectorAll("tr[data-quality-stale-in]")) {
+      setTimeout(() => {
+        const cells = row.querySelectorAll("td[data-column=path], td[data-column=rtt], td[data-column=bitrate], " +
+          "td[data-column=fps], td[data-column=loss], td[data-column=resolution]");
+        if (!cells.length) return;
+        const empty = document.createElement("td");
+        empty.colSpan = cells.length;
+        empty.dataset.column = "quality";
+        empty.textContent = "—（无数据）";
+        cells[0].before(empty);
+        for (const cell of cells) cell.remove();
+      }, (Number(row.dataset.qualityStaleIn) + 1) * 1000);
     }
 
     const clocks = Array.from(document.querySelectorAll("time[data-elapsed]"), clock => ({

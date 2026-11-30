@@ -11,8 +11,10 @@ import (
 type adminPage struct {
 	Sessions []adminSession
 	// Recent is 最近会话, the latest first.
-	Recent   []consoleEndedSession
-	Revision string
+	Recent []consoleEndedSession
+	// RelayedSessions is consoleOverview.RelayedSessions.
+	RelayedSessions *int
+	Revision        string
 }
 
 type adminSession struct {
@@ -22,6 +24,8 @@ type adminSession struct {
 	// StartedAt is zero when a restarted Go service restored the session without its duration.
 	StartedAt      time.Time
 	ElapsedSeconds *int64
+	// Quality is the controller's report of the last 30 seconds (DKS-512); nil shows 「—（无数据）」.
+	Quality *consoleQuality
 }
 
 func (s *signaling) adminSnapshot() adminPage {
@@ -30,6 +34,8 @@ func (s *signaling) adminSnapshot() adminPage {
 
 	page := adminPage{Revision: s.revision}
 	now := time.Now()
+	reportedAt := s.statsClock()
+	relayed, reportedPaths := 0, 0
 	for _, host := range s.deviceList() {
 		if host.Role != roleHost {
 			continue
@@ -45,13 +51,28 @@ func (s *signaling) adminSnapshot() adminPage {
 				elapsed := int64(now.Sub(current.shownStart) / time.Second)
 				item.ElapsedSeconds = &elapsed
 			}
+			if current.quality.fresh(reportedAt) {
+				item.Quality = current.quality.shown(reportedAt)
+				switch current.quality.last.Path {
+				case "relay":
+					relayed++
+					reportedPaths++
+				case "direct":
+					reportedPaths++
+				}
+			}
 			page.Sessions = append(page.Sessions, item)
 		}
 	}
+	if len(page.Sessions) == 0 || reportedPaths > 0 {
+		page.RelayedSessions = &relayed
+	}
 	for _, ended := range slices.Backward(s.recentSessions) {
-		page.Recent = append(page.Recent, consoleEndedSession{
-			endedSession: ended, ReasonText: endReasonText(ended.Reason), Duration: ended.duration(),
-		})
+		row := consoleEndedSession{endedSession: ended, ReasonText: endReasonText(ended.Reason), Duration: ended.duration()}
+		if ended.Quality != nil {
+			row.LastQuality = ended.Quality.shown(reportedAt)
+		}
+		page.Recent = append(page.Recent, row)
 	}
 	return page
 }
@@ -61,6 +82,8 @@ type consoleEndedSession struct {
 	endedSession
 	ReasonText string
 	Duration   string
+	// LastQuality is the controller's last report, however old; nil without reports.
+	LastQuality *consoleQuality
 }
 
 func (ended endedSession) duration() string {

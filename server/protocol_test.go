@@ -25,6 +25,7 @@ func TestSignalingFixturesRoundTrip(t *testing.T) {
 		typeInputChannelProbe: false, typeHostState: false,
 		typeCreateShareCode: false, typeDeleteShareCode: false, typeUseShareCode: false, typeRemoveSharedHost: false,
 		typeShareCodeAccepted: false, typeShareCodeRejected: false, typeShareCodeRevoked: false, typeShareCode: false, typeShareCodeState: false,
+		typeSessionStats: false,
 	}
 	for _, fixture := range fixtures {
 		t.Run(filepath.Base(fixture), func(t *testing.T) {

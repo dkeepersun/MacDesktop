@@ -178,6 +178,51 @@ public struct SessionResume: Codable, Equatable, Sendable {
     }
 }
 
+/// What a controller's statistics overlay shows about its session, reported to the Go service every 10 seconds for the
+/// admin console (DKS-512). Every field but the session is optional; the candidate types come with a relayed path.
+public struct SessionStats: Codable, Equatable, Sendable {
+    public enum Path: String, Codable, Sendable {
+        case direct, relay
+    }
+
+    public let sessionID: String
+    public let path: Path?
+    public let localCandidateType: ICECandidateType?
+    public let remoteCandidateType: ICECandidateType?
+    public let rttMs: Double?
+    public let bitrateKbps: Double?
+    public let fps: Double?
+    public let packetLossPercent: Double?
+    public let width: Int?
+    public let height: Int?
+    public let inputEchoMs: Double?
+
+    public init(
+        sessionID: String, path: Path? = nil, localCandidateType: ICECandidateType? = nil,
+        remoteCandidateType: ICECandidateType? = nil, rttMs: Double? = nil, bitrateKbps: Double? = nil,
+        fps: Double? = nil, packetLossPercent: Double? = nil, width: Int? = nil, height: Int? = nil,
+        inputEchoMs: Double? = nil
+    ) {
+        self.sessionID = sessionID
+        self.path = path
+        self.localCandidateType = localCandidateType
+        self.remoteCandidateType = remoteCandidateType
+        self.rttMs = rttMs
+        self.bitrateKbps = bitrateKbps
+        self.fps = fps
+        self.packetLossPercent = packetLossPercent
+        self.width = width
+        self.height = height
+        self.inputEchoMs = inputEchoMs
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case path, localCandidateType, remoteCandidateType, rttMs, bitrateKbps, fps, packetLossPercent, width, height
+        case inputEchoMs
+        case sessionID = "sessionId"
+    }
+}
+
 public struct SignalingMessage: Codable, Equatable, Sendable {
     /// Registrations carry it. Unversioned registrations predate DKS-257 and count as protocol 0.
     /// Protocol 2 understands the relay reasons (DKS-273); the Go service turns them into
@@ -222,6 +267,7 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
         case shareCodeAccepted
         case shareCodeRejected
         case shareCodeRevoked
+        case sessionStats
     }
 
     public enum Payload: Equatable, Sendable {
@@ -263,6 +309,8 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
         case shareCodeRejected(code: String, reason: String, temporary: Bool = false)
         /// The controller lost a shared host: its code was replaced, or the host is gone. `reason` is the prompt.
         case shareCodeRevoked(hostInstallationID: String, reason: String)
+        /// The controller's report of how its session goes, every 10 seconds while it runs (DKS-512).
+        case sessionStats(SessionStats)
 
         fileprivate var isRegistration: Bool {
             switch self {
@@ -296,6 +344,7 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
             case .shareCodeAccepted: .shareCodeAccepted
             case .shareCodeRejected: .shareCodeRejected
             case .shareCodeRevoked: .shareCodeRevoked
+            case .sessionStats: .sessionStats
             }
         }
     }
@@ -436,6 +485,8 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
         case .shareCodeRevoked:
             payload = .shareCodeRevoked(hostInstallationID: try fields.decode(String.self, forKey: .hostInstallationID),
                                         reason: try fields.decode(String.self, forKey: .reason))
+        case .sessionStats:
+            payload = .sessionStats(try SessionStats(from: decoder))
         }
     }
 
@@ -508,6 +559,8 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
         case let .shareCodeRevoked(hostInstallationID, reason):
             try fields.encode(hostInstallationID, forKey: .hostInstallationID)
             try fields.encode(reason, forKey: .reason)
+        case let .sessionStats(stats):
+            try stats.encode(to: encoder)
         }
     }
 }

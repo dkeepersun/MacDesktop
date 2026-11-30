@@ -237,6 +237,7 @@ enum MouseInputDropReason: String {
     private let saveClipboardSyncPreference: (Bool) -> Void
     @ObservationIgnored private var previousVideoStatistics: PeerStatistics.InboundVideo?
     @ObservationIgnored private var statisticsTask: Task<Void, Never>?
+    @ObservationIgnored private var statsReportTask: Task<Void, Never>?
     @ObservationIgnored private var hostVideoSample: (sample: HostVideoDiagnostics, receivedAt: ContinuousClock.Instant)?
     private let renderIntervalSeconds: @MainActor () -> Double?
     private let logVideoDiagnostics: @MainActor (String) -> Void
@@ -858,6 +859,26 @@ enum MouseInputDropReason: String {
                     nextLog = max(nextLog + videoDiagnosticsInterval, sampledAt + .seconds(1))
                 }
                 nextSample = max(nextSample + .seconds(1), sampledAt)
+            }
+        }
+    }
+
+    /// Reports the overlay's latest connection fields to the Go service every 10 seconds while the session runs, for
+    /// the admin console (DKS-512). It goes over whichever signaling connection is registered then, so it continues
+    /// after signaling reconnects; a session that ends stops it, and its replacement starts its own.
+    private func startStatsReporting(for current: SignalingSession) {
+        let first = now() + sessionStatsInterval
+        statsReportTask = Task { [weak self, weak current, sleepUntil] in
+            var next = first
+            while !Task.isCancelled {
+                do { try await sleepUntil(next) }
+                catch { return }
+                guard let self, let current, session === current else { return }
+                if let statistics = sessionStatistics, signalingReady, let socket {
+                    let report = statistics.sessionStats(sessionID: current.id, inputEchoRTT: inputEchoRTT)
+                    try? await socket.send(SignalingMessage(.sessionStats(report)))
+                }
+                next = max(next + sessionStatsInterval, now() + .seconds(1))
             }
         }
     }
@@ -1614,6 +1635,7 @@ enum MouseInputDropReason: String {
                     }
                 }
                 startStatisticsSampling(for: current)
+                startStatsReporting(for: current)
                 if sessionRestore == .requested { sessionRestore = .ready }
             } catch {
                 if reconnectStartedAt != nil {
@@ -2005,6 +2027,8 @@ enum MouseInputDropReason: String {
         pictureReady = false
         statisticsTask?.cancel()
         statisticsTask = nil
+        statsReportTask?.cancel()
+        statsReportTask = nil
         previousVideoStatistics = nil
         if session != nil { lastSessionDiagnosticsText = sessionDiagnosticsText }
         sessionStatistics = nil
