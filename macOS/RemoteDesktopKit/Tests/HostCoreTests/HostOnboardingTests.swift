@@ -7,10 +7,12 @@ import RemoteCore
 import Testing
 
 // DKS-510: the host signs in and connects to the Go service first; only then does it check permissions and
-// turn on launch at login.
+// turn on launch at login. DKS-524: the Go service accepts a registration by answering the ping sent after it,
+// whatever version it runs.
 
 @Test(.timeLimit(.minutes(1))) @MainActor func signedOutHostOpensSignInWithoutCheckingPermissionsOrTurningOnLaunchAtLogin() async throws {
     let host = try OnboardingFixture()
+    host.goService.answer = .later
     host.launch()
 
     #expect(host.onboarding.step == .signIn)
@@ -24,7 +26,7 @@ import Testing
     #expect(menu.permissions.detail == "登录后检测")
     #expect(menu.permissions.action == .openSignIn)
 
-    // Signing in registers with the new credential; the Go service has not answered yet.
+    // Signing in registers with the new credential; the Go service has not answered the ping yet.
     await host.account.signIn(email: "owner@example.com", password: "1")
     let connection = try await host.goService.nextConnection()
     try await waitUntil { host.signaling.connectionState == .connected }
@@ -33,15 +35,79 @@ import Testing
     #expect(host.probe.checks.isEmpty)
     #expect(host.loginItemAccess.actions.isEmpty)
 
-    // Its first message accepts the registration: only now does the host check permissions and turn on
-    // launch at login.
-    connection.accept()
+    // The pong accepts the registration: only now does the host check permissions and turn on launch at login.
+    connection.answerPing()
     try await waitUntil { host.onboarding.step == .setUp }
     try await waitUntil { !host.probe.checks.isEmpty }
     #expect(host.probe.checks.allSatisfy { $0 == .setUp })
     try await waitUntil { host.loginItemAccess.actions == [.register] }
     #expect(host.loginItem.isEnabled)
     #expect(host.windowsShown == 1)
+    await host.signaling.shutdown(engine: host.engine)
+}
+
+/// 4bc9dac, which the Go service on EC2 runs, sends nothing to a host it registers (`shareCodeState` came with
+/// DKS-488).
+@Test(.timeLimit(.minutes(1))) @MainActor func goServiceThatSendsNothingAfterTheRegistrationStillLetsTheHostSetUp() async throws {
+    let host = try OnboardingFixture()
+    host.launch()
+    await host.account.signIn(email: "owner@example.com", password: "1")
+
+    // The fake Go service never calls `receiving`.
+    try await waitUntil { host.onboarding.step == .setUp }
+    #expect(host.signaling.acceptedCredential == "CREDENTIAL-1")
+    try await waitUntil { host.loginItemAccess.actions == [.register] }
+    await host.signaling.shutdown(engine: host.engine)
+}
+
+/// The Go service handles the registration before it reads the ping, so a refused one closes the connection and
+/// never answers it.
+@Test(.timeLimit(.minutes(1))) @MainActor func credentialRefusedRightAfterTheRegistrationGoesBackToSignInWithoutSettingUp() async throws {
+    let host = try OnboardingFixture()
+    host.goService.answer = .close(SignalingExit.credentialRejected)
+    host.launch()
+    await host.account.signIn(email: "owner@example.com", password: "1")
+
+    try await waitUntil { host.signaling.connectionState == .signedOut }
+    #expect(host.onboarding.step == .signIn)
+    #expect(host.signaling.acceptedCredential == nil)
+    #expect(host.probe.checks.isEmpty)
+    #expect(host.loginItemAccess.actions.isEmpty)
+    #expect(host.windowsShown == 2)
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func upgradeRequiredRightAfterTheRegistrationShowsTheUpgradePrompt() async throws {
+    let host = try OnboardingFixture()
+    host.goService.answer = .close(SignalingExit.upgradeRequired(minimumAppVersion: "0.3"))
+    host.launch()
+    await host.account.signIn(email: "owner@example.com", password: "1")
+
+    try await waitUntil { host.onboarding.connectionProblem != nil }
+    #expect(host.onboarding.connectionProblem == "主机版本过低，请升级到 0.3 或更高版本。")
+    #expect(host.onboarding.step == .connecting)
+    #expect(host.signaling.acceptedCredential == nil)
+    #expect(host.probe.checks.isEmpty)
+}
+
+/// A Go service that neither answers nor closes: after 15 seconds the host says so and offers to retry.
+@Test(.timeLimit(.minutes(1))) @MainActor func connectingGivesUpWaitingAfterFifteenSeconds() async throws {
+    let host = try OnboardingFixture()
+    host.goService.answer = .later
+    host.launch()
+    await host.account.signIn(email: "owner@example.com", password: "1")
+    try await waitUntil { host.signaling.connectionState == .connected }
+    try await waitUntil { host.sleeps.waiting == [.seconds(15)] }
+    #expect(host.onboarding.connectionProblem == nil)
+
+    host.sleeps.fire()
+    try await waitUntil { host.onboarding.connectionProblem != nil }
+    #expect(host.onboarding.connectionProblem == "15 秒内没等到 Go 服务的回应。请检查本机网络，或修改 Go 服务地址。")
+    #expect(host.onboarding.step == .connecting)
+
+    host.goService.answer = .pong
+    host.onboarding.retry()
+    try await waitUntil { host.onboarding.step == .setUp }
+    #expect(host.onboarding.connectionProblem == nil)
     await host.signaling.shutdown(engine: host.engine)
 }
 
@@ -55,8 +121,7 @@ import Testing
     let connection = try await host.goService.nextConnection()
     #expect(try await connection.registration().deviceCredential == "CREDENTIAL-1")
     try await waitUntil { host.engine.permissions.screenRecording == .available }
-    connection.accept()
-    try await waitUntil { host.signaling.shareCode.available }
+    try await waitUntil { host.signaling.acceptedCredential == "CREDENTIAL-1" }
     #expect(host.windowsShown == 0)
     // A host that signed in before this version turns launch at login on at its first launch.
     #expect(host.loginItemAccess.actions == [.register])
@@ -94,6 +159,7 @@ import Testing
 
 @Test(.timeLimit(.minutes(1))) @MainActor func hostThatCannotReachTheGoServiceExplainsWhyAndRetries() async throws {
     let host = try OnboardingFixture()
+    host.goService.answer = .later
     host.launch()
     await host.account.signIn(email: "owner@example.com", password: "1")
     #expect(host.onboarding.connectionProblem == nil)
@@ -104,13 +170,22 @@ import Testing
     #expect(host.onboarding.connectionProblem == "连不上 Go 服务：网络连接已中断。请检查本机网络，或修改 Go 服务地址。")
     #expect(host.probe.checks.isEmpty)
 
+    host.goService.answer = .pong
     host.onboarding.retry()
     let retried = try await host.goService.nextConnection()
     #expect(try await retried.registration().deviceCredential == "CREDENTIAL-1")
-    retried.accept()
     try await waitUntil { host.onboarding.step == .setUp }
     #expect(host.onboarding.connectionProblem == nil)
     await host.signaling.shutdown(engine: host.engine)
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func invalidGoServiceAddressAsksToChangeIt() async throws {
+    let host = try OnboardingFixture(connects: false)
+    host.launch()
+    await host.account.signIn(email: "owner@example.com", password: "1")
+
+    try await waitUntil { host.onboarding.connectionProblem != nil }
+    #expect(host.onboarding.connectionProblem == "Go 服务地址无效，请修改 Go 服务地址。")
 }
 
 @Test(.timeLimit(.minutes(1)), arguments: [false, true])
@@ -118,6 +193,7 @@ import Testing
     let storage = MemoryCredentialStorage()
     if signedInAtLaunch { try await signIn(storage) }
     let host = try OnboardingFixture(storage: storage)
+    host.goService.answer = .later
     host.launch()
     if !signedInAtLaunch {
         await host.account.signIn(email: "owner@example.com", password: "1")
@@ -131,10 +207,17 @@ import Testing
         reason: "这台设备的登录已失效，可能已在管理台被移除，或账号密码已重置。请重新登录。"
     ))
     #expect(storage.credential == nil)
+    // Signed out again, the host stops checking permissions.
+    try await waitUntil {
+        host.engine.menuStatus(goService: host.signaling.connectionState).permissions.detail == "登录后检测"
+    }
 
+    host.goService.answer = .pong
     await host.account.signIn(email: "owner@example.com", password: "2")
-    try await host.goService.nextConnection().accept()
     try await waitUntil { host.onboarding.step == .setUp }
+    try await waitUntil {
+        host.engine.menuStatus(goService: host.signaling.connectionState).permissions.detail != "登录后检测"
+    }
     await host.signaling.shutdown(engine: host.engine)
 }
 
@@ -188,12 +271,16 @@ private let installedPath = "/Applications/MacDesktop Host.app"
     let loginItem: HostLoginItemSettings
     let goService = GoService()
     let onboarding: HostOnboarding
+    /// The 15 seconds the connecting step waits; they pass only when a test says so.
+    let sleeps = ManualSleeps()
     private let windows = WindowCount()
     var windowsShown: Int { windows.count }
 
+    /// `connects: false` stands for a Go service address the host cannot make a connection to.
     init(storage: MemoryCredentialStorage = MemoryCredentialStorage(), defaults: TestDefaults? = nil,
          loginItemAccess: RecordingLoginItemAccess = RecordingLoginItemAccess(),
-         legacySystem: FakeLegacySystem = FakeLegacySystem(), screenRecordingGranted: Bool = true) throws {
+         legacySystem: FakeLegacySystem = FakeLegacySystem(), screenRecordingGranted: Bool = true,
+         connects: Bool = true) throws {
         self.defaults = try defaults ?? TestDefaults()
         account = makeAccount(storage)
         // Waits for a retry instead of reconnecting on its own, so a test sees each failure.
@@ -209,13 +296,16 @@ private let installedPath = "/Applications/MacDesktop Host.app"
         loginItem = HostLoginItemSettings(access: loginItemAccess, defaults: self.defaults.value, bundlePath: installedPath)
         let legacyApp = HostLegacyApp(system: legacySystem, currentBundle: URL(fileURLWithPath: installedPath),
                                       homeDirectory: URL(fileURLWithPath: "/Users/someone"))
-        let engine = engine, signaling = signaling, goService = goService, windows = windows
+        let engine = engine, signaling = signaling, goService = goService, windows = windows, sleeps = sleeps
         onboarding = HostOnboarding(
             account: account, signaling: signaling, engine: engine, loginItem: loginItem, legacyApp: legacyApp,
             connect: {
-                signaling.connect(engine: engine, name: "Mac mini", installationID: "host-1") { goService.connect() }
+                signaling.connect(engine: engine, name: "Mac mini", installationID: "host-1") {
+                    connects ? goService.connect() : nil
+                }
             },
-            showSetup: { windows.count += 1 }
+            showSetup: { windows.count += 1 },
+            sleep: { try await sleeps.sleep($0) }
         )
         let onboarding = onboarding
         probe.onCheck = { onboarding.step }
@@ -280,13 +370,24 @@ private final class TestDefaults {
     deinit { value.removePersistentDomain(forName: suite) }
 }
 
-/// The Go service: hands out one connection per attempt, which the test accepts or ends.
+/// The Go service: hands out one connection per attempt. Like 4bc9dac, it sends a host nothing after registering it.
 @MainActor @Observable private final class GoService {
+    /// What the Go service does with the registration on the next connection.
+    enum Answer {
+        /// Registers the host and answers the ping that follows.
+        case pong
+        /// Registers the host, but answers the ping only when the test calls `answerPing()`.
+        case later
+        /// Refuses the registration and closes the connection before it reads the ping.
+        case close(any Error)
+    }
+
+    @ObservationIgnored var answer = Answer.pong
     private(set) var connections: [GoServiceConnection] = []
     @ObservationIgnored private var handedOut = 0
 
     func connect() -> GoServiceConnection {
-        let connection = GoServiceConnection()
+        let connection = GoServiceConnection(answer: answer)
         connections.append(connection)
         return connection
     }
@@ -301,9 +402,13 @@ private final class TestDefaults {
 }
 
 @MainActor @Observable private final class GoServiceConnection: SignalingConnection {
-    @ObservationIgnored private let incoming = AsyncStream.makeStream(of: SignalingMessage.self)
+    @ObservationIgnored private let answer: GoService.Answer
+    @ObservationIgnored private let ended = AsyncStream.makeStream(of: Void.self)
+    @ObservationIgnored private let pong = AsyncStream.makeStream(of: Void.self, bufferingPolicy: .bufferingNewest(1))
     @ObservationIgnored private var exit: (any Error)?
     private(set) var sent: [SignalingMessage] = []
+
+    init(answer: GoService.Answer) { self.answer = answer }
 
     /// The registration the host sent on this connection.
     func registration() async throws -> SignalingMessage {
@@ -311,27 +416,60 @@ private final class TestDefaults {
         return sent[0]
     }
 
-    /// The Go service tells a host that registered which share code is current: the first message it sends.
-    func accept() { incoming.continuation.yield(SignalingMessage(.shareCodeState(codeID: nil))) }
+    func answerPing() { pong.continuation.yield() }
 
     func end(_ error: any Error) {
         exit = error
-        incoming.continuation.finish()
+        finish()
     }
 
     func send(_ message: SignalingMessage) async throws { sent.append(message) }
 
-    func close(with code: NWProtocolWebSocket.CloseCode.Defined, finalMessage _: SignalingMessage?) async {
-        incoming.continuation.finish()
+    func ping() async throws {
+        if case .pong = answer { return }
+        for await _ in pong.stream { return }
+        throw CancellationError()
     }
 
-    func abort() { incoming.continuation.finish() }
+    func close(with code: NWProtocolWebSocket.CloseCode.Defined, finalMessage _: SignalingMessage?) async { finish() }
+
+    func abort() { finish() }
 
     func run(registering register: @MainActor () async throws -> Void,
-             receiving receive: @MainActor (SignalingMessage) async throws -> Void) async throws {
+             receiving _: @MainActor (SignalingMessage) async throws -> Void) async throws {
         try await register()
-        for await message in incoming.stream { try await receive(message) }
+        if case let .close(error) = answer {
+            finish()
+            throw error
+        }
+        for await _ in ended.stream {}
         throw exit ?? CancellationError()
+    }
+
+    private func finish() {
+        ended.continuation.finish()
+        pong.continuation.finish()
+    }
+}
+
+/// Holds each sleep until the test lets it end.
+@MainActor @Observable private final class ManualSleeps {
+    /// The sleeps waiting now, by length.
+    private(set) var waiting: [Duration] = []
+    @ObservationIgnored private var wakeUps: [AsyncStream<Void>.Continuation] = []
+
+    func sleep(_ duration: Duration) async throws {
+        let wakeUp = AsyncStream.makeStream(of: Void.self)
+        wakeUps.append(wakeUp.continuation)
+        waiting.append(duration)
+        defer { waiting.remove(at: waiting.firstIndex(of: duration)!) }
+        for await _ in wakeUp.stream { return }
+        throw CancellationError()
+    }
+
+    func fire() {
+        for wakeUp in wakeUps { wakeUp.yield() }
+        wakeUps = []
     }
 }
 

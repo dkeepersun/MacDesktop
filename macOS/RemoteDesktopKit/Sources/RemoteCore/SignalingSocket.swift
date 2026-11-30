@@ -11,12 +11,19 @@ public protocol SignalingConnection: AnyObject {
         registering register: @MainActor () async throws -> Void,
         receiving receive: @MainActor (SignalingMessage) async throws -> Void
     ) async throws
+    /// Sends a WebSocket ping and returns when the Go service answers it; throws when the connection ends first.
+    /// The Go service reads frames in order and closes a connection whose registration it refuses before it reads
+    /// the next one, so a pong after the registration means every version of it accepted the registration (DKS-524).
+    @MainActor func ping() async throws
 }
 
 public extension SignalingConnection {
     @MainActor func close(with code: NWProtocolWebSocket.CloseCode.Defined) async {
         await close(with: code, finalMessage: nil)
     }
+
+    /// A connection without WebSocket control frames answers at once.
+    @MainActor func ping() async throws {}
 }
 
 public enum SignalingExit: Error, Equatable {
@@ -233,24 +240,30 @@ public final class SignalingSocket: SignalingConnection, Sendable {
         }
     }
 
+    public func ping() async throws {
+        let pong = AsyncStream.makeStream(of: Bool.self, bufferingPolicy: .bufferingNewest(1))
+        let ping = NWProtocolWebSocket.Metadata(opcode: .ping)
+        ping.setPongHandler(queue) { error in
+            pong.continuation.yield(error == nil)
+            pong.continuation.finish()
+        }
+        try await send(Data(), metadata: ping)
+        // Ends without a pong when the task is cancelled, for example because the connection closed.
+        var replies = pong.stream.makeAsyncIterator()
+        guard await replies.next() == true else { throw CancellationError() }
+    }
+
     private func monitorHeartbeat() async throws {
         while !Task.isCancelled {
             try await Task.sleep(for: heartbeatInterval)
-            let pong = AsyncStream.makeStream(of: Bool.self, bufferingPolicy: .bufferingNewest(1))
-            let ping = NWProtocolWebSocket.Metadata(opcode: .ping)
-            ping.setPongHandler(queue) { error in
-                pong.continuation.yield(error == nil)
-                pong.continuation.finish()
-            }
             let deadline = Task {
                 try await Task.sleep(for: pongTimeout)
                 socket.cancel()
             }
             defer { deadline.cancel() }
             do {
-                try await send(Data(), metadata: ping)
-                var replies = pong.stream.makeAsyncIterator()
-                if await replies.next() == true { continue }
+                try await ping()
+                continue
             } catch {
                 // The connection may already have failed while writing the ping.
             }

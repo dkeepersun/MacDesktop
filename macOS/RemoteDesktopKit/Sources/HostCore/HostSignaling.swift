@@ -35,16 +35,16 @@ public struct HostShareCodeStatus: Equatable, Sendable {
 public enum HostSignInNotice: Equatable, Sendable {
     /// Signed out, or its credential was refused: the host is offline until it signs in again.
     case offline
-    /// The host has not signed in yet, so the Go service does not register it.
-    case accountRequired
 }
 
 @MainActor @Observable public final class HostSignaling {
+    /// Why the connection cannot be made at all.
+    public static let invalidAddressReason = "Go 服务地址无效"
     public private(set) var connectionState = HostGoServiceConnectionState.connecting
     /// The share code someone without an account controls this host with (DKS-488).
     public private(set) var shareCode: HostShareCodeStatus
-    /// The last device credential the Go service accepted: it sent a message after the host registered with it.
-    /// It refuses a credential it does not know by closing the connection instead (`4007`).
+    /// The last device credential the Go service accepted: it answered the ping sent after the registration
+    /// with it (DKS-524). It refuses a credential by closing the connection before that (`4007`).
     public private(set) var acceptedCredential: String?
     /// The account sign-in. The host registers with the device credential of its sign-in.
     public let account: AccountSignIn?
@@ -141,12 +141,8 @@ public enum HostSignInNotice: Equatable, Sendable {
 
     /// `nil` while signed in, or when there is nothing to explain about the account.
     public var signInNotice: HostSignInNotice? {
-        guard account?.credential == nil else { return nil }
-        return switch connectionState {
-        case .accountRequired: .accountRequired
-        case .signedOut: .offline
-        default: nil
-        }
+        guard account?.credential == nil, connectionState == .signedOut else { return nil }
+        return .offline
     }
 
     public func connect(
@@ -250,7 +246,7 @@ public enum HostSignInNotice: Equatable, Sendable {
         var delay = 1
         while !Task.isCancelled, shutdownTask == nil {
             guard let socket = makeConnection() else {
-                connectionState = .unavailable(reason: "Go 服务地址无效")
+                connectionState = .unavailable(reason: Self.invalidAddressReason)
                 return
             }
             connection = socket
@@ -258,17 +254,24 @@ public enum HostSignInNotice: Equatable, Sendable {
             shareCode = HostShareCodeStatus(code: keptShareCode?.code)
             var registrationWrittenAt: ContinuousClock.Instant?
             var failureReason = "连接已中断"
+            var acknowledgement: Task<Void, Never>?
+            defer { acknowledgement?.cancel() }
             do {
                 try await engine.runSignaling(on: socket, registration: registration, didRegister: {
                     guard !Task.isCancelled, self.shutdownTask == nil else { return }
                     registrationWrittenAt = clock.now
                     self.connectionState = .connected
+                    guard let credential = registration.deviceCredential else { return }
+                    // Version-independent: 4bc9dac sends a host nothing after registering it (DKS-524).
+                    acknowledgement = Task {
+                        do { try await socket.ping() } catch { return }
+                        guard !Task.isCancelled, self.connection === socket, self.shutdownTask == nil,
+                              self.acceptedCredential != credential else { return }
+                        self.acceptedCredential = credential
+                    }
                 }, shouldReceive: {
                     guard self.shutdownTask == nil else { return false }
                     delay = 1
-                    if let credential = registration.deviceCredential, self.acceptedCredential != credential {
-                        self.acceptedCredential = credential
-                    }
                     return true
                 }, receiveShareCode: { message in
                     guard self.connection === socket else { return }

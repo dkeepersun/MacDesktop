@@ -368,7 +368,7 @@ struct AccountServerSettings: View {
 }
 
 /// The Go service address with 「测试连接」: one registration without the credential that only checks the address.
-/// Shared by the account settings and the sign-in window's 「修改服务器地址…」(DKS-509).
+/// Shared by the account settings and the sign-in window's 「修改 Go 服务地址…」(DKS-509).
 struct ServerAddressField: View {
     let controller: ControllerSessionEngine
     @Binding var address: String
