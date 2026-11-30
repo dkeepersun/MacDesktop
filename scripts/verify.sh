@@ -7,9 +7,27 @@ exit_status=0
 summary="Verification summary"
 verify_remaining_steps=no
 
-if [[ $# -gt 1 || (${1:-} != "" && ${1:-} != --signed && ${1:-} != --release-ci) ]]; then
-    printf 'Usage: %s [--signed | --release-ci]\n' "$0" >&2
+mode=""
+window_tests=no
+for arg in "$@"; do
+    case "$arg" in
+        --signed | --release-ci)
+            if [[ -n "$mode" ]]; then mode=invalid; else mode="$arg"; fi ;;
+        --window-tests) window_tests=yes ;;
+        *) mode=invalid ;;
+    esac
+done
+if [[ "$mode" == invalid ]]; then
+    printf 'Usage: %s [--signed | --release-ci] [--window-tests]\n' "$0" >&2
     exit 2
+fi
+
+# Tests that open windows on screen, fill it or launch another app interrupt whoever
+# is using this Mac (DKS-526). They run only with --window-tests, never by default or in CI.
+if [[ "$window_tests" == yes ]]; then
+    export MAC_DESKTOP_WINDOW_TESTS=1
+else
+    unset MAC_DESKTOP_WINDOW_TESTS
 fi
 
 run_step() {
@@ -123,7 +141,7 @@ run_step "Controller build (Debug)" build_app Controller Debug NO
 run_step "Host build (Release)" build_app Host Release NO
 run_step "Controller build (Release)" build_app Controller Release NO
 
-if [[ "${1:-}" == --signed ]]; then
+if [[ "$mode" == --signed ]]; then
     if (( exit_status == 0 )); then
         verify_remaining_steps=yes
     fi
@@ -131,7 +149,7 @@ if [[ "${1:-}" == --signed ]]; then
     run_step "Controller signed build" build_app Controller Debug YES
 fi
 
-if [[ "${1:-}" == --release-ci ]]; then
+if [[ "$mode" == --release-ci ]]; then
     run_step "Release artifacts" test_release_ci
 fi
 
