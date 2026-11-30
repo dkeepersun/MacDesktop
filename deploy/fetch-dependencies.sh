@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Prepare coturn and lego at pinned, checksum-verified versions for install.sh.
+# Prepare coturn (built from source) and lego (official build for this machine) at pinned,
+# checksum-verified versions for install.sh. Supports x86_64 and aarch64.
 # Prints "TURNSERVER LEGO" paths on stdout; progress goes to stderr.
 # Binaries already in CACHE_DIR were verified when they were cached and are reused;
 # they are written to a temporary name first, so an interrupted run never leaves a partial binary.
@@ -17,8 +18,20 @@ coturn_version=4.19.2
 coturn_sha256=2c80e4dffd0eb410951ba469f5cf8bd9b4a0658afc72d816f5c519c0c988d75c
 coturn_url="https://codeload.github.com/coturn/coturn/tar.gz/refs/tags/$coturn_version"
 lego_version=v5.7.0
-lego_sha256=ffc7f0d75810a70affffb10fc20a8db4d6dd4917f8f88cda9b54fb08c82a1967
-lego_url="https://github.com/go-acme/lego/releases/download/$lego_version/lego_${lego_version}_linux_amd64.tar.gz"
+# Official release archives; the checksums are the digests GitHub lists for these assets (DKS-507).
+machine=$(uname -m)
+case $machine in
+    x86_64)
+        lego_arch=amd64
+        lego_sha256=ffc7f0d75810a70affffb10fc20a8db4d6dd4917f8f88cda9b54fb08c82a1967
+        ;;
+    aarch64|arm64)
+        lego_arch=arm64
+        lego_sha256=e160829c92883a198adefc055b317b2200f5e11cd2ab8ec3e44aa9d6e12c9186
+        ;;
+    *) fail "no pinned lego build for $machine; use an x86_64 or aarch64 machine" ;;
+esac
+lego_url="https://github.com/go-acme/lego/releases/download/$lego_version/lego_${lego_version}_linux_${lego_arch}.tar.gz"
 
 turnserver="$cache/coturn-$coturn_version/bin/turnserver"
 lego="$cache/lego-$lego_version/lego"

@@ -34,7 +34,8 @@ run_step() {
 
 test_package() (
     cd "$repo_root" &&
-        shellcheck scripts/package.sh scripts/release.sh scripts/{install,uninstall}-macos-server.sh &&
+        shellcheck scripts/package.sh scripts/release.sh scripts/build-server-package.sh \
+            scripts/{install,uninstall}-macos-server.sh packaging/pkg/{preinstall,postinstall} &&
         bash scripts/package.sh --dry-run >/dev/null &&
         python3 scripts/test_package.py &&
         python3 scripts/test_release.py &&
@@ -58,7 +59,7 @@ test_go() (
 
 test_deploy() (
     cd "$repo_root" &&
-        shellcheck deploy/install.sh deploy/publish-certificate.sh deploy/fetch-dependencies.sh \
+        shellcheck deploy/install.sh deploy/uninstall.sh deploy/publish-certificate.sh deploy/fetch-dependencies.sh \
             scripts/build-deploy-bundle.sh scripts/deploy-ec2.sh &&
         bash deploy/install.sh --dry-run &&
         bash deploy/publish-certificate.sh --dry-run &&
@@ -131,7 +132,7 @@ if [[ "${1:-}" == --signed ]]; then
 fi
 
 if [[ "${1:-}" == --release-ci ]]; then
-    run_step "Release DMGs and Go service" test_release_ci
+    run_step "Release artifacts" test_release_ci
 fi
 
 printf '%s | total=%ss\n' "$summary" "$((SECONDS - started_at))"

@@ -1,0 +1,16 @@
+Copyright (c) 2026 dkeepersun. All rights reserved.
+
+MacDesktop Host, MacDesktop Controller and the MacDesktop Go service (mac-desktop-server)
+are not released under an open-source license.
+
+Third-party components keep their own licenses:
+
+- WebRTC, embedded in both apps as WebRTC.framework
+  (https://github.com/stasel/WebRTC, BSD 3-Clause License)
+- github.com/coder/websocket, compiled into the Go service (ISC License)
+- golang.org/x/crypto, compiled into the Go service (BSD 3-Clause License)
+- The Go standard library, compiled into the Go service (BSD 3-Clause License)
+
+The Linux install.sh downloads lego (https://github.com/go-acme/lego, MIT License) and the
+coturn source code (https://github.com/coturn/coturn, BSD 3-Clause License) at install time.
+Neither is included in the packages.

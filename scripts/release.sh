@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
-# Build the macOS release artifacts. See docs/release.md.
+# Build the release artifacts: a DMG and a .pkg for each app, the Go service packages for
+# macOS, linux-amd64 and linux-arm64, and SHA256SUMS. See docs/release.md.
 set -euo pipefail
 
 repo_root="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
+notary_profile="${NOTARY_PROFILE:-mac-desktop-notary}"
 
 fail() {
     printf 'release: %s\n' "$*" >&2
@@ -22,25 +24,51 @@ esac
 [[ "${CODEX_SANDBOX:-}" != seatbelt ]] ||
     fail "Xcode signing is unavailable inside the Codex sandbox"
 
+unsigned_notice='the .pkg files are not signed and nothing is notarized'
+signing=()
+package_options=()
+if [[ $ci == yes ]]; then
+    # CI has no certificates: sign the apps ad hoc and never touch the keychain.
+    signing=(CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM=)
+    printf 'release: --ci signs the apps ad hoc; %s\n' "$unsigned_notice"
+else
+    team=$(xcodebuild -project "$repo_root/macOS/RemoteDesktop.xcodeproj" -scheme Host -configuration Release \
+        -showBuildSettings 2>/dev/null | awk '$1 == "DEVELOPMENT_TEAM" && $2 == "=" && !found++ { print $3 }')
+    [[ -n $team ]] || fail 'DEVELOPMENT_TEAM is not set in the Release configuration'
+    identities=$(security find-identity -v -p basic)
+    identity() {
+        awk -F'"' -v kind="$1: " -v team="($team)" \
+            'index($2, kind) == 1 && substr($2, length($2) - length(team) + 1) == team && !found++ { print $2 }' \
+            <<<"$identities"
+    }
+    installer_identity=$(identity 'Developer ID Installer')
+    if [[ -n $installer_identity ]]; then
+        application_identity=$(identity 'Developer ID Application')
+        [[ -n $application_identity ]] ||
+            fail "no \"Developer ID Application\" certificate for team $team in the keychain." \
+                 'Notarization needs the apps signed with it. Create one in Xcode > Settings > Accounts >' \
+                 'Manage Certificates (needs the Account Holder or Admin role), then rerun.'
+        xcrun notarytool history --keychain-profile "$notary_profile" >/dev/null 2>&1 ||
+            fail "notary credentials \"$notary_profile\" are missing or invalid. Store them once with:" \
+                 "xcrun notarytool store-credentials $notary_profile --apple-id <Apple ID> --team-id $team" \
+                 '(it asks for an app-specific password created at account.apple.com)'
+        printf 'release: signing with %s and %s, notarizing with keychain profile %s\n' \
+            "$application_identity" "$installer_identity" "$notary_profile"
+        signing=(CODE_SIGN_STYLE=Manual "CODE_SIGN_IDENTITY=$application_identity" "DEVELOPMENT_TEAM=$team"
+                 OTHER_CODE_SIGN_FLAGS=--timestamp)
+        package_options=(--developer-id "$application_identity" "$installer_identity")
+    else
+        printf 'release: no Developer ID Installer certificate for team %s: %s\n' "$team" "$unsigned_notice"
+    fi
+fi
+
 build=$(date -u +%Y%m%d%H%M)
 revision=$(git -C "$repo_root" rev-parse --short HEAD)
 mkdir -p "$repo_root/.build" "$repo_root/.cache/xcode-home" "$out_root"
 work=$(mktemp -d "$repo_root/.build/release.XXXXXXXX")
 artifacts="$work/artifacts"
-image_mount="$work/mount"
-mkdir "$artifacts" "$image_mount"
-
-cleanup() {
-    local image_device work_device
-    # Inspect the live mount even when attach was interrupted before returning.
-    image_device=$(stat -f %d "$image_mount") || return
-    work_device=$(stat -f %d "$work") || return
-    if [[ $image_device != "$work_device" ]]; then
-        hdiutil detach -quiet "$image_mount" || hdiutil detach -quiet -force "$image_mount" || return
-    fi
-    rm -rf "$work"
-}
-trap cleanup EXIT
+mkdir "$artifacts"
+trap 'rm -rf "$work"' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
@@ -49,10 +77,6 @@ for app in Host Controller; do
     # The scheme keeps the target name; the built product carries the installed app name.
     product="MacDesktop $app.app"
     printf '\n==> %s Release build (%s)\n' "$app" "$build"
-    signing=()
-    if [[ $ci == yes ]]; then
-        signing=(CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM=)
-    fi
     CFFIXED_USER_HOME="$repo_root/.cache/xcode-home" \
         SWIFTPM_MODULECACHE_OVERRIDE="$repo_root/.cache/xcode-swiftpm-module-cache" \
         xcodebuild -project "$repo_root/macOS/RemoteDesktop.xcodeproj" -scheme "$app" \
@@ -77,45 +101,19 @@ for app in Host Controller; do
     fi
     [[ $app_version == "$version" ]] || fail "$app version $app_version differs from Host version $version"
 
-    volume=$(plutil -extract CFBundleDisplayName raw -o - "$plist")
-    staging="$work/$app"
-    mkdir -p "$staging/.background"
-    ditto "$bundle" "$staging/$product"
-    ln -s /Applications "$staging/Applications"
-    cp "$repo_root/scripts/dmg-background.png" "$staging/.background/background.png"
-    python3 "$repo_root/scripts/dmg_layout.py" "$staging" "$product" "$volume"
-    image="$work/$app.dmg"
-    hdiutil makehybrid -quiet -hfs -hfs-volume-name "$volume" -hfs-openfolder "$staging" \
-        -o "$image" "$staging"
-    hdiutil attach -quiet -readwrite -nobrowse -noautoopen -mountpoint "$image_mount" "$image"
-    # makehybrid sets legacy Finder types on bundle resources. Strict signatures reject them.
-    xattr -rs -d com.apple.FinderInfo "$image_mount/$product"
-    codesign --verify --deep --strict --verbose=2 "$image_mount/$product"
-    hdiutil detach -quiet "$image_mount"
-    hdiutil convert "$image" -quiet -format UDZO -o "$artifacts/$app-$version.dmg"
+    # The DMG and the .pkg carry this same signed bundle.
+    "$repo_root/scripts/package.sh" ${package_options[@]+"${package_options[@]}"} "$bundle" "$artifacts"
 done
 
-printf '\n==> Build macOS Go service (arm64 and amd64)\n'
-(
-    cd "$repo_root/server"
-    export GOOS=darwin CGO_ENABLED=0
-    export GOPATH="$repo_root/.cache/go"
-    export GOCACHE="$repo_root/.cache/go-build"
-    export GOMODCACHE="$repo_root/.cache/go-mod"
-    for arch in arm64 amd64; do
-        GOARCH="$arch" go build -trimpath -o "$work/server-$arch" .
-    done
-)
-xcrun lipo -create "$work/server-arm64" "$work/server-amd64" -output "$artifacts/mac-desktop-server"
-chmod 755 "$artifacts/mac-desktop-server"
-for script in install-macos-server.sh uninstall-macos-server.sh; do
-    install -m 755 "$repo_root/scripts/$script" "$artifacts/$script"
-done
+printf '\n==> Go service packages\n'
+"$repo_root/scripts/build-server-package.sh" "$version" "$build" "$artifacts" \
+    macos-universal linux-amd64 linux-arm64 >/dev/null
 (
     cd "$artifacts"
-    shasum -a 256 ./*.dmg mac-desktop-server ./*.sh >SHA256SUMS
+    shasum -a 256 MacDesktop-* >SHA256SUMS
 )
 
 # Rename the completed directory so a failed build never publishes a partial release.
 python3 -c 'import os, sys; os.rename(sys.argv[1], sys.argv[2])' "$artifacts" "$out_root/$version"
 printf '\nRelease %s (%s): %s\n' "$version" "$build" "$out_root/$version"
+printf 'GitHub Release tag: v%s-%s\n' "$version" "$build"

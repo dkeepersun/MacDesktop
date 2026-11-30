@@ -37,16 +37,18 @@ class ServerInstallTest(unittest.TestCase):
         self.source.write_text("#!/bin/sh\nexit 0\n")
         self.source.chmod(0o755)
 
-    def run_script(self, script, *args):
-        scripts = self.release or REPO / "scripts"
-        return subprocess.run([scripts / script, *args], env=self.env,
+    def run_script(self, action, *args):
+        # A server package names the scripts install.sh and uninstall.sh, next to bin/.
+        script = (self.release / f"{action}.sh" if self.release
+                  else REPO / f"scripts/{action}-macos-server.sh")
+        return subprocess.run([script, *args], env=self.env,
                               capture_output=True, text=True, timeout=30)
 
     def install(self, *args):
-        return self.run_script("install-macos-server.sh", self.source, *args)
+        return self.run_script("install", self.source, *args)
 
     def uninstall(self):
-        return self.run_script("uninstall-macos-server.sh")
+        return self.run_script("uninstall")
 
     def environment(self):
         return plistlib.loads(self.agent.read_bytes()).get("EnvironmentVariables")
@@ -133,10 +135,10 @@ class ServerInstallTest(unittest.TestCase):
     def test_install_upgrade_and_uninstall_keep_logs(self):
         def install():
             if self.release:
-                return self.run_script("install-macos-server.sh")
+                return self.run_script("install")
             return self.install()
 
-        source = self.release / "mac-desktop-server" if self.release else self.source
+        source = self.release / "bin/mac-desktop-server" if self.release else self.source
         result = install()
         self.assertEqual(result.returncode, 0, result.stderr)
         config = json.loads(subprocess.check_output(

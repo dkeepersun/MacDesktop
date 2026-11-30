@@ -2,6 +2,7 @@
 
 from contextlib import contextmanager, suppress
 import os
+import re
 from pathlib import Path
 import hashlib
 import shlex
@@ -275,6 +276,7 @@ class WeakNetworkTest(unittest.TestCase):
 
 WEAK_NETWORK_COMMANDS = """
 import os
+import re
 from pathlib import Path
 import sys
 import time
@@ -433,7 +435,7 @@ class DeploymentTest(unittest.TestCase):
         )
 
     def make_bundle(self, server="server from bundle"):
-        binary = self.deploy / "bin/mac-desktop"
+        binary = self.deploy / "bin/mac-desktop-server"
         binary.parent.mkdir(exist_ok=True)
         binary.write_text(server)
         binary.chmod(0o755)
@@ -641,11 +643,88 @@ class DeploymentTest(unittest.TestCase):
         self.assertEqual(self.systemctl_calls(), ["show --property=MainPID --value mac-desktop.service",
                                                   "show --property=MainPID --value mac-desktop-turn.service"])
 
-    def test_bundle_without_go_binary_points_to_the_bundle_builder(self):
+    def test_bundle_without_go_binary_points_to_the_server_package(self):
         result = self.install_bundle()
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("scripts/build-deploy-bundle.sh", result.stderr)
+        self.assertIn("MacDesktop-Server-<version>-linux-<arch>.tar.gz", result.stderr)
         self.assertFalse((self.config / "deploy.env").exists())
+
+    def curl_downloads(self):
+        log = self.root / "curl.log"
+        return log.read_text().splitlines() if log.exists() else []
+
+    def test_bundle_downloads_lego_for_the_machine_architecture(self):
+        self.make_bundle()
+        (self.inputs / "deploy.env").replace(self.config / "deploy.env")
+        for machine, asset in (("x86_64", "lego_v5.7.0_linux_amd64.tar.gz"),
+                               ("aarch64", "lego_v5.7.0_linux_arm64.tar.gz")):
+            with self.subTest(machine=machine):
+                (self.root / "curl.log").unlink(missing_ok=True)
+                result = self.install_bundle(TEST_MACHINE=machine)
+                # The simulated download never matches the pinned checksum.
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("checksum mismatch", result.stderr)
+                self.assertEqual(self.curl_downloads(),
+                                 [f"https://github.com/go-acme/lego/releases/download/v5.7.0/{asset}"])
+
+    def test_bundle_refuses_an_unsupported_architecture_before_downloading(self):
+        self.make_bundle()
+        (self.inputs / "deploy.env").replace(self.config / "deploy.env")
+        result = self.install_bundle(TEST_MACHINE="riscv64")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("no pinned lego build for riscv64", result.stderr)
+        self.assertEqual(self.curl_downloads(), [])
+        self.assertFalse((self.config / "server.env").exists())
+
+    def uninstall(self, **environment):
+        return subprocess.run(
+            ["bash", str(self.deploy / "uninstall.sh")],
+            env={**self.environment, **environment}, capture_output=True, text=True, timeout=30,
+        )
+
+    def test_uninstall_removes_services_and_programs_but_keeps_configuration_and_data(self):
+        self.assertEqual(self.install().returncode, 0)
+        self.state.mkdir(parents=True)
+        (self.state / "accounts.json").write_text('{"admin": {}}')
+        server_env = (self.config / "server.env").read_text()
+        (self.root / "systemctl.log").unlink()
+
+        result = self.uninstall()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.systemctl_calls(), [
+            "disable --now mac-desktop-certificate.timer",
+            "stop mac-desktop-certificate.service",
+            "disable --now mac-desktop.service",
+            "disable --now mac-desktop-turn.service",
+            "daemon-reload",
+        ])
+        self.assertEqual(sorted(self.units.glob("mac-desktop*")), [])
+        self.assertFalse(self.installed.exists())
+        self.assertEqual((self.config / "server.env").read_text(), server_env)
+        self.assertEqual((self.state / "accounts.json").read_text(), '{"admin": {}}')
+        self.assertIn(f"kept {self.config}", result.stderr)
+        self.assertIn(f"kept {self.state}", result.stderr)
+
+        # Installing again picks up the kept configuration and data.
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.installed / "server").read_text(), "server")
+        self.assertNotIn("initial password 123qwe", result.stderr)
+
+    def test_uninstall_without_an_installation_changes_nothing(self):
+        result = self.uninstall()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("nothing to uninstall", result.stderr)
+        self.assertEqual(self.systemctl_calls(), [])
+
+    def test_uninstall_requires_root_on_linux(self):
+        self.assertEqual(self.install().returncode, 0)
+        (self.root / "systemctl.log").unlink()
+        result = self.uninstall(TEST_UID="501")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("uninstall requires root on Linux with systemd", result.stderr)
+        self.assertEqual(self.systemctl_calls(), [])
+        self.assertTrue((self.installed / "server").exists())
 
     def test_upgrade_ignores_the_access_key_left_in_the_env_file(self):
         # deploy.env from before DKS-266 still has the access key; the upgrade must not fail on it.
@@ -885,38 +964,43 @@ class DeploymentTest(unittest.TestCase):
 
 
 class DeployBundleTest(unittest.TestCase):
+    target = "ec2-user@desktop.dkeepersun.com"
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
 
-    def test_bundle_contains_the_linux_service_and_deploy_files(self):
+    def test_bundle_is_the_linux_amd64_server_package(self):
         result = subprocess.run(
             ["bash", "scripts/build-deploy-bundle.sh", "--output", str(self.root)],
             cwd=REPO, capture_output=True, text=True, timeout=600,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         archive = Path(result.stdout.strip())
-        self.assertEqual(archive.parent, self.root)
-        self.assertRegex(archive.name, r"^mac-desktop-deploy-[A-Za-z0-9.-]+-linux-amd64\.tar\.gz$")
+        project = (REPO / "macOS/RemoteDesktop.xcodeproj/project.pbxproj").read_text()
+        version = re.search(r"MARKETING_VERSION = ([0-9.]+);", project).group(1)
+        top = f"MacDesktop-Server-{version}-linux-amd64"
+        self.assertEqual(archive, self.root / f"{top}.tar.gz")
 
         digest, name = (archive.parent / (archive.name + ".sha256")).read_text().split()
         self.assertEqual(name, archive.name)
         self.assertEqual(digest, hashlib.sha256(archive.read_bytes()).hexdigest())
+        revision = subprocess.check_output(["git", "describe", "--always", "--dirty", "--abbrev=12"],
+                                           cwd=REPO, text=True).strip()
         with tarfile.open(archive) as bundle:
             names = set(bundle.getnames())
             sources = list((REPO / "deploy").iterdir())
-            self.assertEqual(names, {"mac-desktop-deploy", "mac-desktop-deploy/bin", "mac-desktop-deploy/VERSION",
-                                     "mac-desktop-deploy/bin/mac-desktop",
-                                     *(f"mac-desktop-deploy/{source.name}" for source in sources)})
+            self.assertEqual(names, {top, f"{top}/bin", f"{top}/bin/mac-desktop-server", f"{top}/VERSION",
+                                     f"{top}/README.md", f"{top}/LICENSE",
+                                     *(f"{top}/{source.name}" for source in sources)})
             self.assertEqual({(m.uid, m.gid) for m in bundle.getmembers()}, {(0, 0)})
             self.assertFalse(any(m.pax_headers for m in bundle.getmembers()))
             for source in sources:
-                member = bundle.getmember(f"mac-desktop-deploy/{source.name}")
+                member = bundle.getmember(f"{top}/{source.name}")
                 self.assertEqual(member.mode & 0o111, source.stat().st_mode & 0o111, source.name)
-            version = bundle.extractfile("mac-desktop-deploy/VERSION").read().decode().strip()
-            self.assertIn(version, archive.name)
-            server = bundle.getmember("mac-desktop-deploy/bin/mac-desktop")
+            self.assertEqual(bundle.extractfile(f"{top}/VERSION").read().decode(), f"{version} ({revision})\n")
+            server = bundle.getmember(f"{top}/bin/mac-desktop-server")
             self.assertTrue(server.mode & 0o100)
             header = bundle.extractfile(server).read(20)
         # ELF, 64-bit, little-endian, x86-64 (e_machine 0x3e).
@@ -926,55 +1010,79 @@ class DeployBundleTest(unittest.TestCase):
     def deploy(self, *arguments):
         commands = self.root / "bin"
         commands.mkdir(exist_ok=True)
+        log = self.root / "calls.log"
         for command in ("ssh", "scp"):
             shim = commands / command
-            shim.write_text(f'#!/bin/sh\nprintf "%s\\n" "{command} $*" >> "{self.root}/calls.log"\n')
+            # Record the call, and the checksum line that scp would copy.
+            shim.write_text(f'#!/bin/sh\nprintf "%s\\n" "{command} $*" >> "{log}"\n'
+                            f'for f; do case $f in *.sha256) cat "$f" >> "{log}";; esac; done\n')
             shim.chmod(0o755)
         result = subprocess.run(
             ["bash", "scripts/deploy-ec2.sh", *arguments], cwd=REPO, capture_output=True, text=True,
             env={**os.environ, "PATH": f"{commands}:{os.environ['PATH']}"}, timeout=30,
         )
-        log = self.root / "calls.log"
         return result, (log.read_text().splitlines() if log.exists() else [])
 
-    def test_deploy_copies_the_bundle_and_runs_install_over_ssh(self):
-        bundle = self.root / "mac-desktop-deploy-0123456789ab-linux-amd64.tar.gz"
+    def test_deploy_copies_the_package_and_runs_its_installer_over_ssh(self):
+        bundle = self.root / "MacDesktop-Server-0.1.0-linux-amd64.tar.gz"
         bundle.write_text("bundle")
         Path(f"{bundle}.sha256").write_text(f"digest  {bundle.name}\n")
-        result, calls = self.deploy("--bundle", str(bundle), "ec2-user@desktop.dkeepersun.com")
+        result, calls = self.deploy("--bundle", str(bundle), self.target)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(calls[0], f"scp -q {bundle} {bundle}.sha256 ec2-user@desktop.dkeepersun.com:")
+        self.assertEqual(calls[:2], [f"scp -q {bundle} {bundle}.sha256 {self.target}:", f"digest  {bundle.name}"])
         # The test has no terminal on stdin, so no remote terminal is requested.
-        self.assertTrue(calls[1].startswith("ssh -T ec2-user@desktop.dkeepersun.com "), calls)
-        remote = calls[1].split(" ", 3)[3]
+        self.assertTrue(calls[2].startswith(f"ssh -T {self.target} "), calls)
+        remote = calls[2].split(" ", 3)[3]
         self.assertTrue(remote.startswith(f"set -e; sha256sum -c '{bundle.name}.sha256'; "), remote)
         self.assertIn(f"tar -xzf '{bundle.name}' -C mac-desktop-bundle", remote)
         # An older manual deployment in ~/mac-desktop-deploy must survive.
         self.assertNotIn("rm -rf mac-desktop-deploy", remote)
-        self.assertTrue(remote.endswith("sudo bash mac-desktop-bundle/mac-desktop-deploy/install.sh"), remote)
-        self.assertEqual(len(calls), 2)
+        self.assertTrue(remote.endswith(
+            "sudo bash mac-desktop-bundle/MacDesktop-Server-0.1.0-linux-amd64/install.sh"), remote)
+        self.assertEqual(len(calls), 3)
+
+    def test_deploy_takes_the_checksum_of_a_release_package_from_sha256sums(self):
+        release = self.root / "0.1.0"
+        release.mkdir()
+        bundle = release / "MacDesktop-Server-0.1.0-linux-amd64.tar.gz"
+        bundle.write_text("bundle")
+        (release / "SHA256SUMS").write_text(
+            f"aaaa  MacDesktop-Host-0.1.0.dmg\nbbbb  {bundle.name}\ncccc  {bundle.name}.partial\n")
+        result, calls = self.deploy("--bundle", str(bundle), self.target)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        scp = calls[0].split(" ")
+        self.assertEqual(scp[:3], ["scp", "-q", str(bundle)])
+        self.assertEqual(Path(scp[3]).name, f"{bundle.name}.sha256")
+        self.assertEqual(calls[1], f"bbbb  {bundle.name}")
+        self.assertTrue(calls[2].endswith(
+            "sudo bash mac-desktop-bundle/MacDesktop-Server-0.1.0-linux-amd64/install.sh"), calls)
 
     def test_deploy_requires_the_bundle_checksum(self):
-        bundle = self.root / "mac-desktop-deploy-0123456789ab-linux-amd64.tar.gz"
+        bundle = self.root / "MacDesktop-Server-0.1.0-linux-amd64.tar.gz"
         bundle.write_text("bundle")
-        result, calls = self.deploy("--bundle", str(bundle), "ec2-user@desktop.dkeepersun.com")
+        (self.root / "SHA256SUMS").write_text("aaaa  MacDesktop-Host-0.1.0.dmg\n")
+        result, calls = self.deploy("--bundle", str(bundle), self.target)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("no checksum", result.stderr)
         self.assertEqual(calls, [])
 
     def test_rollback_runs_the_installed_script_over_ssh(self):
-        result, calls = self.deploy("--rollback", "ec2-user@desktop.dkeepersun.com")
+        result, calls = self.deploy("--rollback", self.target)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(calls, ["ssh -T ec2-user@desktop.dkeepersun.com "
+        self.assertEqual(calls, [f"ssh -T {self.target} "
                                  "sudo bash /usr/local/lib/mac-desktop/install.sh --rollback"])
 
-    def test_deploy_rejects_files_that_are_not_bundles(self):
-        other = self.root / "notes; rm -rf ~.tar.gz"
-        other.write_text("not a bundle")
-        result, calls = self.deploy("--bundle", str(other), "ec2-user@desktop.dkeepersun.com")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("is not a bundle built by scripts/build-deploy-bundle.sh", result.stderr)
-        self.assertEqual(calls, [])
+    def test_deploy_rejects_files_that_are_not_linux_amd64_server_packages(self):
+        for name in ("notes; rm -rf ~.tar.gz", "MacDesktop-Server-0.1.0-linux-arm64.tar.gz",
+                     "mac-desktop-deploy-0123456789ab-linux-amd64.tar.gz"):
+            with self.subTest(name=name):
+                other = self.root / name
+                other.write_text("not a bundle")
+                Path(f"{other}.sha256").write_text(f"digest  {name}\n")
+                result, calls = self.deploy("--bundle", str(other), self.target)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("is not a MacDesktop-Server-<version>-linux-amd64.tar.gz package", result.stderr)
+                self.assertEqual(calls, [])
 
     def test_deploy_requires_a_target(self):
         result, calls = self.deploy()
@@ -986,6 +1094,7 @@ class DeployBundleTest(unittest.TestCase):
 COMMANDS = r"""
 import hashlib
 import os
+import re
 from pathlib import Path
 import shutil
 import sys
@@ -996,9 +1105,9 @@ root = Path(os.environ["TEST_ROOT"])
 env = os.environ.get
 
 if command == "uname":
-    print("Linux")
+    print(env("TEST_MACHINE", "x86_64") if args == ["-m"] else "Linux")
 elif command == "id":
-    print("0")
+    print(env("TEST_UID", "0"))
 elif command == "stat":
     print("0:600")
 elif command == "ss":
@@ -1032,6 +1141,8 @@ elif command == "ip":
     print("198.51.100.1 via 10.0.0.1 dev eth0 src", env("TEST_PRIVATE_IP"))
 elif command == "curl":
     if "-o" in args:
+        with open(root / "curl.log", "a") as log:
+            print(args[-1], file=log)
         Path(args[args.index("-o") + 1]).write_bytes(b"unexpected download")
         sys.exit(0)
     sys.exit(env("TEST_GO_READY") != "1")

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Install or upgrade the optional Go service for the current macOS login.
+# Shipped as install.sh in MacDesktop-Server-<version>-macos-universal.tar.gz, next to bin/.
 set -euo pipefail
 
 label=com.dkeepersun.macdesktop.server
@@ -21,7 +22,7 @@ fail() {
 uninstall=no
 case "$#:${1:-}" in
     1:--uninstall) uninstall=yes ;;
-    0:|1:*) source_binary="${1:-$script_dir/mac-desktop-server}"
+    0:|1:*) source_binary="${1:-$script_dir/bin/mac-desktop-server}"
             [[ -f "$source_binary" && -x "$source_binary" ]] ||
                 fail "Missing executable Go service: $source_binary" ;;
     *) fail "Usage: $0 [mac-desktop-server-binary]" ;;

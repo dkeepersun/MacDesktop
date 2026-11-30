@@ -28,9 +28,17 @@ scripts/deploy-ec2.sh ec2-user@desktop.dkeepersun.com
 
 脚本依次完成以下几步，SSH 使用本机的配置和密钥：
 
-1. `scripts/build-deploy-bundle.sh` 用当前检出构建部署包 `.cache/deploy/mac-desktop-deploy-<版本>-linux-amd64.tar.gz`，旁边生成同名 `.sha256`。包里有 `linux/amd64` 的 Go 服务（t3.medium 是 `x86_64`）、`deploy/` 下的安装脚本和 systemd 单元，以及记录提交的 `VERSION`。
+1. `scripts/build-deploy-bundle.sh` 用当前检出构建部署包 `.cache/deploy/MacDesktop-Server-<版本>-linux-amd64.tar.gz`，旁边生成同名 `.sha256`。它就是发布目录里的 linux-amd64 服务端包（见 [release.md](release.md) 的「Go 服务安装包」），只是构建号换成当前的 Git 提交：包里有 `linux/amd64` 的 Go 服务 `bin/mac-desktop-server`（t3.medium 是 `x86_64`）、`deploy/` 下的安装和卸载脚本、systemd 单元、`README.md`，以及记录「<版本> (<Git 提交>)」的 `VERSION`。`<版本>` 取自 Xcode 工程的 `MARKETING_VERSION`。
 2. 用 `scp` 把部署包和 `.sha256` 复制到 EC2，先核对校验和，再解压到 `~/mac-desktop-bundle`，替换上一次的部署包。早先手动部署用的 `~/mac-desktop-deploy` 等目录不会被动到。
-3. 在 EC2 上执行 `sudo bash mac-desktop-bundle/mac-desktop-deploy/install.sh`。
+3. 在 EC2 上执行 `sudo bash mac-desktop-bundle/MacDesktop-Server-<版本>-linux-amd64/install.sh`。
+
+要部署一个已经发布的版本，而不是当前检出，把发布目录里的包交给 `--bundle`。校验和从同目录的 `SHA256SUMS` 里取：
+
+```bash
+scripts/deploy-ec2.sh --bundle dist/releases/<版本>/MacDesktop-Server-<版本>-linux-amd64.tar.gz ec2-user@desktop.dkeepersun.com
+```
+
+`--bundle` 只接受 `MacDesktop-Server-<版本>-linux-amd64.tar.gz`。以前的 `mac-desktop-deploy-*.tar.gz` 不再生成，也不再接受。
 
 ### 首次运行：生成配置，填写 DNS-01 设置
 
@@ -62,7 +70,7 @@ sudoedit /etc/mac-desktop/acme.env
 
 ### coturn 和 lego
 
-第一次完整安装时，脚本（`deploy/fetch-dependencies.sh`）下载 [lego v5.7.0](https://github.com/go-acme/lego/releases/tag/v5.7.0) 和 coturn 4.19.2 的源码，先核对 SHA-256，再用 `dnf` 安装编译依赖并构建 `turnserver`，需要几分钟。校验不通过时脚本停止，不安装这个依赖，也不改动 Mac Desktop 的服务和文件。结果缓存在 `/var/cache/mac-desktop`，以后升级直接复用。编译依赖是系统级的软件包，在下面的备份之前安装，回滚不会卸载它们。coturn 编译时须找到 `libsystemd`，以便通知 systemd 服务已就绪。lego 支持 Cloudflare 和 Route 53 等多家 DNS 服务商，用同一条 `run` 命令完成首签和续期，这里使用其默认的完整证书链，定时任务交由 systemd。
+第一次完整安装时，脚本（`deploy/fetch-dependencies.sh`）按 `uname -m` 下载对应架构（`x86_64` 或 `aarch64`）的 [lego v5.7.0](https://github.com/go-acme/lego/releases/tag/v5.7.0) 官方发行包和 coturn 4.19.2 的源码，先核对 SHA-256（两个架构各有固定的 lego 校验和，来源见 DKS-507），再用 `dnf` 安装编译依赖并构建 `turnserver`，需要几分钟。校验不通过时脚本停止，不安装这个依赖，也不改动 Mac Desktop 的服务和文件。结果缓存在 `/var/cache/mac-desktop`，以后升级直接复用。编译依赖是系统级的软件包，在下面的备份之前安装，回滚不会卸载它们。coturn 编译时须找到 `libsystemd`，以便通知 systemd 服务已就绪。lego 支持 Cloudflare 和 Route 53 等多家 DNS 服务商，用同一条 `run` 命令完成首签和续期，这里使用其默认的完整证书链，定时任务交由 systemd。
 
 ### 从早先的手动部署升级
 
@@ -109,13 +117,15 @@ sudo journalctl -u mac-desktop.service -n 20 --no-pager
 
 ### 不经 Mac 脚本的安装
 
-也可以手动完成同样的步骤：在 Mac 上执行 `scripts/build-deploy-bundle.sh`，把输出的部署包复制到 EC2，然后在 EC2 上执行：
+也可以手动完成同样的步骤：在 Mac 上执行 `scripts/build-deploy-bundle.sh`（或者用发布目录里的 linux-amd64 包），把部署包复制到 EC2，然后在 EC2 上执行：
 
 ```bash
 mkdir mac-desktop-bundle
-tar -xzf mac-desktop-deploy-<版本>-linux-amd64.tar.gz -C mac-desktop-bundle
-sudo bash mac-desktop-bundle/mac-desktop-deploy/install.sh
+tar -xzf MacDesktop-Server-<版本>-linux-amd64.tar.gz -C mac-desktop-bundle
+sudo bash mac-desktop-bundle/MacDesktop-Server-<版本>-linux-amd64/install.sh
 ```
+
+arm64 的 Linux 机器（例如 Graviton）用 `MacDesktop-Server-<版本>-linux-arm64.tar.gz`，步骤相同。arm64 上的 coturn 编译还没在真机上验证过。
 
 需要自己指定二进制和环境文件时，仍可使用 `sudo bash deploy/install.sh GO_BINARY TURN_BINARY LEGO_BINARY ENV_FILE`。这种用法不生成配置，也不下载依赖，`/etc/mac-desktop` 和 `acme.env` 须事先准备好。
 
@@ -315,7 +325,17 @@ sudo systemctl start mac-desktop.service
 
 然后立即打开管理台，用 `admin` / `123qwe` 登录并修改密码。Mac mini 上的 Go 服务也一样：先运行 `launchctl bootout gui/$(id -u)/com.dkeepersun.macdesktop.server` 停掉服务，再对 `~/Library/Application Support/mac-desktop-server/data/accounts.json` 做同样的修改，最后重新运行安装脚本。
 
-首次部署没有备份可以恢复。要撤掉首次部署，先停掉服务和定时器，再用 `sudo systemctl disable mac-desktop-certificate.timer mac-desktop.service mac-desktop-turn.service` 移除开机自启。可保留本机文件供重试。以上命令只操作 Mac Desktop 单元和文件，xray 与 OpenVPN 继续运行，原防火墙规则照常生效。
+首次部署没有备份可以恢复。要撤掉首次部署，用下面的卸载。
+
+## 卸载
+
+在 EC2 上解压出的部署包目录里执行：
+
+```bash
+sudo bash mac-desktop-bundle/MacDesktop-Server-<版本>-linux-amd64/uninstall.sh
+```
+
+它停掉并禁用证书定时器、正在执行的续期、Go 服务和 coturn，删掉 `/etc/systemd/system` 里的 Mac Desktop 单元和程序目录 `/usr/local/lib/mac-desktop`。配置和密钥（`/etc/mac-desktop`，含证书）、数据目录 `/var/lib/mac-desktop`、ACME 状态、备份、依赖缓存和两个系统账号都保留，脚本会列出保留了哪些目录。之后再运行同一个包的 `install.sh` 就按保留的配置和数据重新装好。没有安装时，脚本提示「nothing to uninstall」，什么都不改。卸载只操作 Mac Desktop 的单元和文件，xray 与 OpenVPN 继续运行，原防火墙规则照常生效。
 
 ## 为主机和控制端配置内置入口
 
@@ -325,4 +345,4 @@ sudo systemctl start mac-desktop.service
 
 ## 仓库内验证
 
-在开发机安装 ShellCheck。从仓库根目录运行 `scripts/verify.sh`。部署检查会运行 ShellCheck、两个脚本的 dry-run 和部署入口回归。回归在临时目录模拟 Linux 服务和网络命令，覆盖首次运行生成配置、用部署包安装、最低协议版本的写入、沿用和校验、升级保留数据目录并生成备份、只保留最近 5 份备份、失败重试不覆盖备份、备份失败、回滚（含数据目录和证书软链接）、依赖校验失败和端口冲突，并实际构建一次部署包，检查其中的文件清单和 Linux 程序。回归在 macOS 上运行，coturn 的实际下载和编译、GNU tar 的分支要在 EC2 上首次部署时验证。检查无需 root、systemd 或 DNS 凭证。[ShellCheck](https://github.com/koalaman/shellcheck/releases)
+在开发机安装 ShellCheck。从仓库根目录运行 `scripts/verify.sh`。部署检查会运行 ShellCheck、两个脚本的 dry-run 和部署入口回归。回归在临时目录模拟 Linux 服务和网络命令，覆盖首次运行生成配置、用部署包安装、最低协议版本的写入、沿用和校验、升级保留数据目录并生成备份、只保留最近 5 份备份、失败重试不覆盖备份、备份失败、回滚（含数据目录和证书软链接）、卸载保留配置和数据、按机器架构选 lego、依赖校验失败和端口冲突，并实际构建一次部署包，检查其中的文件清单、`VERSION` 和 Linux 程序；`deploy-ec2.sh` 用模拟的 `ssh`、`scp` 检查只接受 linux-amd64 服务端包、校验和可以取自发布目录的 `SHA256SUMS`。回归在 macOS 上运行，coturn 的实际下载和编译、GNU tar 的分支要在 EC2 上首次部署时验证。检查无需 root、systemd 或 DNS 凭证。[ShellCheck](https://github.com/koalaman/shellcheck/releases)

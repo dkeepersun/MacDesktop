@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"fmt"
 	"log"
 	"net"
 	"net/http"
@@ -13,9 +14,20 @@ import (
 	"time"
 )
 
+// Set by the release packaging with -ldflags "-X main.version=... -X main.build=...".
+var (
+	version = "dev"
+	build   = "unknown"
+)
+
 func main() {
 	address := flag.String("listen", ":8080", "HTTP or HTTPS listen address")
+	showVersion := flag.Bool("version", false, "print the version and build number, then exit")
 	flag.Parse()
+	if *showVersion {
+		fmt.Printf("%s (%s)\n", version, build)
+		return
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

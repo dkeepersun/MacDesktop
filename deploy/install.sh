@@ -6,8 +6,8 @@ fail() {
     exit 1
 }
 
-usage="usage: $0 --dry-run | --rollback [BACKUP] | GO_BINARY TURN_BINARY LEGO_BINARY ENV_FILE
-       $0 (no arguments, from a deploy bundle built by scripts/build-deploy-bundle.sh)"
+usage="usage: $0 --dry-run | --rollback [BACKUP] | --uninstall | GO_BINARY TURN_BINARY LEGO_BINARY ENV_FILE
+       $0 (no arguments, from a MacDesktop-Server-<version>-linux-<arch>.tar.gz package)"
 
 if [[ $# == 1 && $1 == --dry-run ]]; then
     cat <<'EOF'
@@ -18,7 +18,8 @@ from before accounts (DKS-266) is ignored with a notice and not passed to the Go
 Check MAC_DESKTOP_MIN_PROTOCOL_VERSION and MAC_DESKTOP_MIN_APP_VERSION the way the Go service does;
 an upgrade keeps their values in server.env unless the environment file sets them.
 Check Go HTTPS TCP (default 9443), coturn TCP/UDP 3478, TCP 5349, and UDP 61000–61099 for conflicts.
-From a deploy bundle: download lego and build coturn at pinned, checksum-verified versions (cached for upgrades).
+From a deploy bundle: download lego for this machine (amd64 or arm64) and build coturn from source,
+both at pinned, checksum-verified versions (cached for upgrades).
 Before upgrading an existing installation, back up its configuration, binaries, units, and data directories
 to /var/backups/mac-desktop, keeping the five most recent backups.
 Create the mac-desktop and mac-desktop-turn system users and the mac-desktop-tls group.
@@ -27,6 +28,8 @@ Run DNS-01 certificate issuance/renewal and publish the certificate pair.
 Restart mac-desktop.service and mac-desktop-turn.service and wait for HTTPS, TURN, and TURN over TLS.
 Enable both services and the certificate timer.
 --rollback restores the most recent backup (or the given one) and restarts the services.
+--uninstall (uninstall.sh) stops and disables the services and the certificate timer, removes the units and
+/usr/local/lib/mac-desktop, and keeps the configuration, data, certificates, backups, and system users.
 EOF
     exit 0
 fi
@@ -43,6 +46,42 @@ acme_env="$config_dir/acme.env"
 keep_backups=5
 
 in_progress="$install_dir/.upgrade-in-progress"
+
+if [[ ${1:-} == --uninstall ]]; then
+    [[ $# == 1 ]] || fail "$usage"
+    [[ $(uname -s) == Linux && $(id -u) == 0 ]] || fail 'uninstall requires root on Linux with systemd'
+    installed=()
+    for unit in mac-desktop-certificate.timer mac-desktop.service mac-desktop-turn.service; do
+        if [[ -e /etc/systemd/system/$unit ]]; then
+            installed+=("$unit")
+        fi
+    done
+    if (( ${#installed[@]} == 0 )) && [[ ! -e $install_dir ]]; then
+        printf 'install: nothing to uninstall\n' >&2
+        exit 0
+    fi
+    if [[ -d $config_dir ]]; then
+        exec 9>"$config_dir/.install.lock"
+        flock -x 9
+    fi
+    # Stop the timer first so it cannot start a renewal while the services go away.
+    for unit in "${installed[@]}"; do
+        systemctl disable --now "$unit"
+        if [[ $unit == mac-desktop-certificate.timer ]]; then
+            systemctl stop mac-desktop-certificate.service
+        fi
+    done
+    rm -f -- /etc/systemd/system/mac-desktop*.service /etc/systemd/system/mac-desktop-certificate.timer
+    systemctl daemon-reload
+    rm -rf -- "$install_dir"
+    for path in "$config_dir" "$state_dir" "$acme_state_dir" "$backup_dir"; do
+        if [[ -e $path ]]; then
+            printf 'install: kept %s\n' "$path" >&2
+        fi
+    done
+    printf 'install: removed the Mac Desktop services; run install.sh again to reinstall with the kept settings and data\n' >&2
+    exit 0
+fi
 
 # Archive the installation's configuration (with local secrets), programs, units, and data
 # directories. Archives stay root-only. Lock files are left out so a restore cannot replace
@@ -116,7 +155,7 @@ fi
 case $# in
     0)
         bundle=yes
-        go_binary="$deploy_dir/bin/mac-desktop"
+        go_binary="$deploy_dir/bin/mac-desktop-server"
         env_file="$config_dir/deploy.env"
         ;;
     4)
@@ -165,7 +204,7 @@ EOF
 
 if [[ $bundle == yes ]]; then
     [[ -f $go_binary && -x $go_binary ]] ||
-        fail "run install.sh without arguments from a deploy bundle (scripts/build-deploy-bundle.sh)"
+        fail "run install.sh without arguments from an unpacked MacDesktop-Server-<version>-linux-<arch>.tar.gz"
     first_run_setup
 fi
 

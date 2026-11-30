@@ -16,5 +16,5 @@ __pycache__/
 log/
 erl_crash.dump
 
-# Release DMGs from scripts/package.sh
+# Release artifacts from scripts/release.sh
 dist/

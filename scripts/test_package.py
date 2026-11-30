@@ -1,4 +1,9 @@
-"""Exercise scripts/package.sh without Xcode, a signing certificate or Apple's notary service."""
+"""Exercise scripts/package.sh without a signing certificate, Apple's notary service or Installer.
+
+package.sh turns one built app into MacDesktop-<app>-<version>.dmg and .pkg. The disk image,
+installer and notarization tools are fakes from release_test_tools; the .pkg scripts run for real
+against fake stat, pgrep and chown.
+"""
 
 import json
 import os
@@ -9,230 +14,282 @@ import sys
 import tempfile
 import unittest
 
+import release_test_tools as tools
+
 REPO = Path(__file__).resolve().parents[1]
-TOOLS = ("xcodebuild", "security", "xcrun", "codesign", "hdiutil", "spctl")
+DEVELOPER_ID = ["--developer-id", tools.APPLICATION, tools.INSTALLER]
 
 
 class PackageTest(unittest.TestCase):
     def setUp(self):
-        temp = tempfile.TemporaryDirectory()
-        self.addCleanup(temp.cleanup)
-        self.root = Path(temp.name)
-        (self.root / "scripts").mkdir()
-        shutil.copy(REPO / "scripts/package.sh", self.root / "scripts/package.sh")
-        commands = self.root / "bin"
-        commands.mkdir()
-        shim = commands / "shim"
-        shim.write_text(f"#!{sys.executable}\n" + COMMANDS)
-        shim.chmod(0o755)
-        for tool in TOOLS:
-            (commands / tool).symlink_to(shim)
+        temporary = tempfile.TemporaryDirectory(prefix="package test ")
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        for path in ("scripts/package.sh", "scripts/dmg_layout.py", "packaging/dmg", "packaging/pkg", "LICENSE"):
+            source = REPO / path
+            target = self.root / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if source.is_dir():
+                shutil.copytree(source, target)
+            else:
+                shutil.copy2(source, target)
+        tools.install(self.root / "bin", sys.executable)
+        self.output = self.root / "output"
+        self.output.mkdir()
         self.environment = {
-            key: value for key, value in os.environ.items()
-            if key not in ("CODEX_SANDBOX", "NOTARY_PROFILE")
+            key: value for key, value in os.environ.items() if key not in ("CODEX_SANDBOX", "NOTARY_PROFILE")
         }
-        self.environment.update(PATH=f"{commands}:{os.environ['PATH']}", TEST_ROOT=str(self.root))
+        self.environment.update(PATH=f"{self.root / 'bin'}:{os.environ['PATH']}", TEST_ROOT=str(self.root),
+                                TEST_TOOLS=str(Path(__file__).parent))
 
-    def package(self, *args, **environment):
+    def package(self, scheme="Host", *options, **environment):
+        app = self.root / "build" / f"MacDesktop {scheme}.app"
+        if not app.exists():
+            tools.make_app(app.parent, scheme)
         return subprocess.run(
-            ["bash", str(self.root / "scripts/package.sh"), *args],
+            ["bash", self.root / "scripts/package.sh", *options, app, self.output],
             env={**self.environment, **environment}, capture_output=True, text=True, timeout=60,
         )
 
-    def calls(self):
+    def calls(self, tool=None, first=None):
         log = self.root / "calls.jsonl"
-        if not log.exists():
-            return []
-        return [json.loads(line) for line in log.read_text().splitlines()]
+        calls = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+        return [call for call in calls
+                if (tool is None or call[0] == tool) and (first is None or call[1] == first)]
 
-    def calls_of(self, tool, first_arg=None):
-        return [call for call in self.calls()
-                if call[0] == tool and (first_arg is None or call[1] == first_arg)]
+    def product(self, name):
+        return json.loads((self.output / name).read_text())
 
-    def test_release_notarizes_and_staples_a_dmg_per_app(self):
+    def test_unsigned_package_writes_a_dmg_and_an_installer_for_the_app(self):
         result = self.package()
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(sorted(path.name for path in self.output.iterdir()),
+                         ["MacDesktop-Host-2.3.4.dmg", "MacDesktop-Host-2.3.4.pkg"])
+        self.assertIsNone(self.product("MacDesktop-Host-2.3.4.pkg")["signed-by"])
+        for tool in ("productsign", "spctl"):
+            self.assertEqual(self.calls(tool), [], tool)
+        self.assertEqual(self.calls("codesign", "--sign"), [])
+        self.assertEqual(self.calls("xcrun"), [])
 
-        out = self.root / "dist/0.1.0"
-        self.assertEqual(sorted(path.name for path in out.iterdir()),
-                         ["MacDesktop-Controller-0.1.0.dmg", "MacDesktop-Host-0.1.0.dmg", "SHA256SUMS"])
-        self.assertEqual(len((out / "SHA256SUMS").read_text().splitlines()), 2)
-        self.assertEqual([call[-1] for call in self.calls_of("export-method")],
-                         ["developer-id", "developer-id"])
-
+    def test_dmg_has_the_app_an_applications_link_and_the_apps_own_background(self):
         for scheme in ("Host", "Controller"):
-            contents = Path(f"{self.root}/.build/package/dmg/MacDesktop-{scheme}-0.1.0.dmg.contents")
-            self.assertTrue((contents / f"MacDesktop {scheme}.app/Contents/Info.plist").is_file())
-            self.assertEqual(os.readlink(contents / "Applications"), "/Applications")
+            with self.subTest(scheme=scheme):
+                result = self.package(scheme)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                volume = Path((self.output / f"MacDesktop-{scheme}-2.3.4.dmg").read_text())
+                self.assertEqual(volume, self.root / f"MacDesktop {scheme}-volume")
+                self.assertTrue((volume / f"MacDesktop {scheme}.app/Contents/Info.plist").is_file())
+                self.assertEqual(os.readlink(volume / "Applications"), "/Applications")
+                self.assertEqual((volume / ".background/background.png").read_bytes(),
+                                 (REPO / f"packaging/dmg/background-{scheme}.png").read_bytes())
+                self.assertIn(f"MacDesktop {scheme}.app".encode("utf-16be"), (volume / ".DS_Store").read_bytes())
+                [makehybrid] = self.calls("hdiutil", "makehybrid")
+                self.assertEqual(makehybrid[makehybrid.index("-hfs-volume-name") + 1], f"MacDesktop {scheme}")
+                (self.root / "calls.jsonl").unlink()
 
-            dmg_steps = [call[:2] for call in self.calls()
-                         if any(arg.endswith(f"MacDesktop-{scheme}-0.1.0.dmg") for arg in call)]
-            self.assertEqual(dmg_steps[:4], [["hdiutil", "create"], ["codesign", "--sign"],
-                                             ["xcrun", "notarytool"], ["xcrun", "stapler"]])
+    def test_dmg_excludes_finder_metadata_that_breaks_the_strict_signature(self):
+        result = self.package()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        resource = (self.root / "MacDesktop Host-volume/MacDesktop Host.app/Contents/Frameworks/"
+                    "WebRTC.framework/Versions/A/Resources/PrivacyInfo.xcprivacy")
+        attributes = subprocess.check_output(["xattr", resource], text=True)
+        self.assertNotIn("com.apple.FinderInfo", attributes.splitlines())
 
-        volumes = [call[call.index("-volname") + 1] for call in self.calls_of("hdiutil", "create")]
-        self.assertEqual(volumes, ["MacDesktop Host", "MacDesktop Controller"])
+    def test_installer_puts_the_same_app_in_applications_without_relocating_it(self):
+        result = self.package()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        product = self.product("MacDesktop-Host-2.3.4.pkg")
+        [(name, component)] = product["packages"].items()
+        self.assertEqual(component["install-location"], "/Applications")
+        self.assertEqual(component["identifier"], "com.dkeepersun.macdesktop.host.pkg")
+        self.assertEqual(component["version"], "2.3.4")
+        [bundle] = component["components"]
+        self.assertEqual(bundle["RootRelativeBundlePath"], "MacDesktop Host.app")
+        # A relocatable bundle would be "upgraded" wherever another copy lives, such as a mounted DMG.
+        self.assertIs(bundle["BundleIsRelocatable"], False)
+        volume = self.root / "MacDesktop Host-volume"
+        self.assertEqual(component["payload"],
+                         sorted(str(path.relative_to(volume)) for path in volume.rglob("*")
+                                if path.is_relative_to(volume / "MacDesktop Host.app")))
+        self.assertEqual(sorted(component["scripts"]), ["postinstall", "preinstall"])
+        for script in component["scripts"].values():
+            self.assertEqual(script["mode"], "0o755")
+            self.assertIn("MacDesktop Host", script["text"])
+            self.assertNotIn("@APP_NAME@", script["text"])
 
-    def test_missing_developer_id_certificate_stops_before_archiving(self):
-        result = self.package(TEST_IDENTITY="0")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn('no "Developer ID Application" certificate for team TESTTEAM01', result.stderr)
-        self.assertIn("Manage Certificates", result.stderr)
-        self.assertEqual(self.calls_of("xcodebuild", "archive"), [])
+        distribution = product["distribution"]
+        self.assertIn(f'<pkg-ref id="com.dkeepersun.macdesktop.host.pkg" version="2.3.4" '
+                      f'onConclusion="none">{name}</pkg-ref>', distribution)
+        self.assertIn('<welcome file="welcome.html" mime-type="text/html"/>', distribution)
+        self.assertIn('<license file="LICENSE.txt" mime-type="text/plain"/>', distribution)
+        self.assertIn('<domains enable_anywhere="false" enable_currentUserHome="false" '
+                      'enable_localSystem="true"/>', distribution)
+        self.assertIn('<os-version min="15.0"/>', distribution)
+        self.assertIn("<title>MacDesktop Host</title>", distribution)
+        self.assertEqual(product["resources"]["LICENSE.txt"], (REPO / "LICENSE").read_text())
+        welcome = product["resources"]["welcome.html"]
+        self.assertIn("安装 MacDesktop Host", welcome)
+        self.assertIn("先把「应用程序」里旧的 Host.app 和 Controller.app 移到废纸篓", welcome)
+        self.assertNotIn("@APP_", welcome)
+        self.assertIsNone(product["signed-by"])
 
-    def test_missing_notary_credentials_stop_before_archiving(self):
-        result = self.package(TEST_PROFILE_MISSING="1")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("xcrun notarytool store-credentials mac-desktop-notary --apple-id <Apple ID> "
-                      "--team-id TESTTEAM01", result.stderr)
-        self.assertEqual(self.calls_of("xcodebuild", "archive"), [])
+    def test_developer_id_signs_notarizes_and_staples_both_artifacts(self):
+        result = self.package("Controller", *DEVELOPER_ID, NOTARY_PROFILE="team-notary")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        product = self.product("MacDesktop-Controller-2.3.4.pkg")
+        self.assertEqual(product["signed-by"], tools.INSTALLER)
+        self.assertIs(product["stapled"], True)
+
+        dmg = str(self.output / "MacDesktop-Controller-2.3.4.dmg")
+        steps = [call[:2] for call in self.calls()
+                 if any(arg.endswith("MacDesktop-Controller-2.3.4.dmg") for arg in call)]
+        self.assertEqual(steps, [["hdiutil", "convert"], ["codesign", "--sign"], ["xcrun", "notarytool"],
+                                 ["xcrun", "stapler"], ["xcrun", "stapler"], ["spctl", "--assess"]])
+        self.assertIn(["codesign", "--sign", tools.APPLICATION, "--timestamp"],
+                      [call[:4] for call in self.calls("codesign", "--sign")])
+        submissions = self.calls("xcrun", "notarytool")
+        self.assertEqual([Path(call[3]).suffix for call in submissions], [".dmg", ".pkg"])
+        for call in submissions:
+            self.assertEqual(call[call.index("--keychain-profile") + 1], "team-notary")
+        self.assertEqual([call[call.index("--type") + 1] for call in self.calls("spctl")], ["open", "install"])
+        self.assertTrue(Path(dmg).is_file())
+
+    def test_developer_id_refuses_an_app_without_a_developer_id_signature(self):
+        for environment, message in (
+            ({"TEST_AUTHORITY": "Apple Development: Test (PERSONAL01)"},
+             "not signed with a Developer ID Application certificate"),
+            ({"TEST_NO_RUNTIME": "1"}, "missing the Hardened Runtime"),
+            ({"TEST_FRAMEWORK_TEAM": "OTHERTEAM1"}, "WebRTC.framework is not re-signed by team TESTTEAM01"),
+        ):
+            with self.subTest(message=message):
+                result = self.package("Host", *DEVELOPER_ID, **environment)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
+                self.assertEqual(self.calls("hdiutil"), [])
+                self.assertEqual(list(self.output.iterdir()), [])
 
     def test_rejected_notarization_prints_the_log_and_publishes_nothing(self):
-        result = self.package(TEST_NOTARY_STATUS="Invalid")
+        result = self.package("Host", *DEVELOPER_ID, TEST_NOTARY_STATUS="Invalid")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("notary log for submission-1", result.stderr)
         self.assertIn("ended with status Invalid", result.stderr)
-        self.assertFalse((self.root / "dist").exists())
+        self.assertEqual(list(self.output.iterdir()), [])
 
-    def test_app_without_hardened_runtime_is_not_packaged(self):
-        result = self.package(TEST_NO_RUNTIME="1")
+    def test_gatekeeper_rejection_publishes_nothing(self):
+        result = self.package("Host", *DEVELOPER_ID, TEST_SPCTL_REJECT="1")
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("missing the Hardened Runtime", result.stderr)
-        self.assertEqual(self.calls_of("hdiutil", "create"), [])
+        self.assertIn("Gatekeeper rejected MacDesktop-Host-2.3.4.dmg", result.stderr)
+        self.assertEqual(list(self.output.iterdir()), [])
 
-    def test_app_signed_without_developer_id_is_not_packaged(self):
-        result = self.package(TEST_AUTHORITY="Apple Development: Test (PERSONAL01)")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("not signed with a Developer ID Application certificate", result.stderr)
-        self.assertEqual(self.calls_of("hdiutil", "create"), [])
-
-    def test_webrtc_framework_signed_by_another_team_is_not_packaged(self):
-        result = self.package(TEST_FRAMEWORK_TEAM="OTHERTEAM1")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("WebRTC.framework is not re-signed by team TESTTEAM01", result.stderr)
-
-    def test_existing_release_version_is_not_overwritten(self):
-        out = self.root / "dist/0.1.0"
-        out.mkdir(parents=True)
-        (out / "MacDesktop-Host-0.1.0.dmg").write_text("shipped")
+    def test_existing_artifacts_are_not_overwritten(self):
+        (self.output / "MacDesktop-Host-2.3.4.pkg").write_text("shipped")
         result = self.package()
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("Raise MARKETING_VERSION", result.stderr)
-        self.assertEqual((out / "MacDesktop-Host-0.1.0.dmg").read_text(), "shipped")
-        self.assertEqual(self.calls_of("xcrun", "notarytool")[1:], [])
+        self.assertIn("already exists", result.stderr)
+        self.assertEqual((self.output / "MacDesktop-Host-2.3.4.pkg").read_text(), "shipped")
+        self.assertEqual(self.calls("hdiutil"), [])
 
-    def test_apps_with_different_versions_are_not_packaged(self):
-        result = self.package(TEST_CONTROLLER_VERSION="0.2.0")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("Controller version 0.2.0 differs from Host version 0.1.0", result.stderr)
-
-    def test_gatekeeper_rejection_fails_the_release(self):
-        result = self.package(TEST_SPCTL_REJECT="1")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("Gatekeeper rejected MacDesktop-Host-0.1.0.dmg", result.stderr)
-        self.assertFalse((self.root / "dist").exists())
-
-    def test_development_build_skips_developer_id_and_notarization(self):
-        result = self.package("--development", TEST_IDENTITY="0", TEST_PROFILE_MISSING="1",
-                              TEST_AUTHORITY="Apple Development: Test (PERSONAL01)")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        out = self.root / "dist/0.1.0-dev"
-        self.assertEqual(sorted(path.name for path in out.iterdir()),
-                         ["MacDesktop-Controller-0.1.0-dev.dmg", "MacDesktop-Host-0.1.0-dev.dmg",
-                          "SHA256SUMS"])
-        self.assertEqual([call[-1] for call in self.calls_of("export-method")], ["debugging", "debugging"])
-        self.assertEqual(self.calls_of("xcrun"), [])
-        self.assertEqual(self.calls_of("codesign", "--sign"), [])
+    def test_interrupt_after_attach_detaches_the_image(self):
+        result = self.package(TEST_INTERRUPT_ATTACH="1")
+        self.assertEqual(result.returncode, 143, result.stdout + result.stderr)
+        self.assertTrue((self.root / "MacDesktop Host-volume/MacDesktop Host.app").is_dir())
+        self.assertFalse((self.root / "mounted-volume").exists())
+        self.assertEqual(list(self.output.iterdir()), [])
 
     def test_dry_run_runs_no_tools(self):
-        result = self.package("--dry-run")
+        result = subprocess.run(["bash", self.root / "scripts/package.sh", "--dry-run"], env=self.environment,
+                                capture_output=True, text=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("notarize", result.stdout)
         self.assertEqual(self.calls(), [])
 
-    def test_refuses_to_sign_inside_the_codex_sandbox(self):
+    def test_refuses_to_run_inside_the_codex_sandbox(self):
         result = self.package(CODEX_SANDBOX="seatbelt")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Codex sandbox", result.stderr)
         self.assertEqual(self.calls(), [])
 
 
-COMMANDS = r"""
-import json
+class InstallerScriptTest(unittest.TestCase):
+    """Run the .pkg preinstall and postinstall scripts the way Installer does: as root, with $2 set
+    to the install location."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="installer scripts ")
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.applications = self.root / "Applications"
+        (self.applications / "MacDesktop Host.app/Contents").mkdir(parents=True)
+        commands = self.root / "bin"
+        commands.mkdir()
+        fake = commands / "fake"
+        fake.write_text(f"#!{sys.executable}\n" + INSTALLER_COMMANDS)
+        fake.chmod(0o755)
+        for name in ("stat", "chown", "pgrep", "id", "launchctl"):
+            (commands / name).symlink_to(fake)
+        self.environment = {**os.environ, "PATH": f"{commands}:{os.environ['PATH']}", "TEST_ROOT": str(self.root),
+                            "USER": "root", "TEST_CONSOLE_USER": "alice"}
+
+    def run_script(self, name, **environment):
+        script = self.root / name
+        script.write_text((REPO / "packaging/pkg" / name).read_text().replace("@APP_NAME@", "MacDesktop Host"))
+        return subprocess.run(
+            ["/bin/bash", script, "/tmp/MacDesktop-Host-2.3.4.pkg", self.applications, "/", "/"],
+            env={**self.environment, **environment}, capture_output=True, text=True, timeout=10,
+        )
+
+    def calls(self):
+        log = self.root / "calls.log"
+        return log.read_text().splitlines() if log.exists() else []
+
+    def test_postinstall_gives_the_app_to_the_console_user_not_to_root(self):
+        result = self.run_script("postinstall")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.calls(), ["stat -f %Su /dev/console",
+                                        f"chown -R alice {self.applications}/MacDesktop Host.app"])
+
+    def test_postinstall_leaves_the_app_alone_without_a_console_user(self):
+        for user in ("root", "loginwindow"):
+            with self.subTest(user=user):
+                (self.root / "calls.log").unlink(missing_ok=True)
+                result = self.run_script("postinstall", TEST_CONSOLE_USER=user)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertNotIn("chown", "\n".join(self.calls()))
+
+    def test_preinstall_continues_when_the_app_is_not_running(self):
+        result = self.run_script("preinstall")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.calls(), [f"pgrep -f -- {self.applications}/MacDesktop Host.app/Contents/MacOS/"])
+
+    def test_preinstall_asks_the_user_to_quit_a_running_app_and_stops(self):
+        result = self.run_script("preinstall", TEST_RUNNING="1")
+        self.assertEqual(result.returncode, 1)
+        calls = self.calls()
+        self.assertFalse(any(call.split()[0] in ("kill", "pkill", "killall") for call in calls), calls)
+        [alert] = [call for call in calls if call.startswith("launchctl")]
+        self.assertTrue(alert.startswith("launchctl asuser 501 sudo -u alice osascript "), alert)
+        self.assertIn("MacDesktop Host 正在运行", alert)
+        self.assertIn("请先退出 MacDesktop Host", alert)
+
+
+INSTALLER_COMMANDS = r"""
 import os
 from pathlib import Path
-import plistlib
-import shutil
 import sys
 
-tool = Path(sys.argv[0]).name
+name = Path(sys.argv[0]).name
 args = sys.argv[1:]
-root = Path(os.environ["TEST_ROOT"])
 env = os.environ.get
-team = "TESTTEAM01"
-
-
-def log(*call):
-    with open(root / "calls.jsonl", "a") as calls:
-        calls.write(json.dumps(list(call), ensure_ascii=False) + "\n")
-
-
-def value(flag):
-    return args[args.index(flag) + 1]
-
-
-log(tool, *args)
-
-if tool == "xcodebuild":
-    if "-showBuildSettings" in args:
-        print(f"    DEVELOPMENT_TEAM = {team}")
-    elif "archive" in args:
-        scheme = value("-scheme")
-        app = Path(value("-archivePath")) / f"Products/Applications/MacDesktop {scheme}.app"
-        (app / "Contents/Frameworks/WebRTC.framework").mkdir(parents=True)
-        version = env("TEST_CONTROLLER_VERSION", "0.1.0") if scheme == "Controller" else "0.1.0"
-        info = {"CFBundleShortVersionString": version, "CFBundleVersion": "7",
-                "CFBundleDisplayName": f"MacDesktop {scheme}"}
-        (app / "Contents/Info.plist").write_bytes(plistlib.dumps(info))
-    elif "-exportArchive" in args:
-        options = plistlib.loads(Path(value("-exportOptionsPlist")).read_bytes())
-        log("export-method", options["method"])
-        applications = Path(value("-archivePath")) / "Products/Applications"
-        for app in applications.iterdir():
-            shutil.copytree(app, Path(value("-exportPath")) / app.name, symlinks=True)
-elif tool == "security":
-    print('  1) 1111 "Apple Development: Test (PERSONAL01)"')
-    if env("TEST_IDENTITY", "1") == "1":
-        print(f'  2) 2222 "Developer ID Application: Test ({team})"')
-    print("     2 valid identities found")
-elif tool == "codesign":
-    if args[0] == "--display":
-        path = args[-1]
-        framework = path.endswith(".framework")
-        flags = "0x0(none)" if env("TEST_NO_RUNTIME") == "1" and not framework else "0x10000(runtime)"
-        signer = env("TEST_FRAMEWORK_TEAM", team) if framework else team
-        authority = env("TEST_AUTHORITY", f"Developer ID Application: Test ({team})")
-        print(f"Executable={path}\nCodeDirectory v=20500 size=1 flags={flags} hashes=1+0 location=embedded\n"
-              f"Authority={authority}\nTeamIdentifier={signer}", file=sys.stderr)
-elif tool == "xcrun":
-    if args[:2] == ["notarytool", "history"]:
-        sys.exit(1 if env("TEST_PROFILE_MISSING") == "1" else 0)
-    elif args[:2] == ["notarytool", "submit"]:
-        print(json.dumps({"id": "submission-1", "status": env("TEST_NOTARY_STATUS", "Accepted")}))
-    elif args[:2] == ["notarytool", "log"]:
-        print(f"notary log for {args[2]}")
-elif tool == "hdiutil":
-    if args[0] == "create":
-        dmg = Path(args[-1])
-        shutil.copytree(value("-srcfolder"), f"{dmg}.contents", symlinks=True)
-        dmg.write_text("dmg")
-    elif args[0] == "attach":
-        print(f"/dev/disk9\tGUID_partition_scheme\t\n/dev/disk9s1\tApple_HFS\t{args[-1]}.contents")
-elif tool == "spctl":
-    if env("TEST_SPCTL_REJECT") == "1":
-        print(f"{args[-1]}: rejected", file=sys.stderr)
-        sys.exit(3)
-    print(f"{args[-1]}: accepted\nsource=Notarized Developer ID", file=sys.stderr)
+with open(Path(env("TEST_ROOT")) / "calls.log", "a") as log:
+    print(name, *args, file=log)
+if name == "stat":
+    assert args == ["-f", "%Su", "/dev/console"], args
+    print(env("TEST_CONSOLE_USER"))
+elif name == "pgrep":
+    sys.exit(0 if env("TEST_RUNNING") else 1)
+elif name == "id":
+    assert args == ["-u", "alice"], args
+    print(501)
 """
 
 
