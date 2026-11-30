@@ -404,6 +404,7 @@ struct ControllerApp: App {
             }
             .buttonStyle(.borderedProminent)
             .disabled(!serverReady || !host.online || controller.state == .reconnecting ||
+                      hostStatus.contains(where: \.blocksConnecting) ||
                       (controller.state.active && controller.sessionHostID != host.installationID))
             .accessibilityLabel("连接 \(host.name)")
             if host.shared {

@@ -23,6 +23,7 @@ struct HostApp: App {
                             }
                         }
                     }
+                    HostUpdateRows(updates: startup.updates)
                     Divider()
                     FileTransferRows(presentation: startup.engine.transferPresentation,
                                      cancel: startup.engine.cancelFileTransfer)
@@ -61,7 +62,7 @@ struct HostApp: App {
 
     /// Always there (DKS-521); the red dot marks something to handle in the window.
     private var openHostWindowButton: some View {
-        let needsAttention = startup.onboarding.needsAttention
+        let needsAttention = startup.onboarding.needsAttention || startup.updates.needsAttention
         return Button(action: startup.showSetup) {
             HStack(spacing: 6) {
                 Text("打开主机窗口…")
@@ -541,6 +542,13 @@ private final class HostStartup: NSObject, NSApplicationDelegate, NSWindowDelega
         revealDroppedFiles: { NSWorkspace.shared.activateFileViewerSelecting($0) },
         makePeer: WebRTCSessionFactory.monitoringHostEncoder().makePeer, send: signaling.send
     )
+    lazy var updates = HostUpdates(
+        publicKey: Bundle.main.object(forInfoDictionaryKey: "SUPublicEDKey") as? String,
+        currentVersion: "\(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "未知")"
+            + "（\(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "未知")）",
+        updater: SparkleHostUpdater(), sessions: engine,
+        canReplaceApp: { HostUpdates.canReplace(appAt: Bundle.main.bundleURL) }
+    )
     lazy var onboarding = HostOnboarding(
         account: account, signaling: signaling, engine: engine, loginItem: loginItem, legacyApp: legacyApp,
         connect: { [weak self] in self?.connect() }, showSetup: { [weak self] in self?.showSetup() }
@@ -559,7 +567,7 @@ private final class HostStartup: NSObject, NSApplicationDelegate, NSWindowDelega
                 "屏幕录制：\(permissions.screenRecordingStatus.label)",
                 "辅助功能：\(permissions.accessibilityStatus.label)",
                 "通知：\(engine.notificationPermissionStatus.label)",
-            ],
+            ] + updates.diagnosticLines,
             serverAddress: serverAddress
         )
     }
@@ -624,14 +632,15 @@ private final class HostStartup: NSObject, NSApplicationDelegate, NSWindowDelega
 
     func showSetup() {
         if guide == nil {
-            let content = HostWindowLayout.permissionGuide(
+            let content = HostWindowLayout.permissionGuide(VStack(alignment: .leading, spacing: 18) {
+                HostUpdateLocationNotice(updates: updates)
                 HostSetup(onboarding: onboarding, engine: engine, account: account, signaling: signaling,
                           loginItem: loginItem, autoLogin: autoLogin, screenLockSetting: screenLockSetting,
                           legacyApp: legacyApp,
                           changeServerAddress: { [weak self] in self?.changeServerAddress(to: $0) },
                           signInAgain: { [weak self] in self?.signInAgain() },
                           signOut: { [weak self] in self?.signOut() })
-            )
+            })
             guide = makeWindow(title: "设置主机", content: content)
             guide?.delegate = self
         }
@@ -691,6 +700,7 @@ private final class HostStartup: NSObject, NSApplicationDelegate, NSWindowDelega
         LegacyAccessKey.remove(for: .host)
         // Signed out, it opens the sign-in window; signed in, it registers in the background (DKS-510).
         onboarding.launch()
+        updates.start()
         diagnostics.startCheckpointing { [weak self] in
             guard let self else { return nil }
             return engine.sessionDiagnosticsText

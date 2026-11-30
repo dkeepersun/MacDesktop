@@ -216,7 +216,7 @@ func TestConsoleShowsWhatEachHostReports(t *testing.T) {
 	}
 
 	startSession(t, host, controller)
-	sendHostState(t, host, "inSession", "screenLocked", "accessibilityMissing", "screenRecordingMissing", "localUserActive", "hostScreenDimmed")
+	sendHostState(t, host, "inSession", "screenLocked", "accessibilityMissing", "screenRecordingMissing", "localUserActive", "hostScreenDimmed", "updating")
 	receive[deviceList](t, controller)
 	_, page = c.get(owner, "/")
 	row := consoleDeviceRow(t, page, "Mac mini")
@@ -226,7 +226,7 @@ func TestConsoleShowsWhatEachHostReports(t *testing.T) {
 	for _, label := range labels {
 		shown = append(shown, label[1])
 	}
-	if want := []string{"正被 MacBook 使用", "无法显示画面", "已锁屏", "只能看", "有人在用", "hostScreenDimmed"}; !slices.Equal(shown, want) {
+	if want := []string{"正在更新", "正被 MacBook 使用", "无法显示画面", "已锁屏", "只能看", "有人在用", "hostScreenDimmed"}; !slices.Equal(shown, want) {
 		t.Errorf("host status = %q; want %q", shown, want)
 	}
 }

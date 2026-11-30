@@ -1,10 +1,18 @@
 import RemoteCore
 
-/// A short label next to a host card's online state, and what to do about it (DKS-276). It is a hint before
-/// connecting and does not stop the connection; a host without screen recording still refuses the session.
+/// A short label next to a host card's online state, and what to do about it (DKS-276). Most are hints before
+/// connecting and do not stop the connection; a host without screen recording still refuses the session.
 public struct HostCardStatus: Equatable, Sendable {
     public let label: String
     public let hint: String
+    /// 「连接」 is disabled: the host refuses every session for now (DKS-504).
+    public let blocksConnecting: Bool
+
+    init(label: String, hint: String, blocksConnecting: Bool = false) {
+        self.label = label
+        self.hint = hint
+        self.blocksConnecting = blocksConnecting
+    }
 }
 
 extension Device {
@@ -13,6 +21,10 @@ extension Device {
     func cardStatus(viewedBy installationID: String) -> [HostCardStatus] {
         guard role == .host, online else { return [] }
         var shown: [HostCardStatus] = []
+        if status.contains(.updating) {
+            shown.append(.init(label: "正在更新", hint: "主机正在安装更新，几十秒后自动重新上线，之后再连接。",
+                               blocksConnecting: true))
+        }
         // The host's own report decides whether a session is on; inUseBy only names its controller.
         if status.contains(.inSession), let inUseBy, inUseBy.installationID != installationID {
             shown.append(.init(label: "正被 \(inUseBy.name) 使用", hint: "主机同时只接受一个控制端，等当前会话结束后再连接。"))
