@@ -26,6 +26,8 @@ type consoleTest struct {
 	store     *accountStore
 	signaling *signaling
 	clock     *testClock
+	// dataDir holds the event log's events/.
+	dataDir string
 	// The expiry of the TLS certificate the console reports; unset serves without TLS.
 	certificateExpiry atomic.Pointer[time.Time]
 	// Runs inside a sign-in between its password check and its session (adminConsole.signInChecked).
@@ -34,6 +36,12 @@ type consoleTest struct {
 
 func newConsoleTest(t *testing.T) *consoleTest {
 	t.Helper()
+	return newConfiguredConsoleTest(t, nil)
+}
+
+// newConfiguredConsoleTest runs configure on the signaling and the account store before the server starts.
+func newConfiguredConsoleTest(t *testing.T, configure func(*signaling, *accountStore)) *consoleTest {
+	t.Helper()
 	clock := &testClock{now: time.Date(2026, 11, 29, 0, 0, 0, 0, time.UTC)}
 	store := newMemoryAccountStore()
 	store.now = clock.Now
@@ -41,11 +49,15 @@ func newConsoleTest(t *testing.T) *consoleTest {
 	signaling := newSignaling(turnConfig{})
 	signaling.accounts = testDeviceAccounts{next: store}
 	signaling.statsClock = clock.Now
+	dataDir := t.TempDir()
+	signaling.events = startEventLog(dataDir, eventQueueSize, clock.Now)
+	signaling.events.alerted = signaling.notifyAdminOfAlert
+	t.Cleanup(signaling.events.close)
 	mux := http.NewServeMux()
-	mux.Handle("/api/accounts/", newAccountsHandler(store))
+	mux.Handle("/api/accounts/", newAccountsHandler(store, signaling.events))
 	console := newAdminConsole(signaling, store)
 	console.eventsCheck = 20 * time.Millisecond
-	c := &consoleTest{t: t, store: store, signaling: signaling, clock: clock}
+	c := &consoleTest{t: t, store: store, signaling: signaling, clock: clock, dataDir: dataDir}
 	console.certificateExpiry = func() time.Time {
 		if expiry := c.certificateExpiry.Load(); expiry != nil {
 			return *expiry
@@ -57,6 +69,9 @@ func newConsoleTest(t *testing.T) *consoleTest {
 		if hook := c.signInChecked.Swap(nil); hook != nil {
 			(*hook)()
 		}
+	}
+	if configure != nil {
+		configure(signaling, store)
 	}
 	console.register(mux)
 	mux.Handle("/", signaling.handler())

@@ -45,6 +45,7 @@ func startRegistryTestServer(t *testing.T) *httptest.Server {
 	// loaded machine, longer than the admin client's timeout.
 	server.accounts.passwordCost = bcrypt.MinCost
 	server.signaling.accounts = testDeviceAccounts{next: server.accounts}
+	t.Cleanup(server.signaling.events.close) // after the server below, before the data directory goes
 	var requests sync.WaitGroup
 	testServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests.Add(1)

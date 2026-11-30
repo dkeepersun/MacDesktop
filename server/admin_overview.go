@@ -91,6 +91,7 @@ func (s *signaling) rememberEndedSession(current *session, reason disconnectReas
 		last := *quality
 		ended.Quality = &last
 	}
+	s.logSessionEnd(current, ended)
 	s.recentSessions = append(s.recentSessions, ended)
 	if excess := len(s.recentSessions) - maxRecentSessions; excess > 0 {
 		s.recentSessions = slices.Delete(s.recentSessions, 0, excess)
@@ -218,6 +219,8 @@ type consoleOverview struct {
 	ServiceVersion      string
 	ProtocolVersion     int
 	Uptime              string
+	// LoginAlerts are the addresses with too many failed sign-ins in the last 5 minutes (DKS-513).
+	LoginAlerts []loginAlert
 }
 
 func (c *adminConsole) overview(groups []consoleDeviceGroup, snapshot adminPage, users int) consoleOverview {
@@ -225,6 +228,7 @@ func (c *adminConsole) overview(groups []consoleDeviceGroup, snapshot adminPage,
 	overview := consoleOverview{
 		Sessions: len(snapshot.Sessions), RelayedSessions: snapshot.RelayedSessions, Users: users,
 		ServiceVersion: serviceVersion(), ProtocolVersion: serviceProtocolVersion, Uptime: durationText(now.Sub(c.startedAt)),
+		LoginAlerts: c.signaling.events.loginAlerts(),
 	}
 	for _, group := range groups {
 		for _, d := range group.Devices {

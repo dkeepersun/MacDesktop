@@ -68,12 +68,34 @@
     .stat.alert .value, .stat.alert .detail { color: #a3261d; }
     tr.shared td:first-child { box-shadow: inset 3px 0 #c58b00; }
     .table-scroll { overflow-x: auto; }
+    header nav { display: flex; gap: 1rem; }
+    header nav a { color: #c8d7ea; text-decoration: none; padding-block: 0.2rem; border-bottom: 2px solid transparent; }
+    header nav a[aria-current="page"] { color: white; border-bottom-color: white; }
+    .alert-banner { background: #fdf0ef; border: 1px solid #d9a39e; color: #a3261d; padding: 0.75rem 1rem;
+      border-radius: 8px; margin-bottom: 0.75rem; font-weight: 600; }
+    .alert-banner a { color: inherit; }
+    form.filters { display: grid; grid-template-columns: repeat(auto-fill, minmax(12rem, 1fr)); gap: 0.75rem;
+      align-items: end; background: white; padding: 1rem; border-radius: 8px; margin-bottom: 1rem; }
+    form.filters select { display: block; width: 100%; box-sizing: border-box; margin-top: 0.3rem; font: inherit;
+      padding: 0.4rem 0.5rem; border: 1px solid #8aa0b8; border-radius: 6px; background: white; }
+    form.filters .buttons { display: flex; gap: 0.5rem; flex-wrap: wrap; align-items: center; }
+    a.button { font: inherit; border-radius: 6px; padding: 0.35rem 0.8rem; border: 1px solid #8aa0b8;
+      background: white; color: #172942; text-decoration: none; }
+    td.failed { color: #a3261d; font-weight: 600; }
+    tr.new { animation: arrived 3s ease-out; }
+    @keyframes arrived { from { background: #fff7e0; } to { background: white; } }
   </style>
 </head>
-<body{{if eq .Mode "console"}} data-revision="{{.Revision}}"{{end}}>
+<body{{if eq .Mode "console"}} data-revision="{{.Revision}}"{{end}}{{with .Events}} data-live="/events?{{.LiveQuery}}" data-limit="{{.Limit}}"{{end}}>
   <header><div class="content">
     <h1>管理台</h1>
-    {{if or (eq .Mode "console") (eq .Mode "changePassword")}}
+    {{if or (eq .Mode "console") (eq .Mode "events")}}
+    <nav aria-label="页面">
+      <a href="/"{{if eq .Mode "console"}} aria-current="page"{{end}}>总览</a>
+      <a href="/event-log"{{if eq .Mode "events"}} aria-current="page"{{end}}>事件</a>
+    </nav>
+    {{end}}
+    {{if or (eq .Mode "console") (eq .Mode "changePassword") (eq .Mode "events")}}
     <span>admin</span>
     <form class="inline" method="post" action="/admin/logout"><input type="hidden" name="csrf" value="{{.CSRF}}"><button type="submit">退出</button></form>
     {{end}}
@@ -103,6 +125,57 @@
         <button class="primary" type="submit">修改密码</button>
       </form>
     </section>
+  {{else if eq .Mode "events"}}
+    {{with .Events}}
+    <section aria-labelledby="event-log">
+      <h2 id="event-log">事件</h2>
+      <form class="filters" method="get" action="/event-log" data-filters>
+        <label>类型
+          <select name="type">
+            <option value="">全部</option>
+            <optgroup label="按类别">
+              {{range .Categories}}<option value="{{.Value}}"{{if .Selected}} selected{{end}}>{{.Label}}</option>{{end}}
+            </optgroup>
+            <optgroup label="按类型">
+              {{range .Types}}<option value="{{.Value}}"{{if .Selected}} selected{{end}}>{{.Label}}</option>{{end}}
+            </optgroup>
+          </select>
+        </label>
+        <label>账号<input type="search" name="account" value="{{.Filter.Account}}" autocomplete="off" placeholder="邮箱的一部分"></label>
+        <label>设备<input type="search" name="device" value="{{.Filter.Device}}" autocomplete="off" placeholder="设备名的一部分"></label>
+        <label>来源 IP<input type="search" name="ip" value="{{.Filter.IP}}" autocomplete="off" placeholder="IP 的一部分"></label>
+        <label>从<input type="datetime-local" data-local-for="from"></label>
+        <label>到<input type="datetime-local" data-local-for="to"></label>
+        <input type="hidden" name="from" value="{{.Filter.From}}">
+        <input type="hidden" name="to" value="{{.Filter.To}}">
+        <div class="buttons">
+          <button class="primary" type="submit">筛选</button>
+          {{if .Filtered}}<a class="button" href="/event-log">清除筛选</a>{{end}}
+          <a class="button" href="{{.CSVHref}}" download data-csv>导出 CSV</a>
+        </div>
+      </form>
+      {{if .Dropped}}<p class="alert-banner" role="status">写入队列满过：Go 服务这次启动以来有 {{.Dropped}} 条事件没有记下。</p>{{end}}
+      <div class="table-scroll"><table>
+        <thead><tr><th scope="col">时间</th><th scope="col">类型</th><th scope="col">账号</th><th scope="col">设备</th><th scope="col">来源 IP</th><th scope="col">结果</th><th scope="col">原因</th><th scope="col">详情</th></tr></thead>
+        <tbody data-events>
+          {{range .Rows}}
+          <tr data-event="{{.ID}}">
+            <td><time datetime="{{.Time.UTC.Format "2006-01-02T15:04:05.000Z07:00"}}" data-at>{{.Time.UTC.Format "2006-01-02 15:04:05"}} UTC</time></td>
+            <td data-column="type" title="{{.Type}}">{{.TypeLabel}}</td>
+            <td data-column="account">{{or .Account "—"}}</td>
+            <td data-column="device">{{if .Device}}{{.Device}}{{with .Role}}<span class="muted"> · {{.}}</span>{{end}}{{else}}—{{end}}</td>
+            <td data-column="ip">{{or .IP "—"}}</td>
+            <td data-column="result"{{if .Failed}} class="failed"{{end}}>{{.Result}}</td>
+            <td data-column="reason">{{or .Reason "—"}}</td>
+            <td data-column="detail">{{or .Detail "—"}}</td>
+          </tr>
+          {{end}}
+        </tbody>
+      </table></div>
+      <p class="empty" data-no-events{{if .Rows}} hidden{{end}}>{{if .Filtered}}没有符合筛选条件的事件。{{else}}还没有事件。{{end}}</p>
+      <p class="muted">按时间倒序显示最近 {{.Limit}} 条，新事件会自动加在最上面；导出的 CSV 包含全部符合条件的事件。事件保存在 Go 服务数据目录的 events/ 里，保留 30 天。</p>
+    </section>
+    {{end}}
   {{else}}
     {{if .Notice}}<p class="notice" role="status">{{.Notice}}</p>{{end}}
     {{with .Flash}}
@@ -115,6 +188,9 @@
     {{with .Overview}}
     <section aria-labelledby="overview">
       <h2 id="overview">总览</h2>
+      {{range .LoginAlerts}}
+      <p class="alert-banner" role="alert" data-login-alert="{{.IP}}">登录失败过多：{{.IP}} 在 5 分钟内登录失败 {{.Failures}} 次。<a href="/event-log?type=login.failed&amp;ip={{.IP}}">查看事件</a></p>
+      {{end}}
       <div class="overview">
         <div class="stat" data-overview="hosts"><h3>在线主机</h3><p class="value">{{.HostsOnline}} / {{.Hosts}}</p></div>
         <div class="stat" data-overview="controllers"><h3>在线控制端</h3><p class="value">{{.ControllersOnline}} / {{.Controllers}}</p></div>
@@ -279,6 +355,89 @@
     </section>
   {{end}}
   </main>
+  {{if eq .Mode "events"}}
+  <script>
+    const pad = n => String(n).padStart(2, "0");
+    const showTime = element => {
+      element.textContent = new Date(element.dateTime).toLocaleString("zh-CN", { hour12: false });
+    };
+    for (const time of document.querySelectorAll("time[data-at]")) showTime(time);
+
+    // The time filter is typed in the viewer's time zone and sent as UTC.
+    const filters = document.querySelector("form[data-filters]");
+    const hiddenFor = local => filters.querySelector("input[name=" + local.dataset.localFor + "]");
+    for (const local of filters.querySelectorAll("input[data-local-for]")) {
+      const hidden = hiddenFor(local);
+      if (hidden.value) {
+        const at = new Date(hidden.value);
+        local.value = at.getFullYear() + "-" + pad(at.getMonth() + 1) + "-" + pad(at.getDate()) +
+          "T" + pad(at.getHours()) + ":" + pad(at.getMinutes());
+      }
+    }
+    filters.addEventListener("submit", () => {
+      for (const local of filters.querySelectorAll("input[data-local-for]")) {
+        const hidden = hiddenFor(local);
+        hidden.value = "";
+        if (local.value) {
+          const at = new Date(local.value);
+          // 「到」 includes the whole minute it names.
+          if (local.dataset.localFor === "to") at.setSeconds(59, 999);
+          hidden.value = at.toISOString();
+        }
+      }
+      for (const field of filters.elements) {
+        if (field.name && !field.value) field.disabled = true;
+      }
+    });
+
+    // New events arrive on the update stream and go on top. Cells are filled with textContent, so
+    // nothing in an event is read as HTML.
+    const rows = document.querySelector("tbody[data-events]");
+    const limit = Number(document.body.dataset.limit);
+    const updates = new EventSource(document.body.dataset.live);
+    // A signed-out or expired session gets 401 and the stream closes: show the login form.
+    updates.onerror = () => {
+      if (updates.readyState === EventSource.CLOSED) location.reload();
+    };
+    updates.addEventListener("log", message => {
+      const shown = JSON.parse(message.data);
+      for (const existing of rows.children) {
+        if (existing.dataset.event === shown.id) return;
+      }
+      const row = document.createElement("tr");
+      row.dataset.event = shown.id;
+      row.className = "new";
+      const cell = (column, text) => {
+        const td = document.createElement("td");
+        if (column) td.dataset.column = column;
+        td.textContent = text || "—";
+        row.append(td);
+        return td;
+      };
+      const time = document.createElement("time");
+      time.dateTime = shown.time;
+      showTime(time);
+      cell("", "").replaceChildren(time);
+      cell("type", shown.typeLabel).title = shown.type;
+      cell("account", shown.account);
+      const device = cell("device", shown.device);
+      if (shown.device && shown.role) {
+        const role = document.createElement("span");
+        role.className = "muted";
+        role.textContent = " · " + shown.role;
+        device.append(role);
+      }
+      cell("ip", shown.ip);
+      const result = cell("result", shown.result);
+      if (shown.failed) result.className = "failed";
+      cell("reason", shown.reason);
+      cell("detail", shown.detail);
+      rows.prepend(row);
+      while (rows.children.length > limit) rows.lastElementChild.remove();
+      document.querySelector("[data-no-events]").hidden = true;
+    });
+  </script>
+  {{end}}
   {{if eq .Mode "console"}}
   <script>
     for (const form of document.querySelectorAll("form[data-confirm]")) {

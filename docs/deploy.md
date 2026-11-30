@@ -200,13 +200,15 @@ bash deploy/install.sh --dry-run
 
 安装脚本先检查端口。若发现其他进程占用，脚本报告端口、协议及 `ss` 的进程信息并退出，现有服务和文件保持原样，也不生成备份。重复运行允许 Mac Desktop 当前服务占用自己的端口。端口不会改到 xray 的 `443/TCP`、`8443/TCP` 和 OpenVPN 的 `1194/UDP`。
 
-升级已有安装时，脚本在改动 Mac Desktop 的任何文件之前把当前安装备份到 `/var/backups/mac-desktop/mac-desktop-<UTC 时间>-<序号>.tar.gz`，只保留最近 5 份。备份失败时安装停止，不做任何改动。备份包含 `/etc/mac-desktop`（含本机密钥和证书）、`/usr/local/lib/mac-desktop` 的程序、Mac Desktop 的 systemd 单元，以及数据目录 `/var/lib/mac-desktop` 和 ACME 状态目录 `/var/lib/mac-desktop-acme`。备份目录和文件只有 root 能读，其中也包含已经更换过的旧密钥。
+升级已有安装时，脚本在改动 Mac Desktop 的任何文件之前把当前安装备份到 `/var/backups/mac-desktop/mac-desktop-<UTC 时间>-<序号>.tar.gz`，只保留最近 5 份。备份失败时安装停止，不做任何改动。备份包含 `/etc/mac-desktop`（含本机密钥和证书）、`/usr/local/lib/mac-desktop` 的程序、Mac Desktop 的 systemd 单元，以及数据目录 `/var/lib/mac-desktop`（含事件日志 `events/`）和 ACME 状态目录 `/var/lib/mac-desktop-acme`。备份目录和文件只有 root 能读，其中也包含已经更换过的旧密钥。
 
 安装中途失败后再次执行同一条命令，脚本不会再做备份，以免用半新半旧的状态挤掉上一份正常的备份。服务没能启动时，错误信息会给出回滚命令。安装在远端执行，SSH 断线会让它停在半途；遇到这种情况，重新执行同一条命令，或者回滚。
 
 随后 Go 服务和本部署的 coturn 会重启，现有会话会断开。脚本分别等待最多 30 秒，确认 Go 服务在回环地址返回 HTTPS 响应，且 coturn 已监听 3478/TCP 和 3478/UDP，并在私网 IPv4 的 5349/TCP 上完成可信的 TLS 握手，然后设置开机自启。超时会打印对应服务的状态和近期日志。重启后在线设备会重新登记。
 
-Go 服务将设备登记（以及以后的账号数据）保存到 `MAC_DESKTOP_DATA_DIR`，本部署使用 `/var/lib/mac-desktop`。升级不会改动这个目录。systemd 以 `0700` 权限创建目录，并以 `mac-desktop` 服务账号检查目录可写后启动服务。重启后，管理台仍列出已登记的设备，设备重连前显示为离线，活动会话列表为空。参见[设备登记备份和恢复](deploy-device-registry.md)。
+Go 服务将设备登记（以及以后的账号数据）保存到 `MAC_DESKTOP_DATA_DIR`，本部署使用 `/var/lib/mac-desktop`。升级不会改动这个目录。
+
+管理台「事件」页的事件日志（DKS-513）也在这个目录里：`/var/lib/mac-desktop/events/`（`0700`），每天一个 `YYYY-MM-DD.jsonl`（`0600`，按 UTC 日期），Go 服务自动删掉早于 30 天前的文件，不需要另配清理。记录里有账号邮箱、设备名和来源 IP 这些个人数据，没有密码、设备凭证、分享码、TURN 密钥、会话 ID 和登记密钥。`events/` 跟着数据目录走：升级前的备份、`--rollback` 和卸载保留的规则都和 `devices.json`、`accounts.json` 一样（见上面「安装过程」里的备份和下面的「回滚」）。磁盘写满或目录不可写时，Go 服务只在日志里记一条 `event log: …`，信令和管理台照常工作，只是这段时间的事件没有保存。systemd 以 `0700` 权限创建目录，并以 `mac-desktop` 服务账号检查目录可写后启动服务。重启后，管理台仍列出已登记的设备，设备重连前显示为离线，活动会话列表为空。参见[设备登记备份和恢复](deploy-device-registry.md)。
 
 ## 验证管理台、TURN 和续期
 
@@ -305,7 +307,7 @@ scripts/deploy-ec2.sh --rollback ec2-user@desktop.dkeepersun.com
 
 它在 EC2 上执行安装时留在程序目录里的 `sudo bash /usr/local/lib/mac-desktop/install.sh --rollback`，不依赖部署包。脚本先检查备份能否读取，读不了就什么都不改；然后把当前状态另存为 `/var/backups/mac-desktop/pre-rollback.tar.gz`，停掉证书定时器、正在执行的续期和两个服务，恢复最近一份备份，删掉备份之后续期产生、已不再使用的证书目录，重读单元，再启动服务和定时器，并确认两个服务在运行。要恢复更早的一份，在 EC2 上执行 `sudo ls /var/backups/mac-desktop` 选定文件，再执行 `sudo bash /usr/local/lib/mac-desktop/install.sh --rollback /var/backups/mac-desktop/<文件名>`。
 
-回滚会把数据目录 `/var/lib/mac-desktop` 和 ACME 状态一起退回备份时的样子：备份之后新登记的设备和账号数据会被旧文件覆盖，之后新增的文件不会删除。需要找回被覆盖的数据时，从 `pre-rollback.tar.gz` 里取。回滚之后检查服务状态和日志（见上一节）。
+回滚会把数据目录 `/var/lib/mac-desktop` 和 ACME 状态一起退回备份时的样子：备份之后新登记的设备和账号数据会被旧文件覆盖，之后新增的文件不会删除。事件日志也一样：备份时已有的日期文件退回备份时的内容（那一天备份之后的事件会丢掉），备份之后新建的日期文件保留，30 天后照常自动删除；DKS-513 之前的 Go 服务不读 `events/`，回滚到它时目录留着也不影响启动。需要找回被覆盖的数据时，从 `pre-rollback.tar.gz` 里取。回滚之后检查服务状态和日志（见上一节）。
 
 **回滚到 DKS-487（admin 管理账号）之前的版本**：
 - 新版 Go 服务第一次保存时，会把 `accounts.json` 改写成新格式：带 `admin`，去掉 `owner`。使用者在 App 里登录一次、管理员建使用者或改 admin 密码，都会触发保存。旧版遇到新格式会拒绝启动。

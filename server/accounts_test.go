@@ -48,7 +48,7 @@ func newAccountsTest(t *testing.T) *accountsTest {
 	store := newMemoryAccountStore()
 	store.now = clock.Now
 	store.passwordCost = bcrypt.MinCost
-	server := httptest.NewServer(newAccountsHandler(store))
+	server := httptest.NewServer(newAccountsHandler(store, nil))
 	t.Cleanup(server.Close)
 	return &accountsTest{t: t, store: store, clock: clock, server: server}
 }

@@ -227,6 +227,27 @@ Go 服务只认这个会话的控制端发来的统计：按 `sessionId` 在发�
 
 主机菜单「当前会话」行的延迟不经过 Go 服务：主机每 5 秒读一次自己的 WebRTC 统计（`videoSamplingTask`，本来就在读），取选中候选对的 `currentRoundTripTime`，显示为「MacBook · 直连 · 18 ms · 已连接 5 分钟」，第一次采样前不显示延迟。
 
+### 事件日志（DKS-513）
+
+Go 服务把下面这些事件记进事件日志（`server/event_log.go`），管理台的「事件」页（`/event-log`）显示它们：
+
+| 类型 | 何时记 |
+| --- | --- |
+| `device.online` / `device.offline` | 设备登记成功；连接断开，原因是正常断开、网络中断或心跳超时、同一安装重新登记替换了旧连接、凭证被作废（改密码或重置密码）、被管理员移除、使用者被删除。连接测试不算上线。 |
+| `login.succeeded` / `login.failed` | 账号接口登录和管理台 admin 登录。失败的原因分开记：「邮箱或密码错误」「尝试次数过多，已限速」，以及登记时的「设备凭证失效」「没有设备凭证，需要登录」；另有邮箱格式不对、设备已登录在另一个账号下等。 |
+| `session.requested` / `session.started` / `session.ended` | 控制端请求会话（被拒时带「主机不在线或看不到这台主机」「主机已有会话」）；Go 服务发出 `sessionStarted`（自动重连时带「自动重连」）；会话结束，带 App 文案的结束原因、按「最近会话」算的时长，以及控制端最后一份质量统计的摘要和平均延迟（DKS-512）。 |
+| `shareCode.created` / `replaced` / `revoked` / `used` / `rejected` | 主机生成和更换分享码；分享码作废（主机退出登录、被移除、使用者被删除、主机重新登录）；别的账号的控制端用分享码成功或被拒（码不对、输错太多、这台主机分享已满）。 |
+| `admin.accountCreated` / `accountDeleted` / `passwordReset` / `adminPasswordChanged` / `deviceRemoved` | admin 在管理台创建和删除使用者、重置使用者密码、修改自己的密码、移除设备，成功和失败都记。 |
+| `service.started` / `service.stopped` | Go 服务开始提供服务（带版本）和停止。 |
+
+每条记录是一行 JSON，字段固定：`id`、`time`（UTC）、`type`、`account`（账号邮箱）、`device`、`role`、`ip`（来源 IP，规则同设备表的「来源 IP」）、`result`（`ok`、`failed`、`rejected`）、`reason`，会话和分享码另有对方设备 `peer`、`peerRole`、`peerAccount`（对方属于另一个账号时），会话结束有 `durationSeconds` 和 `quality`。记录**只从 Go 服务自己的设备表和固定文案拼出来**，设备发来的内容只取设备名；没有字段能放密码、设备凭证及其摘要、分享码明文及其摘要、TURN 密钥和 TURN 凭证、会话 ID、登记密钥（`resumeKey`）。登录失败时，邮箱只在格式正确时记下，admin 登录只在用户名是 `admin` 时记下，免得把输错位置的密码写进去。每个文本字段最多 256 个字符。测试 `TestEveryKindOfEventIsRecordedAndNoneHoldsASecret` 走一遍每类事件，逐条检查序列化结果里没有这些值，也没有别的字段。
+
+存储：数据目录下的 `events/`（`0700`），按 UTC 日期每天一个 `YYYY-MM-DD.jsonl`（`0600`，追加写，不跟随符号链接）。早于 30 天前的日期文件在启动、换日和每小时检查时删除。没有设置 `MAC_DESKTOP_DATA_DIR` 时只在内存里保留最近 1000 条。信令在 `s.mu` 里记事件，所以记事件从不阻塞：事件进一个 1024 条的有界队列，由一个后台协程写盘；队列满时丢掉这条并计数（「事件」页显示丢了多少），写盘失败只打一条日志，恢复后再打一条，信令照常工作。停止时 Go 服务最多等 5 秒把队列写完。
+
+「事件」页默认按时间倒序显示最近 200 条，可以按类型或类别、账号、设备（也匹配会话和分享码的对方设备）、时间范围筛选，按 IP 搜索（都是包含匹配、不分大小写）。时间按浏览器的时区输入，以 UTC 发给 Go 服务，「到」包含那一分钟。页面打开后通过现有的 `/events` 更新流（带 `log` 参数和页面的筛选条件）收新事件，加在最上面，最多保留 200 行；断线重连时用 `Last-Event-ID` 接着发。「导出 CSV」导出全部符合条件的事件（UTF-8 带 BOM），以 `=`、`+`、`-`、`@`（以及制表符、回车）开头的单元格前面加 `'`，防止表格软件把它当公式。页面上的内容都经过 `html/template` 转义，更新流的新行用 `textContent` 填。
+
+总览在 5 分钟内同一个 IP 登录失败 10 次及以上时显示醒目的提示，带「查看事件」链接；这个计数只在内存里，达到阈值时已打开的管理台会刷新。
+
 ### Go 服务的 TLS 证书链
 
 设置 `TLS_CERT_FILE`（PEM 证书链）和 `TLS_KEY_FILE`（叶证书对应的 PEM 私钥）后，Go 服务在 `-listen` 指定的地址（例如 `:9443`）提供 HTTPS 和 WSS `/ws`。三个 TLS 变量均为空时提供明文 HTTP。配置 TLS 时必须同时提供证书和私钥。
