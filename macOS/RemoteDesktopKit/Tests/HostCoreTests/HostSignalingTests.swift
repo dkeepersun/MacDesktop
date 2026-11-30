@@ -4570,14 +4570,15 @@ private enum HostEndWhileSignalingIsDown: CaseIterable {
     await signaling.shutdown(engine: engine)
 }
 
-/// A host that has not signed in registers without a credential. The Go service tells it to sign in (D-10); one
-/// that predates D-10 asks for the access key instead (4003). Either way the host asks to sign in, once.
+/// A registration without a credential is refused: the Go service tells the host to sign in (D-10); one that
+/// predates D-10 asks for the access key instead (4003). Either way the host asks to sign in, once. (A host with an
+/// account that is not signed in does not register at all, DKS-510.)
 @Test(arguments: [SignalingExit.accountRequired, .accessDenied])
 @MainActor func hostThatIsToldToSignInStopsRetryingAndAsksToSignIn(exit: SignalingExit) async throws {
     let socket = HostSignalingConnection()
     socket.incoming.continuation.finish()
     socket.afterReceiving = { throw exit }
-    let signaling = HostSignaling(account: makeAccount(MemoryCredentialStorage()))
+    let signaling = HostSignaling()
     var signInRequests = 0
     signaling.onSignInRequired = { signInRequests += 1 }
     let engine = HostSessionEngine(capture: Capture(), access: grantedHostPermissions(),
@@ -4591,7 +4592,7 @@ private enum HostEndWhileSignalingIsDown: CaseIterable {
 
     try await waitFor { signaling.connectionState == .accountRequired }
     let row = engine.menuStatus(goService: signaling.connectionState).goService
-    #expect(row.detail == "连不上 · 需要登录账号")
+    #expect(row.detail == "未登录 · 登录…")
     #expect(row.action == .openSignIn)
     #expect(signaling.signInNotice == .accountRequired)
     #expect(signInRequests == 1)
@@ -5571,7 +5572,7 @@ private let accountServerAddress = "https://desktop.example:9443"
     }
     #expect(rejections == 1)
     let row = engine.menuStatus(goService: signaling.connectionState).goService
-    #expect(row.detail == "未登录账号")
+    #expect(row.detail == "未登录 · 登录…")
     #expect(row.action == .openSignIn)
     try await Task.sleep(for: .milliseconds(200))
     #expect(connections == 1)
@@ -5604,64 +5605,58 @@ private let accountServerAddress = "https://desktop.example:9443"
     #expect(delays.isEmpty)
 }
 
-@Test(.timeLimit(.minutes(1))) @MainActor func aRefusedRegistrationWithoutTheCredentialKeepsTheKeychain() async throws {
-    // The keychain holds a valid credential but cannot be read at launch, so the host registers without it. A Go
-    // service that predates D-10 refuses that for an installation that signed in before (4007).
+@Test(.timeLimit(.minutes(1))) @MainActor func hostThatCannotReadItsCredentialWaitsForASignInAndKeepsTheKeychain() async throws {
+    // The keychain holds a valid credential but cannot be read at launch. The host does not register without it
+    // (DKS-510), and nothing deletes the one in the keychain.
     let keychain = MemoryCredentialStorage()
     await makeAccount(keychain).signIn(email: "owner@example.com", password: "correct horse battery")
     keychain.failsToLoad = true
     let account = makeAccount(keychain)
     #expect(account.credential == nil)
-    var delays: [Duration] = []
-    let signaling = HostSignaling(account: account, sleep: { delays.append($0) })
+    let signaling = HostSignaling(account: account, sleep: { _ in })
     var rejections = 0
     signaling.onSignInRequired = { rejections += 1 }
     let engine = makeEngine(signaling)
     var connections = 0
     signaling.connect(engine: engine, name: "Mac mini", installationID: "host-1") {
         connections += 1
-        return AccountSocket(exit: .credentialRejected)
+        return AccountSocket()
     }
 
-    try await waitUntil { signaling.connectionState == .accountRequired }
-    // Nothing was registered with a credential, so the one in the keychain is kept.
+    #expect(signaling.connectionState == .accountRequired)
     #expect(keychain.credential?.credential == "CREDENTIAL-FOR-HOST-1")
-    #expect(account.state == .signedOut(reason: nil))
-    #expect(rejections == 1)
+    #expect(rejections == 0)
     let row = engine.menuStatus(goService: signaling.connectionState).goService
-    #expect(row.detail == "连不上 · 需要登录账号")
+    #expect(row.detail == "未登录 · 登录…")
     #expect(row.action == .openSignIn)
-    try await Task.sleep(for: .milliseconds(200))
-    #expect(connections == 1)
-    #expect(delays.isEmpty)
+    await signaling.shutdown(engine: engine)
+    #expect(connections == 0)
 }
 
-/// An upgraded host that registered with the access key starts without a credential: the Go service tells it to
-/// sign in, and signing in connects it with the new credential.
-@Test(.timeLimit(.minutes(1))) @MainActor func signingInReconnectsWithTheNewCredential() async throws {
+/// A host that is not signed in waits for its sign-in, which connects it with the new credential.
+@Test(.timeLimit(.minutes(1))) @MainActor func signingInConnectsWithTheNewCredential() async throws {
     let account = makeAccount(MemoryCredentialStorage())
     let signaling = HostSignaling(account: account)
     let engine = makeEngine(signaling)
     #expect(signaling.signInNotice == nil)
     var sockets: [AccountSocket] = []
     signaling.connect(engine: engine, name: "Mac mini", installationID: "host-1") {
-        let socket = sockets.isEmpty ? AccountSocket(exit: .accountRequired) : AccountSocket()
+        let socket = AccountSocket()
         sockets.append(socket)
         return socket
     }
-    try await waitUntil { signaling.connectionState == .accountRequired }
-    #expect(sockets.first?.sent.first?.deviceCredential == nil)
+    #expect(signaling.connectionState == .accountRequired)
     #expect(signaling.signInNotice == .accountRequired)
 
     await account.signIn(email: "owner@example.com", password: "correct horse battery")
-    try await waitUntil { sockets.count == 2 && signaling.connectionState == .connected }
-    #expect(sockets[1].sent.first?.deviceCredential == "CREDENTIAL-FOR-HOST-1")
+    try await waitUntil { sockets.count == 1 && signaling.connectionState == .connected }
+    #expect(sockets[0].sent.first?.deviceCredential == "CREDENTIAL-FOR-HOST-1")
     #expect(signaling.signInNotice == nil)
 
     // Signing out does not reconnect.
     await signaling.signOut(engine: engine)
     try await Task.sleep(for: .milliseconds(200))
-    #expect(sockets.count == 2)
+    #expect(sockets.count == 1)
     #expect(signaling.connectionState == .signedOut)
     #expect(signaling.signInNotice == .offline)
     await signaling.shutdown(engine: engine)
@@ -5691,7 +5686,7 @@ private let accountServerAddress = "https://desktop.example:9443"
     try await waitUntil { signaling.connectionState == .signedOut }
     #expect(signaling.signInNotice == .offline)
 
-    let refused = HostSignaling(account: makeAccount(MemoryCredentialStorage()), sleep: { _ in })
+    let refused = HostSignaling(sleep: { _ in })
     refused.connect(engine: makeEngine(refused), name: "Mac mini", installationID: "host-1") {
         AccountSocket(exit: .credentialRejected)
     }

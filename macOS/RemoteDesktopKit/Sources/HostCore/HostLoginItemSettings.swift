@@ -67,15 +67,18 @@ enum HostLoginItemStatus {
         status = access.status
     }
 
-    /// Turns the login item on at the first launch. Later launches leave it as the user set it, but register it
-    /// again when it is on and the app has moved into an Applications folder since it was registered.
+    /// Turns the login item on the first time the host has signed in and connected (DKS-510), and again at later
+    /// launches until that works. Once it was on, it stays as the user set it.
+    public func turnOnAfterFirstSignIn() {
+        guard !defaults.bool(forKey: Self.initializedKey) else { return }
+        setEnabled(true)
+    }
+
+    /// Registers the login item again when it is on and the app has moved into an Applications folder since it
+    /// was registered. It does not turn the login item on.
     public func updateOnLaunch() {
-        guard defaults.bool(forKey: Self.initializedKey) else {
-            setEnabled(true)
-            return
-        }
         refresh()
-        guard isEnabled, isInApplicationsFolder,
+        guard defaults.bool(forKey: Self.initializedKey), isEnabled, isInApplicationsFolder,
               defaults.string(forKey: Self.registeredPathKey) != bundlePath else { return }
         logger.info("Registering the host login item again from \(self.bundlePath, privacy: .public)")
         do {

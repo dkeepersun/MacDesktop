@@ -40,6 +40,16 @@ public enum ServerConnectionFailure: LocalizedError, Equatable {
         }
     }
 
+    /// The heading of the sign-in window when registering failed (DKS-509): the Go service could not be reached, or
+    /// it answered and refused (an outdated App or Go service, a certificate it cannot trust, a refused credential).
+    public var startupTitle: String {
+        switch self {
+        case .invalidAddress, .addressResolution, .connectionRefused, .timeout, .interrupted, .other: "连不上 Go 服务"
+        case .certificate, .replaced, .deviceRemoved, .credentialRejected, .accountRequired, .accountsUnsupported,
+             .signedOut, .upgradeRequired: "Go 服务拒绝了登录"
+        }
+    }
+
     /// What the sign-in window says when registering failed (DKS-509). Network failures use the wording of a
     /// session that lost the Go service (DKS-273), so the user knows to check this Mac's network.
     public var startupExplanation: String {
@@ -120,4 +130,12 @@ public enum ControllerStartupPhase: Equatable, Sendable {
     /// Registered: the main window. Losing the network later keeps it; only a rejected credential (`4007`),
     /// signing out or another Go service address returns to the sign-in window.
     case ready
+
+    /// The one of the two windows that may be on screen; the other closes, whatever opened it.
+    public var window: ControllerWindow { self == .ready ? .main : .signIn }
+}
+
+/// The controller's sign-in window and main window (DKS-509). Exactly one of them belongs on screen.
+public enum ControllerWindow: Sendable {
+    case signIn, main
 }
