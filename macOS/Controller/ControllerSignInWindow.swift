@@ -53,13 +53,13 @@ struct ControllerSignInWindow: View {
 
     private func failed(_ failure: ServerConnectionFailure) -> some View {
         VStack(alignment: .leading, spacing: 12) {
-            Label("连不上 Go 服务", systemImage: "exclamationmark.triangle.fill")
+            Label(failure.startupTitle, systemImage: "exclamationmark.triangle.fill")
                 .font(.headline)
                 .foregroundStyle(.red)
             Text(failure.startupExplanation)
                 .fixedSize(horizontal: false, vertical: true)
-            if let account = account.credential {
-                Text(verbatim: "账号 \(account.email) · \(ServerAddress.resolve(override: serverAddress))")
+            if let signedIn = account.credential {
+                Text(verbatim: "账号 \(signedIn.email) · \(ServerAddress.resolve(override: serverAddress))")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -67,6 +67,10 @@ struct ControllerSignInWindow: View {
             }
             HStack {
                 Button("修改服务器地址…") { editsServerAddress = true }
+                if account.credential != nil {
+                    // For example to sign in with another account when this one keeps being refused.
+                    Button("退出登录") { Task { await controller.signOut() } }
+                }
                 Spacer()
                 Button("重试", action: controller.retryConnection)
                     .keyboardShortcut(.defaultAction)
@@ -135,34 +139,18 @@ private struct SignInForm: View {
     }
 }
 
-/// Only the Go service address, with 「测试连接」(a registration without the credential that only checks the address).
-/// The sign-in window edits it here, and it is all the settings show before signing in (DKS-509).
+/// Only the Go service address, with 「测试连接」. The sign-in window edits it here, and it is all the settings show
+/// before signing in (DKS-509).
 struct ServerAddressSettings: View {
     let controller: ControllerSessionEngine
     @State var serverAddress: String
     let save: (String) -> Void
     var cancel: (() -> Void)?
-    @State private var testResult: Result<Void, any Error>? = nil
-    @State private var testTask: Task<Void, Never>? = nil
 
     var body: some View {
         Form {
             Section {
-                TextField("Go 服务地址", text: $serverAddress, prompt: Text(ServerAddress.builtIn))
-                HStack {
-                    Button("测试连接", action: testConnection)
-                        .disabled(testTask != nil)
-                    if testTask != nil {
-                        ProgressView().controlSize(.small)
-                    } else if let testResult {
-                        switch testResult {
-                        case .success:
-                            Text("连接成功").foregroundStyle(.green)
-                        case let .failure(error):
-                            Text("测试失败：\(error.localizedDescription)").foregroundStyle(.red)
-                        }
-                    }
-                }
+                ServerAddressField(controller: controller, address: $serverAddress, name: controller.name)
             } header: {
                 Text("Go 服务")
             } footer: {
@@ -181,31 +169,5 @@ struct ServerAddressSettings: View {
             }
         }
         .formStyle(.grouped)
-        .onChange(of: serverAddress) { clearFeedback() }
-        .onDisappear { clearFeedback() }
-    }
-
-    private func testConnection() {
-        let address = ServerAddress.resolve(override: serverAddress)
-        let name = controller.name
-        testResult = nil
-        testTask = Task {
-            let result: Result<Void, any Error>
-            do {
-                try await controller.testConnection(to: address, name: name)
-                result = .success(())
-            } catch {
-                result = .failure(error)
-            }
-            guard !Task.isCancelled else { return }
-            testResult = result
-            testTask = nil
-        }
-    }
-
-    private func clearFeedback() {
-        testTask?.cancel()
-        testTask = nil
-        testResult = nil
     }
 }

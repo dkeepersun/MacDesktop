@@ -37,40 +37,52 @@ struct ControllerApp: App {
     }
 
     private var isReady: Bool { controller.startupPhase == .ready }
+    /// The one of the sign-in window and the main window that belongs on screen (DKS-509).
+    private var shownWindow: ControllerWindow { controller.startupPhase.window }
 
-    /// Signs in and registers before anything else (DKS-509). Each window closes the other one once it is on
-    /// screen, so there is always a window open and the app does not quit in between.
+    private static func id(of window: ControllerWindow) -> String {
+        switch window {
+        case .signIn: "signIn"
+        case .main: "controller"
+        }
+    }
+
+    /// Run by each of the two windows when it appears and whenever `shownWindow` changes. A window that does not
+    /// belong on screen opens the other one first and only then closes itself, so a window is always open and the
+    /// app does not quit in between. The sign-in window also closes the session window: the session ended with
+    /// the credential (DKS-509).
+    private func keepOnlyShownWindow(asking window: ControllerWindow) {
+        guard !appDelegate.isTerminating else { return }
+        guard shownWindow == window else {
+            openWindow(id: Self.id(of: shownWindow))
+            dismissWindow(id: Self.id(of: window))
+            return
+        }
+        if window == .signIn { appDelegate.sessionWindow?.close() }
+    }
+
+    /// Signs in and registers before anything else (DKS-509). Neither window is in the「窗口」menu, so only
+    /// `keepOnlyShownWindow` opens them.
     private var signInWindow: some Scene {
-        Window("登录", id: "signIn") {
+        Window("登录", id: Self.id(of: .signIn)) {
             ControllerSignInWindow(controller: controller, account: account, serverAddress: serverAddressOverride,
                                    saveServerAddress: saveServerAddress)
                 .onAppear {
                     controller.connect(to: ServerAddress.resolve(override: serverAddressOverride))
-                    if isReady {
-                        openWindow(id: "controller")
-                    } else {
-                        closeMainWindows()
-                    }
+                    keepOnlyShownWindow(asking: .signIn)
                 }
-                .onChange(of: isReady) { _, ready in
-                    if !ready { closeMainWindows() }
-                }
+                .onChange(of: shownWindow) { keepOnlyShownWindow(asking: .signIn) }
         }
         .windowResizability(.contentSize)
         .defaultPosition(.center)
         .defaultLaunchBehavior(.presented)
-        .onChange(of: isReady) { _, ready in
-            // Ready after registering; back to the sign-in only for a rejected credential, signing out, or
-            // another Go service. Network loss in the main window keeps it (DKS-509).
+        .commandsRemoved()
+        .onChange(of: shownWindow) { _, shown in
+            // Also when neither window is open, for example only the session window: open the one that belongs
+            // on screen. Network loss in the main window keeps it (DKS-509).
             guard !appDelegate.isTerminating else { return }
-            openWindow(id: ready ? "controller" : "signIn")
+            openWindow(id: Self.id(of: shown))
         }
-    }
-
-    /// Called with the sign-in window on screen. The session already ended when the credential went away.
-    private func closeMainWindows() {
-        dismissWindow(id: "controller")
-        appDelegate.sessionWindow?.close()
     }
 
     private var mainWindow: some Scene {
@@ -92,23 +104,15 @@ struct ControllerApp: App {
                 }
             }
             .frame(minWidth: 360, minHeight: 300)
-            .onAppear {
-                // It shows only after signing in, also if something else opens it first.
-                if isReady {
-                    dismissWindow(id: "signIn")
-                } else {
-                    openWindow(id: "signIn")
-                }
-            }
-            .onChange(of: isReady) { _, ready in
-                if ready { dismissWindow(id: "signIn") }
-            }
+            .onAppear { keepOnlyShownWindow(asking: .main) }
+            .onChange(of: shownWindow) { keepOnlyShownWindow(asking: .main) }
         }
         .defaultSize(width: 660, height: 400)
         .windowResizability(.contentMinSize)
         // Launch opens the sign-in window; the main window follows once registered.
         .defaultLaunchBehavior(.suppressed)
         .restorationBehavior(.disabled)
+        .commandsRemoved()
         .onChange(of: controller.hasRestoredSessionWindowRequest) {
             if !appDelegate.isTerminating, controller.takeRestoredSessionWindowRequest() {
                 showSessionWindow()
@@ -155,14 +159,18 @@ struct ControllerApp: App {
     /// Saves the Go service address the sign-in window or the settings before sign-in edited. Saving the same
     /// address again after a failed registration tries again.
     private func saveServerAddress(_ newAddress: String) {
+        if !applyServerAddress(newAddress) { controller.retryConnection() }
+    }
+
+    /// Keeps the address the user typed and registers there. Returns false when it did not change.
+    @discardableResult
+    private func applyServerAddress(_ newAddress: String, retryRejectedRegistration: Bool = false) -> Bool {
         let trimmed = newAddress.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed != serverAddressOverride.trimmingCharacters(in: .whitespacesAndNewlines) else {
-            controller.retryConnection()
-            return
-        }
+        let changed = trimmed != serverAddressOverride.trimmingCharacters(in: .whitespacesAndNewlines)
         ServerAddress.saveOverride(trimmed, replacing: serverAddressOverride)
         serverAddressOverride = trimmed
-        controller.connect(to: ServerAddress.resolve(override: trimmed))
+        controller.connect(to: ServerAddress.resolve(override: trimmed), retryRejectedRegistration: retryRejectedRegistration)
+        return changed
     }
 
     private var accountSettings: AccountServerSettings {
@@ -171,10 +179,8 @@ struct ControllerApp: App {
             account: appDelegate.account
         ) { name, newAddress in
             UserDefaults.standard.set(name, forKey: "controllerName")
-            ServerAddress.saveOverride(newAddress, replacing: serverAddressOverride)
             controller.name = name
-            serverAddressOverride = newAddress
-            controller.connect(to: ServerAddress.resolve(override: newAddress), retryRejectedRegistration: true)
+            applyServerAddress(newAddress, retryRejectedRegistration: true)
         }
     }
 
@@ -188,9 +194,10 @@ struct ControllerApp: App {
                                    preferences: appDelegate.preferences)
         let presentation = window.presentation
         window.applyFramePreference(autosaveName: "会话")
-        // Back to the host list before the window goes, so closing it never quits the app.
+        // Back to the host list before the window goes, so closing it never quits the app. After the sign-in
+        // went away that is the sign-in window instead (DKS-509).
         window.onUserClose = {
-            if !appDelegate.isTerminating { openWindow(id: "controller") }
+            if !appDelegate.isTerminating { openWindow(id: Self.id(of: shownWindow)) }
         }
         window.onKeyChanged = { [weak window] isKey in
             if isKey {
@@ -204,7 +211,7 @@ struct ControllerApp: App {
                 controller: controller, video: video, presentation: presentation,
                 reconnectEnded: { [weak window] in
                     guard !appDelegate.isTerminating else { return }
-                    openWindow(id: "controller")
+                    openWindow(id: Self.id(of: shownWindow))
                     window?.close()
                 }
             ) {

@@ -323,8 +323,6 @@ struct AccountServerSettings: View {
     @State var name: String
     @State var serverAddress: String
     @State private var saved = false
-    @State private var testResult: Result<Void, any Error>? = nil
-    @State private var testTask: Task<Void, Never>? = nil
     let controller: ControllerSessionEngine
     let account: AccountSignIn
     let save: (String, String) -> Void
@@ -349,24 +347,7 @@ struct AccountServerSettings: View {
             }
             Section("Go 服务") {
                 TextField("控制端名称", text: $name)
-                LabeledContent("Go 服务地址") {
-                    HStack(spacing: 8) {
-                        TextField("Go 服务地址", text: $serverAddress, prompt: Text(ServerAddress.builtIn))
-                            .labelsHidden()
-                        Button("测试连接", action: testConnection)
-                            .disabled(trimmedName.isEmpty || testTask != nil)
-                    }
-                }
-                if testTask != nil {
-                    ProgressView("正在测试…").controlSize(.small)
-                } else if let testResult {
-                    switch testResult {
-                    case .success:
-                        Text("连接成功").foregroundStyle(.green)
-                    case let .failure(error):
-                        Text("测试失败：\(error.localizedDescription)").foregroundStyle(.red)
-                    }
-                }
+                ServerAddressField(controller: controller, address: $serverAddress, name: trimmedName)
                 HStack {
                     Button("保存") {
                         save(trimmedName, serverAddress.trimmingCharacters(in: .whitespacesAndNewlines))
@@ -380,14 +361,49 @@ struct AccountServerSettings: View {
             }
         }
         .formStyle(.grouped)
+        .onChange(of: name) { saved = false }
+        .onChange(of: serverAddress) { saved = false }
+        .onDisappear { saved = false }
+    }
+}
+
+/// The Go service address with 「测试连接」: one registration without the credential that only checks the address.
+/// Shared by the account settings and the sign-in window's 「修改服务器地址…」(DKS-509).
+struct ServerAddressField: View {
+    let controller: ControllerSessionEngine
+    @Binding var address: String
+    /// The controller name the test registers with; the test needs one.
+    let name: String
+    @State private var testResult: Result<Void, any Error>? = nil
+    @State private var testTask: Task<Void, Never>? = nil
+
+    var body: some View {
+        LabeledContent("Go 服务地址") {
+            HStack(spacing: 8) {
+                TextField("Go 服务地址", text: $address, prompt: Text(ServerAddress.builtIn))
+                    .labelsHidden()
+                Button("测试连接", action: testConnection)
+                    .disabled(name.isEmpty || testTask != nil)
+            }
+        }
         .onChange(of: name) { clearFeedback() }
-        .onChange(of: serverAddress) { clearFeedback() }
+        .onChange(of: address) { clearFeedback() }
         .onDisappear { clearFeedback() }
+        if testTask != nil {
+            ProgressView("正在测试…").controlSize(.small)
+        } else if let testResult {
+            switch testResult {
+            case .success:
+                Text("连接成功").foregroundStyle(.green)
+            case let .failure(error):
+                Text("测试失败：\(error.localizedDescription)").foregroundStyle(.red)
+            }
+        }
     }
 
     private func testConnection() {
-        let address = ServerAddress.resolve(override: serverAddress)
-        let name = trimmedName
+        let address = ServerAddress.resolve(override: address)
+        let name = name
         testResult = nil
         testTask = Task {
             let result: Result<Void, any Error>
@@ -407,6 +423,5 @@ struct AccountServerSettings: View {
         testTask?.cancel()
         testTask = nil
         testResult = nil
-        saved = false
     }
 }

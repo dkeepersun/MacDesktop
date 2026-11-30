@@ -9049,9 +9049,12 @@ private let sharedHost = Device(role: .host, name: "Office Mac", installationID:
     controller.retryConnection()
     try #require(await eventually { sockets.created.count == 3 })
     try await sockets.created[2].waitForRegistration()
-    #expect(sockets.created.count == 3)
     try await sockets.created[2].deliver(SignalingMessage(.deviceList([])))
     #expect(controller.startupPhase == .ready)
+    // The automatic retry that was due at 16 seconds was replaced: it never opens a fourth connection.
+    clock.advance(to: 16)
+    #expect(await !eventually(.seconds(1)) { sockets.created.count > 3 })
+    #expect(controller.serverStatus == .connected("desktop.example"))
 }
 
 @Test(.timeLimit(.minutes(1))) @MainActor func aRejectedCredentialAtStartupReturnsToEmailAndPassword() async throws {
@@ -9100,6 +9103,7 @@ private let sharedHost = Device(role: .host, name: "Office Mac", installationID:
     sockets.created[1].finish(throwing: NWError.posix(.ECONNREFUSED))
     try #require(await eventually { controller.serverStatus == .failed(.connectionRefused) })
     #expect(controller.startupPhase == .ready)
+    #expect(controller.startupPhase.window == .main)
     // 「重试」 belongs to the sign-in window: in the main window it changes nothing.
     controller.retryConnection()
     #expect(controller.serverStatus == .failed(.connectionRefused))
@@ -9108,6 +9112,33 @@ private let sharedHost = Device(role: .host, name: "Office Mac", installationID:
     try #require(await eventually { sockets.created.count == 3 })
     sockets.created[2].finish(throwing: .credentialRejected)
     try #require(await eventually { controller.startupPhase == .signIn })
+    #expect(controller.startupPhase.window == .signIn)
+}
+
+@Test(arguments: [
+    (ControllerStartupPhase.signIn, ControllerWindow.signIn), (.connecting, .signIn),
+    (.failed(.timeout), .signIn), (.failed(.upgradeRequired(minimumAppVersion: nil)), .signIn), (.ready, .main),
+])
+func onlyARegisteredControllerShowsTheMainWindow(phase: ControllerStartupPhase, window: ControllerWindow) {
+    #expect(phase.window == window)
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func signingOutOfAFailedRegistrationAsksForAnotherAccount() async throws {
+    let keychain = await signedInKeychain()
+    let account = makeControllerAccount(keychain)
+    let sockets = StartupSockets()
+    defer { sockets.finishAll() }
+    let controller = makeAccountController(account) { sockets.make() }
+    controller.connect(to: accountServer)
+    try #require(await eventually { sockets.created.count == 1 })
+    try await sockets.created[0].waitForRegistration()
+    sockets.created[0].finish(throwing: .accessDenied)
+    try #require(await eventually { controller.startupPhase == .failed(.accountsUnsupported) })
+
+    await controller.signOut()
+    #expect(controller.startupPhase == .signIn)
+    #expect(keychain.credential == nil)
+    #expect(account.state == .signedOut(reason: nil))
 }
 
 @Test(.timeLimit(.minutes(1))) @MainActor func signingOutReturnsToSignInAndTheNextSignInConnectsFirst() async throws {
@@ -9158,4 +9189,14 @@ private let sharedHost = Device(role: .host, name: "Office Mac", installationID:
 ])
 func theSignInWindowExplainsWhyTheControllerCannotRegister(failure: ServerConnectionFailure, shown: String) {
     #expect(failure.startupExplanation == shown)
+}
+
+@Test(arguments: [
+    (ServerConnectionFailure.timeout, "连不上 Go 服务"), (.connectionRefused, "连不上 Go 服务"),
+    (.addressResolution, "连不上 Go 服务"), (.interrupted, "连不上 Go 服务"), (.invalidAddress, "连不上 Go 服务"),
+    (.upgradeRequired(minimumAppVersion: "2.0"), "Go 服务拒绝了登录"), (.accountsUnsupported, "Go 服务拒绝了登录"),
+    (.certificate, "Go 服务拒绝了登录"),
+])
+func theSignInWindowTellsAnUnreachableGoServiceFromARefusal(failure: ServerConnectionFailure, title: String) {
+    #expect(failure.startupTitle == title)
 }
