@@ -90,8 +90,15 @@ private let customAddress = "https://go.example.com:9443"
         try await offline.launch()
         try await Snapshot.take("host-setup-14-done-offline", .window("设置主机")) { setup(offline) }
 
+        // DKS-543: the Go service refuses this version, so the update comes first.
+        let outdated = try await outdatedHost()
+        try await Snapshot.take("host-setup-15-needs-update", .window("设置主机")) { setup(outdated) }
+        // Set up before, and refused after an upgrade of the Go service.
+        let outdatedLater = try await outdatedHost(signedInBefore: true)
+        try await Snapshot.take("host-setup-16-needs-update-after-setup", .window("设置主机")) { setup(outdatedLater) }
+
         for fixture in [signIn, signingIn, wrongPassword, connecting, unreachable, toDo, done, legacy, readOnly,
-                        oneLeft, recommended, offline] {
+                        oneLeft, recommended, offline, outdated, outdatedLater] {
             await fixture.finish()
         }
     }
@@ -169,6 +176,40 @@ private let customAddress = "https://go.example.com:9443"
         await done.finish()
         await legacy.finish()
         await noNotifications.finish()
+    }
+
+    /// Signed in on a Go service that wants a newer host: right after signing in, or with a credential from before.
+    private func outdatedHost(signedInBefore: Bool = false) async throws -> HostFixture {
+        let host = await HostFixture(.init(signedIn: signedInBefore,
+                                           connectionFailure: SignalingExit.upgradeRequired(minimumAppVersion: "0.4"),
+                                           answersPing: false))
+        try await host.launch()
+        if !signedInBefore { await host.account.signIn(email: snapshotEmail, password: "password") }
+        try await waitUntil { host.onboarding.needsAppUpdate }
+        return host
+    }
+
+    /// 「需要更新主机」 with 「检查更新…」 as the default button and 「重试」 next to it (DKS-543), in the connecting step
+    /// and for a host set up before.
+    @Test(arguments: [false, true]) func outdatedHostOffersTheUpdateFirst(signedInBefore: Bool) async throws {
+        let outdated = try await outdatedHost(signedInBefore: signedInBefore)
+        let contents = try await Snapshot.contents { setup(outdated) }
+        #expect(contents.contains("需要更新主机"))
+        #expect(contents.contains("主机版本过低，请升级到 0.4 或更高版本。"))
+        let buttons = contents.buttons.filter { ["重试", "检查更新…"].contains($0) }
+        #expect(buttons == ["重试", "检查更新…"])
+        #expect(outdated.onboarding.needsAttention)
+        await outdated.finish()
+
+        let unreachable = await HostFixture(.init(signedIn: false, connectionFailure: NWError.posix(.ETIMEDOUT),
+                                                  answersPing: false))
+        try await unreachable.launch()
+        await unreachable.account.signIn(email: snapshotEmail, password: "password")
+        try await waitUntil { unreachable.onboarding.connectionProblem != nil }
+        let failed = try await Snapshot.contents { setup(unreachable) }
+        #expect(!failed.contains("需要更新主机"))
+        #expect(!failed.buttons.contains("检查更新…"))
+        await unreachable.finish()
     }
 
     /// The sign-in step (DKS-542): bordered fields with placeholders, the focus in the email field, and the Go

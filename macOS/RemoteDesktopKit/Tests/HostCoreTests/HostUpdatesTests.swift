@@ -17,8 +17,10 @@ import Testing
 /// Stands in for Sparkle: records that the host started it.
 @MainActor private final class FakeUpdater: HostUpdater {
     private(set) var startCount = 0
+    private(set) var checkCount = 0
 
     func start(delegate: HostUpdates) { startCount += 1 }
+    func checkForUpdates() { checkCount += 1 }
 }
 
 /// The session engine as the update sees it.
@@ -461,6 +463,36 @@ private func endReasons(_ connection: UpdateSignalingConnection) -> [String: Dis
 
     connection.abort()
     await signaling.value
+}
+
+/// DKS-543: 「检查更新…」 in the host window when the Go service refuses this version opens Sparkle's window, once
+/// Sparkle runs and only where this user can replace the app.
+@Test @MainActor func checkingForUpdatesNeedsAStartedUpdaterThisUserCanUse() {
+    let fixture = UpdateFixture()
+    fixture.updates.checkForUpdates()
+    #expect(!fixture.updates.canCheckForUpdates)
+    #expect(fixture.updater.checkCount == 0)
+
+    fixture.updates.start()
+    #expect(fixture.updates.canCheckForUpdates)
+    #expect(fixture.updates.unavailableReason == nil)
+    fixture.updates.checkForUpdates()
+    #expect(fixture.updater.checkCount == 1)
+
+    let unconfigured = UpdateFixture(publicKey: nil)
+    unconfigured.updates.start()
+    unconfigured.updates.checkForUpdates()
+    #expect(!unconfigured.updates.canCheckForUpdates)
+    #expect(unconfigured.updates.unavailableReason == HostUpdates.unconfiguredReason)
+    #expect(unconfigured.updater.checkCount == 0)
+
+    let readOnly = UpdateFixture()
+    readOnly.location.writable = false
+    readOnly.updates.start()
+    readOnly.updates.checkForUpdates()
+    #expect(!readOnly.updates.canCheckForUpdates)
+    #expect(readOnly.updates.unavailableReason == HostUpdates.readOnlyLocationReason)
+    #expect(readOnly.updater.checkCount == 0)
 }
 
 /// Lets the main actor run the tasks the updates scheduled.

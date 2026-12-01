@@ -4659,7 +4659,7 @@ private enum HostEndWhileSignalingIsDown: CaseIterable {
     #expect(socket.sent.first?.deviceCredential == nil)
 }
 
-@Test(arguments: [("0.2" as String?, "连不上 · 请升级到 0.2 或更高版本"), (nil, "连不上 · 请升级到最新版本")])
+@Test(arguments: [("0.2" as String?, "需要更新主机 · 请升级到 0.2 或更高版本"), (nil, "需要更新主机 · 请升级到最新版本")])
 @MainActor func hostShowsUpgradePromptAndStopsRetrying(minimumAppVersion: String?, detail: String) async throws {
     let socket = HostSignalingConnection()
     socket.incoming.continuation.finish()
@@ -4678,8 +4678,9 @@ private enum HostEndWhileSignalingIsDown: CaseIterable {
     try await waitFor { signaling.connectionState == .upgradeRequired(minimumAppVersion: minimumAppVersion) }
     let row = engine.menuStatus(goService: signaling.connectionState).goService
     #expect(row.detail == detail)
-    // Only a manual retry reconnects, for example after the owner lowers the minimum version.
-    #expect(row.action == .retryGoService)
+    // Only a manual retry reconnects, for example after the owner lowers the minimum version. The row opens the host
+    // window, where 「检查更新…」 comes first and 「重试」 is next to it (DKS-543).
+    #expect(row.action == .openUpdate)
     await Task.yield()
     #expect(delays.isEmpty)
     #expect(connectionCount == 1)
@@ -5862,7 +5863,7 @@ private let accountServerAddress = "https://desktop.example:9443"
     #expect(host.state == .direct)
     #expect(host.menuIcon == .error)
     let row = host.menuStatus(goService: .connected).session
-    #expect(row.detail.contains("Mac mini 已锁定"))
+    #expect(row.detail.contains("Mac mini 已锁屏"))
     #expect(row.action != nil)
 
     fixture.lock.isLocked = false

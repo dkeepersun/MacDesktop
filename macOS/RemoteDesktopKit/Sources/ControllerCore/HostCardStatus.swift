@@ -4,12 +4,16 @@ import RemoteCore
 /// connecting and do not stop the connection; a host without screen recording still refuses the session.
 public struct HostCardStatus: Equatable, Sendable {
     public let label: String
+    /// One short sentence, the only one the card shows (DKS-543).
+    public let summary: String
+    /// Everything there is to say, in the card's 「详情」 popover.
     public let hint: String
     /// 「连接」 is disabled: the host refuses every session for now (DKS-504).
     public let blocksConnecting: Bool
 
-    init(label: String, hint: String, blocksConnecting: Bool = false) {
+    init(label: String, summary: String, hint: String, blocksConnecting: Bool = false) {
         self.label = label
+        self.summary = summary
         self.hint = hint
         self.blocksConnecting = blocksConnecting
     }
@@ -22,26 +26,29 @@ extension Device {
         guard role == .host, online else { return [] }
         var shown: [HostCardStatus] = []
         if status.contains(.updating) {
-            shown.append(.init(label: "正在更新", hint: "主机正在安装更新，几十秒后自动重新上线，之后再连接。",
-                               blocksConnecting: true))
+            shown.append(.init(label: "正在更新", summary: "几十秒后自动重新上线。",
+                               hint: "主机正在安装更新，几十秒后自动重新上线，之后再连接。", blocksConnecting: true))
         }
         // The host's own report decides whether a session is on; inUseBy only names its controller.
         if status.contains(.inSession), let inUseBy, inUseBy.installationID != installationID {
-            shown.append(.init(label: "正被 \(inUseBy.name) 使用", hint: "主机同时只接受一个控制端，等当前会话结束后再连接。"))
+            shown.append(.init(label: "正被 \(inUseBy.name) 使用", summary: "等当前会话结束后再连接。",
+                               hint: "主机同时只接受一个控制端，等当前会话结束后再连接。"))
         }
         if status.contains(.screenRecordingMissing) {
-            shown.append(.init(label: "无法显示画面",
+            shown.append(.init(label: "无法显示画面", summary: "主机屏幕录制不可用。",
                                hint: "主机屏幕录制不可用。请检查屏幕录制授权，若已授权，请重启主机。"))
         }
         if status.contains(.screenLocked) {
-            shown.append(.init(label: "已锁屏", hint: HostCaptureInterruption.screenLocked.guidance))
+            shown.append(.init(label: "已锁屏", summary: "要有人在 Mac mini 上解锁。",
+                               hint: HostCaptureInterruption.screenLocked.fullGuidance))
         }
         if status.contains(.accessibilityMissing) {
-            shown.append(.init(label: "只能看",
+            shown.append(.init(label: "只能看", summary: "连接后只能看，不能操作。",
                                hint: "主机缺少辅助功能权限，连接后只能看，不能操作。请在 Mac mini 上授权辅助功能。"))
         }
         if status.contains(.localUserActive) {
-            shown.append(.init(label: "有人在用", hint: "最近 2 分钟有人在 Mac mini 上用过键盘或鼠标，连接前最好先说一声。"))
+            shown.append(.init(label: "有人在用", summary: "连接前最好先说一声。",
+                               hint: "最近 2 分钟有人在 Mac mini 上用过键盘或鼠标，连接前最好先说一声。"))
         }
         return shown
     }

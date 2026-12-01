@@ -128,6 +128,7 @@ struct HostMenuContent: View {
             case .retryGoService: ("重新连接 Go 服务", actions.retryGoService)
             case .openPermissions: ("打开权限设置", actions.showSetup)
             case .openSignIn: ("登录账号", actions.showSetup)
+            case .openUpdate: ("打开主机窗口检查更新", actions.showSetup)
             case .showSessionRecovery(let guidance, let disconnectInstallationID):
                 ("查看会话恢复方法", { actions.showSessionRecovery(row.detail, guidance, disconnectInstallationID) })
             }
@@ -372,6 +373,7 @@ struct HostSetup: View {
     let autoLogin: HostAutoLogin
     let screenLockSetting: HostScreenLockSetting
     let legacyApp: HostLegacyApp
+    /// 「检查更新…」 when the Go service refuses this version (DKS-543).
     let updates: HostUpdates
     let changeServerAddress: (String) -> Void
     let signInAgain: () -> Void
@@ -389,6 +391,9 @@ struct HostSetup: View {
             HostUpdateLocationNotice(updates: updates)
             if legacyApp.isPresent {
                 legacyAppBanner
+            }
+            if onboarding.step == .setUp, let requirement = onboarding.updateRequirement {
+                updateBanner(requirement)
             }
             step("1. 登录", done: progress.isDone(.signIn)) {
                 if onboarding.step == .connecting { connectingStep } else { signInStep }
@@ -439,25 +444,68 @@ struct HostSetup: View {
     }
 
     @ViewBuilder private var connectingStep: some View {
-        if let problem = onboarding.connectionProblem {
-            Text(problem)
-                .font(.caption)
-                .foregroundStyle(.red)
-                .fixedSize(horizontal: false, vertical: true)
+        if let requirement = onboarding.updateRequirement {
+            updateRequired(requirement) { editServerAddressButton }
         } else {
-            HStack(spacing: 6) {
-                ProgressView().controlSize(.small)
-                Text("正在连接 Go 服务…").foregroundStyle(.secondary)
+            if let problem = onboarding.connectionProblem {
+                Text(problem)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.small)
+                    Text("正在连接 Go 服务…").foregroundStyle(.secondary)
+                }
+            }
+            HStack {
+                Button("重试", action: onboarding.retry)
+                    .buttonStyle(.borderedProminent)
+                editServerAddressButton
             }
         }
+    }
+
+    /// Like the controller's sign-in window (DKS-543): what to do in the title, the update as the default button and
+    /// 「重试」 next to it, for a Go service that lowers its minimum version again.
+    @ViewBuilder private func updateRequired(_ requirement: String, @ViewBuilder leading: () -> some View) -> some View {
+        Label("需要更新主机", systemImage: "exclamationmark.triangle.fill")
+            .font(.headline)
+            .foregroundStyle(.red)
+        Text(requirement)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+        updateButtons(leading: leading)
+    }
+
+    /// 「检查更新…」 is the default button, 「重试」 an ordinary one next to it.
+    private func updateButtons(@ViewBuilder leading: () -> some View) -> some View {
         HStack {
+            leading()
+            Spacer()
             Button("重试", action: onboarding.retry)
-                .buttonStyle(.borderedProminent)
-            Button(AccountSignInForm.editServerAddressTitle) {
-                // Back at the sign-in step, the address field is open.
-                editsServerAddress = true
-                signInAgain()
-            }
+            Button("检查更新…", action: updates.checkForUpdates)
+                .keyboardShortcut(.defaultAction)
+                .disabled(!updates.canCheckForUpdates)
+                .help(updates.unavailableReason ?? "")
+        }
+    }
+
+    /// A host set up before and refused later, for example after the Go service was upgraded: not a step, so a banner
+    /// like the old Host.app's (DKS-547).
+    private func updateBanner(_ requirement: String) -> some View {
+        HostWindowBanner("需要更新主机") {
+            Text(requirement)
+            updateButtons { EmptyView() }
+        }
+    }
+
+    private var editServerAddressButton: some View {
+        Button(AccountSignInForm.editServerAddressTitle) {
+            // Back at the sign-in step, the address field is open.
+            editsServerAddress = true
+            signInAgain()
         }
     }
 

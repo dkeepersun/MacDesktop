@@ -10,6 +10,8 @@ public enum HostMenuIcon: Equatable {
 public struct HostMenuStatus {
     public enum Action: Equatable {
         case retryGoService, openPermissions, openSignIn
+        /// The host window, where 「检查更新…」 and 「重试」 are (DKS-543).
+        case openUpdate
         case showSessionRecovery(String, disconnectInstallationID: String? = nil)
     }
 
@@ -48,8 +50,9 @@ extension HostGoServiceConnectionState {
         case .connected: .init("已连接")
         case .reconnecting(let reason): .init("正在重连 · 上次：\(reason)", action: .retryGoService)
         case .unavailable(let reason): .init("连不上 · \(reason)", action: .retryGoService)
+        // Like the host window's 「需要更新主机」 (DKS-543).
         case .upgradeRequired(let minimumAppVersion):
-            .init("连不上 · \(SignalingExit.upgradePrompt(minimumAppVersion: minimumAppVersion))", action: .retryGoService)
+            .init("需要更新主机 · \(SignalingExit.upgradePrompt(minimumAppVersion: minimumAppVersion))", action: .openUpdate)
         case .signedOut, .accountRequired: .init("未登录 · 登录…", action: .openSignIn)
         }
     }
@@ -114,7 +117,7 @@ extension HostSessionState {
         if let captureInterruption = shownInterruption {
             let action: HostMenuStatus.Action = switch captureInterruption {
             case .screenRecordingRevoked, .screenRecordingNeedsRestart: .openPermissions
-            default: .showSessionRecovery(captureInterruption.guidance, disconnectInstallationID: installationID)
+            default: .showSessionRecovery(captureInterruption.fullGuidance, disconnectInstallationID: installationID)
             }
             return .init(captureInterruption.title, subject: controller, action: action)
         }

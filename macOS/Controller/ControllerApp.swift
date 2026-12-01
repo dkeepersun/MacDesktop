@@ -67,8 +67,8 @@ struct ControllerApp: App {
     /// `keepOnlyShownWindow` opens them.
     private var signInWindow: some Scene {
         Window("登录", id: Self.id(of: .signIn)) {
-            ControllerSignInWindow(controller: controller, account: account, serverAddress: serverAddressOverride,
-                                   saveServerAddress: saveServerAddress)
+            ControllerSignInWindow(controller: controller, account: account, updates: updates,
+                                   serverAddress: serverAddressOverride, saveServerAddress: saveServerAddress)
                 .onAppear {
                     controller.connect(to: ServerAddress.resolve(override: serverAddressOverride))
                     keepOnlyShownWindow(asking: .signIn)
@@ -189,7 +189,9 @@ struct ControllerApp: App {
                     guard !appDelegate.isTerminating else { return }
                     openWindow(id: Self.id(of: shownWindow))
                     window?.close()
-                }
+                },
+                // Like the red button: back to the host list first (DKS-543).
+                closeWindow: { [weak window] in window?.performClose(nil) }
             ) {
                 WebRTCVideoView(video: video)
             } permissions: {

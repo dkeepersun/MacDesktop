@@ -7,6 +7,9 @@ import Observation
     /// Starts Sparkle's scheduled background checks and downloads. From then on the adapter reports what Sparkle
     /// does to `delegate`.
     func start(delegate: HostUpdates)
+    /// Checks now and shows Sparkle's standard window: only when the owner asks, as when the Go service refuses this
+    /// version (DKS-543).
+    func checkForUpdates()
 }
 
 /// What an update needs from the host's sessions. `HostSessionEngine` is the real one.
@@ -183,6 +186,21 @@ extension HostSessionEngine: HostUpdateSessions {
     /// Only an app the user cannot replace needs the owner (DKS-521): it never updates until reinstalled. A waiting
     /// update installs by itself, and Sparkle retries a failed check or download at its next check.
     public var needsAttention: Bool { isConfigured && !appIsReplaceable }
+
+    /// Whether 「检查更新…」 is enabled: Sparkle runs, and this user can replace the app.
+    public var canCheckForUpdates: Bool { isConfigured && appIsReplaceable && startedAt != nil }
+
+    /// 「检查更新…」 in the host window when the Go service refuses this version (DKS-543).
+    public func checkForUpdates() {
+        guard canCheckForUpdates else { return }
+        updater.checkForUpdates()
+    }
+
+    /// Why 「检查更新…」 can never be used in this installation; nil when it can, as `ControllerUpdates` says it.
+    public var unavailableReason: String? {
+        guard isConfigured else { return Self.unconfiguredReason }
+        return appIsReplaceable ? nil : Self.readOnlyLocationReason
+    }
 
     public func installNow() -> InstallNowResult {
         appIsReplaceable = canReplaceApp()

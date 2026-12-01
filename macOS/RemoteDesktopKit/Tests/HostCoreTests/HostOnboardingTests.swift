@@ -88,6 +88,8 @@ import TestSupport
 
     try await waitUntil { host.onboarding.connectionProblem != nil }
     #expect(host.onboarding.connectionProblem == "主机版本过低，请升级到 0.3 或更高版本。")
+    // The window says 「需要更新主机」 and offers 「检查更新…」 first (DKS-543).
+    #expect(host.onboarding.needsAppUpdate)
     #expect(host.onboarding.step == .connecting)
     #expect(host.signaling.acceptedCredential == nil)
     #expect(host.probe.checks.isEmpty)
@@ -106,6 +108,7 @@ import TestSupport
     host.sleeps.fire()
     try await waitUntil { host.onboarding.connectionProblem != nil }
     #expect(host.onboarding.connectionProblem == "15 秒内没等到 Go 服务的回应。请检查本机网络，或修改 Go 服务地址。")
+    #expect(!host.onboarding.needsAppUpdate)
     #expect(host.onboarding.step == .connecting)
 
     host.goService.answer = .pong

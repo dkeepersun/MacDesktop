@@ -25,12 +25,13 @@ public enum HostCaptureInterruption: String, Codable, CaseIterable, Sendable {
         case .screenRecordingNeedsRestart: "Mac mini 上的屏幕录制授权要重启主机才生效"
         case .captureFailed: "Mac mini 的画面采集出错"
         case .displayDisconnected: "Mac mini 的共享显示器已断开"
-        case .screenLocked: "Mac mini 已锁定"
+        case .screenLocked: "Mac mini 已锁屏"
         case .noFrames: "Mac mini 没有送出新画面"
         case .other: "Mac mini 暂时没有画面"
         }
     }
 
+    /// What to do now, in at most two sentences: the session window shows it over the picture (DKS-543).
     public var guidance: String {
         switch self {
         case .screenRecordingRevoked:
@@ -42,15 +43,25 @@ public enum HostCaptureInterruption: String, Codable, CaseIterable, Sendable {
         case .displayDisconnected:
             "请接回 Mac mini 的显示器或显示器转接头，接回后画面自动恢复。"
         case .screenLocked:
-            "锁屏时主机拿不到画面，远程也无法解锁，有人在 Mac mini 上解锁后画面自动恢复。"
-                + "为免无人值守的 Mac mini 被锁住，请在它的「系统设置 › 锁屏」里把「屏幕保护程序启动或显示器关闭后需要密码」设为「永不」，"
-                + "并关掉自动锁屏（「不活跃时启动屏幕保护程序」也设为「永不」）。"
+            "锁屏时主机拿不到画面，远程也无法解锁。有人在 Mac mini 上解锁后，画面自动恢复。"
         case .noFrames:
             "主机已唤醒显示器并重启采集，仍然没有画面。请检查 Mac mini 的显示器或转接头，有新画面时自动恢复。"
         case .other:
             "主机报告了这个版本不认识的原因。请把控制端升级到最新版本。"
         }
     }
+
+    /// How to keep it from happening again, behind 「如何避免自动锁屏」 in the session window and in a host card's
+    /// 「详情」 (DKS-543); nil when there is nothing to set up. The host window's step 「不自动锁屏」 opens the same
+    /// settings.
+    public var prevention: String? {
+        guard self == .screenLocked else { return nil }
+        return "为免无人值守的 Mac mini 被锁住，请在它的「系统设置 › 锁屏」里把「屏幕保护程序启动或显示器关闭后需要密码」设为「永不」，"
+            + "并关掉自动锁屏（「不活跃时启动屏幕保护程序」也设为「永不」）。主机窗口的「不自动锁屏」一步可以直接打开这些设置。"
+    }
+
+    /// What to do now and how to avoid it next time, where there is room for both.
+    public var fullGuidance: String { guidance + (prevention ?? "") }
 }
 
 /// A change of the shared display that someone made on the Mac mini, which the host follows without ending

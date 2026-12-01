@@ -499,7 +499,7 @@ private struct TestSessionVideoSurface: NSViewRepresentable {
         window.presentation.zoom = zoom
         window.installContent(
             SessionWindowContent(controller: fixture.controller, video: video, presentation: window.presentation,
-                                 isApplicationActive: { true }, reconnectEnded: {}) {
+                                 isApplicationActive: { true }, reconnectEnded: {}, closeWindow: {}) {
                 TestSessionVideoSurface()
             } permissions: { EmptyView() }
             .environment(\.displayScale, 1)
@@ -734,7 +734,7 @@ private struct TestSessionVideoSurface: NSViewRepresentable {
         var returnedToList = 0
         window.installContent(SessionWindowContent(controller: fixture.controller, video: WebRTCVideo(),
                                                    presentation: window.presentation, isApplicationActive: { true },
-                                                   reconnectEnded: { returnedToList += 1 }) {
+                                                   reconnectEnded: { returnedToList += 1 }, closeWindow: {}) {
             TestSessionVideoSurface()
         } permissions: {
             EmptyView()
@@ -800,7 +800,7 @@ private struct TestSessionVideoSurface: NSViewRepresentable {
                                               controller: fixture.controller)
         window.installContent(SessionWindowContent(controller: fixture.controller, video: WebRTCVideo(),
                                                    presentation: window.presentation, isApplicationActive: { true },
-                                                   reconnectEnded: {}) {
+                                                   reconnectEnded: {}, closeWindow: {}) {
             TestSessionVideoSurface()
         } permissions: {
             EmptyView()
@@ -8208,7 +8208,7 @@ private enum RestoreWindowOpening: CaseIterable { case pending, automatic, manua
     defer { fixture.connection.finish() }
     try await fixture.startSession()
     try await fixture.connection.deliver(SignalingMessage(.sessionEnded(sessionID: "session-1", reason: .hostAccessibilityMissing)))
-    #expect(fixture.controller.hostPermissionError == "主机缺少辅助功能权限。")
+    #expect(fixture.controller.hostPermissionError == "主机缺少辅助功能权限。请在 Mac mini 上打开主机窗口授权。")
 }
 
 @Test(.timeLimit(.minutes(1))) @MainActor func retryClearsPreviousHostPermissionError() async throws {
@@ -8245,7 +8245,7 @@ private enum RestoreWindowOpening: CaseIterable { case pending, automatic, manua
     try await host.receive(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
     #expect(fixture.controller.state == .disconnected(.hostAccessibilityMissing))
     #expect(fixture.controller.state.label == "已断开（主机缺少辅助功能权限）")
-    #expect(fixture.controller.hostPermissionError == "主机缺少辅助功能权限。")
+    #expect(fixture.controller.hostPermissionError == "主机缺少辅助功能权限。请在 Mac mini 上打开主机窗口授权。")
 
     access.accessibilityGranted = true
     try #require(await fixture.controller.requestSession(with: fixture.host))
@@ -8752,7 +8752,7 @@ private let accountHost = Device(role: .host, name: "Mac mini", installationID: 
     try await connection.deliver(SignalingMessage(.deviceList([host([.accessibilityMissing, .screenLocked])])))
     let card = controller.hostCardStatus(for: try #require(controller.hosts.first))
     #expect(card.map(\.label) == ["已锁屏", "只能看"])
-    #expect(card.first?.hint == HostCaptureInterruption.screenLocked.guidance)
+    #expect(card.first?.hint == HostCaptureInterruption.screenLocked.fullGuidance)
     #expect(card.last?.hint.contains("辅助功能") == true)
 
     try await connection.deliver(SignalingMessage(.deviceList([host([])])))
@@ -9277,11 +9277,12 @@ func onlyARegisteredControllerShowsTheMainWindow(phase: ControllerStartupPhase, 
     #expect(controller.startupPhase == .ready)
 }
 
+/// DKS-543: under 「连不上 Go 服务」 the explanation does not say it again: what to check, and that it keeps trying.
 @Test(arguments: [
-    (ServerConnectionFailure.network(.timeout), "连不上 Go 服务，请检查本机网络（连接超时）"),
-    (.network(.connectionRefused), "连不上 Go 服务，请检查本机网络（Go 服务拒绝连接）"),
-    (.network(.addressResolution), "连不上 Go 服务，请检查本机网络（地址解析失败）"),
-    (.network(.interrupted), "连不上 Go 服务，请检查本机网络（网络连接已中断）"),
+    (ServerConnectionFailure.network(.timeout), "请检查本机网络（连接超时）。控制端会自动重试。"),
+    (.network(.connectionRefused), "请检查本机网络（Go 服务拒绝连接）。控制端会自动重试。"),
+    (.network(.addressResolution), "请检查本机网络（地址解析失败）。控制端会自动重试。"),
+    (.network(.interrupted), "请检查本机网络（网络连接已中断）。控制端会自动重试。"),
     (.upgradeRequired(minimumAppVersion: "2.0"), "控制端版本过低，请升级到 2.0 或更高版本"),
     (.upgradeRequired(minimumAppVersion: nil), "控制端版本过低，请升级到最新版本"),
     (.network(.certificate), "证书验证失败"),
@@ -9292,13 +9293,14 @@ func onlyARegisteredControllerShowsTheMainWindow(phase: ControllerStartupPhase, 
 ])
 func theSignInWindowExplainsWhyTheControllerCannotRegister(failure: ServerConnectionFailure, shown: String) {
     #expect(failure.startupExplanation == shown)
+    if failure.startupTitle == "连不上 Go 服务" { #expect(!shown.contains("连不上")) }
 }
 
 @Test(arguments: [
     (ServerConnectionFailure.network(.timeout), "连不上 Go 服务"), (.network(.connectionRefused), "连不上 Go 服务"),
     (.network(.addressResolution), "连不上 Go 服务"), (.network(.interrupted), "连不上 Go 服务"),
     (.network(.tlsHandshake), "连不上 Go 服务"), (.network(.other), "连不上 Go 服务"), (.invalidAddress, "连不上 Go 服务"),
-    (.upgradeRequired(minimumAppVersion: "2.0"), "Go 服务拒绝了登录"), (.accountsUnsupported, "Go 服务拒绝了登录"),
+    (.upgradeRequired(minimumAppVersion: "2.0"), "需要更新控制端"), (.accountsUnsupported, "Go 服务拒绝了登录"),
     (.network(.certificate), "Go 服务拒绝了登录"),
     // The Go service refused the signaling message (1008), or failed itself (1011): see DKS-577.
     (.network(.signalingRefused), "Go 服务拒绝了登录"), (.network(.serviceError), "连不上 Go 服务"),
@@ -9488,4 +9490,296 @@ private func steadyRelayedReport(_ sessionID: String) -> SessionStats {
 
     await controller.signOut()
     #expect(controller.hostPreview(for: accountHost) == .placeholder(initial: "M"))
+}
+
+// MARK: - Errors, disconnections and empty states say what to do next (DKS-543)
+
+/// B1: an ended session offers 「重新连接」 as the default and 「关闭窗口」; the same window asks the same host again.
+/// A host without the permissions offers only 「关闭窗口」 and says where to grant them.
+@Test(.timeLimit(.minutes(1))) @MainActor func endedSessionOffersToReconnectToTheSameHost() async throws {
+    let fixture = try await ControllerFixture()
+    defer { fixture.connection.finish() }
+    #expect(fixture.controller.sessionEndScreen == nil)
+    try await fixture.startSession(openInput: true)
+    #expect(fixture.controller.sessionEndScreen == nil)
+
+    fixture.peer.onInput?(.sessionEnded(.peerEnded))
+    let ended = try #require(fixture.controller.sessionEndScreen)
+    #expect(ended.title == "Mac mini 上有人断开了会话")
+    #expect(ended.detail == nil)
+    #expect(ended.reconnect == .available)
+    #expect(ended.defaultAction == .reconnect)
+
+    let requests = fixture.connection.requestedHosts.count
+    #expect(try await fixture.controller.reconnectEndedSession())
+    #expect(fixture.connection.requestedHosts.count == requests + 1)
+    #expect(fixture.connection.requestedHosts.last == fixture.host.installationID)
+    #expect(fixture.controller.state == .connecting)
+    #expect(fixture.controller.sessionEndScreen == nil)
+
+    try await fixture.connection.deliver(SignalingMessage(.sessionRejected(reason: .hostPermissionsMissing)))
+    let refused = try #require(fixture.controller.sessionEndScreen)
+    #expect(refused.title == "无法开始会话")
+    #expect(refused.detail?.contains("请在 Mac mini 上打开主机窗口授权") == true)
+    #expect(refused.reconnect == nil)
+    #expect(refused.defaultAction == .closeWindow)
+    #expect(try await !fixture.controller.reconnectEndedSession())
+    #expect(fixture.connection.requestedHosts.count == requests + 1)
+}
+
+/// B1: 「重新连接」 stays disabled, saying why, while the host is offline or the Go service out of reach.
+@Test(.timeLimit(.minutes(1))) @MainActor func reconnectingAnEndedSessionWaitsForTheHostAndTheGoService() async throws {
+    let fixture = try await ControllerFixture(sleepUntil: { _ in try await Task.sleep(for: .seconds(3600)) })
+    defer { fixture.connection.finish() }
+    try await fixture.startSession(openInput: true)
+    fixture.peer.onInput?(.sessionEnded(.peerEnded))
+    let offline = Device(role: .host, name: "Mac mini", installationID: "mini-1", online: false)
+    try await fixture.connection.deliver(SignalingMessage(.deviceList([offline])))
+    #expect(fixture.controller.sessionEndScreen?.reconnect == .unavailable)
+    #expect(fixture.controller.sessionEndScreen?.detail == "Mac mini 重新上线后才能重新连接。")
+    #expect(fixture.controller.sessionEndScreen?.defaultAction == .closeWindow)
+    let requests = fixture.connection.requestedHosts.count
+    #expect(try await !fixture.controller.reconnectEndedSession())
+    #expect(fixture.connection.requestedHosts.count == requests)
+
+    try await fixture.connection.deliver(SignalingMessage(.deviceList([fixture.host])))
+    #expect(fixture.controller.sessionEndScreen?.reconnect == .available)
+
+    fixture.connection.finish()
+    try #require(await eventually { fixture.controller.listedHostsAreStale })
+    #expect(fixture.controller.sessionEndScreen?.reconnect == .unavailable)
+    #expect(fixture.controller.sessionEndScreen?.detail == "连上 Go 服务后才能重新连接。")
+    #expect(try await !fixture.controller.reconnectEndedSession())
+}
+
+/// The review of #149: a host that ends the session to install an update still sends `hostEndedSession`, which the
+/// Go service and the admin console keep as before, but the controller does not say someone on the Mac mini did it.
+/// The `updating` report may come before or after the end, and the host goes offline soon after.
+@Test(.timeLimit(.minutes(1)), arguments: [true, false])
+@MainActor func hostEndingTheSessionForAnUpdateSaysItIsInstalling(reportBeforeTheEnd: Bool) async throws {
+    let fixture = try await ControllerFixture()
+    defer { fixture.connection.finish() }
+    try await fixture.startSession(openInput: true)
+    await fixture.peer.onPathChange?(.direct)
+    let updating = Device(role: .host, name: "Mac mini", installationID: "mini-1", online: true, status: [.updating])
+    if reportBeforeTheEnd { try await fixture.connection.deliver(SignalingMessage(.deviceList([updating]))) }
+    fixture.peer.onInput?(.sessionEnded(.peerEnded))
+    #expect(fixture.controller.state == .disconnected(.hostEndedSession))
+    if !reportBeforeTheEnd {
+        #expect(fixture.controller.stateLabel == "Mac mini 上有人断开了会话")
+        try await fixture.connection.deliver(SignalingMessage(.deviceList([updating])))
+    }
+    #expect(fixture.controller.stateLabel == "Mac mini 正在安装更新，会话已结束")
+    // What the Go service and the admin console hear and show does not change.
+    #expect(fixture.controller.state.label == "Mac mini 上有人断开了会话")
+    let end = SignalingMessage(.sessionEnded(sessionID: "session-1", reason: .peerEnded))
+    try #require(await waitFor(loopbackHangLimit) { fixture.connection.sent.contains(end) })
+    let screen = try #require(fixture.controller.sessionEndScreen)
+    #expect(screen.title == "Mac mini 正在安装更新，会话已结束")
+    #expect(screen.reconnect == .unavailable)
+    #expect(screen.detail == "主机装好更新后会自动重新上线，之后可以重新连接。")
+
+    let installing = Device(role: .host, name: "Mac mini", installationID: "mini-1", online: false)
+    try await fixture.connection.deliver(SignalingMessage(.deviceList([installing])))
+    #expect(fixture.controller.stateLabel == "Mac mini 正在安装更新，会话已结束")
+    #expect(fixture.controller.sessionEndScreen?.detail == "主机装好更新后会自动重新上线，之后可以重新连接。")
+
+    // Back with the new version: the next session that someone on the Mac mini ends reads as before.
+    try await fixture.connection.deliver(SignalingMessage(.deviceList([fixture.host])))
+    #expect(fixture.controller.sessionEndScreen?.reconnect == .available)
+    #expect(try await fixture.controller.reconnectEndedSession())
+    try await fixture.connection.deliver(SignalingMessage(.sessionStarted(sessionID: "session-2", iceServers: [])))
+    fixture.peer.onInput?(.opened)
+    fixture.peer.onInput?(.sessionEnded(.peerEnded))
+    #expect(fixture.controller.stateLabel == "Mac mini 上有人断开了会话")
+}
+
+/// An update the host starts long after someone on the Mac mini ended the session does not explain that end.
+@Test(.timeLimit(.minutes(1))) @MainActor func aLaterUpdateDoesNotRewriteWhoEndedTheSession() async throws {
+    let clock = ReconnectClock()
+    let fixture = try await ControllerFixture(now: { clock.now }, sleepUntil: clock.sleep)
+    defer { fixture.connection.finish() }
+    try await fixture.startSession(openInput: true)
+    fixture.peer.onInput?(.sessionEnded(.peerEnded))
+    clock.advance(to: 300, wakeWaiters: false)
+    let updating = Device(role: .host, name: "Mac mini", installationID: "mini-1", online: true, status: [.updating])
+    try await fixture.connection.deliver(SignalingMessage(.deviceList([updating])))
+    #expect(fixture.controller.stateLabel == "Mac mini 上有人断开了会话")
+    #expect(fixture.controller.sessionEndScreen?.detail == "主机装好更新后会自动重新上线，之后可以重新连接。")
+}
+
+/// B2: losing the Go service keeps the last host list, greyed out with 「连接」 waiting, instead of 「暂无主机」.
+/// Only a list the Go service sent says there are none; the next list replaces the kept one.
+@Test(.timeLimit(.minutes(1))) @MainActor func lostGoServiceKeepsTheLastHostList() async throws {
+    let sockets = StartupSockets()
+    defer { sockets.finishAll() }
+    let clock = ReconnectClock()
+    let controller = ControllerSessionEngine(
+        name: "MacBook", installationID: "install-1", makePeer: { _, _ in AnswerPeer() },
+        access: FakeControllerPermissionAccess(), makeConnection: { _ in sockets.make() }, keyboard: FakeKeyboardTap(),
+        now: { clock.now }, sleepUntil: clock.sleep
+    )
+    let other = Device(role: .host, name: "Office Mac", installationID: "mini-2", online: true, status: [.localUserActive])
+    #expect(controller.hostListEmptyState == .waitingForGoService)
+    controller.connect(to: "server")
+    try #require(await eventually { sockets.created.count == 1 })
+    try await sockets.created[0].waitForRegistration()
+    try await sockets.created[0].deliver(SignalingMessage(.deviceList([accountHost, other])))
+    #expect(controller.listedHosts == [accountHost, other])
+    #expect(!controller.listedHostsAreStale)
+    #expect(controller.hostListEmptyState == nil)
+    #expect(controller.hostCardStatus(for: other).map(\.label) == ["有人在用"])
+
+    sockets.created[0].finish()
+    try #require(await eventually { controller.listedHostsAreStale })
+    #expect(controller.hosts.isEmpty)
+    #expect(controller.listedHosts == [accountHost, other])
+    #expect(controller.hostListEmptyState == nil)
+    // What the host reported before the connection was lost may no longer hold.
+    #expect(controller.hostCardStatus(for: other).isEmpty)
+    #expect(controller.serverStatus.mainWindowRow == (.connecting, "正在重新连接 Go 服务…"))
+    #expect(try await !controller.requestSession(with: accountHost))
+
+    // The next attempt fails too: still the list, and still trying.
+    clock.advance(to: 1)
+    try #require(await eventually { sockets.created.count == 2 })
+    sockets.created[1].finish(throwing: NWError.posix(.ETIMEDOUT))
+    try #require(await eventually { controller.serverStatus == .failed(.network(.timeout)) })
+    #expect(controller.listedHosts == [accountHost, other])
+    #expect(controller.serverStatus.mainWindowRow == (.connecting, "正在重新连接 Go 服务…（上次：连接超时）"))
+
+    // Back: the Go service's list, here an empty one, replaces the kept list.
+    clock.advance(to: 9)
+    try #require(await eventually { sockets.created.count == 3 })
+    try await sockets.created[2].waitForRegistration()
+    try await sockets.created[2].deliver(SignalingMessage(.deviceList([])))
+    #expect(!controller.listedHostsAreStale)
+    #expect(controller.listedHosts.isEmpty)
+    #expect(controller.hostListEmptyState == .noHosts)
+}
+
+/// B2: the kept list belongs to the sign-in and the Go service: signing out or another address forgets it.
+@Test(.timeLimit(.minutes(1)), arguments: [false, true])
+@MainActor func signingOutOrAnotherGoServiceForgetsTheKeptHostList(changesAddress: Bool) async throws {
+    let account = makeControllerAccount(await signedInKeychain())
+    let sockets = StartupSockets()
+    defer { sockets.finishAll() }
+    let controller = makeAccountController(account) { sockets.make() }
+    controller.connect(to: accountServer)
+    try #require(await eventually { sockets.created.count == 1 })
+    try await sockets.created[0].waitForRegistration()
+    try await sockets.created[0].deliver(SignalingMessage(.deviceList([accountHost])))
+    sockets.created[0].finish()
+    try #require(await eventually { controller.listedHostsAreStale })
+
+    if changesAddress {
+        controller.connect(to: "https://other.example:9443")
+    } else {
+        await controller.signOut()
+    }
+    #expect(controller.listedHosts.isEmpty)
+    #expect(!controller.listedHostsAreStale)
+    #expect(controller.hostListEmptyState == .waitingForGoService)
+}
+
+/// B2: a registration the Go service refuses for good after the connection was lost (a rejected credential, a
+/// removed device, no account) forgets the kept list too: this installation may no longer see those hosts.
+@Test(.timeLimit(.minutes(1)), arguments: [SignalingExit.credentialRejected, .deviceRemoved, .accountRequired])
+@MainActor func aRefusedRegistrationForgetsTheKeptHostList(refusal: SignalingExit) async throws {
+    let account = makeControllerAccount(await signedInKeychain())
+    let sockets = StartupSockets()
+    defer { sockets.finishAll() }
+    let clock = ReconnectClock()
+    let controller = makeAccountController(account, clock: clock) { sockets.make() }
+    controller.connect(to: accountServer)
+    try #require(await eventually { sockets.created.count == 1 })
+    try await sockets.created[0].waitForRegistration()
+    try await sockets.created[0].deliver(SignalingMessage(.deviceList([accountHost])))
+    sockets.created[0].finish()
+    try #require(await eventually { controller.listedHostsAreStale })
+
+    clock.advance(to: 1)
+    try #require(await eventually { sockets.created.count == 2 })
+    sockets.created[1].finish(throwing: refusal)
+    try #require(await eventually { if case .failed = controller.serverStatus { true } else { false } })
+    #expect(controller.listedHosts.isEmpty)
+    #expect(!controller.listedHostsAreStale)
+    #expect(controller.hostListEmptyState == .waitingForGoService)
+}
+
+/// B2: signing in with another account shows none of the previous account's kept hosts, not even before the new
+/// account's list arrives.
+@Test(.timeLimit(.minutes(1))) @MainActor func anotherAccountDoesNotSeeTheKeptHostsOfThePreviousOne() async throws {
+    let service = ControllerAccountService()
+    let account = makeControllerAccount(ControllerCredentialStorage(), service: service)
+    await account.signIn(email: "owner@example.com", password: "correct horse battery")
+    let sockets = StartupSockets()
+    defer { sockets.finishAll() }
+    let controller = makeAccountController(account) { sockets.make() }
+    controller.connect(to: accountServer)
+    try #require(await eventually { sockets.created.count == 1 })
+    try await sockets.created[0].waitForRegistration()
+    try await sockets.created[0].deliver(SignalingMessage(.deviceList([accountHost])))
+    sockets.created[0].finish()
+    try #require(await eventually { controller.listedHostsAreStale })
+
+    await account.signIn(email: "other@example.com", password: "another battery")
+    #expect(account.credential?.credential == "CREDENTIAL-2")
+    try #require(await eventually { sockets.created.count == 2 })
+    #expect(controller.listedHosts.isEmpty)
+    #expect(controller.hostListEmptyState == .waitingForGoService)
+
+    let theirs = Device(role: .host, name: "Their Mac mini", installationID: "mini-9", online: true)
+    try await sockets.created[1].waitForRegistration()
+    try await sockets.created[1].deliver(SignalingMessage(.deviceList([theirs])))
+    #expect(controller.listedHosts == [theirs])
+}
+
+/// B2: 「移除」 on a shared host's card kept from a lost connection waits like 「连接」. Removing it then would forget the
+/// code while the card stayed until the Go service sent its list again.
+@Test(.timeLimit(.minutes(1))) @MainActor func removingASharedHostWaitsForTheGoService() async throws {
+    let codes = MemoryShareCodeStore(SharedHostCodes(
+        for: firstShareCodeSignIn, entries: [.init(code: "7K3M-Q9TD-2XWB", hostInstallationID: "shared-1")]
+    ))
+    let first = FakeSignalingConnection()
+    let second = FakeSignalingConnection()
+    defer {
+        first.finish()
+        second.finish()
+    }
+    let clock = ReconnectClock()
+    let (controller, _) = try await connectedForShareCodes(codes, connections: [first, second], clock: clock)
+    try await first.deliver(SignalingMessage(.deviceList([accountHost, sharedHost])))
+    #expect(controller.canRemoveSharedHost(sharedHost))
+    #expect(!controller.canRemoveSharedHost(accountHost))
+
+    first.finish()
+    try #require(await eventually { controller.listedHostsAreStale })
+    #expect(controller.listedHosts.contains(sharedHost))
+    #expect(!controller.canRemoveSharedHost(sharedHost))
+    controller.removeSharedHost(sharedHost)
+    #expect(codes.load()?.entries.map(\.code) == ["7K3M-Q9TD-2XWB"])
+
+    clock.advance(to: 1)
+    try await second.waitForRegistration()
+    try await second.deliver(SignalingMessage(.deviceList([accountHost, sharedHost])))
+    #expect(controller.canRemoveSharedHost(sharedHost))
+}
+
+/// B2, B4: the main window's top row says the controller keeps trying, with the last failure; it names a refusal
+/// that waits for the user, and the outdated App first.
+@Test(arguments: [
+    (ServerConnectionStatus.connected("desktop.example"), ServerConnectionStatus.Tone.connected,
+     "已连接 Go 服务（desktop.example）"),
+    (.reconnecting, .connecting, "正在重新连接 Go 服务…"),
+    (.failed(.network(.connectionRefused)), .connecting, "正在重新连接 Go 服务…（上次：Go 服务拒绝连接）"),
+    (.failed(.network(.certificate)), .connecting, "正在重新连接 Go 服务…（上次：证书验证失败）"),
+    (.failed(.replaced), .failed, "连不上 Go 服务：控制端已在另一处连接"),
+    (.failed(.accountsUnsupported), .failed, "连不上 Go 服务：Go 服务不支持账号登录，请升级 Go 服务"),
+    (.failed(.upgradeRequired(minimumAppVersion: "2.0")), .failed, "需要更新控制端：请升级到 2.0 或更高版本"),
+])
+func theMainWindowSaysWhetherTheControllerKeepsTrying(
+    status: ServerConnectionStatus, tone: ServerConnectionStatus.Tone, text: String
+) {
+    #expect(status.mainWindowRow == (tone, text))
 }

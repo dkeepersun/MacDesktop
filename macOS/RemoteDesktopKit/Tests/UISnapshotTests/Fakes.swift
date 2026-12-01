@@ -256,6 +256,21 @@ struct FakeAccountService: AccountService {
     }
 }
 
+/// Sparkle without a network, for the controller's 「检查更新…」 (DKS-543).
+@MainActor final class FakeControllerUpdater: ControllerUpdater {
+    func start(delegate: ControllerUpdates) { delegate.updaterCanCheck = true }
+    func checkForUpdates() {}
+}
+
+extension ControllerUpdates {
+    /// Configured and started, so 「检查更新…」 is enabled as in a release build.
+    static func snapshot() -> ControllerUpdates {
+        let updates = ControllerUpdates(publicKey: "PUBLIC-KEY", updater: FakeControllerUpdater(), inSession: { false })
+        updates.start()
+        return updates
+    }
+}
+
 extension Device {
     static func host(_ name: String, id: String, online: Bool = true, status: [HostStatus] = [],
                      inUseBy: DeviceReference? = nil, shared: Bool = false) -> Device {
@@ -317,6 +332,7 @@ extension Device {
 /// Sparkle without a network: a snapshot reports what it would have done to `HostUpdates` itself.
 @MainActor final class FakeUpdater: HostUpdater {
     func start(delegate: HostUpdates) {}
+    func checkForUpdates() {}
 }
 
 @MainActor final class FakeLoginItemAccess: HostLoginItemAccess {

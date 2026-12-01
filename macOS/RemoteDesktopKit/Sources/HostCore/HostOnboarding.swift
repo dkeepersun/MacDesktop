@@ -68,18 +68,28 @@ import RemoteCore
             } else {
                 "连不上 Go 服务：\(reason)。\(checkNetwork)"
             }
-        case let .upgradeRequired(minimumAppVersion):
-            "主机版本过低，\(SignalingExit.upgradePrompt(minimumAppVersion: minimumAppVersion))。"
+        case .upgradeRequired: updateRequirement
         case .connecting, .connected: connectingTimedOut ? "15 秒内没等到 Go 服务的回应。\(checkNetwork)" : nil
         case .signedOut, .accountRequired: nil
         }
     }
 
+    /// The Go service refuses this version of the host, right after signing in or later: the setup window's first
+    /// step says 「需要更新主机」 and offers 「检查更新…」 first (DKS-543).
+    public var needsAppUpdate: Bool { updateRequirement != nil }
+
+    /// What the Go service asks for, under 「需要更新主机」.
+    public var updateRequirement: String? {
+        guard step != .signIn, case let .upgradeRequired(minimumAppVersion) = signaling.connectionState else { return nil }
+        return "主机版本过低，\(SignalingExit.upgradePrompt(minimumAppVersion: minimumAppVersion))。"
+    }
+
     /// Something the owner should handle in the setup window: the menu marks its 「打开主机窗口…」 item (DKS-521).
-    /// Signed out or missing a permission opens the window by itself; an old Host.app or a login item that could
-    /// not be registered (DKS-506) does not.
+    /// Signed out or missing a permission opens the window by itself; an old Host.app, a login item that could
+    /// not be registered (DKS-506) or an outdated host (DKS-543) does not.
     public var needsAttention: Bool {
         step != .setUp || engine.permissions.requiresGuidance || legacyApp.isPresent || loginItem.updateFailed
+            || needsAppUpdate
     }
 
     /// What keeps the host from working until the owner acts, and so opens the setup window by itself.
