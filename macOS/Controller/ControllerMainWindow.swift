@@ -167,7 +167,23 @@ struct ControllerMainWindow: View {
         case .connected: true
         case .reconnecting, .failed: false
         }
-        return HStack(spacing: 12) {
+        return VStack(alignment: .leading, spacing: 10) {
+            HostPreview(name: host.name, preview: controller.hostPreview(for: host),
+                        offlineLabel: host.online ? nil : activity.statusLabel(online: false, at: date))
+            hostCardDetails(host, activity: activity, hostStatus: hostStatus, serverReady: serverReady, at: date)
+        }
+        .padding(12)
+        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 11))
+        .overlay {
+            RoundedRectangle(cornerRadius: 11).strokeBorder(.quaternary)
+                .allowsHitTesting(false)
+        }
+    }
+
+    private func hostCardDetails(
+        _ host: Device, activity: ControllerHostActivity, hostStatus: [HostCardStatus], serverReady: Bool, at date: Date
+    ) -> some View {
+        HStack(spacing: 12) {
             Image(systemName: "desktopcomputer")
                 .font(.system(size: 19, weight: .medium))
                 .foregroundStyle(host.online ? Color.accentColor : .secondary)
@@ -224,12 +240,6 @@ struct ControllerMainWindow: View {
                     .help("不再使用这台别人分享的主机，同时删掉存着的分享码")
                     .accessibilityLabel("移除别人分享的 \(host.name)")
             }
-        }
-        .padding(12)
-        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 11))
-        .overlay {
-            RoundedRectangle(cornerRadius: 11).strokeBorder(.quaternary)
-                .allowsHitTesting(false)
         }
     }
 
@@ -310,6 +320,77 @@ struct ControllerPermissionRows: View {
             .buttonStyle(.borderedProminent)
             .accessibilityLabel("授权辅助功能")
             .disabled(controller.accessibilityResetInProgress)
+    }
+}
+
+/// The top of a host card (DKS-515): the host's screen thumbnail in a 16:10 frame, filled and cropped to keep its
+/// proportions, or a placeholder with the first letter of its name. Offline, the placeholder is dimmed and says so.
+private struct HostPreview: View {
+    let name: String
+    let preview: HostCardPreview
+    let offlineLabel: String?
+
+    var body: some View {
+        Color.clear
+            .aspectRatio(16.0 / 10.0, contentMode: .fit)
+            .overlay { content }
+            .clipShape(RoundedRectangle(cornerRadius: 7))
+            .overlay {
+                RoundedRectangle(cornerRadius: 7).strokeBorder(.quaternary)
+                    .allowsHitTesting(false)
+            }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(accessibilityLabel)
+    }
+
+    @ViewBuilder private var content: some View {
+        switch preview {
+        case let .thumbnail(thumbnail):
+            if let image = NSImage(data: thumbnail.jpeg) {
+                Image(nsImage: image)
+                    .resizable()
+                    .aspectRatio(contentMode: .fill)
+                    .help("\(thumbnail.capturedAt.formatted(date: .omitted, time: .shortened)) 的画面")
+            } else {
+                placeholder(Text(name.prefix(1).uppercased()))
+            }
+        case let .placeholder(initial):
+            placeholder(Text(initial))
+        case .screenLocked:
+            placeholder(Label("已锁屏", systemImage: "lock.fill").labelStyle(.titleAndIcon).font(.headline))
+        case let .offline(initial):
+            placeholder(Text(initial))
+                .opacity(0.45)
+                .overlay(alignment: .bottomLeading) {
+                    if let offlineLabel {
+                        Text(offlineLabel)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(.regularMaterial, in: Capsule())
+                            .padding(8)
+                    }
+                }
+        }
+    }
+
+    private func placeholder(_ label: some View) -> some View {
+        ZStack {
+            Rectangle().fill(.quaternary)
+            label
+                .font(.system(size: 34, weight: .semibold, design: .rounded))
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private var accessibilityLabel: String {
+        switch preview {
+        case .thumbnail: "\(name) 的屏幕缩略图"
+        case .placeholder: "\(name) 没有屏幕缩略图"
+        case .screenLocked: "\(name) 已锁屏"
+        case .offline: offlineLabel.map { "\(name) \($0)" } ?? "\(name) 离线"
+        }
     }
 }
 

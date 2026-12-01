@@ -162,16 +162,29 @@ import Testing
         try await shared.deliver(SignalingMessage(.shareCodeState(codeID: "code-1")))
         try await waitUntil { shared.signaling.shareCode.available }
         try await Snapshot.take("host-settings-1-share-code", .window("主机设置")) {
-            HostSettings(loginItem: shared.loginItem, account: shared.account, signaling: shared.signaling)
+            HostSettings(loginItem: shared.loginItem, account: shared.account, signaling: shared.signaling,
+                         engine: shared.engine)
         }
 
         let offline = await HostFixture(.init(loginItem: .requiresApproval, connects: false))
         try await offline.launch()
         try await Snapshot.take("host-settings-2-approval-and-offline", .window("主机设置")) {
-            HostSettings(loginItem: offline.loginItem, account: offline.account, signaling: offline.signaling)
+            HostSettings(loginItem: offline.loginItem, account: offline.account, signaling: offline.signaling,
+                         engine: offline.engine)
+        }
+
+        // Thumbnails for share code users switched on (DKS-515).
+        let thumbnails = await HostFixture(.init(thumbnailsToShareCodeUsers: true))
+        try await thumbnails.launch()
+        try await thumbnails.deliver(SignalingMessage(.shareCodeState(codeID: nil)))
+        try await waitUntil { thumbnails.signaling.shareCode.available }
+        try await Snapshot.take("host-settings-3-thumbnails-for-share-codes", .window("主机设置")) {
+            HostSettings(loginItem: thumbnails.loginItem, account: thumbnails.account, signaling: thumbnails.signaling,
+                         engine: thumbnails.engine)
         }
         await shared.finish()
         await offline.finish()
+        await thumbnails.finish()
     }
 }
 

@@ -3,6 +3,7 @@ import CoreMedia
 import CoreVideo
 import Foundation
 @testable import HostCore
+import ImageIO
 import Network
 import OSLog
 import RemoteCore
@@ -6535,4 +6536,339 @@ private func hostStates(in sent: [SignalingMessage]) -> [[HostStatus]] {
     await signaling.signOut(engine: engine)
     #expect(socket.closeCodes == [.goingAway])
     #expect(!socket.sent.contains { $0.kind == .deleteShareCode })
+}
+
+// MARK: - Screen thumbnails for the controllers' host cards (DKS-515)
+
+/// Holds the thumbnail reporter's sleeps until the test fires them; a cancelled one ends at once.
+@MainActor private final class ThumbnailSleeps {
+    private var waiting: [(id: Int, duration: Duration, continuation: CheckedContinuation<Void, any Error>)] = []
+    private var nextID = 0
+    var durations: [Duration] { waiting.map(\.duration) }
+
+    func sleep(_ duration: Duration) async throws {
+        let id = nextID
+        nextID += 1
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                waiting.append((id, duration, continuation))
+            }
+        } onCancel: {
+            Task { @MainActor in self.cancel(id) }
+        }
+    }
+
+    func fire() {
+        waiting.removeFirst().continuation.resume()
+    }
+
+    private func cancel(_ id: Int) {
+        guard let index = waiting.firstIndex(where: { $0.id == id }) else { return }
+        waiting.remove(at: index).continuation.resume(throwing: CancellationError())
+    }
+}
+
+/// A fake screenshot: never the real screen. `picture` stands for what the display shows.
+@MainActor private final class ThumbnailCamera {
+    var picture: UInt8 = 1
+    private(set) var captures = 0
+
+    func capture() async throws -> HostThumbnailImage {
+        captures += 1
+        return HostThumbnailImage(jpeg: Data([0xFF, 0xD8, 0xFF, picture]), width: 320, height: 200)
+    }
+}
+
+private let thumbnailWallClock = Date(timeIntervalSince1970: 1_800_000_000)
+
+@MainActor private struct ThumbnailFixture {
+    let camera = ThumbnailCamera()
+    let sleeps = ThumbnailSleeps()
+    let clock = ManualClock()
+    let lock = FakeScreenLock()
+    let connection = HostSignalingConnection()
+    let peer = OfferPeer()
+    let capture = Capture()
+    let defaults: UserDefaults
+    let host: HostSessionEngine
+
+    init(defaults: UserDefaults? = nil) {
+        let defaults = defaults ?? UserDefaults(suiteName: "HostThumbnailTests-\(UUID().uuidString)")!
+        self.defaults = defaults
+        let (clock, peer, capture) = (clock, peer, capture)
+        host = HostSessionEngine(
+            makeCapture: { capture }, permissionProbe: capture, access: grantedHostPermissions(), screenLock: lock,
+            secondsSinceLocalInput: { 600 },
+            thumbnails: HostThumbnailing(capture: camera.capture, sleep: sleeps.sleep,
+                                         wallClock: { thumbnailWallClock }, defaults: defaults),
+            now: { clock.now }, makePeer: { _, _ in peer }, send: connection.send
+        )
+    }
+
+    var sentReports: [HostThumbnailReport] {
+        connection.sent.compactMap { message in
+            if case let .hostThumbnail(report) = message.payload { report } else { nil }
+        }
+    }
+
+    var sentThumbnails: [HostThumbnailUpdate] { sentReports.compactMap(\.update) }
+
+    func picture(_ picture: UInt8) -> HostThumbnailUpdate {
+        .image(HostThumbnail(jpeg: Data([0xFF, 0xD8, 0xFF, picture]), capturedAt: thumbnailWallClock, width: 320, height: 200))
+    }
+
+    func run() -> Task<Void, Never> {
+        Task { [host, connection] in try? await host.runSignaling(on: connection, name: "Mac mini", installationID: "host") }
+    }
+
+    /// Lets the next minute pass.
+    func nextMinute() async throws {
+        try await waitFor { sleeps.durations == [.seconds(60)] }
+        try #require(sleeps.durations == [.seconds(60)])
+        clock.now += .seconds(60)
+        sleeps.fire()
+    }
+
+    func startSession() async throws {
+        connection.incoming.continuation.yield(try goSessionStart("s", serviceProtocol: 2))
+        try await waitFor { host.state.active }
+        try #require(host.state.active)
+    }
+
+    func endSession() async throws {
+        connection.incoming.continuation.yield(SignalingMessage(.sessionEnded(sessionID: "s", reason: .peerEnded)))
+        try await waitFor { !host.state.active }
+        try #require(!host.state.active)
+    }
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func hostSendsAThumbnailEveryMinuteWithoutASessionUnlessTheScreenIsTheSame() async throws {
+    let fixture = ThumbnailFixture()
+    let signaling = fixture.run()
+    // The first one goes out once the host registers and its screen recording check passes.
+    try await waitFor { fixture.sentThumbnails.count == 1 }
+    #expect(fixture.sentThumbnails == [fixture.picture(1)])
+    #expect(fixture.connection.sent.first?.kind == .registerHost)
+
+    fixture.camera.picture = 2
+    try await fixture.nextMinute()
+    try await waitFor { fixture.sentThumbnails.count == 2 }
+    #expect(fixture.sentThumbnails == [fixture.picture(1), fixture.picture(2)])
+
+    // The same picture again is not sent.
+    try await fixture.nextMinute()
+    try await waitFor { fixture.camera.captures == 3 }
+    try await waitFor { fixture.sleeps.durations == [.seconds(60)] }
+    #expect(fixture.sentThumbnails == [fixture.picture(1), fixture.picture(2)])
+
+    fixture.connection.abort()
+    await signaling.value
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func hostTakesNoThumbnailDuringASessionAndOneRightAfterIt() async throws {
+    let fixture = ThumbnailFixture()
+    let signaling = fixture.run()
+    try await waitFor { fixture.sentThumbnails.count == 1 }
+
+    try await fixture.startSession()
+    fixture.camera.picture = 2
+    try await fixture.nextMinute()
+    try await fixture.nextMinute()
+    #expect(fixture.camera.captures == 1)
+
+    // Right after the session ends, the cards get the screen as it is now, not at the next two-second check.
+    fixture.clock.now += .seconds(1)
+    try await fixture.endSession()
+    try await waitFor(timeout: .seconds(1)) { fixture.sentThumbnails.count == 2 }
+    #expect(fixture.sentThumbnails == [fixture.picture(1), fixture.picture(2)])
+    #expect(fixture.camera.captures == 2)
+
+    // A session within 20 seconds of the last thumbnail: the next one waits until 22 seconds have passed, as the Go
+    // service would drop it within 20 of the last one it got.
+    try await fixture.startSession()
+    fixture.clock.now += .seconds(5)
+    fixture.camera.picture = 3
+    try await fixture.endSession()
+    try await waitFor { fixture.sleeps.durations == [.seconds(17)] }
+    #expect(fixture.sleeps.durations == [.seconds(17)])
+    #expect(fixture.camera.captures == 2)
+    fixture.clock.now += .seconds(17)
+    fixture.sleeps.fire()
+    try await waitFor { fixture.sentThumbnails.count == 3 }
+    #expect(fixture.sentThumbnails.last == fixture.picture(3))
+
+    fixture.connection.abort()
+    await signaling.value
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func hostTakesNoThumbnailWhileTheScreenIsLockedAndReportsTheLock() async throws {
+    let fixture = ThumbnailFixture()
+    let signaling = fixture.run()
+    try await waitFor { fixture.sentThumbnails.count == 1 }
+
+    fixture.lock.isLocked = true
+    try await waitFor { hostStates(in: fixture.connection.sent).last == [.screenLocked] }
+    #expect(hostStates(in: fixture.connection.sent).last == [.screenLocked])
+    fixture.camera.picture = 2
+    try await fixture.nextMinute()
+    try await fixture.nextMinute()
+    #expect(fixture.camera.captures == 1)
+    #expect(fixture.sentThumbnails == [fixture.picture(1)])
+
+    // Once unlocked, the owed thumbnail goes out at once.
+    fixture.lock.isLocked = false
+    try await waitFor { fixture.sentThumbnails.count == 2 }
+    #expect(fixture.sentThumbnails == [fixture.picture(1), fixture.picture(2)])
+
+    fixture.connection.abort()
+    await signaling.value
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func turningThumbnailsOffClearsTheCardAndStopsUploading() async throws {
+    let fixture = ThumbnailFixture()
+    let signaling = fixture.run()
+    try await waitFor { fixture.sentThumbnails.count == 1 }
+    #expect(fixture.host.showsThumbnails)
+
+    fixture.host.setShowsThumbnails(false)
+    #expect(!fixture.host.showsThumbnails)
+    try await waitFor { fixture.sentThumbnails.count == 2 }
+    #expect(fixture.sentThumbnails == [fixture.picture(1), .cleared])
+    try await waitFor { fixture.sleeps.durations.isEmpty }
+    #expect(fixture.sleeps.durations.isEmpty)
+
+    // Nothing more: not after a session either.
+    try await fixture.startSession()
+    try await fixture.endSession()
+    try await Task.sleep(for: .milliseconds(200))
+    #expect(fixture.camera.captures == 1)
+    #expect(fixture.sentThumbnails == [fixture.picture(1), .cleared])
+    fixture.connection.abort()
+    await signaling.value
+
+    // The setting stays off for the next start of the host.
+    let restarted = ThumbnailFixture(defaults: fixture.defaults)
+    #expect(!restarted.host.showsThumbnails)
+    let next = restarted.run()
+    try await waitFor { !restarted.connection.sent.isEmpty }
+    try await Task.sleep(for: .milliseconds(200))
+    #expect(restarted.camera.captures == 0)
+    #expect(restarted.sentThumbnails.isEmpty)
+
+    // Turned on again, it sends one right away.
+    restarted.host.setShowsThumbnails(true)
+    try await waitFor { restarted.sentThumbnails.count == 1 }
+    #expect(restarted.sentThumbnails == [restarted.picture(1)])
+    restarted.connection.abort()
+    await next.value
+}
+
+@Test func thumbnailsAreAbout320PixelsWideAndFitIn30KB() throws {
+    #expect(HostThumbnailEncoder.size(for: CGSize(width: 2560, height: 1600)) == (320, 200))
+    #expect(HostThumbnailEncoder.size(for: CGSize(width: 1920, height: 1080)) == (320, 180))
+    #expect(HostThumbnailEncoder.size(for: CGSize(width: 1080, height: 1920)) == (320, 569))
+
+    // A busy picture: neighbouring pixels differ.
+    let (width, height) = (320, 200)
+    var pixels = [UInt8](repeating: 255, count: width * height * 4)
+    for index in stride(from: 0, to: pixels.count, by: 4) {
+        let pixel = index / 4
+        pixels[index] = UInt8(truncatingIfNeeded: (pixel &* 2_654_435_761) >> 13)
+        pixels[index + 1] = UInt8(truncatingIfNeeded: pixel % width * 255 / width)
+        pixels[index + 2] = UInt8(truncatingIfNeeded: pixel / width * 255 / height)
+    }
+    let image = try pixels.withUnsafeMutableBytes { buffer in
+        let context = try #require(CGContext(
+            data: buffer.baseAddress, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
+            space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+        ))
+        return try #require(context.makeImage())
+    }
+    let jpeg = try #require(HostThumbnailEncoder.jpeg(image))
+    #expect(jpeg.count <= 30 * 1024)
+    let source = try #require(CGImageSourceCreateWithData(jpeg as CFData, nil))
+    let decoded = try #require(CGImageSourceCreateImageAtIndex(source, 0, nil))
+    #expect(decoded.width == 320)
+    #expect(decoded.height == 200)
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func shareCodeUsersSeeTheThumbnailOnlyOnceTheHostLetsThem() async throws {
+    let fixture = ThumbnailFixture()
+    #expect(!fixture.host.showsThumbnailsToShareCodeUsers)
+    let signaling = fixture.run()
+    // Off by default: every thumbnail tells the Go service to keep it from share code users.
+    try await waitFor { fixture.sentThumbnails.count == 1 }
+    #expect(fixture.sentReports == [HostThumbnailReport(fixture.picture(1), showToShareCodeUsers: false)])
+
+    // Turning it on says so at once, without waiting for the next picture; the next one carries it too.
+    fixture.host.setShowsThumbnailsToShareCodeUsers(true)
+    #expect(fixture.host.showsThumbnailsToShareCodeUsers)
+    try await waitFor { fixture.sentReports.count == 2 }
+    #expect(fixture.sentReports.last == HostThumbnailReport(nil, showToShareCodeUsers: true))
+    fixture.camera.picture = 2
+    try await fixture.nextMinute()
+    try await waitFor { fixture.sentReports.count == 3 }
+    #expect(fixture.sentReports.last == HostThumbnailReport(fixture.picture(2), showToShareCodeUsers: true))
+
+    // Off again, at once; turning thumbnails off altogether keeps it off for share code users too.
+    fixture.host.setShowsThumbnailsToShareCodeUsers(false)
+    try await waitFor { fixture.sentReports.count == 4 }
+    #expect(fixture.sentReports.last == HostThumbnailReport(nil, showToShareCodeUsers: false))
+    fixture.host.setShowsThumbnails(false)
+    try await waitFor { fixture.sentReports.count == 5 }
+    #expect(fixture.sentReports.last == HostThumbnailReport(.cleared, showToShareCodeUsers: false))
+    fixture.connection.abort()
+    await signaling.value
+
+    // The setting stays for the next start of the host.
+    fixture.defaults.set(true, forKey: "showsScreenThumbnailsToShareCodeUsers")
+    #expect(ThumbnailFixture(defaults: fixture.defaults).host.showsThumbnailsToShareCodeUsers)
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func aThumbnailTakenAsTheScreenUnlocksFollowsTheUnlockedState() async throws {
+    let fixture = ThumbnailFixture()
+    let release = AsyncStream.makeStream(of: Void.self)
+    var holdsStateReports = false
+    fixture.connection.beforeReturningFromSend = { message in
+        guard holdsStateReports, case .hostState = message.payload else { return }
+        for await _ in release.stream { break }
+    }
+    fixture.lock.isLocked = true
+    let signaling = fixture.run()
+    try await waitFor { hostStates(in: fixture.connection.sent) == [[.screenLocked]] }
+
+    // The report that the screen is unlocked is slow to go out; the thumbnail taken right away waits for it.
+    holdsStateReports = true
+    fixture.lock.isLocked = false
+    try await waitFor { hostStates(in: fixture.connection.sent).count == 2 }
+    try await waitFor { fixture.camera.captures == 1 }
+    try await Task.sleep(for: .milliseconds(100))
+    #expect(fixture.sentThumbnails.isEmpty)
+    release.continuation.finish()
+    try await waitFor { fixture.sentThumbnails.count == 1 }
+    let kinds = fixture.connection.sent.map(\.kind).filter { $0 == .hostState || $0 == .hostThumbnail }
+    #expect(kinds == [.hostState, .hostState, .hostThumbnail])
+
+    fixture.connection.abort()
+    await signaling.value
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func unlockingWithinAMinuteSendsTheSameScreenAgainAtOnce() async throws {
+    let fixture = ThumbnailFixture()
+    let signaling = fixture.run()
+    try await waitFor { fixture.sentThumbnails.count == 1 }
+
+    // Locked for half a minute, with no tick in between, and the screen the same as before. The Go service dropped
+    // the thumbnail when the host reported the lock, so the cards need it again.
+    fixture.clock.now += .seconds(30)
+    fixture.lock.isLocked = true
+    try await waitFor { hostStates(in: fixture.connection.sent).last == [.screenLocked] }
+    fixture.lock.isLocked = false
+    try await waitFor(timeout: .seconds(1)) { fixture.sentThumbnails.count == 2 }
+    #expect(fixture.sentThumbnails == [fixture.picture(1), fixture.picture(1)])
+    let kinds = fixture.connection.sent.map(\.kind).filter { $0 == .hostState || $0 == .hostThumbnail }
+    #expect(kinds == [.hostThumbnail, .hostState, .hostState, .hostThumbnail])
+
+    fixture.connection.abort()
+    await signaling.value
 }

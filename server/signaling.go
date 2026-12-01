@@ -53,6 +53,11 @@ type registeredDevice struct {
 	// (DKS-508), by host installation ID, with the ID of the code that granted each. They last while
 	// the controller is connected: it sends its codes again after it registers.
 	sharedHosts map[string]string
+	// An online host's latest screen thumbnail (DKS-515), in memory only, when the last one was kept, and whether
+	// the host lets share code users see it.
+	thumbnail               *hostThumbnailNotice
+	thumbnailAt             time.Time
+	thumbnailShareCodeUsers bool
 }
 
 // sharesHost reports whether a controller holds a share code grant for the host.
@@ -195,9 +200,11 @@ type signaling struct {
 	// statsClock times session quality reports (DKS-512): their rate limit and how long they show.
 	statsClock func() time.Time
 	// events is the event log (DKS-513); nil records nothing.
-	events   *eventLog
-	revision string
-	changed  chan struct{}
+	events *eventLog
+	// thumbnailClock times the hosts' screen thumbnails (DKS-515) for their rate limit.
+	thumbnailClock func() time.Time
+	revision       string
+	changed        chan struct{}
 }
 
 func newSignaling(turn turnConfig) *signaling {
@@ -207,6 +214,7 @@ func newSignaling(turn turnConfig) *signaling {
 		pongTimeout:       10 * time.Second,
 		devices:           make(map[deviceID]*registeredDevice),
 		statsClock:        time.Now,
+		thumbnailClock:    time.Now,
 		revision:          rand.Text(),
 		changed:           make(chan struct{}),
 	}
@@ -426,6 +434,7 @@ func (s *signaling) handle(p *peer, message any) error {
 		}
 		if !entry.reportsState || !slices.Equal(status, entry.status) {
 			entry.status, entry.reportsState = status, true
+			s.hostStateChanged(p.id, entry)
 			s.broadcastDevices(entry.accountID)
 		}
 	case *createShareCode:
@@ -459,6 +468,11 @@ func (s *signaling) handle(p *peer, message any) error {
 		default:
 			s.receiveSessionStats(current, *message)
 		}
+	case *hostThumbnail:
+		if p.id.role != roleHost {
+			return errInvalidSignalingMessage
+		}
+		s.receiveHostThumbnail(p.id, entry, message)
 	case *unknownMessage:
 		kind := string(message.Type)
 		if len(kind) > 64 {
@@ -634,6 +648,12 @@ func (s *signaling) register(p *peer, message *registration) error {
 	} else {
 		s.broadcastDevices(entry.accountID)
 	}
+	if role == roleController {
+		s.sendThumbnails(entry, "")
+	} else {
+		// The new connection starts without a thumbnail; the old one's controllers drop it.
+		s.clearHostThumbnail(id, previous)
+	}
 	s.recordDevice(eventDeviceOnline, id, entry, p.source.IP, resultOK, "")
 	s.notifyAdmin()
 	return nil
@@ -707,6 +727,7 @@ func (s *signaling) disconnect(p *peer, interrupted bool) {
 	// host replacing its code could then no longer find and end them (DKS-488 round 1).
 	s.endSharedSessions(p.id, entry, "")
 	entry.sharedHosts = nil
+	entry.thumbnail = nil // the controllers' device lists show the host offline, which drops it there too
 	entry.peer = nil
 	entry.lastSeen = time.Now().UTC()
 	s.offlineDevices = append(s.offlineDevices, p.id)

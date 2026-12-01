@@ -226,10 +226,27 @@ struct HostSettings: View {
     let loginItem: HostLoginItemSettings
     let account: AccountSignIn
     let signaling: HostSignaling
+    let engine: HostSessionEngine
 
     var body: some View {
         Form {
             HostLoginItemRows(loginItem: loginItem)
+            Section("控制端") {
+                Toggle("向控制端显示屏幕缩略图",
+                       isOn: Binding(get: { engine.showsThumbnails }, set: engine.setShowsThumbnails))
+                Text("没有会话时，主机每分钟截一张主显示器的小图，经 Go 服务发给同一账号的控制端，显示在主机卡片上。锁屏时不截。Go 服务只把它放在内存里。关掉后卡片立即变回占位图。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Toggle("也给分享码用户看缩略图",
+                       isOn: Binding(get: { engine.showsThumbnailsToShareCodeUsers },
+                                     set: engine.setShowsThumbnailsToShareCodeUsers))
+                    .disabled(!engine.showsThumbnails)
+                Text("打开后，用分享码添加了这台主机的其他账号，在没有会话时也能看到这张小图。关掉后他们的卡片立即变回占位图。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             Section("分享码") {
                 HostShareCodeRows(account: account, signaling: signaling)
             }

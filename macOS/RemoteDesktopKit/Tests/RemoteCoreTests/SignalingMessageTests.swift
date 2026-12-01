@@ -222,3 +222,43 @@ func inputChannelRejectsMalformedHostVideoDiagnostics(_ json: String) {
     }
     #expect(echo == InputMessage(1, .echo))
 }
+
+@Test func hostThumbnailFixturesCarryTheJPEGAndItsCaptureTime() throws {
+    func decode(_ name: String) throws -> SignalingMessage.Payload {
+        let data = try Data(contentsOf: protocolFixtureRoot.appending(path: "signaling/\(name)"))
+        return try JSONDecoder().decode(SignalingMessage.self, from: data).payload
+    }
+    guard case let .hostThumbnail(report) = try decode("host-thumbnail.json"), case let .image(thumbnail) = report.update
+    else {
+        Issue.record("host-thumbnail.json is not a thumbnail")
+        return
+    }
+    #expect(report.showToShareCodeUsers)
+    #expect(thumbnail.jpeg.starts(with: [0xFF, 0xD8, 0xFF]))
+    #expect(thumbnail.capturedAt == Date(timeIntervalSince1970: 1_796_025_600))
+    #expect((thumbnail.width, thumbnail.height) == (320, 200))
+    #expect(try decode("host-thumbnail-cleared.json") == .hostThumbnail(HostThumbnailReport(.cleared, showToShareCodeUsers: false)))
+    #expect(try decode("host-thumbnail-share-code-users.json") == .hostThumbnail(HostThumbnailReport(nil, showToShareCodeUsers: true)))
+    #expect(try decode("host-thumbnails.json") == .hostThumbnails([
+        HostThumbnailNotice(hostInstallationID: "host-1", update: .image(thumbnail)),
+        HostThumbnailNotice(hostInstallationID: "host-2", update: .cleared),
+    ]))
+}
+
+@Test func controllersSkipAThumbnailTheyCannotRead() throws {
+    let json = """
+    {"type": "hostThumbnails", "thumbnails": [
+      {"hostInstallationId": "host-1", "imageBase64": "not base64!", "capturedAt": "2026-11-30T08:00:00Z", "width": 320, "height": 200},
+      {"hostInstallationId": "host-2", "imageBase64": "/9j/", "capturedAt": "yesterday", "width": 320, "height": 200},
+      {"hostInstallationId": "host-3", "imageBase64": "/9j/", "capturedAt": "2026-11-30T08:00:00.250Z", "width": 320, "height": 200},
+      {"hostInstallationId": "host-4", "cleared": true}
+    ]}
+    """
+    let message = try JSONDecoder().decode(SignalingMessage.self, from: Data(json.utf8))
+    let picture = HostThumbnail(jpeg: Data([0xFF, 0xD8, 0xFF]), capturedAt: Date(timeIntervalSince1970: 1_796_025_600.25),
+                                width: 320, height: 200)
+    #expect(message.payload == .hostThumbnails([
+        HostThumbnailNotice(hostInstallationID: "host-3", update: .image(picture)),
+        HostThumbnailNotice(hostInstallationID: "host-4", update: .cleared),
+    ]))
+}

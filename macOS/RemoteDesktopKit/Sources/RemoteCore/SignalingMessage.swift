@@ -268,6 +268,8 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
         case shareCodeRejected
         case shareCodeRevoked
         case sessionStats
+        case hostThumbnail
+        case hostThumbnails
     }
 
     public enum Payload: Equatable, Sendable {
@@ -311,6 +313,11 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
         case shareCodeRevoked(hostInstallationID: String, reason: String)
         /// The controller's report of how its session goes, every 10 seconds while it runs (DKS-512).
         case sessionStats(SessionStats)
+        /// The host's picture of its main display, or word that it shows none, for the host cards (DKS-515), with
+        /// whether share code users may see it.
+        case hostThumbnail(HostThumbnailReport)
+        /// The Go service passes thumbnails on to the controllers that see the hosts, one or several at a time.
+        case hostThumbnails([HostThumbnailNotice])
 
         fileprivate var isRegistration: Bool {
             switch self {
@@ -345,6 +352,8 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
             case .shareCodeRejected: .shareCodeRejected
             case .shareCodeRevoked: .shareCodeRevoked
             case .sessionStats: .sessionStats
+            case .hostThumbnail: .hostThumbnail
+            case .hostThumbnails: .hostThumbnails
             }
         }
     }
@@ -379,6 +388,7 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
         case type, authorization, name, devices, iceServers, reason, sdp, candidate
         case controllerName, reconnecting, sessionResume, confirmInputChannel, open
         case protocolVersion, appVersion, osVersion, deviceCredential, status, code, failed, temporary, supportsShareCodes
+        case thumbnails
         case codeID = "codeId"
         case installationID = "installationId"
         case hostInstallationID = "hostInstallationId"
@@ -487,6 +497,10 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
                                         reason: try fields.decode(String.self, forKey: .reason))
         case .sessionStats:
             payload = .sessionStats(try SessionStats(from: decoder))
+        case .hostThumbnail:
+            payload = .hostThumbnail(try HostThumbnailReport(from: decoder))
+        case .hostThumbnails:
+            payload = .hostThumbnails(try fields.decode(LenientThumbnailNotices.self, forKey: .thumbnails).notices)
         }
     }
 
@@ -561,6 +575,10 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
             try fields.encode(reason, forKey: .reason)
         case let .sessionStats(stats):
             try stats.encode(to: encoder)
+        case let .hostThumbnail(report):
+            try report.encode(to: encoder)
+        case let .hostThumbnails(notices):
+            try fields.encode(notices, forKey: .thumbnails)
         }
     }
 }

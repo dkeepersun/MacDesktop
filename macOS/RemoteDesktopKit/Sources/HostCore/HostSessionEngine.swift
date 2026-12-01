@@ -157,7 +157,10 @@ public enum HostSessionState: Equatable, Sendable {
     public private(set) var state = HostSessionState.idle {
         didSet {
             guard state.active != oldValue.active else { return }
-            if !state.active { lastSessionActivityAt = now() }
+            if !state.active {
+                lastSessionActivityAt = now()
+                thumbnails?.sessionEnded()
+            }
             reportStatus()
         }
     }
@@ -258,6 +261,12 @@ public enum HostSessionState: Equatable, Sendable {
     private let postScroll: @MainActor (PostedScrollEvent) -> Bool
     /// When the host last posted a controller's input. macOS counts it as input on the Mac mini too.
     @ObservationIgnored private var lastRemoteInputAt: ContinuousClock.Instant?
+    /// Sends the screen thumbnail for the controllers' host cards (DKS-515); only a host given a way to take one does.
+    @ObservationIgnored private var thumbnails: HostThumbnailReporter?
+    /// The setting 「向控制端显示屏幕缩略图」, on by default; false for a host that cannot take thumbnails.
+    public private(set) var showsThumbnails = false
+    /// The setting 「也给分享码用户看缩略图」, off by default (DKS-515 人工裁定).
+    public private(set) var showsThumbnailsToShareCodeUsers = false
     /// Reads how long ago the Mac mini's keyboard or mouse was used. Only a host given it reports its state.
     private let secondsSinceLocalInput: (@MainActor () -> TimeInterval)?
     /// The signaling connection the host has registered on, which its state reports go to (DKS-276), and what
@@ -331,6 +340,7 @@ public enum HostSessionState: Equatable, Sendable {
         displayModes: SessionDisplayModes? = nil,
         screenLock: (any HostScreenLock)? = nil,
         secondsSinceLocalInput: (@MainActor () -> TimeInterval)? = nil,
+        thumbnails: HostThumbnailing? = nil,
         sleepBeforeFrameCheck: @escaping @MainActor (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
         sleepWhileDisplaySwitches: @escaping @MainActor (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
         inject: (@MainActor (PostedMouseEvent) -> Bool)? = nil,
@@ -402,7 +412,16 @@ public enum HostSessionState: Equatable, Sendable {
         power?.preventSystemSleep()
         fileTransfers?.scheduleStagingCleanup()
         if startsPermissionChecks { startPermissionChecks() }
+        if let thumbnails {
+            let reporter = HostThumbnailReporter(source: thumbnails, canCapture: { [weak self] in
+                self?.mayCaptureThumbnail ?? false
+            }, now: now, pendingStateReport: { [weak self] in self?.statusReports?.last })
+            self.thumbnails = reporter
+            showsThumbnails = reporter.enabled
+            showsThumbnailsToShareCodeUsers = reporter.showsToShareCodeUsers
+        }
         screenLock?.onChange = { [weak self] in
+            if self?.screenLock?.isLocked == true { self?.thumbnails?.screenLocked() }
             self?.refreshCaptureInterruption(restart: true)
             self?.reportStatus()
         }
@@ -491,6 +510,7 @@ public enum HostSessionState: Equatable, Sendable {
         displayModes: SessionDisplayModes? = nil,
         screenLock: (any HostScreenLock)? = nil,
         secondsSinceLocalInput: (@MainActor () -> TimeInterval)? = nil,
+        thumbnails: HostThumbnailing? = nil,
         sleepBeforeFrameCheck: @escaping @MainActor (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
         sleepWhileDisplaySwitches: @escaping @MainActor (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
         inject: (@MainActor (PostedMouseEvent) -> Bool)? = nil,
@@ -509,7 +529,7 @@ public enum HostSessionState: Equatable, Sendable {
     ) {
         self.init(makeCapture: { capture }, permissionProbe: capture, power: power,
                   notifications: notifications, access: access, displayModes: displayModes,
-                  screenLock: screenLock, secondsSinceLocalInput: secondsSinceLocalInput,
+                  screenLock: screenLock, secondsSinceLocalInput: secondsSinceLocalInput, thumbnails: thumbnails,
                   sleepBeforeFrameCheck: sleepBeforeFrameCheck,
                   sleepWhileDisplaySwitches: sleepWhileDisplaySwitches,
                   inject: inject, injectKey: injectKey, injectScroll: injectScroll,
@@ -1136,6 +1156,7 @@ public enum HostSessionState: Equatable, Sendable {
                                                             deviceCredential: registration.deviceCredential,
                                                             supportsShareCodes: registration.supportsShareCodes))
                 self.startReportingStatus(on: connection)
+                self.thumbnails?.start(on: connection)
                 didRegister()
             }, receiving: { message in
                 guard !Task.isCancelled, shouldReceive() else { return }
@@ -1165,6 +1186,7 @@ public enum HostSessionState: Equatable, Sendable {
         }
         reader = nil
         stopReportingStatus()
+        thumbnails?.stop()
         let outcome = sendError.map { Result<Void, any Error>.failure($0) } ?? result
         if case .failure(let error) = outcome, let exit = error as? SignalingExit {
             let wasAwaitingEndReason = sessionAwaitingEndReasonID != nil
@@ -2043,6 +2065,7 @@ public enum HostSessionState: Equatable, Sendable {
     /// Sends the host's state when it changed. A newly registered host leaves out an empty one, so it looks like
     /// a host that predates DKS-276 until there is something to show.
     private func reportStatus() {
+        thumbnails?.conditionsChanged()
         guard let reports = statusReports, !isShuttingDown else { return }
         let status = currentStatus
         guard status != reports.reported ?? [] else { return }
@@ -2052,5 +2075,31 @@ public enum HostSessionState: Equatable, Sendable {
             try? await connection.send(SignalingMessage(.hostState(status: status)))
         }
         statusReports = (reports.connection, status, report)
+    }
+}
+
+// MARK: - Screen thumbnails for the controllers' host cards (DKS-515)
+
+extension HostSessionEngine {
+    /// Turns 「向控制端显示屏幕缩略图」 on or off. Off tells the Go service at once to show no thumbnail.
+    public func setShowsThumbnails(_ shows: Bool) {
+        guard let thumbnails else { return }
+        thumbnails.setEnabled(shows)
+        showsThumbnails = thumbnails.enabled
+    }
+
+    /// Turns 「也给分享码用户看缩略图」 on or off. Off tells the Go service at once to take the thumbnail back from the
+    /// controllers there with a share code.
+    public func setShowsThumbnailsToShareCodeUsers(_ shows: Bool) {
+        guard let thumbnails else { return }
+        thumbnails.setShowsToShareCodeUsers(shows)
+        showsThumbnailsToShareCodeUsers = thumbnails.showsToShareCodeUsers
+    }
+
+    /// The host takes thumbnails only without a session, so they never touch a session's capture, and only while it
+    /// can show the screen: screen recording works and the screen is not locked.
+    fileprivate var mayCaptureThumbnail: Bool {
+        !isShuttingDown && !state.active && session == nil && admission == nil &&
+            permissions.screenRecording == .available && screenLock?.isLocked != true
     }
 }

@@ -1,6 +1,7 @@
 import AppKit
 @testable import ControllerCore
 import Foundation
+import ImageIO
 import Network
 @testable import RemoteCore
 import SwiftUI
@@ -119,6 +120,47 @@ private let builtInAddress = "https://desktop.dkeepersun.com:9443"
                                 size: CGSize(width: 660, height: 460)) { main(offline) }
 
         try await Snapshot.take("controller-main-6-add-share-code-sheet") { AddShareCodeSheet(add: { _ in }) }
+
+        // Screen thumbnails on the cards (DKS-515): a picture, none yet, locked, offline.
+        let thumbnails = ControllerFixture(history: Self.history)
+        let cards = [Self.hosts[0], Self.hosts[1], Self.hosts[2], Self.hosts[5]]
+        try await thumbnails.connect(hosts: cards)
+        await thumbnails.connection.deliver(SignalingMessage(.hostThumbnails([
+            HostThumbnailNotice(hostInstallationID: "mini-1", update: .image(try fakeScreenThumbnail())),
+        ])))
+        try await waitUntil {
+            if case .thumbnail = thumbnails.controller.hostPreview(for: cards[0]) { true } else { false }
+        }
+        try await Snapshot.take("controller-main-7-thumbnails", .window("控制端", resizable: true),
+                                size: CGSize(width: 660, height: 820), knownCutShort: ["锁屏时主机拿不到画面"]) {
+            main(thumbnails)
+        }
+        thumbnails.finish()
+    }
+
+    /// A made-up desktop, drawn here: the snapshots never capture a real screen.
+    private func fakeScreenThumbnail() throws -> HostThumbnail {
+        let (width, height) = (320, 200)
+        let context = try #require(CGContext(
+            data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+        ))
+        context.setFillColor(CGColor(srgbRed: 0.20, green: 0.38, blue: 0.62, alpha: 1))
+        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        context.setFillColor(CGColor(srgbRed: 0.95, green: 0.95, blue: 0.96, alpha: 1))
+        context.fill(CGRect(x: 0, y: height - 8, width: width, height: 8))
+        for (x, y, w, h) in [(24, 36, 170, 120), (130, 60, 160, 110)] {
+            context.setFillColor(CGColor(srgbRed: 0.98, green: 0.98, blue: 0.98, alpha: 1))
+            context.fill(CGRect(x: x, y: y, width: w, height: h))
+            context.setFillColor(CGColor(srgbRed: 0.85, green: 0.85, blue: 0.87, alpha: 1))
+            context.fill(CGRect(x: x, y: y + h - 12, width: w, height: 12))
+        }
+        let image = try #require(context.makeImage())
+        let data = NSMutableData()
+        let destination = try #require(CGImageDestinationCreateWithData(data, "public.jpeg" as CFString, 1, nil))
+        CGImageDestinationAddImage(destination, image, [kCGImageDestinationLossyCompressionQuality: 0.6] as CFDictionary)
+        try #require(CGImageDestinationFinalize(destination))
+        return HostThumbnail(jpeg: data as Data, capturedAt: Date(), width: width, height: height)
     }
 
     private func main(_ fixture: ControllerFixture) -> some View {
