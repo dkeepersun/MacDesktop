@@ -1781,7 +1781,11 @@ private enum FileClipboardDelivery: CaseIterable {
     #expect(pair.receivedFileBytes == [0])
 }
 
-@Test @MainActor func folderCopyAcceptsALargeManifestAndRenamesConflictingChildren() async throws {
+// Each disk write starts and reports back on the main actor, which the other @MainActor tests in this process share.
+// On a loaded Mac that queue held back the first write for over 6 s, so the test waits for each reply rather than for
+// a deadline; the time limit only ends a transfer that never replies (DKS-591).
+@Test(.timeLimit(.minutes(1))) @MainActor
+func folderCopyAcceptsALargeManifestAndRenamesConflictingChildren() async throws {
     let files = try TransferDirectories()
     defer { files.remove() }
     let pair = ClipboardPair(fileConfiguration: files.configuration)
@@ -1803,6 +1807,15 @@ private enum FileClipboardDelivery: CaseIterable {
     payload.append(contentsOf: entries.utf8)
     let start = TransferControl(.fileStart, id: id, byteCount: 2, manifestByteCount: payload.count, revision: 1)
     payload.append(contentsOf: [1, 2])
+    let replies = AsyncStream.makeStream(of: TransferControl.self)
+    pair.controllerChannel.onSend = { packet in
+        if !packet.isBinary, let control = try? JSONDecoder().decode(TransferControl.self, from: packet.data),
+           control.transferID == id {
+            replies.continuation.yield(control)
+        }
+    }
+    // Ends with nil when the time limit cancels the test.
+    var reply = replies.stream.makeAsyncIterator()
     pair.controllerChannel.receive([(try JSONEncoder().encode(start), false)])
 
     var position = 0
@@ -1814,15 +1827,16 @@ private enum FileClipboardDelivery: CaseIterable {
         position = end
         sequence += 1
         if sequence.isMultiple(of: 32) || position == payload.count {
-            try #require(await pair.waitFor(.seconds(5)) {
-                pair.controllerChannel.controls.last?.nextSequence == sequence ||
-                    pair.controllerChannel.controls.last?.type == .fileError
-            })
-            #expect(pair.controllerChannel.controls.last?.nextSequence == sequence)
+            let credit = await reply.next()
+            try #require(credit?.type == .fileProgress)
+            #expect(credit?.nextSequence == sequence)
         }
     }
     pair.controllerChannel.receive([(try JSONEncoder().encode(TransferControl(.fileEnd, id: id)), false)])
-    try #require(await pair.driveFileTransfers { pair.controllerClipboard.items.count == 1 })
+    // The receiver acknowledges only after the published folder is on the clipboard.
+    let ack = await reply.next()
+    try #require(ack?.type == .fileAck)
+    #expect(pair.controllerClipboard.items.count == 1)
     let published = files.destination.appendingPathComponent("folder", isDirectory: true)
     #expect(try Data(contentsOf: published.appendingPathComponent("a.txt")) == Data([1]))
     let renamed = caseInsensitive ? "A (2).txt" : upperName
@@ -2493,6 +2507,7 @@ private final class TestSystemPasteboard: Sendable {
     typealias Packet = (data: Data, isBinary: Bool)
 
     var onTransfer: ((TransferChannelEvent) -> Void)?
+    var onSend: ((Packet) -> Void)?
     var bufferedAmount: UInt64?
     private(set) var sent: [Packet] = []
     var rejectSends = false
@@ -2521,6 +2536,7 @@ private final class TestSystemPasteboard: Sendable {
             return false
         }
         sent.append((data, isBinary))
+        onSend?((data, isBinary))
         return true
     }
 
