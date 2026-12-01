@@ -36,15 +36,17 @@ import Testing
         @ViewBuilder _ content: () -> Content
     ) async throws {
         let view = content()
-        for appearance in [NSAppearance.Name.aqua, .darkAqua] {
-            // Without a window, the content needs its own background, or dark text sits on nothing.
-            let hosting = NSHostingView(rootView: view
-                .background(Color(nsColor: .windowBackgroundColor))
-                .environment(\.controlActiveState, .key)
-                .environment(\.locale, Locale(identifier: "zh-Hans")))
-            try await render(name, appearance: appearance, chrome: chrome, size: size, settle: settle,
-                             checksText: appearance == .aqua, knownCutShort: knownCutShort,
-                             sourceLocation: sourceLocation) { hosting }
+        try await oneAtATime {
+            for appearance in [NSAppearance.Name.aqua, .darkAqua] {
+                // Without a window, the content needs its own background, or dark text sits on nothing.
+                let hosting = NSHostingView(rootView: view
+                    .background(Color(nsColor: .windowBackgroundColor))
+                    .environment(\.controlActiveState, .key)
+                    .environment(\.locale, Locale(identifier: "zh-Hans")))
+                try await render(name, appearance: appearance, chrome: chrome, size: size, settle: settle,
+                                 checksText: appearance == .aqua, knownCutShort: knownCutShort,
+                                 sourceLocation: sourceLocation) { hosting }
+            }
         }
     }
 
@@ -53,12 +55,28 @@ import Testing
         _ name: String, knownCutShort: [String] = [], settle: Duration = .milliseconds(60),
         sourceLocation: SourceLocation = #_sourceLocation, window makeWindow: (NSAppearance.Name) -> NSWindow
     ) async throws {
-        for appearance in [NSAppearance.Name.aqua, .darkAqua] {
-            let window = makeWindow(appearance)
-            try await write(window: window, content: try #require(window.contentView), name: name,
-                            appearance: appearance, settle: settle, checksText: appearance == .aqua,
-                            knownCutShort: knownCutShort, sourceLocation: sourceLocation)
+        try await oneAtATime {
+            for appearance in [NSAppearance.Name.aqua, .darkAqua] {
+                let window = makeWindow(appearance)
+                try await write(window: window, content: try #require(window.contentView), name: name,
+                                appearance: appearance, settle: settle, checksText: appearance == .aqua,
+                                knownCutShort: knownCutShort, sourceLocation: sourceLocation)
+            }
         }
+    }
+
+    /// The last rendering started; the next one waits for it.
+    private static var lastRendering: Task<Void, Never>?
+
+    /// Renders one screen at a time, also across the suites, which run in parallel: SwiftUI moves the keyboard
+    /// focus only in one of the windows that all claim to be key (DKS-542).
+    private static func oneAtATime<T>(_ body: () async throws -> T) async throws -> T {
+        let previous = lastRendering
+        let done = AsyncStream<Void>.makeStream()
+        lastRendering = Task { for await _ in done.stream {} }
+        defer { done.continuation.finish() }
+        await previous?.value
+        return try await body()
     }
 
     /// Renders an alert as `NSAlert` lays it out, with the app's icon. Its panel's content moves into a window that
@@ -101,6 +119,54 @@ import Testing
             image.addRepresentation(rep)
         }
         return image.representations.isEmpty ? nil : image
+    }
+
+    /// What a screen holds, read from the accessibility tree after it rendered in a window like `take` uses, for
+    /// checks beyond the picture (DKS-542).
+    struct Contents {
+        let texts: [Accessibility.StaticText]
+        let fields: [Accessibility.Field]
+        let buttons: [String]
+        /// The placeholder of the field that has the keyboard focus.
+        let focusedPlaceholder: String?
+
+        func text(_ value: String) -> Accessibility.StaticText? { texts.first { $0.value == value } }
+        func contains(_ value: String) -> Bool { text(value) != nil }
+    }
+
+    static func contents<Content: View>(
+        settle: Duration = .milliseconds(60), @ViewBuilder _ content: () -> Content
+    ) async throws -> Contents {
+        let view = content()
+        return try await oneAtATime { try await inspect(view, settle: settle) }
+    }
+
+    private static func inspect(_ view: some View, settle: Duration) async throws -> Contents {
+        Accessibility.enable()
+        let hosting = NSHostingView(rootView: view
+            .environment(\.controlActiveState, .key)
+            .environment(\.locale, Locale(identifier: "zh-Hans")))
+        let window = SnapshotWindow(contentRect: CGRect(origin: .zero, size: hosting.fittingSize),
+                                    styleMask: [.titled], backing: .buffered, defer: true)
+        window.isReleasedWhenClosed = false
+        window.contentView = hosting
+        hosting.layoutSubtreeIfNeeded()
+        try await Task.sleep(for: settle)
+        hosting.layoutSubtreeIfNeeded()
+        defer { window.contentView = nil }
+        // A focused field edits in the window's field editor, whose delegate is the field. SwiftUI moves the focus
+        // a moment after the view appeared.
+        var focused: NSTextField?
+        for _ in 0..<40 {
+            let responder = window.firstResponder
+            focused = (responder as? NSTextView)?.delegate as? NSTextField ?? responder as? NSTextField
+            if focused != nil { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        return Contents(texts: Accessibility.staticTexts(in: hosting),
+                        fields: Accessibility.fields(in: hosting),
+                        buttons: Accessibility.buttons(in: hosting),
+                        focusedPlaceholder: focused?.placeholderString)
     }
 
     private static func render(
@@ -290,6 +356,56 @@ final class SnapshotWindow: NSWindow {
         }
         walk(view, depth: 0)
         return texts
+    }
+
+    /// A text field or secure field: what VoiceOver calls it, what it shows while empty, and what it holds.
+    struct Field: Equatable, CustomStringConvertible {
+        let label: String
+        let placeholder: String
+        let value: String
+        /// In screen coordinates, y up; not compared.
+        var frame: CGRect = .zero
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            (lhs.label, lhs.placeholder, lhs.value) == (rhs.label, rhs.placeholder, rhs.value)
+        }
+
+        var description: String { "\(label)「\(placeholder)」=「\(value)」" }
+    }
+
+    static func fields(in view: NSView) -> [Field] {
+        elements(in: view).compactMap { object in
+            let role: NSAccessibility.Role? = object.accessibilityRole?() ?? nil
+            guard role == .textField else { return nil }
+            let label: String = (object.accessibilityLabel?() ?? nil) ?? ""
+            let placeholder: String = (object.accessibilityPlaceholderValue?() ?? nil) ?? ""
+            let value: Any? = object.accessibilityValue?() ?? nil
+            let frame: CGRect = object.accessibilityFrame?() ?? .zero
+            return Field(label: label, placeholder: placeholder, value: value as? String ?? "", frame: frame)
+        }
+    }
+
+    static func buttons(in view: NSView) -> [String] {
+        elements(in: view).compactMap { object in
+            let role: NSAccessibility.Role? = object.accessibilityRole?() ?? nil
+            guard role == .button else { return nil }
+            let label: String? = object.accessibilityLabel?() ?? nil
+            let title: String? = object.accessibilityTitle?() ?? nil
+            return label.flatMap { $0.isEmpty ? nil : $0 } ?? title
+        }
+    }
+
+    private static func elements(in view: NSView) -> [AnyObject] {
+        var elements: [AnyObject] = []
+        var visited = Set<ObjectIdentifier>()
+        func walk(_ element: Any, depth: Int) {
+            let object = element as AnyObject
+            guard depth < 60, visited.insert(ObjectIdentifier(object)).inserted else { return }
+            elements.append(object)
+            for child in (object.accessibilityChildren?() ?? nil) ?? [] { walk(child, depth: depth + 1) }
+        }
+        walk(view, depth: 0)
+        return elements
     }
 
     /// The largest font in the text's `AXFont` runs, as the system font of that size and weight.

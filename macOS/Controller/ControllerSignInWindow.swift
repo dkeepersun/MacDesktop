@@ -17,7 +17,7 @@ struct ControllerSignInWindow: View {
         VStack(alignment: .leading, spacing: 14) {
             switch controller.startupPhase {
             case .signIn:
-                SignInForm(account: account, serverAddress: serverAddress, saveServerAddress: saveServerAddress)
+                signInForm
             case .connecting, .ready:
                 connecting
             case let .failed(failure):
@@ -35,6 +35,18 @@ struct ControllerSignInWindow: View {
             }
             .frame(width: 440)
         }
+    }
+
+    /// Title, explanation and form share the left edge (DKS-542). The Go service address opens the same sheet as
+    /// after a failed registration; the form shows an address the user typed above the button.
+    @ViewBuilder private var signInForm: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("登录账号").font(.headline)
+            Text("登录后才能看到并连接同一账号下的主机。")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+        }
+        AccountSignInForm(account, serverAddressOverride: serverAddress) { editsServerAddress = true }
     }
 
     private var connecting: some View {
@@ -80,65 +92,6 @@ struct ControllerSignInWindow: View {
     }
 }
 
-/// The Go service address, email and password. Signing in first saves an edited address, so the sign-in goes there.
-private struct SignInForm: View {
-    let account: AccountSignIn
-    @State private var address: String
-    @State private var draft = AccountSignInDraft()
-    let saveServerAddress: (String) -> Void
-
-    init(account: AccountSignIn, serverAddress: String, saveServerAddress: @escaping (String) -> Void) {
-        self.account = account
-        _address = State(initialValue: serverAddress)
-        self.saveServerAddress = saveServerAddress
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text("登录账号").font(.headline)
-            Text("登录后才能看到并连接同一账号下的主机。")
-                .font(.callout)
-                .foregroundStyle(.secondary)
-        }
-        Form {
-            TextField("Go 服务地址", text: $address, prompt: Text(ServerAddress.builtIn))
-            TextField("邮箱", text: $draft.email)
-                .textContentType(.username)
-            SecureField("密码", text: $draft.password)
-                .textContentType(.password)
-            Text(AccountSignInForm.accountNote)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            if case let .signedOut(reason?) = account.state {
-                Text(reason)
-                    .foregroundStyle(.red)
-                    .accessibilityLabel("出错：\(reason)")
-            }
-            HStack {
-                Spacer()
-                if account.isWorking {
-                    ProgressView().controlSize(.small)
-                }
-                Button("登录", action: submit)
-                    .keyboardShortcut(.defaultAction)
-                    .disabled(account.isWorking || !draft.canSubmit)
-            }
-        }
-        .formStyle(.grouped)
-        .scrollDisabled(true)
-        .fixedSize(horizontal: false, vertical: true)
-    }
-
-    private func submit() {
-        guard !account.isWorking else { return }
-        saveServerAddress(address)
-        // The new address may already have a stored credential: then the controller connects with it instead.
-        guard account.credential == nil else { return }
-        let draft = draft
-        Task { await draft.submit(to: account) }
-    }
-}
-
 /// Only the Go service address, with 「测试连接」. The sign-in window edits it here, and it is all the settings show
 /// before signing in (DKS-509).
 struct ServerAddressSettings: View {
@@ -148,16 +101,22 @@ struct ServerAddressSettings: View {
     var cancel: (() -> Void)?
 
     var body: some View {
-        Form {
-            Section {
-                ServerAddressField(controller: controller, address: $serverAddress, name: controller.name)
-            } header: {
-                Text("Go 服务")
-            } footer: {
-                Text("留空使用内置地址。其他设置登录后才能打开。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+        VStack(spacing: 0) {
+            Form {
+                Section {
+                    ServerAddressField(controller: controller, address: $serverAddress, name: controller.name)
+                } header: {
+                    Text("Go 服务")
+                } footer: {
+                    Text("留空使用内置地址。其他设置登录后才能打开。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
+            .formStyle(.grouped)
+            .scrollDisabled(true)
+            .fixedSize(horizontal: false, vertical: true)
+            // The buttons sit under the form, right-aligned and without a group background (DKS-542).
             HStack {
                 Spacer()
                 if let cancel {
@@ -167,7 +126,7 @@ struct ServerAddressSettings: View {
                 Button("保存") { save(serverAddress.trimmingCharacters(in: .whitespacesAndNewlines)) }
                     .keyboardShortcut(.defaultAction)
             }
+            .padding([.horizontal, .bottom], 20)
         }
-        .formStyle(.grouped)
     }
 }

@@ -10,8 +10,11 @@ import WebRTC
 
 // DKS-516: every screen of the controller, light and dark, rendered off screen with fake data.
 
-/// The address the release build has built in: the sign-in form shows it as its placeholder.
+/// The address the release build has built in. The test process has none, so the windows that show where the
+/// controller registers get it as the typed address.
 private let builtInAddress = "https://desktop.dkeepersun.com:9443"
+/// An address the user typed on the sign-in form.
+private let customAddress = "https://go.example.com:9443"
 
 @Suite(.serialized, .snapshotSuite) @MainActor struct ControllerSnapshots {
     // MARK: Sign-in window
@@ -58,11 +61,46 @@ private let builtInAddress = "https://desktop.dkeepersun.com:9443"
             ServerAddressSettings(controller: blank.controller, serverAddress: "", save: { _ in }, cancel: {})
                 .frame(width: 440)
         }
+
+        // An address the user typed stays in sight while the address is collapsed (DKS-542).
+        let custom = ControllerFixture(signedIn: false)
+        try await Snapshot.take("controller-signin-10-custom-address", .window("登录")) {
+            signIn(custom, serverAddress: customAddress)
+        }
     }
 
-    private func signIn(_ fixture: ControllerFixture) -> some View {
-        ControllerSignInWindow(controller: fixture.controller, account: fixture.account,
-                               serverAddress: builtInAddress, saveServerAddress: { _ in })
+    /// The sign-in form (DKS-542): bordered fields with placeholders, the focus in the email field, and the Go service
+    /// address behind a button, with an address the user typed shown above it.
+    @Test func signInFormFieldsAndServerAddress() async throws {
+        let blank = ControllerFixture(signedIn: false)
+        let collapsed = try await Snapshot.contents { signIn(blank, serverAddress: "") }
+        #expect(collapsed.fields == [
+            .init(label: "邮箱", placeholder: "name@example.com", value: ""),
+            .init(label: "密码", placeholder: "必填", value: ""),
+        ])
+        #expect(collapsed.focusedPlaceholder == "name@example.com")
+        #expect(collapsed.buttons.contains("修改 Go 服务地址…"))
+        #expect(!collapsed.texts.contains { $0.value.hasPrefix("Go 服务：") })
+
+        let custom = try await Snapshot.contents { signIn(blank, serverAddress: " \(customAddress) ") }
+        #expect(custom.fields.map(\.label) == ["邮箱", "密码"])
+        #expect(custom.contains("Go 服务：\(customAddress)"))
+
+        let wrongPassword = ControllerFixture(signedIn: false, answer: .fails(.invalidCredentials))
+        await wrongPassword.account.signIn(email: snapshotEmail, password: "wrong")
+        let failed = try await Snapshot.contents { signIn(wrongPassword, serverAddress: "") }
+        // Between the explanation and the fields. Accessibility frames count y upwards.
+        let explanation = try #require(failed.text("登录后才能看到并连接同一账号下的主机。"))
+        let reason = try #require(failed.text("邮箱或密码不对。没有账号请联系管理员开通。"))
+        let email = try #require(failed.fields.first)
+        #expect(explanation.frame.minY >= reason.frame.maxY && reason.frame.minY >= email.frame.maxY)
+    }
+
+    private func signIn(_ fixture: ControllerFixture, serverAddress: String? = nil) -> some View {
+        // Once signed in, the window shows where it registers: the built-in address stands in for the release's.
+        let address = serverAddress ?? (fixture.account.credential == nil ? "" : builtInAddress)
+        return ControllerSignInWindow(controller: fixture.controller, account: fixture.account,
+                                      serverAddress: address, saveServerAddress: { _ in })
     }
 
     // MARK: Main window

@@ -338,7 +338,10 @@ struct HostSetup: View {
     let changeServerAddress: (String) -> Void
     let signInAgain: () -> Void
     let signOut: () -> Void
-    @State private var serverAddress = ServerAddress.override()
+    /// The Go service address the user typed; empty means the built-in one.
+    @State var serverAddress = ServerAddress.override()
+    /// The address field shows only after 「修改 Go 服务地址…」(DKS-542); the form shows a typed address until then.
+    @State var editsServerAddress = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
@@ -379,14 +382,10 @@ struct HostSetup: View {
                 .font(.caption)
                 .foregroundStyle(.red)
         }
-        LabeledContent("Go 服务地址") {
-            TextField("Go 服务地址", text: $serverAddress, prompt: Text(verbatim: ServerAddress.builtIn))
-                .textFieldStyle(.roundedBorder)
-                .disabled(account.isWorking)
-                .onChange(of: serverAddress) { changeServerAddress(serverAddress) }
-        }
-        AccountSignInForm(account)
-            .frame(minHeight: 220)
+        AccountSignInForm(account, serverAddressOverride: serverAddress,
+                          serverAddress: editsServerAddress ? $serverAddress : nil,
+                          editServerAddress: editsServerAddress ? nil : { editsServerAddress = true })
+            .onChange(of: serverAddress) { changeServerAddress(serverAddress) }
     }
 
     @ViewBuilder private var connectingStep: some View {
@@ -403,7 +402,11 @@ struct HostSetup: View {
         }
         HStack {
             Button("重试", action: onboarding.retry)
-            Button("修改 Go 服务地址", action: signInAgain)
+            Button("修改 Go 服务地址") {
+                // Back at the sign-in step, the address field is open.
+                editsServerAddress = true
+                signInAgain()
+            }
         }
     }
 

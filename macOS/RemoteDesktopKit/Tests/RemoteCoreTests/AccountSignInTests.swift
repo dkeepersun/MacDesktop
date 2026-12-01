@@ -169,3 +169,18 @@ private let server = "https://desktop.example:9443"
     #expect(signIn.state == .signedOut(reason: "Go 服务地址变了，请重新登录。"))
     #expect(storage.current?.serverAddress == server)
 }
+
+/// The collapsed sign-in form names a Go service address the user typed, so it is never hidden (DKS-542).
+@Test private func theCollapsedFormShowsOnlyATypedServerAddress() {
+    #expect(AccountSignInForm.serverAddressNote(override: "") == nil)
+    #expect(AccountSignInForm.serverAddressNote(override: " \n ") == nil)
+    #expect(AccountSignInForm.serverAddressNote(override: " https://go.example.com:9443 ") ==
+            "Go 服务：https://go.example.com:9443")
+    #expect(AccountSignInForm.serverAddressNote(override: "192.168.1.10:8080") == "Go 服务：192.168.1.10:8080")
+}
+
+@Test private func theSignInFieldsSayWhatGoesIn() {
+    #expect(AccountSignInForm.emailPrompt == "name@example.com")
+    #expect(AccountSignInForm.passwordPrompt == "必填")
+    #expect(AccountSignInForm.editServerAddressTitle == "修改 Go 服务地址…")
+}
