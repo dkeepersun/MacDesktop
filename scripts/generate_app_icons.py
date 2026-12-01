@@ -1,8 +1,6 @@
 """Render or check the macOS AppIcon sets from the editable SVGs."""
 
 import argparse
-import hashlib
-import io
 import json
 import platform
 import struct
@@ -11,6 +9,8 @@ import sys
 import tempfile
 import zipfile
 from pathlib import Path
+
+import cached_download
 
 ROOT = Path(__file__).resolve().parents[1]
 CACHE = ROOT / ".cache/app-icons"
@@ -26,27 +26,20 @@ CATALOG_INFO = {"author": "xcode", "version": 1}
 MENU_BAR_IMAGES = {"Host": ("HostMenuBar", "MenuBarIcon", 18)}
 
 
-def unpack_renderer(workdir: Path) -> Path:
+def renderer_archive() -> Path:
+    """The pinned resvg release for this Mac; a matching cached copy is used without the network (DKS-563)."""
     machine = platform.machine()
     if platform.system() != "Darwin" or machine not in RESVG_RELEASES:
         raise ValueError("Run the icon generator on an Apple silicon or Intel Mac")
     arch, checksum = RESVG_RELEASES[machine]
-    asset = f"resvg-macos-{arch}.zip"
-    archive = CACHE / f"{RESVG_VERSION}-{asset}"
-    if archive.is_file():
-        data = archive.read_bytes()
-    else:
-        url = f"https://github.com/linebender/resvg/releases/download/v{RESVG_VERSION}/{asset}"
-        data = subprocess.check_output(["curl", "--fail", "--silent", "--show-error", "--location", url])
-    if hashlib.sha256(data).hexdigest() != checksum:
-        raise ValueError(f"Checksum mismatch for {archive}")
-    if not archive.is_file():
-        download = workdir / asset
-        download.write_bytes(data)
-        download.replace(archive)
+    url = f"https://github.com/linebender/resvg/releases/download/v{RESVG_VERSION}/resvg-macos-{arch}.zip"
+    return cached_download.fetch(f"resvg-{RESVG_VERSION}-macos-{arch}.zip", url, checksum)
 
+
+def unpack_renderer(workdir: Path) -> Path:
+    archive = renderer_archive()
     executable = workdir / "resvg"
-    with zipfile.ZipFile(io.BytesIO(data)) as release:
+    with zipfile.ZipFile(archive) as release:
         executable.write_bytes(release.read("resvg"))
     executable.chmod(0o755)
     return executable
@@ -133,5 +126,5 @@ def main() -> None:
 if __name__ == "__main__":
     try:
         main()
-    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+    except (OSError, ValueError, subprocess.CalledProcessError, cached_download.DownloadError) as error:
         sys.exit(str(error))

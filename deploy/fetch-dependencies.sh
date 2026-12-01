@@ -42,7 +42,8 @@ trap 'rm -rf -- "$work"' EXIT
 
 download() {
     local url=$1 sha256=$2 output=$3
-    curl -fsSL --retry 3 -o "$output" "$url" || fail "could not download $url"
+    # --retry alone skips errors curl does not consider transient, such as the HTTP 618 GitHub returned (DKS-563).
+    curl -fsSL --retry 3 --retry-delay 4 --retry-all-errors -o "$output" "$url" || fail "could not download $url"
     printf '%s  %s\n' "$sha256" "$output" | sha256sum -c --status - ||
         fail "checksum mismatch for $url; nothing was installed"
 }

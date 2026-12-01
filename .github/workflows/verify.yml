@@ -79,16 +79,24 @@ jobs:
             .build/SourcePackages/artifacts
           key: swiftpm-${{ runner.os }}-${{ runner.arch }}-${{ env.XCODE_VERSION }}-${{ hashFiles('macOS/**/Package.swift', 'macOS/**/Package.resolved', 'macOS/**/*.pbxproj') }}
 
+      # Pinned downloads (ShellCheck here, resvg in scripts/generate_app_icons.py) go through
+      # scripts/cached_download.py: a cached copy whose SHA-256 matches is used without the network,
+      # and a download is retried 3 times. actions/checkout cleans .cache/ in the workspace with
+      # `git clean -ffdx` on every run, so the cache lives in the runner's tool cache next to Go from
+      # setup-go, which persists on this self-hosted runner and needs no network to restore (DKS-563).
+      - name: Locate the download cache
+        run: echo "MAC_DESKTOP_DOWNLOAD_CACHE=$RUNNER_TOOL_CACHE/mac_desktop-downloads" >> "$GITHUB_ENV"
+
       - name: Install ShellCheck
         run: |
-          asset=shellcheck-v0.11.0.darwin.aarch64.tar.xz
+          version=v0.11.0
+          asset="shellcheck-$version.darwin.aarch64.tar.xz"
+          archive="$(python3 scripts/cached_download.py "$asset" \
+            "https://github.com/koalaman/shellcheck/releases/download/$version/$asset" \
+            56affdd8de5527894dca6dc3d7e0a99a873b0f004d7aabc30ae407d3f48b0a79)"
           mkdir -p .cache/shellcheck
-          cd .cache/shellcheck
-          curl --fail --silent --show-error --location \
-            "https://github.com/koalaman/shellcheck/releases/download/v0.11.0/$asset" -o "$asset"
-          printf '%s  %s\n' 56affdd8de5527894dca6dc3d7e0a99a873b0f004d7aabc30ae407d3f48b0a79 "$asset" | shasum -a 256 -c
-          tar -xJf "$asset"
-          printf '%s\n' "$PWD/shellcheck-v0.11.0" >> "$GITHUB_PATH"
+          tar -xJf "$archive" -C .cache/shellcheck
+          printf '%s\n' "$PWD/.cache/shellcheck/shellcheck-$version" >> "$GITHUB_PATH"
 
       - name: Verify
         run: scripts/verify.sh --release-ci
