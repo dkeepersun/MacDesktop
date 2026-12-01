@@ -4,9 +4,10 @@ import RemoteCore
 import Testing
 import TestSupport
 
-// DKS-546: what the regrouped settings panes keep and compute. What they show, and what their buttons do, is checked
-// off screen in UISnapshotTests (`settingsPanesGroupTheirSettings`, `keyMappingTableEditsTheSavedMappings`); typing
-// into a field is not something those can do, so the name rule is checked here.
+// DKS-546: what the regrouped settings panes keep and compute. What they show, what their buttons do and when the
+// name saves is checked off screen in UISnapshotTests (`settingsPanesGroupTheirSettings`,
+// `keyMappingTableEditsTheSavedMappings`, `controllerNameSavesOnlyWhenEditingEnds`); the cases here are the ones
+// those do not reach.
 
 // MARK: - Key mapping
 
@@ -47,7 +48,7 @@ import TestSupport
     ("旧名字", "旧名字", nil),
     (" 旧名字 ", "旧名字", nil),
 ] as [(String, String, String?)])
-func typingANameSavesItTrimmedButNeverEmpty(typed: String, saved: String, expected: String?) {
+func aCommittedNameSavesTrimmedButNeverEmptyOrUnchanged(typed: String, saved: String, expected: String?) {
     #expect(ControllerNameField.nameToSave(typed, saved: saved) == expected)
 }
 

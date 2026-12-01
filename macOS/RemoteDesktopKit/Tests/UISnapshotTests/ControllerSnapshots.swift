@@ -386,6 +386,80 @@ private let customAddress = "https://go.example.com:9443"
         #expect(preferences.session.keyRemaps.isEmpty)
     }
 
+    /// The controller name saves only when editing ends (DKS-546): typing alone saves nothing, Return saves, Esc
+    /// puts the saved name back, the field losing the focus saves, the settings window closing saves, an emptied
+    /// field saves nothing. Typed into the field the settings window focuses on opening, as the field editor gets it.
+    @Test func controllerNameSavesOnlyWhenEditingEnds() async throws {
+        let fixture = ControllerFixture()
+        try await fixture.connect(hosts: [])
+        defer { fixture.finish() }
+        let original = fixture.controller.name
+        var saved: [String] = []
+        let preferences = ControllerPreferences(defaults: MemoryDefaults())
+        let window = settingsWindow(selecting: 0) { pane in
+            guard pane == .general else { return settingsPane(pane, fixture, preferences) }
+            // Like the app: the saved name is the engine's, which the field shows.
+            return AnyView(GeneralSettingsPane(controller: fixture.controller, preferences: preferences) {
+                saved.append($0)
+                fixture.controller.name = $0
+            })
+        }
+        defer { window.contentViewController = nil }
+        window.contentView?.layoutSubtreeIfNeeded()
+        func editor() async throws -> NSTextView {
+            for _ in 0..<200 {
+                if let editor = window.firstResponder as? NSTextView, editor.delegate is NSTextField { return editor }
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            throw CancellationError()
+        }
+        func settle() async throws {
+            window.contentView?.layoutSubtreeIfNeeded()
+            try await Task.sleep(for: .milliseconds(60))
+        }
+        func field() async throws -> String { try #require(try await editor().delegate as? NSTextField).stringValue }
+        func type(_ text: String) async throws {
+            let editor = try await editor()
+            editor.selectAll(nil)
+            editor.insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0))
+            try await settle()
+        }
+
+        // The window opens with the name selected; a stray key replaces it in the field only.
+        try await type("x")
+        #expect(saved.isEmpty)
+        #expect(try await field() == "x")
+        // Esc: the saved name again, and nothing saved when editing then ends.
+        try await editor().doCommand(by: #selector(NSResponder.cancelOperation(_:)))
+        try await settle()
+        #expect(try await field() == original)
+        try await type("  新名字 ")
+        #expect(saved.isEmpty)
+        try await editor().doCommand(by: #selector(NSResponder.insertNewline(_:)))
+        try await settle()
+        #expect(saved == ["新名字"])
+
+        // Losing the focus saves; an emptied field does not, and gets the name back.
+        let nameField = try #require(try await editor().delegate as? NSTextField)
+        try await type("第二个名字")
+        window.makeFirstResponder(nil)
+        try await settle()
+        #expect(saved == ["新名字", "第二个名字"])
+        window.makeFirstResponder(nameField)
+        try await type("")
+        window.makeFirstResponder(nil)
+        try await settle()
+        #expect(saved == ["新名字", "第二个名字"])
+        #expect(nameField.stringValue == "第二个名字")
+
+        // Closing the settings window saves what was typed.
+        window.makeFirstResponder(nameField)
+        try await type("第三个名字")
+        window.contentViewController = nil
+        try await settle()
+        #expect(saved == ["新名字", "第二个名字", "第三个名字"])
+    }
+
     private func pane(
         _ pane: ControllerSettingsPane, _ fixture: ControllerFixture, _ preferences: ControllerPreferences,
         serverAddress: String = ""

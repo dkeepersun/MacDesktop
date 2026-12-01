@@ -104,15 +104,16 @@ struct GeneralSettingsPane: View {
     }
 }
 
-/// The controller name, saved as it is typed: no 「保存」 button, like the other settings (DKS-546). An empty name is
-/// not saved; the field shows the saved one again when editing ends.
+/// The controller name, without a 「保存」 button (DKS-546). It saves when editing ends: Return, the field losing the
+/// focus, or the pane going away with the settings window. Typing alone saves nothing, so a key typed into the name
+/// the window selected on opening changes nothing until then; Esc puts the saved name back. An empty name is not saved.
 struct ControllerNameField: View {
     let name: String
     let rename: (String) -> Void
     @State private var draft: String
     @FocusState private var isFocused: Bool
 
-    static let note = "主机和管理台显示的就是这个名字。改动立即保存，控制端下次连接 Go 服务时生效。"
+    static let note = "主机和管理台显示的就是这个名字。按回车或离开输入框时保存，下次连接 Go 服务时生效。"
 
     init(name: String, rename: @escaping (String) -> Void) {
         self.name = name
@@ -123,23 +124,24 @@ struct ControllerNameField: View {
     var body: some View {
         TextField("控制端名称", text: $draft)
             .focused($isFocused)
-            .onChange(of: draft) {
-                if let saved = Self.nameToSave(draft, saved: name) { rename(saved) }
-            }
-            .onSubmit(showSavedName)
-            .onChange(of: isFocused) { if !isFocused { showSavedName() } }
-            .onDisappear(perform: showSavedName)
+            .onSubmit(commit)
+            .onChange(of: isFocused) { if !isFocused { commit() } }
+            .onDisappear(perform: commit)
+            .onExitCommand { draft = name }
     }
 
-    /// What typing `typed` saves: the trimmed name, unless it is empty or already the saved one.
+    /// What committing `typed` saves: the trimmed name, unless it is empty or already the saved one.
     static func nameToSave(_ typed: String, saved: String) -> String? {
         let trimmed = typed.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty || trimmed == saved ? nil : trimmed
     }
 
-    /// Once editing ends, the field shows what was saved: an emptied field gets the name back, spaces go.
-    private func showSavedName() {
-        if draft != name { draft = name }
+    /// Saves the draft, then shows what is saved: an emptied field gets the name back, spaces go.
+    private func commit() {
+        let saved = Self.nameToSave(draft, saved: name)
+        if let saved { rename(saved) }
+        let shown = saved ?? name
+        if draft != shown { draft = shown }
     }
 }
 
