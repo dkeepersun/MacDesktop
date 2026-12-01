@@ -8,8 +8,14 @@ final class SessionPresentation {
     let preferences: ControllerPreferences
     var zoom: SessionZoom
     var showsStatistics = false
+    /// 「显示全部」 in the statistics overlay; it starts with the summary (DKS-545).
+    var showsAllStatistics = false
     var showsKeyboardPermissions = false
     var fullScreenTopInset: CGFloat?
+    /// The control bar at the top of the picture (DKS-545).
+    var controlBar = SessionControlBar()
+    /// Runs a「会话」menu command for the control bar, as the menu and its shortcut do. The window sets it.
+    @ObservationIgnored var perform: (SessionLocalShortcut) -> Void = { _ in }
 
     init(defaults: UserDefaults = .standard, preferences: ControllerPreferences? = nil) {
         let preferences = preferences ?? ControllerPreferences(defaults: defaults)
@@ -22,7 +28,9 @@ final class SessionPresentation {
 
     func resetForNextSession() {
         showsStatistics = false
+        showsAllStatistics = false
         showsKeyboardPermissions = false
+        controlBar.hide()
         zoom = preferences.defaultZoom
     }
 }
@@ -45,7 +53,6 @@ class SessionWindow: NSWindow, NSWindowDelegate {
     private let controller: ControllerSessionEngine
     private var preferences: ControllerPreferences { presentation.preferences }
     private var transitioningFullScreen = false
-    private var hostName: String?
     private var currentSpaceRestore: (frame: CGRect, options: NSApplication.PresentationOptions,
                                       autosaveName: NSWindow.FrameAutosaveName)?
     /// Full screen that covers the screen in the current Space instead of a new one.
@@ -68,17 +75,15 @@ class SessionWindow: NSWindow, NSWindowDelegate {
             guard let self, isKeyWindow else { return false }
             return perform(shortcut)
         }
+        presentation.perform = { [weak self] in self?.perform($0) }
         updateTitle()
     }
 
-    /// The host's name, followed by「· 网络不稳定」while ICE is in its grace period (DKS-252).
+    /// The host's name, also before the session started and after it ended (DKS-545), followed by「· 网络不稳定」
+    /// while ICE is in its grace period (DKS-252).
     private func updateTitle() {
         withObservationTracking {
-            if let id = controller.sessionHostID,
-               let name = controller.hosts.first(where: { $0.installationID == id })?.name {
-                hostName = name
-            }
-            let name = hostName ?? "会话"
+            let name = controller.sessionWindowHostName ?? "会话"
             title = controller.isNetworkUnstable ? "\(name) · 网络不稳定" : name
         } onChange: { [weak self] in
             Task { @MainActor [weak self] in self?.updateTitle() }
@@ -133,6 +138,7 @@ class SessionWindow: NSWindow, NSWindowDelegate {
         setFrameAutosaveName("")
         presentation.showsKeyboardPermissions = false
         presentation.showsStatistics = false
+        presentation.controlBar.hide()
         presentation.fullScreenTopInset = fullScreenTopInset(on: screen)
         if isKeyWindow { NSApp.presentationOptions = fullScreenPresentationOptions }
         showsTitleBar(false)
@@ -166,6 +172,7 @@ class SessionWindow: NSWindow, NSWindowDelegate {
         currentSpaceRestore = nil
         NSApp.presentationOptions = restore.options
         presentation.fullScreenTopInset = nil
+        presentation.controlBar.hide()
         showsTitleBar(true)
         setFrame(restore.frame, display: true)
         if !restore.autosaveName.isEmpty { setFrameAutosaveName(restore.autosaveName) }
@@ -233,6 +240,7 @@ class SessionWindow: NSWindow, NSWindowDelegate {
         transitioningFullScreen = true
         presentation.showsKeyboardPermissions = false
         presentation.showsStatistics = false
+        presentation.controlBar.hide()
         presentation.fullScreenTopInset = fullScreenTopInset(on: screen)
     }
 
@@ -249,6 +257,7 @@ class SessionWindow: NSWindow, NSWindowDelegate {
 
     func windowWillExitFullScreen(_ notification: Notification) {
         transitioningFullScreen = true
+        presentation.controlBar.hide()
     }
 
     func windowDidExitFullScreen(_ notification: Notification) {

@@ -666,7 +666,7 @@ private let endScreenSettle: Duration = .milliseconds(800)
         let fixture = ControllerFixture(history: Self.history)
         try await fixture.connect(hosts: Self.hosts)
         try await fixture.startSession(with: host)
-        let video = try await pictureVideo()
+        let video = try await Self.pictureVideo()
 
         try await Snapshot.take("controller-session-01-picture", window: { sessionWindow(fixture, video: video, $0) })
 
@@ -674,9 +674,29 @@ private let endScreenSettle: Duration = .milliseconds(800)
         _ = await fixture.controller.sampleStatistics()
         fixture.peer.statistics = Self.statistics(seconds: 2)
         _ = await fixture.controller.sampleStatistics()
+        // DKS-545: the five figures the admin console also shows, and the rest after 「显示全部」.
         try await Snapshot.take("controller-session-02-statistics", window: {
             let window = sessionWindow(fixture, video: video, $0)
             window.presentation.showsStatistics = true
+            return window
+        })
+        try await Snapshot.take("controller-session-14-statistics-all", window: {
+            let window = sessionWindow(fixture, video: video, $0)
+            window.presentation.showsStatistics = true
+            window.presentation.showsAllStatistics = true
+            return window
+        })
+
+        // DKS-545: the control bar, out after the pointer rested at the top of the picture.
+        try await Snapshot.take("controller-session-15-control-bar", window: {
+            let window = sessionWindow(fixture, video: video, $0)
+            window.presentation.controlBar = .shown
+            return window
+        })
+        // A narrow window shows only the icons.
+        try await Snapshot.take("controller-session-16-control-bar-narrow", window: {
+            let window = sessionWindow(fixture, video: video, $0, size: CGSize(width: 360, height: 240))
+            window.presentation.controlBar = .shown
             return window
         })
 
@@ -705,6 +725,10 @@ private let endScreenSettle: Duration = .milliseconds(800)
         presentation.receive(.file(.progress(FileTransferProgress(
             id: UUID(), receiving: true, fileName: "截屏 2026-11-30 15.42.18.png", transferredBytes: 2_100_000,
             totalBytes: 4_800_000, remainingSeconds: nil))))
+        // DKS-545: a folder whose size is not known yet.
+        presentation.receive(.file(.progress(FileTransferProgress(
+            id: UUID(), receiving: false, fileName: "设计稿", transferredBytes: 0, totalBytes: 0,
+            remainingSeconds: nil))))
         // Long file names are shortened in the middle on purpose.
         try await Snapshot.take("controller-session-06-file-transfer", knownCutShort: ["正在发送 ", "正在接收 "],
                                 window: { sessionWindow(fixture, video: video, $0) })
@@ -774,9 +798,9 @@ private let endScreenSettle: Duration = .milliseconds(800)
         }
     }
 
-    private func sessionWindow(_ fixture: ControllerFixture, video: WebRTCVideo, _ appearance: NSAppearance.Name)
-        -> SnapshotSessionWindow {
-        let window = SnapshotSessionWindow(contentRect: CGRect(x: 0, y: 0, width: 960, height: 540),
+    private func sessionWindow(_ fixture: ControllerFixture, video: WebRTCVideo, _ appearance: NSAppearance.Name,
+                               size: CGSize = CGSize(width: 960, height: 540)) -> SnapshotSessionWindow {
+        let window = SnapshotSessionWindow(contentRect: CGRect(origin: .zero, size: size),
                                            controller: fixture.controller, defaults: fixture.defaults)
         // Without a session WebRTC has no track to draw: the window shows black.
         let showsPicture = fixture.controller.state.active || fixture.controller.reconnectStartedAt != nil
@@ -793,7 +817,7 @@ private let endScreenSettle: Duration = .milliseconds(800)
     }
 
     /// Feeds one 2560 × 1440 frame through WebRTC, so the session view has a picture size, as with a real host.
-    private func pictureVideo() async throws -> WebRTCVideo {
+    static func pictureVideo() async throws -> WebRTCVideo {
         let video = WebRTCVideo()
         let factory = RTCPeerConnectionFactory()
         let source = factory.videoSource()

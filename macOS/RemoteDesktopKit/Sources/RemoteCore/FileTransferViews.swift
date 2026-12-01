@@ -12,7 +12,7 @@ public struct FileTransferRows: View {
 
     public var body: some View {
         ForEach(presentation.activeFiles) { progress in
-            HStack(alignment: .center, spacing: 10) {
+            HStack(alignment: .center, spacing: 8) {
                 VStack(alignment: .leading, spacing: 3) {
                     let direction = progress.receiving ? "正在接收" : "正在发送"
                     Text(progress.fileName.isEmpty ? direction : "\(direction) \(progress.fileName)")
@@ -22,20 +22,32 @@ public struct FileTransferRows: View {
                     if progress.totalBytes > 0 {
                         ProgressView(value: Double(progress.transferredBytes), total: Double(progress.totalBytes))
                     }
-                    Text(detail(progress))
+                    Text(progress.statusDetail)
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
-                Button("取消") { cancel(progress.id) }
-                    .accessibilityLabel(progress.receiving ? "取消接收文件" : "取消发送文件")
+                .frame(maxWidth: .infinity, alignment: .leading)
+                // A small icon, like the cancel buttons of Safari's downloads (DKS-545).
+                Button { cancel(progress.id) } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 14))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.borderless)
+                .help("取消")
+                .accessibilityLabel(progress.receiving ? "取消接收文件" : "取消发送文件")
             }
         }
     }
+}
 
-    private func detail(_ progress: FileTransferProgress) -> String {
-        let sent = ByteCountFormatter.string(fromByteCount: Int64(progress.transferredBytes), countStyle: .binary)
-        let total = ByteCountFormatter.string(fromByteCount: Int64(progress.totalBytes), countStyle: .binary)
-        let remaining = progress.remainingSeconds.map {
+extension FileTransferProgress {
+    /// The line under the file's name. Until the size is known it says so, not 「0 KB / 0 KB」 (DKS-545).
+    var statusDetail: String {
+        guard totalBytes > 0 else { return "正在准备…" }
+        let sent = ByteCountFormatter.string(fromByteCount: Int64(transferredBytes), countStyle: .binary)
+        let total = ByteCountFormatter.string(fromByteCount: Int64(totalBytes), countStyle: .binary)
+        let remaining = remainingSeconds.map {
             Duration.seconds($0).formatted(.units(allowed: [.hours, .minutes, .seconds], width: .abbreviated,
                                                   maximumUnitCount: 2))
         }

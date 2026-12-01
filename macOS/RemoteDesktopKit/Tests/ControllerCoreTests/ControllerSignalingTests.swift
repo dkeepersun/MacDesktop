@@ -9865,3 +9865,63 @@ func theMainWindowSaysWhetherTheControllerKeepsTrying(
         #expect(controller.connectButton(for: card) == .disabled, "\(card.name)")
     }
 }
+
+// MARK: - Session window: control bar, statistics and title (DKS-545)
+
+/// E4: the session window is named after its host from the request on, before the session started, after the host
+/// refused it, and while the host is not listed.
+@Test(.timeLimit(.minutes(1))) @MainActor func theSessionWindowIsNamedAfterItsHostBeforeAndAfterTheSession() async throws {
+    let fixture = try await ControllerFixture()
+    defer { fixture.connection.finish() }
+    let controller = fixture.controller
+    #expect(controller.sessionWindowHostName == nil)
+    try #require(await controller.requestSession(with: fixture.host))
+    #expect(controller.state == .connecting)
+    #expect(controller.sessionHostID == "mini-1")
+    #expect(controller.sessionWindowHostName == "Mac mini")
+
+    let renamed = Device(role: .host, name: "书房的 Mac mini", installationID: "mini-1", online: true)
+    try await fixture.connection.deliver(SignalingMessage(.deviceList([renamed])))
+    #expect(controller.sessionWindowHostName == "书房的 Mac mini")
+
+    try await fixture.connection.deliver(SignalingMessage(.sessionRejected(reason: .hostPermissionsMissing)))
+    #expect(!controller.state.active)
+    #expect(controller.sessionHostID == nil)
+    #expect(controller.sessionWindowHostName == "书房的 Mac mini")
+
+    // No longer listed: the name it had when the session was requested.
+    try await fixture.connection.deliver(SignalingMessage(.deviceList([])))
+    #expect(controller.sessionWindowHostName == "Mac mini")
+}
+
+/// E2: the statistics overlay starts with the figures the admin console shows; 「显示全部」 adds the others.
+@Test(.timeLimit(.minutes(1))) @MainActor func theStatisticsSummaryHasTheFiguresTheAdminConsoleShows() async throws {
+    let fixture = try await ControllerFixture()
+    defer { fixture.connection.finish() }
+    try await fixture.startSession()
+    fixture.peer.report = PeerStatistics(
+        inboundVideo: .init(id: "video", timestampSeconds: 10, framesPerSecond: 42, framesDecoded: 80,
+                            bytesReceived: 1_000, packetsReceived: 200, packetsLost: 10),
+        selectedCandidatePair: .init(localType: .host, remoteType: .serverReflexive, roundTripTimeSeconds: 0.025)
+    )
+    _ = try #require(await fixture.controller.sampleStatistics())
+    fixture.peer.report = PeerStatistics(
+        inboundVideo: .init(id: "video", timestampSeconds: 12, framesPerSecond: nil, framesDecoded: 200,
+                            bytesReceived: 501_000, packetsReceived: 295, packetsLost: 15, frameWidth: 1280,
+                            frameHeight: 720),
+        selectedCandidatePair: .init(localType: .host, remoteType: .relay, roundTripTimeSeconds: 0.125)
+    )
+    let statistics = try #require(await fixture.controller.sampleStatistics())
+
+    let summary = statistics.summaryFields
+    #expect(summary.map(\.label) == ["网络往返延迟", "帧率", "码率", "丢包", "连接路径"])
+    #expect(summary.map(\.value) == [
+        "\(125.formatted()) 毫秒", "\(60.formatted()) 帧/秒", "\(2.formatted()) 兆比特/秒",
+        0.05.formatted(.percent.precision(.fractionLength(1))), "中继",
+    ])
+    let all = statistics.connectionFields(inputEchoRTT: nil)
+    let others = statistics.otherConnectionFields(inputEchoRTT: nil)
+    #expect(others.map(\.label) == all.map(\.label).filter { !summary.map(\.label).contains($0) })
+    #expect(others.count + summary.count == all.count)
+    #expect(others.contains { $0.label == "分辨率" && $0.value == "1280 × 720" })
+}

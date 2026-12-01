@@ -155,8 +155,14 @@ struct FakeAccountService: AccountService {
     let transferChannel: (any TransferChannel)? = nil
     var statistics = PeerStatistics()
 
+    /// What reached the host over the input channel, for the session window's input checks (DKS-545).
+    private(set) var inputSent: [InputMessage] = []
+
     func sendPointer(_ message: InputMessage) -> Bool { false }
-    func sendInput(_ message: InputMessage) -> Bool { true }
+    func sendInput(_ message: InputMessage) -> Bool {
+        inputSent.append(message)
+        return true
+    }
     func sendSessionVideo(_ request: SessionVideoRequest) -> Bool { true }
     func setRemoteDescription(_ sdp: String, type: SessionDescriptionType) async throws {}
     func makeAnswer() async throws -> String { "answer" }
