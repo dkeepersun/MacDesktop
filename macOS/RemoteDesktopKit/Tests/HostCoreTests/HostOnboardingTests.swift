@@ -377,6 +377,26 @@ enum HostLaunchSetup: CaseIterable, Sendable {
     #expect(host.onboarding.needsAttention)
 }
 
+/// Signing out stops the permission checks but keeps the last result: a permission that was missing then is not
+/// listed in the menu any more, whose 「权限」 row offers signing in instead (DKS-547).
+@Test(.timeLimit(.minutes(1))) @MainActor func signingOutWithAPermissionMissingListsNoPermissions() async throws {
+    let storage = MemoryCredentialStorage()
+    try await signIn(storage)
+    let host = try OnboardingFixture(storage: storage, accessibilityGranted: false)
+    host.launch()
+    try await waitUntil { host.engine.permissions.screenRecording == .available }
+    #expect(host.engine.menuStatus(goService: host.signaling.connectionState).showsPermissionDetails)
+
+    await host.signaling.signOut(engine: host.engine)
+    try await waitUntil { host.onboarding.step == .signIn }
+    await settle()
+    // The missing permission is still on record; only the stopped checks keep it out of the menu.
+    #expect(!host.engine.permissions.accessibility)
+    let menu = host.engine.menuStatus(goService: host.signaling.connectionState)
+    #expect(menu.permissions.detail == "登录后检测")
+    #expect(!menu.showsPermissionDetails)
+}
+
 /// Granting screen recording that takes effect only after a restart passes through a check: that is the same
 /// problem, not a new one, so the closed window stays closed.
 @Test(.timeLimit(.minutes(1))) @MainActor func screenRecordingThatNeedsARestartIsNotANewProblem() async throws {
