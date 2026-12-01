@@ -320,7 +320,8 @@ struct ControllerMainWindow: View {
             case .disabled:
                 connectButton(host).buttonStyle(.bordered).disabled(true)
             case .hidden:
-                EmptyView()
+                // Keeps the button's height, so 「上次连接」 sits on the same line as on the other cards of the row.
+                connectButton(host).buttonStyle(.bordered).hidden().accessibilityHidden(true)
             }
         }
     }
