@@ -192,7 +192,7 @@ type createShareCode struct {
 	envelope
 }
 
-// deleteShareCode retires the sending host's share code: the host sends it as it signs out.
+// deleteShareCode deletes the sending host's share code: the host sends it as it signs out.
 type deleteShareCode struct {
 	envelope
 }

@@ -5539,10 +5539,13 @@ private let accountServerAddress = "https://desktop.example:9443"
                   serverAddress: accountServerAddress, storage: storage, makeService: { _ in FakeAccountService() })
 }
 
-/// Registers, then stays open until closed, or throws `exit` when given one.
+/// Registers, then stays open until closed, or throws `exit` when given one. It sends nothing after the registration,
+/// like a Go service that predates share codes, or one whose `shareCodeState` has not arrived yet.
 @MainActor private final class AccountSocket: SignalingConnection {
     private let closed = AsyncStream.makeStream(of: Void.self)
     private(set) var sent: [SignalingMessage] = []
+    /// What went out with the close, which `sent` does not see (DKS-499).
+    private(set) var finalMessages: [SignalingMessage] = []
     private(set) var closeCodes: [NWProtocolWebSocket.CloseCode.Defined] = []
     private let exit: SignalingExit?
 
@@ -5550,8 +5553,9 @@ private let accountServerAddress = "https://desktop.example:9443"
 
     func send(_ message: SignalingMessage) async throws { sent.append(message) }
 
-    func close(with code: NWProtocolWebSocket.CloseCode.Defined, finalMessage _: SignalingMessage?) async {
+    func close(with code: NWProtocolWebSocket.CloseCode.Defined, finalMessage: SignalingMessage?) async {
         closeCodes.append(code)
+        if let finalMessage { finalMessages.append(finalMessage) }
         closed.continuation.finish()
     }
 
@@ -6549,7 +6553,7 @@ private func hostStates(in sent: [SignalingMessage]) -> [[HostStatus]] {
     await signaling.signOut(engine: engine)
     #expect(signaling.shareCode == HostShareCodeStatus())
     #expect(keychain.load() == nil)
-    // The Go service retires the code too, with the message sent before the close.
+    // The Go service deletes the code too, with the message sent before the close.
     #expect(socket.finalMessages == [SignalingMessage(.deleteShareCode)])
 }
 
@@ -6561,7 +6565,23 @@ private func hostStates(in sent: [SignalingMessage]) -> [[HostStatus]] {
     try await waitUntil { signaling.connectionState == .connected }
     await signaling.signOut(engine: engine)
     #expect(socket.closeCodes == [.goingAway])
+    // `deleteShareCode` would go out with the close, not through `send` (DKS-499).
+    #expect(socket.finalMessages.isEmpty)
     #expect(!socket.sent.contains { $0.kind == .deleteShareCode })
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func signingOutBeforeTheGoServiceSaysWhichShareCodeIsCurrentStillDeletesIt() async throws {
+    let keychain = MemoryShareCodeStore(HostShareCode(code: "7K3M-Q9TD-2XWB", codeID: "code-1"))
+    let signaling = HostSignaling(account: await signedInHost(), shareCodes: keychain)
+    let engine = makeEngine(signaling)
+    // Registered, but the `shareCodeState` that follows the registration has not arrived (DKS-499).
+    let socket = AccountSocket()
+    signaling.connect(engine: engine, name: "Mac mini", installationID: "host-1") { socket }
+    try await waitUntil { signaling.connectionState == .connected }
+    #expect(!signaling.shareCode.available)
+    await signaling.signOut(engine: engine)
+    #expect(socket.finalMessages == [SignalingMessage(.deleteShareCode)])
+    #expect(keychain.load() == nil)
 }
 
 // MARK: - Screen thumbnails for the controllers' host cards (DKS-515)
