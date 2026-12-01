@@ -335,7 +335,19 @@ private let customAddress = "https://go.example.com:9443"
         // The row under the pointer, as `HostMenuRowStyle` draws it while hovering (DKS-547 G1).
         try await Snapshot.take("host-menu-12-highlighted-rows") { HighlightedMenuRows() }
 
-        for fixture in [signedOut, idle, unreachable, readOnly] { await fixture.finish() }
+        // DKS-543: refused for its version after it was set up. The Go service row in the host group says so and
+        // opens the host window, which the red dot marks.
+        let outdated = try await outdatedHost(signedInBefore: true)
+        try await Snapshot.take("host-menu-13-needs-update") { menu(outdated) }
+        let contents = try await Snapshot.contents { menu(outdated) }
+        // In the host group: after the session's rows, right above 「权限」 and 「打开主机窗口…」.
+        let row = try #require(contents.buttons.firstIndex { $0.contains("需要更新主机 · 请升级到 0.4 或更高版本") })
+        let window = try #require(contents.buttons.firstIndex(of: "打开主机窗口…"))
+        #expect(contents.buttons[row].hasPrefix("Go 服务"))
+        #expect(row < window)
+        #expect(outdated.onboarding.needsAttention)
+
+        for fixture in [signedOut, idle, unreachable, readOnly, outdated] { await fixture.finish() }
     }
 
     /// DKS-547: the session, the host and the app in that order; no 「退出登录」; the permissions listed only with

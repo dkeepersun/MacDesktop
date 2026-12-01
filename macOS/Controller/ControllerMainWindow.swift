@@ -101,7 +101,8 @@ struct ControllerMainWindow: View {
 
     private var hostCards: some View {
         VStack(spacing: 0) {
-            if signedInAndConnected {
+            // Also while offline with something to say, such as why a shared host was not removed (DKS-543).
+            if signedInAndConnected || account.credential != nil && controller.shareCodeNotice != nil {
                 shareCodeRow
                 Divider()
             }

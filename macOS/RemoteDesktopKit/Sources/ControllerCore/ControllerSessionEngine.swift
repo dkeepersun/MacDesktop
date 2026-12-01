@@ -1913,10 +1913,16 @@ enum MouseInputDropReason: String {
     /// 「移除」 on a shared host's card works only while connected, like 「连接」 (DKS-543): a card kept from a lost
     /// connection would stay until the Go service sends its list again, although its code was gone.
     public func canRemoveSharedHost(_ host: Device) -> Bool { host.shared && signalingReady }
+    static let removeSharedHostOfflineNotice = "连上 Go 服务后才能移除别人分享的主机。"
 
-    /// Gives up a host another account shared, and forgets its code.
+    /// Gives up a host another account shared, and forgets its code. The connection may go while the user confirms:
+    /// then nothing is removed, and the share code row says why, like adding a code while offline.
     public func removeSharedHost(_ host: Device) {
-        guard canRemoveSharedHost(host), let socket else { return }
+        guard host.shared else { return }
+        guard canRemoveSharedHost(host), let socket else {
+            shareCodeNotice = Self.removeSharedHostOfflineNotice
+            return
+        }
         updateSharedHostCodes { $0.entries.removeAll { $0.hostInstallationID == host.installationID } }
         Task { try? await socket.send(SignalingMessage(.removeSharedHost(hostInstallationID: host.installationID))) }
     }

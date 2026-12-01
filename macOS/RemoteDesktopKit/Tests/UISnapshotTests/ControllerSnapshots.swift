@@ -253,6 +253,12 @@ private let endScreenSettle: Duration = .milliseconds(800)
         #expect(!kept.contains("暂无主机"))
         #expect(kept.contains("书房的 Mac mini") && kept.contains("客厅 Mac mini"))
         #expect(kept.texts.contains { $0.value.hasPrefix("正在重新连接 Go 服务…") })
+        // Confirmed 「移除」 after the connection went: the window says why nothing happened.
+        offline.controller.removeSharedHost(Self.hosts[7])
+        let notRemoved = try await Snapshot.contents { main(offline) }
+        #expect(notRemoved.contains("连上 Go 服务后才能移除别人分享的主机。"))
+        try await Snapshot.take("controller-main-11-not-removed-offline", .window("控制端", resizable: true),
+                                size: CGSize(width: 660, height: 400)) { main(offline) }
         offline.finish()
 
         // One short sentence on the card, the rest behind 「详情」.

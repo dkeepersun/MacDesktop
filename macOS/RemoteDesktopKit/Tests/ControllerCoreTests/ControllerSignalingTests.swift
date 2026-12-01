@@ -9757,8 +9757,14 @@ private func steadyRelayedReport(_ sessionID: String) -> SessionStats {
     try #require(await eventually { controller.listedHostsAreStale })
     #expect(controller.listedHosts.contains(sharedHost))
     #expect(!controller.canRemoveSharedHost(sharedHost))
+    // The connection went while the user confirmed: nothing is removed, and the window says why.
+    #expect(controller.shareCodeNotice == nil)
     controller.removeSharedHost(sharedHost)
     #expect(codes.load()?.entries.map(\.code) == ["7K3M-Q9TD-2XWB"])
+    #expect(controller.shareCodeNotice == "连上 Go 服务后才能移除别人分享的主机。")
+    controller.dismissShareCodeNotice()
+    controller.removeSharedHost(accountHost)
+    #expect(controller.shareCodeNotice == nil, "not a shared host: nothing to say")
 
     clock.advance(to: 1)
     try await second.waitForRegistration()
