@@ -22,7 +22,12 @@ public final class MemoryDefaults: UserDefaults, @unchecked Sendable {
 
     public override func object(forKey key: String) -> Any? { lock.withLock { values[key] } }
 
+    /// Like `UserDefaults`, which throws `NSInvalidArgumentException`, takes property list values only.
     public override func set(_ value: Any?, forKey key: String) {
+        if let value {
+            precondition(PropertyListSerialization.propertyList(value, isValidFor: .binary),
+                         "\(key): \(type(of: value)) is not a property list value")
+        }
         lock.withLock { values[key] = value }
     }
 
@@ -60,7 +65,7 @@ public enum TestPreferences {
     static let memorySuite = "RemoteDesktopKitTests.memory"
 
     /// Each test's suite prefix, separator included.
-    public static let prefixes = [
+    static let prefixes = [
         "ControllerSettingsTests-",
         "HostLoginItemSettingsTests.",
         "HostOnboardingTests.",
@@ -74,19 +79,24 @@ public enum TestPreferences {
 
     private static let scheduled = Mutex(false)
 
-    /// Whether a file in `~/Library/Preferences` is one the tests left behind.
-    public static func isLeftover(_ file: String) -> Bool {
+    /// `~/Library/Preferences`, where `UserDefaults` suites are written.
+    public static let userPreferences = FileManager.default.homeDirectoryForCurrentUser
+        .appending(path: "Library/Preferences", directoryHint: .isDirectory)
+
+    private static func isLeftover(_ file: String) -> Bool {
         file.hasSuffix(".plist") && prefixes.contains { file.hasPrefix($0) }
     }
 
-    /// Deletes the leftover plists. No test writes one any more, so cfprefsd holds none of them and does not
-    /// write them back.
-    public static func deleteLeftovers() {
-        let preferences = FileManager.default.homeDirectoryForCurrentUser
-            .appending(path: "Library/Preferences", directoryHint: .isDirectory)
-        let files = (try? FileManager.default.contentsOfDirectory(atPath: preferences.path)) ?? []
-        for file in files where isLeftover(file) {
-            try? FileManager.default.removeItem(at: preferences.appending(path: file))
+    /// Deletes the leftover plists in `directory`: regular files only, never a directory or a symbolic link (whose
+    /// attributes `attributesOfItem` reads without following it). No test writes one any more, so cfprefsd holds
+    /// none of them and does not write them back.
+    public static func deleteLeftovers(in directory: URL = userPreferences) {
+        let files = FileManager.default
+        for name in (try? files.contentsOfDirectory(atPath: directory.path)) ?? [] where isLeftover(name) {
+            let file = directory.appending(path: name)
+            guard let type = try? files.attributesOfItem(atPath: file.path)[.type] as? FileAttributeType,
+                  type == .typeRegular else { continue }
+            try? files.removeItem(at: file)
         }
     }
 
