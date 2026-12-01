@@ -155,7 +155,19 @@ public enum HostSessionState: Equatable, Sendable {
     private static let displaySwitchSettleTime: Duration = .seconds(1)
 
     public private(set) var state = HostSessionState.idle {
-        didSet { if state.active != oldValue.active { reportStatus() } }
+        didSet {
+            guard state.active != oldValue.active else { return }
+            if !state.active { lastSessionActivityAt = now() }
+            reportStatus()
+        }
+    }
+    /// When a session request last arrived, refused ones included, or a session last ended (DKS-504).
+    @ObservationIgnored private(set) var lastSessionActivityAt: ContinuousClock.Instant?
+    /// The host is about to install an update (DKS-504): it reports `updating` and refuses every session request.
+    /// The Go service does not let a host end a session with `hostBusy`, so the refusal is `hostEndedSession`, as
+    /// for a controller the host disconnected a moment ago.
+    @ObservationIgnored var isUpdating = false {
+        didSet { if isUpdating != oldValue { reportStatus() } }
     }
     public private(set) var controllerName: String?
     private var controllerInstallationID: String?
@@ -518,7 +530,12 @@ public enum HostSessionState: Equatable, Sendable {
 
     private func handle(_ message: SignalingMessage) -> Task<Void, Error>? {
         guard !isShuttingDown else { return nil }
+        if message.kind == .sessionStarted { lastSessionActivityAt = now() }
         switch message.payload {
+        case let .sessionStarted(id, _, _, _, _, _) where isUpdating:
+            return Task { [send] in
+                try await send(SignalingMessage(.sessionEnded(sessionID: id, reason: .hostEndedSession)))
+            }
         case let .sessionStarted(id, iceServers, name, installationID, reconnecting, _)
             where session == nil && admission == nil:
             if let installationID, let expiresAt = recentlyDisconnectedControllers[installationID], now() < expiresAt {
@@ -1222,6 +1239,11 @@ public enum HostSessionState: Equatable, Sendable {
         sessionAwaitingEndReasonID = nil
         _ = finish(.networkInterrupted, notify: false)
         await cleanupTask?.value
+    }
+
+    /// Ends the current session for an update the owner chose to install now (DKS-504).
+    func endForUpdate() -> Task<Void, Never>? {
+        endOnPurpose(.hostEndedSession)
     }
 
     /// Ends the current session before the host signs out. Unlike shutdown, the engine keeps running.
@@ -2003,6 +2025,7 @@ public enum HostSessionState: Equatable, Sendable {
         }
         if !permissions.accessibility { status.append(.accessibilityMissing) }
         if state.active { status.append(.inSession) }
+        if isUpdating { status.append(.updating) }
         return status
     }
 

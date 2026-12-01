@@ -72,7 +72,7 @@ xcrun notarytool store-credentials mac-desktop-notary --apple-id <你的 Apple I
 
 ## 自动更新用的 Sparkle
 
-两个 App 都通过 SPM 链接 Sparkle 2（版本固定在 Xcode 工程里，当前 2.10.1；发布脚本用的 Sparkle 命令行工具必须是同一版本）。控制端已经启用自动更新（DKS-503），主机暂时只链接、不启用（DKS-504）。
+两个 App 都通过 SPM 链接 Sparkle 2（版本固定在 Xcode 工程里，当前 2.10.1；发布脚本用的 Sparkle 命令行工具必须是同一版本）。控制端（DKS-503）和主机（DKS-504）都已经启用自动更新。主机的 Info.plist 指向 `appcast-host.xml`，空闲 5 分钟后自己安装，见 `docs/ARCHITECTURE.md`「主机 App」。
 
 - **公钥**：`macOS/Config/Updates.xcconfig` 里只有一行 `SPARKLE_PUBLIC_ED_KEY =`，两个 App 的 Info.plist 用它填 `SUPublicEDKey`。值为空时 App 不启动 updater。生成密钥并写入公钥由机主运行 DKS-502 的设置脚本完成。
 - **去掉 XPC 服务、重签 Sparkle**：两个 App 都不用 App Sandbox，用不到 Sparkle 的 Installer、Downloader 两个 XPC 服务。两个 target 的最后一个构建阶段「Prepare embedded Sparkle」运行 `scripts/prepare-embedded-sparkle.sh`：删掉 `Sparkle.framework` 里的 `XPCServices`，再用这次构建的签名身份（`EXPANDED_CODE_SIGN_IDENTITY`，Developer ID、Apple Development 或 CI 的 ad hoc 都一样）和 Hardened Runtime 重签 `Autoupdate`、`Updater.app` 和 framework 本身，之后 Xcode 才签整个 App。Xcode 自己只重签嵌入的 framework，不碰里面的这两个辅助程序，所以这一步不能省。`scripts/release.sh` 的 `OTHER_CODE_SIGN_FLAGS=--timestamp` 也会传给这一步。`release.sh` 和 `verify.sh` 给 `xcodebuild` 设了单独的 `CFFIXED_USER_HOME`，Xcode 又把它当作 `HOME` 传给构建阶段；在这个 `HOME` 下钥匙串搜索列表里只有系统钥匙串，`codesign` 找不到证书（DKS-539）。所以这一步用登录用户真正的主目录运行 `codesign`，和 Xcode 自己签名时看到的钥匙串一致。

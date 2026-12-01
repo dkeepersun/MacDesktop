@@ -12,6 +12,8 @@ public enum HostStatus: String, Codable, CaseIterable, Sendable {
     case accessibilityMissing
     /// The host is in a session. The Go service names the controller in the host's `inUseBy`.
     case inSession
+    /// The host is installing an update and refuses sessions until it is back (DKS-504).
+    case updating
 }
 
 /// The controller in a session with a host, as the Go service names it in the device list.

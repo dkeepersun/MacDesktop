@@ -114,9 +114,15 @@ func endReasonText(reason disconnectReason) string {
 // The controller's host card labels (DKS-276, ControllerCore's HostCardStatus.swift), in its order.
 const hostInUseLabel = "正被 %s 使用"
 
-var hostStatusOrder = []string{"screenRecordingMissing", "screenLocked", "accessibilityMissing", "localUserActive"}
+// A host installing an update (DKS-504) shows it first, before the session's controller.
+const hostStatusUpdating = "updating"
+
+var hostStatusOrder = []string{
+	hostStatusUpdating, "screenRecordingMissing", "screenLocked", "accessibilityMissing", "localUserActive",
+}
 
 var hostStatusLabels = map[string]string{
+	hostStatusUpdating:       "正在更新",
 	"screenRecordingMissing": "无法显示画面",
 	"screenLocked":           "已锁屏",
 	"accessibilityMissing":   "只能看",
@@ -133,11 +139,14 @@ type consoleHostStatus struct {
 // does not know as they are. inUseBy names the controller of its session, if it has one.
 func hostStatusShown(status []string, inUseBy string) []consoleHostStatus {
 	var shown []consoleHostStatus
+	if slices.Contains(status, hostStatusUpdating) {
+		shown = append(shown, consoleHostStatus{Code: hostStatusUpdating, Label: hostStatusLabels[hostStatusUpdating]})
+	}
 	if slices.Contains(status, hostStatusInSession) && inUseBy != "" {
 		shown = append(shown, consoleHostStatus{Code: hostStatusInSession, Label: fmt.Sprintf(hostInUseLabel, inUseBy)})
 	}
 	for _, code := range hostStatusOrder {
-		if slices.Contains(status, code) {
+		if code != hostStatusUpdating && slices.Contains(status, code) {
 			shown = append(shown, consoleHostStatus{Code: code, Label: hostStatusLabels[code]})
 		}
 	}
