@@ -265,6 +265,8 @@ public enum HostSessionState: Equatable, Sendable {
     @ObservationIgnored private var thumbnails: HostThumbnailReporter?
     /// The setting 「向控制端显示屏幕缩略图」, on by default; false for a host that cannot take thumbnails.
     public private(set) var showsThumbnails = false
+    /// The setting 「也给分享码用户看缩略图」, off by default (DKS-515 人工裁定).
+    public private(set) var showsThumbnailsToShareCodeUsers = false
     /// Reads how long ago the Mac mini's keyboard or mouse was used. Only a host given it reports its state.
     private let secondsSinceLocalInput: (@MainActor () -> TimeInterval)?
     /// The signaling connection the host has registered on, which its state reports go to (DKS-276), and what
@@ -413,9 +415,10 @@ public enum HostSessionState: Equatable, Sendable {
         if let thumbnails {
             let reporter = HostThumbnailReporter(source: thumbnails, canCapture: { [weak self] in
                 self?.mayCaptureThumbnail ?? false
-            }, now: now)
+            }, now: now, pendingStateReport: { [weak self] in self?.statusReports?.last })
             self.thumbnails = reporter
             showsThumbnails = reporter.enabled
+            showsThumbnailsToShareCodeUsers = reporter.showsToShareCodeUsers
         }
         screenLock?.onChange = { [weak self] in
             self?.refreshCaptureInterruption(restart: true)
@@ -2082,6 +2085,14 @@ extension HostSessionEngine {
         guard let thumbnails else { return }
         thumbnails.setEnabled(shows)
         showsThumbnails = thumbnails.enabled
+    }
+
+    /// Turns 「也给分享码用户看缩略图」 on or off. Off tells the Go service at once to take the thumbnail back from the
+    /// controllers there with a share code.
+    public func setShowsThumbnailsToShareCodeUsers(_ shows: Bool) {
+        guard let thumbnails else { return }
+        thumbnails.setShowsToShareCodeUsers(shows)
+        showsThumbnailsToShareCodeUsers = thumbnails.showsToShareCodeUsers
     }
 
     /// The host takes thumbnails only without a session, so they never touch a session's capture, and only while it

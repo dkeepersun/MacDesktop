@@ -1169,7 +1169,10 @@ enum MouseInputDropReason: String {
         socket = nil
         signalingReady = false
         serviceProtocolVersion = nil
-        if !keepingHosts { hosts = [] }
+        if !keepingHosts {
+            hosts = []
+            hostThumbnails = [:]
+        }
         cancelReconnectRequest()
     }
 

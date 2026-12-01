@@ -228,14 +228,17 @@ func inputChannelRejectsMalformedHostVideoDiagnostics(_ json: String) {
         let data = try Data(contentsOf: protocolFixtureRoot.appending(path: "signaling/\(name)"))
         return try JSONDecoder().decode(SignalingMessage.self, from: data).payload
     }
-    guard case let .hostThumbnail(.image(thumbnail)) = try decode("host-thumbnail.json") else {
+    guard case let .hostThumbnail(report) = try decode("host-thumbnail.json"), case let .image(thumbnail) = report.update
+    else {
         Issue.record("host-thumbnail.json is not a thumbnail")
         return
     }
+    #expect(report.showToShareCodeUsers)
     #expect(thumbnail.jpeg.starts(with: [0xFF, 0xD8, 0xFF]))
     #expect(thumbnail.capturedAt == Date(timeIntervalSince1970: 1_796_025_600))
     #expect((thumbnail.width, thumbnail.height) == (320, 200))
-    #expect(try decode("host-thumbnail-cleared.json") == .hostThumbnail(.cleared))
+    #expect(try decode("host-thumbnail-cleared.json") == .hostThumbnail(HostThumbnailReport(.cleared, showToShareCodeUsers: false)))
+    #expect(try decode("host-thumbnail-share-code-users.json") == .hostThumbnail(HostThumbnailReport(nil, showToShareCodeUsers: true)))
     #expect(try decode("host-thumbnails.json") == .hostThumbnails([
         HostThumbnailNotice(hostInstallationID: "host-1", update: .image(thumbnail)),
         HostThumbnailNotice(hostInstallationID: "host-2", update: .cleared),

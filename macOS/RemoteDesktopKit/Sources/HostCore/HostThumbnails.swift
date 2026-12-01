@@ -18,7 +18,8 @@ public struct HostThumbnailImage: Equatable, Sendable {
     }
 }
 
-/// How the host takes its screen thumbnails, and where it keeps the setting 「向控制端显示屏幕缩略图」.
+/// How the host takes its screen thumbnails, and where it keeps the settings 「向控制端显示屏幕缩略图」 and
+/// 「也给分享码用户看缩略图」.
 public struct HostThumbnailing {
     public var capture: @MainActor () async throws -> HostThumbnailImage
     public var sleep: @MainActor (Duration) async throws -> Void
@@ -40,17 +41,24 @@ public struct HostThumbnailing {
 
 /// Sends the host's screen thumbnail to the Go service (DKS-515): once it registers, every 60 seconds while it may
 /// capture, and as soon as it may again after a session, a locked screen or missing permission kept it from it. A
-/// picture the same as the last one sent is not sent again. Turning thumbnails off sends `cleared` and stops.
+/// picture the same as the last one sent is not sent again. Turning thumbnails off sends `cleared` and stops. Every
+/// message says whether share code users may see the thumbnail (DKS-515 人工裁定, off by default), and changing
+/// that alone sends a message without a picture: the Go service decides who gets it.
 @MainActor final class HostThumbnailReporter {
     static let interval: Duration = .seconds(60)
     /// The Go service drops a host's thumbnails that come sooner than this after the last one it kept.
     static let spacing: Duration = .seconds(20)
     static let enabledKey = "showsScreenThumbnails"
+    static let shareCodeUsersKey = "showsScreenThumbnailsToShareCodeUsers"
 
     private let source: HostThumbnailing
     private let canCapture: @MainActor () -> Bool
     private let now: @MainActor () -> ContinuousClock.Instant
+    /// The state report still on its way, which a thumbnail must not overtake: the Go service drops thumbnails
+    /// while the host reports its screen locked.
+    private let pendingStateReport: @MainActor () -> Task<Void, Never>?
     private(set) var enabled: Bool
+    private(set) var showsToShareCodeUsers: Bool
     private var connection: (any SignalingConnection)?
     /// The last picture sent on this connection, and when: the Go service keeps the latest only.
     private var lastDigest: SHA256.Digest?
@@ -62,11 +70,14 @@ public struct HostThumbnailing {
     private var lastSend: Task<Void, Never>?
 
     init(source: HostThumbnailing, canCapture: @escaping @MainActor () -> Bool,
-         now: @escaping @MainActor () -> ContinuousClock.Instant) {
+         now: @escaping @MainActor () -> ContinuousClock.Instant,
+         pendingStateReport: @escaping @MainActor () -> Task<Void, Never>? = { nil }) {
         self.source = source
         self.canCapture = canCapture
         self.now = now
+        self.pendingStateReport = pendingStateReport
         enabled = source.defaults?.object(forKey: Self.enabledKey) as? Bool ?? true
+        showsToShareCodeUsers = source.defaults?.object(forKey: Self.shareCodeUsersKey) as? Bool ?? false
     }
 
     /// The host registered on `connection`: a new Go service connection has no thumbnail of it yet.
@@ -86,10 +97,14 @@ public struct HostThumbnailing {
         lastSend = nil
     }
 
-    /// A session ended: the cards show the screen as it is now, not as before the session.
+    /// A session ended: the cards show the screen as it is now, not as before the session. The engine is still
+    /// tearing the session down, so the capture comes a moment later, and checks again then.
     func sessionEnded() {
         due = true
-        conditionsChanged()
+        guard enabled, connection != nil, !capturing else { return }
+        let earliest = earliestSend
+        if let timer, timer.fires <= earliest { return }
+        schedule(at: earliest)
     }
 
     /// Whether the host may capture changed: take an owed capture now, if it may.
@@ -113,6 +128,15 @@ public struct HostThumbnailing {
             lastDigest = nil
             send(.cleared)
         }
+    }
+
+    /// 「也给分享码用户看缩略图」: the Go service passes the thumbnail it has on to share code users, or tells them
+    /// to drop it, as soon as it learns.
+    func setShowsToShareCodeUsers(_ shows: Bool) {
+        guard shows != showsToShareCodeUsers else { return }
+        showsToShareCodeUsers = shows
+        source.defaults?.set(shows, forKey: Self.shareCodeUsersKey)
+        send(nil)
     }
 
     private var earliestSend: ContinuousClock.Instant {
@@ -173,13 +197,17 @@ public struct HostThumbnailing {
         schedule(at: now() + Self.interval)
     }
 
-    /// Each send waits for the one before on the same connection, so the Go service ends with the latest.
-    private func send(_ update: HostThumbnailUpdate) {
+    /// Each send waits for the one before on the same connection, so the Go service ends with the latest, and for
+    /// the state report the host made before it.
+    private func send(_ update: HostThumbnailUpdate?) {
         guard let connection else { return }
         let previous = lastSend
+        let stateReport = pendingStateReport()
+        let report = HostThumbnailReport(update, showToShareCodeUsers: showsToShareCodeUsers)
         lastSend = Task {
             await previous?.value
-            try? await connection.send(SignalingMessage(.hostThumbnail(update)))
+            await stateReport?.value
+            try? await connection.send(SignalingMessage(.hostThumbnail(report)))
         }
     }
 }

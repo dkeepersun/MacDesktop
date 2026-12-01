@@ -9431,3 +9431,19 @@ private func steadyRelayedReport(_ sessionID: String) -> SessionStats {
     try await connection.deliver(SignalingMessage(.deviceList([mini()])))
     #expect(try preview() == .placeholder(initial: "M"))
 }
+
+@Test(.timeLimit(.minutes(1))) @MainActor func signingOutForgetsTheHostThumbnails() async throws {
+    let (controller, _, connection, _) = try await signedInSession(
+        ControllerCredentialStorage(), clock: ReconnectClock(), peer: AnswerPeer()
+    )
+    defer { connection.finish() }
+    let picture = HostThumbnail(jpeg: Data([0xFF, 0xD8, 0xFF, 1]), capturedAt: Date(timeIntervalSince1970: 1_800_000_000),
+                                width: 320, height: 200)
+    try await connection.deliver(SignalingMessage(.hostThumbnails([
+        HostThumbnailNotice(hostInstallationID: accountHost.installationID, update: .image(picture)),
+    ])))
+    #expect(controller.hostPreview(for: accountHost) == .thumbnail(picture))
+
+    await controller.signOut()
+    #expect(controller.hostPreview(for: accountHost) == .placeholder(initial: "M"))
+}

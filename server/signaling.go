@@ -53,9 +53,11 @@ type registeredDevice struct {
 	// (DKS-508), by host installation ID, with the ID of the code that granted each. They last while
 	// the controller is connected: it sends its codes again after it registers.
 	sharedHosts map[string]string
-	// An online host's latest screen thumbnail (DKS-515), in memory only, and when the last one was kept.
-	thumbnail   *hostThumbnailNotice
-	thumbnailAt time.Time
+	// An online host's latest screen thumbnail (DKS-515), in memory only, when the last one was kept, and whether
+	// the host lets share code users see it.
+	thumbnail               *hostThumbnailNotice
+	thumbnailAt             time.Time
+	thumbnailShareCodeUsers bool
 }
 
 // sharesHost reports whether a controller holds a share code grant for the host.
@@ -432,6 +434,7 @@ func (s *signaling) handle(p *peer, message any) error {
 		}
 		if !entry.reportsState || !slices.Equal(status, entry.status) {
 			entry.status, entry.reportsState = status, true
+			s.hostStateChanged(p.id, entry)
 			s.broadcastDevices(entry.accountID)
 		}
 	case *createShareCode:

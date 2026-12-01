@@ -6605,11 +6605,13 @@ private let thumbnailWallClock = Date(timeIntervalSince1970: 1_800_000_000)
         )
     }
 
-    var sentThumbnails: [HostThumbnailUpdate] {
+    var sentReports: [HostThumbnailReport] {
         connection.sent.compactMap { message in
-            if case let .hostThumbnail(update) = message.payload { update } else { nil }
+            if case let .hostThumbnail(report) = message.payload { report } else { nil }
         }
     }
+
+    var sentThumbnails: [HostThumbnailUpdate] { sentReports.compactMap(\.update) }
 
     func picture(_ picture: UInt8) -> HostThumbnailUpdate {
         .image(HostThumbnail(jpeg: Data([0xFF, 0xD8, 0xFF, picture]), capturedAt: thumbnailWallClock, width: 320, height: 200))
@@ -6674,10 +6676,10 @@ private let thumbnailWallClock = Date(timeIntervalSince1970: 1_800_000_000)
     try await fixture.nextMinute()
     #expect(fixture.camera.captures == 1)
 
-    // Right after the session ends, the cards get the screen as it is now.
+    // Right after the session ends, the cards get the screen as it is now, not at the next two-second check.
     fixture.clock.now += .seconds(1)
     try await fixture.endSession()
-    try await waitFor { fixture.sentThumbnails.count == 2 }
+    try await waitFor(timeout: .seconds(1)) { fixture.sentThumbnails.count == 2 }
     #expect(fixture.sentThumbnails == [fixture.picture(1), fixture.picture(2)])
     #expect(fixture.camera.captures == 2)
 
@@ -6788,4 +6790,65 @@ private let thumbnailWallClock = Date(timeIntervalSince1970: 1_800_000_000)
     let decoded = try #require(CGImageSourceCreateImageAtIndex(source, 0, nil))
     #expect(decoded.width == 320)
     #expect(decoded.height == 200)
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func shareCodeUsersSeeTheThumbnailOnlyOnceTheHostLetsThem() async throws {
+    let fixture = ThumbnailFixture()
+    #expect(!fixture.host.showsThumbnailsToShareCodeUsers)
+    let signaling = fixture.run()
+    // Off by default: every thumbnail tells the Go service to keep it from share code users.
+    try await waitFor { fixture.sentThumbnails.count == 1 }
+    #expect(fixture.sentReports == [HostThumbnailReport(fixture.picture(1), showToShareCodeUsers: false)])
+
+    // Turning it on says so at once, without waiting for the next picture; the next one carries it too.
+    fixture.host.setShowsThumbnailsToShareCodeUsers(true)
+    #expect(fixture.host.showsThumbnailsToShareCodeUsers)
+    try await waitFor { fixture.sentReports.count == 2 }
+    #expect(fixture.sentReports.last == HostThumbnailReport(nil, showToShareCodeUsers: true))
+    fixture.camera.picture = 2
+    try await fixture.nextMinute()
+    try await waitFor { fixture.sentReports.count == 3 }
+    #expect(fixture.sentReports.last == HostThumbnailReport(fixture.picture(2), showToShareCodeUsers: true))
+
+    // Off again, at once; turning thumbnails off altogether keeps it off for share code users too.
+    fixture.host.setShowsThumbnailsToShareCodeUsers(false)
+    try await waitFor { fixture.sentReports.count == 4 }
+    #expect(fixture.sentReports.last == HostThumbnailReport(nil, showToShareCodeUsers: false))
+    fixture.host.setShowsThumbnails(false)
+    try await waitFor { fixture.sentReports.count == 5 }
+    #expect(fixture.sentReports.last == HostThumbnailReport(.cleared, showToShareCodeUsers: false))
+    fixture.connection.abort()
+    await signaling.value
+
+    // The setting stays for the next start of the host.
+    fixture.defaults.set(true, forKey: "showsScreenThumbnailsToShareCodeUsers")
+    #expect(ThumbnailFixture(defaults: fixture.defaults).host.showsThumbnailsToShareCodeUsers)
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func aThumbnailTakenAsTheScreenUnlocksFollowsTheUnlockedState() async throws {
+    let fixture = ThumbnailFixture()
+    let release = AsyncStream.makeStream(of: Void.self)
+    var holdsStateReports = false
+    fixture.connection.beforeReturningFromSend = { message in
+        guard holdsStateReports, case .hostState = message.payload else { return }
+        for await _ in release.stream { break }
+    }
+    fixture.lock.isLocked = true
+    let signaling = fixture.run()
+    try await waitFor { hostStates(in: fixture.connection.sent) == [[.screenLocked]] }
+
+    // The report that the screen is unlocked is slow to go out; the thumbnail taken right away waits for it.
+    holdsStateReports = true
+    fixture.lock.isLocked = false
+    try await waitFor { hostStates(in: fixture.connection.sent).count == 2 }
+    try await waitFor { fixture.camera.captures == 1 }
+    try await Task.sleep(for: .milliseconds(100))
+    #expect(fixture.sentThumbnails.isEmpty)
+    release.continuation.finish()
+    try await waitFor { fixture.sentThumbnails.count == 1 }
+    let kinds = fixture.connection.sent.map(\.kind).filter { $0 == .hostState || $0 == .hostThumbnail }
+    #expect(kinds == [.hostState, .hostState, .hostThumbnail])
+
+    fixture.connection.abort()
+    await signaling.value
 }

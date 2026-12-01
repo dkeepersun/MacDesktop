@@ -22,6 +22,18 @@ public enum HostThumbnailUpdate: Equatable, Sendable {
     case cleared
 }
 
+/// What a host sends in `hostThumbnail`: a thumbnail update, and whether its user lets share code users see it
+/// too (「也给分享码用户看缩略图」, off unless said; DKS-515 人工裁定). Without an update, only the setting changed.
+public struct HostThumbnailReport: Equatable, Sendable {
+    public let update: HostThumbnailUpdate?
+    public let showToShareCodeUsers: Bool
+
+    public init(_ update: HostThumbnailUpdate?, showToShareCodeUsers: Bool) {
+        self.update = update
+        self.showToShareCodeUsers = showToShareCodeUsers
+    }
+}
+
 /// One host's thumbnail update, as a controller gets it in `hostThumbnails`.
 public struct HostThumbnailNotice: Equatable, Sendable {
     public let hostInstallationID: String
@@ -74,6 +86,25 @@ extension HostThumbnailUpdate {
     private static func date(_ text: String) -> Date? {
         (try? Date(text, strategy: .iso8601))
             ?? (try? Date(text, strategy: Date.ISO8601FormatStyle(includingFractionalSeconds: true)))
+    }
+}
+
+extension HostThumbnailReport {
+    private enum CodingKeys: String, CodingKey {
+        case imageBase64, cleared, showToShareCodeUsers
+    }
+
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        let cleared = try fields.decodeIfPresent(Bool.self, forKey: .cleared) ?? false
+        update = cleared || fields.contains(.imageBase64) ? try HostThumbnailUpdate(from: decoder) : nil
+        showToShareCodeUsers = try fields.decodeIfPresent(Bool.self, forKey: .showToShareCodeUsers) ?? false
+    }
+
+    func encode(to encoder: Encoder) throws {
+        try update?.encode(to: encoder)
+        var fields = encoder.container(keyedBy: CodingKeys.self)
+        try fields.encode(showToShareCodeUsers, forKey: .showToShareCodeUsers)
     }
 }
 

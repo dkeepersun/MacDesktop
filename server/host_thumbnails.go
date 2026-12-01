@@ -15,8 +15,9 @@ import (
 // Screen thumbnails on the controllers' host cards (DKS-515). While no session runs, a host sends a small JPEG of
 // its main display about once a minute with hostThumbnail, or {cleared: true} once its user turns thumbnails off.
 // The Go service keeps each host's latest one in memory only, never on disk and never on the admin console, drops
-// it when the host goes offline or registers again, and passes it on with hostThumbnails to the controllers that
-// see the host (controllerSeesHost): its account's, and the ones its share code grants it to.
+// it when the host goes offline, registers again or reports its screen locked, and passes it on with
+// hostThumbnails to the controllers that see the host (controllerSeesHost) and may see its screen
+// (thumbnailVisible): its account's always, a share code's only while the host's showToShareCodeUsers is on.
 
 const (
 	typeHostThumbnail  messageType = "hostThumbnail"
@@ -34,14 +35,17 @@ const (
 	maxThumbnailBatchBytes = 256 << 10
 )
 
-// hostThumbnail is a host's picture of its main display, or with Cleared, word that it shows none.
+// hostThumbnail is a host's picture of its main display, or with Cleared, word that it shows none. Every one says
+// whether the host's user lets share code users see it too (DKS-515 人工裁定, off unless said); one with neither a
+// picture nor Cleared only changes that setting.
 type hostThumbnail struct {
 	envelope
-	ImageBase64 string `json:"imageBase64,omitempty"`
-	CapturedAt  string `json:"capturedAt,omitempty"` // RFC 3339, by the host's clock
-	Width       int    `json:"width,omitempty"`
-	Height      int    `json:"height,omitempty"`
-	Cleared     bool   `json:"cleared,omitempty"`
+	ImageBase64          string `json:"imageBase64,omitempty"`
+	CapturedAt           string `json:"capturedAt,omitempty"` // RFC 3339, by the host's clock
+	Width                int    `json:"width,omitempty"`
+	Height               int    `json:"height,omitempty"`
+	Cleared              bool   `json:"cleared,omitempty"`
+	ShowToShareCodeUsers bool   `json:"showToShareCodeUsers"`
 }
 
 // hostThumbnailNotice is one host's thumbnail, or that it has none any more, as a controller gets it.
@@ -92,12 +96,20 @@ func (message *hostThumbnail) notice(hostInstallationID string) (hostThumbnailNo
 	}, nil
 }
 
-// receiveHostThumbnail keeps a host's thumbnail and passes it on, or clears it. A thumbnail it cannot use, or
-// one within minHostThumbnailInterval of the last one kept, is dropped with a log line and the host stays
-// connected: thumbnails are only a hint. The caller holds s.mu.
+// receiveHostThumbnail applies the host's share code setting, then keeps its thumbnail and passes it on, or
+// clears it. A thumbnail it cannot use, one within minHostThumbnailInterval of the last one kept, or one while the
+// host reports its screen locked is dropped with a log line and the host stays connected: thumbnails are only a
+// hint. The caller holds s.mu.
 func (s *signaling) receiveHostThumbnail(id deviceID, entry *registeredDevice, message *hostThumbnail) {
-	if message.Cleared {
+	s.setThumbnailShareCodeUsers(id, entry, message.ShowToShareCodeUsers)
+	switch {
+	case message.Cleared:
 		s.clearHostThumbnail(id, entry)
+		return
+	case message.ImageBase64 == "":
+		return // only the setting changed
+	case slices.Contains(entry.status, hostStatusScreenLocked):
+		log.Printf("dropped a thumbnail from host %s: its screen is locked", id.installationID)
 		return
 	}
 	now := s.thumbnailClock()
@@ -111,7 +123,7 @@ func (s *signaling) receiveHostThumbnail(id deviceID, entry *registeredDevice, m
 		return
 	}
 	entry.thumbnail, entry.thumbnailAt = &notice, now
-	s.sendThumbnailToControllers(id, notice)
+	s.sendThumbnailToControllers(id, notice, false)
 }
 
 // clearHostThumbnail forgets a host's thumbnail and tells the controllers that had it. When it was kept still
@@ -121,23 +133,69 @@ func (s *signaling) clearHostThumbnail(id deviceID, entry *registeredDevice) {
 		return
 	}
 	entry.thumbnail = nil
-	s.sendThumbnailToControllers(id, hostThumbnailNotice{HostInstallationID: id.installationID, Cleared: true})
+	s.sendThumbnailToControllers(id, hostThumbnailNotice{HostInstallationID: id.installationID, Cleared: true}, false)
 }
 
-// sendThumbnailToControllers passes a host's thumbnail on to the online controllers that see the host, and to no
-// one else. The caller holds s.mu.
-func (s *signaling) sendThumbnailToControllers(hostID deviceID, notice hostThumbnailNotice) {
+// setThumbnailShareCodeUsers records whether the host lets share code users see its thumbnail. Turned on, those
+// that see the host get the thumbnail it has; turned off, they are told at once to drop it. The caller holds s.mu.
+func (s *signaling) setThumbnailShareCodeUsers(id deviceID, entry *registeredDevice, show bool) {
+	if entry.thumbnailShareCodeUsers == show {
+		return
+	}
+	entry.thumbnailShareCodeUsers = show
+	notice := hostThumbnailNotice{HostInstallationID: id.installationID, Cleared: true}
+	if show {
+		if entry.thumbnail == nil {
+			return
+		}
+		notice = *entry.thumbnail
+	}
+	s.sendThumbnailToControllers(id, notice, true)
+}
+
+// hostStateChanged clears the thumbnail of a host that reports its screen locked: a controller that adds the host
+// meanwhile must not get the screen from before the lock. The host sends a new one once it is unlocked. The caller
+// holds s.mu.
+func (s *signaling) hostStateChanged(id deviceID, entry *registeredDevice) {
+	if slices.Contains(entry.status, hostStatusScreenLocked) {
+		s.clearHostThumbnail(id, entry)
+	}
+}
+
+// thumbnailVisible reports whether a controller may see the host's screen thumbnail: it sees the host
+// (controllerSeesHost), and either belongs to the host's account or, there with a share code, the host lets share
+// code users see it. The caller holds s.mu.
+func (s *signaling) thumbnailVisible(controller *registeredDevice, hostID deviceID) bool {
+	host := s.devices[hostID]
+	if host == nil || !s.controllerSeesHost(controller, hostID) {
+		return false
+	}
+	return host.accountID == controller.accountID || host.thumbnailShareCodeUsers
+}
+
+// sendThumbnailToControllers passes a host's thumbnail on to the online controllers that may see it
+// (thumbnailVisible), and to no one else. Clearing goes to every controller that sees the host, so no card keeps
+// a picture. With shareCodeUsersOnly, either goes only to the controllers there with a share code. The caller
+// holds s.mu.
+func (s *signaling) sendThumbnailToControllers(hostID deviceID, notice hostThumbnailNotice, shareCodeUsersOnly bool) {
+	host := s.devices[hostID]
+	if host == nil {
+		return
+	}
 	for id, controller := range s.devices {
-		if id.role != roleController || controller.peer == nil || !s.controllerSeesHost(controller, hostID) {
+		if id.role != roleController || controller.peer == nil || (shareCodeUsersOnly && controller.accountID == host.accountID) {
+			continue
+		}
+		if notice.Cleared && !s.controllerSeesHost(controller, hostID) || !notice.Cleared && !s.thumbnailVisible(controller, hostID) {
 			continue
 		}
 		controller.peer.send(hostThumbnails{envelope: envelope{Type: typeHostThumbnails}, Thumbnails: []hostThumbnailNotice{notice}})
 	}
 }
 
-// sendThumbnails gives a controller the latest thumbnails of the online hosts it sees, or of only
-// hostInstallationID when it is not "": once after it registers, and for a host its share code just added. The
-// caller holds s.mu.
+// sendThumbnails gives a controller the latest thumbnails of the online hosts whose thumbnails it may see
+// (thumbnailVisible), or of only hostInstallationID when it is not "": once after it registers, and for a host its
+// share code just added. The caller holds s.mu.
 func (s *signaling) sendThumbnails(controller *registeredDevice, hostInstallationID string) {
 	if controller == nil || controller.peer == nil {
 		return
@@ -153,7 +211,7 @@ func (s *signaling) sendThumbnails(controller *registeredDevice, hostInstallatio
 	for _, id := range s.sortedHostIDs() {
 		host := s.devices[id]
 		if host.thumbnail == nil || host.peer == nil || (hostInstallationID != "" && id.installationID != hostInstallationID) ||
-			!s.controllerSeesHost(controller, id) {
+			!s.thumbnailVisible(controller, id) {
 			continue
 		}
 		if size+len(host.thumbnail.ImageBase64) > maxThumbnailBatchBytes {
@@ -165,8 +223,8 @@ func (s *signaling) sendThumbnails(controller *registeredDevice, hostInstallatio
 	flush()
 }
 
-// sortedHostIDs lists the hosts in device list order, so a controller gets their thumbnails in that order too.
-// The caller holds s.mu.
+// sortedHostIDs lists the hosts by installation ID, so a controller gets their thumbnails in the same order every
+// time. The caller holds s.mu.
 func (s *signaling) sortedHostIDs() []deviceID {
 	var ids []deviceID
 	for id := range s.devices {

@@ -164,8 +164,12 @@ type hostState struct {
 
 const maxHostStatusCodes = 16
 
-// hostStatusInSession is the one code Go reads itself: only then does a host entry name its controller.
-const hostStatusInSession = "inSession"
+// Go reads two codes itself: only inSession makes a host entry name its controller, and screenLocked drops its
+// screen thumbnail (DKS-515).
+const (
+	hostStatusInSession    = "inSession"
+	hostStatusScreenLocked = "screenLocked"
+)
 
 var hostStatusCodePattern = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9]{0,63}$`)
 

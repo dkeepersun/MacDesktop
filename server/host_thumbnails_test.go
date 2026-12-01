@@ -35,12 +35,24 @@ func testThumbnail(t *testing.T, width, height int, shade uint8) string {
 
 const testCapturedAt = "2026-11-30T08:00:00Z"
 
+// sendThumbnail sends a host's thumbnail for its own account's controllers only, as hosts do by default.
 func sendThumbnail(t *testing.T, host *websocket.Conn, imageBase64 string, width, height int) {
+	t.Helper()
+	sendThumbnailShowingShareCodeUsers(t, host, imageBase64, width, height, false)
+}
+
+func sendThumbnailShowingShareCodeUsers(t *testing.T, host *websocket.Conn, imageBase64 string, width, height int, show bool) {
 	t.Helper()
 	send(t, host, map[string]any{
 		"type": typeHostThumbnail, "imageBase64": imageBase64, "capturedAt": testCapturedAt,
-		"width": width, "height": height,
+		"width": width, "height": height, "showToShareCodeUsers": show,
 	})
+}
+
+// showToShareCodeUsers changes only the host's setting 「也给分享码用户看缩略图」.
+func showToShareCodeUsers(t *testing.T, host *websocket.Conn, show bool) {
+	t.Helper()
+	send(t, host, map[string]any{"type": typeHostThumbnail, "showToShareCodeUsers": show})
 }
 
 func thumbnailOf(hostInstallationID, imageBase64 string, width, height int) hostThumbnailNotice {
@@ -88,6 +100,7 @@ func expectThumbnails(t *testing.T, connection *websocket.Conn, want ...hostThum
 // a third account's controller is signed in: it shares nothing with the owner.
 type thumbnailTest struct {
 	*shareTest
+	clock      *testClock // the thumbnails' rate limit
 	code       shareCode
 	secondHost *websocket.Conn
 	owner      *websocket.Conn
@@ -97,8 +110,12 @@ type thumbnailTest struct {
 func newThumbnailTest(t *testing.T) *thumbnailTest {
 	t.Helper()
 	s := newShareTest(t)
+	clock := &testClock{now: time.Date(2026, 11, 30, 8, 0, 0, 0, time.UTC)}
+	s.signaling.mu.Lock()
+	s.signaling.thumbnailClock = clock.Now
+	s.signaling.mu.Unlock()
 	s.account("stranger@example.com")
-	test := &thumbnailTest{shareTest: s, code: s.createCode(s.host)}
+	test := &thumbnailTest{shareTest: s, clock: clock, code: s.createCode(s.host)}
 	test.secondHost = s.connect(roleHost, "host-2", "iMac", s.signIn("owner@example.com", roleHost, "host-2", "iMac"))
 	test.owner = s.connect(roleController, "controller-owner", "Owner MacBook",
 		s.signIn("owner@example.com", roleController, "controller-owner", "Owner MacBook"))
@@ -115,7 +132,7 @@ func TestHostThumbnailsReachOnlyTheControllersThatSeeTheHost(t *testing.T) {
 	guest := s.borrow("controller-guest", s.code.Code)
 
 	first, second := testThumbnail(t, 320, 200, 60), testThumbnail(t, 320, 180, 200)
-	sendThumbnail(t, s.host, first, 320, 200)
+	sendThumbnailShowingShareCodeUsers(t, s.host, first, 320, 200, true)
 	expectThumbnails(t, s.owner, thumbnailOf("host-1", first, 320, 200))
 	sendThumbnail(t, s.secondHost, second, 320, 180)
 	expectThumbnails(t, s.owner, thumbnailOf("host-2", second, 320, 180))
@@ -133,7 +150,7 @@ func TestHostThumbnailsReachOnlyTheControllersThatSeeTheHost(t *testing.T) {
 func TestControllersGetTheThumbnailsTheySeeWhenTheyRegisterOrAddAHost(t *testing.T) {
 	s := newThumbnailTest(t)
 	first, second := testThumbnail(t, 320, 200, 60), testThumbnail(t, 320, 200, 200)
-	sendThumbnail(t, s.host, first, 320, 200)
+	sendThumbnailShowingShareCodeUsers(t, s.host, first, 320, 200, true)
 	expectThumbnails(t, s.owner, thumbnailOf("host-1", first, 320, 200))
 	sendThumbnail(t, s.secondHost, second, 320, 200)
 	expectThumbnails(t, s.owner, thumbnailOf("host-2", second, 320, 200))
@@ -160,13 +177,82 @@ func TestControllersGetTheThumbnailsTheySeeWhenTheyRegisterOrAddAHost(t *testing
 	}
 }
 
+// DKS-515 人工裁定: share code users see the thumbnail only while the host's 「也给分享码用户看缩略图」 is on.
+func TestShareCodeUsersSeeTheThumbnailOnlyWhileTheHostLetsThem(t *testing.T) {
+	s := newThumbnailTest(t)
+	guest := s.borrow("controller-guest", s.code.Code)
+	watcher := s.borrow("controller-guest-3", s.code.Code)
+	cleared := hostThumbnailNotice{HostInstallationID: "host-1", Cleared: true}
+
+	// Off, as hosts start: the owner's controller gets the picture, the share code's do not, whether they
+	// added the host before it or after.
+	first := testThumbnail(t, 320, 200, 60)
+	sendThumbnail(t, s.host, first, 320, 200)
+	expectThumbnails(t, s.owner, thumbnailOf("host-1", first, 320, 200))
+	late := s.borrow("controller-guest-2", s.code.Code)
+	lateWatcher := s.borrow("controller-guest-4", s.code.Code)
+	for _, connection := range []*websocket.Conn{watcher, lateWatcher} {
+		if got := receivedThumbnails(t, connection); len(got) != 0 {
+			t.Fatalf("a share code controller received %#v while the host does not let it", got)
+		}
+	}
+
+	// Turned on: both share code controllers get the picture the host has, the owner's nothing new.
+	showToShareCodeUsers(t, s.host, true)
+	expectThumbnails(t, guest, thumbnailOf("host-1", first, 320, 200))
+	expectThumbnails(t, late, thumbnailOf("host-1", first, 320, 200))
+
+	// Off again: they are told at once to drop it; the owner's controller keeps it.
+	showToShareCodeUsers(t, s.host, false)
+	expectThumbnails(t, guest, cleared)
+	expectThumbnails(t, late, cleared)
+
+	// The next picture reaches the owner's controller only.
+	s.clock.advance(minHostThumbnailInterval)
+	second := testThumbnail(t, 320, 200, 120)
+	sendThumbnail(t, s.host, second, 320, 200)
+	expectThumbnails(t, s.owner, thumbnailOf("host-1", second, 320, 200))
+	if got := receivedThumbnails(t, guest); len(got) != 0 {
+		t.Errorf("the share code's controller received %#v while the host does not let it", got)
+	}
+	if got := receivedThumbnails(t, s.owner); len(got) != 0 {
+		t.Errorf("the owner's controller received %#v when the share code setting changed", got)
+	}
+}
+
+func TestAHostThatLocksItsScreenTakesBackItsThumbnail(t *testing.T) {
+	s := newThumbnailTest(t)
+	guest := s.borrow("controller-guest", s.code.Code)
+	picture := testThumbnail(t, 320, 200, 60)
+	sendThumbnailShowingShareCodeUsers(t, s.host, picture, 320, 200, true)
+	expectThumbnails(t, s.owner, thumbnailOf("host-1", picture, 320, 200))
+	expectThumbnails(t, guest, thumbnailOf("host-1", picture, 320, 200))
+
+	sendHostState(t, s.host, "screenLocked")
+	cleared := hostThumbnailNotice{HostInstallationID: "host-1", Cleared: true}
+	expectThumbnails(t, s.owner, cleared)
+	expectThumbnails(t, guest, cleared)
+	// A picture while it reports the lock is not kept, and a controller added meanwhile gets nothing from before.
+	s.clock.advance(minHostThumbnailInterval)
+	sendThumbnailShowingShareCodeUsers(t, s.host, testThumbnail(t, 320, 200, 90), 320, 200, true)
+	late := s.connectGuest("controller-guest-2")
+	send(t, late, map[string]any{"type": typeUseShareCode, "code": s.code.Code})
+	receiveType[shareCodeAccepted](t, late, typeShareCodeAccepted)
+	if got := receivedThumbnails(t, late); len(got) != 0 {
+		t.Errorf("a controller added while the host is locked received %#v", got)
+	}
+	if got := receivedThumbnails(t, s.owner); len(got) != 0 {
+		t.Errorf("the owner's controller received %#v while the host is locked", got)
+	}
+}
+
 func TestAShareCodeControllerStopsGettingThumbnailsWhenTheCodeIsReplaced(t *testing.T) {
 	s := newThumbnailTest(t)
 	guest := s.borrow("controller-guest", s.code.Code)
 	s.createCode(s.host)
 	expectRevoked(t, guest, "controller-guest", shareCodeReplacedReason)
 
-	sendThumbnail(t, s.host, testThumbnail(t, 320, 200, 60), 320, 200)
+	sendThumbnailShowingShareCodeUsers(t, s.host, testThumbnail(t, 320, 200, 60), 320, 200, true)
 	receiveType[hostThumbnails](t, s.owner, typeHostThumbnails)
 	if got := receivedThumbnails(t, guest); len(got) != 0 {
 		t.Errorf("a controller whose share code was replaced received %#v", got)
@@ -177,12 +263,12 @@ func TestClearingAThumbnailReachesTheControllers(t *testing.T) {
 	s := newThumbnailTest(t)
 	guest := s.borrow("controller-guest", s.code.Code)
 	picture := testThumbnail(t, 320, 200, 60)
-	sendThumbnail(t, s.host, picture, 320, 200)
+	sendThumbnailShowingShareCodeUsers(t, s.host, picture, 320, 200, true)
 	expectThumbnails(t, s.owner, thumbnailOf("host-1", picture, 320, 200))
 	expectThumbnails(t, guest, thumbnailOf("host-1", picture, 320, 200))
 
 	// The host turned thumbnails off: the controllers drop it at once, and new ones never get it.
-	send(t, s.host, map[string]any{"type": typeHostThumbnail, "cleared": true})
+	send(t, s.host, map[string]any{"type": typeHostThumbnail, "cleared": true, "showToShareCodeUsers": true})
 	cleared := hostThumbnailNotice{HostInstallationID: "host-1", Cleared: true}
 	expectThumbnails(t, s.owner, cleared)
 	expectThumbnails(t, guest, cleared)
@@ -270,11 +356,13 @@ func TestAThumbnailFromAControllerClosesWithPolicyViolation(t *testing.T) {
 }
 
 func TestThumbnailsStayInMemoryAndGoWithTheHost(t *testing.T) {
-	s, _, server := thumbnailSignaling(t)
 	dir := t.TempDir()
+	s, _, server := thumbnailSignaling(t)
 	if err := s.loadDeviceRegistry(dir); err != nil {
 		t.Fatal(err)
 	}
+	// Stop signaling first, so no disconnect writes into the directory while it is removed.
+	t.Cleanup(func() { s.saveDeviceRegistryOnShutdown() })
 	host, controller := connectTestDevices(t, server.URL)
 	picture := testThumbnail(t, 320, 200, 60)
 	sendThumbnail(t, host, picture, 320, 200)
@@ -363,14 +451,19 @@ func TestHostThumbnailFixturesDecode(t *testing.T) {
 		return message
 	}
 	thumbnail, ok := read("host-thumbnail.json").(*hostThumbnail)
-	if !ok || thumbnail.Cleared || thumbnail.Width != 320 || thumbnail.Height != 200 || thumbnail.CapturedAt != testCapturedAt {
+	if !ok || thumbnail.Cleared || thumbnail.Width != 320 || thumbnail.Height != 200 || thumbnail.CapturedAt != testCapturedAt ||
+		!thumbnail.ShowToShareCodeUsers {
 		t.Fatalf("decoded %#v", thumbnail)
 	}
 	if _, err := thumbnail.notice("host-1"); err != nil {
 		t.Fatalf("the fixture's picture is not a valid thumbnail: %v", err)
 	}
-	if cleared, ok := read("host-thumbnail-cleared.json").(*hostThumbnail); !ok || !cleared.Cleared {
+	if cleared, ok := read("host-thumbnail-cleared.json").(*hostThumbnail); !ok || !cleared.Cleared || cleared.ShowToShareCodeUsers {
 		t.Fatalf("decoded %#v", cleared)
+	}
+	if setting, ok := read("host-thumbnail-share-code-users.json").(*hostThumbnail); !ok || setting.Cleared ||
+		setting.ImageBase64 != "" || !setting.ShowToShareCodeUsers {
+		t.Fatalf("decoded %#v", setting)
 	}
 	batch, ok := read("host-thumbnails.json").(*hostThumbnails)
 	if !ok || len(batch.Thumbnails) != 2 || batch.Thumbnails[0].ImageBase64 != thumbnail.ImageBase64 ||
