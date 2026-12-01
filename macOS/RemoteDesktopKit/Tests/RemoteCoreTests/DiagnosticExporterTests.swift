@@ -89,7 +89,11 @@ import Testing
     }
 }
 
-@Test @MainActor func exportRestoresSessionAndRecentLogsFromPeriodicCheckpointAfterRelaunch() async throws {
+// The checkpoint loop runs on the main actor, which the other @MainActor tests in this process share. On a
+// loaded Mac that queue held back its first 10 ms sleep for over 6 s, so the test waits for the loop to stop
+// rather than for a deadline; the time limit only ends a loop that never stops (DKS-589).
+@Test(.timeLimit(.minutes(1))) @MainActor
+func exportRestoresSessionAndRecentLogsFromPeriodicCheckpointAfterRelaunch() async throws {
     let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
     defer { try? FileManager.default.removeItem(at: directory) }
@@ -106,7 +110,8 @@ import Testing
             return wasPending
         }
         if shouldWait {
-            _ = flushAllowed.wait(timeout: .now() + .seconds(10))
+            // Released below once the checkpoints are written, or by the defer if the test ends early.
+            flushAllowed.wait()
         }
         return start
     }
@@ -122,6 +127,8 @@ import Testing
         ])
     }
     var checkpointCount = 0
+    // The third call comes only after the second checkpoint is written, and stops the loop.
+    let stopped = AsyncStream<Void>.makeStream()
     previous.startCheckpointing {
         checkpointCount += 1
         switch checkpointCount {
@@ -131,13 +138,12 @@ import Testing
         case 2:
             return String?.none
         default:
+            stopped.continuation.finish()
             return nil
         }
     }
-    let deadline = ContinuousClock.now + .seconds(5)
-    while checkpointCount < 3, ContinuousClock.now < deadline {
-        try await Task.sleep(for: .milliseconds(10))
-    }
+    // Ends when the loop stops, or when the time limit cancels the test.
+    for await _ in stopped.stream {}
     try #require(checkpointCount == 3)
     // Relaunch without the final checkpoint performed by normal termination.
     flushAllowed.signal()
