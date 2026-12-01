@@ -43,7 +43,7 @@ public enum HostSignInNotice: Equatable, Sendable {
     public static let invalidAddressReason = "Go 服务地址无效"
     private static let logger = Logger(subsystem: "com.dkeepersun.macdesktop.host", category: "Signaling")
     public private(set) var connectionState = HostGoServiceConnectionState.connecting
-    /// The share code someone without an account controls this host with (DKS-488).
+    /// The share code a signed-in user of another account adds this host with (DKS-488, DKS-508).
     public private(set) var shareCode: HostShareCodeStatus
     /// The last device credential the Go service accepted: it answered the ping sent after the registration
     /// with it (DKS-524). It refuses a credential by closing the connection before that (`4007`).
@@ -80,8 +80,8 @@ public enum HostSignInNotice: Equatable, Sendable {
         followAccount()
     }
 
-    /// Asks the Go service for a new share code. The old one stops working at once, and the controllers connected
-    /// with it are disconnected.
+    /// Asks the Go service for a new share code. The old one stops working at once: the controllers that added this
+    /// host with it lose it and their sessions with it end, but stay connected (`shareCodeRevoked`).
     public func createShareCode() {
         guard shareCode.available, !shareCode.isCreating, connectionState == .connected, let connection else { return }
         shareCode.isCreating = true
@@ -180,9 +180,11 @@ public enum HostSignInNotice: Equatable, Sendable {
         guard shutdownTask == nil else { return }
         account?.signOut()
         registeredCredential = nil
-        // The share code belongs to the credential, which signing out gives up: the Go service retires it with
-        // the final message, which disconnects whoever uses it (DKS-488).
-        let retiresShareCode = shareCode.available
+        // The share code belongs to the credential, which signing out gives up: the Go service deletes it when the
+        // final message says so, and revokes it from the controllers that use it (DKS-488). Right after a reconnect
+        // the Go service has not said yet whether it offers share codes; a host that keeps a code sends it anyway,
+        // since a Go service that predates share codes ignores the message (DKS-499).
+        let deletesShareCode = shareCode.available || (connectionState == .connected && keptShareCode != nil)
         keep(nil)
         shareCode = HostShareCodeStatus()
         connectionState = .signedOut
@@ -190,7 +192,7 @@ public enum HostSignInNotice: Equatable, Sendable {
         connectionTask = nil
         task?.cancel()
         await endSessionAndClose(engine.endForSignOut(), connection,
-                                 finalMessage: retiresShareCode ? SignalingMessage(.deleteShareCode) : nil)
+                                 finalMessage: deletesShareCode ? SignalingMessage(.deleteShareCode) : nil)
         await task?.value
         // A sign-in during the teardown already started a new connection; leave it alone.
         guard connectionTask == nil else { return }

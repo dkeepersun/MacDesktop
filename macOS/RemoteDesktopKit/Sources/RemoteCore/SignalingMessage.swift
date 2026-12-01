@@ -293,7 +293,7 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
         case hostState(status: [HostStatus])
         /// A host asks the Go service to replace its share code (DKS-488).
         case createShareCode
-        /// A host retires its share code as it signs out.
+        /// A host deletes its share code as it signs out.
         case deleteShareCode
         /// The Go service's answer, to that host only: the new code and its ID.
         case shareCode(code: String, codeID: String)

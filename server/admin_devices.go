@@ -352,9 +352,9 @@ func (s *signaling) replaceShareCode(p *peer) {
 	s.revokeShareGrants(p.id.installationID, codeID, shareCodeReplacedReason)
 }
 
-// removeShareCode retires a host's share code as the host signs out, and takes the host away from the
-// controllers admitted with it (revokeShareGrants). The caller holds s.mu.
-func (s *signaling) removeShareCode(p *peer) {
+// deleteShareCode deletes a host's share code as the host signs out (the deleteShareCode message), and
+// takes the host away from the controllers admitted with it (revokeShareGrants). The caller holds s.mu.
+func (s *signaling) deleteShareCode(p *peer) {
 	if s.shareCodes == nil || p.credentialDigest == "" {
 		return
 	}

@@ -446,7 +446,7 @@ func (s *signaling) handle(p *peer, message any) error {
 		if p.id.role != roleHost {
 			return errInvalidSignalingMessage
 		}
-		s.removeShareCode(p)
+		s.deleteShareCode(p)
 	case *useShareCode:
 		if p.id.role != roleController {
 			return errInvalidSignalingMessage

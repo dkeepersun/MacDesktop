@@ -8940,12 +8940,15 @@ private let firstShareCodeSignIn = StoredDeviceCredential(
     ))
     let connection = FakeSignalingConnection()
     defer { connection.finish() }
-    let (controller, _) = try await connectedForShareCodes(codes, connections: [connection])
+    let (controller, account) = try await connectedForShareCodes(codes, connections: [connection])
     try await connection.deliver(SignalingMessage(.deviceList([accountHost, sharedHost])))
+    let credential = try #require(account.credential)
     controller.removeSharedHost(accountHost)
     #expect(codes.load()?.entries.count == 1, "only a shared host can be removed")
     controller.removeSharedHost(sharedHost)
     #expect(codes.load()?.entries == [])
+    // Giving up a shared host is not signing out: the device credential stays (DKS-499).
+    #expect(account.credential == credential)
     try #require(await waitFor(loopbackHangLimit) {
         connection.sent.contains(SignalingMessage(.removeSharedHost(hostInstallationID: "shared-1")))
     })

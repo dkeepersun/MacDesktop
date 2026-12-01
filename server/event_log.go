@@ -85,7 +85,7 @@ var eventTypes = []struct {
 	{eventSessionEnded, "会话结束"},
 	{eventShareCodeCreated, "生成分享码"},
 	{eventShareCodeReplaced, "更换分享码"},
-	{eventShareCodeRevoked, "分享码作废"},
+	{eventShareCodeRevoked, "分享码失效"},
 	{eventShareCodeUsed, "使用分享码"},
 	{eventShareCodeRejected, "分享码被拒"},
 	{eventAccountCreated, "创建使用者"},
