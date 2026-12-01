@@ -52,8 +52,18 @@ public enum HostSessionState: Equatable, Sendable {
         case .connecting: SessionState.connecting.label
         case .direct: SessionState.direct.label
         case .relay: SessionState.relay.label
-        case .inputChannelClosed: "输入通道已关闭"
-        case .disconnected(let reason): SessionState.disconnected(reason).label
+        case .inputChannelClosed: "暂时不能操作这台 Mac"
+        case .disconnected(let reason): Self.endedLabel(reason)
+        }
+    }
+
+    /// How the host says a session ended (DKS-541). `SessionState` speaks for the controller, where「你」is its
+    /// user; on the host the reasons that ended a session on purpose read differently.
+    static func endedLabel(_ reason: DisconnectReason) -> String {
+        switch reason {
+        case .controllerDisconnected: "控制端断开了会话"
+        case .peerEnded, .hostDisconnected, .hostEndedSession: "会话已结束"
+        default: SessionState.disconnected(reason).label
         }
     }
 }
@@ -1323,10 +1333,10 @@ public enum HostSessionState: Equatable, Sendable {
 
     private func sessionDisconnected(_ reason: DisconnectReason) {
         if sessionTiming != nil {
-            let controller = controllerName ?? unknownControllerName
-            // The same reason and wording as the menu and the controller (DKS-273).
+            let controller = controllerName.map { "控制端 \($0) " } ?? unknownControllerName
+            // The same reason and wording as the menu and the controller (DKS-273), as a whole sentence (DKS-541).
             postSessionNotification(reason.endedNormally
-                ? "\(controller) 已断开" : "\(controller) \(SessionState.disconnected(reason).label)")
+                ? "与\(controller)的会话已结束" : "与\(controller)的会话\(SessionState.disconnected(reason).label)")
         }
         // A reconnect attempt that never opened its input channel still carries the interrupted session's time.
         var endedTiming = sessionTiming ?? replacedSessionTiming

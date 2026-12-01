@@ -1063,6 +1063,7 @@ enum MouseInputDropReason: String {
                 } else {
                     failure = ServerConnectionFailure(error).interpreted(registeredWithCredential: credential != nil)
                 }
+                logger.error("Connection test failed: \(String(describing: error), privacy: .public)")
                 outcomes.continuation.yield(.failure(failure))
             }
         }
@@ -1216,7 +1217,8 @@ enum MouseInputDropReason: String {
             } catch {
                 failure = ServerConnectionFailure(error)
                 if !Task.isCancelled {
-                    logger.error("控制端信令失败：\(failure.localizedDescription)")
+                    // The user sees the kind in Chinese (DKS-541); the system's own wording is for the diagnostics.
+                    logger.error("控制端信令失败：\(failure.localizedDescription, privacy: .public)（\(String(describing: error), privacy: .public)）")
                 }
             }
             registrationTimeout.cancel()
@@ -1580,7 +1582,8 @@ enum MouseInputDropReason: String {
                         // The host ended the session on purpose. This arrives over the peer even while the Go
                         // service is unreachable, so nothing reconnects (DKS-483). Report the end too, now or
                         // once signaling recovers: a host that quits may never get to report it.
-                        let reason: DisconnectReason = notice == .hostDisconnected ? .hostDisconnected : .peerEnded
+                        // Someone on the Mac mini ended it, unless the host itself went away (DKS-541).
+                        let reason: DisconnectReason = notice == .hostDisconnected ? .hostDisconnected : .hostEndedSession
                         inputLogger.notice("Host ended the session over the input channel reason=\(reason.rawValue, privacy: .public)")
                         rememberSessionEnd(id)
                         if reconnectStartedAt != nil {
@@ -1874,7 +1877,7 @@ enum MouseInputDropReason: String {
         lastConnectedHostID = nil
         pendingSessionEnd = nil
         stopReconnecting()
-        if state.active { state = .disconnected(.peerEnded) }
+        if state.active { state = .disconnected(.controllerDisconnected) }
         sendSessionEndToHost()
         clearSession()
         let connection = socket
@@ -1904,9 +1907,15 @@ enum MouseInputDropReason: String {
             if let id = session?.id ?? reconnection?.sessionIDToEnd {
                 rememberSessionEnd(id)
             }
-            return endReconnect(.peerEnded)
+            return showsUserEnded(endReconnect(.peerEnded))
         }
-        return end(.peerEnded)
+        return showsUserEnded(end(.peerEnded))
+    }
+
+    /// The host and the Go service hear `peerEnded`; the window says the user ended it (DKS-541).
+    private func showsUserEnded(_ task: Task<Void, Never>?) -> Task<Void, Never>? {
+        if state == .disconnected(.peerEnded) { state = .disconnected(.controllerDisconnected) }
+        return task
     }
 
     public func shutdown(afterLastWindowClosed: Bool) async -> String? {

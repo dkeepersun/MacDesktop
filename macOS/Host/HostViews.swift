@@ -239,18 +239,22 @@ struct HostSettings: View {
     }
 }
 
-/// The host's share code (DKS-488), in the settings and the setup window: someone without an account controls this
-/// Mac with it. It does not expire; replacing it disconnects whoever uses the old one.
+/// The host's share code (DKS-488), in the settings and the setup window: the user of another account signs in on the
+/// controller and controls this Mac with it. It does not expire; replacing it disconnects whoever uses the old one.
 struct HostShareCodeRows: View {
     let account: AccountSignIn
     let signaling: HostSignaling
     @State private var confirmsReplacement = false
 
+    /// Someone of another account signs in on the controller before entering the code (ADR 0006, DKS-541).
+    static let explanation = "把分享码发给另一个账号的使用者。对方在控制端登录自己的账号后输入分享码，就能连接并控制这台 Mac，"
+        + "看不到你账号里的其他设备。分享码不会过期；换一个之后，旧的立即失效。"
+
     var body: some View {
         let status = signaling.shareCode
         let connected = signaling.connectionState == .connected
         VStack(alignment: .leading, spacing: 8) {
-            Text("把分享码发给别人，对方不用登录账号，就能在控制端连接并控制这台 Mac。分享码不会过期；换一个之后，旧的立即失效。")
+            Text(Self.explanation)
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -289,7 +293,7 @@ struct HostShareCodeRows: View {
                 ProgressView().controlSize(.small)
             }
             if status.failed {
-                Text("没能生成分享码，请稍后再试。")
+                Text("未能生成分享码，请稍后再试。")
                     .font(.caption)
                     .foregroundStyle(.red)
             }

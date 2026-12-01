@@ -55,6 +55,19 @@ import Testing
     #expect(SessionState.disconnected(.other).label == "已断开（其他原因）")
 }
 
+/// DKS-541: a session ended on purpose reads as a whole sentence on the controller, saying who ended it.
+@Test func sessionsEndedOnPurposeReadAsSentences() {
+    let labels: [DisconnectReason: String] = [
+        .controllerDisconnected: "你断开了会话",
+        .hostEndedSession: "Mac mini 上有人断开了会话",
+        .hostDisconnected: "Mac mini 上的主机已下线，会话已结束",
+        .peerEnded: "会话已结束",
+    ]
+    for (reason, label) in labels {
+        #expect(SessionState.disconnected(reason).label == label)
+    }
+}
+
 @Test func sessionStartCarriesTheGoServiceProtocolVersion() throws {
     let json = #"{"type":"sessionStarted","sessionId":"s","iceServers":[],"protocolVersion":2}"#
     let message = try JSONDecoder().decode(SignalingMessage.self, from: Data(json.utf8))

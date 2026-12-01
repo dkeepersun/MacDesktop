@@ -257,7 +257,7 @@ private let builtInAddress = "https://desktop.dkeepersun.com:9443"
         let ended = ControllerFixture()
         try await ended.connect(hosts: [host])
         try await ended.startSession(with: host)
-        ended.peer.onInput?(.sessionEnded(.hostDisconnected))
+        ended.peer.onInput?(.sessionEnded(.peerEnded))
         try await waitUntil { !ended.controller.state.active }
         try await Snapshot.take("controller-session-09-ended", window: { sessionWindow(ended, video: video, $0) })
         ended.finish()

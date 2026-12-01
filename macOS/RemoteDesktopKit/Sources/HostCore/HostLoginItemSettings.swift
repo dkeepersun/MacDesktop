@@ -68,8 +68,8 @@ enum HostLoginItemStatus {
         guard updateFailed else { return nil }
         let enable = !isEnabled
         return UpdateFailure(
-            message: enable ? "开机自动启动没注册上。" : "没能关掉开机自动启动。",
-            buttonTitle: enable ? "重新注册开机自动启动" : "再试一次关掉",
+            message: enable ? "未能注册开机自动启动。" : "未能关闭开机自动启动。",
+            buttonTitle: enable ? "重新注册开机自动启动" : "重新关闭开机自动启动",
             retry: { [weak self] in self?.setEnabled(enable) }
         )
     }

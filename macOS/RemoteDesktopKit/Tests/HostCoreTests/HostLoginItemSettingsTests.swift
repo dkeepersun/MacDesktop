@@ -269,7 +269,7 @@ private extension HostLoginItemSettings {
 
     settings.setEnabled(true)
     let notRegistered = try #require(settings.updateFailure)
-    #expect(notRegistered.message == "开机自动启动没注册上。")
+    #expect(notRegistered.message == "未能注册开机自动启动。")
     #expect(notRegistered.buttonTitle == "重新注册开机自动启动")
     access.statusAfterRegister = .enabled
     access.registrationFails = false
@@ -281,8 +281,8 @@ private extension HostLoginItemSettings {
     settings.setEnabled(false)
     let stillOn = try #require(settings.updateFailure)
     #expect(settings.isEnabled)
-    #expect(stillOn.message == "没能关掉开机自动启动。")
-    #expect(stillOn.buttonTitle == "再试一次关掉")
+    #expect(stillOn.message == "未能关闭开机自动启动。")
+    #expect(stillOn.buttonTitle == "重新关闭开机自动启动")
     access.unregistrationFails = false
     stillOn.retry()
     #expect(!settings.isEnabled)

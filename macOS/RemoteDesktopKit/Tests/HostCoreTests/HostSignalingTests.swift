@@ -43,7 +43,7 @@ import Testing
     let signaling = HostSignaling()
     await signaling.shutdown(engine: host)
     // An interrupted session names the reason, as the menu and the controller do (DKS-273).
-    let ended = reason == .networkInterrupted ? "工作电脑 已断开（网络中断）" : "工作电脑 已断开"
+    let ended = reason == .networkInterrupted ? "与控制端 工作电脑 的会话已断开（网络中断）" : "与控制端 工作电脑 的会话已结束"
     #expect(notifications.bodies == ["控制端 工作电脑 正在查看并控制这台 Mac", ended])
 }
 
@@ -62,7 +62,7 @@ import Testing
 
     let signaling = HostSignaling()
     await signaling.shutdown(engine: host)
-    #expect(notifications.bodies == ["工作电脑 已断开"])
+    #expect(notifications.bodies == ["与控制端 工作电脑 的会话已结束"])
 }
 
 @Test(.timeLimit(.minutes(1))) @MainActor func hostMenuShowsTheRoundTripItsOwnStatisticsMeasure() async throws {
@@ -134,7 +134,7 @@ import Testing
     try await host.receive(SignalingMessage(.sessionEnded(sessionID: "s", reason: .peerEnded)))
     let signaling = HostSignaling()
     await signaling.shutdown(engine: host)
-    #expect(notifications.bodies == [began, "工作电脑 已断开"])
+    #expect(notifications.bodies == [began, "与控制端 工作电脑 的会话已结束"])
 }
 
 @Test(arguments: [PeerPath.direct, .relay])
@@ -202,15 +202,15 @@ import Testing
 
     #expect(host.menuIcon == .error)
     let row = host.menuStatus(goService: .connected).session
-    #expect(row.detail == "工作电脑 · 输入通道已关闭")
+    #expect(row.detail == "工作电脑 暂时不能操作这台 Mac")
     #expect(row.action == .showSessionRecovery(
-        "画面仍可能在共享。断开后可从控制端重新连接。", disconnectInstallationID: "controller-1"
+        "画面可能还在共享。断开后，对方可以从控制端重新连接。", disconnectInstallationID: "controller-1"
     ))
     try capture.expectFrameDelivered(to: peer.video)
 
     try await host.receive(SignalingMessage(.sessionEnded(sessionID: "s", reason: .peerEnded)))
     #expect(host.menuIcon == .idle)
-    #expect(host.menuStatus(goService: .connected).session.detail == "空闲 · 已断开（会话已结束）")
+    #expect(host.menuStatus(goService: .connected).session.detail == "空闲 · 会话已结束")
     try await host.receive(SignalingMessage(.sessionStarted(
         sessionID: "next", iceServers: [], controllerInstallationID: "controller-2"
     )))
@@ -225,7 +225,7 @@ import Testing
     let signaling = HostSignaling()
     await signaling.shutdown(engine: host)
     #expect(notifications.bodies == (controlBegan
-            ? ["控制端 工作电脑 正在查看并控制这台 Mac", "工作电脑 已断开"] : []))
+            ? ["控制端 工作电脑 正在查看并控制这台 Mac", "与控制端 工作电脑 的会话已结束"] : []))
 }
 
 @Test(.timeLimit(.minutes(1)), arguments: [true, false])
@@ -273,7 +273,7 @@ import Testing
     await signaling.shutdown(engine: host)
     var expected = ["控制端 A 正在查看并控制这台 Mac"]
     if authorizedAtDelivery {
-        expected += ["控制端 C 正在查看并控制这台 Mac", "C 已断开"]
+        expected += ["控制端 C 正在查看并控制这台 Mac", "与控制端 C 的会话已结束"]
     }
     #expect(notifications.bodies == expected)
 }
@@ -352,7 +352,7 @@ import Testing
 
     await host.disconnect()
     #expect(host.menuIcon == .idle)
-    #expect(host.menuStatus(goService: .connected).session.detail == "空闲 · 已断开（会话已结束）")
+    #expect(host.menuStatus(goService: .connected).session.detail == "空闲 · 会话已结束")
 
     try await host.receive(SignalingMessage(.sessionStarted(sessionID: "next", iceServers: [])))
     await peer.onPathChange?(.failed)
@@ -533,12 +533,13 @@ private func loggedSession(_ message: String, since date: Date) async throws -> 
     var retries = backoff.started.stream.makeAsyncIterator()
     initial.incoming.continuation.finish()
     let first = try #require(await retries.next())
-    #expect(host.menuStatus(goService: signaling.connectionState).goService.detail == "正在重连 · 上次：连接已中断")
+    #expect(host.menuStatus(goService: signaling.connectionState).goService.detail == "正在重连 · 上次：网络连接已中断")
     #expect(host.menuStatus(goService: signaling.connectionState).goService.action == .retryGoService)
 
     backoff.finish(first)
     let second = try #require(await retries.next())
-    let retrying = "正在重连 · 上次：\(failure.localizedDescription)"
+    // The kind in Chinese, not the system's wording (DKS-541).
+    let retrying = "正在重连 · 上次：Go 服务拒绝连接"
     #expect(host.menuStatus(goService: signaling.connectionState).goService.detail == retrying)
     #expect(host.menuStatus(goService: signaling.connectionState).goService.action == .retryGoService)
 
@@ -565,7 +566,7 @@ private func loggedSession(_ message: String, since date: Date) async throws -> 
         makePeer: { _, _ in peer }, send: { _ in }
     )
     notifications.beforePost = { body in
-        if body == "工作电脑 已断开" { try? await Task.sleep(for: .milliseconds(250)) }
+        if body == "与控制端 工作电脑 的会话已结束" { try? await Task.sleep(for: .milliseconds(250)) }
     }
     try await host.receive(SignalingMessage(.sessionStarted(sessionID: "s", iceServers: [], controllerName: "工作电脑")))
     let input = try #require(peer.onInput)
@@ -580,7 +581,7 @@ private func loggedSession(_ message: String, since date: Date) async throws -> 
     await signaling.shutdown(engine: host)
 
     #expect(host.state == .disconnected(.hostDisconnected))
-    #expect(notifications.bodies == ["控制端 工作电脑 正在查看并控制这台 Mac", "工作电脑 已断开"])
+    #expect(notifications.bodies == ["控制端 工作电脑 正在查看并控制这台 Mac", "与控制端 工作电脑 的会话已结束"])
     #expect(peer.closed)
     let summary = try #require(videoLogs.last)
     #expect(summary.contains("会话汇总"))
@@ -600,7 +601,7 @@ private func loggedSession(_ message: String, since date: Date) async throws -> 
     }
     let notifications = RecordingHostNotifications()
     notifications.beforePost = { body in
-        if body == "工作电脑 已断开" { try? await stuck.start() }
+        if body == "与控制端 工作电脑 的会话已结束" { try? await stuck.start() }
     }
     let socket = HostSignalingConnection()
     var closes = 0
@@ -1358,7 +1359,7 @@ private enum SessionPowerEnd: CaseIterable {
     try await host.receive(SignalingMessage(.sessionEnded(sessionID: "s", reason: .controllerDisconnected)))
     await reportPath(PeerPath(localCandidateType: .host, remoteCandidateType: .host))
     await reportPath(.failed)
-    #expect(host.state.label == "已断开（控制端断开）")
+    #expect(host.state.label == "控制端断开了会话")
     #expect(peer.closed)
     await host.close()
 }
@@ -4592,7 +4593,7 @@ private enum HostEndWhileSignalingIsDown: CaseIterable {
                                         supportsShareCodes: true)
     #expect(socket.sent == [registration, registration, registration])
     #expect(engine.state == .disconnected(.networkInterrupted))
-    #expect(engine.menuStatus(goService: signaling.connectionState).goService.detail == "连不上 · 连接已中断")
+    #expect(engine.menuStatus(goService: signaling.connectionState).goService.detail == "连不上 · 网络连接已中断")
     await signaling.shutdown(engine: engine)
 }
 
@@ -6196,7 +6197,7 @@ enum PausedCapture: String, CaseIterable, Sendable {
     fixture.peer.onInput?(.closed)
 
     let row = fixture.host.menuStatus(goService: .connected).session
-    #expect(row.detail.contains("输入通道已关闭"))
+    #expect(row.detail.contains("暂时不能操作这台 Mac"))
     #expect(fixture.host.menuIcon == .error)
     await fixture.finish()
 }

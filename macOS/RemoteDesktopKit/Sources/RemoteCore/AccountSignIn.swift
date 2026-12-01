@@ -85,7 +85,7 @@ extension AccountClient: AccountService {}
             let signedIn = try await makeService(address).login(email: email, password: password, device: device)
             let stored = StoredDeviceCredential(signedIn, serverAddress: address)
             guard storage.save(stored) else {
-                state = .signedOut(reason: "登录成功，但没能把凭证存进钥匙串。请检查钥匙串访问权限后重试。")
+                state = .signedOut(reason: "登录成功，但未能把凭证存进钥匙串。请检查钥匙串访问权限后重试。")
                 return
             }
             // The server address may have changed while signing in; the new credential belongs to the old one.

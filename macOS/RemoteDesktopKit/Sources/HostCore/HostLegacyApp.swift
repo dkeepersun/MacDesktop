@@ -108,7 +108,7 @@ import OSLog
             failure = nil
         } catch {
             logger.error("Cannot move the old Host.app to the Trash: \(error.localizedDescription)")
-            failure = "没能移到废纸篓，请在访达里手动删除 Host.app。"
+            failure = "未能移到废纸篓，请在访达里手动删除 Host.app。"
         }
         refresh()
     }

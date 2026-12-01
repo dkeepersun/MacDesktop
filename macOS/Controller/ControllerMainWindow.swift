@@ -60,9 +60,9 @@ struct ControllerMainWindow: View {
 
     private var serverStatusRow: some View {
         let (color, message) = switch controller.serverStatus {
-        case let .connected(host): (Color.green, "已连接 \(host)")
-        case .reconnecting: (Color.yellow, "正在重新连接…")
-        case let .failed(reason): (Color.red, "连不上：\(reason.localizedDescription)")
+        case let .connected(host): (Color.green, "已连接 Go 服务（\(host)）")
+        case .reconnecting: (Color.yellow, "正在重新连接 Go 服务…")
+        case let .failed(reason): (Color.red, "连不上 Go 服务：\(reason.localizedDescription)")
         }
         return HStack(spacing: 8) {
             statusDot(color)

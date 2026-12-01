@@ -1,7 +1,5 @@
 import Foundation
-import Network
 import RemoteCore
-import Security
 
 public enum ServerConnectionStatus: Equatable {
     case reconnecting
@@ -71,12 +69,15 @@ public enum ServerConnectionFailure: LocalizedError, Equatable {
         case .credentialRejected: self = .credentialRejected
         case let .upgradeRequired(minimumAppVersion): self = .upgradeRequired(minimumAppVersion: minimumAppVersion)
         case nil:
-            switch error as? NWError {
-            case .dns: self = .addressResolution
-            case let .tls(status): self = Self.tlsFailure(for: status)
-            case .posix(.ECONNREFUSED): self = .connectionRefused
-            case .posix(.ETIMEDOUT): self = .timeout
-            default: self = error is CancellationError ? .interrupted : .other(error.localizedDescription)
+            // The host sorts the same errors the same way (DKS-541); the system's wording goes to the log only.
+            let network = GoServiceNetworkFailure(error)
+            switch network {
+            case .addressResolution: self = .addressResolution
+            case .certificate: self = .certificate
+            case .connectionRefused: self = .connectionRefused
+            case .timeout: self = .timeout
+            case .interrupted: self = .interrupted
+            case .tlsHandshake, .other: self = .other(network.reason)
             }
         }
     }
@@ -91,21 +92,6 @@ public enum ServerConnectionFailure: LocalizedError, Equatable {
         }
     }
 
-    private static func tlsFailure(for status: OSStatus) -> Self {
-        switch status {
-        case errSSLXCertChainInvalid, errSSLBadCert, errSSLUnknownRootCert, errSSLNoRootCert,
-             errSSLCertExpired, errSSLCertNotYetValid, errSSLHostNameMismatch, errSSLBadCertificateStatusResponse,
-             errSSLPeerBadCert, errSSLPeerUnsupportedCert, errSSLPeerCertRevoked, errSSLPeerCertExpired,
-             errSSLPeerCertUnknown, errSSLPeerUnknownCA, errSSLCertificateRequired, errSSLClientCertRequested,
-             errSSLATSLeafCertificateHashAlgorithmViolation, errSSLATSCertificateHashAlgorithmViolation,
-             errSSLATSCertificateTrustViolation,
-             errSecCreateChainFailed, errSecHostNameMismatch, errSecInvalidRoot, errSecNotTrusted,
-             errSecCertificateExpired, errSecCertificateNotValidYet, errSecCertificateRevoked:
-            return .certificate
-        default:
-            return .other("TLS 握手失败（错误码 \(status)）")
-        }
-    }
 }
 
 public enum ControllerSignaling {

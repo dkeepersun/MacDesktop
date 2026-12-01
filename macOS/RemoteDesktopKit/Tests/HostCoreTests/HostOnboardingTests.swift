@@ -4,6 +4,7 @@ import Foundation
 import Network
 import Observation
 import RemoteCore
+import Security
 import Testing
 
 // DKS-510: the host signs in and connects to the Go service first; only then does it check permissions and
@@ -158,6 +159,42 @@ import Testing
     await next.signaling.shutdown(engine: next.engine)
 }
 
+/// DKS-541: the setup window and the menu bar say the kind of network failure in Chinese, the way the controller
+/// does; the system's own wording, in English with its error code, stays in the diagnostic log.
+@Test(.timeLimit(.minutes(1)), arguments: [
+    (NWError.posix(.ETIMEDOUT) as any Error, "连接超时"),
+    (URLError(.timedOut), "连接超时"),
+    (NWError.dns(-65554), "地址解析失败"),
+    (URLError(.cannotFindHost), "地址解析失败"),
+    (NWError.posix(.ECONNREFUSED), "Go 服务拒绝连接"),
+    (URLError(.cannotConnectToHost), "Go 服务拒绝连接"),
+    (NWError.tls(errSSLUnknownRootCert), "证书验证失败"),
+    (URLError(.serverCertificateUntrusted), "证书验证失败"),
+    (NWError.tls(errSSLPeerProtocolVersion), "TLS 握手失败"),
+    (NWError.posix(.ENETUNREACH), "网络连接已中断"),
+    (NWError.posix(.EACCES), "未知网络错误"),
+])
+@MainActor func hostSaysWhyItCannotReachTheGoServiceInChinese(error: any Error, reason: String) async throws {
+    let host = try OnboardingFixture()
+    host.goService.answer = .later
+    host.launch()
+    await host.account.signIn(email: "owner@example.com", password: "1")
+
+    try await host.goService.nextConnection().end(error)
+    try await waitUntil { host.onboarding.connectionProblem != nil }
+    let problem = try #require(host.onboarding.connectionProblem)
+    #expect(problem == "连不上 Go 服务：\(reason)。请检查本机网络，或修改 Go 服务地址。")
+    let menu = host.engine.menuStatus(goService: host.signaling.connectionState).goService.detail
+    #expect(menu == "正在重连 · 上次：\(reason)")
+    let systemWording = error.localizedDescription
+    for shown in [problem, menu] {
+        #expect(!shown.contains(systemWording))
+        let showsAnErrorCode = shown.contains(where: \.isNumber)
+        #expect(!showsAnErrorCode)
+    }
+    await host.signaling.shutdown(engine: host.engine)
+}
+
 @Test(.timeLimit(.minutes(1))) @MainActor func hostThatCannotReachTheGoServiceExplainsWhyAndRetries() async throws {
     let host = try OnboardingFixture()
     host.goService.answer = .later
@@ -165,7 +202,7 @@ import Testing
     await host.account.signIn(email: "owner@example.com", password: "1")
     #expect(host.onboarding.connectionProblem == nil)
 
-    try await host.goService.nextConnection().end(NetworkLoss())
+    try await host.goService.nextConnection().end(NWError.posix(.ECONNRESET))
     try await waitUntil { host.onboarding.connectionProblem != nil }
     #expect(host.onboarding.step == .connecting)
     #expect(host.onboarding.connectionProblem == "连不上 Go 服务：网络连接已中断。请检查本机网络，或修改 Go 服务地址。")
@@ -443,10 +480,6 @@ private struct FakeAccountService: AccountService {
         // The Go service issues a new credential at every sign-in; the password names it here.
         SignedInAccount(account: Account(id: "ACCOUNT", email: email), deviceCredential: "CREDENTIAL-\(password)")
     }
-}
-
-private struct NetworkLoss: LocalizedError {
-    var errorDescription: String? { "网络连接已中断" }
 }
 
 private final class MemoryCredentialStorage: DeviceCredentialStorage, @unchecked Sendable {

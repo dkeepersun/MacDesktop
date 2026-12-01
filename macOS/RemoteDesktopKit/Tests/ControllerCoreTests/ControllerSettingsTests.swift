@@ -884,7 +884,7 @@ private let panPicture = CGSize(width: 1000, height: 900)
 }
 
 @Test func settingsWindowHasTheFivePanesInOrder() {
-    #expect(ControllerSettingsPane.allCases.map(\.title) == ["通用", "键盘与鼠标", "画面", "文件与剪贴板", "账号与服务器"])
+    #expect(ControllerSettingsPane.allCases.map(\.title) == ["通用", "键盘与鼠标", "画面", "文件与剪贴板", "账号与 Go 服务"])
 }
 
 @Test(arguments: [SessionPanMode.followsPointer, .atEdges])

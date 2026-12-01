@@ -113,8 +113,9 @@ extension HostSessionState {
             let latency = roundTripMilliseconds.map { " · \(Int($0.rounded())) ms" } ?? ""
             return .init("\(controller) · \(label)\(latency) · 已连接 \(Self.connectedTime(elapsed))")
         case .inputChannelClosed(let installationID):
-            return .init("\(controller) · \(label)",
-                         action: .showSessionRecovery("画面仍可能在共享。断开后可从控制端重新连接。",
+            // A sentence about the controller, as the title of the recovery alert too (DKS-541).
+            return .init("\(controller) \(label)",
+                         action: .showSessionRecovery("画面可能还在共享。断开后，对方可以从控制端重新连接。",
                                                       disconnectInstallationID: installationID))
         case .disconnected(let reason):
             if reason.endedNormally { return .init("空闲 · \(label)") }
