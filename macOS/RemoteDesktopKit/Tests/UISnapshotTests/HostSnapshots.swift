@@ -8,6 +8,9 @@ import Testing
 
 // DKS-516: every screen of the host, light and dark, rendered off screen with fake data.
 
+/// A Go service address the user typed on the sign-in step.
+private let customAddress = "https://go.example.com:9443"
+
 @Suite(.serialized, .snapshotSuite) @MainActor struct HostSnapshots {
     // MARK: Setup window
 
@@ -66,19 +69,81 @@ import Testing
         try await readOnly.launch()
         try await Snapshot.take("host-setup-9-cannot-update", .window("设置主机")) { setup(readOnly) }
 
+        // The Go service address (DKS-542): a typed address while collapsed, and the third field once opened.
+        try await Snapshot.take("host-setup-10-custom-address", .window("设置主机")) {
+            setup(signIn, serverAddress: customAddress)
+        }
+        try await Snapshot.take("host-setup-11-server-address-field", .window("设置主机")) {
+            setup(signIn, serverAddress: customAddress, editsServerAddress: true)
+        }
+
         for fixture in [signIn, signingIn, wrongPassword, connecting, unreachable, toDo, done, legacy, readOnly] {
             await fixture.finish()
         }
     }
 
-    /// The setup window as `HostStartup.showSetup()` builds it.
-    private func setup(_ host: HostFixture) -> some View {
+    /// The sign-in step (DKS-542): bordered fields with placeholders, the focus in the email field, and the Go
+    /// service address behind a button until it is clicked, with a typed address shown above the button.
+    @Test func signInStepFieldsAndServerAddress() async throws {
+        let host = await HostFixture(.init(signedIn: false))
+        try await host.launch()
+        let collapsed = try await Snapshot.contents { setup(host, serverAddress: "") }
+        #expect(collapsed.fields == [
+            .init(label: "邮箱", placeholder: "name@example.com", value: ""),
+            .init(label: "密码", placeholder: "必填", value: ""),
+        ])
+        #expect(collapsed.focusedPlaceholder == "name@example.com")
+        #expect(collapsed.buttons.contains("修改 Go 服务地址…"))
+        #expect(!collapsed.texts.contains { $0.value.hasPrefix("Go 服务：") })
+
+        let custom = try await Snapshot.contents { setup(host, serverAddress: customAddress) }
+        #expect(custom.fields.map(\.label) == ["邮箱", "密码"])
+        #expect(custom.contains("Go 服务：\(customAddress)"))
+
+        // Opened: one form of three fields, where the two were before; the button and the note make way for the
+        // field, which has the focus.
+        let opened = try await Snapshot.contents {
+            setup(host, serverAddress: customAddress, editsServerAddress: true)
+        }
+        #expect(opened.fields.map(\.label) == ["邮箱", "密码", "Go 服务地址"])
+        #expect(opened.fields.last?.value == customAddress)
+        #expect(opened.focusedValue == customAddress)
+        #expect(Set(opened.fields.map(\.frame.minX)) == Set(collapsed.fields.map(\.frame.minX)))
+        #expect(Set(opened.fields.map(\.frame.width)) == Set(collapsed.fields.map(\.frame.width)))
+        #expect(!opened.buttons.contains("修改 Go 服务地址…"))
+        #expect(!opened.texts.contains { $0.value.hasPrefix("Go 服务：") })
+
+        let wrongPassword = await HostFixture(.init(signedIn: false, answer: .fails(.invalidCredentials)))
+        try await wrongPassword.launch()
+        await wrongPassword.account.signIn(email: snapshotEmail, password: "wrong")
+        let failed = try await Snapshot.contents { setup(wrongPassword, serverAddress: "") }
+        // Above the fields. Accessibility frames count y upwards.
+        let reason = try #require(failed.text("邮箱或密码不对。没有账号请联系管理员开通。"))
+        let email = try #require(failed.fields.first)
+        #expect(reason.frame.minY >= email.frame.maxY)
+
+        await host.finish()
+        await wrongPassword.finish()
+    }
+
+    /// The setup window as `HostStartup.showSetup()` builds it. `serverAddress` stands in for the saved address;
+    /// `editsServerAddress` opens the address field. Without it, `HostSetup` keeps its own initial value, so the
+    /// checks see the default the app starts with.
+    private func setup(_ host: HostFixture, serverAddress: String = "", editsServerAddress: Bool? = nil) -> some View {
         HostWindowLayout.permissionGuide(VStack(alignment: .leading, spacing: 18) {
             HostUpdateLocationNotice(updates: host.updates)
-            HostSetup(onboarding: host.onboarding, engine: host.engine, account: host.account,
-                      signaling: host.signaling, loginItem: host.loginItem, autoLogin: host.autoLogin,
-                      screenLockSetting: host.screenLock, legacyApp: host.legacyApp,
-                      changeServerAddress: { _ in }, signInAgain: {}, signOut: {})
+            if let editsServerAddress {
+                HostSetup(onboarding: host.onboarding, engine: host.engine, account: host.account,
+                          signaling: host.signaling, loginItem: host.loginItem, autoLogin: host.autoLogin,
+                          screenLockSetting: host.screenLock, legacyApp: host.legacyApp,
+                          changeServerAddress: { _ in }, signInAgain: {}, signOut: {},
+                          serverAddress: serverAddress, editsServerAddress: editsServerAddress)
+            } else {
+                HostSetup(onboarding: host.onboarding, engine: host.engine, account: host.account,
+                          signaling: host.signaling, loginItem: host.loginItem, autoLogin: host.autoLogin,
+                          screenLockSetting: host.screenLock, legacyApp: host.legacyApp,
+                          changeServerAddress: { _ in }, signInAgain: {}, signOut: {}, serverAddress: serverAddress)
+            }
         })
     }
 
