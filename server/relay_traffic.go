@@ -7,20 +7,21 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 )
 
 // The relay traffic ledger (DKS-514): the bytes coturn relayed, per UTC day and device, which the admin
-// console sums up for the month. It is saved with where the log files were read to in the data
+// console sums up for the month. It is saved with where coturn's log file was read to in the data
 // directory's relay-traffic.json (0600), in one write, so a restart neither counts a line twice nor
 // misses one. Each day's totals are also written to the event log's directory as
-// relay-traffic-2026-12-01.json (0600) and deleted with the event files after eventRetentionDays.
+// relay-traffic-2026-12-01.json (0600), which the event log deletes with its own day files after
+// eventRetentionDays (event_files.go).
 //
 // Only devices the Go service knows get an entry of their own; everything else, whatever username a
 // client made up, adds to the one 未归属 number of its day. The ledger keeps the days of the current
@@ -46,8 +47,8 @@ type relayCharge struct {
 }
 
 type relayTrafficState struct {
-	// Offsets is how far each coturn log file is read (relay_log.go).
-	Offsets map[string]int64 `json:"offsets"`
+	// Log is how far coturn's log file is read (relay_log.go).
+	Log relayLogPosition `json:"log"`
 	// Days are keyed by UTC date, 2026-12-01.
 	Days map[string]*relayDay `json:"days"`
 	// MalformedLines and SkippedBytes count what could not be read, since the ledger began.
@@ -94,16 +95,14 @@ type relayTraffic struct {
 	readFailing, saveFailing bool
 	// unsaved are the days whose day file is not written since they changed.
 	unsaved map[string]bool
-	// cleanedDay is the UTC day the expired day files were last deleted.
-	cleanedDay string
 }
 
-// openRelayTraffic loads the ledger from dataDir and reads coturn's log files in logDir. A ledger that
-// cannot be read is logged and started afresh: what coturn's files still hold is read again, and the
+// openRelayTraffic loads the ledger from dataDir and reads coturn's log file in logDir. A ledger that
+// cannot be read is logged and started afresh: what coturn's file still holds is read again, and the
 // Go service keeps running.
 func openRelayTraffic(dataDir, logDir string, now func() time.Time) *relayTraffic {
 	t := &relayTraffic{logs: newRelayLogReader(logDir, now), now: now, unsaved: map[string]bool{}}
-	t.state = relayTrafficState{Offsets: map[string]int64{}, Days: map[string]*relayDay{}}
+	t.state = relayTrafficState{Days: map[string]*relayDay{}}
 	if dataDir == "" {
 		return t
 	}
@@ -119,9 +118,6 @@ func openRelayTraffic(dataDir, logDir string, now func() time.Time) *relayTraffi
 		if err := json.Unmarshal(contents, &loaded); err != nil {
 			log.Printf("relay traffic: %s is damaged (%v); starting a new ledger", t.statePath, err)
 			break
-		}
-		if loaded.Offsets == nil {
-			loaded.Offsets = map[string]int64{}
 		}
 		if loaded.Days == nil {
 			loaded.Days = map[string]*relayDay{}
@@ -139,7 +135,7 @@ func openRelayTraffic(dataDir, logDir string, now func() time.Time) *relayTraffi
 	return t
 }
 
-// run polls coturn's log files until ctx ends. attribute names the device and session of each line.
+// run polls coturn's log file until ctx ends. attribute names the device and session of each line.
 func (t *relayTraffic) run(ctx context.Context, interval time.Duration, attribute func([]relayUsage) []relayCharge) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
@@ -153,40 +149,29 @@ func (t *relayTraffic) run(ctx context.Context, interval time.Duration, attribut
 	}
 }
 
-// poll reads the new usage lines, adds them up, saves the ledger, and only then empties the files read
-// to their end: a ledger that could not be saved leaves them, so a restart reads them again from where
-// the last saved ledger says.
+// poll reads the new usage lines, adds them up, saves the ledger, and only then empties the file once
+// it is read to its end: a ledger that could not be saved leaves it, so a restart reads it again from
+// where the last saved ledger says.
 func (t *relayTraffic) poll(attribute func([]relayUsage) []relayCharge) {
 	t.mu.Lock()
-	offsets := make(map[string]int64, len(t.state.Offsets))
-	for name, offset := range t.state.Offsets {
-		offsets[name] = offset
-	}
+	position := t.state.Log
 	t.mu.Unlock()
 
-	batch, err := t.logs.read(offsets)
+	batch, err := t.logs.read(position)
 	if t.noteReadFailure(err) {
 		return
 	}
 	charges := attribute(batch.usages)
-	if !t.apply(charges, batch) {
+	if !t.apply(charges, batch) || !batch.emptiable {
 		return
 	}
-	var emptied []string
-	for _, finished := range batch.finished {
-		ok, err := t.logs.truncate(finished)
-		if err != nil {
-			log.Printf("relay traffic: empty %s: %v", finished.name, err)
-		}
-		if ok && err == nil {
-			emptied = append(emptied, finished.name)
-		}
+	emptied, err := t.logs.truncate(batch.position, batch.size)
+	if err != nil {
+		log.Printf("relay traffic: empty coturn's log file: %v", err)
 	}
-	if len(emptied) > 0 {
+	if emptied && err == nil {
 		t.mu.Lock()
-		for _, name := range emptied {
-			t.state.Offsets[name] = 0
-		}
+		t.state.Log.Offset = 0
 		t.saveLocked()
 		t.mu.Unlock()
 	}
@@ -198,13 +183,13 @@ func (t *relayTraffic) noteReadFailure(err error) bool {
 	defer t.mu.Unlock()
 	if err != nil {
 		if !t.readFailing {
-			log.Printf("relay traffic: read coturn's log files: %v; 中继流量 stops counting until they can be read", err)
+			log.Printf("relay traffic: read coturn's log file: %v; 中继流量 stops counting until it can be read", err)
 		}
 		t.readFailing = true
 		return true
 	}
 	if t.readFailing {
-		log.Printf("relay traffic: reading coturn's log files works again")
+		log.Printf("relay traffic: reading coturn's log file works again")
 	}
 	t.readFailing = false
 	return false
@@ -243,14 +228,13 @@ func (t *relayTraffic) apply(charges []relayCharge, batch relayLogBatch) bool {
 		log.Printf("relay traffic: %d lines of coturn's log look like usage lines but could not be read", batch.malformed)
 	}
 	if batch.skipped > 0 {
-		log.Printf("relay traffic: skipped %d bytes of coturn's log: more than %d bytes were left to read in one file",
+		log.Printf("relay traffic: skipped %d bytes of coturn's log: more than %d bytes were left to read",
 			batch.skipped, t.logs.skipBeyond)
 	}
 	t.state.MalformedLines += uint64(batch.malformed)
 	t.state.SkippedBytes += uint64(batch.skipped)
-	changed := touched || batch.malformed > 0 || batch.skipped > 0 || !maps.Equal(t.state.Offsets, batch.offsets) ||
-		t.saveFailing || t.cleanedDay != t.now().UTC().Format(time.DateOnly)
-	t.state.Offsets = batch.offsets
+	changed := touched || batch.malformed > 0 || batch.skipped > 0 || t.state.Log != batch.position || t.saveFailing
+	t.state.Log = batch.position
 	t.pruneLocked()
 	if !changed {
 		return true
@@ -289,7 +273,7 @@ func (t *relayTraffic) saveLocked() bool {
 	}
 	if err != nil {
 		if !t.saveFailing {
-			log.Printf("relay traffic: save: %v; coturn's log files are kept until saving works again", err)
+			log.Printf("relay traffic: save: %v; coturn's log file is kept until saving works again", err)
 		}
 		t.saveFailing = true
 		return false
@@ -317,12 +301,10 @@ type relayDayFile struct {
 	Devices           []relayDeviceBytes `json:"devices"`
 }
 
-// writeDayFilesLocked writes the touched days' files to the event log's directory, made private and
-// refused when it is a symbolic link, as the event log's own files are (event_files.go), and deletes
-// the expired ones once a day.
+// writeDayFilesLocked writes the changed days' files to the event log's directory, made private and
+// refused when it is a symbolic link, as the event log's own files are (event_files.go).
 func (t *relayTraffic) writeDayFilesLocked() error {
-	today := t.now().UTC().Format(time.DateOnly)
-	if len(t.unsaved) == 0 && t.cleanedDay == today {
+	if len(t.unsaved) == 0 {
 		return nil
 	}
 	if err := ensurePrivateDirectory(t.eventsDir); err != nil {
@@ -351,20 +333,6 @@ func (t *relayTraffic) writeDayFilesLocked() error {
 			return err
 		}
 		delete(t.unsaved, key)
-	}
-	if t.cleanedDay != today {
-		entries, err := os.ReadDir(t.eventsDir)
-		if err != nil {
-			return err
-		}
-		for _, entry := range entries {
-			if name := entry.Name(); relayDayFilePattern.MatchString(name) && name < relayDayFileName(oldest) {
-				if err := os.Remove(filepath.Join(t.eventsDir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
-					return err
-				}
-			}
-		}
-		t.cleanedDay = today
 	}
 	return nil
 }
@@ -420,7 +388,7 @@ func (t *relayTraffic) overview() *relayTrafficOverview {
 	}
 	slices.Sort(keys)
 	for _, key := range keys {
-		if key[:7] != month {
+		if !strings.HasPrefix(key, month+"-") {
 			continue
 		}
 		day := t.state.Days[key]

@@ -250,8 +250,8 @@ func (l *eventLog) open(day *dayFile) error {
 	return nil
 }
 
-// removeExpired deletes the day files from before the retention period. A failure is logged once until
-// a cleanup works again.
+// removeExpired deletes the day files from before the retention period, and the relay traffic ledger's
+// day totals with them (DKS-514). A failure is logged once until a cleanup works again.
 func (l *eventLog) removeExpired() {
 	if l.checkDirectory() != nil {
 		return
@@ -260,10 +260,12 @@ func (l *eventLog) removeExpired() {
 	if err != nil {
 		return
 	}
-	oldest := eventFileName(l.now().UTC().AddDate(0, 0, 1-eventRetentionDays))
+	oldestDay := l.now().UTC().AddDate(0, 0, 1-eventRetentionDays)
+	oldest, oldestRelay := eventFileName(oldestDay), relayDayFileName(oldestDay.Format(time.DateOnly))
 	var failure error
 	for _, entry := range entries {
-		if name := entry.Name(); eventFilePattern.MatchString(name) && name < oldest {
+		name := entry.Name()
+		if eventFilePattern.MatchString(name) && name < oldest || relayDayFilePattern.MatchString(name) && name < oldestRelay {
 			if err := os.Remove(filepath.Join(l.dir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
 				failure = err
 			}

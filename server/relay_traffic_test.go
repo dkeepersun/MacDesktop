@@ -144,85 +144,86 @@ func TestRelayLogReaderReadsEachLineOnceAndWaitsForUnfinishedLines(t *testing.T)
 	dir := t.TempDir()
 	now := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
 	reader := newRelayLogReader(dir, func() time.Time { return now })
+	// Before coturn logs anything there is no file, and nothing to read.
+	if batch, err := reader.read(relayLogPosition{}); err != nil || len(batch.usages) != 0 {
+		t.Fatalf("read without a file = %+v, %v", batch.usages, err)
+	}
 	first := coturnUsageLine(now, false, "1:a", 100, 0)
 	second := coturnUsageLine(now, true, "1:a", 0, 50)
-	appendCoturnLog(t, dir, "turn_2026-12-01.log", first, "2026-12-01T09:00:00.000+0000 INFO something else\n", second[:30])
+	appendCoturnLog(t, dir, coturnLogName, first, "2026-12-01T09:00:00.000+0000 INFO something else\n", second[:30])
 
-	batch, err := reader.read(nil)
+	batch, err := reader.read(relayLogPosition{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(batch.usages) != 1 || batch.usages[0].bytes != 100 {
 		t.Fatalf("first poll read %+v; want the first line only", batch.usages)
 	}
-	if len(batch.finished) != 0 {
-		t.Errorf("the file coturn writes to was offered for emptying: %+v", batch.finished)
+	if batch.emptiable {
+		t.Error("a small file coturn writes to was offered for emptying")
 	}
 
-	appendCoturnLog(t, dir, "turn_2026-12-01.log", second[30:])
-	batch, err = reader.read(batch.offsets)
+	appendCoturnLog(t, dir, coturnLogName, second[30:])
+	batch, err = reader.read(batch.position)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(batch.usages) != 1 || !batch.usages[0].peer || batch.usages[0].bytes != 50 {
 		t.Fatalf("second poll read %+v; want the finished second line only", batch.usages)
 	}
-	batch, err = reader.read(batch.offsets)
+	batch, err = reader.read(batch.position)
 	if err != nil || len(batch.usages) != 0 {
 		t.Fatalf("third poll read %+v, %v; want nothing new", batch.usages, err)
 	}
 }
 
-func TestRelayLogReaderFollowsCoturnsDailyFilesAndEmptiesFinishedOnes(t *testing.T) {
+func TestRelayLogReaderFollowsTheFileWhenItIsEmptiedOrReplaced(t *testing.T) {
 	dir := t.TempDir()
 	now := time.Date(2026, 12, 1, 0, 0, 5, 0, time.UTC)
 	reader := newRelayLogReader(dir, func() time.Time { return now })
-	yesterday := now.Add(-time.Minute)
-	appendCoturnLog(t, dir, "turn_2026-11-30.log", coturnUsageLine(yesterday, false, "1:a", 10, 0))
-	batch, err := reader.read(nil)
-	if err != nil || len(batch.usages) != 1 {
-		t.Fatalf("read %+v, %v", batch.usages, err)
-	}
-	offsets := batch.offsets
+	line := coturnUsageLine(now, false, "1:a", 10, 0)
+	reader.truncateAfter = int64(len(line)) * 2
+	path := filepath.Join(dir, coturnLogName)
 
-	// coturn writes the day's last lines, then switches to the new day's file at midnight.
-	appendCoturnLog(t, dir, "turn_2026-11-30.log", coturnUsageLine(yesterday, false, "1:a", 20, 0))
-	appendCoturnLog(t, dir, "turn_2026-12-01.log", coturnUsageLine(now, false, "1:a", 30, 0))
-	batch, err = reader.read(offsets)
-	if err != nil {
-		t.Fatal(err)
+	appendCoturnLog(t, dir, coturnLogName, line)
+	batch, _ := reader.read(relayLogPosition{})
+	if len(batch.usages) != 1 || batch.emptiable {
+		t.Fatalf("first read = %+v, emptiable %v", batch.usages, batch.emptiable)
 	}
-	var total uint64
-	for _, usage := range batch.usages {
-		total += usage.bytes
+	// Read to its end past truncateAfter, the file may be emptied.
+	appendCoturnLog(t, dir, coturnLogName, line)
+	batch, _ = reader.read(batch.position)
+	if len(batch.usages) != 1 || !batch.emptiable || batch.size != fileSize(t, path) {
+		t.Fatalf("second read = %+v, emptiable %v, size %d", batch.usages, batch.emptiable, batch.size)
 	}
-	if len(batch.usages) != 2 || total != 50 {
-		t.Fatalf("read %+v after the switch; want the old file's last line and the new file's first", batch.usages)
-	}
-	old := filepath.Join(dir, "turn_2026-11-30.log")
-	if len(batch.finished) != 1 || batch.finished[0].name != "turn_2026-11-30.log" || batch.finished[0].size != fileSize(t, old) {
-		t.Fatalf("finished = %+v; want the previous day's file only", batch.finished)
-	}
-	if emptied, err := reader.truncate(batch.finished[0]); !emptied || err != nil {
+	if emptied, err := reader.truncate(batch.position, batch.size); !emptied || err != nil {
 		t.Fatalf("truncate = %v, %v", emptied, err)
 	}
-	if size := fileSize(t, old); size != 0 {
-		t.Errorf("the previous day's file holds %d bytes after emptying", size)
+	if size := fileSize(t, path); size != 0 {
+		t.Errorf("the file holds %d bytes after emptying", size)
 	}
-	// Emptied, it is read again from its start: there is nothing.
-	batch.offsets["turn_2026-11-30.log"] = 0
-	batch, err = reader.read(batch.offsets)
-	if err != nil || len(batch.usages) != 0 || len(batch.finished) != 0 {
-		t.Fatalf("read after emptying = %+v, %+v, %v", batch.usages, batch.finished, err)
+	// coturn appends after the emptying: the new lines start the file and are read from its start,
+	// though the saved offset was not reset.
+	appendCoturnLog(t, dir, coturnLogName, coturnUsageLine(now, false, "1:a", 7, 0))
+	batch, _ = reader.read(batch.position)
+	if len(batch.usages) != 1 || batch.usages[0].bytes != 7 {
+		t.Fatalf("read after emptying = %+v; want the line written since", batch.usages)
 	}
 
-	// A file deleted (by tmpfiles) is forgotten.
-	if err := os.Remove(old); err != nil {
+	// The file is deleted and coturn opens a new one ("log file reopened"), which grew past the old
+	// offset by the next poll: it is another file, read from its start.
+	position := batch.position
+	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
-	batch, err = reader.read(batch.offsets)
-	if _, kept := batch.offsets["turn_2026-11-30.log"]; err != nil || kept {
-		t.Errorf("offsets after the file went = %+v, %v", batch.offsets, err)
+	appendCoturnLog(t, dir, coturnLogName, strings.Repeat(coturnUsageLine(now, false, "1:a", 1, 0), 3))
+	batch, _ = reader.read(position)
+	if len(batch.usages) != 3 || batch.position.Inode == position.Inode {
+		t.Fatalf("read of the new file = %d lines at %+v; want all 3 of it", len(batch.usages), batch.position)
+	}
+	// Emptying checks the file is still the one read.
+	if emptied, err := reader.truncate(position, fileSize(t, path)); emptied || err != nil {
+		t.Errorf("another file was emptied: %v, %v", emptied, err)
 	}
 }
 
@@ -234,34 +235,22 @@ func TestRelayLogReaderBoundsWhatAFloodCosts(t *testing.T) {
 	reader.maxReadBytes = int64(len(line)) * 3
 	reader.truncateAfter = int64(len(line)) * 5
 	reader.skipBeyond = int64(len(line)) * 20
-	name := "turn_2026-12-01.log"
-	path := filepath.Join(dir, name)
+	path := filepath.Join(dir, coturnLogName)
 
 	// A poll reads at most maxReadBytes; the rest waits.
-	appendCoturnLog(t, dir, name, strings.Repeat(line, 5))
-	batch, _ := reader.read(nil)
-	if len(batch.usages) != 3 {
-		t.Fatalf("first poll read %d lines; want 3", len(batch.usages))
+	appendCoturnLog(t, dir, coturnLogName, strings.Repeat(line, 5))
+	batch, _ := reader.read(relayLogPosition{})
+	if len(batch.usages) != 3 || batch.emptiable {
+		t.Fatalf("first poll read %d lines, emptiable %v; want 3, not emptiable", len(batch.usages), batch.emptiable)
 	}
-	batch, _ = reader.read(batch.offsets)
-	if len(batch.usages) != 2 {
-		t.Fatalf("second poll read %d lines; want the other 2", len(batch.usages))
-	}
-	// The file coturn writes to, read to its end past truncateAfter, is emptied too.
-	if len(batch.finished) != 1 || batch.finished[0].name != name {
-		t.Fatalf("finished = %+v; want the current file once it is big", batch.finished)
-	}
-	if emptied, err := reader.truncate(batch.finished[0]); !emptied || err != nil {
-		t.Fatalf("truncate = %v, %v", emptied, err)
+	batch, _ = reader.read(batch.position)
+	if len(batch.usages) != 2 || !batch.emptiable {
+		t.Fatalf("second poll read %d lines, emptiable %v; want the other 2, emptiable", len(batch.usages), batch.emptiable)
 	}
 
 	// coturn writes after the read: the file is left for the next poll instead of losing the line.
-	appendCoturnLog(t, dir, name, strings.Repeat(line, 3))
-	offsets := map[string]int64{name: 0}
-	batch, _ = reader.read(offsets)
-	appendCoturnLog(t, dir, name, line)
-	stale := relayLogFile{name: name, size: batch.offsets[name]}
-	if emptied, err := reader.truncate(stale); emptied || err != nil {
+	appendCoturnLog(t, dir, coturnLogName, line)
+	if emptied, err := reader.truncate(batch.position, batch.size); emptied || err != nil {
 		t.Errorf("a file written since its read was emptied: %v, %v", emptied, err)
 	}
 
@@ -269,45 +258,52 @@ func TestRelayLogReaderBoundsWhatAFloodCosts(t *testing.T) {
 	if err := os.Truncate(path, 0); err != nil {
 		t.Fatal(err)
 	}
-	appendCoturnLog(t, dir, name, strings.Repeat(line, 21))
-	batch, _ = reader.read(map[string]int64{name: 0})
-	if len(batch.usages) != 0 || batch.skipped != fileSize(t, path) || len(batch.finished) != 1 {
-		t.Fatalf("flooded file: %d lines, skipped %d, finished %+v; want it skipped whole", len(batch.usages), batch.skipped, batch.finished)
+	// After emptying the file, poll reads it again from offset 0.
+	appendCoturnLog(t, dir, coturnLogName, strings.Repeat(line, 21))
+	batch, _ = reader.read(relayLogPosition{Inode: batch.position.Inode})
+	if len(batch.usages) != 0 || batch.skipped != fileSize(t, path) || !batch.emptiable {
+		t.Fatalf("flooded file: %d lines, skipped %d, emptiable %v; want it skipped whole", len(batch.usages), batch.skipped, batch.emptiable)
 	}
 
-	// A line longer than coturn writes is skipped to its end and counted.
+	// A line longer than coturn writes is skipped to its end and counted; one coturn has not finished
+	// waits.
 	if err := os.Truncate(path, 0); err != nil {
 		t.Fatal(err)
 	}
-	appendCoturnLog(t, dir, name, strings.Repeat("x", maxRelayLineLength*2)+"\n", line)
 	reader.maxReadBytes, reader.skipBeyond = 1<<20, 1<<20
-	batch, _ = reader.read(map[string]int64{name: 0})
+	appendCoturnLog(t, dir, coturnLogName, strings.Repeat("x", maxRelayLineLength*2))
+	batch, _ = reader.read(relayLogPosition{Inode: batch.position.Inode})
+	if batch.position.Offset != 0 || batch.malformed != 0 {
+		t.Fatalf("unfinished long line: %+v, %d malformed; want it left for later", batch.position, batch.malformed)
+	}
+	appendCoturnLog(t, dir, coturnLogName, "\n", line)
+	batch, _ = reader.read(batch.position)
 	if len(batch.usages) != 1 || batch.malformed != 1 {
 		t.Fatalf("after a long line: %d lines, %d malformed; want 1 and 1", len(batch.usages), batch.malformed)
 	}
 }
 
-func TestRelayLogReaderIgnoresOtherFilesAndLinks(t *testing.T) {
+func TestRelayLogReaderRefusesLinks(t *testing.T) {
 	dir := t.TempDir()
 	now := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
 	reader := newRelayLogReader(dir, func() time.Time { return now })
 	elsewhere := t.TempDir()
 	appendCoturnLog(t, elsewhere, "secret.log", coturnUsageLine(now, false, "1:a", 1, 1))
-	if err := os.Symlink(filepath.Join(elsewhere, "secret.log"), filepath.Join(dir, "turn_2026-12-01.log")); err != nil {
+	if err := os.Symlink(filepath.Join(elsewhere, "secret.log"), filepath.Join(dir, coturnLogName)); err != nil {
 		t.Fatal(err)
 	}
-	appendCoturnLog(t, dir, "turn.log", coturnUsageLine(now, false, "1:a", 1, 1))
-	appendCoturnLog(t, dir, "turn_2026-12-01.log.1", coturnUsageLine(now, false, "1:a", 1, 1))
-	batch, err := reader.read(nil)
-	if err != nil || len(batch.usages) != 0 {
-		t.Fatalf("read %+v, %v; want nothing", batch.usages, err)
+	if batch, err := reader.read(relayLogPosition{}); err == nil || len(batch.usages) != 0 {
+		t.Errorf("a log file that is a symbolic link was read: %+v, %v", batch.usages, err)
+	}
+	if emptied, err := reader.truncate(relayLogPosition{}, 0); emptied || err == nil {
+		t.Errorf("a log file that is a symbolic link was emptied: %v, %v", emptied, err)
 	}
 
 	link := filepath.Join(t.TempDir(), "logs")
-	if err := os.Symlink(dir, link); err != nil {
+	if err := os.Symlink(elsewhere, link); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := newRelayLogReader(link, reader.now).read(nil); err == nil {
+	if _, err := newRelayLogReader(link, reader.now).read(relayLogPosition{}); err == nil {
 		t.Error("a log directory that is a symbolic link was read")
 	}
 }
@@ -347,7 +343,12 @@ func knownDevices(usages []relayUsage) []relayCharge {
 
 func (test *relayLedgerTest) log(lines ...string) {
 	test.t.Helper()
-	appendCoturnLog(test.t, test.logDir, "turn_"+test.clock.Now().UTC().Format(time.DateOnly)+".log", lines...)
+	appendCoturnLog(test.t, test.logDir, coturnLogName, lines...)
+}
+
+// removeExpired runs the event log's cleanup of events/, which takes the ledger's day files too.
+func (test *relayLedgerTest) removeExpired() {
+	newIdleEventLog(test.dataDir, 1, test.clock.Now).removeExpired()
 }
 
 func TestRelayLedgerSumsTheMonthAndRanksDevices(t *testing.T) {
@@ -429,6 +430,7 @@ func TestRelayLedgerStartsEachMonthAfreshAndKeepsDaysForRetention(t *testing.T) 
 	test.clock.advance(eventRetentionDays * 24 * time.Hour)
 	test.log(coturnUsageLine(test.clock.Now(), false, "1:host-1", 1, 0))
 	test.traffic.poll(knownDevices)
+	test.removeExpired()
 	if _, err := os.Stat(filepath.Join(test.dataDir, "events", "relay-traffic-2026-11-30.json")); !os.IsNotExist(err) {
 		t.Errorf("an expired day file is still there: %v", err)
 	}
@@ -452,8 +454,12 @@ func TestRelayLedgerKeepsTheWholeMonthPastTheRetentionPeriod(t *testing.T) {
 	if got := test.traffic.overview().Total; got != "101 B" {
 		t.Errorf("total on December 31 = %q; want the whole month's 101 B", got)
 	}
+	test.removeExpired()
 	if _, err := os.Stat(filepath.Join(test.dataDir, "events", "relay-traffic-2026-12-01.json")); !os.IsNotExist(err) {
 		t.Errorf("the day file of December 1 outlived the retention period: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(test.dataDir, "events", "relay-traffic-2026-12-31.json")); err != nil {
+		t.Errorf("today's day file went with the expired ones: %v", err)
 	}
 }
 
@@ -515,7 +521,7 @@ func TestRelayLedgerKeepsCoturnsFilesWhenItCannotSave(t *testing.T) {
 		t.Fatal(err)
 	}
 	test.traffic.poll(knownDevices)
-	logPath := filepath.Join(test.logDir, "turn_2026-12-01.log")
+	logPath := filepath.Join(test.logDir, coturnLogName)
 	if fileSize(t, logPath) == 0 {
 		t.Fatal("coturn's file was emptied although the ledger could not be saved")
 	}
@@ -611,7 +617,7 @@ func TestConsoleShowsEachSessionsRelayTrafficAndTheMonth(t *testing.T) {
 	}
 	traffic := c.signaling.relayTraffic
 	now := c.clock.Now()
-	logName := "turn_" + now.Format(time.DateOnly) + ".log"
+	logName := coturnLogName
 
 	_, page := c.get(owner, "/")
 	if cells := relayCells(t, page, "sessions"); len(cells) != 1 || cells[0] != "—" {
@@ -677,7 +683,7 @@ func TestRelayToRelayPeerTrafficIsNotCountedTwice(t *testing.T) {
 		}
 	}
 	now := c.clock.Now()
-	appendCoturnLog(t, logDir, "turn_"+now.Format(time.DateOnly)+".log",
+	appendCoturnLog(t, logDir, coturnLogName,
 		coturnUsageLine(now, false, hostUsername, 1000, 0),
 		coturnUsageLine(now, true, hostUsername, 1000, 0),
 		coturnUsageLine(now, false, controllerUsername, 0, 1000),
@@ -711,7 +717,7 @@ func TestUsageOfDevicesWithoutAKnownSessionCountsForTheDevice(t *testing.T) {
 	connectTestDevices(t, c.server.URL)
 	now := c.clock.Now()
 	// A session from before a restart: the device is known, the session is not.
-	appendCoturnLog(t, logDir, "turn_"+now.Format(time.DateOnly)+".log",
+	appendCoturnLog(t, logDir, coturnLogName,
 		coturnUsageLine(now, false, turnUsername(now.Add(-time.Hour), "host-1"), 64, 0),
 		coturnUsageLine(now, false, turnUsername(now.Add(-time.Hour), "nobody"), 32, 0),
 	)

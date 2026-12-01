@@ -919,7 +919,7 @@ class DeploymentTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("mac-desktop-turn.service did not become ready", result.stderr)
 
-    def test_coturn_logs_usage_to_daily_files_the_go_service_reads(self):
+    def test_coturn_logs_usage_to_a_file_the_go_service_reads(self):
         # DKS-514: coturn's usage lines reach the Go service through a log directory on this machine only.
         result = self.install()
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -928,6 +928,9 @@ class DeploymentTest(unittest.TestCase):
         self.assertIn("verbose", config)
         self.assertNotIn("Verbose", config)
         self.assertIn(f"log-file={self.turn_logs}/turn.log", config)
+        # Without simple-log coturn reopens a dated file at midnight with fopen "w", which does not
+        # append, so the Go service could not safely empty it.
+        self.assertIn("simple-log", config)
         self.assertNotIn("log-file=stdout", config)
         # Usage lines need nothing else: no Prometheus, Redis or CLI listener, and no new port.
         for option in ("prometheus", "redis-statsdb", "cli-ip", "cli-port", "cli-password", "Verbose"):
@@ -981,7 +984,7 @@ class DeploymentTest(unittest.TestCase):
 
     def test_uninstall_removes_the_tmpfiles_rule_and_keeps_coturns_logs(self):
         self.assertEqual(self.install().returncode, 0)
-        (self.turn_logs / "turn_2026-12-01.log").write_text("usage\n")
+        (self.turn_logs / "turn.log").write_text("usage\n")
         result = self.uninstall()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse((self.tmpfiles / "mac-desktop-turn.conf").exists())

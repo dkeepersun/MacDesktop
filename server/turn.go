@@ -11,6 +11,10 @@ import (
 	"time"
 )
 
+// turnCredentialLifetime is how long after a session starts its TURN credentials expire. The expiry
+// in the username also dates the session for 中继流量 (relay_attribution.go).
+const turnCredentialLifetime = 12 * time.Hour
+
 type turnConfig struct {
 	urls         []string
 	sharedSecret string

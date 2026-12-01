@@ -24,8 +24,8 @@ Before upgrading an existing installation, back up its configuration, binaries, 
 to /var/backups/mac-desktop, keeping the five most recent backups.
 Create the mac-desktop and mac-desktop-turn system users and the mac-desktop-tls group.
 Install the Go binary, render the coturn configuration, and install the certificate hook and systemd units.
-Install the tmpfiles rule for coturn's daily log files in /var/log/mac-desktop-turn, which the Go service reads
-for the admin console's relay traffic and empties, and create that directory.
+Install the tmpfiles rule for coturn's log directory /var/log/mac-desktop-turn, whose log file the Go service
+reads for the admin console's relay traffic and empties, and create that directory.
 Run DNS-01 certificate issuance/renewal and publish the certificate pair.
 Restart mac-desktop.service and mac-desktop-turn.service and wait for HTTPS, TURN, and TURN over TLS.
 Enable both services and the certificate timer.

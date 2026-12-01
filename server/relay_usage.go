@@ -39,7 +39,7 @@ type relayUsage struct {
 	bytes    uint64 // received and sent
 }
 
-// parseRelayUsage reads a usage line. usage is false for coturn's other lines; malformed is set for a
+// parseRelayUsage reads a usage line. ok is false for coturn's other lines; malformed is set for a
 // line that looks like a usage line but is not one, such as one cut short.
 func parseRelayUsage(line string, now time.Time) (usage relayUsage, ok bool, malformed bool) {
 	if !strings.Contains(line, relayUsageMarker) {
@@ -66,13 +66,11 @@ func parseRelayUsage(line string, now time.Time) (usage relayUsage, ok bool, mal
 // numbers stay far below this; a larger one is a damaged line, which must not swamp the month's total.
 const maxRelayLineBytes = 1 << 40
 
-// turnCredentialLifetime is how long after a session starts its TURN credentials expire (turn.go).
-const turnCredentialLifetime = 12 * time.Hour
-
 // parseTURNUsername reads the username turnConfig.iceServers issues: the expiry in Unix seconds, a
 // colon and the device's installation ID.
 func parseTURNUsername(username string) (expires int64, installationID string, ok bool) {
 	expiresText, installationID, found := strings.Cut(username, ":")
+	// Unix seconds take 10 digits until the year 2286; 12 leaves room without parsing anything longer.
 	if !found || installationID == "" || len(expiresText) == 0 || len(expiresText) > 12 {
 		return 0, "", false
 	}

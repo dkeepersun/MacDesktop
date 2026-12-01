@@ -7,7 +7,7 @@ After=network-online.target
 Type=exec
 User=mac-desktop
 Group=mac-desktop
-# mac-desktop-turn: read and empty coturn's daily log files for the admin console's 中继流量 (DKS-514).
+# mac-desktop-turn: read and empty coturn's log file for the admin console's 中继流量 (DKS-514).
 SupplementaryGroups=mac-desktop-tls mac-desktop-turn
 EnvironmentFile=/etc/mac-desktop/server.env
 Environment=MAC_DESKTOP_TURN_LOG_DIR=/var/log/mac-desktop-turn
