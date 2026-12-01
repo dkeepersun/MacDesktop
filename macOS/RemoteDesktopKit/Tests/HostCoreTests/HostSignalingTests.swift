@@ -49,6 +49,30 @@ import TestSupport
     #expect(notifications.bodies == ["控制端 工作电脑 正在查看并控制这台 Mac", ended])
 }
 
+/// DKS-577: without the controller's name the sentences have no stray space where the name would be.
+@Test(arguments: [DisconnectReason.peerEnded, .networkInterrupted])
+@MainActor func hostNotificationsAboutAnUnknownControllerHaveNoStraySpace(reason: DisconnectReason) async throws {
+    let notifications = RecordingHostNotifications()
+    let peer = OfferPeer()
+    let host = HostSessionEngine(
+        capture: Capture(), notifications: notifications, access: grantedHostPermissions(),
+        makePeer: { _, _ in peer }, send: { _ in }
+    )
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "s", iceServers: [])))
+    await peer.onPathChange?(.direct)
+    let input = try #require(peer.onInput)
+    input(.opened)
+    if reason == .networkInterrupted {
+        await peer.onPathChange?(.failed)
+    } else {
+        try await host.receive(SignalingMessage(.sessionEnded(sessionID: "s", reason: reason)))
+    }
+    let signaling = HostSignaling()
+    await signaling.shutdown(engine: host)
+    let ended = reason == .networkInterrupted ? "与未知控制端的会话已断开（网络中断）" : "与未知控制端的会话已结束"
+    #expect(notifications.bodies == ["未知控制端正在查看并控制这台 Mac", ended])
+}
+
 @Test @MainActor func hostSkipsNotificationWhenPermissionIsRestoredOnTheSameTurn() async throws {
     let notifications = RecordingHostNotifications()
     notifications.authorization = .denied
@@ -405,8 +429,8 @@ private func loggedSession(_ message: String, since date: Date) async throws -> 
     let row = host.menuStatus(goService: .connected).session
     #expect(row.detail == SessionState.disconnected(reason).label)
     #expect(row.action == .showSessionRecovery(issuesRelay
-        ? "直连和 TURN 中继都不通。请机主确认 TURN 服务在运行、端口可达后，从控制端重新连接。"
-        : "直连不通，Go 服务也没有配置 TURN。请机主配置 TURN 后，从控制端重新连接。"))
+        ? "直连和 TURN 中继都不通。请管理员确认 TURN 中继在运行、端口可达后，从控制端重新连接。"
+        : "直连不通，Go 服务也没有配置 TURN 中继。请管理员为 Go 服务配置 TURN 中继后，从控制端重新连接。"))
     // A Go service before protocol 2 closes the connection with 1008 for a reason it does not know.
     let sent: DisconnectReason = serviceProtocol == 2 ? reason : .networkInterrupted
     try await waitFor { connection.sent.contains(SignalingMessage(.sessionEnded(sessionID: "s", reason: sent))) }
@@ -472,7 +496,7 @@ private func loggedSession(_ message: String, since date: Date) async throws -> 
     try await host.receive(SignalingMessage(.sessionEnded(sessionID: "s", reason: .relayNotConfigured)))
     #expect(host.state == .disconnected(.relayNotConfigured))
     #expect(host.menuStatus(goService: .connected).session.detail
-            == "已断开（无法建立连接：中继服务器不可用，Go 服务没有配置 TURN）")
+            == "已断开（无法建立连接：直连不通，Go 服务没有配置 TURN 中继）")
 }
 
 @Test @MainActor func hostMenuNamesMissingPermissionsAndLinksToPermissionSettings() async throws {

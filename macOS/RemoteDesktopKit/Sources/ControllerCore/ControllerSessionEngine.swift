@@ -1062,7 +1062,7 @@ enum MouseInputDropReason: String {
         let deadline = now() + Self.registrationLimit
         let timeout = Task { [sleepUntil] in
             try await sleepUntil(deadline)
-            outcomes.continuation.yield(.failure(.timeout))
+            outcomes.continuation.yield(.failure(.network(.timeout)))
         }
         let probe = Task {
             do {
@@ -1071,7 +1071,7 @@ enum MouseInputDropReason: String {
                 }, receiving: { message in
                     if message.kind == .deviceList { outcomes.continuation.yield(.success(())) }
                 })
-                outcomes.continuation.yield(.failure(.interrupted))
+                outcomes.continuation.yield(.failure(.network(.interrupted)))
             } catch {
                 let failure: ServerConnectionFailure
                 if (error as? SignalingCloseError)?.code == .protocolCode(.policyViolation) {
@@ -1213,7 +1213,7 @@ enum MouseInputDropReason: String {
                 registrationTimedOut = true
                 connection.abort()
             }
-            var failure = ServerConnectionFailure.interrupted
+            var failure = ServerConnectionFailure.network(.interrupted)
             do {
                 try await connection.run(registering: {
                     guard self.socket === connection else { throw CancellationError() }
@@ -1243,7 +1243,7 @@ enum MouseInputDropReason: String {
             registrationTimeout.cancel()
 
             guard !Task.isCancelled, socket === connection else { return }
-            if registrationTimedOut { failure = .timeout }
+            if registrationTimedOut { failure = .network(.timeout) }
             // A 4007 without a credential leaves the keychain alone: a failed keychain read must not delete a valid one.
             failure = failure.interpreted(registeredWithCredential: credential != nil)
             if failure == .credentialRejected, let credential {
@@ -1293,7 +1293,7 @@ enum MouseInputDropReason: String {
                 case _ where signedOut: .controllerDisconnected
                 // The network between this Mac and the Go service failed (DKS-273). Refusals, certificates
                 // and addresses show in the Go service status instead.
-                case .addressResolution, .connectionRefused, .timeout, .interrupted: .serverUnreachable
+                case let .network(kind) where kind.isThisMacsNetwork: .serverUnreachable
                 default: .networkInterrupted
                 }
                 state = .disconnected(reason)

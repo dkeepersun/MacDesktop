@@ -23,7 +23,7 @@ public enum HostThumbnailUpdate: Equatable, Sendable {
 }
 
 /// What a host sends in `hostThumbnail`: a thumbnail update, and whether its user lets share code users see it
-/// too (「也给分享码用户看缩略图」; DKS-515 人工裁定). Without an update, only the setting changed. The Go service
+/// too (「也给分享码使用者看缩略图」; DKS-515 人工裁定). Without an update, only the setting changed. The Go service
 /// takes a missing `showToShareCodeUsers` as off, so every `hostThumbnail` must carry it, including any added later:
 /// one without it would take the thumbnail back from share code users.
 public struct HostThumbnailReport: Equatable, Sendable {

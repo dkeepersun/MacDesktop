@@ -17,8 +17,8 @@ var appDisconnectReasonLabels = map[disconnectReason]string{
 	"other":                      "已断开（其他原因）",
 	"peerEnded":                  "会话已结束",
 	"reconnectTimedOut":          "已断开（网络中断，重连超时）",
-	"relayNotConfigured":         "已断开（无法建立连接：中继服务器不可用，Go 服务没有配置 TURN）",
-	"relayUnreachable":           "已断开（无法建立连接：中继服务器不可用，连不上 TURN 服务器）",
+	"relayNotConfigured":         "已断开（无法建立连接：直连不通，Go 服务没有配置 TURN 中继）",
+	"relayUnreachable":           "已断开（无法建立连接：直连不通，也连不上 TURN 中继）",
 	"serverUnreachable":          "已断开（连不上 Go 服务，请检查本机网络）",
 	"sharedDisplayChanged":       "已断开（共享显示器已变化）",
 }

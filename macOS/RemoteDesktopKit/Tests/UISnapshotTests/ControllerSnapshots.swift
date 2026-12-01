@@ -49,7 +49,7 @@ private let customAddress = "https://go.example.com:9443"
 
         let timedOut = ControllerFixture(failures: [NWError.posix(.ETIMEDOUT)])
         timedOut.controller.connect(to: snapshotServer)
-        try await waitUntil { timedOut.controller.startupPhase == .failed(.timeout) }
+        try await waitUntil { timedOut.controller.startupPhase == .failed(.network(.timeout)) }
         try await Snapshot.take("controller-signin-7-unreachable", .window("登录")) { signIn(timedOut) }
 
         let outdated = ControllerFixture(failures: [SignalingExit.upgradeRequired(minimumAppVersion: "0.9")])
@@ -101,6 +101,17 @@ private let customAddress = "https://go.example.com:9443"
         let address = serverAddress ?? (fixture.account.credential == nil ? "" : builtInAddress)
         return ControllerSignInWindow(controller: fixture.controller, account: fixture.account,
                                       serverAddress: address, saveServerAddress: { _ in })
+    }
+
+    /// DKS-577: the Go service closed the registration itself (1011), so the window does not say to check the network.
+    @Test func signInWindowWhenTheGoServiceFails() async throws {
+        let failed = ControllerFixture(failures: [
+            SignalingCloseError(reason: "could not save device registration", code: .protocolCode(.internalServerError)),
+        ])
+        failed.controller.connect(to: snapshotServer)
+        try await waitUntil { if case .failed = failed.controller.startupPhase { true } else { false } }
+        try await Snapshot.take("controller-signin-10-go-service-error", .window("登录")) { signIn(failed) }
+        failed.finish()
     }
 
     // MARK: Main window

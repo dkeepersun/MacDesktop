@@ -82,6 +82,21 @@ private let customAddress = "https://go.example.com:9443"
         }
     }
 
+    /// DKS-577: the Go service closed the connection itself (1011), so the window does not say to check the network.
+    @Test func setupWindowWhenTheGoServiceFails() async throws {
+        let failed = await HostFixture(.init(
+            signedIn: false,
+            connectionFailure: SignalingCloseError(reason: "could not save device registration",
+                                                   code: .protocolCode(.internalServerError)),
+            answersPing: false
+        ))
+        try await failed.launch()
+        await failed.account.signIn(email: snapshotEmail, password: "password")
+        try await waitUntil { failed.onboarding.connectionProblem != nil }
+        try await Snapshot.take("host-setup-10-go-service-error", .window("设置主机")) { setup(failed) }
+        await failed.finish()
+    }
+
     /// The sign-in step (DKS-542): bordered fields with placeholders, the focus in the email field, and the Go
     /// service address behind a button until it is clicked, with a typed address shown above the button.
     @Test func signInStepFieldsAndServerAddress() async throws {
@@ -304,6 +319,17 @@ private struct MenuBarIcons: View {
                                      message: "现在安装更新？",
                                      information: "会结束当前会话。主机装好后自动重新打开，几十秒后重新上线。",
                                      buttons: ["结束会话并安装", "取消"])
+        // The menu's 「当前会话」 row after a session that could not connect directly or through TURN (DKS-577).
+        for (number, reason, slug) in [(5, DisconnectReason.relayNotConfigured, "relay-not-configured"),
+                                       (6, .relayUnreachable, "relay-unreachable")] {
+            let row = HostSessionState.disconnected(reason).menuRow(controller: "dk 的 MacBook Pro", elapsed: .zero)
+            guard case let .showSessionRecovery(guidance, _) = try #require(row.action) else {
+                Issue.record("\(reason) lost its recovery hint")
+                return
+            }
+            try await Snapshot.takeAlert("host-prompt-\(number)-\(slug)", app: "Host",
+                                         message: row.detail, information: guidance, buttons: ["好"])
+        }
     }
 
     @Test func controllerAlerts() async throws {

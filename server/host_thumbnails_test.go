@@ -49,7 +49,7 @@ func sendThumbnailShowingShareCodeUsers(t *testing.T, host *websocket.Conn, imag
 	})
 }
 
-// showToShareCodeUsers changes only the host's setting 「也给分享码用户看缩略图」.
+// showToShareCodeUsers changes only the host's setting 「也给分享码使用者看缩略图」.
 func showToShareCodeUsers(t *testing.T, host *websocket.Conn, show bool) {
 	t.Helper()
 	send(t, host, map[string]any{"type": typeHostThumbnail, "showToShareCodeUsers": show})
@@ -177,7 +177,7 @@ func TestControllersGetTheThumbnailsTheySeeWhenTheyRegisterOrAddAHost(t *testing
 	}
 }
 
-// DKS-515 人工裁定: share code users see the thumbnail only while the host's 「也给分享码用户看缩略图」 is on.
+// DKS-515 人工裁定: share code users see the thumbnail only while the host's 「也给分享码使用者看缩略图」 is on.
 func TestShareCodeUsersSeeTheThumbnailOnlyWhileTheHostLetsThem(t *testing.T) {
 	s := newThumbnailTest(t)
 	guest := s.borrow("controller-guest", s.code.Code)

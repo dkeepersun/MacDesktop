@@ -60,7 +60,7 @@ Developer ID 和 Apple Development 是不同的签名身份。第一次装上 De
 
 ### Developer ID 一次性准备
 
-以下几步只能由机主在 Apple 的网站和 Xcode 里完成（DKS-523）。
+以下几步只能由 dk 在 Apple 的网站和 Xcode 里完成（DKS-523）。
 
 1. **Apple Developer Program 付费会员**：团队 `Z55NXGS5PM` 需要是付费团队，每年 99 美元。免费的个人团队申请不到 Developer ID 证书。
 2. **两张证书**：打开 Xcode > Settings > Accounts，选中团队，点 Manage Certificates，点 + 分别创建 **Developer ID Application**（签 App 和 DMG）和 **Developer ID Installer**（签 .pkg）。需要 Account Holder 或 Admin 角色。证书存进登录钥匙串。
@@ -74,7 +74,7 @@ xcrun notarytool store-credentials mac-desktop-notary --apple-id <你的 Apple I
 
 两个 App 都通过 SPM 链接 Sparkle 2（版本固定在 Xcode 工程里，当前 2.10.1；发布脚本用的 Sparkle 命令行工具必须是同一版本）。控制端（DKS-503）和主机（DKS-504）都已经启用自动更新。主机的 Info.plist 指向 `appcast-host.xml`，空闲 5 分钟后自己安装，见 `docs/ARCHITECTURE.md`「主机 App」。
 
-- **公钥**：`macOS/Config/Updates.xcconfig` 里只有一行 `SPARKLE_PUBLIC_ED_KEY =`，两个 App 的 Info.plist 用它填 `SUPublicEDKey`。值为空时 App 不启动 updater。生成密钥并写入公钥由机主运行 DKS-502 的设置脚本完成。
+- **公钥**：`macOS/Config/Updates.xcconfig` 里只有一行 `SPARKLE_PUBLIC_ED_KEY =`，两个 App 的 Info.plist 用它填 `SUPublicEDKey`。值为空时 App 不启动 updater。生成密钥并写入公钥由 dk 运行 DKS-502 的设置脚本完成。
 - **去掉 XPC 服务、重签 Sparkle**：两个 App 都不用 App Sandbox，用不到 Sparkle 的 Installer、Downloader 两个 XPC 服务。两个 target 的最后一个构建阶段「Prepare embedded Sparkle」运行 `scripts/prepare-embedded-sparkle.sh`：删掉 `Sparkle.framework` 里的 `XPCServices`，再用这次构建的签名身份（`EXPANDED_CODE_SIGN_IDENTITY`，Developer ID、Apple Development 或 CI 的 ad hoc 都一样）和 Hardened Runtime 重签 `Autoupdate`、`Updater.app` 和 framework 本身，之后 Xcode 才签整个 App。Xcode 自己只重签嵌入的 framework，不碰里面的这两个辅助程序，所以这一步不能省。`scripts/release.sh` 的 `OTHER_CODE_SIGN_FLAGS=--timestamp` 也会传给这一步。`release.sh` 和 `verify.sh` 给 `xcodebuild` 设了单独的 `CFFIXED_USER_HOME`，Xcode 又把它当作 `HOME` 传给构建阶段；在这个 `HOME` 下钥匙串搜索列表里只有系统钥匙串，`codesign` 找不到证书（DKS-539）。所以这一步用登录用户真正的主目录运行 `codesign`，和 Xcode 自己签名时看到的钥匙串一致。
 - **检查**：`scripts/check_app_bundle.py` 对每次构建检查 XPC 服务已经去掉；加 `--signed` 时再检查 `Autoupdate`、`Updater.app`、`Sparkle.framework` 和 App 是同一个签名者（团队和证书链，ad hoc 时都是 ad hoc），并且都开着 Hardened Runtime。`scripts/check_release.py`（`scripts/verify.sh --release-ci`）对 DMG 里的 App 做带 `--signed` 的检查。用真证书发布后，可以对产物再跑一次：`python3 scripts/check_app_bundle.py --signed "<挂载的 DMG>/MacDesktop Controller.app"`。
 
@@ -148,7 +148,7 @@ Apple 为远程桌面类 App 提供受限 entitlement `com.apple.developer.persi
 - 用途：Apple 文档说明它表示「VNC 类 App 需要持续的屏幕采集权限」，适用 macOS 14.4 及以后。Apple DTS 在开发者论坛里说这个例外是给屏幕共享 App 的。
 - 条件：使用前必须提交 Apple 的「Persistent Content Capture Entitlement Request」表单，经 Apple 审批。受限 entitlement 要随 App ID 的描述文件下发，所以要付费的 Apple Developer Program 团队，免费的个人团队用不了。
 - 效果未证实：Apple 没有正式说明获批后能否完全不再弹每月确认。论坛里有开发者报告有效，没有官方确认。
-- 本单不申请。机主购买开发者计划后另开工单：提交申请表（说明主机是远程桌面的被控端），获批后在 developer.apple.com 给主机的 App ID 打开这项能力，在主机的 entitlements 文件里加这个键并重新生成描述文件，然后在 Mac mini 上验证一个多月不再弹出确认。新增 entitlement 是签名改动，不在没有审批的情况下提交。
+- 本单不申请。dk 购买开发者计划后另开工单：提交申请表（说明主机是远程桌面的被控端），获批后在 developer.apple.com 给主机的 App ID 打开这项能力，在主机的 entitlements 文件里加这个键并重新生成描述文件，然后在 Mac mini 上验证一个多月不再弹出确认。新增 entitlement 是签名改动，不在没有审批的情况下提交。
 
 参考：[Apple 文档：Persistent Content Capture](https://developer.apple.com/documentation/bundleresources/entitlements/com.apple.developer.persistent-content-capture)、[开发者论坛：ScreenCaptureKit 与这个 entitlement](https://developer.apple.com/forums/thread/761641)、[TidBITS：Sequoia 改为每月确认](https://tidbits.com/2024/08/19/apple-reduces-excessive-sequoia-permission-requests-shifts-to-monthly)。
 

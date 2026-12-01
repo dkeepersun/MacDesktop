@@ -27,6 +27,17 @@ import Testing
     (URLError(.networkConnectionLost), .interrupted),
     (URLError(.notConnectedToInternet), .interrupted),
     (CancellationError(), .interrupted),
+    // Rare ones the review of DKS-541 found (DKS-577).
+    (NWError.posix(.EADDRNOTAVAIL), .interrupted),
+    (NWError.posix(.ECANCELED), .interrupted),
+    (URLError(.dataNotAllowed), .interrupted),
+    (URLError(.cannotLoadFromNetwork), .interrupted),
+    // The Go service closed the connection itself: sorted by the close code, not its English close reason.
+    (SignalingCloseError(reason: "invalid signaling message", code: .protocolCode(.policyViolation)), .signalingRefused),
+    (SignalingCloseError(reason: "", code: .protocolCode(.policyViolation)), .signalingRefused),
+    (SignalingCloseError(reason: "could not save device registration", code: .protocolCode(.internalServerError)),
+     .serviceError),
+    (SignalingCloseError(reason: "unsupported data", code: .protocolCode(.unsupportedData)), .other),
     (NWError.posix(.EACCES), .other),
     (URLError(.badServerResponse), .other),
     (CocoaError(.fileNoSuchFile), .other),
@@ -42,6 +53,8 @@ func networkErrorsAreSortedByKind(error: any Error, kind: GoServiceNetworkFailur
     (.certificate, "证书验证失败"),
     (.tlsHandshake, "TLS 握手失败"),
     (.interrupted, "网络连接已中断"),
+    (.signalingRefused, "Go 服务拒绝信令"),
+    (.serviceError, "Go 服务内部错误"),
     (.other, "未知网络错误"),
 ])
 func eachKindHasAChineseReason(kind: GoServiceNetworkFailure, reason: String) {
@@ -60,4 +73,22 @@ func theReasonNeverCarriesTheSystemsWordingOrErrorCode(error: any Error) {
     let showsAnErrorCode = reason.contains(where: \.isNumber)
     #expect(!showsAnErrorCode)
     #expect(!reason.contains("Error") && !reason.contains("error"))
+}
+
+/// DKS-577: only the network between this Mac and the Go service gets 「请检查本机网络」; when the Go service itself
+/// refused or failed, the advice says what to do instead.
+@Test(arguments: GoServiceNetworkFailure.allCases)
+func onlyTheGoServicesOwnFailuresGetAdviceOtherThanCheckingTheNetwork(kind: GoServiceNetworkFailure) {
+    switch kind {
+    case .signalingRefused, .serviceError:
+        #expect(kind.goServiceSideExplanation?.hasPrefix(kind.reason) == true)
+        #expect(!kind.isThisMacsNetwork)
+    case .timeout, .addressResolution, .connectionRefused, .interrupted:
+        #expect(kind.goServiceSideExplanation == nil)
+        #expect(kind.isThisMacsNetwork)
+    case .certificate, .tlsHandshake, .other:
+        #expect(kind.goServiceSideExplanation == nil)
+        #expect(!kind.isThisMacsNetwork)
+    }
+    #expect(GoServiceNetworkFailure(reason: kind.reason) == kind, "each kind has its own words")
 }
