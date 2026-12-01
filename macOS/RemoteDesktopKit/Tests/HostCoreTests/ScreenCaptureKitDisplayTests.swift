@@ -109,8 +109,9 @@ import Testing
     }
 
     // DKS-268 aims for one second, but under load WebRTC can drop refinements before encoding them, and after five
-    // in a row the host backs off for a second as if the encoder were suspended (DKS-564). dk's ruling on DKS-527
-    // leaves the one second to manual checks and allows two here; the time is printed.
+    // in a row the host backs off for a second as if the encoder were suspended. dk's ruling on DKS-527 leaves the
+    // one second to manual checks and allows two here; the time is printed. The image is captured before the
+    // connection, as in DKS-564, where the host left the QP of the first frame sent out of its clarity average.
     try await waitForClearFrame(since: connectedAt, firstFrame: 0, budget: .seconds(2))
 
     // Allow the initial refinement, then clock thirty seconds of the settled screen.
@@ -502,6 +503,31 @@ private func smallTextPage(dark: Bool) throws -> CVPixelBuffer {
     clock.advance(by: .seconds(10))
     output.receiveScreenSample(idle)
     #expect(sink.timestamps == [1_000_000_000, 1_090_000_000, 1_180_000_000])
+}
+
+// DKS-564: the display was static when the controller connected, so the first frame WebRTC accepts is a refresh of
+// the image captured before. Its QP counts too, or the host takes 27 alone as clear while the controller decodes
+// (31 + 27) / 2 = 29 and the first screen stays blurred.
+@Test @MainActor func screenCaptureCountsTheQPOfTheFirstFrameSentAfterConnectionLikeTheController() throws {
+    let clock = CaptureClock()
+    let sink = RecordingVideoSink()
+    sink.acceptsFrames.withLock { $0 = false }
+    sink.encodedQPs.withLock { $0 = [31, 27, 24] }
+    let output = ScreenCaptureKitDisplay().makeStreamOutput(sendingTo: sink, now: clock.now)
+    let idle = try screenSample(.idle, at: .invalid)
+    output.receiveScreenSample(try screenSample(.complete, at: CMTime(value: 1, timescale: 1), pixel: 42))
+    clock.advance(by: .seconds(2))
+    output.receiveScreenSample(idle)
+
+    sink.acceptsFrames.withLock { $0 = true }
+    output.receiveScreenSample(idle)
+    for _ in 0..<12 {
+        clock.advance(by: .milliseconds(90))
+        output.receiveScreenSample(idle)
+    }
+    clock.advance(by: .seconds(10))
+    output.receiveScreenSample(idle)
+    #expect(sink.timestamps == [3_000_000_000, 3_090_000_000, 3_180_000_000])
 }
 
 @Test @MainActor func screenCaptureRefinesAChangeAfterIdleUntilItsQPIsClear() throws {
