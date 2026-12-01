@@ -225,7 +225,7 @@ import Testing
     #expect(pair.controllerClipboard.changeCount == 2)
 }
 
-@Test @MainActor func clipboardTransferAccepts20MiBButNotOneByteMore() async throws {
+@Test(.timeLimit(.minutes(1))) @MainActor func clipboardTransferAccepts20MiBButNotOneByteMore() async throws {
     let pair = ClipboardPair()
     defer { pair.close() }
     let text = String(repeating: "é", count: 10 * 1024 * 1024)
@@ -244,7 +244,8 @@ import Testing
     #expect(matches)
 }
 
-@Test(arguments: [true, false]) @MainActor func clipboardTransferLimitsTheWholeCopyAndReportsOnce(
+@Test(.timeLimit(.minutes(1)), arguments: [true, false])
+@MainActor func clipboardTransferLimitsTheWholeCopyAndReportsOnce(
     fromHost: Bool
 ) async throws {
     let pair = ClipboardPair()
@@ -409,7 +410,7 @@ private enum SystemClipboardInterleaving: CaseIterable, Sendable {
     case changePreference, reopenChannel, receiveRemoteCopy
 }
 
-@Test(arguments: SystemClipboardInterleaving.allCases)
+@Test(.timeLimit(.minutes(1)), arguments: SystemClipboardInterleaving.allCases)
 @MainActor private func clipboardTransferSerializesSystemAccessDuringARead(
     _ interleaving: SystemClipboardInterleaving
 ) async throws {
@@ -483,7 +484,8 @@ private enum SystemClipboardInterleaving: CaseIterable, Sendable {
     #expect(system.mainAccessCount == 0)
 }
 
-@Test @MainActor func clipboardTransferSendsAppCopiesThroughTheSameQueueAsOtherClipboardAccess() async throws {
+@Test(.timeLimit(.minutes(1)))
+@MainActor func clipboardTransferSendsAppCopiesThroughTheSameQueueAsOtherClipboardAccess() async throws {
     let system = TestSystemPasteboard()
     defer { system.releaseRead.signal() }
     let clipboard = SystemClipboard(observeChange: system.observeChange, loadItems: system.loadItems,
@@ -855,7 +857,8 @@ private enum SystemClipboardInterleaving: CaseIterable, Sendable {
     #expect(pair.controllerClipboard.text == "重新开启后的内容")
 }
 
-@Test(arguments: [true, false]) @MainActor func finderCopyPublishesOnlyReceivedURLsAndPreservesDirectories(
+@Test(.timeLimit(.minutes(1)), arguments: [true, false])
+@MainActor func finderCopyPublishesOnlyReceivedURLsAndPreservesDirectories(
     fromHost: Bool
 ) async throws {
     let files = try TransferDirectories()
@@ -915,7 +918,8 @@ private enum SystemClipboardInterleaving: CaseIterable, Sendable {
     #expect(direction.inbound.sent.isEmpty)
 }
 
-@Test(arguments: [false, true]) @MainActor func finderCopyAboveTwoGiBWaitsForApproval(approve: Bool) async throws {
+@Test(.timeLimit(.minutes(1)), arguments: [false, true])
+@MainActor func finderCopyAboveTwoGiBWaitsForApproval(approve: Bool) async throws {
     let files = try TransferDirectories()
     defer { files.remove() }
     let threshold = 2 * 1024 * 1024 * 1024
@@ -961,7 +965,7 @@ private enum SystemClipboardInterleaving: CaseIterable, Sendable {
     }
 }
 
-@Test @MainActor func finderCopyUsesTheConfiguredConfirmationThreshold() async throws {
+@Test(.timeLimit(.minutes(1))) @MainActor func finderCopyUsesTheConfiguredConfirmationThreshold() async throws {
     let files = try TransferDirectories()
     defer { files.remove() }
     let threshold = 1024 * 1024
@@ -991,7 +995,7 @@ private enum SystemClipboardInterleaving: CaseIterable, Sendable {
     #expect(prompts.first?.thresholdBytes == threshold)
 }
 
-@Test @MainActor func finderCopyStopsIfASourceAncestorBecomesALink() async throws {
+@Test(.timeLimit(.minutes(1))) @MainActor func finderCopyStopsIfASourceAncestorBecomesALink() async throws {
     let files = try TransferDirectories()
     defer { files.remove() }
     let original = files.source.appendingPathComponent("nested", isDirectory: true)
@@ -1026,7 +1030,8 @@ private enum SystemClipboardInterleaving: CaseIterable, Sendable {
     #expect(try FileManager.default.contentsOfDirectory(atPath: files.destination.path).isEmpty)
 }
 
-@Test @MainActor func finderCopyDiscardsStagingIfTheNextSourceChangesSizeAndCanRetry() async throws {
+@Test(.timeLimit(.minutes(1)))
+@MainActor func finderCopyDiscardsStagingIfTheNextSourceChangesSizeAndCanRetry() async throws {
     let files = try TransferDirectories()
     defer { files.remove() }
     let first = files.source.appendingPathComponent("first.bin")
@@ -1082,7 +1087,7 @@ private enum SystemClipboardInterleaving: CaseIterable, Sendable {
     })
 }
 
-@Test @MainActor func finderCopyVerifiesFilesUnderALongSourcePrefix() async throws {
+@Test(.timeLimit(.minutes(1))) @MainActor func finderCopyVerifiesFilesUnderALongSourcePrefix() async throws {
     let files = try TransferDirectories()
     defer { files.remove() }
     var parent = files.source
@@ -1116,7 +1121,7 @@ private enum SystemClipboardInterleaving: CaseIterable, Sendable {
     #expect(pair.controllerClipboard.items == [[.init(.fileURL, Data(received.absoluteString.utf8))]])
 }
 
-@Test(arguments: [false, true]) @MainActor func finderCopyFinishesIfTheSourceParentIsReplaced(
+@Test(.timeLimit(.minutes(1)), arguments: [false, true]) @MainActor func finderCopyFinishesIfTheSourceParentIsReplaced(
     copyingFolder: Bool
 ) async throws {
     let files = try TransferDirectories()
@@ -1168,7 +1173,7 @@ private enum SystemClipboardInterleaving: CaseIterable, Sendable {
     #expect(pair.controllerClipboard.items == [[.init(.fileURL, Data(received.absoluteString.utf8))]])
 }
 
-@Test(arguments: [false, true]) @MainActor func finderCopyRejectsALinkDuringFinalSourceCheck(
+@Test(.timeLimit(.minutes(1)), arguments: [false, true]) @MainActor func finderCopyRejectsALinkDuringFinalSourceCheck(
     replacingParent: Bool
 ) async throws {
     let files = try TransferDirectories()
@@ -1209,7 +1214,8 @@ private enum SourceEdit: CaseIterable {
     case modificationTime, size, inode
 }
 
-@Test(arguments: SourceEdit.allCases) @MainActor private func finderCopyDiscardsStagingWhenSourceChanges(
+@Test(.timeLimit(.minutes(1)), arguments: SourceEdit.allCases)
+@MainActor private func finderCopyDiscardsStagingWhenSourceChanges(
     _ edit: SourceEdit
 ) async throws {
     let files = try TransferDirectories()
@@ -1305,7 +1311,8 @@ private enum InterruptedFileTransfer: CaseIterable {
     case senderCancel, receiverCancel, disconnect, disable, outOfOrder, duplicate
 }
 
-@Test(arguments: InterruptedFileTransfer.allCases) @MainActor private func interruptedFileCopyDiscardsStaging(
+@Test(.timeLimit(.minutes(1)), arguments: InterruptedFileTransfer.allCases)
+@MainActor private func interruptedFileCopyDiscardsStaging(
     _ interruption: InterruptedFileTransfer
 ) async throws {
     let files = try TransferDirectories()
@@ -1361,7 +1368,8 @@ private enum InterruptedFileTransfer: CaseIterable {
     }
 }
 
-@Test @MainActor func finderCopyPausesAtHighWaterAndWaitsForTheReceiverBeforeReadingFurther() async throws {
+@Test(.timeLimit(.minutes(1)))
+@MainActor func finderCopyPausesAtHighWaterAndWaitsForTheReceiverBeforeReadingFurther() async throws {
     let files = try TransferDirectories()
     defer { files.remove() }
     let source = try files.sparseFile(named: "sample.bin", size: 5 * 1024 * 1024)
@@ -1395,7 +1403,8 @@ private enum InterruptedFileTransfer: CaseIterable {
     #expect(pair.sentFileProgress.last?.remainingSeconds == 0)
 }
 
-@Test(arguments: [false, true]) @MainActor func fileControlRepliesWaitForLowWaterAndSurviveRejectedStarts(
+@Test(.timeLimit(.minutes(1)), arguments: [false, true])
+@MainActor func fileControlRepliesWaitForLowWaterAndSurviveRejectedStarts(
     cancel: Bool
 ) async throws {
     let files = try TransferDirectories()
@@ -1453,7 +1462,8 @@ private enum InterruptedFileTransfer: CaseIterable {
     #expect(try Data(contentsOf: nextURL).count == 20)
 }
 
-@Test @MainActor func finderCopyRecoversWhenThePreviousCompletionReplyDoesNotArrive() async throws {
+@Test(.timeLimit(.minutes(1)))
+@MainActor func finderCopyRecoversWhenThePreviousCompletionReplyDoesNotArrive() async throws {
     let files = try TransferDirectories()
     defer { files.remove() }
     let first = try files.sparseFile(named: "first.bin", size: 10)
@@ -1501,7 +1511,7 @@ private enum FileClipboardDelivery: CaseIterable {
     }
 }
 
-@Test(arguments: FileClipboardDelivery.allCases)
+@Test(.timeLimit(.minutes(1)), arguments: FileClipboardDelivery.allCases)
 @MainActor private func fileTransferWaitsForClipboardDelivery(_ delivery: FileClipboardDelivery) async throws {
     let files = try TransferDirectories()
     defer { files.remove() }
@@ -1549,7 +1559,7 @@ private enum FileClipboardDelivery: CaseIterable {
     #expect(files.receivedNames == ["sample.bin"])
 }
 
-@Test @MainActor func finderCopyPreservesANewerLocalCopyMadeWhileReceiving() async throws {
+@Test(.timeLimit(.minutes(1))) @MainActor func finderCopyPreservesANewerLocalCopyMadeWhileReceiving() async throws {
     let files = try TransferDirectories()
     defer { files.remove() }
     let source = try files.sparseFile(named: "sample.bin", size: 10)
@@ -1571,7 +1581,8 @@ private enum FileClipboardDelivery: CaseIterable {
     #expect(files.receivedNames == ["sample.bin"])
 }
 
-@Test @MainActor func disablingClipboardSyncCancelsAnAdmittedFileWriteAndPreservesTheDrop() async throws {
+@Test(.timeLimit(.minutes(1)))
+@MainActor func disablingClipboardSyncCancelsAnAdmittedFileWriteAndPreservesTheDrop() async throws {
     let files = try TransferDirectories()
     defer { files.remove() }
     let copy = try files.sparseFile(named: "copy.bin", size: 10)
@@ -1613,7 +1624,7 @@ private enum FileClipboardDelivery: CaseIterable {
     #expect(files.receivedNames == ["copy.bin", "drop.bin"])
 }
 
-@Test @MainActor func disablingClipboardSyncCancelsAFileCopyAwaitingApproval() async throws {
+@Test(.timeLimit(.minutes(1))) @MainActor func disablingClipboardSyncCancelsAFileCopyAwaitingApproval() async throws {
     let files = try TransferDirectories()
     defer { files.remove() }
     let copy = try files.sparseFile(named: "large.bin", size: 2 * 1024 * 1024 * 1024 + 1)
@@ -1728,7 +1739,8 @@ private enum FileClipboardDelivery: CaseIterable {
     #expect(files.receivedNames == [])
 }
 
-@Test @MainActor func clipboardAndFileTransfersCompleteIndependentlyWithTheSameID() async throws {
+@Test(.timeLimit(.minutes(1)))
+@MainActor func clipboardAndFileTransfersCompleteIndependentlyWithTheSameID() async throws {
     let files = try TransferDirectories()
     defer { files.remove() }
     let pair = ClipboardPair(fileConfiguration: files.configuration)
@@ -1781,7 +1793,11 @@ private enum FileClipboardDelivery: CaseIterable {
     #expect(pair.receivedFileBytes == [0])
 }
 
-@Test @MainActor func folderCopyAcceptsALargeManifestAndRenamesConflictingChildren() async throws {
+// Each disk write starts and reports back on the main actor, which the other @MainActor tests in this process share.
+// On a loaded Mac that queue held back the first write for over 6 s, so the test waits for each reply rather than for
+// a deadline; the time limit only ends a transfer that never replies (DKS-591).
+@Test(.timeLimit(.minutes(1))) @MainActor
+func folderCopyAcceptsALargeManifestAndRenamesConflictingChildren() async throws {
     let files = try TransferDirectories()
     defer { files.remove() }
     let pair = ClipboardPair(fileConfiguration: files.configuration)
@@ -1803,6 +1819,15 @@ private enum FileClipboardDelivery: CaseIterable {
     payload.append(contentsOf: entries.utf8)
     let start = TransferControl(.fileStart, id: id, byteCount: 2, manifestByteCount: payload.count, revision: 1)
     payload.append(contentsOf: [1, 2])
+    let replies = AsyncStream.makeStream(of: TransferControl.self)
+    pair.controllerChannel.onSend = { packet in
+        if !packet.isBinary, let control = try? JSONDecoder().decode(TransferControl.self, from: packet.data),
+           control.transferID == id {
+            replies.continuation.yield(control)
+        }
+    }
+    // Ends with nil when the time limit cancels the test.
+    var reply = replies.stream.makeAsyncIterator()
     pair.controllerChannel.receive([(try JSONEncoder().encode(start), false)])
 
     var position = 0
@@ -1814,22 +1839,23 @@ private enum FileClipboardDelivery: CaseIterable {
         position = end
         sequence += 1
         if sequence.isMultiple(of: 32) || position == payload.count {
-            try #require(await pair.waitFor(.seconds(5)) {
-                pair.controllerChannel.controls.last?.nextSequence == sequence ||
-                    pair.controllerChannel.controls.last?.type == .fileError
-            })
-            #expect(pair.controllerChannel.controls.last?.nextSequence == sequence)
+            let credit = await reply.next()
+            try #require(credit?.type == .fileProgress)
+            #expect(credit?.nextSequence == sequence)
         }
     }
     pair.controllerChannel.receive([(try JSONEncoder().encode(TransferControl(.fileEnd, id: id)), false)])
-    try #require(await pair.driveFileTransfers { pair.controllerClipboard.items.count == 1 })
+    // The receiver acknowledges only after the published folder is on the clipboard.
+    let ack = await reply.next()
+    try #require(ack?.type == .fileAck)
+    #expect(pair.controllerClipboard.items.count == 1)
     let published = files.destination.appendingPathComponent("folder", isDirectory: true)
     #expect(try Data(contentsOf: published.appendingPathComponent("a.txt")) == Data([1]))
     let renamed = caseInsensitive ? "A (2).txt" : upperName
     #expect(try Data(contentsOf: published.appendingPathComponent(renamed)) == Data([2]))
 }
 
-@Test(arguments: [Device.Role.host, .controller], [true, false])
+@Test(.timeLimit(.minutes(1)), arguments: [Device.Role.host, .controller], [true, false])
 @MainActor func finderCopyPreservesCompletedDirectoriesWithStagingNames(
     role: Device.Role, usesReservedName: Bool
 ) async throws {
@@ -1859,7 +1885,7 @@ private enum FileClipboardDelivery: CaseIterable {
     #expect(pair.controllerClipboard.items == [[.init(.fileURL, Data(published.absoluteString.utf8))]])
 }
 
-@Test @MainActor func finderCopyTransfersMoreThan256Files() async throws {
+@Test(.timeLimit(.minutes(1))) @MainActor func finderCopyTransfersMoreThan256Files() async throws {
     let files = try TransferDirectories()
     defer { files.remove() }
     let selection = try (0...256).map { try files.sparseFile(named: "file-\($0)", size: 0) }
@@ -1874,7 +1900,8 @@ private enum FileClipboardDelivery: CaseIterable {
     })
 }
 
-@Test(arguments: [false, true]) @MainActor func fileTransferReportsAPublishFailureAndDiscardsStaging(
+@Test(.timeLimit(.minutes(1)), arguments: [false, true])
+@MainActor func fileTransferReportsAPublishFailureAndDiscardsStaging(
     afterFirstMove: Bool
 ) async throws {
     let files = try TransferDirectories()
@@ -1924,7 +1951,7 @@ private struct FailingReceivingFolder: FileReceivingFolder {
     func discardStaleTransfers() { receivingFolder.discardStaleTransfers() }
 }
 
-@Test @MainActor func finderCopyRejectsAPathThatEscapesTheStagingDirectory() async throws {
+@Test(.timeLimit(.minutes(1))) @MainActor func finderCopyRejectsAPathThatEscapesTheStagingDirectory() async throws {
     let files = try TransferDirectories()
     defer { files.remove() }
     let pair = ClipboardPair(fileConfiguration: files.configuration)
@@ -1940,7 +1967,7 @@ private struct FailingReceivingFolder: FileReceivingFolder {
     #expect(!FileManager.default.fileExists(atPath: files.root.appendingPathComponent("outside").path))
 }
 
-@Test(arguments: [
+@Test(.timeLimit(.minutes(1)), arguments: [
     #"{"root":1,"path":["directory"],"executable":true}"#,
     #"{"root":1,"path":["directory"],"executable":false}"#,
     #"{"root":1,"path":["file"],"byteCount":0,"executable":null}"#,
@@ -2057,7 +2084,7 @@ func clipboardTransferControlFixtureRoundTrip(_ fixture: String, _ kind: String)
     #expect(pair.controllerClipboard.items == [[.init(.html, html), .init(.plainText, text)], [.init(.png, png)]])
 }
 
-@Test @MainActor func finderCopyReceivesSharedFileManifestFixtureOnce() async throws {
+@Test(.timeLimit(.minutes(1))) @MainActor func finderCopyReceivesSharedFileManifestFixtureOnce() async throws {
     let files = try TransferDirectories()
     defer { files.remove() }
     let pair = ClipboardPair(fileConfiguration: files.configuration)
@@ -2100,7 +2127,7 @@ func clipboardTransferControlFixtureRoundTrip(_ fixture: String, _ kind: String)
     #expect(files.receivedNames == ["资料", "empty.sh"])
 }
 
-@Test @MainActor func finderCopyFromLegacyManifestKeepsFilesNonExecutable() async throws {
+@Test(.timeLimit(.minutes(1))) @MainActor func finderCopyFromLegacyManifestKeepsFilesNonExecutable() async throws {
     let files = try TransferDirectories()
     defer { files.remove() }
     let pair = ClipboardPair(fileConfiguration: files.configuration)
@@ -2251,11 +2278,20 @@ func transferBinaryFixtureRoundTrip(fixture: String) throws {
         }
     }
 
-    func waitFor(_ timeout: Duration = .seconds(15), _ condition: () -> Bool) async -> Bool {
-        let clock = ContinuousClock()
-        let deadline = clock.now + timeout
-        while !condition(), clock.now < deadline {
-            try? await Task.sleep(for: .milliseconds(2))
+    /// Checks `condition` on every turn of the main actor until it holds. That actor is shared by the other
+    /// @MainActor tests in this process, and on a loaded Mac a single 2 ms sleep on it took over 7 s, so there is no
+    /// deadline: the test's own time limit ends a wait that never finishes (DKS-591).
+    func waitFor(_ condition: () -> Bool) async -> Bool {
+        guard Test.current?.timeLimit != nil else {
+            Issue.record("A test that waits needs a .timeLimit trait")
+            return false
+        }
+        while !condition() {
+            do {
+                try await Task.sleep(for: .milliseconds(2))
+            } catch {
+                break
+            }
         }
         return condition()
     }
@@ -2493,6 +2529,7 @@ private final class TestSystemPasteboard: Sendable {
     typealias Packet = (data: Data, isBinary: Bool)
 
     var onTransfer: ((TransferChannelEvent) -> Void)?
+    var onSend: ((Packet) -> Void)?
     var bufferedAmount: UInt64?
     private(set) var sent: [Packet] = []
     var rejectSends = false
@@ -2521,6 +2558,7 @@ private final class TestSystemPasteboard: Sendable {
             return false
         }
         sent.append((data, isBinary))
+        onSend?((data, isBinary))
         return true
     }
 

@@ -103,7 +103,14 @@ private enum SignalingSocketScenario: CaseIterable {
             if scenario == .cancelled { run.cancel() }
             else { await socket.close(with: .goingAway) }
         }
-        let (_, close) = await readFrame(from: server)
+        // The 200 ms heartbeat keeps running while closing. Cancelling reaches the close frame through two more
+        // main-actor jobs, and on a loaded Mac the next ping was written first. A ping before the close frame is
+        // allowed, so the server skips it without answering; the heartbeat waits for that pong and sends no more.
+        // The watchdog still ends a connection that never closes (DKS-591).
+        var close: NWProtocolWebSocket.Metadata?
+        repeat {
+            (_, close) = await readFrame(from: server)
+        } while close?.opcode == .ping
         #expect(close?.opcode == .close)
         #expect(close?.closeCode == .protocolCode(.goingAway))
         await closing.value
