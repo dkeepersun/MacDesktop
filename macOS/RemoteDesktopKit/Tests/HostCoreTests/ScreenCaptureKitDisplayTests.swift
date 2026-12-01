@@ -104,7 +104,7 @@ import Testing
             encoder target=\(encoder?.targetBitrate ?? -1) bit/s, \
             limitation=\(encoder?.qualityLimitationReason ?? "?"), encoded=\(encoder?.framesEncoded ?? -1), \
             sent=\(encoder?.framesSent ?? -1), encode time=\(encoder?.totalEncodeTime ?? -1) s; \
-            host frames: \(timeline.describe(since: start))
+            host frames: \(timeline.describe(since: start)); capture queue: \(feed.describe(since: start))
             """)
     }
 
@@ -159,7 +159,9 @@ private final class EncoderTimelineSink: SharedDisplayVideoSink {
     // In encoding order: WebRTC's H.264 encoder reports frames serially.
     private let encodedQPs = Mutex<[Int?]>([])
     private let submissions = Mutex(0)
-    private let rejectedBeforeConnection = Mutex(0)
+    private let rejected = Mutex<[ContinuousClock.Instant]>([])
+    // A capture call that has not returned yet: WebRTC holds the capture queue.
+    private let inCapture = Mutex<(index: Int, since: ContinuousClock.Instant)?>(nil)
     var confirmsRefinementDelivery: Bool { sink.confirmsRefinementDelivery }
     var encodedFrames: Int { encodedQPs.withLock { $0.count } }
 
@@ -180,8 +182,11 @@ private final class EncoderTimelineSink: SharedDisplayVideoSink {
         let wrapped = SharedDisplayFrameOptions(refinementAge: options.refinementAge,
                                                 forceKeyFrame: options.forceKeyFrame,
                                                 onEncoded: onEncoded, onDelivered: options.onDelivered)
-        guard sink.capture(buffer, timestampNanoseconds: timestampNanoseconds, options: wrapped) else {
-            rejectedBeforeConnection.withLock { $0 += 1 }
+        inCapture.withLock { $0 = (index, submittedAt) }
+        let accepted = sink.capture(buffer, timestampNanoseconds: timestampNanoseconds, options: wrapped)
+        inCapture.withLock { $0 = nil }
+        guard accepted else {
+            rejected.withLock { $0.append(submittedAt) }
             return false
         }
         let text = "submitted #\(index)\(options.forceKeyFrame ? " key" : "")"
@@ -203,14 +208,22 @@ private final class EncoderTimelineSink: SharedDisplayVideoSink {
         return nil
     }
 
+    private static func offset(_ instant: ContinuousClock.Instant, from start: ContinuousClock.Instant) -> String {
+        let (seconds, attoseconds) = start.duration(to: instant).components
+        return String(format: "%+.0f ms", Double(seconds) * 1000 + Double(attoseconds) / 1e15)
+    }
+
     func describe(since start: ContinuousClock.Instant) -> String {
         let lines = events.withLock { $0 }.sorted { $0.at < $1.at }.map { event in
-            let (seconds, attoseconds) = start.duration(to: event.at).components
-            let milliseconds = Double(seconds) * 1000 + Double(attoseconds) / 1e15
-            return String(format: "%+.0f ms ", milliseconds) + event.text
+            Self.offset(event.at, from: start) + " " + event.text
         }
-        let rejected = rejectedBeforeConnection.withLock { $0 }
-        return "\(rejected) rejected before connection; " + lines.joined(separator: "; ")
+        let rejected = rejected.withLock { $0 }
+        let rejections = "\(rejected.count) rejected (not connected), last at "
+            + (rejected.last.map { Self.offset($0, from: start) } ?? "-")
+        let pending = inCapture.withLock { $0 }.map {
+            "; #\($0.index) still inside WebRTC's capture since \(Self.offset($0.since, from: start))"
+        } ?? ""
+        return rejections + pending + "; " + lines.joined(separator: "; ")
     }
 }
 
@@ -219,12 +232,16 @@ private final class CaptureQueueFeed: Sendable {
     private static let displayFrameInterval = DispatchTimeInterval.microseconds(16_667)
     private let output: DisplayStreamOutput
     private let timer: DispatchSourceTimer
+    private let idleSamples = Mutex<(count: Int, last: ContinuousClock.Instant?)>((0, nil))
 
     init(output: DisplayStreamOutput, idle: CMSampleBuffer) {
         self.output = output
         timer = DispatchSource.makeTimerSource(queue: output.queue)
         nonisolated(unsafe) let idle = idle
-        timer.setEventHandler { output.receiveScreenSample(idle) }
+        timer.setEventHandler { [weak self] in
+            self?.idleSamples.withLock { $0 = ($0.count + 1, .now) }
+            output.receiveScreenSample(idle)
+        }
         timer.schedule(deadline: .now(), repeating: Self.displayFrameInterval, leeway: .milliseconds(1))
         timer.resume()
     }
@@ -235,6 +252,13 @@ private final class CaptureQueueFeed: Sendable {
     }
 
     func stop() { timer.cancel() }
+
+    // Whether the capture queue kept delivering idle samples, which is when the host refines.
+    func describe(since start: ContinuousClock.Instant) -> String {
+        let (count, last) = idleSamples.withLock { $0 }
+        let lastAt = last.map { start.duration(to: $0) }
+        return "\(count) idle samples, the last \(lastAt.map { "\($0)" } ?? "never") after the start"
+    }
 }
 
 private func smallTextPage(dark: Bool) throws -> CVPixelBuffer {
