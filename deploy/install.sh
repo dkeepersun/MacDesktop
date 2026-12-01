@@ -24,15 +24,18 @@ Before upgrading an existing installation, back up its configuration, binaries, 
 to /var/backups/mac-desktop, keeping the five most recent backups.
 Create the mac-desktop and mac-desktop-turn system users and the mac-desktop-tls group.
 Install the Go binary, render the coturn configuration, and install the certificate hook and systemd units.
-Install the tmpfiles rule for coturn's log directory /var/log/mac-desktop-turn, whose log file the Go service
-reads for the admin console's relay traffic and empties, and create that directory.
+Install the tmpfiles rule for coturn's log directory /var/log/mac-desktop-turn, whose turn.log the Go service
+reads for the admin console's relay traffic and empties, and create that directory. Enable
+mac-desktop-turn-log.timer, which empties turn.log every minute while the Go service is not running or once it
+is larger than 128 MiB.
 Run DNS-01 certificate issuance/renewal and publish the certificate pair.
 Restart mac-desktop.service and mac-desktop-turn.service and wait for HTTPS, TURN, and TURN over TLS.
 Enable both services and the certificate timer.
 --rollback restores the most recent backup (or the given one) and restarts the services.
---uninstall (uninstall.sh) stops and disables the services and the certificate timer, removes the units, the
-tmpfiles rule and /usr/local/lib/mac-desktop, and keeps the configuration, data, certificates, backups,
-coturn's log directory, and system users.
+--rollback deletes coturn's turn.log, which an installation from before it is not read by anything.
+--uninstall (uninstall.sh) stops and disables the services and the timers, removes the units, the tmpfiles rule,
+coturn's log directory and /usr/local/lib/mac-desktop, and keeps the configuration, data, certificates,
+backups, and system users.
 EOF
     exit 0
 fi
@@ -46,6 +49,8 @@ backup_dir=/var/backups/mac-desktop
 cache_dir=/var/cache/mac-desktop
 turn_log_dir=/var/log/mac-desktop-turn
 tmpfiles_conf=/etc/tmpfiles.d/mac-desktop-turn.conf
+# Bounds coturn's turn.log while the Go service does not read it (DKS-514).
+log_timer=mac-desktop-turn-log.timer
 trust_roots=/etc/pki/tls/certs/ca-bundle.crt
 acme_env="$config_dir/acme.env"
 keep_backups=5
@@ -56,7 +61,7 @@ if [[ ${1:-} == --uninstall ]]; then
     [[ $# == 1 ]] || fail "$usage"
     [[ $(uname -s) == Linux && $(id -u) == 0 ]] || fail 'uninstall requires root on Linux with systemd'
     installed=()
-    for unit in mac-desktop-certificate.timer mac-desktop.service mac-desktop-turn.service; do
+    for unit in mac-desktop-certificate.timer "$log_timer" mac-desktop.service mac-desktop-turn.service; do
         if [[ -e /etc/systemd/system/$unit ]]; then
             installed+=("$unit")
         fi
@@ -72,14 +77,16 @@ if [[ ${1:-} == --uninstall ]]; then
     # Stop the timer first so it cannot start a renewal while the services go away.
     for unit in "${installed[@]}"; do
         systemctl disable --now "$unit"
-        if [[ $unit == mac-desktop-certificate.timer ]]; then
-            systemctl stop mac-desktop-certificate.service
+        if [[ $unit == *.timer ]]; then
+            systemctl stop "${unit%.timer}.service"
         fi
     done
-    rm -f -- /etc/systemd/system/mac-desktop*.service /etc/systemd/system/mac-desktop-certificate.timer "$tmpfiles_conf"
+    rm -f -- /etc/systemd/system/mac-desktop*.service /etc/systemd/system/mac-desktop-certificate.timer \
+        "/etc/systemd/system/$log_timer" "$tmpfiles_conf"
     systemctl daemon-reload
-    rm -rf -- "$install_dir"
-    for path in "$config_dir" "$state_dir" "$acme_state_dir" "$backup_dir" "$turn_log_dir"; do
+    # coturn's log holds client addresses and installation IDs; nothing reads it any more.
+    rm -rf -- "$install_dir" "$turn_log_dir"
+    for path in "$config_dir" "$state_dir" "$acme_state_dir" "$backup_dir"; do
         if [[ -e $path ]]; then
             printf 'install: kept %s\n' "$path" >&2
         fi
@@ -95,7 +102,8 @@ archive_installation() {
     local archive=$1 path paths=() tar_options=(--exclude '*.lock') status=0
     install -d -m 0700 "$backup_dir"
     for path in "$config_dir" "$install_dir" "$state_dir" "$acme_state_dir" "$tmpfiles_conf" \
-                /etc/systemd/system/mac-desktop*.service /etc/systemd/system/mac-desktop-certificate.timer; do
+                /etc/systemd/system/mac-desktop*.service /etc/systemd/system/mac-desktop-certificate.timer \
+                "/etc/systemd/system/$log_timer"; do
         if [[ -e $path ]]; then
             paths+=("$path")
         fi
@@ -133,13 +141,22 @@ if [[ ${1:-} == --rollback ]]; then
     # Keep what is being replaced, in case the rollback itself has to be undone.
     archive_installation "$backup_dir/pre-rollback.tar.gz"
     units=(mac-desktop.service mac-desktop-turn.service mac-desktop-certificate.timer)
-    systemctl stop mac-desktop-certificate.timer mac-desktop-certificate.service \
-        mac-desktop.service mac-desktop-turn.service
+    stopping=(mac-desktop-certificate.timer mac-desktop-certificate.service mac-desktop.service mac-desktop-turn.service)
+    if [[ -e /etc/systemd/system/$log_timer ]]; then
+        stopping=("$log_timer" "${log_timer%.timer}.service" "${stopping[@]}")
+    fi
+    systemctl stop "${stopping[@]}"
     # If the restore stops halfway, bring the services back rather than leave them down.
     trap 'systemctl enable --now "${units[@]}" >/dev/null 2>&1 || true' EXIT
-    # A backup from before the tmpfiles rule (DKS-514) has none; the restore decides whether there is one.
-    rm -f -- "$tmpfiles_conf"
+    # A backup from before DKS-514 has no tmpfiles rule and no log timer; the restore decides whether
+    # there are any. Its coturn logs to the journal only, and its Go service reads no turn.log, so the
+    # file and the client addresses in it go.
+    rm -f -- "$tmpfiles_conf" "/etc/systemd/system/$log_timer" "/etc/systemd/system/${log_timer%.timer}.service" \
+        "$turn_log_dir/turn.log"
     tar -xpPzf "$backup"
+    if [[ -e /etc/systemd/system/$log_timer ]]; then
+        units+=("$log_timer")
+    fi
     rm -f -- "$in_progress"
     # A certificate renewed after the backup leaves a version directory nothing points to.
     current=$(readlink -- "$config_dir/tls/current" 2>/dev/null || true)
@@ -447,15 +464,17 @@ install -m 0755 -o root -g root "$go_binary" "$binary_stage/server"
 install -m 0755 -o root -g root "$turn_binary" "$binary_stage/turnserver"
 install -m 0755 -o root -g root "$lego_binary" "$binary_stage/lego"
 install -m 0755 -o root -g root "$deploy_dir/publish-certificate.sh" "$binary_stage/publish-certificate"
+install -m 0755 -o root -g root "$deploy_dir/trim-turn-log.sh" "$binary_stage/trim-turn-log"
 # Keep this script next to the programs so --rollback works without a deploy bundle.
 install -m 0755 -o root -g root "$deploy_dir/install.sh" "$binary_stage/install.sh"
 
 mv -fT "$config_stage/server.env" "$config_dir/server.env"
 mv -fT "$config_stage/turnserver.conf" "$config_dir/turnserver.conf"
-for binary in server turnserver lego publish-certificate install.sh; do
+for binary in server turnserver lego publish-certificate trim-turn-log install.sh; do
     mv -fT "$binary_stage/$binary" "$install_dir/$binary"
 done
-install -m 0644 -o root -g root "$deploy_dir"/mac-desktop*.service "$deploy_dir"/mac-desktop-certificate.timer /etc/systemd/system/
+install -m 0644 -o root -g root "$deploy_dir"/mac-desktop*.service "$deploy_dir"/mac-desktop-certificate.timer \
+    "$deploy_dir/$log_timer" /etc/systemd/system/
 # coturn's log directory exists before the Go service starts, so its ReadWritePaths= takes hold (DKS-514).
 install -m 0644 -o root -g root "$deploy_dir/mac-desktop-turn.tmpfiles" "$tmpfiles_conf"
 systemd-tmpfiles --create "$tmpfiles_conf"
@@ -479,6 +498,10 @@ startup_failed() {
     local unit=$1
     systemctl status --no-pager "$unit" >&2 || true
     journalctl -u "$unit" -n 30 --no-pager >&2 || true
+    # coturn logs to turn.log only (no-stdout-log).
+    if [[ $unit == mac-desktop-turn.service && -f $turn_log_dir/turn.log ]]; then
+        tail -n 30 -- "$turn_log_dir/turn.log" >&2 || true
+    fi
     fail "$unit did not become ready. After an upgrade, restore the previous installation with: sudo bash $install_dir/install.sh --rollback"
 }
 
@@ -501,7 +524,7 @@ systemctl start mac-desktop-certificate.service
 restart_and_wait mac-desktop.service go_ready
 restart_and_wait mac-desktop-turn.service turn_ready
 systemctl enable mac-desktop.service mac-desktop-turn.service
-systemctl enable --now mac-desktop-certificate.timer
+systemctl enable --now mac-desktop-certificate.timer "$log_timer"
 if [[ -f $deploy_dir/VERSION ]]; then
     install -m 0644 -o root -g root "$deploy_dir/VERSION" "$install_dir/VERSION"
 fi

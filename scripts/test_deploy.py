@@ -553,10 +553,10 @@ class DeploymentTest(unittest.TestCase):
             server = next(m for m in replaced.getmembers() if m.name.endswith("lib/mac-desktop/server"))
             self.assertEqual(replaced.extractfile(server).read(), b"broken server 3")
         calls = self.systemctl_calls()
-        self.assertIn("stop mac-desktop-certificate.timer mac-desktop-certificate.service "
-                      "mac-desktop.service mac-desktop-turn.service", calls)
+        self.assertIn("stop mac-desktop-turn-log.timer mac-desktop-turn-log.service mac-desktop-certificate.timer "
+                      "mac-desktop-certificate.service mac-desktop.service mac-desktop-turn.service", calls)
         self.assertIn("enable --now mac-desktop.service mac-desktop-turn.service "
-                      "mac-desktop-certificate.timer", calls)
+                      "mac-desktop-certificate.timer mac-desktop-turn-log.timer", calls)
         self.assertEqual(calls[-1], "is-active --quiet mac-desktop-turn.service")
 
     def test_retrying_a_failed_upgrade_keeps_the_last_good_backup(self):
@@ -709,6 +709,8 @@ class DeploymentTest(unittest.TestCase):
         self.assertEqual(self.systemctl_calls(), [
             "disable --now mac-desktop-certificate.timer",
             "stop mac-desktop-certificate.service",
+            "disable --now mac-desktop-turn-log.timer",
+            "stop mac-desktop-turn-log.service",
             "disable --now mac-desktop.service",
             "disable --now mac-desktop-turn.service",
             "daemon-reload",
@@ -932,6 +934,8 @@ class DeploymentTest(unittest.TestCase):
         # append, so the Go service could not safely empty it.
         self.assertIn("simple-log", config)
         self.assertNotIn("log-file=stdout", config)
+        # The client addresses in coturn's lines stay out of the journal, which has no time limit.
+        self.assertIn("no-stdout-log", config)
         # Usage lines need nothing else: no Prometheus, Redis or CLI listener, and no new port.
         for option in ("prometheus", "redis-statsdb", "cli-ip", "cli-port", "cli-password", "Verbose"):
             self.assertFalse(any(line.split("=")[0] == option for line in config), option)
@@ -958,37 +962,94 @@ class DeploymentTest(unittest.TestCase):
         self.assertLess(calls.index(f"systemd-tmpfiles --create {rule}"), calls.index("restart mac-desktop.service"))
         self.assertLess(calls.index(f"systemd-tmpfiles --create {rule}"), calls.index("restart mac-desktop-turn.service"))
 
-    def test_upgrade_backs_up_and_rollback_restores_the_tmpfiles_rule(self):
-        # An installation from before DKS-514 has no tmpfiles rule; rolling back to it removes the new one.
+    def test_a_timer_bounds_coturns_log_without_the_go_service(self):
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        timer = (self.units / "mac-desktop-turn-log.timer").read_text().splitlines()
+        self.assertIn("OnUnitActiveSec=1min", timer)
+        service = (self.units / "mac-desktop-turn-log.service").read_text().splitlines()
+        self.assertIn("User=mac-desktop-turn", service)
+        self.assertIn(f"ExecStart={self.installed}/trim-turn-log", service)
+        self.assertIn(f"ReadWritePaths=-{self.turn_logs}", service)
+        self.assertIn("enable --now mac-desktop-certificate.timer mac-desktop-turn-log.timer", self.systemctl_calls())
+
+        trim = self.installed / "trim-turn-log"
+        log = self.turn_logs / "turn.log"
+
+        def run(size, go_running):
+            with open(log, "wb") as file:
+                file.truncate(size)  # sparse: the size is what counts
+            result = subprocess.run(["bash", str(trim)], env={**self.environment, "TEST_TURN_ACTIVE": "1" if go_running else "0"},
+                                    capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return log.stat().st_size
+
+        self.assertEqual(run(4096, go_running=True), 4096, "the Go service reads and empties a small file itself")
+        self.assertEqual(run(4096, go_running=False), 0, "nobody reads the file while the Go service is stopped")
+        self.assertEqual(run(129 << 20, go_running=True), 0, "past 128 MiB the file is emptied all the same")
+        self.assertEqual(run(128 << 20, go_running=True), 128 << 20)
+        # A symbolic link in place of the file is left alone.
+        log.unlink()
+        target = self.root / "elsewhere"
+        target.write_text("kept")
+        log.symlink_to(target)
+        run_result = subprocess.run(["bash", str(trim)], env={**self.environment, "TEST_TURN_ACTIVE": "0"},
+                                    capture_output=True, text=True, timeout=30)
+        self.assertEqual(run_result.returncode, 0, run_result.stderr)
+        self.assertEqual(target.read_text(), "kept")
+
+    def test_upgrade_backs_up_and_rollback_restores_the_tmpfiles_rule_and_the_log_timer(self):
+        # An installation from before DKS-514 has no tmpfiles rule and no log timer; rolling back to it
+        # removes the new ones, and coturn's log, which nothing would read or bound any more.
         self.assertEqual(self.install().returncode, 0)
         rule = self.tmpfiles / "mac-desktop-turn.conf"
-        rule.unlink()
+        timer = self.units / "mac-desktop-turn-log.timer"
+        for path in (rule, timer, self.units / "mac-desktop-turn-log.service"):
+            path.unlink()
         (self.inputs / "server").write_text("server with relay traffic")
         self.assertEqual(self.install().returncode, 0)
-        self.assertTrue(rule.exists())
+        self.assertTrue(rule.exists() and timer.exists())
         (self.inputs / "server").write_text("server 3")
         result = self.install()
         self.assertEqual(result.returncode, 0, result.stderr)
-        first, second = self.backup_archives()
-        with tarfile.open(second) as backup:
+        before, after = self.backup_archives()
+        with tarfile.open(after) as backup:
             names = {name.lstrip("/") for name in backup.getnames()}
             self.assertIn(str(rule).lstrip("/"), names)
+            self.assertIn(str(timer).lstrip("/"), names)
 
-        result = self.install_bundle("--rollback", str(first), TEST_TURN_ACTIVE="1")
+        (self.turn_logs / "turn.log").write_text("remote 203.0.113.7:5555\n")
+        (self.root / "systemctl.log").unlink()
+        result = self.install_bundle("--rollback", str(before), TEST_TURN_ACTIVE="1")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(rule.exists())
-        result = self.install_bundle("--rollback", str(second), TEST_TURN_ACTIVE="1")
+        self.assertFalse(timer.exists())
+        self.assertFalse((self.units / "mac-desktop-turn-log.service").exists())
+        self.assertFalse((self.turn_logs / "turn.log").exists())
+        calls = self.systemctl_calls()
+        self.assertIn("stop mac-desktop-turn-log.timer mac-desktop-turn-log.service mac-desktop-certificate.timer "
+                      "mac-desktop-certificate.service mac-desktop.service mac-desktop-turn.service", calls)
+        self.assertIn("enable --now mac-desktop.service mac-desktop-turn.service mac-desktop-certificate.timer", calls)
+
+        (self.root / "systemctl.log").unlink()
+        result = self.install_bundle("--rollback", str(after), TEST_TURN_ACTIVE="1")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertTrue(rule.exists())
+        self.assertTrue(rule.exists() and timer.exists())
+        calls = self.systemctl_calls()
+        self.assertIn("stop mac-desktop-certificate.timer mac-desktop-certificate.service mac-desktop.service "
+                      "mac-desktop-turn.service", calls)
+        self.assertIn("enable --now mac-desktop.service mac-desktop-turn.service mac-desktop-certificate.timer "
+                      "mac-desktop-turn-log.timer", calls)
         self.assertEqual((self.installed / "server").read_text(), "server with relay traffic")
 
-    def test_uninstall_removes_the_tmpfiles_rule_and_keeps_coturns_logs(self):
+    def test_uninstall_removes_the_tmpfiles_rule_the_log_timer_and_coturns_log(self):
         self.assertEqual(self.install().returncode, 0)
-        (self.turn_logs / "turn.log").write_text("usage\n")
+        (self.turn_logs / "turn.log").write_text("remote 203.0.113.7:5555\n")
         result = self.uninstall()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse((self.tmpfiles / "mac-desktop-turn.conf").exists())
-        self.assertIn(f"kept {self.turn_logs}", result.stderr)
+        self.assertFalse((self.units / "mac-desktop-turn-log.timer").exists())
+        self.assertFalse(self.turn_logs.exists())
 
     def test_coturn_allows_only_its_detected_private_ipv4(self):
         result = self.install(TEST_PRIVATE_IP="10.0.12.34")

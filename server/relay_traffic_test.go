@@ -14,17 +14,38 @@ import (
 	"github.com/coder/websocket"
 )
 
-// Fake coturn output (DKS-514): usage lines as coturn 4.19.2 writes them with `verbose`.
+// Fake coturn output (DKS-514): lines as coturn 4.19.2 writes them with `verbose`.
 
-const testRealm = "desktop.example.test"
+const (
+	testRealm       = "desktop.example.test"
+	testSession     = "001000000000000001"
+	otherSession    = "001000000000000002"
+	strangerSession = "001000000000000003"
+)
 
-func coturnUsageLine(at time.Time, peer bool, username string, received, sent uint64) string {
+func fakeUsageLine(at time.Time, peer bool, username string, received, sent uint64) string {
+	return fakeSessionUsageLine(at, peer, username, testSession, received, sent)
+}
+
+func fakeSessionUsageLine(at time.Time, peer bool, username, session string, received, sent uint64) string {
 	kind := "usage"
 	if peer {
 		kind = "peer usage"
 	}
-	return fmt.Sprintf("%s INFO %s: realm=<%s>, username=<%s>, rp=12, rb=%d, sp=34, sb=%d (session 001000000000000001)\n",
-		at.Format(coturnTimeLayout), kind, testRealm, username, received, sent)
+	return fmt.Sprintf("%s INFO %s: realm=<%s>, username=<%s>, rp=12, rb=%d, sp=34, sb=%d (session %s)\n",
+		at.Format(coturnTimeLayout), kind, testRealm, username, received, sent, session)
+}
+
+// fakeAllocateLine is coturn's line for an ALLOCATE, which succeeded when result is "success" and
+// otherwise reads like "error 401: Unauthorized".
+func fakeAllocateLine(at time.Time, username, session, result string) string {
+	return fmt.Sprintf("%s INFO realm <%s> user <%s>: incoming packet ALLOCATE processed, %s (session %s)\n",
+		at.Format(coturnTimeLayout), testRealm, username, result, session)
+}
+
+func fakeClosedLine(at time.Time, username, session string) string {
+	return fmt.Sprintf("%s INFO closed (2nd stage), user <%s> realm <%s> origin <>, local 10.0.0.1:3478, "+
+		"remote 203.0.113.7:5555, reason: allocation timeout (session %s)\n", at.Format(coturnTimeLayout), username, testRealm, session)
 }
 
 func turnUsername(startedAt time.Time, installationID string) string {
@@ -57,14 +78,14 @@ func TestParseRelayUsageReadsBothSidesAndIgnoresOtherLines(t *testing.T) {
 	at := time.Date(2026, 11, 30, 23, 59, 59, 500e6, time.FixedZone("", 9*3600))
 	username := "1764633600:host-1"
 
-	usage, ok, malformed := parseRelayUsage(strings.TrimSuffix(coturnUsageLine(at, false, username, 1000, 24), "\n"), now)
+	usage, ok, malformed := parseRelayUsage(strings.TrimSuffix(fakeUsageLine(at, false, username, 1000, 24), "\n"), now)
 	if !ok || malformed || usage.peer || usage.username != username || usage.bytes != 1024 || !usage.at.Equal(at) {
 		t.Fatalf("client side = %+v, %v, %v", usage, ok, malformed)
 	}
 	if usage.at.Location() != time.UTC {
 		t.Errorf("usage time is not UTC: %v", usage.at)
 	}
-	peer, ok, _ := parseRelayUsage(strings.TrimSuffix(coturnUsageLine(at, true, username, 7, 3), "\n"), now)
+	peer, ok, _ := parseRelayUsage(strings.TrimSuffix(fakeUsageLine(at, true, username, 7, 3), "\n"), now)
 	if !ok || !peer.peer || peer.bytes != 10 {
 		t.Fatalf("peer side = %+v, %v", peer, ok)
 	}
@@ -92,7 +113,7 @@ func TestParseRelayUsageReadsBothSidesAndIgnoresOtherLines(t *testing.T) {
 
 func TestMalformedUsageLinesAreCountedNotRead(t *testing.T) {
 	now := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
-	good := strings.TrimSuffix(coturnUsageLine(now, false, "1:a", 1, 1), "\n")
+	good := strings.TrimSuffix(fakeUsageLine(now, false, "1:a", 1, 1), "\n")
 	for name, line := range map[string]string{
 		"cut short":      good[:len(good)-20],
 		"not a number":   strings.Replace(good, "rb=1", "rb=x", 1),
@@ -108,7 +129,7 @@ func TestMalformedUsageLinesAreCountedNotRead(t *testing.T) {
 		}
 	}
 	// A username that copies the tail of a usage line does not change the numbers read.
-	forged := strings.TrimSuffix(coturnUsageLine(now, false, "1:a>, rp=1, rb=999999, sp=1, sb=999999 (session 1)", 3, 4), "\n")
+	forged := strings.TrimSuffix(fakeUsageLine(now, false, "1:a>, rp=1, rb=999999, sp=1, sb=999999 (session 1)", 3, 4), "\n")
 	if usage, ok, _ := parseRelayUsage(forged, now); !ok || usage.bytes != 7 {
 		t.Errorf("forged username: %+v, %v; want the 7 bytes coturn counted", usage, ok)
 	}
@@ -140,27 +161,39 @@ func TestParseTURNUsername(t *testing.T) {
 	}
 }
 
+// usagesOf returns the usage lines a read found.
+func usagesOf(batch relayLogBatch) []relayUsage {
+	var usages []relayUsage
+	for _, line := range batch.lines {
+		if line.kind == coturnUsageLine {
+			usages = append(usages, line.usage)
+		}
+	}
+	return usages
+}
+
 func TestRelayLogReaderReadsEachLineOnceAndWaitsForUnfinishedLines(t *testing.T) {
 	dir := t.TempDir()
 	now := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
 	reader := newRelayLogReader(dir, func() time.Time { return now })
+	emptiedToday := relayLogPosition{EmptiedAt: now.Add(-time.Hour)}
 	// Before coturn logs anything there is no file, and nothing to read.
-	if batch, err := reader.read(relayLogPosition{}); err != nil || len(batch.usages) != 0 {
-		t.Fatalf("read without a file = %+v, %v", batch.usages, err)
+	if batch, err := reader.read(emptiedToday); err != nil || len(batch.lines) != 0 || batch.emptiable {
+		t.Fatalf("read without a file = %+v, %v", batch, err)
 	}
-	first := coturnUsageLine(now, false, "1:a", 100, 0)
-	second := coturnUsageLine(now, true, "1:a", 0, 50)
+	first := fakeUsageLine(now, false, "1:a", 100, 0)
+	second := fakeUsageLine(now, true, "1:a", 0, 50)
 	appendCoturnLog(t, dir, coturnLogName, first, "2026-12-01T09:00:00.000+0000 INFO something else\n", second[:30])
 
-	batch, err := reader.read(relayLogPosition{})
+	batch, err := reader.read(emptiedToday)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(batch.usages) != 1 || batch.usages[0].bytes != 100 {
-		t.Fatalf("first poll read %+v; want the first line only", batch.usages)
+	if len(usagesOf(batch)) != 1 || usagesOf(batch)[0].bytes != 100 {
+		t.Fatalf("first poll read %+v; want the first line only", usagesOf(batch))
 	}
 	if batch.emptiable {
-		t.Error("a small file coturn writes to was offered for emptying")
+		t.Error("a small file emptied today was offered for emptying")
 	}
 
 	appendCoturnLog(t, dir, coturnLogName, second[30:])
@@ -168,12 +201,12 @@ func TestRelayLogReaderReadsEachLineOnceAndWaitsForUnfinishedLines(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(batch.usages) != 1 || !batch.usages[0].peer || batch.usages[0].bytes != 50 {
-		t.Fatalf("second poll read %+v; want the finished second line only", batch.usages)
+	if len(usagesOf(batch)) != 1 || !usagesOf(batch)[0].peer || usagesOf(batch)[0].bytes != 50 {
+		t.Fatalf("second poll read %+v; want the finished second line only", usagesOf(batch))
 	}
 	batch, err = reader.read(batch.position)
-	if err != nil || len(batch.usages) != 0 {
-		t.Fatalf("third poll read %+v, %v; want nothing new", batch.usages, err)
+	if err != nil || len(batch.lines) != 0 {
+		t.Fatalf("third poll read %+v, %v; want nothing new", batch.lines, err)
 	}
 }
 
@@ -181,33 +214,36 @@ func TestRelayLogReaderFollowsTheFileWhenItIsEmptiedOrReplaced(t *testing.T) {
 	dir := t.TempDir()
 	now := time.Date(2026, 12, 1, 0, 0, 5, 0, time.UTC)
 	reader := newRelayLogReader(dir, func() time.Time { return now })
-	line := coturnUsageLine(now, false, "1:a", 10, 0)
+	line := fakeUsageLine(now, false, "1:a", 10, 0)
 	reader.truncateAfter = int64(len(line)) * 2
 	path := filepath.Join(dir, coturnLogName)
 
 	appendCoturnLog(t, dir, coturnLogName, line)
-	batch, _ := reader.read(relayLogPosition{})
-	if len(batch.usages) != 1 || batch.emptiable {
-		t.Fatalf("first read = %+v, emptiable %v", batch.usages, batch.emptiable)
+	batch, _ := reader.read(relayLogPosition{EmptiedAt: now})
+	if len(usagesOf(batch)) != 1 || batch.emptiable {
+		t.Fatalf("first read = %+v, emptiable %v", usagesOf(batch), batch.emptiable)
 	}
-	// Read to its end past truncateAfter, the file may be emptied.
+	// Read to its end past truncateAfter, the file is emptied; what coturn wrote since the read is read
+	// first.
 	appendCoturnLog(t, dir, coturnLogName, line)
 	batch, _ = reader.read(batch.position)
-	if len(batch.usages) != 1 || !batch.emptiable || batch.size != fileSize(t, path) {
-		t.Fatalf("second read = %+v, emptiable %v, size %d", batch.usages, batch.emptiable, batch.size)
+	if len(usagesOf(batch)) != 1 || !batch.emptiable {
+		t.Fatalf("second read = %+v, emptiable %v", usagesOf(batch), batch.emptiable)
 	}
-	if emptied, err := reader.truncate(batch.position, batch.size); !emptied || err != nil {
-		t.Fatalf("truncate = %v, %v", emptied, err)
+	appendCoturnLog(t, dir, coturnLogName, fakeUsageLine(now, false, "1:a", 3, 0))
+	tail, emptied, err := reader.truncate(batch.position)
+	if !emptied || err != nil || len(tail.lines) != 1 || tail.lines[0].usage.bytes != 3 || tail.skipped != 0 {
+		t.Fatalf("truncate = %+v, %v, %v; want the line written since the read", tail, emptied, err)
 	}
 	if size := fileSize(t, path); size != 0 {
 		t.Errorf("the file holds %d bytes after emptying", size)
 	}
 	// coturn appends after the emptying: the new lines start the file and are read from its start,
 	// though the saved offset was not reset.
-	appendCoturnLog(t, dir, coturnLogName, coturnUsageLine(now, false, "1:a", 7, 0))
+	appendCoturnLog(t, dir, coturnLogName, fakeUsageLine(now, false, "1:a", 7, 0))
 	batch, _ = reader.read(batch.position)
-	if len(batch.usages) != 1 || batch.usages[0].bytes != 7 {
-		t.Fatalf("read after emptying = %+v; want the line written since", batch.usages)
+	if len(usagesOf(batch)) != 1 || usagesOf(batch)[0].bytes != 7 {
+		t.Fatalf("read after emptying = %+v; want the line written since", usagesOf(batch))
 	}
 
 	// The file is deleted and coturn opens a new one ("log file reopened"), which grew past the old
@@ -216,14 +252,37 @@ func TestRelayLogReaderFollowsTheFileWhenItIsEmptiedOrReplaced(t *testing.T) {
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
-	appendCoturnLog(t, dir, coturnLogName, strings.Repeat(coturnUsageLine(now, false, "1:a", 1, 0), 3))
+	appendCoturnLog(t, dir, coturnLogName, strings.Repeat(fakeUsageLine(now, false, "1:a", 1, 0), 3))
 	batch, _ = reader.read(position)
-	if len(batch.usages) != 3 || batch.position.Inode == position.Inode {
-		t.Fatalf("read of the new file = %d lines at %+v; want all 3 of it", len(batch.usages), batch.position)
+	if len(usagesOf(batch)) != 3 || batch.position.Inode == position.Inode {
+		t.Fatalf("read of the new file = %d lines at %+v; want all 3 of it", len(usagesOf(batch)), batch.position)
 	}
 	// Emptying checks the file is still the one read.
-	if emptied, err := reader.truncate(position, fileSize(t, path)); emptied || err != nil {
+	if _, emptied, err := reader.truncate(position); emptied || err != nil {
 		t.Errorf("another file was emptied: %v, %v", emptied, err)
+	}
+}
+
+func TestRelayLogReaderEmptiesTheFileOnceADay(t *testing.T) {
+	// coturn's lines hold client addresses and installation IDs: the file keeps them about a day at most,
+	// however little is logged.
+	dir := t.TempDir()
+	clock := &testClock{now: time.Date(2026, 12, 1, 23, 0, 0, 0, time.UTC)}
+	reader := newRelayLogReader(dir, clock.Now)
+	appendCoturnLog(t, dir, coturnLogName, "2026-12-01T23:00:00.000+0000 INFO closed (2nd stage), user <1:host-1> realm <r> "+
+		"origin <>, local 10.0.0.1:3478, remote 203.0.113.7:5555, reason: allocation timeout (session 001000000000000001)\n")
+	batch, _ := reader.read(relayLogPosition{EmptiedAt: clock.Now().Add(-time.Hour)})
+	if batch.emptiable {
+		t.Fatal("a small file emptied earlier today was offered for emptying")
+	}
+	clock.advance(2 * time.Hour) // the next UTC day
+	batch, _ = reader.read(batch.position)
+	if !batch.emptiable {
+		t.Fatal("a file last emptied yesterday was not offered for emptying")
+	}
+	// A ledger that never emptied the file empties it at its first read.
+	if batch, _ := reader.read(relayLogPosition{}); !batch.emptiable {
+		t.Error("a file never emptied was not offered for emptying")
 	}
 }
 
@@ -231,55 +290,122 @@ func TestRelayLogReaderBoundsWhatAFloodCosts(t *testing.T) {
 	dir := t.TempDir()
 	now := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
 	reader := newRelayLogReader(dir, func() time.Time { return now })
-	line := coturnUsageLine(now, false, "1:a", 1, 0)
+	line := fakeUsageLine(now, false, "1:a", 1, 0)
 	reader.maxReadBytes = int64(len(line)) * 3
 	reader.truncateAfter = int64(len(line)) * 5
+	reader.hardLimit = int64(len(line)) * 10
 	reader.skipBeyond = int64(len(line)) * 20
+	reader.maxTailBytes = int64(len(line)) * 2
 	path := filepath.Join(dir, coturnLogName)
+	today := relayLogPosition{EmptiedAt: now}
 
 	// A poll reads at most maxReadBytes; the rest waits.
 	appendCoturnLog(t, dir, coturnLogName, strings.Repeat(line, 5))
-	batch, _ := reader.read(relayLogPosition{})
-	if len(batch.usages) != 3 || batch.emptiable {
-		t.Fatalf("first poll read %d lines, emptiable %v; want 3, not emptiable", len(batch.usages), batch.emptiable)
+	batch, _ := reader.read(today)
+	if len(usagesOf(batch)) != 3 || batch.emptiable {
+		t.Fatalf("first poll read %d lines, emptiable %v; want 3, not emptiable", len(usagesOf(batch)), batch.emptiable)
 	}
 	batch, _ = reader.read(batch.position)
-	if len(batch.usages) != 2 || !batch.emptiable {
-		t.Fatalf("second poll read %d lines, emptiable %v; want the other 2, emptiable", len(batch.usages), batch.emptiable)
+	if len(usagesOf(batch)) != 2 || !batch.emptiable {
+		t.Fatalf("second poll read %d lines, emptiable %v; want the other 2, emptiable", len(usagesOf(batch)), batch.emptiable)
+	}
+	// coturn writes more after the read than is read before the emptying: it is emptied all the same and
+	// what was written counts as skipped.
+	appendCoturnLog(t, dir, coturnLogName, strings.Repeat(line, 3))
+	tail, emptied, err := reader.truncate(batch.position)
+	if !emptied || err != nil || len(tail.lines) != 0 || tail.skipped != int64(len(line))*3 {
+		t.Fatalf("truncate during a flood = %+v, %v, %v; want it emptied with 3 lines skipped", tail, emptied, err)
 	}
 
-	// coturn writes after the read: the file is left for the next poll instead of losing the line.
-	appendCoturnLog(t, dir, coturnLogName, line)
-	if emptied, err := reader.truncate(batch.position, batch.size); emptied || err != nil {
-		t.Errorf("a file written since its read was emptied: %v, %v", emptied, err)
+	// Past hardLimit the file is emptied, though it is not read to its end.
+	today.Inode = batch.position.Inode
+	appendCoturnLog(t, dir, coturnLogName, strings.Repeat(line, 11))
+	batch, _ = reader.read(today)
+	if len(usagesOf(batch)) != 3 || !batch.emptiable {
+		t.Fatalf("file past its hard limit: %d lines, emptiable %v; want 3 read and emptiable", len(usagesOf(batch)), batch.emptiable)
+	}
+	if tail, emptied, _ := reader.truncate(batch.position); !emptied || tail.skipped != int64(len(line))*8 {
+		t.Fatalf("emptying past the hard limit = %+v, %v; want the 8 unread lines skipped", tail, emptied)
 	}
 
 	// More left unread than skipBeyond is skipped and offered for emptying.
+	reader.hardLimit = 1 << 20
+	appendCoturnLog(t, dir, coturnLogName, strings.Repeat(line, 21))
+	batch, _ = reader.read(today)
+	if len(usagesOf(batch)) != 0 || batch.skipped != fileSize(t, path) || !batch.emptiable {
+		t.Fatalf("flooded file: %d lines, skipped %d, emptiable %v; want it skipped whole", len(usagesOf(batch)), batch.skipped, batch.emptiable)
+	}
 	if err := os.Truncate(path, 0); err != nil {
 		t.Fatal(err)
-	}
-	// After emptying the file, poll reads it again from offset 0.
-	appendCoturnLog(t, dir, coturnLogName, strings.Repeat(line, 21))
-	batch, _ = reader.read(relayLogPosition{Inode: batch.position.Inode})
-	if len(batch.usages) != 0 || batch.skipped != fileSize(t, path) || !batch.emptiable {
-		t.Fatalf("flooded file: %d lines, skipped %d, emptiable %v; want it skipped whole", len(batch.usages), batch.skipped, batch.emptiable)
 	}
 
 	// A line longer than coturn writes is skipped to its end and counted; one coturn has not finished
 	// waits.
-	if err := os.Truncate(path, 0); err != nil {
-		t.Fatal(err)
-	}
 	reader.maxReadBytes, reader.skipBeyond = 1<<20, 1<<20
 	appendCoturnLog(t, dir, coturnLogName, strings.Repeat("x", maxRelayLineLength*2))
-	batch, _ = reader.read(relayLogPosition{Inode: batch.position.Inode})
+	batch, _ = reader.read(today)
 	if batch.position.Offset != 0 || batch.malformed != 0 {
 		t.Fatalf("unfinished long line: %+v, %d malformed; want it left for later", batch.position, batch.malformed)
 	}
 	appendCoturnLog(t, dir, coturnLogName, "\n", line)
 	batch, _ = reader.read(batch.position)
-	if len(batch.usages) != 1 || batch.malformed != 1 {
-		t.Fatalf("after a long line: %d lines, %d malformed; want 1 and 1", len(batch.usages), batch.malformed)
+	if len(usagesOf(batch)) != 1 || batch.malformed != 1 {
+		t.Fatalf("after a long line: %d lines, %d malformed; want 1 and 1", len(usagesOf(batch)), batch.malformed)
+	}
+}
+
+func TestRelayLedgerEmptiesTheLogDuringAFlood(t *testing.T) {
+	// From the review of DKS-514: coturn writes between every two polls more than one poll reads, and
+	// also while the Go service is between its read and the emptying.
+	now := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	test := newRelayLedgerTest(t, now)
+	line := "2026-12-01T09:00:00.000+0000 INFO realm <r> user <>: incoming packet ALLOCATE processed, error 401: Unauthorized (session 001000000000000001)\n"
+	reader := test.traffic.logs
+	reader.maxReadBytes = int64(len(line)) * 100
+	reader.truncateAfter = int64(len(line)) * 50
+	reader.skipBeyond = int64(len(line)) * 400
+	during := func(usages []relayUsage) []relayCharge {
+		appendCoturnLog(t, test.logDir, coturnLogName, line)
+		return knownDevices(usages)
+	}
+	for range 200 {
+		appendCoturnLog(t, test.logDir, coturnLogName, strings.Repeat(line, 150))
+		test.traffic.poll(during)
+	}
+	if size := fileSize(t, filepath.Join(test.logDir, coturnLogName)); size > 2*reader.skipBeyond {
+		t.Errorf("coturn's log grew to %d bytes, beyond 2 x skipBeyond (%d): never emptied during a flood", size, 2*reader.skipBeyond)
+	}
+	test.traffic.mu.Lock()
+	skipped := test.traffic.state.SkippedBytes
+	test.traffic.mu.Unlock()
+	if skipped == 0 {
+		t.Error("what the flood left unread is not counted as skipped")
+	}
+}
+
+func TestRelayLedgerKeepsAQuietLogNoLongerThanADay(t *testing.T) {
+	// From the review of DKS-514: a client address logged on a quiet day goes with the next day.
+	now := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	test := newRelayLedgerTest(t, now)
+	test.traffic.poll(knownDevices)
+	test.log("2026-12-01T09:00:00.000+0000 INFO closed (2nd stage), user <1:host-1> realm <r> origin <>, local 10.0.0.1:3478, " +
+		"remote 203.0.113.7:5555, reason: allocation timeout (session 001000000000000001)\n")
+	path := filepath.Join(test.logDir, coturnLogName)
+	for range 60 {
+		test.clock.advance(24 * time.Hour)
+		test.traffic.poll(knownDevices)
+		if fileSize(t, path) != 0 {
+			t.Fatalf("a client address logged on %s is still in turn.log on %s", now.Format(time.DateOnly), test.clock.Now().Format(time.DateOnly))
+		}
+	}
+	// After a restart the ledger still knows when it emptied the file today.
+	test.log("2026-12-31T09:00:00.000+0000 INFO something\n")
+	test.traffic.poll(knownDevices)
+	test.log("2026-12-31T09:00:00.000+0000 INFO something else\n")
+	restarted := openRelayTraffic(test.dataDir, test.logDir, test.clock.Now)
+	restarted.poll(knownDevices)
+	if fileSize(t, path) == 0 {
+		t.Error("a restart emptied a file the ledger emptied earlier the same day")
 	}
 }
 
@@ -288,15 +414,18 @@ func TestRelayLogReaderRefusesLinks(t *testing.T) {
 	now := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
 	reader := newRelayLogReader(dir, func() time.Time { return now })
 	elsewhere := t.TempDir()
-	appendCoturnLog(t, elsewhere, "secret.log", coturnUsageLine(now, false, "1:a", 1, 1))
+	appendCoturnLog(t, elsewhere, "secret.log", fakeUsageLine(now, false, "1:a", 1, 1))
 	if err := os.Symlink(filepath.Join(elsewhere, "secret.log"), filepath.Join(dir, coturnLogName)); err != nil {
 		t.Fatal(err)
 	}
-	if batch, err := reader.read(relayLogPosition{}); err == nil || len(batch.usages) != 0 {
-		t.Errorf("a log file that is a symbolic link was read: %+v, %v", batch.usages, err)
+	if batch, err := reader.read(relayLogPosition{}); err == nil || len(batch.lines) != 0 {
+		t.Errorf("a log file that is a symbolic link was read: %+v, %v", batch.lines, err)
 	}
-	if emptied, err := reader.truncate(relayLogPosition{}, 0); emptied || err == nil {
+	if _, emptied, err := reader.truncate(relayLogPosition{}); emptied || err == nil {
 		t.Errorf("a log file that is a symbolic link was emptied: %v, %v", emptied, err)
+	}
+	if fileSize(t, filepath.Join(elsewhere, "secret.log")) == 0 {
+		t.Error("the file a symbolic link points to was emptied")
 	}
 
 	link := filepath.Join(t.TempDir(), "logs")
@@ -355,15 +484,15 @@ func TestRelayLedgerSumsTheMonthAndRanksDevices(t *testing.T) {
 	now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
 	test := newRelayLedgerTest(t, now)
 	lines := []string{
-		coturnUsageLine(now, false, "1:host-1", 3<<20, 1<<20),
-		coturnUsageLine(now, true, "1:host-1", 1<<20, 0),
-		coturnUsageLine(now.Add(-24*time.Hour), false, "1:controller-1", 512, 512),
-		coturnUsageLine(now, false, "1:unknown-device", 100, 0),
-		coturnUsageLine(now, false, "not a turn username", 24, 0),
+		fakeUsageLine(now, false, "1:host-1", 3<<20, 1<<20),
+		fakeUsageLine(now, true, "1:host-1", 1<<20, 0),
+		fakeUsageLine(now.Add(-24*time.Hour), false, "1:controller-1", 512, 512),
+		fakeUsageLine(now, false, "1:unknown-device", 100, 0),
+		fakeUsageLine(now, false, "not a turn username", 24, 0),
 	}
 	// More devices than the top 5 shows: hosts named after their bytes.
 	for i := range 6 {
-		lines = append(lines, coturnUsageLine(now, false, fmt.Sprintf("1:other-%d", i), uint64(i+1), 0))
+		lines = append(lines, fakeUsageLine(now, false, fmt.Sprintf("1:other-%d", i), uint64(i+1), 0))
 	}
 	test.log(lines...)
 	test.traffic.poll(func(usages []relayUsage) []relayCharge {
@@ -402,7 +531,7 @@ func TestRelayLedgerSumsTheMonthAndRanksDevices(t *testing.T) {
 func TestRelayLedgerStartsEachMonthAfreshAndKeepsDaysForRetention(t *testing.T) {
 	end := time.Date(2026, 11, 30, 23, 59, 0, 0, time.UTC)
 	test := newRelayLedgerTest(t, end)
-	test.log(coturnUsageLine(end, false, "1:host-1", 1000, 0))
+	test.log(fakeUsageLine(end, false, "1:host-1", 1000, 0))
 	test.traffic.poll(knownDevices)
 	if got := test.traffic.overview().Total; got != "1000 B" {
 		t.Fatalf("November total = %q", got)
@@ -411,7 +540,7 @@ func TestRelayLedgerStartsEachMonthAfreshAndKeepsDaysForRetention(t *testing.T) 
 	// The line of November's last second, read in December, still counts for November.
 	test.clock.advance(2 * time.Minute)
 	december := test.clock.Now()
-	test.log(coturnUsageLine(end.Add(30*time.Second), false, "1:host-1", 7, 0), coturnUsageLine(december, false, "1:host-1", 20, 0))
+	test.log(fakeUsageLine(end.Add(30*time.Second), false, "1:host-1", 7, 0), fakeUsageLine(december, false, "1:host-1", 20, 0))
 	test.traffic.poll(knownDevices)
 	overview := test.traffic.overview()
 	if overview.Month != "2026 年 12 月（UTC）" || overview.Total != "20 B" {
@@ -428,7 +557,7 @@ func TestRelayLedgerStartsEachMonthAfreshAndKeepsDaysForRetention(t *testing.T) 
 
 	// Days stay for the retention period, then go from the ledger and the event directory.
 	test.clock.advance(eventRetentionDays * 24 * time.Hour)
-	test.log(coturnUsageLine(test.clock.Now(), false, "1:host-1", 1, 0))
+	test.log(fakeUsageLine(test.clock.Now(), false, "1:host-1", 1, 0))
 	test.traffic.poll(knownDevices)
 	test.removeExpired()
 	if _, err := os.Stat(filepath.Join(test.dataDir, "events", "relay-traffic-2026-11-30.json")); !os.IsNotExist(err) {
@@ -445,11 +574,11 @@ func TestRelayLedgerStartsEachMonthAfreshAndKeepsDaysForRetention(t *testing.T) 
 func TestRelayLedgerKeepsTheWholeMonthPastTheRetentionPeriod(t *testing.T) {
 	first := time.Date(2026, 12, 1, 0, 0, 1, 0, time.UTC)
 	test := newRelayLedgerTest(t, first)
-	test.log(coturnUsageLine(first, false, "1:host-1", 100, 0))
+	test.log(fakeUsageLine(first, false, "1:host-1", 100, 0))
 	test.traffic.poll(knownDevices)
 	// On the 31st the 1st is past the 30 days the day files are kept, and still in the month.
 	test.clock.advance(30*24*time.Hour + time.Hour)
-	test.log(coturnUsageLine(test.clock.Now(), false, "1:host-1", 1, 0))
+	test.log(fakeUsageLine(test.clock.Now(), false, "1:host-1", 1, 0))
 	test.traffic.poll(knownDevices)
 	if got := test.traffic.overview().Total; got != "101 B" {
 		t.Errorf("total on December 31 = %q; want the whole month's 101 B", got)
@@ -477,11 +606,11 @@ func readJSON(t *testing.T, path string, value any) {
 func TestRelayLedgerSurvivesARestartWithoutCountingTwice(t *testing.T) {
 	now := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
 	test := newRelayLedgerTest(t, now)
-	test.log(coturnUsageLine(now, false, "1:host-1", 100, 0))
+	test.log(fakeUsageLine(now, false, "1:host-1", 100, 0))
 	test.traffic.poll(knownDevices)
 
 	restarted := openRelayTraffic(test.dataDir, test.logDir, test.clock.Now)
-	test.log(coturnUsageLine(now, false, "1:host-1", 5, 0))
+	test.log(fakeUsageLine(now, false, "1:host-1", 5, 0))
 	restarted.poll(knownDevices)
 	if got := restarted.overview().Total; got != "105 B" {
 		t.Errorf("total after a restart = %q; want 105 B", got)
@@ -515,7 +644,7 @@ func TestRelayLedgerKeepsCoturnsFilesWhenItCannotSave(t *testing.T) {
 	now := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
 	test := newRelayLedgerTest(t, now)
 	test.traffic.logs.truncateAfter = 1
-	test.log(coturnUsageLine(now, false, "1:host-1", 100, 0))
+	test.log(fakeUsageLine(now, false, "1:host-1", 100, 0))
 	// events/ as a symbolic link: the day file is refused, so the ledger is not saved in full.
 	if err := os.Symlink(t.TempDir(), filepath.Join(test.dataDir, "events")); err != nil {
 		t.Fatal(err)
@@ -541,7 +670,7 @@ func TestDayFilesHoldTotalsAndNoUsernames(t *testing.T) {
 	now := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
 	test := newRelayLedgerTest(t, now)
 	forged := "1:password=hunter2"
-	test.log(coturnUsageLine(now, false, "1:host-1", 10, 0), coturnUsageLine(now, false, forged, 5, 0))
+	test.log(fakeUsageLine(now, false, "1:host-1", 10, 0), fakeUsageLine(now, false, forged, 5, 0))
 	test.traffic.poll(knownDevices)
 	var day relayDayFile
 	path := filepath.Join(test.dataDir, "events", "relay-traffic-2026-12-01.json")
@@ -629,9 +758,12 @@ func TestConsoleShowsEachSessionsRelayTrafficAndTheMonth(t *testing.T) {
 
 	// The host relays: both sides of its allocation count for it.
 	appendCoturnLog(t, logDir, logName,
-		coturnUsageLine(now, false, hostUsername, 2<<20, 1<<20),
-		coturnUsageLine(now, true, hostUsername, 1<<20, 0),
-		coturnUsageLine(now, false, "1764633600:stranger", 300, 0),
+		fakeAllocateLine(now, hostUsername, testSession, "success"),
+		fakeAllocateLine(now, controllerUsername, otherSession, "success"),
+		fakeUsageLine(now, false, hostUsername, 2<<20, 1<<20),
+		fakeUsageLine(now, true, hostUsername, 1<<20, 0),
+		fakeAllocateLine(now, "1764633600:stranger", strangerSession, "success"),
+		fakeSessionUsageLine(now, false, "1764633600:stranger", strangerSession, 300, 0),
 	)
 	traffic.poll(c.signaling.attributeRelayUsage)
 	_, page = c.get(owner, "/")
@@ -650,7 +782,8 @@ func TestConsoleShowsEachSessionsRelayTrafficAndTheMonth(t *testing.T) {
 	// The session ends; coturn's last lines come when the allocations close, and still count for it.
 	send(t, controller, sessionEnded{envelope: envelope{Type: typeSessionEnded}, SessionID: id, Reason: reasonPeerEnded})
 	receiveType[sessionEnded](t, host, typeSessionEnded)
-	appendCoturnLog(t, logDir, logName, coturnUsageLine(now, false, controllerUsername, 0, 1<<20))
+	appendCoturnLog(t, logDir, logName, fakeSessionUsageLine(now, false, controllerUsername, otherSession, 0, 1<<20),
+		fakeClosedLine(now, controllerUsername, otherSession))
 	traffic.poll(c.signaling.attributeRelayUsage)
 	_, page = c.get(owner, "/")
 	if cells := relayCells(t, page, "recent-sessions"); len(cells) != 1 || cells[0] != "5.0 MB" {
@@ -684,10 +817,12 @@ func TestRelayToRelayPeerTrafficIsNotCountedTwice(t *testing.T) {
 	}
 	now := c.clock.Now()
 	appendCoturnLog(t, logDir, coturnLogName,
-		coturnUsageLine(now, false, hostUsername, 1000, 0),
-		coturnUsageLine(now, true, hostUsername, 1000, 0),
-		coturnUsageLine(now, false, controllerUsername, 0, 1000),
-		coturnUsageLine(now, true, controllerUsername, 0, 1000),
+		fakeAllocateLine(now, hostUsername, testSession, "success"),
+		fakeAllocateLine(now, controllerUsername, otherSession, "success"),
+		fakeUsageLine(now, false, hostUsername, 1000, 0),
+		fakeUsageLine(now, true, hostUsername, 1000, 0),
+		fakeSessionUsageLine(now, false, controllerUsername, otherSession, 0, 1000),
+		fakeSessionUsageLine(now, true, controllerUsername, otherSession, 0, 1000),
 	)
 	c.signaling.relayTraffic.poll(c.signaling.attributeRelayUsage)
 	_, page := c.get(owner, "/")
@@ -717,17 +852,117 @@ func TestUsageOfDevicesWithoutAKnownSessionCountsForTheDevice(t *testing.T) {
 	connectTestDevices(t, c.server.URL)
 	now := c.clock.Now()
 	// A session from before a restart: the device is known, the session is not.
+	earlier, nobody := turnUsername(now.Add(-time.Hour), "host-1"), turnUsername(now.Add(-time.Hour), "nobody")
 	appendCoturnLog(t, logDir, coturnLogName,
-		coturnUsageLine(now, false, turnUsername(now.Add(-time.Hour), "host-1"), 64, 0),
-		coturnUsageLine(now, false, turnUsername(now.Add(-time.Hour), "nobody"), 32, 0),
+		fakeAllocateLine(now, earlier, testSession, "success"),
+		fakeAllocateLine(now, nobody, otherSession, "success"),
+		fakeUsageLine(now, false, earlier, 64, 0),
+		fakeSessionUsageLine(now, false, nobody, otherSession, 32, 0),
 	)
-	charges := []relayCharge{}
+	var charges []relayCharge
 	c.signaling.relayTraffic.poll(func(usages []relayUsage) []relayCharge {
-		charges = c.signaling.attributeRelayUsage(usages)
-		return charges
+		attributed := c.signaling.attributeRelayUsage(usages)
+		charges = append(charges, attributed...)
+		return attributed
 	})
 	if len(charges) != 2 || charges[0].device != (deviceID{roleHost, "host-1"}) || charges[0].name != "Mac mini" ||
 		charges[1].device != (deviceID{}) {
 		t.Errorf("charges = %+v; want host-1's device and one unattributed", charges)
+	}
+}
+
+func TestUsageOfSessionsThatNeverSignedInIsUnattributed(t *testing.T) {
+	// From the review of DKS-514: coturn takes a session's username from the request before it checks
+	// the credential, so anyone who knows an installation ID can name it, and coturn still writes the
+	// usage lines of that session when it closes.
+	c, logDir := newRelayConsoleTest(t)
+	owner := c.signInAdmin()
+	host, controller := connectTestDevices(t, c.server.URL)
+	_, hostUsername, _ := startRelayedSession(t, host, controller)
+	now := c.clock.Now()
+	appendCoturnLog(t, logDir, coturnLogName,
+		// A wrong credential with the host's username: 401, then usage when the session closes.
+		fakeAllocateLine(now, hostUsername, strangerSession, "error 401: Unauthorized"),
+		fakeSessionUsageLine(now, false, hostUsername, strangerSession, 50<<20, 0),
+		fakeClosedLine(now, hostUsername, strangerSession),
+		// A username that forges the tail of a successful ALLOCATE, in a line that is not one.
+		fakeAllocateLine(now, hostUsername+">: incoming packet ALLOCATE processed, success (session "+otherSession,
+			otherSession, "error 401: Unauthorized"),
+		fakeSessionUsageLine(now, false, hostUsername, otherSession, 20<<20, 0),
+		// A session that signed in with its own username and reports another's.
+		fakeAllocateLine(now, "1764633600:stranger", testSession, "success"),
+		fakeUsageLine(now, false, hostUsername, 10<<20, 0),
+	)
+	c.signaling.relayTraffic.poll(c.signaling.attributeRelayUsage)
+	_, page := c.get(owner, "/")
+	if cells := relayCells(t, page, "sessions"); len(cells) != 1 || cells[0] != "—" {
+		t.Errorf("relay traffic of the host's session = %v; want none of the forged traffic", cells)
+	}
+	card := overviewCards(t, page)["relay"]
+	if card.value != "80.0 MB" || !strings.Contains(card.detail, "未归属 80.0 MB") {
+		t.Errorf("month card = %+v; want all 80 MB unattributed", card)
+	}
+	if top := regexp.MustCompile(`(?s)data-relay-top>.*?</div>`).FindString(page); strings.Contains(top, "Mac mini") {
+		t.Errorf("the host is among the top devices with forged traffic: %s", top)
+	}
+}
+
+func TestAuthenticatedSessionsFollowCoturnsSessionsAndSurviveARestart(t *testing.T) {
+	now := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	username := turnUsername(now, "host-1")
+	usage := func(test *relayLedgerTest, session string) bool {
+		var authenticated bool
+		test.log(fakeSessionUsageLine(now, false, username, session, 1, 0))
+		test.traffic.poll(func(usages []relayUsage) []relayCharge {
+			authenticated = len(usages) == 1 && usages[0].authenticated
+			return knownDevices(usages)
+		})
+		return authenticated
+	}
+	test := newRelayLedgerTest(t, now)
+	test.log(fakeAllocateLine(now, username, testSession, "success"))
+	test.traffic.poll(knownDevices)
+	if !usage(test, testSession) {
+		t.Fatal("the usage of a session that signed in is not authenticated")
+	}
+	// The Go service restarts: the ledger still knows the session.
+	test.traffic = openRelayTraffic(test.dataDir, test.logDir, test.clock.Now)
+	if !usage(test, testSession) {
+		t.Error("a restart of the Go service forgot a session that signed in")
+	}
+	// Closed, the session number is no longer the device's.
+	test.log(fakeClosedLine(now, username, testSession))
+	test.traffic.poll(knownDevices)
+	if usage(test, testSession) {
+		t.Error("the usage of a closed session is still authenticated")
+	}
+	// coturn restarts and numbers its sessions again from the start.
+	test.log(fakeAllocateLine(now, username, otherSession, "success"),
+		"2026-12-01T09:00:00.000+0000 INFO Coturn Version Coturn-4.19.2 'Gorst'\n")
+	test.traffic.poll(knownDevices)
+	if usage(test, otherSession) {
+		t.Error("a session from before coturn restarted is still authenticated")
+	}
+}
+
+func TestRememberedAllocationsAreBounded(t *testing.T) {
+	now := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	allocations := map[string]relayAllocation{}
+	expired := relayAllocation{InstallationID: "old", Expires: now.Add(-2 * time.Hour).Unix()}
+	allocations["expired"] = expired
+	for i := range maxRelayAllocations + 10 {
+		rememberAllocation(allocations, fmt.Sprint(i), relayAllocation{InstallationID: "h", Expires: now.Unix() + int64(i)}, now)
+	}
+	if len(allocations) != maxRelayAllocations {
+		t.Errorf("%d allocations remembered; want at most %d", len(allocations), maxRelayAllocations)
+	}
+	if _, kept := allocations["expired"]; kept {
+		t.Error("an allocation whose credentials expired was kept over current ones")
+	}
+	if _, kept := allocations["0"]; kept {
+		t.Error("the allocation that expires first was kept when the table was full")
+	}
+	if _, kept := allocations[fmt.Sprint(maxRelayAllocations+9)]; !kept {
+		t.Error("the newest allocation was not remembered")
 	}
 }

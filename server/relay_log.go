@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"errors"
 	"io"
 	"os"
@@ -15,10 +16,19 @@ import (
 // it reopens a file that went away. (Without simple-log it switches to a new dated file at midnight
 // with fopen "w", which does not append; emptying that file would leave coturn writing at its old
 // offset.) The Go service remembers how far it read the file, and which file it was, so it reads every
-// line once, and empties the file once it has read it to its end and it grew past relayTruncateAfter,
-// so the file stays small however much anyone makes coturn log: that includes requests that never
-// sign in, which coturn logs too with `verbose`. It may empty it because the file is writable by the
-// mac-desktop-turn group (deploy/mac-desktop-turn.service).
+// line once. It may empty the file because the file is writable by the mac-desktop-turn group
+// (deploy/mac-desktop-turn.service), and it does, once it has read it to its end:
+//
+//   - when the file grew past relayTruncateAfter, so it stays small;
+//   - when the UTC day changed since it was last emptied, because coturn's lines hold client addresses
+//     and installation IDs, which are kept no longer than about a day;
+//   - and whatever it holds still, once the file grew past relayHardLimit or more than relaySkipBeyond
+//     of it is left unread: that much logging is a flood (`verbose` logs every request, also those that
+//     never sign in), and what the Go service did not read of it is lost, counted as skipped bytes.
+//
+// What coturn writes between the read and the emptying is read just before the emptying, up to
+// maxRelayTailBytes; more than that is skipped too. deploy/trim-turn-log.sh bounds the file when the Go
+// service does not run.
 
 // coturnLogName is the file log-file names with simple-log.
 const coturnLogName = "turn.log"
@@ -30,42 +40,47 @@ const (
 	maxRelayReadBytes = 8 << 20
 	// relayTruncateAfter is how big the file may grow, read to its end, before it is emptied.
 	relayTruncateAfter = 4 << 20
-	// relaySkipBeyond is the most of the file left unread that is still read. Beyond it the rest is
-	// skipped and the file emptied: that much logging between two polls is a flood, not sessions.
-	relaySkipBeyond = 256 << 20
+	// relayHardLimit is the size beyond which the file is emptied whatever is left unread.
+	relayHardLimit = 64 << 20
+	// relaySkipBeyond is the most of the file left unread that is still read; beyond it the rest is
+	// skipped and the file emptied.
+	relaySkipBeyond = 32 << 20
+	// maxRelayTailBytes bounds what is read of the file between the read and the emptying.
+	maxRelayTailBytes = 1 << 20
 	// maxRelayLineLength bounds a line; coturn's own lines are at most 1 KiB.
 	maxRelayLineLength = 4 << 10
 )
 
-// relayLogPosition is how far the log file is read: the file, by its inode, and the offset in it.
+// relayLogPosition is how far the log file is read: the file, by its inode, and the offset in it, and
+// when the Go service last emptied it.
 type relayLogPosition struct {
-	Inode  uint64 `json:"inode"`
-	Offset int64  `json:"offset"`
+	Inode     uint64    `json:"inode"`
+	Offset    int64     `json:"offset"`
+	EmptiedAt time.Time `json:"emptiedAt"`
 }
 
 type relayLogReader struct {
 	dir string
 	now func() time.Time
 	// The limits above; tests make them smaller.
-	maxReadBytes, truncateAfter, skipBeyond int64
+	maxReadBytes, truncateAfter, hardLimit, skipBeyond, maxTailBytes int64
 }
 
 func newRelayLogReader(dir string, now func() time.Time) *relayLogReader {
 	return &relayLogReader{dir: dir, now: now, maxReadBytes: maxRelayReadBytes, truncateAfter: relayTruncateAfter,
-		skipBeyond: relaySkipBeyond}
+		hardLimit: relayHardLimit, skipBeyond: relaySkipBeyond, maxTailBytes: maxRelayTailBytes}
 }
 
 // relayLogBatch is what one poll read.
 type relayLogBatch struct {
-	usages []relayUsage
+	lines []coturnLine
 	// malformed counts the lines that look like usage lines but are not; skipped the bytes left unread.
 	malformed int
 	skipped   int64
 	// position is how far the file is read now.
 	position relayLogPosition
-	// emptiable is set when the file is read to its end, at size, and may be emptied.
+	// emptiable is set when the file is to be emptied after this read.
 	emptiable bool
-	size      int64
 }
 
 // read reads the lines added since position, at most maxReadBytes of them. A last line coturn has not
@@ -100,15 +115,27 @@ func (r *relayLogReader) read(position relayLogPosition) (relayLogBatch, error) 
 		// Another file, or this one emptied since: read it from the start.
 		offset = 0
 	}
-	batch.position = relayLogPosition{Inode: inode, Offset: offset}
+	batch.position.Inode, batch.position.Offset = inode, offset
 	if unread := size - offset; unread > r.skipBeyond {
 		batch.skipped = unread
-		batch.position.Offset, batch.size, batch.emptiable = size, size, true
+		batch.position.Offset, batch.emptiable = size, true
 		return batch, nil
 	}
-	reader := bufio.NewReaderSize(io.NewSectionReader(file, offset, size-offset), maxRelayLineLength)
+	offset, batch.malformed = r.readLines(io.NewSectionReader(file, offset, size-offset), offset, r.maxReadBytes, &batch.lines)
+	batch.position.Offset = offset
+	now := r.now().UTC()
+	readToEnd := offset == size && size > 0
+	newDay := now.Format(time.DateOnly) != batch.position.EmptiedAt.UTC().Format(time.DateOnly)
+	batch.emptiable = size > r.hardLimit || readToEnd && (size >= r.truncateAfter || newDay)
+	return batch, nil
+}
+
+// readLines reads whole lines from source, which starts at offset, until budget is spent, and returns
+// the offset after the last whole line and how many lines were malformed.
+func (r *relayLogReader) readLines(source io.Reader, offset, budget int64, lines *[]coturnLine) (int64, int) {
+	reader := bufio.NewReaderSize(source, maxRelayLineLength)
 	now := r.now()
-	budget := r.maxReadBytes
+	malformed := 0
 	for budget > 0 {
 		line, err := reader.ReadSlice('\n')
 		if errors.Is(err, bufio.ErrBufferFull) {
@@ -123,7 +150,7 @@ func (r *relayLogReader) read(position relayLogPosition) (relayLogBatch, error) 
 			}
 			offset += length
 			budget -= length
-			batch.malformed++
+			malformed++
 			continue
 		}
 		if err != nil {
@@ -132,38 +159,55 @@ func (r *relayLogReader) read(position relayLogPosition) (relayLogBatch, error) 
 		}
 		offset += int64(len(line))
 		budget -= int64(len(line))
-		usage, ok, malformed := parseRelayUsage(string(line[:len(line)-1]), now)
-		switch {
-		case ok:
-			batch.usages = append(batch.usages, usage)
-		case malformed:
-			batch.malformed++
+		parsed, bad := parseCoturnLine(string(line[:len(line)-1]), now)
+		if bad {
+			malformed++
+		}
+		if parsed.kind != coturnOtherLine {
+			*lines = append(*lines, parsed)
 		}
 	}
-	batch.position.Offset = offset
-	if size > 0 && offset == size && size >= r.truncateAfter {
-		batch.size, batch.emptiable = size, true
-	}
-	return batch, nil
+	return offset, malformed
 }
 
-// truncate empties the file read to its end, unless coturn has written to it since or it is another
-// file now. A line coturn writes between that check and the truncation is lost; that window is a few
-// microseconds once per relayTruncateAfter of log.
-func (r *relayLogReader) truncate(position relayLogPosition, size int64) (bool, error) {
-	file, err := os.OpenFile(filepath.Join(r.dir, coturnLogName), os.O_WRONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+// relayLogTail is what coturn wrote after the read, taken from the file just before it was emptied.
+type relayLogTail struct {
+	lines     []coturnLine
+	malformed int
+	skipped   int64
+}
+
+// truncate empties the file read up to position, first reading what coturn wrote after it, up to
+// maxTailBytes; the rest of it, and a line coturn writes between that read and the emptying, which
+// takes microseconds, are lost and counted as skipped. A file that is another one now is left alone.
+func (r *relayLogReader) truncate(position relayLogPosition) (relayLogTail, bool, error) {
+	var tail relayLogTail
+	file, err := os.OpenFile(filepath.Join(r.dir, coturnLogName), os.O_RDWR|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
-		return false, err
+		return tail, false, err
 	}
 	defer file.Close()
 	stat, err := file.Stat()
 	if err != nil {
-		return false, err
+		return tail, false, err
 	}
-	if !stat.Mode().IsRegular() || fileInode(stat) != position.Inode || stat.Size() != size {
-		return false, nil
+	if !stat.Mode().IsRegular() || fileInode(stat) != position.Inode {
+		return tail, false, nil
 	}
-	return true, file.Truncate(0)
+	if written := stat.Size() - position.Offset; written > r.maxTailBytes {
+		tail.skipped = written
+	} else if written > 0 {
+		contents := make([]byte, written)
+		n, _ := file.ReadAt(contents, position.Offset)
+		contents = contents[:n]
+		end, malformed := r.readLines(bytes.NewReader(contents), 0, int64(len(contents)), &tail.lines)
+		tail.malformed = malformed
+		tail.skipped = int64(len(contents)) - end // a line coturn had not finished
+	}
+	if err := file.Truncate(0); err != nil {
+		return relayLogTail{}, false, err
+	}
+	return tail, true, nil
 }
 
 func fileInode(info os.FileInfo) uint64 {

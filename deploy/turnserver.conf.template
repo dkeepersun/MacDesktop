@@ -36,8 +36,10 @@ denied-peer-ip=fe80::-febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff
 pidfile=/run/mac-desktop-turn/turnserver.pid
 userdb=/var/lib/mac-desktop-turn/turndb
 # verbose writes each allocation's usage lines, which the Go service adds up for the admin console's
-# 中继流量 (DKS-514). coturn writes them to turn.log and to the journal. simple-log keeps that one file,
-# always opened for appending, so the Go service can empty it once read.
+# 中继流量 (DKS-514). coturn writes them to turn.log only, not to the journal, which would keep the client
+# addresses in them for as long as it keeps anything. simple-log keeps that one file, always opened for
+# appending, so the Go service can empty it once read.
 verbose
 log-file=/var/log/mac-desktop-turn/turn.log
 simple-log
+no-stdout-log

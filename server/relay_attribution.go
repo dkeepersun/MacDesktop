@@ -6,9 +6,11 @@ import (
 
 // Which device and session coturn relayed for (DKS-514). Each session's two devices get TURN
 // credentials named after the session's start and their own installation ID (turn.go), so a usage
-// line's username names the device, and the session of that device that started then. Lines whose
-// username names no device the Go service knows are 未归属; lines of a known device whose session it no
-// longer has (more than maxRecentSessions ago, or before a restart) count for the device only.
+// line's username names the device, and the session of that device that started then. Only lines of
+// coturn sessions that signed in with that username count for a device (authenticateUsage): anyone can
+// send coturn a username. Other lines, and lines whose username names no device the Go service knows,
+// are 未归属; lines of a known device whose session it no longer has (more than maxRecentSessions ago,
+// or before a restart) count for the device only.
 
 // relayCredentialSlack allows for a session restored after a restart, whose start the Go service only
 // estimates from what the devices report (session_recovery.go). Sessions of one device start further
@@ -35,7 +37,7 @@ func (s *signaling) attributeRelayUsage(usages []relayUsage) []relayCharge {
 	changed := false
 	for _, usage := range usages {
 		charge := relayCharge{at: usage.at, bytes: usage.bytes}
-		if expires, installationID, ok := parseTURNUsername(usage.username); ok {
+		if expires, installationID, ok := parseTURNUsername(usage.username); ok && usage.authenticated {
 			match := s.findRelayMatch(expires, installationID)
 			if usage.peer && s.relayedBetweenRelays(match) {
 				// Both ends relay through this coturn: the peer side goes from one relay port to the

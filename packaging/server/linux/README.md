@@ -45,7 +45,7 @@ sudo bash install.sh
 | `/usr/local/lib/mac-desktop` | 程序：Go 服务、coturn、lego、证书钩子、`install.sh` 的副本 |
 | `/var/backups/mac-desktop` | 升级前的备份，保留最近 5 份 |
 | `/var/cache/mac-desktop` | 编译好的 coturn 和下载的 lego |
-| `/var/log/mac-desktop-turn` | coturn 的日志 `turn.log`；Go 服务从中读出中继流量，读完就清空 |
+| `/var/log/mac-desktop-turn` | coturn 的日志 `turn.log`，含客户端地址；Go 服务读出中继流量后清空，最多保留约一天，卸载时删除 |
 
 ## 升级
 
@@ -65,4 +65,4 @@ sudo bash /usr/local/lib/mac-desktop/install.sh --rollback
 sudo bash uninstall.sh
 ```
 
-停掉并禁用 Go 服务、coturn 和证书定时器，删掉 systemd 单元、tmpfiles 规则和 `/usr/local/lib/mac-desktop`。配置、证书、数据、备份和系统账号都保留，以后再运行 `sudo bash install.sh` 会沿用它们。要彻底清除，确认不再需要后手动删除上表的目录。
+停掉并禁用 Go 服务、coturn 和证书定时器，删掉 systemd 单元和定时器、tmpfiles 规则、`/var/log/mac-desktop-turn` 和 `/usr/local/lib/mac-desktop`。配置、证书、数据、备份和系统账号都保留，以后再运行 `sudo bash install.sh` 会沿用它们。要彻底清除，确认不再需要后手动删除上表的目录。

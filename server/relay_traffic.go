@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -49,6 +50,8 @@ type relayCharge struct {
 type relayTrafficState struct {
 	// Log is how far coturn's log file is read (relay_log.go).
 	Log relayLogPosition `json:"log"`
+	// Allocations are coturn's sessions whose ALLOCATE succeeded, by session number (relay_usage.go).
+	Allocations map[string]relayAllocation `json:"allocations"`
 	// Days are keyed by UTC date, 2026-12-01.
 	Days map[string]*relayDay `json:"days"`
 	// MalformedLines and SkippedBytes count what could not be read, since the ledger began.
@@ -102,7 +105,7 @@ type relayTraffic struct {
 // Go service keeps running.
 func openRelayTraffic(dataDir, logDir string, now func() time.Time) *relayTraffic {
 	t := &relayTraffic{logs: newRelayLogReader(logDir, now), now: now, unsaved: map[string]bool{}}
-	t.state = relayTrafficState{Days: map[string]*relayDay{}}
+	t.state = relayTrafficState{Days: map[string]*relayDay{}, Allocations: map[string]relayAllocation{}}
 	if dataDir == "" {
 		return t
 	}
@@ -121,6 +124,9 @@ func openRelayTraffic(dataDir, logDir string, now func() time.Time) *relayTraffi
 		}
 		if loaded.Days == nil {
 			loaded.Days = map[string]*relayDay{}
+		}
+		if loaded.Allocations == nil || len(loaded.Allocations) > maxRelayAllocations {
+			loaded.Allocations = map[string]relayAllocation{}
 		}
 		for key, day := range loaded.Days {
 			switch {
@@ -149,32 +155,44 @@ func (t *relayTraffic) run(ctx context.Context, interval time.Duration, attribut
 	}
 }
 
-// poll reads the new usage lines, adds them up, saves the ledger, and only then empties the file once
-// it is read to its end: a ledger that could not be saved leaves it, so a restart reads it again from
+// poll reads the new lines, adds up their usage, saves the ledger, and only then empties the file when
+// it is due (relay_log.go): a ledger that could not be saved leaves it, so a restart reads it again from
 // where the last saved ledger says.
 func (t *relayTraffic) poll(attribute func([]relayUsage) []relayCharge) {
 	t.mu.Lock()
 	position := t.state.Log
+	allocations := maps.Clone(t.state.Allocations)
 	t.mu.Unlock()
 
 	batch, err := t.logs.read(position)
 	if t.noteReadFailure(err) {
 		return
 	}
-	charges := attribute(batch.usages)
-	if !t.apply(charges, batch) || !batch.emptiable {
+	now := t.now()
+	read := relayLogRead{malformed: batch.malformed, skipped: batch.skipped, position: batch.position, allocations: allocations}
+	if !t.apply(attribute(authenticateUsage(batch.lines, allocations, now)), read) || !batch.emptiable {
 		return
 	}
-	emptied, err := t.logs.truncate(batch.position, batch.size)
+	tail, emptied, err := t.logs.truncate(batch.position)
 	if err != nil {
 		log.Printf("relay traffic: empty coturn's log file: %v", err)
 	}
-	if emptied && err == nil {
-		t.mu.Lock()
-		t.state.Log.Offset = 0
-		t.saveLocked()
-		t.mu.Unlock()
+	if !emptied || err != nil {
+		return
 	}
+	// A copy again, so apply sees what the tail changed.
+	allocations = maps.Clone(allocations)
+	read = relayLogRead{malformed: tail.malformed, skipped: tail.skipped, allocations: allocations,
+		position: relayLogPosition{Inode: batch.position.Inode, EmptiedAt: now.UTC()}}
+	t.apply(attribute(authenticateUsage(tail.lines, allocations, now)), read)
+}
+
+// relayLogRead is what a read changes besides the charges.
+type relayLogRead struct {
+	malformed   int
+	skipped     int64
+	position    relayLogPosition
+	allocations map[string]relayAllocation
 }
 
 // noteReadFailure logs a failure to read coturn's log directory once, and reports whether there was one.
@@ -196,7 +214,7 @@ func (t *relayTraffic) noteReadFailure(err error) bool {
 }
 
 // apply adds a poll's charges to the ledger and saves it, and reports whether the save worked.
-func (t *relayTraffic) apply(charges []relayCharge, batch relayLogBatch) bool {
+func (t *relayTraffic) apply(charges []relayCharge, batch relayLogRead) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	touched := false
@@ -228,13 +246,15 @@ func (t *relayTraffic) apply(charges []relayCharge, batch relayLogBatch) bool {
 		log.Printf("relay traffic: %d lines of coturn's log look like usage lines but could not be read", batch.malformed)
 	}
 	if batch.skipped > 0 {
-		log.Printf("relay traffic: skipped %d bytes of coturn's log: more than %d bytes were left to read",
-			batch.skipped, t.logs.skipBeyond)
+		log.Printf("relay traffic: skipped %d bytes of coturn's log: more was written than could be read before emptying it",
+			batch.skipped)
 	}
 	t.state.MalformedLines += uint64(batch.malformed)
 	t.state.SkippedBytes += uint64(batch.skipped)
-	changed := touched || batch.malformed > 0 || batch.skipped > 0 || t.state.Log != batch.position || t.saveFailing
+	changed := touched || batch.malformed > 0 || batch.skipped > 0 || t.state.Log != batch.position || t.saveFailing ||
+		!maps.Equal(t.state.Allocations, batch.allocations)
 	t.state.Log = batch.position
+	t.state.Allocations = batch.allocations
 	t.pruneLocked()
 	if !changed {
 		return true
