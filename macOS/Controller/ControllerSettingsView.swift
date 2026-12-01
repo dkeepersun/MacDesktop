@@ -37,7 +37,8 @@ struct ControllerSettingsView: View {
     let controller: ControllerSessionEngine
     @Bindable var preferences: ControllerPreferences
     let account: AccountServerSettings
-    /// Saves a new controller name; 「通用」 calls it as the name is typed (DKS-546).
+    /// Saves a new controller name; 「通用」 calls it when the name is committed (Return, leaving the field or closing
+    /// the window), not while it is typed (DKS-546).
     let rename: (String) -> Void
     @AppStorage(ControllerSettingsPane.storageKey) private var selection = ControllerSettingsPane.general
 
