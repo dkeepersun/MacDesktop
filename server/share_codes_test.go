@@ -28,8 +28,18 @@ type shareTest struct {
 
 func newShareTest(t *testing.T) *shareTest {
 	t.Helper()
-	c := newCredentialTest(t)
-	c.signaling.shareCodes = c.accounts
+	return newConfiguredShareTest(t, nil)
+}
+
+// newConfiguredShareTest runs configure on the signaling and the account store before the server starts.
+func newConfiguredShareTest(t *testing.T, configure func(*signaling, *accountStore)) *shareTest {
+	t.Helper()
+	c := newConfiguredCredentialTest(t, func(signaling *signaling, accounts *accountStore) {
+		signaling.shareCodes = accounts
+		if configure != nil {
+			configure(signaling, accounts)
+		}
+	})
 	s := &shareTest{credentialTest: c, ownerID: c.account("owner@example.com"), guestID: c.account("guest@example.com")}
 	s.hostCredential = c.signIn("owner@example.com", roleHost, "host-1", "Mac mini")
 	s.host = s.connectHost(s.hostCredential)

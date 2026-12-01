@@ -28,10 +28,19 @@ type credentialTest struct {
 
 func newCredentialTest(t *testing.T) *credentialTest {
 	t.Helper()
+	return newConfiguredCredentialTest(t, nil)
+}
+
+// newConfiguredCredentialTest runs configure on the signaling and the account store before the server starts.
+func newConfiguredCredentialTest(t *testing.T, configure func(*signaling, *accountStore)) *credentialTest {
+	t.Helper()
 	accounts := newMemoryAccountStore()
 	accounts.passwordCost = bcrypt.MinCost
 	signaling := newSignaling(turnConfig{})
 	signaling.accounts = accounts
+	if configure != nil {
+		configure(signaling, accounts)
+	}
 	server := httptest.NewServer(signaling.handler())
 	t.Cleanup(server.Close)
 	return &credentialTest{t: t, accounts: accounts, signaling: signaling, server: server}
