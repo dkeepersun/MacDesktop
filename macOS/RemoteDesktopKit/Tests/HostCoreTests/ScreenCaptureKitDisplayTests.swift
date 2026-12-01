@@ -56,15 +56,16 @@ import Testing
     let clearFrameLimit = 12
 
     // Event-driven: the controller records when it decoded the first clear frame, however late the test reads its
-    // statistics. The ten seconds only end the wait when the host stopped refining before the image was clear.
-    // `firstFrame` counts the frames encoded before the image.
+    // statistics. Waiting past the budget only reports how late the image became clear, or that the host stopped
+    // refining before it was. `firstFrame` counts the frames encoded before the image.
     func waitForClearFrame(
-        since start: ContinuousClock.Instant, firstFrame: Int, budget: Duration?,
+        since start: ContinuousClock.Instant, firstFrame: Int, budget: Duration,
         previousMeasurement: ContinuousClock.Instant? = nil
     ) async throws {
+        let waitLimit = Duration.seconds(5)
         var previous = -1.0
         var observed: [String] = []
-        while ContinuousClock.now < start + .seconds(10) {
+        while ContinuousClock.now < start + waitLimit {
             let report = await controller.readStatistics()
             if let video = report.inboundVideo, let frames = video.framesDecoded,
                let quality = report.decodedVideoQuality,
@@ -81,10 +82,8 @@ import Testing
                     }
                     #expect(encodedUntilClear.map { $0 <= clearFrameLimit } == true,
                             "Host frames: \(timeline.describe(since: start))")
-                    if let budget {
-                        #expect(wallTimeToDecode <= budget, "Host frames: \(timeline.describe(since: start))")
-                        #expect(measuredDuration >= .zero && measuredDuration <= budget)
-                    }
+                    #expect(wallTimeToDecode <= budget, "Host frames: \(timeline.describe(since: start))")
+                    #expect(measuredDuration >= .zero && measuredDuration <= budget)
                     #expect(width == 1920 && height == 1080)
                     print("DKS-268 clarity: QP=\(quality.qp), mean QP=\(quality.averageQP), "
                           + "frames=\(encodedUntilClear.map(String.init) ?? "?"), receiver=\(measuredDuration), "
@@ -101,7 +100,7 @@ import Testing
         }
         let encoder = await host.readStatistics().outboundVideo
         Issue.record("""
-            No decoded 1080p frame below QP 28 within 10 seconds; decoded: \(observed.joined(separator: "; ")); \
+            No decoded 1080p frame below QP 28 within \(waitLimit); decoded: \(observed.joined(separator: "; ")); \
             encoder target=\(encoder?.targetBitrate ?? -1) bit/s, \
             limitation=\(encoder?.qualityLimitationReason ?? "?"), encoded=\(encoder?.framesEncoded ?? -1), \
             sent=\(encoder?.framesSent ?? -1), encode time=\(encoder?.totalEncodeTime ?? -1) s; \
@@ -110,9 +109,9 @@ import Testing
     }
 
     // DKS-268 aims for one second, but under load WebRTC can drop refinements before encoding them, and after five
-    // in a row the host backs off for a second as if the encoder were suspended (DKS-527). So the frame count, not
-    // the clock, decides here; the time is printed.
-    try await waitForClearFrame(since: connectedAt, firstFrame: 0, budget: nil)
+    // in a row the host backs off for a second as if the encoder were suspended (DKS-564). dk's ruling on DKS-527
+    // leaves the one second to manual checks and allows two here; the time is printed.
+    try await waitForClearFrame(since: connectedAt, firstFrame: 0, budget: .seconds(2))
 
     // Allow the initial refinement, then clock thirty seconds of the settled screen.
     try await Task.sleep(for: .seconds(2))
