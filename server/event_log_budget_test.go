@@ -440,11 +440,12 @@ func liveHeap() uint64 {
 	return sample[0].Value.Uint64()
 }
 
-// eventReadLiveHeapLimit is how much the live heap may grow while the page or the export reads the
-// event log's big days. Read a line at a time, a day keeps a few hundred KB; a collection also counts
-// as live what is allocated while it runs, which its pacing keeps near the heap goal, 4 MB for a heap
-// this small (up to 5.2 MB seen under -race on a loaded machine). A day of 15 MB read whole into a
-// buffer its size keeps 14 MB live, its 40000 events kept until the end 16 MB (DKS-588).
+// eventReadLiveHeapLimit is how much the live heap may grow while the page's query or the export reads
+// the event log's big days. Read a line at a time, a day keeps a few hundred KB; a collection also
+// counts as live what is allocated while it runs, which its pacing keeps near the heap goal, 4 MB for
+// a heap this small (up to 5.2 MB seen under -race on a loaded machine). A day of 15 MB read whole into
+// a buffer its size keeps 14 MB live, its 40000 events kept until the end 16 MB; a day of 22 MB more
+// (DKS-588).
 const eventReadLiveHeapLimit = 10 << 20
 
 // peakLiveHeapGrowth runs do while collecting every few milliseconds, and returns how much the largest
