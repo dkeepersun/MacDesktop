@@ -27,10 +27,17 @@ var clientMarkers = []string{"MARKpwdZ1", "MARKcredZ2", "MARKcodeZ3", "MARKsessZ
 // waitForEvents waits until the event files hold an event that match accepts.
 func waitForEvents(t *testing.T, c *consoleTest, match func(event) bool) []event {
 	t.Helper()
+	return waitForLoggedEvents(t, c.signaling.events, c.dataDir, match)
+}
+
+// waitForLoggedEvents waits until the event files of events, in dataDir, hold an event that match
+// accepts, and returns every recorded event.
+func waitForLoggedEvents(t *testing.T, events *eventLog, dataDir string, match func(event) bool) []event {
+	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		flushEvents(t, c.signaling.events)
-		recorded := decodeEvents(t, eventLines(t, c.dataDir))
+		flushEvents(t, events)
+		recorded := decodeEvents(t, eventLines(t, dataDir))
 		for _, e := range recorded {
 			if match(e) {
 				return recorded

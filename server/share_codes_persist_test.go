@@ -51,39 +51,28 @@ func (s *shareCodeFileTest) failWrites() {
 	}
 	// Registered after t.TempDir, so it runs before the directory is removed.
 	s.t.Cleanup(func() { os.Chmod(s.dataDir, 0o700) })
-	if probe, err := os.CreateTemp(s.dataDir, "probe-*"); err == nil {
-		probe.Close()
-		os.Remove(probe.Name())
-		s.t.Skip("the read-only data directory still accepts files (running as root?)")
-	}
 }
 
-// expectFailedEvent waits for the event log to hold a failed kind event of host-1 that says the share
-// code was not saved, and checks that no event of that kind succeeded.
-func (s *shareCodeFileTest) expectFailedEvent(kind eventType) {
+// expectNotSavedEvent checks that the event log holds a failed kind event of the host, Mac mini, that
+// says the share code was not saved, and no kind event that succeeded.
+func (s *shareCodeFileTest) expectNotSavedEvent(kind eventType) {
 	s.t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		flushEvents(s.t, s.signaling.events)
-		recorded := decodeEvents(s.t, eventLines(s.t, s.eventsDir))
-		failed, found := findEvent(recorded, kind, func(e event) bool { return e.Result == resultFailed })
-		if found {
-			if failed.Reason != shareCodeNotSaved || failed.Device != "Mac mini" || failed.Account != "owner@example.com" {
-				s.t.Fatalf("the failure was recorded as %+v", failed)
-			}
-			if succeeded, ok := findEvent(recorded, kind, func(e event) bool { return e.Result == resultOK }); ok {
-				s.t.Fatalf("a %s event succeeded too: %+v", kind, succeeded)
-			}
-			return
-		}
-		if time.Now().After(deadline) {
-			s.t.Fatalf("no failed %s event was recorded; recorded %+v", kind, recorded)
-		}
-		time.Sleep(10 * time.Millisecond)
+	recorded := waitForLoggedEvents(s.t, s.signaling.events, s.eventsDir, func(e event) bool {
+		return e.Type == kind && e.Result == resultFailed
+	})
+	failed, _ := findEvent(recorded, kind, func(e event) bool { return e.Result == resultFailed })
+	if failed.Reason != shareCodeNotSaved || failed.Device != "Mac mini" || failed.Account != "owner@example.com" {
+		s.t.Fatalf("the failure was recorded as %+v", failed)
+	}
+	if succeeded, ok := findEvent(recorded, kind, func(e event) bool { return e.Result == resultOK }); ok {
+		s.t.Fatalf("a %s event succeeded too: %+v", kind, succeeded)
 	}
 }
 
 func TestAShareCodeThatCannotBeSavedIsNotReplaced(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can write to a read-only directory")
+	}
 	s := newShareCodeFileTest(t)
 	old := s.createCode(s.host)
 	guest := s.borrow("guest-1", old.Code)
@@ -100,13 +89,16 @@ func TestAShareCodeThatCannotBeSavedIsNotReplaced(t *testing.T) {
 	if now := s.savedCodes(); !bytes.Equal(now, saved) {
 		t.Fatalf("share-codes.json changed:\n%s\nwas:\n%s", now, saved)
 	}
-	s.expectFailedEvent(eventShareCodeReplaced)
+	s.expectNotSavedEvent(eventShareCodeReplaced)
 	// The guest that added the host with the old code keeps it, and the old code still adds it.
 	s.startGuestSession(guest, s.host)
 	s.borrow("guest-2", old.Code)
 }
 
 func TestAShareCodeThatCannotBeDeletedStaysButItsGuestsLoseTheHost(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can write to a read-only directory")
+	}
 	s := newShareCodeFileTest(t)
 	code := s.createCode(s.host)
 	guest := s.borrow("guest-1", code.Code)
@@ -116,7 +108,7 @@ func TestAShareCodeThatCannotBeDeletedStaysButItsGuestsLoseTheHost(t *testing.T)
 	// The host signs out.
 	send(t, s.host, map[string]any{"type": typeDeleteShareCode})
 	expectRevoked(t, guest, "guest-1", shareHostSignedOutReason)
-	s.expectFailedEvent(eventShareCodeRevoked)
+	s.expectNotSavedEvent(eventShareCodeRevoked)
 	if id := s.accounts.shareCodeID("host-1", digest(s.hostCredential)); id != code.CodeID {
 		t.Fatalf("the code in memory is %q; want %q, which stays", id, code.CodeID)
 	}
