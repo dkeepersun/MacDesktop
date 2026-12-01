@@ -159,6 +159,7 @@ enum MouseInputDropReason: String {
     private let diagnosticDebugLog: RollingDebugLog?
     public private(set) var state = SessionState.idle {
         didSet {
+            if state.active { sessionEndedByUser = false }
             updateDisplaySleep()
             if case let .disconnected(reason) = state, state != oldValue {
                 // Diagnostics exports and `scripts/soak.sh` read the reason codes from here (DKS-273).
@@ -167,6 +168,15 @@ enum MouseInputDropReason: String {
         }
     }
     private let sessionLogger = Logger(subsystem: "com.dkeepersun.macdesktop.controller", category: "session")
+    /// The user ended the current or last session here, with「断开」, by closing its window or by signing out.
+    /// The host and the Go service still hear `peerEnded`; only the windows say who ended it (DKS-541).
+    private var sessionEndedByUser = false
+
+    /// The session state as the main and session windows show it: a session the user ended reads「你断开了会话」.
+    public var stateLabel: String {
+        if sessionEndedByUser, case .disconnected = state { return "你断开了会话" }
+        return state.label
+    }
     /// The protocol version the Go service announced with the current session start; `nil` until then and
     /// after signaling reconnects. It decides whether the relay reasons may be sent (DKS-273).
     private var serviceProtocolVersion: Int?
@@ -1069,6 +1079,7 @@ enum MouseInputDropReason: String {
                 } else {
                     failure = ServerConnectionFailure(error).interpreted(registeredWithCredential: credential != nil)
                 }
+                logger.error("Connection test failed: \(String(describing: error), privacy: .public)")
                 outcomes.continuation.yield(.failure(failure))
             }
         }
@@ -1225,7 +1236,8 @@ enum MouseInputDropReason: String {
             } catch {
                 failure = ServerConnectionFailure(error)
                 if !Task.isCancelled {
-                    logger.error("控制端信令失败：\(failure.localizedDescription)")
+                    // The user sees the kind in Chinese (DKS-541); the system's own wording is for the diagnostics.
+                    logger.error("控制端信令失败：\(failure.localizedDescription, privacy: .public)（\(String(describing: error), privacy: .public)）")
                 }
             }
             registrationTimeout.cancel()
@@ -1596,7 +1608,8 @@ enum MouseInputDropReason: String {
                         // The host ended the session on purpose. This arrives over the peer even while the Go
                         // service is unreachable, so nothing reconnects (DKS-483). Report the end too, now or
                         // once signaling recovers: a host that quits may never get to report it.
-                        let reason: DisconnectReason = notice == .hostDisconnected ? .hostDisconnected : .peerEnded
+                        // Someone on the Mac mini ended it, unless the host itself went away (DKS-541).
+                        let reason: DisconnectReason = notice == .hostDisconnected ? .hostDisconnected : .hostEndedSession
                         inputLogger.notice("Host ended the session over the input channel reason=\(reason.rawValue, privacy: .public)")
                         rememberSessionEnd(id)
                         if reconnectStartedAt != nil {
@@ -1894,7 +1907,10 @@ enum MouseInputDropReason: String {
         lastConnectedHostID = nil
         pendingSessionEnd = nil
         stopReconnecting()
-        if state.active { state = .disconnected(.peerEnded) }
+        if state.active {
+            sessionEndedByUser = true
+            state = .disconnected(.peerEnded)
+        }
         sendSessionEndToHost()
         clearSession()
         let connection = socket
@@ -1917,6 +1933,7 @@ enum MouseInputDropReason: String {
     }
 
     private func endUserSession() -> Task<Void, Never>? {
+        if state.active { sessionEndedByUser = true }
         sendSessionEndToHost()
         resumeHostID = nil
         lastConnectedHostID = nil

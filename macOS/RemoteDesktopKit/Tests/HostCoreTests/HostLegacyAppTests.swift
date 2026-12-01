@@ -66,7 +66,7 @@ private let hostID = "com.dkeepersun.macdesktop.host"
     legacyApp.perform()
 
     #expect(legacyApp.isPresent)
-    #expect(legacyApp.failure == "没能移到废纸篓，请在访达里手动删除 Host.app。")
+    #expect(legacyApp.failure == "未能移到废纸篓，请在访达里手动删除 Host.app。")
 }
 
 @Test @MainActor func hostNoticeGoesAwayWhenTheOldCopyIsDeletedInFinder() {

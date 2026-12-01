@@ -52,8 +52,16 @@ public enum HostSessionState: Equatable, Sendable {
         case .connecting: SessionState.connecting.label
         case .direct: SessionState.direct.label
         case .relay: SessionState.relay.label
-        case .inputChannelClosed: "输入通道已关闭"
-        case .disconnected(let reason): SessionState.disconnected(reason).label
+        case .inputChannelClosed: "暂时不能操作这台 Mac"
+        case .disconnected(let reason): Self.endedLabel(reason)
+        }
+    }
+
+    /// How the host says a session ended (DKS-541). `SessionState` names the Mac mini, where the host itself runs.
+    static func endedLabel(_ reason: DisconnectReason) -> String {
+        switch reason {
+        case .hostDisconnected, .hostEndedSession: "会话已结束"
+        default: SessionState.disconnected(reason).label
         }
     }
 }
@@ -1339,16 +1347,15 @@ public enum HostSessionState: Equatable, Sendable {
         replacedSessionTiming = nil
         refreshSessionPath(at: now)
         if captureInterruption != nil || displaySwitch?.change != nil { sendCaptureStatus() }
-        let controller = controllerName.map { "控制端 \($0)" } ?? unknownControllerName
-        postSessionNotification("\(controller) 正在查看并控制这台 Mac")
+        postSessionNotification("\(controllerDescription) 正在查看并控制这台 Mac")
     }
 
     private func sessionDisconnected(_ reason: DisconnectReason) {
         if sessionTiming != nil {
-            let controller = controllerName ?? unknownControllerName
-            // The same reason and wording as the menu and the controller (DKS-273).
+            // The same reason and wording as the menu and the controller (DKS-273), as a whole sentence (DKS-541).
             postSessionNotification(reason.endedNormally
-                ? "\(controller) 已断开" : "\(controller) \(SessionState.disconnected(reason).label)")
+                ? "与\(controllerDescription) 的会话已结束"
+                : "与\(controllerDescription) 的会话\(SessionState.disconnected(reason).label)")
         }
         // A reconnect attempt that never opened its input channel still carries the interrupted session's time.
         var endedTiming = sessionTiming ?? replacedSessionTiming
@@ -1381,6 +1388,11 @@ public enum HostSessionState: Equatable, Sendable {
         default: "unconfirmed"
         }
         logSessionEnd("Input channel end classification=\(classification) reason=\(reason.rawValue)")
+    }
+
+    /// The controller of the session, as the session notifications name it.
+    private var controllerDescription: String {
+        controllerName.map { "控制端 \($0)" } ?? unknownControllerName
     }
 
     private func postSessionNotification(_ body: String) {

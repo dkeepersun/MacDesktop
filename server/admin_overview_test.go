@@ -320,11 +320,11 @@ func TestRecentSessionsKeepTheLatestFifty(t *testing.T) {
 	receive[sessionEnded](t, controller)
 
 	_, page := c.get(owner, "/")
-	rows := regexp.MustCompile(`<td>(会话已结束|主机已断开会话)</td>\s*</tr>`).FindAllStringSubmatch(consoleSection(t, page, "recent-sessions"), -1)
+	rows := regexp.MustCompile(`<td>(会话已结束|Mac mini 上有人断开了会话)</td>\s*</tr>`).FindAllStringSubmatch(consoleSection(t, page, "recent-sessions"), -1)
 	if maxRecentSessions != 50 || len(rows) != maxRecentSessions {
 		t.Fatalf("recent sessions list %d of %d; want %d", len(rows), maxRecentSessions+2, 50)
 	}
-	if rows[0][1] != "主机已断开会话" {
+	if rows[0][1] != "Mac mini 上有人断开了会话" {
 		t.Errorf("the newest session is not listed first: %q", rows[0][1])
 	}
 }
@@ -332,9 +332,9 @@ func TestRecentSessionsKeepTheLatestFifty(t *testing.T) {
 func TestEveryEndReasonShowsTheAppsWording(t *testing.T) {
 	for reason, want := range map[disconnectReason]string{
 		reasonPeerEnded:              "会话已结束",
-		reasonHostEndedSession:       "主机已断开会话",
+		reasonHostEndedSession:       "Mac mini 上有人断开了会话",
 		reasonNetworkPathChanged:     "网络中断",
-		reasonControllerDisconnected: "控制端断开",
+		reasonControllerDisconnected: "控制端断开了会话",
 		reasonRelayNotConfigured:     "无法建立连接：中继服务器不可用，Go 服务没有配置 TURN",
 		"somethingNew":               "其他原因",
 	} {

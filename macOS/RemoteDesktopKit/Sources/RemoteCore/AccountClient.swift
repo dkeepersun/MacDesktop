@@ -1,4 +1,5 @@
 import Foundation
+import OSLog
 
 /// A user on the Go service, created by the admin in the admin console (ADR 0005). The host and controller sign
 /// in with one to get a device credential.
@@ -108,7 +109,7 @@ public struct AccountClient: Sendable {
     /// Signs this device in and returns the device credential to keep in the keychain.
     public func login(email: String, password: String, device: AccountDevice) async throws(AccountError) -> SignedInAccount {
         let body = LoginRequest(email: email, password: password, device: device)
-        let response: LoginResponse = try await post("login", body: body, success: 200)
+        let response: LoginResponse = try await post("login", body: body, success: 200, role: device.role)
         guard !response.deviceCredential.isEmpty else { throw .unexpectedResponse(status: 200) }
         return SignedInAccount(account: response.account, deviceCredential: response.deviceCredential)
     }
@@ -123,7 +124,7 @@ public struct AccountClient: Sendable {
     }
 
     private func post<Body: Encodable, Response: Decodable>(
-        _ operation: String, body: Body, success: Int
+        _ operation: String, body: Body, success: Int, role: Device.Role
     ) async throws(AccountError) -> Response {
         guard let url = Self.accountsURL(for: serverAddress, operation: operation) else { throw .invalidServerAddress }
         var request = URLRequest(url: url, timeoutInterval: 15)
@@ -140,10 +141,13 @@ public struct AccountClient: Sendable {
         let response: HTTPURLResponse
         do {
             (data, response) = try await transport.send(request)
-        } catch let error as URLError {
-            throw .network(error.localizedDescription)
         } catch {
-            throw .network(String(describing: error))
+            // The sign-in step says the kind in Chinese (DKS-541); the system's own wording goes to the diagnostic
+            // log of the App that signs in.
+            let failure = GoServiceNetworkFailure(error)
+            Logger(subsystem: "com.dkeepersun.macdesktop.\(role.rawValue)", category: "Accounts")
+                .error("Account \(operation, privacy: .public) failed: \(failure.reason, privacy: .public) (\(String(describing: error), privacy: .public))")
+            throw .network(failure.reason)
         }
 
         guard response.statusCode == success else { throw Self.error(status: response.statusCode, data: data, response: response) }

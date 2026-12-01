@@ -17,7 +17,7 @@ enum ControllerSettingsPane: String, CaseIterable, Identifiable {
         case .keyboardAndMouse: "键盘与鼠标"
         case .picture: "画面"
         case .filesAndClipboard: "文件与剪贴板"
-        case .accountAndServer: "账号与服务器"
+        case .accountAndServer: "账号与 Go 服务"
         }
     }
 

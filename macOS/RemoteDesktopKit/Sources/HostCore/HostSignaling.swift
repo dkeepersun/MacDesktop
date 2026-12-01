@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import OSLog
 import RemoteCore
 
 public enum HostGoServiceConnectionState: Equatable {
@@ -40,6 +41,7 @@ public enum HostSignInNotice: Equatable, Sendable {
 @MainActor @Observable public final class HostSignaling {
     /// Why the connection cannot be made at all.
     public static let invalidAddressReason = "Go 服务地址无效"
+    private static let logger = Logger(subsystem: "com.dkeepersun.macdesktop.host", category: "Signaling")
     public private(set) var connectionState = HostGoServiceConnectionState.connecting
     /// The share code someone without an account controls this host with (DKS-488).
     public private(set) var shareCode: HostShareCodeStatus
@@ -253,7 +255,7 @@ public enum HostSignInNotice: Equatable, Sendable {
             // Another Go service, or the same one after an upgrade or a rollback, says again what it offers.
             shareCode = HostShareCodeStatus(code: keptShareCode?.code)
             var registrationWrittenAt: ContinuousClock.Instant?
-            var failureReason = "连接已中断"
+            var failureReason = GoServiceNetworkFailure.interrupted.reason
             var acknowledgement: Task<Void, Never>?
             defer { acknowledgement?.cancel() }
             do {
@@ -311,7 +313,13 @@ public enum HostSignInNotice: Equatable, Sendable {
                     return
                 }
             } catch {
-                if !(error is CancellationError) { failureReason = error.localizedDescription }
+                if !(error is CancellationError) {
+                    // The window and the menu say the kind in Chinese (DKS-541); the system's own wording, in
+                    // English with its error code, goes to the diagnostic log only.
+                    let failure = GoServiceNetworkFailure(error)
+                    failureReason = failure.reason
+                    Self.logger.error("Cannot reach the Go service: \(failureReason, privacy: .public) (\(String(describing: error), privacy: .public))")
+                }
             }
             connection = nil
             guard !Task.isCancelled, shutdownTask == nil else { return }

@@ -71,7 +71,7 @@ extension HostNotificationAccess {
 
     public func post(body: String) async {
         let content = UNMutableNotificationContent()
-        content.title = "主机"
+        // No title: macOS already shows the app's name above the body (DKS-541).
         content.body = body
         let request = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
         try? await center.add(request)
