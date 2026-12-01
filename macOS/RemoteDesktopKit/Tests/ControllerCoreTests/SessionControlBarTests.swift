@@ -88,9 +88,9 @@ struct SessionControlBarTests {
         #expect(!bar.isShown)
         bar.menuTracking(false, at: at(43_000))
         // A menu of the app's menu bar while the bar is hidden changes nothing.
-        bar.menuTracking(true, at: at(33_000))
-        bar.pointerMoved(.topEdge, at: at(33_000))
-        bar.update(at: at(33_350))
+        bar.menuTracking(true, at: at(44_000))
+        bar.pointerMoved(.topEdge, at: at(44_000))
+        bar.update(at: at(44_350))
         #expect(bar.isShown)
         #expect(bar.deadline == nil)
     }

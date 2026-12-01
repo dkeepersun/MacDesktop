@@ -601,13 +601,20 @@ private struct SessionControlBarView: View {
             Menu {
                 sessionShortcutItems(controller)
             } label: {
-                Label("发送快捷键", systemImage: "command")
+                Label {
+                    Text(verbatim: Self.sendShortcuts)
+                } icon: {
+                    Image(nsImage: Self.sendShortcutsIcon)
+                }
             }
             .menuStyle(.borderlessButton)
             .menuIndicator(.hidden)
             .fixedSize()
             .disabled(!controller.canSendShortcuts)
-            .help("发送快捷键")
+            .help(Self.sendShortcuts)
+            // With only the icon, in a narrow window, the pop-up button reported no name (DKS-590). With this label
+            // it reports its icon's description, which is why the icon carries the name too; neither works alone.
+            .accessibilityLabel(Self.sendShortcuts)
             let fullScreen = presentation.isFullScreen
             Button {
                 presentation.perform(.fullScreen)
@@ -627,6 +634,10 @@ private struct SessionControlBarView: View {
         }
         .fixedSize()
     }
+
+    private static let sendShortcuts = "发送快捷键"
+    private static let sendShortcutsIcon = NSImage(systemSymbolName: "command", accessibilityDescription: sendShortcuts)
+        ?? NSImage()
 }
 
 /// Whether keyboard capture forwards to the host, as a switch in the session window's popover, with its shortcut
