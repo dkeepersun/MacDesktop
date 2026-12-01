@@ -8120,8 +8120,7 @@ private enum RestoreWindowOpening: CaseIterable { case pending, automatic, manua
     try await fixture.startFocusedSession()
     let controller = fixture.controller
     #expect(!controller.accessibilityGranted)
-    // DKS-544 D8: only 「授权」 until authorizing did not take effect.
-    #expect(controller.accessibilityActions == [.authorize])
+    #expect(controller.accessibilityActions == [.authorize, .resetAccessibility])
     #expect(!keyboard.key("KeyA"))
 
     controller.requestAccessibility()
@@ -9800,24 +9799,34 @@ func theMainWindowSaysWhetherTheControllerKeepsTrying(
     let fixture = try await ControllerFixture(access: access)
     defer { fixture.connection.finish() }
     let controller = fixture.controller
-    #expect(controller.accessibilityActions == [.authorize])
-    // Nothing to reset yet: the reset is refused, as its button is not there.
-    await controller.resetAccessibility()
-    #expect(access.resets == 0)
+    #expect(controller.accessibilityActionsOutsideSession == [.authorize])
+    // The session window's popover is not the banner: it keeps offering the reset (DKS-545 owns it).
+    #expect(controller.accessibilityActions == [.authorize, .resetAccessibility])
 
     controller.requestAccessibility()
-    #expect(controller.accessibilityActions == [.authorize, .resetAccessibility])
+    #expect(controller.accessibilityActionsOutsideSession == [.authorize, .resetAccessibility])
     await controller.resetAccessibility()
     #expect(access.resets == 1)
-    #expect(controller.accessibilityActions == [.authorize, .resetAccessibility])
+    #expect(controller.accessibilityActionsOutsideSession == [.authorize, .resetAccessibility])
 
     // Granted: nothing to do. Revoked later in the same run: the reset stays offered.
     access.accessibilityGranted = true
     try #require(await waitFor(loopbackHangLimit) { controller.accessibilityGranted })
-    #expect(controller.accessibilityActions.isEmpty)
+    #expect(controller.accessibilityActionsOutsideSession.isEmpty)
     access.accessibilityGranted = false
     try #require(await waitFor(loopbackHangLimit) { !controller.accessibilityGranted })
-    #expect(controller.accessibilityActions == [.authorize, .resetAccessibility])
+    #expect(controller.accessibilityActionsOutsideSession == [.authorize, .resetAccessibility])
+}
+
+/// D8: a grant that does not let the keyboard capture work offers the reset in the banner at once.
+@Test(.timeLimit(.minutes(1))) @MainActor func bannerOffersTheResetWhenTheGrantDoesNotWork() async throws {
+    let keyboard = FakeKeyboardTap()
+    keyboard.permitted = false
+    let fixture = try await ControllerFixture(keyboard: keyboard)
+    defer { fixture.connection.finish() }
+    try await fixture.startFocusedSession()
+    #expect(fixture.controller.keyboardCaptureStatus == .captureFailed)
+    #expect(fixture.controller.accessibilityActionsOutsideSession == [.resetAccessibility])
 }
 
 /// D6: no 「连接」 for an offline host, a disabled one while connecting has to wait, a prominent one otherwise.

@@ -118,7 +118,7 @@ func endReasonText(reason disconnectReason) string {
 }
 
 // The controller's host card labels (DKS-276, ControllerCore's HostCardStatus.swift), in its order.
-const hostInUseLabel = "正被 %s 使用"
+const hostInUseLabel = "%s 正在使用"
 
 // A host installing an update (DKS-504) shows it first, before the session's controller.
 const hostStatusUpdating = "updating"

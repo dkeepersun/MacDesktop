@@ -82,22 +82,23 @@ struct ControllerMainWindow: View {
                 .help(message)
             Spacer(minLength: 12)
             if let signedIn = account.credential {
+                let accountLabel = "账号 \(signedIn.email)"
                 Menu {
-                    Text(verbatim: "账号 \(signedIn.email)")
+                    Text(verbatim: accountLabel)
                     Divider()
                     Button("退出登录…") { ControllerAccountText.signOut(controller) }
                 } label: {
                     Label {
                         Text(signedIn.email).lineLimit(1).truncationMode(.middle)
                     } icon: {
-                        symbol("person.crop.circle", describedAs: "账号 \(signedIn.email)")
+                        symbol("person.crop.circle", describedAs: accountLabel)
                     }
                 }
                 .menuStyle(.borderlessButton)
                 .fixedSize(horizontal: false, vertical: true)
                 // In a narrow window the Go service's address gives way first: the account says who is signed in.
                 .layoutPriority(1)
-                .help("账号 \(signedIn.email)")
+                .help(accountLabel)
             }
         }
         .font(.callout)
@@ -330,9 +331,9 @@ struct ControllerMainWindow: View {
     }
 
     private func removeButton(_ host: Device) -> some View {
-        Button("移除…", role: .destructive) { removeSharedHost(host) }
+        Button(RemoveSharedHostText.title, role: .destructive) { removeSharedHost(host) }
             .disabled(!controller.canRemoveSharedHost(host))
-            .help("不再使用这台别人分享的主机，同时删掉存着的分享码")
+            .help(RemoveSharedHostText.help)
             .accessibilityLabel("移除别人分享的 \(host.name)")
     }
 
@@ -366,12 +367,18 @@ private struct MoreActionsButton: View {
     private func showMenu() {
         let menu = NSMenu()
         menu.autoenablesItems = false
-        let item = ClosureMenuItem(title: "移除…", perform: remove)
+        let item = ClosureMenuItem(title: RemoveSharedHostText.title, perform: remove)
         item.isEnabled = canRemove
-        item.toolTip = "不再使用这台别人分享的主机，同时删掉存着的分享码"
+        item.toolTip = RemoveSharedHostText.help
         menu.addItem(item)
         menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
     }
+}
+
+/// 「移除…」 of a shared host, the same in 「…」 and in the card's context menu.
+private enum RemoveSharedHostText {
+    static let title = "移除…"
+    static let help = "不再使用这台别人分享的主机，同时删掉存着的分享码"
 }
 
 /// A menu item that runs a closure.
@@ -426,7 +433,9 @@ struct ControllerPermissionRows: View {
         VStack(alignment: .leading, spacing: 6) {
             PermissionRow("辅助功能", status: controller.accessibilityStatus) {
                 HStack(spacing: 6) {
-                    ForEach(controller.accessibilityActions, id: \.self) { action in
+                    // The banner offers the reset only after 「授权」 (DKS-544); the session's popover as before.
+                    ForEach(inSession ? controller.accessibilityActions : controller.accessibilityActionsOutsideSession,
+                            id: \.self) { action in
                         if action == .authorize {
                             if !inSession { authorizeAccessibility(action.label) }
                         } else {
