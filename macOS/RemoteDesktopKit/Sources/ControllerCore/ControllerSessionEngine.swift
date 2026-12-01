@@ -151,15 +151,25 @@ enum MouseInputDropReason: String {
     public private(set) var accessibilityGranted: Bool
     private var accessibilityRecovery = AccessibilityRecovery.initial
     private var unverifiedAccessibilityGrant = false
+    /// 「授权」 was pressed in this run of the controller (DKS-544).
+    private var accessibilityAuthorizationRequested = false
     public var accessibilityStatus: PermissionStatus { accessibilityGranted ? .enabled : .disabled }
     public var accessibilityResetInProgress: Bool { accessibilityRecovery == .resetting }
     public var accessibilityResetResult: AccessibilityResetResult? { accessibilityRecovery.result }
     public var accessibilityActions: [PermissionAction] {
         accessibilityRecovery.actions(granted: accessibilityGranted, captureFailed: keyboardTapState == .failed)
     }
+    /// What the main window's permission banner offers (DKS-544): at first only 「授权」; 「重置并重新授权」 joins it
+    /// once 「授权」 was pressed and accessibility is still off. A grant that does not let the keyboard capture work
+    /// offers the reset at once, as `accessibilityActions` does.
+    public var accessibilityActionsOutsideSession: [PermissionAction] {
+        guard !accessibilityGranted, !accessibilityAuthorizationRequested else { return accessibilityActions }
+        return accessibilityActions.filter { $0 != .resetAccessibility }
+    }
 
     public func requestAccessibility() {
         guard !accessibilityGranted, !accessibilityResetInProgress else { return }
+        accessibilityAuthorizationRequested = true
         accessibilityRecovery = .initial
         access.requestAuthorization()
         access.openSettings(PrivacySettings.accessibility.url)

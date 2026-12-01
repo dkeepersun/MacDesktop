@@ -31,7 +31,7 @@ extension Device {
         }
         // The host's own report decides whether a session is on; inUseBy only names its controller.
         if status.contains(.inSession), let inUseBy, inUseBy.installationID != installationID {
-            shown.append(.init(label: "正被 \(inUseBy.name) 使用", summary: "等当前会话结束后再连接。",
+            shown.append(.init(label: "\(inUseBy.name) 正在使用", summary: "等当前会话结束后再连接。",
                                hint: "主机同时只接受一个控制端，等当前会话结束后再连接。"))
         }
         if status.contains(.screenRecordingMissing) {

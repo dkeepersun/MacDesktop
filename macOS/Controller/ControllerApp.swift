@@ -94,7 +94,7 @@ struct ControllerApp: App {
                 .onAppear { keepOnlyShownWindow(asking: .main) }
                 .onChange(of: shownWindow) { keepOnlyShownWindow(asking: .main) }
         }
-        .defaultSize(width: 660, height: 400)
+        .defaultSize(width: 660, height: 520)
         .windowResizability(.contentMinSize)
         // Launch opens the sign-in window; the main window follows once registered.
         .defaultLaunchBehavior(.suppressed)
