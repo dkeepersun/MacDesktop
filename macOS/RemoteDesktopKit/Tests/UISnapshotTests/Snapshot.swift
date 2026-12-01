@@ -87,12 +87,23 @@ import Testing
         _ name: String, app: String, message: String, information: String, buttons: [String],
         sourceLocation: SourceLocation = #_sourceLocation
     ) async throws {
-        try await take(name, sourceLocation: sourceLocation) { _ in
+        try await takeAlert(name, app: app, sourceLocation: sourceLocation) {
             let alert = NSAlert()
             alert.messageText = message
             alert.informativeText = information
-            alert.icon = appIcon(app)
             for button in buttons { alert.addButton(withTitle: button) }
+            return alert
+        }
+    }
+
+    /// Renders an alert the app builds itself, such as `HostSignOut.makeAlert()` (DKS-585).
+    static func takeAlert(
+        _ name: String, app: String, sourceLocation: SourceLocation = #_sourceLocation,
+        _ makeAlert: () -> NSAlert
+    ) async throws {
+        try await take(name, sourceLocation: sourceLocation) { _ in
+            let alert = makeAlert()
+            alert.icon = appIcon(app)
             alert.layout()
             let panel = alert.window
             let content = panel.contentView

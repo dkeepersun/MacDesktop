@@ -99,7 +99,9 @@ private final class HostStartup: NSObject, NSApplicationDelegate, NSWindowDelega
         if settings == nil {
             settings = makeWindow(title: "主机设置",
                                   content: HostSettings(loginItem: loginItem, account: account, signaling: signaling,
-                                                        engine: engine))
+                                                        engine: engine,
+                                                        signOut: { [weak self] in self?.signOut() },
+                                                        showSetup: { [weak self] in self?.showSetup() }))
             settings?.delegate = self
         }
         bringToFront(settings)
@@ -170,14 +172,9 @@ private final class HostStartup: NSObject, NSApplicationDelegate, NSWindowDelega
         bringToFront(guide)
     }
 
+    /// The one way the user signs out: step 1 of the setup window and 「账号」 in the settings (DKS-585).
     func signOut() {
-        let alert = NSAlert()
-        alert.messageText = "退出登录？"
-        alert.informativeText = "会结束当前会话。" + HostSetup.signOutNote
-        alert.addButton(withTitle: "退出登录")
-        alert.addButton(withTitle: "取消")
-        NSApp.activate(ignoringOtherApps: true)
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        guard HostSignOut.confirm() else { return }
         // Signed out, `onboarding` opens the setup window at the sign-in step.
         Task { await signaling.signOut(engine: engine) }
     }

@@ -15,7 +15,8 @@ import SwiftUI
 
 extension HostSessionEngine: HostMenuSession {}
 
-/// What the menu bar panel's rows do. `HostStartup` performs them. Signing out is in the host window (DKS-547).
+/// What the menu bar panel's rows do. `HostStartup` performs them. Signing out is in the host window (DKS-547); the
+/// account row opens it (DKS-585).
 struct HostMenuActions {
     var retryGoService: () -> Void
     var showSetup: () -> Void
@@ -87,8 +88,25 @@ struct HostMenuContent: View {
                 .padding(.vertical, 4)
         }
         // While signed out, the Go service row reads 「未登录 · 登录…」 and opens the sign-in window.
+        // The account opens the setup window, whose first step signs out (DKS-585): the window does not scroll, so
+        // step 1 is at its top.
         if let signedIn = account.credential {
-            HostMenuNote("账号：\(signedIn.email)")
+            Button(action: actions.showSetup) {
+                HStack(spacing: 0) {
+                    Text("账号：").fixedSize()
+                    Text(verbatim: signedIn.email)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Spacer(minLength: 8)
+                    Image(systemName: "chevron.right")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .accessibilityHidden(true)
+                }
+            }
+            .accessibilityLabel(Text(verbatim: "账号：\(signedIn.email)"))
+            .accessibilityHint("打开主机窗口，在第 1 步退出登录")
         }
         openHostWindowButton
         Button("设置…", action: actions.showSettings)
@@ -259,10 +277,18 @@ struct HostSettings: View {
     let account: AccountSignIn
     let signaling: HostSignaling
     let engine: HostSessionEngine
+    /// `HostStartup.signOut()`, which step 1 of the setup window also calls (DKS-585).
+    let signOut: () -> Void
+    /// Opens the setup window, to sign in.
+    let showSetup: () -> Void
 
-    /// A grouped form like the controller's settings (DKS-546): 「启动」, 「缩略图」 (DKS-515), 「分享码」.
+    /// A grouped form like the controller's settings (DKS-546): 「账号」 (DKS-585), 「启动」, 「缩略图」 (DKS-515),
+    /// 「分享码」.
     var body: some View {
         Form {
+            Section("账号") {
+                accountRows
+            }
             Section("启动") {
                 HostLoginItemRows(loginItem: loginItem)
             }
@@ -290,6 +316,62 @@ struct HostSettings: View {
         .scrollDisabled(true)
         .fixedSize(horizontal: false, vertical: true)
         .frame(width: 480)
+    }
+
+    /// The account and the Go service it belongs to, like the controller's 「账号」, with 「退出登录…」 beside it.
+    @ViewBuilder private var accountRows: some View {
+        if let signedIn = account.credential {
+            LabeledContent("当前账号") {
+                HStack {
+                    Text(verbatim: signedIn.email)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .textSelection(.enabled)
+                    Button(HostSignOut.buttonTitle, action: signOut)
+                }
+            }
+            LabeledContent("Go 服务地址") {
+                Text(verbatim: signedIn.serverAddress)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .textSelection(.enabled)
+            }
+            Text(HostSignOut.note)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        } else {
+            LabeledContent("当前账号") {
+                HStack {
+                    Text("未登录").foregroundStyle(.secondary)
+                    Button("登录…", action: showSetup)
+                }
+            }
+        }
+    }
+}
+
+/// Signing out of the host (DKS-585), from step 1 of the setup window and from 「账号」 in the settings: both call
+/// `HostStartup.signOut()`, which asks with this alert and then signs out through `HostSignaling.signOut(engine:)`.
+enum HostSignOut {
+    /// The ellipsis: an alert asks first.
+    static let buttonTitle = "退出登录…"
+    static let note = "退出登录后这台 Mac 会离线，分享码也会失效。重新登录后主机才会再上线，分享码要重新生成。"
+
+    /// 「取消」 is the default button, so Return does not sign out; 「退出登录」 is red (DKS-548 H1).
+    @MainActor static func makeAlert() -> NSAlert {
+        let alert = NSAlert()
+        alert.messageText = "退出登录？"
+        alert.informativeText = "会结束当前会话。" + note
+        alert.addButton(withTitle: "取消")
+        alert.addButton(withTitle: "退出登录").hasDestructiveAction = true
+        return alert
+    }
+
+    /// Whether the user chose 「退出登录」 in the alert.
+    @MainActor static func confirm() -> Bool {
+        NSApp.activate(ignoringOtherApps: true)
+        return makeAlert().runModal() == .alertSecondButtonReturn
     }
 }
 
@@ -509,14 +591,15 @@ struct HostSetup: View {
         }
     }
 
-    /// Step 1 folded: signing out is here, no longer in the menu (DKS-547).
+    /// Step 1 folded: signing out is here, no longer in the menu (DKS-547), whose account row opens this window, and in
+    /// the settings' 「账号」 (DKS-585).
     @ViewBuilder private var signedInSummary: some View {
         if let signedIn = account.credential {
             Text(verbatim: signedIn.email)
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
                 .truncationMode(.middle)
-            Button("退出登录", action: signOut)
+            Button(HostSignOut.buttonTitle, action: signOut)
                 .controlSize(.small)
         }
     }
@@ -556,8 +639,6 @@ struct HostSetup: View {
             HostShareCodeRows(account: account, signaling: signaling)
         }
     }
-
-    static let signOutNote = "退出登录后主机会离线，重新登录后才会再上线。"
 
     /// A numbered step: open while it is to do, one line once done. A done step with something left to show, such as
     /// a failure or an optional permission, stays open with `folds` false.

@@ -131,9 +131,9 @@ private let customAddress = "https://go.example.com:9443"
         #expect(open.contains("屏幕录制、未开启"))
         // Step 1 folded: the account and 「退出登录」 on one line, without the step's note.
         let signedIn = try #require(open.text(snapshotEmail))
-        let signOut = try #require(open.button("退出登录"))
+        let signOut = try #require(open.button(HostSignOut.buttonTitle))
         #expect(abs(signedIn.frame.midY - signOut.frame.midY) < 4)
-        #expect(!open.contains(HostSetup.signOutNote))
+        #expect(!open.contains(HostSignOut.note))
 
         let done = await HostFixture(.init(shareCode: "K7QX-M2PA-9TRD"))
         try await done.launch()
@@ -259,19 +259,22 @@ private let customAddress = "https://go.example.com:9443"
     /// The setup window as `HostStartup.showSetup()` builds it. `serverAddress` stands in for the saved address;
     /// `editsServerAddress` opens the address field. Without it, `HostSetup` keeps its own initial value, so the
     /// checks see the default the app starts with.
-    private func setup(_ host: HostFixture, serverAddress: String = "", editsServerAddress: Bool? = nil) -> some View {
+    private func setup(
+        _ host: HostFixture, serverAddress: String = "", editsServerAddress: Bool? = nil,
+        signOut: @escaping () -> Void = {}
+    ) -> some View {
         HostWindowLayout.permissionGuide(Group {
             if let editsServerAddress {
                 HostSetup(onboarding: host.onboarding, engine: host.engine, account: host.account,
                           signaling: host.signaling, loginItem: host.loginItem, autoLogin: host.autoLogin,
                           screenLockSetting: host.screenLock, legacyApp: host.legacyApp, updates: host.updates,
-                          changeServerAddress: { _ in }, signInAgain: {}, signOut: {},
+                          changeServerAddress: { _ in }, signInAgain: {}, signOut: signOut,
                           serverAddress: serverAddress, editsServerAddress: editsServerAddress)
             } else {
                 HostSetup(onboarding: host.onboarding, engine: host.engine, account: host.account,
                           signaling: host.signaling, loginItem: host.loginItem, autoLogin: host.autoLogin,
                           screenLockSetting: host.screenLock, legacyApp: host.legacyApp, updates: host.updates,
-                          changeServerAddress: { _ in }, signInAgain: {}, signOut: {}, serverAddress: serverAddress)
+                          changeServerAddress: { _ in }, signInAgain: {}, signOut: signOut, serverAddress: serverAddress)
             }
         })
     }
@@ -360,9 +363,11 @@ private let customAddress = "https://go.example.com:9443"
                                       controller: "dk 的 MacBook Pro", elapsed: .seconds(25 * 60),
                                       roundTripMilliseconds: 12)
         let inSession = try await Snapshot.contents { menu(idle, session: session) }
-        let items = ["断开会话", "打开主机窗口…", "设置…", "导出诊断信息…", "关于 MacDesktop Host", "退出 MacDesktop Host"]
+        // The account is a row of its own that opens the setup window (DKS-585), still without signing out here.
+        let items = ["断开会话", "账号：\(snapshotEmail)", "打开主机窗口…", "设置…", "导出诊断信息…", "关于 MacDesktop Host",
+                     "退出 MacDesktop Host"]
         #expect(inSession.buttons.filter(items.contains) == items)
-        #expect(!inSession.buttons.contains("退出登录"))
+        #expect(!inSession.buttons.contains { $0.hasPrefix("退出登录") })
         // Top to bottom; accessibility frames count y upwards.
         let tops = items.compactMap { inSession.button($0)?.frame.maxY }
         #expect(tops == tops.sorted(by: >))
@@ -389,12 +394,14 @@ private let customAddress = "https://go.example.com:9443"
         await missing.finish()
     }
 
-    private func menu(_ host: HostFixture, session: (any HostMenuSession)? = nil) -> some View {
+    private func menu(
+        _ host: HostFixture, session: (any HostMenuSession)? = nil, showSetup: @escaping () -> Void = {}
+    ) -> some View {
         HostWindowLayout.menuPanel(
             HostMenuContent(
                 engine: host.engine, session: session ?? host.engine, onboarding: host.onboarding,
                 account: host.account, updates: host.updates, goService: host.signaling.connectionState,
-                actions: HostMenuActions(retryGoService: {}, showSetup: {}, showSessionRecovery: { _, _, _ in },
+                actions: HostMenuActions(retryGoService: {}, showSetup: showSetup, showSessionRecovery: { _, _, _ in },
                                          disconnect: { _ in }, exportDiagnostics: {}, showSettings: {})
             )
         )
@@ -409,15 +416,13 @@ private let customAddress = "https://go.example.com:9443"
         try await shared.deliver(SignalingMessage(.shareCodeState(codeID: "code-1")))
         try await waitUntil { shared.signaling.shareCode.available }
         try await Snapshot.take("host-settings-1-share-code", .window("主机设置")) {
-            HostSettings(loginItem: shared.loginItem, account: shared.account, signaling: shared.signaling,
-                         engine: shared.engine)
+            settings(shared)
         }
 
         let offline = await HostFixture(.init(loginItem: .requiresApproval, connects: false))
         try await offline.launch()
         try await Snapshot.take("host-settings-2-approval-and-offline", .window("主机设置")) {
-            HostSettings(loginItem: offline.loginItem, account: offline.account, signaling: offline.signaling,
-                         engine: offline.engine)
+            settings(offline)
         }
 
         // Thumbnails for share code users switched on (DKS-515).
@@ -426,20 +431,107 @@ private let customAddress = "https://go.example.com:9443"
         try await thumbnails.deliver(SignalingMessage(.shareCodeState(codeID: nil)))
         try await waitUntil { thumbnails.signaling.shareCode.available }
         try await Snapshot.take("host-settings-3-thumbnails-for-share-codes", .window("主机设置")) {
-            HostSettings(loginItem: thumbnails.loginItem, account: thumbnails.account, signaling: thumbnails.signaling,
-                         engine: thumbnails.engine)
+            settings(thumbnails)
         }
 
         // A grouped form with 「启动」, the thumbnails and 「分享码」 (DKS-546).
         let contents = try await Snapshot.contents(waitsForFocus: false) {
-            HostSettings(loginItem: shared.loginItem, account: shared.account, signaling: shared.signaling,
-                         engine: shared.engine)
+            settings(shared)
         }
-        #expect(contents.headings == ["启动", "缩略图", "分享码"])
+        #expect(contents.headings == ["账号", "启动", "缩略图", "分享码"])
+
+        // Signed out, 「账号」 offers to sign in instead (DKS-585).
+        let signedOut = await HostFixture(.init(signedIn: false))
+        try await signedOut.launch()
+        try await Snapshot.take("host-settings-4-signed-out", .window("主机设置")) { settings(signedOut) }
+
         await shared.finish()
         await offline.finish()
         await thumbnails.finish()
+        await signedOut.finish()
     }
+
+    /// DKS-585: 「退出登录…」 in the settings and in step 1 of the setup window call the same sign-out, the one the app
+    /// passes both (`HostStartup.signOut()`); the menu's account row opens the setup window.
+    @Test func signOutEntries() async throws {
+        let host = await HostFixture()
+        try await host.launch()
+        try await waitUntil { host.signaling.connectionState == .connected }
+        let calls = EntryCalls()
+
+        let account = try await Snapshot.contents(waitsForFocus: false) { settings(host, calls: calls) }
+        #expect(account.contains(snapshotEmail))
+        #expect(account.contains(snapshotServer))
+        #expect(account.contains(HostSignOut.note))
+        // Beside the account. Accessibility frames count y upwards.
+        let email = try #require(account.text(snapshotEmail))
+        let button = try #require(account.button(HostSignOut.buttonTitle))
+        #expect(abs(email.frame.midY - button.frame.midY) < 4)
+        #expect(button.frame.minX > email.frame.maxX)
+        #expect(calls.signOut == 0)
+
+        _ = try await Snapshot.contents(waitsForFocus: false, pressing: [.button(HostSignOut.buttonTitle)]) {
+            settings(host, calls: calls)
+        }
+        #expect(calls.signOut == 1)
+        _ = try await Snapshot.contents(waitsForFocus: false, pressing: [.button(HostSignOut.buttonTitle)]) {
+            setup(host, signOut: calls.signOutAction)
+        }
+        #expect(calls.signOut == 2)
+        #expect(calls.showSetup == 0)
+
+        _ = try await Snapshot.contents(waitsForFocus: false, pressing: [.button("账号：\(snapshotEmail)")]) {
+            menu(host, showSetup: calls.showSetupAction)
+        }
+        #expect(calls.showSetup == 1)
+        #expect(calls.signOut == 2)
+
+        // Signed out: no account row in the menu, and the settings sign in instead.
+        let signedOut = await HostFixture(.init(signedIn: false))
+        try await signedOut.launch()
+        let signedOutMenu = try await Snapshot.contents(waitsForFocus: false) { menu(signedOut) }
+        #expect(!signedOutMenu.buttons.contains { $0.hasPrefix("账号") })
+        let signIn = try await Snapshot.contents(waitsForFocus: false, pressing: [.button("登录…")]) {
+            settings(signedOut, calls: calls)
+        }
+        #expect(calls.showSetup == 2)
+        #expect(signIn.contains("未登录"))
+        #expect(!signIn.buttons.contains(HostSignOut.buttonTitle))
+        #expect(calls.signOut == 2)
+
+        await host.finish()
+        await signedOut.finish()
+    }
+
+    /// DKS-585, DKS-548 H1: Return cancels; 「退出登录」 is red and not the default button. The alert says the Mac goes
+    /// offline and the share code stops working.
+    @Test func signOutAlertDoesNotSignOutOnReturn() throws {
+        let alert = HostSignOut.makeAlert()
+        // `HostSignOut.confirm()` signs out on the second button.
+        #expect(alert.buttons.map(\.title) == ["取消", "退出登录"])
+        let cancel = try #require(alert.buttons.first { $0.title == "取消" })
+        let signOut = try #require(alert.buttons.first { $0.title == "退出登录" })
+        #expect(cancel.keyEquivalent == "\r")
+        #expect(signOut.keyEquivalent.isEmpty)
+        #expect(signOut.hasDestructiveAction)
+        #expect(alert.informativeText.contains("离线"))
+        #expect(alert.informativeText.contains("分享码也会失效"))
+    }
+
+    /// The settings window as `HostStartup.showSettings()` builds it.
+    private func settings(_ host: HostFixture, calls: EntryCalls? = nil) -> some View {
+        HostSettings(loginItem: host.loginItem, account: host.account, signaling: host.signaling, engine: host.engine,
+                     signOut: calls?.signOutAction ?? {}, showSetup: calls?.showSetupAction ?? {})
+    }
+}
+
+/// How often the entries to signing out were used.
+@MainActor private final class EntryCalls {
+    var signOut = 0
+    var showSetup = 0
+
+    var signOutAction: () -> Void { { self.signOut += 1 } }
+    var showSetupAction: () -> Void { { self.showSetup += 1 } }
 }
 
 /// A status row with a problem and an item, each drawn plain and under the pointer: the highlight cannot be hovered
@@ -502,9 +594,8 @@ private struct MenuBarIcons: View {
         try await Snapshot.takeAlert("host-prompt-1-session-recovery", app: "Host",
                                      message: recovery.detail, information: guidance,
                                      buttons: ["取消", "断开会话"])
-        try await Snapshot.takeAlert("host-prompt-2-sign-out", app: "Host",
-                                     message: "退出登录？",
-                                     information: "会结束当前会话。" + HostSetup.signOutNote, buttons: ["退出登录", "取消"])
+        // The alert the app shows, not a copy of its text (DKS-585): 「取消」 is the default button.
+        try await Snapshot.takeAlert("host-prompt-2-sign-out", app: "Host") { HostSignOut.makeAlert() }
         try await Snapshot.takeAlert("host-prompt-3-replace-share-code", app: "Host",
                                      message: "换一个分享码？",
                                      information: "旧的分享码会立即失效，正在用它连接的控制端会马上断开。",
