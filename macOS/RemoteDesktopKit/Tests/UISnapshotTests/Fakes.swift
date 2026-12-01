@@ -384,7 +384,7 @@ final class MemoryShareCodes: ShareCodeStorage, @unchecked Sendable {
         var shareCode: String?
         /// Whether this user may replace the app where it is installed, for its updates (DKS-504).
         var appReplaceable = true
-        /// 「也给分享码用户看缩略图」 (DKS-515).
+        /// 「也给分享码使用者看缩略图」 (DKS-515).
         var thumbnailsToShareCodeUsers = false
     }
 

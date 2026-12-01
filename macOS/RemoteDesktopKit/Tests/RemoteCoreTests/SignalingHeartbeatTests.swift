@@ -265,3 +265,29 @@ private func readFrame(from server: NWConnection) async -> (Data?, NWProtocolWeb
         }
     }
 }
+
+/// DKS-577: the Go service closes a malformed signaling message with 1008 and a registration it could not save with
+/// 1011, each with an English close reason (`server/signaling.go`). Both Apps show the kind in Chinese, not
+/// 「未知网络错误」; the close reason stays in the error for the diagnostic log.
+@Test(.timeLimit(.minutes(1)), arguments: [
+    (NWProtocolWebSocket.CloseCode.Defined.policyViolation, "invalid signaling message",
+     GoServiceNetworkFailure.signalingRefused),
+    (.policyViolation, "", .signalingRefused),
+    (.internalServerError, "could not save device registration", .serviceError),
+    (.internalServerError, "", .serviceError),
+])
+@MainActor private func signalingSocketSortsTheGoServicesOwnCloseCodes(
+    code: NWProtocolWebSocket.CloseCode.Defined, reason: String, kind: GoServiceNetworkFailure
+) async throws {
+    let (run, server, cleanup) = try await startSignalingExchange(role: .host) { _ in }
+    defer { cleanup() }
+    let close = NWProtocolWebSocket.Metadata(opcode: .close)
+    close.closeCode = .protocolCode(code)
+    let context = NWConnection.ContentContext(identifier: "server-close", metadata: [close])
+    server.send(content: Data(reason.utf8), contentContext: context, isComplete: true, completion: .idempotent)
+    let error = try #require(await #expect(throws: (any Error).self) { try await run.value })
+    let failure = GoServiceNetworkFailure(error)
+    #expect(failure == kind)
+    #expect(failure.goServiceSideExplanation != nil)
+    if !reason.isEmpty { #expect(error.localizedDescription == reason, "the close reason is kept for the log") }
+}

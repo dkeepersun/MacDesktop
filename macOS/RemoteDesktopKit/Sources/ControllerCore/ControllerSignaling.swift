@@ -8,8 +8,11 @@ public enum ServerConnectionStatus: Equatable {
 }
 
 public enum ServerConnectionFailure: LocalizedError, Equatable {
-    case invalidAddress, addressResolution, certificate
-    case connectionRefused, timeout, interrupted, replaced, deviceRemoved, credentialRejected
+    case invalidAddress
+    /// The Go service could not be reached, or closed the connection itself (DKS-541, DKS-577): the host sorts
+    /// the same errors the same way.
+    case network(GoServiceNetworkFailure)
+    case replaced, deviceRemoved, credentialRejected
     /// Not signed in: the Go service registers only signed-in devices (D-10).
     case accountRequired
     /// A Go service that predates accounts refused the registration with the device credential.
@@ -22,12 +25,7 @@ public enum ServerConnectionFailure: LocalizedError, Equatable {
     public var errorDescription: String? {
         switch self {
         case .invalidAddress: "Go 服务地址无效"
-        // The host says the same (DKS-541).
-        case .addressResolution: GoServiceNetworkFailure.addressResolution.reason
-        case .certificate: GoServiceNetworkFailure.certificate.reason
-        case .connectionRefused: GoServiceNetworkFailure.connectionRefused.reason
-        case .timeout: GoServiceNetworkFailure.timeout.reason
-        case .interrupted: GoServiceNetworkFailure.interrupted.reason
+        case let .network(kind): kind.reason
         case .replaced: "控制端已在另一处连接"
         case .deviceRemoved: "设备已被管理员移除"
         case .credentialRejected: "登录已失效，请重新登录"
@@ -40,21 +38,25 @@ public enum ServerConnectionFailure: LocalizedError, Equatable {
     }
 
     /// The heading of the sign-in window when registering failed (DKS-509): the Go service could not be reached, or
-    /// it answered and refused (an outdated App or Go service, a certificate it cannot trust, a refused credential).
+    /// it answered and refused (an outdated App or Go service, a certificate it cannot trust, a refused credential
+    /// or signaling message). A Go service that failed itself (1011) counts as not reached.
     public var startupTitle: String {
         switch self {
-        case .invalidAddress, .addressResolution, .connectionRefused, .timeout, .interrupted, .other: "连不上 Go 服务"
-        case .certificate, .replaced, .deviceRemoved, .credentialRejected, .accountRequired, .accountsUnsupported,
-             .signedOut, .upgradeRequired: "Go 服务拒绝了登录"
+        case .network(.certificate), .network(.signalingRefused), .replaced, .deviceRemoved,
+             .credentialRejected, .accountRequired, .accountsUnsupported, .signedOut, .upgradeRequired:
+            "Go 服务拒绝了登录"
+        case .invalidAddress, .network, .other: "连不上 Go 服务"
         }
     }
 
     /// What the sign-in window says when registering failed (DKS-509). Network failures use the wording of a
-    /// session that lost the Go service (DKS-273), so the user knows to check this Mac's network.
+    /// session that lost the Go service (DKS-273), so the user knows to check this Mac's network; when the Go
+    /// service itself refused or failed, it says what to do instead (DKS-577).
     public var startupExplanation: String {
         switch self {
-        case .addressResolution, .connectionRefused, .timeout, .interrupted:
-            "连不上 Go 服务，请检查本机网络（\(localizedDescription)）"
+        case let .network(kind) where kind.isThisMacsNetwork:
+            "连不上 Go 服务，请检查本机网络（\(kind.reason)）"
+        case let .network(kind): kind.goServiceSideExplanation ?? localizedDescription
         case .upgradeRequired: "控制端版本过低，\(localizedDescription)"
         default: localizedDescription
         }
@@ -69,17 +71,8 @@ public enum ServerConnectionFailure: LocalizedError, Equatable {
         case .deviceRemoved: self = .deviceRemoved
         case .credentialRejected: self = .credentialRejected
         case let .upgradeRequired(minimumAppVersion): self = .upgradeRequired(minimumAppVersion: minimumAppVersion)
-        case nil:
-            // The host sorts the same errors the same way (DKS-541); the system's wording goes to the log only.
-            let network = GoServiceNetworkFailure(error)
-            switch network {
-            case .addressResolution: self = .addressResolution
-            case .certificate: self = .certificate
-            case .connectionRefused: self = .connectionRefused
-            case .timeout: self = .timeout
-            case .interrupted: self = .interrupted
-            case .tlsHandshake, .other: self = .other(network.reason)
-            }
+        // The system's wording goes to the log only (DKS-541).
+        case nil: self = .network(GoServiceNetworkFailure(error))
         }
     }
 

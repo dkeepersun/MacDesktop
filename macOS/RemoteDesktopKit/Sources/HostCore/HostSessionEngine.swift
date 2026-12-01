@@ -273,7 +273,7 @@ public enum HostSessionState: Equatable, Sendable {
     @ObservationIgnored private var thumbnails: HostThumbnailReporter?
     /// The setting 「向控制端显示屏幕缩略图」, on by default; false for a host that cannot take thumbnails.
     public private(set) var showsThumbnails = false
-    /// The setting 「也给分享码用户看缩略图」, off by default (DKS-515 人工裁定).
+    /// The setting 「也给分享码使用者看缩略图」, off by default (DKS-515 人工裁定).
     public private(set) var showsThumbnailsToShareCodeUsers = false
     /// Reads how long ago the Mac mini's keyboard or mouse was used. Only a host given it reports its state.
     private let secondsSinceLocalInput: (@MainActor () -> TimeInterval)?
@@ -1347,15 +1347,15 @@ public enum HostSessionState: Equatable, Sendable {
         replacedSessionTiming = nil
         refreshSessionPath(at: now)
         if captureInterruption != nil || displaySwitch?.change != nil { sendCaptureStatus() }
-        postSessionNotification("\(controllerDescription) 正在查看并控制这台 Mac")
+        postSessionNotification(sentenceNamingTheController(then: "正在查看并控制这台 Mac"))
     }
 
     private func sessionDisconnected(_ reason: DisconnectReason) {
         if sessionTiming != nil {
             // The same reason and wording as the menu and the controller (DKS-273), as a whole sentence (DKS-541).
-            postSessionNotification(reason.endedNormally
-                ? "与\(controllerDescription) 的会话已结束"
-                : "与\(controllerDescription) 的会话\(SessionState.disconnected(reason).label)")
+            postSessionNotification(sentenceNamingTheController(after: "与", then: reason.endedNormally
+                ? "的会话已结束"
+                : "的会话\(SessionState.disconnected(reason).label)"))
         }
         // A reconnect attempt that never opened its input channel still carries the interrupted session's time.
         var endedTiming = sessionTiming ?? replacedSessionTiming
@@ -1390,9 +1390,10 @@ public enum HostSessionState: Equatable, Sendable {
         logSessionEnd("Input channel end classification=\(classification) reason=\(reason.rawValue)")
     }
 
-    /// The controller of the session, as the session notifications name it.
-    private var controllerDescription: String {
-        controllerName.map { "控制端 \($0)" } ?? unknownControllerName
+    /// A session notification that names the session's controller between `start` and `rest`: 「控制端 工作电脑」
+    /// keeps the name apart with spaces, 「未知控制端」 needs none (DKS-577).
+    private func sentenceNamingTheController(after start: String = "", then rest: String) -> String {
+        start + (controllerName.map { "控制端 \($0) \(rest)" } ?? unknownControllerName + rest)
     }
 
     private func postSessionNotification(_ body: String) {
@@ -2100,7 +2101,7 @@ extension HostSessionEngine {
         showsThumbnails = thumbnails.enabled
     }
 
-    /// Turns 「也给分享码用户看缩略图」 on or off. Off tells the Go service at once to take the thumbnail back from the
+    /// Turns 「也给分享码使用者看缩略图」 on or off. Off tells the Go service at once to take the thumbnail back from the
     /// controllers there with a share code.
     public func setShowsThumbnailsToShareCodeUsers(_ shows: Bool) {
         guard let thumbnails else { return }

@@ -14,7 +14,7 @@
 
 `9443` 避开 xray 的 `443/TCP` 和 `8443/TCP`。OpenVPN 继续使用 `1194/UDP`。`80/TCP` 未开放，`443/TCP` 已由 xray 使用，因此使用 DNS-01，通过 DNS TXT 记录验证域名。Go 服务的默认公开地址为 `https://desktop.dkeepersun.com:9443`。coturn 以 EC2 网卡私网 IPv4 绑定监听和中继地址，并将弹性公网 IPv4 通告给设备。
 
-SSH 的 `22/TCP` 对公网开放。建议关闭 SSH 密码登录，只允许密钥登录。如果 root 密码已泄露，立即更换。SSH 设置由机主管理。
+SSH 的 `22/TCP` 对公网开放。建议关闭 SSH 密码登录，只允许密钥登录。如果 root 密码已泄露，立即更换。SSH 设置由 dk 管理。
 
 部署命令在 Mac 上的仓库根目录执行，部署的是当前检出的版本。Mac 需要 Go（版本见 `server/go.mod`）和能登录 EC2 的 SSH 密钥。EC2 需要能访问 GitHub 和 Amazon Linux 的软件源，用于下载 lego、coturn 源码和编译依赖。
 

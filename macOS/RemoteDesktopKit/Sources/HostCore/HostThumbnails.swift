@@ -19,7 +19,7 @@ public struct HostThumbnailImage: Equatable, Sendable {
 }
 
 /// How the host takes its screen thumbnails, and where it keeps the settings 「向控制端显示屏幕缩略图」 and
-/// 「也给分享码用户看缩略图」.
+/// 「也给分享码使用者看缩略图」.
 public struct HostThumbnailing {
     public var capture: @MainActor () async throws -> HostThumbnailImage
     public var sleep: @MainActor (Duration) async throws -> Void
@@ -139,7 +139,7 @@ public struct HostThumbnailing {
         }
     }
 
-    /// 「也给分享码用户看缩略图」: the Go service passes the thumbnail it has on to share code users, or tells them
+    /// 「也给分享码使用者看缩略图」: the Go service passes the thumbnail it has on to share code users, or tells them
     /// to drop it, as soon as it learns.
     func setShowsToShareCodeUsers(_ shows: Bool) {
         guard shows != showsToShareCodeUsers else { return }

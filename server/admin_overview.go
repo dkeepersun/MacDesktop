@@ -99,7 +99,7 @@ func (s *signaling) rememberEndedSession(current *session, reason disconnectReas
 }
 
 // endReasonText is the App's label for a reason without its 「已断开（…）」 frame, which the console's
-// column heading already says: 「会话已结束」, 「无法建立连接：中继服务器不可用，连不上 TURN 服务器」.
+// column heading already says: 「会话已结束」, 「无法建立连接：直连不通，也连不上 TURN 中继」.
 func endReasonText(reason disconnectReason) string {
 	label, ok := appDisconnectReasonLabels[reason]
 	if !ok {

@@ -39,7 +39,7 @@ import TestSupport
     clock.advance(to: 1)
     try await refused.waitForRegistration()
     refused.finish(throwing: NWError.posix(.ECONNREFUSED))
-    try #require(await waitFor(loopbackHangLimit) { controller.serverStatus == .failed(.connectionRefused) })
+    try #require(await waitFor(loopbackHangLimit) { controller.serverStatus == .failed(.network(.connectionRefused)) })
     clock.advance(to: 9)
     try await recovered.waitForRegistration()
     #expect(controller.serverStatus == .reconnecting)
@@ -212,10 +212,15 @@ private enum PreviousAddressState: CaseIterable {
 }
 
 @Test(.timeLimit(.minutes(1)), arguments: [
-    (NWError.dns(-65538) as any Error, ServerConnectionFailure.addressResolution),
+    (NWError.dns(-65538) as any Error, ServerConnectionFailure.network(.addressResolution)),
     // A reset connection or a lost network now counts as interrupted, as on the host (DKS-541).
-    (NWError.posix(.ECONNRESET) as any Error, .interrupted),
-    (NWError.posix(.ENETUNREACH) as any Error, .interrupted),
+    (NWError.posix(.ECONNRESET) as any Error, .network(.interrupted)),
+    (NWError.posix(.ENETUNREACH) as any Error, .network(.interrupted)),
+    // The Go service closed the connection itself, with its English close reason (DKS-577).
+    (SignalingCloseError(reason: "invalid signaling message", code: .protocolCode(.policyViolation)) as any Error,
+     .network(.signalingRefused)),
+    (SignalingCloseError(reason: "could not save device registration", code: .protocolCode(.internalServerError))
+        as any Error, .network(.serviceError)),
     // Not signed in: the Go service tells the controller to sign in (D-10); one that predates D-10 asks for the
     // access key instead.
     (SignalingExit.accountRequired as any Error, .accountRequired),
@@ -328,7 +333,7 @@ private enum PreviousAddressState: CaseIterable {
     try #require(await attempts.next() != nil)
     #expect(controller.serverStatus == .reconnecting)
     clock.advance(to: 8)
-    try #require(await waitFor(loopbackHangLimit) { controller.serverStatus == .failed(.timeout) })
+    try #require(await waitFor(loopbackHangLimit) { controller.serverStatus == .failed(.network(.timeout)) })
     if case let .failed(reason) = controller.serverStatus {
         #expect(reason.localizedDescription == "连接超时")
     }
@@ -367,7 +372,7 @@ private enum PreviousAddressState: CaseIterable {
 }
 
 @Test(.timeLimit(.minutes(1)), arguments: [
-    ServerConnectionFailure.invalidAddress, .accountRequired, .timeout,
+    ServerConnectionFailure.invalidAddress, .accountRequired, .network(.timeout),
 ])
 @MainActor func connectionTestReportsFailureAndClosesTheSocket(expected: ServerConnectionFailure) async throws {
     let clock = ReconnectClock()
@@ -7284,8 +7289,8 @@ private extension FakeSignalingConnection {
     let reason: DisconnectReason = issuesRelay ? .relayUnreachable : .relayNotConfigured
     #expect(fixture.controller.state == .disconnected(reason))
     #expect(fixture.controller.state.label == (issuesRelay
-        ? "已断开（无法建立连接：中继服务器不可用，连不上 TURN 服务器）"
-        : "已断开（无法建立连接：中继服务器不可用，Go 服务没有配置 TURN）"))
+        ? "已断开（无法建立连接：直连不通，也连不上 TURN 中继）"
+        : "已断开（无法建立连接：直连不通，Go 服务没有配置 TURN 中继）"))
     // A Go service before protocol 2 closes the connection with 1008 for a reason it does not know.
     let sent: DisconnectReason = serviceProtocol == 2 ? reason : .networkInterrupted
     try #require(await waitFor(loopbackHangLimit) { fixture.connection.sentEndReasons == [sent] })
@@ -9085,7 +9090,9 @@ private let firstShareCodeSignIn = StoredDeviceCredential(
 }
 
 @Test(.timeLimit(.minutes(1)), arguments: [
-    (NWError.posix(.ECONNREFUSED) as any Error, ServerConnectionFailure.connectionRefused),
+    (NWError.posix(.ECONNREFUSED) as any Error, ServerConnectionFailure.network(.connectionRefused)),
+    (SignalingCloseError(reason: "could not save device registration", code: .protocolCode(.internalServerError))
+        as any Error, .network(.serviceError)),
     (SignalingExit.upgradeRequired(minimumAppVersion: "2.0") as any Error, .upgradeRequired(minimumAppVersion: "2.0")),
     (SignalingExit.accessDenied as any Error, .accountsUnsupported),
 ])
@@ -9122,16 +9129,16 @@ private let firstShareCodeSignIn = StoredDeviceCredential(
     controller.connect(to: accountServer)
     try #require(await eventually { sockets.created.count == 1 })
     sockets.created[0].finish(throwing: NWError.posix(.ECONNREFUSED))
-    try #require(await eventually { controller.startupPhase == .failed(.connectionRefused) })
+    try #require(await eventually { controller.startupPhase == .failed(.network(.connectionRefused)) })
 
     // The controller still tries again by itself every 8 seconds; the window keeps the last reason meanwhile.
     clock.advance(to: 8)
     try #require(await eventually { sockets.created.count == 2 })
     try await sockets.created[1].waitForRegistration()
     #expect(controller.serverStatus == .reconnecting)
-    #expect(controller.startupPhase == .failed(.connectionRefused))
+    #expect(controller.startupPhase == .failed(.network(.connectionRefused)))
     sockets.created[1].finish(throwing: NWError.posix(.ETIMEDOUT))
-    try #require(await eventually { controller.startupPhase == .failed(.timeout) })
+    try #require(await eventually { controller.startupPhase == .failed(.network(.timeout)) })
 
     // Retrying again while it is connecting does not open a second connection.
     controller.retryConnection()
@@ -9190,12 +9197,12 @@ private let firstShareCodeSignIn = StoredDeviceCredential(
     clock.advance(to: 1)
     try #require(await eventually { sockets.created.count == 2 })
     sockets.created[1].finish(throwing: NWError.posix(.ECONNREFUSED))
-    try #require(await eventually { controller.serverStatus == .failed(.connectionRefused) })
+    try #require(await eventually { controller.serverStatus == .failed(.network(.connectionRefused)) })
     #expect(controller.startupPhase == .ready)
     #expect(controller.startupPhase.window == .main)
     // 「重试」 belongs to the sign-in window: in the main window it changes nothing.
     controller.retryConnection()
-    #expect(controller.serverStatus == .failed(.connectionRefused))
+    #expect(controller.serverStatus == .failed(.network(.connectionRefused)))
 
     clock.advance(to: 9)
     try #require(await eventually { sockets.created.count == 3 })
@@ -9206,7 +9213,7 @@ private let firstShareCodeSignIn = StoredDeviceCredential(
 
 @Test(arguments: [
     (ControllerStartupPhase.signIn, ControllerWindow.signIn), (.connecting, .signIn),
-    (.failed(.timeout), .signIn), (.failed(.upgradeRequired(minimumAppVersion: nil)), .signIn), (.ready, .main),
+    (.failed(.network(.timeout)), .signIn), (.failed(.upgradeRequired(minimumAppVersion: nil)), .signIn), (.ready, .main),
 ])
 func onlyARegisteredControllerShowsTheMainWindow(phase: ControllerStartupPhase, window: ControllerWindow) {
     #expect(phase.window == window)
@@ -9268,23 +9275,30 @@ func onlyARegisteredControllerShowsTheMainWindow(phase: ControllerStartupPhase, 
 }
 
 @Test(arguments: [
-    (ServerConnectionFailure.timeout, "连不上 Go 服务，请检查本机网络（连接超时）"),
-    (.connectionRefused, "连不上 Go 服务，请检查本机网络（Go 服务拒绝连接）"),
-    (.addressResolution, "连不上 Go 服务，请检查本机网络（地址解析失败）"),
-    (.interrupted, "连不上 Go 服务，请检查本机网络（网络连接已中断）"),
+    (ServerConnectionFailure.network(.timeout), "连不上 Go 服务，请检查本机网络（连接超时）"),
+    (.network(.connectionRefused), "连不上 Go 服务，请检查本机网络（Go 服务拒绝连接）"),
+    (.network(.addressResolution), "连不上 Go 服务，请检查本机网络（地址解析失败）"),
+    (.network(.interrupted), "连不上 Go 服务，请检查本机网络（网络连接已中断）"),
     (.upgradeRequired(minimumAppVersion: "2.0"), "控制端版本过低，请升级到 2.0 或更高版本"),
     (.upgradeRequired(minimumAppVersion: nil), "控制端版本过低，请升级到最新版本"),
-    (.certificate, "证书验证失败"),
+    (.network(.certificate), "证书验证失败"),
+    (.network(.tlsHandshake), "TLS 握手失败"),
+    // The Go service closed the connection with 1008 or 1011: not this Mac's network (DKS-577).
+    (.network(.signalingRefused), "Go 服务拒绝信令，请联系管理员确认 Go 服务和 App 都是最新版本"),
+    (.network(.serviceError), "Go 服务内部错误，请稍后重试；一直这样时请联系管理员"),
 ])
 func theSignInWindowExplainsWhyTheControllerCannotRegister(failure: ServerConnectionFailure, shown: String) {
     #expect(failure.startupExplanation == shown)
 }
 
 @Test(arguments: [
-    (ServerConnectionFailure.timeout, "连不上 Go 服务"), (.connectionRefused, "连不上 Go 服务"),
-    (.addressResolution, "连不上 Go 服务"), (.interrupted, "连不上 Go 服务"), (.invalidAddress, "连不上 Go 服务"),
+    (ServerConnectionFailure.network(.timeout), "连不上 Go 服务"), (.network(.connectionRefused), "连不上 Go 服务"),
+    (.network(.addressResolution), "连不上 Go 服务"), (.network(.interrupted), "连不上 Go 服务"),
+    (.network(.tlsHandshake), "连不上 Go 服务"), (.network(.other), "连不上 Go 服务"), (.invalidAddress, "连不上 Go 服务"),
     (.upgradeRequired(minimumAppVersion: "2.0"), "Go 服务拒绝了登录"), (.accountsUnsupported, "Go 服务拒绝了登录"),
-    (.certificate, "Go 服务拒绝了登录"),
+    (.network(.certificate), "Go 服务拒绝了登录"),
+    // The Go service refused the signaling message (1008), or failed itself (1011): see DKS-577.
+    (.network(.signalingRefused), "Go 服务拒绝了登录"), (.network(.serviceError), "连不上 Go 服务"),
 ])
 func theSignInWindowTellsAnUnreachableGoServiceFromARefusal(failure: ServerConnectionFailure, title: String) {
     #expect(failure.startupTitle == title)

@@ -196,6 +196,29 @@ import TestSupport
     await host.signaling.shutdown(engine: host.engine)
 }
 
+/// DKS-577: when the Go service closes the connection with 1008 or 1011, the setup window does not send the owner
+/// to check this Mac's network; the menu still says the kind.
+@Test(.timeLimit(.minutes(1)), arguments: [
+    (SignalingCloseError(reason: "invalid signaling message", code: .protocolCode(.policyViolation)),
+     "Go 服务拒绝信令", "Go 服务拒绝信令，请联系管理员确认 Go 服务和 App 都是最新版本。"),
+    (SignalingCloseError(reason: "could not save device registration", code: .protocolCode(.internalServerError)),
+     "Go 服务内部错误", "Go 服务内部错误，请稍后重试；一直这样时请联系管理员。"),
+])
+@MainActor func hostSaysTheGoServiceItselfRefusedOrFailed(
+    error: SignalingCloseError, reason: String, problem: String
+) async throws {
+    let host = try OnboardingFixture()
+    host.goService.answer = .later
+    host.launch()
+    await host.account.signIn(email: "owner@example.com", password: "1")
+
+    try await host.goService.nextConnection().end(error)
+    try await waitUntil { host.onboarding.connectionProblem != nil }
+    #expect(host.onboarding.connectionProblem == problem)
+    #expect(host.engine.menuStatus(goService: host.signaling.connectionState).goService.detail == "正在重连 · 上次：\(reason)")
+    await host.signaling.shutdown(engine: host.engine)
+}
+
 @Test(.timeLimit(.minutes(1))) @MainActor func hostThatCannotReachTheGoServiceExplainsWhyAndRetries() async throws {
     let host = try OnboardingFixture()
     host.goService.answer = .later

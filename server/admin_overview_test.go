@@ -283,12 +283,12 @@ func TestEndedSessionsStayInRecentSessionsWithTheirReason(t *testing.T) {
 		}
 	}
 	// The App's wording, without its 「已断开（…）」 frame.
-	if want := "无法建立连接：中继服务器不可用，连不上 TURN 服务器"; row[3] != want {
+	if want := "无法建立连接：直连不通，也连不上 TURN 中继"; row[3] != want {
 		t.Errorf("end reason = %q; want %q", row[3], want)
 	}
 	// Both devices show it as their last disconnect.
 	for _, name := range []string{"MacBook", "Mac mini"} {
-		if device := consoleDeviceRow(t, page, name); !regexp.MustCompile(`<td data-column="disconnect" title="[^"]+">无法建立连接：中继服务器不可用，连不上 TURN 服务器</td>`).MatchString(device) {
+		if device := consoleDeviceRow(t, page, name); !regexp.MustCompile(`<td data-column="disconnect" title="[^"]+">无法建立连接：直连不通，也连不上 TURN 中继</td>`).MatchString(device) {
 			t.Errorf("%s row does not show its last disconnect: %s", name, device)
 		}
 	}
@@ -335,7 +335,7 @@ func TestEveryEndReasonShowsTheAppsWording(t *testing.T) {
 		reasonHostEndedSession:       "Mac mini 上有人断开了会话",
 		reasonNetworkPathChanged:     "网络中断",
 		reasonControllerDisconnected: "控制端断开了会话",
-		reasonRelayNotConfigured:     "无法建立连接：中继服务器不可用，Go 服务没有配置 TURN",
+		reasonRelayNotConfigured:     "无法建立连接：直连不通，Go 服务没有配置 TURN 中继",
 		"somethingNew":               "其他原因",
 	} {
 		if got := endReasonText(reason); got != want {

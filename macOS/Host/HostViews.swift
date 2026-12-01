@@ -238,7 +238,7 @@ struct HostSettings: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
-                Toggle("也给分享码用户看缩略图",
+                Toggle("也给分享码使用者看缩略图",
                        isOn: Binding(get: { engine.showsThumbnailsToShareCodeUsers },
                                      set: engine.setShowsThumbnailsToShareCodeUsers))
                     .disabled(!engine.showsThumbnails)

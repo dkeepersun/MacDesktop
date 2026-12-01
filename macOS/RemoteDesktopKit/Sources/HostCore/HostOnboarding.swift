@@ -61,7 +61,13 @@ import RemoteCore
         let checkNetwork = "请检查本机网络，或修改 Go 服务地址。"
         return switch signaling.connectionState {
         case .unavailable(HostSignaling.invalidAddressReason): "Go 服务地址无效，请修改 Go 服务地址。"
-        case let .reconnecting(reason), let .unavailable(reason): "连不上 Go 服务：\(reason)。\(checkNetwork)"
+        case let .reconnecting(reason), let .unavailable(reason):
+            // The Go service itself refused or failed: this Mac's network is fine (DKS-577).
+            if let explanation = GoServiceNetworkFailure(reason: reason)?.goServiceSideExplanation {
+                "\(explanation)。"
+            } else {
+                "连不上 Go 服务：\(reason)。\(checkNetwork)"
+            }
         case let .upgradeRequired(minimumAppVersion):
             "主机版本过低，\(SignalingExit.upgradePrompt(minimumAppVersion: minimumAppVersion))。"
         case .connecting, .connected: connectingTimedOut ? "15 秒内没等到 Go 服务的回应。\(checkNetwork)" : nil

@@ -100,6 +100,16 @@ public struct URLSessionAccountTransport: AccountTransport {
 public struct AccountClient: Sendable {
     private let serverAddress: String
     private let transport: any AccountTransport
+    private static let hostLogger = Logger(subsystem: "com.dkeepersun.macdesktop.host", category: "Accounts")
+    private static let controllerLogger = Logger(subsystem: "com.dkeepersun.macdesktop.controller", category: "Accounts")
+
+    /// The diagnostic log of the App that signs in.
+    private static func logger(_ role: Device.Role) -> Logger {
+        switch role {
+        case .host: hostLogger
+        case .controller: controllerLogger
+        }
+    }
 
     public init(serverAddress: String, transport: any AccountTransport = URLSessionAccountTransport()) {
         self.serverAddress = serverAddress
@@ -145,8 +155,7 @@ public struct AccountClient: Sendable {
             // The sign-in step says the kind in Chinese (DKS-541); the system's own wording goes to the diagnostic
             // log of the App that signs in.
             let failure = GoServiceNetworkFailure(error)
-            Logger(subsystem: "com.dkeepersun.macdesktop.\(role.rawValue)", category: "Accounts")
-                .error("Account \(operation, privacy: .public) failed: \(failure.reason, privacy: .public) (\(String(describing: error), privacy: .public))")
+            Self.logger(role).error("Account \(operation, privacy: .public) failed: \(failure.reason, privacy: .public) (\(String(describing: error), privacy: .public))")
             throw .network(failure.reason)
         }
 

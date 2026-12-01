@@ -43,10 +43,17 @@ public enum SignalingExit: Error, Equatable {
     }
 }
 
+/// The Go service closed the connection with a code that is not one of its own (`4xxx`). `reason` is its close
+/// reason, often in English and for the diagnostic log only: `GoServiceNetworkFailure` sorts it by `code`.
 package struct SignalingCloseError: LocalizedError {
     let reason: String
     package let code: NWProtocolWebSocket.CloseCode
     package var errorDescription: String? { reason }
+
+    package init(reason: String, code: NWProtocolWebSocket.CloseCode) {
+        self.reason = reason
+        self.code = code
+    }
 }
 
 public final class SignalingSocket: SignalingConnection, Sendable {
