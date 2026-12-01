@@ -127,6 +127,11 @@ import Testing
         let texts: [Accessibility.StaticText]
         let fields: [Accessibility.Field]
         let buttons: [String]
+        /// The headings, such as the section titles of a grouped form, top to bottom (DKS-546).
+        let headings: [String]
+        /// The column titles of each table, and how many rows it has. A SwiftUI `Table` is an `NSTableView` that
+        /// the accessibility tree read here does not reach, so they come from the view hierarchy.
+        let tables: [(columns: [String], rows: Int)]
         /// The placeholder and the text of the field that has the keyboard focus.
         let focusedPlaceholder: String?
         let focusedValue: String?
@@ -135,14 +140,32 @@ import Testing
         func contains(_ value: String) -> Bool { text(value) != nil }
     }
 
-    static func contents<Content: View>(
-        settle: Duration = .milliseconds(60), @ViewBuilder _ content: () -> Content
-    ) async throws -> Contents {
-        let view = content()
-        return try await oneAtATime { try await inspect(view, settle: settle) }
+    /// A control the test presses through the accessibility tree, the way VoiceOver does (DKS-546): the first one
+    /// in tree order with this role and label (or title).
+    struct Press {
+        let role: NSAccessibility.Role
+        let label: String
+
+        static func button(_ label: String) -> Self { Self(role: .button, label: label) }
+        static func checkBox(_ label: String) -> Self { Self(role: .checkBox, label: label) }
     }
 
-    private static func inspect(_ view: some View, settle: Duration) async throws -> Contents {
+    /// `waitsForFocus: false` for a screen where no field takes the focus, which would otherwise wait the full
+    /// few seconds for one. `pressing` presses these controls in order before reading the screen.
+    static func contents<Content: View>(
+        settle: Duration = .milliseconds(60), waitsForFocus: Bool = true, pressing presses: [Press] = [],
+        sourceLocation: SourceLocation = #_sourceLocation, @ViewBuilder _ content: () -> Content
+    ) async throws -> Contents {
+        let view = content()
+        return try await oneAtATime {
+            try await inspect(view, settle: settle, waitsForFocus: waitsForFocus, presses: presses,
+                              sourceLocation: sourceLocation)
+        }
+    }
+
+    private static func inspect(
+        _ view: some View, settle: Duration, waitsForFocus: Bool, presses: [Press], sourceLocation: SourceLocation
+    ) async throws -> Contents {
         Accessibility.enable()
         let hosting = NSHostingView(rootView: view
             .environment(\.controlActiveState, .key)
@@ -155,10 +178,19 @@ import Testing
         try await Task.sleep(for: settle)
         hosting.layoutSubtreeIfNeeded()
         defer { window.contentView = nil }
+        for press in presses {
+            let control = try #require(Accessibility.control(press.role, press.label, in: hosting),
+                                       "没有可以按的「\(press.label)」", sourceLocation: sourceLocation)
+            #expect(control.accessibilityPerformPress?() == true, "「\(press.label)」按不下去",
+                    sourceLocation: sourceLocation)
+            hosting.layoutSubtreeIfNeeded()
+            try await Task.sleep(for: settle)
+            hosting.layoutSubtreeIfNeeded()
+        }
         // A focused field edits in the window's field editor, whose delegate is the field. SwiftUI moves the focus
         // a moment after the view appeared; a loaded runner gets a few seconds.
         var focused: NSTextField?
-        for _ in 0..<200 {
+        for _ in 0..<(waitsForFocus ? 200 : 1) {
             let responder = window.firstResponder
             focused = (responder as? NSTextView)?.delegate as? NSTextField ?? responder as? NSTextField
             if focused != nil { break }
@@ -166,8 +198,16 @@ import Testing
         }
         return Contents(texts: Accessibility.staticTexts(in: hosting),
                         fields: Accessibility.fields(in: hosting),
-                        buttons: Accessibility.buttons(in: hosting),
+                        buttons: Accessibility.buttons(in: hosting), headings: Accessibility.headings(in: hosting),
+                        tables: tables(in: hosting),
                         focusedPlaceholder: focused?.placeholderString, focusedValue: focused?.stringValue)
+    }
+
+    private static func tables(in view: NSView) -> [(columns: [String], rows: Int)] {
+        if let table = view as? NSTableView {
+            return [(table.tableColumns.map(\.title), table.numberOfRows)]
+        }
+        return view.subviews.flatMap { tables(in: $0) }
     }
 
     private static func render(
@@ -386,6 +426,15 @@ final class SnapshotWindow: NSWindow {
         }
     }
 
+    static func headings(in view: NSView) -> [String] {
+        elements(in: view).compactMap { object in
+            let role: NSAccessibility.Role? = object.accessibilityRole?() ?? nil
+            guard role == NSAccessibility.Role(rawValue: "AXHeading") else { return nil }
+            let label: String? = object.accessibilityLabel?() ?? nil
+            return label
+        }
+    }
+
     static func buttons(in view: NSView) -> [String] {
         elements(in: view).compactMap { object in
             let role: NSAccessibility.Role? = object.accessibilityRole?() ?? nil
@@ -396,6 +445,17 @@ final class SnapshotWindow: NSWindow {
         }
     }
 
+    static func control(_ role: NSAccessibility.Role, _ label: String, in view: NSView) -> AnyObject? {
+        elements(in: view).first { object in
+            let objectRole: NSAccessibility.Role? = object.accessibilityRole?() ?? nil
+            let objectLabel: String? = object.accessibilityLabel?() ?? nil
+            let title: String? = object.accessibilityTitle?() ?? nil
+            return objectRole == role && (objectLabel == label || title == label)
+        }
+    }
+
+    /// The tree from `view`, and also from each cell of an `NSTableView` under it: the tree SwiftUI reports stops
+    /// at a `Table`, whose rows are AppKit's (DKS-546).
     private static func elements(in view: NSView) -> [AnyObject] {
         var elements: [AnyObject] = []
         var visited = Set<ObjectIdentifier>()
@@ -405,7 +465,17 @@ final class SnapshotWindow: NSWindow {
             elements.append(object)
             for child in (object.accessibilityChildren?() ?? nil) ?? [] { walk(child, depth: depth + 1) }
         }
+        func tables(in view: NSView) -> [NSTableView] {
+            (view as? NSTableView).map { [$0] } ?? view.subviews.flatMap { tables(in: $0) }
+        }
         walk(view, depth: 0)
+        for table in tables(in: view) {
+            for row in 0..<table.numberOfRows {
+                for column in 0..<table.numberOfColumns {
+                    if let cell = table.view(atColumn: column, row: row, makeIfNecessary: false) { walk(cell, depth: 0) }
+                }
+            }
+        }
         return elements
     }
 

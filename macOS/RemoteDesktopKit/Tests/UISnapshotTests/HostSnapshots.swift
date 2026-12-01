@@ -262,6 +262,13 @@ private let customAddress = "https://go.example.com:9443"
             HostSettings(loginItem: thumbnails.loginItem, account: thumbnails.account, signaling: thumbnails.signaling,
                          engine: thumbnails.engine)
         }
+
+        // A grouped form with 「启动」, the thumbnails and 「分享码」 (DKS-546).
+        let contents = try await Snapshot.contents(waitsForFocus: false) {
+            HostSettings(loginItem: shared.loginItem, account: shared.account, signaling: shared.signaling,
+                         engine: shared.engine)
+        }
+        #expect(contents.headings == ["启动", "缩略图", "分享码"])
         await shared.finish()
         await offline.finish()
         await thumbnails.finish()
