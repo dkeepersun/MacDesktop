@@ -48,9 +48,12 @@ private enum SignalingSocketScenario: CaseIterable {
     let (listener, port, connections) = try await listenForSignaling(autoReplyPing: false)
     defer { listener.cancel() }
     let serverCloses = scenario == .replaced || scenario == .accessDenied || scenario == .deviceRemoved
+    // Only `.stalled` leaves a ping unanswered. Elsewhere a loaded test process can take longer than a short timeout
+    // to write the ping or handle the pong, and the timeout would end the connection the test expects (DKS-527).
+    let pongTimeout: Duration = scenario == .stalled ? .seconds(1) : signalingExchangeLimit
     let socket = try #require(SignalingSocket(serverAddress: "127.0.0.1:\(port)",
                                               heartbeatInterval: serverCloses ? .seconds(15) : .milliseconds(200),
-                                              pongTimeout: .milliseconds(200)))
+                                              pongTimeout: pongTimeout))
     let run = Task {
         try await socket.run(registering: {
             try await socket.send(SignalingMessage(.registerHost(name: "mini", installationID: "h")))
