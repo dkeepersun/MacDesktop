@@ -92,7 +92,9 @@ jobs:
           version=v0.11.0
           asset="shellcheck-$version.darwin.aarch64.tar.xz"
           # cached_download.py writes the bytes it checked to stdout. A step without `shell:` runs
-          # `bash -e` without pipefail, so a failed download would otherwise reach tar as empty input.
+          # `bash -e` without pipefail. Do not remove `set -o pipefail`: without it, no cache plus no
+          # network passes with exit 0, because macOS tar exits 0 on empty input, and the step then
+          # adds a directory that does not exist to GITHUB_PATH.
           set -o pipefail
           mkdir -p .cache/shellcheck
           python3 scripts/cached_download.py "$asset" \
