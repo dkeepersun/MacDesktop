@@ -27,12 +27,14 @@ Install the Go binary, render the coturn configuration, and install the certific
 Install the tmpfiles rule for coturn's log directory /var/log/mac-desktop-turn, whose turn.log the Go service
 reads for the admin console's relay traffic and empties, and create that directory. Enable
 mac-desktop-turn-log.timer, which empties turn.log every minute while the Go service is not running or once it
-is larger than 128 MiB.
+is larger than 128 MiB; when systemctl cannot tell whether the Go service is running, only past 128 MiB.
 Run DNS-01 certificate issuance/renewal and publish the certificate pair.
 Restart mac-desktop.service and mac-desktop-turn.service and wait for HTTPS, TURN, and TURN over TLS.
 Enable both services and the certificate timer.
 --rollback restores the most recent backup (or the given one) and restarts the services.
 --rollback deletes coturn's turn.log, which an installation from before it is not read by anything.
+--rollback disables mac-desktop-turn-log.timer before removing its units; a backup that has the timer enables
+it again.
 --uninstall (uninstall.sh) stops and disables the services and the timers, removes the units, the tmpfiles rule,
 coturn's log directory and /usr/local/lib/mac-desktop, and keeps the configuration, data, certificates,
 backups, and system users.
@@ -146,6 +148,11 @@ if [[ ${1:-} == --rollback ]]; then
         stopping=("$log_timer" "${log_timer%.timer}.service" "${stopping[@]}")
     fi
     systemctl stop "${stopping[@]}"
+    if [[ -e /etc/systemd/system/$log_timer ]]; then
+        # Removing the unit below would leave its timers.target.wants link dangling (DKS-583). A backup
+        # with the timer enables it again.
+        systemctl disable "$log_timer"
+    fi
     # If the restore stops halfway, bring the services back rather than leave them down.
     trap 'systemctl enable --now "${units[@]}" >/dev/null 2>&1 || true' EXIT
     # A backup from before DKS-514 has no tmpfiles rule and no log timer; the restore decides whether

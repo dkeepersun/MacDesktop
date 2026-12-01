@@ -226,7 +226,11 @@ Go 服务将设备登记（以及以后的账号数据）保存到 `MAC_DESKTOP_
   - 同一个 coturn 会话号之前出现过 `incoming packet ALLOCATE processed, success`；
   - 那一行的用户名和这一行相同。
 
-  其余的 usage 行都算进「未归属」。Go 服务把通过认证的会话号记在 `relay-traffic.json` 里，最多记 4096 个。会话结束（`closed (2nd stage)`）时去掉，coturn 重启（`Coturn Version`）时全部清空，凭证过期的会被先挤掉。
+  其余的 usage 行都算进「未归属」。Go 服务把通过认证的会话号记在 `relay-traffic.json` 里，最多记 4096 个，满了先挤掉最早过期的。coturn 的会话号每次重启都从头按顺序编，可以预测，所以会话号只在确定还是同一个会话时才留着（DKS-583）：
+  - 会话结束（`closed (2nd stage)`）时去掉；
+  - 每次轮询都去掉凭证过期超过 1 小时的；
+  - coturn 重启（`Coturn Version`）时全部清空；
+  - 有内容没读到时也全部清空，因为没读到的部分里可能就有 `Coturn Version`：`turn.log` 换了文件（inode 变了）、被别人清空（比如下面的定时器），或者有内容被跳过（`skippedBytes` 增加）。这时还在进行的中继会话，之后的流量算进「未归属」。
 - **归到设备和会话**：用 TURN 用户名「过期时间:installationID」找到设备，过期时间减 12 小时就是会话的开始时间，再按这个时间找到会话，允许 30 秒误差。所以 Go 服务重启后 App 自动恢复的会话也能对上。
   - 对不上会话的流量，只算到设备上。
   - 不是已登记设备的流量，算进「未归属」。
@@ -262,7 +266,7 @@ Go 服务将设备登记（以及以后的账号数据）保存到 `MAC_DESKTOP_
   - UTC 日期变了（首次运行时也算）；
   - 文件超过 4 MB。
 - 所以文件里的内容通常不超过一天。
-- 回滚到 DKS-514 之前的版本时，`install.sh --rollback` 会删掉 `turn.log`、tmpfiles 规则和下面的定时器；那个版本的 coturn 只写 journal。
+- 回滚到 DKS-514 之前的版本时，`install.sh --rollback` 会删掉 `turn.log`、tmpfiles 规则和下面的定时器（先 `systemctl disable`，不留悬空的 `timers.target.wants` 链接）；那个版本的 coturn 只写 journal。
 - 卸载会删掉整个 `/var/log/mac-desktop-turn`。
 
 **磁盘上限**
@@ -274,8 +278,9 @@ Go 服务将设备登记（以及以后的账号数据）保存到 `MAC_DESKTOP_
   - 每次最多读 8 MB。
   - 文件超过 64 MB，或者没读的部分超过 32 MB 时，不管读到哪里、文件是否还在变，都直接清空。这时日志里会记一条 `relay traffic: skipped …`。
 - **不依赖 Go 服务**：`mac-desktop-turn-log.timer` 每分钟以 `mac-desktop-turn` 身份运行一次 `/usr/local/lib/mac-desktop/trim-turn-log`：
-  - Go 服务（`mac-desktop.service`）没在运行时，清空 `turn.log`，因为没人读它；
-  - 文件超过 128 MB 时，也清空。
+  - Go 服务（`mac-desktop.service`）没在运行时，清空 `turn.log`，因为没人读它。是否在运行看 `systemctl is-active` 的退出码：0 是在运行，3 是没在运行（包括 failed 和等待重启的 activating）；
+  - 文件超过 128 MB 时，也清空；
+  - `systemctl` 判断失败时（退出码是 1 等 0 和 3 以外的值，比如沙盒里连不上 D-Bus），Go 服务可能正在运行、正在读，所以不清空，只按 128 MB 的上限清，并在 `journalctl -u mac-desktop-turn-log.service` 里记一行 `trim-turn-log: systemctl is-active mac-desktop.service failed …`（DKS-583）。
 
   所以 Go 服务停着、或者卡住时，文件大约不会超过一分钟刷进来的量，加 128 MB。
 - **tmpfiles**：7 天没有写入的文件，由 `/etc/tmpfiles.d/mac-desktop-turn.conf` 删除。
@@ -289,7 +294,7 @@ Go 服务将设备登记（以及以后的账号数据）保存到 `MAC_DESKTOP_
 **回滚**
 
 - 回滚时，数据目录里的 `relay-traffic.json` 会恢复到备份时的状态。备份之后读过、已经清空的那部分流量不会重新计入，所以本月合计会少掉这段时间。
-- 回滚到 DKS-514 之前的版本时，tmpfiles 规则、`mac-desktop-turn-log.timer` 和 `turn.log` 会一起删掉。那个版本不会清理 `events/` 里的 `relay-traffic-*.json`，需要时可以手动删掉。
+- 回滚到 DKS-514 之前的版本时，tmpfiles 规则、`mac-desktop-turn-log.timer` 和 `turn.log` 会一起删掉；定时器先 `systemctl disable` 再删单元文件。那个版本不会清理 `events/` 里的 `relay-traffic-*.json`，需要时可以手动删掉。
 
 ## 验证管理台、TURN 和续期
 
@@ -430,4 +435,4 @@ sudo bash mac-desktop-bundle/MacDesktop-Server-<版本>-linux-amd64/uninstall.sh
 
 ## 仓库内验证
 
-在开发机安装 ShellCheck。从仓库根目录运行 `scripts/verify.sh`。部署检查会运行 ShellCheck、两个脚本的 dry-run 和部署入口回归。回归在临时目录模拟 Linux 服务和网络命令，覆盖首次运行生成配置、用部署包安装、最低协议版本的写入、沿用和校验、升级保留数据目录并生成备份、只保留最近 5 份备份、失败重试不覆盖备份、备份失败、回滚（含数据目录和证书软链接）、卸载保留配置和数据、coturn 的 usage 日志配置、tmpfiles 规则和日志上限定时器（安装、备份、回滚、卸载，以及 `trim-turn-log` 在 Go 服务停止和文件过大时清空日志，DKS-514）、按机器架构选 lego、依赖校验失败和端口冲突，并实际构建一次部署包，检查其中的文件清单、`VERSION` 和 Linux 程序；`deploy-ec2.sh` 用模拟的 `ssh`、`scp` 检查只接受 linux-amd64 服务端包、校验和可以取自发布目录的 `SHA256SUMS`。回归在 macOS 上运行，coturn 的实际下载和编译、GNU tar 的分支要在 EC2 上首次部署时验证。检查无需 root、systemd 或 DNS 凭证。[ShellCheck](https://github.com/koalaman/shellcheck/releases)
+在开发机安装 ShellCheck。从仓库根目录运行 `scripts/verify.sh`。部署检查会运行 ShellCheck、两个脚本的 dry-run 和部署入口回归。回归在临时目录模拟 Linux 服务和网络命令，覆盖首次运行生成配置、用部署包安装、最低协议版本的写入、沿用和校验、升级保留数据目录并生成备份、只保留最近 5 份备份、失败重试不覆盖备份、备份失败、回滚（含数据目录和证书软链接）、卸载保留配置和数据、coturn 的 usage 日志配置、tmpfiles 规则和日志上限定时器（安装、备份、回滚、卸载，以及 `trim-turn-log` 在 Go 服务停止和文件过大时清空日志、`systemctl` 判断失败时只按上限清空，回滚时先 disable 定时器，DKS-514、DKS-583）、按机器架构选 lego、依赖校验失败和端口冲突，并实际构建一次部署包，检查其中的文件清单、`VERSION` 和 Linux 程序；`deploy-ec2.sh` 用模拟的 `ssh`、`scp` 检查只接受 linux-amd64 服务端包、校验和可以取自发布目录的 `SHA256SUMS`。回归在 macOS 上运行，coturn 的实际下载和编译、GNU tar 的分支要在 EC2 上首次部署时验证。检查无需 root、systemd 或 DNS 凭证。[ShellCheck](https://github.com/koalaman/shellcheck/releases)

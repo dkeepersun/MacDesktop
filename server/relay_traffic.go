@@ -169,6 +169,9 @@ func (t *relayTraffic) poll(attribute func([]relayUsage) []relayCharge) {
 		return
 	}
 	now := t.now()
+	if batch.reread || batch.skipped > 0 {
+		forgetAllocations(allocations)
+	}
 	read := relayLogRead{malformed: batch.malformed, skipped: batch.skipped, position: batch.position, allocations: allocations}
 	if !t.apply(attribute(authenticateUsage(batch.lines, allocations, now)), read) || !batch.emptiable {
 		return
@@ -182,9 +185,14 @@ func (t *relayTraffic) poll(attribute func([]relayUsage) []relayCharge) {
 	}
 	// A copy again, so apply sees what the tail changed.
 	allocations = maps.Clone(allocations)
+	charges := attribute(authenticateUsage(tail.lines, allocations, now))
+	if tail.skipped > 0 {
+		// What went unread comes after the tail's lines.
+		forgetAllocations(allocations)
+	}
 	read = relayLogRead{malformed: tail.malformed, skipped: tail.skipped, allocations: allocations,
 		position: relayLogPosition{Inode: batch.position.Inode, EmptiedAt: now.UTC()}}
-	t.apply(attribute(authenticateUsage(tail.lines, allocations, now)), read)
+	t.apply(charges, read)
 }
 
 // relayLogRead is what a read changes besides the charges.
