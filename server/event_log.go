@@ -13,7 +13,8 @@ import (
 // The event log (DKS-513) records what the admin console's 「事件」 page shows: devices coming online
 // and going offline, sign-ins, sessions, share codes, the admin's changes and the Go service starting
 // and stopping. Events go to one JSONL file per UTC day in the data directory's events/ (0700, files
-// 0600), and only the files of the last eventRetentionDays days are kept (event_files.go).
+// 0600), and only the files of the last eventRetentionDays days are kept (event_files.go). The relay
+// traffic ledger writes its day totals there too, as relay-traffic-2026-12-01.json (relay_traffic.go).
 //
 // An event holds only the fields of event: times, names, emails, addresses and reasons. It never holds
 // a password, a device credential or its digest, a share code or its digest, a TURN secret, a session

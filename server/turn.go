@@ -11,6 +11,10 @@ import (
 	"time"
 )
 
+// turnCredentialLifetime is how long after a session starts its TURN credentials expire. The expiry
+// in the username also dates the session for 中继流量 (relay_attribution.go).
+const turnCredentialLifetime = 12 * time.Hour
+
 type turnConfig struct {
 	urls         []string
 	sharedSecret string
@@ -34,7 +38,7 @@ func (config turnConfig) iceServers(installationID string, issuedAt time.Time) [
 		return []iceServer{}
 	}
 	// coturn's shared-secret authentication uses Unix seconds and HMAC-SHA1.
-	expires := issuedAt.Add(12 * time.Hour).Unix()
+	expires := issuedAt.Add(turnCredentialLifetime).Unix()
 	username := strconv.FormatInt(expires, 10) + ":" + installationID
 	mac := hmac.New(sha1.New, []byte(config.sharedSecret))
 	mac.Write([]byte(username))

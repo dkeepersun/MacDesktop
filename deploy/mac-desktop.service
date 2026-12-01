@@ -7,8 +7,10 @@ After=network-online.target
 Type=exec
 User=mac-desktop
 Group=mac-desktop
-SupplementaryGroups=mac-desktop-tls
+# mac-desktop-turn: read and empty coturn's log file for the admin console's 中继流量 (DKS-514).
+SupplementaryGroups=mac-desktop-tls mac-desktop-turn
 EnvironmentFile=/etc/mac-desktop/server.env
+Environment=MAC_DESKTOP_TURN_LOG_DIR=/var/log/mac-desktop-turn
 StateDirectory=mac-desktop
 StateDirectoryMode=0700
 WorkingDirectory=/var/lib/mac-desktop
@@ -18,6 +20,7 @@ Restart=on-failure
 RestartSec=5s
 NoNewPrivileges=yes
 ProtectSystem=strict
+ReadWritePaths=-/var/log/mac-desktop-turn
 ProtectHome=yes
 
 [Install]

@@ -1,0 +1,13 @@
+[Unit]
+Description=Bound coturn's log file while the Go service does not read it
+
+[Service]
+Type=oneshot
+User=mac-desktop-turn
+Group=mac-desktop-turn
+ExecStart=/usr/local/lib/mac-desktop/trim-turn-log
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=-/var/log/mac-desktop-turn
+ProtectHome=yes
+PrivateTmp=yes

@@ -26,6 +26,8 @@ type adminSession struct {
 	ElapsedSeconds *int64
 	// Quality is the controller's report of the last 30 seconds (DKS-512); nil shows 「—（无数据）」.
 	Quality *consoleQuality
+	// RelayTraffic is what coturn relayed for the session so far (DKS-514), or 「—」.
+	RelayTraffic string
 }
 
 func (s *signaling) adminSnapshot() adminPage {
@@ -46,6 +48,7 @@ func (s *signaling) adminSnapshot() adminPage {
 			item := adminSession{
 				ControllerName: s.controllerName(current.controller, hostID), HostName: host.Name, StartedAt: current.shownStart,
 				ViaShareCode: controller != nil && controller.accountID != s.devices[hostID].accountID,
+				RelayTraffic: s.relayTrafficText(current.relayBytes),
 			}
 			if !current.shownStart.IsZero() {
 				elapsed := int64(now.Sub(current.shownStart) / time.Second)
@@ -68,7 +71,8 @@ func (s *signaling) adminSnapshot() adminPage {
 		page.RelayedSessions = &relayed
 	}
 	for _, ended := range slices.Backward(s.recentSessions) {
-		row := consoleEndedSession{endedSession: ended, ReasonText: endReasonText(ended.Reason), Duration: ended.duration()}
+		row := consoleEndedSession{endedSession: ended, ReasonText: endReasonText(ended.Reason), Duration: ended.duration(),
+			RelayTraffic: s.relayTrafficText(ended.RelayBytes)}
 		if ended.Quality != nil {
 			row.LastQuality = ended.Quality.shown(reportedAt)
 		}
@@ -83,7 +87,16 @@ type consoleEndedSession struct {
 	ReasonText string
 	Duration   string
 	// LastQuality is the controller's last report, however old; nil without reports.
-	LastQuality *consoleQuality
+	LastQuality  *consoleQuality
+	RelayTraffic string
+}
+
+// relayTrafficText is a session's 中继流量: 「—」 for none, and while coturn's log files are not read.
+func (s *signaling) relayTrafficText(bytes uint64) string {
+	if s.relayTraffic == nil || bytes == 0 {
+		return "—"
+	}
+	return bytesText(bytes)
 }
 
 func (ended endedSession) duration() string {

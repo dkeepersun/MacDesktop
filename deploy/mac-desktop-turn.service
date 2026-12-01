@@ -12,6 +12,11 @@ SupplementaryGroups=mac-desktop-tls
 RuntimeDirectory=mac-desktop-turn
 StateDirectory=mac-desktop-turn
 StateDirectoryMode=0700
+# The log file the Go service reads and empties (DKS-514): readable and writable by the group, which
+# it joins.
+LogsDirectory=mac-desktop-turn
+LogsDirectoryMode=0750
+UMask=0007
 ExecStart=/usr/local/lib/mac-desktop/turnserver -c /etc/mac-desktop/turnserver.conf
 Restart=on-failure
 RestartSec=5s

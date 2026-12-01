@@ -68,6 +68,11 @@ type endedSession struct {
 	Reason    disconnectReason
 	// Quality is the controller's last report and the session's average latency; nil without reports.
 	Quality *sessionQuality
+	// RelayBytes is what coturn relayed for the session (DKS-514). Lines coturn writes after the
+	// session ended, the last one when its allocation closes, still add to it.
+	RelayBytes uint64
+	// credentialsIssued is the session's startedAt, which dates its TURN credentials.
+	credentialsIssued time.Time
 }
 
 // rememberEndedSession records a session that is ending, before its routing is removed, under
@@ -86,6 +91,7 @@ func (s *signaling) rememberEndedSession(current *session, reason disconnectReas
 		ControllerName: s.controllerName(current.controller, current.host), HostName: host.name,
 		ViaShareCode: host.accountID != controller.accountID,
 		StartedAt:    current.shownStart, EndedAt: now, Reason: reason,
+		RelayBytes: current.relayBytes, credentialsIssued: current.startedAt,
 	}
 	if quality := current.quality; quality != nil {
 		last := *quality
@@ -232,6 +238,8 @@ type consoleOverview struct {
 	LoginAlerts []loginAlert
 	// LoginAlertsIncomplete is set when they may miss one: more addresses failed than are counted.
 	LoginAlertsIncomplete bool
+	// RelayTraffic is the month's relay traffic (DKS-514); nil while coturn's log files are not read.
+	RelayTraffic *relayTrafficOverview
 }
 
 func (c *adminConsole) overview(groups []consoleDeviceGroup, snapshot adminPage, users int) consoleOverview {
@@ -240,6 +248,7 @@ func (c *adminConsole) overview(groups []consoleDeviceGroup, snapshot adminPage,
 		Sessions: len(snapshot.Sessions), RelayedSessions: snapshot.RelayedSessions, Users: users,
 		ServiceVersion: serviceVersion(), ProtocolVersion: serviceProtocolVersion, Uptime: durationText(now.Sub(c.startedAt)),
 		LoginAlerts: c.signaling.events.loginAlerts(), LoginAlertsIncomplete: c.signaling.events.alertsIncomplete(),
+		RelayTraffic: c.signaling.relayTraffic.overview(),
 	}
 	for _, group := range groups {
 		for _, d := range group.Devices {
