@@ -104,6 +104,15 @@ struct InputEchoTracker {
         }
     }
 
+    /// The round trips that `summary` covers, newest first.
+    func roundTrips(at now: ContinuousClock.Instant) -> [Duration] {
+        recentSamples(at: now).map(\.rtt)
+    }
+
+    private func recentSamples(at now: ContinuousClock.Instant) -> some Sequence<Sample> {
+        samples.reversed().prefix { $0.receivedAt.duration(to: now) <= Self.window }
+    }
+
     func summary(at now: ContinuousClock.Instant) -> InputEchoRTT? {
         var total = Duration.zero
         var maximum = Duration.zero
@@ -111,8 +120,7 @@ struct InputEchoTracker {
         var queue = Duration.zero
         var queued = 0
         var count = 0
-        for sample in samples.reversed() {
-            guard sample.receivedAt.duration(to: now) <= Self.window else { break }
+        for sample in recentSamples(at: now) {
             total += sample.rtt
             maximum = max(maximum, sample.rtt)
             send += sample.send

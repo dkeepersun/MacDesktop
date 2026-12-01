@@ -286,6 +286,8 @@ enum MouseInputDropReason: String {
     private let now: () -> ContinuousClock.Instant
     @ObservationIgnored private var inputEchoes = InputEchoTracker()
     public var inputEchoRTT: InputEchoRTT? { inputEchoes.summary(at: now()) }
+    /// Each round trip behind `inputEchoRTT`, for the latency tests' percentiles.
+    var inputEchoRoundTrips: [Duration] { inputEchoes.roundTrips(at: now()) }
     private let keyboard: any KeyboardEventTap
     private var windowFocused = false
     private var pictureReady = false
