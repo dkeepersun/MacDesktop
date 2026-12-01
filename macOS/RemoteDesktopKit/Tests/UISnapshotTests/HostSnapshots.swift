@@ -172,8 +172,19 @@ import Testing
             HostSettings(loginItem: offline.loginItem, account: offline.account, signaling: offline.signaling,
                          engine: offline.engine)
         }
+
+        // Thumbnails for share code users switched on (DKS-515).
+        let thumbnails = await HostFixture(.init(thumbnailsToShareCodeUsers: true))
+        try await thumbnails.launch()
+        try await thumbnails.deliver(SignalingMessage(.shareCodeState(codeID: nil)))
+        try await waitUntil { thumbnails.signaling.shareCode.available }
+        try await Snapshot.take("host-settings-3-thumbnails-for-share-codes", .window("主机设置")) {
+            HostSettings(loginItem: thumbnails.loginItem, account: thumbnails.account, signaling: thumbnails.signaling,
+                         engine: thumbnails.engine)
+        }
         await shared.finish()
         await offline.finish()
+        await thumbnails.finish()
     }
 }
 

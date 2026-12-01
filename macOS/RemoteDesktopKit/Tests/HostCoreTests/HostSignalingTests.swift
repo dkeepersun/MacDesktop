@@ -6683,16 +6683,16 @@ private let thumbnailWallClock = Date(timeIntervalSince1970: 1_800_000_000)
     #expect(fixture.sentThumbnails == [fixture.picture(1), fixture.picture(2)])
     #expect(fixture.camera.captures == 2)
 
-    // A session within 20 seconds of the last thumbnail: the next one waits for the rest of them, as the Go service
-    // would drop it sooner.
+    // A session within 20 seconds of the last thumbnail: the next one waits until 22 seconds have passed, as the Go
+    // service would drop it within 20 of the last one it got.
     try await fixture.startSession()
     fixture.clock.now += .seconds(5)
     fixture.camera.picture = 3
     try await fixture.endSession()
-    try await waitFor { fixture.sleeps.durations == [.seconds(15)] }
-    #expect(fixture.sleeps.durations == [.seconds(15)])
+    try await waitFor { fixture.sleeps.durations == [.seconds(17)] }
+    #expect(fixture.sleeps.durations == [.seconds(17)])
     #expect(fixture.camera.captures == 2)
-    fixture.clock.now += .seconds(15)
+    fixture.clock.now += .seconds(17)
     fixture.sleeps.fire()
     try await waitFor { fixture.sentThumbnails.count == 3 }
     #expect(fixture.sentThumbnails.last == fixture.picture(3))
@@ -6848,6 +6848,26 @@ private let thumbnailWallClock = Date(timeIntervalSince1970: 1_800_000_000)
     try await waitFor { fixture.sentThumbnails.count == 1 }
     let kinds = fixture.connection.sent.map(\.kind).filter { $0 == .hostState || $0 == .hostThumbnail }
     #expect(kinds == [.hostState, .hostState, .hostThumbnail])
+
+    fixture.connection.abort()
+    await signaling.value
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func unlockingWithinAMinuteSendsTheSameScreenAgainAtOnce() async throws {
+    let fixture = ThumbnailFixture()
+    let signaling = fixture.run()
+    try await waitFor { fixture.sentThumbnails.count == 1 }
+
+    // Locked for half a minute, with no tick in between, and the screen the same as before. The Go service dropped
+    // the thumbnail when the host reported the lock, so the cards need it again.
+    fixture.clock.now += .seconds(30)
+    fixture.lock.isLocked = true
+    try await waitFor { hostStates(in: fixture.connection.sent).last == [.screenLocked] }
+    fixture.lock.isLocked = false
+    try await waitFor(timeout: .seconds(1)) { fixture.sentThumbnails.count == 2 }
+    #expect(fixture.sentThumbnails == [fixture.picture(1), fixture.picture(1)])
+    let kinds = fixture.connection.sent.map(\.kind).filter { $0 == .hostState || $0 == .hostThumbnail }
+    #expect(kinds == [.hostThumbnail, .hostState, .hostState, .hostThumbnail])
 
     fixture.connection.abort()
     await signaling.value

@@ -421,6 +421,7 @@ public enum HostSessionState: Equatable, Sendable {
             showsThumbnailsToShareCodeUsers = reporter.showsToShareCodeUsers
         }
         screenLock?.onChange = { [weak self] in
+            if self?.screenLock?.isLocked == true { self?.thumbnails?.screenLocked() }
             self?.refreshCaptureInterruption(restart: true)
             self?.reportStatus()
         }

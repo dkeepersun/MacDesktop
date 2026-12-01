@@ -383,6 +383,8 @@ final class MemoryShareCodes: ShareCodeStorage, @unchecked Sendable {
         var shareCode: String?
         /// Whether this user may replace the app where it is installed, for its updates (DKS-504).
         var appReplaceable = true
+        /// 「也给分享码用户看缩略图」 (DKS-515).
+        var thumbnailsToShareCodeUsers = false
     }
 
     let account: AccountSignIn
@@ -400,6 +402,7 @@ final class MemoryShareCodes: ShareCodeStorage, @unchecked Sendable {
     init(_ setup: Setup = Setup()) async {
         defaults = MemoryDefaults()
         defaults.set(true, forKey: "hostLoginItemInitialized")
+        defaults.set(setup.thumbnailsToShareCodeUsers, forKey: "showsScreenThumbnailsToShareCodeUsers")
         account = makeAccount(.host, signedIn: setup.signedIn, answer: setup.answer)
         let codes = setup.shareCode.map { MemoryShareCodes(HostShareCode(code: $0, codeID: "code-1")) } ?? MemoryShareCodes()
         signaling = HostSignaling(account: account, shareCodes: codes, sleep: { _ in try await Task.sleep(for: .seconds(3600)) })
@@ -409,6 +412,9 @@ final class MemoryShareCodes: ShareCodeStorage, @unchecked Sendable {
             makeCapture: { capture }, permissionProbe: capture, notifications: FakeNotifications(setup.notifications),
             access: FakeHostPermissionAccess(screenRecording: setup.screenRecording, accessibility: setup.accessibility),
             startsPermissionChecks: false,
+            // The settings show the thumbnail switches; no screenshot is ever taken.
+            thumbnails: HostThumbnailing(capture: { throw CancellationError() },
+                                         sleep: { _ in try await Task.sleep(for: .seconds(3600)) }, defaults: defaults),
             makePeer: { _, _ in throw CancellationError() }, send: signaling.send
         )
         loginItem = HostLoginItemSettings(access: FakeLoginItemAccess(status: setup.loginItem,

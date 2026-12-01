@@ -29,15 +29,18 @@ const (
 	maxHostThumbnailBytes = 64 << 10
 	// maxHostThumbnailSide bounds its width and height; the host sends about 320 pixels wide.
 	maxHostThumbnailSide = 1024
-	// minHostThumbnailInterval drops a host's thumbnails that come sooner after the last one kept.
+	// minHostThumbnailInterval drops a host's thumbnails that come sooner after the last one kept. Hosts wait 22
+	// seconds, so network delay does not get one dropped.
 	minHostThumbnailInterval = 20 * time.Second
 	// maxThumbnailBatchBytes splits what a registering controller gets into messages of about this size.
 	maxThumbnailBatchBytes = 256 << 10
 )
 
 // hostThumbnail is a host's picture of its main display, or with Cleared, word that it shows none. Every one says
-// whether the host's user lets share code users see it too (DKS-515 人工裁定, off unless said); one with neither a
-// picture nor Cleared only changes that setting.
+// whether the host's user lets share code users see it too (DKS-515 人工裁定); one with neither a picture nor
+// Cleared only changes that setting. A missing ShowToShareCodeUsers counts as off, so every kind of hostThumbnail,
+// including any added later, must carry it: one without it turns the setting off and clears the share code users'
+// cards.
 type hostThumbnail struct {
 	envelope
 	ImageBase64          string `json:"imageBase64,omitempty"`

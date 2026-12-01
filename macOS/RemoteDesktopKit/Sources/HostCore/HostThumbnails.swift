@@ -46,8 +46,10 @@ public struct HostThumbnailing {
 /// that alone sends a message without a picture: the Go service decides who gets it.
 @MainActor final class HostThumbnailReporter {
     static let interval: Duration = .seconds(60)
-    /// The Go service drops a host's thumbnails that come sooner than this after the last one it kept.
-    static let spacing: Duration = .seconds(20)
+    /// The Go service drops a host's thumbnails that come within 20 seconds of the last one it kept, timed by when
+    /// they arrive. The host waits two seconds longer, so one held up on the way is not dropped: the host would not
+    /// send that picture again.
+    static let spacing: Duration = .seconds(22)
     static let enabledKey = "showsScreenThumbnails"
     static let shareCodeUsersKey = "showsScreenThumbnailsToShareCodeUsers"
 
@@ -105,6 +107,13 @@ public struct HostThumbnailing {
         let earliest = earliestSend
         if let timer, timer.fires <= earliest { return }
         schedule(at: earliest)
+    }
+
+    /// The screen locked: the Go service drops the thumbnail it has, so once unlocked the host sends one at once, even
+    /// of the same screen as before.
+    func screenLocked() {
+        lastDigest = nil
+        due = true
     }
 
     /// Whether the host may capture changed: take an owed capture now, if it may.
@@ -198,7 +207,8 @@ public struct HostThumbnailing {
     }
 
     /// Each send waits for the one before on the same connection, so the Go service ends with the latest, and for
-    /// the state report the host made before it.
+    /// the state report the host made before it. Every message carries `showToShareCodeUsers`: the Go service takes
+    /// a message without it as off.
     private func send(_ update: HostThumbnailUpdate?) {
         guard let connection else { return }
         let previous = lastSend
