@@ -200,15 +200,31 @@ private let customAddress = "https://go.example.com:9443"
         await toDo.finish()
     }
 
-    /// The window opens as tall as its steps, between the minimum and `setupMaxFittedHeight`, and never past the
-    /// screen's visible area.
-    @Test func setupWindowHeight() {
-        let minimum = HostWindowLayout.setupMinHeight, maximum = HostWindowLayout.setupMaxFittedHeight
-        #expect(HostWindowLayout.setupHeight(contentHeight: 400, screenHeight: 1000) == 400)
-        #expect(HostWindowLayout.setupHeight(contentHeight: 120, screenHeight: 1000) == minimum)
-        #expect(HostWindowLayout.setupHeight(contentHeight: 1200, screenHeight: 1000) == maximum)
-        #expect(HostWindowLayout.setupHeight(contentHeight: 1200, screenHeight: 600) == 520)
-        #expect(HostWindowLayout.setupHeight(contentHeight: 1200, screenHeight: 200) == minimum)
+    /// DKS-592: while 「换一个…」 or 「生成分享码」 waits for the new code, the progress sits next to the buttons, so the
+    /// steps keep their height and the setup window, which follows them, does not grow and shrink back.
+    @Test func makingAShareCodeKeepsTheStepsHeight() async throws {
+        let replace = await HostFixture(.init(shareCode: "K7QX-M2PA-9TRD"))
+        try await replace.launch()
+        try await replace.deliver(SignalingMessage(.shareCodeState(codeID: "code-1")))
+        let make = await HostFixture()
+        try await make.launch()
+        try await make.deliver(SignalingMessage(.shareCodeState(codeID: nil)))
+        for (name, host) in [("换一个", replace), ("生成分享码", make)] {
+            try await waitUntil { host.signaling.shareCode.available && host.signaling.connectionState == .connected }
+            let before = rowsHeight(host)
+            host.signaling.createShareCode()
+            #expect(host.signaling.shareCode.isCreating, "\(name)")
+            #expect(rowsHeight(host) == before, "\(name)：等新分享码时分享码这一步的高度变了")
+        }
+        try await Snapshot.take("host-setup-19-replacing-share-code", .window("设置主机")) { setup(replace) }
+        await replace.finish()
+        await make.finish()
+    }
+
+    /// The share code rows' height, laid out at the steps' width.
+    private func rowsHeight(_ host: HostFixture) -> CGFloat {
+        NSHostingView(rootView: HostShareCodeRows(account: host.account, signaling: host.signaling).frame(width: 380))
+            .fittingSize.height
     }
 
     /// DKS-585 review, DKS-548 I3: the menu's account row brings step 1 into view, from a window scrolled down and
@@ -362,7 +378,7 @@ private let customAddress = "https://go.example.com:9443"
         _ host: HostFixture, serverAddress: String = "", editsServerAddress: Bool? = nil,
         signOut: @escaping () -> Void = {}, scroll: HostSetupScroll? = nil
     ) -> some View {
-        HostWindowLayout.permissionGuide(Group {
+        HostWindowLayout.setupView(Group {
             if let editsServerAddress {
                 HostSetup(onboarding: host.onboarding, engine: host.engine, account: host.account,
                           signaling: host.signaling, loginItem: host.loginItem, autoLogin: host.autoLogin,

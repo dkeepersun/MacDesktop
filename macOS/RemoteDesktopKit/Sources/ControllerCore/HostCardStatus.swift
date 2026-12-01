@@ -13,6 +13,17 @@ public struct HostCardStatus: Equatable, Sendable {
     /// 「连接」 is disabled: the host refuses every session for now (DKS-504).
     public let blocksConnecting: Bool
 
+    /// The labels a card can show besides `inUseLabel(by:)`'s, where the screenshot tests find them too (DKS-592).
+    public enum Label: String, CaseIterable, Sendable {
+        case updating = "正在更新", noPicture = "无法显示画面", screenLocked = "已锁屏", viewOnly = "只能看"
+        case localUserActive = "有人在用"
+    }
+
+    /// After the name of the controller whose session the host is in.
+    public static let inUseSuffix = " 正在使用"
+
+    public static func inUseLabel(by name: String) -> String { name + inUseSuffix }
+
     init(label: String, symbol: String, summary: String, hint: String, blocksConnecting: Bool = false) {
         self.label = label
         self.symbol = symbol
@@ -27,30 +38,32 @@ extension Device {
     /// DKS-276, and the session the viewing controller itself has with the host.
     func cardStatus(viewedBy installationID: String) -> [HostCardStatus] {
         guard role == .host, online else { return [] }
+        typealias Label = HostCardStatus.Label
         var shown: [HostCardStatus] = []
         if status.contains(.updating) {
-            shown.append(.init(label: "正在更新", symbol: "arrow.triangle.2.circlepath", summary: "几十秒后自动重新上线。",
+            shown.append(.init(label: Label.updating.rawValue, symbol: "arrow.triangle.2.circlepath", summary: "几十秒后自动重新上线。",
                                hint: "主机正在安装更新，几十秒后自动重新上线，之后再连接。", blocksConnecting: true))
         }
         // The host's own report decides whether a session is on; inUseBy only names its controller.
         if status.contains(.inSession), let inUseBy, inUseBy.installationID != installationID {
-            shown.append(.init(label: "\(inUseBy.name) 正在使用", symbol: "person.fill", summary: "等当前会话结束后再连接。",
+            shown.append(.init(label: HostCardStatus.inUseLabel(by: inUseBy.name), symbol: "person.fill",
+                               summary: "等当前会话结束后再连接。",
                                hint: "主机同时只接受一个控制端，等当前会话结束后再连接。"))
         }
         if status.contains(.screenRecordingMissing) {
-            shown.append(.init(label: "无法显示画面", symbol: "rectangle.slash", summary: "主机屏幕录制不可用。",
+            shown.append(.init(label: Label.noPicture.rawValue, symbol: "rectangle.slash", summary: "主机屏幕录制不可用。",
                                hint: "主机屏幕录制不可用。请检查屏幕录制授权，若已授权，请重启主机。"))
         }
         if status.contains(.screenLocked) {
-            shown.append(.init(label: "已锁屏", symbol: "lock.fill", summary: "要有人在 Mac mini 上解锁。",
+            shown.append(.init(label: Label.screenLocked.rawValue, symbol: "lock.fill", summary: "要有人在 Mac mini 上解锁。",
                                hint: HostCaptureInterruption.screenLocked.fullGuidance))
         }
         if status.contains(.accessibilityMissing) {
-            shown.append(.init(label: "只能看", symbol: "eye.fill", summary: "连接后只能看，不能操作。",
+            shown.append(.init(label: Label.viewOnly.rawValue, symbol: "eye.fill", summary: "连接后只能看，不能操作。",
                                hint: "主机缺少辅助功能权限，连接后只能看，不能操作。请在 Mac mini 上授权辅助功能。"))
         }
         if status.contains(.localUserActive) {
-            shown.append(.init(label: "有人在用", symbol: "hand.raised.fill", summary: "连接前最好先说一声。",
+            shown.append(.init(label: Label.localUserActive.rawValue, symbol: "hand.raised.fill", summary: "连接前最好先说一声。",
                                hint: "最近 2 分钟有人在 Mac mini 上用过键盘或鼠标，连接前最好先说一声。"))
         }
         return shown

@@ -81,6 +81,10 @@ private final class HostStartup: NSObject, NSApplicationDelegate, NSWindowDelega
     private let setupScroll = HostSetupScroll()
     /// The setup window's steps, last measured: its height follows them.
     private var setupContentHeight: CGFloat?
+    /// The steps' height the window was last fitted to, which `HostWindowLayout.setupFrame` compares with.
+    private var setupFittedContentHeight: CGFloat?
+    /// The user dragged the setup window's height: the app no longer shrinks it (DKS-592).
+    private var setupHeightUserSized = false
     private var settings: NSWindow?
     private var loginItemStatusTask: Task<Void, Never>?
     private var isTerminating = false
@@ -162,7 +166,7 @@ private final class HostStartup: NSObject, NSApplicationDelegate, NSWindowDelega
 
     func showSetup() {
         if guide == nil {
-            let content = HostWindowLayout.permissionGuide(
+            let content = HostWindowLayout.setupView(
                 HostSetup(onboarding: onboarding, engine: engine, account: account, signaling: signaling,
                           loginItem: loginItem, autoLogin: autoLogin, screenLockSetting: screenLockSetting,
                           legacyApp: legacyApp, updates: updates,
@@ -186,18 +190,25 @@ private final class HostStartup: NSObject, NSApplicationDelegate, NSWindowDelega
         setupScroll.showAccount()
     }
 
-    /// The window follows its steps as they open and fold, up to `HostWindowLayout.setupMaxFittedHeight`, and keeps
-    /// its top edge where it is; taller steps scroll.
+    /// The window follows its steps as they open and fold, as `HostWindowLayout.setupFrame` says: up to
+    /// `HostWindowLayout.setupMaxFittedHeight` and the screen's visible area, without undoing the height the user
+    /// dragged; taller steps scroll.
     private func fitSetupWindow(toContentHeight contentHeight: CGFloat) {
         setupContentHeight = contentHeight
-        guard let guide else { return }
-        let screenHeight = (guide.screen ?? NSScreen.main)?.visibleFrame.height ?? .greatestFiniteMagnitude
-        let height = HostWindowLayout.setupHeight(contentHeight: contentHeight, screenHeight: screenHeight)
-        let content = guide.contentRect(forFrameRect: guide.frame)
-        guard abs(content.height - height) >= 1 else { return }
-        guide.setFrame(guide.frameRect(forContentRect: CGRect(x: content.minX, y: content.maxY - height,
-                                                              width: content.width, height: height)),
-                       display: true)
+        guard let guide, let visibleFrame = (guide.screen ?? NSScreen.main)?.visibleFrame else { return }
+        let previous = setupFittedContentHeight
+        setupFittedContentHeight = contentHeight
+        let titleBarHeight = guide.frame.height - guide.contentRect(forFrameRect: guide.frame).height
+        let frame = HostWindowLayout.setupFrame(
+            guide.frame, titleBarHeight: titleBarHeight, contentHeight: contentHeight, previousContentHeight: previous,
+            visibleFrame: visibleFrame, userSizedHeight: setupHeightUserSized
+        )
+        if frame != guide.frame { guide.setFrame(frame, display: true) }
+    }
+
+    /// Only the user resizes a window live: once they dragged the setup window's height, the app keeps it.
+    func windowDidEndLiveResize(_ notification: Notification) {
+        if let guide, notification.object as? NSWindow === guide { setupHeightUserSized = true }
     }
 
     /// The one way the user signs out: step 1 of the setup window and 「账号」 in the settings (DKS-585).

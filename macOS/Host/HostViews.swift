@@ -427,6 +427,9 @@ struct HostShareCodeRows: View {
                         .textSelection(.enabled)
                         .accessibilityLabel("分享码 \(code)")
                     Spacer()
+                    // Next to the buttons, not on a line of its own: the steps keep their height while the new code
+                    // comes, so the setup window does not grow and shrink back (DKS-592).
+                    if status.isCreating { ProgressView().controlSize(.small) }
                     Button("复制") {
                         NSPasteboard.general.clearContents()
                         NSPasteboard.general.setString(code, forType: .string)
@@ -437,15 +440,15 @@ struct HostShareCodeRows: View {
                         .disabled(!connected || !status.available || status.isCreating)
                 }
             } else {
-                Button("生成分享码", action: signaling.createShareCode)
-                    .disabled(!connected || !status.available || status.isCreating)
+                HStack {
+                    Button("生成分享码", action: signaling.createShareCode)
+                        .disabled(!connected || !status.available || status.isCreating)
+                    if status.isCreating { ProgressView().controlSize(.small) }
+                }
             }
             if account.credential != nil, !connected {
                 Text("主机连上 Go 服务后才能生成或更换分享码。")
                     .noteStyle()
-            }
-            if status.isCreating {
-                ProgressView().controlSize(.small)
             }
             if status.failed {
                 Text("未能生成分享码，请稍后再试。")

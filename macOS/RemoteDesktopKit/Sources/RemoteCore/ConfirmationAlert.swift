@@ -40,6 +40,12 @@ public enum ConfirmationAlert {
     /// Runs `alert` in front of everything: true when the action was clicked.
     @MainActor public static func confirm(_ alert: NSAlert) -> Bool {
         NSApp.activate(ignoringOtherApps: true)
-        return alert.runModal() == .alertSecondButtonReturn
+        return confirms(alert.runModal())
+    }
+
+    /// Whether `runModal()` answering `response` goes ahead (DKS-592): only the action, the second button. 「取消」, which
+    /// Return and Esc click, is the first; anything else, like a modal session stopped or aborted, does not act either.
+    public static func confirms(_ response: NSApplication.ModalResponse) -> Bool {
+        response == .alertSecondButtonReturn
     }
 }

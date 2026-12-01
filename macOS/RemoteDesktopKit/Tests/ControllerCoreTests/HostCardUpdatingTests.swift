@@ -54,6 +54,25 @@ private func host(_ status: [HostStatus], inUseBy: DeviceReference? = nil) -> De
     #expect(locked.first?.hint.contains("「系统设置 › 锁屏」") == true)
 }
 
+/// DKS-592: every label a card shows is a `HostCardStatus.Label` or ends in `inUseSuffix`, which is how the screenshot
+/// tests find the labels whose contrast they check; and each `Label` shows for some status.
+@Test @MainActor func everyCardLabelIsOneTheScreenshotsFind() {
+    let controller = makeController()
+    let inUse = HostCardStatus.inUseLabel(by: "MacBook Air")
+    var shown = Set<String>()
+    for status in HostStatus.allCases {
+        let card = controller.hostCardStatus(for: host([status], inUseBy: DeviceReference(
+            name: "MacBook Air", installationID: "controller-2"
+        )))
+        for label in card.map(\.label) {
+            #expect(HostCardStatus.Label(rawValue: label) != nil || label == inUse, "\(status)：「\(label)」")
+            shown.insert(label)
+        }
+    }
+    #expect(Set(HostCardStatus.Label.allCases.map(\.rawValue)).union([inUse]) == shown)
+    #expect(inUse == "MacBook Air 正在使用")
+}
+
 @Test func controllerIgnoresHostStatusCodesItDoesNotKnow() throws {
     let json = #"""
     {"type":"deviceList","devices":[
