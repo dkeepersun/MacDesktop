@@ -468,26 +468,12 @@ func TestQueriesOfABigDayKeepBoundedMemory(t *testing.T) {
 	}
 	runtime.KeepAlive(got)
 
-	// While it reads, the query never holds more than a few hundred events.
-	peak := uint64(0)
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		events.query(eventFilter{}, eventPageLimit)
-	}()
-	for sampling := true; sampling; {
-		select {
-		case <-done:
-			sampling = false
-		default:
-			var stats runtime.MemStats
-			runtime.ReadMemStats(&stats)
-			peak = max(peak, stats.HeapInuse)
-			time.Sleep(time.Millisecond)
-		}
-	}
-	if grown := int64(peak) - int64(before.HeapInuse); grown > 48<<20 {
-		t.Fatalf("the page query's heap grew %d MB while reading a 22 MB day", grown>>20)
+	// While it reads, the query never holds more than a few hundred events: not the day read whole,
+	// nor all of its 60000 events (DKS-588).
+	grown, collections := peakLiveHeapGrowth(func() { events.query(eventFilter{}, eventPageLimit) })
+	t.Logf("the page query: the live heap grew %d KB at most over %d collections", grown>>10, collections)
+	if grown > eventReadLiveHeapLimit {
+		t.Fatalf("the page query's live heap grew %d MB while reading a 22 MB day", grown>>20)
 	}
 }
 

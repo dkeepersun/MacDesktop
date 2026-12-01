@@ -440,6 +440,13 @@ func liveHeap() uint64 {
 	return sample[0].Value.Uint64()
 }
 
+// eventReadLiveHeapLimit is how much the live heap may grow while the page or the export reads the
+// event log's big days. Read a line at a time, a day keeps a few hundred KB; a collection also counts
+// as live what is allocated while it runs, which its pacing keeps near the heap goal, 4 MB for a heap
+// this small (up to 5.2 MB seen under -race on a loaded machine). A day of 15 MB read whole into a
+// buffer its size keeps 14 MB live, its 40000 events kept until the end 16 MB (DKS-588).
+const eventReadLiveHeapLimit = 10 << 20
+
 // peakLiveHeapGrowth runs do while collecting every few milliseconds, and returns how much the largest
 // live heap it found is over the one before do, and how many times it collected while do ran.
 func peakLiveHeapGrowth(do func()) (grown int64, collections int) {
@@ -478,19 +485,17 @@ func TestThePageAndTheExportOfManyFullDaysKeepBoundedMemory(t *testing.T) {
 	client := *owner
 	client.Timeout = time.Minute
 	now := c.clock.Now().UTC()
-	const days, linesPerDay = 4, 20_000 // about 30 MB in the test's temporary directory
+	// Two days of 15 MB rather than more, smaller ones, so that reading even one day whole, or keeping
+	// all of one day's matches, is over the limit (DKS-588).
+	const days, linesPerDay = 2, 40_000 // about 30 MB in the test's temporary directory
 	for d := range days {
 		writeBigDay(t, c.dataDir, now.AddDate(0, 0, -d).Truncate(24*time.Hour), linesPerDay)
 	}
-	// Read whole, the four days keep their 30 MB live. Read a line at a time, they keep a few hundred
-	// KB; a collection also counts as live what is allocated while it runs, which its pacing keeps
-	// under the heap goal, 4 MB for a heap this small (up to 4.2 MB seen on a loaded machine). 16 MB
-	// leaves room for that and still catches the whole read.
 	measure := func(name string, do func()) {
 		t.Helper()
 		grown, collections := peakLiveHeapGrowth(do)
 		t.Logf("%s: the live heap grew %d KB at most over %d collections", name, grown>>10, collections)
-		if grown > 16<<20 {
+		if grown > eventReadLiveHeapLimit {
 			t.Errorf("%s: the live heap grew %d MB over %d days of %d events", name, grown>>20, days, linesPerDay)
 		}
 	}
