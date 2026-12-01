@@ -69,7 +69,7 @@ import Testing
     private static var lastRendering: Task<Void, Never>?
 
     /// Renders one screen at a time, also across the suites, which run in parallel: SwiftUI moves the keyboard
-    /// focus only in one of the windows that all claim to be key (DKS-542).
+    /// focus only in one of the windows that all claim to be key (DKS-542). Not reentrant: `body` must not render.
     private static func oneAtATime<T>(_ body: () async throws -> T) async throws -> T {
         let previous = lastRendering
         let done = AsyncStream<Void>.makeStream()
@@ -127,8 +127,9 @@ import Testing
         let texts: [Accessibility.StaticText]
         let fields: [Accessibility.Field]
         let buttons: [String]
-        /// The placeholder of the field that has the keyboard focus.
+        /// The placeholder and the text of the field that has the keyboard focus.
         let focusedPlaceholder: String?
+        let focusedValue: String?
 
         func text(_ value: String) -> Accessibility.StaticText? { texts.first { $0.value == value } }
         func contains(_ value: String) -> Bool { text(value) != nil }
@@ -155,9 +156,9 @@ import Testing
         hosting.layoutSubtreeIfNeeded()
         defer { window.contentView = nil }
         // A focused field edits in the window's field editor, whose delegate is the field. SwiftUI moves the focus
-        // a moment after the view appeared.
+        // a moment after the view appeared; a loaded runner gets a few seconds.
         var focused: NSTextField?
-        for _ in 0..<40 {
+        for _ in 0..<200 {
             let responder = window.firstResponder
             focused = (responder as? NSTextView)?.delegate as? NSTextField ?? responder as? NSTextField
             if focused != nil { break }
@@ -166,7 +167,7 @@ import Testing
         return Contents(texts: Accessibility.staticTexts(in: hosting),
                         fields: Accessibility.fields(in: hosting),
                         buttons: Accessibility.buttons(in: hosting),
-                        focusedPlaceholder: focused?.placeholderString)
+                        focusedPlaceholder: focused?.placeholderString, focusedValue: focused?.stringValue)
     }
 
     private static func render(

@@ -370,6 +370,8 @@ struct HostSetup: View {
                 setUpSteps
             }
         }
+        // Signing out later starts with the address collapsed again.
+        .onChange(of: onboarding.step) { if onboarding.step == .setUp { editsServerAddress = false } }
     }
 
     @ViewBuilder private var signInStep: some View {
@@ -382,10 +384,10 @@ struct HostSetup: View {
                 .font(.caption)
                 .foregroundStyle(.red)
         }
-        AccountSignInForm(account, serverAddressOverride: serverAddress,
-                          serverAddress: editsServerAddress ? $serverAddress : nil,
-                          editServerAddress: editsServerAddress ? nil : { editsServerAddress = true })
-            .onChange(of: serverAddress) { changeServerAddress(serverAddress) }
+        AccountSignInForm(account, serverAddress: .field($serverAddress, isOpen: editsServerAddress) {
+            editsServerAddress = true
+        })
+        .onChange(of: serverAddress) { changeServerAddress(serverAddress) }
     }
 
     @ViewBuilder private var connectingStep: some View {
@@ -402,7 +404,7 @@ struct HostSetup: View {
         }
         HStack {
             Button("重试", action: onboarding.retry)
-            Button("修改 Go 服务地址") {
+            Button(AccountSignInForm.editServerAddressTitle) {
                 // Back at the sign-in step, the address field is open.
                 editsServerAddress = true
                 signInAgain()

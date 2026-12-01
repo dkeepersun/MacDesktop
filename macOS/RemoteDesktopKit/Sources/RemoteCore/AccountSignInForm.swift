@@ -20,34 +20,31 @@ public struct AccountSignInDraft: Equatable, Sendable {
     private var trimmedEmail: String { email.trimmingCharacters(in: .whitespacesAndNewlines) }
 }
 
+/// Where the sign-in form keeps the Go service address (DKS-542). Either way it starts behind 「修改 Go 服务地址…」
+/// under the fields, and while it is there an address the user typed shows above the button, so it is never hidden.
+public enum SignInServerAddress {
+    /// The button opens a sheet: the controller's sign-in window, which also opens it after a failed registration.
+    /// `override` is the address the user typed; empty means the built-in one.
+    case sheet(override: String, edit: () -> Void)
+    /// The button turns the address into a third field of the form: the host's setup window. The label column
+    /// already has the width of that field's label, so the fields stay put when it opens.
+    case field(Binding<String>, isOpen: Bool, open: () -> Void)
+}
+
 /// The sign-in form of both apps: the controller's sign-in window (DKS-509) and the host setup window's first step
 /// (DKS-510). Email and password are bordered fields with placeholders, and the email field has the focus when the
 /// form appears. A failed sign-in shows above the fields (DKS-542).
-///
-/// The Go service address sits behind 「修改 Go 服务地址…」 under the fields. While it is collapsed, an address the
-/// user typed shows above the button, so it is never hidden. The controller opens its address sheet from the
-/// button; the host passes `serverAddress` once the button was clicked, and the address becomes a third field.
 public struct AccountSignInForm: View {
     @Bindable private var signIn: AccountSignIn
-    private let serverAddressOverride: String
-    private let serverAddress: Binding<String>?
-    private let editServerAddress: (() -> Void)?
+    private let serverAddress: SignInServerAddress
     @State private var draft = AccountSignInDraft()
     @FocusState private var focusedField: Field?
 
     private enum Field: Hashable { case email, password, serverAddress }
 
-    /// - Parameters:
-    ///   - serverAddressOverride: the address the user typed; empty means the built-in one.
-    ///   - serverAddress: when set, the address is a field of the form.
-    ///   - editServerAddress: what 「修改 Go 服务地址…」 does; without it the form shows neither the button nor the
-    ///     typed address.
-    public init(_ signIn: AccountSignIn, serverAddressOverride: String, serverAddress: Binding<String>? = nil,
-                editServerAddress: (() -> Void)? = nil) {
+    public init(_ signIn: AccountSignIn, serverAddress: SignInServerAddress) {
         self.signIn = signIn
-        self.serverAddressOverride = serverAddressOverride
         self.serverAddress = serverAddress
-        self.editServerAddress = editServerAddress
     }
 
     public var body: some View {
@@ -57,18 +54,18 @@ public struct AccountSignInForm: View {
             }
             Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 8, verticalSpacing: 10) {
                 row("邮箱") {
-                    TextField("邮箱", text: $draft.email, prompt: Text(verbatim: Self.emailPrompt))
+                    TextField("邮箱", text: $draft.email, prompt: Text(verbatim: "name@example.com"))
                         .textContentType(.username)
                         .focused($focusedField, equals: .email)
                 }
                 row("密码") {
-                    SecureField("密码", text: $draft.password, prompt: Text(Self.passwordPrompt))
+                    SecureField("密码", text: $draft.password, prompt: Text("必填"))
                         .textContentType(.password)
                         .focused($focusedField, equals: .password)
                 }
-                if let serverAddress {
+                if let field = openField {
                     row("Go 服务地址") {
-                        TextField("Go 服务地址", text: serverAddress, prompt: Text(verbatim: ServerAddress.builtIn))
+                        TextField("Go 服务地址", text: field, prompt: Text(verbatim: ServerAddress.builtIn))
                             .focused($focusedField, equals: .serverAddress)
                             .disabled(signIn.isWorking)
                     }
@@ -80,7 +77,7 @@ public struct AccountSignInForm: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
-            if editServerAddress != nil, let note = Self.serverAddressNote(override: serverAddressOverride) {
+            if editButtonAction != nil, let note = Self.serverAddressNote(override: typedAddress) {
                 Text(verbatim: note)
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -88,8 +85,8 @@ public struct AccountSignInForm: View {
                     .truncationMode(.middle)
             }
             HStack {
-                if let editServerAddress {
-                    Button(Self.editServerAddressTitle, action: editServerAddress)
+                if let edit = editButtonAction {
+                    Button(Self.editServerAddressTitle, action: edit)
                         .disabled(signIn.isWorking)
                 }
                 Spacer()
@@ -101,21 +98,46 @@ public struct AccountSignInForm: View {
                     .disabled(signIn.isWorking || !draft.canSubmit)
             }
         }
+        // `defaultFocus` when the window opens; `onAppear` also when the form appears in a window that is already
+        // open, such as the host's after signing out. Back to change the address, it starts in the open field.
         .defaultFocus($focusedField, .email)
-        .onAppear { focusedField = .email }
-        .onChange(of: serverAddress != nil) { _, shown in
-            // 「修改 Go 服务地址…」 moves on to the field it reveals.
-            if shown { focusedField = .serverAddress }
+        .onAppear { focusedField = openField == nil ? .email : .serverAddress }
+        .onChange(of: openField != nil) { _, opened in
+            if opened { focusedField = .serverAddress }
         }
     }
 
-    /// The label column is trailing, like the labels of a macOS form, so the fields line up. With the labels
-    /// hidden, the field itself carries its label for VoiceOver.
+    /// The address field, while it is part of the form.
+    private var openField: Binding<String>? {
+        if case let .field(address, isOpen: true, _) = serverAddress { address } else { nil }
+    }
+
+    /// What 「修改 Go 服务地址…」 does, while the address is behind it.
+    private var editButtonAction: (() -> Void)? {
+        switch serverAddress {
+        case let .sheet(_, edit): edit
+        case let .field(_, isOpen, open): isOpen ? nil : open
+        }
+    }
+
+    private var typedAddress: String {
+        switch serverAddress {
+        case let .sheet(override, _): override
+        case let .field(address, _, _): address.wrappedValue
+        }
+    }
+
+    /// The label column is trailing, like the labels of a macOS form, so the fields line up; with an address
+    /// field to come, it keeps room for that label. With the labels hidden, the field itself carries its label for
+    /// VoiceOver.
     private func row(_ title: LocalizedStringKey, @ViewBuilder field: () -> some View) -> some View {
         GridRow {
-            Text(title)
-                .gridColumnAlignment(.trailing)
-                .accessibilityHidden(true)
+            ZStack(alignment: .trailing) {
+                if case .field = serverAddress { Text("Go 服务地址").hidden() }
+                Text(title)
+            }
+            .gridColumnAlignment(.trailing)
+            .accessibilityHidden(true)
             field()
                 .accessibilityLabel(Text(title))
         }
@@ -123,9 +145,7 @@ public struct AccountSignInForm: View {
 
     /// Shown under the fields: where an account comes from.
     nonisolated public static let accountNote = "账号由管理员在 Go 服务的管理台开通。还没有账号，请联系管理员。"
-    /// The placeholders of the fields (DKS-542).
-    nonisolated public static let emailPrompt = "name@example.com"
-    nonisolated public static let passwordPrompt = "必填"
+    /// The button that opens the Go service address, here and after a failed registration.
     nonisolated public static let editServerAddressTitle = "修改 Go 服务地址…"
 
     /// What the collapsed form says about the Go service: the address the user typed, nothing for the built-in one.

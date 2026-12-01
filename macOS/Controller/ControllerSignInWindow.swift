@@ -46,7 +46,7 @@ struct ControllerSignInWindow: View {
                 .font(.callout)
                 .foregroundStyle(.secondary)
         }
-        AccountSignInForm(account, serverAddressOverride: serverAddress) { editsServerAddress = true }
+        AccountSignInForm(account, serverAddress: .sheet(override: serverAddress) { editsServerAddress = true })
     }
 
     private var connecting: some View {
@@ -78,7 +78,7 @@ struct ControllerSignInWindow: View {
                     .truncationMode(.middle)
             }
             HStack {
-                Button("修改 Go 服务地址…") { editsServerAddress = true }
+                Button(AccountSignInForm.editServerAddressTitle) { editsServerAddress = true }
                 if account.credential != nil {
                     // For example to sign in with another account when this one keeps being refused.
                     Button("退出登录") { Task { await controller.signOut() } }

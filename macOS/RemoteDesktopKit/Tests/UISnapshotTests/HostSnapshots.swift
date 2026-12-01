@@ -100,14 +100,16 @@ private let customAddress = "https://go.example.com:9443"
         #expect(custom.fields.map(\.label) == ["邮箱", "密码"])
         #expect(custom.contains("Go 服务：\(customAddress)"))
 
-        // Opened: one form of three fields; the button and the note make way for the field.
+        // Opened: one form of three fields, where the two were before; the button and the note make way for the
+        // field, which has the focus.
         let opened = try await Snapshot.contents {
             setup(host, serverAddress: customAddress, editsServerAddress: true)
         }
         #expect(opened.fields.map(\.label) == ["邮箱", "密码", "Go 服务地址"])
         #expect(opened.fields.last?.value == customAddress)
-        #expect(Set(opened.fields.map(\.frame.minX)).count == 1)
-        #expect(Set(opened.fields.map(\.frame.width)).count == 1)
+        #expect(opened.focusedValue == customAddress)
+        #expect(Set(opened.fields.map(\.frame.minX)) == Set(collapsed.fields.map(\.frame.minX)))
+        #expect(Set(opened.fields.map(\.frame.width)) == Set(collapsed.fields.map(\.frame.width)))
         #expect(!opened.buttons.contains("修改 Go 服务地址…"))
         #expect(!opened.texts.contains { $0.value.hasPrefix("Go 服务：") })
 
@@ -125,7 +127,8 @@ private let customAddress = "https://go.example.com:9443"
     }
 
     /// The setup window as `HostStartup.showSetup()` builds it. `serverAddress` stands in for the saved address;
-    /// `editsServerAddress` opens the address field, and without it the window starts as the app's does.
+    /// `editsServerAddress` opens the address field. Without it, `HostSetup` keeps its own initial value, so the
+    /// checks see the default the app starts with.
     private func setup(_ host: HostFixture, serverAddress: String = "", editsServerAddress: Bool? = nil) -> some View {
         HostWindowLayout.permissionGuide(VStack(alignment: .leading, spacing: 18) {
             HostUpdateLocationNotice(updates: host.updates)
