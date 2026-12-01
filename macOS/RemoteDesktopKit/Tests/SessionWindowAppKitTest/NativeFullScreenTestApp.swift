@@ -1,6 +1,7 @@
 import AppKit
 import ControllerCore
 import SwiftUI
+import TestSupport
 
 @main @MainActor
 struct NativeFullScreenTestApp {
@@ -57,9 +58,7 @@ private final class NativeFullScreenCheck: NSObject, NSApplicationDelegate {
         let controller = ControllerSessionEngine(name: "控制端", installationID: "appkit-test", makePeer: { _, _ in
             throw CheckFailure("The window test does not start a peer.")
         })
-        let suite = "SessionWindowAppKitTest.\(UUID())"
-        guard let defaults = UserDefaults(suiteName: suite) else { throw CheckFailure("No test defaults.") }
-        defer { defaults.removePersistentDomain(forName: suite) }
+        let defaults = MemoryDefaults()
         let preferences = ControllerPreferences(defaults: defaults)
         let window = ObservedSessionWindow(contentRect: CGRect(x: 0, y: 0, width: 480, height: 300),
                                            controller: controller, defaults: defaults, preferences: preferences)

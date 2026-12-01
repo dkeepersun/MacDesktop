@@ -2,17 +2,16 @@ import Foundation
 import Network
 import RemoteCore
 import Testing
+import TestSupport
 
 @Test private func usesBuiltInServerAddressWhenThereIsNoOverride() throws {
-    let defaults = try #require(UserDefaults(suiteName: UUID().uuidString))
+    let defaults = MemoryDefaults()
     #expect(ServerAddress.resolve(defaults: defaults, builtInAddress: "https://remote.example:9443") ==
             "https://remote.example:9443")
 }
 
 @Test private func usesDevelopmentOverrideBeforeBuiltInServerAddress() throws {
-    let suiteName = UUID().uuidString
-    let defaults = try #require(UserDefaults(suiteName: suiteName))
-    defer { defaults.removePersistentDomain(forName: suiteName) }
+    let defaults = MemoryDefaults()
     defaults.set("192.168.1.10:8080", forKey: "serverAddress")
     #expect(ServerAddress.override(defaults: defaults) == "192.168.1.10:8080")
     #expect(ServerAddress.resolve(defaults: defaults, builtInAddress: "https://remote.example:9443") ==
@@ -26,9 +25,7 @@ import Testing
 }
 
 @Test private func savingOtherSettingsDoesNotPersistALaunchAddress() throws {
-    let suiteName = UUID().uuidString
-    let defaults = try #require(UserDefaults(suiteName: suiteName))
-    defer { defaults.removePersistentDomain(forName: suiteName) }
+    let defaults = MemoryDefaults()
     defaults.set("https://saved.example", forKey: "serverAddress")
     let launchAddress = "http://localhost:8080"
     ServerAddress.saveOverride(launchAddress, replacing: launchAddress, defaults: defaults)
@@ -62,7 +59,7 @@ import Testing
 
     var ready = ports.stream.makeAsyncIterator()
     let port = try #require(await ready.next())
-    let defaults = try #require(UserDefaults(suiteName: UUID().uuidString))
+    let defaults = MemoryDefaults()
     let address = ServerAddress.resolve(defaults: defaults, builtInAddress: "https://127.0.0.1:\(port)")
     let socket = try #require(SignalingSocket(serverAddress: address))
     let run = Task {
