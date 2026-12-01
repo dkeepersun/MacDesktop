@@ -107,13 +107,125 @@ extension SessionControlBar {
         #expect(contents.buttons.contains("全屏"))
         #expect(contents.buttons.contains("断开会话"))
         #expect(contents.controls.contains { $0.title == "键盘捕获" })
+        #expect(contents.menus.contains("发送快捷键"))
         #expect(performed == [.fullScreen, .disconnect])
+
+        // A narrow window shows only the icons; VoiceOver still reads each item's name (DKS-590).
+        let narrow = try await Snapshot.contents(waitsForFocus: false) {
+            sessionContent(fixture, presentation: presentation).frame(width: 360, height: 240)
+        }
+        #expect(narrow.menus.contains("发送快捷键"))
+        // Only the icon, so narrower than with its title: the check above is about the icon-only menu.
+        let wideMenu = try #require(contents.controls.first { $0.title == "发送快捷键" })
+        let narrowMenu = try #require(narrow.controls.first { $0.title == "发送快捷键" })
+        #expect(narrowMenu.frame.width < wideMenu.frame.width / 2)
+        #expect(narrow.buttons.contains("全屏"))
+        #expect(narrow.buttons.contains("断开会话"))
+        #expect(narrow.controls.contains { $0.title == "键盘捕获" })
 
         presentation.controlBar.hide()
         let hidden = try await Snapshot.contents(waitsForFocus: false) {
             sessionContent(fixture, presentation: presentation).frame(width: 960, height: 540)
         }
-        #expect(!hidden.controls.contains { ["键盘捕获", "全屏", "断开会话"].contains($0.title) })
+        #expect(!hidden.controls.contains { ["键盘捕获", "发送快捷键", "全屏", "断开会话"].contains($0.title) })
+    }
+
+    /// The pointer that rested at the top edge and then left the window, or a window that stopped being key, does not
+    /// bring the bar out a moment later: the way to the title bar or to another app passes the top edge (DKS-590).
+    @Test func leavingTheWindowOrItsFocusDoesNotBringTheBarOut() async throws {
+        let fixture = ControllerFixture()
+        defer { fixture.finish() }
+        try await fixture.connect(hosts: [host])
+        try await fixture.startSession(with: host)
+        let video = try await ControllerSnapshots.pictureVideo()
+        try await Snapshot.oneAtATime {
+            let window = sessionWindow(fixture, video: video)
+            defer { window.contentView = nil }
+            let content = try #require(window.contentView)
+            try await settle(content)
+            let tracker = try #require(Self.views(of: SessionPointerTracker.PointerTracker.self, in: content).first)
+            let topEdge = CGPoint(x: 480, y: 538)
+            @MainActor func rest() throws {
+                tracker.mouseMoved(with: try Self.mouse(.mouseMoved, at: topEdge, in: window))
+                #expect(window.presentation.controlBar.deadline != nil)
+            }
+            @MainActor func staysHidden(_ comment: Comment) async throws {
+                #expect(window.presentation.controlBar.deadline == nil, comment)
+                try await Task.sleep(for: SessionControlBar.revealDelay + .milliseconds(150))
+                #expect(!window.presentation.controlBar.isShown, comment)
+            }
+
+            // Out of the window over the top edge, as on the way to the title bar.
+            try rest()
+            tracker.mouseExited(with: try Self.exit(at: CGPoint(x: 480, y: 541), in: window))
+            try await staysHidden("指针移出窗口")
+
+            // Another window or app takes the focus while the pointer rests there.
+            try rest()
+            NotificationCenter.default.post(name: NSWindow.didResignKeyNotification, object: window)
+            try await staysHidden("窗口失去焦点")
+
+            // Resting there again still brings it out.
+            try rest()
+            try await waitUntil { window.presentation.controlBar.isShown }
+        }
+    }
+
+    /// Going in or out of full screen, filling the current Space or in a Space of its own, puts the bar away at once
+    /// (DKS-590). The windows are not key and never on screen: filling only sets the frame, and the Dock and the menu
+    /// bar stay as they are.
+    @Test func fullScreenPutsTheBarAway() async throws {
+        let fixture = ControllerFixture()
+        defer { fixture.finish() }
+        try await fixture.connect(hosts: [host])
+        try await fixture.startSession(with: host)
+        @MainActor func putsTheBarAway(_ window: SessionWindow, _ comment: Comment, _ change: () -> Void) {
+            window.presentation.controlBar = .shown
+            change()
+            #expect(!window.presentation.controlBar.isShown, comment)
+        }
+
+        let preferences = ControllerPreferences(defaults: fixture.defaults)
+        preferences.fullScreenMode = .currentSpace
+        let filling = SessionWindow(contentRect: CGRect(x: 0, y: 0, width: 960, height: 540),
+                                    controller: fixture.controller, defaults: fixture.defaults,
+                                    preferences: preferences)
+        defer { filling.close() }
+        try #require(filling.screen != nil)
+        putsTheBarAway(filling, "铺满当前桌面") { filling.perform(.fullScreen) }
+        #expect(filling.fillsCurrentSpace)
+        putsTheBarAway(filling, "退出铺满") { filling.perform(.fullScreen) }
+        #expect(!filling.fillsCurrentSpace)
+
+        // A Space of its own: AppKit tells the window before it moves in or out.
+        let native = SessionWindow(contentRect: CGRect(x: 0, y: 0, width: 960, height: 540),
+                                   controller: fixture.controller, defaults: fixture.defaults)
+        defer { native.close() }
+        func note(_ name: Notification.Name) -> Notification { Notification(name: name, object: native) }
+        putsTheBarAway(native, "进入原生全屏") { native.windowWillEnterFullScreen(note(NSWindow.willEnterFullScreenNotification)) }
+        native.windowDidEnterFullScreen(note(NSWindow.didEnterFullScreenNotification))
+        putsTheBarAway(native, "退出原生全屏") { native.windowWillExitFullScreen(note(NSWindow.willExitFullScreenNotification)) }
+        native.windowDidExitFullScreen(note(NSWindow.didExitFullScreenNotification))
+    }
+
+    /// The session ends while the bar is out: it goes at once, so the next session starts without it (DKS-590).
+    @Test func theSessionEndPutsTheBarAway() async throws {
+        let fixture = ControllerFixture()
+        defer { fixture.finish() }
+        try await fixture.connect(hosts: [host])
+        try await fixture.startSession(with: host)
+        let video = try await ControllerSnapshots.pictureVideo()
+        try await Snapshot.oneAtATime {
+            let window = sessionWindow(fixture, video: video)
+            defer { window.contentView = nil }
+            let content = try #require(window.contentView)
+            window.presentation.controlBar = .shown
+            try await settle(content)
+            await fixture.controller.disconnect()
+            try await waitUntil { !fixture.controller.state.active }
+            try await settle(content)
+            #expect(!window.presentation.controlBar.isShown, "会话结束")
+        }
     }
 
     /// The statistics overlay starts with five figures; 「显示全部」 adds the rest, 「复制诊断信息」 stays.
@@ -235,6 +347,13 @@ extension SessionControlBar {
                                         timestamp: ProcessInfo.processInfo.systemUptime,
                                         windowNumber: window.windowNumber, context: nil, eventNumber: 1,
                                         clickCount: type == .mouseMoved ? 0 : 1, pressure: 1))
+    }
+
+    private static func exit(at point: CGPoint, in window: NSWindow) throws -> NSEvent {
+        try #require(NSEvent.enterExitEvent(with: .mouseExited, location: point, modifierFlags: [],
+                                            timestamp: ProcessInfo.processInfo.systemUptime,
+                                            windowNumber: window.windowNumber, context: nil, eventNumber: 1,
+                                            trackingNumber: 0, userData: nil))
     }
 
     private static func statistics(seconds: Double) -> PeerStatistics {
