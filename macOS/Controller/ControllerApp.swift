@@ -110,7 +110,8 @@ struct ControllerApp: App {
     private var settings: some Scene {
         Settings {
             if isReady {
-                ControllerSettingsView(controller: controller, preferences: appDelegate.preferences, account: accountSettings)
+                ControllerSettingsView(controller: controller, preferences: appDelegate.preferences, account: accountSettings,
+                                       rename: renameController)
             } else {
                 // Before signing in, the settings hold only the Go service address (DKS-509).
                 ServerAddressSettings(controller: controller, serverAddress: serverAddressOverride, save: saveServerAddress)
@@ -136,15 +137,19 @@ struct ControllerApp: App {
         return changed
     }
 
+    /// Saving the address in the settings also tries again after a refused registration, as 「保存」 did before the
+    /// name and the address were saved apart (DKS-546).
     private var accountSettings: AccountServerSettings {
-        AccountServerSettings(
-            name: controller.name, serverAddress: serverAddressOverride, controller: controller,
-            account: appDelegate.account
-        ) { name, newAddress in
-            UserDefaults.standard.set(name, forKey: "controllerName")
-            controller.name = name
+        AccountServerSettings(serverAddress: serverAddressOverride, controller: controller,
+                              account: appDelegate.account) { newAddress in
             applyServerAddress(newAddress, retryRejectedRegistration: true)
         }
+    }
+
+    /// The name the next registration sends; 「通用」 saves it as it is typed (DKS-546).
+    private func renameController(_ name: String) {
+        UserDefaults.standard.set(name, forKey: "controllerName")
+        controller.name = name
     }
 
     private func connect(_ host: Device) {

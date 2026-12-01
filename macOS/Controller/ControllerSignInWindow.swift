@@ -92,11 +92,12 @@ struct ControllerSignInWindow: View {
     }
 }
 
-/// Only the Go service address, with 「测试连接」. The sign-in window edits it here, and it is all the settings show
-/// before signing in (DKS-509).
+/// Only the Go service address, with 「测试连接」. The sign-in window edits it here, it is all the settings show
+/// before signing in (DKS-509), and 「修改…」 in the settings opens it after signing in (DKS-546).
 struct ServerAddressSettings: View {
     let controller: ControllerSessionEngine
     @State var serverAddress: String
+    var note = "留空使用内置地址。其他设置登录后才能打开。"
     let save: (String) -> Void
     var cancel: (() -> Void)?
 
@@ -108,7 +109,7 @@ struct ServerAddressSettings: View {
                 } header: {
                     Text("Go 服务")
                 } footer: {
-                    Text("留空使用内置地址。其他设置登录后才能打开。")
+                    Text(note)
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }

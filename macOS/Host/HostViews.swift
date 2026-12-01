@@ -160,10 +160,13 @@ struct HostSettings: View {
     let signaling: HostSignaling
     let engine: HostSessionEngine
 
+    /// A grouped form like the controller's settings (DKS-546): 「启动」, 「缩略图」 (DKS-515), 「分享码」.
     var body: some View {
         Form {
-            HostLoginItemRows(loginItem: loginItem)
-            Section("控制端") {
+            Section("启动") {
+                HostLoginItemRows(loginItem: loginItem)
+            }
+            Section("缩略图") {
                 Toggle("向控制端显示屏幕缩略图",
                        isOn: Binding(get: { engine.showsThumbnails }, set: engine.setShowsThumbnails))
                 Text("没有会话时，主机每分钟截一张主显示器的小图，经 Go 服务发给同一账号的控制端，显示在主机卡片上。锁屏时不截。Go 服务只把它放在内存里。关掉后卡片立即变回占位图。")
@@ -183,8 +186,10 @@ struct HostSettings: View {
                 HostShareCodeRows(account: account, signaling: signaling)
             }
         }
-        .padding()
-        .frame(width: 440)
+        .formStyle(.grouped)
+        .scrollDisabled(true)
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(width: 480)
     }
 }
 

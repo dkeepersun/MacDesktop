@@ -2,6 +2,7 @@ import AppKit
 import ControllerCore
 import RemoteCore
 import SwiftUI
+import UniformTypeIdentifiers
 
 enum ControllerSettingsPane: String, CaseIterable, Identifiable {
     case general, keyboardAndMouse, picture, filesAndClipboard, accountAndServer
@@ -36,6 +37,8 @@ struct ControllerSettingsView: View {
     let controller: ControllerSessionEngine
     @Bindable var preferences: ControllerPreferences
     let account: AccountServerSettings
+    /// Saves a new controller name; 「通用」 calls it as the name is typed (DKS-546).
+    let rename: (String) -> Void
     @AppStorage(ControllerSettingsPane.storageKey) private var selection = ControllerSettingsPane.general
 
     var body: some View {
@@ -51,7 +54,7 @@ struct ControllerSettingsView: View {
 
     @ViewBuilder private func content(for pane: ControllerSettingsPane) -> some View {
         switch pane {
-        case .general: GeneralSettingsPane(preferences: preferences)
+        case .general: GeneralSettingsPane(controller: controller, preferences: preferences, rename: rename)
         case .keyboardAndMouse: KeyboardMouseSettingsPane(controller: controller, preferences: preferences)
         case .picture: PictureSettingsPane(controller: controller, preferences: preferences)
         case .filesAndClipboard: FilesClipboardSettingsPane(controller: controller, preferences: preferences)
@@ -61,18 +64,31 @@ struct ControllerSettingsView: View {
 }
 
 struct GeneralSettingsPane: View {
+    let controller: ControllerSessionEngine
     @Bindable var preferences: ControllerPreferences
+    let rename: (String) -> Void
 
     var body: some View {
         Form {
-            Picker("全屏方式", selection: $preferences.fullScreenMode) {
-                Text("使用独立空间（系统全屏）").tag(SessionFullScreenMode.separateSpace)
-                Text("在当前空间铺满屏幕").tag(SessionFullScreenMode.currentSpace)
+            // The name moved here from 「账号与 Go 服务」(DKS-546).
+            Section {
+                ControllerNameField(name: controller.name, rename: rename)
+            } header: {
+                Text("这台 Mac")
+            } footer: {
+                Text(ControllerNameField.note)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
-            .pickerStyle(.radioGroup)
-            Section("全屏时") {
-                Toggle("隐藏程序坞", isOn: $preferences.fullScreenHidesDock)
-                Toggle("隐藏菜单栏", isOn: $preferences.fullScreenHidesMenuBar)
+            // 「全屏方式」 and 「全屏时」 are one group (DKS-546).
+            Section("全屏") {
+                Picker("全屏方式", selection: $preferences.fullScreenMode) {
+                    Text("使用独立空间（系统全屏）").tag(SessionFullScreenMode.separateSpace)
+                    Text("在当前空间铺满屏幕").tag(SessionFullScreenMode.currentSpace)
+                }
+                .pickerStyle(.radioGroup)
+                Toggle("全屏时隐藏程序坞", isOn: $preferences.fullScreenHidesDock)
+                Toggle("全屏时隐藏菜单栏", isOn: $preferences.fullScreenHidesMenuBar)
                 Text("隐藏菜单栏时，macOS 会同时隐藏程序坞。按 ⌃⌘F 退出全屏；没隐藏菜单栏时，系统全屏中把指针移到屏幕顶部会出现标题栏和红黄绿三个按钮。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -85,6 +101,47 @@ struct GeneralSettingsPane: View {
             }
         }
         .formStyle(.grouped)
+    }
+}
+
+/// The controller name, without a 「保存」 button (DKS-546). It saves when editing ends: Return, the field losing the
+/// focus, or the pane going away with the settings window. Typing alone saves nothing, so a key typed into the name
+/// the window selected on opening changes nothing until then; Esc puts the saved name back. An empty name is not saved.
+struct ControllerNameField: View {
+    let name: String
+    let rename: (String) -> Void
+    @State private var draft: String
+    @FocusState private var isFocused: Bool
+
+    static let note = "主机和管理台显示的就是这个名字。按回车或离开输入框时保存，下次连接 Go 服务时生效。"
+
+    init(name: String, rename: @escaping (String) -> Void) {
+        self.name = name
+        self.rename = rename
+        _draft = State(initialValue: name)
+    }
+
+    var body: some View {
+        TextField("控制端名称", text: $draft)
+            .focused($isFocused)
+            .onSubmit(commit)
+            .onChange(of: isFocused) { if !isFocused { commit() } }
+            .onDisappear(perform: commit)
+            .onExitCommand { draft = name }
+    }
+
+    /// What committing `typed` saves: the trimmed name, unless it is empty or already the saved one.
+    static func nameToSave(_ typed: String, saved: String) -> String? {
+        let trimmed = typed.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty || trimmed == saved ? nil : trimmed
+    }
+
+    /// Saves the draft, then shows what is saved: an emptied field gets the name back, spaces go.
+    private func commit() {
+        let saved = Self.nameToSave(draft, saved: name)
+        if let saved { rename(saved) }
+        let shown = saved ?? name
+        if draft != shown { draft = shown }
     }
 }
 
@@ -131,40 +188,94 @@ struct KeyboardMouseSettingsPane: View {
     }
 }
 
+/// The key mapping as a table (DKS-546): 启用, 本机按键, 发给主机, 删除, with 「+」「−」 under it. 「−」 removes the
+/// selected rows; each row's own button removes that row.
 private struct KeyRemapTable: View {
     @Binding var remaps: [KeyRemap]
+    @State private var selection = Set<KeyRemap.ID>()
+
+    /// Room for the header and four rows; more rows scroll.
+    static let height: CGFloat = 156
 
     var body: some View {
-        if remaps.isEmpty {
-            Text("没有映射").foregroundStyle(.secondary)
-        }
-        ForEach($remaps) { $remap in
-            HStack(spacing: 8) {
-                Toggle("启用", isOn: $remap.isEnabled)
-                    .labelsHidden()
-                    .help(remap.isEnabled ? "停用这一行" : "启用这一行")
-                KeyChordEditor(title: "本机按键", chord: $remap.local)
-                Image(systemName: "arrow.right").foregroundStyle(.secondary).accessibilityHidden(true)
-                KeyChordEditor(title: "发给主机的按键", chord: $remap.remote)
-                Spacer(minLength: 0)
-                Button {
-                    remaps.removeAll { $0.id == remap.id }
-                } label: {
-                    Label("删除", systemImage: "minus.circle")
+        VStack(spacing: 0) {
+            Table($remaps, selection: $selection) {
+                TableColumn("启用") { $remap in
+                    Toggle("启用", isOn: $remap.isEnabled)
+                        .toggleStyle(.checkbox)
+                        .labelsHidden()
+                        .help(remap.isEnabled ? "停用这一行" : "启用这一行")
                 }
-                .labelStyle(.iconOnly)
-                .buttonStyle(.borderless)
-                .help("删除这一行")
+                .width(36)
+                TableColumn("本机按键") { $remap in
+                    KeyChordEditor(title: "本机按键", chord: $remap.local)
+                        .opacity(remap.isEnabled ? 1 : 0.55)
+                }
+                .width(min: 176, ideal: 180)
+                TableColumn("发给主机") { $remap in
+                    KeyChordEditor(title: "发给主机的按键", chord: $remap.remote)
+                        .opacity(remap.isEnabled ? 1 : 0.55)
+                }
+                .width(min: 176, ideal: 180)
+                TableColumn("删除") { $remap in
+                    let id = remap.id
+                    Button {
+                        remaps.removeAll { $0.id == id }
+                        selection.remove(id)
+                    } label: {
+                        Label("删除这一行", systemImage: "minus.circle")
+                    }
+                    .labelStyle(.iconOnly)
+                    .buttonStyle(.borderless)
+                    .help("删除这一行")
+                }
+                .width(36)
             }
-            .opacity(remap.isEnabled ? 1 : 0.55)
-        }
-        HStack {
-            Button("添加映射") {
-                remaps.append(KeyRemap(local: KeyChord(.option, "ArrowLeft"), remote: KeyChord(.command, "ArrowLeft")))
+            .tableStyle(.bordered(alternatesRowBackgrounds: true))
+            .overlay {
+                if remaps.isEmpty {
+                    Text("没有映射").foregroundStyle(.secondary)
+                }
             }
-            Button("恢复默认") { remaps = [] }
+            .frame(height: Self.height)
+            HStack(spacing: 0) {
+                Button(action: add) {
+                    Image(systemName: "plus").frame(width: 22, height: 18)
+                }
+                .help("添加映射")
+                .accessibilityLabel("添加映射")
+                Divider().frame(height: 16)
+                Button(action: removeSelected) {
+                    Image(systemName: "minus").frame(width: 22, height: 18)
+                }
+                .disabled(!remaps.contains { selection.contains($0.id) })
+                .help("删除选中的映射")
+                .accessibilityLabel("删除选中的映射")
+                Spacer()
+                // No mappings is the default.
+                Button("恢复默认") {
+                    remaps = []
+                    selection = []
+                }
+                .buttonStyle(.automatic)
                 .disabled(remaps.isEmpty)
+                .controlSize(.small)
+            }
+            .buttonStyle(.borderless)
+            .padding(.top, 6)
         }
+    }
+
+    /// A row at the end, ⌥← sent as ⌘← like 「添加映射」 before DKS-546, selected so 「−」 removes it again.
+    private func add() {
+        let row = KeyRemap(local: KeyChord(.option, "ArrowLeft"), remote: KeyChord(.command, "ArrowLeft"))
+        remaps.append(row)
+        selection = [row.id]
+    }
+
+    private func removeSelected() {
+        remaps.removeAll { selection.contains($0.id) }
+        selection = []
     }
 }
 
@@ -175,6 +286,7 @@ private struct KeyChordEditor: View {
     var body: some View {
         HStack(spacing: 2) {
             ForEach(KeyChord.Modifiers.ordered, id: \.symbol) { entry in
+                // Bordered also in a table, whose cells make buttons borderless.
                 Toggle(entry.symbol, isOn: Binding(
                     get: { chord.modifiers.contains(entry.modifier) },
                     set: { isOn in
@@ -182,6 +294,7 @@ private struct KeyChordEditor: View {
                     }
                 ))
                 .toggleStyle(.button)
+                .buttonStyle(.bordered)
                 .controlSize(.small)
             }
             Picker(title, selection: $chord.key) {
@@ -256,10 +369,7 @@ struct FilesClipboardSettingsPane: View {
             Section {
                 LabeledContent("接收文件夹") {
                     HStack {
-                        Text(verbatim: folder.path(percentEncoded: false))
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                            .help(folder.path(percentEncoded: false))
+                        ReceivingFolderLabel(folder: folder)
                         Button("选择…", action: chooseFolder)
                         Button("恢复默认") { preferences.receivingFolder = nil }
                             .disabled(preferences.receivingFolder == nil)
@@ -303,6 +413,38 @@ struct FilesClipboardSettingsPane: View {
     }
 }
 
+/// The receiving folder as the Finder shows it: its icon and name. The full path shows on hover (DKS-546).
+struct ReceivingFolderLabel: View {
+    let folder: URL
+
+    var body: some View {
+        let path = Self.path(of: folder)
+        HStack(spacing: 4) {
+            Image(nsImage: Self.icon(atPath: path))
+                .resizable()
+                .frame(width: 16, height: 16)
+                .accessibilityHidden(true)
+            Text(verbatim: Self.name(of: folder))
+                .lineLimit(1)
+                .truncationMode(.middle)
+        }
+        .help(path)
+    }
+
+    static func path(of folder: URL) -> String { folder.path(percentEncoded: false) }
+
+    /// The Finder's name for it, such as a localized one; a folder that does not exist yet gets its last component.
+    static func name(of folder: URL) -> String {
+        FileManager.default.displayName(atPath: path(of: folder))
+    }
+
+    /// A folder that does not exist yet, such as the standard one before the first transfer, still gets a folder icon.
+    private static func icon(atPath path: String) -> NSImage {
+        FileManager.default.fileExists(atPath: path)
+            ? NSWorkspace.shared.icon(forFile: path) : NSWorkspace.shared.icon(for: .folder)
+    }
+}
+
 /// What the controller says about signing out, shared by the main window and the settings.
 enum ControllerAccountText {
     static let signOutNote = "退出登录后控制端会断开，回到登录窗口。"
@@ -319,15 +461,19 @@ enum ControllerAccountText {
     }
 }
 
+/// The account and the Go service address. The address changes in the same sheet as in the sign-in window, and is
+/// saved there (DKS-546); the controller name is in 「通用」.
 struct AccountServerSettings: View {
-    @State var name: String
-    @State var serverAddress: String
-    @State private var saved = false
+    /// The Go service address the user typed; empty means the built-in one.
+    let serverAddress: String
     let controller: ControllerSessionEngine
     let account: AccountSignIn
-    let save: (String, String) -> Void
+    /// Saves a new address and registers there.
+    let saveServerAddress: (String) -> Void
+    var builtInAddress = ServerAddress.builtIn
+    @State private var editsServerAddress = false
 
-    private var trimmedName: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
+    static let serverAddressNote = "留空使用内置地址。改了地址并保存后，控制端连到新的 Go 服务，进行中的会话会断开。"
 
     var body: some View {
         Form {
@@ -346,24 +492,35 @@ struct AccountServerSettings: View {
                 }
             }
             Section("Go 服务") {
-                TextField("控制端名称", text: $name)
-                ServerAddressField(controller: controller, address: $serverAddress, name: trimmedName)
-                HStack {
-                    Button("保存") {
-                        save(trimmedName, serverAddress.trimmingCharacters(in: .whitespacesAndNewlines))
-                        saved = true
-                    }
-                    .disabled(trimmedName.isEmpty)
-                    if saved {
-                        Text("已保存").foregroundStyle(.secondary)
+                LabeledContent("Go 服务地址") {
+                    HStack {
+                        Text(verbatim: Self.addressSummary(override: serverAddress, builtIn: builtInAddress))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .textSelection(.enabled)
+                        Button("修改…") { editsServerAddress = true }
                     }
                 }
             }
         }
         .formStyle(.grouped)
-        .onChange(of: name) { saved = false }
-        .onChange(of: serverAddress) { saved = false }
-        .onDisappear { saved = false }
+        .sheet(isPresented: $editsServerAddress) {
+            ServerAddressSettings(controller: controller, serverAddress: serverAddress, note: Self.serverAddressNote) {
+                address in
+                saveServerAddress(address)
+                editsServerAddress = false
+            } cancel: {
+                editsServerAddress = false
+            }
+            .frame(width: 440)
+        }
+    }
+
+    /// The address the controller registers with: the one the user typed, or the built-in one marked as such.
+    static func addressSummary(override: String, builtIn: String) -> String {
+        let typed = ServerAddress.resolve(override: override, builtInAddress: "")
+        if !typed.isEmpty { return typed }
+        return builtIn.isEmpty ? "内置地址" : "\(builtIn)（内置地址）"
     }
 }
 

@@ -308,6 +308,34 @@ import TestSupport
     #expect(peer.keys == [.keyDown("AltLeft"), .keyDown("ArrowLeft"), .keyUp("ArrowLeft"), .keyUp("AltLeft")])
 }
 
+/// Rows that share a local chord: the first enabled one applies, as before the table (DKS-546).
+@Test(.timeLimit(.minutes(1))) @MainActor func keyRemapRowsWithTheSameLocalChordApplyTheFirstEnabledOne() async throws {
+    let first = KeyRemap(local: KeyChord(.option, "KeyA"), remote: KeyChord(.command, "KeyA"))
+    let second = KeyRemap(local: KeyChord(.option, "KeyA"), remote: KeyChord(.control, "KeyB"))
+    let session = try await SettingsSession(settings: ControllerSessionSettings(keyRemaps: [first, second]))
+    defer { session.finish() }
+    try await session.start()
+    let keyboard = session.keyboard
+
+    keyboard.press("AltLeft")
+    keyboard.press("KeyA")
+    keyboard.press("KeyA", down: false)
+    keyboard.press("AltLeft", down: false)
+    #expect(session.peer.keys.filter { if case .keyDown = $0 { true } else { false } }
+        == [.keyDown("AltLeft"), .keyDown("MetaLeft"), .keyDown("KeyA"), .keyDown("AltLeft")])
+
+    session.peer.clearInput()
+    var disabled = first
+    disabled.isEnabled = false
+    session.controller.sessionSettings.keyRemaps = [disabled, second]
+    keyboard.press("AltLeft")
+    keyboard.press("KeyA")
+    keyboard.press("KeyA", down: false)
+    keyboard.press("AltLeft", down: false)
+    #expect(session.peer.keys.filter { if case .keyDown = $0 { true } else { false } }
+        == [.keyDown("AltLeft"), .keyDown("ControlLeft"), .keyDown("KeyB"), .keyDown("AltLeft")])
+}
+
 @Test(.timeLimit(.minutes(1))) @MainActor func keyRemapDoesNotRepressAModifierReleasedFirst() async throws {
     let remap = KeyRemap(local: KeyChord(.command, "KeyQ"), remote: KeyChord([.control, .shift], "KeyQ"))
     let session = try await SettingsSession(settings: ControllerSessionSettings(keyRemaps: [remap]))

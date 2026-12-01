@@ -6,6 +6,7 @@ import Network
 @testable import RemoteCore
 import SwiftUI
 import Testing
+import TestSupport
 import WebRTC
 
 // DKS-516: every screen of the controller, light and dark, rendered off screen with fake data.
@@ -223,7 +224,7 @@ private let customAddress = "https://go.example.com:9443"
         let fixture = ControllerFixture()
         try await fixture.connect(hosts: [])
         let preferences = ControllerPreferences(defaults: fixture.defaults)
-        preferences.session.keyRemaps = [KeyRemap(local: KeyChord(.option, "ArrowLeft"), remote: KeyChord(.command, "ArrowLeft"))]
+        preferences.session.keyRemaps = Self.keyRemaps
         for (index, pane) in ControllerSettingsPane.allCases.enumerated() {
             let slug = switch pane {
             case .general: "general"
@@ -233,29 +234,239 @@ private let customAddress = "https://go.example.com:9443"
             case .accountAndServer: "account-go-service"
             }
             try await Snapshot.take("controller-settings-\(index + 1)-\(slug)", window: { _ in
-                settingsWindow(selecting: index) { pane in
-                    switch pane {
-                    case .general: AnyView(GeneralSettingsPane(preferences: preferences))
-                    case .keyboardAndMouse:
-                        AnyView(KeyboardMouseSettingsPane(controller: fixture.controller, preferences: preferences))
-                    case .picture: AnyView(PictureSettingsPane(controller: fixture.controller, preferences: preferences))
-                    case .filesAndClipboard:
-                        AnyView(FilesClipboardSettingsPane(controller: fixture.controller, preferences: preferences))
-                    case .accountAndServer:
-                        AnyView(AccountServerSettings(name: fixture.controller.name, serverAddress: "",
-                                                      controller: fixture.controller, account: fixture.account,
-                                                      save: { _, _ in }))
-                    }
-                }
+                settingsWindow(selecting: index) { settingsPane($0, fixture, preferences) }
             })
         }
-        fixture.finish()
 
         let signedOut = ControllerFixture(signedIn: false)
         try await Snapshot.take("controller-settings-6-before-sign-in", .window("设置")) {
             ServerAddressSettings(controller: signedOut.controller, serverAddress: "", save: { _ in })
                 .frame(width: 440)
         }
+
+        // No mappings yet (DKS-546).
+        let empty = ControllerPreferences(defaults: fixture.defaults)
+        empty.session.keyRemaps = []
+        try await Snapshot.take("controller-settings-7-key-mapping-empty", window: { _ in
+            settingsWindow(selecting: 1) { settingsPane($0, fixture, empty) }
+        })
+
+        // 「修改…」 in 「账号与 Go 服务」 opens the sign-in window's sheet, with its own note (DKS-546).
+        try await Snapshot.take("controller-settings-8-server-address-sheet") {
+            ServerAddressSettings(controller: fixture.controller, serverAddress: customAddress,
+                                  note: AccountServerSettings.serverAddressNote, save: { _ in }, cancel: {})
+                .frame(width: 440)
+        }
+        try await Snapshot.take("controller-settings-9-custom-address", window: { _ in
+            settingsWindow(selecting: 4) { settingsPane($0, fixture, preferences, serverAddress: customAddress) }
+        })
+        fixture.finish()
+    }
+
+    /// Three mappings, the second one off (DKS-546).
+    private static let keyRemaps = [
+        KeyRemap(local: KeyChord(.option, "ArrowLeft"), remote: KeyChord(.command, "ArrowLeft")),
+        KeyRemap(isEnabled: false, local: KeyChord(.option, "ArrowRight"), remote: KeyChord(.command, "ArrowRight")),
+        KeyRemap(local: KeyChord(.command, "KeyQ"), remote: KeyChord([.control, .shift], "KeyQ")),
+    ]
+
+    private func settingsPane(
+        _ pane: ControllerSettingsPane, _ fixture: ControllerFixture, _ preferences: ControllerPreferences,
+        serverAddress: String = ""
+    ) -> AnyView {
+        switch pane {
+        case .general:
+            AnyView(GeneralSettingsPane(controller: fixture.controller, preferences: preferences, rename: { _ in }))
+        case .keyboardAndMouse:
+            AnyView(KeyboardMouseSettingsPane(controller: fixture.controller, preferences: preferences))
+        case .picture: AnyView(PictureSettingsPane(controller: fixture.controller, preferences: preferences))
+        case .filesAndClipboard:
+            AnyView(FilesClipboardSettingsPane(controller: fixture.controller, preferences: preferences))
+        case .accountAndServer:
+            AnyView(AccountServerSettings(serverAddress: serverAddress, controller: fixture.controller,
+                                          account: fixture.account, saveServerAddress: { _ in },
+                                          builtInAddress: builtInAddress))
+        }
+    }
+
+    /// What the settings panes hold beyond the picture (DKS-546): the name in 「通用」 and no 「保存」 for it, the address
+    /// behind 「修改…」, the receiving folder by name, and the key mapping as a table.
+    @Test func settingsPanesGroupTheirSettings() async throws {
+        let fixture = ControllerFixture()
+        try await fixture.connect(hosts: [])
+        defer { fixture.finish() }
+        let preferences = ControllerPreferences(defaults: fixture.defaults)
+        preferences.session.keyRemaps = Self.keyRemaps
+
+        // 「这台 Mac」 first, then 「全屏」 with 「全屏方式」 in it.
+        let general = try await Snapshot.contents(waitsForFocus: false) { pane(.general, fixture, preferences) }
+        #expect(general.headings == ["这台 Mac", "全屏", "会话"])
+        #expect(general.fields.map(\.value) == [fixture.controller.name])
+        let name = try #require(general.text("控制端名称"))
+        let mode = try #require(general.text("全屏方式"))
+        let hidesDock = try #require(general.text("全屏时隐藏程序坞"))
+        // Accessibility frames count y upwards.
+        #expect(name.frame.minY > mode.frame.maxY && mode.frame.minY > hidesDock.frame.maxY)
+
+        let account = try await Snapshot.contents(waitsForFocus: false) {
+            pane(.accountAndServer, fixture, preferences)
+        }
+        #expect(account.headings == ["账号", "Go 服务"])
+        #expect(account.fields.isEmpty)
+        #expect(account.buttons.contains("修改…") && !account.buttons.contains("保存"))
+        #expect(account.contains("\(builtInAddress)（内置地址）"))
+        let custom = try await Snapshot.contents(waitsForFocus: false) {
+            pane(.accountAndServer, fixture, preferences, serverAddress: " \(customAddress) ")
+        }
+        #expect(custom.contains(customAddress))
+
+        let files = try await Snapshot.contents(waitsForFocus: false) {
+            pane(.filesAndClipboard, fixture, preferences)
+        }
+        let standard = LocalReceivingFolder.standard(for: .controller).directory
+        #expect(files.contains(standard.lastPathComponent))
+        let parent = standard.deletingLastPathComponent().path(percentEncoded: false)
+        #expect(!files.texts.contains { $0.value.contains(parent) })
+
+        let keyboard = try await Snapshot.contents(waitsForFocus: false) {
+            pane(.keyboardAndMouse, fixture, preferences)
+        }
+        #expect(keyboard.tables.map(\.columns) == [["启用", "本机按键", "发给主机", "删除"]])
+        #expect(keyboard.tables.map(\.rows) == [Self.keyRemaps.count])
+        #expect(["添加映射", "删除选中的映射", "恢复默认"].allSatisfy(keyboard.buttons.contains))
+        #expect(!keyboard.contains("没有映射"))
+
+        let empty = ControllerPreferences(defaults: MemoryDefaults())
+        let noMappings = try await Snapshot.contents(waitsForFocus: false) {
+            pane(.keyboardAndMouse, fixture, empty)
+        }
+        #expect(noMappings.tables.map(\.rows) == [0])
+        #expect(noMappings.contains("没有映射"))
+    }
+
+    /// The key mapping table's controls change the saved mappings as the rows did before DKS-546: 「+」 adds ⌥← → ⌘←,
+    /// 「−」 removes the selected row, a row's own button removes it, the checkbox turns it off, a modifier button
+    /// adds that modifier, 「恢复默认」 leaves none. Pressed through the accessibility tree.
+    @Test func keyMappingTableEditsTheSavedMappings() async throws {
+        let fixture = ControllerFixture()
+        try await fixture.connect(hosts: [])
+        defer { fixture.finish() }
+        let defaults = MemoryDefaults()
+        let preferences = ControllerPreferences(defaults: defaults)
+        func table(_ presses: [Snapshot.Press]) async throws {
+            _ = try await Snapshot.contents(waitsForFocus: false, pressing: presses) {
+                pane(.keyboardAndMouse, fixture, preferences)
+            }
+            // Saved as soon as it changed.
+            #expect(ControllerPreferences(defaults: defaults).session.keyRemaps == preferences.session.keyRemaps)
+        }
+        let added = (KeyChord(.option, "ArrowLeft"), KeyChord(.command, "ArrowLeft"))
+
+        // The second 「+」 selects the second row, and 「−」 removes only that one.
+        try await table([.button("添加映射"), .button("添加映射"), .button("删除选中的映射")])
+        let first = try #require(preferences.session.keyRemaps.first)
+        #expect(preferences.session.keyRemaps.count == 1)
+        #expect(first.isEnabled && first.local == added.0 && first.remote == added.1)
+
+        preferences.session.keyRemaps = Self.keyRemaps
+        try await table([.checkBox("启用")])
+        #expect(preferences.session.keyRemaps.map(\.isEnabled) == [false, false, true])
+        #expect(preferences.session.keyRemaps.map(\.local) == Self.keyRemaps.map(\.local))
+
+        preferences.session.keyRemaps = Self.keyRemaps
+        try await table([.checkBox("⌘")])
+        #expect(preferences.session.keyRemaps.first?.local == KeyChord([.option, .command], "ArrowLeft"))
+        #expect(Array(preferences.session.keyRemaps.dropFirst()) == Array(Self.keyRemaps.dropFirst()))
+
+        preferences.session.keyRemaps = Self.keyRemaps
+        try await table([.button("删除这一行")])
+        #expect(preferences.session.keyRemaps == Array(Self.keyRemaps.dropFirst()))
+
+        try await table([.button("恢复默认")])
+        #expect(preferences.session.keyRemaps.isEmpty)
+    }
+
+    /// The controller name saves only when editing ends (DKS-546): typing alone saves nothing, Return saves, Esc
+    /// puts the saved name back, the field losing the focus saves, the settings window closing saves, an emptied
+    /// field saves nothing. Typed into the field the settings window focuses on opening, as the field editor gets it.
+    @Test func controllerNameSavesOnlyWhenEditingEnds() async throws {
+        let fixture = ControllerFixture()
+        try await fixture.connect(hosts: [])
+        defer { fixture.finish() }
+        let original = fixture.controller.name
+        var saved: [String] = []
+        let preferences = ControllerPreferences(defaults: MemoryDefaults())
+        let window = settingsWindow(selecting: 0) { pane in
+            guard pane == .general else { return settingsPane(pane, fixture, preferences) }
+            // Like the app: the saved name is the engine's, which the field shows.
+            return AnyView(GeneralSettingsPane(controller: fixture.controller, preferences: preferences) {
+                saved.append($0)
+                fixture.controller.name = $0
+            })
+        }
+        defer { window.contentViewController = nil }
+        window.contentView?.layoutSubtreeIfNeeded()
+        func editor() async throws -> NSTextView {
+            for _ in 0..<200 {
+                if let editor = window.firstResponder as? NSTextView, editor.delegate is NSTextField { return editor }
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            throw CancellationError()
+        }
+        func settle() async throws {
+            window.contentView?.layoutSubtreeIfNeeded()
+            try await Task.sleep(for: .milliseconds(60))
+        }
+        func field() async throws -> String { try #require(try await editor().delegate as? NSTextField).stringValue }
+        func type(_ text: String) async throws {
+            let editor = try await editor()
+            editor.selectAll(nil)
+            editor.insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0))
+            try await settle()
+        }
+
+        // The window opens with the name selected; a stray key replaces it in the field only.
+        try await type("x")
+        #expect(saved.isEmpty)
+        #expect(try await field() == "x")
+        // Esc: the saved name again, and nothing saved when editing then ends.
+        try await editor().doCommand(by: #selector(NSResponder.cancelOperation(_:)))
+        try await settle()
+        #expect(try await field() == original)
+        try await type("  新名字 ")
+        #expect(saved.isEmpty)
+        try await editor().doCommand(by: #selector(NSResponder.insertNewline(_:)))
+        try await settle()
+        #expect(saved == ["新名字"])
+
+        // Losing the focus saves; an emptied field does not, and gets the name back.
+        let nameField = try #require(try await editor().delegate as? NSTextField)
+        try await type("第二个名字")
+        window.makeFirstResponder(nil)
+        try await settle()
+        #expect(saved == ["新名字", "第二个名字"])
+        window.makeFirstResponder(nameField)
+        try await type("")
+        window.makeFirstResponder(nil)
+        try await settle()
+        #expect(saved == ["新名字", "第二个名字"])
+        #expect(nameField.stringValue == "第二个名字")
+
+        // Closing the settings window saves what was typed.
+        window.makeFirstResponder(nameField)
+        try await type("第三个名字")
+        window.contentViewController = nil
+        try await settle()
+        #expect(saved == ["新名字", "第二个名字", "第三个名字"])
+    }
+
+    private func pane(
+        _ pane: ControllerSettingsPane, _ fixture: ControllerFixture, _ preferences: ControllerPreferences,
+        serverAddress: String = ""
+    ) -> some View {
+        settingsPane(pane, fixture, preferences, serverAddress: serverAddress)
+            .frame(width: 560)
+            .fixedSize(horizontal: false, vertical: true)
     }
 
     /// The settings scene: SwiftUI turns the panes into the toolbar of an `NSTabViewController`.
