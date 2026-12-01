@@ -91,11 +91,14 @@ jobs:
         run: |
           version=v0.11.0
           asset="shellcheck-$version.darwin.aarch64.tar.xz"
-          archive="$(python3 scripts/cached_download.py "$asset" \
-            "https://github.com/koalaman/shellcheck/releases/download/$version/$asset" \
-            56affdd8de5527894dca6dc3d7e0a99a873b0f004d7aabc30ae407d3f48b0a79)"
+          # cached_download.py writes the bytes it checked to stdout. A step without `shell:` runs
+          # `bash -e` without pipefail, so a failed download would otherwise reach tar as empty input.
+          set -o pipefail
           mkdir -p .cache/shellcheck
-          tar -xJf "$archive" -C .cache/shellcheck
+          python3 scripts/cached_download.py "$asset" \
+            "https://github.com/koalaman/shellcheck/releases/download/$version/$asset" \
+            56affdd8de5527894dca6dc3d7e0a99a873b0f004d7aabc30ae407d3f48b0a79 |
+            tar -xJf - -C .cache/shellcheck
           printf '%s\n' "$PWD/.cache/shellcheck/shellcheck-$version" >> "$GITHUB_PATH"
 
       - name: Verify

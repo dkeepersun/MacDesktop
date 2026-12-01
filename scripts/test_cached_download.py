@@ -7,7 +7,6 @@ bytes, `ok` writes the expected payload. A call the plan does not cover fails th
 import hashlib
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -29,6 +28,7 @@ root = Path(os.environ["FAKE_CURL_ROOT"])
 args = sys.argv[1:]
 with (root / "calls").open("a") as log:
     print(args[-1], file=log)
+(root / "arguments").write_text(" ".join(args))
 plan = (root / "plan").read_text().split() if (root / "plan").exists() else []
 calls = len((root / "calls").read_text().splitlines())
 outcome = plan[calls - 1] if calls <= len(plan) else "unplanned"
@@ -76,7 +76,7 @@ class FakeCurlTest(unittest.TestCase):
         return (self.root / "calls").read_text().splitlines()
 
     def cached_path(self):
-        return self.cache / f"{SHA256[:12]}-tool.tar.xz"
+        return cached_download.cached_path("tool.tar.xz", SHA256)
 
     def leftovers(self):
         return sorted(path.name for path in self.cache.iterdir() if path != self.cached_path())
@@ -87,16 +87,15 @@ class CachedDownloadTest(FakeCurlTest):
         self.cache.mkdir()
         self.cached_path().write_bytes(PAYLOAD)
 
-        self.assertEqual(cached_download.fetch("tool.tar.xz", URL, SHA256), self.cached_path())
+        self.assertEqual(cached_download.fetch("tool.tar.xz", URL, SHA256), PAYLOAD)
         self.assertEqual(self.calls(), [])
 
     def test_a_first_download_is_cached_and_reused(self):
         self.plan("ok")
 
-        path = cached_download.fetch("tool.tar.xz", URL, SHA256)
-        self.assertEqual(path, self.cached_path())
-        self.assertEqual(path.read_bytes(), PAYLOAD)
-        self.assertEqual(cached_download.fetch("tool.tar.xz", URL, SHA256), path)
+        self.assertEqual(cached_download.fetch("tool.tar.xz", URL, SHA256), PAYLOAD)
+        self.assertEqual(self.cached_path().read_bytes(), PAYLOAD)
+        self.assertEqual(cached_download.fetch("tool.tar.xz", URL, SHA256), PAYLOAD)
         self.assertEqual(self.calls(), [URL])
         self.assertEqual(self.sleeps, [])
 
@@ -105,13 +104,15 @@ class CachedDownloadTest(FakeCurlTest):
         self.cached_path().write_bytes(b"damaged")
         self.plan("ok")
 
-        self.assertEqual(cached_download.fetch("tool.tar.xz", URL, SHA256).read_bytes(), PAYLOAD)
+        self.assertEqual(cached_download.fetch("tool.tar.xz", URL, SHA256), PAYLOAD)
+        self.assertEqual(self.cached_path().read_bytes(), PAYLOAD)
         self.assertEqual(self.calls(), [URL])
 
     def test_failed_downloads_are_retried_a_few_seconds_apart(self):
         self.plan("fail", "fail", "ok")
 
-        self.assertEqual(cached_download.fetch("tool.tar.xz", URL, SHA256).read_bytes(), PAYLOAD)
+        self.assertEqual(cached_download.fetch("tool.tar.xz", URL, SHA256), PAYLOAD)
+        self.assertEqual(self.cached_path().read_bytes(), PAYLOAD)
         self.assertEqual(len(self.calls()), 3)
         self.assertEqual(len(self.sleeps), 2)
         for delay in self.sleeps:
@@ -122,7 +123,8 @@ class CachedDownloadTest(FakeCurlTest):
     def test_a_download_with_the_wrong_checksum_is_retried(self):
         self.plan("bad", "ok")
 
-        self.assertEqual(cached_download.fetch("tool.tar.xz", URL, SHA256).read_bytes(), PAYLOAD)
+        self.assertEqual(cached_download.fetch("tool.tar.xz", URL, SHA256), PAYLOAD)
+        self.assertEqual(self.cached_path().read_bytes(), PAYLOAD)
         self.assertEqual(len(self.calls()), 2)
 
     def test_three_failed_retries_report_every_attempt(self):
@@ -139,12 +141,20 @@ class CachedDownloadTest(FakeCurlTest):
         self.assertEqual(len(self.sleeps), 3)
         self.assertEqual(self.leftovers(), [])
 
-    def test_the_command_line_prints_the_cached_path_or_a_clear_error(self):
+    def test_curl_gives_up_on_a_stalled_connection(self):
+        self.plan("ok")
+
+        cached_download.fetch("tool.tar.xz", URL, SHA256)
+        arguments = (self.root / "arguments").read_text().split()
+        self.assertEqual(arguments[arguments.index("--connect-timeout") + 1], "15")
+        self.assertEqual(arguments[arguments.index("--max-time") + 1], "120")
+
+    def test_the_command_line_writes_the_checked_file_or_a_clear_error(self):
         self.cache.mkdir()
         self.cached_path().write_bytes(PAYLOAD)
         command = [sys.executable, str(REPO / "scripts/cached_download.py"), "tool.tar.xz", URL, SHA256]
-        found = subprocess.run(command, capture_output=True, text=True, check=True)
-        self.assertEqual(found.stdout.strip(), str(self.cached_path()))
+        found = subprocess.run(command, capture_output=True, check=True)
+        self.assertEqual(found.stdout, PAYLOAD)
         self.assertEqual(self.calls(), [])
 
         self.cached_path().unlink()
@@ -162,12 +172,16 @@ class CachedDownloadTest(FakeCurlTest):
 class IconCheckOfflineTest(FakeCurlTest):
     @classmethod
     def setUpClass(cls):
-        # The real renderer, from the real cache; this downloads it only if it is not cached yet.
-        cls.archive = generate_app_icons.renderer_archive()
+        # The real renderer from the real cache. scripts/verify.sh runs this after
+        # `generate_app_icons.py --check`, which has cached it; run on its own with an empty cache,
+        # this one call downloads it.
+        cls.release = generate_app_icons.renderer_release()
+        cls.archive = cached_download.fetch(*cls.release)
 
     def test_icon_check_passes_offline_with_a_cached_renderer(self):
+        name, _, sha256 = self.release
         self.cache.mkdir()
-        shutil.copy2(self.archive, self.cache / self.archive.name)
+        cached_download.cached_path(name, sha256).write_bytes(self.archive)
 
         result = subprocess.run(
             [sys.executable, str(REPO / "scripts/generate_app_icons.py"), "--check"],

@@ -1,6 +1,7 @@
 """Render or check the macOS AppIcon sets from the editable SVGs."""
 
 import argparse
+import io
 import json
 import platform
 import struct
@@ -26,20 +27,21 @@ CATALOG_INFO = {"author": "xcode", "version": 1}
 MENU_BAR_IMAGES = {"Host": ("HostMenuBar", "MenuBarIcon", 18)}
 
 
-def renderer_archive() -> Path:
-    """The pinned resvg release for this Mac; a matching cached copy is used without the network (DKS-563)."""
+def renderer_release() -> tuple[str, str, str]:
+    """Cache name, URL and SHA-256 of the pinned resvg release for this Mac."""
     machine = platform.machine()
     if platform.system() != "Darwin" or machine not in RESVG_RELEASES:
         raise ValueError("Run the icon generator on an Apple silicon or Intel Mac")
     arch, checksum = RESVG_RELEASES[machine]
     url = f"https://github.com/linebender/resvg/releases/download/v{RESVG_VERSION}/resvg-macos-{arch}.zip"
-    return cached_download.fetch(f"resvg-{RESVG_VERSION}-macos-{arch}.zip", url, checksum)
+    return f"resvg-{RESVG_VERSION}-macos-{arch}.zip", url, checksum
 
 
 def unpack_renderer(workdir: Path) -> Path:
-    archive = renderer_archive()
+    # The archive's checked bytes; a matching cached copy is used without the network (DKS-563).
+    archive = cached_download.fetch(*renderer_release())
     executable = workdir / "resvg"
-    with zipfile.ZipFile(archive) as release:
+    with zipfile.ZipFile(io.BytesIO(archive)) as release:
         executable.write_bytes(release.read("resvg"))
     executable.chmod(0o755)
     return executable
