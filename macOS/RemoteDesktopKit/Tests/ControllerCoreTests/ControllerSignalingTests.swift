@@ -11,6 +11,7 @@ import Security
 import Synchronization
 import SwiftUI
 import Testing
+import TestSupport
 @preconcurrency import WebRTC
 
 @Test(.timeLimit(.minutes(1))) @MainActor func serverStatusWaitsForRegistrationAndRecoversAfterConnectionFails() async throws {
@@ -486,9 +487,7 @@ private struct TestSessionVideoSurface: NSViewRepresentable {
         }
 
         _ = NSApplication.shared
-        let suiteName = "SessionWindowTests.\(UUID())"
-        let defaults = try #require(UserDefaults(suiteName: suiteName))
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let defaults = MemoryDefaults()
         let windowRect = CGRect(x: 0, y: 0, width: 480, height: 300)
         let window = FocusedSessionTestWindow(contentRect: windowRect, controller: fixture.controller, defaults: defaults)
         defer { window.contentView = nil; window.close() }
@@ -1109,9 +1108,7 @@ private struct TestSessionVideoSurface: NSViewRepresentable {
 
 @Test(.timeLimit(.minutes(1)), arguments: [false, true])
 @MainActor func accountRequiredWaitsForASignInOrAnExplicitRetry(usesOverride: Bool) async throws {
-    let suiteName = UUID().uuidString
-    let defaults = try #require(UserDefaults(suiteName: suiteName))
-    defer { defaults.removePersistentDomain(forName: suiteName) }
+    let defaults = MemoryDefaults()
     let builtInAddress = "https://remote.example:9443"
     let developmentAddress = "http://127.0.0.1:8080"
     if usesOverride { defaults.set(developmentAddress, forKey: "serverAddress") }
@@ -1155,9 +1152,7 @@ private struct TestSessionVideoSurface: NSViewRepresentable {
 }
 
 @Test(.timeLimit(.minutes(1))) @MainActor func hostActivityRecordsObservedPresenceAndEstablishedSessionsAcrossLaunches() async throws {
-    let suiteName = UUID().uuidString
-    let defaults = try #require(UserDefaults(suiteName: suiteName))
-    defer { defaults.removePersistentDomain(forName: suiteName) }
+    let defaults = MemoryDefaults()
     let connection = FakeSignalingConnection()
     let peer = AnswerPeer()
     let seenAt = Date(timeIntervalSince1970: 1_000)
@@ -1202,9 +1197,7 @@ private struct TestSessionVideoSurface: NSViewRepresentable {
 
 @Test(.timeLimit(.minutes(1)), arguments: [false, true])
 @MainActor func reopeningShowsTheLastOnlineObservation(afterSignalingLoss: Bool) async throws {
-    let suiteName = UUID().uuidString
-    let defaults = try #require(UserDefaults(suiteName: suiteName))
-    defer { defaults.removePersistentDomain(forName: suiteName) }
+    let defaults = MemoryDefaults()
     let first = FakeSignalingConnection()
     let reopened = FakeSignalingConnection()
     let clock = ReconnectClock()

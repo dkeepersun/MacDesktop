@@ -4,13 +4,9 @@ import Foundation
 import Network
 import RemoteCore
 import Testing
+import TestSupport
 
-@MainActor private func isolatedDefaults() -> UserDefaults {
-    let suite = "ControllerSettingsTests-\(UUID().uuidString)"
-    let defaults = UserDefaults(suiteName: suite)!
-    defaults.removePersistentDomain(forName: suite)
-    return defaults
-}
+@MainActor private func isolatedDefaults() -> UserDefaults { MemoryDefaults() }
 
 @Test @MainActor func controllerPreferencesStartWithTheTicketDefaults() {
     let preferences = ControllerPreferences(defaults: isolatedDefaults())

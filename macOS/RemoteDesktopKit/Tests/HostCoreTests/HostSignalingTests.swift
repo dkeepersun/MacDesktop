@@ -9,6 +9,7 @@ import OSLog
 import RemoteCore
 import Synchronization
 import Testing
+import TestSupport
 
 @Test func hostRegistrationUsesHostRole() {
     let message = HostSignaling.registration(name: "Mac mini", installationID: "host-1")
@@ -6594,7 +6595,7 @@ private let thumbnailWallClock = Date(timeIntervalSince1970: 1_800_000_000)
     let host: HostSessionEngine
 
     init(defaults: UserDefaults? = nil) {
-        let defaults = defaults ?? UserDefaults(suiteName: "HostThumbnailTests-\(UUID().uuidString)")!
+        let defaults = defaults ?? MemoryDefaults()
         self.defaults = defaults
         let (clock, peer, capture) = (clock, peer, capture)
         host = HostSessionEngine(

@@ -1,15 +1,14 @@
 import Foundation
 @testable import HostCore
 import Testing
+import TestSupport
 
 private let installed = "/Applications/MacDesktop Host.app"
 private let renamedFrom = "/Applications/Host.app"
 
 /// DKS-510: a host that has not signed in does not turn launch at login on.
 @Test @MainActor func hostRegistersLoginItemOnlyAtTheFirstSignIn() throws {
-    let suite = "HostLoginItemSettingsTests.\(UUID())"
-    let defaults = try #require(UserDefaults(suiteName: suite))
-    defer { defaults.removePersistentDomain(forName: suite) }
+    let defaults = MemoryDefaults()
     let access = RecordingLoginItemAccess()
 
     let signedOut = HostLoginItemSettings(access: access, defaults: defaults, bundlePath: installed)
@@ -30,9 +29,7 @@ private let renamedFrom = "/Applications/Host.app"
 }
 
 @Test @MainActor func hostRetriesFailedLoginItemRegistrationOnNextLaunch() throws {
-    let suite = "HostLoginItemSettingsTests.\(UUID())"
-    let defaults = try #require(UserDefaults(suiteName: suite))
-    defer { defaults.removePersistentDomain(forName: suite) }
+    let defaults = MemoryDefaults()
     let access = RecordingLoginItemAccess()
     access.statusAfterRegister = .notRegistered
     access.registrationFails = true
@@ -51,9 +48,7 @@ private let renamedFrom = "/Applications/Host.app"
 }
 
 @Test @MainActor func hostLeavesLoginItemAloneWhileItsLocationIsUnchanged() throws {
-    let suite = "HostLoginItemSettingsTests.\(UUID())"
-    let defaults = try #require(UserDefaults(suiteName: suite))
-    defer { defaults.removePersistentDomain(forName: suite) }
+    let defaults = MemoryDefaults()
     let access = RecordingLoginItemAccess()
 
     HostLoginItemSettings(access: access, defaults: defaults, bundlePath: installed).launchSignedIn()
@@ -67,9 +62,7 @@ private let renamedFrom = "/Applications/Host.app"
 /// DKS-506: the system's login item record keeps the app's path, so after Host.app is replaced by
 /// MacDesktop Host.app it would still point at the deleted copy.
 @Test @MainActor func hostReregistersLoginItemAfterTheAppMoves() throws {
-    let suite = "HostLoginItemSettingsTests.\(UUID())"
-    let defaults = try #require(UserDefaults(suiteName: suite))
-    defer { defaults.removePersistentDomain(forName: suite) }
+    let defaults = MemoryDefaults()
     let access = RecordingLoginItemAccess()
     HostLoginItemSettings(access: access, defaults: defaults, bundlePath: renamedFrom).launchSignedIn()
 
@@ -85,9 +78,7 @@ private let renamedFrom = "/Applications/Host.app"
 
 /// macOS may ask for approval again after the new registration; that registration still counts.
 @Test @MainActor func hostDoesNotReregisterALoginItemWaitingForApproval() throws {
-    let suite = "HostLoginItemSettingsTests.\(UUID())"
-    let defaults = try #require(UserDefaults(suiteName: suite))
-    defer { defaults.removePersistentDomain(forName: suite) }
+    let defaults = MemoryDefaults()
     let access = RecordingLoginItemAccess()
     HostLoginItemSettings(access: access, defaults: defaults, bundlePath: renamedFrom).launchSignedIn()
     access.statusAfterRegister = .requiresApproval
@@ -112,9 +103,7 @@ private let renamedFrom = "/Applications/Host.app"
     "/Users/dk/Library/Developer/Xcode/DerivedData/RemoteDesktop/Build/Products/Debug/MacDesktop Host.app",
 ])
 @MainActor func hostReregistersLoginItemOnlyFromAnApplicationsFolder(elsewhere: String) throws {
-    let suite = "HostLoginItemSettingsTests.\(UUID())"
-    let defaults = try #require(UserDefaults(suiteName: suite))
-    defer { defaults.removePersistentDomain(forName: suite) }
+    let defaults = MemoryDefaults()
     let access = RecordingLoginItemAccess()
     HostLoginItemSettings(access: access, defaults: defaults, bundlePath: installed).launchSignedIn()
 
@@ -130,9 +119,7 @@ private let renamedFrom = "/Applications/Host.app"
 
 /// Versions before DKS-506 registered the login item without recording where the app was.
 @Test @MainActor func hostReregistersLoginItemRegisteredByAnEarlierVersion() throws {
-    let suite = "HostLoginItemSettingsTests.\(UUID())"
-    let defaults = try #require(UserDefaults(suiteName: suite))
-    defer { defaults.removePersistentDomain(forName: suite) }
+    let defaults = MemoryDefaults()
     defaults.set(true, forKey: "hostLoginItemInitialized")
     let access = RecordingLoginItemAccess()
     access.status = .enabled
@@ -145,9 +132,7 @@ private let renamedFrom = "/Applications/Host.app"
 }
 
 @Test @MainActor func hostKeepsLoginItemOffAfterTheAppMoves() throws {
-    let suite = "HostLoginItemSettingsTests.\(UUID())"
-    let defaults = try #require(UserDefaults(suiteName: suite))
-    defer { defaults.removePersistentDomain(forName: suite) }
+    let defaults = MemoryDefaults()
     let access = RecordingLoginItemAccess()
     let first = HostLoginItemSettings(access: access, defaults: defaults, bundlePath: renamedFrom)
     first.launchSignedIn()
@@ -161,9 +146,7 @@ private let renamedFrom = "/Applications/Host.app"
 }
 
 @Test @MainActor func hostKeepsTheOldLoginItemWhenUnregisteringItFails() throws {
-    let suite = "HostLoginItemSettingsTests.\(UUID())"
-    let defaults = try #require(UserDefaults(suiteName: suite))
-    defer { defaults.removePersistentDomain(forName: suite) }
+    let defaults = MemoryDefaults()
     let access = RecordingLoginItemAccess()
     HostLoginItemSettings(access: access, defaults: defaults, bundlePath: renamedFrom).launchSignedIn()
     access.unregistrationFails = true
@@ -180,9 +163,7 @@ private let renamedFrom = "/Applications/Host.app"
 }
 
 @Test @MainActor func hostReportsALoginItemLostWhileReregistering() throws {
-    let suite = "HostLoginItemSettingsTests.\(UUID())"
-    let defaults = try #require(UserDefaults(suiteName: suite))
-    defer { defaults.removePersistentDomain(forName: suite) }
+    let defaults = MemoryDefaults()
     let access = RecordingLoginItemAccess()
     HostLoginItemSettings(access: access, defaults: defaults, bundlePath: renamedFrom).launchSignedIn()
     access.statusAfterRegister = .notRegistered
@@ -197,9 +178,7 @@ private let renamedFrom = "/Applications/Host.app"
 }
 
 @Test @MainActor func hostLoginItemToggleTracksSystemStatusAndOffersApproval() throws {
-    let suite = "HostLoginItemSettingsTests.\(UUID())"
-    let defaults = try #require(UserDefaults(suiteName: suite))
-    defer { defaults.removePersistentDomain(forName: suite) }
+    let defaults = MemoryDefaults()
     let access = RecordingLoginItemAccess()
     access.status = .enabled
     let settings = HostLoginItemSettings(access: access, defaults: defaults, bundlePath: installed)
@@ -231,9 +210,7 @@ private let renamedFrom = "/Applications/Host.app"
 
 @Test(arguments: [false, true])
 @MainActor func hostUsesSystemStatusEvenIfLoginItemRegistrationThrows(requiresApproval: Bool) throws {
-    let suite = "HostLoginItemSettingsTests.\(UUID())"
-    let defaults = try #require(UserDefaults(suiteName: suite))
-    defer { defaults.removePersistentDomain(forName: suite) }
+    let defaults = MemoryDefaults()
     let access = RecordingLoginItemAccess()
     access.statusAfterRegister = requiresApproval ? .requiresApproval : .notRegistered
     access.registrationFails = true
@@ -258,9 +235,7 @@ private extension HostLoginItemSettings {
 /// DKS-521: a login item that could not be registered, or could not be turned off, says which, and its button
 /// tries that again.
 @Test @MainActor func failedLoginItemUpdateOffersToTryTheSameChangeAgain() throws {
-    let suite = "HostLoginItemSettingsTests.\(UUID())"
-    let defaults = try #require(UserDefaults(suiteName: suite))
-    defer { defaults.removePersistentDomain(forName: suite) }
+    let defaults = MemoryDefaults()
     let access = RecordingLoginItemAccess()
     access.statusAfterRegister = .notRegistered
     access.registrationFails = true

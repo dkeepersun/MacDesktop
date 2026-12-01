@@ -1,6 +1,7 @@
 import Foundation
 import RemoteCore
 import Testing
+import TestSupport
 
 @Test private func computerNameTakesPriorityOverLocalHostName() throws {
     let name = try installationName(computerName: "办公室的 Mac", hostName: "local")
@@ -50,9 +51,7 @@ private func blankConfiguredNameFallsBackToComputerName(configuredName: String) 
 }
 
 private func installationName(configuredName: String? = nil, computerName: String?, hostName: String?) throws -> String {
-    let suiteName = UUID().uuidString
-    let defaults = try #require(UserDefaults(suiteName: suiteName))
-    defer { defaults.removePersistentDomain(forName: suiteName) }
+    let defaults = MemoryDefaults()
 
     return InstallationIdentity(
         name: configuredName, defaults: defaults,

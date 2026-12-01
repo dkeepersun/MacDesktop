@@ -5,6 +5,7 @@ import Foundation
 import Network
 @testable import RemoteCore
 import Testing
+import TestSupport
 
 // Fake data for the UI snapshots: no Go service, no screen recording, nothing on screen.
 

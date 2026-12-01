@@ -6,6 +6,7 @@ import Observation
 import RemoteCore
 import Security
 import Testing
+import TestSupport
 
 // DKS-510: the host signs in and connects to the Go service first; only then does it check permissions and
 // turn on launch at login. DKS-524: the Go service accepts a registration by answering the ping sent after it,
@@ -279,7 +280,7 @@ enum HostLaunchSetup: CaseIterable, Sendable {
         legacy.bundles["/Applications/Host.app"] = "com.dkeepersun.macdesktop.host"
     }
     let access = RecordingLoginItemAccess()
-    let defaults = try TestDefaults()
+    let defaults = TestDefaults()
     if setup == .loginItemNotReregistered {
         defaults.value.set(true, forKey: "hostLoginItemInitialized")
         defaults.value.set("/Applications/Host.app", forKey: "hostLoginItemBundlePath")
@@ -425,7 +426,7 @@ private let installedPath = "/Applications/MacDesktop Host.app"
          loginItemAccess: RecordingLoginItemAccess = RecordingLoginItemAccess(),
          legacySystem: FakeLegacySystem = FakeLegacySystem(), screenRecordingGranted: Bool = true,
          accessibilityGranted: Bool = true, connects: Bool = true) throws {
-        self.defaults = try defaults ?? TestDefaults()
+        self.defaults = defaults ?? TestDefaults()
         account = makeAccount(storage)
         // Waits for a retry instead of reconnecting on its own, so a test sees each failure.
         signaling = HostSignaling(account: account, sleep: { _ in try await Task.sleep(for: .seconds(3600)) })
@@ -502,14 +503,7 @@ private final class MemoryCredentialStorage: DeviceCredentialStorage, @unchecked
 }
 
 private final class TestDefaults {
-    private let suite = "HostOnboardingTests.\(UUID())"
-    let value: UserDefaults
-
-    init() throws {
-        value = try #require(UserDefaults(suiteName: suite))
-    }
-
-    deinit { value.removePersistentDomain(forName: suite) }
+    let value: UserDefaults = MemoryDefaults()
 }
 
 /// The Go service: hands out one connection per attempt. Like 4bc9dac, it sends a host nothing after registering it.
