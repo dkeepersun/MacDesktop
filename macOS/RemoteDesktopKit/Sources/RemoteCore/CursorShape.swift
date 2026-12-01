@@ -18,6 +18,9 @@ public struct CursorShape: Codable, Equatable, Sendable {
     @MainActor package func send(bufferedAmount: () -> UInt64?, write: (Data) -> Bool) async -> Bool {
         func sendFrame(_ frame: Data) async -> Bool {
             // Input and echoes share this ordered channel, so they never wait behind more than one cursor frame.
+            // They also share the main actor. A channel that drains at once never makes the loop below wait,
+            // so give input that arrived meanwhile its turn before every frame (DKS-582).
+            await Task.yield()
             while !Task.isCancelled, let buffered = bufferedAmount() {
                 if buffered <= CursorShapePart.idleBufferLimit { return write(frame) }
                 try? await Task.sleep(for: .milliseconds(10))

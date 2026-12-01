@@ -54,3 +54,26 @@ private func sortedJSON(_ data: Data) throws -> Data {
     #expect(queuedAheadOfWrites.allSatisfy { $0 <= 1_024 })
     #expect(frames.allSatisfy { $0.count <= 24 * 1_024 })
 }
+
+@Test(.timeLimit(.minutes(1))) @MainActor func inputArrivingDuringACursorTransferWaitsForAtMostTwoParts() async throws {
+    // A channel that drains as fast as it is written, as on loopback or a fast link, never makes the transfer wait.
+    // Input still shares the main actor with it (DKS-582).
+    let shape = CursorShape(hash: "large", hotSpotX: 4, hotSpotY: 9,
+                            image: Data((0..<600_000).map { UInt8(truncatingIfNeeded: $0 &* 7919) }))
+    var written = 0
+    var writtenWhenInputRan: Int?
+
+    let sent = await shape.send(bufferedAmount: { 0 }, write: { _ in
+        written += 1
+        if written == 1 {
+            // WebRTC delivers the input on the main queue, and the host injects it in a main-actor task.
+            DispatchQueue.main.async { Task { @MainActor in writtenWhenInputRan = written } }
+        }
+        return true
+    })
+
+    #expect(sent)
+    #expect(written > 20)
+    // Without its turn the input runs only once the whole transfer is done.
+    #expect((writtenWhenInputRan ?? .max) <= 2, "input ran after part \(writtenWhenInputRan.map(String.init) ?? "none") of \(written)")
+}
