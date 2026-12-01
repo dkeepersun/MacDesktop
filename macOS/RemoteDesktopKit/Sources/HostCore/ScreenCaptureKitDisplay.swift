@@ -444,7 +444,10 @@ final class DisplayStreamOutput: NSObject, SCStreamOutput, @unchecked Sendable {
         }
         let submission = pendingFrame.refresh?.nextSubmission ?? 0
         let onEncoded = { @Sendable [refresh = pendingFrame.refresh, quality = pendingFrame.quality] (qp: Int?) in
-            refresh?.encoded(submission, quality.record(qp))
+            // Recorded even without a refresh, as for the first frame sent after connection: like the controller,
+            // its QP is averaged with the next frame's. As an argument of refresh?.encoded it would be skipped.
+            let verdict = quality.record(qp)
+            refresh?.encoded(submission, verdict)
             recovery?.encoded.withLock { $0 = true }
         }
         let interruptions = receiptRoundTrip.interruptions
