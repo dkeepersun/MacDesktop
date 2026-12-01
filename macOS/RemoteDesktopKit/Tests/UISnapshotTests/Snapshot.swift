@@ -1,6 +1,7 @@
 import AppKit
 import SwiftUI
 import Testing
+import TestSupport
 
 /// Renders a view off screen, light and dark, into `.build/ui-snapshots` at the repository root (DKS-516).
 ///
@@ -82,22 +83,8 @@ import Testing
         return try await body()
     }
 
-    /// Renders an alert as `NSAlert` lays it out, with the app's icon. Its panel's content moves into a window that
-    /// draws as the front one.
-    static func takeAlert(
-        _ name: String, app: String, message: String, information: String, buttons: [String],
-        sourceLocation: SourceLocation = #_sourceLocation
-    ) async throws {
-        try await takeAlert(name, app: app, sourceLocation: sourceLocation) {
-            let alert = NSAlert()
-            alert.messageText = message
-            alert.informativeText = information
-            for button in buttons { alert.addButton(withTitle: button) }
-            return alert
-        }
-    }
-
-    /// Renders an alert the app builds itself, such as `HostSignOut.makeAlert()` (DKS-585).
+    /// Renders an alert the app builds itself, such as `HostSignOut.makeAlert()` (DKS-585), as `NSAlert` lays it out,
+    /// with the app's icon. Its panel's content moves into a window that draws as the front one.
     static func takeAlert(
         _ name: String, app: String, sourceLocation: SourceLocation = #_sourceLocation,
         _ makeAlert: () -> NSAlert
@@ -293,6 +280,8 @@ import Testing
                              sourceLocation: sourceLocation)
             }
         }
+        checkContrast(name, appearance: appearance, window: window, content: content, bitmap: bitmap,
+                      sourceLocation: sourceLocation)
 
         let suffix = appearance == .darkAqua ? "dark" : "light"
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -300,6 +289,69 @@ import Testing
         try png.write(to: directory.appending(path: "\(name)-\(suffix).png"))
         if suffix == "light" { rendered.append(name) }
         window.contentView = nil
+    }
+
+    /// The screens whose texts must read at WCAG AA (DKS-548 I1, I2): every text of the settings, setup and sign-in
+    /// windows, and on the main window the host cards' status labels.
+    static func checksContrast(_ name: String, _ text: Accessibility.StaticText) -> Bool {
+        if ["host-setup-", "host-settings-", "controller-settings-", "controller-signin-"].contains(where: name.hasPrefix) {
+            return true
+        }
+        return name.hasPrefix("controller-main-")
+            && (hostCardStatusLabels.contains(text.value) || text.value.hasSuffix(" 正在使用"))
+    }
+
+    /// The labels `HostCardStatus` puts on a host card, besides 「名字 正在使用」: a new one belongs here too, since
+    /// `Device.cardStatus` is internal to ControllerCore.
+    static let hostCardStatusLabels: Set<String> = ["正在更新", "无法显示画面", "已锁屏", "只能看", "有人在用"]
+
+    /// Each text's colour, blended over the colour most of its frame has in the picture, against that colour: at least
+    /// 4.5:1, or 3:1 for large text.
+    private static func checkContrast(
+        _ name: String, appearance: NSAppearance.Name, window: NSWindow, content: NSView, bitmap: NSBitmapImageRep,
+        sourceLocation: SourceLocation
+    ) {
+        let mode = appearance == .darkAqua ? "深色" : "浅色"
+        // An `NSColor` a text reports resolves in the current appearance: the window's.
+        var texts: [Accessibility.StaticText] = []
+        NSAppearance(named: appearance)?.performAsCurrentDrawingAppearance {
+            texts = Accessibility.staticTexts(in: content)
+        }
+        for text in texts where checksContrast(name, text) {
+            // Scrolled out of the picture: nothing to see. A text without a colour would pass unmeasured.
+            guard let background = dominantColor(of: text.frame, in: window, bitmap: bitmap) else { continue }
+            guard !text.colors.isEmpty else {
+                Issue.record("\(name)（\(mode)）的「\(text.value)」读不出颜色", sourceLocation: sourceLocation)
+                continue
+            }
+            let needed = text.isLarge ? 3.0 : Contrast.bodyText
+            for color in text.colors {
+                let ratio = Contrast.ratio(color, on: background)
+                if ratio < needed {
+                    let measured = String(format: "%.2f", ratio)
+                    Issue.record("\(name)（\(mode)）的「\(text.value)」对比度只有 \(measured):1，要 \(needed):1",
+                                 sourceLocation: sourceLocation)
+                }
+            }
+        }
+    }
+
+    /// The colour most pixels of `frame` (screen coordinates, y up, as the accessibility tree reports it) have in the
+    /// picture of `window`: the background, since a text's strokes cover a small part of its frame.
+    private static func dominantColor(of frame: CGRect, in window: NSWindow, bitmap: NSBitmapImageRep) -> CGColor? {
+        let scale = Double(bitmap.pixelsWide) / window.frame.width
+        let left = Int((frame.minX - window.frame.minX) * scale), top = Int((window.frame.maxY - frame.maxY) * scale)
+        let right = Int((frame.maxX - window.frame.minX) * scale), bottom = Int((window.frame.maxY - frame.minY) * scale)
+        var counts: [UInt32: (count: Int, color: NSColor)] = [:]
+        for y in stride(from: max(0, top), to: min(bitmap.pixelsHigh, bottom), by: 1) {
+            for x in stride(from: max(0, left), to: min(bitmap.pixelsWide, right), by: 1) {
+                guard let color = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { continue }
+                let key = UInt32(color.redComponent * 255) << 16 | UInt32(color.greenComponent * 255) << 8
+                    | UInt32(color.blueComponent * 255)
+                counts[key, default: (0, color)].count += 1
+            }
+        }
+        return counts.values.max { $0.count < $1.count }?.color.cgColor
     }
 
     /// Counts colours on a coarse grid: a blank or single-colour picture has one or two.
@@ -351,6 +403,16 @@ final class SnapshotWindow: NSWindow {
         let frame: CGRect
         /// The font SwiftUI reports for the text (`AXFont` in its attributed string), when it reports one.
         let font: NSFont?
+        /// The colours SwiftUI reports for the text's runs (`AXForegroundColor`), with their alpha (DKS-548).
+        var colors: [CGColor] = []
+
+        /// Large text needs 3:1 rather than 4.5:1: 18 pt, or 14 pt bold.
+        var isLarge: Bool {
+            guard let font else { return false }
+            let bold = font.fontDescriptor.symbolicTraits.contains(.bold)
+                || ["Bold", "Semibold", "Heavy", "Black"].contains { font.fontName.hasSuffix($0) }
+            return font.pointSize >= 18 || (bold && font.pointSize >= 14)
+        }
 
         /// Whether the text needs more lines than its frame holds: it is wrapped at the frame's width in its own
         /// font. A little slack absorbs the narrower Chinese punctuation SwiftUI sets.
@@ -418,7 +480,8 @@ final class SnapshotWindow: NSWindow {
                 let range = NSRange(location: 0, length: (value as NSString).length)
                 let attributed: NSAttributedString? = object.accessibilityAttributedString?(for: range) ?? nil
                 for prefix in labelPrefixes where value.hasPrefix(prefix) { value.removeFirst(prefix.count) }
-                texts.append(StaticText(value: value, frame: frame, font: attributed.flatMap(font(of:))))
+                texts.append(StaticText(value: value, frame: frame, font: attributed.flatMap(font(of:)),
+                                        colors: attributed.map(colors(of:)) ?? []))
             }
             for child in (object.accessibilityChildren?() ?? nil) ?? [] { walk(child, depth: depth + 1) }
         }
@@ -520,6 +583,22 @@ final class SnapshotWindow: NSWindow {
             }
         }
         return elements
+    }
+
+    /// SwiftUI's texts report `AXForegroundColor`; a text AppKit draws for SwiftUI, such as a `LabeledContent` value
+    /// in a form, reports its `NSColor` as `foregroundColor` instead.
+    private static func colors(of text: NSAttributedString) -> [CGColor] {
+        var colors: [CGColor] = []
+        let range = NSRange(location: 0, length: text.length)
+        text.enumerateAttribute(NSAttributedString.Key("AXForegroundColor"), in: range) { value, _, _ in
+            if let value, CFGetTypeID(value as CFTypeRef) == CGColor.typeID {
+                colors.append(value as! CGColor)
+            }
+        }
+        text.enumerateAttribute(.foregroundColor, in: range) { value, _, _ in
+            if let color = value as? NSColor { colors.append(color.cgColor) }
+        }
+        return colors
     }
 
     /// The largest font in the text's `AXFont` runs, as the system font of that size and weight.

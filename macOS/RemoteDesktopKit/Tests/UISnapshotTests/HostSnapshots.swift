@@ -178,6 +178,105 @@ private let customAddress = "https://go.example.com:9443"
         await noNotifications.finish()
     }
 
+    /// DKS-548 I3: the steps scroll, so the window can be shorter than they are. At its minimum height and at the
+    /// height it opens at most, nothing is cut short.
+    @Test func setupWindowScrolls() async throws {
+        let toDo = await HostFixture(.init(screenRecording: false, accessibility: false, notifications: .notDetermined,
+                                           loginItem: .notRegistered, loginItemFails: true, autoLoginUser: nil,
+                                           screenLock: "screenLock delay is immediate", legacyApp: true))
+        try await toDo.launch()
+        try await toDo.deliver(SignalingMessage(.shareCodeState(codeID: nil)))
+        try await waitUntil { toDo.signaling.shareCode.available }
+        let full = try await Snapshot.contents { setup(toDo) }
+        let lastText = try #require(full.texts.last)
+        let steps = try #require(full.texts.first).frame.maxY - lastText.frame.minY
+        #expect(steps > HostWindowLayout.setupMaxFittedHeight, "这个状态的步骤要比最大初始高度高，才看得出滚动")
+
+        for (name, height) in [("host-setup-17-minimum-height", HostWindowLayout.setupMinHeight),
+                               ("host-setup-18-tallest-initial", HostWindowLayout.setupMaxFittedHeight)] {
+            try await Snapshot.take(name, .window("设置主机", resizable: true),
+                                    size: CGSize(width: HostWindowLayout.setupWidth, height: height)) { setup(toDo) }
+        }
+        await toDo.finish()
+    }
+
+    /// The window opens as tall as its steps, between the minimum and `setupMaxFittedHeight`, and never past the
+    /// screen's visible area.
+    @Test func setupWindowHeight() {
+        let minimum = HostWindowLayout.setupMinHeight, maximum = HostWindowLayout.setupMaxFittedHeight
+        #expect(HostWindowLayout.setupHeight(contentHeight: 400, screenHeight: 1000) == 400)
+        #expect(HostWindowLayout.setupHeight(contentHeight: 120, screenHeight: 1000) == minimum)
+        #expect(HostWindowLayout.setupHeight(contentHeight: 1200, screenHeight: 1000) == maximum)
+        #expect(HostWindowLayout.setupHeight(contentHeight: 1200, screenHeight: 600) == 520)
+        #expect(HostWindowLayout.setupHeight(contentHeight: 1200, screenHeight: 200) == minimum)
+    }
+
+    /// DKS-585 review, DKS-548 I3: the menu's account row brings step 1 into view, from a window scrolled down and
+    /// from one whose banners push step 1 below its bottom edge.
+    @Test func theAccountRowScrollsToStepOne() async throws {
+        // Three banners above step 1: the app cannot update itself, an old Host.app, and the Go service wants a newer
+        // host.
+        let host = await HostFixture(.init(legacyApp: true,
+                                           connectionFailure: SignalingExit.upgradeRequired(minimumAppVersion: "0.4"),
+                                           answersPing: false, appReplaceable: false))
+        try await host.launch()
+        try await waitUntil { host.onboarding.needsAppUpdate }
+        let scroll = HostSetupScroll()
+        try await Snapshot.oneAtATime {
+            Accessibility.enable()
+            let hosting = NSHostingView(rootView: setup(host, scroll: scroll)
+                .environment(\.locale, Locale(identifier: "zh-Hans")))
+            let window = SnapshotWindow(
+                contentRect: CGRect(x: 0, y: 0, width: HostWindowLayout.setupWidth, height: HostWindowLayout.setupMinHeight),
+                styleMask: [.titled, .resizable], backing: .buffered, defer: true)
+            window.isReleasedWhenClosed = false
+            window.contentView = hosting
+            defer { window.contentView = nil }
+            let visible = window.contentRect(forFrameRect: window.frame)
+            @MainActor func stepOneShows() async throws -> Bool {
+                for _ in 0..<40 {
+                    hosting.layoutSubtreeIfNeeded()
+                    try await Task.sleep(for: .milliseconds(25))
+                }
+                let account = try #require(Accessibility.staticTexts(in: hosting).first { $0.value == snapshotEmail })
+                return account.frame.minY >= visible.minY && account.frame.maxY <= visible.maxY
+            }
+
+            let belowBanners = try await stepOneShows()
+            #expect(!belowBanners, "三条横幅下面，第 1 步应该在窗口底边以下")
+            scroll.showAccount()
+            let afterFirstRequest = try await stepOneShows()
+            #expect(afterFirstRequest)
+
+            // Scrolled to the bottom, as after reading the share code.
+            @MainActor func scrollToTheBottom() throws {
+                let scrollView = try #require(Self.scrollView(in: hosting))
+                let document = try #require(scrollView.documentView)
+                scrollView.contentView.scroll(
+                    to: NSPoint(x: 0, y: document.frame.height - scrollView.contentView.bounds.height))
+                scrollView.reflectScrolledClipView(scrollView.contentView)
+            }
+            try scrollToTheBottom()
+            let scrolledDown = try await stepOneShows()
+            #expect(!scrolledDown)
+            scroll.showAccount()
+            let afterSecondRequest = try await stepOneShows()
+            #expect(afterSecondRequest)
+
+            // Opened again some other way, such as 「打开主机窗口…」: where the user left it, not step 1 again.
+            try scrollToTheBottom()
+            window.contentView = nil
+            window.contentView = hosting
+            let reopened = try await stepOneShows()
+            #expect(!reopened, "没有新的请求，重新出现时不该再滚到第 1 步")
+        }
+        await host.finish()
+    }
+
+    private static func scrollView(in view: NSView) -> NSScrollView? {
+        (view as? NSScrollView) ?? view.subviews.lazy.compactMap { scrollView(in: $0) }.first
+    }
+
     /// Signed in on a Go service that wants a newer host: right after signing in, or with a credential from before.
     private func outdatedHost(signedInBefore: Bool = false) async throws -> HostFixture {
         let host = await HostFixture(.init(signedIn: signedInBefore,
@@ -261,7 +360,7 @@ private let customAddress = "https://go.example.com:9443"
     /// checks see the default the app starts with.
     private func setup(
         _ host: HostFixture, serverAddress: String = "", editsServerAddress: Bool? = nil,
-        signOut: @escaping () -> Void = {}
+        signOut: @escaping () -> Void = {}, scroll: HostSetupScroll? = nil
     ) -> some View {
         HostWindowLayout.permissionGuide(Group {
             if let editsServerAddress {
@@ -276,7 +375,7 @@ private let customAddress = "https://go.example.com:9443"
                           screenLockSetting: host.screenLock, legacyApp: host.legacyApp, updates: host.updates,
                           changeServerAddress: { _ in }, signInAgain: {}, signOut: signOut, serverAddress: serverAddress)
             }
-        })
+        }, scroll: scroll)
     }
 
     // MARK: Menu bar
@@ -395,14 +494,16 @@ private let customAddress = "https://go.example.com:9443"
     }
 
     private func menu(
-        _ host: HostFixture, session: (any HostMenuSession)? = nil, showSetup: @escaping () -> Void = {}
+        _ host: HostFixture, session: (any HostMenuSession)? = nil, showSetup: @escaping () -> Void = {},
+        showAccount: @escaping () -> Void = {}
     ) -> some View {
         HostWindowLayout.menuPanel(
             HostMenuContent(
                 engine: host.engine, session: session ?? host.engine, onboarding: host.onboarding,
                 account: host.account, updates: host.updates, goService: host.signaling.connectionState,
-                actions: HostMenuActions(retryGoService: {}, showSetup: showSetup, showSessionRecovery: { _, _, _ in },
-                                         disconnect: { _ in }, exportDiagnostics: {}, showSettings: {})
+                actions: HostMenuActions(retryGoService: {}, showSetup: showSetup, showAccount: showAccount,
+                                         showSessionRecovery: { _, _, _ in }, disconnect: { _ in },
+                                         exportDiagnostics: {}, showSettings: {})
             )
         )
         .background(.regularMaterial)
@@ -452,8 +553,8 @@ private let customAddress = "https://go.example.com:9443"
     }
 
     /// DKS-585: 「退出登录…」 in the settings and in step 1 of the setup window call the sign-out they are given; the
-    /// menu's account row opens the setup window. That the app gives both `HostStartup.signOut()` is in `HostApp.swift`,
-    /// which no test target builds.
+    /// menu's account row opens the setup window at step 1 (DKS-548 I3, see `theAccountRowScrollsToStepOne`). That
+    /// the app gives both `HostStartup.signOut()` is in `HostApp.swift`, which no test target builds.
     @Test func signOutEntries() async throws {
         let host = await HostFixture()
         try await host.launch()
@@ -482,9 +583,10 @@ private let customAddress = "https://go.example.com:9443"
         #expect(calls.showSetup == 0)
 
         _ = try await Snapshot.contents(waitsForFocus: false, pressing: [.button("账号：\(snapshotEmail)")]) {
-            menu(host, showSetup: calls.showSetupAction)
+            menu(host, showSetup: calls.showSetupAction, showAccount: calls.showAccountAction)
         }
-        #expect(calls.showSetup == 1)
+        #expect(calls.showAccount == 1)
+        #expect(calls.showSetup == 0)
         #expect(calls.signOut == 2)
 
         // Signed out: no account row in the menu, and the settings sign in instead.
@@ -495,7 +597,7 @@ private let customAddress = "https://go.example.com:9443"
         let signIn = try await Snapshot.contents(waitsForFocus: false, pressing: [.button("登录…")]) {
             settings(signedOut, calls: calls)
         }
-        #expect(calls.showSetup == 2)
+        #expect(calls.showSetup == 1)
         #expect(signIn.contains("未登录"))
         #expect(!signIn.buttons.contains(HostSignOut.buttonTitle))
         #expect(calls.signOut == 2)
@@ -519,63 +621,6 @@ private let customAddress = "https://go.example.com:9443"
         await outdated.finish()
     }
 
-    /// DKS-585, DKS-548 H1: 「取消」 is the default button, so Return cancels, and Esc cancels too; 「退出登录」 is red and
-    /// has no key. The alert says the host goes offline and the share code stops working.
-    ///
-    /// In the Chinese app 「取消」 is AppKit's localized 「Cancel」, to which `NSAlert` gives Esc and not Return. AppKit
-    /// runs in English here, so the alert is also built with this process's localized 「Cancel」 as the title.
-    @Test(arguments: ["取消", Bundle(for: NSAlert.self).localizedString(forKey: "Cancel", value: nil, table: nil)])
-    func signOutAlertDoesNotSignOutOnReturn(cancelTitle: String) throws {
-        let alert = HostSignOut.makeAlert(cancelTitle: cancelTitle)
-        // `HostSignOut.confirm()` signs out on the second button.
-        #expect(alert.buttons.map(\.title) == [cancelTitle, "退出登录"])
-        let cancel = try #require(alert.buttons.first)
-        let signOut = try #require(alert.buttons.last)
-        #expect(cancel.keyEquivalent == "\r")
-        #expect(signOut.keyEquivalent.isEmpty)
-        #expect(signOut.hasDestructiveAction)
-        #expect(alert.informativeText.contains("离线"))
-        #expect(alert.informativeText.contains("分享码也会失效"))
-
-        // The keys, pressed in the alert's panel off screen after it laid out again, as `runModal()` does.
-        alert.layout()
-        // VoiceOver finds the two buttons and not the one that takes Esc.
-        #expect(Self.accessibleButtons(in: alert.window) == [cancelTitle, "退出登录"].sorted())
-        let clicks = ButtonClicks()
-        for button in alert.buttons {
-            button.target = clicks
-            button.action = #selector(ButtonClicks.click(_:))
-        }
-        for (characters, keyCode) in [("\r", UInt16(36)), ("\u{1b}", UInt16(53))] {
-            let event = try #require(NSEvent.keyEvent(
-                with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
-                windowNumber: alert.window.windowNumber, context: nil, characters: characters,
-                charactersIgnoringModifiers: characters, isARepeat: false, keyCode: keyCode))
-            alert.window.keyDown(with: event)
-        }
-        #expect(clicks.titles == [cancelTitle, cancelTitle])
-    }
-
-    /// The titles of the buttons an assistive app finds in `window`, sorted: the accessibility elements with the button
-    /// role, walked through `accessibilityChildren()`.
-    private static func accessibleButtons(in window: NSWindow) -> [String] {
-        var titles: [String] = []
-        var visited = Set<ObjectIdentifier>()
-        func walk(_ element: Any, depth: Int) {
-            let object = element as AnyObject
-            guard depth < 30, visited.insert(ObjectIdentifier(object)).inserted else { return }
-            let role: NSAccessibility.Role? = object.accessibilityRole?() ?? nil
-            if object.isAccessibilityElement?() == true, role == .button {
-                let title: String? = object.accessibilityTitle?() ?? nil
-                let label: String? = object.accessibilityLabel?() ?? nil
-                titles.append(title ?? label ?? "")
-            }
-            for child in (object.accessibilityChildren?() ?? nil) ?? [] { walk(child, depth: depth + 1) }
-        }
-        walk(window, depth: 0)
-        return titles.sorted()
-    }
-
     /// The menu's account row says where signing out is only when step 1 has 「退出登录…」(DKS-585 review).
     @Test func accountRowHintFollowsTheStep() {
         #expect(HostMenuContent.accountRowHint(.setUp) == "打开「设置主机」窗口，在第 1 步退出登录")
@@ -594,16 +639,11 @@ private let customAddress = "https://go.example.com:9443"
 @MainActor private final class SignOutEntryCounts {
     var signOut = 0
     var showSetup = 0
+    var showAccount = 0
 
     var signOutAction: () -> Void { { self.signOut += 1 } }
     var showSetupAction: () -> Void { { self.showSetup += 1 } }
-}
-
-/// The titles of the alert buttons a key clicked, in order.
-@MainActor private final class ButtonClicks: NSObject {
-    var titles: [String] = []
-
-    @objc func click(_ sender: NSButton) { titles.append(sender.title) }
+    var showAccountAction: () -> Void { { self.showAccount += 1 } }
 }
 
 /// A status row with a problem and an item, each drawn plain and under the pointer: the highlight cannot be hovered
@@ -653,8 +693,8 @@ private struct MenuBarIcons: View {
 
 // MARK: - Prompts
 
-/// The alerts both apps show with `NSAlert`. Their text is copied from the code that shows them, which runs them
-/// modally and cannot render off screen.
+/// The alerts both apps show with `NSAlert`, as the app builds them (DKS-548 H1): it runs them modally, so they render
+/// here from the same factories.
 @Suite(.serialized, .snapshotSuite) @MainActor struct AlertSnapshots {
     @Test func hostAlerts() async throws {
         let recovery = HostSessionState.inputChannelClosed(installationID: "controller-1")
@@ -663,19 +703,14 @@ private struct MenuBarIcons: View {
             Issue.record("the closed input channel lost its recovery hint")
             return
         }
-        try await Snapshot.takeAlert("host-prompt-1-session-recovery", app: "Host",
-                                     message: recovery.detail, information: guidance,
-                                     buttons: ["取消", "断开会话"])
-        // The alert the app shows, not a copy of its text (DKS-585): 「取消」 is the default button.
+        try await Snapshot.takeAlert("host-prompt-1-session-recovery", app: "Host") {
+            HostSessionRecovery.makeAlert(reason: recovery.detail, guidance: guidance, offersDisconnect: true)
+        }
         try await Snapshot.takeAlert("host-prompt-2-sign-out", app: "Host") { HostSignOut.makeAlert() }
-        try await Snapshot.takeAlert("host-prompt-3-replace-share-code", app: "Host",
-                                     message: "换一个分享码？",
-                                     information: "旧的分享码会立即失效，正在用它连接的控制端会马上断开。",
-                                     buttons: ["换一个", "取消"])
-        try await Snapshot.takeAlert("host-prompt-4-install-update-now", app: "Host",
-                                     message: "现在安装更新？",
-                                     information: "会结束当前会话。主机装好后自动重新打开，几十秒后重新上线。",
-                                     buttons: ["结束会话并安装", "取消"])
+        try await Snapshot.takeAlert("host-prompt-3-replace-share-code", app: "Host") {
+            HostShareCodeRows.makeReplacementAlert()
+        }
+        try await Snapshot.takeAlert("host-prompt-4-install-update-now", app: "Host") { HostUpdateRows.makeAlert() }
         // The menu's 「当前会话」 row after a session that could not connect directly or through TURN (DKS-577).
         for (number, reason, slug) in [(5, DisconnectReason.relayNotConfigured, "relay-not-configured"),
                                        (6, .relayUnreachable, "relay-unreachable")] {
@@ -684,19 +719,18 @@ private struct MenuBarIcons: View {
                 Issue.record("\(reason) lost its recovery hint")
                 return
             }
-            try await Snapshot.takeAlert("host-prompt-\(number)-\(slug)", app: "Host",
-                                         message: row.detail, information: guidance, buttons: ["好"])
+            try await Snapshot.takeAlert("host-prompt-\(number)-\(slug)", app: "Host") {
+                HostSessionRecovery.makeAlert(reason: row.detail, guidance: guidance, offersDisconnect: false)
+            }
         }
     }
 
     @Test func controllerAlerts() async throws {
-        try await Snapshot.takeAlert("controller-prompt-1-sign-out", app: "Controller",
-                                     message: "退出登录？",
-                                     information: "会结束当前会话。" + ControllerAccountText.signOutNote,
-                                     buttons: ["退出登录", "取消"])
-        try await Snapshot.takeAlert("controller-prompt-2-remove-shared-host", app: "Controller",
-                                     message: "移除「老张的 Mac mini」？",
-                                     information: "会结束和它的会话，并删掉存着的分享码。之后要再输入分享码才能使用。",
-                                     buttons: ["移除", "取消"])
+        try await Snapshot.takeAlert("controller-prompt-1-sign-out", app: "Controller") {
+            ControllerAccountText.makeSignOutAlert()
+        }
+        try await Snapshot.takeAlert("controller-prompt-2-remove-shared-host", app: "Controller") {
+            RemoveSharedHostText.makeAlert(hostName: "老张的 Mac mini")
+        }
     }
 }

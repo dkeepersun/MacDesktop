@@ -17,6 +17,7 @@ struct HostApp: App {
                     actions: HostMenuActions(
                         retryGoService: startup.onboarding.retry,
                         showSetup: startup.showSetup,
+                        showAccount: startup.showAccount,
                         showSessionRecovery: startup.showSessionRecovery,
                         disconnect: startup.engine.disconnectFromMenu,
                         exportDiagnostics: startup.exportDiagnostics,
@@ -77,6 +78,9 @@ private final class HostStartup: NSObject, NSApplicationDelegate, NSWindowDelega
         connect: { [weak self] in self?.connect() }, showSetup: { [weak self] in self?.showSetup() }
     )
     private var guide: NSWindow?
+    private let setupScroll = HostSetupScroll()
+    /// The setup window's steps, last measured: its height follows them.
+    private var setupContentHeight: CGFloat?
     private var settings: NSWindow?
     private var loginItemStatusTask: Task<Void, Never>?
     private var isTerminating = false
@@ -164,12 +168,36 @@ private final class HostStartup: NSObject, NSApplicationDelegate, NSWindowDelega
                           legacyApp: legacyApp, updates: updates,
                           changeServerAddress: { [weak self] in self?.changeServerAddress(to: $0) },
                           signInAgain: { [weak self] in self?.signInAgain() },
-                          signOut: { [weak self] in self?.signOut() })
+                          signOut: { [weak self] in self?.signOut() }),
+                scroll: setupScroll,
+                contentHeightChanged: { [weak self] in self?.fitSetupWindow(toContentHeight: $0) }
             )
-            guide = makeWindow(title: "设置主机", content: content)
+            guide = makeWindow(title: "设置主机", content: content, resizesVertically: true)
             guide?.delegate = self
+            if let setupContentHeight { fitSetupWindow(toContentHeight: setupContentHeight) }
+            guide?.center()
         }
         bringToFront(guide)
+    }
+
+    /// The menu's account row: the setup window, scrolled to step 1, which signs out (DKS-585).
+    func showAccount() {
+        showSetup()
+        setupScroll.showAccount()
+    }
+
+    /// The window follows its steps as they open and fold, up to `HostWindowLayout.setupMaxFittedHeight`, and keeps
+    /// its top edge where it is; taller steps scroll.
+    private func fitSetupWindow(toContentHeight contentHeight: CGFloat) {
+        setupContentHeight = contentHeight
+        guard let guide else { return }
+        let screenHeight = (guide.screen ?? NSScreen.main)?.visibleFrame.height ?? .greatestFiniteMagnitude
+        let height = HostWindowLayout.setupHeight(contentHeight: contentHeight, screenHeight: screenHeight)
+        let content = guide.contentRect(forFrameRect: guide.frame)
+        guard abs(content.height - height) >= 1 else { return }
+        guide.setFrame(guide.frameRect(forContentRect: CGRect(x: content.minX, y: content.maxY - height,
+                                                              width: content.width, height: height)),
+                       display: true)
     }
 
     /// The one way the user signs out: step 1 of the setup window and 「账号」 in the settings (DKS-585).
@@ -195,21 +223,27 @@ private final class HostStartup: NSObject, NSApplicationDelegate, NSWindowDelega
     }
 
     func showSessionRecovery(reason: String, guidance: String, disconnectInstallationID: String?) {
-        let alert = NSAlert()
-        alert.messageText = reason
-        alert.informativeText = guidance
-        alert.addButton(withTitle: disconnectInstallationID == nil ? "好" : "取消")
-        if disconnectInstallationID != nil { alert.addButton(withTitle: "断开会话") }
-        NSApp.activate(ignoringOtherApps: true)
-        if alert.runModal() == .alertSecondButtonReturn, let disconnectInstallationID {
+        let alert = HostSessionRecovery.makeAlert(reason: reason, guidance: guidance,
+                                                  offersDisconnect: disconnectInstallationID != nil)
+        guard let disconnectInstallationID else {
+            NSApp.activate(ignoringOtherApps: true)
+            alert.runModal()
+            return
+        }
+        if ConfirmationAlert.confirm(alert) {
             Task { await engine.disconnectController(installationID: disconnectInstallationID) }
         }
     }
 
-    private func makeWindow(title: String, content: some View) -> NSWindow {
-        let window = NSWindow(contentViewController: NSHostingController(rootView: content))
+    /// `resizesVertically`: the user drags the height, between the content's minimum and maximum, and the width
+    /// stays; the app sets the height (`fitSetupWindow`) rather than SwiftUI.
+    private func makeWindow(title: String, content: some View, resizesVertically: Bool = false) -> NSWindow {
+        let controller = NSHostingController(rootView: content)
+        if resizesVertically { controller.sizingOptions = [.minSize, .maxSize] }
+        let window = NSWindow(contentViewController: controller)
         window.title = title
-        window.styleMask = [.titled, .closable, .miniaturizable]
+        window.styleMask = resizesVertically ? [.titled, .closable, .miniaturizable, .resizable]
+                                             : [.titled, .closable, .miniaturizable]
         window.isReleasedWhenClosed = false
         window.center()
         return window

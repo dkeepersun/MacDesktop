@@ -46,7 +46,7 @@ struct ControllerSignInWindow: View {
             Text("登录账号").font(.headline)
             Text("登录后才能看到并连接同一账号下的主机。")
                 .font(.callout)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(Color.noteText)
         }
         AccountSignInForm(account, serverAddress: .sheet(override: serverAddress) { editsServerAddress = true })
     }
@@ -59,7 +59,7 @@ struct ControllerSignInWindow: View {
                 .font(.headline)
             Text(verbatim: ServerAddress.resolve(override: serverAddress))
                 .font(.callout)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(Color.noteText)
                 .lineLimit(1)
                 .truncationMode(.middle)
             HStack(spacing: 16) {
@@ -76,13 +76,12 @@ struct ControllerSignInWindow: View {
         VStack(alignment: .leading, spacing: 12) {
             Label(failure.startupTitle, systemImage: "exclamationmark.triangle.fill")
                 .font(.headline)
-                .foregroundStyle(.red)
+                .foregroundStyle(Color.errorText)
             Text(failure.startupExplanation)
                 .fixedSize(horizontal: false, vertical: true)
             if let signedIn = account.credential {
                 Text(verbatim: "账号 \(signedIn.email) · \(ServerAddress.resolve(override: serverAddress))")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .noteStyle()
                     .lineLimit(1)
                     .truncationMode(.middle)
             }
@@ -128,8 +127,7 @@ struct ServerAddressSettings: View {
                     Text("Go 服务")
                 } footer: {
                     Text(note)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .noteStyle()
                 }
             }
             .formStyle(.grouped)

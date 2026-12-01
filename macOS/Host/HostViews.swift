@@ -20,6 +20,8 @@ extension HostSessionEngine: HostMenuSession {}
 struct HostMenuActions {
     var retryGoService: () -> Void
     var showSetup: () -> Void
+    /// The setup window, scrolled to step 1 (DKS-548 I3).
+    var showAccount: () -> Void
     var showSessionRecovery: (_ reason: String, _ guidance: String, _ disconnectInstallationID: String?) -> Void
     var disconnect: (_ installationID: String?) -> Void
     var exportDiagnostics: () -> Void
@@ -88,10 +90,9 @@ struct HostMenuContent: View {
                 .padding(.vertical, 4)
         }
         // While signed out, the Go service row reads 「未登录 · 登录…」 and opens the sign-in window.
-        // The account opens the setup window, whose first step signs out (DKS-585): the window does not scroll, so
-        // step 1 is at its top.
+        // The account opens the setup window scrolled to its first step, which signs out (DKS-585, DKS-548 I3).
         if let signedIn = account.credential {
-            Button(action: actions.showSetup) {
+            Button(action: actions.showAccount) {
                 HStack(spacing: 0) {
                     Text("账号：").fixedSize()
                     Text(verbatim: signedIn.email)
@@ -300,18 +301,18 @@ struct HostSettings: View {
             Section("缩略图") {
                 Toggle("向控制端显示屏幕缩略图",
                        isOn: Binding(get: { engine.showsThumbnails }, set: engine.setShowsThumbnails))
-                Text("没有会话时，主机每分钟截一张主显示器的小图，经 Go 服务发给同一账号的控制端，显示在主机卡片上。锁屏时不截。Go 服务只把它放在内存里。关掉后卡片立即变回占位图。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                // Short sentences on lines of their own (DKS-548 I1).
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("没有会话时，主机每分钟截一张主显示器的小图，显示在同一账号控制端的主机卡片上。")
+                    Text("锁屏时不截。小图经 Go 服务转发，只放在内存里。关掉后卡片立即变回占位图。")
+                }
+                .noteStyle()
                 Toggle("也给分享码使用者看缩略图",
                        isOn: Binding(get: { engine.showsThumbnailsToShareCodeUsers },
                                      set: engine.setShowsThumbnailsToShareCodeUsers))
                     .disabled(!engine.showsThumbnails)
-                Text("打开后，用分享码添加了这台主机的其他账号，在没有会话时也能看到这张小图。关掉后他们的卡片立即变回占位图。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                Text("用分享码添加了这台主机的其他账号，没有会话时也能看到这张小图。关掉后他们的卡片立即变回占位图。")
+                    .noteStyle()
             }
             Section("分享码") {
                 HostShareCodeRows(account: account, signaling: signaling)
@@ -329,6 +330,7 @@ struct HostSettings: View {
             LabeledContent("当前账号") {
                 HStack {
                     Text(verbatim: signedIn.email)
+                        .foregroundStyle(Color.noteText)
                         .lineLimit(1)
                         .truncationMode(.middle)
                         .textSelection(.enabled)
@@ -337,18 +339,17 @@ struct HostSettings: View {
             }
             LabeledContent("Go 服务地址") {
                 Text(verbatim: signedIn.serverAddress)
+                    .foregroundStyle(Color.noteText)
                     .lineLimit(1)
                     .truncationMode(.middle)
                     .textSelection(.enabled)
             }
             Text(HostSignOut.note)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+                .noteStyle()
         } else {
             LabeledContent("当前账号") {
                 HStack {
-                    Text("未登录").foregroundStyle(.secondary)
+                    Text("未登录").foregroundStyle(Color.noteText)
                     Button("登录…", action: showSetup)
                 }
             }
@@ -363,41 +364,31 @@ enum HostSignOut {
     static let buttonTitle = "退出登录…"
     static let note = "退出登录后主机会离线，分享码也会失效。重新登录后主机才会再上线，分享码要重新生成。"
 
-    /// 「取消」 is the default button, so Return does not sign out, and Esc cancels too; 「退出登录」 is red and has no
-    /// key (DKS-548 H1).
-    ///
-    /// The keys are set here rather than left to `NSAlert`: it gives Esc instead of Return to a button titled like
-    /// AppKit's localized 「Cancel」, which 「取消」 is in the Chinese app, and then no button is the default. The tests
-    /// pass that title as `cancelTitle`, since AppKit runs in English in the test process.
+    /// 「取消」 is the default button and 「退出登录」 is red (DKS-548 H1); see `ConfirmationAlert`.
     @MainActor static func makeAlert(cancelTitle: String = "取消") -> NSAlert {
-        let alert = NSAlert()
-        alert.messageText = "退出登录？"
-        alert.informativeText = "会结束当前会话。" + note
-        let cancel = alert.addButton(withTitle: cancelTitle)
-        cancel.keyEquivalent = "\r"
-        let signOut = alert.addButton(withTitle: "退出登录")
-        signOut.keyEquivalent = ""
-        signOut.hasDestructiveAction = true
-        // A button can have one key: Esc gets a button of no size that clicks 「取消」, added once the alert laid out
-        // its own, so the alert keeps its size. VoiceOver must not find it: its cell is the accessibility element the
-        // panel lists, so both are hidden.
-        alert.layout()
-        let escape = NSButton(frame: .zero)
-        escape.isBordered = false
-        escape.title = ""
-        escape.keyEquivalent = "\u{1b}"
-        escape.refusesFirstResponder = true
-        escape.setAccessibilityElement(false)
-        escape.cell?.setAccessibilityElement(false)
-        escape.target = cancel
-        escape.action = #selector(NSButton.performClick(_:))
-        alert.window.contentView?.addSubview(escape)
-        return alert
+        ConfirmationAlert.make(message: "退出登录？", information: "会结束当前会话。" + note, action: "退出登录",
+                               cancelTitle: cancelTitle)
     }
 
-    @MainActor static func confirm() -> Bool {
-        NSApp.activate(ignoringOtherApps: true)
-        return makeAlert().runModal() == .alertSecondButtonReturn
+    @MainActor static func confirm() -> Bool { ConfirmationAlert.confirm(makeAlert()) }
+}
+
+/// What the menu's 「当前会话」 row shows when it has a way out (`HostMenuStatus.Action.showSessionRecovery`).
+enum HostSessionRecovery {
+    /// With a controller to disconnect, 「取消」 is the default button and 「断开会话」 is red (DKS-548 H1); otherwise
+    /// only 「好」.
+    @MainActor static func makeAlert(
+        reason: String, guidance: String, offersDisconnect: Bool, cancelTitle: String = "取消"
+    ) -> NSAlert {
+        guard offersDisconnect else {
+            let alert = NSAlert()
+            alert.messageText = reason
+            alert.informativeText = guidance
+            alert.addButton(withTitle: "好")
+            return alert
+        }
+        return ConfirmationAlert.make(message: reason, information: guidance, action: "断开会话",
+                                      cancelTitle: cancelTitle)
     }
 }
 
@@ -406,28 +397,29 @@ enum HostSignOut {
 struct HostShareCodeRows: View {
     let account: AccountSignIn
     let signaling: HostSignaling
-    @State private var confirmsReplacement = false
 
-    /// Someone of another account signs in on the controller before entering the code (ADR 0006, DKS-541).
-    static let explanation = "把分享码发给另一个账号的使用者。对方在控制端登录自己的账号后输入分享码，就能连接并控制这台 Mac，"
-        + "看不到你账号里的其他设备。分享码不会过期；换一个之后，旧的立即失效。"
+    /// The ellipsis: an alert asks first.
+    static let replaceTitle = "换一个…"
+
+    /// Someone of another account signs in on the controller before entering the code (ADR 0006, DKS-541); what
+    /// happens to the code on a line of its own (DKS-548 I1).
+    static let explanation = ["把分享码发给另一个账号的使用者。对方在控制端登录自己的账号后输入分享码，就能连接并控制这台 Mac，"
+        + "看不到你账号里的其他设备。", "分享码不会过期；换一个之后，旧的立即失效。"]
 
     var body: some View {
         let status = signaling.shareCode
         let connected = signaling.connectionState == .connected
         VStack(alignment: .leading, spacing: 8) {
-            Text(Self.explanation)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+            VStack(alignment: .leading, spacing: 4) {
+                ForEach(Self.explanation, id: \.self) { Text($0) }
+            }
+            .noteStyle()
             if account.credential == nil {
                 Text("登录账号后才能生成分享码。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .noteStyle()
             } else if connected, !status.available {
                 Text("这个 Go 服务不支持分享码，请升级 Go 服务。")
-                    .font(.caption)
-                    .foregroundStyle(.red)
+                    .noteStyle(.error)
             } else if let code = status.code {
                 HStack {
                     Text(verbatim: code)
@@ -439,7 +431,9 @@ struct HostShareCodeRows: View {
                         NSPasteboard.general.clearContents()
                         NSPasteboard.general.setString(code, forType: .string)
                     }
-                    Button("换一个") { confirmsReplacement = true }
+                    Button(Self.replaceTitle) {
+                        if ConfirmationAlert.confirm(Self.makeReplacementAlert()) { signaling.createShareCode() }
+                    }
                         .disabled(!connected || !status.available || status.isCreating)
                 }
             } else {
@@ -448,24 +442,23 @@ struct HostShareCodeRows: View {
             }
             if account.credential != nil, !connected {
                 Text("主机连上 Go 服务后才能生成或更换分享码。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .noteStyle()
             }
             if status.isCreating {
                 ProgressView().controlSize(.small)
             }
             if status.failed {
                 Text("未能生成分享码，请稍后再试。")
-                    .font(.caption)
-                    .foregroundStyle(.red)
+                    .noteStyle(.error)
             }
         }
-        .alert("换一个分享码？", isPresented: $confirmsReplacement) {
-            Button("换一个", role: .destructive, action: signaling.createShareCode)
-            Button("取消", role: .cancel) {}
-        } message: {
-            Text("旧的分享码会立即失效，正在用它连接的控制端会马上断开。")
-        }
+    }
+
+    /// An `NSAlert` like the other confirmations, not SwiftUI's `alert`, which leaves the keys to `NSAlert` (DKS-548
+    /// H1): 「取消」 is the default button and 「换一个」 is red.
+    @MainActor static func makeReplacementAlert(cancelTitle: String = "取消") -> NSAlert {
+        ConfirmationAlert.make(message: "换一个分享码？", information: "旧的分享码会立即失效，正在用它连接的控制端会马上断开。",
+                               action: "换一个", cancelTitle: cancelTitle)
     }
 }
 
@@ -508,6 +501,7 @@ struct HostSetup: View {
             } folded: {
                 signedInSummary
             }
+            .id(HostWindowLayout.setupAccountStepID)
             if onboarding.step == .setUp {
                 setUpSteps(progress)
             }
@@ -529,20 +523,17 @@ struct HostSetup: View {
             Text(legacyApp.message)
             Button(legacyApp.buttonTitle, action: legacyApp.perform)
             if let failure = legacyApp.failure {
-                Text(failure).foregroundStyle(.red)
+                Text(failure).foregroundStyle(Color.errorText)
             }
         }
     }
 
     @ViewBuilder private var signInStep: some View {
         Text("用管理员给你开通的账号登录。主机连上 Go 服务后，再设置权限和开机自动启动。")
-            .font(.caption)
-            .foregroundStyle(.secondary)
-            .fixedSize(horizontal: false, vertical: true)
+            .noteStyle()
         if signaling.signInNotice == .offline {
             Text("主机现在离线，重新登录后自动上线。")
-                .font(.caption)
-                .foregroundStyle(.red)
+                .noteStyle(.error)
         }
         // The form's 「登录」 is the window's default button.
         AccountSignInForm(account, serverAddress: .field($serverAddress, isOpen: editsServerAddress) {
@@ -557,13 +548,11 @@ struct HostSetup: View {
         } else {
             if let problem = onboarding.connectionProblem {
                 Text(problem)
-                    .font(.caption)
-                    .foregroundStyle(.red)
-                    .fixedSize(horizontal: false, vertical: true)
+                    .noteStyle(.error)
             } else {
                 HStack(spacing: 6) {
                     ProgressView().controlSize(.small)
-                    Text("正在连接 Go 服务…").foregroundStyle(.secondary)
+                    Text("正在连接 Go 服务…").foregroundStyle(Color.noteText)
                 }
             }
             HStack {
@@ -579,11 +568,9 @@ struct HostSetup: View {
     @ViewBuilder private func updateRequired(_ requirement: String, @ViewBuilder leading: () -> some View) -> some View {
         Label("需要更新主机", systemImage: "exclamationmark.triangle.fill")
             .font(.headline)
-            .foregroundStyle(.red)
+            .foregroundStyle(Color.errorText)
         Text(requirement)
-            .font(.caption)
-            .foregroundStyle(.secondary)
-            .fixedSize(horizontal: false, vertical: true)
+            .noteStyle()
         updateButtons(leading: leading)
     }
 
@@ -622,7 +609,7 @@ struct HostSetup: View {
     @ViewBuilder private var signedInSummary: some View {
         if let signedIn = account.credential {
             Text(verbatim: signedIn.email)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(Color.noteText)
                 .lineLimit(1)
                 .truncationMode(.middle)
             Button(HostSignOut.buttonTitle, action: signOut)
@@ -642,9 +629,7 @@ struct HostSetup: View {
         }
         step("4. 开机自动登录", done: progress.isDone(.autoLogin)) {
             Text(autoLogin.detail)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+                .noteStyle()
             if let title = autoLogin.settingsButtonTitle {
                 Button(title, action: autoLogin.openSettings)
                     .prominent(progress.current == .autoLogin)
@@ -652,9 +637,7 @@ struct HostSetup: View {
         }
         step("5. 不自动锁屏", done: progress.isDone(.screenLock)) {
             Text(screenLockSetting.detail)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+                .noteStyle()
             if let title = screenLockSetting.settingsButtonTitle {
                 Button(title, action: screenLockSetting.openSettings)
                     .prominent(progress.current == .screenLock)
@@ -678,7 +661,7 @@ struct HostSetup: View {
                     Image(systemName: "checkmark.circle.fill")
                         .foregroundStyle(.green)
                         .accessibilityHidden(true)
-                    Text(title).foregroundStyle(.secondary)
+                    Text(title).foregroundStyle(Color.noteText)
                 }
                 .fixedSize()
                 .accessibilityElement(children: .combine)
@@ -730,9 +713,7 @@ struct HostSetupProgressHeader: View {
             }
             if let note = progress.note {
                 Text(note)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                    .noteStyle()
             }
         }
     }
@@ -791,14 +772,14 @@ struct HostLoginItemRows: View {
             .disabled(approval != nil)
         if let approval {
             HStack {
-                Text(approval.message).foregroundStyle(.secondary)
+                Text(approval.message).foregroundStyle(Color.noteText)
                 Button(approval.buttonTitle, action: approval.openSettings)
                     .prominent(prominent)
             }
         }
         if let failure = loginItem.updateFailure {
             HStack {
-                Text(failure.message).foregroundStyle(.red)
+                Text(failure.message).foregroundStyle(Color.errorText)
                 Button(failure.buttonTitle, action: failure.retry)
                     .prominent(prominent)
             }
@@ -866,8 +847,7 @@ struct HostPermissionRows: View {
             }
             if let message = engine.accessibilityResetResult?.message {
                 Text(message)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .noteStyle()
             }
         }
     }

@@ -8755,6 +8755,18 @@ private let accountHost = Device(role: .host, name: "Mac mini", installationID: 
     #expect(card.first?.hint == HostCaptureInterruption.screenLocked.fullGuidance)
     #expect(card.last?.hint.contains("辅助功能") == true)
 
+    // Each label after a symbol of its own, so it does not rest on its colour alone (DKS-548 I2).
+    try await connection.deliver(SignalingMessage(.deviceList([host(
+        [.updating, .inSession, .screenRecordingMissing, .screenLocked, .accessibilityMissing, .localUserActive],
+        inUseBy: DeviceReference(name: "MacBook Air", installationID: "controller-2")
+    )])))
+    let every = controller.hostCardStatus(for: try #require(controller.hosts.first))
+    #expect(every.count == 6)
+    #expect(Set(every.map(\.symbol)).count == every.count)
+    for status in every {
+        #expect(NSImage(systemSymbolName: status.symbol, accessibilityDescription: nil) != nil, "没有「\(status.symbol)」")
+    }
+
     try await connection.deliver(SignalingMessage(.deviceList([host([])])))
     #expect(labels() == [])
     // A host that predates DKS-276, or went offline, shows only its online state.
