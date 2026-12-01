@@ -118,6 +118,20 @@ public struct ControllerSessionStatistics: Sendable {
         connectionFields(inputEchoRTT: inputEchoRTT, for: .overlay)
     }
 
+    /// What the statistics overlay shows until 「显示全部」 (DKS-545), in this order: the quality of the connection at a
+    /// glance, as the admin console's 延迟, 帧率, 码率, 丢包 and 路径 columns show it (without 分辨率).
+    static let summaryLabels = ["网络往返延迟", "帧率", "码率", "丢包", "连接路径"]
+
+    public var summaryFields: [(label: String, value: String)] {
+        let fields = connectionFields(inputEchoRTT: nil, for: .overlay)
+        return Self.summaryLabels.compactMap { label in fields.first { $0.label == label } }
+    }
+
+    /// The connection fields 「显示全部」 adds below the summary.
+    public func otherConnectionFields(inputEchoRTT: InputEchoRTT?) -> [(label: String, value: String)] {
+        connectionFields(inputEchoRTT: inputEchoRTT, for: .overlay).filter { !Self.summaryLabels.contains($0.label) }
+    }
+
     /// The overlay's connection fields as the controller reports them for the admin console (DKS-512), rounded to the
     /// two decimals the overlay shows.
     func sessionStats(sessionID: String, inputEchoRTT: InputEchoRTT?) -> SessionStats {

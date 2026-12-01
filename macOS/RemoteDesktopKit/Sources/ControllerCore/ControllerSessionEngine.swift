@@ -325,6 +325,14 @@ enum MouseInputDropReason: String {
     private enum SessionRestore: Equatable { case requested, ready, interrupted(hostID: String) }
     private var sessionRestore: SessionRestore?
     public var sessionHostID: String? { state.active ? selectedHostID : nil }
+    /// The host the session window is for, from the moment the session is requested until the next request, named as
+    /// the host list names it now (DKS-545): the window's title is the host's name before the session started, after it
+    /// ended, and while the Go service is away.
+    public var sessionWindowHostName: String? {
+        guard let requestedHost else { return nil }
+        return listedHosts.first { $0.installationID == requestedHost.installationID }?.name ?? requestedHost.name
+    }
+    private var requestedHost: Device?
     public var hasRestoredSessionWindowRequest: Bool { sessionRestore == .ready }
     private var session: SignalingSession?
     private let clipboard: (any Clipboard)?
@@ -1563,6 +1571,7 @@ enum MouseInputDropReason: String {
         }
         state = .connecting
         selectedHostID = host.installationID
+        requestedHost = host
         sessionRestore = restoring ? .requested : nil
         do {
             try await socket.send(SignalingMessage(.sessionRequest(hostInstallationID: host.installationID)))

@@ -456,22 +456,7 @@ struct ControllerPermissionRows: View {
                     Button(PermissionAction.restart.label + "控制端", action: restartForKeyboardCapture)
                         .disabled(controller.accessibilityResetInProgress)
                 } else if inSession {
-                    HStack(spacing: 6) {
-                        Text("⌃⌥⌘⎋")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .accessibilityHidden(true)
-                        Button {
-                            controller.setKeyboardCapture(!controller.keyboardCaptureActive)
-                        } label: {
-                            Label(forwardingLabel, systemImage: controller.keyboardCaptureActive ? "keyboard.fill" : "keyboard")
-                                .labelStyle(.titleAndIcon)
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(!controller.keyboardCaptureAvailable)
-                        .help("切换键盘转发")
-                        .accessibilityHint("也可同时按下控制键、选项键、命令键和退出键切换键盘转发")
-                    }
+                    SessionKeyboardForwardingToggle(controller: controller)
                 } else if controller.keyboardCaptureAvailable {
                     Text(forwardingLabel).foregroundStyle(.secondary)
                 }

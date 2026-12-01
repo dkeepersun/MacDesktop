@@ -72,7 +72,8 @@ import Testing
 
     /// Renders one screen at a time, also across the suites, which run in parallel: SwiftUI moves the keyboard
     /// focus only in one of the windows that all claim to be key (DKS-542). Not reentrant: `body` must not render.
-    private static func oneAtATime<T>(_ body: () async throws -> T) async throws -> T {
+    /// The session window's input checks use it too, for the same reason (DKS-545).
+    static func oneAtATime<T>(_ body: () async throws -> T) async throws -> T {
         let previous = lastRendering
         let done = AsyncStream<Void>.makeStream()
         lastRendering = Task { for await _ in done.stream {} }

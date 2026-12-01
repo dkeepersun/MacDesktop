@@ -105,6 +105,9 @@ struct SessionWindowContent<Video: View, Permissions: View>: View {
     }
 }
 
+/// The coordinate space of the session view, which the control bar and the pointer tracker share (DKS-545).
+private let sessionViewSpace = "SessionView"
+
 struct SessionView<Video: View, Permissions: View>: View {
     let controller: ControllerSessionEngine
     let video: WebRTCVideo
@@ -119,32 +122,63 @@ struct SessionView<Video: View, Permissions: View>: View {
     @State private var localControls = NSHashTable<NSView>.weakObjects()
     /// The host's notice about a display changed on the Mac mini, kept a moment after the switch so it can be read.
     @State private var displayNotice: HostDisplayChange?
+    /// Where the control bar is, in the picture's coordinates, while it shows.
+    @State private var controlBarFrame = CGRect.null
+
+    private var showsControlBar: Bool { controller.state.active && presentation.controlBar.isShown }
 
     var body: some View {
         GeometryReader { geometry in
             videoViewport(geometry.size)
+                .background {
+                    SessionPointerTracker { location in
+                        guard controller.state.active else { return }
+                        let pointer = location.map {
+                            SessionControlBar.pointer(distanceFromTop: $0.y,
+                                                      topInset: presentation.fullScreenTopInset ?? 0,
+                                                      overBar: showsControlBar && controlBarFrame.contains($0))
+                        }
+                        // Most moves change nothing; only a change redraws the session view.
+                        var bar = presentation.controlBar
+                        bar.pointerMoved(pointer ?? .elsewhere, at: .now)
+                        if bar != presentation.controlBar { presentation.controlBar = bar }
+                    }
+                }
                 .overlay { sessionMessage }
                 .overlay(alignment: .top) { displayChangeNotice }
                 .overlay(alignment: .topLeading) { networkNotice }
                 .overlay(alignment: .bottomLeading) { transferStatus }
                 .overlay(alignment: .topTrailing) {
                     if controller.state.active && presentation.showsStatistics {
-                        SessionStatisticsOverlay(controller: controller)
+                        SessionStatisticsOverlay(controller: controller, presentation: presentation)
                             .frame(width: 200)
                             .background(controlRegion)
                             .padding(8)
                             .padding(.top, presentation.fullScreenTopInset ?? 0)
                     }
                 }
+                .overlay(alignment: .top) { controlBar }
                 .popover(isPresented: $presentation.showsKeyboardPermissions) {
                     permissions().padding(12)
                 }
         }
+        .coordinateSpace(.named(sessionViewSpace))
         .onChange(of: controller.state.active) {
             if !controller.state.active {
                 presentation.resetForNextSession()
                 displayNotice = nil
             }
+        }
+        .task(id: presentation.controlBar.deadline) {
+            guard let deadline = presentation.controlBar.deadline else { return }
+            do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
+            presentation.controlBar.update(at: .now)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSMenu.didBeginTrackingNotification)) { _ in
+            presentation.controlBar.menuTracking(true, at: .now)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSMenu.didEndTrackingNotification)) { _ in
+            presentation.controlBar.menuTracking(false, at: .now)
         }
         .onChange(of: controller.isVideoPaused, initial: true) {
             video.pausesRendering = controller.isVideoPaused
@@ -200,8 +234,25 @@ struct SessionView<Video: View, Permissions: View>: View {
                 .padding(.horizontal, 12)
                 .padding(.vertical, 6)
                 .background(.regularMaterial, in: Capsule())
-                .padding(.top, 12 + (presentation.fullScreenTopInset ?? 0))
+                // Moves down while the control bar shows, which would cover it.
+                .padding(.top, 12 + (showsControlBar && !controlBarFrame.isNull
+                                         ? controlBarFrame.maxY : presentation.fullScreenTopInset ?? 0))
                 .allowsHitTesting(false)
+        }
+    }
+
+    /// Keyboard capture, the shortcuts to send, full screen and 「断开会话」, at the top of the picture while the pointer
+    /// rests there (DKS-545). Clicks on it stay here, like on the other overlays; hidden, it is not in the window.
+    @ViewBuilder private var controlBar: some View {
+        if showsControlBar {
+            SessionControlBarView(controller: controller, presentation: presentation)
+                .background(controlRegion)
+                .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(sessionViewSpace)) } action: {
+                    controlBarFrame = $0
+                }
+                .onDisappear { controlBarFrame = .null }
+                .padding(.top, 8 + (presentation.fullScreenTopInset ?? 0))
+                .padding(.horizontal, 8)
         }
     }
 
@@ -255,9 +306,10 @@ struct SessionView<Video: View, Permissions: View>: View {
         SessionControlRegion(controls: localControls).allowsHitTesting(false)
     }
 
-    /// The window title says「· 网络不稳定」; full screen hides the title, so a corner notice says it until ICE recovers.
+    /// A corner notice until ICE recovers, in a window as in full screen (DKS-545); the window title also says
+    /// 「· 网络不稳定」.
     @ViewBuilder private var networkNotice: some View {
-        if presentation.isFullScreen && controller.state.active && controller.isNetworkUnstable {
+        if controller.state.active && controller.isNetworkUnstable {
             Label("网络不稳定", systemImage: "wifi.exclamationmark")
                 .font(.callout.weight(.medium))
                 .foregroundStyle(.white)
@@ -449,8 +501,10 @@ final class FileDropSurface<Content: View>: NSView {
     }
 }
 
+/// The session's figures: the five the admin console also shows, and the rest after 「显示全部」 (DKS-545).
 private struct SessionStatisticsOverlay: View {
     let controller: ControllerSessionEngine
+    @Bindable var presentation: SessionPresentation
     @State private var copied = false
 
     var body: some View {
@@ -462,10 +516,16 @@ private struct SessionStatisticsOverlay: View {
                         .allowsHitTesting(false)
                     ScrollView { metricGrid(statistics) }
                 }
-                Button(copied ? "已复制诊断信息" : "复制诊断信息") {
-                    guard let text = controller.sessionDiagnosticsText else { return }
-                    Task { copied = await SystemClipboard.general.copyText(text) }
+                HStack(spacing: 6) {
+                    Button(presentation.showsAllStatistics ? "收起" : "显示全部") {
+                        presentation.showsAllStatistics.toggle()
+                    }
+                    Button(copied ? "已复制诊断信息" : "复制诊断信息") {
+                        guard let text = controller.sessionDiagnosticsText else { return }
+                        Task { copied = await SystemClipboard.general.copyText(text) }
+                    }
                 }
+                .controlSize(.small)
             } else {
                 Text("正在获取统计…")
                     .allowsHitTesting(false)
@@ -484,14 +544,17 @@ private struct SessionStatisticsOverlay: View {
 
     private func metricGrid(_ statistics: ControllerSessionStatistics) -> some View {
         Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 2) {
-            metricRows(statistics.connectionFields(inputEchoRTT: controller.inputEchoRTT)
-                + [("画面优先", controller.videoPriority.title)])
-            Divider().gridCellUnsizedAxes(.horizontal).gridCellColumns(2)
-            Text("画面延迟")
-                .fontWeight(.semibold)
-                .accessibilityAddTraits(.isHeader)
-                .gridCellColumns(2)
-            metricRows(statistics.videoLatencyFields)
+            metricRows(statistics.summaryFields)
+            if presentation.showsAllStatistics {
+                metricRows(statistics.otherConnectionFields(inputEchoRTT: controller.inputEchoRTT)
+                    + [("画面优先", controller.videoPriority.title)])
+                Divider().gridCellUnsizedAxes(.horizontal).gridCellColumns(2)
+                Text("画面延迟")
+                    .fontWeight(.semibold)
+                    .accessibilityAddTraits(.isHeader)
+                    .gridCellColumns(2)
+                metricRows(statistics.videoLatencyFields)
+            }
         }
     }
 
@@ -502,6 +565,130 @@ private struct SessionStatisticsOverlay: View {
                 Text(fields[index].value).gridColumnAlignment(.trailing)
             }
         }
+    }
+}
+
+/// The control bar's buttons (DKS-545), each doing what its item in the 「会话」 menu does. A narrow window shows only
+/// their icons.
+private struct SessionControlBarView: View {
+    let controller: ControllerSessionEngine
+    let presentation: SessionPresentation
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            items.labelStyle(.titleAndIcon)
+            items.labelStyle(.iconOnly)
+        }
+        .buttonStyle(.borderless)
+        .controlSize(.large)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(.regularMaterial, in: Capsule())
+        .overlay { Capsule().strokeBorder(.separator) }
+        .shadow(color: .black.opacity(0.2), radius: 6, y: 2)
+    }
+
+    private var items: some View {
+        HStack(spacing: 14) {
+            Toggle(isOn: Binding(get: { controller.keyboardCaptureActive }, set: { _ in
+                controller.activateSessionKeyboardControl { presentation.showsKeyboardPermissions.toggle() }
+            })) {
+                Label("键盘捕获", systemImage: controller.keyboardCaptureActive ? "keyboard.fill" : "keyboard")
+            }
+            .toggleStyle(.button)
+            .disabled(controller.sessionKeyboardControl == .resetting)
+            .help("键盘捕获（⌃⌥⌘⎋）")
+            Menu {
+                sessionShortcutItems(controller)
+            } label: {
+                Label("发送快捷键", systemImage: "command")
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .disabled(!controller.canSendShortcuts)
+            .help("发送快捷键")
+            let fullScreen = presentation.isFullScreen
+            Button {
+                presentation.perform(.fullScreen)
+            } label: {
+                Label(fullScreen ? "退出全屏" : "全屏",
+                      systemImage: fullScreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+            }
+            .buttonStyle(.plain)
+            .help(fullScreen ? "退出全屏（⌃⌘F）" : "全屏（⌃⌘F）")
+            Button {
+                presentation.perform(.disconnect)
+            } label: {
+                Label("断开会话", systemImage: "xmark.circle")
+            }
+            .buttonStyle(.plain)
+            .help("断开会话（⌃⌘X）")
+        }
+        .fixedSize()
+    }
+}
+
+/// Whether keyboard capture forwards to the host, as a switch in the session window's popover, with its shortcut
+/// below it (DKS-545).
+struct SessionKeyboardForwardingToggle: View {
+    let controller: ControllerSessionEngine
+
+    var body: some View {
+        VStack(alignment: .trailing, spacing: 3) {
+            Toggle("转发到主机", isOn: Binding(get: { controller.keyboardCaptureActive },
+                                           set: { controller.setKeyboardCapture($0) }))
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                .disabled(!controller.keyboardCaptureAvailable)
+                // The switch itself reports no name otherwise.
+                .accessibilityLabel("转发到主机")
+                .accessibilityHint("也可同时按下控制键、选项键、命令键和退出键切换键盘转发")
+            Text("也可以按 ⌃⌥⌘⎋ 切换")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+}
+
+/// Reports where the pointer is in the session window, for the control bar (DKS-545): the location in the picture's
+/// coordinates, y down, or nil once it left the window or the window is no longer key. It only watches: it takes no
+/// click, and nothing it sees goes to the host.
+struct SessionPointerTracker: NSViewRepresentable {
+    let moved: (CGPoint?) -> Void
+
+    func makeNSView(context: Context) -> PointerTracker { PointerTracker(moved: moved) }
+    func updateNSView(_ view: PointerTracker, context: Context) { view.moved = moved }
+
+    final class PointerTracker: NSView {
+        var moved: (CGPoint?) -> Void
+
+        init(moved: @escaping (CGPoint?) -> Void) {
+            self.moved = moved
+            super.init(frame: .zero)
+            addTrackingArea(NSTrackingArea(rect: .zero, options: [.activeInKeyWindow, .inVisibleRect, .mouseMoved,
+                                                                  .mouseEnteredAndExited],
+                                           owner: self, userInfo: nil))
+        }
+
+        required init?(coder: NSCoder) { nil }
+
+        override var isFlipped: Bool { true }
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        override func mouseMoved(with event: NSEvent) { moved(convert(event.locationInWindow, from: nil)) }
+        override func mouseEntered(with event: NSEvent) { moved(convert(event.locationInWindow, from: nil)) }
+        override func mouseExited(with event: NSEvent) { moved(nil) }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            NotificationCenter.default.removeObserver(self)
+            guard let window else { return }
+            NotificationCenter.default.addObserver(self, selector: #selector(windowResignedKey),
+                                                   name: NSWindow.didResignKeyNotification, object: window)
+        }
+
+        @objc private func windowResignedKey(_: Notification) { moved(nil) }
     }
 }
 
@@ -538,7 +725,7 @@ private struct SessionMouseView: NSViewRepresentable {
     static func dismantleNSView(_ view: MouseSurface, coordinator: ()) { view.stop() }
 }
 
-private final class MouseSurface: NSView {
+final class MouseSurface: NSView {
     private let controller: ControllerSessionEngine
     private let input: SessionMouseInput
     private var frameLink: CADisplayLink?
