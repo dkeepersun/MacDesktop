@@ -499,8 +499,23 @@ private let customAddress = "https://go.example.com:9443"
         #expect(!signIn.buttons.contains(HostSignOut.buttonTitle))
         #expect(calls.signOut == 2)
 
+        // Refused for its version after it was set up (DKS-543): the banner stays above step 1, which still has the
+        // account and 「退出登录…」. Accessibility frames count y upwards.
+        let outdated = try await outdatedHost(signedInBefore: true)
+        let refused = try await Snapshot.contents(waitsForFocus: false) { setup(outdated) }
+        let banner = try #require(refused.text("需要更新主机"))
+        let refusedAccount = try #require(refused.text(snapshotEmail))
+        #expect(banner.frame.minY > refusedAccount.frame.maxY)
+        #expect(refused.buttons.contains(HostSignOut.buttonTitle))
+        // The menu's 「需要更新主机」 row is the Go service row, above the account row.
+        let refusedMenu = try await Snapshot.contents(waitsForFocus: false) { menu(outdated) }
+        let goService = try #require(refusedMenu.buttons.firstIndex { $0.hasPrefix("Go 服务") })
+        let accountRow = try #require(refusedMenu.buttons.firstIndex(of: "账号：\(snapshotEmail)"))
+        #expect(goService < accountRow)
+
         await host.finish()
         await signedOut.finish()
+        await outdated.finish()
     }
 
     /// DKS-585, DKS-548 H1: Return cancels; 「退出登录」 is red and not the default button. The alert says the host goes
