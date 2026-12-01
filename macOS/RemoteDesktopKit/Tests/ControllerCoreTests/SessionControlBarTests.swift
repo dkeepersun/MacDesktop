@@ -79,6 +79,14 @@ struct SessionControlBarTests {
         #expect(bar.deadline == at(32_000))
         bar.update(at: at(32_000))
         #expect(!bar.isShown)
+        // A menu opened elsewhere, such as the app's menu bar, does not keep the bar out.
+        bar = shown(at: 40_000)
+        bar.pointerMoved(.elsewhere, at: at(40_500))
+        bar.menuTracking(true, at: at(41_000))
+        #expect(bar.deadline == at(42_500))
+        bar.update(at: at(42_500))
+        #expect(!bar.isShown)
+        bar.menuTracking(false, at: at(43_000))
         // A menu of the app's menu bar while the bar is hidden changes nothing.
         bar.menuTracking(true, at: at(33_000))
         bar.pointerMoved(.topEdge, at: at(33_000))

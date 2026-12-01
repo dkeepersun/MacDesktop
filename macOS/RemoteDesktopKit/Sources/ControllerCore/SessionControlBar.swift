@@ -69,9 +69,10 @@ public struct SessionControlBar: Equatable, Sendable {
         update(at: now)
     }
 
-    /// One of the bar's menus opened or closed. While it is open the bar stays.
+    /// A menu opened or closed. A menu opened from the bar keeps it out while it is open; another menu, such as the
+    /// app's menu bar, opens with the pointer somewhere else and changes nothing.
     public mutating func menuTracking(_ open: Bool, at now: Instant) {
-        guard isShown, menuOpen != open else { return }
+        guard isShown, menuOpen != open, !open || pointer == .bar else { return }
         menuOpen = open
         hideAt = open || pointer != .elsewhere ? nil : now + Self.hideDelay
     }

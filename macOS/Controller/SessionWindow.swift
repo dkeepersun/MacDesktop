@@ -12,7 +12,7 @@ final class SessionPresentation {
     var showsAllStatistics = false
     var showsKeyboardPermissions = false
     var fullScreenTopInset: CGFloat?
-    /// The control bar at the top of the picture (DKS-545).
+    /// Whether the control bar shows; the session view reports the pointer to it (DKS-545).
     var controlBar = SessionControlBar()
     /// Runs a「会话」menu command for the control bar, as the menu and its shortcut do. The window sets it.
     @ObservationIgnored var perform: (SessionLocalShortcut) -> Void = { _ in }

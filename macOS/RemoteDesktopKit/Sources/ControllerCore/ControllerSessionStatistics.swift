@@ -118,8 +118,8 @@ public struct ControllerSessionStatistics: Sendable {
         connectionFields(inputEchoRTT: inputEchoRTT, for: .overlay)
     }
 
-    /// What the statistics overlay shows until 「显示全部」 (DKS-545), in this order: the figures the admin console
-    /// also reports for a session.
+    /// What the statistics overlay shows until 「显示全部」 (DKS-545), in this order: the quality of the connection at a
+    /// glance, as the admin console's 延迟, 帧率, 码率, 丢包 and 路径 columns show it (without 分辨率).
     static let summaryLabels = ["网络往返延迟", "帧率", "码率", "丢包", "连接路径"]
 
     public var summaryFields: [(label: String, value: String)] {

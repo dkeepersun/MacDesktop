@@ -234,7 +234,7 @@ struct SessionView<Video: View, Permissions: View>: View {
                 .padding(.horizontal, 12)
                 .padding(.vertical, 6)
                 .background(.regularMaterial, in: Capsule())
-                // Below the control bar while it shows.
+                // Moves down while the control bar shows, which would cover it.
                 .padding(.top, 12 + (showsControlBar && !controlBarFrame.isNull
                                          ? controlBarFrame.maxY : presentation.fullScreenTopInset ?? 0))
                 .allowsHitTesting(false)
