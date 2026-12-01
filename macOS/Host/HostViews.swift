@@ -379,7 +379,8 @@ enum HostSignOut {
         signOut.keyEquivalent = ""
         signOut.hasDestructiveAction = true
         // A button can have one key: Esc gets a button of no size that clicks 「取消」, added once the alert laid out
-        // its own, so the alert keeps its size.
+        // its own, so the alert keeps its size. VoiceOver must not find it: its cell is the accessibility element the
+        // panel lists, so both are hidden.
         alert.layout()
         let escape = NSButton(frame: .zero)
         escape.isBordered = false
@@ -387,6 +388,7 @@ enum HostSignOut {
         escape.keyEquivalent = "\u{1b}"
         escape.refusesFirstResponder = true
         escape.setAccessibilityElement(false)
+        escape.cell?.setAccessibilityElement(false)
         escape.target = cancel
         escape.action = #selector(NSButton.performClick(_:))
         alert.window.contentView?.addSubview(escape)

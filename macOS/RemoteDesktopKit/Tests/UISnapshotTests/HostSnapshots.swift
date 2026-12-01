@@ -539,6 +539,8 @@ private let customAddress = "https://go.example.com:9443"
 
         // The keys, pressed in the alert's panel off screen after it laid out again, as `runModal()` does.
         alert.layout()
+        // VoiceOver finds the two buttons and not the one that takes Esc.
+        #expect(Self.accessibleButtons(in: alert.window) == [cancelTitle, "退出登录"].sorted())
         let clicks = ButtonClicks()
         for button in alert.buttons {
             button.target = clicks
@@ -552,6 +554,26 @@ private let customAddress = "https://go.example.com:9443"
             alert.window.keyDown(with: event)
         }
         #expect(clicks.titles == [cancelTitle, cancelTitle])
+    }
+
+    /// The titles of the buttons an assistive app finds in `window`, sorted: the accessibility elements with the button
+    /// role, walked through `accessibilityChildren()`.
+    private static func accessibleButtons(in window: NSWindow) -> [String] {
+        var titles: [String] = []
+        var visited = Set<ObjectIdentifier>()
+        func walk(_ element: Any, depth: Int) {
+            let object = element as AnyObject
+            guard depth < 30, visited.insert(ObjectIdentifier(object)).inserted else { return }
+            let role: NSAccessibility.Role? = object.accessibilityRole?() ?? nil
+            if object.isAccessibilityElement?() == true, role == .button {
+                let title: String? = object.accessibilityTitle?() ?? nil
+                let label: String? = object.accessibilityLabel?() ?? nil
+                titles.append(title ?? label ?? "")
+            }
+            for child in (object.accessibilityChildren?() ?? nil) ?? [] { walk(child, depth: depth + 1) }
+        }
+        walk(window, depth: 0)
+        return titles.sorted()
     }
 
     /// The menu's account row says where signing out is only when step 1 has 「退出登录…」(DKS-585 review).
