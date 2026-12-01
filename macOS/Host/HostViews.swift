@@ -356,7 +356,7 @@ struct HostSettings: View {
 enum HostSignOut {
     /// The ellipsis: an alert asks first.
     static let buttonTitle = "退出登录…"
-    static let note = "退出登录后这台 Mac 会离线，分享码也会失效。重新登录后主机才会再上线，分享码要重新生成。"
+    static let note = "退出登录后主机会离线，分享码也会失效。重新登录后主机才会再上线，分享码要重新生成。"
 
     /// 「取消」 is the default button, so Return does not sign out; 「退出登录」 is red (DKS-548 H1).
     @MainActor static func makeAlert() -> NSAlert {
@@ -368,7 +368,7 @@ enum HostSignOut {
         return alert
     }
 
-    /// Whether the user chose 「退出登录」 in the alert.
+    /// 「退出登录」 is the second button: 「取消」, the default, comes first.
     @MainActor static func confirm() -> Bool {
         NSApp.activate(ignoringOtherApps: true)
         return makeAlert().runModal() == .alertSecondButtonReturn

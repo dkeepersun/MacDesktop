@@ -457,7 +457,7 @@ private let customAddress = "https://go.example.com:9443"
         let host = await HostFixture()
         try await host.launch()
         try await waitUntil { host.signaling.connectionState == .connected }
-        let calls = EntryCalls()
+        let calls = SignOutEntryCounts()
 
         let account = try await Snapshot.contents(waitsForFocus: false) { settings(host, calls: calls) }
         #expect(account.contains(snapshotEmail))
@@ -503,7 +503,7 @@ private let customAddress = "https://go.example.com:9443"
         await signedOut.finish()
     }
 
-    /// DKS-585, DKS-548 H1: Return cancels; 「退出登录」 is red and not the default button. The alert says the Mac goes
+    /// DKS-585, DKS-548 H1: Return cancels; 「退出登录」 is red and not the default button. The alert says the host goes
     /// offline and the share code stops working.
     @Test func signOutAlertDoesNotSignOutOnReturn() throws {
         let alert = HostSignOut.makeAlert()
@@ -519,14 +519,14 @@ private let customAddress = "https://go.example.com:9443"
     }
 
     /// The settings window as `HostStartup.showSettings()` builds it.
-    private func settings(_ host: HostFixture, calls: EntryCalls? = nil) -> some View {
+    private func settings(_ host: HostFixture, calls: SignOutEntryCounts? = nil) -> some View {
         HostSettings(loginItem: host.loginItem, account: host.account, signaling: host.signaling, engine: host.engine,
                      signOut: calls?.signOutAction ?? {}, showSetup: calls?.showSetupAction ?? {})
     }
 }
 
 /// How often the entries to signing out were used.
-@MainActor private final class EntryCalls {
+@MainActor private final class SignOutEntryCounts {
     var signOut = 0
     var showSetup = 0
 
