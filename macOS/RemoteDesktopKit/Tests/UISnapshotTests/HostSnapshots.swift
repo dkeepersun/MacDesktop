@@ -189,7 +189,7 @@ private let customAddress = "https://go.example.com:9443"
         }
         try await Snapshot.take("host-menu-6-cannot-connect") { menu(unreachable) }
 
-        MenuBarIcons.loadTemplate()
+        MenuBarTemplate.load()
         try await Snapshot.take("host-menu-7-menu-bar-icons") { MenuBarIcons() }
 
         // Updates (DKS-504): downloading, downloaded and waiting with 「立即安装」, failed, and installed where this
@@ -275,23 +275,6 @@ private struct MenuBarIcons: View {
         case .active: "会话中"
         case .error: "出错"
         }
-    }
-
-    /// `HostMenuIcon.label` asks for `NSImage(named: "MenuBarIcon")`; the test bundle has no asset catalog.
-    static func loadTemplate() {
-        guard NSImage(named: "MenuBarIcon") == nil else { return }
-        var assets = URL(filePath: #filePath)
-        for _ in 0..<4 { assets.deleteLastPathComponent() }
-        assets.append(path: "Host/Assets.xcassets/MenuBarIcon.imageset")
-        let image = NSImage(size: NSSize(width: 18, height: 18))
-        for file in ["MenuBarIcon-18.png", "MenuBarIcon-36.png"] {
-            if let rep = NSImageRep(contentsOf: assets.appending(path: file)) {
-                rep.size = NSSize(width: 18, height: 18)
-                image.addRepresentation(rep)
-            }
-        }
-        image.isTemplate = true
-        image.setName("MenuBarIcon")
     }
 }
 
