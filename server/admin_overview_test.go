@@ -273,7 +273,7 @@ func TestEndedSessionsStayInRecentSessionsWithTheirReason(t *testing.T) {
 		`<td>\s*<time datetime="([^"]+)" data-started>[^<]+</time>\s*</td>\s*` +
 		`<td>\s*<time datetime="([^"]+)" data-ended>[^<]+</time>\s*</td>\s*` +
 		`<td>不到 1 分钟</td>\s*<td data-column="last-quality">—</td>\s*<td data-column="average-rtt">—</td>\s*` +
-		`<td>([^<]+)</td>\s*</tr>`).FindStringSubmatch(recent)
+		`<td data-column="relay">—</td>\s*<td>([^<]+)</td>\s*</tr>`).FindStringSubmatch(recent)
 	if row == nil {
 		t.Fatalf("recent sessions do not list the ended session: %s", recent)
 	}

@@ -39,12 +39,13 @@ sudo bash install.sh
 
 | 路径 | 内容 |
 | -- | -- |
-| `/var/lib/mac-desktop` | Go 服务的数据：管理员、账号、设备凭证、设备登记 |
+| `/var/lib/mac-desktop` | Go 服务的数据：管理员、账号、设备凭证、设备登记、事件日志、中继流量合计 |
 | `/etc/mac-desktop` | `deploy.env`、`acme.env`、生成的 `server.env` 和 coturn 配置、证书 |
 | `/var/lib/mac-desktop-acme` | lego 的 ACME 账户和证书 |
 | `/usr/local/lib/mac-desktop` | 程序：Go 服务、coturn、lego、证书钩子、`install.sh` 的副本 |
 | `/var/backups/mac-desktop` | 升级前的备份，保留最近 5 份 |
 | `/var/cache/mac-desktop` | 编译好的 coturn 和下载的 lego |
+| `/var/log/mac-desktop-turn` | coturn 每天的日志；Go 服务从中读出中继流量后清空，7 天后删除 |
 
 ## 升级
 
@@ -64,4 +65,4 @@ sudo bash /usr/local/lib/mac-desktop/install.sh --rollback
 sudo bash uninstall.sh
 ```
 
-停掉并禁用 Go 服务、coturn 和证书定时器，删掉 systemd 单元和 `/usr/local/lib/mac-desktop`。配置、证书、数据、备份和系统账号都保留，以后再运行 `sudo bash install.sh` 会沿用它们。要彻底清除，确认不再需要后手动删除上表的目录。
+停掉并禁用 Go 服务、coturn 和证书定时器，删掉 systemd 单元、tmpfiles 规则和 `/usr/local/lib/mac-desktop`。配置、证书、数据、备份和系统账号都保留，以后再运行 `sudo bash install.sh` 会沿用它们。要彻底清除，确认不再需要后手动删除上表的目录。

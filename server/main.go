@@ -46,6 +46,7 @@ func main() {
 	}
 	events := server.signaling.events
 	recordServiceStarted(events)
+	relayDone := server.startRelayTraffic(ctx)
 	served := make(chan error, 1)
 	go func() { served <- serveSignaling(server, listener) }()
 	select {
@@ -55,6 +56,7 @@ func main() {
 		log.Fatal(err)
 	case <-ctx.Done():
 		stop()
+		<-relayDone
 		recordServiceStopped(events, true)
 		saveErr := server.signaling.saveDeviceRegistryOnShutdown()
 		closeErr := server.Close()
@@ -115,6 +117,10 @@ func newSignalingServer(turn turnConfig) (*signalingServer, error) {
 	}
 	signaling.accounts = accounts
 	signaling.shareCodes = accounts
+	// coturn's usage lines (DKS-514); deploy/mac-desktop.service sets the directory.
+	if logDir := os.Getenv("MAC_DESKTOP_TURN_LOG_DIR"); logDir != "" {
+		signaling.relayTraffic = openRelayTraffic(os.Getenv("MAC_DESKTOP_DATA_DIR"), logDir, time.Now)
+	}
 	handler := http.NewServeMux()
 	signaling.events = newEventLog(os.Getenv("MAC_DESKTOP_DATA_DIR"))
 	signaling.events.alerted = signaling.notifyAdminOfAlert
@@ -132,6 +138,21 @@ func newSignalingServer(turn turnConfig) (*signalingServer, error) {
 		signaling: signaling,
 		accounts:  accounts,
 	}, nil
+}
+
+// startRelayTraffic reads coturn's usage lines until ctx ends; the returned channel closes once it stopped.
+func (server *signalingServer) startRelayTraffic(ctx context.Context) <-chan struct{} {
+	done := make(chan struct{})
+	traffic := server.signaling.relayTraffic
+	if traffic == nil {
+		close(done)
+		return done
+	}
+	go func() {
+		defer close(done)
+		traffic.run(ctx, relayPollInterval, server.signaling.attributeRelayUsage)
+	}()
+	return done
 }
 
 func serveSignaling(server *signalingServer, listener net.Listener) error {

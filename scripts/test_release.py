@@ -298,7 +298,8 @@ class ServerPackageTest(unittest.TestCase):
     def test_each_package_is_one_directory_with_the_service_scripts_and_documents(self):
         linux_support = {"env.example", "fetch-dependencies.sh", "publish-certificate.sh",
                          "turnserver.conf.template", "mac-desktop.service", "mac-desktop-turn.service",
-                         "mac-desktop-certificate.service", "mac-desktop-certificate.timer"}
+                         "mac-desktop-turn.tmpfiles", "mac-desktop-certificate.service",
+                         "mac-desktop-certificate.timer"}
         common = {"bin", "bin/mac-desktop-server", "install.sh", "uninstall.sh", "README.md", "VERSION",
                   "LICENSE"}
         for platform in self.platforms:

@@ -34,7 +34,7 @@ func (config turnConfig) iceServers(installationID string, issuedAt time.Time) [
 		return []iceServer{}
 	}
 	// coturn's shared-secret authentication uses Unix seconds and HMAC-SHA1.
-	expires := issuedAt.Add(12 * time.Hour).Unix()
+	expires := issuedAt.Add(turnCredentialLifetime).Unix()
 	username := strconv.FormatInt(expires, 10) + ":" + installationID
 	mac := hmac.New(sha1.New, []byte(config.sharedSecret))
 	mac.Write([]byte(username))

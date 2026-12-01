@@ -66,6 +66,8 @@
     .stat .detail { color: #485b71; font-size: 0.85rem; }
     .stat.alert { border-color: #d9a39e; background: #fdf0ef; }
     .stat.alert .value, .stat.alert .detail { color: #a3261d; }
+    .stat ol { margin: 0.4rem 0 0; padding-left: 1.2rem; font-size: 0.9rem; }
+    .stat ol .bytes { font-variant-numeric: tabular-nums; }
     tr.shared td:first-child { box-shadow: inset 3px 0 #c58b00; }
     .table-scroll { overflow-x: auto; }
     header nav { display: flex; gap: 1rem; }
@@ -211,6 +213,16 @@
         {{end}}
         <div class="stat" data-overview="service"><h3>Go 服务</h3><p class="value">{{.ServiceVersion}}</p>
           <p class="detail">协议 {{.ProtocolVersion}} · 已运行 {{.Uptime}}</p></div>
+        {{with .RelayTraffic}}
+        <div class="stat" data-overview="relay"><h3>本月中继流量</h3><p class="value">{{.Total}}</p>
+          <p class="detail">{{.Month}}{{with .Unattributed}} · 未归属 {{.}}{{end}}</p></div>
+        <div class="stat" data-relay-top><h3>本月中继流量前 5 名设备</h3>
+          {{if .Top}}<ol>{{range .Top}}<li>{{.Name}} <span class="muted">{{.Role}}</span> · <span class="bytes">{{.Bytes}}</span></li>{{end}}</ol>
+          {{else}}<p class="detail">本月还没有设备经过中继。</p>{{end}}</div>
+        {{else}}
+        <div class="stat" data-overview="relay"><h3>本月中继流量</h3><p class="value">—</p>
+          <p class="detail">没有读取 coturn 的用量日志</p></div>
+        {{end}}
       </div>
     </section>
     {{end}}
@@ -255,7 +267,7 @@
       <h2 id="sessions">当前会话</h2>
       {{if .Sessions}}
       <div class="table-scroll"><table>
-        <thead><tr><th scope="col">控制端</th><th scope="col">主机</th><th scope="col">开始时间</th><th scope="col">已持续</th><th scope="col">路径</th><th scope="col">延迟</th><th scope="col">码率</th><th scope="col">帧率</th><th scope="col">丢包</th><th scope="col">分辨率</th></tr></thead>
+        <thead><tr><th scope="col">控制端</th><th scope="col">主机</th><th scope="col">开始时间</th><th scope="col">已持续</th><th scope="col">路径</th><th scope="col">延迟</th><th scope="col">码率</th><th scope="col">帧率</th><th scope="col">丢包</th><th scope="col">分辨率</th><th scope="col">中继流量</th></tr></thead>
         <tbody>
           {{range .Sessions}}
           <tr{{if .ViaShareCode}} class="shared"{{end}}{{with .Quality}} data-quality-stale-in="{{.StaleIn}}"{{end}}>
@@ -273,11 +285,12 @@
             {{else}}
             <td colspan="6" data-column="quality">—（无数据）</td>
             {{end}}
+            <td data-column="relay">{{.RelayTraffic}}</td>
           </tr>
           {{end}}
         </tbody>
       </table></div>
-      <p class="muted">路径、延迟、码率、帧率、丢包和分辨率由控制端每 10 秒上报一次，数值取自它的统计浮层；超过 30 秒没有新数据时显示「—（无数据）」。</p>
+      <p class="muted">路径、延迟、码率、帧率、丢包和分辨率由控制端每 10 秒上报一次，数值取自它的统计浮层；超过 30 秒没有新数据时显示「—（无数据）」。中继流量来自 coturn 的用量日志，每经过约 4096 个包更新一次，没走中继的会话显示「—」。</p>
       {{else}}<p class="empty">当前没有会话。</p>{{end}}
     </section>
 
@@ -285,7 +298,7 @@
       <h2 id="recent-sessions">最近会话</h2>
       {{if .Recent}}
       <div class="table-scroll"><table>
-        <thead><tr><th scope="col">控制端</th><th scope="col">主机</th><th scope="col">开始时间</th><th scope="col">结束时间</th><th scope="col">时长</th><th scope="col">最后统计</th><th scope="col">平均延迟</th><th scope="col">结束原因</th></tr></thead>
+        <thead><tr><th scope="col">控制端</th><th scope="col">主机</th><th scope="col">开始时间</th><th scope="col">结束时间</th><th scope="col">时长</th><th scope="col">最后统计</th><th scope="col">平均延迟</th><th scope="col">中继流量</th><th scope="col">结束原因</th></tr></thead>
         <tbody>
           {{range .Recent}}
           <tr{{if .ViaShareCode}} class="shared"{{end}}>
@@ -301,12 +314,13 @@
             <td data-column="last-quality">—</td>
             <td data-column="average-rtt">—</td>
             {{end}}
+            <td data-column="relay">{{.RelayTraffic}}</td>
             <td>{{.ReasonText}}</td>
           </tr>
           {{end}}
         </tbody>
       </table></div>
-      <p class="muted">最多保留最近 50 条，Go 服务重启后清空。</p>
+      <p class="muted">最多保留最近 50 条，Go 服务重启后清空。会话结束后 coturn 关闭中继时还会补上最后一段中继流量，最晚约 10 分钟。</p>
       {{else}}<p class="empty">还没有结束的会话。</p>{{end}}
     </section>
 

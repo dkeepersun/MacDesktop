@@ -1,0 +1,4 @@
+# coturn's daily log files (DKS-514), installed as /etc/tmpfiles.d/mac-desktop-turn.conf. The Go service
+# reads their usage lines for the admin console's 中继流量 and empties the files it has read; tmpfiles
+# deletes the emptied files a week later.
+d /var/log/mac-desktop-turn 0750 mac-desktop-turn mac-desktop-turn 7d

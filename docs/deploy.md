@@ -214,6 +214,17 @@ Go 服务将设备登记（以及以后的账号数据）保存到 `MAC_DESKTOP_
 
 `events/` 跟着数据目录走：升级前的备份、`--rollback` 和卸载保留的规则都和 `devices.json`、`accounts.json` 一样（见上面「安装过程」里的备份和下面的「回滚」）。**备份里的事件文件不受 30 天保留期限制**：最近 5 份升级备份和 `pre-rollback.tar.gz` 里，可能还有早于 30 天的邮箱和 IP，要按个人数据的保留要求处理这些备份（不再需要时从 `/var/backups/mac-desktop` 删掉）。回滚把旧的日期文件放回 `events/` 后，Go 服务启动时会把超出 30 天的那些删掉。
 
+### 管理台的中继流量（DKS-514）
+
+管理台「当前会话」和「最近会话」的「中继流量」列，以及总览里的「本月中继流量」和前 5 名设备，都来自 coturn 自己统计的字节数。coturn 4.19.2 不用新增依赖就能给出这个数，方式是 usage 日志行；Prometheus 和 redis 统计都要多编译库，所以不用。调研结论见 [DKS-514](https://linear.app/dksun/issue/DKS-514)。
+
+- **流量从哪里来**：`turnserver.conf` 打开 `verbose`（普通级别），并把日志写进 `/var/log/mac-desktop-turn/turn_YYYY-MM-DD.log`，每天一个文件，同时照常进 journal。每个中继分配每累计 4096 个包，以及关闭时，coturn 各写一行 `usage:`（TURN 客户端和 coturn 之间）和一行 `peer usage:`（中继端口和对端之间），记的是距上一行的收发字节增量。Go 服务每 10 秒从上次读到的位置接着读。它用 TURN 用户名「过期时间:installationID」找到设备，过期时间减 12 小时就是会话开始的时间，再用它找到会话。已登记设备以外的用户名一律算进「未归属」。会话结束后，coturn 在中继分配关闭时写的最后一行仍然算进这次会话，最晚大约 10 分钟。Go 服务重启后，重启前的会话只算到设备上。
+- **误差**：数的是 TURN 报文本身的字节，不算 IP/UDP 头（每个包 28 字节）。约 1200 字节的视频包比 EC2 网卡统计**少 2–3%**；走 TCP/TLS 时少得更多。会话进行中显示的数最多落后 4096 个包（约 5 MB）。coturn 被强行杀掉或崩溃时，每个中继分配最后不到 4096 个包的那一段会丢。两端都经同一台 coturn 中继（relay-relay）时，两个中继端口之间那一段走本机回环，不经过网卡。所以控制端上报的路径是 relay/relay 时，`peer usage` 不算；没有上报时会算上，这种会话最多**多算一倍**。
+- **按 UTC 划分**：「当天」「本月」都按 UTC 算，和 AWS 账单一致。每天的合计按设备写成 `/var/lib/mac-desktop/events/relay-traffic-YYYY-MM-DD.json`（`0600`），和事件文件一起保留 30 天。本月合计存在 `/var/lib/mac-desktop/relay-traffic.json`（`0600`）里，连同读到的位置一起保存，所以 Go 服务重启后不会重复计数。这个文件只保留当月和最近 30 天的每日合计。这些文件里只有设备的角色、installationID、名称和字节数，没有 TURN 用户名和凭证。
+- **磁盘上限**：`verbose` 下，没通过认证的请求也会各记一行。为了防止有人刷请求把盘写满，coturn 的日志文件属于 `mac-desktop-turn` 组、权限 `0660`，Go 服务加进这个组（`SupplementaryGroups=`），并且只对这个目录有写权限（`ReadWritePaths=`）。Go 服务读完前几天的文件就清空；当天的文件读完后超过 64 MB 也清空。一个文件里没读的部分超过 256 MB 时直接跳过，日志里记一条 `relay traffic: skipped …`，这段流量不计入，统计会偏少。每次最多读 8 MB。清空后的空文件由 `/etc/tmpfiles.d/mac-desktop-turn.conf` 在 7 天后删掉。coturn 自己写进 journal 的那份由 journald 限速和限容。
+- **出了问题**：读不到日志目录或者存不了盘时，Go 服务在日志里记一条 `relay traffic: …`，信令和管理台照常工作。存盘失败期间不清空 coturn 的文件，存盘恢复后继续接着读。
+- **回滚**：回滚连同数据目录把 `relay-traffic.json` 恢复到备份时的状态。备份之后读过、已经清空的那部分流量不会再算一遍，所以本月合计会少掉这段时间。回滚到 DKS-514 之前的版本时，tmpfiles 规则也会一起去掉。
+
 ## 验证管理台、TURN 和续期
 
 先在 EC2 查看服务和定时器。
@@ -299,7 +310,7 @@ sudo openssl x509 -in /etc/mac-desktop/tls/current/fullchain.pem -noout -serial 
 - 部署方式。记录仓库提交、`deploy/install.sh`、已启用的 `mac-desktop.service` 和 `mac-desktop-turn.service`，以及 Go 数据目录 `/var/lib/mac-desktop`。
 - 端口。记录实际的 Go HTTPS、TURN 监听和 UDP 中继范围。默认是 `9443/TCP`、`3478/UDP+TCP`、`5349/TCP`、`61000–61099/UDP`。
 - 续期方式。记录 lego 使用的 DNS-01 服务商、`mac-desktop-certificate.timer` 和证书发布位置 `/etc/mac-desktop/tls/current`。
-- 日志位置。记录 systemd journal 中的 `mac-desktop.service`、`mac-desktop-turn.service` 和 `mac-desktop-certificate.service`。
+- 日志位置。记录 systemd journal 中的 `mac-desktop.service`、`mac-desktop-turn.service` 和 `mac-desktop-certificate.service`，以及 coturn 的每日日志 `/var/log/mac-desktop-turn/`（Go 服务读完后会清空，见「管理台的中继流量」）。
 
 ## 回滚
 
@@ -341,7 +352,7 @@ sudo systemctl start mac-desktop.service
 sudo bash mac-desktop-bundle/MacDesktop-Server-<版本>-linux-amd64/uninstall.sh
 ```
 
-它停掉并禁用证书定时器、正在执行的续期、Go 服务和 coturn，删掉 `/etc/systemd/system` 里的 Mac Desktop 单元和程序目录 `/usr/local/lib/mac-desktop`。配置和密钥（`/etc/mac-desktop`，含证书）、数据目录 `/var/lib/mac-desktop`、ACME 状态、备份、依赖缓存和两个系统账号都保留，脚本会列出保留了哪些目录。之后再运行同一个包的 `install.sh` 就按保留的配置和数据重新装好。没有安装时，脚本提示「nothing to uninstall」，什么都不改。卸载只操作 Mac Desktop 的单元和文件，xray 与 OpenVPN 继续运行，原防火墙规则照常生效。
+它停掉并禁用证书定时器、正在执行的续期、Go 服务和 coturn，删掉 `/etc/systemd/system` 里的 Mac Desktop 单元、`/etc/tmpfiles.d/mac-desktop-turn.conf` 和程序目录 `/usr/local/lib/mac-desktop`。配置和密钥（`/etc/mac-desktop`，含证书）、数据目录 `/var/lib/mac-desktop`、ACME 状态、备份、依赖缓存、coturn 的日志目录 `/var/log/mac-desktop-turn` 和两个系统账号都保留，脚本会列出保留了哪些目录。之后再运行同一个包的 `install.sh` 就按保留的配置和数据重新装好。没有安装时，脚本提示「nothing to uninstall」，什么都不改。卸载只操作 Mac Desktop 的单元和文件，xray 与 OpenVPN 继续运行，原防火墙规则照常生效。
 
 ## 为主机和控制端配置内置入口
 
@@ -351,4 +362,4 @@ sudo bash mac-desktop-bundle/MacDesktop-Server-<版本>-linux-amd64/uninstall.sh
 
 ## 仓库内验证
 
-在开发机安装 ShellCheck。从仓库根目录运行 `scripts/verify.sh`。部署检查会运行 ShellCheck、两个脚本的 dry-run 和部署入口回归。回归在临时目录模拟 Linux 服务和网络命令，覆盖首次运行生成配置、用部署包安装、最低协议版本的写入、沿用和校验、升级保留数据目录并生成备份、只保留最近 5 份备份、失败重试不覆盖备份、备份失败、回滚（含数据目录和证书软链接）、卸载保留配置和数据、按机器架构选 lego、依赖校验失败和端口冲突，并实际构建一次部署包，检查其中的文件清单、`VERSION` 和 Linux 程序；`deploy-ec2.sh` 用模拟的 `ssh`、`scp` 检查只接受 linux-amd64 服务端包、校验和可以取自发布目录的 `SHA256SUMS`。回归在 macOS 上运行，coturn 的实际下载和编译、GNU tar 的分支要在 EC2 上首次部署时验证。检查无需 root、systemd 或 DNS 凭证。[ShellCheck](https://github.com/koalaman/shellcheck/releases)
+在开发机安装 ShellCheck。从仓库根目录运行 `scripts/verify.sh`。部署检查会运行 ShellCheck、两个脚本的 dry-run 和部署入口回归。回归在临时目录模拟 Linux 服务和网络命令，覆盖首次运行生成配置、用部署包安装、最低协议版本的写入、沿用和校验、升级保留数据目录并生成备份、只保留最近 5 份备份、失败重试不覆盖备份、备份失败、回滚（含数据目录和证书软链接）、卸载保留配置和数据、coturn 的 usage 日志配置和 tmpfiles 规则（安装、备份、回滚、卸载，DKS-514）、按机器架构选 lego、依赖校验失败和端口冲突，并实际构建一次部署包，检查其中的文件清单、`VERSION` 和 Linux 程序；`deploy-ec2.sh` 用模拟的 `ssh`、`scp` 检查只接受 linux-amd64 服务端包、校验和可以取自发布目录的 `SHA256SUMS`。回归在 macOS 上运行，coturn 的实际下载和编译、GNU tar 的分支要在 EC2 上首次部署时验证。检查无需 root、systemd 或 DNS 凭证。[ShellCheck](https://github.com/koalaman/shellcheck/releases)

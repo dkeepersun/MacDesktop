@@ -24,12 +24,15 @@ Before upgrading an existing installation, back up its configuration, binaries, 
 to /var/backups/mac-desktop, keeping the five most recent backups.
 Create the mac-desktop and mac-desktop-turn system users and the mac-desktop-tls group.
 Install the Go binary, render the coturn configuration, and install the certificate hook and systemd units.
+Install the tmpfiles rule for coturn's daily log files in /var/log/mac-desktop-turn, which the Go service reads
+for the admin console's relay traffic and empties, and create that directory.
 Run DNS-01 certificate issuance/renewal and publish the certificate pair.
 Restart mac-desktop.service and mac-desktop-turn.service and wait for HTTPS, TURN, and TURN over TLS.
 Enable both services and the certificate timer.
 --rollback restores the most recent backup (or the given one) and restarts the services.
---uninstall (uninstall.sh) stops and disables the services and the certificate timer, removes the units and
-/usr/local/lib/mac-desktop, and keeps the configuration, data, certificates, backups, and system users.
+--uninstall (uninstall.sh) stops and disables the services and the certificate timer, removes the units, the
+tmpfiles rule and /usr/local/lib/mac-desktop, and keeps the configuration, data, certificates, backups,
+coturn's log directory, and system users.
 EOF
     exit 0
 fi
@@ -41,6 +44,8 @@ state_dir=/var/lib/mac-desktop
 acme_state_dir=/var/lib/mac-desktop-acme
 backup_dir=/var/backups/mac-desktop
 cache_dir=/var/cache/mac-desktop
+turn_log_dir=/var/log/mac-desktop-turn
+tmpfiles_conf=/etc/tmpfiles.d/mac-desktop-turn.conf
 trust_roots=/etc/pki/tls/certs/ca-bundle.crt
 acme_env="$config_dir/acme.env"
 keep_backups=5
@@ -71,10 +76,10 @@ if [[ ${1:-} == --uninstall ]]; then
             systemctl stop mac-desktop-certificate.service
         fi
     done
-    rm -f -- /etc/systemd/system/mac-desktop*.service /etc/systemd/system/mac-desktop-certificate.timer
+    rm -f -- /etc/systemd/system/mac-desktop*.service /etc/systemd/system/mac-desktop-certificate.timer "$tmpfiles_conf"
     systemctl daemon-reload
     rm -rf -- "$install_dir"
-    for path in "$config_dir" "$state_dir" "$acme_state_dir" "$backup_dir"; do
+    for path in "$config_dir" "$state_dir" "$acme_state_dir" "$backup_dir" "$turn_log_dir"; do
         if [[ -e $path ]]; then
             printf 'install: kept %s\n' "$path" >&2
         fi
@@ -89,7 +94,7 @@ fi
 archive_installation() {
     local archive=$1 path paths=() tar_options=(--exclude '*.lock') status=0
     install -d -m 0700 "$backup_dir"
-    for path in "$config_dir" "$install_dir" "$state_dir" "$acme_state_dir" \
+    for path in "$config_dir" "$install_dir" "$state_dir" "$acme_state_dir" "$tmpfiles_conf" \
                 /etc/systemd/system/mac-desktop*.service /etc/systemd/system/mac-desktop-certificate.timer; do
         if [[ -e $path ]]; then
             paths+=("$path")
@@ -132,6 +137,8 @@ if [[ ${1:-} == --rollback ]]; then
         mac-desktop.service mac-desktop-turn.service
     # If the restore stops halfway, bring the services back rather than leave them down.
     trap 'systemctl enable --now "${units[@]}" >/dev/null 2>&1 || true' EXIT
+    # A backup from before the tmpfiles rule (DKS-514) has none; the restore decides whether there is one.
+    rm -f -- "$tmpfiles_conf"
     tar -xpPzf "$backup"
     rm -f -- "$in_progress"
     # A certificate renewed after the backup leaves a version directory nothing points to.
@@ -449,6 +456,9 @@ for binary in server turnserver lego publish-certificate install.sh; do
     mv -fT "$binary_stage/$binary" "$install_dir/$binary"
 done
 install -m 0644 -o root -g root "$deploy_dir"/mac-desktop*.service "$deploy_dir"/mac-desktop-certificate.timer /etc/systemd/system/
+# coturn's log directory exists before the Go service starts, so its ReadWritePaths= takes hold (DKS-514).
+install -m 0644 -o root -g root "$deploy_dir/mac-desktop-turn.tmpfiles" "$tmpfiles_conf"
+systemd-tmpfiles --create "$tmpfiles_conf"
 
 go_ready() {
     curl --noproxy '*' --insecure --silent --max-time 1 --output /dev/null "https://127.0.0.1:$port/"

@@ -35,4 +35,7 @@ denied-peer-ip=fe80::-febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff
 
 pidfile=/run/mac-desktop-turn/turnserver.pid
 userdb=/var/lib/mac-desktop-turn/turndb
-log-file=stdout
+# verbose writes each allocation's usage lines, which the Go service adds up for the admin console's
+# 中继流量 (DKS-514). coturn writes them to one file per day, turn_YYYY-MM-DD.log, and to the journal.
+verbose
+log-file=/var/log/mac-desktop-turn/turn.log

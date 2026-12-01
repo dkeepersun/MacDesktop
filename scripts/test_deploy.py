@@ -377,7 +377,9 @@ class DeploymentTest(unittest.TestCase):
         self.config = self.root / "etc/mac-desktop"
         self.units = self.root / "etc/systemd/system"
         self.trust = self.root / "etc/pki/tls/certs/ca-bundle.crt"
-        for directory in (self.deploy, self.commands, self.config, self.units, self.trust.parent):
+        self.tmpfiles = self.root / "etc/tmpfiles.d"
+        self.turn_logs = self.root / "var/log/mac-desktop-turn"
+        for directory in (self.deploy, self.commands, self.config, self.units, self.trust.parent, self.tmpfiles):
             directory.mkdir(parents=True)
         self.trust.touch()
         self.acme = self.config / "acme.env"
@@ -391,7 +393,8 @@ class DeploymentTest(unittest.TestCase):
             body = source.read_text()
             for path in ("/etc/mac-desktop", "/etc/systemd/system", "/usr/local/lib/mac-desktop",
                          "/etc/pki/tls/certs/ca-bundle.crt", "/var/lib/mac-desktop",
-                         "/var/backups/mac-desktop", "/var/cache/mac-desktop"):
+                         "/var/backups/mac-desktop", "/var/cache/mac-desktop",
+                         "/etc/tmpfiles.d", "/var/log/mac-desktop-turn"):
                 body = body.replace(path, str(self.root) + path)
             (self.deploy / source.name).write_text(body)
         self.inputs = self.root / "inputs"
@@ -418,7 +421,8 @@ class DeploymentTest(unittest.TestCase):
         shim.write_text(f"#!{sys.executable}\n" + COMMANDS)
         shim.chmod(0o755)
         for command in ("uname", "id", "stat", "flock", "ss", "systemctl", "getent", "install",
-                        "mv", "chgrp", "ip", "curl", "journalctl", "timeout", "openssl", "sha256sum", "dnf"):
+                        "mv", "chgrp", "ip", "curl", "journalctl", "timeout", "openssl", "sha256sum", "dnf",
+                        "systemd-tmpfiles"):
             (self.commands / command).symlink_to(shim)
 
     def install(self, **environment):
@@ -915,6 +919,74 @@ class DeploymentTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("mac-desktop-turn.service did not become ready", result.stderr)
 
+    def test_coturn_logs_usage_to_daily_files_the_go_service_reads(self):
+        # DKS-514: coturn's usage lines reach the Go service through a log directory on this machine only.
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+        config = (self.config / "turnserver.conf").read_text().splitlines()
+        self.assertIn("verbose", config)
+        self.assertNotIn("Verbose", config)
+        self.assertIn(f"log-file={self.turn_logs}/turn.log", config)
+        self.assertNotIn("log-file=stdout", config)
+        # Usage lines need nothing else: no Prometheus, Redis or CLI listener, and no new port.
+        for option in ("prometheus", "redis-statsdb", "cli-ip", "cli-port", "cli-password", "Verbose"):
+            self.assertFalse(any(line.split("=")[0] == option for line in config), option)
+        self.assertIn("cli=0", config)
+        self.assertIn("TURN_NO_PROMETHEUS=1 ./configure", (REPO / "deploy/fetch-dependencies.sh").read_text())
+        self.assertIn("coturn_version=4.19.2\n", (REPO / "deploy/fetch-dependencies.sh").read_text())
+
+        turn = (self.units / "mac-desktop-turn.service").read_text().splitlines()
+        self.assertIn("LogsDirectory=mac-desktop-turn", turn)
+        self.assertIn("LogsDirectoryMode=0750", turn)
+        self.assertIn("UMask=0007", turn)
+        go = (self.units / "mac-desktop.service").read_text().splitlines()
+        self.assertIn("SupplementaryGroups=mac-desktop-tls mac-desktop-turn", go)
+        self.assertIn(f"Environment=MAC_DESKTOP_TURN_LOG_DIR={self.turn_logs}", go)
+        self.assertIn(f"ReadWritePaths=-{self.turn_logs}", go)
+        self.assertIn("ProtectSystem=strict", go)
+
+        rule = self.tmpfiles / "mac-desktop-turn.conf"
+        self.assertEqual([line for line in rule.read_text().splitlines() if line and not line.startswith("#")],
+                         [f"d {self.turn_logs} 0750 mac-desktop-turn mac-desktop-turn 7d"])
+        self.assertTrue(self.turn_logs.is_dir())
+        calls = self.systemctl_calls()
+        # The directory exists before the Go service starts, so ReadWritePaths= applies to it.
+        self.assertLess(calls.index(f"systemd-tmpfiles --create {rule}"), calls.index("restart mac-desktop.service"))
+        self.assertLess(calls.index(f"systemd-tmpfiles --create {rule}"), calls.index("restart mac-desktop-turn.service"))
+
+    def test_upgrade_backs_up_and_rollback_restores_the_tmpfiles_rule(self):
+        # An installation from before DKS-514 has no tmpfiles rule; rolling back to it removes the new one.
+        self.assertEqual(self.install().returncode, 0)
+        rule = self.tmpfiles / "mac-desktop-turn.conf"
+        rule.unlink()
+        (self.inputs / "server").write_text("server with relay traffic")
+        self.assertEqual(self.install().returncode, 0)
+        self.assertTrue(rule.exists())
+        (self.inputs / "server").write_text("server 3")
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        first, second = self.backup_archives()
+        with tarfile.open(second) as backup:
+            names = {name.lstrip("/") for name in backup.getnames()}
+            self.assertIn(str(rule).lstrip("/"), names)
+
+        result = self.install_bundle("--rollback", str(first), TEST_TURN_ACTIVE="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(rule.exists())
+        result = self.install_bundle("--rollback", str(second), TEST_TURN_ACTIVE="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(rule.exists())
+        self.assertEqual((self.installed / "server").read_text(), "server with relay traffic")
+
+    def test_uninstall_removes_the_tmpfiles_rule_and_keeps_coturns_logs(self):
+        self.assertEqual(self.install().returncode, 0)
+        (self.turn_logs / "turn_2026-12-01.log").write_text("usage\n")
+        result = self.uninstall()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((self.tmpfiles / "mac-desktop-turn.conf").exists())
+        self.assertIn(f"kept {self.turn_logs}", result.stderr)
+
     def test_coturn_allows_only_its_detected_private_ipv4(self):
         result = self.install(TEST_PRIVATE_IP="10.0.12.34")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -1146,6 +1218,13 @@ elif command == "systemctl":
                 shutil.copyfile(source, root / "served-cert")
     elif action == "status":
         print("systemctl status", options[-1])
+elif command == "systemd-tmpfiles":
+    with open(root / "systemctl.log", "a") as log:
+        print("systemd-tmpfiles", " ".join(args), file=log)
+    assert args[0] == "--create", args
+    for line in Path(args[1]).read_text().splitlines():
+        if line.startswith("d "):
+            Path(line.split()[1]).mkdir(parents=True, exist_ok=True)
 elif command == "journalctl":
     print("journalctl", " ".join(args))
 elif command == "ip":

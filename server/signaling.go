@@ -174,6 +174,8 @@ type session struct {
 	inputCheck *deviceID
 	// What the controller reports about the session's path and quality (DKS-512); nil until then.
 	quality *sessionQuality
+	// relayBytes is what coturn relayed for the session's TURN credentials so far (DKS-514).
+	relayBytes uint64
 }
 
 func (s *session) other(id deviceID) deviceID {
@@ -203,8 +205,10 @@ type signaling struct {
 	events *eventLog
 	// thumbnailClock times the hosts' screen thumbnails (DKS-515) for their rate limit.
 	thumbnailClock func() time.Time
-	revision       string
-	changed        chan struct{}
+	// relayTraffic is the relay traffic ledger (DKS-514); nil when coturn's log file is not read.
+	relayTraffic *relayTraffic
+	revision     string
+	changed      chan struct{}
 }
 
 func newSignaling(turn turnConfig) *signaling {
