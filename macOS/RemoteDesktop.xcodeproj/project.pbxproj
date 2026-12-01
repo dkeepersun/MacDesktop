@@ -24,6 +24,8 @@
 		BA0000000000000000000041 /* SparkleControllerUpdater.swift in Sources */ = {isa = PBXBuildFile; fileRef = BA0000000000000000000040 /* SparkleControllerUpdater.swift */; };
 		BA0000000000000000000504 /* SparkleHostUpdater.swift in Sources */ = {isa = PBXBuildFile; fileRef = BA0000000000000000000505 /* SparkleHostUpdater.swift */; };
 		BA0000000000000000000506 /* HostUpdateRows.swift in Sources */ = {isa = PBXBuildFile; fileRef = BA0000000000000000000507 /* HostUpdateRows.swift */; };
+		BA0000000000000000000044 /* HostViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = BA0000000000000000000045 /* HostViews.swift */; };
+		BA0000000000000000000046 /* ControllerMainWindow.swift in Sources */ = {isa = PBXBuildFile; fileRef = BA0000000000000000000047 /* ControllerMainWindow.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -44,6 +46,8 @@
 		BA0000000000000000000040 /* SparkleControllerUpdater.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SparkleControllerUpdater.swift; sourceTree = "<group>"; };
 		BA0000000000000000000505 /* SparkleHostUpdater.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SparkleHostUpdater.swift; sourceTree = "<group>"; };
 		BA0000000000000000000507 /* HostUpdateRows.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HostUpdateRows.swift; sourceTree = "<group>"; };
+		BA0000000000000000000045 /* HostViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HostViews.swift; sourceTree = "<group>"; };
+		BA0000000000000000000047 /* ControllerMainWindow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ControllerMainWindow.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -88,6 +92,7 @@
 			isa = PBXGroup;
 			children = (
 				BA0000000000000000000005 /* HostApp.swift */,
+				BA0000000000000000000045 /* HostViews.swift */,
 				BA0000000000000000000022 /* HostWindowLayout.swift */,
 				BA0000000000000000000505 /* SparkleHostUpdater.swift */,
 				BA0000000000000000000507 /* HostUpdateRows.swift */,
@@ -101,6 +106,7 @@
 			isa = PBXGroup;
 			children = (
 				BA0000000000000000000006 /* ControllerApp.swift */,
+				BA0000000000000000000047 /* ControllerMainWindow.swift */,
 				BA0000000000000000000030 /* SessionView.swift */,
 				BA0000000000000000000032 /* SessionWindow.swift */,
 				BA0000000000000000000034 /* ControllerSettingsView.swift */,
@@ -247,6 +253,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				BA0000000000000000000001 /* HostApp.swift in Sources */,
+				BA0000000000000000000044 /* HostViews.swift in Sources */,
 				BA0000000000000000000021 /* HostWindowLayout.swift in Sources */,
 				BA0000000000000000000504 /* SparkleHostUpdater.swift in Sources */,
 				BA0000000000000000000506 /* HostUpdateRows.swift in Sources */,
@@ -258,6 +265,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				BA0000000000000000000002 /* ControllerApp.swift in Sources */,
+				BA0000000000000000000046 /* ControllerMainWindow.swift in Sources */,
 				BA000000000000000000002F /* SessionView.swift in Sources */,
 				BA0000000000000000000031 /* SessionWindow.swift in Sources */,
 				BA0000000000000000000033 /* ControllerSettingsView.swift in Sources */,

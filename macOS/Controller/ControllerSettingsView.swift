@@ -60,7 +60,7 @@ struct ControllerSettingsView: View {
     }
 }
 
-private struct GeneralSettingsPane: View {
+struct GeneralSettingsPane: View {
     @Bindable var preferences: ControllerPreferences
 
     var body: some View {
@@ -88,7 +88,7 @@ private struct GeneralSettingsPane: View {
     }
 }
 
-private struct KeyboardMouseSettingsPane: View {
+struct KeyboardMouseSettingsPane: View {
     let controller: ControllerSessionEngine
     @Bindable var preferences: ControllerPreferences
 
@@ -197,7 +197,7 @@ private struct KeyChordEditor: View {
     }
 }
 
-private struct PictureSettingsPane: View {
+struct PictureSettingsPane: View {
     let controller: ControllerSessionEngine
     @Bindable var preferences: ControllerPreferences
 
@@ -241,7 +241,7 @@ private struct PictureSettingsPane: View {
     }
 }
 
-private struct FilesClipboardSettingsPane: View {
+struct FilesClipboardSettingsPane: View {
     let controller: ControllerSessionEngine
     @Bindable var preferences: ControllerPreferences
 

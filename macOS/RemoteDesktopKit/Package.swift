@@ -28,5 +28,9 @@ let package = Package(
         // @MainActor tests hold the main actor long enough to fail it on a loaded machine (DKS-486).
         .testTarget(name: "InputLatencyTests",
                     dependencies: ["ControllerCore", "HostCore", "RemoteCore", .product(name: "WebRTC", package: "WebRTC")]),
+        // Renders the main windows of both apps off screen into .build/ui-snapshots (DKS-516). Its own process,
+        // since it turns on the accessibility tree that it reads the text frames from.
+        .testTarget(name: "UISnapshotTests",
+                    dependencies: ["ControllerCore", "HostCore", "RemoteCore", .product(name: "WebRTC", package: "WebRTC")]),
     ]
 )
