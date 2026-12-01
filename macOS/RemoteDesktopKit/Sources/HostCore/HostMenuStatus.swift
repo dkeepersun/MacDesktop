@@ -14,11 +14,17 @@ public struct HostMenuStatus {
     }
 
     public struct Row {
-        public let detail: String
+        /// On a line of its own above `status` (DKS-547): the session's controller, whose name can be long.
+        public let subject: String?
+        public let status: String
         public let action: Action?
 
-        init(_ detail: String, action: Action? = nil) {
-            self.detail = detail
+        /// `subject` and `status` on one line, as the recovery alert's title.
+        public var detail: String { subject.map { "\($0) · \(status)" } ?? status }
+
+        init(_ status: String, subject: String? = nil, action: Action? = nil) {
+            self.subject = subject
+            self.status = status
             self.action = action
         }
     }
@@ -28,6 +34,9 @@ public struct HostMenuStatus {
     public let session: Row
     /// Shown while the shared display runs a mode chosen for the session's controller (DKS-269).
     public let displayAdjustment: String?
+    /// The menu lists each permission only while one needs the user; otherwise the 「权限」 row alone sums them up
+    /// (DKS-547). Not while they are being checked, nor before signing in, when nothing is checked.
+    public internal(set) var showsPermissionDetails = false
 
     static let displayAdjustedNotice = "已为远程会话调整分辨率"
 }
@@ -47,6 +56,12 @@ extension HostGoServiceConnectionState {
 }
 
 extension HostPermissions {
+    /// A permission the user has to grant: a required one, or notifications turned off. Not one being checked.
+    /// The menu lists the permissions then, and the setup window keeps step 2 open (DKS-547).
+    public func needUser(notification: PermissionStatus) -> Bool {
+        requiresGuidance || notification == .disabled
+    }
+
     func menuRow(notification: PermissionStatus) -> HostMenuStatus.Row {
         var problems: [String] = []
         switch screenRecording {
@@ -101,17 +116,17 @@ extension HostSessionState {
             case .screenRecordingRevoked, .screenRecordingNeedsRestart: .openPermissions
             default: .showSessionRecovery(captureInterruption.guidance, disconnectInstallationID: installationID)
             }
-            return .init("\(controller) · \(captureInterruption.title)", action: action)
+            return .init(captureInterruption.title, subject: controller, action: action)
         }
         switch self {
         case .idle:
             return .init("空闲")
         case .connecting:
-            return .init("\(controller) · 连接中")
+            return .init("连接中", subject: controller)
         case .direct, .relay:
             // The network round trip, as the host's own WebRTC statistics last measured it (DKS-512).
             let latency = roundTripMilliseconds.map { " · \(Int($0.rounded())) ms" } ?? ""
-            return .init("\(controller) · \(label)\(latency) · 已连接 \(Self.connectedTime(elapsed))")
+            return .init("\(label)\(latency) · 已连接 \(Self.connectedTime(elapsed))", subject: controller)
         case .inputChannelClosed(let installationID):
             // A sentence about the controller, as the title of the recovery alert too (DKS-541).
             return .init("\(controller) \(label)",

@@ -487,7 +487,8 @@ final class MemoryShareCodes: ShareCodeStorage, @unchecked Sendable {
         return HostMenuStatus(
             goService: real.goService, permissions: real.permissions,
             session: state.menuRow(controller: controller, elapsed: elapsed, roundTripMilliseconds: roundTripMilliseconds),
-            displayAdjustment: state.active ? HostMenuStatus.displayAdjustedNotice : nil
+            displayAdjustment: state.active ? HostMenuStatus.displayAdjustedNotice : nil,
+            showsPermissionDetails: real.showsPermissionDetails
         )
     }
 }

@@ -1261,7 +1261,9 @@ public enum HostSessionState: Equatable, Sendable {
                                    captureInterruption: captureInterruption, installationID: controllerInstallationID),
             // After someone picked another mode on the Mac mini, the session's mode is no longer in effect.
             displayAdjustment: displayModes?.isAdjusted == true && displayMatch?.result != .changedOnHost
-                ? HostMenuStatus.displayAdjustedNotice : nil
+                ? HostMenuStatus.displayAdjustedNotice : nil,
+            showsPermissionDetails: permissionChecksStarted
+                && permissions.needUser(notification: notificationPermissionStatus)
         )
     }
 

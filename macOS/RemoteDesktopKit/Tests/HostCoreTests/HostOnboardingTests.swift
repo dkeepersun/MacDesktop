@@ -27,6 +27,8 @@ import TestSupport
     #expect(menu.goService.action == .openSignIn)
     #expect(menu.permissions.detail == "登录后检测")
     #expect(menu.permissions.action == .openSignIn)
+    // Nothing checked yet, so the menu lists no permission (DKS-547).
+    #expect(!menu.showsPermissionDetails)
 
     // Signing in registers with the new credential; the Go service has not answered the ping yet.
     await host.account.signIn(email: "owner@example.com", password: "1")
