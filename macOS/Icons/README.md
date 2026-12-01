@@ -6,4 +6,4 @@
 
 改了任何一个 SVG 以后，在仓库根目录运行 `python3 scripts/generate_app_icons.py`，同时提交 SVG 和对应的 `Assets.xcassets` 改动。改母版时，记得一起检查 16 px 和 32 px 的微调版是否需要跟着改。
 
-脚本首次运行时会下载并校验固定版本的 resvg，保存在 `.cache/app-icons/`。运行 `python3 scripts/generate_app_icons.py --check` 可比对重新生成的文件与仓库里的资源。
+脚本首次运行时会下载固定版本的 resvg 并核对 SHA-256，保存在 `.cache/downloads/`（设了 `MAC_DESKTOP_DOWNLOAD_CACHE` 就放在那个目录，CI 用的是 runner 的 `_tool` 目录）。缓存里已有且校验和对得上时不再联网；下载失败会隔几秒重试 3 次。运行 `python3 scripts/generate_app_icons.py --check` 可比对重新生成的文件与仓库里的资源。

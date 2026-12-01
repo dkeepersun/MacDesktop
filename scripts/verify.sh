@@ -102,6 +102,14 @@ test_swift() (
         "$repo_root/scripts/swift-test.sh" "${args[@]}"
 )
 
+# The icon renderer is a pinned download kept in a cache (scripts/cached_download.py); the tests check
+# with a fake curl that a cached copy needs no network and that failed downloads are retried (DKS-563).
+test_app_icons() (
+    cd "$repo_root" &&
+        python3 scripts/generate_app_icons.py --check &&
+        python3 scripts/test_cached_download.py
+)
+
 build_app() (
     set -o pipefail
     configuration="$2"
@@ -136,7 +144,7 @@ run_step "Deployment checks" test_deploy
 run_step "Packaging checks" test_package
 run_step "Go tests" test_go
 run_step "Swift Package tests" test_swift
-run_step "App icon sources" python3 "$repo_root/scripts/generate_app_icons.py" --check
+run_step "App icon sources" test_app_icons
 run_step "Host build (Debug)" build_app Host Debug NO
 run_step "Controller build (Debug)" build_app Controller Debug NO
 run_step "Host build (Release)" build_app Host Release NO
