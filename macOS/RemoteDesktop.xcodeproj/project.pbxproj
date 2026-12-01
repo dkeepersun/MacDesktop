@@ -25,6 +25,7 @@
 		BA0000000000000000000504 /* SparkleHostUpdater.swift in Sources */ = {isa = PBXBuildFile; fileRef = BA0000000000000000000505 /* SparkleHostUpdater.swift */; };
 		BA0000000000000000000506 /* HostUpdateRows.swift in Sources */ = {isa = PBXBuildFile; fileRef = BA0000000000000000000507 /* HostUpdateRows.swift */; };
 		BA0000000000000000000044 /* HostViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = BA0000000000000000000045 /* HostViews.swift */; };
+		BA0000000000000000005291 /* HostMenuBarImage.swift in Sources */ = {isa = PBXBuildFile; fileRef = BA0000000000000000005292 /* HostMenuBarImage.swift */; };
 		BA0000000000000000000046 /* ControllerMainWindow.swift in Sources */ = {isa = PBXBuildFile; fileRef = BA0000000000000000000047 /* ControllerMainWindow.swift */; };
 /* End PBXBuildFile section */
 
@@ -47,6 +48,7 @@
 		BA0000000000000000000505 /* SparkleHostUpdater.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SparkleHostUpdater.swift; sourceTree = "<group>"; };
 		BA0000000000000000000507 /* HostUpdateRows.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HostUpdateRows.swift; sourceTree = "<group>"; };
 		BA0000000000000000000045 /* HostViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HostViews.swift; sourceTree = "<group>"; };
+		BA0000000000000000005292 /* HostMenuBarImage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HostMenuBarImage.swift; sourceTree = "<group>"; };
 		BA0000000000000000000047 /* ControllerMainWindow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ControllerMainWindow.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
@@ -93,6 +95,7 @@
 			children = (
 				BA0000000000000000000005 /* HostApp.swift */,
 				BA0000000000000000000045 /* HostViews.swift */,
+				BA0000000000000000005292 /* HostMenuBarImage.swift */,
 				BA0000000000000000000022 /* HostWindowLayout.swift */,
 				BA0000000000000000000505 /* SparkleHostUpdater.swift */,
 				BA0000000000000000000507 /* HostUpdateRows.swift */,
@@ -254,6 +257,7 @@
 			files = (
 				BA0000000000000000000001 /* HostApp.swift in Sources */,
 				BA0000000000000000000044 /* HostViews.swift in Sources */,
+				BA0000000000000000005291 /* HostMenuBarImage.swift in Sources */,
 				BA0000000000000000000021 /* HostWindowLayout.swift in Sources */,
 				BA0000000000000000000504 /* SparkleHostUpdater.swift in Sources */,
 				BA0000000000000000000506 /* HostUpdateRows.swift in Sources */,
