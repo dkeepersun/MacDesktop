@@ -27,7 +27,7 @@ private func host(_ status: [HostStatus], inUseBy: DeviceReference? = nil) -> De
     // It comes first, and the other labels still show.
     let busy = host([.screenLocked, .inSession, .updating],
                     inUseBy: DeviceReference(name: "MacBook Air", installationID: "controller-2"))
-    #expect(controller.hostCardStatus(for: busy).map(\.label) == ["正在更新", "正被 MacBook Air 使用", "已锁屏"])
+    #expect(controller.hostCardStatus(for: busy).map(\.label) == ["正在更新", "MacBook Air 正在使用", "已锁屏"])
 
     // The other labels are only hints and leave 「连接」 enabled.
     for status in HostStatus.allCases where status != .updating {

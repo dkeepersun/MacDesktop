@@ -43,6 +43,8 @@ import Testing
                     .background(Color(nsColor: .windowBackgroundColor))
                     .environment(\.controlActiveState, .key)
                     .environment(\.locale, Locale(identifier: "zh-Hans")))
+                // A window shows the content's toolbar, as the app's window does (DKS-544).
+                if case .window = chrome { hosting.sceneBridgingOptions = [.toolbars] }
                 try await render(name, appearance: appearance, chrome: chrome, size: size, settle: settle,
                                  checksText: appearance == .aqua, knownCutShort: knownCutShort,
                                  sourceLocation: sourceLocation) { hosting }
@@ -135,10 +137,14 @@ import Testing
         /// The placeholder and the text of the field that has the keyboard focus.
         let focusedPlaceholder: String?
         let focusedValue: String?
+        /// The labels of the window's toolbar items, which the content puts there with `toolbar` (DKS-544).
+        let toolbarItems: [String]
 
         /// Buttons, including those in the link style, which report themselves as links (DKS-543).
         var buttons: [String] { controls.filter { $0.role == .button || $0.role == .link }.map(\.title) }
         var checkBoxes: [String] { controls.filter { $0.role == .checkBox }.map(\.title) }
+        /// Pop-up and pull-down menus, such as a card's 「…」 (DKS-544).
+        var menus: [String] { controls.filter { $0.role == .popUpButton || $0.role == .menuButton }.map(\.title) }
 
         func text(_ value: String) -> Accessibility.StaticText? { texts.first { $0.value == value } }
         func contains(_ value: String) -> Bool { text(value) != nil }
@@ -177,6 +183,7 @@ import Testing
         let hosting = NSHostingView(rootView: view
             .environment(\.controlActiveState, .key)
             .environment(\.locale, Locale(identifier: "zh-Hans")))
+        hosting.sceneBridgingOptions = [.toolbars]
         let window = SnapshotWindow(contentRect: CGRect(origin: .zero, size: hosting.fittingSize),
                                     styleMask: [.titled], backing: .buffered, defer: true)
         window.isReleasedWhenClosed = false
@@ -207,7 +214,8 @@ import Testing
                         fields: Accessibility.fields(in: hosting),
                         controls: Accessibility.controls(in: hosting), headings: Accessibility.headings(in: hosting),
                         tables: tables(in: hosting),
-                        focusedPlaceholder: focused?.placeholderString, focusedValue: focused?.stringValue)
+                        focusedPlaceholder: focused?.placeholderString, focusedValue: focused?.stringValue,
+                        toolbarItems: window.toolbar?.items.map(\.label) ?? [])
     }
 
     private static func tables(in view: NSView) -> [(columns: [String], rows: Int)] {
@@ -461,9 +469,11 @@ final class SnapshotWindow: NSWindow {
     static func controls(in view: NSView) -> [Control] {
         elements(in: view).compactMap { object in
             let role: NSAccessibility.Role? = object.accessibilityRole?() ?? nil
-            guard let role, role == .button || role == .link || role == .checkBox else { return nil }
+            guard let role, [.button, .link, .checkBox, .popUpButton, .menuButton].contains(role) else { return nil }
             let label: String? = object.accessibilityLabel?() ?? nil
-            let title: String? = object.accessibilityTitle?() ?? nil
+            // A menu's title can be an attributed string, which does not bridge to `String`: menus go by their label.
+            let isMenu = role == .popUpButton || role == .menuButton
+            let title: String? = isMenu ? nil : object.accessibilityTitle?() ?? nil
             guard let name = label.flatMap({ $0.isEmpty ? nil : $0 }) ?? title else { return nil }
             return Control(role: role, title: name, frame: object.accessibilityFrame?() ?? .zero, element: object,
                            names: Set([label, title].compactMap { $0 }))

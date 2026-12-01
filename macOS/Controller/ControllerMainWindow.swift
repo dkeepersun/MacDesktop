@@ -3,63 +3,71 @@ import ControllerCore
 import RemoteCore
 import SwiftUI
 
-/// The main window's content: the Go service, the account, the permissions and the host cards. It lives outside
-/// `ControllerApp` so the UI snapshots render it off screen (DKS-516).
+/// The main window's content: the host cards in the middle, 「+」 in the toolbar to add a shared host, the Go service
+/// and the account in the status bar at the bottom, and a banner only while a permission needs attention (DKS-544).
+/// It lives outside `ControllerApp` so the UI snapshots render it off screen (DKS-516).
 struct ControllerMainWindow: View {
     let controller: ControllerSessionEngine
     let account: AccountSignIn
     /// Asks the host for a session and shows the session window once it started.
     let connect: (Device) -> Void
     let restartForKeyboardCapture: () -> Void
-    @State private var showsPermissions = false
     @State private var addsShareCode = false
     @State private var explainsAddingHosts = false
 
+    /// The window is never shorter: a row of cards and the status bar fit (DKS-544).
+    static let minimumSize = CGSize(width: 360, height: 420)
+
     var body: some View {
         VStack(spacing: 0) {
-            serverStatusRow
-            Divider()
-            accountRow
-            Divider()
-            permissionPanel
-            Divider()
-            hostCards
+            if hasPermissionIssue {
+                permissionBanner
+                Divider()
+            }
+            if controller.shareCodeNotice != nil || !controller.pendingShareCodes.isEmpty {
+                shareCodeBanner
+                Divider()
+            }
+            hostList
             if case .disconnected = controller.state {
                 Divider()
                 Text(controller.stateLabel)
                     .font(.callout)
                     .foregroundStyle(.secondary)
-                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
+            }
+            Divider()
+            statusBar
+        }
+        .frame(minWidth: Self.minimumSize.width, minHeight: Self.minimumSize.height)
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                Button { addsShareCode = true } label: {
+                    Label(Self.addShareCodeTitle, systemImage: "plus")
+                }
+                .help(Self.addShareCodeTitle)
+                .disabled(!signedInAndConnected)
             }
         }
-        .frame(minWidth: 360, minHeight: 300)
-    }
-
-    private var accountRow: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "person.crop.circle")
-                .foregroundStyle(.secondary)
-                .accessibilityHidden(true)
-            if let signedIn = account.credential {
-                Text(verbatim: "账号 \(signedIn.email)")
-                    .font(.callout)
-                    .lineLimit(1)
-                    .help(signedIn.email)
-                Spacer(minLength: 0)
-                Button("退出登录") { ControllerAccountText.signOut(controller) }
-            }
+        .sheet(isPresented: $addsShareCode) {
+            AddShareCodeSheet { code in controller.addShareCode(code) }
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 9)
     }
 
-    /// The account's host list arrived and it is empty, rather than not having arrived yet.
+    static let addShareCodeTitle = "用分享码添加主机…"
+
+    /// The account's host list arrived, rather than not having arrived yet.
     private var signedInAndConnected: Bool {
         guard account.credential != nil, case .connected = controller.serverStatus else { return false }
         return true
     }
 
-    private var serverStatusRow: some View {
+    // MARK: Status bar
+
+    /// The Go service on the left, the account on the right: always there, never in the way of the hosts.
+    private var statusBar: some View {
         let (tone, message) = controller.serverStatus.mainWindowRow
         let color = switch tone {
         case .connected: Color.green
@@ -69,72 +77,92 @@ struct ControllerMainWindow: View {
         return HStack(spacing: 8) {
             statusDot(color)
             Text(message)
-                .font(.callout.weight(.medium))
                 .lineLimit(1)
+                .truncationMode(.middle)
                 .help(message)
-            Spacer(minLength: 0)
+            Spacer(minLength: 12)
+            if let signedIn = account.credential {
+                Menu {
+                    Text(verbatim: "账号 \(signedIn.email)")
+                    Divider()
+                    Button("退出登录…") { ControllerAccountText.signOut(controller) }
+                } label: {
+                    Label {
+                        Text(signedIn.email).lineLimit(1).truncationMode(.middle)
+                    } icon: {
+                        symbol("person.crop.circle", describedAs: "账号 \(signedIn.email)")
+                    }
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize(horizontal: false, vertical: true)
+                // In a narrow window the Go service's address gives way first: the account says who is signed in.
+                .layoutPriority(1)
+                .help("账号 \(signedIn.email)")
+            }
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 11)
+        .font(.callout)
+        .foregroundStyle(.secondary)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .frame(maxWidth: .infinity)
+        .background(.bar)
     }
+
+    // MARK: Banners
 
     private var hasPermissionIssue: Bool {
         !controller.accessibilityGranted || controller.keyboardCaptureStatus == .captureFailed
     }
 
-    private var permissionPanel: some View {
-        DisclosureGroup(isExpanded: $showsPermissions) {
-            ControllerPermissionRows(controller: controller, inSession: false,
-                                     restartForKeyboardCapture: restartForKeyboardCapture)
-                .padding(.vertical, 8)
-        } label: {
-            HStack(spacing: 8) {
-                statusDot(hasPermissionIssue ? .red : .green)
-                Text(hasPermissionIssue ? "权限需要处理" : "权限正常")
+    /// Only while something needs attention: with everything granted the window says nothing about permissions.
+    private var permissionBanner: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(.orange)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 6) {
+                Text("权限需要处理")
+                    .font(.callout.weight(.semibold))
+                ControllerPermissionRows(controller: controller, inSession: false,
+                                         restartForKeyboardCapture: restartForKeyboardCapture)
                     .font(.callout)
             }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 16)
-        .padding(.vertical, 9)
-        .onChange(of: hasPermissionIssue, initial: true) { _, hasIssue in showsPermissions = hasIssue }
+        .padding(.vertical, 10)
+        .background(Color.orange.opacity(0.1))
     }
 
-    private var hostCards: some View {
-        VStack(spacing: 0) {
-            // Also while offline with something to say, such as why a shared host was not removed (DKS-543).
-            if signedInAndConnected || account.credential != nil && controller.shareCodeNotice != nil {
-                shareCodeRow
-                Divider()
-            }
-            hostList
-        }
-        .sheet(isPresented: $addsShareCode) {
-            AddShareCodeSheet { code in controller.addShareCode(code) }
-        }
-    }
-
-    /// Adding a host another user shared (DKS-508): only after signing in, like everything else.
-    private var shareCodeRow: some View {
+    /// Adding a host another user shared (DKS-508): what is under way, or why it did not work. Also while offline,
+    /// such as why a shared host was not removed (DKS-543).
+    private var shareCodeBanner: some View {
         HStack(spacing: 8) {
             if let notice = controller.shareCodeNotice {
+                Image(systemName: "exclamationmark.circle.fill")
+                    .foregroundStyle(.red)
+                    .accessibilityHidden(true)
                 Text(notice)
                     .font(.callout)
                     .foregroundStyle(.red)
                     .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
                 Button("知道了", action: controller.dismissShareCodeNotice)
                     .buttonStyle(.link)
-            } else if !controller.pendingShareCodes.isEmpty {
+            } else {
                 ProgressView().controlSize(.small)
                 Text("正在添加别人分享的主机…")
                     .font(.callout)
                     .foregroundStyle(.secondary)
+                Spacer(minLength: 0)
             }
-            Spacer(minLength: 0)
-            Button("用分享码添加主机…") { addsShareCode = true }
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 8)
     }
+
+    // MARK: Hosts
 
     /// While the Go service is out of reach the last list stays, greyed out (DKS-543): only a list the Go service
     /// sent says there are no hosts.
@@ -143,12 +171,14 @@ struct ControllerMainWindow: View {
             switch controller.hostListEmptyState {
             case .noHosts:
                 ContentUnavailableView {
-                    Label("暂无主机", systemImage: "desktopcomputer")
+                    Label("暂无主机", systemImage: "macmini")
                 } description: {
                     Text("在 Mac mini 上安装主机并登录同一账号。")
                 } actions: {
                     Button("如何添加主机") { explainsAddingHosts = true }
                         .popover(isPresented: $explainsAddingHosts) { AddingHostsHelp() }
+                    Button(Self.addShareCodeTitle) { addsShareCode = true }
+                        .disabled(!signedInAndConnected)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             case .waitingForGoService:
@@ -161,7 +191,7 @@ struct ControllerMainWindow: View {
             case nil:
                 ScrollView {
                     TimelineView(.periodic(from: .now, by: 60)) { timeline in
-                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 290), spacing: 12)], spacing: 12) {
+                        HostCardGridLayout {
                             ForEach(controller.listedHosts, id: \.installationID) { host in
                                 hostCard(host, at: timeline.date)
                             }
@@ -169,80 +199,105 @@ struct ControllerMainWindow: View {
                     }
                     .padding(16)
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
     }
 
+    /// The thumbnail on top, then the name, its state on a line of its own, what the host reported, and at the
+    /// bottom when it was last connected and 「连接」. Every card of a row is as tall as the tallest, so the bottom
+    /// lines of a row line up (DKS-544).
     private func hostCard(_ host: Device, at date: Date) -> some View {
         let activity = controller.hostActivity(for: host)
         let hostStatus = controller.hostCardStatus(for: host)
-        let serverReady = switch controller.serverStatus {
-        case .connected: true
-        case .reconnecting, .failed: false
-        }
+        let stale = controller.listedHostsAreStale
         return VStack(alignment: .leading, spacing: 10) {
             HostPreview(name: host.name, preview: controller.hostPreview(for: host),
                         offlineLabel: host.online ? nil : activity.statusLabel(online: false, at: date))
-            hostCardDetails(host, activity: activity, hostStatus: hostStatus, serverReady: serverReady, at: date)
+            HStack(alignment: .top, spacing: 10) {
+                // The same Mac mini online or offline, greyed out when it is not there (DKS-544).
+                Image(systemName: "macmini")
+                    .font(.system(size: 17, weight: .medium))
+                    .foregroundStyle(host.online && !stale ? Color.accentColor : .secondary)
+                    .frame(width: 32, height: 32)
+                    .background(.quaternary, in: RoundedRectangle(cornerRadius: 7))
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(host.name)
+                        .font(.headline)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .help(host.name)
+                    hostState(host, activity: activity, stale: stale, at: date)
+                }
+            }
+            hostStatusLines(host, status: hostStatus)
+            Spacer(minLength: 0)
+            hostCardActions(host, activity: activity)
         }
         .padding(12)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         // The last list from a lost connection: what the card says may be out of date (DKS-543).
-        .opacity(controller.listedHostsAreStale ? 0.5 : 1)
+        .opacity(stale ? 0.5 : 1)
         .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 11))
         .overlay {
             RoundedRectangle(cornerRadius: 11).strokeBorder(.quaternary)
                 .allowsHitTesting(false)
         }
+        .contentShape(RoundedRectangle(cornerRadius: 11))
+        .contextMenu {
+            if host.shared { removeButton(host) }
+        }
     }
 
-    private func hostCardDetails(
-        _ host: Device, activity: ControllerHostActivity, hostStatus: [HostCardStatus], serverReady: Bool, at date: Date
-    ) -> some View {
-        HStack(spacing: 12) {
-            Image(systemName: "desktopcomputer")
-                .font(.system(size: 19, weight: .medium))
-                .foregroundStyle(host.online ? Color.accentColor : .secondary)
-                .frame(width: 36, height: 36)
-                .background(.quaternary, in: RoundedRectangle(cornerRadius: 8))
-                .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 6) {
-                    Text(host.name)
-                        .font(.headline)
-                        .foregroundStyle(.primary)
-                        .lineLimit(2)
-                        .help(host.name)
-                    if host.shared {
-                        Text("别人分享")
-                            .font(.caption2.weight(.medium))
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1)
-                            .background(.quaternary, in: Capsule())
-                            .help("这台主机属于另一个账号，是对方用分享码分享给你的。")
-                    }
+    /// Online or offline on a line of its own, with the tag of a shared host after it (DKS-544).
+    private func hostState(_ host: Device, activity: ControllerHostActivity, stale: Bool, at date: Date) -> some View {
+        HStack(spacing: 6) {
+            // A card kept from a lost connection does not claim what the host was doing then (DKS-543).
+            if stale {
+                statusDot(.gray)
+                Text("状态未知")
+            } else {
+                statusDot(host.online ? .green : .gray)
+                Text(activity.statusLabel(online: host.online, at: date))
+            }
+            if host.shared {
+                Text("别人分享")
+                    .font(.caption2.weight(.medium))
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(.quaternary, in: Capsule())
+                    .help("这台主机属于另一个账号，是对方用分享码分享给你的。")
+            }
+        }
+        .font(.caption)
+        .foregroundStyle(.secondary)
+        .lineLimit(1)
+    }
+
+    /// What the host reported: its labels on a line of their own, then one short sentence and 「详情」 (DKS-543).
+    @ViewBuilder private func hostStatusLines(_ host: Device, status: [HostCardStatus]) -> some View {
+        if let first = status.first {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(status.map(\.label).joined(separator: " · "))
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text(first.summary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    HostStatusDetails(hostName: host.name, status: status)
                 }
-                HStack(spacing: 6) {
-                    // A card kept from a lost connection does not claim what the host was doing then (DKS-543).
-                    if controller.listedHostsAreStale {
-                        statusDot(.gray)
-                        Text("状态未知")
-                    } else {
-                        statusDot(host.online ? .green : .gray)
-                        Text(activity.statusLabel(online: host.online, at: date))
-                    }
-                    if !hostStatus.isEmpty {
-                        Text(hostStatus.map(\.label).joined(separator: " · "))
-                            .foregroundStyle(.orange)
-                    }
-                }
-                // One short sentence on the card; everything in 「详情」 (DKS-543).
-                if let first = hostStatus.first {
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        Text(first.summary)
-                            .fixedSize(horizontal: false, vertical: true)
-                        HostStatusDetails(hostName: host.name, status: hostStatus)
-                    }
-                }
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+        }
+    }
+
+    /// When it was last connected, and 「连接」: no button for an offline host, a plain disabled one while connecting
+    /// has to wait (DKS-544). A shared host's 「移除…」 is in 「…」 and the context menu, so its name keeps the room.
+    private func hostCardActions(_ host: Device, activity: ControllerHostActivity) -> some View {
+        HStack(spacing: 8) {
+            Group {
                 if let lastConnected = activity.lastConnected {
                     Text("上次连接 \(lastConnected.formatted(date: .abbreviated, time: .shortened))")
                 } else {
@@ -251,20 +306,34 @@ struct ControllerMainWindow: View {
             }
             .font(.caption)
             .foregroundStyle(.secondary)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            Button("连接") { connect(host) }
-                .buttonStyle(.borderedProminent)
-                .disabled(!serverReady || !host.online || controller.state == .reconnecting ||
-                          hostStatus.contains(where: \.blocksConnecting) ||
-                          (controller.state.active && controller.sessionHostID != host.installationID))
-                .accessibilityLabel("连接 \(host.name)")
+            .lineLimit(1)
+            Spacer(minLength: 0)
             if host.shared {
-                Button("移除") { removeSharedHost(host) }
-                    .disabled(!controller.canRemoveSharedHost(host))
-                    .help("不再使用这台别人分享的主机，同时删掉存着的分享码")
-                    .accessibilityLabel("移除别人分享的 \(host.name)")
+                MoreActionsButton(hostName: host.name, canRemove: controller.canRemoveSharedHost(host)) {
+                    removeSharedHost(host)
+                }
+            }
+            switch controller.connectButton(for: host) {
+            case .enabled:
+                connectButton(host).buttonStyle(.borderedProminent)
+            case .disabled:
+                connectButton(host).buttonStyle(.bordered).disabled(true)
+            case .hidden:
+                EmptyView()
             }
         }
+    }
+
+    private func connectButton(_ host: Device) -> some View {
+        Button("连接") { connect(host) }
+            .accessibilityLabel("连接 \(host.name)")
+    }
+
+    private func removeButton(_ host: Device) -> some View {
+        Button("移除…", role: .destructive) { removeSharedHost(host) }
+            .disabled(!controller.canRemoveSharedHost(host))
+            .help("不再使用这台别人分享的主机，同时删掉存着的分享码")
+            .accessibilityLabel("移除别人分享的 \(host.name)")
     }
 
     private func removeSharedHost(_ host: Device) {
@@ -278,7 +347,73 @@ struct ControllerMainWindow: View {
     }
 }
 
-/// Accessibility and keyboard capture, in the main window's permission panel and the session window's popover.
+/// 「…」 on a shared host's card (DKS-544): opens a menu with 「移除…」, like the card's context menu. A button that
+/// opens an `NSMenu` rather than a SwiftUI `Menu`, whose pop-up button VoiceOver would name after the symbol only.
+private struct MoreActionsButton: View {
+    let hostName: String
+    let canRemove: Bool
+    let remove: () -> Void
+
+    var body: some View {
+        Button(action: showMenu) {
+            Image(systemName: "ellipsis.circle")
+        }
+        .buttonStyle(.borderless)
+        .help("更多操作")
+        .accessibilityLabel("\(hostName) 的更多操作")
+    }
+
+    private func showMenu() {
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        let item = ClosureMenuItem(title: "移除…", perform: remove)
+        item.isEnabled = canRemove
+        item.toolTip = "不再使用这台别人分享的主机，同时删掉存着的分享码"
+        menu.addItem(item)
+        menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
+    }
+}
+
+/// A menu item that runs a closure.
+private final class ClosureMenuItem: NSMenuItem {
+    private let perform: () -> Void
+
+    init(title: String, perform: @escaping () -> Void) {
+        self.perform = perform
+        super.init(title: title, action: #selector(run), keyEquivalent: "")
+        target = self
+    }
+
+    @available(*, unavailable)
+    required init(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    @objc private func run() { perform() }
+}
+
+/// The cards in equal columns, centred; each card as tall as the tallest of its row, tops aligned (DKS-544). The
+/// arithmetic is `HostCardGrid`'s.
+struct HostCardGridLayout: Layout {
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        // Without a width, as wide as two columns can be.
+        let width = proposal.width ?? HostCardGrid.maximumColumnWidth * 2 + HostCardGrid.spacing
+        let grid = HostCardGrid(width: width, cardCount: subviews.count)
+        return CGSize(width: width, height: grid.height(heights: heights(of: subviews, in: grid)))
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let grid = HostCardGrid(width: bounds.width, cardCount: subviews.count)
+        for (subview, frame) in zip(subviews, grid.frames(heights: heights(of: subviews, in: grid))) {
+            subview.place(at: CGPoint(x: bounds.minX + frame.minX, y: bounds.minY + frame.minY), anchor: .topLeading,
+                          proposal: ProposedViewSize(width: frame.width, height: frame.height))
+        }
+    }
+
+    private func heights(of subviews: Subviews, in grid: HostCardGrid) -> [CGFloat] {
+        subviews.map { $0.sizeThatFits(ProposedViewSize(width: grid.columnWidth, height: nil)).height }
+    }
+}
+
+/// Accessibility and keyboard capture, in the main window's permission banner and the session window's popover.
 struct ControllerPermissionRows: View {
     let controller: ControllerSessionEngine
     let inSession: Bool
@@ -392,7 +527,7 @@ struct AddingHostsHelp: View {
             Text("1. 在 Mac mini 上安装 MacDesktop Host，打开后用这个账号登录。")
             Text("2. 按主机窗口里的步骤授权屏幕录制和辅助功能。")
             Text("3. 主机连上 Go 服务后，会自动出现在这里。")
-            Text("要用另一个账号的主机，请对方在主机设置里生成分享码，再点「用分享码添加主机…」。")
+            Text("要用另一个账号的主机，请对方在主机设置里生成分享码，再点工具栏上的「+」（用分享码添加主机）。")
                 .foregroundStyle(.secondary)
         }
         .fixedSize(horizontal: false, vertical: true)
@@ -504,6 +639,13 @@ struct AddShareCodeSheet: View {
         add(code)
         dismiss()
     }
+}
+
+/// An SF Symbol for the label of a `Menu`: the menu is an AppKit pop-up button, which VoiceOver names after its
+/// image's description rather than SwiftUI's `accessibilityLabel` (DKS-544).
+private func symbol(_ name: String, describedAs description: String) -> Image {
+    NSImage(systemSymbolName: name, accessibilityDescription: description).map(Image.init(nsImage:))
+        ?? Image(systemName: name)
 }
 
 private func statusDot(_ color: Color) -> some View {

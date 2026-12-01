@@ -8120,7 +8120,8 @@ private enum RestoreWindowOpening: CaseIterable { case pending, automatic, manua
     try await fixture.startFocusedSession()
     let controller = fixture.controller
     #expect(!controller.accessibilityGranted)
-    #expect(controller.accessibilityActions == [.authorize, .resetAccessibility])
+    // DKS-544 D8: only 「授权」 until authorizing did not take effect.
+    #expect(controller.accessibilityActions == [.authorize])
     #expect(!keyboard.key("KeyA"))
 
     controller.requestAccessibility()
@@ -8741,7 +8742,7 @@ private let accountHost = Device(role: .host, name: "Mac mini", installationID: 
     try await connection.deliver(SignalingMessage(.deviceList([host([.inSession], inUseBy: DeviceReference(
         name: "MacBook Air", installationID: "controller-2"
     ))])))
-    #expect(labels() == ["正被 MacBook Air 使用"])
+    #expect(labels() == ["MacBook Air 正在使用"])
     // This controller's own session needs no warning on its own card.
     try await connection.deliver(SignalingMessage(.deviceList([host([.inSession], inUseBy: DeviceReference(
         name: "MacBook", installationID: "install-1"
@@ -9788,4 +9789,70 @@ func theMainWindowSaysWhetherTheControllerKeepsTrying(
     status: ServerConnectionStatus, tone: ServerConnectionStatus.Tone, text: String
 ) {
     #expect(status.mainWindowRow == (tone, text))
+}
+
+// MARK: - The main window's host cards (DKS-544)
+
+/// D8: the permission banner offers 「授权」 first; 「重置并重新授权」 only once 「授权」 did not take effect, and also
+/// after a grant that does not let the keyboard capture work.
+@Test(.timeLimit(.minutes(1))) @MainActor func accessibilityOffersTheResetOnlyAfterAuthorizing() async throws {
+    let access = FakeControllerPermissionAccess(granted: false)
+    let fixture = try await ControllerFixture(access: access)
+    defer { fixture.connection.finish() }
+    let controller = fixture.controller
+    #expect(controller.accessibilityActions == [.authorize])
+    // Nothing to reset yet: the reset is refused, as its button is not there.
+    await controller.resetAccessibility()
+    #expect(access.resets == 0)
+
+    controller.requestAccessibility()
+    #expect(controller.accessibilityActions == [.authorize, .resetAccessibility])
+    await controller.resetAccessibility()
+    #expect(access.resets == 1)
+    #expect(controller.accessibilityActions == [.authorize, .resetAccessibility])
+
+    // Granted: nothing to do. Revoked later in the same run: the reset stays offered.
+    access.accessibilityGranted = true
+    try #require(await waitFor(loopbackHangLimit) { controller.accessibilityGranted })
+    #expect(controller.accessibilityActions.isEmpty)
+    access.accessibilityGranted = false
+    try #require(await waitFor(loopbackHangLimit) { !controller.accessibilityGranted })
+    #expect(controller.accessibilityActions == [.authorize, .resetAccessibility])
+}
+
+/// D6: no 「连接」 for an offline host, a disabled one while connecting has to wait, a prominent one otherwise.
+@Test(.timeLimit(.minutes(1))) @MainActor func hostCardConnectButtonFollowsWhatConnectingNeeds() async throws {
+    let fixture = try await ControllerFixture()
+    defer { fixture.connection.finish() }
+    let controller = fixture.controller
+    func host(_ id: String, online: Bool = true, status: [HostStatus] = []) -> Device {
+        Device(role: .host, name: id, installationID: id, online: online, status: status)
+    }
+    let online = host("mini-1")
+    let offline = host("mini-2", online: false)
+    let updating = host("mini-3", status: [.updating])
+    let locked = host("mini-4", status: [.screenLocked, .localUserActive])
+    try await fixture.connection.deliver(SignalingMessage(.deviceList([online, offline, updating, locked])))
+
+    #expect(controller.connectButton(for: online) == .enabled)
+    #expect(controller.connectButton(for: offline) == .hidden)
+    // Only an update stops connecting; the other labels are hints.
+    #expect(controller.connectButton(for: updating) == .disabled)
+    #expect(controller.connectButton(for: locked) == .enabled)
+
+    // In a session with one host, the others wait; the host of the session keeps its button.
+    try await fixture.startSession()
+    try #require(await waitFor(loopbackHangLimit) { controller.state.active })
+    #expect(controller.connectButton(for: online) == .enabled)
+    #expect(controller.connectButton(for: locked) == .disabled)
+    #expect(controller.connectButton(for: offline) == .hidden)
+    await controller.disconnect()
+    #expect(controller.connectButton(for: locked) == .enabled)
+
+    // A list kept from a lost connection: nobody knows whether the offline host is still offline (DKS-543).
+    fixture.connection.finish()
+    try #require(await eventually { controller.listedHostsAreStale })
+    for card in [online, offline, updating, locked] {
+        #expect(controller.connectButton(for: card) == .disabled, "\(card.name)")
+    }
 }

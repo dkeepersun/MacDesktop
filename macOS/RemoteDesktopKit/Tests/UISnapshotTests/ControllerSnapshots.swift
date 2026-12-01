@@ -174,24 +174,33 @@ private let endScreenSettle: Duration = .milliseconds(800)
         let empty = ControllerFixture()
         try await empty.connect(hosts: [])
         try await Snapshot.take("controller-main-1-no-hosts", .window("控制端", resizable: true),
-                                size: CGSize(width: 660, height: 400)) { main(empty) }
+                                size: CGSize(width: 660, height: 420)) { main(empty) }
         empty.finish()
 
         let one = ControllerFixture(history: Self.history)
         try await one.connect(hosts: [Self.hosts[0]])
         try await Snapshot.take("controller-main-2-one-online", .window("控制端", resizable: true),
-                                size: CGSize(width: 660, height: 400)) { main(one) }
+                                size: CGSize(width: 660, height: 520)) { main(one) }
         one.finish()
 
         let many = ControllerFixture(history: Self.history)
         try await many.connect(hosts: Self.hosts)
-        // The review reports it (DKS-516 D4): the shared host's two buttons squeeze its name.
-        let known = ["老张的 Mac mini"]
         try await Snapshot.take("controller-main-3-many-hosts", .window("控制端", resizable: true),
-                                size: CGSize(width: 660, height: 760), knownCutShort: known) { main(many) }
+                                size: CGSize(width: 660, height: 760)) { main(many) }
+        // DKS-544: the smallest window still shows a whole card under the toolbar, above the status bar.
         try await Snapshot.take("controller-main-4-minimum-size", .window("控制端", resizable: true),
-                                size: CGSize(width: 360, height: 300), knownCutShort: known) { main(many) }
+                                size: ControllerMainWindow.minimumSize, knownCutShort: ["已连接 Go 服务"]) { main(many) }
+        // DKS-544: a wide window puts more cards in a row, each row as tall as its tallest card.
+        try await Snapshot.take("controller-main-12-wide", .window("控制端", resizable: true),
+                                size: CGSize(width: 1320, height: 820)) { main(many) }
         many.finish()
+
+        // DKS-544: two hosts in a wide window sit together in the middle, not in the left corner.
+        let few = ControllerFixture(history: Self.history)
+        try await few.connect(hosts: [Self.hosts[0], Self.hosts[7]])
+        try await Snapshot.take("controller-main-13-few-hosts-wide", .window("控制端", resizable: true),
+                                size: CGSize(width: 1100, height: 520)) { main(few) }
+        few.finish()
 
         // Lost the Go service after the main window opened, and accessibility not granted.
         let offline = ControllerFixture(accessibilityGranted: false, history: Self.history)
@@ -199,7 +208,20 @@ private let endScreenSettle: Duration = .milliseconds(800)
         offline.connection.finish()
         try await waitUntil { if case .connected = offline.controller.serverStatus { false } else { true } }
         try await Snapshot.take("controller-main-5-offline-and-permissions", .window("控制端", resizable: true),
-                                size: CGSize(width: 660, height: 460)) { main(offline) }
+                                size: CGSize(width: 660, height: 560)) { main(offline) }
+        offline.finish()
+
+        // DKS-544: the stale list with every kind of card greyed out, an offline host among them, at the
+        // smallest width.
+        let stale = ControllerFixture(history: Self.history)
+        try await stale.connect(hosts: Self.hosts)
+        stale.connection.finish()
+        try await waitUntil { stale.controller.listedHostsAreStale }
+        try await Snapshot.take("controller-main-14-stale-narrow", .window("控制端", resizable: true),
+                                size: CGSize(width: 360, height: 760), knownCutShort: ["正在重新连接 Go 服务"]) {
+            main(stale)
+        }
+        stale.finish()
 
         try await Snapshot.take("controller-main-6-add-share-code-sheet") { AddShareCodeSheet(add: { _ in }) }
 
@@ -214,7 +236,7 @@ private let endScreenSettle: Duration = .milliseconds(800)
             if case .thumbnail = thumbnails.controller.hostPreview(for: cards[0]) { true } else { false }
         }
         try await Snapshot.take("controller-main-7-thumbnails", .window("控制端", resizable: true),
-                                size: CGSize(width: 660, height: 820)) {
+                                size: CGSize(width: 660, height: 900)) {
             main(thumbnails)
         }
         thumbnails.finish()
@@ -231,7 +253,7 @@ private let endScreenSettle: Duration = .milliseconds(800)
         waiting.controller.connect(to: snapshotServer)
         try await waitUntil { !waiting.connections.isEmpty }
         try await Snapshot.take("controller-main-10-waiting-for-go-service", .window("控制端", resizable: true),
-                                size: CGSize(width: 660, height: 400)) { main(waiting) }
+                                size: CGSize(width: 660, height: 420)) { main(waiting) }
         waiting.finish()
     }
 
@@ -258,7 +280,7 @@ private let endScreenSettle: Duration = .milliseconds(800)
         let notRemoved = try await Snapshot.contents { main(offline) }
         #expect(notRemoved.contains("连上 Go 服务后才能移除别人分享的主机。"))
         try await Snapshot.take("controller-main-11-not-removed-offline", .window("控制端", resizable: true),
-                                size: CGSize(width: 660, height: 400)) { main(offline) }
+                                size: CGSize(width: 660, height: 520)) { main(offline) }
         offline.finish()
 
         // One short sentence on the card, the rest behind 「详情」.
@@ -269,6 +291,69 @@ private let endScreenSettle: Duration = .milliseconds(800)
         #expect(!card.texts.contains { $0.value.contains("系统设置") })
         #expect(card.buttons.contains("办公室 Mac mini 的状态详情"))
         locked.finish()
+    }
+
+    /// DKS-544: the hosts are what the window is about. Nothing above them while all is well, 「+」 in the toolbar,
+    /// the Go service and the account at the bottom; tidy cards with one 「连接」 each.
+    @Test func mainWindowPutsTheHostsFirst() async throws {
+        let many = ControllerFixture(history: Self.history)
+        try await many.connect(hosts: Self.hosts)
+        let window = try await Snapshot.contents(waitsForFocus: false) {
+            main(many).frame(width: 660, height: 1500)
+        }
+        // D1: no permission row while everything is granted, the share code in the toolbar, the rest at the bottom.
+        #expect(!window.texts.contains { $0.value.hasPrefix("权限") })
+        #expect(window.toolbarItems == ["用分享码添加主机…"])
+        #expect(!window.buttons.contains("用分享码添加主机…"))
+        #expect(window.contains("已连接 Go 服务（desktop.example.com）"))
+        #expect(window.menus.contains(snapshotEmail))
+        #expect(!window.buttons.contains("退出登录"))
+        // D4: a shared host keeps only 「连接」 on the card; 「移除…」 is in its 「…」.
+        #expect(window.buttons.contains("连接 老张的 Mac mini"))
+        #expect(window.buttons.contains("老张的 Mac mini 的更多操作"))
+        #expect(!window.buttons.contains("移除别人分享的 老张的 Mac mini"))
+        // D5: the controller using the host is named first.
+        #expect(window.contains("小王的 MacBook Air 正在使用"))
+        // D6: no 「连接」 for an offline host.
+        #expect(!window.buttons.contains("连接 旧 Mac mini"))
+        #expect(window.buttons.contains("连接 会议室 Mac mini"))
+        // D3: two columns at this width; the cards of a row are as tall as each other, so their 「连接」 line up.
+        for (left, right) in [(0, 1), (2, 3), (6, 7)] {
+            let leftButton = try #require(window.button("连接 \(Self.hosts[left].name)"))
+            let rightButton = try #require(window.button("连接 \(Self.hosts[right].name)"))
+            #expect(leftButton.frame.minY == rightButton.frame.minY, "\(Self.hosts[left].name)")
+            #expect(leftButton.frame.minX < rightButton.frame.minX)
+        }
+        many.finish()
+
+        // A list kept from a lost connection: an offline host still has a disabled 「连接」, as nobody knows now.
+        let stale = ControllerFixture()
+        try await stale.connect(hosts: [Self.hosts[5]])
+        stale.connection.finish()
+        try await waitUntil { stale.controller.listedHostsAreStale }
+        let kept = try await Snapshot.contents(waitsForFocus: false) { main(stale) }
+        #expect(kept.buttons.contains("连接 旧 Mac mini"))
+        #expect(kept.contains("状态未知"))
+        stale.finish()
+    }
+
+    /// DKS-544 D1, D8: a permission that needs attention is a banner; at first it offers only 「授权」, and
+    /// 「重置并重新授权」 once authorizing did not take effect.
+    @Test func permissionBannerOffersTheResetOnlyAfterAuthorizing() async throws {
+        let fixture = ControllerFixture(accessibilityGranted: false)
+        try await fixture.connect(hosts: [Self.hosts[0]])
+        let first = try await Snapshot.contents(waitsForFocus: false) { main(fixture) }
+        #expect(first.contains("权限需要处理"))
+        #expect(first.buttons.contains("授权辅助功能"))
+        #expect(!first.buttons.contains("重置并重新授权辅助功能"))
+
+        fixture.controller.requestAccessibility()
+        let again = try await Snapshot.contents(waitsForFocus: false) { main(fixture) }
+        #expect(again.buttons.contains("授权辅助功能"))
+        #expect(again.buttons.contains("重置并重新授权辅助功能"))
+        try await Snapshot.take("controller-main-15-permission-after-authorizing", .window("控制端", resizable: true),
+                                size: CGSize(width: 660, height: 560)) { main(fixture) }
+        fixture.finish()
     }
 
     /// A made-up desktop, drawn here: the snapshots never capture a real screen.

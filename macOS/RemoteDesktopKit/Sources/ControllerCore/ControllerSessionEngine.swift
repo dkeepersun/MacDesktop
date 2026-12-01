@@ -151,15 +151,22 @@ enum MouseInputDropReason: String {
     public private(set) var accessibilityGranted: Bool
     private var accessibilityRecovery = AccessibilityRecovery.initial
     private var unverifiedAccessibilityGrant = false
+    /// 「授权」 was pressed in this run of the controller, or the grant was reset (DKS-544).
+    private var accessibilityAuthorizationRequested = false
     public var accessibilityStatus: PermissionStatus { accessibilityGranted ? .enabled : .disabled }
     public var accessibilityResetInProgress: Bool { accessibilityRecovery == .resetting }
     public var accessibilityResetResult: AccessibilityResetResult? { accessibilityRecovery.result }
+    /// At first only 「授权」; 「重置并重新授权」 joins it once authorizing did not take effect (DKS-544). A grant
+    /// that does not let the keyboard capture work offers the reset at once.
     public var accessibilityActions: [PermissionAction] {
-        accessibilityRecovery.actions(granted: accessibilityGranted, captureFailed: keyboardTapState == .failed)
+        let actions = accessibilityRecovery.actions(granted: accessibilityGranted, captureFailed: keyboardTapState == .failed)
+        guard !accessibilityGranted, !accessibilityAuthorizationRequested else { return actions }
+        return actions.filter { $0 != .resetAccessibility }
     }
 
     public func requestAccessibility() {
         guard !accessibilityGranted, !accessibilityResetInProgress else { return }
+        accessibilityAuthorizationRequested = true
         accessibilityRecovery = .initial
         access.requestAuthorization()
         access.openSettings(PrivacySettings.accessibility.url)
@@ -169,6 +176,7 @@ enum MouseInputDropReason: String {
     public func resetAccessibility() async {
         guard !accessibilityResetInProgress, accessibilityActions.contains(.resetAccessibility) else { return }
         accessibilityRecovery = .resetting
+        accessibilityAuthorizationRequested = true
         stopKeyboardTap(releaseIfCapturing: true)
         let result = await access.resetAccessibility()
         accessibilityRecovery = .finished(result)
