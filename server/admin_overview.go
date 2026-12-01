@@ -230,6 +230,8 @@ type consoleOverview struct {
 	Uptime              string
 	// LoginAlerts are the addresses with too many failed sign-ins in the last 5 minutes (DKS-513).
 	LoginAlerts []loginAlert
+	// LoginAlertsIncomplete is set when they may miss one: more addresses failed than are counted.
+	LoginAlertsIncomplete bool
 }
 
 func (c *adminConsole) overview(groups []consoleDeviceGroup, snapshot adminPage, users int) consoleOverview {
@@ -237,7 +239,7 @@ func (c *adminConsole) overview(groups []consoleDeviceGroup, snapshot adminPage,
 	overview := consoleOverview{
 		Sessions: len(snapshot.Sessions), RelayedSessions: snapshot.RelayedSessions, Users: users,
 		ServiceVersion: serviceVersion(), ProtocolVersion: serviceProtocolVersion, Uptime: durationText(now.Sub(c.startedAt)),
-		LoginAlerts: c.signaling.events.loginAlerts(),
+		LoginAlerts: c.signaling.events.loginAlerts(), LoginAlertsIncomplete: c.signaling.events.alertsIncomplete(),
 	}
 	for _, group := range groups {
 		for _, d := range group.Devices {

@@ -100,7 +100,7 @@ func (l *eventLog) evictLoginFailures(now time.Time) {
 	for key, counted := range l.loginFailures {
 		failures := counted.recent(now)
 		if failures == 0 {
-			victim = key
+			victim, fewest = key, 0
 			break
 		}
 		if victim == "" || failures < fewest {
@@ -111,6 +111,21 @@ func (l *eventLog) evictLoginFailures(now time.Time) {
 		}
 	}
 	delete(l.loginFailures, victim)
+	if fewest > 0 {
+		l.alertEvicted = now
+	}
+}
+
+// alertsIncomplete reports whether the table forgot an address with failures in the last
+// loginAlertWindow to make room: someone may be spreading failures over more addresses than it holds,
+// and an address that keeps failing may have been forgotten among them (DKS-540).
+func (l *eventLog) alertsIncomplete() bool {
+	if l == nil {
+		return false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return !l.alertEvicted.IsZero() && l.now().Sub(l.alertEvicted) < loginAlertWindow
 }
 
 // loginAlert is an address with too many failed sign-ins, as the overview shows it.

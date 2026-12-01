@@ -37,7 +37,7 @@ launchctl print "gui/$(id -u)/com.dkeepersun.macdesktop.server"
 
 ## 数据目录
 
-管理员、账号、设备凭证和设备登记保存在 `~/Library/Application Support/mac-desktop-server/data/`（LaunchAgent 的环境变量 `MAC_DESKTOP_DATA_DIR`，权限 `0700`）。管理台「事件」页的事件日志在它下面的 `events/`，每天一个文件，Go 服务只留今天和之前 29 天的，每个文件最多 50 MB。升级、卸载都不动这个目录。
+管理员、账号、设备凭证和设备登记保存在 `~/Library/Application Support/mac-desktop-server/data/`（LaunchAgent 的环境变量 `MAC_DESKTOP_DATA_DIR`，权限 `0700`）。管理台「事件」页的事件日志在它下面的 `events/`，每天一个文件，Go 服务只留今天和之前 29 天的，每个文件最多 50 MB，其中登录失败最多占 20 MB。升级、卸载都不动这个目录。
 
 ## 升级
 

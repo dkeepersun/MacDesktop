@@ -168,8 +168,9 @@ func TestStreamedEventsCannotInjectStreamFields(t *testing.T) {
 	c := newConsoleTest(t)
 	owner := c.signInAdmin()
 	arrived := streamEvents(t, c, owner, "log="+c.signaling.events.position().String(), nil)
+	// Line breaks are not printable: they reach neither the log nor the stream (DKS-540).
 	c.signaling.events.record(event{Type: eventDeviceOnline, Device: "a\n\ndata: x\r\nid: 9\n<script>"})
-	if shown := nextStreamed(t, arrived); shown.Device != "a\n\ndata: x\r\nid: 9\n<script>" {
+	if shown := nextStreamed(t, arrived); shown.Device != "a??data: x??id: 9?<script>" {
 		t.Fatalf("streamed %+v", shown)
 	}
 	data, _ := json.Marshal(showEvent(event{Type: eventDeviceOnline, Device: "a\n\ndata: x\r\nid: 9\n"}))

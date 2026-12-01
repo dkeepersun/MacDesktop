@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -51,8 +52,12 @@ type dayFile struct {
 	name string
 	file *os.File
 	size int64
-	// full is set once the file reached the limit; limitLogged once that was logged.
-	full, limitLogged bool
+	// anonymousSize is what the day's failed sign-ins take of it (maxAnonymousBytes).
+	anonymousSize int64
+	// full and anonymousFull are set once the file or the failed sign-ins' share reached its limit,
+	// with an eventLogFull line saying so; the Logged ones once that was logged.
+	full, anonymousFull               bool
+	limitLogged, anonymousLimitLogged bool
 }
 
 func (d *dayFile) close() {
@@ -111,8 +116,10 @@ func (l *eventLog) write() {
 	}
 }
 
-// append writes one event to its day's file, opening the file first when needed. Once the file is
-// full it writes the eventLogFull line instead, once, and then only counts what it leaves out.
+// append writes one event to its day's file, opening the file first when needed. Once the file is full
+// it writes an eventLogFull line instead, once, and then only counts what it leaves out. Failed sign-ins
+// do the same within their share of the file, maxAnonymousBytes, which leaves the rest of the file to
+// everything else (DKS-540).
 func (l *eventLog) append(day *dayFile, e event) error {
 	line, err := json.Marshal(e)
 	if err != nil {
@@ -123,16 +130,10 @@ func (l *eventLog) append(day *dayFile, e event) error {
 			return err
 		}
 	}
-	if !day.full && day.size+int64(len(line))+1 > l.maxFileBytes-eventFullReserve {
+	size := int64(len(line)) + 1
+	if !day.full && day.size+size > l.maxFileBytes-eventFullReserve {
 		day.full = true
-		full := event{
-			ID: e.ID, Time: e.Time, Type: eventLogFull, Result: resultFailed,
-			Reason: fmt.Sprintf("当天的事件文件已达 %d MB 上限，之后的事件不再保存", l.maxFileBytes>>20),
-		}
-		if line, err = json.Marshal(full); err != nil {
-			return err
-		}
-		if err := l.writeLine(day, line); err != nil {
+		if err := l.writeFull(day, e, fullDayReason(l.maxFileBytes)); err != nil {
 			return err
 		}
 	}
@@ -145,6 +146,34 @@ func (l *eventLog) append(day *dayFile, e event) error {
 		}
 		return nil
 	}
+	if !e.anonymous() {
+		return l.writeLine(day, line)
+	}
+	if !day.anonymousFull && day.anonymousSize+size > l.maxAnonymousBytes {
+		day.anonymousFull = true
+		if err := l.writeFull(day, e, anonymousLimitReason(l.maxAnonymousBytes)); err != nil {
+			return err
+		}
+	}
+	if day.anonymousFull {
+		l.anonymousOverLimit.Add(1)
+		if !day.anonymousLimitLogged {
+			day.anonymousLimitLogged = true
+			logEventProblem("%s: failed sign-ins used their share of %d bytes; the day's later ones are counted, not saved",
+				day.name, l.maxAnonymousBytes)
+		}
+		return nil
+	}
+	day.anonymousSize += size
+	return l.writeLine(day, line)
+}
+
+// writeFull writes the eventLogFull line that says why the events after e are left out.
+func (l *eventLog) writeFull(day *dayFile, e event, reason string) error {
+	line, err := json.Marshal(event{ID: e.ID, Time: e.Time, Type: eventLogFull, Result: resultFailed, Reason: reason})
+	if err != nil {
+		return err
+	}
 	return l.writeLine(day, line)
 }
 
@@ -152,6 +181,28 @@ func (l *eventLog) writeLine(day *dayFile, line []byte) error {
 	written, err := day.file.Write(append(line, '\n'))
 	day.size += int64(written)
 	return err
+}
+
+// measure reads a day file the writer reopens, once, for what it already holds: the bytes of its failed
+// sign-ins and the eventLogFull lines, so a restart neither overruns a share nor says a second time
+// that it is used up.
+func (l *eventLog) measure(day *dayFile) error {
+	scanner := bufio.NewScanner(io.NewSectionReader(day.file, 0, day.size))
+	scanner.Buffer(make([]byte, 0, 4096), maxEventLineBytes)
+	for scanner.Scan() {
+		line := scanner.Bytes()
+		switch {
+		case bytes.Contains(line, []byte(`"type":"`+string(eventLoginFailed)+`"`)):
+			day.anonymousSize += int64(len(line)) + 1
+		case bytes.Contains(line, []byte(`"type":"`+string(eventLogFull)+`"`)):
+			var full event
+			if json.Unmarshal(line, &full) == nil {
+				day.full = day.full || strings.HasPrefix(full.Reason, fullDayPrefix)
+				day.anonymousFull = day.anonymousFull || strings.HasPrefix(full.Reason, fullAnonymousPrefix)
+			}
+		}
+	}
+	return scanner.Err()
 }
 
 // open opens the day's file for appending, private and not through a symbolic link. A last line that
@@ -192,6 +243,10 @@ func (l *eventLog) open(day *dayFile) error {
 	day.file = file
 	day.size, _ = file.Seek(0, io.SeekEnd)
 	day.full = day.size > l.maxFileBytes-eventFullReserve
+	if err := l.measure(day); err != nil {
+		day.close()
+		return err
+	}
 	return nil
 }
 
@@ -299,15 +354,19 @@ func (l *eventLog) dayFiles(filter eventFilter) []string {
 	return names
 }
 
-// scanDay calls each for the events of one day file that the filter matches, in the order they were
-// written, until it returns false. It skips lines that do not decode and the events this run recorded
-// after at, and reports whether each asked to go on.
-func (l *eventLog) scanDay(name string, filter eventFilter, at eventPosition, each func(event) bool) bool {
+// openDay opens a day file for reading, not through a symbolic link; nil when it cannot.
+func (l *eventLog) openDay(name string) *os.File {
 	file, err := os.OpenFile(filepath.Join(l.dir, name), os.O_RDONLY|syscall.O_NOFOLLOW, 0)
 	if err != nil {
-		return true
+		return nil
 	}
-	defer file.Close()
+	return file
+}
+
+// scanEvents calls each for the events of one day file that the filter matches, in the order they were
+// written, until it returns false. It skips lines that do not decode and the events this run recorded
+// after at, and reports whether each asked to go on.
+func scanEvents(file io.Reader, filter eventFilter, at eventPosition, each func(event) bool) bool {
 	scanner := bufio.NewScanner(file)
 	scanner.Buffer(make([]byte, 0, 4096), maxEventLineBytes)
 	for scanner.Scan() {
@@ -328,24 +387,11 @@ func (l *eventLog) scanDay(name string, filter eventFilter, at eventPosition, ea
 	return true
 }
 
-// scan calls each for the matching events up to at, oldest first, until it returns false.
-func (l *eventLog) scan(filter eventFilter, at eventPosition, each func(event) bool) {
-	if l.dir == "" {
-		l.mu.Lock()
-		recent := slices.Clone(l.recent)
-		l.mu.Unlock()
-		for _, e := range recent {
-			if e.seq <= at.seq && filter.matches(e) && !each(e) {
-				return
-			}
-		}
-		return
-	}
-	for _, name := range l.dayFiles(filter) {
-		if !l.scanDay(name, filter, at, each) {
-			return
-		}
-	}
+// recentUpTo is the events kept in memory up to at, for a log without files.
+func (l *eventLog) recentUpTo(at eventPosition) []event {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return slices.DeleteFunc(slices.Clone(l.recent), func(e event) bool { return e.seq > at.seq })
 }
 
 // settled is the position of the events recorded so far, once they are written, or tried to be.
@@ -379,11 +425,23 @@ func (l *eventLog) query(filter eventFilter, limit int) ([]event, eventPosition)
 		return limit > 0 && len(matched) >= limit
 	}
 	if l.dir == "" {
-		keep(func(each func(event) bool) { l.scan(filter, at, each) })
+		keep(func(each func(event) bool) {
+			for _, e := range l.recentUpTo(at) {
+				if filter.matches(e) {
+					each(e)
+				}
+			}
+		})
 		return matched, at
 	}
 	for _, name := range slices.Backward(l.dayFiles(filter)) {
-		if keep(func(each func(event) bool) { l.scanDay(name, filter, at, each) }) {
+		file := l.openDay(name)
+		if file == nil {
+			continue
+		}
+		done := keep(func(each func(event) bool) { scanEvents(file, filter, at, each) })
+		file.Close()
+		if done {
 			break
 		}
 	}
@@ -415,24 +473,59 @@ func (r *eventRing) events() []event {
 	return append(slices.Clone(r.kept[r.oldest:]), r.kept[:r.oldest]...)
 }
 
-// export calls each for the latest limit events the filter matches, oldest first, reading the files
-// twice, one line at a time: first to count them, then to hand them over. It returns how many match.
+// export calls each for the latest limit events the filter matches, oldest first, reading the day files
+// twice, one line at a time: first to count them, then to hand them over. Both reads go through the
+// files it opened first, so a day that expires in between is still read the second time (DKS-540). It
+// returns how many match.
 func (l *eventLog) export(filter eventFilter, limit int, each func(event) error) (int, error) {
 	if l == nil {
 		return 0, nil
 	}
 	at := l.settled()
+	var read func(func(event) bool)
+	if l.dir == "" {
+		recent := l.recentUpTo(at)
+		read = func(each func(event) bool) {
+			for _, e := range recent {
+				if filter.matches(e) && !each(e) {
+					return
+				}
+			}
+		}
+	} else {
+		var files []*os.File
+		for _, name := range l.dayFiles(filter) {
+			if file := l.openDay(name); file != nil {
+				files = append(files, file)
+			}
+		}
+		defer func() {
+			for _, file := range files {
+				file.Close()
+			}
+		}()
+		read = func(each func(event) bool) {
+			for _, file := range files {
+				if _, err := file.Seek(0, io.SeekStart); err != nil || !scanEvents(file, filter, at, each) {
+					return
+				}
+			}
+		}
+	}
 	total := 0
-	l.scan(filter, at, func(event) bool { total++; return true })
+	read(func(event) bool { total++; return true })
+	if l.betweenExportReads != nil {
+		l.betweenExportReads()
+	}
 	skip := max(0, total-limit)
 	var failed error
 	seen := 0
-	l.scan(filter, at, func(e event) bool {
+	read(func(e event) bool {
 		if seen++; seen <= skip {
 			return true
 		}
 		if seen > total {
-			return false // a file grew between the two passes
+			return false // today's file grew between the two reads
 		}
 		failed = each(e)
 		return failed == nil
