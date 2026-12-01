@@ -511,6 +511,8 @@ private func loggedSession(_ message: String, since date: Date) async throws -> 
     let missing = host.menuStatus(goService: .connected).permissions
     #expect(missing.detail == "屏幕录制未授权、辅助功能未授权、通知未授权")
     #expect(missing.action == .openPermissions)
+    // The menu lists each permission below the row (DKS-547).
+    #expect(host.menuStatus(goService: .connected).showsPermissionDetails)
 
     access.screenRecordingGranted = true
     access.accessibilityGranted = true
@@ -518,6 +520,7 @@ private func loggedSession(_ message: String, since date: Date) async throws -> 
     await host.enableNotifications()
     try await waitFor { host.menuStatus(goService: .connected).permissions.detail == "全部正常" }
     #expect(host.menuStatus(goService: .connected).permissions.action == nil)
+    #expect(!host.menuStatus(goService: .connected).showsPermissionDetails)
     #expect(host.notificationPermissionAction == nil)
 }
 

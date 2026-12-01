@@ -19,7 +19,6 @@ struct HostApp: App {
                         showSetup: startup.showSetup,
                         showSessionRecovery: startup.showSessionRecovery,
                         disconnect: startup.engine.disconnectFromMenu,
-                        signOut: startup.signOut,
                         exportDiagnostics: startup.exportDiagnostics,
                         showSettings: startup.showSettings
                     )
@@ -157,15 +156,14 @@ private final class HostStartup: NSObject, NSApplicationDelegate, NSWindowDelega
 
     func showSetup() {
         if guide == nil {
-            let content = HostWindowLayout.permissionGuide(VStack(alignment: .leading, spacing: 18) {
-                HostUpdateLocationNotice(updates: updates)
+            let content = HostWindowLayout.permissionGuide(
                 HostSetup(onboarding: onboarding, engine: engine, account: account, signaling: signaling,
                           loginItem: loginItem, autoLogin: autoLogin, screenLockSetting: screenLockSetting,
-                          legacyApp: legacyApp,
+                          legacyApp: legacyApp, updates: updates,
                           changeServerAddress: { [weak self] in self?.changeServerAddress(to: $0) },
                           signInAgain: { [weak self] in self?.signInAgain() },
                           signOut: { [weak self] in self?.signOut() })
-            })
+            )
             guide = makeWindow(title: "设置主机", content: content)
             guide?.delegate = self
         }

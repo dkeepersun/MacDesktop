@@ -15,18 +15,17 @@ import SwiftUI
 
 extension HostSessionEngine: HostMenuSession {}
 
-/// What the menu bar panel's rows and buttons do. `HostStartup` performs them.
+/// What the menu bar panel's rows do. `HostStartup` performs them. Signing out is in the host window (DKS-547).
 struct HostMenuActions {
     var retryGoService: () -> Void
     var showSetup: () -> Void
     var showSessionRecovery: (_ reason: String, _ guidance: String, _ disconnectInstallationID: String?) -> Void
     var disconnect: (_ installationID: String?) -> Void
-    var signOut: () -> Void
     var exportDiagnostics: () -> Void
     var showSettings: () -> Void
 }
 
-/// The menu bar panel.
+/// The menu bar panel, in three groups like a menu (DKS-547): the session, the host, and the app.
 struct HostMenuContent: View {
     let engine: HostSessionEngine
     let session: any HostMenuSession
@@ -37,48 +36,62 @@ struct HostMenuContent: View {
     let actions: HostMenuActions
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 0) {
             // The session row counts whole minutes (DKS-276).
             TimelineView(.animation(minimumInterval: 60, paused: session.menuIcon != .active)) { _ in
                 let status = session.menuStatus(goService: goService, now: .now)
-                VStack(alignment: .leading, spacing: 8) {
-                    statusRow("Go 服务", status.goService)
-                    statusRow("权限", status.permissions, defaultAction: .openPermissions)
-                    statusRow("当前会话", status.session)
-                    if let notice = status.displayAdjustment {
-                        Text(verbatim: notice).foregroundStyle(.secondary)
-                    }
+                VStack(alignment: .leading, spacing: 0) {
+                    sessionGroup(status)
+                    HostMenuSeparator()
+                    hostGroup(status)
                 }
             }
+            HostMenuSeparator()
             HostUpdateRows(updates: updates)
-            Divider()
-            FileTransferRows(presentation: engine.transferPresentation, cancel: engine.cancelFileTransfer)
-                .frame(maxWidth: 360, alignment: .leading)
-            if let notice = engine.transferPresentation.notice {
-                Text(verbatim: notice).foregroundStyle(.secondary)
-            }
-            // Permissions come after signing in (DKS-510).
-            if onboarding.step == .setUp {
-                HostPermissionRows(engine: engine)
-            }
-            Divider()
-            // While signed out, the Go service row reads 「未登录 · 登录…」 and opens the sign-in window.
-            if let signedIn = account.credential {
-                Text(verbatim: "账号：\(signedIn.email)").foregroundStyle(.secondary)
-                Button("退出登录", action: actions.signOut)
-            }
-            TimelineView(.periodic(from: .now, by: 1)) { _ in
-                if session.canDisconnectSession {
-                    let installationID = session.menuDisconnectControllerInstallationID
-                    Button("断开会话") { actions.disconnect(installationID) }
-                }
-            }
-            openHostWindowButton
             Button("导出诊断信息…", action: actions.exportDiagnostics)
-            Button("设置…", action: actions.showSettings)
             Button("关于 MacDesktop Host") { AppAboutPanel.show() }
             Button("退出 MacDesktop Host") { NSApp.terminate(nil) }
         }
+        .buttonStyle(HostMenuRowStyle())
+    }
+
+    @ViewBuilder private func sessionGroup(_ status: HostMenuStatus) -> some View {
+        statusRow("当前会话", status.session)
+        if let notice = status.displayAdjustment {
+            HostMenuNote(notice)
+        }
+        // The transfers keep their own bordered 「取消」 buttons.
+        FileTransferRows(presentation: engine.transferPresentation, cancel: engine.cancelFileTransfer)
+            .buttonStyle(.automatic)
+            .hostMenuRowInsets()
+        if let notice = engine.transferPresentation.notice {
+            HostMenuNote(notice)
+        }
+        TimelineView(.periodic(from: .now, by: 1)) { _ in
+            if session.canDisconnectSession {
+                let installationID = session.menuDisconnectControllerInstallationID
+                Button("断开会话") { actions.disconnect(installationID) }
+            }
+        }
+    }
+
+    @ViewBuilder private func hostGroup(_ status: HostMenuStatus) -> some View {
+        statusRow("Go 服务", status.goService)
+        statusRow("权限", status.permissions, defaultAction: .openPermissions)
+        // Each permission only while one needs the user (DKS-547), under the 「权限」 title.
+        if status.showsPermissionDetails {
+            HostPermissionRows(engine: engine)
+                .buttonStyle(.automatic)
+                .padding(.leading, HostMenuMetrics.statusTitleIndent)
+                .hostMenuRowInsets()
+                .padding(.vertical, 4)
+        }
+        // While signed out, the Go service row reads 「未登录 · 登录…」 and opens the sign-in window.
+        if let signedIn = account.credential {
+            HostMenuNote("账号：\(signedIn.email)")
+        }
+        openHostWindowButton
+        Button("设置…", action: actions.showSettings)
     }
 
     /// Always there (DKS-521); the red dot marks something to handle in the window.
@@ -102,23 +115,13 @@ struct HostMenuContent: View {
         _ title: String, _ row: HostMenuStatus.Row, defaultAction: HostMenuStatus.Action? = nil
     ) -> some View {
         let action = row.action ?? defaultAction
-        let label = HStack(spacing: 8) {
-            Circle()
-                .fill(row.action == nil ? Color.green : Color.red)
-                .frame(width: 7, height: 7)
-                .accessibilityHidden(true)
-            Text(title).fixedSize()
-            Text(row.detail).foregroundStyle(.secondary)
-            Spacer(minLength: 0)
-            if action != nil {
-                Image(systemName: "chevron.right")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .accessibilityHidden(true)
+        let label = HostMenuStatusLabel(title: title, problem: row.action != nil, showsChevron: action != nil) {
+            // The controller's name on a line of its own, so nothing is cut short (DKS-547).
+            if let subject = row.subject {
+                Text(verbatim: subject)
             }
+            Text(verbatim: row.status).foregroundStyle(.secondary)
         }
-        .accessibilityElement(children: .combine)
-        .frame(maxWidth: 360, alignment: .leading)
 
         if let action {
             let (hint, perform): (String, () -> Void) = switch action {
@@ -129,11 +132,107 @@ struct HostMenuContent: View {
                 ("查看会话恢复方法", { actions.showSessionRecovery(row.detail, guidance, disconnectInstallationID) })
             }
             Button(action: perform) { label }
-                .buttonStyle(.plain)
                 .accessibilityHint(hint)
         } else {
-            label
+            label.hostMenuRow()
         }
+    }
+}
+
+/// A status row of the menu bar panel: a dot, the title, and the detail lines beside it. A row that does something
+/// ends in a chevron.
+struct HostMenuStatusLabel<Detail: View>: View {
+    let title: String
+    let problem: Bool
+    var showsChevron = false
+    @ViewBuilder let detail: Detail
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: HostMenuMetrics.statusDotSpacing) {
+            Circle()
+                .fill(problem ? Color.red : Color.green)
+                .frame(width: HostMenuMetrics.statusDot, height: HostMenuMetrics.statusDot)
+                .alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + 4 }
+                .accessibilityHidden(true)
+            Text(title).fixedSize()
+            VStack(alignment: .leading, spacing: 2) { detail }
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+            if showsChevron {
+                Image(systemName: "chevron.right")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
+            }
+        }
+        .accessibilityElement(children: .combine)
+    }
+}
+
+extension View {
+    /// A row of the menu bar panel; `highlighted` draws it as the menu item under the pointer.
+    func hostMenuRow(highlighted: Bool = false) -> some View {
+        frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, HostMenuMetrics.rowInset)
+            .padding(.vertical, 4)
+            .foregroundStyle(highlighted ? AnyShapeStyle(Color(nsColor: .selectedMenuItemTextColor))
+                                         : AnyShapeStyle(.primary))
+            .background(highlighted ? Color(nsColor: .selectedContentBackgroundColor) : .clear,
+                        in: RoundedRectangle(cornerRadius: 5))
+            .contentShape(Rectangle())
+    }
+
+    /// Content of the menu bar panel that is not a row of its own, lined up with the rows' text.
+    func hostMenuRowInsets() -> some View {
+        frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, HostMenuMetrics.rowInset)
+    }
+}
+
+/// A button of the menu bar panel, drawn as a menu item: highlighted under the pointer and while pressed.
+struct HostMenuRowStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        Row(configuration: configuration)
+    }
+
+    private struct Row: View {
+        let configuration: Configuration
+        @Environment(\.isEnabled) private var isEnabled
+        /// The panel closes without the pointer leaving the row: only the open panel, which is key, highlights.
+        @Environment(\.controlActiveState) private var activeState
+        @State private var hovering = false
+
+        var body: some View {
+            let pointed = hovering && activeState == .key
+            configuration.label
+                .hostMenuRow(highlighted: isEnabled && (pointed || configuration.isPressed))
+                .opacity(isEnabled ? 1 : 0.4)
+                .onHover { hovering = $0 }
+                .onDisappear { hovering = false }
+        }
+    }
+}
+
+/// Between the panel's groups, like a menu's separator.
+struct HostMenuSeparator: View {
+    var body: some View {
+        Divider()
+            .padding(.horizontal, HostMenuMetrics.rowInset)
+            .padding(.vertical, 5)
+    }
+}
+
+/// A secondary line of the menu bar panel that does nothing when clicked.
+struct HostMenuNote: View {
+    let text: String
+
+    init(_ text: String) { self.text = text }
+
+    var body: some View {
+        Text(verbatim: text)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+            .hostMenuRow()
     }
 }
 
@@ -262,7 +361,8 @@ struct HostShareCodeRows: View {
 }
 
 /// The setup window: signing in comes first (DKS-510). Once the Go service accepts the host, it shows the rest:
-/// permissions, launch at login, automatic login and screen lock.
+/// permissions, launch at login, automatic login and screen lock. A line at the top says how far it is, finished steps
+/// fold into one line, and the step to do now has the prominent button (DKS-547).
 struct HostSetup: View {
     let onboarding: HostOnboarding
     let engine: HostSessionEngine
@@ -272,6 +372,7 @@ struct HostSetup: View {
     let autoLogin: HostAutoLogin
     let screenLockSetting: HostScreenLockSetting
     let legacyApp: HostLegacyApp
+    let updates: HostUpdates
     let changeServerAddress: (String) -> Void
     let signInAgain: () -> Void
     let signOut: () -> Void
@@ -281,34 +382,43 @@ struct HostSetup: View {
     @State var editsServerAddress = false
 
     var body: some View {
+        let progress = setupProgress
         VStack(alignment: .leading, spacing: 18) {
+            HostSetupProgressHeader(progress: progress)
+            // Things to handle that are not steps (DKS-547).
+            HostUpdateLocationNotice(updates: updates)
             if legacyApp.isPresent {
-                section("删除旧版主机", done: false) {
-                    Text(legacyApp.message)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Button(legacyApp.buttonTitle, action: legacyApp.perform)
-                    if let failure = legacyApp.failure {
-                        Text(failure)
-                            .font(.caption)
-                            .foregroundStyle(.red)
-                    }
-                }
+                legacyAppBanner
             }
-            section("1. 登录", done: onboarding.step == .setUp) {
-                switch onboarding.step {
-                case .signIn: signInStep
-                case .connecting: connectingStep
-                case .setUp: signedInStep
-                }
+            step("1. 登录", done: progress.isDone(.signIn)) {
+                if onboarding.step == .connecting { connectingStep } else { signInStep }
+            } folded: {
+                signedInSummary
             }
             if onboarding.step == .setUp {
-                setUpSteps
+                setUpSteps(progress)
             }
         }
         // Signing out later starts with the address collapsed again.
         .onChange(of: onboarding.step) { if onboarding.step == .setUp { editsServerAddress = false } }
+    }
+
+    private var setupProgress: HostSetupProgress {
+        HostSetupProgress(
+            signedIn: onboarding.step == .setUp, permissionsGranted: !engine.permissions.requiresGuidance,
+            launchesAtLogin: loginItem.isEnabled, logsInAutomatically: autoLogin.isEnabled,
+            screenLockOff: screenLockSetting.isOff, goServiceConnected: signaling.connectionState == .connected
+        )
+    }
+
+    private var legacyAppBanner: some View {
+        HostWindowBanner("还装着旧版主机") {
+            Text(legacyApp.message)
+            Button(legacyApp.buttonTitle, action: legacyApp.perform)
+            if let failure = legacyApp.failure {
+                Text(failure).foregroundStyle(.red)
+            }
+        }
     }
 
     @ViewBuilder private var signInStep: some View {
@@ -321,6 +431,7 @@ struct HostSetup: View {
                 .font(.caption)
                 .foregroundStyle(.red)
         }
+        // The form's 「登录」 is the window's default button.
         AccountSignInForm(account, serverAddress: .field($serverAddress, isOpen: editsServerAddress) {
             editsServerAddress = true
         })
@@ -341,6 +452,7 @@ struct HostSetup: View {
         }
         HStack {
             Button("重试", action: onboarding.retry)
+                .buttonStyle(.borderedProminent)
             Button(AccountSignInForm.editServerAddressTitle) {
                 // Back at the sign-in step, the address field is open.
                 editsServerAddress = true
@@ -349,54 +461,80 @@ struct HostSetup: View {
         }
     }
 
-    @ViewBuilder private var signedInStep: some View {
+    /// Step 1 folded: signing out is here, no longer in the menu (DKS-547).
+    @ViewBuilder private var signedInSummary: some View {
         if let signedIn = account.credential {
-            HStack {
-                Text(verbatim: "已登录 \(signedIn.email)")
-                Spacer()
-                Button("退出登录", action: signOut)
-            }
+            Text(verbatim: signedIn.email)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+            Button("退出登录", action: signOut)
+                .controlSize(.small)
         }
-        Text(Self.signOutNote)
-            .font(.caption)
-            .foregroundStyle(.secondary)
     }
 
-    @ViewBuilder private var setUpSteps: some View {
-        section("2. 权限", done: !engine.permissions.requiresGuidance) {
-            HostPermissionRows(engine: engine)
+    @ViewBuilder private func setUpSteps(_ progress: HostSetupProgress) -> some View {
+        // Done with the required ones; open while notifications are off, like the menu's list.
+        let permissionsNeedUser = engine.permissions.needUser(notification: engine.notificationPermissionStatus)
+        step("2. 权限", done: progress.isDone(.permissions), folds: !permissionsNeedUser) {
+            HostPermissionRows(engine: engine, highlightsNextAction: progress.current == .permissions)
         }
-        section("3. 开机自动启动", done: loginItem.isEnabled) {
-            HostLoginItemRows(loginItem: loginItem)
+        // Open while switching it off failed: the retry is in there.
+        step("3. 开机自动启动", done: progress.isDone(.launchAtLogin), folds: loginItem.updateFailure == nil) {
+            HostLoginItemRows(loginItem: loginItem, prominent: progress.current == .launchAtLogin)
         }
-        section("4. 开机自动登录", done: autoLogin.isEnabled) {
+        step("4. 开机自动登录", done: progress.isDone(.autoLogin)) {
             Text(autoLogin.detail)
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             if let title = autoLogin.settingsButtonTitle {
                 Button(title, action: autoLogin.openSettings)
+                    .prominent(progress.current == .autoLogin)
             }
         }
-        section("5. 不自动锁屏", done: screenLockSetting.isOff) {
+        step("5. 不自动锁屏", done: progress.isDone(.screenLock)) {
             Text(screenLockSetting.detail)
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             if let title = screenLockSetting.settingsButtonTitle {
                 Button(title, action: screenLockSetting.openSettings)
+                    .prominent(progress.current == .screenLock)
             }
         }
+        // Optional, so not counted, and it stays open: the code is to be copied.
         section("分享给别人（可选）", done: signaling.shareCode.code != nil) {
             HostShareCodeRows(account: account, signaling: signaling)
-        }
-        if !engine.permissions.requiresGuidance, loginItem.isEnabled, signaling.connectionState == .connected {
-            Label("主机已就绪，控制端登录同一账号即可连接。", systemImage: "checkmark.circle.fill")
-                .foregroundStyle(.green)
         }
     }
 
     static let signOutNote = "退出登录后主机会离线，重新登录后才会再上线。"
+
+    /// A numbered step: open while it is to do, one line once done. A done step with something left to show, such as
+    /// a failure or an optional permission, stays open with `folds` false.
+    @ViewBuilder private func step(
+        _ title: String, done: Bool, folds: Bool = true, @ViewBuilder content: () -> some View,
+        @ViewBuilder folded: () -> some View = { EmptyView() }
+    ) -> some View {
+        if done, folds {
+            HStack(spacing: 6) {
+                HStack(spacing: 6) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundStyle(.green)
+                        .accessibilityHidden(true)
+                    Text(title).foregroundStyle(.secondary)
+                }
+                .fixedSize()
+                .accessibilityElement(children: .combine)
+                .accessibilityValue("已完成")
+                Spacer(minLength: 8)
+                folded()
+            }
+        } else {
+            section(title, done: done, content: content)
+        }
+    }
 
     @ViewBuilder private func section(
         _ title: String, done: Bool, @ViewBuilder content: () -> some View
@@ -415,31 +553,118 @@ struct HostSetup: View {
     }
 }
 
-/// The launch-at-login switch, shared by the setup and settings windows.
+/// The top of the setup window (DKS-547): how many steps are left, or that the host is ready.
+struct HostSetupProgressHeader: View {
+    let progress: HostSetupProgress
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                if progress.isReady {
+                    Image(systemName: "checkmark.seal.fill")
+                        .foregroundStyle(.green)
+                        .accessibilityHidden(true)
+                }
+                Text(progress.headline).font(.title3.weight(.semibold))
+            }
+            // From the first step done: an empty bar before signing in says nothing.
+            if !progress.isReady, progress.remaining > 0, !progress.done.isEmpty {
+                let total = HostSetupProgress.Step.allCases.count
+                ProgressView(value: Double(total - progress.remaining), total: Double(total))
+                    .accessibilityHidden(true)
+            }
+            if let note = progress.note {
+                Text(note)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+}
+
+/// Something at the top of the host window to handle that is not a step (DKS-547): an old Host.app, or an app that
+/// cannot update itself.
+struct HostWindowBanner<Content: View>: View {
+    let title: String
+    @ViewBuilder let content: Content
+
+    init(_ title: String, @ViewBuilder content: () -> Content) {
+        self.title = title
+        self.content = content()
+    }
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(.orange)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 6) {
+                Text(title).font(.headline)
+                content
+                    .font(.callout)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
+    }
+}
+
+extension View {
+    /// The step to do now has the window's prominent button (DKS-547).
+    @ViewBuilder func prominent(_ isProminent: Bool) -> some View {
+        if isProminent {
+            buttonStyle(.borderedProminent)
+        } else {
+            self
+        }
+    }
+}
+
+/// The launch-at-login switch, shared by the setup and settings windows. In the setup window, `prominent` marks its
+/// buttons as the ones to click now.
 struct HostLoginItemRows: View {
     let loginItem: HostLoginItemSettings
+    var prominent = false
 
     var body: some View {
         let approval = loginItem.approvalPrompt
-        Toggle("开机自动启动", isOn: Binding(get: { loginItem.isEnabled }, set: loginItem.setEnabled))
+        // Not 「开机自动启动」 again under the step of that name (DKS-547).
+        Toggle("登录 Mac 时自动打开主机", isOn: Binding(get: { loginItem.isEnabled }, set: loginItem.setEnabled))
             .disabled(approval != nil)
         if let approval {
             HStack {
                 Text(approval.message).foregroundStyle(.secondary)
                 Button(approval.buttonTitle, action: approval.openSettings)
+                    .prominent(prominent)
             }
         }
         if let failure = loginItem.updateFailure {
             HStack {
                 Text(failure.message).foregroundStyle(.red)
                 Button(failure.buttonTitle, action: failure.retry)
+                    .prominent(prominent)
             }
         }
     }
 }
 
+/// The permissions, in the setup window and in the menu while one needs the user. `highlightsNextAction` gives the
+/// first missing one's button the prominent style, in the setup window while this is the step to do.
 struct HostPermissionRows: View {
     let engine: HostSessionEngine
+    var highlightsNextAction = false
+
+    private enum Next { case screenRecording, accessibility }
+
+    /// Screen recording first, then accessibility; notifications are optional.
+    private var next: Next? {
+        guard highlightsNextAction else { return nil }
+        if !engine.screenRecordingActions.isEmpty { return .screenRecording }
+        return engine.permissions.accessibility ? nil : .accessibility
+    }
 
     var body: some View {
         let permissions = engine.permissions
@@ -447,12 +672,15 @@ struct HostPermissionRows: View {
             PermissionRow("屏幕录制", status: permissions.screenRecordingStatus) {
                 HStack(spacing: 6) {
                     ForEach(engine.screenRecordingActions, id: \.self) { action in
+                        let first = action == engine.screenRecordingActions.first
                         if action == .authorize {
                             Button(action.label) { engine.requestPermission(.screenRecording) }
                                 .accessibilityLabel("授权屏幕录制")
+                                .prominent(next == .screenRecording && first)
                         } else {
                             Button("重启主机") { AppRelaunch.restart() }
                                 .help("若已在系统设置中授权，重启主机后生效")
+                                .prominent(next == .screenRecording && first)
                         }
                     }
                 }
@@ -468,6 +696,7 @@ struct HostPermissionRows: View {
                             }
                         }
                         .accessibilityLabel("\(action.label)辅助功能")
+                        .prominent(next == .accessibility && action == engine.accessibilityActions.first)
                     }
                 }
                 .disabled(engine.accessibilityResetInProgress)

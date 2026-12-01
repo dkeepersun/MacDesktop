@@ -126,7 +126,7 @@ import Testing
     struct Contents {
         let texts: [Accessibility.StaticText]
         let fields: [Accessibility.Field]
-        let buttons: [String]
+        let controls: [Accessibility.Control]
         /// The headings, such as the section titles of a grouped form, top to bottom (DKS-546).
         let headings: [String]
         /// The column titles of each table, and how many rows it has. A SwiftUI `Table` is an `NSTableView` that
@@ -136,8 +136,14 @@ import Testing
         let focusedPlaceholder: String?
         let focusedValue: String?
 
+        var buttons: [String] { controls.filter { $0.role == .button }.map(\.title) }
+        var checkBoxes: [String] { controls.filter { $0.role == .checkBox }.map(\.title) }
+
         func text(_ value: String) -> Accessibility.StaticText? { texts.first { $0.value == value } }
         func contains(_ value: String) -> Bool { text(value) != nil }
+        func button(_ title: String) -> Accessibility.Control? {
+            controls.first { $0.is(.button, named: title) }
+        }
     }
 
     /// A control the test presses through the accessibility tree, the way VoiceOver does (DKS-546): the first one
@@ -181,7 +187,7 @@ import Testing
         for press in presses {
             let control = try #require(Accessibility.control(press.role, press.label, in: hosting),
                                        "没有可以按的「\(press.label)」", sourceLocation: sourceLocation)
-            #expect(control.accessibilityPerformPress?() == true, "「\(press.label)」按不下去",
+            #expect(control.element.accessibilityPerformPress?() == true, "「\(press.label)」按不下去",
                     sourceLocation: sourceLocation)
             hosting.layoutSubtreeIfNeeded()
             try await Task.sleep(for: settle)
@@ -198,7 +204,7 @@ import Testing
         }
         return Contents(texts: Accessibility.staticTexts(in: hosting),
                         fields: Accessibility.fields(in: hosting),
-                        buttons: Accessibility.buttons(in: hosting), headings: Accessibility.headings(in: hosting),
+                        controls: Accessibility.controls(in: hosting), headings: Accessibility.headings(in: hosting),
                         tables: tables(in: hosting),
                         focusedPlaceholder: focused?.placeholderString, focusedValue: focused?.stringValue)
     }
@@ -435,23 +441,37 @@ final class SnapshotWindow: NSWindow {
         }
     }
 
-    static func buttons(in view: NSView) -> [String] {
-        elements(in: view).compactMap { object in
-            let role: NSAccessibility.Role? = object.accessibilityRole?() ?? nil
-            guard role == .button else { return nil }
-            let label: String? = object.accessibilityLabel?() ?? nil
-            let title: String? = object.accessibilityTitle?() ?? nil
-            return label.flatMap { $0.isEmpty ? nil : $0 } ?? title
+    /// A button or a checkbox: what VoiceOver calls it, and where it is (screen coordinates, y up).
+    struct Control {
+        let role: NSAccessibility.Role
+        /// The label, or the title without one.
+        let title: String
+        let frame: CGRect
+        /// The element itself, to press it.
+        let element: AnyObject
+        /// Both its label and its title, either of which a test may name it by.
+        fileprivate let names: Set<String>
+
+        func `is`(_ role: NSAccessibility.Role, named name: String) -> Bool {
+            self.role == role && names.contains(name)
         }
     }
 
-    static func control(_ role: NSAccessibility.Role, _ label: String, in view: NSView) -> AnyObject? {
-        elements(in: view).first { object in
-            let objectRole: NSAccessibility.Role? = object.accessibilityRole?() ?? nil
-            let objectLabel: String? = object.accessibilityLabel?() ?? nil
+    static func controls(in view: NSView) -> [Control] {
+        elements(in: view).compactMap { object in
+            let role: NSAccessibility.Role? = object.accessibilityRole?() ?? nil
+            guard let role, role == .button || role == .checkBox else { return nil }
+            let label: String? = object.accessibilityLabel?() ?? nil
             let title: String? = object.accessibilityTitle?() ?? nil
-            return objectRole == role && (objectLabel == label || title == label)
+            guard let name = label.flatMap({ $0.isEmpty ? nil : $0 }) ?? title else { return nil }
+            return Control(role: role, title: name, frame: object.accessibilityFrame?() ?? .zero, element: object,
+                           names: Set([label, title].compactMap { $0 }))
         }
+    }
+
+    /// The first control in tree order with this role, named by its label or its title.
+    static func control(_ role: NSAccessibility.Role, _ name: String, in view: NSView) -> Control? {
+        controls(in: view).first { $0.is(role, named: name) }
     }
 
     /// The tree from `view`, and also from each cell of an `NSTableView` under it: the tree SwiftUI reports stops

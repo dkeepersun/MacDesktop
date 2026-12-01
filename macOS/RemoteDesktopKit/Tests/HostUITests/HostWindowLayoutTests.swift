@@ -21,14 +21,18 @@ import Testing
     #expect(expandedSize == expandedGuide.sizeThatFits(in: CGSize(width: 420, height: 1000)))
 }
 
-@Test @MainActor func menuPanelEnforcesMinimumWidthAndAllowsWiderContent() {
+/// Like a menu, the panel keeps one width and a long detail wraps onto more lines (DKS-547).
+@Test @MainActor func menuPanelKeepsItsWidthAndWrapsLongDetails() {
     let compactPanel = NSHostingController(rootView: HostWindowLayout.menuPanel(
         Text("主机")
     ))
-    let widePanel = NSHostingController(rootView: HostWindowLayout.menuPanel(
-        Text("控制端").frame(width: 360)
+    let longPanel = NSHostingController(rootView: HostWindowLayout.menuPanel(
+        Text(String(repeating: "连不上 · 网络连接已中断，请检查本机网络。", count: 4))
     ))
+    let compact = compactPanel.sizeThatFits(in: CGSize(width: 50, height: 100))
+    let long = longPanel.sizeThatFits(in: CGSize(width: 900, height: 1000))
 
-    #expect(compactPanel.sizeThatFits(in: CGSize(width: 50, height: 100)).width == 280)
-    #expect(widePanel.sizeThatFits(in: CGSize(width: 500, height: 100)).width >= 360)
+    #expect(compact.width == 320)
+    #expect(long.width == 320)
+    #expect(long.height > compact.height * 2)
 }

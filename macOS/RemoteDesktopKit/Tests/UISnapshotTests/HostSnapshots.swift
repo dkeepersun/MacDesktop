@@ -77,7 +77,21 @@ private let customAddress = "https://go.example.com:9443"
             setup(signIn, serverAddress: customAddress, editsServerAddress: true)
         }
 
-        for fixture in [signIn, signingIn, wrongPassword, connecting, unreachable, toDo, done, legacy, readOnly] {
+        // DKS-547: one step left, folded steps above it and its button prominent; ready with a recommended step
+        // left; and every step done while the host is offline.
+        let oneLeft = await HostFixture(.init(loginItem: .requiresApproval))
+        try await oneLeft.launch()
+        try await Snapshot.take("host-setup-12-one-step-left", .window("设置主机")) { setup(oneLeft) }
+        let recommended = await HostFixture(.init(screenLock: "screenLock delay is immediate"))
+        try await recommended.launch()
+        try await waitUntil { recommended.signaling.connectionState == .connected }
+        try await Snapshot.take("host-setup-13-ready-step-recommended", .window("设置主机")) { setup(recommended) }
+        let offline = await HostFixture(.init(connects: false))
+        try await offline.launch()
+        try await Snapshot.take("host-setup-14-done-offline", .window("设置主机")) { setup(offline) }
+
+        for fixture in [signIn, signingIn, wrongPassword, connecting, unreachable, toDo, done, legacy, readOnly,
+                        oneLeft, recommended, offline] {
             await fixture.finish()
         }
     }
@@ -95,6 +109,66 @@ private let customAddress = "https://go.example.com:9443"
         try await waitUntil { failed.onboarding.connectionProblem != nil }
         try await Snapshot.take("host-setup-10-go-service-error", .window("设置主机")) { setup(failed) }
         await failed.finish()
+    }
+
+    /// DKS-547: the line at the top counts the steps left, finished steps fold into one line, the old Host.app is a
+    /// banner rather than a step, and step 3's switch no longer repeats the step's title.
+    @Test func setupWindowProgress() async throws {
+        let toDo = await HostFixture(.init(screenRecording: false, accessibility: false, notifications: .notDetermined,
+                                           loginItem: .notRegistered,
+                                           autoLoginUser: nil, screenLock: "screenLock delay is immediate"))
+        try await toDo.launch()
+        let open = try await Snapshot.contents { setup(toDo) }
+        #expect(open.contains("还差 4 步"))
+        #expect(open.checkBoxes == ["登录 Mac 时自动打开主机"])
+        #expect(open.contains("屏幕录制、未开启"))
+        // Step 1 folded: the account and 「退出登录」 on one line, without the step's note.
+        let signedIn = try #require(open.text(snapshotEmail))
+        let signOut = try #require(open.button("退出登录"))
+        #expect(abs(signedIn.frame.midY - signOut.frame.midY) < 4)
+        #expect(!open.contains(HostSetup.signOutNote))
+
+        let done = await HostFixture(.init(shareCode: "K7QX-M2PA-9TRD"))
+        try await done.launch()
+        try await done.deliver(SignalingMessage(.shareCodeState(codeID: "code-1")))
+        try await waitUntil { done.signaling.connectionState == .connected }
+        let ready = try await Snapshot.contents { setup(done) }
+        #expect(ready.contains("主机已就绪"))
+        #expect(ready.contains("控制端登录同一账号即可连接。"))
+        // Every step folded; the optional share code stays open.
+        #expect(!ready.texts.contains { $0.value.hasPrefix("屏幕录制") })
+        #expect(ready.checkBoxes.isEmpty)
+        #expect(!ready.buttons.contains("打开锁屏设置"))
+        #expect(ready.buttons.contains("复制"))
+
+        let legacy = await HostFixture(.init(loginItem: .notRegistered, loginItemFails: true, autoLoginUser: "guest",
+                                             screenLock: "screenLock delay is 300 seconds", legacyApp: true))
+        try await legacy.launch()
+        let banner = try await Snapshot.contents { setup(legacy) }
+        #expect(banner.contains("还差 3 步"))
+        #expect(banner.contains("还装着旧版主机"))
+        #expect(!banner.contains("删除旧版主机"))
+        // Below the line at the top, above the steps. Accessibility frames count y upwards.
+        let headline = try #require(banner.text("还差 3 步"))
+        let bannerTitle = try #require(banner.text("还装着旧版主机"))
+        let firstStep = try #require(banner.text(snapshotEmail))
+        #expect(headline.frame.minY > bannerTitle.frame.maxY)
+        #expect(bannerTitle.frame.minY > firstStep.frame.maxY)
+
+        // The required permissions granted but notifications off: step 2 is done, yet stays open with the button
+        // the menu's 「权限」 row leads to.
+        let noNotifications = await HostFixture(.init(notifications: .denied))
+        try await noNotifications.launch()
+        try await waitUntil { noNotifications.engine.notificationPermissionStatus == .disabled }
+        let optional = try await Snapshot.contents { setup(noNotifications) }
+        #expect(optional.contains("主机已就绪"))
+        #expect(optional.contains("通知（可选）、未开启"))
+        #expect(optional.buttons.contains("设置通知权限"))
+
+        await toDo.finish()
+        await done.finish()
+        await legacy.finish()
+        await noNotifications.finish()
     }
 
     /// The sign-in step (DKS-542): bordered fields with placeholders, the focus in the email field, and the Go
@@ -145,18 +219,17 @@ private let customAddress = "https://go.example.com:9443"
     /// `editsServerAddress` opens the address field. Without it, `HostSetup` keeps its own initial value, so the
     /// checks see the default the app starts with.
     private func setup(_ host: HostFixture, serverAddress: String = "", editsServerAddress: Bool? = nil) -> some View {
-        HostWindowLayout.permissionGuide(VStack(alignment: .leading, spacing: 18) {
-            HostUpdateLocationNotice(updates: host.updates)
+        HostWindowLayout.permissionGuide(Group {
             if let editsServerAddress {
                 HostSetup(onboarding: host.onboarding, engine: host.engine, account: host.account,
                           signaling: host.signaling, loginItem: host.loginItem, autoLogin: host.autoLogin,
-                          screenLockSetting: host.screenLock, legacyApp: host.legacyApp,
+                          screenLockSetting: host.screenLock, legacyApp: host.legacyApp, updates: host.updates,
                           changeServerAddress: { _ in }, signInAgain: {}, signOut: {},
                           serverAddress: serverAddress, editsServerAddress: editsServerAddress)
             } else {
                 HostSetup(onboarding: host.onboarding, engine: host.engine, account: host.account,
                           signaling: host.signaling, loginItem: host.loginItem, autoLogin: host.autoLogin,
-                          screenLockSetting: host.screenLock, legacyApp: host.legacyApp,
+                          screenLockSetting: host.screenLock, legacyApp: host.legacyApp, updates: host.updates,
                           changeServerAddress: { _ in }, signInAgain: {}, signOut: {}, serverAddress: serverAddress)
             }
         })
@@ -177,9 +250,8 @@ private let customAddress = "https://go.example.com:9443"
         let session = FakeMenuSession(engine: idle.engine, goService: .connected, state: .direct,
                                       controller: "dk 的 MacBook Pro", elapsed: .seconds(25 * 60),
                                       roundTripMilliseconds: 12)
-        // The review reports the session row cut short (DKS-516 G2).
-        let sessionRow = ["当前会话"]
-        try await Snapshot.take("host-menu-3-in-session", knownCutShort: sessionRow) { menu(idle, session: session) }
+        // The controller's name has a line of its own: the row is no longer cut short (DKS-547 G2).
+        try await Snapshot.take("host-menu-3-in-session") { menu(idle, session: session) }
 
         let transfers = idle.engine.transferPresentation
         transfers.receive(.file(.progress(FileTransferProgress(
@@ -188,7 +260,7 @@ private let customAddress = "https://go.example.com:9443"
         transfers.receive(.file(.progress(FileTransferProgress(
             id: UUID(), receiving: false, fileName: "设计稿.sketch", transferredBytes: 0, totalBytes: 0,
             remainingSeconds: nil))))
-        try await Snapshot.take("host-menu-4-file-transfer", knownCutShort: sessionRow) { menu(idle, session: session) }
+        try await Snapshot.take("host-menu-4-file-transfer") { menu(idle, session: session) }
         transfers.reset()
 
         let problem = FakeMenuSession(engine: idle.engine, goService: .connected,
@@ -212,14 +284,56 @@ private let customAddress = "https://go.example.com:9443"
         idle.updates.downloading(version: "0.4.0（57）")
         try await Snapshot.take("host-menu-8-update-downloading") { menu(idle) }
         idle.updates.readyToInstall(version: "0.4.0（57）", install: {})
-        try await Snapshot.take("host-menu-9-update-ready", knownCutShort: sessionRow) { menu(idle, session: session) }
+        try await Snapshot.take("host-menu-9-update-ready") { menu(idle, session: session) }
         idle.updates.failed("下载的更新签名不对")
         try await Snapshot.take("host-menu-10-update-failed") { menu(idle) }
         let readOnly = await HostFixture(.init(appReplaceable: false))
         try await readOnly.launch()
         try await Snapshot.take("host-menu-11-cannot-update") { menu(readOnly) }
 
+        // The row under the pointer, as `HostMenuRowStyle` draws it while hovering (DKS-547 G1).
+        try await Snapshot.take("host-menu-12-highlighted-rows") { HighlightedMenuRows() }
+
         for fixture in [signedOut, idle, unreachable, readOnly] { await fixture.finish() }
+    }
+
+    /// DKS-547: the session, the host and the app in that order; no 「退出登录」; the permissions listed only with
+    /// a problem; and the controller's name on a line of its own.
+    @Test func menuBarPanelGroups() async throws {
+        let idle = await HostFixture()
+        try await idle.launch()
+        try await waitUntil { idle.signaling.connectionState == .connected }
+        let session = FakeMenuSession(engine: idle.engine, goService: .connected, state: .direct,
+                                      controller: "dk 的 MacBook Pro", elapsed: .seconds(25 * 60),
+                                      roundTripMilliseconds: 12)
+        let inSession = try await Snapshot.contents { menu(idle, session: session) }
+        let items = ["断开会话", "打开主机窗口…", "设置…", "导出诊断信息…", "关于 MacDesktop Host", "退出 MacDesktop Host"]
+        #expect(inSession.buttons.filter(items.contains) == items)
+        #expect(!inSession.buttons.contains("退出登录"))
+        // Top to bottom; accessibility frames count y upwards.
+        let tops = items.compactMap { inSession.button($0)?.frame.maxY }
+        #expect(tops == tops.sorted(by: >))
+        // Every item starts at the same left edge and spans the panel's width.
+        #expect(Set(items.compactMap { inSession.button($0)?.frame.minX }).count == 1)
+        #expect(Set(items.compactMap { inSession.button($0)?.frame.width }).count == 1)
+
+        // A combined row joins its texts with 「、」.
+        let sessionRow = try #require(inSession.text("当前会话、dk 的 MacBook Pro、直连 · 12 ms · 已连接 25 分钟"))
+        let goServiceRow = try #require(inSession.text("Go 服务、已连接"))
+        #expect(sessionRow.frame.height > goServiceRow.frame.height * 1.7)
+        #expect(sessionRow.frame.maxY > goServiceRow.frame.maxY)
+        // All permissions granted: the 「权限」 row alone.
+        #expect(inSession.buttons.contains { $0.hasPrefix("权限") })
+        #expect(!inSession.texts.contains { $0.value.hasPrefix("屏幕录制") })
+
+        let missing = await HostFixture(.init(screenRecording: false))
+        try await missing.launch()
+        let problem = try await Snapshot.contents { menu(missing) }
+        #expect(problem.texts.contains { $0.value.hasPrefix("屏幕录制") })
+        #expect(problem.buttons.contains("授权屏幕录制"))
+
+        await idle.finish()
+        await missing.finish()
     }
 
     private func menu(_ host: HostFixture, session: (any HostMenuSession)? = nil) -> some View {
@@ -228,7 +342,7 @@ private let customAddress = "https://go.example.com:9443"
                 engine: host.engine, session: session ?? host.engine, onboarding: host.onboarding,
                 account: host.account, updates: host.updates, goService: host.signaling.connectionState,
                 actions: HostMenuActions(retryGoService: {}, showSetup: {}, showSessionRecovery: { _, _, _ in },
-                                         disconnect: { _ in }, signOut: {}, exportDiagnostics: {}, showSettings: {})
+                                         disconnect: { _ in }, exportDiagnostics: {}, showSettings: {})
             )
         )
         .background(.regularMaterial)
@@ -272,6 +386,26 @@ private let customAddress = "https://go.example.com:9443"
         await shared.finish()
         await offline.finish()
         await thumbnails.finish()
+    }
+}
+
+/// A status row with a problem and an item, each drawn plain and under the pointer: the highlight cannot be hovered
+/// off screen.
+private struct HighlightedMenuRows: View {
+    var body: some View {
+        HostWindowLayout.menuPanel(VStack(alignment: .leading, spacing: 0) {
+            ForEach([false, true], id: \.self) { highlighted in
+                HostMenuStatusLabel(title: "Go 服务", problem: true, showsChevron: true) {
+                    Text(verbatim: "正在重连 · 上次：网络连接已中断").foregroundStyle(.secondary)
+                }
+                .hostMenuRow(highlighted: highlighted)
+            }
+            HostMenuSeparator()
+            ForEach([false, true], id: \.self) { highlighted in
+                Text(highlighted ? "设置…" : "打开主机窗口…").hostMenuRow(highlighted: highlighted)
+            }
+        })
+        .background(.regularMaterial)
     }
 }
 

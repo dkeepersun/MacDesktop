@@ -146,7 +146,7 @@ struct ControllerApp: App {
         }
     }
 
-    /// The name the next registration sends; 「通用」 saves it as it is typed (DKS-546).
+    /// The name the next registration sends; 「通用」 saves it when it is committed, not while it is typed (DKS-546).
     private func renameController(_ name: String) {
         UserDefaults.standard.set(name, forKey: "controllerName")
         controller.name = name
