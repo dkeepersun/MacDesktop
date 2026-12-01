@@ -451,8 +451,9 @@ private let customAddress = "https://go.example.com:9443"
         await signedOut.finish()
     }
 
-    /// DKS-585: 「退出登录…」 in the settings and in step 1 of the setup window call the same sign-out, the one the app
-    /// passes both (`HostStartup.signOut()`); the menu's account row opens the setup window.
+    /// DKS-585: 「退出登录…」 in the settings and in step 1 of the setup window call the sign-out they are given; the
+    /// menu's account row opens the setup window. That the app gives both `HostStartup.signOut()` is in `HostApp.swift`,
+    /// which no test target builds.
     @Test func signOutEntries() async throws {
         let host = await HostFixture()
         try await host.launch()
@@ -518,19 +519,46 @@ private let customAddress = "https://go.example.com:9443"
         await outdated.finish()
     }
 
-    /// DKS-585, DKS-548 H1: Return cancels; 「退出登录」 is red and not the default button. The alert says the host goes
-    /// offline and the share code stops working.
-    @Test func signOutAlertDoesNotSignOutOnReturn() throws {
-        let alert = HostSignOut.makeAlert()
+    /// DKS-585, DKS-548 H1: 「取消」 is the default button, so Return cancels, and Esc cancels too; 「退出登录」 is red and
+    /// has no key. The alert says the host goes offline and the share code stops working.
+    ///
+    /// In the Chinese app 「取消」 is AppKit's localized 「Cancel」, to which `NSAlert` gives Esc and not Return. AppKit
+    /// runs in English here, so the alert is also built with this process's localized 「Cancel」 as the title.
+    @Test(arguments: ["取消", Bundle(for: NSAlert.self).localizedString(forKey: "Cancel", value: nil, table: nil)])
+    func signOutAlertDoesNotSignOutOnReturn(cancelTitle: String) throws {
+        let alert = HostSignOut.makeAlert(cancelTitle: cancelTitle)
         // `HostSignOut.confirm()` signs out on the second button.
-        #expect(alert.buttons.map(\.title) == ["取消", "退出登录"])
-        let cancel = try #require(alert.buttons.first { $0.title == "取消" })
-        let signOut = try #require(alert.buttons.first { $0.title == "退出登录" })
+        #expect(alert.buttons.map(\.title) == [cancelTitle, "退出登录"])
+        let cancel = try #require(alert.buttons.first)
+        let signOut = try #require(alert.buttons.last)
         #expect(cancel.keyEquivalent == "\r")
         #expect(signOut.keyEquivalent.isEmpty)
         #expect(signOut.hasDestructiveAction)
         #expect(alert.informativeText.contains("离线"))
         #expect(alert.informativeText.contains("分享码也会失效"))
+
+        // The keys, pressed in the alert's panel off screen after it laid out again, as `runModal()` does.
+        alert.layout()
+        let clicks = ButtonClicks()
+        for button in alert.buttons {
+            button.target = clicks
+            button.action = #selector(ButtonClicks.click(_:))
+        }
+        for (characters, keyCode) in [("\r", UInt16(36)), ("\u{1b}", UInt16(53))] {
+            let event = try #require(NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+                windowNumber: alert.window.windowNumber, context: nil, characters: characters,
+                charactersIgnoringModifiers: characters, isARepeat: false, keyCode: keyCode))
+            alert.window.keyDown(with: event)
+        }
+        #expect(clicks.titles == [cancelTitle, cancelTitle])
+    }
+
+    /// The menu's account row says where signing out is only when step 1 has 「退出登录…」(DKS-585 review).
+    @Test func accountRowHintFollowsTheStep() {
+        #expect(HostMenuContent.accountRowHint(.setUp) == "打开「设置主机」窗口，在第 1 步退出登录")
+        #expect(HostMenuContent.accountRowHint(.connecting) == "打开「设置主机」窗口")
+        #expect(HostMenuContent.accountRowHint(.signIn) == "打开「设置主机」窗口")
     }
 
     /// The settings window as `HostStartup.showSettings()` builds it.
@@ -547,6 +575,13 @@ private let customAddress = "https://go.example.com:9443"
 
     var signOutAction: () -> Void { { self.signOut += 1 } }
     var showSetupAction: () -> Void { { self.showSetup += 1 } }
+}
+
+/// The titles of the alert buttons a key clicked, in order.
+@MainActor private final class ButtonClicks: NSObject {
+    var titles: [String] = []
+
+    @objc func click(_ sender: NSButton) { titles.append(sender.title) }
 }
 
 /// A status row with a problem and an item, each drawn plain and under the pointer: the highlight cannot be hovered

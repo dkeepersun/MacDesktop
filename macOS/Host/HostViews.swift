@@ -106,10 +106,15 @@ struct HostMenuContent: View {
                 }
             }
             .accessibilityLabel(Text(verbatim: "账号：\(signedIn.email)"))
-            .accessibilityHint("打开主机窗口，在第 1 步退出登录")
+            .accessibilityHint(Self.accountRowHint(onboarding.step))
         }
         openHostWindowButton
         Button("设置…", action: actions.showSettings)
+    }
+
+    /// Step 1 has 「退出登录…」 only once the Go service accepted the host; while connecting it has 「重试」.
+    static func accountRowHint(_ step: HostOnboarding.Step) -> String {
+        step == .setUp ? "打开「设置主机」窗口，在第 1 步退出登录" : "打开「设置主机」窗口"
     }
 
     /// Always there (DKS-521); the red dot marks something to handle in the window.
@@ -358,17 +363,36 @@ enum HostSignOut {
     static let buttonTitle = "退出登录…"
     static let note = "退出登录后主机会离线，分享码也会失效。重新登录后主机才会再上线，分享码要重新生成。"
 
-    /// 「取消」 is the default button, so Return does not sign out; 「退出登录」 is red (DKS-548 H1).
-    @MainActor static func makeAlert() -> NSAlert {
+    /// 「取消」 is the default button, so Return does not sign out, and Esc cancels too; 「退出登录」 is red and has no
+    /// key (DKS-548 H1).
+    ///
+    /// The keys are set here rather than left to `NSAlert`: it gives Esc instead of Return to a button titled like
+    /// AppKit's localized 「Cancel」, which 「取消」 is in the Chinese app, and then no button is the default. The tests
+    /// pass that title as `cancelTitle`, since AppKit runs in English in the test process.
+    @MainActor static func makeAlert(cancelTitle: String = "取消") -> NSAlert {
         let alert = NSAlert()
         alert.messageText = "退出登录？"
         alert.informativeText = "会结束当前会话。" + note
-        alert.addButton(withTitle: "取消")
-        alert.addButton(withTitle: "退出登录").hasDestructiveAction = true
+        let cancel = alert.addButton(withTitle: cancelTitle)
+        cancel.keyEquivalent = "\r"
+        let signOut = alert.addButton(withTitle: "退出登录")
+        signOut.keyEquivalent = ""
+        signOut.hasDestructiveAction = true
+        // A button can have one key: Esc gets a button of no size that clicks 「取消」, added once the alert laid out
+        // its own, so the alert keeps its size.
+        alert.layout()
+        let escape = NSButton(frame: .zero)
+        escape.isBordered = false
+        escape.title = ""
+        escape.keyEquivalent = "\u{1b}"
+        escape.refusesFirstResponder = true
+        escape.setAccessibilityElement(false)
+        escape.target = cancel
+        escape.action = #selector(NSButton.performClick(_:))
+        alert.window.contentView?.addSubview(escape)
         return alert
     }
 
-    /// 「退出登录」 is the second button: 「取消」, the default, comes first.
     @MainActor static func confirm() -> Bool {
         NSApp.activate(ignoringOtherApps: true)
         return makeAlert().runModal() == .alertSecondButtonReturn
