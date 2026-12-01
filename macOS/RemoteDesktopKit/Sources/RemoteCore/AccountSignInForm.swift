@@ -74,13 +74,10 @@ public struct AccountSignInForm: View {
             .textFieldStyle(.roundedBorder)
             .labelsHidden()
             Text(Self.accountNote)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+                .noteStyle()
             if editButtonAction != nil, let note = Self.serverAddressNote(override: typedAddress) {
                 Text(verbatim: note)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .noteStyle()
                     .lineLimit(1)
                     .truncationMode(.middle)
             }

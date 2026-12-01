@@ -78,8 +78,7 @@ struct GeneralSettingsPane: View {
                 Text("这台 Mac")
             } footer: {
                 Text(ControllerNameField.note)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .noteStyle()
             }
             // 「全屏方式」 and 「全屏时」 are one group (DKS-546).
             Section("全屏") {
@@ -90,9 +89,12 @@ struct GeneralSettingsPane: View {
                 .pickerStyle(.radioGroup)
                 Toggle("全屏时隐藏程序坞", isOn: $preferences.fullScreenHidesDock)
                 Toggle("全屏时隐藏菜单栏", isOn: $preferences.fullScreenHidesMenuBar)
-                Text("隐藏菜单栏时，macOS 会同时隐藏程序坞。按 ⌃⌘F 退出全屏；没隐藏菜单栏时，系统全屏中把指针移到屏幕顶部会出现标题栏和红黄绿三个按钮。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                // Short sentences on lines of their own (DKS-548 I1).
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("隐藏菜单栏时，macOS 会同时隐藏程序坞。")
+                    Text("按 ⌃⌘F 退出全屏。没隐藏菜单栏时，把指针移到屏幕顶部也会出现标题栏和红黄绿三个按钮。")
+                }
+                .noteStyle()
             }
             Section("会话") {
                 Toggle("网络中断后自动重连", isOn: $preferences.session.reconnectsAutomatically)
@@ -157,8 +159,7 @@ struct KeyboardMouseSettingsPane: View {
                                                     set: controller.setAutomaticKeyboardCapture))
                 Toggle("把系统快捷键发给主机", isOn: $preferences.session.sendsSystemShortcuts)
                 Text("包括 \(SessionShortcut.systemShortcutLabels)。关闭后这些快捷键留在本机。按 ⌃⌥⌘⎋ 随时释放或恢复键盘捕获。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .noteStyle()
             }
             Section {
                 KeyRemapTable(remaps: $preferences.session.keyRemaps)
@@ -166,8 +167,7 @@ struct KeyboardMouseSettingsPane: View {
                 Text("按键映射")
             } footer: {
                 Text("把本机按下的组合键换成另一个组合键发给主机。Mac 到 Mac 通常不需要映射。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .noteStyle()
             }
             Section("滚动") {
                 Picker("方向", selection: $preferences.session.scrollDirection) {
@@ -179,6 +179,7 @@ struct KeyboardMouseSettingsPane: View {
                         Slider(value: $preferences.session.scrollSpeed,
                                in: ControllerSessionSettings.scrollSpeedRange, step: 0.25)
                         Text(verbatim: preferences.session.scrollSpeed.formatted(.number.precision(.fractionLength(2))) + "×")
+                            .foregroundStyle(Color.noteText)
                             .monospacedDigit()
                             .frame(width: 44, alignment: .trailing)
                     }
@@ -235,7 +236,7 @@ private struct KeyRemapTable: View {
             .tableStyle(.bordered(alternatesRowBackgrounds: true))
             .overlay {
                 if remaps.isEmpty {
-                    Text("没有映射").foregroundStyle(.secondary)
+                    Text("没有映射").foregroundStyle(Color.noteText)
                 }
             }
             .frame(height: Self.height)
@@ -326,15 +327,15 @@ struct PictureSettingsPane: View {
                     Text("指针碰到边缘才移动").tag(SessionPanMode.atEdges)
                 }
                 Text("画面比窗口大时生效，也可以按住 ⌥ 用两指滚动平移。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .noteStyle()
             }
             Section("全屏") {
                 Toggle("全屏时让主机分辨率匹配本机屏幕", isOn: $preferences.session.matchesHostResolutionInFullScreen)
-                Text("进入全屏后，主机的共享显示器临时换成和本机屏幕宽高比相同的模式，画面铺满不留黑边。"
-                     + "共享显示器本身的分辨率会跟着变，退出全屏或会话结束时恢复。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("进入全屏后，主机的共享显示器临时换成和本机屏幕宽高比相同的模式，画面铺满不留黑边。")
+                    Text("共享显示器的分辨率会跟着变，退出全屏或会话结束时恢复。")
+                }
+                .noteStyle()
             }
             Section("画面优先") {
                 Picker("网络变差时", selection: Binding(get: { controller.videoPriority }, set: controller.setVideoPriority)) {
@@ -344,11 +345,9 @@ struct PictureSettingsPane: View {
                 Text(controller.videoPriority == .quality
                      ? "保持分辨率，先降低帧率，适合看文字。"
                      : "保持帧率，先降低分辨率，适合拖动窗口和看动画。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .noteStyle()
                 Text("会话中切换立即生效，也可以在菜单栏「会话」菜单里切换。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .noteStyle()
             }
         }
         .formStyle(.grouped)
@@ -385,8 +384,7 @@ struct FilesClipboardSettingsPane: View {
                 Text("文件传输")
             } footer: {
                 Text("发送超过这个大小的文件前先询问。修改从下一次会话开始生效。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .noteStyle()
             }
         }
         .formStyle(.grouped)
@@ -426,6 +424,7 @@ struct ReceivingFolderLabel: View {
                 .frame(width: 16, height: 16)
                 .accessibilityHidden(true)
             Text(verbatim: Self.name(of: folder))
+                .foregroundStyle(Color.noteText)
                 .lineLimit(1)
                 .truncationMode(.middle)
         }
@@ -450,15 +449,19 @@ struct ReceivingFolderLabel: View {
 enum ControllerAccountText {
     static let signOutNote = "退出登录后控制端会断开，回到登录窗口。"
 
+    /// The ellipsis: an alert asks first.
+    static let signOutTitle = "退出登录…"
+
     /// Asks before signing out, since signing out ends the current session.
     @MainActor static func signOut(_ controller: ControllerSessionEngine) {
-        let alert = NSAlert()
-        alert.messageText = "退出登录？"
-        alert.informativeText = "会结束当前会话。" + signOutNote
-        alert.addButton(withTitle: "退出登录")
-        alert.addButton(withTitle: "取消")
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        guard ConfirmationAlert.confirm(makeSignOutAlert()) else { return }
         Task { await controller.signOut() }
+    }
+
+    /// 「取消」 is the default button and 「退出登录」 is red (DKS-548 H1).
+    @MainActor static func makeSignOutAlert(cancelTitle: String = "取消") -> NSAlert {
+        ConfirmationAlert.make(message: "退出登录？", information: "会结束当前会话。" + signOutNote, action: "退出登录",
+                               cancelTitle: cancelTitle)
     }
 }
 
@@ -484,18 +487,19 @@ struct AccountServerSettings: View {
                     LabeledContent("当前账号") {
                         HStack {
                             Text(verbatim: signedIn.email)
-                            Button("退出登录") { ControllerAccountText.signOut(controller) }
+                                .foregroundStyle(Color.noteText)
+                            Button(ControllerAccountText.signOutTitle) { ControllerAccountText.signOut(controller) }
                         }
                     }
                     Text(ControllerAccountText.signOutNote)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .noteStyle()
                 }
             }
             Section("Go 服务") {
                 LabeledContent("Go 服务地址") {
                     HStack {
                         Text(verbatim: Self.addressSummary(override: serverAddress, builtIn: builtInAddress))
+                            .foregroundStyle(Color.noteText)
                             .lineLimit(1)
                             .truncationMode(.middle)
                             .textSelection(.enabled)
@@ -554,7 +558,7 @@ struct ServerAddressField: View {
             case .success:
                 Text("连接成功").foregroundStyle(.green)
             case let .failure(error):
-                Text("测试失败：\(error.localizedDescription)").foregroundStyle(.red)
+                Text("测试失败：\(error.localizedDescription)").foregroundStyle(Color.errorText)
             }
         }
     }

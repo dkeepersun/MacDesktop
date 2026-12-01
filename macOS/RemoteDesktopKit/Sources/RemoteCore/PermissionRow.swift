@@ -19,8 +19,9 @@ public struct PermissionRow<Action: View>: View {
                     .fill(color)
                     .frame(width: 7, height: 7)
                     .accessibilityHidden(true)
+                // Reads at 4.5:1 in the setup window (DKS-548 I1).
                 Text(status.label)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(Color.noteText)
             }
             .accessibilityElement(children: .combine)
             .fixedSize(horizontal: true, vertical: false)

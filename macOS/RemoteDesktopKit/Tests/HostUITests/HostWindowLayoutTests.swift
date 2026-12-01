@@ -1,24 +1,32 @@
 import SwiftUI
 import Testing
 
-@Test @MainActor func permissionGuideFitsWrappedTextAndAdditionalRowsAtFixedWidth() {
+/// The setup window keeps its width; its steps scroll, so it takes any height from its minimum up, and its ideal
+/// height, which the app opens it at, is the steps' (DKS-548 I3).
+@Test @MainActor func permissionGuideKeepsItsWidthAndScrollsAnyHeight() {
     let compactGuide = NSHostingController(rootView: HostWindowLayout.permissionGuide(
         Text("主机权限设置")
     ))
     let expandedGuide = NSHostingController(rootView: HostWindowLayout.permissionGuide(
         VStack(alignment: .leading) {
-            Text(String(repeating: "请在系统设置中授予主机屏幕录制和辅助功能权限。", count: 6))
+            ForEach(0..<12) { _ in
+                Text(String(repeating: "请在系统设置中授予主机屏幕录制和辅助功能权限。", count: 6))
+            }
             Button("重启主机") {}
         }
     ))
-    let smallProposal = CGSize(width: 50, height: 50)
-    let compactSize = compactGuide.sizeThatFits(in: smallProposal)
-    let expandedSize = expandedGuide.sizeThatFits(in: smallProposal)
+    let compactIdeal = compactGuide.view.fittingSize
+    let expandedIdeal = expandedGuide.view.fittingSize
 
-    #expect(compactSize.width == 420)
-    #expect(expandedSize.width == 420)
-    #expect(expandedSize.height > compactSize.height)
-    #expect(expandedSize == expandedGuide.sizeThatFits(in: CGSize(width: 420, height: 1000)))
+    #expect(compactIdeal.width == HostWindowLayout.setupWidth)
+    #expect(expandedIdeal.width == HostWindowLayout.setupWidth)
+    #expect(compactIdeal.height == HostWindowLayout.setupMinHeight)
+    #expect(expandedIdeal.height > HostWindowLayout.setupMaxFittedHeight)
+    // A window of any height from the minimum scrolls the steps; below it, the minimum.
+    #expect(expandedGuide.sizeThatFits(in: CGSize(width: 50, height: 50))
+        == CGSize(width: HostWindowLayout.setupWidth, height: HostWindowLayout.setupMinHeight))
+    #expect(expandedGuide.sizeThatFits(in: CGSize(width: 900, height: 300))
+        == CGSize(width: HostWindowLayout.setupWidth, height: 300))
 }
 
 /// Like a menu, the panel keeps one width and a long detail wraps onto more lines (DKS-547).

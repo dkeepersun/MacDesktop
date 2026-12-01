@@ -86,7 +86,7 @@ struct ControllerMainWindow: View {
                 Menu {
                     Text(verbatim: accountLabel)
                     Divider()
-                    Button("退出登录…") { ControllerAccountText.signOut(controller) }
+                    Button(ControllerAccountText.signOutTitle) { ControllerAccountText.signOut(controller) }
                 } label: {
                     Label {
                         Text(signedIn.email).lineLimit(1).truncationMode(.middle)
@@ -276,13 +276,16 @@ struct ControllerMainWindow: View {
         .lineLimit(1)
     }
 
-    /// What the host reported: its labels on a line of their own, then one short sentence and 「详情」 (DKS-543).
+    /// What the host reported: its labels on a line of their own, each after its symbol and in an orange that reads at
+    /// 4.5:1 (DKS-548 I2), then one short sentence and 「详情」 (DKS-543).
     @ViewBuilder private func hostStatusLines(_ host: Device, status: [HostCardStatus]) -> some View {
         if let first = status.first {
             VStack(alignment: .leading, spacing: 3) {
-                Text(status.map(\.label).joined(separator: " · "))
-                    .foregroundStyle(.orange)
-                    .fixedSize(horizontal: false, vertical: true)
+                // On one line while they fit, one under the other otherwise.
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 8) { statusLabels(status) }
+                    VStack(alignment: .leading, spacing: 2) { statusLabels(status) }
+                }
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
                     Text(first.summary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -291,6 +294,19 @@ struct ControllerMainWindow: View {
             }
             .font(.caption)
             .foregroundStyle(.secondary)
+        }
+    }
+
+    /// Each label after its symbol, which VoiceOver skips: the label says it.
+    private func statusLabels(_ status: [HostCardStatus]) -> some View {
+        ForEach(status, id: \.label) { item in
+            HStack(alignment: .firstTextBaseline, spacing: 3) {
+                Image(systemName: item.symbol)
+                    .accessibilityHidden(true)
+                Text(item.label)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .foregroundStyle(Color.warningText)
         }
     }
 
@@ -339,12 +355,7 @@ struct ControllerMainWindow: View {
     }
 
     private func removeSharedHost(_ host: Device) {
-        let alert = NSAlert()
-        alert.messageText = "移除「\(host.name)」？"
-        alert.informativeText = "会结束和它的会话，并删掉存着的分享码。之后要再输入分享码才能使用。"
-        alert.addButton(withTitle: "移除")
-        alert.addButton(withTitle: "取消")
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        guard ConfirmationAlert.confirm(RemoveSharedHostText.makeAlert(hostName: host.name)) else { return }
         controller.removeSharedHost(host)
     }
 }
@@ -377,9 +388,16 @@ private struct MoreActionsButton: View {
 }
 
 /// 「移除…」 of a shared host, the same in 「…」 and in the card's context menu.
-private enum RemoveSharedHostText {
+enum RemoveSharedHostText {
     static let title = "移除…"
     static let help = "不再使用这台别人分享的主机，同时删掉存着的分享码"
+
+    /// 「取消」 is the default button and 「移除」 is red (DKS-548 H1).
+    @MainActor static func makeAlert(hostName: String, cancelTitle: String = "取消") -> NSAlert {
+        ConfirmationAlert.make(message: "移除「\(hostName)」？",
+                               information: "会结束和它的会话，并删掉存着的分享码。之后要再输入分享码才能使用。",
+                               action: "移除", cancelTitle: cancelTitle)
+    }
 }
 
 /// A menu item that runs a closure.
