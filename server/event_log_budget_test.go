@@ -4,12 +4,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
+	"runtime/metrics"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -430,54 +431,89 @@ func TestEmailsThatAreNoAccountAreNotRecordedHoweverTheyAreWritten(t *testing.T)
 	}
 }
 
+// liveHeap is the heap the last finished collection found in use. Unlike HeapInuse, it leaves out
+// the garbage the collector has not got to yet, so a collector that runs late on a loaded machine does
+// not grow it.
+func liveHeap() uint64 {
+	sample := []metrics.Sample{{Name: "/gc/heap/live:bytes"}}
+	metrics.Read(sample)
+	return sample[0].Value.Uint64()
+}
+
+// peakLiveHeapGrowth runs do while collecting every few milliseconds, and returns how much the largest
+// live heap it found is over the one before do, and how many times it collected while do ran.
+func peakLiveHeapGrowth(do func()) (grown int64, collections int) {
+	runtime.GC()
+	base := liveHeap()
+	peak, collected := base, 0
+	stop := make(chan struct{})
+	var sampling sync.WaitGroup
+	sampling.Go(func() {
+		for {
+			runtime.GC()
+			peak = max(peak, liveHeap())
+			collected++
+			select {
+			case <-stop:
+				return
+			case <-time.After(5 * time.Millisecond):
+			}
+		}
+	})
+	// do may end the test early; the sampling still stops.
+	defer func() {
+		close(stop)
+		sampling.Wait()
+		grown, collections = int64(peak)-int64(base), collected
+	}()
+	do()
+	return
+}
+
 func TestThePageAndTheExportOfManyFullDaysKeepBoundedMemory(t *testing.T) {
 	c := newConsoleTest(t)
 	owner := c.signInAdmin()
+	// Reading 80000 lines under -race on a loaded machine takes longer than the 5 seconds the other
+	// tests' client waits: this test is about memory, not time (DKS-586).
+	client := *owner
+	client.Timeout = time.Minute
 	now := c.clock.Now().UTC()
 	const days, linesPerDay = 4, 20_000 // about 30 MB in the test's temporary directory
 	for d := range days {
 		writeBigDay(t, c.dataDir, now.AddDate(0, 0, -d).Truncate(24*time.Hour), linesPerDay)
 	}
+	// Read whole, the four days keep their 30 MB live. Read a line at a time, they keep a few hundred
+	// KB; a collection also counts as live what is allocated while it runs, which its pacing keeps
+	// under the heap goal, 4 MB for a heap this small (up to 4.2 MB seen on a loaded machine). 16 MB
+	// leaves room for that and still catches the whole read.
 	measure := func(name string, do func()) {
 		t.Helper()
-		runtime.GC()
-		var base runtime.MemStats
-		runtime.ReadMemStats(&base)
-		var peak atomic.Uint64
-		stop := make(chan struct{})
-		var sampling sync.WaitGroup
-		sampling.Go(func() {
-			var stats runtime.MemStats
-			for {
-				select {
-				case <-stop:
-					return
-				default:
-				}
-				runtime.ReadMemStats(&stats)
-				peak.Store(max(peak.Load(), stats.HeapInuse))
-				time.Sleep(time.Millisecond)
-			}
-		})
-		do()
-		close(stop)
-		sampling.Wait()
-		if grown := int64(peak.Load()) - int64(base.HeapInuse); grown > 48<<20 {
-			t.Errorf("%s: the heap grew %d MB over %d days of %d events", name, grown>>20, days, linesPerDay)
+		grown, collections := peakLiveHeapGrowth(do)
+		t.Logf("%s: the live heap grew %d KB at most over %d collections", name, grown>>10, collections)
+		if grown > 16<<20 {
+			t.Errorf("%s: the live heap grew %d MB over %d days of %d events", name, grown>>20, days, linesPerDay)
 		}
 	}
-	measure("the page", func() { c.get(owner, "/event-log") })
-	measure("a filter that matches nothing", func() { c.get(owner, "/event-log?ip=10.9.9.9") })
+	for _, page := range []struct{ name, path string }{
+		{"the page", "/event-log"},
+		{"a filter that matches nothing", "/event-log?ip=10.9.9.9"},
+	} {
+		measure(page.name, func() {
+			if status, _ := c.get(&client, page.path); status != http.StatusOK {
+				t.Fatalf("%s: status %d", page.name, status)
+			}
+		})
+	}
 	exported := int64(0)
 	measure("the export", func() {
-		client := *owner
-		client.Timeout = time.Minute
 		response, err := client.Get(c.server.URL + "/event-log.csv")
 		if err != nil {
 			t.Fatal(err)
 		}
-		exported, _ = io.Copy(io.Discard, response.Body)
-		response.Body.Close()
+		defer response.Body.Close()
+		if exported, err = io.Copy(io.Discard, response.Body); err != nil {
+			t.Fatal(err)
+		}
 	})
 	if exported < days*linesPerDay*50 {
 		t.Fatalf("the export is %d bytes", exported)
