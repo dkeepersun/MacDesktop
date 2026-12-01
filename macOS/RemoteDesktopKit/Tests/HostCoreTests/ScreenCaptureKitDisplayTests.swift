@@ -20,7 +20,8 @@ import Testing
 
     let capture = ScreenCaptureKitDisplay()
     let sink = try host.addSharedDisplayTrack(configuration: .lan)
-    let output = capture.makeStreamOutput(sendingTo: sink)
+    let timeline = EncoderTimelineSink(sink)
+    let output = capture.makeStreamOutput(sendingTo: timeline)
     let first = try smallTextPage(dark: false)
     let second = try smallTextPage(dark: true)
     // The refinement cadence depends only on the capture queue, never on how fast the test reads statistics.
@@ -50,52 +51,67 @@ import Testing
     }
     let connectedAt = try #require(established)
 
+    // DKS-482 refines an image at most eight times, not counting refinements the encoder made coarser, of which
+    // DKS-489 saw up to three under load. With its first frame, an image is clear within twelve encoded frames.
+    let clearFrameLimit = 12
+
+    // Event-driven: the controller records when it decoded the first clear frame, however late the test reads its
+    // statistics. Waiting past the budget only reports how late the image became clear, or that the host stopped
+    // refining before it was. `firstFrame` counts the frames encoded before the image.
     func waitForClearFrame(
-        since start: ContinuousClock.Instant, budget: Duration, after baseline: Double,
+        since start: ContinuousClock.Instant, firstFrame: Int, budget: Duration,
         previousMeasurement: ContinuousClock.Instant? = nil
     ) async throws {
-        // Reading WebRTC statistics can lag the actual decoder callback.
-        let observationDeadline = start + budget + .milliseconds(300)
-        var previous = baseline
+        let waitLimit = Duration.seconds(5)
+        var previous = -1.0
         var observed: [String] = []
-        while ContinuousClock.now < observationDeadline {
+        while ContinuousClock.now < start + waitLimit {
             let report = await controller.readStatistics()
-            if let video = report.inboundVideo, let frames = video.framesDecoded, frames > previous,
-               let quality = report.decodedVideoQuality {
-                if quality.averageQP < 28,
-                   let measuredFrom = quality.measuredFrom, measuredFrom != previousMeasurement,
-                   let measuredDuration = quality.clarityDuration {
+            if let video = report.inboundVideo, let frames = video.framesDecoded,
+               let quality = report.decodedVideoQuality,
+               let measuredFrom = quality.measuredFrom, measuredFrom != previousMeasurement {
+                // WebRTC can report the decoded frame size a moment after the decoder callback records clarity.
+                if let measuredDuration = quality.clarityDuration, let width = video.frameWidth,
+                   let height = video.frameHeight {
                     let decodedAt = measuredFrom + measuredDuration
                     let wallTimeToDecode = max(.zero, start.duration(to: decodedAt))
+                    let encodedUntilClear = timeline.framesUntilClear(from: firstFrame)
                     if let previousMeasurement {
                         #expect(measuredFrom > previousMeasurement)
                         #expect(decodedAt >= start)
                     }
-                    #expect(wallTimeToDecode <= budget)
+                    #expect(encodedUntilClear.map { $0 <= clearFrameLimit } == true,
+                            "Host frames: \(timeline.describe(since: start))")
+                    #expect(wallTimeToDecode <= budget, "Host frames: \(timeline.describe(since: start))")
                     #expect(measuredDuration >= .zero && measuredDuration <= budget)
-                    #expect(video.frameWidth == 1920)
-                    #expect(video.frameHeight == 1080)
+                    #expect(width == 1920 && height == 1080)
                     print("DKS-268 clarity: QP=\(quality.qp), mean QP=\(quality.averageQP), "
-                          + "receiver=\(measuredDuration), estimated=\(quality.isClarityDurationEstimated), "
-                          + "capture-to-decode=\(wallTimeToDecode)")
+                          + "frames=\(encodedUntilClear.map(String.init) ?? "?"), receiver=\(measuredDuration), "
+                          + "estimated=\(quality.isClarityDurationEstimated), capture-to-decode=\(wallTimeToDecode)")
                     return
                 }
-                observed.append("\(start.duration(to: .now)): frames=\(frames) QP=\(quality.qp) mean=\(quality.averageQP) "
-                                + "\(video.frameWidth ?? 0)x\(video.frameHeight ?? 0)")
-                previous = frames
+                if frames > previous {
+                    observed.append("\(start.duration(to: .now)): frames=\(frames) QP=\(quality.qp) "
+                                    + "mean=\(quality.averageQP) \(video.frameWidth ?? 0)x\(video.frameHeight ?? 0)")
+                    previous = frames
+                }
             }
             try await Task.sleep(for: .milliseconds(17))
         }
         let encoder = await host.readStatistics().outboundVideo
         Issue.record("""
-            No decoded 1080p frame below QP 28 within \(budget); decoded: \(observed.joined(separator: "; ")); \
+            No decoded 1080p frame below QP 28 within \(waitLimit); decoded: \(observed.joined(separator: "; ")); \
             encoder target=\(encoder?.targetBitrate ?? -1) bit/s, \
             limitation=\(encoder?.qualityLimitationReason ?? "?"), encoded=\(encoder?.framesEncoded ?? -1), \
-            sent=\(encoder?.framesSent ?? -1), encode time=\(encoder?.totalEncodeTime ?? -1) s
+            sent=\(encoder?.framesSent ?? -1), encode time=\(encoder?.totalEncodeTime ?? -1) s; \
+            host frames: \(timeline.describe(since: start)); capture queue: \(feed.describe(since: start))
             """)
     }
 
-    try await waitForClearFrame(since: connectedAt, budget: .seconds(1), after: 0)
+    // DKS-268 aims for one second, but under load WebRTC can drop refinements before encoding them, and after five
+    // in a row the host backs off for a second as if the encoder were suspended (DKS-564). dk's ruling on DKS-527
+    // leaves the one second to manual checks and allows two here; the time is printed.
+    try await waitForClearFrame(since: connectedAt, firstFrame: 0, budget: .seconds(2))
 
     // Allow the initial refinement, then clock thirty seconds of the settled screen.
     try await Task.sleep(for: .seconds(2))
@@ -120,15 +136,95 @@ import Testing
     #expect(pairBitrate >= bitrate && pairBitrate < 500_000)
 
     let beforeChange = await controller.readStatistics()
-    let decodedFrames = try #require(beforeChange.inboundVideo?.framesDecoded)
     let startupMeasurement = try #require(beforeChange.decodedVideoQuality?.measuredFrom)
+    let framesBeforeChange = timeline.encodedFrames
     let changedAt = ContinuousClock.now
     try submit(second)
-    try await waitForClearFrame(since: changedAt, budget: .milliseconds(500), after: decodedFrames,
+    try await waitForClearFrame(since: changedAt, firstFrame: framesBeforeChange, budget: .milliseconds(500),
                                 previousMeasurement: startupMeasurement)
     // DKS-256 counts a gap as a stall only when the host captured something during it, not the still period.
     let stalls = try #require(await controller.readStatistics().inboundVideo?.stalls)
     #expect(stalls.duration < .seconds(1), "\(stalls)")
+}
+
+// Records when each frame reached WebRTC and when the encoder produced it, with its QP, so a failure shows whether
+// the host stopped refining, WebRTC dropped refinements before encoding them, or the controller decoded late.
+private final class EncoderTimelineSink: SharedDisplayVideoSink {
+    private struct Event {
+        let at: ContinuousClock.Instant
+        let text: String
+    }
+    private let sink: any SharedDisplayVideoSink
+    private let events = Mutex<[Event]>([])
+    // In encoding order: WebRTC's H.264 encoder reports frames serially.
+    private let encodedQPs = Mutex<[Int?]>([])
+    private let submissions = Mutex(0)
+    private let rejected = Mutex<[ContinuousClock.Instant]>([])
+    // A capture call that has not returned yet: WebRTC holds the capture queue.
+    private let inCapture = Mutex<(index: Int, since: ContinuousClock.Instant)?>(nil)
+    var confirmsRefinementDelivery: Bool { sink.confirmsRefinementDelivery }
+    var encodedFrames: Int { encodedQPs.withLock { $0.count } }
+
+    init(_ sink: any SharedDisplayVideoSink) { self.sink = sink }
+
+    func capture(_ buffer: CVPixelBuffer, timestampNanoseconds: Int64, options: SharedDisplayFrameOptions) -> Bool {
+        let index = submissions.withLock {
+            $0 += 1
+            return $0
+        }
+        let submittedAt = ContinuousClock.now
+        let onEncoded: @Sendable (Int?) -> Void = { qp in
+            let text = "encoded #\(index) QP \(qp.map(String.init) ?? "?")"
+            self.encodedQPs.withLock { $0.append(qp) }
+            self.events.withLock { $0.append(Event(at: .now, text: text)) }
+            options.onEncoded?(qp)
+        }
+        let wrapped = SharedDisplayFrameOptions(refinementAge: options.refinementAge,
+                                                forceKeyFrame: options.forceKeyFrame,
+                                                onEncoded: onEncoded, onDelivered: options.onDelivered)
+        inCapture.withLock { $0 = (index, submittedAt) }
+        let accepted = sink.capture(buffer, timestampNanoseconds: timestampNanoseconds, options: wrapped)
+        inCapture.withLock { $0 = nil }
+        guard accepted else {
+            rejected.withLock { $0.append(submittedAt) }
+            return false
+        }
+        let text = "submitted #\(index)\(options.forceKeyFrame ? " key" : "")"
+        events.withLock { $0.append(Event(at: submittedAt, text: text)) }
+        return true
+    }
+
+    // Counts the frames encoded from `first` on until the image is clear by the rule the host and the controller
+    // share, or nil while it is not.
+    func framesUntilClear(from first: Int) -> Int? {
+        var previous: Int?
+        for (offset, qp) in encodedQPs.withLock({ Array($0.dropFirst(first)) }).enumerated() {
+            guard let qp else { return nil }
+            if SharedDisplayClarity.isClear(averageQP: SharedDisplayClarity.averageQP(previous: previous, newest: qp)) {
+                return offset + 1
+            }
+            previous = qp
+        }
+        return nil
+    }
+
+    private static func offset(_ instant: ContinuousClock.Instant, from start: ContinuousClock.Instant) -> String {
+        let (seconds, attoseconds) = start.duration(to: instant).components
+        return String(format: "%+.0f ms", Double(seconds) * 1000 + Double(attoseconds) / 1e15)
+    }
+
+    func describe(since start: ContinuousClock.Instant) -> String {
+        let lines = events.withLock { $0 }.sorted { $0.at < $1.at }.map { event in
+            Self.offset(event.at, from: start) + " " + event.text
+        }
+        let rejected = rejected.withLock { $0 }
+        let rejections = "\(rejected.count) rejected (not connected), last at "
+            + (rejected.last.map { Self.offset($0, from: start) } ?? "-")
+        let pending = inCapture.withLock { $0 }.map {
+            "; #\($0.index) still inside WebRTC's capture since \(Self.offset($0.since, from: start))"
+        } ?? ""
+        return rejections + pending + "; " + lines.joined(separator: "; ")
+    }
 }
 
 // Like ScreenCaptureKit, delivers every sample on the output's queue and an idle sample each display frame.
@@ -136,12 +232,16 @@ private final class CaptureQueueFeed: Sendable {
     private static let displayFrameInterval = DispatchTimeInterval.microseconds(16_667)
     private let output: DisplayStreamOutput
     private let timer: DispatchSourceTimer
+    private let idleSamples = Mutex<(count: Int, last: ContinuousClock.Instant?)>((0, nil))
 
     init(output: DisplayStreamOutput, idle: CMSampleBuffer) {
         self.output = output
         timer = DispatchSource.makeTimerSource(queue: output.queue)
         nonisolated(unsafe) let idle = idle
-        timer.setEventHandler { output.receiveScreenSample(idle) }
+        timer.setEventHandler { [weak self] in
+            self?.idleSamples.withLock { $0 = ($0.count + 1, .now) }
+            output.receiveScreenSample(idle)
+        }
         timer.schedule(deadline: .now(), repeating: Self.displayFrameInterval, leeway: .milliseconds(1))
         timer.resume()
     }
@@ -152,6 +252,13 @@ private final class CaptureQueueFeed: Sendable {
     }
 
     func stop() { timer.cancel() }
+
+    // Whether the capture queue kept delivering idle samples, which is when the host refines.
+    func describe(since start: ContinuousClock.Instant) -> String {
+        let (count, last) = idleSamples.withLock { $0 }
+        let lastAt = last.map { start.duration(to: $0) }
+        return "\(count) idle samples, the last \(lastAt.map { "\($0)" } ?? "never") after the start"
+    }
 }
 
 private func smallTextPage(dark: Bool) throws -> CVPixelBuffer {
