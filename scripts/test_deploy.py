@@ -976,18 +976,22 @@ class DeploymentTest(unittest.TestCase):
         trim = self.installed / "trim-turn-log"
         log = self.turn_logs / "turn.log"
 
-        def run(size, go_running):
+        def run(size, go_running, **environment):
             with open(log, "wb") as file:
                 file.truncate(size)  # sparse: the size is what counts
-            result = subprocess.run(["bash", str(trim)], env={**self.environment, "TEST_TURN_ACTIVE": "1" if go_running else "0"},
+            result = subprocess.run(["bash", str(trim)],
+                                    env={**self.environment, "TEST_TURN_ACTIVE": "1" if go_running else "0", **environment},
                                     capture_output=True, text=True, timeout=30)
             self.assertEqual(result.returncode, 0, result.stderr)
+            runs.append(result)
             return log.stat().st_size
 
+        runs = []
         self.assertEqual(run(4096, go_running=True), 4096, "the Go service reads and empties a small file itself")
         self.assertEqual(run(4096, go_running=False), 0, "nobody reads the file while the Go service is stopped")
         self.assertEqual(run(129 << 20, go_running=True), 0, "past 128 MiB the file is emptied all the same")
         self.assertEqual(run(128 << 20, go_running=True), 128 << 20)
+        self.assertTrue(all(result.stderr == "" for result in runs), [result.stderr for result in runs])
         # A symbolic link in place of the file is left alone.
         log.unlink()
         target = self.root / "elsewhere"
@@ -997,6 +1001,25 @@ class DeploymentTest(unittest.TestCase):
                                     capture_output=True, text=True, timeout=30)
         self.assertEqual(run_result.returncode, 0, run_result.stderr)
         self.assertEqual(target.read_text(), "kept")
+
+    def test_trim_turn_log_keeps_the_file_when_systemctl_cannot_tell_whether_the_go_service_runs(self):
+        # DKS-583: systemctl in the timer's sandbox may fail, such as when the system bus refuses it. Its
+        # exit status is then 1 (EXIT_FAILURE), not 3 (not active): the Go service may well be running
+        # and reading the file, so only the 128 MiB limit applies.
+        self.assertEqual(self.install().returncode, 0)
+        trim = self.installed / "trim-turn-log"
+        log = self.turn_logs / "turn.log"
+        for status in ("1", "4", "127"):
+            for size, kept in ((4096, 4096), (128 << 20, 128 << 20), (129 << 20, 0)):
+                with self.subTest(status=status, size=size):
+                    with open(log, "wb") as file:
+                        file.truncate(size)
+                    result = subprocess.run(["bash", str(trim)],
+                                            env={**self.environment, "TEST_TURN_ACTIVE": "0", "TEST_IS_ACTIVE_STATUS": status},
+                                            capture_output=True, text=True, timeout=30)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(log.stat().st_size, kept)
+                    self.assertIn(f"systemctl is-active mac-desktop.service failed (exit status {status})", result.stderr)
 
     def test_upgrade_backs_up_and_rollback_restores_the_tmpfiles_rule_and_the_log_timer(self):
         # An installation from before DKS-514 has no tmpfiles rule and no log timer; rolling back to it
@@ -1019,11 +1042,16 @@ class DeploymentTest(unittest.TestCase):
             self.assertIn(str(timer).lstrip("/"), names)
 
         (self.turn_logs / "turn.log").write_text("remote 203.0.113.7:5555\n")
+        enabled = self.units / "timers.target.wants/mac-desktop-turn-log.timer"
+        self.assertTrue(enabled.is_symlink() and enabled.exists())
         (self.root / "systemctl.log").unlink()
         result = self.install_bundle("--rollback", str(before), TEST_TURN_ACTIVE="1")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(rule.exists())
         self.assertFalse(timer.exists())
+        # Disabled before its unit went, so no link to it is left dangling (DKS-583).
+        self.assertFalse(enabled.is_symlink(), "timers.target.wants still links to the removed log timer")
+        self.assertIn("disable mac-desktop-turn-log.timer", self.systemctl_calls())
         self.assertFalse((self.units / "mac-desktop-turn-log.service").exists())
         self.assertFalse((self.turn_logs / "turn.log").exists())
         calls = self.systemctl_calls()
@@ -1040,7 +1068,23 @@ class DeploymentTest(unittest.TestCase):
                       "mac-desktop-turn.service", calls)
         self.assertIn("enable --now mac-desktop.service mac-desktop-turn.service mac-desktop-certificate.timer "
                       "mac-desktop-turn-log.timer", calls)
+        self.assertTrue(enabled.is_symlink() and enabled.exists(), "the restored log timer is not enabled")
         self.assertEqual((self.installed / "server").read_text(), "server with relay traffic")
+
+    def test_rollback_that_cannot_disable_the_log_timer_brings_the_services_back(self):
+        # DKS-583: the services are stopped before the log timer is disabled; a failing disable must not
+        # leave them, or the timer, down.
+        self.assertEqual(self.install().returncode, 0)
+        (self.inputs / "server").write_text("server 2")
+        self.assertEqual(self.install().returncode, 0)
+        (self.root / "systemctl.log").unlink()
+        result = self.install_bundle("--rollback", TEST_TURN_ACTIVE="1", TEST_DISABLE_FAIL="1")
+        self.assertNotEqual(result.returncode, 0)
+        calls = self.systemctl_calls()
+        self.assertEqual(calls[-3:], ["disable mac-desktop-turn-log.timer",
+                                      "enable --now mac-desktop.service mac-desktop-turn.service mac-desktop-certificate.timer",
+                                      "enable --now mac-desktop-turn-log.timer"])
+        self.assertTrue((self.units / "mac-desktop-turn-log.timer").exists())
 
     def test_uninstall_removes_the_tmpfiles_rule_the_log_timer_and_coturns_log(self):
         self.assertEqual(self.install().returncode, 0)
@@ -1270,7 +1314,24 @@ elif command == "systemctl":
     if action == "show":
         print("42" if options[-1] == "mac-desktop.service" else "43")
     elif action == "is-active":
-        sys.exit(env("TEST_TURN_ACTIVE") != "1")
+        # systemctl's exit status: 0 active, 3 not active, 1 when it could not tell (DKS-583).
+        if env("TEST_IS_ACTIVE_STATUS"):
+            print("Failed to connect to bus: Permission denied", file=sys.stderr)
+            sys.exit(int(env("TEST_IS_ACTIVE_STATUS")))
+        sys.exit(0 if env("TEST_TURN_ACTIVE") == "1" else 3)
+    elif action == "disable" and env("TEST_DISABLE_FAIL") == "1":
+        sys.exit(1)
+    elif action in ("enable", "disable"):
+        # What WantedBy= does: a link in the target's .wants directory to the unit file.
+        units = root / "etc/systemd/system"
+        for unit in (option for option in options if not option.startswith("-")):
+            wants = units / ("timers.target.wants" if unit.endswith(".timer") else "multi-user.target.wants") / unit
+            if action == "disable":
+                if wants.is_symlink():
+                    wants.unlink()
+            elif (units / unit).exists() and not wants.is_symlink():
+                wants.parent.mkdir(exist_ok=True)
+                wants.symlink_to(units / unit)
     elif action == "is-enabled":
         sys.exit(env("TEST_TURN_ENABLED") != "1")
     elif action == "restart":

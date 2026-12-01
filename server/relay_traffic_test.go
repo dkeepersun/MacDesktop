@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -21,6 +22,7 @@ const (
 	testSession     = "001000000000000001"
 	otherSession    = "001000000000000002"
 	strangerSession = "001000000000000003"
+	fourthSession   = "001000000000000004"
 )
 
 func fakeUsageLine(at time.Time, peer bool, username string, received, sent uint64) string {
@@ -107,6 +109,35 @@ func TestParseRelayUsageReadsBothSidesAndIgnoresOtherLines(t *testing.T) {
 	} {
 		if _, ok, malformed := parseRelayUsage(line, now); ok || malformed {
 			t.Errorf("%q: usage %v, malformed %v; want another of coturn's lines", line, ok, malformed)
+		}
+	}
+}
+
+func TestOnlyAWholeSuccessfulAllocateLineSignsASessionIn(t *testing.T) {
+	// From the review of DKS-514: a username is greedy, so the line's end decides what coturn wrote.
+	now := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	username := "1764633600:host-1"
+	allocated := func(line string) bool {
+		parsed, _ := parseCoturnLine(strings.TrimSuffix(line, "\n"), now)
+		return parsed.kind == coturnAllocatedLine
+	}
+	genuine := fakeAllocateLine(now, username, testSession, "success")
+	if !allocated(genuine) {
+		t.Fatalf("%q is not read as a successful ALLOCATE", genuine)
+	}
+	if parsed, _ := parseCoturnLine(strings.TrimSuffix(genuine, "\n"), now); parsed.username != username || parsed.session != testSession {
+		t.Errorf("successful ALLOCATE read as %+v", parsed)
+	}
+	for _, line := range []string{
+		// A username that ends with the tail of a successful ALLOCATE, in a line that is a failed one.
+		fakeAllocateLine(now, username+">: incoming packet ALLOCATE processed, success (session "+testSession+")",
+			testSession, "error 401: Unauthorized"),
+		// Something after "success (session N)".
+		strings.TrimSuffix(genuine, "\n") + " and more\n",
+		strings.TrimSuffix(genuine, ")\n") + ")>: incoming packet ALLOCATE processed, error 437: Mismatched allocation\n",
+	} {
+		if allocated(line) {
+			t.Errorf("%q signs a session in; only a line that ends with success (session N) does", line)
 		}
 	}
 }
@@ -892,6 +923,11 @@ func TestUsageOfSessionsThatNeverSignedInIsUnattributed(t *testing.T) {
 		// A session that signed in with its own username and reports another's.
 		fakeAllocateLine(now, "1764633600:stranger", testSession, "success"),
 		fakeUsageLine(now, false, hostUsername, 10<<20, 0),
+		// A username that ends with the whole tail of a successful ALLOCATE, in a line that is a failed
+		// one (DKS-583): only a line that ends with it counts.
+		fakeAllocateLine(now, hostUsername+">: incoming packet ALLOCATE processed, success (session "+fourthSession+")",
+			fourthSession, "error 401: Unauthorized"),
+		fakeSessionUsageLine(now, false, hostUsername, fourthSession, 40<<20, 0),
 	)
 	c.signaling.relayTraffic.poll(c.signaling.attributeRelayUsage)
 	_, page := c.get(owner, "/")
@@ -899,49 +935,148 @@ func TestUsageOfSessionsThatNeverSignedInIsUnattributed(t *testing.T) {
 		t.Errorf("relay traffic of the host's session = %v; want none of the forged traffic", cells)
 	}
 	card := overviewCards(t, page)["relay"]
-	if card.value != "80.0 MB" || !strings.Contains(card.detail, "未归属 80.0 MB") {
-		t.Errorf("month card = %+v; want all 80 MB unattributed", card)
+	if card.value != "120.0 MB" || !strings.Contains(card.detail, "未归属 120.0 MB") {
+		t.Errorf("month card = %+v; want all 120 MB unattributed", card)
 	}
 	if top := regexp.MustCompile(`(?s)data-relay-top>.*?</div>`).FindString(page); strings.Contains(top, "Mac mini") {
 		t.Errorf("the host is among the top devices with forged traffic: %s", top)
 	}
 }
 
+// authenticated logs a usage line of session with username, polls, and reports whether the line was
+// authenticated. A poll that empties the file attributes twice: the read's lines and the tail's.
+func (test *relayLedgerTest) authenticated(username, session string) bool {
+	test.t.Helper()
+	var read []relayUsage
+	test.log(fakeSessionUsageLine(test.clock.Now(), false, username, session, 1, 0))
+	test.traffic.poll(func(usages []relayUsage) []relayCharge {
+		read = append(read, usages...)
+		return knownDevices(usages)
+	})
+	if len(read) != 1 {
+		test.t.Fatalf("poll read %d usage lines; want the one just logged", len(read))
+	}
+	return read[0].authenticated
+}
+
+func (test *relayLedgerTest) allocations() map[string]relayAllocation {
+	test.traffic.mu.Lock()
+	defer test.traffic.mu.Unlock()
+	return maps.Clone(test.traffic.state.Allocations)
+}
+
 func TestAuthenticatedSessionsFollowCoturnsSessionsAndSurviveARestart(t *testing.T) {
 	now := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
 	username := turnUsername(now, "host-1")
-	usage := func(test *relayLedgerTest, session string) bool {
-		var authenticated bool
-		test.log(fakeSessionUsageLine(now, false, username, session, 1, 0))
-		test.traffic.poll(func(usages []relayUsage) []relayCharge {
-			authenticated = len(usages) == 1 && usages[0].authenticated
-			return knownDevices(usages)
-		})
-		return authenticated
-	}
 	test := newRelayLedgerTest(t, now)
 	test.log(fakeAllocateLine(now, username, testSession, "success"))
 	test.traffic.poll(knownDevices)
-	if !usage(test, testSession) {
+	if !test.authenticated(username, testSession) {
 		t.Fatal("the usage of a session that signed in is not authenticated")
 	}
 	// The Go service restarts: the ledger still knows the session.
 	test.traffic = openRelayTraffic(test.dataDir, test.logDir, test.clock.Now)
-	if !usage(test, testSession) {
+	if !test.authenticated(username, testSession) {
 		t.Error("a restart of the Go service forgot a session that signed in")
 	}
 	// Closed, the session number is no longer the device's.
 	test.log(fakeClosedLine(now, username, testSession))
 	test.traffic.poll(knownDevices)
-	if usage(test, testSession) {
+	if test.authenticated(username, testSession) {
 		t.Error("the usage of a closed session is still authenticated")
 	}
 	// coturn restarts and numbers its sessions again from the start.
 	test.log(fakeAllocateLine(now, username, otherSession, "success"),
 		"2026-12-01T09:00:00.000+0000 INFO Coturn Version Coturn-4.19.2 'Gorst'\n")
 	test.traffic.poll(knownDevices)
-	if usage(test, otherSession) {
+	if test.authenticated(username, otherSession) {
 		t.Error("a session from before coturn restarted is still authenticated")
+	}
+}
+
+func TestSessionsWhoseCredentialsExpiredAreForgottenAtEveryPoll(t *testing.T) {
+	// From the review of DKS-514: coturn numbers its sessions from the start again when it restarts, so
+	// a session number the Go service still remembers, from before a restart it did not read, can be
+	// that of a session that never signed in and reports the old username. A remembered session goes
+	// at the latest when its credentials expired relayAllocationGrace ago, though the table is not full.
+	now := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	test := newRelayLedgerTest(t, now)
+	username := turnUsername(now.Add(-turnCredentialLifetime), "host-1") // expires now
+	test.log(fakeAllocateLine(now, username, testSession, "success"))
+	test.traffic.poll(knownDevices)
+	test.clock.advance(relayAllocationGrace)
+	test.traffic.poll(knownDevices)
+	if _, kept := test.allocations()[testSession]; !kept {
+		t.Fatal("a session was forgotten before its credentials expired relayAllocationGrace ago")
+	}
+	test.clock.advance(time.Second)
+	test.traffic.poll(knownDevices) // no lines at all
+	if allocations := test.allocations(); len(allocations) != 0 {
+		t.Errorf("remembered sessions after their credentials expired: %v", allocations)
+	}
+	// Saved too: a restart does not bring it back.
+	test.traffic = openRelayTraffic(test.dataDir, test.logDir, test.clock.Now)
+	if test.authenticated(username, testSession) {
+		t.Error("the usage of a session whose credentials expired long ago is authenticated")
+	}
+}
+
+func TestSessionsAreForgottenWhenLinesOfCoturnsLogWentUnread(t *testing.T) {
+	// From the review of DKS-514: the "Coturn Version" line coturn writes when it restarts may be among
+	// lines the Go service never read. Then the session numbers it remembers may be other sessions' now,
+	// and it forgets them all.
+	now := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	username := turnUsername(now, "host-1")
+	filler := "2026-12-01T09:00:00.000+0000 INFO " + strings.Repeat("x", 300) + "\n"
+	cases := []struct {
+		name    string
+		disturb func(test *relayLedgerTest, path string)
+		want    bool
+	}{
+		{"nothing went unread", func(test *relayLedgerTest, path string) {
+			test.log(filler)
+			test.traffic.poll(knownDevices)
+		}, true},
+		{"the file was replaced", func(test *relayLedgerTest, path string) {
+			// Written next to it and renamed over it, so it is another inode for sure.
+			appendCoturnLog(t, test.logDir, "new.log", filler, filler)
+			if err := os.Rename(filepath.Join(test.logDir, "new.log"), path); err != nil {
+				t.Fatal(err)
+			}
+		}, false},
+		{"someone else emptied the file", func(test *relayLedgerTest, path string) {
+			// trim-turn-log does when it is past 128 MiB, or thinks the Go service stopped.
+			if err := os.Truncate(path, 0); err != nil {
+				t.Fatal(err)
+			}
+		}, false},
+		{"a flood was skipped", func(test *relayLedgerTest, path string) {
+			test.traffic.logs.skipBeyond = int64(len(filler)) * 2
+			test.log(filler, filler, filler)
+			test.traffic.poll(knownDevices)
+		}, false},
+		{"what coturn wrote while it was emptied was skipped", func(test *relayLedgerTest, path string) {
+			test.traffic.logs.truncateAfter, test.traffic.logs.maxTailBytes = 1, int64(len(filler))
+			test.log(filler)
+			test.traffic.poll(func(usages []relayUsage) []relayCharge {
+				test.log(filler, filler)
+				return knownDevices(usages)
+			})
+		}, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			test := newRelayLedgerTest(t, now)
+			// Emptied once today, so the Go service does not empty it again by itself.
+			test.log(filler)
+			test.traffic.poll(knownDevices)
+			test.log(filler, fakeAllocateLine(now, username, testSession, "success"))
+			test.traffic.poll(knownDevices)
+			c.disturb(test, filepath.Join(test.logDir, coturnLogName))
+			if got := test.authenticated(username, testSession); got != c.want {
+				t.Errorf("usage of the session that signed in authenticated = %v; want %v", got, c.want)
+			}
+		})
 	}
 }
 
@@ -951,7 +1086,7 @@ func TestRememberedAllocationsAreBounded(t *testing.T) {
 	expired := relayAllocation{InstallationID: "old", Expires: now.Add(-2 * time.Hour).Unix()}
 	allocations["expired"] = expired
 	for i := range maxRelayAllocations + 10 {
-		rememberAllocation(allocations, fmt.Sprint(i), relayAllocation{InstallationID: "h", Expires: now.Unix() + int64(i)}, now)
+		rememberAllocation(allocations, fmt.Sprint(i), relayAllocation{InstallationID: "h", Expires: now.Unix() + int64(i)})
 	}
 	if len(allocations) != maxRelayAllocations {
 		t.Errorf("%d allocations remembered; want at most %d", len(allocations), maxRelayAllocations)

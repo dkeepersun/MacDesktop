@@ -81,6 +81,9 @@ type relayLogBatch struct {
 	position relayLogPosition
 	// emptiable is set when the file is to be emptied after this read.
 	emptiable bool
+	// reread is set when the file is another one than position's, or was emptied by someone else since:
+	// it is read from its start, and what the earlier file held past position went unread.
+	reread bool
 }
 
 // read reads the lines added since position, at most maxReadBytes of them. A last line coturn has not
@@ -114,6 +117,7 @@ func (r *relayLogReader) read(position relayLogPosition) (relayLogBatch, error) 
 	if inode != position.Inode || offset > size || offset < 0 {
 		// Another file, or this one emptied since: read it from the start.
 		offset = 0
+		batch.reread = true
 	}
 	batch.position.Inode, batch.position.Offset = inode, offset
 	if unread := size - offset; unread > r.skipBeyond {
