@@ -66,7 +66,7 @@ func inputChannelIgnoresMalformedHostCaptureStatus(json: String) {
         #expect(!interruption.title.isEmpty)
         #expect(!interruption.guidance.isEmpty)
     }
-    #expect(HostCaptureInterruption.screenLocked.title == "Mac mini 已锁定")
+    #expect(HostCaptureInterruption.screenLocked.title == "Mac mini 已锁屏")
     #expect(HostCaptureInterruption.screenRecordingRevoked.guidance.contains("点「允许」"))
     #expect(HostCaptureInterruption.screenRecordingNeedsRestart.guidance.contains("重启主机"))
 }
@@ -77,10 +77,22 @@ func inputChannelIgnoresMalformedHostCaptureStatus(json: String) {
         == "请在 Mac mini 上点「允许」，或在「系统设置 > 隐私与安全性 > 录屏与系统录音」里打开「MacDesktop Host」。授权恢复后画面自动恢复。")
 }
 
-@Test func lockedMacMiniExplainsHowToKeepItFromLocking() {
+/// DKS-543: the session window says what happened in two sentences; how to keep the Mac mini from locking sits
+/// behind 「如何避免自动锁屏」.
+@Test func lockedMacMiniExplainsHowToKeepItFromLocking() throws {
     let guidance = HostCaptureInterruption.screenLocked.guidance
-    #expect(guidance.contains("「系统设置 › 锁屏」"))
-    #expect(guidance.contains("「屏幕保护程序启动或显示器关闭后需要密码」设为「永不」"))
-    #expect(guidance.contains("关掉自动锁屏"))
+    #expect(guidance.filter { $0 == "。" }.count == 2 && guidance.hasSuffix("。"))
+    #expect(guidance.contains("解锁后，画面自动恢复"))
     #expect(!guidance.hasPrefix("请在 Mac mini 上解锁"))
+    let prevention = try #require(HostCaptureInterruption.screenLocked.prevention)
+    #expect(prevention.contains("「系统设置 › 锁屏」"))
+    #expect(prevention.contains("「屏幕保护程序启动或显示器关闭后需要密码」设为「永不」"))
+    #expect(prevention.contains("关掉自动锁屏"))
+    #expect(prevention.contains("「不自动锁屏」"))
+}
+
+@Test func onlyALockedMacMiniHasSomethingToSetUpAgainstIt() {
+    for interruption in HostCaptureInterruption.allCases {
+        #expect((interruption.prevention != nil) == (interruption == .screenLocked), "\(interruption)")
+    }
 }

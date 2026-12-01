@@ -77,13 +77,16 @@ struct SessionWindowContent<Video: View, Permissions: View>: View {
     let presentation: SessionPresentation
     var isApplicationActive: () -> Bool = { NSApp.isActive }
     let reconnectEnded: () -> Void
+    /// 「关闭窗口」 once the session is over (DKS-543).
+    let closeWindow: () -> Void
     @ViewBuilder let videoContent: () -> Video
     @ViewBuilder let permissions: () -> Permissions
 
     var body: some View {
         SessionFileDropView(controller: controller) {
             SessionView(controller: controller, video: video, presentation: presentation,
-                        isApplicationActive: isApplicationActive, videoContent: videoContent, permissions: permissions)
+                        isApplicationActive: isApplicationActive, closeWindow: closeWindow,
+                        videoContent: videoContent, permissions: permissions)
         }
         .overlay {
             if let drag = controller.fileDrag {
@@ -107,10 +110,12 @@ struct SessionView<Video: View, Permissions: View>: View {
     let video: WebRTCVideo
     @Bindable var presentation: SessionPresentation
     var isApplicationActive: () -> Bool = { NSApp.isActive }
+    let closeWindow: () -> Void
     @ViewBuilder let videoContent: () -> Video
     @ViewBuilder let permissions: () -> Permissions
 
     @Environment(\.displayScale) private var displayScale
+    @State private var showsLockPrevention = false
     @State private var localControls = NSHashTable<NSView>.weakObjects()
     /// The host's notice about a display changed on the Mac mini, kept a moment after the switch so it can be read.
     @State private var displayNotice: HostDisplayChange?
@@ -201,9 +206,10 @@ struct SessionView<Video: View, Permissions: View>: View {
     }
 
     @ViewBuilder private var sessionMessage: some View {
-        if let error = controller.hostPermissionError {
-            ContentUnavailableView("无法开始会话", systemImage: "lock", description: Text(error))
-                .foregroundStyle(.white)
+        if let screen = controller.sessionEndScreen {
+            SessionEndOverlay(screen: screen, closeWindow: closeWindow) {
+                Task { _ = try? await controller.reconnectEndedSession() }
+            }
         } else if let startedAt = controller.reconnectStartedAt {
             VStack(spacing: 12) {
                 Text(SessionState.reconnecting.label).font(.headline)
@@ -218,12 +224,26 @@ struct SessionView<Video: View, Permissions: View>: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(.black.opacity(0.62))
         } else if controller.state.active, let interruption = controller.hostCaptureInterruption {
-            ContentUnavailableView(interruption.title, systemImage: "exclamationmark.triangle",
-                                   description: Text(interruption.guidance))
-                .foregroundStyle(.white)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(.black.opacity(0.62))
-                .allowsHitTesting(false)
+            // Only the button takes clicks; the rest lets them through to the picture, as before.
+            ContentUnavailableView {
+                Label(interruption.title, systemImage: "exclamationmark.triangle")
+                    .allowsHitTesting(false)
+            } description: {
+                Text(interruption.guidance)
+                    .allowsHitTesting(false)
+            } actions: {
+                // How to keep an unattended Mac mini from locking again (DKS-543). Clicks on it stay here.
+                if let prevention = interruption.prevention {
+                    Button("如何避免自动锁屏") { showsLockPrevention = true }
+                        .buttonStyle(.bordered)
+                        .background(controlRegion)
+                        .popover(isPresented: $showsLockPrevention) { CapturePreventionHelp(text: prevention) }
+                }
+            }
+            .foregroundStyle(.white)
+            .environment(\.colorScheme, .dark)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background { Color.black.opacity(0.62).allowsHitTesting(false) }
         } else if video.frameSize == nil || !controller.state.active {
             Text(controller.stateLabel)
                 .foregroundStyle(.white)
@@ -265,6 +285,72 @@ struct SessionView<Video: View, Permissions: View>: View {
             .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
             .background(controlRegion)
             .padding(8)
+        }
+    }
+}
+
+/// What 「如何避免自动锁屏」 opens (DKS-543): the settings that keep an unattended Mac mini from locking.
+struct CapturePreventionHelp: View {
+    let text: String
+
+    var body: some View {
+        Text(text)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(width: 320, alignment: .leading)
+            .padding(14)
+    }
+}
+
+/// The session window once its session is over (DKS-543): on the dimmed picture, like 「正在重新连接」, what happened,
+/// what to do next, and 「关闭窗口」 and 「重新连接」, the default button on the right.
+private struct SessionEndOverlay: View {
+    let screen: SessionEndScreen
+    let closeWindow: () -> Void
+    let reconnect: () -> Void
+    /// Return presses the default button only after a moment: a Return the user was typing on the Mac mini as the
+    /// session ended must not reconnect it.
+    @State private var acceptsReturn = false
+    static let returnDelay: Duration = .milliseconds(500)
+
+    private func shortcut(for action: SessionEndScreen.Action) -> KeyboardShortcut? {
+        acceptsReturn && screen.defaultAction == action ? .defaultAction : nil
+    }
+
+    var body: some View {
+        VStack(spacing: 12) {
+            Image(systemName: screen.reconnect == nil ? "lock" : "xmark.circle")
+                .font(.system(size: 34))
+                .foregroundStyle(.secondary)
+                .accessibilityHidden(true)
+            Text(screen.title)
+                .font(.title3.weight(.semibold))
+            if let detail = screen.detail {
+                Text(detail)
+                    .foregroundStyle(.secondary)
+            }
+            HStack(spacing: 10) {
+                Button("关闭窗口", action: closeWindow)
+                    .keyboardShortcut(shortcut(for: .closeWindow))
+                if let available = screen.reconnect {
+                    Button("重新连接", action: reconnect)
+                        .keyboardShortcut(shortcut(for: .reconnect))
+                        .disabled(available == .unavailable)
+                }
+            }
+            .controlSize(.large)
+            .padding(.top, 6)
+        }
+        .multilineTextAlignment(.center)
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(maxWidth: 440)
+        .padding(24)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(.black.opacity(0.62))
+        // Light text and controls on the dark backdrop, in either appearance.
+        .environment(\.colorScheme, .dark)
+        .task {
+            do { try await Task.sleep(for: Self.returnDelay) } catch { return }
+            acceptsReturn = true
         }
     }
 }

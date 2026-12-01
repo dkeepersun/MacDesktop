@@ -136,7 +136,8 @@ import Testing
         let focusedPlaceholder: String?
         let focusedValue: String?
 
-        var buttons: [String] { controls.filter { $0.role == .button }.map(\.title) }
+        /// Buttons, including those in the link style, which report themselves as links (DKS-543).
+        var buttons: [String] { controls.filter { $0.role == .button || $0.role == .link }.map(\.title) }
         var checkBoxes: [String] { controls.filter { $0.role == .checkBox }.map(\.title) }
 
         func text(_ value: String) -> Accessibility.StaticText? { texts.first { $0.value == value } }
@@ -460,7 +461,7 @@ final class SnapshotWindow: NSWindow {
     static func controls(in view: NSView) -> [Control] {
         elements(in: view).compactMap { object in
             let role: NSAccessibility.Role? = object.accessibilityRole?() ?? nil
-            guard let role, role == .button || role == .checkBox else { return nil }
+            guard let role, role == .button || role == .link || role == .checkBox else { return nil }
             let label: String? = object.accessibilityLabel?() ?? nil
             let title: String? = object.accessibilityTitle?() ?? nil
             guard let name = label.flatMap({ $0.isEmpty ? nil : $0 }) ?? title else { return nil }

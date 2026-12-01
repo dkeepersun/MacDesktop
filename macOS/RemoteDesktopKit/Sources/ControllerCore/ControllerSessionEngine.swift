@@ -48,12 +48,27 @@ enum MouseInputDropReason: String {
     private var hostHistory: [String: ControllerHostActivity]
 
     public private(set) var hosts: [Device] = []
+    /// The last host list of this sign-in on this Go service. It outlives the connection, so the main window keeps
+    /// the hosts while the Go service is out of reach (DKS-543).
+    private var lastHostList: [Device] = []
+    /// The hosts the main window lists: the Go service's list, or while it is out of reach the last one it sent,
+    /// so the hosts do not seem gone. Signing out, another account or another Go service forgets them.
+    public var listedHosts: [Device] { signalingReady ? hosts : lastHostList }
+    /// The listed hosts come from a connection that was lost: the cards are greyed out and 「连接」 waits.
+    public var listedHostsAreStale: Bool { !signalingReady && !lastHostList.isEmpty }
+    /// What the main window shows instead of host cards; nil while it lists hosts. Only a list the Go service
+    /// sent says there are none.
+    public var hostListEmptyState: HostListEmptyState? {
+        guard listedHosts.isEmpty else { return nil }
+        return signalingReady ? .noHosts : .waitingForGoService
+    }
     public func hostActivity(for host: Device) -> ControllerHostActivity {
         hostHistory[host.installationID, default: ControllerHostActivity()]
     }
     /// The labels the host's card shows next to its online state (DKS-276).
+    /// None on a card kept from a lost connection: what the host reported then may no longer hold (DKS-543).
     public func hostCardStatus(for host: Device) -> [HostCardStatus] {
-        host.cardStatus(viewedBy: installationID)
+        listedHostsAreStale ? [] : host.cardStatus(viewedBy: installationID)
     }
     /// The latest screen thumbnail of each online host the Go service sent on this connection (DKS-515).
     private var hostThumbnails: [String: HostThumbnail] = [:]
@@ -90,11 +105,42 @@ enum MouseInputDropReason: String {
     public var hostPermissionError: String? {
         guard case let .disconnected(reason) = state else { return nil }
         return switch reason {
-        case .hostPermissionsMissing: "主机屏幕录制和辅助功能不可用。请检查两项授权，若屏幕录制已授权，请重启主机。"
-        case .hostScreenRecordingMissing: "主机屏幕录制不可用。请检查屏幕录制授权，若已授权，请重启主机。"
-        case .hostAccessibilityMissing: "主机缺少辅助功能权限。"
+        // What to do happens on the Mac mini, in the host window (DKS-543).
+        case .hostPermissionsMissing: "主机缺少屏幕录制和辅助功能权限。请在 Mac mini 上打开主机窗口授权，若已授权，请在那里重启主机。"
+        case .hostScreenRecordingMissing: "主机屏幕录制不可用。请在 Mac mini 上打开主机窗口授权，若已授权，请在那里重启主机。"
+        case .hostAccessibilityMissing: "主机缺少辅助功能权限。请在 Mac mini 上打开主机窗口授权。"
         default: nil
         }
+    }
+    /// What the session window shows once its session is over, with what to do next (DKS-543); nil during a
+    /// session and before the first one.
+    public var sessionEndScreen: SessionEndScreen? {
+        guard case .disconnected = state else { return nil }
+        if let hostPermissionError {
+            // Connecting again fails the same way until someone grants the permission on the Mac mini.
+            return SessionEndScreen(title: "无法开始会话", detail: hostPermissionError, reconnect: nil)
+        }
+        let host = endedSessionHostID.flatMap(onlineHost(withID:))
+        if signalingReady, let host, !hostCardStatus(for: host).contains(where: \.blocksConnecting) {
+            return SessionEndScreen(title: stateLabel, detail: nil, reconnect: .available)
+        }
+        // Only an update blocks an online host (DKS-504); offline, the host may be installing one too.
+        let detail = if !signalingReady {
+            "连上 Go 服务后才能重新连接。"
+        } else if endedForHostUpdate || host != nil {
+            "主机装好更新后会自动重新上线，之后可以重新连接。"
+        } else {
+            "Mac mini 重新上线后才能重新连接。"
+        }
+        return SessionEndScreen(title: stateLabel, detail: detail, reconnect: .unavailable)
+    }
+
+    /// 「重新连接」 in the session window of an ended session: asks the same host for a new session, in the same
+    /// window. False when it cannot now, as `sessionEndScreen` says.
+    public func reconnectEndedSession() async throws -> Bool {
+        guard sessionEndScreen?.reconnect == .available, let id = endedSessionHostID,
+              let host = onlineHost(withID: id) else { return false }
+        return try await requestSession(with: host)
     }
     /// Why the host sends no new pictures while the session continues; nil while capture works.
     public private(set) var hostCaptureInterruption: HostCaptureInterruption?
@@ -159,7 +205,14 @@ enum MouseInputDropReason: String {
     private let diagnosticDebugLog: RollingDebugLog?
     public private(set) var state = SessionState.idle {
         didSet {
-            if state.active { sessionEndedByUser = false }
+            if state.active {
+                sessionEndedByUser = false
+                endedForHostUpdate = false
+            } else if oldValue.active {
+                endedSessionHostID = selectedHostID
+                sessionEndedAt = now()
+                noteHostUpdateEndingSession()
+            }
             updateDisplaySleep()
             if case let .disconnected(reason) = state, state != oldValue {
                 // Diagnostics exports and `scripts/soak.sh` read the reason codes from here (DKS-273).
@@ -171,11 +224,33 @@ enum MouseInputDropReason: String {
     /// The user ended the current or last session here, with「断开」, by closing its window or by signing out.
     /// The host and the Go service still hear `peerEnded`; only the windows say who ended it (DKS-541).
     private var sessionEndedByUser = false
+    /// The host of the session that ended last, which 「重新连接」 asks again (DKS-543).
+    private var endedSessionHostID: String?
+    /// The host ended the last session to install an update (DKS-504). It still sends `hostEndedSession`, as hosts
+    /// before DKS-543 do, and reports `updating` to the Go service just before; the device list with it may arrive
+    /// before or after the end, and the host goes offline soon after, so this keeps it.
+    private var endedForHostUpdate = false
+    @ObservationIgnored private var sessionEndedAt: ContinuousClock.Instant?
+    /// How long after the end an `updating` report still explains it. A host installs only after five idle minutes
+    /// (DKS-504), so a later report is a new update, not why someone on the Mac mini ended the session.
+    private static let hostUpdateEndWindow: Duration = .seconds(10)
 
-    /// The session state as the main and session windows show it: a session the user ended reads「你断开了会话」.
+    /// The session state as the main and session windows show it: a session the user ended reads「你断开了会话」, one
+    /// the host ended for an update says so instead of blaming someone on the Mac mini (DKS-543).
     public var stateLabel: String {
         if sessionEndedByUser, case .disconnected = state { return "你断开了会话" }
+        if endedForHostUpdate, case .disconnected(.hostEndedSession) = state { return "Mac mini 正在安装更新，会话已结束" }
         return state.label
+    }
+
+    /// Notices that the host of the session that just ended, or the latest list, says the host is installing an
+    /// update.
+    private func noteHostUpdateEndingSession() {
+        guard !endedForHostUpdate, case .disconnected(.hostEndedSession) = state, let endedSessionHostID,
+              let sessionEndedAt, now() < sessionEndedAt + Self.hostUpdateEndWindow,
+              hosts.first(where: { $0.installationID == endedSessionHostID })?.status.contains(.updating) == true
+        else { return }
+        endedForHostUpdate = true
     }
     /// The protocol version the Go service announced with the current session start; `nil` until then and
     /// after signaling reconnects. It decides whether the relay reasons may be sent (DKS-273).
@@ -1136,6 +1211,8 @@ enum MouseInputDropReason: String {
     }
 
     private func restartConnection(to address: String) {
+        // Another sign-in or another Go service has hosts of its own.
+        lastHostList = []
         lastReplacementAt = nil
         serverStatus = .reconnecting
         stopReconnecting()
@@ -1260,13 +1337,10 @@ enum MouseInputDropReason: String {
                 return
             }
             let wasReady = signalingReady
-            let shouldRetry = switch failure {
-            // A rejected credential needs a new sign-in (D-09), not another attempt with it.
-            case .upgradeRequired, .credentialRejected, .accountRequired, .accountsUnsupported: false
-            default: true
-            }
-            // This installation may no longer register: nothing of its sessions is resumed.
+            let shouldRetry = failure.retriesAutomatically
+            // This installation may no longer register: nothing of its sessions is resumed, and its hosts go.
             let signedOut = failure == .deviceRemoved || failure == .credentialRejected || failure == .accountRequired
+            if signedOut { lastHostList = [] }
             let shouldRecoverSession = shouldRetry && failure != .deviceRemoved
             serverStatus = wasReady && shouldRetry ? .reconnecting : .failed(failure)
             let retryAt = now() + .seconds(wasReady ? 1 : 8)
@@ -1776,6 +1850,8 @@ enum MouseInputDropReason: String {
         // An online host is known to remain online until this connection reports a change.
         let previous = firstList ? [] : hosts
         hosts = devices.filter { $0.role == .host }
+        lastHostList = hosts
+        noteHostUpdateEndingSession()
         recordOnlineHosts(in: previous + hosts)
         // A new connection sends the thumbnails afresh. A host that went offline, or that this controller no
         // longer sees, sends a new one once it is back.
@@ -1836,11 +1912,20 @@ enum MouseInputDropReason: String {
         send(code, on: socket)
     }
 
-    /// Gives up a host another account shared, and forgets its code.
+    /// 「移除」 on a shared host's card works only while connected, like 「连接」 (DKS-543): a card kept from a lost
+    /// connection would stay until the Go service sends its list again, although its code was gone.
+    public func canRemoveSharedHost(_ host: Device) -> Bool { host.shared && signalingReady }
+    static let removeSharedHostOfflineNotice = "连上 Go 服务后才能移除别人分享的主机。"
+
+    /// Gives up a host another account shared, and forgets its code. The connection may go while the user confirms:
+    /// then nothing is removed, and the share code row says why, like adding a code while offline.
     public func removeSharedHost(_ host: Device) {
         guard host.shared else { return }
+        guard canRemoveSharedHost(host), let socket else {
+            shareCodeNotice = Self.removeSharedHostOfflineNotice
+            return
+        }
         updateSharedHostCodes { $0.entries.removeAll { $0.hostInstallationID == host.installationID } }
-        guard let socket, signalingReady else { return }
         Task { try? await socket.send(SignalingMessage(.removeSharedHost(hostInstallationID: host.installationID))) }
     }
 
@@ -1897,6 +1982,7 @@ enum MouseInputDropReason: String {
         account.signOut()
         registeredCredential = nil
         mainWindowCredential = nil
+        lastHostList = []
         // The share codes belong to the sign-in (DKS-508).
         sharedHostCodes?.clear()
         pendingShareCodes = []

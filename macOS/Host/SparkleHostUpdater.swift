@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import HostCore
 import Sparkle
@@ -16,6 +17,12 @@ import Sparkle
                                                       userDriverDelegate: self)
         self.controller = controller
         controller.startUpdater()
+    }
+
+    /// The owner asked (DKS-543): Sparkle's window shows what it finds, unlike the scheduled checks.
+    func checkForUpdates() {
+        NSApp.activate(ignoringOtherApps: true)
+        controller?.checkForUpdates(nil)
     }
 
     func updater(_ updater: SPUUpdater, didFindValidUpdate item: SUAppcastItem) {

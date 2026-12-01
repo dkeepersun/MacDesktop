@@ -16,6 +16,9 @@ import WebRTC
 private let builtInAddress = "https://desktop.dkeepersun.com:9443"
 /// An address the user typed on the sign-in form.
 private let customAddress = "https://go.example.com:9443"
+/// The session window's end screen makes its default button the default only after `SessionEndOverlay.returnDelay`
+/// (DKS-543), so its snapshots wait longer than that.
+private let endScreenSettle: Duration = .milliseconds(800)
 
 @Suite(.serialized, .snapshotSuite) @MainActor struct ControllerSnapshots {
     // MARK: Sign-in window
@@ -100,7 +103,7 @@ private let customAddress = "https://go.example.com:9443"
     private func signIn(_ fixture: ControllerFixture, serverAddress: String? = nil) -> some View {
         // Once signed in, the window shows where it registers: the built-in address stands in for the release's.
         let address = serverAddress ?? (fixture.account.credential == nil ? "" : builtInAddress)
-        return ControllerSignInWindow(controller: fixture.controller, account: fixture.account,
+        return ControllerSignInWindow(controller: fixture.controller, account: fixture.account, updates: .snapshot(),
                                       serverAddress: address, saveServerAddress: { _ in })
     }
 
@@ -113,6 +116,36 @@ private let customAddress = "https://go.example.com:9443"
         try await waitUntil { if case .failed = failed.controller.startupPhase { true } else { false } }
         try await Snapshot.take("controller-signin-10-go-service-error", .window("登录")) { signIn(failed) }
         failed.finish()
+    }
+
+    /// The next steps the sign-in window offers while it registers and after that failed (DKS-543).
+    @Test func signInWindowNextSteps() async throws {
+        let connecting = ControllerFixture(failures: [])
+        connecting.controller.connect(to: snapshotServer)
+        try await waitUntil { connecting.controller.startupPhase == .connecting }
+        let registering = try await Snapshot.contents { signIn(connecting) }
+        #expect(registering.buttons.contains("修改 Go 服务地址…"))
+        #expect(registering.buttons.contains("退出登录"))
+        connecting.finish()
+
+        // The explanation does not repeat the title.
+        let timedOut = ControllerFixture(failures: [NWError.posix(.ETIMEDOUT)])
+        timedOut.controller.connect(to: snapshotServer)
+        try await waitUntil { timedOut.controller.startupPhase == .failed(.network(.timeout)) }
+        let unreachable = try await Snapshot.contents { signIn(timedOut) }
+        #expect(unreachable.contains("连不上 Go 服务"))
+        #expect(unreachable.contains("请检查本机网络（连接超时）。控制端会自动重试。"))
+        #expect(unreachable.buttons.contains("重试"))
+        #expect(!unreachable.buttons.contains("检查更新…"))
+
+        let outdated = ControllerFixture(failures: [SignalingExit.upgradeRequired(minimumAppVersion: "0.9")])
+        outdated.controller.connect(to: snapshotServer)
+        try await waitUntil { if case .failed = outdated.controller.startupPhase { true } else { false } }
+        let refused = try await Snapshot.contents { signIn(outdated) }
+        #expect(refused.contains("需要更新控制端"))
+        // Both buttons, 「检查更新…」 last: the default button sits on the right.
+        let buttons = refused.buttons.filter { ["重试", "检查更新…"].contains($0) }
+        #expect(buttons == ["重试", "检查更新…"])
     }
 
     // MARK: Main window
@@ -152,9 +185,8 @@ private let customAddress = "https://go.example.com:9443"
 
         let many = ControllerFixture(history: Self.history)
         try await many.connect(hosts: Self.hosts)
-        // The review reports both (DKS-516 B6, D4): the card shows two lines of the hint and the rest on hover,
-        // and the shared host's two buttons squeeze its name.
-        let known = ["锁屏时主机拿不到画面", "老张的 Mac mini"]
+        // The review reports it (DKS-516 D4): the shared host's two buttons squeeze its name.
+        let known = ["老张的 Mac mini"]
         try await Snapshot.take("controller-main-3-many-hosts", .window("控制端", resizable: true),
                                 size: CGSize(width: 660, height: 760), knownCutShort: known) { main(many) }
         try await Snapshot.take("controller-main-4-minimum-size", .window("控制端", resizable: true),
@@ -182,10 +214,61 @@ private let customAddress = "https://go.example.com:9443"
             if case .thumbnail = thumbnails.controller.hostPreview(for: cards[0]) { true } else { false }
         }
         try await Snapshot.take("controller-main-7-thumbnails", .window("控制端", resizable: true),
-                                size: CGSize(width: 660, height: 820), knownCutShort: ["锁屏时主机拿不到画面"]) {
+                                size: CGSize(width: 660, height: 820)) {
             main(thumbnails)
         }
         thumbnails.finish()
+
+        // DKS-543: what 「如何添加主机」 and a card's 「详情」 open, and a main window that has no host list yet.
+        try await Snapshot.take("controller-main-8-adding-hosts-help") { AddingHostsHelp() }
+        let details = ControllerFixture()
+        try await details.connect(hosts: [Self.hosts[3]])
+        try await Snapshot.take("controller-main-9-host-details") {
+            HostStatusDetailsList(status: details.controller.hostCardStatus(for: Self.hosts[3]))
+        }
+        details.finish()
+        let waiting = ControllerFixture(failures: [])
+        waiting.controller.connect(to: snapshotServer)
+        try await waitUntil { !waiting.connections.isEmpty }
+        try await Snapshot.take("controller-main-10-waiting-for-go-service", .window("控制端", resizable: true),
+                                size: CGSize(width: 660, height: 400)) { main(waiting) }
+        waiting.finish()
+    }
+
+    /// DKS-543: a lost Go service keeps the hosts, greyed out, instead of 「暂无主机」; only an empty list says none.
+    @Test func mainWindowEmptyAndDisconnectedStates() async throws {
+        let empty = ControllerFixture()
+        try await empty.connect(hosts: [])
+        let none = try await Snapshot.contents { main(empty) }
+        #expect(none.contains("暂无主机"))
+        #expect(none.buttons.contains("如何添加主机"))
+        #expect(!none.buttons.contains("打开设置"))
+        empty.finish()
+
+        let offline = ControllerFixture()
+        try await offline.connect(hosts: Array(Self.hosts.prefix(2)))
+        offline.connection.finish()
+        try await waitUntil { offline.controller.listedHostsAreStale }
+        let kept = try await Snapshot.contents { main(offline) }
+        #expect(!kept.contains("暂无主机"))
+        #expect(kept.contains("书房的 Mac mini") && kept.contains("客厅 Mac mini"))
+        #expect(kept.texts.contains { $0.value.hasPrefix("正在重新连接 Go 服务…") })
+        // Confirmed 「移除」 after the connection went: the window says why nothing happened.
+        offline.controller.removeSharedHost(Self.hosts[7])
+        let notRemoved = try await Snapshot.contents { main(offline) }
+        #expect(notRemoved.contains("连上 Go 服务后才能移除别人分享的主机。"))
+        try await Snapshot.take("controller-main-11-not-removed-offline", .window("控制端", resizable: true),
+                                size: CGSize(width: 660, height: 400)) { main(offline) }
+        offline.finish()
+
+        // One short sentence on the card, the rest behind 「详情」.
+        let locked = ControllerFixture()
+        try await locked.connect(hosts: [Self.hosts[2]])
+        let card = try await Snapshot.contents { main(locked) }
+        #expect(card.contains("要有人在 Mac mini 上解锁。"))
+        #expect(!card.texts.contains { $0.value.contains("系统设置") })
+        #expect(card.buttons.contains("办公室 Mac mini 的状态详情"))
+        locked.finish()
     }
 
     /// A made-up desktop, drawn here: the snapshots never capture a real screen.
@@ -561,7 +644,8 @@ private let customAddress = "https://go.example.com:9443"
         try await ended.startSession(with: host)
         ended.peer.onInput?(.sessionEnded(.peerEnded))
         try await waitUntil { !ended.controller.state.active }
-        try await Snapshot.take("controller-session-09-ended", window: { sessionWindow(ended, video: video, $0) })
+        try await Snapshot.take("controller-session-09-ended", settle: endScreenSettle,
+                                window: { sessionWindow(ended, video: video, $0) })
         ended.finish()
 
         // The host lacks screen recording and accessibility.
@@ -570,8 +654,39 @@ private let customAddress = "https://go.example.com:9443"
         try #require(await refused.controller.requestSession(with: host))
         await refused.connection.deliver(SignalingMessage(.sessionRejected(reason: .hostPermissionsMissing)))
         try await waitUntil { refused.controller.hostPermissionError != nil }
-        try await Snapshot.take("controller-session-10-host-permissions", window: { sessionWindow(refused, video: video, $0) })
+        try await Snapshot.take("controller-session-10-host-permissions", settle: endScreenSettle,
+                                window: { sessionWindow(refused, video: video, $0) })
         refused.finish()
+
+        // DKS-543: the host ended the session to install an update; 「重新连接」 waits until it is back.
+        let updating = ControllerFixture()
+        try await updating.connect(hosts: [host])
+        try await updating.startSession(with: host)
+        await updating.connection.deliver(SignalingMessage(.deviceList([
+            .host(host.name, id: host.installationID, status: [.inSession, .updating],
+                  inUseBy: DeviceReference(name: "dk 的 MacBook Pro", installationID: "controller-1")),
+        ])))
+        updating.peer.onInput?(.sessionEnded(.peerEnded))
+        try await waitUntil { updating.controller.sessionEndScreen?.reconnect == .unavailable }
+        try await Snapshot.take("controller-session-11-ended-for-update", settle: endScreenSettle,
+                                window: { sessionWindow(updating, video: video, $0) })
+        updating.finish()
+
+        // Ended, then the Go service went away too.
+        let lost = ControllerFixture()
+        try await lost.connect(hosts: [host])
+        try await lost.startSession(with: host)
+        lost.peer.onInput?(.sessionEnded(.peerEnded))
+        try await waitUntil { !lost.controller.state.active }
+        lost.connection.finish()
+        try await waitUntil { lost.controller.listedHostsAreStale }
+        try await Snapshot.take("controller-session-12-ended-without-go-service", settle: endScreenSettle,
+                                window: { sessionWindow(lost, video: video, $0) })
+        lost.finish()
+
+        try await Snapshot.take("controller-session-13-lock-prevention") {
+            CapturePreventionHelp(text: HostCaptureInterruption.screenLocked.prevention ?? "")
+        }
     }
 
     private func sessionWindow(_ fixture: ControllerFixture, video: WebRTCVideo, _ appearance: NSAppearance.Name)
@@ -582,7 +697,7 @@ private let customAddress = "https://go.example.com:9443"
         let showsPicture = fixture.controller.state.active || fixture.controller.reconnectStartedAt != nil
         window.installContent(
             SessionWindowContent(controller: fixture.controller, video: video, presentation: window.presentation,
-                                 isApplicationActive: { true }, reconnectEnded: {}) {
+                                 isApplicationActive: { true }, reconnectEnded: {}, closeWindow: {}) {
                 if showsPicture { RemoteDesktopPicture() } else { Color.black }
             } permissions: {
                 ControllerPermissionRows(controller: fixture.controller, inSession: true, restartForKeyboardCapture: {})

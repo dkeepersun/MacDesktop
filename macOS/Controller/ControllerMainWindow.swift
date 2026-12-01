@@ -13,6 +13,7 @@ struct ControllerMainWindow: View {
     let restartForKeyboardCapture: () -> Void
     @State private var showsPermissions = false
     @State private var addsShareCode = false
+    @State private var explainsAddingHosts = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -59,10 +60,11 @@ struct ControllerMainWindow: View {
     }
 
     private var serverStatusRow: some View {
-        let (color, message) = switch controller.serverStatus {
-        case let .connected(host): (Color.green, "已连接 Go 服务（\(host)）")
-        case .reconnecting: (Color.yellow, "正在重新连接 Go 服务…")
-        case let .failed(reason): (Color.red, "连不上 Go 服务：\(reason.localizedDescription)")
+        let (tone, message) = controller.serverStatus.mainWindowRow
+        let color = switch tone {
+        case .connected: Color.green
+        case .connecting: Color.yellow
+        case .failed: Color.red
         }
         return HStack(spacing: 8) {
             statusDot(color)
@@ -99,7 +101,8 @@ struct ControllerMainWindow: View {
 
     private var hostCards: some View {
         VStack(spacing: 0) {
-            if signedInAndConnected {
+            // Also while offline with something to say, such as why a shared host was not removed (DKS-543).
+            if signedInAndConnected || account.credential != nil && controller.shareCodeNotice != nil {
                 shareCodeRow
                 Divider()
             }
@@ -133,23 +136,33 @@ struct ControllerMainWindow: View {
         .padding(.vertical, 8)
     }
 
+    /// While the Go service is out of reach the last list stays, greyed out (DKS-543): only a list the Go service
+    /// sent says there are no hosts.
     private var hostList: some View {
         Group {
-            if controller.hosts.isEmpty {
+            switch controller.hostListEmptyState {
+            case .noHosts:
                 ContentUnavailableView {
                     Label("暂无主机", systemImage: "desktopcomputer")
                 } description: {
-                    Text(signedInAndConnected ? "在 Mac mini 上安装主机并登录同一账号。"
-                         : "主机连接到同一 Go 服务后会出现在这里。")
+                    Text("在 Mac mini 上安装主机并登录同一账号。")
                 } actions: {
-                    SettingsLink { Text("打开设置") }
+                    Button("如何添加主机") { explainsAddingHosts = true }
+                        .popover(isPresented: $explainsAddingHosts) { AddingHostsHelp() }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
+            case .waitingForGoService:
+                ContentUnavailableView {
+                    Label("正在连接 Go 服务…", systemImage: "network")
+                } description: {
+                    Text("连上之后，这里列出同一账号下的主机。")
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            case nil:
                 ScrollView {
                     TimelineView(.periodic(from: .now, by: 60)) { timeline in
                         LazyVGrid(columns: [GridItem(.adaptive(minimum: 290), spacing: 12)], spacing: 12) {
-                            ForEach(controller.hosts, id: \.installationID) { host in
+                            ForEach(controller.listedHosts, id: \.installationID) { host in
                                 hostCard(host, at: timeline.date)
                             }
                         }
@@ -173,6 +186,8 @@ struct ControllerMainWindow: View {
             hostCardDetails(host, activity: activity, hostStatus: hostStatus, serverReady: serverReady, at: date)
         }
         .padding(12)
+        // The last list from a lost connection: what the card says may be out of date (DKS-543).
+        .opacity(controller.listedHostsAreStale ? 0.5 : 1)
         .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 11))
         .overlay {
             RoundedRectangle(cornerRadius: 11).strokeBorder(.quaternary)
@@ -207,18 +222,26 @@ struct ControllerMainWindow: View {
                     }
                 }
                 HStack(spacing: 6) {
-                    statusDot(host.online ? .green : .gray)
-                    Text(activity.statusLabel(online: host.online, at: date))
+                    // A card kept from a lost connection does not claim what the host was doing then (DKS-543).
+                    if controller.listedHostsAreStale {
+                        statusDot(.gray)
+                        Text("状态未知")
+                    } else {
+                        statusDot(host.online ? .green : .gray)
+                        Text(activity.statusLabel(online: host.online, at: date))
+                    }
                     if !hostStatus.isEmpty {
                         Text(hostStatus.map(\.label).joined(separator: " · "))
                             .foregroundStyle(.orange)
                     }
                 }
-                .help(hostStatus.map(\.hint).joined(separator: "\n"))
+                // One short sentence on the card; everything in 「详情」 (DKS-543).
                 if let first = hostStatus.first {
-                    Text(first.hint)
-                        .lineLimit(2)
-                        .fixedSize(horizontal: false, vertical: true)
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Text(first.summary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        HostStatusDetails(hostName: host.name, status: hostStatus)
+                    }
                 }
                 if let lastConnected = activity.lastConnected {
                     Text("上次连接 \(lastConnected.formatted(date: .abbreviated, time: .shortened))")
@@ -237,6 +260,7 @@ struct ControllerMainWindow: View {
                 .accessibilityLabel("连接 \(host.name)")
             if host.shared {
                 Button("移除") { removeSharedHost(host) }
+                    .disabled(!controller.canRemoveSharedHost(host))
                     .help("不再使用这台别人分享的主机，同时删掉存着的分享码")
                     .accessibilityLabel("移除别人分享的 \(host.name)")
             }
@@ -320,6 +344,60 @@ struct ControllerPermissionRows: View {
             .buttonStyle(.borderedProminent)
             .accessibilityLabel("授权辅助功能")
             .disabled(controller.accessibilityResetInProgress)
+    }
+}
+
+/// 「详情」 on a host card (DKS-543): every label the host reported, with all there is to say about it.
+private struct HostStatusDetails: View {
+    let hostName: String
+    let status: [HostCardStatus]
+    @State private var isShown = false
+
+    var body: some View {
+        Button("详情") { isShown = true }
+            .buttonStyle(.link)
+            // The card's details are secondary; the link keeps its own colour.
+            .foregroundStyle(.tint)
+            .font(.caption)
+            .accessibilityLabel("\(hostName) 的状态详情")
+            .popover(isPresented: $isShown, arrowEdge: .bottom) { HostStatusDetailsList(status: status) }
+    }
+}
+
+/// What 「详情」 opens: every label with its whole hint, one under the other.
+struct HostStatusDetailsList: View {
+    let status: [HostCardStatus]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            ForEach(status, id: \.label) { item in
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(item.label).font(.headline)
+                    Text(item.hint)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+        .frame(width: 320, alignment: .leading)
+        .padding(14)
+    }
+}
+
+/// How a host gets into the list (DKS-543), behind 「如何添加主机」 when the account has none yet.
+struct AddingHostsHelp: View {
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("添加主机").font(.headline)
+            Text("1. 在 Mac mini 上安装 MacDesktop Host，打开后用这个账号登录。")
+            Text("2. 按主机窗口里的步骤授权屏幕录制和辅助功能。")
+            Text("3. 主机连上 Go 服务后，会自动出现在这里。")
+            Text("要用另一个账号的主机，请对方在主机设置里生成分享码，再点「用分享码添加主机…」。")
+                .foregroundStyle(.secondary)
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(width: 340, alignment: .leading)
+        .padding(14)
     }
 }
 

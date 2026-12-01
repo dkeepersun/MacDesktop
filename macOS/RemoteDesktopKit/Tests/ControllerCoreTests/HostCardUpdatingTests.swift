@@ -36,6 +36,24 @@ private func host(_ status: [HostStatus], inUseBy: DeviceReference? = nil) -> De
     }
 }
 
+/// DKS-543: the card shows one short sentence; 「详情」 has the whole hint, which says at least as much.
+@Test @MainActor func everyCardStatusHasOneShortSentenceForTheCard() {
+    let controller = makeController()
+    for status in HostStatus.allCases {
+        let card = controller.hostCardStatus(for: host([status], inUseBy: DeviceReference(
+            name: "MacBook Air", installationID: "controller-2"
+        )))
+        for item in card {
+            #expect(item.summary.filter { $0 == "。" }.count == 1 && item.summary.hasSuffix("。"), "\(status)")
+            #expect(item.summary.count <= 20, "\(status): \(item.summary)")
+            #expect(item.hint.count > item.summary.count, "\(status)")
+        }
+    }
+    let locked = controller.hostCardStatus(for: host([.screenLocked]))
+    #expect(locked.first?.summary == "要有人在 Mac mini 上解锁。")
+    #expect(locked.first?.hint.contains("「系统设置 › 锁屏」") == true)
+}
+
 @Test func controllerIgnoresHostStatusCodesItDoesNotKnow() throws {
     let json = #"""
     {"type":"deviceList","devices":[

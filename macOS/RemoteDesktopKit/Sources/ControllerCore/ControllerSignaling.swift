@@ -1,10 +1,28 @@
 import Foundation
 import RemoteCore
 
-public enum ServerConnectionStatus: Equatable {
+public enum ServerConnectionStatus: Equatable, Sendable {
     case reconnecting
     case connected(String)
     case failed(ServerConnectionFailure)
+
+    public enum Tone: Sendable {
+        case connected, connecting, failed
+    }
+
+    /// The main window's top row (DKS-543). While the controller tries again by itself it says so, with the last
+    /// failure, rather than reading as if it had given up.
+    public var mainWindowRow: (tone: Tone, text: String) {
+        switch self {
+        case let .connected(host): (.connected, "已连接 Go 服务（\(host)）")
+        case .reconnecting: (.connecting, "正在重新连接 Go 服务…")
+        case let .failed(failure) where failure.retriesAutomatically:
+            (.connecting, "正在重新连接 Go 服务…（上次：\(failure.localizedDescription)）")
+        case let .failed(failure) where failure.needsAppUpdate:
+            (.failed, "\(failure.startupTitle)：\(failure.localizedDescription)")
+        case let .failed(failure): (.failed, "连不上 Go 服务：\(failure.localizedDescription)")
+        }
+    }
 }
 
 public enum ServerConnectionFailure: LocalizedError, Equatable {
@@ -43,23 +61,41 @@ public enum ServerConnectionFailure: LocalizedError, Equatable {
     public var startupTitle: String {
         switch self {
         case .network(.certificate), .network(.signalingRefused), .replaced, .deviceRemoved,
-             .credentialRejected, .accountRequired, .accountsUnsupported, .signedOut, .upgradeRequired:
+             .credentialRejected, .accountRequired, .accountsUnsupported, .signedOut:
             "Go 服务拒绝了登录"
         case .invalidAddress, .network, .other: "连不上 Go 服务"
+        // What to do comes first: 「检查更新…」 is the sign-in window's default button (DKS-543).
+        case .upgradeRequired: "需要更新控制端"
         }
     }
 
-    /// What the sign-in window says when registering failed (DKS-509). Network failures use the wording of a
-    /// session that lost the Go service (DKS-273), so the user knows to check this Mac's network; when the Go
-    /// service itself refused or failed, it says what to do instead (DKS-577).
+    /// What the sign-in window says when registering failed (DKS-509). Below 「连不上 Go 服务」 a failure of this Mac's
+    /// network says only what to check and that the controller keeps trying, not the title again (DKS-543); when
+    /// the Go service itself refused or failed, it says what to do instead (DKS-577).
     public var startupExplanation: String {
         switch self {
         case let .network(kind) where kind.isThisMacsNetwork:
-            "连不上 Go 服务，请检查本机网络（\(kind.reason)）"
+            "请检查本机网络（\(kind.reason)）。控制端会自动重试。"
         case let .network(kind): kind.goServiceSideExplanation ?? localizedDescription
         case .upgradeRequired: "控制端版本过低，\(localizedDescription)"
         default: localizedDescription
         }
+    }
+
+    /// The controller registers again by itself after this failure, every few seconds. The others wait for the
+    /// user: a new sign-in, another address, an update of the App or the Go service, or 「重试」. A rejected credential
+    /// needs a new sign-in (D-09), not another attempt with it.
+    public var retriesAutomatically: Bool {
+        switch self {
+        case .network, .deviceRemoved, .other: true
+        case .invalidAddress, .replaced, .credentialRejected, .accountRequired, .accountsUnsupported, .signedOut,
+             .upgradeRequired: false
+        }
+    }
+
+    /// The Go service refuses this version of the controller: only an update helps.
+    public var needsAppUpdate: Bool {
+        if case .upgradeRequired = self { true } else { false }
     }
 
     init(_ error: any Error) {

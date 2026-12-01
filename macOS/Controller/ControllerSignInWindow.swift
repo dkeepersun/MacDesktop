@@ -7,6 +7,8 @@ import SwiftUI
 struct ControllerSignInWindow: View {
     let controller: ControllerSessionEngine
     let account: AccountSignIn
+    /// 「检查更新…」 when the Go service refuses this version (DKS-543).
+    let updates: ControllerUpdates
     /// The Go service address the user typed; empty means the built-in one.
     let serverAddress: String
     /// Saves a new address and registers there.
@@ -49,6 +51,7 @@ struct ControllerSignInWindow: View {
         AccountSignInForm(account, serverAddress: .sheet(override: serverAddress) { editsServerAddress = true })
     }
 
+    /// While it registers, the way out stays in reach: another address or another account (DKS-543).
     private var connecting: some View {
         VStack(spacing: 12) {
             ProgressView()
@@ -59,6 +62,12 @@ struct ControllerSignInWindow: View {
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
                 .truncationMode(.middle)
+            HStack(spacing: 16) {
+                Button(AccountSignInForm.editServerAddressTitle) { editsServerAddress = true }
+                // `connecting` always has a credential.
+                Button("退出登录") { Task { await controller.signOut() } }
+            }
+            .buttonStyle(.link)
         }
         .frame(maxWidth: .infinity, minHeight: 160)
     }
@@ -84,8 +93,17 @@ struct ControllerSignInWindow: View {
                     Button("退出登录") { Task { await controller.signOut() } }
                 }
                 Spacer()
-                Button("重试", action: controller.retryConnection)
-                    .keyboardShortcut(.defaultAction)
+                if failure.needsAppUpdate {
+                    // Only an update helps; 「重试」 stays for a Go service that was rolled back (DKS-543).
+                    Button("重试", action: controller.retryConnection)
+                    Button("检查更新…", action: updates.checkForUpdates)
+                        .keyboardShortcut(.defaultAction)
+                        .disabled(!updates.canCheckForUpdates)
+                        .help(updates.unavailableReason ?? "")
+                } else {
+                    Button("重试", action: controller.retryConnection)
+                        .keyboardShortcut(.defaultAction)
+                }
             }
         }
         .frame(maxWidth: .infinity, minHeight: 160, alignment: .topLeading)
