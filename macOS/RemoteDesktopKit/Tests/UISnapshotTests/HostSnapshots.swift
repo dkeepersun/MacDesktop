@@ -61,18 +61,25 @@ import Testing
         try await legacy.launch()
         try await Snapshot.take("host-setup-8-old-host-and-login-item", .window("设置主机")) { setup(legacy) }
 
-        for fixture in [signIn, signingIn, wrongPassword, connecting, unreachable, toDo, done, legacy] {
+        // Installed where this user cannot replace it: updates never install (DKS-504).
+        let readOnly = await HostFixture(.init(appReplaceable: false))
+        try await readOnly.launch()
+        try await Snapshot.take("host-setup-9-cannot-update", .window("设置主机")) { setup(readOnly) }
+
+        for fixture in [signIn, signingIn, wrongPassword, connecting, unreachable, toDo, done, legacy, readOnly] {
             await fixture.finish()
         }
     }
 
+    /// The setup window as `HostStartup.showSetup()` builds it.
     private func setup(_ host: HostFixture) -> some View {
-        HostWindowLayout.permissionGuide(
+        HostWindowLayout.permissionGuide(VStack(alignment: .leading, spacing: 18) {
+            HostUpdateLocationNotice(updates: host.updates)
             HostSetup(onboarding: host.onboarding, engine: host.engine, account: host.account,
                       signaling: host.signaling, loginItem: host.loginItem, autoLogin: host.autoLogin,
                       screenLockSetting: host.screenLock, legacyApp: host.legacyApp,
                       changeServerAddress: { _ in }, signInAgain: {}, signOut: {})
-        )
+        })
     }
 
     // MARK: Menu bar
@@ -120,14 +127,26 @@ import Testing
         MenuBarIcons.loadTemplate()
         try await Snapshot.take("host-menu-7-menu-bar-icons") { MenuBarIcons() }
 
-        for fixture in [signedOut, idle, unreachable] { await fixture.finish() }
+        // Updates (DKS-504): downloading, downloaded and waiting with 「立即安装」, failed, and installed where this
+        // user cannot replace the app.
+        idle.updates.downloading(version: "0.4.0（57）")
+        try await Snapshot.take("host-menu-8-update-downloading") { menu(idle) }
+        idle.updates.readyToInstall(version: "0.4.0（57）", install: {})
+        try await Snapshot.take("host-menu-9-update-ready", knownCutShort: sessionRow) { menu(idle, session: session) }
+        idle.updates.failed("下载的更新签名不对")
+        try await Snapshot.take("host-menu-10-update-failed") { menu(idle) }
+        let readOnly = await HostFixture(.init(appReplaceable: false))
+        try await readOnly.launch()
+        try await Snapshot.take("host-menu-11-cannot-update") { menu(readOnly) }
+
+        for fixture in [signedOut, idle, unreachable, readOnly] { await fixture.finish() }
     }
 
     private func menu(_ host: HostFixture, session: (any HostMenuSession)? = nil) -> some View {
         HostWindowLayout.menuPanel(
             HostMenuContent(
                 engine: host.engine, session: session ?? host.engine, onboarding: host.onboarding,
-                account: host.account, goService: host.signaling.connectionState,
+                account: host.account, updates: host.updates, goService: host.signaling.connectionState,
                 actions: HostMenuActions(retryGoService: {}, showSetup: {}, showSessionRecovery: { _, _, _ in },
                                          disconnect: { _ in }, signOut: {}, exportDiagnostics: {}, showSettings: {})
             )
@@ -220,6 +239,10 @@ private struct MenuBarIcons: View {
                                      message: "换一个分享码？",
                                      information: "旧的分享码会立即失效，正在用它连接的控制端会马上断开。",
                                      buttons: ["换一个", "取消"])
+        try await Snapshot.takeAlert("host-prompt-4-install-update-now", app: "Host",
+                                     message: "现在安装更新？",
+                                     information: "会结束当前会话。主机装好后自动重新打开，几十秒后重新上线。",
+                                     buttons: ["结束会话并安装", "取消"])
     }
 
     @Test func controllerAlerts() async throws {

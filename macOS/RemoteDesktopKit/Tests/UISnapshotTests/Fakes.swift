@@ -313,6 +313,11 @@ extension Device {
     func post(body: String) async {}
 }
 
+/// Sparkle without a network: a snapshot reports what it would have done to `HostUpdates` itself.
+@MainActor final class FakeUpdater: HostUpdater {
+    func start(delegate: HostUpdates) {}
+}
+
 @MainActor final class FakeLoginItemAccess: HostLoginItemAccess {
     var status: HostLoginItemStatus
     let registrationFails: Bool
@@ -376,6 +381,8 @@ final class MemoryShareCodes: ShareCodeStorage, @unchecked Sendable {
         var connectionFailure: (any Error)?
         var answersPing = true
         var shareCode: String?
+        /// Whether this user may replace the app where it is installed, for its updates (DKS-504).
+        var appReplaceable = true
     }
 
     let account: AccountSignIn
@@ -386,6 +393,7 @@ final class MemoryShareCodes: ShareCodeStorage, @unchecked Sendable {
     let screenLock: HostScreenLockSetting
     let legacyApp: HostLegacyApp
     let onboarding: HostOnboarding
+    let updates: HostUpdates
     let defaults: UserDefaults
     private(set) var connections: [FakeConnection] = []
 
@@ -413,6 +421,8 @@ final class MemoryShareCodes: ShareCodeStorage, @unchecked Sendable {
         legacyApp = HostLegacyApp(system: FakeLegacySystem(present: setup.legacyApp),
                                   currentBundle: URL(fileURLWithPath: "/Applications/MacDesktop Host.app"),
                                   homeDirectory: URL(fileURLWithPath: "/Users/dk"))
+        updates = HostUpdates(publicKey: "PUBLIC-KEY", currentVersion: "0.3.0（42）", updater: FakeUpdater(),
+                              sessions: engine, canReplaceApp: { setup.appReplaceable })
         var connect: () -> Void = {}
         onboarding = HostOnboarding(
             account: account, signaling: signaling, engine: engine, loginItem: loginItem, legacyApp: legacyApp,
@@ -432,6 +442,7 @@ final class MemoryShareCodes: ShareCodeStorage, @unchecked Sendable {
     /// Opens like the app: signed in, it registers and checks the permissions.
     func launch() async throws {
         onboarding.launch()
+        updates.start()
         if onboarding.step == .setUp {
             try await waitUntil {
                 self.engine.permissions.screenRecording != .checking && self.engine.notificationPermissionStatus != .checking

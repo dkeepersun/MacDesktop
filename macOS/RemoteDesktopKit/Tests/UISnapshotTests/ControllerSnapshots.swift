@@ -74,6 +74,7 @@ private let builtInAddress = "https://desktop.dkeepersun.com:9443"
         .host("设计组 Mac mini", id: "mini-5", status: [.inSession],
               inUseBy: DeviceReference(name: "小王的 MacBook Air", installationID: "other-controller")),
         .host("旧 Mac mini", id: "mini-6", online: false),
+        .host("会议室 Mac mini", id: "mini-7", status: [.updating]),
         .host("老张的 Mac mini", id: "shared-1", shared: true),
     ]
 
