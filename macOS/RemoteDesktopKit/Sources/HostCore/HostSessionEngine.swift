@@ -57,12 +57,10 @@ public enum HostSessionState: Equatable, Sendable {
         }
     }
 
-    /// How the host says a session ended (DKS-541). `SessionState` speaks for the controller, where「你」is its
-    /// user; on the host the reasons that ended a session on purpose read differently.
+    /// How the host says a session ended (DKS-541). `SessionState` names the Mac mini, where the host itself runs.
     static func endedLabel(_ reason: DisconnectReason) -> String {
         switch reason {
-        case .controllerDisconnected: "控制端断开了会话"
-        case .peerEnded, .hostDisconnected, .hostEndedSession: "会话已结束"
+        case .hostDisconnected, .hostEndedSession: "会话已结束"
         default: SessionState.disconnected(reason).label
         }
     }
@@ -1327,16 +1325,15 @@ public enum HostSessionState: Equatable, Sendable {
         replacedSessionTiming = nil
         refreshSessionPath(at: now)
         if captureInterruption != nil || displaySwitch?.change != nil { sendCaptureStatus() }
-        let controller = controllerName.map { "控制端 \($0)" } ?? unknownControllerName
-        postSessionNotification("\(controller) 正在查看并控制这台 Mac")
+        postSessionNotification("\(controllerDescription) 正在查看并控制这台 Mac")
     }
 
     private func sessionDisconnected(_ reason: DisconnectReason) {
         if sessionTiming != nil {
-            let controller = controllerName.map { "控制端 \($0) " } ?? unknownControllerName
             // The same reason and wording as the menu and the controller (DKS-273), as a whole sentence (DKS-541).
             postSessionNotification(reason.endedNormally
-                ? "与\(controller)的会话已结束" : "与\(controller)的会话\(SessionState.disconnected(reason).label)")
+                ? "与\(controllerDescription) 的会话已结束"
+                : "与\(controllerDescription) 的会话\(SessionState.disconnected(reason).label)")
         }
         // A reconnect attempt that never opened its input channel still carries the interrupted session's time.
         var endedTiming = sessionTiming ?? replacedSessionTiming
@@ -1369,6 +1366,11 @@ public enum HostSessionState: Equatable, Sendable {
         default: "unconfirmed"
         }
         logSessionEnd("Input channel end classification=\(classification) reason=\(reason.rawValue)")
+    }
+
+    /// The controller of the session, as the session notifications name it.
+    private var controllerDescription: String {
+        controllerName.map { "控制端 \($0)" } ?? unknownControllerName
     }
 
     private func postSessionNotification(_ body: String) {

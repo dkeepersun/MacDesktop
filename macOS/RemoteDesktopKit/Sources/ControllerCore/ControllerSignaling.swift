@@ -22,11 +22,12 @@ public enum ServerConnectionFailure: LocalizedError, Equatable {
     public var errorDescription: String? {
         switch self {
         case .invalidAddress: "Go 服务地址无效"
-        case .addressResolution: "地址解析失败"
-        case .certificate: "证书验证失败"
-        case .connectionRefused: "Go 服务拒绝连接"
-        case .timeout: "连接超时"
-        case .interrupted: "网络连接已中断"
+        // The host says the same (DKS-541).
+        case .addressResolution: GoServiceNetworkFailure.addressResolution.reason
+        case .certificate: GoServiceNetworkFailure.certificate.reason
+        case .connectionRefused: GoServiceNetworkFailure.connectionRefused.reason
+        case .timeout: GoServiceNetworkFailure.timeout.reason
+        case .interrupted: GoServiceNetworkFailure.interrupted.reason
         case .replaced: "控制端已在另一处连接"
         case .deviceRemoved: "设备已被管理员移除"
         case .credentialRejected: "登录已失效，请重新登录"

@@ -22,10 +22,11 @@ public enum SessionState: Equatable, Sendable {
         case .relay: "中继"
         case .disconnected(let reason):
             switch reason {
-            // Sessions ended on purpose, as whole sentences from the controller's side (DKS-541).
+            // Sessions ended on purpose, as whole sentences (DKS-541). The admin console shows the same words, so
+            // they do not speak to「你」: the controller says「你断开了会话」itself (`stateLabel`).
             case .peerEnded: "会话已结束"
-            case .controllerDisconnected: "你断开了会话"
-            case .hostDisconnected: "Mac mini 上的主机已下线，会话已结束"
+            case .controllerDisconnected: "控制端断开了会话"
+            case .hostDisconnected: "主机已下线，会话已结束"
             case .hostEndedSession: "Mac mini 上有人断开了会话"
             case .networkInterrupted, .networkPathChanged: "已断开（网络中断）"
             case .sharedDisplayChanged: "已断开（共享显示器已变化）"

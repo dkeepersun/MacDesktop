@@ -25,7 +25,7 @@ struct ControllerMainWindow: View {
             hostCards
             if case .disconnected = controller.state {
                 Divider()
-                Text(controller.state.label)
+                Text(controller.stateLabel)
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .padding(10)

@@ -212,6 +212,9 @@ private enum PreviousAddressState: CaseIterable {
 
 @Test(.timeLimit(.minutes(1)), arguments: [
     (NWError.dns(-65538) as any Error, ServerConnectionFailure.addressResolution),
+    // A reset connection or a lost network now counts as interrupted, as on the host (DKS-541).
+    (NWError.posix(.ECONNRESET) as any Error, .interrupted),
+    (NWError.posix(.ENETUNREACH) as any Error, .interrupted),
     // Not signed in: the Go service tells the controller to sign in (D-10); one that predates D-10 asks for the
     // access key instead.
     (SignalingExit.accountRequired as any Error, .accountRequired),
@@ -822,13 +825,13 @@ private struct TestSessionVideoSurface: NSViewRepresentable {
         try #require(await waitFor(loopbackHangLimit) {
             fixture.connection.sent.contains(SignalingMessage(.sessionEnded(sessionID: "session-1", reason: .peerEnded)))
         })
-        #expect(fixture.controller.state == .disconnected(.controllerDisconnected))
+        #expect(fixture.controller.state == .disconnected(.peerEnded))
         #expect(fixture.peer.closed)
         let sent = fixture.connection.sent.count
         clock.advance(to: 70)
         await Task.yield()
         #expect(fixture.connection.sent.count == sent)
-        #expect(fixture.controller.state == .disconnected(.controllerDisconnected))
+        #expect(fixture.controller.state == .disconnected(.peerEnded))
         #expect(!fixture.controller.hasRestoredSessionWindowRequest)
     }
 
@@ -945,7 +948,7 @@ private struct TestSessionVideoSurface: NSViewRepresentable {
         try #require(await waitFor(loopbackHangLimit) {
             fixture.connection.sent.contains(SignalingMessage(.sessionEnded(sessionID: "session-1", reason: .peerEnded)))
         })
-        #expect(fixture.controller.state == .disconnected(.controllerDisconnected))
+        #expect(fixture.controller.state == .disconnected(.peerEnded))
         #expect(fixture.peer.inputSent.dropFirst(sentBeforeShortcut).allSatisfy { $0.action == .releaseAll })
     }
 }
@@ -4128,7 +4131,7 @@ private let loopbackHangLimit: Duration = .seconds(15)
         #expect(controller.state == .disconnected(.controllerDisconnected))
     } else {
         await controller.disconnect()
-        #expect(controller.state == .disconnected(.controllerDisconnected))
+        #expect(controller.state == .disconnected(.peerEnded))
     }
     #expect(try await waitFor(loopbackHangLimit) { host.state == .disconnected(.peerEnded) })
     #expect(logs == ["Input channel end classification=normal reason=peerEnded"])
@@ -6282,8 +6285,10 @@ private final class InputTestVideoSink: SharedDisplayVideoSink {
         default:
             try await fixture.connection.deliver(SignalingMessage(.sessionEnded(sessionID: "session-1", reason: reason)))
         }
-        // The user's own「断开」shows as such; the Go service still hears `peerEnded` (DKS-541).
-        #expect(fixture.controller.state == .disconnected(reason == .peerEnded ? .controllerDisconnected : reason))
+        #expect(fixture.controller.state == .disconnected(reason))
+        // The user's own「断开」says so; the Go service still hears `peerEnded` (DKS-541).
+        #expect(fixture.controller.stateLabel
+                == (reason == .peerEnded ? "你断开了会话" : SessionState.disconnected(reason).label))
         if reason != .hostDisconnected {
             #expect(fixture.connection.sent.last == SignalingMessage(.sessionEnded(sessionID: "session-1", reason: reason)))
         }
@@ -6336,7 +6341,7 @@ private final class InputTestVideoSink: SharedDisplayVideoSink {
 
     await fixture.controller.disconnect()
     await reportPath(.failed)
-    #expect(fixture.controller.state.label == "你断开了会话")
+    #expect(fixture.controller.stateLabel == "你断开了会话")
     #expect(fixture.peer.closed)
     #expect(fixture.connection.sent.filter { $0.kind == .sessionEnded } == [
         SignalingMessage(.sessionEnded(sessionID: "session-1", reason: .peerEnded)),
@@ -6909,7 +6914,7 @@ private final class InputTestVideoSink: SharedDisplayVideoSink {
     #expect(peer.inputSent.map(\.action) == [.down(.left, 1, point)])
     if endsWhileOffline {
         await controller.disconnect()
-        #expect(controller.state == .disconnected(.controllerDisconnected))
+        #expect(controller.state == .disconnected(.peerEnded))
         #expect(peer.closed)
     }
 
@@ -7184,7 +7189,7 @@ private final class InputTestVideoSink: SharedDisplayVideoSink {
     }
     clock.advance(to: 60)
     await Task.yield()
-    #expect(fixture.controller.state == .disconnected(.controllerDisconnected))
+    #expect(fixture.controller.state == .disconnected(.peerEnded))
     #expect(fixture.connection.sent.filter { $0.kind == .sessionRequest }.count == 1)
     try #require(await fixture.controller.requestSession(with: fixture.host))
     let latestRequest = fixture.connection.sent.last { $0.kind == .sessionRequest }
@@ -7421,7 +7426,7 @@ private extension FakeSignalingConnection {
         await controller.disconnect()
     }
     try #require(await waitFor(loopbackHangLimit) { !controller.state.active })
-    #expect(controller.state == .disconnected(timesOut ? .serverUnreachable : .controllerDisconnected))
+    #expect(controller.state == .disconnected(timesOut ? .serverUnreachable : .peerEnded))
 
     try #require(await waitFor(loopbackHangLimit) { offlineListConnection.sent.first?.kind == .registerController })
     offlineListConnection.finish()
@@ -7488,7 +7493,7 @@ private extension FakeSignalingConnection {
     try #require(await fixture.controller.requestSession(with: fixture.host))
     await fixture.controller.disconnect()
     try await fixture.connection.deliver(SignalingMessage(.sessionStarted(sessionID: "late", iceServers: [])))
-    #expect(fixture.controller.state == .disconnected(.controllerDisconnected))
+    #expect(fixture.controller.state == .disconnected(.peerEnded))
     #expect(fixture.connection.sent.last == SignalingMessage(.sessionEnded(sessionID: "late", reason: .peerEnded)))
     try #require(await fixture.controller.requestSession(with: fixture.host))
 }
@@ -7538,7 +7543,7 @@ private enum OfflineSessionEnd: CaseIterable { case closeWindow, disconnect, qui
     switch end {
     case .closeWindow, .disconnect:
         #expect(peer.sessionEndsSent == [[]])
-        #expect(controller.state == .disconnected(.controllerDisconnected))
+        #expect(controller.state == .disconnected(.peerEnded))
     case .quit:
         // Quitting waits for the host to execute the release before it sends the notice.
         #expect(peer.sessionEndsSent == [[.releaseAll]])
@@ -7673,6 +7678,29 @@ private enum HostSessionEnd: CaseIterable {
     try await fixture.connection.deliver(SignalingMessage(.sessionEnded(sessionID: "session-1", reason: .hostDisconnected)))
     #expect(fixture.controller.state == .disconnected(.hostDisconnected))
     #expect(fixture.connection.sent.filter { $0.kind == .sessionEnded } == [end])
+}
+
+/// DKS-541: the windows say who ended the session. Closing the window of a session the host already ended does
+/// not make it the user's.
+@Test(.timeLimit(.minutes(1)))
+@MainActor func theWindowsSayWhoEndedTheSession() async throws {
+    let fixture = try await ControllerFixture()
+    defer { fixture.connection.finish() }
+    try await fixture.startSession(openInput: true)
+    await fixture.peer.onPathChange?(.direct)
+    fixture.peer.onInput?(.sessionEnded(.peerEnded))
+    #expect(fixture.controller.state == .disconnected(.hostEndedSession))
+    #expect(fixture.controller.stateLabel == "Mac mini 上有人断开了会话")
+    fixture.controller.sessionWindowClosed()
+    #expect(fixture.controller.stateLabel == "Mac mini 上有人断开了会话")
+
+    try #require(await fixture.controller.requestSession(with: fixture.host))
+    try await fixture.connection.deliver(SignalingMessage(.sessionStarted(sessionID: "session-2", iceServers: [])))
+    #expect(fixture.controller.state.active)
+    #expect(fixture.controller.stateLabel == fixture.controller.state.label)
+    await fixture.controller.disconnect()
+    #expect(fixture.controller.state == .disconnected(.peerEnded))
+    #expect(fixture.controller.stateLabel == "你断开了会话")
 }
 
 @Test(.timeLimit(.minutes(1)))
@@ -7888,7 +7916,7 @@ private enum QueuedShutdownRelease: CaseIterable { case echoed, timesOut, channe
 
     controller.sessionWindowClosed()
     controller.setSessionPictureReady(true)
-    #expect(controller.state == .disconnected(.controllerDisconnected))
+    #expect(controller.state == .disconnected(.peerEnded))
     #expect(replacement.closed)
     let hostID = await controller.shutdown(afterLastWindowClosed: true)
     #expect(hostID == nil)
@@ -7971,7 +7999,7 @@ private enum QueuedShutdownRelease: CaseIterable { case echoed, timesOut, channe
     let controller = fixture.controller
 
     controller.sessionWindowClosed()
-    #expect(controller.state == .disconnected(.controllerDisconnected))
+    #expect(controller.state == .disconnected(.peerEnded))
     #expect(fixture.peer.closed)
     #expect(!fixture.connection.ended)
     let hostID = await controller.shutdown(afterLastWindowClosed: true)
@@ -8230,7 +8258,7 @@ private enum RestoreWindowOpening: CaseIterable { case pending, automatic, manua
     await host.disconnect()
     // Only the Go service reports this end, with `peerEnded`: it does not say who ended the session.
     #expect(fixture.controller.state == .disconnected(.peerEnded))
-    #expect(fixture.controller.state.label == "会话已结束")
+    #expect(fixture.controller.stateLabel == "会话已结束")
     #expect(fixture.controller.hostPermissionError == nil)
 }
 
@@ -8525,7 +8553,8 @@ private let accountHost = Device(role: .host, name: "Mac mini", installationID: 
     #expect(keychain.credential == nil)
     #expect(account.state == .signedOut(reason: nil))
     #expect(connection.sent.contains(SignalingMessage(.sessionEnded(sessionID: "session-1", reason: .peerEnded))))
-    #expect(controller.state == .disconnected(.controllerDisconnected))
+    #expect(controller.state == .disconnected(.peerEnded))
+    #expect(controller.stateLabel == "你断开了会话")
     #expect(peer.closed)
     try #require(await waitFor(loopbackHangLimit) { connection.ended })
     #expect(controller.serverStatus == .failed(.signedOut))
@@ -8553,7 +8582,7 @@ private let accountHost = Device(role: .host, name: "Mac mini", installationID: 
 
     await controller.signOut()
     try #require(await waitFor(loopbackHangLimit) { connection.ended })
-    #expect(controller.state == .disconnected(.controllerDisconnected))
+    #expect(controller.state == .disconnected(.peerEnded))
     #expect(controller.reconnectStartedAt == nil)
     clock.advance(to: 120)
     try await Task.sleep(for: .milliseconds(200))
@@ -8563,7 +8592,7 @@ private let accountHost = Device(role: .host, name: "Mac mini", installationID: 
     // Signing in again does not resume the old session.
     await account.signIn(email: "owner@example.com", password: "correct horse battery")
     try #require(await waitFor(loopbackHangLimit) { connections() == 2 })
-    #expect(controller.state == .disconnected(.controllerDisconnected))
+    #expect(controller.state == .disconnected(.peerEnded))
 }
 
 @Test(.timeLimit(.minutes(1))) @MainActor func aCredentialFromTheOldGoServiceIsNotSentToTheNewAddress() async throws {

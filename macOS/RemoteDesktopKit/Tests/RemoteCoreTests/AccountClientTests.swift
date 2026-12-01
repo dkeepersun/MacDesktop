@@ -125,7 +125,14 @@ private func mapsEveryServerErrorCode(code: String, status: Int, expected: Accou
             .login(email: "owner@example.com", password: "owner password", device: controllerDevice)
         Issue.record("an unreachable server did not throw")
     } catch {
-        guard case .network = error else { Issue.record("unexpected error \(error)"); return }
+        // The kind in Chinese, not the system's wording (DKS-541).
+        #expect(error == .network("Go 服务拒绝连接"))
+        #expect(error.message == "连不上 Go 服务：Go 服务拒绝连接")
+    }
+    let timedOut = FakeAccountTransport(failure: URLError(.timedOut))
+    await #expect(throws: AccountError.network("连接超时")) {
+        try await AccountClient(serverAddress: "desktop.example", transport: timedOut)
+            .login(email: "owner@example.com", password: "owner password", device: controllerDevice)
     }
 }
 

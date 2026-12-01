@@ -9,8 +9,8 @@ public enum GoServiceNetworkFailure: Equatable, Sendable {
     case addressResolution
     case connectionRefused
     case certificate
-    /// The TLS handshake failed for something other than the certificate. The status is for the log.
-    case tlsHandshake(OSStatus?)
+    /// The TLS handshake failed for something other than the certificate.
+    case tlsHandshake
     /// The connection or this Mac's network went away.
     case interrupted
     /// Not a network error this build knows.
@@ -41,7 +41,7 @@ public enum GoServiceNetworkFailure: Equatable, Sendable {
     private init(_ error: NWError) {
         switch error {
         case .dns: self = .addressResolution
-        case let .tls(status): self = Self.isCertificate(status) ? .certificate : .tlsHandshake(status)
+        case let .tls(status): self = Self.isCertificate(status) ? .certificate : .tlsHandshake
         case let .posix(code):
             switch code {
             case .ETIMEDOUT: self = .timeout
@@ -62,7 +62,7 @@ public enum GoServiceNetworkFailure: Equatable, Sendable {
         case .serverCertificateUntrusted, .serverCertificateHasBadDate, .serverCertificateHasUnknownRoot,
              .serverCertificateNotYetValid, .clientCertificateRejected, .clientCertificateRequired:
             self = .certificate
-        case .secureConnectionFailed: self = .tlsHandshake(nil)
+        case .secureConnectionFailed: self = .tlsHandshake
         case .networkConnectionLost, .notConnectedToInternet, .cancelled: self = .interrupted
         default: self = .other
         }
