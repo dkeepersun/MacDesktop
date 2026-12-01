@@ -148,13 +148,15 @@ if [[ ${1:-} == --rollback ]]; then
         stopping=("$log_timer" "${log_timer%.timer}.service" "${stopping[@]}")
     fi
     systemctl stop "${stopping[@]}"
+    # If the restore stops halfway, bring the services back rather than leave them down, and the log
+    # timer too while its unit is there.
+    trap 'systemctl enable --now "${units[@]}" >/dev/null 2>&1 || true
+          if [[ -e /etc/systemd/system/$log_timer ]]; then systemctl enable --now "$log_timer" >/dev/null 2>&1 || true; fi' EXIT
     if [[ -e /etc/systemd/system/$log_timer ]]; then
         # Removing the unit below would leave its timers.target.wants link dangling (DKS-583). A backup
         # with the timer enables it again.
         systemctl disable "$log_timer"
     fi
-    # If the restore stops halfway, bring the services back rather than leave them down.
-    trap 'systemctl enable --now "${units[@]}" >/dev/null 2>&1 || true' EXIT
     # A backup from before DKS-514 has no tmpfiles rule and no log timer; the restore decides whether
     # there are any. Its coturn logs to the journal only, and its Go service reads no turn.log, so the
     # file and the client addresses in it go.

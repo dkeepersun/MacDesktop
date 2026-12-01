@@ -30,7 +30,7 @@ import (
 // its "closed (2nd stage)" line, which coturn writes after the session's last usage line. Session
 // numbers are predictable, so a number is not kept past what proves it is still the same session
 // (DKS-583): one whose credentials expired is forgotten at every poll, and all of them are when lines
-// may have gone unread (forgetAllocations), a "Coturn Version" line among them.
+// of the log went unread (relayTraffic.poll), a "Coturn Version" line among them perhaps.
 
 // Every pattern matches a whole line: the level comes right after the timestamp (and the source position
 // with log-file-line), so a username a client chose, which other lines quote, cannot pass for one of
@@ -177,16 +177,8 @@ func forgetExpiredAllocations(allocations map[string]relayAllocation, now time.T
 	maps.DeleteFunc(allocations, func(_ string, allocation relayAllocation) bool { return allocation.expired(now) })
 }
 
-// forgetAllocations forgets every session, when lines of coturn's log went unread: the file was
-// replaced or emptied by someone else, or skipped in part. coturn may have restarted in them and
-// numbered its sessions from the start again. A session that signed in before is 未归属 from then on.
-func forgetAllocations(allocations map[string]relayAllocation) {
-	clear(allocations)
-}
-
 // authenticateUsage reads lines in order, keeps allocations up to date, and returns the usage lines,
-// each marked authenticated when its session's ALLOCATE succeeded with its username. It first forgets
-// the sessions whose credentials expired, so it does at every poll.
+// each marked authenticated when its session's ALLOCATE succeeded with its username.
 func authenticateUsage(lines []coturnLine, allocations map[string]relayAllocation, now time.Time) []relayUsage {
 	forgetExpiredAllocations(allocations, now)
 	var usages []relayUsage
@@ -196,7 +188,7 @@ func authenticateUsage(lines []coturnLine, allocations map[string]relayAllocatio
 			clear(allocations)
 		case coturnAllocatedLine:
 			if expires, installationID, ok := parseTURNUsername(line.username); ok {
-				rememberAllocation(allocations, line.session, relayAllocation{InstallationID: installationID, Expires: expires}, now)
+				rememberAllocation(allocations, line.session, relayAllocation{InstallationID: installationID, Expires: expires})
 			}
 		case coturnClosedLine:
 			delete(allocations, line.session)
@@ -210,12 +202,8 @@ func authenticateUsage(lines []coturnLine, allocations map[string]relayAllocatio
 	return usages
 }
 
-// rememberAllocation adds a session. When full, it first forgets the sessions whose credentials
-// expired, and when still full the one whose credentials expire first.
-func rememberAllocation(allocations map[string]relayAllocation, session string, allocation relayAllocation, now time.Time) {
-	if _, known := allocations[session]; !known && len(allocations) >= maxRelayAllocations {
-		forgetExpiredAllocations(allocations, now)
-	}
+// rememberAllocation adds a session, forgetting the one whose credentials expire first when full.
+func rememberAllocation(allocations map[string]relayAllocation, session string, allocation relayAllocation) {
 	if _, known := allocations[session]; !known && len(allocations) >= maxRelayAllocations {
 		oldest, oldestExpires := "", int64(0)
 		for key, kept := range allocations {

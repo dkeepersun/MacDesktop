@@ -11,11 +11,16 @@
 #   0  the unit is active (or reloading): the Go service runs.
 #   3  the unit is not active, LSB's "program is not running": inactive, failed, activating while it
 #      waits to restart, deactivating. An unknown unit reads as inactive, so it is 3 too.
-#   1  and anything else: systemctl could not tell, such as the system bus refusing it from this
-#      sandbox (ProtectSystem=strict, User=mac-desktop-turn): systemctl returns EXIT_FAILURE for any
-#      error. 127 is a missing systemctl. (DKS-583)
+#   1  and anything else: systemctl could not tell. systemctl returns EXIT_FAILURE for any error, such
+#      as the system bus refusing it; 127 is a missing systemctl. (DKS-583)
 # Only 3 empties the file. When systemctl could not tell, the Go service may well be running and
 # reading the file, so only the 128 MiB limit applies, and the failure goes to the journal.
+#
+# The sandbox should not make it fail: is-active asks systemd over the system bus, whose socket
+# /run/dbus/system_bus_socket stays reachable under ProtectSystem=strict (read-only mounts refuse
+# writes to files, directories and links, not connect() to a socket), the unit restricts neither
+# address families nor the network, and the bus lets any user read a unit's state. That is checked on
+# EC2 (docs/deploy.md); should it fail all the same, the file is still bounded.
 set -euo pipefail
 
 log=/var/log/mac-desktop-turn/turn.log
@@ -30,16 +35,16 @@ fi
 status=0
 systemctl is-active --quiet mac-desktop.service || status=$?
 case $status in
-    0) go_reads=yes ;;
-    3) go_reads=no ;;
+    0) ;;
+    3)
+        : > "$log"
+        exit 0
+        ;;
     *)
-        go_reads=unknown
         printf 'trim-turn-log: systemctl is-active mac-desktop.service failed (exit status %d); emptying %s only past %d KiB\n' \
             "$status" "$log" "$limit_kib" >&2
         ;;
 esac
-if [[ $go_reads == no ]]; then
-    : > "$log"
-elif [[ -n $(find "$log" -maxdepth 0 -size +"${limit_kib}k") ]]; then
+if [[ -n $(find "$log" -maxdepth 0 -size +"${limit_kib}k") ]]; then
     : > "$log"
 fi

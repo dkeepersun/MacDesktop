@@ -992,6 +992,15 @@ class DeploymentTest(unittest.TestCase):
         self.assertEqual(run(129 << 20, go_running=True), 0, "past 128 MiB the file is emptied all the same")
         self.assertEqual(run(128 << 20, go_running=True), 128 << 20)
         self.assertTrue(all(result.stderr == "" for result in runs), [result.stderr for result in runs])
+        # A symbolic link in place of the file is left alone.
+        log.unlink()
+        target = self.root / "elsewhere"
+        target.write_text("kept")
+        log.symlink_to(target)
+        run_result = subprocess.run(["bash", str(trim)], env={**self.environment, "TEST_TURN_ACTIVE": "0"},
+                                    capture_output=True, text=True, timeout=30)
+        self.assertEqual(run_result.returncode, 0, run_result.stderr)
+        self.assertEqual(target.read_text(), "kept")
 
     def test_trim_turn_log_keeps_the_file_when_systemctl_cannot_tell_whether_the_go_service_runs(self):
         # DKS-583: systemctl in the timer's sandbox may fail, such as when the system bus refuses it. Its
@@ -1011,15 +1020,6 @@ class DeploymentTest(unittest.TestCase):
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertEqual(log.stat().st_size, kept)
                     self.assertIn(f"systemctl is-active mac-desktop.service failed (exit status {status})", result.stderr)
-        # A symbolic link in place of the file is left alone.
-        log.unlink()
-        target = self.root / "elsewhere"
-        target.write_text("kept")
-        log.symlink_to(target)
-        run_result = subprocess.run(["bash", str(trim)], env={**self.environment, "TEST_TURN_ACTIVE": "0"},
-                                    capture_output=True, text=True, timeout=30)
-        self.assertEqual(run_result.returncode, 0, run_result.stderr)
-        self.assertEqual(target.read_text(), "kept")
 
     def test_upgrade_backs_up_and_rollback_restores_the_tmpfiles_rule_and_the_log_timer(self):
         # An installation from before DKS-514 has no tmpfiles rule and no log timer; rolling back to it
@@ -1070,6 +1070,21 @@ class DeploymentTest(unittest.TestCase):
                       "mac-desktop-turn-log.timer", calls)
         self.assertTrue(enabled.is_symlink() and enabled.exists(), "the restored log timer is not enabled")
         self.assertEqual((self.installed / "server").read_text(), "server with relay traffic")
+
+    def test_rollback_that_cannot_disable_the_log_timer_brings_the_services_back(self):
+        # DKS-583: the services are stopped before the log timer is disabled; a failing disable must not
+        # leave them, or the timer, down.
+        self.assertEqual(self.install().returncode, 0)
+        (self.inputs / "server").write_text("server 2")
+        self.assertEqual(self.install().returncode, 0)
+        (self.root / "systemctl.log").unlink()
+        result = self.install_bundle("--rollback", TEST_TURN_ACTIVE="1", TEST_DISABLE_FAIL="1")
+        self.assertNotEqual(result.returncode, 0)
+        calls = self.systemctl_calls()
+        self.assertEqual(calls[-3:], ["disable mac-desktop-turn-log.timer",
+                                      "enable --now mac-desktop.service mac-desktop-turn.service mac-desktop-certificate.timer",
+                                      "enable --now mac-desktop-turn-log.timer"])
+        self.assertTrue((self.units / "mac-desktop-turn-log.timer").exists())
 
     def test_uninstall_removes_the_tmpfiles_rule_the_log_timer_and_coturns_log(self):
         self.assertEqual(self.install().returncode, 0)
@@ -1304,6 +1319,8 @@ elif command == "systemctl":
             print("Failed to connect to bus: Permission denied", file=sys.stderr)
             sys.exit(int(env("TEST_IS_ACTIVE_STATUS")))
         sys.exit(0 if env("TEST_TURN_ACTIVE") == "1" else 3)
+    elif action == "disable" and env("TEST_DISABLE_FAIL") == "1":
+        sys.exit(1)
     elif action in ("enable", "disable"):
         # What WantedBy= does: a link in the target's .wants directory to the unit file.
         units = root / "etc/systemd/system"

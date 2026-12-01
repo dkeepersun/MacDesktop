@@ -1086,7 +1086,7 @@ func TestRememberedAllocationsAreBounded(t *testing.T) {
 	expired := relayAllocation{InstallationID: "old", Expires: now.Add(-2 * time.Hour).Unix()}
 	allocations["expired"] = expired
 	for i := range maxRelayAllocations + 10 {
-		rememberAllocation(allocations, fmt.Sprint(i), relayAllocation{InstallationID: "h", Expires: now.Unix() + int64(i)}, now)
+		rememberAllocation(allocations, fmt.Sprint(i), relayAllocation{InstallationID: "h", Expires: now.Unix() + int64(i)})
 	}
 	if len(allocations) != maxRelayAllocations {
 		t.Errorf("%d allocations remembered; want at most %d", len(allocations), maxRelayAllocations)

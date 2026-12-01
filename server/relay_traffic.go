@@ -170,7 +170,9 @@ func (t *relayTraffic) poll(attribute func([]relayUsage) []relayCharge) {
 	}
 	now := t.now()
 	if batch.reread || batch.skipped > 0 {
-		forgetAllocations(allocations)
+		// Lines went unread, and coturn may have restarted in them and numbered its sessions from the
+		// start again (DKS-583): forget every session. One that signed in before is 未归属 from then on.
+		clear(allocations)
 	}
 	read := relayLogRead{malformed: batch.malformed, skipped: batch.skipped, position: batch.position, allocations: allocations}
 	if !t.apply(attribute(authenticateUsage(batch.lines, allocations, now)), read) || !batch.emptiable {
@@ -187,8 +189,8 @@ func (t *relayTraffic) poll(attribute func([]relayUsage) []relayCharge) {
 	allocations = maps.Clone(allocations)
 	charges := attribute(authenticateUsage(tail.lines, allocations, now))
 	if tail.skipped > 0 {
-		// What went unread comes after the tail's lines.
-		forgetAllocations(allocations)
+		// The same, for what went unread after the tail's lines.
+		clear(allocations)
 	}
 	read = relayLogRead{malformed: tail.malformed, skipped: tail.skipped, allocations: allocations,
 		position: relayLogPosition{Inode: batch.position.Inode, EmptiedAt: now.UTC()}}
