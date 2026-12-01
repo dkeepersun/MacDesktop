@@ -69,7 +69,9 @@ import Testing
             if let video = report.inboundVideo, let frames = video.framesDecoded,
                let quality = report.decodedVideoQuality,
                let measuredFrom = quality.measuredFrom, measuredFrom != previousMeasurement {
-                if let measuredDuration = quality.clarityDuration {
+                // WebRTC can report the decoded frame size a moment after the decoder callback records clarity.
+                if let measuredDuration = quality.clarityDuration, let width = video.frameWidth,
+                   let height = video.frameHeight {
                     let decodedAt = measuredFrom + measuredDuration
                     let wallTimeToDecode = max(.zero, start.duration(to: decodedAt))
                     let encodedUntilClear = timeline.framesUntilClear(from: firstFrame)
@@ -83,8 +85,7 @@ import Testing
                         #expect(wallTimeToDecode <= budget, "Host frames: \(timeline.describe(since: start))")
                         #expect(measuredDuration >= .zero && measuredDuration <= budget)
                     }
-                    #expect(video.frameWidth == 1920)
-                    #expect(video.frameHeight == 1080)
+                    #expect(width == 1920 && height == 1080)
                     print("DKS-268 clarity: QP=\(quality.qp), mean QP=\(quality.averageQP), "
                           + "frames=\(encodedUntilClear.map(String.init) ?? "?"), receiver=\(measuredDuration), "
                           + "estimated=\(quality.isClarityDurationEstimated), capture-to-decode=\(wallTimeToDecode)")
