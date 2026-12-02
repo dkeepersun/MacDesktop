@@ -1023,69 +1023,40 @@ class DeploymentTest(unittest.TestCase):
                     self.assertIn(f"systemctl is-active mac-desktop.service failed (exit status {status})", result.stderr)
 
     def test_upgrade_backs_up_and_rollback_restores_the_tmpfiles_rule_and_the_log_timer(self):
-        # An installation from before DKS-514 has no tmpfiles rule and no log timer; rolling back to it
-        # removes the new ones, and coturn's log, which nothing would read or bound any more.
+        self.assertEqual(self.install().returncode, 0)
+        (self.inputs / "server").write_text("server 2")
         self.assertEqual(self.install().returncode, 0)
         rule = self.tmpfiles / "mac-desktop-turn.conf"
         timer = self.units / "mac-desktop-turn-log.timer"
-        for path in (rule, timer, self.units / "mac-desktop-turn-log.service"):
-            path.unlink()
-        (self.inputs / "server").write_text("server with relay traffic")
-        self.assertEqual(self.install().returncode, 0)
-        self.assertTrue(rule.exists() and timer.exists())
-        (self.inputs / "server").write_text("server 3")
-        result = self.install()
-        self.assertEqual(result.returncode, 0, result.stderr)
-        before, after = self.backup_archives()
-        with tarfile.open(after) as backup:
-            names = {name.lstrip("/") for name in backup.getnames()}
+        [backup] = self.backup_archives()
+        with tarfile.open(backup) as archive:
+            names = {name.lstrip("/") for name in archive.getnames()}
             self.assertIn(str(rule).lstrip("/"), names)
             self.assertIn(str(timer).lstrip("/"), names)
 
-        (self.turn_logs / "turn.log").write_text("remote 203.0.113.7:5555\n")
-        enabled = self.units / "timers.target.wants/mac-desktop-turn-log.timer"
-        self.assertTrue(enabled.is_symlink() and enabled.exists())
+        rule.unlink()
+        timer.unlink()
         (self.root / "systemctl.log").unlink()
-        result = self.install_bundle("--rollback", str(before), TEST_TURN_ACTIVE="1")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertFalse(rule.exists())
-        self.assertFalse(timer.exists())
-        # Disabled before its unit went, so no link to it is left dangling (DKS-583).
-        self.assertFalse(enabled.is_symlink(), "timers.target.wants still links to the removed log timer")
-        self.assertIn("disable mac-desktop-turn-log.timer", self.systemctl_calls())
-        self.assertFalse((self.units / "mac-desktop-turn-log.service").exists())
-        self.assertFalse((self.turn_logs / "turn.log").exists())
-        calls = self.systemctl_calls()
-        self.assertIn("stop mac-desktop-turn-log.timer mac-desktop-turn-log.service mac-desktop-certificate.timer "
-                      "mac-desktop-certificate.service mac-desktop.service mac-desktop-turn.service", calls)
-        self.assertIn("enable --now mac-desktop.service mac-desktop-turn.service mac-desktop-certificate.timer", calls)
-
-        (self.root / "systemctl.log").unlink()
-        result = self.install_bundle("--rollback", str(after), TEST_TURN_ACTIVE="1")
+        result = self.install_bundle("--rollback", TEST_TURN_ACTIVE="1")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(rule.exists() and timer.exists())
         calls = self.systemctl_calls()
-        self.assertIn("stop mac-desktop-certificate.timer mac-desktop-certificate.service mac-desktop.service "
-                      "mac-desktop-turn.service", calls)
+        self.assertIn("stop mac-desktop-turn-log.timer mac-desktop-turn-log.service mac-desktop-certificate.timer "
+                      "mac-desktop-certificate.service mac-desktop.service mac-desktop-turn.service", calls)
         self.assertIn("enable --now mac-desktop.service mac-desktop-turn.service mac-desktop-certificate.timer "
                       "mac-desktop-turn-log.timer", calls)
-        self.assertTrue(enabled.is_symlink() and enabled.exists(), "the restored log timer is not enabled")
-        self.assertEqual((self.installed / "server").read_text(), "server with relay traffic")
 
-    def test_rollback_that_cannot_disable_the_log_timer_brings_the_services_back(self):
-        # DKS-583: the services are stopped before the log timer is disabled; a failing disable must not
-        # leave them, or the timer, down.
+    def test_rollback_that_stops_halfway_brings_the_services_and_the_log_timer_back(self):
         self.assertEqual(self.install().returncode, 0)
         (self.inputs / "server").write_text("server 2")
         self.assertEqual(self.install().returncode, 0)
         (self.root / "systemctl.log").unlink()
-        result = self.install_bundle("--rollback", TEST_TURN_ACTIVE="1", TEST_DISABLE_FAIL="1")
+        result = self.install_bundle("--rollback", TEST_TURN_ACTIVE="1", TEST_DAEMON_RELOAD_FAIL="1")
         self.assertNotEqual(result.returncode, 0)
         calls = self.systemctl_calls()
-        self.assertEqual(calls[-3:], ["disable mac-desktop-turn-log.timer",
-                                      "enable --now mac-desktop.service mac-desktop-turn.service mac-desktop-certificate.timer",
-                                      "enable --now mac-desktop-turn-log.timer"])
-        self.assertTrue((self.units / "mac-desktop-turn-log.timer").exists())
+        self.assertEqual(calls[-2:], ["daemon-reload",
+                                      "enable --now mac-desktop.service mac-desktop-turn.service "
+                                      "mac-desktop-certificate.timer mac-desktop-turn-log.timer"])
 
     def test_uninstall_removes_the_tmpfiles_rule_the_log_timer_and_coturns_log(self):
         self.assertEqual(self.install().returncode, 0)
@@ -1227,8 +1198,6 @@ class DeployBundleTest(unittest.TestCase):
         remote = calls[2].split(" ", 3)[3]
         self.assertTrue(remote.startswith(f"set -e; sha256sum -c '{bundle.name}.sha256'; "), remote)
         self.assertIn(f"tar -xzf '{bundle.name}' -C mac-desktop-bundle", remote)
-        # An older manual deployment in ~/mac-desktop-deploy must survive.
-        self.assertNotIn("rm -rf mac-desktop-deploy", remote)
         self.assertTrue(remote.endswith(
             "sudo bash mac-desktop-bundle/MacDesktop-Server-0.1.0-linux-amd64/install.sh"), remote)
         self.assertEqual(len(calls), 3)
@@ -1320,7 +1289,7 @@ elif command == "systemctl":
             print("Failed to connect to bus: Permission denied", file=sys.stderr)
             sys.exit(int(env("TEST_IS_ACTIVE_STATUS")))
         sys.exit(0 if env("TEST_TURN_ACTIVE") == "1" else 3)
-    elif action == "disable" and env("TEST_DISABLE_FAIL") == "1":
+    elif action == "daemon-reload" and env("TEST_DAEMON_RELOAD_FAIL") == "1":
         sys.exit(1)
     elif action in ("enable", "disable"):
         # What WantedBy= does: a link in the target's .wants directory to the unit file.

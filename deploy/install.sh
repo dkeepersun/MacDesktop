@@ -31,10 +31,7 @@ is larger than 128 MiB; when systemctl cannot tell whether the Go service is run
 Run DNS-01 certificate issuance/renewal and publish the certificate pair.
 Restart mac-desktop.service and mac-desktop-turn.service and wait for HTTPS, TURN, and TURN over TLS.
 Enable both services and the certificate timer.
---rollback restores the most recent backup (or the given one) and restarts the services.
---rollback deletes coturn's turn.log, which an installation from before it is not read by anything.
---rollback disables mac-desktop-turn-log.timer before removing its units; a backup that has the timer enables
-it again.
+--rollback restores the most recent backup (or the given one) and restarts the services and the log timer.
 --uninstall (uninstall.sh) stops and disables the services and the timers, removes the units, the tmpfiles rule,
 coturn's log directory and /usr/local/lib/mac-desktop, and keeps the configuration, data, certificates,
 backups, and system users.
@@ -142,30 +139,12 @@ if [[ ${1:-} == --rollback ]]; then
     flock -x 9
     # Keep what is being replaced, in case the rollback itself has to be undone.
     archive_installation "$backup_dir/pre-rollback.tar.gz"
-    units=(mac-desktop.service mac-desktop-turn.service mac-desktop-certificate.timer)
-    stopping=(mac-desktop-certificate.timer mac-desktop-certificate.service mac-desktop.service mac-desktop-turn.service)
-    if [[ -e /etc/systemd/system/$log_timer ]]; then
-        stopping=("$log_timer" "${log_timer%.timer}.service" "${stopping[@]}")
-    fi
-    systemctl stop "${stopping[@]}"
-    # If the restore stops halfway, bring the services back rather than leave them down, and the log
-    # timer too while its unit is there.
-    trap 'systemctl enable --now "${units[@]}" >/dev/null 2>&1 || true
-          if [[ -e /etc/systemd/system/$log_timer ]]; then systemctl enable --now "$log_timer" >/dev/null 2>&1 || true; fi' EXIT
-    if [[ -e /etc/systemd/system/$log_timer ]]; then
-        # Removing the unit below would leave its timers.target.wants link dangling (DKS-583). A backup
-        # with the timer enables it again.
-        systemctl disable "$log_timer"
-    fi
-    # A backup from before DKS-514 has no tmpfiles rule and no log timer; the restore decides whether
-    # there are any. Its coturn logs to the journal only, and its Go service reads no turn.log, so the
-    # file and the client addresses in it go.
-    rm -f -- "$tmpfiles_conf" "/etc/systemd/system/$log_timer" "/etc/systemd/system/${log_timer%.timer}.service" \
-        "$turn_log_dir/turn.log"
+    units=(mac-desktop.service mac-desktop-turn.service mac-desktop-certificate.timer "$log_timer")
+    systemctl stop "$log_timer" "${log_timer%.timer}.service" mac-desktop-certificate.timer \
+        mac-desktop-certificate.service mac-desktop.service mac-desktop-turn.service
+    # If the restore stops halfway, bring the services back rather than leave them down.
+    trap 'systemctl enable --now "${units[@]}" >/dev/null 2>&1 || true' EXIT
     tar -xpPzf "$backup"
-    if [[ -e /etc/systemd/system/$log_timer ]]; then
-        units+=("$log_timer")
-    fi
     rm -f -- "$in_progress"
     # A certificate renewed after the backup leaves a version directory nothing points to.
     current=$(readlink -- "$config_dir/tls/current" 2>/dev/null || true)

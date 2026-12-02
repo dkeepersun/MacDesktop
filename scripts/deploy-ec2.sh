@@ -89,7 +89,6 @@ fi
 
 scp -q "$bundle" "$checksum" "$target:"
 # Check the copy, then unpack into ~/mac-desktop-bundle, replacing the previous bundle only.
-# (~/mac-desktop-deploy may hold an older manual deployment and is left alone.)
 # $name and $package expand here on purpose: they were checked against the package name pattern above.
 # shellcheck disable=SC2029
 ssh "$tty_option" "$target" "set -e; sha256sum -c '$name.sha256'; rm -rf mac-desktop-bundle; mkdir mac-desktop-bundle; tar -xzf '$name' -C mac-desktop-bundle; rm -f '$name' '$name.sha256'; sudo bash mac-desktop-bundle/$package/install.sh"
