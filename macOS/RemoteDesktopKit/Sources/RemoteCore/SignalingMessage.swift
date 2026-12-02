@@ -64,7 +64,7 @@ public struct Device: Codable, Equatable, Sendable {
     public let name: String
     public let installationID: String
     public let online: Bool
-    /// What an online host reported (DKS-276). Empty for controllers, offline hosts and hosts that predate it.
+    /// What an online host reported (DKS-276). Empty for controllers, offline hosts and hosts with nothing to report.
     public let status: [HostStatus]
     /// The controller in a session with this host, while the host reports its state.
     public let inUseBy: DeviceReference?

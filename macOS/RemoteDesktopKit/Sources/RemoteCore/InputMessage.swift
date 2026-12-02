@@ -1,7 +1,7 @@
 import CoreGraphics
 import Foundation
 
-/// A mouse button on the wire. Hosts that predate a button cannot decode its messages and drop them,
+/// A mouse button on the wire. A message with a button the host does not know does not decode and is dropped,
 /// so the session keeps working without it.
 public enum MouseButton: String, Codable, CaseIterable, Sendable {
     case left, right, middle, back, forward

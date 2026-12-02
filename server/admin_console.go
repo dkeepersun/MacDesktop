@@ -83,7 +83,7 @@ type consoleDevice struct {
 	InstallationID string
 	Name           string
 	AppVersion     string
-	// ProtocolVersion is 0 for apps that predate DKS-257 and for devices not seen since a restart.
+	// ProtocolVersion is 0 for a registration without one and for devices not seen since a restart.
 	ProtocolVersion int
 	Online          bool
 	LastSeen        time.Time

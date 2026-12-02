@@ -25,7 +25,7 @@ const maxOSVersionBytes = 64
 var minimumAppVersionPattern = regexp.MustCompile(`^[0-9][0-9A-Za-z.+-]{0,31}$`)
 
 type versionRequirement struct {
-	protocol int    // 0 also accepts registrations that predate protocol versions
+	protocol int    // 0 also accepts registrations without a protocol version
 	app      string // the first App version that speaks protocol
 }
 
@@ -55,8 +55,7 @@ func (requirement versionRequirement) rejects(message *registration) bool {
 	return message.ProtocolVersion >= 0 && message.ProtocolVersion < requirement.protocol
 }
 
-// closeReason is the prompt itself: Apps that predate DKS-257 show a close reason's text as is.
-// Newer Apps read the version back from it. It fits the 123-byte WebSocket limit because the
+// closeReason is the prompt itself, and the Apps read the version back from it. It fits the 123-byte WebSocket limit because the
 // App version is at most 32 bytes.
 func (requirement versionRequirement) closeReason() string {
 	return "请升级到 " + requirement.app + " 或更高版本"

@@ -22,8 +22,7 @@ public enum InputChannelEvent: Sendable {
 /// quits the host (DKS-483).
 ///
 /// The peer belongs to one session, so the notice needs no session ID. It reaches the other end while the
-/// Go service is unreachable. An App that predates this message drops it like any other unknown
-/// input-channel message, and controllers before DKS-483 ignore it.
+/// Go service is unreachable.
 package struct SessionEndNotice: Codable, Sendable {
     private enum Kind: String, Codable { case sessionEnd }
     package static let maxFrameBytes = 64

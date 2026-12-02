@@ -34,8 +34,8 @@ public struct HostCardStatus: Equatable, Sendable {
 }
 
 extension Device {
-    /// What the host reported, the one that matters most first. Empty for offline hosts, hosts that predate
-    /// DKS-276, and the session the viewing controller itself has with the host.
+    /// What the host reported, the one that matters most first. Empty for offline hosts, hosts with nothing to
+    /// report, and the session the viewing controller itself has with the host.
     func cardStatus(viewedBy installationID: String) -> [HostCardStatus] {
         guard role == .host, online else { return [] }
         typealias Label = HostCardStatus.Label

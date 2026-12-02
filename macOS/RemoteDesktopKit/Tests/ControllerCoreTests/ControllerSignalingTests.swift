@@ -4184,7 +4184,7 @@ private let loopbackHangLimit: Duration = .seconds(15)
         #expect(host.state == .disconnected(.peerEnded))
     }
     let reason: DisconnectReason = quits ? .hostDisconnected : .hostEndedSession
-    // Before DKS-483 the controller reconnected here for up to 60 seconds.
+    // An end on purpose does not start the 60-second reconnect.
     try #require(await waitFor(loopbackHangLimit) { !controller.state.active })
     #expect(controller.state == .disconnected(reason))
     #expect(controller.reconnectStartedAt == nil)
@@ -7556,7 +7556,7 @@ private enum OfflineSessionEnd: CaseIterable { case closeWindow, disconnect, qui
     if hostCloses {
         fixture.peer.onInput?(.closed)
     } else {
-        // A host that predates the notice never closes its peer.
+        // A host that does not answer never closes its peer.
         clock.advance(to: .milliseconds(299))
         await mainQueueTurn(afterMilliseconds: 25)
         #expect(!fixture.peer.closed)
@@ -8726,7 +8726,7 @@ private let accountHost = Device(role: .host, name: "Mac mini", installationID: 
 
     try await connection.deliver(SignalingMessage(.deviceList([host([])])))
     #expect(labels() == [])
-    // A host that predates DKS-276, or went offline, shows only its online state.
+    // A host with nothing to report, or one that went offline, shows only its online state.
     try await connection.deliver(SignalingMessage(.deviceList([host([.screenLocked], online: false)])))
     #expect(labels() == [])
 }

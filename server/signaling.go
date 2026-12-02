@@ -36,8 +36,8 @@ type registeredDevice struct {
 	connectionOrder uint64
 	peer            *peer
 	sessions        map[string]*session
-	// What an online host last reported about itself (DKS-276). reportsState stays false for hosts
-	// that predate it, whose entries in device lists keep only the online state.
+	// What an online host last reported about itself (DKS-276). reportsState stays false until the
+	// host first reports; until then its entry in device lists keeps only the online state.
 	status          []string
 	reportsState    bool
 	endReports      map[deviceID]sessionEnded

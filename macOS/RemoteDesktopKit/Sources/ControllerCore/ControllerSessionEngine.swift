@@ -236,9 +236,9 @@ enum MouseInputDropReason: String {
     private var sessionEndedByUser = false
     /// The host of the session that ended last, which 「重新连接」 asks again (DKS-543).
     private var endedSessionHostID: String?
-    /// The host ended the last session to install an update (DKS-504). It still sends `hostEndedSession`, as hosts
-    /// before DKS-543 do, and reports `updating` to the Go service just before; the device list with it may arrive
-    /// before or after the end, and the host goes offline soon after, so this keeps it.
+    /// The host ended the last session to install an update (DKS-504). It sends `hostEndedSession` and reports
+    /// `updating` to the Go service just before; the device list with it may arrive before or after the end, and the
+    /// host goes offline soon after, so this keeps it.
     private var endedForHostUpdate = false
     @ObservationIgnored private var sessionEndedAt: ContinuousClock.Instant?
     /// How long after the end an `updating` report still explains it. A host installs only after five idle minutes
@@ -2100,7 +2100,7 @@ enum MouseInputDropReason: String {
     }
 
     /// The app exits right after shutdown, so keep the peer open until the host closes its side, which lets
-    /// SCTP retransmit a lost notice. A host that predates the notice never closes, so the wait is short.
+    /// SCTP retransmit a lost notice. A host that is unreachable never closes, so the wait is short.
     private func waitForHostToEndSession() async {
         guard inputChannelState == .open else { return }
         let (hostClosed, completion) = AsyncStream.makeStream(of: Void.self)

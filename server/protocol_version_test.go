@@ -18,7 +18,7 @@ func startVersionTestServer(t *testing.T, minimumProtocol, minimumApp string) st
 	return startRegistryTestServer(t).URL
 }
 
-// Apps that predate DKS-257 show a close reason's text as is, so the reason is the prompt itself.
+// The close reason is the prompt itself; the Apps read the version back from it.
 func expectUpgradeRequired(t *testing.T, connection *websocket.Conn, wantReason string) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)

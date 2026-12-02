@@ -79,7 +79,7 @@ func TestARegistrationWithoutAnOSVersionRegistersAsBefore(t *testing.T) {
 		OSVersion: "Version 26.1 (Build 25B78)",
 	})
 	receive[deviceList](t, controller)
-	// An App from before DKS-511 sends no osVersion.
+	// The host registers without osVersion, so its row shows —.
 	host := dialPeer(t, c.server)
 	send(t, host, map[string]any{
 		"type": typeRegisterHost, "name": "Mac mini", "installationId": "host-1",

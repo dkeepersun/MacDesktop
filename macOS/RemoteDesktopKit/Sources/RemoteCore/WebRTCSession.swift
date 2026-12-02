@@ -258,7 +258,7 @@ enum WebRTCError: Error {
 
     private func openRefinementFeedback() {
         guard refinementReceipts != nil, videoRefinementChannel == nil, sharedDisplaySender == nil else { return }
-        // The controller opens this optional channel, so an older controller never enables delivery retries.
+        // The controller opens this channel; until it is open, the host sends no delivery retries.
         try? createDataChannel(label: SessionDataChannelLabel.videoRefinement.rawValue)
         guard let channel = videoRefinementChannel else { return }
         sendRefinementReceipts = Task { [receipts = decodedQuality.refinementReceipts.stream] in

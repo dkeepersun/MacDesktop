@@ -37,7 +37,6 @@ public struct ControllerScreen: Codable, Equatable, Sendable {
 /// The controller's picture settings for the shared display, sent on the input channel.
 ///
 /// The controller sends the whole request when the input channel opens and again after each change.
-/// A host that predates this message drops it like any other unknown input-channel message.
 public struct SessionVideoRequest: Codable, Equatable, Sendable {
     private enum Kind: String, Codable { case sessionVideo }
     package static let maxFrameBytes = 256
@@ -47,7 +46,6 @@ public struct SessionVideoRequest: Codable, Equatable, Sendable {
     public let paused: Bool
     /// Asks the host to switch the shared display to a mode shaped like the controller's full screen (DKS-269).
     /// Absent outside full screen or with the setting off, and the host then restores its own mode.
-    /// Hosts before DKS-269 ignore the field and keep applying `priority` and `paused`.
     public let matchScreen: ControllerScreen?
 
     public init(priority: SessionVideoPriority, paused: Bool, matchScreen: ControllerScreen? = nil) {

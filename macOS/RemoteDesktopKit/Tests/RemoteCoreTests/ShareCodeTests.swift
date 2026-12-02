@@ -30,7 +30,7 @@ import Testing
     let saved = try #require(String(data: JSONEncoder().encode(codes), encoding: .utf8))
     #expect(saved.contains("credentialDigest"))
     #expect(!saved.contains(#""c""#))
-    // Codes saved before DKS-520 carry no credential and no longer load.
+    // Stored codes without a credential do not load.
     let old = #"{"accountId":"B","serverAddress":"https://desktop.example:9443","entries":[{"code":"7K3M-Q9TD-2XWB"}]}"#
     #expect((try? JSONDecoder().decode(SharedHostCodes.self, from: Data(old.utf8))) == nil)
 }

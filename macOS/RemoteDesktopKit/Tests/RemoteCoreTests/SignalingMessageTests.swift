@@ -151,7 +151,7 @@ func rejectsMalformedInput(json: String) {
     #expect(MouseButton(buttonNumber: -1) == nil)
 }
 
-/// A host that predates a button cannot decode its messages. The input channel drops them
+/// A host that does not know a button cannot decode its messages. The input channel drops them
 /// without failing, so the session and the input after them keep working.
 @Test func inputChannelDropsAButtonItDoesNotKnowAndKeepsReading() throws {
     var receiver = InputChannelReceiver()

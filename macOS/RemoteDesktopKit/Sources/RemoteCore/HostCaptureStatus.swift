@@ -89,9 +89,8 @@ public enum HostDisplayChange: String, Codable, Sendable {
 
 /// The host's capture state, sent on the input channel when it changes and when the channel opens.
 ///
-/// A missing `interruption` means capture works again. A controller that predates this message
-/// drops it like any other unknown input-channel message. `displayChange` is set while the host restarts
-/// capture for a display changed on the Mac mini; controllers that predate it ignore the field.
+/// A missing `interruption` means capture works again. `displayChange` is set while the host restarts
+/// capture for a display changed on the Mac mini.
 public struct HostCaptureStatus: Codable, Equatable, Sendable {
     private enum Kind: String, Codable { case hostCaptureStatus }
     package static let maxFrameBytes = 256

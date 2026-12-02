@@ -2070,8 +2070,8 @@ public enum HostSessionState: Equatable, Sendable {
         statusReports = nil
     }
 
-    /// Sends the host's state when it changed. A newly registered host leaves out an empty one, so it looks like
-    /// a host that predates DKS-276 until there is something to show.
+    /// Sends the host's state when it changed. A newly registered host leaves out an empty one until there is
+    /// something to show.
     private func reportStatus() {
         thumbnails?.conditionsChanged()
         guard let reports = statusReports, !isShuttingDown else { return }

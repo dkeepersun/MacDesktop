@@ -577,7 +577,7 @@ struct HostSetup: View {
     }
 
     /// A host set up before and refused later, for example after the Go service was upgraded: not a step, so a banner
-    /// (DKS-547).
+    /// above the steps (DKS-547).
     private func updateBanner(_ requirement: String) -> some View {
         HostWindowBanner("需要更新主机") {
             Text(requirement)

@@ -115,11 +115,11 @@ type registration struct {
 	// A host that offers share codes says so, and is then told about its code after registering.
 	SupportsShareCodes bool           `json:"supportsShareCodes,omitempty"`
 	SessionResume      *sessionResume `json:"sessionResume,omitempty"`
-	// Registrations without a version predate DKS-257 and count as protocol 0.
+	// A registration without a version counts as protocol 0 for the minimum version check (DKS-257).
 	ProtocolVersion int    `json:"protocolVersion,omitempty"`
 	AppVersion      string `json:"appVersion,omitempty"`
-	// The macOS version, as ProcessInfo.operatingSystemVersionString words it (DKS-511). Apps before
-	// it send none; the admin console then shows —.
+	// The macOS version, as ProcessInfo.operatingSystemVersionString words it (DKS-511). Without it
+	// the admin console shows —.
 	OSVersion string `json:"osVersion,omitempty"`
 }
 
@@ -136,7 +136,7 @@ type device struct {
 	Name           string     `json:"name"`
 	InstallationID string     `json:"installationId"`
 	Online         bool       `json:"online"`
-	// Only for an online host that reports its state (DKS-276); apps that predate it ignore both fields.
+	// Only for an online host that reports its state (DKS-276).
 	Status  []string   `json:"status,omitempty"`
 	InUseBy *deviceRef `json:"inUseBy,omitempty"`
 	// A host of another account that a share code grants this controller (DKS-508).

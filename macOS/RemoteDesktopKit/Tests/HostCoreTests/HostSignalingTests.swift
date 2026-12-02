@@ -5533,7 +5533,7 @@ private let accountServerAddress = "https://desktop.example:9443"
 }
 
 /// Registers, then stays open until closed, or throws `exit` when given one. It sends nothing after the registration,
-/// like a Go service that predates share codes, or one whose `shareCodeState` has not arrived yet.
+/// like a Go service whose `shareCodeState` has not arrived yet.
 @MainActor private final class AccountSocket: SignalingConnection {
     private let closed = AsyncStream.makeStream(of: Void.self)
     private(set) var sent: [SignalingMessage] = []
@@ -6223,7 +6223,7 @@ private func hostStates(in sent: [SignalingMessage]) -> [[HostStatus]] {
     )
     let signaling = Task { try? await host.runSignaling(on: connection, name: "Mac mini", installationID: "host") }
     try await waitFor { !connection.sent.isEmpty }
-    // Nothing to report yet: an idle, unlocked host looks like one that predates DKS-276.
+    // Nothing to report yet: an idle, unlocked host sends no state.
     #expect(hostStates(in: connection.sent) == [])
 
     lock.isLocked = true
