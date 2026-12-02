@@ -13,8 +13,7 @@ public enum DisconnectReason: String, Codable, Sendable {
     case hostAccessibilityMissing
     case hostScreenRecordingMissing
     /// Direct and relayed paths both failed before the input channel opened: the Go service issued no TURN
-    /// server, or it did and no relayed path worked either (DKS-273). Both peers send these to a Go service
-    /// that announces protocol 2 or later.
+    /// server, or it did and no relayed path worked either (DKS-273).
     case relayNotConfigured
     case relayUnreachable
     /// The controller derives these when its 60-second reconnect budget or its signaling ends a session, and
@@ -46,13 +45,9 @@ public enum DisconnectReason: String, Codable, Sendable {
         return issuesRelay ? .relayUnreachable : .relayNotConfigured
     }
 
-    /// The reason to send to the Go service. Go services before protocol 2 close the connection with 1008 for
-    /// a reason they do not know, so they get `networkInterrupted`. `nil` is a Go service not heard from yet,
-    /// such as while registering. Reasons only the controller derives never leave the App.
-    package func reported(toServiceProtocol version: Int?) -> DisconnectReason {
+    /// The reason to send to the Go service. Reasons only the controller derives never leave the App.
+    package var reportedToGoService: DisconnectReason {
         switch self {
-        case .relayNotConfigured, .relayUnreachable:
-            (version ?? 0) >= SignalingMessage.detailedReasonsProtocolVersion ? self : .networkInterrupted
         case .hostOffline, .serverUnreachable, .reconnectTimedOut: .networkInterrupted
         default: self
         }
@@ -224,11 +219,8 @@ public struct SessionStats: Codable, Equatable, Sendable {
 }
 
 public struct SignalingMessage: Codable, Equatable, Sendable {
-    /// Registrations carry it. Unversioned registrations predate DKS-257 and count as protocol 0.
-    /// Protocol 2 understands the relay reasons (DKS-273); the Go service turns them into
-    /// `networkInterrupted` for devices that register with an older protocol.
+    /// Registrations carry it, for the Go service's minimum protocol version (DKS-257, close code 4006).
     package static let currentProtocolVersion = 2
-    package static let detailedReasonsProtocolVersion = 2
     package static let appVersion = appVersion(of: .main)
 
     /// Registrations carry it for the admin console (DKS-511), such as "Version 26.1 (Build 25B78)".

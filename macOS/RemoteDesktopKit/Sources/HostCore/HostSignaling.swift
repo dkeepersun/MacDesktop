@@ -15,7 +15,7 @@ public enum HostGoServiceConnectionState: Equatable {
 
 /// The host's share code (DKS-488) as the setup window shows it.
 public struct HostShareCodeStatus: Equatable, Sendable {
-    /// The Go service this host is registered with offers share codes: it said which code is current.
+    /// The Go service this host is registered with said which code is current, so codes can be made.
     public var available = false
     /// The current code, as `XXXX-XXXX-XXXX`; `nil` before the host creates one.
     public var code: String?
@@ -182,8 +182,7 @@ public enum HostSignInNotice: Equatable, Sendable {
         registeredCredential = nil
         // The share code belongs to the credential, which signing out gives up: the Go service deletes it when the
         // final message says so, and revokes it from the controllers that use it (DKS-488). Right after a reconnect
-        // the Go service has not said yet whether it offers share codes; a host that keeps a code sends it anyway,
-        // since a Go service that predates share codes ignores the message (DKS-499).
+        // the Go service has not said yet which code is current; a host that keeps a code sends it anyway (DKS-499).
         let deletesShareCode = shareCode.available || (connectionState == .connected && keptShareCode != nil)
         keep(nil)
         shareCode = HostShareCodeStatus()

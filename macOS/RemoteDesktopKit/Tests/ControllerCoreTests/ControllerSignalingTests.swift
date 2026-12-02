@@ -7242,12 +7242,9 @@ private final class InputTestVideoSink: SharedDisplayVideoSink {
     #expect(fixture.connection.sent.filter { $0.kind == .sessionRequest }.count == 2)
 }
 
-/// What the Go service sends: protocol 2 or later understands the relay reasons (DKS-273).
-private func goSessionStart(_ id: String, iceServers: [ICEServer] = [], serviceProtocol: Int?) throws -> SignalingMessage {
-    let start = SignalingMessage(.sessionStarted(sessionID: id, iceServers: iceServers))
-    var json = try #require(try JSONSerialization.jsonObject(with: JSONEncoder().encode(start)) as? [String: Any])
-    json["protocolVersion"] = serviceProtocol
-    return try JSONDecoder().decode(SignalingMessage.self, from: JSONSerialization.data(withJSONObject: json))
+/// What the Go service sends to start a session.
+private func goSessionStart(_ id: String, iceServers: [ICEServer] = []) -> SignalingMessage {
+    SignalingMessage(.sessionStarted(sessionID: id, iceServers: iceServers))
 }
 
 /// Whether the controller logged `message` since `date`, as a diagnostics export reads the log.
@@ -7270,18 +7267,14 @@ private extension FakeSignalingConnection {
     }
 }
 
-@Test(.timeLimit(.minutes(1)), arguments: [nil, 1, 2] as [Int?], [false, true])
-@MainActor func controllerNamesTheRelayWhenICEFailsBeforeTheSessionIsEstablished(
-    serviceProtocol: Int?, issuesRelay: Bool
-) async throws {
+@Test(.timeLimit(.minutes(1)), arguments: [false, true])
+@MainActor func controllerNamesTheRelayWhenICEFailsBeforeTheSessionIsEstablished(issuesRelay: Bool) async throws {
     let since = Date.now
     let fixture = try await ControllerFixture()
     defer { fixture.connection.finish() }
     let relay = [ICEServer(urls: ["turns:relay.example.test:5349?transport=tcp"], username: "u", credential: "c")]
     try #require(await fixture.controller.requestSession(with: fixture.host))
-    try await fixture.connection.deliver(goSessionStart(
-        "session-1", iceServers: issuesRelay ? relay : [], serviceProtocol: serviceProtocol
-    ))
+    try await fixture.connection.deliver(goSessionStart("session-1", iceServers: issuesRelay ? relay : []))
     await fixture.peer.onPathChange?(.iceFailed)
 
     let reason: DisconnectReason = issuesRelay ? .relayUnreachable : .relayNotConfigured
@@ -7289,9 +7282,7 @@ private extension FakeSignalingConnection {
     #expect(fixture.controller.state.label == (issuesRelay
         ? "已断开（无法建立连接：直连不通，也连不上 TURN 中继）"
         : "已断开（无法建立连接：直连不通，Go 服务没有配置 TURN 中继）"))
-    // A Go service before protocol 2 closes the connection with 1008 for a reason it does not know.
-    let sent: DisconnectReason = serviceProtocol == 2 ? reason : .networkInterrupted
-    try #require(await waitFor(loopbackHangLimit) { fixture.connection.sentEndReasons == [sent] })
+    try #require(await waitFor(loopbackHangLimit) { fixture.connection.sentEndReasons == [reason] })
     #expect(try await loggedSession("Session ended reason=\(reason.rawValue)", since: since))
 }
 
@@ -7300,7 +7291,7 @@ private extension FakeSignalingConnection {
     defer { fixture.connection.finish() }
     try #require(await fixture.controller.requestSession(with: fixture.host))
     let relay = [ICEServer(urls: ["turn:relay.example.test:3478"], username: "u", credential: "c")]
-    try await fixture.connection.deliver(goSessionStart("session-1", iceServers: relay, serviceProtocol: 2))
+    try await fixture.connection.deliver(goSessionStart("session-1", iceServers: relay))
     fixture.peer.onInput?(.opened)
     await fixture.peer.onPathChange?(.iceFailed)
     #expect(fixture.controller.state == .reconnecting)
@@ -7310,7 +7301,7 @@ private extension FakeSignalingConnection {
     let fixture = try await ControllerFixture()
     defer { fixture.connection.finish() }
     try #require(await fixture.controller.requestSession(with: fixture.host))
-    try await fixture.connection.deliver(goSessionStart("session-1", serviceProtocol: 2))
+    try await fixture.connection.deliver(goSessionStart("session-1"))
     try await fixture.connection.deliver(SignalingMessage(.sessionEnded(sessionID: "session-1", reason: .relayNotConfigured)))
     #expect(fixture.controller.state == .disconnected(.relayNotConfigured))
     #expect(fixture.controller.hosts == [fixture.host])
@@ -7324,7 +7315,7 @@ private extension FakeSignalingConnection {
     await fixture.peer.onPathChange?(.failed)
     clock.advance(to: 1)
     try #require(await waitFor(loopbackHangLimit) { fixture.connection.requestedHosts.count == 2 })
-    try await fixture.connection.deliver(goSessionStart("attempt-1", serviceProtocol: 2))
+    try await fixture.connection.deliver(goSessionStart("attempt-1"))
 
     // Neither the replacement nor the original session failing on the relay ends the 60-second budget.
     try await fixture.connection.deliver(SignalingMessage(.sessionEnded(sessionID: "attempt-1", reason: .relayUnreachable)))
@@ -8956,8 +8947,8 @@ private let firstShareCodeSignIn = StoredDeviceCredential(
     #expect(sentCodes(connection).isEmpty)
 }
 
-@Test(.timeLimit(.minutes(1))) @MainActor func aGoServiceThatDoesNotAnswerAShareCodeIsExplained() async throws {
-    // A Go service before DKS-488 ignores useShareCode as an unknown message.
+@Test(.timeLimit(.minutes(1))) @MainActor func aShareCodeTheGoServiceDoesNotAnswerStopsWaiting() async throws {
+    // The Go service never answers useShareCode, for example because the answer was lost.
     let clock = ReconnectClock()
     let codes = MemoryShareCodeStore<SharedHostCodes>()
     let connection = FakeSignalingConnection()
@@ -8970,7 +8961,7 @@ private let firstShareCodeSignIn = StoredDeviceCredential(
     #expect(controller.pendingShareCodes == ["7K3M-Q9TD-2XWB"])
     clock.advance(to: 11)
     try #require(await waitFor(loopbackHangLimit) { controller.pendingShareCodes.isEmpty })
-    #expect(controller.shareCodeNotice == "Go 服务没有回应分享码，可能还不支持分享码，请升级 Go 服务。")
+    #expect(controller.shareCodeNotice == "Go 服务没有回应分享码，请稍后再试。")
 }
 
 // MARK: - Sign-in first (DKS-509)

@@ -62,13 +62,9 @@ const (
 	reasonRelayUnreachable   disconnectReason = "relayUnreachable"
 )
 
-// serviceProtocolVersion goes out in every session start. Apps send the relay reasons (DKS-273)
-// only to a Go service that announces relayReasonsProtocolVersion or later, and Go turns them back
-// into networkInterrupted for devices that registered with an older protocol.
-const (
-	serviceProtocolVersion      = 2
-	relayReasonsProtocolVersion = 2
-)
+// serviceProtocolVersion is the signaling protocol this Go service speaks, as the Apps' registrations
+// name theirs (DKS-257). The admin console shows it.
+const serviceProtocolVersion = 2
 
 // interrupted reports the reasons Go treats as a network interruption: a provisional end that
 // a later explicit reason can replace. The relay reasons only say why the network failed.
@@ -274,7 +270,6 @@ type sessionStarted struct {
 	ControllerInstallationID string      `json:"controllerInstallationId,omitempty"`
 	Reconnecting             bool        `json:"reconnecting,omitempty"`
 	ConfirmInputChannel      bool        `json:"confirmInputChannel,omitempty"`
-	ProtocolVersion          int         `json:"protocolVersion,omitempty"`
 }
 
 type inputChannelReady struct {

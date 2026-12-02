@@ -420,9 +420,6 @@ struct HostShareCodeRows: View {
             if account.credential == nil {
                 Text("登录账号后才能生成分享码。")
                     .noteStyle()
-            } else if connected, !status.available {
-                Text("这个 Go 服务不支持分享码，请升级 Go 服务。")
-                    .noteStyle(.error)
             } else if let code = status.code {
                 HStack {
                     Text(verbatim: code)

@@ -196,9 +196,6 @@ public enum HostSessionState: Equatable, Sendable {
     /// every 5 seconds, for the menu (DKS-512). `nil` until the first sample.
     private var sessionRoundTripMilliseconds: Double?
     private var inputChannelReady = false
-    /// The protocol version the Go service announced with the current session start; `nil` until then and
-    /// after signaling reconnects. It decides whether the relay reasons may be sent (DKS-273).
-    private var serviceProtocolVersion: Int?
     /// Why the shared display is not being captured while the session continues; nil while capture works.
     public private(set) var captureInterruption: HostCaptureInterruption?
     /// Set from a change of the shared display until the new picture has had time to reach the controller.
@@ -575,7 +572,6 @@ public enum HostSessionState: Equatable, Sendable {
             sessionAwaitingEndReasonID = nil
             selectedSessionPath = nil
             inputChannelReady = false
-            serviceProtocolVersion = message.protocolVersion
             state = .connecting
             let replacingInterruptedSession = reconnecting && installationID != nil
                 && installationID == interruptedController?.installationID
@@ -1131,7 +1127,7 @@ public enum HostSessionState: Equatable, Sendable {
         // The service can accept the next session before this write returns.
         admission = nil
         try await send(SignalingMessage(.sessionEnded(
-            sessionID: id, reason: reason.reported(toServiceProtocol: serviceProtocolVersion)
+            sessionID: id, reason: reason.reportedToGoService
         )))
     }
 
@@ -1157,8 +1153,6 @@ public enum HostSessionState: Equatable, Sendable {
                 } else {
                     resume = self.pendingSessionEnd ?? registration.sessionResume
                 }
-                // This connection may reach another Go service: wait for its session start to learn its version.
-                self.serviceProtocolVersion = nil
                 try await connection.send(SignalingMessage(registration.payload, authorization: registration.authorization,
                                                             sessionResume: resume,
                                                             deviceCredential: registration.deviceCredential,
@@ -1307,15 +1301,14 @@ public enum HostSessionState: Equatable, Sendable {
         permissionWait?.updates.finish()
         permissionWait = nil
         if notify, let controllerInstallationID {
-            // A registration reaches a Go service of unknown version.
             pendingSessionEnd = SessionResume(sessionID: id, peerInstallationID: controllerInstallationID,
-                                              endReason: reason.reported(toServiceProtocol: nil))
+                                              endReason: reason.reportedToGoService)
         }
         sessionDisconnected(reason)
         let previousCleanup = cleanupTask
         let captureStop = stopSession()
         if notify {
-            let reported = reason.reported(toServiceProtocol: serviceProtocolVersion)
+            let reported = reason.reportedToGoService
             let task = Task { [send] in
                 let notification = Task {
                     try? await send(SignalingMessage(.sessionEnded(sessionID: id, reason: reported)))
