@@ -28,8 +28,8 @@ type savedDevice struct {
 	Name           string     `json:"name"`
 	LastSeen       time.Time  `json:"lastSeen"`
 	ResumeKey      string     `json:"resumeKey,omitempty"`
-	// The account whose credential the device last registered with; empty for a device that registered
-	// with the access key before D-10.
+	// The account whose credential the device last registered with. Empty only in a registry
+	// written before D-10; such a device is listed under 「未关联账号」 until the admin removes it.
 	AccountID string `json:"accountId,omitempty"`
 }
 

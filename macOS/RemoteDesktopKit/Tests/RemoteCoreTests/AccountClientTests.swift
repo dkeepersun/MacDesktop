@@ -136,15 +136,6 @@ private func mapsEveryServerErrorCode(code: String, status: Int, expected: Accou
     }
 }
 
-@Test private func aGoServiceWithoutTheAccountAPIIsReportedAsUnsupported() async throws {
-    let old = FakeAccountTransport(status: 404, body: Data("404 page not found\n".utf8))
-    await #expect(throws: AccountError.accountsUnsupported) {
-        try await AccountClient(serverAddress: "desktop.example", transport: old)
-            .login(email: "owner@example.com", password: "owner password", device: controllerDevice)
-    }
-    #expect(AccountError.accountsUnsupported.message.contains("升级 Go 服务"))
-}
-
 @Test(arguments: [
     ("desktop.example:9443", "http://desktop.example:9443/api/accounts/login"),
     ("https://desktop.example:9443", "https://desktop.example:9443/api/accounts/login"),

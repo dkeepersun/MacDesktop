@@ -221,10 +221,8 @@ private enum PreviousAddressState: CaseIterable {
      .network(.signalingRefused)),
     (SignalingCloseError(reason: "could not save device registration", code: .protocolCode(.internalServerError))
         as any Error, .network(.serviceError)),
-    // Not signed in: the Go service tells the controller to sign in (D-10); one that predates D-10 asks for the
-    // access key instead.
+    // Not signed in: the Go service tells the controller to sign in (D-10).
     (SignalingExit.accountRequired as any Error, .accountRequired),
-    (SignalingExit.accessDenied as any Error, .accountRequired),
 ])
 @MainActor func serverStatusReportsTheRegistrationFailure(error: any Error, expected: ServerConnectionFailure) async throws {
     let connection = FakeSignalingConnection()
@@ -4151,7 +4149,7 @@ private let loopbackHangLimit: Duration = .seconds(15)
         access: FakeControllerPermissionAccess(), makeConnection: { _ in connection }, keyboard: FakeKeyboardTap()
     )
     var signalingUp = true
-    // Never connected, so it reads no access key; it only ends the session the way quitting the host does.
+    // Never connected; it only ends the session the way quitting the host does.
     let hostSignaling = HostSignaling()
     let host = HostSessionEngine(
         capture: InputTestCapture(size: CGSize(width: 640, height: 480)), access: GrantedHostPermissionAccess(),
@@ -8450,8 +8448,8 @@ private let accountHost = Device(role: .host, name: "Mac mini", installationID: 
 }
 
 @Test(.timeLimit(.minutes(1))) @MainActor func aRefusedRegistrationWithoutTheCredentialKeepsTheKeychain() async throws {
-    // The keychain holds a valid credential but cannot be read at launch, so the controller registers without it. A Go
-    // service that predates D-10 refuses that for an installation that signed in before (4007).
+    // The keychain holds a valid credential but cannot be read at launch, so the controller registers without it.
+    // Should the Go service refuse that with 4007, the credential in the keychain was not the one refused.
     let keychain = ControllerCredentialStorage()
     await makeControllerAccount(keychain).signIn(email: "owner@example.com", password: "correct horse battery")
     keychain.failsToLoad = true
@@ -8465,46 +8463,17 @@ private let accountHost = Device(role: .host, name: "Mac mini", installationID: 
         return refused
     }
     controller.connect(to: accountServer)
-    try #require(await waitFor(loopbackHangLimit) { controller.serverStatus == .failed(.accountRequired) })
+    try #require(await waitFor(loopbackHangLimit) { controller.serverStatus == .failed(.credentialRejected) })
 
     // Nothing was registered with a credential, so the one in the keychain is kept.
     #expect(keychain.credential?.credential == "CREDENTIAL-1")
-    #expect(account.state == .signedOut(reason: nil))
-    #expect(controller.startupPhase == .signIn)
-    #expect(ServerConnectionFailure.accountRequired.localizedDescription == "需要登录账号")
     clock.advance(to: 120)
     try await Task.sleep(for: .milliseconds(200))
     #expect(connections == 1)
 }
 
-@Test(.timeLimit(.minutes(1))) @MainActor func aGoServiceWithoutAccountsExplainsWhyTheSignedInControllerCannotConnect() async throws {
-    let keychain = ControllerCredentialStorage()
-    let account = makeControllerAccount(keychain)
-    await account.signIn(email: "owner@example.com", password: "correct horse battery")
-    let clock = ReconnectClock()
-    var connections = 0
-    let controller = makeAccountController(account, clock: clock) {
-        connections += 1
-        // A Go service that predates accounts ignores the credential and asks for the access key.
-        let refused = FakeSignalingConnection()
-        refused.finish(throwing: .accessDenied)
-        return refused
-    }
-    controller.connect(to: accountServer)
-    try #require(await waitFor(loopbackHangLimit) { controller.serverStatus == .failed(.accountsUnsupported) })
-    #expect(keychain.credential != nil)
-    #expect(controller.startupPhase == .failed(.accountsUnsupported))
-    clock.advance(to: 120)
-    try await Task.sleep(for: .milliseconds(200))
-    #expect(connections == 1)
-
-    // After the admin upgrades the Go service, saving the settings tries again with the credential.
-    controller.connect(to: accountServer, retryRejectedRegistration: true)
-    try #require(await waitFor(loopbackHangLimit) { connections == 2 })
-}
-
-/// An upgraded controller that registered with the access key starts without a credential: the Go service tells it
-/// to sign in (D-10), the main window shows the sign-in, and signing in connects it with the new credential.
+/// A controller without a credential is told by the Go service to sign in (D-10), the main window shows the sign-in,
+/// and signing in connects it with the new credential.
 @Test(.timeLimit(.minutes(1))) @MainActor func signingInReconnectsWithTheNewCredential() async throws {
     let account = makeControllerAccount(ControllerCredentialStorage())
     let clock = ReconnectClock()
@@ -8626,9 +8595,7 @@ private let accountHost = Device(role: .host, name: "Mac mini", installationID: 
 }
 
 @Test(.timeLimit(.minutes(1)), arguments: [
-    (true, SignalingExit.accessDenied, ServerConnectionFailure.accountsUnsupported),
-    (false, .credentialRejected, .accountRequired),
-    (false, .accessDenied, .accountRequired),
+    (true, SignalingExit.credentialRejected, ServerConnectionFailure.credentialRejected),
     (false, .accountRequired, .accountRequired),
 ])
 @MainActor func connectionTestExplainsAccountRefusals(
@@ -8712,7 +8679,6 @@ private let accountHost = Device(role: .host, name: "Mac mini", installationID: 
     #expect(decoded.deviceCredential == registration.deviceCredential)
     let encoded = try JSONSerialization.jsonObject(with: JSONEncoder().encode(registration)) as? [String: Any]
     #expect(encoded?["deviceCredential"] as? String == "DEVICECREDENTIALISSUEDBYTHEGOSERVICE")
-    #expect(encoded?.keys.contains("accessKey") == false)
 }
 
 // MARK: - Host state on the host cards (DKS-276)
@@ -9109,7 +9075,6 @@ private let firstShareCodeSignIn = StoredDeviceCredential(
     (SignalingCloseError(reason: "could not save device registration", code: .protocolCode(.internalServerError))
         as any Error, .network(.serviceError)),
     (SignalingExit.upgradeRequired(minimumAppVersion: "2.0") as any Error, .upgradeRequired(minimumAppVersion: "2.0")),
-    (SignalingExit.accessDenied as any Error, .accountsUnsupported),
 ])
 @MainActor func aStoredCredentialThatCannotRegisterStaysAtSignInWithTheReasonUntilARetryWorks(
     error: any Error, failure: ServerConnectionFailure
@@ -9243,8 +9208,8 @@ func onlyARegisteredControllerShowsTheMainWindow(phase: ControllerStartupPhase, 
     controller.connect(to: accountServer)
     try #require(await eventually { sockets.created.count == 1 })
     try await sockets.created[0].waitForRegistration()
-    sockets.created[0].finish(throwing: .accessDenied)
-    try #require(await eventually { controller.startupPhase == .failed(.accountsUnsupported) })
+    sockets.created[0].finish(throwing: .upgradeRequired(minimumAppVersion: "2.0"))
+    try #require(await eventually { controller.startupPhase == .failed(.upgradeRequired(minimumAppVersion: "2.0")) })
 
     await controller.signOut()
     #expect(controller.startupPhase == .signIn)
@@ -9312,7 +9277,7 @@ func theSignInWindowExplainsWhyTheControllerCannotRegister(failure: ServerConnec
     (ServerConnectionFailure.network(.timeout), "连不上 Go 服务"), (.network(.connectionRefused), "连不上 Go 服务"),
     (.network(.addressResolution), "连不上 Go 服务"), (.network(.interrupted), "连不上 Go 服务"),
     (.network(.tlsHandshake), "连不上 Go 服务"), (.network(.other), "连不上 Go 服务"), (.invalidAddress, "连不上 Go 服务"),
-    (.upgradeRequired(minimumAppVersion: "2.0"), "需要更新控制端"), (.accountsUnsupported, "Go 服务拒绝了登录"),
+    (.upgradeRequired(minimumAppVersion: "2.0"), "需要更新控制端"), (.replaced, "Go 服务拒绝了登录"),
     (.network(.certificate), "Go 服务拒绝了登录"),
     // The Go service refused the signaling message (1008), or failed itself (1011): see DKS-577.
     (.network(.signalingRefused), "Go 服务拒绝了登录"), (.network(.serviceError), "连不上 Go 服务"),
@@ -9793,7 +9758,6 @@ private func steadyRelayedReport(_ sessionID: String) -> SessionStats {
     (.failed(.network(.connectionRefused)), .connecting, "正在重新连接 Go 服务…（上次：Go 服务拒绝连接）"),
     (.failed(.network(.certificate)), .connecting, "正在重新连接 Go 服务…（上次：证书验证失败）"),
     (.failed(.replaced), .failed, "连不上 Go 服务：控制端已在另一处连接"),
-    (.failed(.accountsUnsupported), .failed, "连不上 Go 服务：Go 服务不支持账号登录，请升级 Go 服务"),
     (.failed(.upgradeRequired(minimumAppVersion: "2.0")), .failed, "需要更新控制端：请升级到 2.0 或更高版本"),
 ])
 func theMainWindowSaysWhetherTheControllerKeepsTrying(

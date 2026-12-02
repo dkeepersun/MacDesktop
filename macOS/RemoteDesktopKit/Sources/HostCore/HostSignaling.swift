@@ -285,14 +285,9 @@ public enum HostSignInNotice: Equatable, Sendable {
                 switch exit {
                 case .deviceRemoved:
                     failureReason = "设备已被管理员移除"
-                case .accessDenied where registration.deviceCredential != nil:
-                    // A Go service that predates accounts ignores the credential and asks for the access key.
-                    stopRetrying(.unavailable(reason: "Go 服务不支持账号登录，请升级 Go 服务"))
-                    return
-                case .accessDenied, .accountRequired, .credentialRejected where registration.deviceCredential == nil:
-                    // Not signed in. A Go service that predates D-10 asks for the access key instead (4003), which
-                    // this App no longer has, or refuses it for an installation that signed in before (4007). There
-                    // is no credential to forget (a failed keychain read must not delete a valid one).
+                case .accountRequired:
+                    // Not signed in. There is no credential to forget (a failed keychain read must not delete a
+                    // valid one).
                     guard !Task.isCancelled, shutdownTask == nil else { return }
                     stopRetrying(.accountRequired)
                     onSignInRequired?()

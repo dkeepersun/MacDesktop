@@ -282,8 +282,6 @@ private final class HostStartup: NSObject, NSApplicationDelegate, NSWindowDelega
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        // The host no longer registers with the access key (D-10).
-        LegacyAccessKey.remove(for: .host)
         // Signed out, it opens the sign-in window; signed in, it registers in the background (DKS-510).
         onboarding.launch()
         updates.start()

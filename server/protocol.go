@@ -114,8 +114,7 @@ type registration struct {
 	envelope
 	Name           string `json:"name"`
 	InstallationID string `json:"installationId"`
-	// Issued by an account sign-in (POST /api/accounts/login). Registrations need it since D-10;
-	// the accessKey that older Apps send next to it is ignored.
+	// Issued by an account sign-in (POST /api/accounts/login). Every registration needs it (D-10).
 	DeviceCredential string `json:"deviceCredential,omitempty"`
 	// A host that offers share codes says so, and is then told about its code after registering.
 	SupportsShareCodes bool           `json:"supportsShareCodes,omitempty"`

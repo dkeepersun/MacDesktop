@@ -325,8 +325,6 @@ private final class ControllerAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        // The controller no longer registers with the access key (D-10).
-        LegacyAccessKey.remove(for: .controller)
         diagnostics.startCheckpointing { [weak self] in
             guard let self else { return nil }
             return controller.sessionDiagnosticsText

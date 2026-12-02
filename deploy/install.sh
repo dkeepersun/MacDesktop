@@ -13,8 +13,8 @@ if [[ $# == 1 && $1 == --dry-run ]]; then
     cat <<'EOF'
 From a deploy bundle without arguments: on first run, create /etc/mac-desktop/deploy.env with generated secrets
 and an acme.env template, and stop until acme.env is filled in.
-Validate the Go, coturn, and lego binaries and local environment files. A MAC_DESKTOP_ACCESS_KEY line left
-from before accounts (DKS-266) is ignored with a notice and not passed to the Go service.
+Validate the Go, coturn, and lego binaries and local environment files; a line with an unsupported key is
+refused by name before anything changes.
 Check MAC_DESKTOP_MIN_PROTOCOL_VERSION and MAC_DESKTOP_MIN_APP_VERSION the way the Go service does;
 an upgrade keeps their values in server.env unless the environment file sets them.
 Check Go HTTPS TCP (default 9443), coturn TCP/UDP 3478, TCP 5349, and UDP 61000–61099 for conflicts.
@@ -261,12 +261,6 @@ while IFS= read -r line || [[ -n $line ]]; do
     [[ -z $line || $line == "#"* ]] && continue
     key=${line%%=*}
     value=${line#*=}
-    if [[ $key == MAC_DESKTOP_ACCESS_KEY ]]; then
-        # Devices sign in to accounts instead (DKS-266); the Go service no longer reads it.
-        printf 'install: ignoring MAC_DESKTOP_ACCESS_KEY in %s: devices now sign in to accounts; remove the line\n' \
-            "$env_file" >&2
-        continue
-    fi
     case " ${config_keys[*]} " in
         *" $key "*)
             setting=cfg_$key
@@ -274,7 +268,12 @@ while IFS= read -r line || [[ -n $line ]]; do
                 fail "invalid or repeated assignment for $key"
             printf -v "$setting" '%s' "$value"
             ;;
-        *) fail 'ENV_FILE contains an unsupported line (expected KEY=value or a comment)' ;;
+        # Only a key that looks like one is named: the rest of the line may be a secret.
+        *)
+            [[ $line == *=* && $key =~ ^[A-Z_]{1,64}$ ]] ||
+                fail 'ENV_FILE contains an unsupported line (expected KEY=value or a comment)'
+            fail "ENV_FILE contains an unsupported line for $key (not a setting install.sh knows; remove it)"
+            ;;
     esac
 done < "$env_file"
 

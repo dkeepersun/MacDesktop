@@ -621,7 +621,6 @@ class DeploymentTest(unittest.TestCase):
 
         settings = dict(line.split("=", 1) for line in (self.config / "deploy.env").read_text().splitlines()
                         if line and not line.startswith("#"))
-        self.assertNotIn("MAC_DESKTOP_ACCESS_KEY", settings)
         self.assertRegex(settings["TURN_SHARED_SECRET"], r"^[0-9a-f]{64}$")
         self.assertEqual(settings["TURN_REALM"], "desktop.dkeepersun.com")
         self.assertIn("ACME_EMAIL=\n", self.acme.read_text())
@@ -643,7 +642,6 @@ class DeploymentTest(unittest.TestCase):
         self.assertFalse((self.installed / ".upgrade-in-progress").exists())
         server_env = (self.config / "server.env").read_text()
         self.assertIn(f"TURN_SHARED_SECRET={settings['TURN_SHARED_SECRET']}\n", server_env)
-        self.assertNotIn("MAC_DESKTOP_ACCESS_KEY", server_env)
 
     def test_bundle_rejects_unchecked_dependency_download(self):
         self.make_bundle()
@@ -743,14 +741,17 @@ class DeploymentTest(unittest.TestCase):
         self.assertEqual(self.systemctl_calls(), [])
         self.assertTrue((self.installed / "server").exists())
 
-    def test_upgrade_ignores_the_access_key_left_in_the_env_file(self):
-        # deploy.env from before DKS-266 still has the access key; the upgrade must not fail on it.
-        self.set_deploy_env(f"MAC_DESKTOP_ACCESS_KEY={'0' * 64}")
+    def test_unsupported_key_in_the_env_file_is_refused_by_name_before_any_change(self):
+        self.assertEqual(self.install().returncode, 0)
+        before = (self.config / "server.env").read_text()
+        (self.root / "systemctl.log").unlink()
+        self.set_deploy_env(f"MAC_DESKTOP_UNSUPPORTED_SETTING={'0' * 64}")
         result = self.install()
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("ignoring MAC_DESKTOP_ACCESS_KEY", result.stderr)
-        self.assertNotIn("MAC_DESKTOP_ACCESS_KEY", self.server_env())
-        self.assertNotIn("0" * 64, (self.config / "server.env").read_text())
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("unsupported line for MAC_DESKTOP_UNSUPPORTED_SETTING", result.stderr)
+        self.assertNotIn("0" * 64, result.stderr)
+        self.assertEqual((self.config / "server.env").read_text(), before)
+        self.assertEqual(self.systemctl_calls(), [])
 
     def test_minimum_versions_are_written_to_the_service_environment(self):
         self.set_deploy_env("MAC_DESKTOP_MIN_PROTOCOL_VERSION=1", "MAC_DESKTOP_MIN_APP_VERSION=0.2")

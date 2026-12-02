@@ -40,14 +40,14 @@ private func listenForSignaling(autoReplyPing: Bool) async throws
 private let signalingExchangeLimit: Duration = .seconds(30)
 
 private enum SignalingSocketScenario: CaseIterable {
-    case stalled, replaced, accessDenied, deviceRemoved, credentialRejected, goingAway, cancelled
+    case stalled, replaced, deviceRemoved, credentialRejected, goingAway, cancelled
 }
 
 @Test(.timeLimit(.minutes(1)), arguments: SignalingSocketScenario.allCases)
 @MainActor private func signalingSocketHandlesHeartbeatAndClose(scenario: SignalingSocketScenario) async throws {
     let (listener, port, connections) = try await listenForSignaling(autoReplyPing: false)
     defer { listener.cancel() }
-    let serverCloses = scenario == .replaced || scenario == .accessDenied || scenario == .deviceRemoved
+    let serverCloses = scenario == .replaced || scenario == .deviceRemoved
     // Only `.stalled` leaves a ping unanswered. Elsewhere a loaded test process can take longer than a short timeout
     // to write the ping or handle the pong, and the timeout would end the connection the test expects (DKS-527).
     let pongTimeout: Duration = scenario == .stalled ? .seconds(1) : signalingExchangeLimit
@@ -78,11 +78,10 @@ private enum SignalingSocketScenario: CaseIterable {
         let (_, ping) = await readFrame(from: server)
         try #require(ping?.opcode == .ping)
         await #expect(throws: (any Error).self) { try await run.value }
-    case .replaced, .accessDenied, .deviceRemoved, .credentialRejected:
+    case .replaced, .deviceRemoved, .credentialRejected:
         let close = NWProtocolWebSocket.Metadata(opcode: .close)
         let (code, expected): (UInt16, SignalingExit) = switch scenario {
         case .replaced: (4001, .replaced)
-        case .accessDenied: (4003, .accessDenied)
         case .credentialRejected: (4007, .credentialRejected)
         default: (4005, .deviceRemoved)
         }

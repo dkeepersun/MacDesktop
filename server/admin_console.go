@@ -187,8 +187,9 @@ func (c *adminConsole) servePage(w http.ResponseWriter, r *http.Request) {
 	c.render(w, http.StatusOK, page)
 }
 
-// deviceGroups lists devices under the account their credential belongs to. Devices that
-// registered with the access key before D-10 belong to no account and are listed separately.
+// deviceGroups lists devices under the account their credential belongs to. Registered devices
+// without a valid credential, such as controllers whose credentials a password reset revoked,
+// are listed separately.
 func (c *adminConsole) deviceGroups() []consoleDeviceGroup {
 	registered := c.signaling.registeredDevices()
 	credentialed := c.accounts.credentialedDevices()
@@ -228,7 +229,7 @@ func (c *adminConsole) deviceGroups() []consoleDeviceGroup {
 	if len(unlinked) > 0 {
 		groups = append(groups, consoleDeviceGroup{
 			Title:   "未关联账号",
-			Note:    "这些设备以前用访问密钥登记，不能再连接 Go 服务。登录账号后，它们会出现在所属账号下面；可以移除这里的旧记录。",
+			Note:    "这些设备没有有效的设备凭证，要重新登录才能连接 Go 服务。登录后，它们会出现在所属账号下面；可以移除这里的记录。",
 			Devices: unlinked,
 		})
 	}

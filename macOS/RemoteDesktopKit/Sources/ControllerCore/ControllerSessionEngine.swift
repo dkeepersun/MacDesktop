@@ -1172,7 +1172,7 @@ enum MouseInputDropReason: String {
                 if (error as? SignalingCloseError)?.code == .protocolCode(.policyViolation) {
                     failure = .other("Go 服务拒绝测试登记，请确认 Go 服务支持连接测试")
                 } else {
-                    failure = ServerConnectionFailure(error).interpreted(registeredWithCredential: credential != nil)
+                    failure = ServerConnectionFailure(error)
                 }
                 logger.error("Connection test failed: \(String(describing: error), privacy: .public)")
                 outcomes.continuation.yield(.failure(failure))
@@ -1194,8 +1194,8 @@ enum MouseInputDropReason: String {
         guard !isShuttingDown else { return }
         let retrying = switch serverStatus {
         case .failed(.invalidAddress), .failed(.replaced): reconnectStartedAt == nil
-        // Saving the settings tries again, for example after the admin upgraded the Go service.
-        case .failed(.accountRequired), .failed(.credentialRejected), .failed(.signedOut), .failed(.accountsUnsupported):
+        // Saving the settings tries again.
+        case .failed(.accountRequired), .failed(.credentialRejected), .failed(.signedOut):
             retryRejectedRegistration
         default: false
         }
@@ -1342,7 +1342,6 @@ enum MouseInputDropReason: String {
             guard !Task.isCancelled, socket === connection else { return }
             if registrationTimedOut { failure = .network(.timeout) }
             // A 4007 without a credential leaves the keychain alone: a failed keychain read must not delete a valid one.
-            failure = failure.interpreted(registeredWithCredential: credential != nil)
             if failure == .credentialRejected, let credential {
                 // Retrying with the same credential would be refused forever: sign in again instead.
                 // Forget only that credential; a sign-in may have replaced it meanwhile.
@@ -1995,7 +1994,7 @@ enum MouseInputDropReason: String {
     }
 
     /// Signs the controller out: forgets its device credential, ends the current session and disconnects.
-    /// It stays offline until it signs in again; the Go service no longer takes its access key.
+    /// It stays offline until it signs in again.
     public func signOut() async {
         guard let account, !isShuttingDown else { return }
         account.signOut()

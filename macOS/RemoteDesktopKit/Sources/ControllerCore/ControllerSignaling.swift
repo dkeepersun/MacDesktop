@@ -33,8 +33,6 @@ public enum ServerConnectionFailure: LocalizedError, Equatable {
     case replaced, deviceRemoved, credentialRejected
     /// Not signed in: the Go service registers only signed-in devices (D-10).
     case accountRequired
-    /// A Go service that predates accounts refused the registration with the device credential.
-    case accountsUnsupported
     /// Signed out of the account: offline until the next sign-in.
     case signedOut
     case upgradeRequired(minimumAppVersion: String?)
@@ -48,7 +46,6 @@ public enum ServerConnectionFailure: LocalizedError, Equatable {
         case .deviceRemoved: "设备已被管理员移除"
         case .credentialRejected: "登录已失效，请重新登录"
         case .accountRequired: "需要登录账号"
-        case .accountsUnsupported: "Go 服务不支持账号登录，请升级 Go 服务"
         case .signedOut: "已退出登录，登录账号后重新连接"
         case let .upgradeRequired(minimumAppVersion): SignalingExit.upgradePrompt(minimumAppVersion: minimumAppVersion)
         case let .other(reason): reason
@@ -61,7 +58,7 @@ public enum ServerConnectionFailure: LocalizedError, Equatable {
     public var startupTitle: String {
         switch self {
         case .network(.certificate), .network(.signalingRefused), .replaced, .deviceRemoved,
-             .credentialRejected, .accountRequired, .accountsUnsupported, .signedOut:
+             .credentialRejected, .accountRequired, .signedOut:
             "Go 服务拒绝了登录"
         case .invalidAddress, .network, .other: "连不上 Go 服务"
         // What to do comes first: 「检查更新…」 is the sign-in window's default button (DKS-543).
@@ -88,8 +85,7 @@ public enum ServerConnectionFailure: LocalizedError, Equatable {
     public var retriesAutomatically: Bool {
         switch self {
         case .network, .deviceRemoved, .other: true
-        case .invalidAddress, .replaced, .credentialRejected, .accountRequired, .accountsUnsupported, .signedOut,
-             .upgradeRequired: false
+        case .invalidAddress, .replaced, .credentialRejected, .accountRequired, .signedOut, .upgradeRequired: false
         }
     }
 
@@ -100,8 +96,6 @@ public enum ServerConnectionFailure: LocalizedError, Equatable {
 
     init(_ error: any Error) {
         switch error as? SignalingExit {
-        // `4003` comes from a Go service that predates D-10 and wants the access key.
-        case .accessDenied: self = .accountsUnsupported
         case .accountRequired: self = .accountRequired
         case .replaced: self = .replaced
         case .deviceRemoved: self = .deviceRemoved
@@ -109,16 +103,6 @@ public enum ServerConnectionFailure: LocalizedError, Equatable {
         case let .upgradeRequired(minimumAppVersion): self = .upgradeRequired(minimumAppVersion: minimumAppVersion)
         // The system's wording goes to the log only (DKS-541).
         case nil: self = .network(GoServiceNetworkFailure(error))
-        }
-    }
-
-    /// What a refused registration means, given whether it carried a device credential. Without one, a Go
-    /// service that predates D-10 asks for the access key (`4003`), or refuses it with `4007` for an installation
-    /// that signed in before: either way the controller signs in.
-    func interpreted(registeredWithCredential withCredential: Bool) -> Self {
-        switch self {
-        case .credentialRejected where !withCredential, .accountsUnsupported where !withCredential: .accountRequired
-        default: self
         }
     }
 

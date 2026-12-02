@@ -170,8 +170,8 @@ func startSession(t *testing.T, host, controller *websocket.Conn) string {
 	return started.SessionID
 }
 
-func TestRejectedRegistrationsAreLoggedWithoutTheAccessKey(t *testing.T) {
-	const key = "old-access-key"
+func TestRejectedRegistrationsAreLoggedWithoutTheCredential(t *testing.T) {
+	const key = "NOT-A-CREDENTIAL-SECRET"
 	var logs bytes.Buffer
 	previousOutput := log.Writer()
 	log.SetOutput(&logs)
@@ -181,8 +181,8 @@ func TestRejectedRegistrationsAreLoggedWithoutTheAccessKey(t *testing.T) {
 	t.Cleanup(server.Close)
 	for _, kind := range []messageType{typeRegisterController, typeRegisterHost} {
 		rejected := dialPeer(t, server)
-		send(t, rejected, map[string]any{"type": kind, "installationId": "unknown", "name": "Unknown", "accessKey": key})
-		expectUpgradeRequired(t, rejected, signInRequiredReason)
+		send(t, rejected, map[string]any{"type": kind, "installationId": "unknown", "name": "Unknown", "deviceCredential": key})
+		expectClose(t, rejected, invalidDeviceCredential, 5*time.Second)
 	}
 
 	log.SetOutput(previousOutput)

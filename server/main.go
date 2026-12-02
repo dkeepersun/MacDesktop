@@ -99,11 +99,6 @@ func newSignalingServer(turn turnConfig) (*signalingServer, error) {
 	if err != nil {
 		return nil, err
 	}
-	if os.Getenv("MAC_DESKTOP_ACCESS_KEY") != "" {
-		// An upgraded server.env may still set it. Devices sign in to accounts instead (D-10).
-		log.Print("MAC_DESKTOP_ACCESS_KEY is no longer used and is ignored: devices register with " +
-			"the device credential of an account. Remove it from the environment file.")
-	}
 	signaling := newSignaling(turn)
 	signaling.minimumVersion = minimumVersion
 	accounts := newMemoryAccountStore()
