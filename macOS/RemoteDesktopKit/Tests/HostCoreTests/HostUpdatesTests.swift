@@ -488,9 +488,8 @@ private func endReasons(_ connection: UpdateSignalingConnection) -> [String: Dis
     }
     clock.now += .seconds(5)
     connection.incoming.continuation.yield(sessionStart("while-updating"))
-    // The Go service closes a host that ends a session with `hostBusy`: it refuses as it does right after the
-    // owner disconnected a controller.
-    try await waitUntil { endReasons(connection)["while-updating"] == .hostEndedSession }
+    // DKS-595: the refusal says the host is installing an update, not that someone on the Mac mini ended it.
+    try await waitUntil { endReasons(connection)["while-updating"] == .hostUpdating }
     #expect(host.state != .connecting)
     #expect(sessions.lastSessionActivity == clock.now)
 

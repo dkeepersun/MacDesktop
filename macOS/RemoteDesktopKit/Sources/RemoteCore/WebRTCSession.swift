@@ -23,20 +23,30 @@ import Synchronization
     private let factory: RTCPeerConnectionFactory?
     private let video: WebRTCVideo?
     private let monitorEncoder: Bool
+    /// Asked as each peer is made: true limits ICE to relayed candidates (`iceTransportPolicy = .relay`), for testing
+    /// the TURN relay (the controller's `ForceTURNRelay`, DKS-595).
+    private let relayOnly: @MainActor () -> Bool
 
     package static func initializeWebRTC() {
         _ = initializeFieldTrials
     }
 
-    public convenience init(video: WebRTCVideo? = nil) {
+    public convenience init(video: WebRTCVideo? = nil, relayOnly: @escaping @MainActor () -> Bool = { false }) {
         Self.initializeWebRTC()
-        self.init(factory: nil, video: video)
+        self.init(factory: nil, video: video, relayOnly: relayOnly)
     }
 
-    package init(factory: RTCPeerConnectionFactory?, video: WebRTCVideo? = nil, monitorEncoder: Bool = false) {
+    package init(factory: RTCPeerConnectionFactory?, video: WebRTCVideo? = nil, monitorEncoder: Bool = false,
+                 relayOnly: @escaping @MainActor () -> Bool = { false }) {
         self.factory = factory
         self.video = video
         self.monitorEncoder = monitorEncoder
+        self.relayOnly = relayOnly
+    }
+
+    /// The ICE transport policy a peer this factory made runs with, as its peer connection reports it.
+    package static func iceTransportPolicy(of peer: any ControllerSessionPeer) -> RTCIceTransportPolicy? {
+        (peer as? WebRTCPeer)?.iceTransportPolicy
     }
 
     public static func monitoringHostEncoder() -> WebRTCSessionFactory {
@@ -55,8 +65,8 @@ import Synchronization
         )
         switch codec {
         case .h264:
-            return try WebRTCPeer(factory: factory, iceServers: iceServers, video: video, encoderLog: encoderLog,
-                                  decodedQuality: decodedQuality,
+            return try WebRTCPeer(factory: factory, iceServers: iceServers, relayOnly: relayOnly(), video: video,
+                                  encoderLog: encoderLog, decodedQuality: decodedQuality,
                                   refinementReceipts: self.factory == nil ? refinementReceipts : nil)
         }
     }
@@ -202,7 +212,7 @@ enum WebRTCError: Error {
     var onPointer: ((InputChannelEvent) -> Void)?
     private var closed = false
 
-    init(factory: RTCPeerConnectionFactory, iceServers: [ICEServer], video: WebRTCVideo?,
+    init(factory: RTCPeerConnectionFactory, iceServers: [ICEServer], relayOnly: Bool, video: WebRTCVideo?,
          encoderLog: VideoEncoderLog?, decodedQuality: H264VideoQuality,
          refinementReceipts: VideoRefinementReceipts?) throws {
         let configuration = RTCConfiguration()
@@ -211,6 +221,7 @@ enum WebRTCError: Error {
         configuration.iceServers = iceServers.map {
             RTCIceServer(urlStrings: $0.urls, username: $0.username, credential: $0.credential)
         }
+        configuration.iceTransportPolicy = relayOnly ? .relay : .all
 
         let constraints = RTCMediaConstraints(mandatoryConstraints: nil, optionalConstraints: nil)
         guard let connection = factory.peerConnection(with: configuration, constraints: constraints, delegate: nil)
@@ -226,7 +237,10 @@ enum WebRTCError: Error {
         (localCandidates, candidateOutput) = AsyncStream.makeStream()
         super.init()
         connection.delegate = self
+        if relayOnly { iceLogger.notice("ICE uses relayed candidates only (ForceTURNRelay)") }
     }
+
+    var iceTransportPolicy: RTCIceTransportPolicy { connection.configuration.iceTransportPolicy }
 
     func addSharedDisplayTrack(configuration: SharedDisplayVideoConfiguration) throws -> any SharedDisplayVideoSink {
         let source = factory.videoSource(forScreenCast: true)

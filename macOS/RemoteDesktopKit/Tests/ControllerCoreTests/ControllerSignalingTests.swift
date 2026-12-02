@@ -497,7 +497,7 @@ private struct TestSessionVideoSurface: NSViewRepresentable {
         window.presentation.zoom = zoom
         window.installContent(
             SessionWindowContent(controller: fixture.controller, video: video, presentation: window.presentation,
-                                 isApplicationActive: { true }, reconnectEnded: {}, closeWindow: {}) {
+                                 isApplicationActive: { true }, closeWindow: {}) {
                 TestSessionVideoSurface()
             } permissions: { EmptyView() }
             .environment(\.displayScale, 1)
@@ -719,8 +719,11 @@ private struct TestSessionVideoSurface: NSViewRepresentable {
         try #require(signing.succeeded, "\(signing.output)")
     }
 
-    @Test(.timeLimit(.minutes(1)))
-    func aReconnectThatEndsReturnsToTheControllerList() async throws {
+    /// DKS-595: a reconnect that ends, because the user cancelled it or its 60 seconds ran out after a long network
+    /// loss, leaves the session window open with 「重新连接」 and 「关闭窗口」, like any other end (DKS-543). Only
+    /// 「关闭窗口」 or the red button closes it.
+    @Test(.timeLimit(.minutes(1)), arguments: [false, true])
+    func aReconnectThatEndsKeepsTheSessionWindow(runsOut: Bool) async throws {
         let clock = ReconnectClock()
         let fixture = try await ControllerFixture(now: { clock.now }, sleepUntil: clock.sleep)
         defer { fixture.connection.finish() }
@@ -729,10 +732,12 @@ private struct TestSessionVideoSurface: NSViewRepresentable {
         let window = FocusedSessionTestWindow(contentRect: CGRect(x: 0, y: 0, width: 480, height: 300),
                                               controller: fixture.controller)
         defer { window.contentView = nil; window.close() }
+        var closeRequests = 0
         var returnedToList = 0
+        window.onUserClose = { returnedToList += 1 }
         window.installContent(SessionWindowContent(controller: fixture.controller, video: WebRTCVideo(),
                                                    presentation: window.presentation, isApplicationActive: { true },
-                                                   reconnectEnded: { returnedToList += 1 }, closeWindow: {}) {
+                                                   closeWindow: { closeRequests += 1 }) {
             TestSessionVideoSurface()
         } permissions: {
             EmptyView()
@@ -743,11 +748,27 @@ private struct TestSessionVideoSurface: NSViewRepresentable {
         try #require(fixture.controller.state == .reconnecting)
         window.contentView?.layoutSubtreeIfNeeded()
         await Task.yield()
-        await fixture.controller.disconnect()
+        if runsOut {
+            clock.advance(to: 60)
+        } else {
+            await fixture.controller.disconnect()
+        }
         try #require(await waitFor(loopbackHangLimit) {
             window.contentView?.layoutSubtreeIfNeeded()
-            return returnedToList == 1
+            return !fixture.controller.state.active
         })
+        // Give the window time to react to the end, as it did when it still closed itself here.
+        for _ in 0..<20 {
+            window.contentView?.layoutSubtreeIfNeeded()
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(!window.closed)
+        #expect(closeRequests == 0)
+        #expect(returnedToList == 0)
+        let screen = try #require(fixture.controller.sessionEndScreen)
+        #expect(screen.reconnect == .available)
+        #expect(screen.defaultAction == .reconnect)
+        #expect(screen.title == (runsOut ? "已断开（网络中断，重连超时）" : "你断开了会话"))
     }
 
     // AppKit delivers mouse events only to a window on screen.
@@ -798,7 +819,7 @@ private struct TestSessionVideoSurface: NSViewRepresentable {
                                               controller: fixture.controller)
         window.installContent(SessionWindowContent(controller: fixture.controller, video: WebRTCVideo(),
                                                    presentation: window.presentation, isApplicationActive: { true },
-                                                   reconnectEnded: {}, closeWindow: {}) {
+                                                   closeWindow: {}) {
             TestSessionVideoSurface()
         } permissions: {
             EmptyView()
@@ -9520,36 +9541,43 @@ private func steadyRelayedReport(_ sessionID: String) -> SessionStats {
     #expect(try await !fixture.controller.reconnectEndedSession())
 }
 
-/// The review of #149: a host that ends the session to install an update still sends `hostEndedSession`, which the
-/// Go service and the admin console keep as before, but the controller does not say someone on the Mac mini did it.
-/// The `updating` report may come before or after the end, and the host goes offline soon after.
-@Test(.timeLimit(.minutes(1)), arguments: [true, false])
-@MainActor func hostEndingTheSessionForAnUpdateSaysItIsInstalling(reportBeforeTheEnd: Bool) async throws {
+private enum HostUpdateEnd: CaseIterable {
+    /// The owner chose to install now during a session: the host says why over the input channel.
+    case overTheInputChannel
+    /// The host refuses a session while it installs, before the input channel opens.
+    case refusedOverSignaling
+}
+
+/// DKS-595: a host that ends the session to install an update says so with `hostUpdating`, and the controller shows it
+/// as it comes, whatever the device list says. The window says when 「重新连接」 can work again.
+@Test(.timeLimit(.minutes(1)), arguments: HostUpdateEnd.allCases)
+@MainActor private func hostEndingTheSessionForAnUpdateSaysItIsInstalling(end: HostUpdateEnd) async throws {
     let fixture = try await ControllerFixture()
     defer { fixture.connection.finish() }
-    try await fixture.startSession(openInput: true)
-    await fixture.peer.onPathChange?(.direct)
-    let updating = Device(role: .host, name: "Mac mini", installationID: "mini-1", online: true, status: [.updating])
-    if reportBeforeTheEnd { try await fixture.connection.deliver(SignalingMessage(.deviceList([updating]))) }
-    fixture.peer.onInput?(.sessionEnded(.peerEnded))
-    #expect(fixture.controller.state == .disconnected(.hostEndedSession))
-    if !reportBeforeTheEnd {
-        #expect(fixture.controller.stateLabel == "Mac mini 上有人断开了会话")
-        try await fixture.connection.deliver(SignalingMessage(.deviceList([updating])))
+    switch end {
+    case .overTheInputChannel:
+        try await fixture.startSession(openInput: true)
+        await fixture.peer.onPathChange?(.direct)
+        fixture.peer.onInput?(.sessionEnded(.hostUpdating))
+        // The host reports the end to the Go service itself; the controller says it heard it.
+        let reported = SignalingMessage(.sessionEnded(sessionID: "session-1", reason: .peerEnded))
+        try #require(await waitFor(loopbackHangLimit) { fixture.connection.sent.contains(reported) })
+    case .refusedOverSignaling:
+        try await fixture.startSession()
+        try await fixture.connection.deliver(SignalingMessage(.sessionEnded(sessionID: "session-1",
+                                                                            reason: .hostUpdating)))
     }
+    #expect(fixture.controller.state == .disconnected(.hostUpdating))
+    #expect(fixture.controller.reconnectStartedAt == nil)
     #expect(fixture.controller.stateLabel == "Mac mini 正在安装更新，会话已结束")
-    // What the Go service and the admin console hear and show does not change.
-    #expect(fixture.controller.state.label == "Mac mini 上有人断开了会话")
-    let end = SignalingMessage(.sessionEnded(sessionID: "session-1", reason: .peerEnded))
-    try #require(await waitFor(loopbackHangLimit) { fixture.connection.sent.contains(end) })
     let screen = try #require(fixture.controller.sessionEndScreen)
     #expect(screen.title == "Mac mini 正在安装更新，会话已结束")
-    #expect(screen.reconnect == .unavailable)
-    #expect(screen.detail == "主机装好更新后会自动重新上线，之后可以重新连接。")
 
+    // Installing, the host goes offline.
     let installing = Device(role: .host, name: "Mac mini", installationID: "mini-1", online: false)
     try await fixture.connection.deliver(SignalingMessage(.deviceList([installing])))
     #expect(fixture.controller.stateLabel == "Mac mini 正在安装更新，会话已结束")
+    #expect(fixture.controller.sessionEndScreen?.reconnect == .unavailable)
     #expect(fixture.controller.sessionEndScreen?.detail == "主机装好更新后会自动重新上线，之后可以重新连接。")
 
     // Back with the new version: the next session that someone on the Mac mini ends reads as before.
@@ -9562,17 +9590,21 @@ private func steadyRelayedReport(_ sessionID: String) -> SessionStats {
     #expect(fixture.controller.stateLabel == "Mac mini 上有人断开了会话")
 }
 
-/// An update the host starts long after someone on the Mac mini ended the session does not explain that end.
-@Test(.timeLimit(.minutes(1))) @MainActor func aLaterUpdateDoesNotRewriteWhoEndedTheSession() async throws {
-    let clock = ReconnectClock()
-    let fixture = try await ControllerFixture(now: { clock.now }, sleepUntil: clock.sleep)
+/// DKS-595 removed the guess of DKS-543: an `updating` report right after someone on the Mac mini ended the session
+/// no longer makes the controller say the host is installing an update. Only `hostUpdating` says so.
+@Test(.timeLimit(.minutes(1))) @MainActor func anUpdatingReportDoesNotRewriteWhoEndedTheSession() async throws {
+    let fixture = try await ControllerFixture()
     defer { fixture.connection.finish() }
-    try await fixture.startSession(openInput: true)
-    fixture.peer.onInput?(.sessionEnded(.peerEnded))
-    clock.advance(to: 300, wakeWaiters: false)
     let updating = Device(role: .host, name: "Mac mini", installationID: "mini-1", online: true, status: [.updating])
+    try await fixture.startSession(openInput: true)
     try await fixture.connection.deliver(SignalingMessage(.deviceList([updating])))
+    fixture.peer.onInput?(.sessionEnded(.peerEnded))
+    try await fixture.connection.deliver(SignalingMessage(.deviceList([updating])))
+    #expect(fixture.controller.state == .disconnected(.hostEndedSession))
     #expect(fixture.controller.stateLabel == "Mac mini 上有人断开了会话")
+    #expect(fixture.controller.sessionEndScreen?.title == "Mac mini 上有人断开了会话")
+    // The update still blocks 「重新连接」 while it lasts.
+    #expect(fixture.controller.sessionEndScreen?.reconnect == .unavailable)
     #expect(fixture.controller.sessionEndScreen?.detail == "主机装好更新后会自动重新上线，之后可以重新连接。")
 }
 

@@ -11,15 +11,15 @@ public enum InputChannelEvent: Sendable {
     case hostVideoDiagnostics(HostVideoDiagnostics)
     case sessionVideo(SessionVideoRequest)
     case hostCaptureStatus(HostCaptureStatus)
-    /// The other end ended the session on purpose and is closing its peer. A host gives its reason, either
-    /// `peerEnded` or `hostDisconnected` (DKS-483); a controller gives none.
+    /// The other end ended the session on purpose and is closing its peer. A host gives its reason: `peerEnded`,
+    /// `hostDisconnected` (DKS-483) or `hostUpdating` (DKS-595); a controller gives none.
     case sessionEnded(DisconnectReason?)
     case closed
 }
 
 /// Sent on the input channel just before a peer closes for a session ended on purpose: by the controller
 /// when the user ends it (DKS-470), by the host when someone disconnects it on the Mac mini, signs out or
-/// quits the host (DKS-483).
+/// quits the host (DKS-483), or the host installs an update (DKS-595).
 ///
 /// The peer belongs to one session, so the notice needs no session ID. It reaches the other end while the
 /// Go service is unreachable.

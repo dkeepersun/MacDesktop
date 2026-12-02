@@ -14,7 +14,7 @@ import (
 )
 
 // A host installing an update (DKS-504) reports `updating`, which the Go service passes on like any
-// other code, and refuses session requests with the existing hostEndedSession.
+// other code, and ends or refuses sessions with hostUpdating (DKS-595).
 
 func TestHostStateUpdatingFixtureDecodes(t *testing.T) {
 	data, err := os.ReadFile("../protocol/signaling/host-state-updating.json")
@@ -45,8 +45,8 @@ func TestUpdatingHostIsListedAndRefusesSessionsWithoutBeingClosed(t *testing.T) 
 
 	// A controller may still ask for a session; the host ends it at once.
 	id := startSession(t, host, controller)
-	send(t, host, sessionEnded{envelope: envelope{Type: typeSessionEnded}, SessionID: id, Reason: reasonHostEndedSession})
-	want := sessionEnded{envelope: envelope{Type: typeSessionEnded}, SessionID: id, Reason: reasonHostEndedSession}
+	send(t, host, sessionEnded{envelope: envelope{Type: typeSessionEnded}, SessionID: id, Reason: reasonHostUpdating})
+	want := sessionEnded{envelope: envelope{Type: typeSessionEnded}, SessionID: id, Reason: reasonHostUpdating}
 	if got := receiveSkippingDeviceLists[sessionEnded](t, controller); !reflect.DeepEqual(got, want) {
 		t.Fatalf("controller received %#v; want %#v", got, want)
 	}
@@ -56,6 +56,50 @@ func TestUpdatingHostIsListedAndRefusesSessionsWithoutBeingClosed(t *testing.T) 
 	if got := receiveSkippingDeviceLists[deviceList](t, controller, hostDevice); !reflect.DeepEqual(got.Devices, []device{controllerDevice, hostDevice}) {
 		t.Fatalf("device list = %#v", got.Devices)
 	}
+	startSession(t, host, controller)
+}
+
+// DKS-595: the host that ends a session to install an update says so. The Go service accepts the reason
+// from the host, passes it to the controller unchanged, and the admin console and the event log show
+// the App's words for it.
+func TestHostUpdatingEndsTheSessionWithItsOwnReason(t *testing.T) {
+	data, err := os.ReadFile("../protocol/signaling/session-ended-host-updating.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	message, err := decodeMessage(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ended, ok := message.(*sessionEnded); !ok || ended.Reason != reasonHostUpdating {
+		t.Fatalf("decoded %#v; want a session end with hostUpdating", message)
+	}
+
+	dataDir := t.TempDir()
+	s := newTestSignaling(turnConfig{})
+	s.events = startEventLog(dataDir, eventQueueSize, time.Now)
+	t.Cleanup(s.events.close)
+	server := httptest.NewServer(s.handler())
+	t.Cleanup(server.Close)
+	host, controller := connectTestDevices(t, server.URL)
+
+	id := startSession(t, host, controller)
+	send(t, host, sessionEnded{envelope: envelope{Type: typeSessionEnded}, SessionID: id, Reason: reasonHostUpdating})
+	want := sessionEnded{envelope: envelope{Type: typeSessionEnded}, SessionID: id, Reason: reasonHostUpdating}
+	if got := receiveSkippingDeviceLists[sessionEnded](t, controller); !reflect.DeepEqual(got, want) {
+		t.Fatalf("controller received %#v; want %#v", got, want)
+	}
+
+	const label = "Mac mini 正在安装更新，会话已结束"
+	if got := endReasonText(reasonHostUpdating); got != label {
+		t.Fatalf("the console shows hostUpdating as %q; want %q", got, label)
+	}
+	flushEvents(t, s.events)
+	ended, ok := findEvent(decodeEvents(t, eventLines(t, dataDir)), eventSessionEnded, nil)
+	if !ok || ended.Reason != label || ended.Device != "MacBook" || ended.Peer != "Mac mini" {
+		t.Fatalf("the session end was recorded as %+v (found %v); want the reason %q", ended, ok, label)
+	}
+	// The session is over: the host takes the next request.
 	startSession(t, host, controller)
 }
 

@@ -813,7 +813,7 @@ private let endScreenSettle: Duration = .milliseconds(800)
         let showsPicture = fixture.controller.state.active || fixture.controller.reconnectStartedAt != nil
         window.installContent(
             SessionWindowContent(controller: fixture.controller, video: video, presentation: window.presentation,
-                                 isApplicationActive: { true }, reconnectEnded: {}, closeWindow: {}) {
+                                 isApplicationActive: { true }, closeWindow: {}) {
                 if showsPicture { RemoteDesktopPicture() } else { Color.black }
             } permissions: {
                 ControllerPermissionRows(controller: fixture.controller, inSession: true, restartForKeyboardCapture: {})

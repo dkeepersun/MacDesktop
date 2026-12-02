@@ -186,12 +186,8 @@ struct ControllerApp: App {
         window.installContent(
             SessionWindowContent(
                 controller: controller, video: video, presentation: presentation,
-                reconnectEnded: { [weak window] in
-                    guard !appDelegate.isTerminating else { return }
-                    openWindow(id: Self.id(of: shownWindow))
-                    window?.close()
-                },
-                // Like the red button: back to the host list first (DKS-543).
+                // Like the red button: back to the host list first (DKS-543). A session that ends leaves the window
+                // open; besides these two, only the sign-in going away closes it (DKS-595).
                 closeWindow: { [weak window] in window?.performClose(nil) }
             ) {
                 WebRTCVideoView(video: video)
@@ -212,7 +208,7 @@ struct ControllerApp: App {
             permissions: [
                 "辅助功能：\(accessibility.label)",
                 "键盘捕获：\(controller.keyboardCaptureStatus.label)",
-            ],
+            ] + appDelegate.preferences.diagnosticLines,
             serverAddress: ServerAddress.resolve(override: serverAddressOverride)
         )
     }
@@ -261,7 +257,8 @@ private final class ControllerAppDelegate: NSObject, NSApplicationDelegate {
         )
         self.account = account
         let controller = ControllerSessionEngine(
-            name: identity.name, installationID: identity.id, makePeer: WebRTCSessionFactory(video: video).makePeer,
+            name: identity.name, installationID: identity.id,
+            makePeer: WebRTCSessionFactory(video: video, relayOnly: { preferences.forcesTURNRelay }).makePeer,
             account: account,
             keyboardCapturePreferred: defaults.bool(forKey: preferenceKey),
             saveKeyboardCapturePreference: { defaults.set($0, forKey: preferenceKey) },

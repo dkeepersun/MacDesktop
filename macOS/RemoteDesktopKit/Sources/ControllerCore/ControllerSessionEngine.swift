@@ -127,7 +127,7 @@ enum MouseInputDropReason: String {
         // Only an update blocks an online host (DKS-504); offline, the host may be installing one too.
         let detail = if !signalingReady {
             "连上 Go 服务后才能重新连接。"
-        } else if endedForHostUpdate || host != nil {
+        } else if state == .disconnected(.hostUpdating) || host != nil {
             "主机装好更新后会自动重新上线，之后可以重新连接。"
         } else {
             "Mac mini 重新上线后才能重新连接。"
@@ -217,11 +217,8 @@ enum MouseInputDropReason: String {
         didSet {
             if state.active {
                 sessionEndedByUser = false
-                endedForHostUpdate = false
             } else if oldValue.active {
                 endedSessionHostID = selectedHostID
-                sessionEndedAt = now()
-                noteHostUpdateEndingSession()
             }
             updateDisplaySleep()
             if case let .disconnected(reason) = state, state != oldValue {
@@ -236,31 +233,12 @@ enum MouseInputDropReason: String {
     private var sessionEndedByUser = false
     /// The host of the session that ended last, which 「重新连接」 asks again (DKS-543).
     private var endedSessionHostID: String?
-    /// The host ended the last session to install an update (DKS-504). It sends `hostEndedSession` and reports
-    /// `updating` to the Go service just before; the device list with it may arrive before or after the end, and the
-    /// host goes offline soon after, so this keeps it.
-    private var endedForHostUpdate = false
-    @ObservationIgnored private var sessionEndedAt: ContinuousClock.Instant?
-    /// How long after the end an `updating` report still explains it. A host installs only after five idle minutes
-    /// (DKS-504), so a later report is a new update, not why someone on the Mac mini ended the session.
-    private static let hostUpdateEndWindow: Duration = .seconds(10)
 
-    /// The session state as the main and session windows show it: a session the user ended reads「你断开了会话」, one
-    /// the host ended for an update says so instead of blaming someone on the Mac mini (DKS-543).
+    /// The session state as the main and session windows show it: a session the user ended reads「你断开了会话」
+    /// (DKS-541). A host that ends one for an update says so itself with `hostUpdating` (DKS-595).
     public var stateLabel: String {
         if sessionEndedByUser, case .disconnected = state { return "你断开了会话" }
-        if endedForHostUpdate, case .disconnected(.hostEndedSession) = state { return "Mac mini 正在安装更新，会话已结束" }
         return state.label
-    }
-
-    /// Notices that the host of the session that just ended, or the latest list, says the host is installing an
-    /// update.
-    private func noteHostUpdateEndingSession() {
-        guard !endedForHostUpdate, case .disconnected(.hostEndedSession) = state, let endedSessionHostID,
-              let sessionEndedAt, now() < sessionEndedAt + Self.hostUpdateEndWindow,
-              hosts.first(where: { $0.installationID == endedSessionHostID })?.status.contains(.updating) == true
-        else { return }
-        endedForHostUpdate = true
     }
     public var name: String
     private let installationID: String
@@ -1692,8 +1670,13 @@ enum MouseInputDropReason: String {
                         // The host ended the session on purpose. This arrives over the peer even while the Go
                         // service is unreachable, so nothing reconnects (DKS-483). Report the end too, now or
                         // once signaling recovers: a host that quits may never get to report it.
-                        // Someone on the Mac mini ended it, unless the host itself went away (DKS-541).
-                        let reason: DisconnectReason = notice == .hostDisconnected ? .hostDisconnected : .hostEndedSession
+                        // Someone on the Mac mini ended it, unless the host itself went away (DKS-541) or installs an
+                        // update (DKS-595).
+                        let reason: DisconnectReason = switch notice {
+                        case .hostDisconnected?: .hostDisconnected
+                        case .hostUpdating?: .hostUpdating
+                        default: .hostEndedSession
+                        }
                         inputLogger.notice("Host ended the session over the input channel reason=\(reason.rawValue, privacy: .public)")
                         rememberSessionEnd(id)
                         if reconnectStartedAt != nil {
@@ -1859,7 +1842,6 @@ enum MouseInputDropReason: String {
         let previous = firstList ? [] : hosts
         hosts = devices.filter { $0.role == .host }
         lastHostList = hosts
-        noteHostUpdateEndingSession()
         recordOnlineHosts(in: previous + hosts)
         // A new connection sends the thumbnails afresh. A host that went offline, or that this controller no
         // longer sees, sends a new one once it is back.

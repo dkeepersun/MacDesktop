@@ -4490,7 +4490,7 @@ private enum HostRemovalOrder: CaseIterable { case removalFirst, inputClosesFirs
 }
 
 private enum HostEndWhileSignalingIsDown: CaseIterable {
-    case disconnectFromMenu, signOut, quit, controllerEnded, inputCloses
+    case disconnectFromMenu, signOut, quit, installUpdate, controllerEnded, inputCloses
 }
 
 @Test(.timeLimit(.minutes(1)), arguments: HostEndWhileSignalingIsDown.allCases)
@@ -4531,6 +4531,7 @@ private enum HostEndWhileSignalingIsDown: CaseIterable {
     case .disconnectFromMenu: host.disconnectFromMenu(installationID: "controller-1")
     case .signOut: await signaling.signOut(engine: host)
     case .quit: await signaling.shutdown(engine: host)
+    case .installUpdate: await host.endForUpdate()?.value
     case .controllerEnded: peer.onInput?(.sessionEnded(nil))
     case .inputCloses:
         peer.onInput?(.closed)
@@ -4546,6 +4547,9 @@ private enum HostEndWhileSignalingIsDown: CaseIterable {
     case .signOut, .quit:
         #expect(peer.sessionEndsSent == [.hostDisconnected])
         #expect(host.state == .disconnected(.hostDisconnected))
+    case .installUpdate:
+        #expect(peer.sessionEndsSent == [.hostUpdating])
+        #expect(host.state == .disconnected(.hostUpdating))
     case .controllerEnded:
         #expect(peer.sessionEndsSent.isEmpty)
         #expect(host.state == .disconnected(.peerEnded))
@@ -4555,6 +4559,30 @@ private enum HostEndWhileSignalingIsDown: CaseIterable {
     }
     await signaling.shutdown(engine: host)
     #expect(peer.sessionEndsSent.count <= 1)
+}
+
+/// DKS-595: the host that ends the session to install an update says so, over the input channel and to the Go
+/// service, instead of `hostEndedSession`.
+@Test(.timeLimit(.minutes(1)))
+@MainActor func hostEndingTheSessionForAnUpdateSendsHostUpdating() async throws {
+    let socket = HostSignalingConnection()
+    let peer = OfferPeer()
+    let host = HostSessionEngine(capture: Capture(), access: grantedHostPermissions(), makePeer: { _, _ in peer },
+                                 send: socket.send)
+    try await host.receive(SignalingMessage(.sessionStarted(
+        sessionID: "s", iceServers: [], controllerInstallationID: "controller-1"
+    )))
+    peer.onInput?(.opened)
+    await peer.selectICEPair(.host, .host)
+    try #require(host.state == .direct)
+
+    await host.endForUpdate()?.value
+    #expect(peer.sessionEndsSent == [.hostUpdating])
+    #expect(host.state == .disconnected(.hostUpdating))
+    let end = SignalingMessage(.sessionEnded(sessionID: "s", reason: .hostUpdating))
+    try await waitFor { socket.sent.contains(end) }
+    #expect(!socket.sent.contains { $0.payload == .sessionEnded(sessionID: "s", reason: .hostEndedSession) })
+    await host.close()
 }
 
 @Test(.timeLimit(.minutes(1)))

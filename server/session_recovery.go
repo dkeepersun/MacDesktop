@@ -36,8 +36,9 @@ func validEndReason(role deviceRole, reason disconnectReason) bool {
 	switch reason {
 	case reasonPeerEnded, reasonNetworkInterrupted, reasonRelayNotConfigured, reasonRelayUnreachable:
 		return true
-	case reasonSharedDisplayChanged, reasonHostDisconnected, reasonHostEndedSession, reasonNetworkPathChanged,
-		reasonHostScreenRecordingMissing, reasonHostAccessibilityMissing, reasonHostPermissionsMissing:
+	case reasonSharedDisplayChanged, reasonHostDisconnected, reasonHostEndedSession, reasonHostUpdating,
+		reasonNetworkPathChanged, reasonHostScreenRecordingMissing, reasonHostAccessibilityMissing,
+		reasonHostPermissionsMissing:
 		return role == roleHost
 	default:
 		return false

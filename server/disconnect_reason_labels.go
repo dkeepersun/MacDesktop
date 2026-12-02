@@ -12,6 +12,7 @@ var appDisconnectReasonLabels = map[disconnectReason]string{
 	"hostOffline":                "已断开（Mac mini 已离线，可能已休眠或断网）",
 	"hostPermissionsMissing":     "已断开（主机屏幕录制和辅助功能不可用）",
 	"hostScreenRecordingMissing": "已断开（主机屏幕录制不可用）",
+	"hostUpdating":               "Mac mini 正在安装更新，会话已结束",
 	"networkInterrupted":         "已断开（网络中断）",
 	"networkPathChanged":         "已断开（网络中断）",
 	"other":                      "已断开（其他原因）",

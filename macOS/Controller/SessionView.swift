@@ -76,8 +76,8 @@ struct SessionWindowContent<Video: View, Permissions: View>: View {
     let video: WebRTCVideo
     let presentation: SessionPresentation
     var isApplicationActive: () -> Bool = { NSApp.isActive }
-    let reconnectEnded: () -> Void
-    /// 「关闭窗口」 once the session is over (DKS-543).
+    /// 「关闭窗口」 once the session is over (DKS-543). Nothing else closes the window when a session ends: it stays
+    /// with 「重新连接」 and 「关闭窗口」 however the session ended, also after a reconnect that ran out (DKS-595).
     let closeWindow: () -> Void
     @ViewBuilder let videoContent: () -> Video
     @ViewBuilder let permissions: () -> Permissions
@@ -98,9 +98,6 @@ struct SessionWindowContent<Video: View, Permissions: View>: View {
                 }
                 .allowsHitTesting(false)
             }
-        }
-        .onChange(of: controller.state) { previous, current in
-            if previous == .reconnecting, !current.active { reconnectEnded() }
         }
     }
 }
