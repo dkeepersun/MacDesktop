@@ -361,17 +361,6 @@ extension Device {
     func openSettings() {}
 }
 
-@MainActor final class FakeLegacySystem: HostLegacyAppSystem {
-    let present: Bool
-    init(present: Bool) { self.present = present }
-    func bundleIdentifier(at url: URL) -> String? {
-        present && url.path == "/Applications/Host.app" ? "com.dkeepersun.macdesktop.host" : nil
-    }
-    func isRunning(at url: URL) -> Bool { false }
-    func quit(at url: URL) -> Bool { false }
-    func moveToTrash(_ url: URL) throws {}
-}
-
 final class MemoryShareCodes: ShareCodeStorage, @unchecked Sendable {
     private var stored: HostShareCode?
     init(_ code: HostShareCode? = nil) { stored = code }
@@ -398,7 +387,6 @@ final class MemoryShareCodes: ShareCodeStorage, @unchecked Sendable {
         var loginItemFails = false
         var autoLoginUser: String? = "dk"
         var screenLock: String? = "screenLock is off"
-        var legacyApp = false
         /// `false`: the address does not even make a connection.
         var connects = true
         var connectionFailure: (any Error)?
@@ -416,7 +404,6 @@ final class MemoryShareCodes: ShareCodeStorage, @unchecked Sendable {
     let loginItem: HostLoginItemSettings
     let autoLogin: HostAutoLogin
     let screenLock: HostScreenLockSetting
-    let legacyApp: HostLegacyApp
     let onboarding: HostOnboarding
     let updates: HostUpdates
     let defaults: UserDefaults
@@ -447,14 +434,11 @@ final class MemoryShareCodes: ShareCodeStorage, @unchecked Sendable {
         autoLogin = HostAutoLogin(currentUser: "dk", readAutoLoginUser: { setup.autoLoginUser }, openSettings: { _ in })
         screenLock = HostScreenLockSetting(readStatus: { setup.screenLock }, openSettings: { _ in })
         await screenLock.refresh()
-        legacyApp = HostLegacyApp(system: FakeLegacySystem(present: setup.legacyApp),
-                                  currentBundle: URL(fileURLWithPath: "/Applications/MacDesktop Host.app"),
-                                  homeDirectory: URL(fileURLWithPath: "/Users/dk"))
         updates = HostUpdates(publicKey: "PUBLIC-KEY", currentVersion: "0.3.0（42）", updater: FakeUpdater(),
                               sessions: engine, canReplaceApp: { setup.appReplaceable })
         var connect: () -> Void = {}
         onboarding = HostOnboarding(
-            account: account, signaling: signaling, engine: engine, loginItem: loginItem, legacyApp: legacyApp,
+            account: account, signaling: signaling, engine: engine, loginItem: loginItem,
             connect: { connect() }, showSetup: {}, sleep: { _ in try await Task.sleep(for: .seconds(3600)) }
         )
         let engine = engine

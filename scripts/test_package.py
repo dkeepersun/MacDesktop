@@ -129,7 +129,6 @@ class PackageTest(unittest.TestCase):
         self.assertEqual(product["resources"]["LICENSE.txt"], (REPO / "LICENSE").read_text())
         welcome = product["resources"]["welcome.html"]
         self.assertIn("安装 MacDesktop Host", welcome)
-        self.assertIn("先把「应用程序」里旧的 Host.app 和 Controller.app 移到废纸篓", welcome)
         self.assertNotIn("@APP_", welcome)
         self.assertIsNone(product["signed-by"])
 

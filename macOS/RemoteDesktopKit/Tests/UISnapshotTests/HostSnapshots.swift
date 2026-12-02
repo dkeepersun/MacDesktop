@@ -59,10 +59,10 @@ private let customAddress = "https://go.example.com:9443"
         try await waitUntil { done.signaling.shareCode.available && done.signaling.connectionState == .connected }
         try await Snapshot.take("host-setup-7-done", .window("设置主机")) { setup(done) }
 
-        let legacy = await HostFixture(.init(loginItem: .notRegistered, loginItemFails: true, autoLoginUser: "guest",
-                                             screenLock: "screenLock delay is 300 seconds", legacyApp: true))
-        try await legacy.launch()
-        try await Snapshot.take("host-setup-8-old-host-and-login-item", .window("设置主机")) { setup(legacy) }
+        let loginItemFailed = await HostFixture(.init(loginItem: .notRegistered, loginItemFails: true,
+                                                      autoLoginUser: "guest", screenLock: "screenLock delay is 300 seconds"))
+        try await loginItemFailed.launch()
+        try await Snapshot.take("host-setup-8-login-item-failed", .window("设置主机")) { setup(loginItemFailed) }
 
         // Installed where this user cannot replace it: updates never install (DKS-504).
         let readOnly = await HostFixture(.init(appReplaceable: false))
@@ -97,7 +97,7 @@ private let customAddress = "https://go.example.com:9443"
         let outdatedLater = try await outdatedHost(signedInBefore: true)
         try await Snapshot.take("host-setup-16-needs-update-after-setup", .window("设置主机")) { setup(outdatedLater) }
 
-        for fixture in [signIn, signingIn, wrongPassword, connecting, unreachable, toDo, done, legacy, readOnly,
+        for fixture in [signIn, signingIn, wrongPassword, connecting, unreachable, toDo, done, loginItemFailed, readOnly,
                         oneLeft, recommended, offline, outdated, outdatedLater] {
             await fixture.finish()
         }
@@ -118,8 +118,8 @@ private let customAddress = "https://go.example.com:9443"
         await failed.finish()
     }
 
-    /// DKS-547: the line at the top counts the steps left, finished steps fold into one line, the old Host.app is a
-    /// banner rather than a step, and step 3's switch no longer repeats the step's title.
+    /// DKS-547: the line at the top counts the steps left, finished steps fold into one line, a banner sits above the
+    /// steps rather than being one, and step 3's switch no longer repeats the step's title.
     @Test func setupWindowProgress() async throws {
         let toDo = await HostFixture(.init(screenRecording: false, accessibility: false, notifications: .notDetermined,
                                            loginItem: .notRegistered,
@@ -148,16 +148,16 @@ private let customAddress = "https://go.example.com:9443"
         #expect(!ready.buttons.contains("打开锁屏设置"))
         #expect(ready.buttons.contains("复制"))
 
-        let legacy = await HostFixture(.init(loginItem: .notRegistered, loginItemFails: true, autoLoginUser: "guest",
-                                             screenLock: "screenLock delay is 300 seconds", legacyApp: true))
-        try await legacy.launch()
-        let banner = try await Snapshot.contents { setup(legacy) }
+        let cannotUpdate = await HostFixture(.init(loginItem: .notRegistered, loginItemFails: true,
+                                                   autoLoginUser: "guest", screenLock: "screenLock delay is 300 seconds",
+                                                   appReplaceable: false))
+        try await cannotUpdate.launch()
+        let banner = try await Snapshot.contents { setup(cannotUpdate) }
         #expect(banner.contains("还差 3 步"))
-        #expect(banner.contains("还装着旧版主机"))
-        #expect(!banner.contains("删除旧版主机"))
+        #expect(banner.contains("自动更新装不上"))
         // Below the line at the top, above the steps. Accessibility frames count y upwards.
         let headline = try #require(banner.text("还差 3 步"))
-        let bannerTitle = try #require(banner.text("还装着旧版主机"))
+        let bannerTitle = try #require(banner.text("自动更新装不上"))
         let firstStep = try #require(banner.text(snapshotEmail))
         #expect(headline.frame.minY > bannerTitle.frame.maxY)
         #expect(bannerTitle.frame.minY > firstStep.frame.maxY)
@@ -174,7 +174,7 @@ private let customAddress = "https://go.example.com:9443"
 
         await toDo.finish()
         await done.finish()
-        await legacy.finish()
+        await cannotUpdate.finish()
         await noNotifications.finish()
     }
 
@@ -183,7 +183,7 @@ private let customAddress = "https://go.example.com:9443"
     @Test func setupWindowScrolls() async throws {
         let toDo = await HostFixture(.init(screenRecording: false, accessibility: false, notifications: .notDetermined,
                                            loginItem: .notRegistered, loginItemFails: true, autoLoginUser: nil,
-                                           screenLock: "screenLock delay is immediate", legacyApp: true))
+                                           screenLock: "screenLock delay is immediate", appReplaceable: false))
         try await toDo.launch()
         try await toDo.deliver(SignalingMessage(.shareCodeState(codeID: nil)))
         try await waitUntil { toDo.signaling.shareCode.available }
@@ -230,10 +230,8 @@ private let customAddress = "https://go.example.com:9443"
     /// DKS-585 review, DKS-548 I3: the menu's account row brings step 1 into view, from a window scrolled down and
     /// from one whose banners push step 1 below its bottom edge.
     @Test func theAccountRowScrollsToStepOne() async throws {
-        // Three banners above step 1: the app cannot update itself, an old Host.app, and the Go service wants a newer
-        // host.
-        let host = await HostFixture(.init(legacyApp: true,
-                                           connectionFailure: SignalingExit.upgradeRequired(minimumAppVersion: "0.4"),
+        // Two banners above step 1: the app cannot update itself, and the Go service wants a newer host.
+        let host = await HostFixture(.init(connectionFailure: SignalingExit.upgradeRequired(minimumAppVersion: "0.4"),
                                            answersPing: false, appReplaceable: false))
         try await host.launch()
         try await waitUntil { host.onboarding.needsAppUpdate }
@@ -259,7 +257,7 @@ private let customAddress = "https://go.example.com:9443"
             }
 
             let belowBanners = try await stepOneShows()
-            #expect(!belowBanners, "三条横幅下面，第 1 步应该在窗口底边以下")
+            #expect(!belowBanners, "两条横幅下面，第 1 步应该在窗口底边以下")
             scroll.showAccount()
             let afterFirstRequest = try await stepOneShows()
             #expect(afterFirstRequest)
@@ -382,13 +380,13 @@ private let customAddress = "https://go.example.com:9443"
             if let editsServerAddress {
                 HostSetup(onboarding: host.onboarding, engine: host.engine, account: host.account,
                           signaling: host.signaling, loginItem: host.loginItem, autoLogin: host.autoLogin,
-                          screenLockSetting: host.screenLock, legacyApp: host.legacyApp, updates: host.updates,
+                          screenLockSetting: host.screenLock, updates: host.updates,
                           changeServerAddress: { _ in }, signInAgain: {}, signOut: signOut,
                           serverAddress: serverAddress, editsServerAddress: editsServerAddress)
             } else {
                 HostSetup(onboarding: host.onboarding, engine: host.engine, account: host.account,
                           signaling: host.signaling, loginItem: host.loginItem, autoLogin: host.autoLogin,
-                          screenLockSetting: host.screenLock, legacyApp: host.legacyApp, updates: host.updates,
+                          screenLockSetting: host.screenLock, updates: host.updates,
                           changeServerAddress: { _ in }, signInAgain: {}, signOut: signOut, serverAddress: serverAddress)
             }
         }, scroll: scroll)

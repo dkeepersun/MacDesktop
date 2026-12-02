@@ -39,7 +39,6 @@ private final class HostStartup: NSObject, NSApplicationDelegate, NSWindowDelega
     private let loginItem = HostLoginItemSettings()
     private let autoLogin = HostAutoLogin()
     private let screenLockSetting = HostScreenLockSetting()
-    private let legacyApp = HostLegacyApp()
     private lazy var identity = InstallationIdentity(name: UserDefaults.standard.string(forKey: "hostName"))
     private var serverAddressOverride = ServerAddress.override()
     private lazy var serverAddress = ServerAddress.resolve(override: serverAddressOverride)
@@ -75,7 +74,7 @@ private final class HostStartup: NSObject, NSApplicationDelegate, NSWindowDelega
         canReplaceApp: { HostUpdates.canReplace(appAt: Bundle.main.bundleURL) }
     )
     lazy var onboarding = HostOnboarding(
-        account: account, signaling: signaling, engine: engine, loginItem: loginItem, legacyApp: legacyApp,
+        account: account, signaling: signaling, engine: engine, loginItem: loginItem,
         connect: { [weak self] in self?.connect() }, showSetup: { [weak self] in self?.showSetup() }
     )
     private var guide: NSWindow?
@@ -119,16 +118,14 @@ private final class HostStartup: NSObject, NSApplicationDelegate, NSWindowDelega
     private func startRefreshingLoginItem() {
         loginItem.refresh()
         autoLogin.refresh()
-        legacyApp.refresh()
         Task { await screenLockSetting.refresh() }
         if loginItemStatusTask == nil {
-            loginItemStatusTask = Task { [loginItem, autoLogin, legacyApp, screenLockSetting] in
+            loginItemStatusTask = Task { [loginItem, autoLogin, screenLockSetting] in
                 while !Task.isCancelled {
                     do { try await Task.sleep(for: .seconds(1)) }
                     catch { return }
                     loginItem.refresh()
                     autoLogin.refresh()
-                    legacyApp.refresh()
                     // A slow read must not hold up the other checks.
                     Task { await screenLockSetting.refresh() }
                 }
@@ -172,7 +169,7 @@ private final class HostStartup: NSObject, NSApplicationDelegate, NSWindowDelega
             let content = HostWindowLayout.setupView(
                 HostSetup(onboarding: onboarding, engine: engine, account: account, signaling: signaling,
                           loginItem: loginItem, autoLogin: autoLogin, screenLockSetting: screenLockSetting,
-                          legacyApp: legacyApp, updates: updates,
+                          updates: updates,
                           changeServerAddress: { [weak self] in self?.changeServerAddress(to: $0) },
                           signInAgain: { [weak self] in self?.signInAgain() },
                           signOut: { [weak self] in self?.signOut() }),

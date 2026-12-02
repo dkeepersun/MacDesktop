@@ -4,7 +4,8 @@ import Testing
 import TestSupport
 
 private let installed = "/Applications/MacDesktop Host.app"
-private let renamedFrom = "/Applications/Host.app"
+private let movedFrom = FileManager.default.homeDirectoryForCurrentUser
+    .appending(path: "Applications/MacDesktop Host.app").path
 
 /// DKS-510: a host that has not signed in does not turn launch at login on.
 @Test @MainActor func hostRegistersLoginItemOnlyAtTheFirstSignIn() throws {
@@ -59,12 +60,12 @@ private let renamedFrom = "/Applications/Host.app"
     #expect(access.actions == [.register])
 }
 
-/// DKS-506: the system's login item record keeps the app's path, so after Host.app is replaced by
-/// MacDesktop Host.app it would still point at the deleted copy.
+/// The system's login item record keeps the app's path, so after the app moves from ~/Applications to
+/// /Applications it would still point at the old place.
 @Test @MainActor func hostReregistersLoginItemAfterTheAppMoves() throws {
     let defaults = MemoryDefaults()
     let access = RecordingLoginItemAccess()
-    HostLoginItemSettings(access: access, defaults: defaults, bundlePath: renamedFrom).launchSignedIn()
+    HostLoginItemSettings(access: access, defaults: defaults, bundlePath: movedFrom).launchSignedIn()
 
     let moved = HostLoginItemSettings(access: access, defaults: defaults, bundlePath: installed)
     moved.launchSignedIn()
@@ -80,7 +81,7 @@ private let renamedFrom = "/Applications/Host.app"
 @Test @MainActor func hostDoesNotReregisterALoginItemWaitingForApproval() throws {
     let defaults = MemoryDefaults()
     let access = RecordingLoginItemAccess()
-    HostLoginItemSettings(access: access, defaults: defaults, bundlePath: renamedFrom).launchSignedIn()
+    HostLoginItemSettings(access: access, defaults: defaults, bundlePath: movedFrom).launchSignedIn()
     access.statusAfterRegister = .requiresApproval
 
     let moved = HostLoginItemSettings(access: access, defaults: defaults, bundlePath: installed)
@@ -117,24 +118,10 @@ private let renamedFrom = "/Applications/Host.app"
     #expect(access.actions == [.register, .unregister, .register])
 }
 
-/// Versions before DKS-506 registered the login item without recording where the app was.
-@Test @MainActor func hostReregistersLoginItemRegisteredByAnEarlierVersion() throws {
-    let defaults = MemoryDefaults()
-    defaults.set(true, forKey: "hostLoginItemInitialized")
-    let access = RecordingLoginItemAccess()
-    access.status = .enabled
-
-    let upgraded = HostLoginItemSettings(access: access, defaults: defaults, bundlePath: installed)
-    upgraded.launchSignedIn()
-
-    #expect(upgraded.isEnabled)
-    #expect(access.actions == [.unregister, .register])
-}
-
 @Test @MainActor func hostKeepsLoginItemOffAfterTheAppMoves() throws {
     let defaults = MemoryDefaults()
     let access = RecordingLoginItemAccess()
-    let first = HostLoginItemSettings(access: access, defaults: defaults, bundlePath: renamedFrom)
+    let first = HostLoginItemSettings(access: access, defaults: defaults, bundlePath: movedFrom)
     first.launchSignedIn()
     first.setEnabled(false)
 
@@ -148,7 +135,7 @@ private let renamedFrom = "/Applications/Host.app"
 @Test @MainActor func hostKeepsTheOldLoginItemWhenUnregisteringItFails() throws {
     let defaults = MemoryDefaults()
     let access = RecordingLoginItemAccess()
-    HostLoginItemSettings(access: access, defaults: defaults, bundlePath: renamedFrom).launchSignedIn()
+    HostLoginItemSettings(access: access, defaults: defaults, bundlePath: movedFrom).launchSignedIn()
     access.unregistrationFails = true
 
     let moved = HostLoginItemSettings(access: access, defaults: defaults, bundlePath: installed)
@@ -165,7 +152,7 @@ private let renamedFrom = "/Applications/Host.app"
 @Test @MainActor func hostReportsALoginItemLostWhileReregistering() throws {
     let defaults = MemoryDefaults()
     let access = RecordingLoginItemAccess()
-    HostLoginItemSettings(access: access, defaults: defaults, bundlePath: renamedFrom).launchSignedIn()
+    HostLoginItemSettings(access: access, defaults: defaults, bundlePath: movedFrom).launchSignedIn()
     access.statusAfterRegister = .notRegistered
     access.registrationFails = true
 

@@ -71,8 +71,6 @@ def check_pkg(work, pkg, name, cdhash):
     for element in ('<welcome file="welcome.html"', '<license file="LICENSE.txt"', 'enable_localSystem="true"'):
         if element not in distribution:
             raise ValueError(f"{pkg.name}: Distribution lacks {element}")
-    if "Controller.app" not in (expanded / "Resources/welcome.html").read_text():
-        raise ValueError(f"{pkg.name}: the welcome page must explain removing the old apps")
     [component] = expanded.glob("*.pkg")
     package_info = (component / "PackageInfo").read_text()
     for attribute in ('install-location="/Applications"', 'relocatable="false"'):
