@@ -307,18 +307,27 @@ private final class ControllerAppDelegate: NSObject, NSApplicationDelegate {
         AppRelaunch.restart(arguments: arguments)
     }
 
-    /// 「卸载 MacDesktop Controller…」 (DKS-594): ends the session and signs out, then `AppUninstaller` removes what
-    /// the controller keeps and moves it to the Trash, and the controller exits without writing anything again.
+    /// 「卸载 MacDesktop Controller…」 (DKS-594): `UninstallSequence` closes the windows first, as the host does, so the
+    /// main window does not show the sign-in as the controller signs out (DKS-600), and keeps a downloaded update
+    /// from relaunching the controller. Then it ends the session and signs out, `AppUninstaller` removes what the
+    /// controller keeps and moves it to the Trash, and the controller exits without writing anything again.
     func uninstall() {
         guard !isTerminating, ConfirmationAlert.confirm(AppUninstall.makeAlert(role: .controller)) else { return }
+        // Quitting: closing the last window does not quit the controller, and no window opens the other one.
         termination = .quitting
         diagnostics.startClosing()
+        let sequence = UninstallSequence(
+            closeWindows: { NSApp.windows.filter { $0.isVisible || $0.isMiniaturized }.forEach { $0.close() } },
+            stopUpdates: { [updates] in updates.prepareToTerminate() },
+            signOut: { [controller] in
+                await controller.signOut()
+                _ = await controller.shutdown(afterLastWindowClosed: false)
+            },
+            finishPendingWork: { [diagnostics] in await diagnostics.finishPendingWork() },
+            uninstaller: .system(role: .controller)
+        )
         Task {
-            updates.prepareToTerminate()
-            await controller.signOut()
-            _ = await controller.shutdown(afterLastWindowClosed: false)
-            await diagnostics.finishPendingWork()
-            AppUninstall.showProblems(in: AppUninstaller.system(role: .controller).run())
+            await sequence.run()
             // Not `terminate`: quitting would save the host to resume and the diagnostics again.
             exit(0)
         }

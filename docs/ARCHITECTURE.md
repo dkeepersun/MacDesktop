@@ -137,7 +137,7 @@ Go 服务在 `/api/accounts/` 下提供两个 JSON 接口，请求和响应样�
 | 别人临时观看 | 生成一次性、限时的观看邀请，绑定指定主机，对方用浏览器访客观看页面打开 | 传送画面，主机拒绝键鼠事件 |
 | 别人临时操作 | 生成一次性、限时的控制邀请，绑定指定主机，对方用浏览器访客观看页面打开 | 主机验证会话和控制权限后才处理键鼠，机主可以立即结束会话 |
 
-- 卸载（DKS-594）：主机菜单栏面板的「卸载 MacDesktop Host…」和控制端 App 菜单的「卸载 MacDesktop Controller…」。确认后 App 先走自己的退出登录（主机发 `deleteShareCode` 后断开；连不上 Go 服务也继续，确认框会提前说明），再由 `RemoteCore.AppUninstaller` 按 `AppUninstall.items(for:)` 删掉登录项、钥匙串条目、偏好设置域和 `~/Library` 下以 bundle ID 命名的目录，然后把 App 移到废纸篓并直接 `exit(0)`，不再走退出流程写诊断和偏好。清单和 `docs/uninstall.md` 的表格逐项一致，由测试比对；每个 App 只删自己的。
+- 卸载（DKS-594）：主机菜单栏面板的「卸载 MacDesktop Host…」和控制端 App 菜单的「卸载 MacDesktop Controller…」。确认后由 `RemoteCore.UninstallSequence` 按固定顺序执行（DKS-600）：先关窗口、停掉待装的更新，再走 App 自己的退出登录（主机发 `deleteShareCode` 后断开；连不上 Go 服务也继续，没登录就跳过，确认框会提前说明），然后 `RemoteCore.AppUninstaller` 按 `AppUninstall.items(for:)` 删掉登录项、钥匙串条目、偏好设置域和 `~/Library` 下以 bundle ID 命名的目录，最后才把 App 移到废纸篓（先删含 Sparkle 待装更新的 Caches 再移走 App，更新就装不回来），并直接 `exit(0)`，不再走退出流程写诊断和偏好。有删不掉的，提示里列出完整路径或删除命令，提示关掉后再删一遍。清单和 `docs/uninstall.md` 的表格逐项一致，由测试比对；每个 App 只删自己的。
 - 主机和控制端的安装凭证保存在 macOS 钥匙串。配对码和邀请链接具有独立的用途与有效期。邀请兑换后绑定到独立会话，服务端以原子操作处理兑换，避免并发重复使用。
 - 连接时由 Go 服务检查设备、目标主机和权限并下发会话授权。主机校验签发者、目标、权限、期限和会话 ID。每台主机同一时间只允许一个会话，以免多个控制者争用键鼠。
 - 撤权时，服务端立即拒绝新连接，并通知主机关闭已有会话。会话授权定期续期。主机收不到撤权消息时，在短期授权到期后主动断开，防止 WebRTC 直连在信令断开后长期保留权限。

@@ -77,6 +77,8 @@ extension HostSessionEngine: HostUpdateSessions {
     private var appIsReplaceable = true
     @ObservationIgnored private var pendingInstall: (@MainActor () -> Void)?
     @ObservationIgnored private var idleWait: Task<Void, Never>?
+    /// The host uninstalls itself: no update installs any more.
+    @ObservationIgnored private var uninstalling = false
     private var lastCheck: Date?
     private var lastCheckError: String?
 
@@ -179,7 +181,7 @@ extension HostSessionEngine: HostUpdateSessions {
 
     /// 「立即安装」 shows with a downloaded update the host can install.
     public var canInstallNow: Bool {
-        guard isConfigured, appIsReplaceable, case .ready = phase else { return false }
+        guard isConfigured, appIsReplaceable, !uninstalling, case .ready = phase else { return false }
         return pendingInstall != nil
     }
 
@@ -215,6 +217,16 @@ extension HostSessionEngine: HostUpdateSessions {
         appIsReplaceable = canReplaceApp()
         guard canInstallNow else { return }
         startInstalling(endingSession: true)
+    }
+
+    /// 「卸载 MacDesktop Host…」 (DKS-600): a downloaded update no longer installs, as `ControllerUpdates`'
+    /// `prepareToTerminate()` does for the controller. The wait for five idle minutes ends, and one that ended in
+    /// the meantime does not hand the update to Sparkle, which would quit the host to install it.
+    public func stopForUninstall() {
+        uninstalling = true
+        idleWait?.cancel()
+        idleWait = nil
+        pendingInstall = nil
     }
 
     /// For 「导出诊断信息…」.
@@ -282,7 +294,7 @@ extension HostSessionEngine: HostUpdateSessions {
         sessions.beginUpdating()
         if endingSession { await sessions.endSessionForUpdate() }
         try? await sleep(Self.reportTime)
-        guard case .installing = phase else { return }
+        guard case .installing = phase, !uninstalling else { return }
         install()
         try? await sleep(Self.installTimeout)
         guard case .installing = phase else { return }

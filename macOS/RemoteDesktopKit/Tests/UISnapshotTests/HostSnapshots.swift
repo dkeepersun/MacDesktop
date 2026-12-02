@@ -740,12 +740,39 @@ private struct MenuBarIcons: View {
                 HostSessionRecovery.makeAlert(reason: row.detail, guidance: guidance, offersDisconnect: false)
             }
         }
-        // 「卸载 MacDesktop Host…」 (DKS-594), also when the Go service cannot be told.
+        // 「卸载 MacDesktop Host…」 (DKS-594), also when the Go service cannot be told, and on a host that is not signed
+        // in (DKS-600).
         try await Snapshot.takeAlert("host-prompt-7-uninstall", app: "Host") { AppUninstall.makeAlert(role: .host) }
         try await Snapshot.takeAlert("host-prompt-8-uninstall-offline", app: "Host") {
-            AppUninstall.makeAlert(role: .host, goServiceReachable: false)
+            AppUninstall.makeAlert(role: .host, signOut: .unreachable)
+        }
+        try await Snapshot.takeAlert("host-prompt-9-uninstall-not-signed-in", app: "Host") {
+            AppUninstall.makeAlert(role: .host, signOut: .notSignedIn)
+        }
+        // What stayed behind, listed with full paths (DKS-600).
+        try await Snapshot.takeAlert("host-prompt-10-uninstall-leftovers", app: "Host") {
+            AppUninstall.makeLeftoversNotice(AlertSnapshots.leftovers) { _ in }
         }
     }
+
+    /// Something of each kind that can stay behind.
+    static let leftovers: [UninstallLeftover] = {
+        let home = URL(filePath: "/Users/dk", directoryHint: .isDirectory)
+        let report = UninstallReport(failedItems: AppUninstall.items(for: .host), appTrashed: false)
+        return AppUninstaller(
+            role: .host, homeDirectory: home, appBundle: URL(filePath: "/Applications/MacDesktop Host.app"),
+            keychain: NoKeychain(), preferences: NoPreferences(), fileSystem: NoFileSystem(), loginItem: NoLoginItem()
+        ).leftovers(in: report)
+    }()
+
+    /// Only builds `leftovers`: it removes nothing.
+    private struct NoKeychain: UninstallKeychain { func delete(_ item: KeychainItem) -> Bool { false } }
+    private struct NoPreferences: UninstallPreferences { func removeDomain(_ domain: String) {} }
+    private struct NoFileSystem: UninstallFileSystem {
+        func removeItem(at url: URL) throws { throw CocoaError(.fileWriteNoPermission) }
+        func moveToTrash(_ url: URL) throws { throw CocoaError(.fileWriteNoPermission) }
+    }
+    private struct NoLoginItem: UninstallLoginItem { func unregister() throws { throw CocoaError(.fileWriteNoPermission) } }
 
     @Test func controllerAlerts() async throws {
         try await Snapshot.takeAlert("controller-prompt-1-sign-out", app: "Controller") {
