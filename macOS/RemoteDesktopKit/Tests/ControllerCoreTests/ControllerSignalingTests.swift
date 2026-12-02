@@ -9516,6 +9516,25 @@ private func steadyRelayedReport(_ sessionID: String) -> SessionStats {
     #expect(fixture.connection.requestedHosts.count == requests + 1)
 }
 
+/// DKS-601: 「重新连接」 asks the host the ended session was with, not another online host: here the second of two
+/// online hosts, while the first comes first in the list.
+@Test(.timeLimit(.minutes(1))) @MainActor func reconnectingAnEndedSessionAsksItsOwnHostAmongOthers() async throws {
+    let fixture = try await ControllerFixture()
+    defer { fixture.connection.finish() }
+    let first = Device(role: .host, name: "客厅的 Mac mini", installationID: "mini-0", online: true)
+    try await fixture.connection.deliver(SignalingMessage(.deviceList([first, fixture.host])))
+    try #require(fixture.controller.hosts.map(\.installationID) == ["mini-0", "mini-1"])
+    try await fixture.startSession(openInput: true)
+    try #require(fixture.connection.requestedHosts == ["mini-1"])
+
+    fixture.peer.onInput?(.sessionEnded(.peerEnded))
+    try #require(fixture.controller.sessionEndScreen?.reconnect == .available)
+    #expect(try await fixture.controller.reconnectEndedSession())
+    #expect(fixture.connection.requestedHosts == ["mini-1", "mini-1"])
+    #expect(fixture.controller.sessionHostID == "mini-1")
+    #expect(fixture.controller.sessionWindowHostName == "Mac mini")
+}
+
 /// B1: 「重新连接」 stays disabled, saying why, while the host is offline or the Go service out of reach.
 @Test(.timeLimit(.minutes(1))) @MainActor func reconnectingAnEndedSessionWaitsForTheHostAndTheGoService() async throws {
     let fixture = try await ControllerFixture(sleepUntil: { _ in try await Task.sleep(for: .seconds(3600)) })

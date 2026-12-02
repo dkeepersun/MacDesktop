@@ -301,9 +301,10 @@ enum MouseInputDropReason: String {
     private enum SessionRestore: Equatable { case requested, ready, interrupted(hostID: String) }
     private var sessionRestore: SessionRestore?
     public var sessionHostID: String? { state.active ? selectedHostID : nil }
-    /// The host the session window is for, from the moment the session is requested until the next request, named as
-    /// the host list names it now (DKS-545): the window's title is the host's name before the session started, after it
-    /// ended, and while the Go service is away. 「重新连接」 asks this host again (DKS-543).
+    /// The host the session window is for, named as the host list names it now (DKS-545): the window's title is the
+    /// host's name before the session started, after it ended, and while the Go service is away. 「重新连接」 asks this
+    /// host again (DKS-543). Each request sets it and nothing clears it, not even signing out: the session window
+    /// closes with the sign-in, and the next request sets it again (DKS-601).
     public var sessionWindowHostName: String? {
         guard let requestedHost else { return nil }
         return listedHosts.first { $0.installationID == requestedHost.installationID }?.name ?? requestedHost.name
