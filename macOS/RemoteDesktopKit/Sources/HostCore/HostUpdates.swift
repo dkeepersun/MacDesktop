@@ -77,8 +77,8 @@ extension HostSessionEngine: HostUpdateSessions {
     private var appIsReplaceable = true
     @ObservationIgnored private var pendingInstall: (@MainActor () -> Void)?
     @ObservationIgnored private var idleWait: Task<Void, Never>?
-    /// The host uninstalls itself: no update installs any more.
-    @ObservationIgnored private var uninstalling = false
+    /// The host uninstalls itself: no update installs any more, and 「立即安装」 goes.
+    private var uninstalling = false
     private var lastCheck: Date?
     private var lastCheckError: String?
 
