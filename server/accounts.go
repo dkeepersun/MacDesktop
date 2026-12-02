@@ -44,7 +44,6 @@ var (
 	errInvalidEmail       = errors.New("invalid email")
 	errWeakPassword       = errors.New("password must be 8 to 72 bytes")
 	errEmailTaken         = errors.New("email already registered")
-	errRegistrationClosed = errors.New("accounts are created by the admin")
 	errInvalidCredentials = errors.New("wrong email or password")
 	errInvalidDevice      = errors.New("invalid device")
 	errDeviceInUse        = errors.New("this installation is signed in to another account")
@@ -89,27 +88,10 @@ func (d accountData) clone() accountData {
 	return clone
 }
 
-// accountFile is how accounts.json is read. Files written before DKS-487 also hold an owner
-// flag on one account and invite codes; both are accepted and dropped, so the former owner
-// becomes an ordinary user with the same password and devices.
-type accountFile struct {
-	Admin    *storedAdmin             `json:"admin,omitempty"`
-	Accounts []fileAccount            `json:"accounts"`
-	Invites  []json.RawMessage        `json:"invites,omitempty"`
-	Devices  []storedDeviceCredential `json:"devices"`
-}
-
-type fileAccount struct {
-	storedAccount
-	Owner bool `json:"owner,omitempty"`
-}
-
-// accountView is what the store hands out: never a hash. Apps released before DKS-487 expect
-// an "owner" field in the account API's responses, so it is always sent, always false.
+// accountView is what the store hands out: never a hash.
 type accountView struct {
 	ID        string    `json:"id"`
 	Email     string    `json:"email"`
-	Owner     bool      `json:"owner"`
 	CreatedAt time.Time `json:"createdAt"`
 }
 
@@ -212,7 +194,6 @@ func openAccountStore(dir string) (*accountStore, error) {
 
 func decodeAccountData(raw []byte) (accountData, error) {
 	var data accountData
-	var file accountFile
 	if !utf8.Valid(raw) {
 		return data, errors.New("invalid UTF-8")
 	}
@@ -221,21 +202,16 @@ func decodeAccountData(raw []byte) (accountData, error) {
 	}
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&file); err != nil {
+	if err := decoder.Decode(&data); err != nil {
 		return data, err
 	}
 	if decoder.More() {
 		return data, errors.New("unexpected data after the JSON object")
 	}
-	if admin := file.Admin; admin != nil {
+	if admin := data.Admin; admin != nil {
 		if !validPasswordHash(admin.PasswordHash) || admin.ChangedAt.IsZero() {
 			return data, errors.New("admin: invalid password hash or missing changedAt")
 		}
-	}
-	data.Admin = file.Admin
-	data.Devices = file.Devices
-	for _, a := range file.Accounts {
-		data.Accounts = append(data.Accounts, a.storedAccount)
 	}
 	accounts := make(map[string]bool)
 	emails := make(map[string]bool)

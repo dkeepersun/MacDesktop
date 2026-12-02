@@ -60,23 +60,15 @@ private let controllerDevice = AccountDevice(role: .controller, installationID: 
     #expect(try jsonObject(#require(request.httpBody)) == jsonObject(accountFixture("login-request.json")))
 }
 
-@Test private func theRegistrationClosedFixtureTellsTheUserToAskTheAdmin() async throws {
-    let transport = FakeAccountTransport(status: 403, body: try accountFixture("error-registration-closed.json"))
-    let client = AccountClient(serverAddress: "https://desktop.example:9443", transport: transport)
-    await #expect(throws: AccountError.registrationClosed) {
-        try await client.login(email: "friend@example.com", password: "friend password", device: controllerDevice)
-    }
-    #expect(AccountError.registrationClosed.message.contains("管理员"))
+@Test private func aWrongPasswordTellsTheUserToAskTheAdminForAnAccount() {
     #expect(AccountError.invalidCredentials.message.contains("联系管理员"))
 }
 
 @Test(arguments: [
     ("invalidRequest", 400, AccountError.invalidRequest),
     ("invalidEmail", 400, .invalidEmail),
-    ("weakPassword", 400, .weakPassword),
     ("invalidDevice", 400, .invalidDevice),
     ("deviceInUse", 409, .deviceInUse),
-    ("registrationClosed", 403, .registrationClosed),
     ("invalidCredentials", 401, .invalidCredentials),
     ("somethingNew", 418, .unexpectedResponse(status: 418)),
 ])

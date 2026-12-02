@@ -17,10 +17,10 @@ import (
 
 // HTTP API for accounts, used by the host and controller apps (D-08, D-09):
 //
-//	POST /api/accounts/login     {"email", "password", "device": {...}}     → 200 {"account", "deviceCredential"}
-//	POST /api/accounts/register  → 403 {"error": "registrationClosed"}: the admin creates users (ADR 0005)
+//	POST /api/accounts/login  {"email", "password", "device": {...}}  → 200 {"account", "deviceCredential"}
 //
-// Errors return {"error": "<code>"}; the codes are listed in accountErrorCodes.
+// The admin creates users in the admin console (ADR 0005). Errors return {"error": "<code>"}
+// with one of the accountErrorCode values below.
 
 const (
 	maxAccountRequestBytes = 4 << 10
@@ -35,9 +35,6 @@ type accountErrorCode string
 const (
 	codeInvalidRequest     accountErrorCode = "invalidRequest"
 	codeInvalidEmail       accountErrorCode = "invalidEmail"
-	codeWeakPassword       accountErrorCode = "weakPassword"
-	codeEmailTaken         accountErrorCode = "emailTaken"
-	codeRegistrationClosed accountErrorCode = "registrationClosed"
 	codeInvalidCredentials accountErrorCode = "invalidCredentials"
 	codeInvalidDevice      accountErrorCode = "invalidDevice"
 	codeDeviceInUse        accountErrorCode = "deviceInUse"
@@ -69,15 +66,8 @@ type accountsAPI struct {
 func newAccountsHandler(store *accountStore, events *eventLog) http.Handler {
 	api := &accountsAPI{store: store, failures: store.failures, events: events}
 	mux := http.NewServeMux()
-	mux.HandleFunc("POST /api/accounts/register", api.register)
 	mux.HandleFunc("POST /api/accounts/login", api.login)
 	return mux
-}
-
-// register answers apps released before DKS-487, which still offer to register: accounts are
-// created by the admin in the admin console.
-func (api *accountsAPI) register(w http.ResponseWriter, _ *http.Request) {
-	writeAccountError(w, errRegistrationClosed)
 }
 
 func (api *accountsAPI) login(w http.ResponseWriter, r *http.Request) {
@@ -172,16 +162,10 @@ func writeAccountError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, errInvalidEmail):
 		status, code = http.StatusBadRequest, codeInvalidEmail
-	case errors.Is(err, errWeakPassword):
-		status, code = http.StatusBadRequest, codeWeakPassword
 	case errors.Is(err, errInvalidDevice):
 		status, code = http.StatusBadRequest, codeInvalidDevice
 	case errors.Is(err, errDeviceInUse):
 		status, code = http.StatusConflict, codeDeviceInUse
-	case errors.Is(err, errEmailTaken):
-		status, code = http.StatusConflict, codeEmailTaken
-	case errors.Is(err, errRegistrationClosed):
-		status, code = http.StatusForbidden, codeRegistrationClosed
 	case errors.Is(err, errInvalidCredentials):
 		status, code = http.StatusUnauthorized, codeInvalidCredentials
 	default:
