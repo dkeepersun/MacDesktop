@@ -32,19 +32,13 @@ import Testing
             == .relayUnreachable)
 }
 
-@Test func reasonsSentToAnOlderGoServiceFallBackToNetworkInterrupted() {
-    for reason in [DisconnectReason.relayNotConfigured, .relayUnreachable] {
-        #expect(reason.reported(toServiceProtocol: 2) == reason)
-        #expect(reason.reported(toServiceProtocol: 3) == reason)
-        // A Go service before DKS-273 closes the connection with 1008 for a reason it does not know.
-        #expect(reason.reported(toServiceProtocol: 1) == .networkInterrupted)
-        #expect(reason.reported(toServiceProtocol: nil) == .networkInterrupted)
-    }
+@Test func reasonsOnlyTheControllerDerivesStayInTheApp() {
     for reason in [DisconnectReason.hostOffline, .serverUnreachable, .reconnectTimedOut] {
-        #expect(reason.reported(toServiceProtocol: 2) == .networkInterrupted, "\(reason) stays in the App")
+        #expect(reason.reportedToGoService == .networkInterrupted, "\(reason) stays in the App")
     }
-    for reason in [DisconnectReason.peerEnded, .networkInterrupted, .networkPathChanged, .sharedDisplayChanged] {
-        #expect(reason.reported(toServiceProtocol: nil) == reason)
+    for reason in [DisconnectReason.peerEnded, .networkInterrupted, .networkPathChanged, .sharedDisplayChanged,
+                   .relayNotConfigured, .relayUnreachable] {
+        #expect(reason.reportedToGoService == reason)
     }
 }
 
@@ -67,12 +61,4 @@ import Testing
     for (reason, label) in labels {
         #expect(SessionState.disconnected(reason).label == label)
     }
-}
-
-@Test func sessionStartCarriesTheGoServiceProtocolVersion() throws {
-    let json = #"{"type":"sessionStarted","sessionId":"s","iceServers":[],"protocolVersion":2}"#
-    let message = try JSONDecoder().decode(SignalingMessage.self, from: Data(json.utf8))
-    #expect(message.protocolVersion == 2)
-    let older = #"{"type":"sessionStarted","sessionId":"s","iceServers":[]}"#
-    #expect(try JSONDecoder().decode(SignalingMessage.self, from: Data(older.utf8)).protocolVersion == nil)
 }

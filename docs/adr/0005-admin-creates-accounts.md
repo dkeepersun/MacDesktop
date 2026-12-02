@@ -18,3 +18,11 @@ admin 的初始密码是固定的 `123qwe`。管理员第一次登录后必须�
 - 已有的 `accounts.json` 照常载入：原来的 `owner` 标记和邀请码被丢弃，原机主变成普通使用者，密码和设备凭证不变。下次保存时写成新格式。
 - 账号接口的响应仍带 `"owner": false`，因为 DKS-487 之前的 App 要求这个字段。
 - 使用者把自己的电脑临时分享给别人用**分享码**（DKS-488），见 ADR 0006。
+
+## 2026-12-02 修订：删掉只为 DKS-487 之前的 App 留的接口（DKS-593）
+
+产品还没上线，不再照顾 DKS-487 之前的 App 和数据：
+
+- `POST /api/accounts/register` 删掉了（不再一律回 `registrationClosed`），只属于注册的错误码 `registrationClosed`、`weakPassword`、`emailTaken` 也不再出现在账号接口里。
+- 账号接口的响应不再带 `"owner": false`。
+- `accounts.json` 按当前格式严格读取，不再接受并丢弃旧格式里的 `owner` 标记和 `invites`。上文 Consequences 里「已有的 `accounts.json` 照常载入」「响应仍带 `owner`」两条不再成立。

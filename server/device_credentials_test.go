@@ -138,18 +138,14 @@ func TestDeviceCredentialRegistersTheDeviceAndItsConnectionTest(t *testing.T) {
 	expectDevicesEventually(t, tester)
 }
 
-// Apps registered with the access key until D-10. A registration without a device credential,
-// from an App that predates accounts or one that has not signed in, is told to sign in. 4006 is
-// the close status every App since DKS-257 stops on; those that predate accounts show 「请升级到
-// 最新版本」, and Apps that predate DKS-257 show the reason as is.
+// A registration without a device credential, from an App that has not signed in, is told to sign
+// in: 4006 with a reason the Apps read 需要登录 from.
 func TestARegistrationWithoutADeviceCredentialIsToldToSignIn(t *testing.T) {
 	c := newCredentialTest(t)
 	for name, message := range map[string]map[string]any{
-		"host with the access key": {"type": typeRegisterHost, "accessKey": "old-access-key"},
-		"controller with the access key": {"type": typeRegisterController, "accessKey": "old-access-key",
-			"protocolVersion": 2, "appVersion": "0.2.0"},
-		"connection test with the access key": {"type": typeRegisterControllerTest, "accessKey": "old-access-key"},
-		"host without any key":                {"type": typeRegisterHost},
+		"host":                                {"type": typeRegisterHost},
+		"controller":                          {"type": typeRegisterController, "protocolVersion": 2, "appVersion": "0.2.0"},
+		"connection test":                     {"type": typeRegisterControllerTest},
 		"controller with an empty credential": {"type": typeRegisterController, "deviceCredential": ""},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -192,11 +188,10 @@ func TestRejectedDeviceCredentialsCloseWithTheirOwnStatus(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			// The access key an older App sends next to it does not rescue a rejected credential.
 			connection := dialPeer(t, c.server)
 			send(t, connection, map[string]any{
 				"type": registrationType(tc.role), "installationId": tc.installationID, "name": "Device",
-				"deviceCredential": tc.credential, "accessKey": "old-access-key",
+				"deviceCredential": tc.credential,
 			})
 			expectClose(t, connection, invalidDeviceCredential, 5*time.Second)
 		})
@@ -491,10 +486,10 @@ func TestARegistrationWithoutItsCredentialDoesNotReplaceTheSignedInDevice(t *tes
 		device{Role: roleController, InstallationID: "controller-1", Name: "MacBook", Online: true},
 		device{Role: roleHost, InstallationID: "host-1", Name: "Mac mini", Online: true})
 
-	// An older App on the same installation still registers with the access key.
+	// Another App on the same installation registers without a credential.
 	intruder := dialPeer(t, c.server)
 	send(t, intruder, map[string]any{
-		"type": typeRegisterHost, "installationId": "host-1", "name": "Mac mini", "accessKey": "old-access-key",
+		"type": typeRegisterHost, "installationId": "host-1", "name": "Mac mini",
 	})
 	expectUpgradeRequired(t, intruder, "需要登录账号：请升级到最新版本并登录")
 	// The signed-in host was not replaced and still takes sessions.

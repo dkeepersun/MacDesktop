@@ -27,7 +27,7 @@ type deviceID struct {
 
 type registeredDevice struct {
 	name            string
-	accountID       string // empty for devices that registered with the access key before D-10
+	accountID       string
 	accountEmail    string // for the event log; empty until the device registers after a restart
 	protocolVersion int
 	appVersion      string
@@ -36,8 +36,8 @@ type registeredDevice struct {
 	connectionOrder uint64
 	peer            *peer
 	sessions        map[string]*session
-	// What an online host last reported about itself (DKS-276). reportsState stays false for hosts
-	// that predate it, whose entries in device lists keep only the online state.
+	// What an online host last reported about itself (DKS-276). reportsState stays false until the
+	// host first reports; until then its entry in device lists keeps only the online state.
 	status          []string
 	reportsState    bool
 	endReports      map[deviceID]sessionEnded
@@ -107,9 +107,7 @@ const (
 const otherUserName = "另一位使用者"
 
 // signInRequiredReason closes a registration without a device credential (D-10). It goes with
-// upgradeRequired, the status every App since DKS-257 stops on: Apps that registered with the
-// access key show 「请升级到最新版本」, Apps that predate DKS-257 show the reason as is, and
-// Apps since D-10 read 需要登录 from it and show the sign-in.
+// upgradeRequired; the Apps read 需要登录 from it and show the sign-in.
 const signInRequiredReason = "需要登录账号：请升级到最新版本并登录"
 
 // deviceAccounts is the part of the account store signaling needs.
@@ -150,14 +148,11 @@ type peer struct {
 	source          sourceEndpoint
 	// A host's credential digest, which its share code belongs to.
 	credentialDigest string
-	// A host that said it offers share codes (registration.SupportsShareCodes).
-	supportsShareCodes bool
-	signedOut          bool // its credential was revoked; the connection is closing
-	supportsResume     bool
-	protocolVersion    int
-	resume             *sessionResume
-	outbox             chan any
-	cancel             context.CancelFunc
+	signedOut        bool // its credential was revoked; the connection is closing
+	supportsResume   bool
+	resume           *sessionResume
+	outbox           chan any
+	cancel           context.CancelFunc
 }
 
 type session struct {
@@ -238,10 +233,9 @@ func registrationRole(kind messageType) deviceRole {
 }
 
 // authorizeRegistration checks a registration's device credential and records on p the account the
-// device belongs to. Every device signs in (DKS-508): a registration without a credential, as Apps
-// sent with the access key before D-10, or with only a share code, as DKS-488 allowed, is told to
-// sign in. The access key or share code such a registration may carry is ignored. The caller holds
-// s.mu, so a credential revoked after this check is still found by the revocation's sign-out.
+// device belongs to. Every device signs in (DKS-508): a registration without a credential is told
+// to sign in. The caller holds s.mu, so a credential revoked after this check is still found by the
+// revocation's sign-out.
 func (s *signaling) authorizeRegistration(p *peer, message *registration) error {
 	role := registrationRole(message.Type)
 	if message.DeviceCredential == "" {
@@ -580,8 +574,6 @@ func (s *signaling) register(p *peer, message *registration) error {
 	}
 	p.id = id
 	p.supportsResume = resume != nil
-	p.supportsShareCodes = message.SupportsShareCodes
-	p.protocolVersion = message.ProtocolVersion
 	if resume != nil && resume.SessionID != "" && resume.EndReason == nil {
 		p.resume = resume
 	}
@@ -706,7 +698,6 @@ func (s *signaling) startSession(controller *peer, hostInstallationID string, re
 		ControllerInstallationID: controller.id.installationID,
 		Reconnecting:             reconnecting,
 		ConfirmInputChannel:      current.resumable,
-		ProtocolVersion:          serviceProtocolVersion,
 		envelope:                 envelope{Type: typeSessionStarted},
 		SessionID:                current.id,
 	}

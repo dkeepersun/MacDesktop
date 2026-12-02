@@ -60,23 +60,15 @@ private let controllerDevice = AccountDevice(role: .controller, installationID: 
     #expect(try jsonObject(#require(request.httpBody)) == jsonObject(accountFixture("login-request.json")))
 }
 
-@Test private func theRegistrationClosedFixtureTellsTheUserToAskTheAdmin() async throws {
-    let transport = FakeAccountTransport(status: 403, body: try accountFixture("error-registration-closed.json"))
-    let client = AccountClient(serverAddress: "https://desktop.example:9443", transport: transport)
-    await #expect(throws: AccountError.registrationClosed) {
-        try await client.login(email: "friend@example.com", password: "friend password", device: controllerDevice)
-    }
-    #expect(AccountError.registrationClosed.message.contains("管理员"))
+@Test private func aWrongPasswordTellsTheUserToAskTheAdminForAnAccount() {
     #expect(AccountError.invalidCredentials.message.contains("联系管理员"))
 }
 
 @Test(arguments: [
     ("invalidRequest", 400, AccountError.invalidRequest),
     ("invalidEmail", 400, .invalidEmail),
-    ("weakPassword", 400, .weakPassword),
     ("invalidDevice", 400, .invalidDevice),
     ("deviceInUse", 409, .deviceInUse),
-    ("registrationClosed", 403, .registrationClosed),
     ("invalidCredentials", 401, .invalidCredentials),
     ("somethingNew", 418, .unexpectedResponse(status: 418)),
 ])
@@ -134,15 +126,6 @@ private func mapsEveryServerErrorCode(code: String, status: Int, expected: Accou
         try await AccountClient(serverAddress: "desktop.example", transport: timedOut)
             .login(email: "owner@example.com", password: "owner password", device: controllerDevice)
     }
-}
-
-@Test private func aGoServiceWithoutTheAccountAPIIsReportedAsUnsupported() async throws {
-    let old = FakeAccountTransport(status: 404, body: Data("404 page not found\n".utf8))
-    await #expect(throws: AccountError.accountsUnsupported) {
-        try await AccountClient(serverAddress: "desktop.example", transport: old)
-            .login(email: "owner@example.com", password: "owner password", device: controllerDevice)
-    }
-    #expect(AccountError.accountsUnsupported.message.contains("升级 Go 服务"))
 }
 
 @Test(arguments: [

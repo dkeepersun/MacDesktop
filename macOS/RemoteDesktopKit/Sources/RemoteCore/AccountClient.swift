@@ -46,16 +46,11 @@ public struct SignedInAccount: Equatable, Sendable {
 public enum AccountError: Error, Equatable, Sendable {
     case invalidRequest
     case invalidEmail
-    case weakPassword
     case invalidDevice
     case deviceInUse
-    /// Only the admin creates accounts; an app older than DKS-487 offered to register.
-    case registrationClosed
     case invalidCredentials
     case tooManyAttempts(retryAfterSeconds: Int?)
     case invalidServerAddress
-    /// The Go service has no account API yet: it predates DKS-261.
-    case accountsUnsupported
     case unexpectedResponse(status: Int)
     case network(String)
 
@@ -63,15 +58,12 @@ public enum AccountError: Error, Equatable, Sendable {
         switch self {
         case .invalidRequest, .unexpectedResponse: "Go 服务返回了无法识别的结果，请确认主机、控制端和 Go 服务都是最新版本。"
         case .invalidEmail: "邮箱格式不对。"
-        case .weakPassword: "密码至少 8 个字符，最多 72 字节。"
         case .invalidDevice: "这台设备的信息不完整，请重新启动 App 再试。"
         case .deviceInUse: "这台设备已登录在另一个账号下。请管理员先在管理台移除它。"
-        case .registrationClosed: "账号由管理员在管理台开通，请联系管理员。"
         case .invalidCredentials: "邮箱或密码不对。没有账号请联系管理员开通。"
         case let .tooManyAttempts(seconds):
             if let seconds { "尝试次数过多，请 \(max(1, (seconds + 59) / 60)) 分钟后再试。" } else { "尝试次数过多，请稍后再试。" }
         case .invalidServerAddress: "Go 服务地址不对。"
-        case .accountsUnsupported: "这台 Go 服务还不支持账号登录，请管理员先升级 Go 服务。"
         case let .network(description): "连不上 Go 服务：\(description)"
         }
     }
@@ -172,17 +164,14 @@ public struct AccountClient: Sendable {
         switch code {
         case "invalidRequest": return .invalidRequest
         case "invalidEmail": return .invalidEmail
-        case "weakPassword": return .weakPassword
         case "invalidDevice": return .invalidDevice
         case "deviceInUse": return .deviceInUse
-        case "registrationClosed": return .registrationClosed
         case "invalidCredentials": return .invalidCredentials
         case "tooManyAttempts":
             let retryAfter = response.value(forHTTPHeaderField: "Retry-After").flatMap { Int($0) }
             return .tooManyAttempts(retryAfterSeconds: retryAfter)
         default:
-            // A Go service without the account API answers its catch-all 404 page.
-            return code == nil && status == 404 ? .accountsUnsupported : .unexpectedResponse(status: status)
+            return .unexpectedResponse(status: status)
         }
     }
 }

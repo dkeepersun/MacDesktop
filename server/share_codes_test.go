@@ -49,13 +49,13 @@ func newConfiguredShareTest(t *testing.T, configure func(*signaling, *accountSto
 	return s
 }
 
-// connectHost registers host-1 as a host that offers share codes, so it is told about its code.
+// connectHost registers host-1, which is then told about its code.
 func (s *shareTest) connectHost(credential string) *websocket.Conn {
 	s.t.Helper()
 	connection := dialPeer(s.t, s.server)
 	send(s.t, connection, map[string]any{
 		"type": typeRegisterHost, "installationId": "host-1", "name": "Mac mini",
-		"deviceCredential": credential, "supportsShareCodes": true,
+		"deviceCredential": credential,
 	})
 	return connection
 }
@@ -275,17 +275,10 @@ func TestAHostLearnsItsCurrentShareCodeWhenItRegisters(t *testing.T) {
 	if state := receiveType[shareCodeState](t, s.connectHost(s.hostCredential), typeShareCodeState); state.CodeID != created.CodeID {
 		t.Fatalf("the host was told %#v; want code %q", state, created.CodeID)
 	}
-	// Hosts that do not offer share codes are not told: their next message is the session start.
-	older := s.connect(roleHost, "host-2", "Office iMac", s.signIn("owner@example.com", roleHost, "host-2", "Office iMac"))
-	owner := s.connect(roleController, "controller-owner", "Owner MacBook",
-		s.signIn("owner@example.com", roleController, "controller-owner", "Owner MacBook"))
-	expectDevicesEventually(t, owner,
-		device{Role: roleController, InstallationID: "controller-owner", Name: "Owner MacBook", Online: true},
-		hostOne,
-		device{Role: roleHost, InstallationID: "host-2", Name: "Office iMac", Online: true})
-	send(t, owner, sessionRequest{envelope: envelope{Type: typeSessionRequest}, HostInstallationID: "host-2"})
-	if first := receive[envelope](t, older); first.Type != typeSessionStarted {
-		t.Fatalf("a host that does not offer share codes first received %q", first.Type)
+	// Every host is told, also one without a code yet (DKS-593: hosts no longer say they offer share codes).
+	other := s.connect(roleHost, "host-2", "Office iMac", s.signIn("owner@example.com", roleHost, "host-2", "Office iMac"))
+	if state := receive[shareCodeState](t, other); state.Type != typeShareCodeState || state.CodeID != "" {
+		t.Fatalf("a host without a code was first told %#v; want a shareCodeState without a code", state)
 	}
 }
 
@@ -488,7 +481,7 @@ func TestAGuestThatLeavesSignalingEndsItsSharedSessionAndSendsItsCodeAgain(t *te
 	host := dialPeer(t, s.server)
 	send(t, host, map[string]any{
 		"type": typeRegisterHost, "installationId": "host-1", "name": "Mac mini",
-		"deviceCredential": s.hostCredential, "supportsShareCodes": true, "sessionResume": map[string]any{},
+		"deviceCredential": s.hostCredential, "sessionResume": map[string]any{},
 	})
 	receiveType[shareCodeState](t, host, typeShareCodeState)
 	code := s.createCode(host)

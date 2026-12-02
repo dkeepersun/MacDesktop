@@ -13,8 +13,8 @@ if [[ $# == 1 && $1 == --dry-run ]]; then
     cat <<'EOF'
 From a deploy bundle without arguments: on first run, create /etc/mac-desktop/deploy.env with generated secrets
 and an acme.env template, and stop until acme.env is filled in.
-Validate the Go, coturn, and lego binaries and local environment files. A MAC_DESKTOP_ACCESS_KEY line left
-from before accounts (DKS-266) is ignored with a notice and not passed to the Go service.
+Validate the Go, coturn, and lego binaries and local environment files; a line with an unsupported key is
+refused by name before anything changes.
 Check MAC_DESKTOP_MIN_PROTOCOL_VERSION and MAC_DESKTOP_MIN_APP_VERSION the way the Go service does;
 an upgrade keeps their values in server.env unless the environment file sets them.
 Check Go HTTPS TCP (default 9443), coturn TCP/UDP 3478, TCP 5349, and UDP 61000–61099 for conflicts.
@@ -31,10 +31,7 @@ is larger than 128 MiB; when systemctl cannot tell whether the Go service is run
 Run DNS-01 certificate issuance/renewal and publish the certificate pair.
 Restart mac-desktop.service and mac-desktop-turn.service and wait for HTTPS, TURN, and TURN over TLS.
 Enable both services and the certificate timer.
---rollback restores the most recent backup (or the given one) and restarts the services.
---rollback deletes coturn's turn.log, which an installation from before it is not read by anything.
---rollback disables mac-desktop-turn-log.timer before removing its units; a backup that has the timer enables
-it again.
+--rollback restores the most recent backup (or the given one) and restarts the services and the log timer.
 --uninstall (uninstall.sh) stops and disables the services and the timers, removes the units, the tmpfiles rule,
 coturn's log directory and /usr/local/lib/mac-desktop, and keeps the configuration, data, certificates,
 backups, and system users.
@@ -142,30 +139,12 @@ if [[ ${1:-} == --rollback ]]; then
     flock -x 9
     # Keep what is being replaced, in case the rollback itself has to be undone.
     archive_installation "$backup_dir/pre-rollback.tar.gz"
-    units=(mac-desktop.service mac-desktop-turn.service mac-desktop-certificate.timer)
-    stopping=(mac-desktop-certificate.timer mac-desktop-certificate.service mac-desktop.service mac-desktop-turn.service)
-    if [[ -e /etc/systemd/system/$log_timer ]]; then
-        stopping=("$log_timer" "${log_timer%.timer}.service" "${stopping[@]}")
-    fi
-    systemctl stop "${stopping[@]}"
-    # If the restore stops halfway, bring the services back rather than leave them down, and the log
-    # timer too while its unit is there.
-    trap 'systemctl enable --now "${units[@]}" >/dev/null 2>&1 || true
-          if [[ -e /etc/systemd/system/$log_timer ]]; then systemctl enable --now "$log_timer" >/dev/null 2>&1 || true; fi' EXIT
-    if [[ -e /etc/systemd/system/$log_timer ]]; then
-        # Removing the unit below would leave its timers.target.wants link dangling (DKS-583). A backup
-        # with the timer enables it again.
-        systemctl disable "$log_timer"
-    fi
-    # A backup from before DKS-514 has no tmpfiles rule and no log timer; the restore decides whether
-    # there are any. Its coturn logs to the journal only, and its Go service reads no turn.log, so the
-    # file and the client addresses in it go.
-    rm -f -- "$tmpfiles_conf" "/etc/systemd/system/$log_timer" "/etc/systemd/system/${log_timer%.timer}.service" \
-        "$turn_log_dir/turn.log"
+    units=(mac-desktop.service mac-desktop-turn.service mac-desktop-certificate.timer "$log_timer")
+    systemctl stop "$log_timer" "${log_timer%.timer}.service" mac-desktop-certificate.timer \
+        mac-desktop-certificate.service mac-desktop.service mac-desktop-turn.service
+    # If the restore stops halfway, bring the services back rather than leave them down.
+    trap 'systemctl enable --now "${units[@]}" >/dev/null 2>&1 || true' EXIT
     tar -xpPzf "$backup"
-    if [[ -e /etc/systemd/system/$log_timer ]]; then
-        units+=("$log_timer")
-    fi
     rm -f -- "$in_progress"
     # A certificate renewed after the backup leaves a version directory nothing points to.
     current=$(readlink -- "$config_dir/tls/current" 2>/dev/null || true)
@@ -261,12 +240,6 @@ while IFS= read -r line || [[ -n $line ]]; do
     [[ -z $line || $line == "#"* ]] && continue
     key=${line%%=*}
     value=${line#*=}
-    if [[ $key == MAC_DESKTOP_ACCESS_KEY ]]; then
-        # Devices sign in to accounts instead (DKS-266); the Go service no longer reads it.
-        printf 'install: ignoring MAC_DESKTOP_ACCESS_KEY in %s: devices now sign in to accounts; remove the line\n' \
-            "$env_file" >&2
-        continue
-    fi
     case " ${config_keys[*]} " in
         *" $key "*)
             setting=cfg_$key
@@ -274,7 +247,12 @@ while IFS= read -r line || [[ -n $line ]]; do
                 fail "invalid or repeated assignment for $key"
             printf -v "$setting" '%s' "$value"
             ;;
-        *) fail 'ENV_FILE contains an unsupported line (expected KEY=value or a comment)' ;;
+        # Only a key that looks like one is named: the rest of the line may be a secret.
+        *)
+            [[ $line == *=* && $key =~ ^[A-Z_]{1,64}$ ]] ||
+                fail 'ENV_FILE contains an unsupported line (expected KEY=value or a comment)'
+            fail "ENV_FILE contains an unsupported line for $key (not a setting install.sh knows; remove it)"
+            ;;
     esac
 done < "$env_file"
 

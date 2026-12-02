@@ -62,13 +62,9 @@ const (
 	reasonRelayUnreachable   disconnectReason = "relayUnreachable"
 )
 
-// serviceProtocolVersion goes out in every session start. Apps send the relay reasons (DKS-273)
-// only to a Go service that announces relayReasonsProtocolVersion or later, and Go turns them back
-// into networkInterrupted for devices that registered with an older protocol.
-const (
-	serviceProtocolVersion      = 2
-	relayReasonsProtocolVersion = 2
-)
+// serviceProtocolVersion is the signaling protocol this Go service speaks, as the Apps' registrations
+// name theirs (DKS-257). The admin console shows it.
+const serviceProtocolVersion = 2
 
 // interrupted reports the reasons Go treats as a network interruption: a provisional end that
 // a later explicit reason can replace. The relay reasons only say why the network failed.
@@ -114,17 +110,14 @@ type registration struct {
 	envelope
 	Name           string `json:"name"`
 	InstallationID string `json:"installationId"`
-	// Issued by an account sign-in (POST /api/accounts/login). Registrations need it since D-10;
-	// the accessKey that older Apps send next to it is ignored.
-	DeviceCredential string `json:"deviceCredential,omitempty"`
-	// A host that offers share codes says so, and is then told about its code after registering.
-	SupportsShareCodes bool           `json:"supportsShareCodes,omitempty"`
-	SessionResume      *sessionResume `json:"sessionResume,omitempty"`
-	// Registrations without a version predate DKS-257 and count as protocol 0.
+	// Issued by an account sign-in (POST /api/accounts/login). Every registration needs it (D-10).
+	DeviceCredential string         `json:"deviceCredential,omitempty"`
+	SessionResume    *sessionResume `json:"sessionResume,omitempty"`
+	// A registration without a version counts as protocol 0 for the minimum version check (DKS-257).
 	ProtocolVersion int    `json:"protocolVersion,omitempty"`
 	AppVersion      string `json:"appVersion,omitempty"`
-	// The macOS version, as ProcessInfo.operatingSystemVersionString words it (DKS-511). Apps before
-	// it send none; the admin console then shows —.
+	// The macOS version, as ProcessInfo.operatingSystemVersionString words it (DKS-511). Without it
+	// the admin console shows —.
 	OSVersion string `json:"osVersion,omitempty"`
 }
 
@@ -141,7 +134,7 @@ type device struct {
 	Name           string     `json:"name"`
 	InstallationID string     `json:"installationId"`
 	Online         bool       `json:"online"`
-	// Only for an online host that reports its state (DKS-276); apps that predate it ignore both fields.
+	// Only for an online host that reports its state (DKS-276).
 	Status  []string   `json:"status,omitempty"`
 	InUseBy *deviceRef `json:"inUseBy,omitempty"`
 	// A host of another account that a share code grants this controller (DKS-508).
@@ -275,7 +268,6 @@ type sessionStarted struct {
 	ControllerInstallationID string      `json:"controllerInstallationId,omitempty"`
 	Reconnecting             bool        `json:"reconnecting,omitempty"`
 	ConfirmInputChannel      bool        `json:"confirmInputChannel,omitempty"`
-	ProtocolVersion          int         `json:"protocolVersion,omitempty"`
 }
 
 type inputChannelReady struct {

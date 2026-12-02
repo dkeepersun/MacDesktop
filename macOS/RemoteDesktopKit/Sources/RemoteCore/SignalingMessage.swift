@@ -13,8 +13,7 @@ public enum DisconnectReason: String, Codable, Sendable {
     case hostAccessibilityMissing
     case hostScreenRecordingMissing
     /// Direct and relayed paths both failed before the input channel opened: the Go service issued no TURN
-    /// server, or it did and no relayed path worked either (DKS-273). Both peers send these to a Go service
-    /// that announces protocol 2 or later.
+    /// server, or it did and no relayed path worked either (DKS-273).
     case relayNotConfigured
     case relayUnreachable
     /// The controller derives these when its 60-second reconnect budget or its signaling ends a session, and
@@ -46,13 +45,9 @@ public enum DisconnectReason: String, Codable, Sendable {
         return issuesRelay ? .relayUnreachable : .relayNotConfigured
     }
 
-    /// The reason to send to the Go service. Go services before protocol 2 close the connection with 1008 for
-    /// a reason they do not know, so they get `networkInterrupted`. `nil` is a Go service not heard from yet,
-    /// such as while registering. Reasons only the controller derives never leave the App.
-    package func reported(toServiceProtocol version: Int?) -> DisconnectReason {
+    /// The reason to send to the Go service. Reasons only the controller derives never leave the App.
+    package var reportedToGoService: DisconnectReason {
         switch self {
-        case .relayNotConfigured, .relayUnreachable:
-            (version ?? 0) >= SignalingMessage.detailedReasonsProtocolVersion ? self : .networkInterrupted
         case .hostOffline, .serverUnreachable, .reconnectTimedOut: .networkInterrupted
         default: self
         }
@@ -69,7 +64,7 @@ public struct Device: Codable, Equatable, Sendable {
     public let name: String
     public let installationID: String
     public let online: Bool
-    /// What an online host reported (DKS-276). Empty for controllers, offline hosts and hosts that predate it.
+    /// What an online host reported (DKS-276). Empty for controllers, offline hosts and hosts with nothing to report.
     public let status: [HostStatus]
     /// The controller in a session with this host, while the host reports its state.
     public let inUseBy: DeviceReference?
@@ -224,11 +219,8 @@ public struct SessionStats: Codable, Equatable, Sendable {
 }
 
 public struct SignalingMessage: Codable, Equatable, Sendable {
-    /// Registrations carry it. Unversioned registrations predate DKS-257 and count as protocol 0.
-    /// Protocol 2 understands the relay reasons (DKS-273); the Go service turns them into
-    /// `networkInterrupted` for devices that register with an older protocol.
+    /// Registrations carry it, for the Go service's minimum protocol version (DKS-257, close code 4006).
     package static let currentProtocolVersion = 2
-    package static let detailedReasonsProtocolVersion = 2
     package static let appVersion = appVersion(of: .main)
 
     /// Registrations carry it for the admin console (DKS-511), such as "Version 26.1 (Build 25B78)".
@@ -363,8 +355,6 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
     public let sessionResume: SessionResume?
     /// The device credential an account sign-in issued, sent with a registration (D-10).
     public let deviceCredential: String?
-    /// A host says it offers share codes, so the Go service tells it which code is current after it registers.
-    public let supportsShareCodes: Bool
     public let protocolVersion: Int?
     public let appVersion: String?
     public let osVersion: String?
@@ -372,13 +362,12 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
 
     public init(
         _ payload: Payload, authorization: String? = nil, sessionResume: SessionResume? = nil,
-        deviceCredential: String? = nil, supportsShareCodes: Bool = false
+        deviceCredential: String? = nil
     ) {
         self.payload = payload
         self.authorization = authorization
         self.sessionResume = sessionResume
         self.deviceCredential = payload.isRegistration ? deviceCredential : nil
-        self.supportsShareCodes = payload.isRegistration && supportsShareCodes
         protocolVersion = payload.isRegistration ? Self.currentProtocolVersion : nil
         appVersion = payload.isRegistration ? Self.appVersion : nil
         osVersion = payload.isRegistration ? Self.osVersion : nil
@@ -387,7 +376,7 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case type, authorization, name, devices, iceServers, reason, sdp, candidate
         case controllerName, reconnecting, sessionResume, confirmInputChannel, open
-        case protocolVersion, appVersion, osVersion, deviceCredential, status, code, failed, temporary, supportsShareCodes
+        case protocolVersion, appVersion, osVersion, deviceCredential, status, code, failed, temporary
         case thumbnails
         case codeID = "codeId"
         case installationID = "installationId"
@@ -401,7 +390,6 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
         authorization = try fields.decodeIfPresent(String.self, forKey: .authorization)
         sessionResume = try fields.decodeIfPresent(SessionResume.self, forKey: .sessionResume)
         deviceCredential = try fields.decodeIfPresent(String.self, forKey: .deviceCredential)
-        supportsShareCodes = try fields.decodeIfPresent(Bool.self, forKey: .supportsShareCodes) ?? false
         protocolVersion = try fields.decodeIfPresent(Int.self, forKey: .protocolVersion)
         appVersion = try fields.decodeIfPresent(String.self, forKey: .appVersion)
         osVersion = try fields.decodeIfPresent(String.self, forKey: .osVersion)
@@ -519,7 +507,6 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
             try fields.encode(name, forKey: .name)
             try fields.encode(installationID, forKey: .installationID)
             try fields.encodeIfPresent(deviceCredential, forKey: .deviceCredential)
-            if supportsShareCodes { try fields.encode(true, forKey: .supportsShareCodes) }
         case let .deviceList(devices):
             try fields.encode(devices, forKey: .devices)
         case let .sessionRequest(hostInstallationID, reconnecting):

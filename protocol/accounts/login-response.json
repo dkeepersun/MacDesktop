@@ -2,7 +2,6 @@
   "account": {
     "id": "ACCOUNTID",
     "email": "friend@example.com",
-    "owner": false,
     "createdAt": "2026-11-29T00:00:00Z"
   },
   "deviceCredential": "DEVICECREDENTIALISSUEDBYTHEGOSERVICE"

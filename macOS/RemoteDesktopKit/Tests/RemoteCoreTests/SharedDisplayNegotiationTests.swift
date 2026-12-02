@@ -152,7 +152,7 @@ import Testing
 
     let offer = try await host.makeOffer()
     try await controller.setRemoteDescription(offer, type: .offer)
-    // An older controller can omit the hint in its answer.
+    // libwebrtc's answer does not carry the hint.
     let answer = try await controller.makeAnswer().replacingOccurrences(of: ";x-google-start-bitrate=4000", with: "")
     #expect(!answer.contains("x-google-start-bitrate"))
     try await host.setRemoteDescription(answer, type: .answer)

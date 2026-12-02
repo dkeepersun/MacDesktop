@@ -877,7 +877,7 @@ func TestConsoleShowsTheAppVersionOfEachDevice(t *testing.T) {
 	if !strings.Contains(row("MacBook"), `<td>0.1.0 <span class="muted">· 协议 1</span></td>`) {
 		t.Errorf("controller row does not show its App version: %s", row("MacBook"))
 	}
-	// Apps released before DKS-257 do not report a version.
+	// A registration without a version shows a placeholder.
 	if !strings.Contains(row("Mac mini"), "<td>—</td>") {
 		t.Errorf("unversioned host row does not show a placeholder: %s", row("Mac mini"))
 	}

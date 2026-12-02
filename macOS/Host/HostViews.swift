@@ -420,9 +420,6 @@ struct HostShareCodeRows: View {
             if account.credential == nil {
                 Text("登录账号后才能生成分享码。")
                     .noteStyle()
-            } else if connected, !status.available {
-                Text("这个 Go 服务不支持分享码，请升级 Go 服务。")
-                    .noteStyle(.error)
             } else if let code = status.code {
                 HStack {
                     Text(verbatim: code)
@@ -479,7 +476,6 @@ struct HostSetup: View {
     let loginItem: HostLoginItemSettings
     let autoLogin: HostAutoLogin
     let screenLockSetting: HostScreenLockSetting
-    let legacyApp: HostLegacyApp
     /// 「检查更新…」 when the Go service refuses this version (DKS-543).
     let updates: HostUpdates
     let changeServerAddress: (String) -> Void
@@ -496,9 +492,6 @@ struct HostSetup: View {
             HostSetupProgressHeader(progress: progress)
             // Things to handle that are not steps (DKS-547).
             HostUpdateLocationNotice(updates: updates)
-            if legacyApp.isPresent {
-                legacyAppBanner
-            }
             if onboarding.step == .setUp, let requirement = onboarding.updateRequirement {
                 updateBanner(requirement)
             }
@@ -522,16 +515,6 @@ struct HostSetup: View {
             launchesAtLogin: loginItem.isEnabled, logsInAutomatically: autoLogin.isEnabled,
             screenLockOff: screenLockSetting.isOff, goServiceConnected: signaling.connectionState == .connected
         )
-    }
-
-    private var legacyAppBanner: some View {
-        HostWindowBanner("还装着旧版主机") {
-            Text(legacyApp.message)
-            Button(legacyApp.buttonTitle, action: legacyApp.perform)
-            if let failure = legacyApp.failure {
-                Text(failure).foregroundStyle(Color.errorText)
-            }
-        }
     }
 
     @ViewBuilder private var signInStep: some View {
@@ -594,7 +577,7 @@ struct HostSetup: View {
     }
 
     /// A host set up before and refused later, for example after the Go service was upgraded: not a step, so a banner
-    /// like the old Host.app's (DKS-547).
+    /// above the steps (DKS-547).
     private func updateBanner(_ requirement: String) -> some View {
         HostWindowBanner("需要更新主机") {
             Text(requirement)
@@ -725,8 +708,8 @@ struct HostSetupProgressHeader: View {
     }
 }
 
-/// Something at the top of the host window to handle that is not a step (DKS-547): an old Host.app, or an app that
-/// cannot update itself.
+/// Something at the top of the host window to handle that is not a step (DKS-547): an app that cannot update itself,
+/// or a Go service that wants a newer host.
 struct HostWindowBanner<Content: View>: View {
     let title: String
     @ViewBuilder let content: Content

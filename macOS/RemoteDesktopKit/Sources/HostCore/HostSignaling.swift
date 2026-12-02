@@ -27,7 +27,7 @@ extension UninstallSignOut {
 
 /// The host's share code (DKS-488) as the setup window shows it.
 public struct HostShareCodeStatus: Equatable, Sendable {
-    /// The Go service this host is registered with offers share codes: it said which code is current.
+    /// The Go service this host is registered with said which code is current, so codes can be made.
     public var available = false
     /// The current code, as `XXXX-XXXX-XXXX`; `nil` before the host creates one.
     public var code: String?
@@ -150,7 +150,7 @@ public enum HostSignInNotice: Equatable, Sendable {
     public nonisolated static func registration(name: String, installationID: String,
                                                 deviceCredential: String? = nil) -> SignalingMessage {
         SignalingMessage(.registerHost(name: name, installationID: installationID),
-                         sessionResume: SessionResume(), deviceCredential: deviceCredential, supportsShareCodes: true)
+                         sessionResume: SessionResume(), deviceCredential: deviceCredential)
     }
 
     /// `nil` while signed in, or when there is nothing to explain about the account.
@@ -194,8 +194,7 @@ public enum HostSignInNotice: Equatable, Sendable {
         registeredCredential = nil
         // The share code belongs to the credential, which signing out gives up: the Go service deletes it when the
         // final message says so, and revokes it from the controllers that use it (DKS-488). Right after a reconnect
-        // the Go service has not said yet whether it offers share codes; a host that keeps a code sends it anyway,
-        // since a Go service that predates share codes ignores the message (DKS-499).
+        // the Go service has not said yet which code is current; a host that keeps a code sends it anyway (DKS-499).
         let deletesShareCode = shareCode.available || (connectionState == .connected && keptShareCode != nil)
         keep(nil)
         shareCode = HostShareCodeStatus()
@@ -297,14 +296,9 @@ public enum HostSignInNotice: Equatable, Sendable {
                 switch exit {
                 case .deviceRemoved:
                     failureReason = "设备已被管理员移除"
-                case .accessDenied where registration.deviceCredential != nil:
-                    // A Go service that predates accounts ignores the credential and asks for the access key.
-                    stopRetrying(.unavailable(reason: "Go 服务不支持账号登录，请升级 Go 服务"))
-                    return
-                case .accessDenied, .accountRequired, .credentialRejected where registration.deviceCredential == nil:
-                    // Not signed in. A Go service that predates D-10 asks for the access key instead (4003), which
-                    // this App no longer has, or refuses it for an installation that signed in before (4007). There
-                    // is no credential to forget (a failed keychain read must not delete a valid one).
+                case .accountRequired:
+                    // Not signed in. There is no credential to forget (a failed keychain read must not delete a
+                    // valid one).
                     guard !Task.isCancelled, shutdownTask == nil else { return }
                     stopRetrying(.accountRequired)
                     onSignInRequired?()

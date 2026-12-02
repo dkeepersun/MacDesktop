@@ -18,7 +18,6 @@ import RemoteCore
     private let signaling: HostSignaling
     private let engine: HostSessionEngine
     private let loginItem: HostLoginItemSettings
-    private let legacyApp: HostLegacyApp
     private let connect: @MainActor () -> Void
     private let showSetup: @MainActor () -> Void
     private let sleep: @MainActor (Duration) async throws -> Void
@@ -34,7 +33,7 @@ import RemoteCore
 
     public init(
         account: AccountSignIn, signaling: HostSignaling, engine: HostSessionEngine,
-        loginItem: HostLoginItemSettings, legacyApp: HostLegacyApp,
+        loginItem: HostLoginItemSettings,
         connect: @escaping @MainActor () -> Void, showSetup: @escaping @MainActor () -> Void,
         sleep: @escaping @MainActor (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
     ) {
@@ -42,7 +41,6 @@ import RemoteCore
         self.signaling = signaling
         self.engine = engine
         self.loginItem = loginItem
-        self.legacyApp = legacyApp
         self.connect = connect
         self.showSetup = showSetup
         self.sleep = sleep
@@ -85,11 +83,10 @@ import RemoteCore
     }
 
     /// Something the owner should handle in the setup window: the menu marks its 「打开主机窗口…」 item (DKS-521).
-    /// Signed out or missing a permission opens the window by itself; an old Host.app, a login item that could
-    /// not be registered (DKS-506) or an outdated host (DKS-543) does not.
+    /// Signed out or missing a permission opens the window by itself; a login item that could not be registered
+    /// or an outdated host (DKS-543) does not.
     public var needsAttention: Bool {
-        step != .setUp || engine.permissions.requiresGuidance || legacyApp.isPresent || loginItem.updateFailed
-            || needsAppUpdate
+        step != .setUp || engine.permissions.requiresGuidance || loginItem.updateFailed || needsAppUpdate
     }
 
     /// What keeps the host from working until the owner acts, and so opens the setup window by itself.

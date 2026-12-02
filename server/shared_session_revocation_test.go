@@ -218,7 +218,7 @@ func (s *shareTest) resumableHost() *websocket.Conn {
 	host := dialPeer(s.t, s.server)
 	send(s.t, host, map[string]any{
 		"type": typeRegisterHost, "installationId": "host-1", "name": "Mac mini",
-		"deviceCredential": s.hostCredential, "supportsShareCodes": true, "sessionResume": map[string]any{},
+		"deviceCredential": s.hostCredential, "sessionResume": map[string]any{},
 	})
 	receiveType[shareCodeState](s.t, host, typeShareCodeState)
 	return host
@@ -423,7 +423,7 @@ func newSharedSessionModel(t *testing.T) *sharedSessionModel {
 	host := record(t, dialPeer(t, s.server))
 	host.send(map[string]any{
 		"type": typeRegisterHost, "installationId": "host-1", "name": "Mac mini",
-		"deviceCredential": s.hostCredential, "supportsShareCodes": true, "sessionResume": map[string]any{},
+		"deviceCredential": s.hostCredential, "sessionResume": map[string]any{},
 	})
 	host.expect(0, "", typeShareCodeState)
 	m := &sharedSessionModel{t: t, s: s, host: host,

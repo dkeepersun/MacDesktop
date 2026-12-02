@@ -29,7 +29,7 @@ scripts/deploy-ec2.sh ec2-user@desktop.dkeepersun.com
 脚本依次完成以下几步，SSH 使用本机的配置和密钥：
 
 1. `scripts/build-deploy-bundle.sh` 用当前检出构建部署包 `.cache/deploy/MacDesktop-Server-<版本>-linux-amd64.tar.gz`，旁边生成同名 `.sha256`。它就是发布目录里的 linux-amd64 服务端包（见 [release.md](release.md) 的「Go 服务安装包」），只是构建号换成当前的 Git 提交：包里有 `linux/amd64` 的 Go 服务 `bin/mac-desktop-server`（t3.medium 是 `x86_64`）、`deploy/` 下的安装和卸载脚本、systemd 单元、`README.md`，以及记录「<版本> (<Git 提交>)」的 `VERSION`。`<版本>` 取自 Xcode 工程的 `MARKETING_VERSION`。
-2. 用 `scp` 把部署包和 `.sha256` 复制到 EC2，先核对校验和，再解压到 `~/mac-desktop-bundle`，替换上一次的部署包。早先手动部署用的 `~/mac-desktop-deploy` 等目录不会被动到。
+2. 用 `scp` 把部署包和 `.sha256` 复制到 EC2，先核对校验和，再解压到 `~/mac-desktop-bundle`，替换上一次的部署包。
 3. 在 EC2 上执行 `sudo bash mac-desktop-bundle/MacDesktop-Server-<版本>-linux-amd64/install.sh`。
 
 要部署一个已经发布的版本，而不是当前检出，把发布目录里的包交给 `--bundle`。校验和从同目录的 `SHA256SUMS` 里取：
@@ -38,7 +38,7 @@ scripts/deploy-ec2.sh ec2-user@desktop.dkeepersun.com
 scripts/deploy-ec2.sh --bundle dist/releases/<版本>/MacDesktop-Server-<版本>-linux-amd64.tar.gz ec2-user@desktop.dkeepersun.com
 ```
 
-`--bundle` 只接受 `MacDesktop-Server-<版本>-linux-amd64.tar.gz`。以前的 `mac-desktop-deploy-*.tar.gz` 不再生成，也不再接受。
+`--bundle` 只接受 `MacDesktop-Server-<版本>-linux-amd64.tar.gz`。
 
 ### 首次运行：生成配置，填写 DNS-01 设置
 
@@ -56,25 +56,11 @@ sudoedit /etc/mac-desktop/acme.env
 
 **部署后立即登录管理台修改 admin 的密码**：用户名 `admin`，初始密码 `123qwe`（ADR 0005）。改密码之前，任何知道初始密码的人都能登录管理台。
 
-主机和控制端用管理员在管理台开通的账号登录，不再需要访问密钥（DKS-266）。DKS-266 之前生成的 `deploy.env` 里还有 `MAC_DESKTOP_ACCESS_KEY` 这一行：升级时安装脚本打印 `ignoring MAC_DESKTOP_ACCESS_KEY` 并跳过它，不写进 `server.env`，升级照常进行。可以用 `sudoedit /etc/mac-desktop/deploy.env` 删掉这一行。
-
-### 删除访问密钥（DKS-266）的升级顺序
-
-这一步之后 Go 服务只接受设备凭证登记，**不能再回到访问密钥**：
-
-1. 在管理台给每个使用者建好账号，让每台主机和控制端都用账号登录一次，确认它们在管理台出现在所属账号下面，而不是「未关联账号」下面。
-2. 再部署 Go 服务。部署之后，没登录的设备（包括只认识访问密钥的旧 App）登记时被以 `4006` 关闭，关闭原因是「需要登录账号：请升级到最新版本并登录」。旧 App 显示「请升级到最新版本」并停止重连；DKS-257 之前的 App 原样显示这句话。
-3. 最后发布新版 App。新版没有访问密钥的设置，启动时删除钥匙串里旧的访问密钥；没登录时直接打开登录。
-
-回滚 Go 服务（见「回滚」）能让旧版 Go 服务再接受访问密钥，但新版 App 已经没有访问密钥，只能用设备凭证登记。
+主机和控制端用管理员在管理台开通的账号登录（DKS-266）。`deploy.env` 里只能有安装脚本认识的键：遇到别的键（包括早先的 `MAC_DESKTOP_ACCESS_KEY`），脚本报出键名（不打印值）并在改动任何东西之前停止（DKS-593）。用 `sudoedit /etc/mac-desktop/deploy.env` 删掉那一行，再部署一次。
 
 ### coturn 和 lego
 
 第一次完整安装时，脚本（`deploy/fetch-dependencies.sh`）按 `uname -m` 下载对应架构（`x86_64` 或 `aarch64`）的 [lego v5.7.0](https://github.com/go-acme/lego/releases/tag/v5.7.0) 官方发行包和 coturn 4.19.2 的源码，先核对 SHA-256（两个架构各有固定的 lego 校验和，来源见 DKS-507），再用 `dnf` 安装编译依赖并构建 `turnserver`，需要几分钟。校验不通过时脚本停止，不安装这个依赖，也不改动 Mac Desktop 的服务和文件。结果缓存在 `/var/cache/mac-desktop`，以后升级直接复用。编译依赖是系统级的软件包，在下面的备份之前安装，回滚不会卸载它们。coturn 编译时须找到 `libsystemd`，以便通知 systemd 服务已就绪。lego 支持 Cloudflare 和 Route 53 等多家 DNS 服务商，用同一条 `run` 命令完成首签和续期，这里使用其默认的完整证书链，定时任务交由 systemd。
-
-### 从早先的手动部署升级
-
-按旧版文档用四参数 `install.sh` 部署过的 EC2，直接执行上面的一条命令即可升级：已有的 `deploy.env` 和 `acme.env` 原样保留，`acme.env` 里不能有空白项；第一次升级时 coturn 会按固定版本重新编译一次到 `/var/cache/mac-desktop`；升级前照常备份。原来的部署工作目录（例如 `/root/mac-desktop-deploy`）不再使用，确认升级成功后可以自行删除。
 
 ### 最低协议版本：让过时的 App 提示升级
 
@@ -82,7 +68,7 @@ Go 服务用两个可选变量拒绝过时的 App 登记（DKS-257，规则见 [
 
 | 变量 | 默认 | 含义 |
 | --- | --- | --- |
-| `MAC_DESKTOP_MIN_PROTOCOL_VERSION` | `0` | Go 服务接受的最低信令协议版本。`0` 接受所有 App，包括不带协议版本的旧 App。 |
+| `MAC_DESKTOP_MIN_PROTOCOL_VERSION` | `0` | Go 服务接受的最低信令协议版本。`0` 不限制，不带协议版本的登记也接受。 |
 | `MAC_DESKTOP_MIN_APP_VERSION` | 无 | 第一个支持该协议的 App 版本，例如 `0.2`。最低协议版本大于 `0` 时必填，用于提示「请升级到 0.2 或更高版本」。 |
 
 设置方法：登录 EC2，执行 `sudoedit /etc/mac-desktop/deploy.env`，加上两行，然后在 Mac 上再执行一次部署命令：
@@ -267,7 +253,6 @@ Go 服务将设备登记（以及以后的账号数据）保存到 `MAC_DESKTOP_
   - UTC 日期变了（首次运行时也算）；
   - 文件超过 4 MB。
 - 所以文件里的内容通常不超过一天。
-- 回滚到 DKS-514 之前的版本时，`install.sh --rollback` 会删掉 `turn.log`、tmpfiles 规则和下面的定时器（先 `systemctl disable`，不留悬空的 `timers.target.wants` 链接）；那个版本的 coturn 只写 journal。
 - 卸载会删掉整个 `/var/log/mac-desktop-turn`。
 
 **磁盘上限**
@@ -295,7 +280,7 @@ Go 服务将设备登记（以及以后的账号数据）保存到 `MAC_DESKTOP_
 **回滚**
 
 - 回滚时，数据目录里的 `relay-traffic.json` 会恢复到备份时的状态。备份之后读过、已经清空的那部分流量不会重新计入，所以本月合计会少掉这段时间。
-- 回滚到 DKS-514 之前的版本时，tmpfiles 规则、`mac-desktop-turn-log.timer` 和 `turn.log` 会一起删掉；定时器先 `systemctl disable` 再删单元文件。那个版本不会清理 `events/` 里的 `relay-traffic-*.json`，需要时可以手动删掉。
+- 备份里有 tmpfiles 规则和 `mac-desktop-turn-log.timer`，回滚原样恢复它们，再和两个服务一起启用定时器。产品还没上线，回滚不再照顾 DKS-514 之前没有这两样的安装（DKS-593）。
 
 ## 验证管理台、TURN 和续期
 
@@ -394,14 +379,9 @@ sudo openssl x509 -in /etc/mac-desktop/tls/current/fullchain.pem -noout -serial 
 scripts/deploy-ec2.sh --rollback ec2-user@desktop.dkeepersun.com
 ```
 
-它在 EC2 上执行安装时留在程序目录里的 `sudo bash /usr/local/lib/mac-desktop/install.sh --rollback`，不依赖部署包。脚本先检查备份能否读取，读不了就什么都不改；然后把当前状态另存为 `/var/backups/mac-desktop/pre-rollback.tar.gz`，停掉证书定时器、正在执行的续期和两个服务，恢复最近一份备份，删掉备份之后续期产生、已不再使用的证书目录，重读单元，再启动服务和定时器，并确认两个服务在运行。要恢复更早的一份，在 EC2 上执行 `sudo ls /var/backups/mac-desktop` 选定文件，再执行 `sudo bash /usr/local/lib/mac-desktop/install.sh --rollback /var/backups/mac-desktop/<文件名>`。
+它在 EC2 上执行安装时留在程序目录里的 `sudo bash /usr/local/lib/mac-desktop/install.sh --rollback`，不依赖部署包。脚本先检查备份能否读取，读不了就什么都不改；然后把当前状态另存为 `/var/backups/mac-desktop/pre-rollback.tar.gz`，停掉日志定时器、证书定时器、正在执行的续期和两个服务，恢复最近一份备份，删掉备份之后续期产生、已不再使用的证书目录，重读单元，再启动服务和定时器，并确认两个服务在运行。要恢复更早的一份，在 EC2 上执行 `sudo ls /var/backups/mac-desktop` 选定文件，再执行 `sudo bash /usr/local/lib/mac-desktop/install.sh --rollback /var/backups/mac-desktop/<文件名>`。
 
-回滚会把数据目录 `/var/lib/mac-desktop` 和 ACME 状态一起退回备份时的样子：备份之后新登记的设备和账号数据会被旧文件覆盖，之后新增的文件不会删除。事件日志也一样：备份时已有的日期文件退回备份时的内容（那一天备份之后的事件会丢掉），备份之后新建的日期文件保留，30 天后照常自动删除；DKS-513 之前的 Go 服务不读 `events/`，回滚到它时目录留着也不影响启动。需要找回被覆盖的数据时，从 `pre-rollback.tar.gz` 里取。回滚之后检查服务状态和日志（见上一节）。
-
-**回滚到 DKS-487（admin 管理账号）之前的版本**：
-- 新版 Go 服务第一次保存时，会把 `accounts.json` 改写成新格式：带 `admin`，去掉 `owner`。使用者在 App 里登录一次、管理员建使用者或改 admin 密码，都会触发保存。旧版遇到新格式会拒绝启动。
-- 所以回滚一定要选**升级到 DKS-487 之前**的那份备份，不能只换回旧程序。之后创建的使用者和 admin 的改动会丢失。
-- 回滚后如果再升级回新版，admin 会回到初始密码 `123qwe`，要立即重新登录修改。
+回滚会把数据目录 `/var/lib/mac-desktop` 和 ACME 状态一起退回备份时的样子：备份之后新登记的设备和账号数据会被旧文件覆盖，之后新增的文件不会删除。事件日志也一样：备份时已有的日期文件退回备份时的内容（那一天备份之后的事件会丢掉），备份之后新建的日期文件保留，30 天后照常自动删除。需要找回被覆盖的数据时，从 `pre-rollback.tar.gz` 里取。回滚之后检查服务状态和日志（见上一节）。
 
 ### admin 被锁在外面
 
@@ -436,4 +416,4 @@ sudo bash mac-desktop-bundle/MacDesktop-Server-<版本>-linux-amd64/uninstall.sh
 
 ## 仓库内验证
 
-在开发机安装 ShellCheck。从仓库根目录运行 `scripts/verify.sh`。部署检查会运行 ShellCheck、两个脚本的 dry-run 和部署入口回归。回归在临时目录模拟 Linux 服务和网络命令，覆盖首次运行生成配置、用部署包安装、最低协议版本的写入、沿用和校验、升级保留数据目录并生成备份、只保留最近 5 份备份、失败重试不覆盖备份、备份失败、回滚（含数据目录和证书软链接）、卸载保留配置和数据、coturn 的 usage 日志配置、tmpfiles 规则和日志上限定时器（安装、备份、回滚、卸载，以及 `trim-turn-log` 在 Go 服务停止和文件过大时清空日志、`systemctl` 判断失败时只按上限清空，回滚时先 disable 定时器，DKS-514、DKS-583）、按机器架构选 lego、依赖校验失败和端口冲突，并实际构建一次部署包，检查其中的文件清单、`VERSION` 和 Linux 程序；`deploy-ec2.sh` 用模拟的 `ssh`、`scp` 检查只接受 linux-amd64 服务端包、校验和可以取自发布目录的 `SHA256SUMS`。回归在 macOS 上运行，coturn 的实际下载和编译、GNU tar 的分支要在 EC2 上首次部署时验证。检查无需 root、systemd 或 DNS 凭证。[ShellCheck](https://github.com/koalaman/shellcheck/releases)
+在开发机安装 ShellCheck。从仓库根目录运行 `scripts/verify.sh`。部署检查会运行 ShellCheck、两个脚本的 dry-run 和部署入口回归。回归在临时目录模拟 Linux 服务和网络命令，覆盖首次运行生成配置、用部署包安装、最低协议版本的写入、沿用和校验、升级保留数据目录并生成备份、只保留最近 5 份备份、失败重试不覆盖备份、备份失败、回滚（含数据目录和证书软链接）、卸载保留配置和数据、coturn 的 usage 日志配置、tmpfiles 规则和日志上限定时器（安装、备份、回滚、卸载，以及 `trim-turn-log` 在 Go 服务停止和文件过大时清空日志、`systemctl` 判断失败时只按上限清空，DKS-514、DKS-583；回滚恢复备份里的规则和定时器，中途失败时把服务和定时器重新启用）、按机器架构选 lego、依赖校验失败和端口冲突，并实际构建一次部署包，检查其中的文件清单、`VERSION` 和 Linux 程序；`deploy-ec2.sh` 用模拟的 `ssh`、`scp` 检查只接受 linux-amd64 服务端包、校验和可以取自发布目录的 `SHA256SUMS`。回归在 macOS 上运行，coturn 的实际下载和编译、GNU tar 的分支要在 EC2 上首次部署时验证。检查无需 root、systemd 或 DNS 凭证。[ShellCheck](https://github.com/koalaman/shellcheck/releases)

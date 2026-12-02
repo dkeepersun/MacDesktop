@@ -28,8 +28,6 @@ public extension SignalingConnection {
 
 public enum SignalingExit: Error, Equatable {
     case replaced, deviceRemoved
-    /// `4003` from a Go service that predates D-10: it wants the access key, which this App no longer has.
-    case accessDenied
     /// The Go service registers only signed-in devices (D-10): the registration had no device credential.
     case accountRequired
     /// The Go service refused the device credential: unknown, revoked, or issued to another installation.
@@ -58,7 +56,6 @@ package struct SignalingCloseError: LocalizedError {
 
 public final class SignalingSocket: SignalingConnection, Sendable {
     private static let replacedInstallationCode = NWProtocolWebSocket.CloseCode.privateCode(4001)
-    private static let accessDeniedCode = NWProtocolWebSocket.CloseCode.privateCode(4003)
     private static let deviceRemovedCode = NWProtocolWebSocket.CloseCode.privateCode(4005)
     private static let upgradeRequiredCode = NWProtocolWebSocket.CloseCode.privateCode(4006)
     private static let credentialRejectedCode = NWProtocolWebSocket.CloseCode.privateCode(4007)
@@ -189,8 +186,6 @@ public final class SignalingSocket: SignalingConnection, Sendable {
                     closeReplies.continuation.yield(metadata.closeCode)
                     if metadata.closeCode == Self.replacedInstallationCode {
                         continuation.resume(throwing: SignalingExit.replaced)
-                    } else if metadata.closeCode == Self.accessDeniedCode {
-                        continuation.resume(throwing: SignalingExit.accessDenied)
                     } else if metadata.closeCode == Self.deviceRemovedCode {
                         continuation.resume(throwing: SignalingExit.deviceRemoved)
                     } else if metadata.closeCode == Self.credentialRejectedCode {
@@ -224,12 +219,12 @@ public final class SignalingSocket: SignalingConnection, Sendable {
     }
 
     /// The Go service closes a registration without a device credential with `4006` and a reason that starts with
-    /// 需要登录, so Apps that registered with the access key stop and ask to upgrade (D-10).
+    /// 需要登录 (D-10).
     private static func requiresAccount(closeReason data: Data?) -> Bool {
         data.flatMap { String(data: $0, encoding: .utf8) }?.hasPrefix("需要登录") == true
     }
 
-    /// The Go service's close reason is the prompt 「请升级到 x.y 或更高版本」, which older Apps show as is.
+    /// The Go service's close reason is the prompt 「请升级到 x.y 或更高版本」.
     /// Only a plain version number is taken from it, the same form the Go service accepts as its minimum.
     private static func minimumAppVersion(inCloseReason data: Data?) -> String? {
         guard let data, let reason = String(data: data, encoding: .utf8),

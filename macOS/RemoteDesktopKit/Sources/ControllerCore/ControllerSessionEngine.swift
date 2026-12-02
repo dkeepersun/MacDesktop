@@ -236,9 +236,9 @@ enum MouseInputDropReason: String {
     private var sessionEndedByUser = false
     /// The host of the session that ended last, which 「重新连接」 asks again (DKS-543).
     private var endedSessionHostID: String?
-    /// The host ended the last session to install an update (DKS-504). It still sends `hostEndedSession`, as hosts
-    /// before DKS-543 do, and reports `updating` to the Go service just before; the device list with it may arrive
-    /// before or after the end, and the host goes offline soon after, so this keeps it.
+    /// The host ended the last session to install an update (DKS-504). It sends `hostEndedSession` and reports
+    /// `updating` to the Go service just before; the device list with it may arrive before or after the end, and the
+    /// host goes offline soon after, so this keeps it.
     private var endedForHostUpdate = false
     @ObservationIgnored private var sessionEndedAt: ContinuousClock.Instant?
     /// How long after the end an `updating` report still explains it. A host installs only after five idle minutes
@@ -262,9 +262,6 @@ enum MouseInputDropReason: String {
         else { return }
         endedForHostUpdate = true
     }
-    /// The protocol version the Go service announced with the current session start; `nil` until then and
-    /// after signaling reconnects. It decides whether the relay reasons may be sent (DKS-273).
-    private var serviceProtocolVersion: Int?
     public var name: String
     private let installationID: String
     private let makePeer: MakeControllerPeer
@@ -1168,12 +1165,7 @@ enum MouseInputDropReason: String {
                 })
                 outcomes.continuation.yield(.failure(.network(.interrupted)))
             } catch {
-                let failure: ServerConnectionFailure
-                if (error as? SignalingCloseError)?.code == .protocolCode(.policyViolation) {
-                    failure = .other("Go 服务拒绝测试登记，请确认 Go 服务支持连接测试")
-                } else {
-                    failure = ServerConnectionFailure(error).interpreted(registeredWithCredential: credential != nil)
-                }
+                let failure = ServerConnectionFailure(error)
                 logger.error("Connection test failed: \(String(describing: error), privacy: .public)")
                 outcomes.continuation.yield(.failure(failure))
             }
@@ -1194,8 +1186,8 @@ enum MouseInputDropReason: String {
         guard !isShuttingDown else { return }
         let retrying = switch serverStatus {
         case .failed(.invalidAddress), .failed(.replaced): reconnectStartedAt == nil
-        // Saving the settings tries again, for example after the admin upgraded the Go service.
-        case .failed(.accountRequired), .failed(.credentialRejected), .failed(.signedOut), .failed(.accountsUnsupported):
+        // Saving the settings tries again.
+        case .failed(.accountRequired), .failed(.credentialRejected), .failed(.signedOut):
             retryRejectedRegistration
         default: false
         }
@@ -1276,7 +1268,6 @@ enum MouseInputDropReason: String {
         if signalingReady { recordOnlineHosts(in: hosts) }
         socket = nil
         signalingReady = false
-        serviceProtocolVersion = nil
         if !keepingHosts {
             hosts = []
             hostThumbnails = [:]
@@ -1342,7 +1333,6 @@ enum MouseInputDropReason: String {
             guard !Task.isCancelled, socket === connection else { return }
             if registrationTimedOut { failure = .network(.timeout) }
             // A 4007 without a credential leaves the keychain alone: a failed keychain read must not delete a valid one.
-            failure = failure.interpreted(registeredWithCredential: credential != nil)
             if failure == .credentialRejected, let credential {
                 // Retrying with the same credential would be refused forever: sign in again instead.
                 // Forget only that credential; a sign-in may have replaced it meanwhile.
@@ -1658,7 +1648,6 @@ enum MouseInputDropReason: String {
                 let peer = try makePeer(iceServers, .h264)
                 let current = SignalingSession(id: id, peer: peer)
                 session = current
-                serviceProtocolVersion = message.protocolVersion
                 pendingSessionEnd = nil
                 current.installClipboardTransfer(clipboard: clipboard, role: .controller,
                                                  enabled: clipboardSyncEnabled, sleep: transferSleep, files: fileTransfers) {
@@ -1959,7 +1948,7 @@ enum MouseInputDropReason: String {
         }
     }
 
-    /// How long the Go service has to answer a share code. One that predates share codes ignores it.
+    /// How long the Go service has to answer a share code before the controller stops waiting.
     static let shareCodeAnswerLimit: Duration = .seconds(10)
 
     private func send(_ code: String, on connection: any SignalingConnection) {
@@ -1976,7 +1965,7 @@ enum MouseInputDropReason: String {
             guard let self, pendingShareCodes.remove(code) != nil else { return }
             // The connection may have gone meanwhile; the next one sends the code again.
             if socket === connection, signalingReady {
-                shareCodeNotice = "Go 服务没有回应分享码，可能还不支持分享码，请升级 Go 服务。"
+                shareCodeNotice = "Go 服务没有回应分享码，请稍后再试。"
             }
         }
     }
@@ -1995,7 +1984,7 @@ enum MouseInputDropReason: String {
     }
 
     /// Signs the controller out: forgets its device credential, ends the current session and disconnects.
-    /// It stays offline until it signs in again; the Go service no longer takes its access key.
+    /// It stays offline until it signs in again.
     public func signOut() async {
         guard let account, !isShuttingDown else { return }
         account.signOut()
@@ -2111,7 +2100,7 @@ enum MouseInputDropReason: String {
     }
 
     /// The app exits right after shutdown, so keep the peer open until the host closes its side, which lets
-    /// SCTP retransmit a lost notice. A host that predates the notice never closes, so the wait is short.
+    /// SCTP retransmit a lost notice. A host that is unreachable never closes, so the wait is short.
     private func waitForHostToEndSession() async {
         guard inputChannelState == .open else { return }
         let (hostClosed, completion) = AsyncStream.makeStream(of: Void.self)
@@ -2148,7 +2137,7 @@ enum MouseInputDropReason: String {
         guard let socket else { return nil }
         return Task { [weak self] in
             guard self?.socket === socket else { return }
-            let reported = reason.reported(toServiceProtocol: self?.serviceProtocolVersion)
+            let reported = reason.reportedToGoService
             try? await socket.send(SignalingMessage(.sessionEnded(sessionID: id, reason: reported)))
         }
     }

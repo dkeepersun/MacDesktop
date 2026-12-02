@@ -134,11 +134,6 @@ if [[ $uninstall == no ]]; then
     if ! plutil -type EnvironmentVariables.MAC_DESKTOP_DATA_DIR "$new_plist" >/dev/null 2>&1; then
         plutil -insert EnvironmentVariables.MAC_DESKTOP_DATA_DIR -string "$default_data" "$new_plist"
     fi
-    # Devices sign in to accounts instead of the access key (DKS-266).
-    if plutil -type EnvironmentVariables.MAC_DESKTOP_ACCESS_KEY "$new_plist" >/dev/null 2>&1; then
-        plutil -remove EnvironmentVariables.MAC_DESKTOP_ACCESS_KEY "$new_plist"
-        printf 'Removed MAC_DESKTOP_ACCESS_KEY: devices now sign in to accounts.\n'
-    fi
     data=$(plutil -extract EnvironmentVariables.MAC_DESKTOP_DATA_DIR raw -expect string -o - "$new_plist") ||
         fail "MAC_DESKTOP_DATA_DIR in $plist must be a string."
     if [[ $data == "$default_data" ]]; then

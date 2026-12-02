@@ -163,7 +163,7 @@ func TestEveryKindOfEventIsRecordedAndNoneHoldsASecret(t *testing.T) {
 	expectUpgradeRequired(t, unsigned, signInRequiredReason)
 
 	// The devices come online; the host creates its share code and replaces it.
-	host := c.connect(typeRegisterHost, "host-1", "Mac mini", hostCredential, map[string]any{"supportsShareCodes": true})
+	host := c.connect(typeRegisterHost, "host-1", "Mac mini", hostCredential, nil)
 	receiveType[shareCodeState](t, host, typeShareCodeState)
 	controller := c.connect(typeRegisterController, "controller-1", "MacBook", controllerCredential, nil)
 	receive[deviceList](t, controller)

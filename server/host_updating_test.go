@@ -43,7 +43,7 @@ func TestUpdatingHostIsListedAndRefusesSessionsWithoutBeingClosed(t *testing.T) 
 	updating.Status = []string{"updating"}
 	expectDeviceList(t, controller, controllerDevice, updating)
 
-	// A controller that predates DKS-504 still connects; the host ends the session at once.
+	// A controller may still ask for a session; the host ends it at once.
 	id := startSession(t, host, controller)
 	send(t, host, sessionEnded{envelope: envelope{Type: typeSessionEnded}, SessionID: id, Reason: reasonHostEndedSession})
 	want := sessionEnded{envelope: envelope{Type: typeSessionEnded}, SessionID: id, Reason: reasonHostEndedSession}

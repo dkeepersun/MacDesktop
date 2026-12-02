@@ -221,10 +221,8 @@ private enum PreviousAddressState: CaseIterable {
      .network(.signalingRefused)),
     (SignalingCloseError(reason: "could not save device registration", code: .protocolCode(.internalServerError))
         as any Error, .network(.serviceError)),
-    // Not signed in: the Go service tells the controller to sign in (D-10); one that predates D-10 asks for the
-    // access key instead.
+    // Not signed in: the Go service tells the controller to sign in (D-10).
     (SignalingExit.accountRequired as any Error, .accountRequired),
-    (SignalingExit.accessDenied as any Error, .accountRequired),
 ])
 @MainActor func serverStatusReportsTheRegistrationFailure(error: any Error, expected: ServerConnectionFailure) async throws {
     let connection = FakeSignalingConnection()
@@ -4151,7 +4149,7 @@ private let loopbackHangLimit: Duration = .seconds(15)
         access: FakeControllerPermissionAccess(), makeConnection: { _ in connection }, keyboard: FakeKeyboardTap()
     )
     var signalingUp = true
-    // Never connected, so it reads no access key; it only ends the session the way quitting the host does.
+    // Never connected; it only ends the session the way quitting the host does.
     let hostSignaling = HostSignaling()
     let host = HostSessionEngine(
         capture: InputTestCapture(size: CGSize(width: 640, height: 480)), access: GrantedHostPermissionAccess(),
@@ -4186,7 +4184,7 @@ private let loopbackHangLimit: Duration = .seconds(15)
         #expect(host.state == .disconnected(.peerEnded))
     }
     let reason: DisconnectReason = quits ? .hostDisconnected : .hostEndedSession
-    // Before DKS-483 the controller reconnected here for up to 60 seconds.
+    // An end on purpose does not start the 60-second reconnect.
     try #require(await waitFor(loopbackHangLimit) { !controller.state.active })
     #expect(controller.state == .disconnected(reason))
     #expect(controller.reconnectStartedAt == nil)
@@ -7244,12 +7242,9 @@ private final class InputTestVideoSink: SharedDisplayVideoSink {
     #expect(fixture.connection.sent.filter { $0.kind == .sessionRequest }.count == 2)
 }
 
-/// What the Go service sends: protocol 2 or later understands the relay reasons (DKS-273).
-private func goSessionStart(_ id: String, iceServers: [ICEServer] = [], serviceProtocol: Int?) throws -> SignalingMessage {
-    let start = SignalingMessage(.sessionStarted(sessionID: id, iceServers: iceServers))
-    var json = try #require(try JSONSerialization.jsonObject(with: JSONEncoder().encode(start)) as? [String: Any])
-    json["protocolVersion"] = serviceProtocol
-    return try JSONDecoder().decode(SignalingMessage.self, from: JSONSerialization.data(withJSONObject: json))
+/// What the Go service sends to start a session.
+private func goSessionStart(_ id: String, iceServers: [ICEServer] = []) -> SignalingMessage {
+    SignalingMessage(.sessionStarted(sessionID: id, iceServers: iceServers))
 }
 
 /// Whether the controller logged `message` since `date`, as a diagnostics export reads the log.
@@ -7272,18 +7267,14 @@ private extension FakeSignalingConnection {
     }
 }
 
-@Test(.timeLimit(.minutes(1)), arguments: [nil, 1, 2] as [Int?], [false, true])
-@MainActor func controllerNamesTheRelayWhenICEFailsBeforeTheSessionIsEstablished(
-    serviceProtocol: Int?, issuesRelay: Bool
-) async throws {
+@Test(.timeLimit(.minutes(1)), arguments: [false, true])
+@MainActor func controllerNamesTheRelayWhenICEFailsBeforeTheSessionIsEstablished(issuesRelay: Bool) async throws {
     let since = Date.now
     let fixture = try await ControllerFixture()
     defer { fixture.connection.finish() }
     let relay = [ICEServer(urls: ["turns:relay.example.test:5349?transport=tcp"], username: "u", credential: "c")]
     try #require(await fixture.controller.requestSession(with: fixture.host))
-    try await fixture.connection.deliver(goSessionStart(
-        "session-1", iceServers: issuesRelay ? relay : [], serviceProtocol: serviceProtocol
-    ))
+    try await fixture.connection.deliver(goSessionStart("session-1", iceServers: issuesRelay ? relay : []))
     await fixture.peer.onPathChange?(.iceFailed)
 
     let reason: DisconnectReason = issuesRelay ? .relayUnreachable : .relayNotConfigured
@@ -7291,9 +7282,7 @@ private extension FakeSignalingConnection {
     #expect(fixture.controller.state.label == (issuesRelay
         ? "已断开（无法建立连接：直连不通，也连不上 TURN 中继）"
         : "已断开（无法建立连接：直连不通，Go 服务没有配置 TURN 中继）"))
-    // A Go service before protocol 2 closes the connection with 1008 for a reason it does not know.
-    let sent: DisconnectReason = serviceProtocol == 2 ? reason : .networkInterrupted
-    try #require(await waitFor(loopbackHangLimit) { fixture.connection.sentEndReasons == [sent] })
+    try #require(await waitFor(loopbackHangLimit) { fixture.connection.sentEndReasons == [reason] })
     #expect(try await loggedSession("Session ended reason=\(reason.rawValue)", since: since))
 }
 
@@ -7302,7 +7291,7 @@ private extension FakeSignalingConnection {
     defer { fixture.connection.finish() }
     try #require(await fixture.controller.requestSession(with: fixture.host))
     let relay = [ICEServer(urls: ["turn:relay.example.test:3478"], username: "u", credential: "c")]
-    try await fixture.connection.deliver(goSessionStart("session-1", iceServers: relay, serviceProtocol: 2))
+    try await fixture.connection.deliver(goSessionStart("session-1", iceServers: relay))
     fixture.peer.onInput?(.opened)
     await fixture.peer.onPathChange?(.iceFailed)
     #expect(fixture.controller.state == .reconnecting)
@@ -7312,7 +7301,7 @@ private extension FakeSignalingConnection {
     let fixture = try await ControllerFixture()
     defer { fixture.connection.finish() }
     try #require(await fixture.controller.requestSession(with: fixture.host))
-    try await fixture.connection.deliver(goSessionStart("session-1", serviceProtocol: 2))
+    try await fixture.connection.deliver(goSessionStart("session-1"))
     try await fixture.connection.deliver(SignalingMessage(.sessionEnded(sessionID: "session-1", reason: .relayNotConfigured)))
     #expect(fixture.controller.state == .disconnected(.relayNotConfigured))
     #expect(fixture.controller.hosts == [fixture.host])
@@ -7326,7 +7315,7 @@ private extension FakeSignalingConnection {
     await fixture.peer.onPathChange?(.failed)
     clock.advance(to: 1)
     try #require(await waitFor(loopbackHangLimit) { fixture.connection.requestedHosts.count == 2 })
-    try await fixture.connection.deliver(goSessionStart("attempt-1", serviceProtocol: 2))
+    try await fixture.connection.deliver(goSessionStart("attempt-1"))
 
     // Neither the replacement nor the original session failing on the relay ends the 60-second budget.
     try await fixture.connection.deliver(SignalingMessage(.sessionEnded(sessionID: "attempt-1", reason: .relayUnreachable)))
@@ -7567,7 +7556,7 @@ private enum OfflineSessionEnd: CaseIterable { case closeWindow, disconnect, qui
     if hostCloses {
         fixture.peer.onInput?(.closed)
     } else {
-        // A host that predates the notice never closes its peer.
+        // A host that does not answer never closes its peer.
         clock.advance(to: .milliseconds(299))
         await mainQueueTurn(afterMilliseconds: 25)
         #expect(!fixture.peer.closed)
@@ -8450,8 +8439,8 @@ private let accountHost = Device(role: .host, name: "Mac mini", installationID: 
 }
 
 @Test(.timeLimit(.minutes(1))) @MainActor func aRefusedRegistrationWithoutTheCredentialKeepsTheKeychain() async throws {
-    // The keychain holds a valid credential but cannot be read at launch, so the controller registers without it. A Go
-    // service that predates D-10 refuses that for an installation that signed in before (4007).
+    // The keychain holds a valid credential but cannot be read at launch, so the controller registers without it.
+    // Should the Go service refuse that with 4007, the credential in the keychain was not the one refused.
     let keychain = ControllerCredentialStorage()
     await makeControllerAccount(keychain).signIn(email: "owner@example.com", password: "correct horse battery")
     keychain.failsToLoad = true
@@ -8465,46 +8454,17 @@ private let accountHost = Device(role: .host, name: "Mac mini", installationID: 
         return refused
     }
     controller.connect(to: accountServer)
-    try #require(await waitFor(loopbackHangLimit) { controller.serverStatus == .failed(.accountRequired) })
+    try #require(await waitFor(loopbackHangLimit) { controller.serverStatus == .failed(.credentialRejected) })
 
     // Nothing was registered with a credential, so the one in the keychain is kept.
     #expect(keychain.credential?.credential == "CREDENTIAL-1")
-    #expect(account.state == .signedOut(reason: nil))
-    #expect(controller.startupPhase == .signIn)
-    #expect(ServerConnectionFailure.accountRequired.localizedDescription == "需要登录账号")
     clock.advance(to: 120)
     try await Task.sleep(for: .milliseconds(200))
     #expect(connections == 1)
 }
 
-@Test(.timeLimit(.minutes(1))) @MainActor func aGoServiceWithoutAccountsExplainsWhyTheSignedInControllerCannotConnect() async throws {
-    let keychain = ControllerCredentialStorage()
-    let account = makeControllerAccount(keychain)
-    await account.signIn(email: "owner@example.com", password: "correct horse battery")
-    let clock = ReconnectClock()
-    var connections = 0
-    let controller = makeAccountController(account, clock: clock) {
-        connections += 1
-        // A Go service that predates accounts ignores the credential and asks for the access key.
-        let refused = FakeSignalingConnection()
-        refused.finish(throwing: .accessDenied)
-        return refused
-    }
-    controller.connect(to: accountServer)
-    try #require(await waitFor(loopbackHangLimit) { controller.serverStatus == .failed(.accountsUnsupported) })
-    #expect(keychain.credential != nil)
-    #expect(controller.startupPhase == .failed(.accountsUnsupported))
-    clock.advance(to: 120)
-    try await Task.sleep(for: .milliseconds(200))
-    #expect(connections == 1)
-
-    // After the admin upgrades the Go service, saving the settings tries again with the credential.
-    controller.connect(to: accountServer, retryRejectedRegistration: true)
-    try #require(await waitFor(loopbackHangLimit) { connections == 2 })
-}
-
-/// An upgraded controller that registered with the access key starts without a credential: the Go service tells it
-/// to sign in (D-10), the main window shows the sign-in, and signing in connects it with the new credential.
+/// A controller without a credential is told by the Go service to sign in (D-10), the main window shows the sign-in,
+/// and signing in connects it with the new credential.
 @Test(.timeLimit(.minutes(1))) @MainActor func signingInReconnectsWithTheNewCredential() async throws {
     let account = makeControllerAccount(ControllerCredentialStorage())
     let clock = ReconnectClock()
@@ -8626,9 +8586,7 @@ private let accountHost = Device(role: .host, name: "Mac mini", installationID: 
 }
 
 @Test(.timeLimit(.minutes(1)), arguments: [
-    (true, SignalingExit.accessDenied, ServerConnectionFailure.accountsUnsupported),
-    (false, .credentialRejected, .accountRequired),
-    (false, .accessDenied, .accountRequired),
+    (true, SignalingExit.credentialRejected, ServerConnectionFailure.credentialRejected),
     (false, .accountRequired, .accountRequired),
 ])
 @MainActor func connectionTestExplainsAccountRefusals(
@@ -8712,7 +8670,6 @@ private let accountHost = Device(role: .host, name: "Mac mini", installationID: 
     #expect(decoded.deviceCredential == registration.deviceCredential)
     let encoded = try JSONSerialization.jsonObject(with: JSONEncoder().encode(registration)) as? [String: Any]
     #expect(encoded?["deviceCredential"] as? String == "DEVICECREDENTIALISSUEDBYTHEGOSERVICE")
-    #expect(encoded?.keys.contains("accessKey") == false)
 }
 
 // MARK: - Host state on the host cards (DKS-276)
@@ -8769,7 +8726,7 @@ private let accountHost = Device(role: .host, name: "Mac mini", installationID: 
 
     try await connection.deliver(SignalingMessage(.deviceList([host([])])))
     #expect(labels() == [])
-    // A host that predates DKS-276, or went offline, shows only its online state.
+    // A host with nothing to report, or one that went offline, shows only its online state.
     try await connection.deliver(SignalingMessage(.deviceList([host([.screenLocked], online: false)])))
     #expect(labels() == [])
 }
@@ -8990,8 +8947,8 @@ private let firstShareCodeSignIn = StoredDeviceCredential(
     #expect(sentCodes(connection).isEmpty)
 }
 
-@Test(.timeLimit(.minutes(1))) @MainActor func aGoServiceThatDoesNotAnswerAShareCodeIsExplained() async throws {
-    // A Go service before DKS-488 ignores useShareCode as an unknown message.
+@Test(.timeLimit(.minutes(1))) @MainActor func aShareCodeTheGoServiceDoesNotAnswerStopsWaiting() async throws {
+    // The Go service never answers useShareCode, for example because the answer was lost.
     let clock = ReconnectClock()
     let codes = MemoryShareCodeStore<SharedHostCodes>()
     let connection = FakeSignalingConnection()
@@ -9004,7 +8961,7 @@ private let firstShareCodeSignIn = StoredDeviceCredential(
     #expect(controller.pendingShareCodes == ["7K3M-Q9TD-2XWB"])
     clock.advance(to: 11)
     try #require(await waitFor(loopbackHangLimit) { controller.pendingShareCodes.isEmpty })
-    #expect(controller.shareCodeNotice == "Go 服务没有回应分享码，可能还不支持分享码，请升级 Go 服务。")
+    #expect(controller.shareCodeNotice == "Go 服务没有回应分享码，请稍后再试。")
 }
 
 // MARK: - Sign-in first (DKS-509)
@@ -9109,7 +9066,6 @@ private let firstShareCodeSignIn = StoredDeviceCredential(
     (SignalingCloseError(reason: "could not save device registration", code: .protocolCode(.internalServerError))
         as any Error, .network(.serviceError)),
     (SignalingExit.upgradeRequired(minimumAppVersion: "2.0") as any Error, .upgradeRequired(minimumAppVersion: "2.0")),
-    (SignalingExit.accessDenied as any Error, .accountsUnsupported),
 ])
 @MainActor func aStoredCredentialThatCannotRegisterStaysAtSignInWithTheReasonUntilARetryWorks(
     error: any Error, failure: ServerConnectionFailure
@@ -9243,8 +9199,8 @@ func onlyARegisteredControllerShowsTheMainWindow(phase: ControllerStartupPhase, 
     controller.connect(to: accountServer)
     try #require(await eventually { sockets.created.count == 1 })
     try await sockets.created[0].waitForRegistration()
-    sockets.created[0].finish(throwing: .accessDenied)
-    try #require(await eventually { controller.startupPhase == .failed(.accountsUnsupported) })
+    sockets.created[0].finish(throwing: .upgradeRequired(minimumAppVersion: "2.0"))
+    try #require(await eventually { controller.startupPhase == .failed(.upgradeRequired(minimumAppVersion: "2.0")) })
 
     await controller.signOut()
     #expect(controller.startupPhase == .signIn)
@@ -9312,7 +9268,7 @@ func theSignInWindowExplainsWhyTheControllerCannotRegister(failure: ServerConnec
     (ServerConnectionFailure.network(.timeout), "连不上 Go 服务"), (.network(.connectionRefused), "连不上 Go 服务"),
     (.network(.addressResolution), "连不上 Go 服务"), (.network(.interrupted), "连不上 Go 服务"),
     (.network(.tlsHandshake), "连不上 Go 服务"), (.network(.other), "连不上 Go 服务"), (.invalidAddress, "连不上 Go 服务"),
-    (.upgradeRequired(minimumAppVersion: "2.0"), "需要更新控制端"), (.accountsUnsupported, "Go 服务拒绝了登录"),
+    (.upgradeRequired(minimumAppVersion: "2.0"), "需要更新控制端"), (.replaced, "Go 服务拒绝了登录"),
     (.network(.certificate), "Go 服务拒绝了登录"),
     // The Go service refused the signaling message (1008), or failed itself (1011): see DKS-577.
     (.network(.signalingRefused), "Go 服务拒绝了登录"), (.network(.serviceError), "连不上 Go 服务"),
@@ -9793,7 +9749,6 @@ private func steadyRelayedReport(_ sessionID: String) -> SessionStats {
     (.failed(.network(.connectionRefused)), .connecting, "正在重新连接 Go 服务…（上次：Go 服务拒绝连接）"),
     (.failed(.network(.certificate)), .connecting, "正在重新连接 Go 服务…（上次：证书验证失败）"),
     (.failed(.replaced), .failed, "连不上 Go 服务：控制端已在另一处连接"),
-    (.failed(.accountsUnsupported), .failed, "连不上 Go 服务：Go 服务不支持账号登录，请升级 Go 服务"),
     (.failed(.upgradeRequired(minimumAppVersion: "2.0")), .failed, "需要更新控制端：请升级到 2.0 或更高版本"),
 ])
 func theMainWindowSaysWhetherTheControllerKeepsTrying(

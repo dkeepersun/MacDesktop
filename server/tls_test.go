@@ -30,15 +30,9 @@ import (
 )
 
 func TestSignalingServesHTTPSAndWSS(t *testing.T) {
-	// An environment file from before D-10 still sets the access key. The Go service starts, says
-	// it ignores the key, and tells a registration with it to sign in.
-	const accessKey = "configured-test-key"
-	t.Setenv("MAC_DESKTOP_ACCESS_KEY", accessKey)
 	cert, key := selfSignedKeyPair(t, 1)
 	configureTLSFiles(t, cert, key)
-	logFile := captureServiceLogs(t)
 	baseURL := "https://" + startGoService(t)
-	assertServiceLog(t, logFile, "MAC_DESKTOP_ACCESS_KEY is no longer used and is ignored")
 	client := trustedHTTPClient(t, nil, cert)
 
 	t.Run("HTTPS admin asks the admin to sign in and sets a secure cookie", func(t *testing.T) {
@@ -91,10 +85,10 @@ func TestSignalingServesHTTPSAndWSS(t *testing.T) {
 			t.Fatal("the admin's HTTPS session does not open the console")
 		}
 	})
-	t.Run("WSS tells a registration with the access key to sign in", func(t *testing.T) {
+	t.Run("WSS tells a registration without a credential to sign in", func(t *testing.T) {
 		rejected := dialWebSocketPeer(t, baseURL, client)
 		send(t, rejected, map[string]any{
-			"type": typeRegisterController, "installationId": "controller-1", "name": "MacBook", "accessKey": accessKey,
+			"type": typeRegisterController, "installationId": "controller-1", "name": "MacBook",
 		})
 		expectUpgradeRequired(t, rejected, signInRequiredReason)
 	})
@@ -132,6 +126,7 @@ func TestSignalingReloadsTLSCertificateWithoutDisconnectingWebSockets(t *testing
 	expectDeviceList(t, controller, controllerDevice)
 	registerPeer(t, host, typeRegisterHost, hostDevice.InstallationID, hostDevice.Name)
 	expectDeviceList(t, controller, controllerDevice, hostDevice)
+	expectShareCodeState(t, host)
 	id := startSession(t, host, controller)
 
 	replaceTLSFile(t, certPath, secondCert)

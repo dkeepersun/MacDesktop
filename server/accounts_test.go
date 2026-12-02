@@ -114,25 +114,47 @@ func expectError(t *testing.T, status int, body map[string]any, wantStatus int, 
 	}
 }
 
-func TestAppsCannotRegisterAccounts(t *testing.T) {
-	a := newAccountsTest(t)
-	for _, body := range []string{
-		`{"email":"owner@example.com","password":"long enough"}`,
-		`{"email":"friend@example.com","password":"long enough","inviteCode":"code"}`,
-		`not even JSON`,
-	} {
-		status, _, decoded := a.post("/api/accounts/register", body)
-		expectError(t, status, decoded, http.StatusForbidden, codeRegistrationClosed)
+// Only the admin creates accounts, in the admin console (ADR 0005). The Go service offers no other way:
+// no request outside POST /api/accounts/login reaches the store, whatever path or method it uses.
+func TestAppsCannotCreateAccounts(t *testing.T) {
+	configureTestRegistry(t)
+	service, err := newSignalingServer(turnConfig{})
+	if err != nil {
+		t.Fatal(err)
 	}
-	if len(a.store.accounts()) != 0 {
-		t.Fatal("a registration request created an account")
+	server := httptest.NewServer(service.Handler)
+	t.Cleanup(server.Close)
+	body := `{"email":"friend@example.com","password":"long enough password",` +
+		`"device":{"role":"controller","installationId":"controller-1","name":"MacBook"}}`
+	for _, request := range []struct{ method, path string }{
+		{http.MethodPost, "/api/accounts/register"},
+		{http.MethodPost, "/api/accounts/"},
+		{http.MethodPost, "/api/accounts/create"},
+		{http.MethodPut, "/api/accounts/login"},
+		{http.MethodPut, "/api/accounts/register"},
+	} {
+		t.Run(request.method+" "+request.path, func(t *testing.T) {
+			req, _ := http.NewRequest(request.method, server.URL+request.path, strings.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			response, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			response.Body.Close()
+			if response.StatusCode != http.StatusNotFound && response.StatusCode != http.StatusMethodNotAllowed {
+				t.Errorf("%s %s = %s, want 404 or 405", request.method, request.path, response.Status)
+			}
+		})
+	}
+	if accounts := service.accounts.accounts(); len(accounts) != 0 {
+		t.Fatalf("a request outside the admin console created accounts: %+v", accounts)
 	}
 }
 
 func TestEmailIsCaseInsensitiveAndUnique(t *testing.T) {
 	a := newAccountsTest(t)
 	created := a.createAccount(" Owner@Example.COM ", "owner password")
-	if created.Email != "owner@example.com" || created.Owner {
+	if created.Email != "owner@example.com" {
 		t.Fatalf("created account = %+v", created)
 	}
 	if _, err := a.store.createAccount(" OWNER@example.COM ", "another password"); err != errEmailTaken {
@@ -173,7 +195,7 @@ func TestLoginIssuesADeviceCredentialThatReplacesTheInstallationsOldOne(t *testi
 		t.Fatalf("credential %q is too short", first)
 	}
 	device, ok := a.store.authenticate(first)
-	if !ok || device.Device != testController || device.Account.Email != "owner@example.com" || device.Account.Owner {
+	if !ok || device.Device != testController || device.Account.Email != "owner@example.com" {
 		t.Fatalf("authenticate(first) = %+v, %v", device, ok)
 	}
 
@@ -401,11 +423,10 @@ func TestAccountProtocolFixtures(t *testing.T) {
 	}
 	var loggedIn loginResponse
 	read("login-response.json", &loggedIn)
-	var failure, closed accountErrorBody
+	var failure accountErrorBody
 	read("error-invalid-credentials.json", &failure)
-	read("error-registration-closed.json", &closed)
-	if failure.Error != codeInvalidCredentials || closed.Error != codeRegistrationClosed || loggedIn.DeviceCredential == "" {
-		t.Fatalf("fixtures decoded to %+v %+v %+v", failure, closed, loggedIn)
+	if failure.Error != codeInvalidCredentials || loggedIn.DeviceCredential == "" {
+		t.Fatalf("fixtures decoded to %+v %+v", failure, loggedIn)
 	}
 
 	// The service's own responses have exactly the fixtures' keys.
@@ -434,17 +455,12 @@ func TestAccountProtocolFixtures(t *testing.T) {
 	a.createAccount(login.Email, login.Password)
 	_, _, loggedInBody := a.login(login.Email, login.Password, login.Device)
 	_, _, failed := a.login(login.Email, "wrong password", login.Device)
-	_, _, refused := a.post("/api/accounts/register", `{"email":"friend@example.com","password":"long enough"}`)
 	for name, actual := range map[string]map[string]any{
-		"login-response.json": loggedInBody, "error-invalid-credentials.json": failed, "error-registration-closed.json": refused,
+		"login-response.json": loggedInBody, "error-invalid-credentials.json": failed,
 	} {
 		if !slices.Equal(keys(fixture(name)), keys(actual)) {
 			t.Errorf("%s keys %v, service returned %v", name, keys(fixture(name)), keys(actual))
 		}
-	}
-	// Apps released before DKS-487 require the owner field.
-	if account := loggedInBody["account"].(map[string]any); account["owner"] != false {
-		t.Errorf("login account = %v, want owner false", account)
 	}
 }
 
@@ -502,47 +518,6 @@ func TestAccountsDevicesAndTheAdminSurviveARestartWithoutPlaintextSecrets(t *tes
 	}
 }
 
-func TestAccountStoreFromBeforeDKS487KeepsTheOwnerAsAnOrdinaryUser(t *testing.T) {
-	dir := configureTestRegistry(t)
-	hash, _ := bcrypt.GenerateFromPassword([]byte("owner password"), bcrypt.MinCost)
-	credential := "device-credential"
-	old := `{"accounts":[` +
-		`{"id":"A","email":"owner@example.com","passwordHash":"` + string(hash) + `","owner":true,"createdAt":"2026-11-29T00:00:00Z"},` +
-		`{"id":"B","email":"friend@example.com","passwordHash":"` + string(hash) + `","owner":false,"createdAt":"2026-11-29T00:00:00Z"}],` +
-		`"invites":[{"id":"I","codeDigest":"` + strings.Repeat("b", 64) + `","createdAt":"2026-11-29T00:00:00Z","expiresAt":"2026-12-06T00:00:00Z"}],` +
-		`"devices":[{"credentialDigest":"` + digest(credential) + `","accountId":"A","role":"host","installationId":"host-1","name":"Mac mini","issuedAt":"2026-11-29T00:00:00Z"}]}`
-	path := filepath.Join(dir, accountStoreFilename)
-	if err := os.WriteFile(path, []byte(old), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	server, err := newSignalingServer(turnConfig{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	server.accounts.passwordCost = bcrypt.MinCost
-	device, ok := server.accounts.authenticate(credential)
-	if !ok || device.Account.Email != "owner@example.com" || device.Account.Owner {
-		t.Fatalf("the former owner's host = %+v, %v", device, ok)
-	}
-	if _, err := server.accounts.checkPassword("owner@example.com", "owner password"); err != nil {
-		t.Fatalf("the former owner's password: %v", err)
-	}
-	if !server.accounts.adminMustChangePassword() {
-		t.Fatal("a store without an admin did not start with the initial admin password")
-	}
-	// The next save writes the current format: no owner flag, no invites.
-	if _, err := server.accounts.createAccount("new@example.com", "new password"); err != nil {
-		t.Fatal(err)
-	}
-	saved, _ := os.ReadFile(path)
-	if bytes.Contains(saved, []byte(`"owner"`)) || bytes.Contains(saved, []byte(`"invites"`)) {
-		t.Fatalf("saved store still has owner or invites:\n%s", saved)
-	}
-	if _, err := openAccountStore(dir); err != nil {
-		t.Fatalf("reopen the saved store: %v", err)
-	}
-}
-
 func TestSignalingServerRejectsACorruptAccountStore(t *testing.T) {
 	const hash = "$2a$04$abcdefghijklmnopqrstuuMRxnMDGzFLX0N1ECCYm6Ty4eUj2aUYG"
 	account := func(id string) string {
@@ -557,6 +532,11 @@ func TestSignalingServerRejectsACorruptAccountStore(t *testing.T) {
 		"device of unknown account": {`{"accounts":[` + account("A") + `],"devices":[` +
 			`{"credentialDigest":"` + strings.Repeat("a", 64) + `","accountId":"missing","role":"host","installationId":"h","name":"n","issuedAt":"2026-11-29T00:00:00Z"}]}`,
 			"unknown account"},
+		// The formats from before DKS-487 no longer load (DKS-593).
+		"owner flag": {`{"accounts":[` + strings.Replace(account("A"), `"createdAt"`, `"owner":true,"createdAt"`, 1) +
+			`],"devices":[]}`, `unknown field "owner"`},
+		"invite codes": {`{"accounts":[],"invites":[{"id":"I","codeDigest":"` + strings.Repeat("b", 64) +
+			`"}],"devices":[]}`, `unknown field "invites"`},
 	} {
 		t.Run(name, func(t *testing.T) {
 			dir := configureTestRegistry(t)
@@ -566,6 +546,10 @@ func TestSignalingServerRejectsACorruptAccountStore(t *testing.T) {
 			_, err := newSignalingServer(turnConfig{})
 			if err == nil || !strings.Contains(err.Error(), accountStoreFilename) || !strings.Contains(err.Error(), test.reason) {
 				t.Fatalf("newSignalingServer error = %v, want %q", err, test.reason)
+			}
+			// The error names the file and the problem, never a password hash.
+			if strings.Contains(err.Error(), hash) {
+				t.Fatalf("newSignalingServer error shows the password hash: %v", err)
 			}
 		})
 	}

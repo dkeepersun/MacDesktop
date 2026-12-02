@@ -289,35 +289,31 @@ import TestSupport
 }
 
 enum HostLaunchSetup: CaseIterable, Sendable {
-    case signedOut, signedOutWithOldHostApp, oldHostApp, loginItemNotReregistered, screenRecordingMissing,
-         accessibilityMissing, ready
+    case signedOut, loginItemNotReregistered, screenRecordingMissing, accessibilityMissing, ready
 
-    var signedIn: Bool { self != .signedOut && self != .signedOutWithOldHostApp }
+    var signedIn: Bool { self != .signedOut }
     /// Signed out or a missing permission: the host cannot work until the owner acts, so the window opens.
     var opensTheSetupWindow: Bool { !signedIn || self == .screenRecordingMissing || self == .accessibilityMissing }
 }
 
 /// One rule in `HostOnboarding` opens the setup window at launch (DKS-521): signed out or missing permissions open
-/// it, once. An old Host.app or a login item that could not be registered again (DKS-506) only marks the menu.
+/// it, once. A login item that could not be registered again after the app moved only marks the menu.
 @Test(.timeLimit(.minutes(1)), arguments: HostLaunchSetup.allCases)
 @MainActor func hostOpensTheSetupWindowAtLaunchOnlyWhenItCannotWorkWithoutTheOwner(setup: HostLaunchSetup) async throws {
     let storage = MemoryCredentialStorage()
     if setup.signedIn { try await signIn(storage) }
-    let legacy = FakeLegacySystem()
-    if setup == .oldHostApp || setup == .signedOutWithOldHostApp {
-        legacy.bundles["/Applications/Host.app"] = "com.dkeepersun.macdesktop.host"
-    }
     let access = RecordingLoginItemAccess()
     let defaults = TestDefaults()
     if setup == .loginItemNotReregistered {
         defaults.value.set(true, forKey: "hostLoginItemInitialized")
-        defaults.value.set("/Applications/Host.app", forKey: "hostLoginItemBundlePath")
+        let movedFrom = FileManager.default.homeDirectoryForCurrentUser.appending(path: "Applications/MacDesktop Host.app")
+        defaults.value.set(movedFrom.path, forKey: "hostLoginItemBundlePath")
         access.status = .enabled
         access.statusAfterRegister = .notRegistered
         access.registrationFails = true
     }
     let host = try OnboardingFixture(
-        storage: storage, defaults: defaults, loginItemAccess: access, legacySystem: legacy,
+        storage: storage, defaults: defaults, loginItemAccess: access,
         screenRecordingGranted: setup != .screenRecordingMissing, accessibilityGranted: setup != .accessibilityMissing
     )
     host.launch()
@@ -335,19 +331,15 @@ enum HostLaunchSetup: CaseIterable, Sendable {
 @Test(.timeLimit(.minutes(1))) @MainActor func closedSetupWindowOpensAgainOnlyForANewProblem() async throws {
     let storage = MemoryCredentialStorage()
     try await signIn(storage)
-    let legacy = FakeLegacySystem()
-    let host = try OnboardingFixture(storage: storage, legacySystem: legacy, accessibilityGranted: false)
+    let host = try OnboardingFixture(storage: storage, accessibilityGranted: false)
     host.launch()
     try await waitUntil { host.engine.permissions.screenRecording == .available }
     #expect(host.windowsShown == 1)
     #expect(host.onboarding.needsAttention)
 
-    // The owner closes the window without granting accessibility. Later checks still find it missing, and an
-    // old Host.app turns up: neither opens the window again.
+    // The owner closes the window without granting accessibility. Later checks still find it missing, which does
+    // not open the window again.
     host.engine.requestPermission(.screenRecording)
-    legacy.bundles["/Applications/Host.app"] = "com.dkeepersun.macdesktop.host"
-    host.legacyApp.refresh()
-    #expect(host.legacyApp.isPresent)
     await settle()
     #expect(host.windowsShown == 1)
 
@@ -358,14 +350,11 @@ enum HostLaunchSetup: CaseIterable, Sendable {
     #expect(host.windowsShown == 2)
     #expect(host.engine.permissions.screenRecording == .missing)
 
-    // Both granted: nothing left to handle but the old Host.app.
+    // Both granted: nothing left to handle.
     host.permissionAccess.screenRecordingGranted = true
     host.permissionAccess.accessibilityGranted = true
     host.engine.requestPermission(.accessibility)
     try await waitUntil { host.engine.permissions == HostPermissions(screenRecording: .available, accessibility: true) }
-    #expect(host.onboarding.needsAttention)
-    legacy.bundles = [:]
-    host.legacyApp.refresh()
     #expect(!host.onboarding.needsAttention)
 
     // Accessibility revoked later on is new again, and so is signing out.
@@ -460,7 +449,6 @@ private let installedPath = "/Applications/MacDesktop Host.app"
     let probe: PermissionProbe
     let loginItemAccess: RecordingLoginItemAccess
     let loginItem: HostLoginItemSettings
-    let legacyApp: HostLegacyApp
     let permissionAccess: FakePermissionAccess
     let goService = GoService()
     let onboarding: HostOnboarding
@@ -472,7 +460,7 @@ private let installedPath = "/Applications/MacDesktop Host.app"
     /// `connects: false` stands for a Go service address the host cannot make a connection to.
     init(storage: MemoryCredentialStorage = MemoryCredentialStorage(), defaults: TestDefaults? = nil,
          loginItemAccess: RecordingLoginItemAccess = RecordingLoginItemAccess(),
-         legacySystem: FakeLegacySystem = FakeLegacySystem(), screenRecordingGranted: Bool = true,
+         screenRecordingGranted: Bool = true,
          accessibilityGranted: Bool = true, connects: Bool = true) throws {
         self.defaults = defaults ?? TestDefaults()
         account = makeAccount(storage)
@@ -489,11 +477,9 @@ private let installedPath = "/Applications/MacDesktop Host.app"
         )
         self.loginItemAccess = loginItemAccess
         loginItem = HostLoginItemSettings(access: loginItemAccess, defaults: self.defaults.value, bundlePath: installedPath)
-        legacyApp = HostLegacyApp(system: legacySystem, currentBundle: URL(fileURLWithPath: installedPath),
-                                  homeDirectory: URL(fileURLWithPath: "/Users/someone"))
         let engine = engine, signaling = signaling, goService = goService, windows = windows, sleeps = sleeps
         onboarding = HostOnboarding(
-            account: account, signaling: signaling, engine: engine, loginItem: loginItem, legacyApp: legacyApp,
+            account: account, signaling: signaling, engine: engine, loginItem: loginItem,
             connect: {
                 signaling.connect(engine: engine, name: "Mac mini", installationID: "host-1") {
                     connects ? goService.connect() : nil
@@ -718,15 +704,6 @@ private final class TestDefaults {
     }
 
     func openSettings() {}
-}
-
-@MainActor private final class FakeLegacySystem: HostLegacyAppSystem {
-    var bundles: [String: String] = [:]
-
-    func bundleIdentifier(at url: URL) -> String? { bundles[url.path] }
-    func isRunning(at url: URL) -> Bool { false }
-    func quit(at url: URL) -> Bool { false }
-    func moveToTrash(_ url: URL) throws {}
 }
 
 /// Lets the onboarding react to what just changed: it follows the host's state in tasks on the main actor.

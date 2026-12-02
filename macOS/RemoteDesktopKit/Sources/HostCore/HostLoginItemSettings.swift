@@ -41,7 +41,7 @@ enum HostLoginItemStatus {
 
     private static let initializedKey = "hostLoginItemInitialized"
     /// Where the app was when it last registered the login item. The system's record keeps that path, so a host
-    /// that moved, such as Host.app renamed to MacDesktop Host.app (DKS-506), registers again from its new place.
+    /// that moved, such as from ~/Applications to /Applications, registers again from its new place.
     private static let registeredPathKey = "hostLoginItemBundlePath"
     private let logger = Logger(subsystem: "com.dkeepersun.macdesktop.host", category: "login-item")
     private let access: any HostLoginItemAccess
@@ -97,7 +97,8 @@ enum HostLoginItemStatus {
     public func updateOnLaunch() {
         refresh()
         guard defaults.bool(forKey: Self.initializedKey), isEnabled, isInApplicationsFolder,
-              defaults.string(forKey: Self.registeredPathKey) != bundlePath else { return }
+              let registeredPath = defaults.string(forKey: Self.registeredPathKey),
+              registeredPath != bundlePath else { return }
         logger.info("Registering the host login item again from \(self.bundlePath, privacy: .public)")
         do {
             try access.unregister()

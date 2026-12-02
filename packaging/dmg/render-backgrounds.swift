@@ -7,7 +7,6 @@ import AppKit
 let width = 600.0
 let height = 320.0
 let ink = NSColor(srgbRed: 0.18, green: 0.31, blue: 0.50, alpha: 1)
-let hintInk = NSColor(srgbRed: 0.33, green: 0.40, blue: 0.50, alpha: 1)
 
 func drawCentered(_ text: String, font: NSFont, color: NSColor, top: Double) {
     let attributes: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color]
@@ -51,8 +50,6 @@ func render(app: String) throws {
     arrow.stroke()
 
     drawCentered("将 MacDesktop \(app) 拖到「应用程序」", font: .boldSystemFont(ofSize: 15), color: ink, top: 244)
-    drawCentered("从旧版升级：先把「应用程序」里旧的 Host.app 和 Controller.app 移到废纸篓",
-                 font: .systemFont(ofSize: 12), color: hintInk, top: 280)
 
     NSGraphicsContext.restoreGraphicsState()
     guard let png = bitmap.representation(using: .png, properties: [:]) else {

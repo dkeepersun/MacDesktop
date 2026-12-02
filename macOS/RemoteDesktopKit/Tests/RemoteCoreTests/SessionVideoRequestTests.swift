@@ -22,7 +22,7 @@ private func canonical(_ data: Data) throws -> Data {
     #expect(try canonical(JSONEncoder().encode(request)) == canonical(data))
 }
 
-@Test func fullScreenMatchRequestRoundTripsAndFitsAHostThatIgnoresIt() throws {
+@Test func fullScreenMatchRequestRoundTripsAndFitsTheFrameLimit() throws {
     let data = try Data(contentsOf: fixtureRoot.appending(path: "input/sessionVideo-matchScreen.json"))
     var receiver = InputChannelReceiver()
     guard case .sessionVideo(let request)? = receiver.receive(data) else {
@@ -33,7 +33,7 @@ private func canonical(_ data: Data) throws -> Data {
     #expect(request == SessionVideoRequest(priority: .quality, paused: false, matchScreen: screen))
     #expect(try canonical(JSONEncoder().encode(request)) == canonical(data))
 
-    // Hosts before DKS-269 decode the same frame, ignore the unknown field and drop frames over 256 bytes.
+    // The largest request still fits the input channel's 256-byte frame limit.
     let largest = SessionVideoRequest(priority: .smoothness, paused: false, matchScreen: ControllerScreen(
         width: 16_383.123456789, height: 10_239.987654321, scale: 7.999999999
     ))

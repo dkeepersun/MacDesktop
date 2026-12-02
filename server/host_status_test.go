@@ -136,7 +136,7 @@ func TestHostInSessionNamesItsControllerToTheOtherControllers(t *testing.T) {
 	expectDeviceList(t, second, firstDevice, secondDevice, hostDevice)
 	expectDeviceList(t, first, firstDevice, secondDevice, hostDevice)
 
-	// A host that predates DKS-276 never reports, so its entry keeps only the online state.
+	// A host that has not reported keeps only the online state in its entry.
 	id := startSession(t, host, first)
 	third := dialPeer(t, server)
 	registerPeer(t, third, typeRegisterController, "controller-3", "iMac")

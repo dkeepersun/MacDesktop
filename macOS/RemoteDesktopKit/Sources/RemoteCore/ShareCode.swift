@@ -67,7 +67,6 @@ public struct SharedHostCodes: Codable, Equatable, Sendable {
     }
 
     /// The codes belong to this sign-in: the same device credential, of the same account on the same Go service.
-    /// Codes saved before DKS-520 have no credential digest; they no longer load, so a controller adds them again.
     public func belong(to credential: StoredDeviceCredential) -> Bool {
         accountID == credential.accountID && credential.belongs(to: serverAddress)
             && credentialDigest == Self.digest(credential.credential)

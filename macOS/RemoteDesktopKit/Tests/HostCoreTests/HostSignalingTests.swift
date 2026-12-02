@@ -388,14 +388,11 @@ import TestSupport
     #expect(error.action == .showSessionRecovery("检查主机和控制端的网络连接后，从控制端重新连接。"))
 }
 
-/// What the Go service sends: protocol 2 or later understands the relay reasons (DKS-273).
-private func goSessionStart(_ id: String, iceServers: [ICEServer] = [], serviceProtocol: Int?) throws -> SignalingMessage {
-    let start = SignalingMessage(.sessionStarted(
+/// What the Go service sends to start a session.
+private func goSessionStart(_ id: String, iceServers: [ICEServer] = []) -> SignalingMessage {
+    SignalingMessage(.sessionStarted(
         sessionID: id, iceServers: iceServers, controllerName: "工作电脑", controllerInstallationID: "controller-1"
     ))
-    var json = try #require(try JSONSerialization.jsonObject(with: JSONEncoder().encode(start)) as? [String: Any])
-    json["protocolVersion"] = serviceProtocol
-    return try JSONDecoder().decode(SignalingMessage.self, from: JSONSerialization.data(withJSONObject: json))
 }
 
 /// Whether the engine logged `message` since `date`, as a diagnostics export reads the log.
@@ -411,8 +408,8 @@ private func loggedSession(_ message: String, since date: Date) async throws -> 
     return false
 }
 
-@Test(arguments: [nil, 1, 2] as [Int?], [false, true])
-@MainActor func hostNamesTheRelayWhenICEFailsBeforeTheInputChannelOpens(serviceProtocol: Int?, issuesRelay: Bool) async throws {
+@Test(arguments: [false, true])
+@MainActor func hostNamesTheRelayWhenICEFailsBeforeTheInputChannelOpens(issuesRelay: Bool) async throws {
     let since = Date.now
     let peer = OfferPeer()
     let connection = HostSignalingConnection()
@@ -420,7 +417,7 @@ private func loggedSession(_ message: String, since date: Date) async throws -> 
         capture: Capture(), access: grantedHostPermissions(), makePeer: { _, _ in peer }, send: connection.send
     )
     let relay = [ICEServer(urls: ["turn:relay.example.test:3478"], username: "u", credential: "c")]
-    try await host.receive(goSessionStart("s", iceServers: issuesRelay ? relay : [], serviceProtocol: serviceProtocol))
+    try await host.receive(goSessionStart("s", iceServers: issuesRelay ? relay : []))
     await peer.onPathChange?(.iceFailed)
 
     let reason: DisconnectReason = issuesRelay ? .relayUnreachable : .relayNotConfigured
@@ -431,17 +428,15 @@ private func loggedSession(_ message: String, since date: Date) async throws -> 
     #expect(row.action == .showSessionRecovery(issuesRelay
         ? "直连和 TURN 中继都不通。请管理员确认 TURN 中继在运行、端口可达后，从控制端重新连接。"
         : "直连不通，Go 服务也没有配置 TURN 中继。请管理员为 Go 服务配置 TURN 中继后，从控制端重新连接。"))
-    // A Go service before protocol 2 closes the connection with 1008 for a reason it does not know.
-    let sent: DisconnectReason = serviceProtocol == 2 ? reason : .networkInterrupted
-    try await waitFor { connection.sent.contains(SignalingMessage(.sessionEnded(sessionID: "s", reason: sent))) }
+    try await waitFor { connection.sent.contains(SignalingMessage(.sessionEnded(sessionID: "s", reason: reason))) }
     #expect(try await loggedSession("Session ended reason=\(reason.rawValue)", since: since))
 
-    // Registering again reaches a Go service of unknown version.
+    // Registering again reports the same reason.
     let next = HostSignalingConnection()
     next.incoming.continuation.finish()
     try? await host.runSignaling(on: next, name: "Mac mini", installationID: "host-1")
     #expect(next.sent.first?.sessionResume == SessionResume(
-        sessionID: "s", peerInstallationID: "controller-1", endReason: .networkInterrupted
+        sessionID: "s", peerInstallationID: "controller-1", endReason: reason
     ))
 }
 
@@ -452,7 +447,7 @@ private func loggedSession(_ message: String, since date: Date) async throws -> 
     let host = HostSessionEngine(
         capture: Capture(), access: grantedHostPermissions(), makePeer: { _, _ in peer }, send: connection.send
     )
-    try await host.receive(goSessionStart("s", serviceProtocol: 2))
+    try await host.receive(goSessionStart("s"))
     peer.onInput?(.opened)
     await peer.onPathChange?(.direct)
     await peer.onPathChange?(.iceFailed)
@@ -474,12 +469,9 @@ private func loggedSession(_ message: String, since date: Date) async throws -> 
     let host = HostSessionEngine(
         capture: Capture(), access: grantedHostPermissions(), makePeer: { _, _ in peer }, send: connection.send
     )
-    var json = try #require(try JSONSerialization.jsonObject(with: JSONEncoder().encode(
-        SignalingMessage(.sessionStarted(sessionID: "attempt", iceServers: [], controllerInstallationID: "controller-1",
-                                         reconnecting: true))
-    )) as? [String: Any])
-    json["protocolVersion"] = 2
-    try await host.receive(JSONDecoder().decode(SignalingMessage.self, from: JSONSerialization.data(withJSONObject: json)))
+    try await host.receive(SignalingMessage(.sessionStarted(
+        sessionID: "attempt", iceServers: [], controllerInstallationID: "controller-1", reconnecting: true
+    )))
     await peer.onPathChange?(.iceFailed)
     #expect(host.state == .disconnected(.networkInterrupted))
     try await waitFor {
@@ -492,7 +484,7 @@ private func loggedSession(_ message: String, since date: Date) async throws -> 
     let host = HostSessionEngine(
         capture: Capture(), access: grantedHostPermissions(), makePeer: { _, _ in peer }, send: { _ in }
     )
-    try await host.receive(goSessionStart("s", serviceProtocol: 2))
+    try await host.receive(goSessionStart("s"))
     try await host.receive(SignalingMessage(.sessionEnded(sessionID: "s", reason: .relayNotConfigured)))
     #expect(host.state == .disconnected(.relayNotConfigured))
     #expect(host.menuStatus(goService: .connected).session.detail
@@ -4618,22 +4610,19 @@ private enum HostEndWhileSignalingIsDown: CaseIterable {
     signaling.connect(engine: engine, name: "mini", installationID: "h") { socket }
     try await waitFor { delays.count == 4 }
     #expect(delays == [.seconds(1), .seconds(2), .seconds(4), .seconds(1)])
-    let registration = SignalingMessage(.registerHost(name: "mini", installationID: "h"), sessionResume: .init(),
-                                        supportsShareCodes: true)
+    let registration = SignalingMessage(.registerHost(name: "mini", installationID: "h"), sessionResume: .init())
     #expect(socket.sent == [registration, registration, registration])
     #expect(engine.state == .disconnected(.networkInterrupted))
     #expect(engine.menuStatus(goService: signaling.connectionState).goService.detail == "连不上 · 网络连接已中断")
     await signaling.shutdown(engine: engine)
 }
 
-/// A registration without a credential is refused: the Go service tells the host to sign in (D-10); one that
-/// predates D-10 asks for the access key instead (4003). Either way the host asks to sign in, once. (A host with an
-/// account that is not signed in does not register at all, DKS-510.)
-@Test(arguments: [SignalingExit.accountRequired, .accessDenied])
-@MainActor func hostThatIsToldToSignInStopsRetryingAndAsksToSignIn(exit: SignalingExit) async throws {
+/// A registration without a credential is refused: the Go service tells the host to sign in (D-10), and the host
+/// asks to sign in, once. (A host with an account that is not signed in does not register at all, DKS-510.)
+@Test @MainActor func hostThatIsToldToSignInStopsRetryingAndAsksToSignIn() async throws {
     let socket = HostSignalingConnection()
     socket.incoming.continuation.finish()
-    socket.afterReceiving = { throw exit }
+    socket.afterReceiving = { throw SignalingExit.accountRequired }
     let signaling = HostSignaling()
     var signInRequests = 0
     signaling.onSignInRequired = { signInRequests += 1 }
@@ -5543,7 +5532,7 @@ private let accountServerAddress = "https://desktop.example:9443"
 }
 
 /// Registers, then stays open until closed, or throws `exit` when given one. It sends nothing after the registration,
-/// like a Go service that predates share codes, or one whose `shareCodeState` has not arrived yet.
+/// like a Go service whose `shareCodeState` has not arrived yet.
 @MainActor private final class AccountSocket: SignalingConnection {
     private let closed = AsyncStream.makeStream(of: Void.self)
     private(set) var sent: [SignalingMessage] = []
@@ -5722,19 +5711,6 @@ private let accountServerAddress = "https://desktop.example:9443"
     await signaling.shutdown(engine: engine)
 }
 
-@Test(.timeLimit(.minutes(1))) @MainActor func aGoServiceWithoutAccountsExplainsWhyTheSignedInHostCannotConnect() async throws {
-    let keychain = MemoryCredentialStorage()
-    let account = makeAccount(keychain)
-    await account.signIn(email: "owner@example.com", password: "correct horse battery")
-    let signaling = HostSignaling(account: account)
-    let engine = makeEngine(signaling)
-    signaling.connect(engine: engine, name: "Mac mini", installationID: "host-1") {
-        AccountSocket(exit: .accessDenied)
-    }
-    try await waitUntil { signaling.connectionState == .unavailable(reason: "Go 服务不支持账号登录，请升级 Go 服务") }
-    #expect(keychain.credential != nil)
-}
-
 @Test(.timeLimit(.minutes(1))) @MainActor func aRejectedCredentialLeavesTheHostOffline() async throws {
     let account = makeAccount(MemoryCredentialStorage())
     await account.signIn(email: "owner@example.com", password: "correct horse battery")
@@ -5745,13 +5721,6 @@ private let accountServerAddress = "https://desktop.example:9443"
     }
     try await waitUntil { signaling.connectionState == .signedOut }
     #expect(signaling.signInNotice == .offline)
-
-    let refused = HostSignaling(sleep: { _ in })
-    refused.connect(engine: makeEngine(refused), name: "Mac mini", installationID: "host-1") {
-        AccountSocket(exit: .credentialRejected)
-    }
-    try await waitUntil { refused.connectionState == .accountRequired }
-    #expect(refused.signInNotice == nil)
 }
 
 @Test(.timeLimit(.minutes(1))) @MainActor func signingInWhileSigningOutKeepsTheNewConnection() async throws {
@@ -6253,7 +6222,7 @@ private func hostStates(in sent: [SignalingMessage]) -> [[HostStatus]] {
     )
     let signaling = Task { try? await host.runSignaling(on: connection, name: "Mac mini", installationID: "host") }
     try await waitFor { !connection.sent.isEmpty }
-    // Nothing to report yet: an idle, unlocked host looks like one that predates DKS-276.
+    // Nothing to report yet: an idle, unlocked host sends no state.
     #expect(hostStates(in: connection.sent) == [])
 
     lock.isLocked = true
@@ -6289,7 +6258,7 @@ private func hostStates(in sent: [SignalingMessage]) -> [[HostStatus]] {
     capture.check = {}
     try await waitFor { hostStates(in: connection.sent).last == [] }
 
-    connection.incoming.continuation.yield(try goSessionStart("s", serviceProtocol: 2))
+    connection.incoming.continuation.yield(goSessionStart("s"))
     try await waitFor { hostStates(in: connection.sent).last == [.inSession] }
     connection.incoming.continuation.yield(SignalingMessage(.sessionEnded(sessionID: "s", reason: .peerEnded)))
     try await waitFor { hostStates(in: connection.sent).last == [] }
@@ -6353,7 +6322,7 @@ private func hostStates(in sent: [SignalingMessage]) -> [[HostStatus]] {
     )
     let signaling = Task { try? await host.runSignaling(on: connection, name: "Mac mini", installationID: "host") }
     try await waitFor { !connection.sent.isEmpty }
-    connection.incoming.continuation.yield(try goSessionStart("s", serviceProtocol: 2))
+    connection.incoming.continuation.yield(goSessionStart("s"))
     try await waitFor { hostStates(in: connection.sent).last == [.inSession] }
     await peer.onPathChange?(.direct)
     let sendInput = try #require(peer.onInput)
@@ -6486,7 +6455,6 @@ private func hostStates(in sent: [SignalingMessage]) -> [[HostStatus]] {
     signaling.connect(engine: engine, name: "Mac mini", installationID: "host-1") { socket }
     try await waitUntil { signaling.shareCode.available }
     #expect(signaling.shareCode.code == nil)
-    #expect(socket.sent.first?.supportsShareCodes == true)
 
     signaling.createShareCode()
     try await waitUntil { signaling.shareCode.code != nil }
@@ -6533,7 +6501,8 @@ private func hostStates(in sent: [SignalingMessage]) -> [[HostStatus]] {
     await signaling.shutdown(engine: engine)
 }
 
-@Test(.timeLimit(.minutes(1))) @MainActor func aGoServiceWithoutShareCodesOffersNone() async throws {
+/// Registered, but the `shareCodeState` that follows the registration has not arrived: no code can be made yet.
+@Test(.timeLimit(.minutes(1))) @MainActor func noShareCodeIsMadeBeforeTheGoServiceSaysWhichIsCurrent() async throws {
     let signaling = HostSignaling(account: await signedInHost(), shareCodes: MemoryShareCodeStore())
     let engine = makeEngine(signaling)
     let socket = AccountSocket()
@@ -6560,7 +6529,7 @@ private func hostStates(in sent: [SignalingMessage]) -> [[HostStatus]] {
     #expect(socket.finalMessages == [SignalingMessage(.deleteShareCode)])
 }
 
-@Test(.timeLimit(.minutes(1))) @MainActor func signingOutOnAGoServiceWithoutShareCodesSendsNoRetirement() async throws {
+@Test(.timeLimit(.minutes(1))) @MainActor func signingOutWithoutAShareCodeBeforeTheGoServiceAnswersSendsNoRetirement() async throws {
     let signaling = HostSignaling(account: await signedInHost(), shareCodes: MemoryShareCodeStore())
     let engine = makeEngine(signaling)
     let socket = AccountSocket()
@@ -6679,7 +6648,7 @@ private let thumbnailWallClock = Date(timeIntervalSince1970: 1_800_000_000)
     }
 
     func startSession() async throws {
-        connection.incoming.continuation.yield(try goSessionStart("s", serviceProtocol: 2))
+        connection.incoming.continuation.yield(goSessionStart("s"))
         try await waitFor { host.state.active }
         try #require(host.state.active)
     }

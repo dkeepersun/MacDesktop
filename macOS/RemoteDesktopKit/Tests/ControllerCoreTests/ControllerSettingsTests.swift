@@ -655,7 +655,7 @@ private let fullScreenPicture = ControllerScreen(width: 1512, height: 950, scale
     #expect(try await matchField(
         after: #"{"type":"hostVideoDiagnostics","idleFrames":0,"displayMatch":{"result":"noSuitableMode"}}"#
     ) == "共享显示器没有宽高比相差 3% 以内的模式，保持原分辨率")
-    // Outside full screen, or with a host that predates the match, the row stays out of the overlay.
+    // Outside full screen, or before the host reports a match, the row stays out of the overlay.
     #expect(try await matchField(after: #"{"type":"hostVideoDiagnostics","idleFrames":0}"#) == nil)
 }
 
