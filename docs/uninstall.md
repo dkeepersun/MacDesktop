@@ -59,7 +59,7 @@
 - 用 `.pkg` 安装时系统记下的安装收据。要删就运行 `sudo pkgutil --forget com.dkeepersun.macdesktop.host.pkg`（控制端是 `com.dkeepersun.macdesktop.controller.pkg`）。
 - `~/Library/Logs`：两个 App 都不往这里写，日志在系统的统一日志里，由系统清理。崩溃报告（`~/Library/Logs/DiagnosticReports/MacDesktop *`）是系统写的，也留给系统。
 - 系统的临时缓存（`getconf DARWIN_USER_CACHE_DIR` 下以 bundle ID 命名的文件夹，比如 Metal 着色器缓存），由系统清理。
-- 旧版本留下的钥匙串条目和偏好设置键：新版本启动时已经清掉（`LegacyAccessKey`），卸载不再单独处理。
+- 访问密钥时代（DKS-266 之前）留下的钥匙串条目（账户 `accessKey`）：App 不再清理它（DKS-593），卸载也不处理；按 DKS-255 的人工项用 `security delete-generic-password -s com.dkeepersun.macdesktop.host -a accessKey`（控制端换成 `.controller`）手动删除。
 
 ## 手动卸载（App 打不开时）
 
