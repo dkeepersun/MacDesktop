@@ -70,6 +70,16 @@ import Testing
             alert.window.keyDown(with: event)
         }
         #expect(clicks.titles == [cancelTitle, cancelTitle], "\(name)：回车和 Esc 点到的是 \(clicks.titles)")
+
+        // What `runModal()` answers for each button is its tag (DKS-592): clicking 「取消」, Return and Esc do nothing, and
+        // only the action goes ahead.
+        let response = { (button: NSButton) in NSApplication.ModalResponse(rawValue: button.tag) }
+        #expect(!ConfirmationAlert.confirms(response(cancel)), "\(name)：点「\(cancelTitle)」会执行操作")
+        #expect(clicks.tags.count == 2, "\(name)")
+        for tag in clicks.tags {
+            #expect(!ConfirmationAlert.confirms(NSApplication.ModalResponse(rawValue: tag)), "\(name)：回车或 Esc 会执行操作")
+        }
+        #expect(ConfirmationAlert.confirms(response(act)), "\(name)：点「\(action)」不执行操作")
     }
 
     /// What each alert says the action does.
@@ -111,9 +121,14 @@ import Testing
     }
 }
 
-/// The titles of the alert buttons a key clicked, in order.
+/// The alert buttons a key clicked, in order.
 @MainActor private final class ButtonClicks: NSObject {
     var titles: [String] = []
+    /// Their tags, which `NSAlert` answers `runModal()` with.
+    var tags: [Int] = []
 
-    @objc func click(_ sender: NSButton) { titles.append(sender.title) }
+    @objc func click(_ sender: NSButton) {
+        titles.append(sender.title)
+        tags.append(sender.tag)
+    }
 }

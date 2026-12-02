@@ -69,6 +69,15 @@ struct GeneralSettingsPane: View {
     @Bindable var preferences: ControllerPreferences
     let rename: (String) -> Void
 
+    /// Under 「全屏」 (DKS-592). Both modes auto-hide the menu bar unless it is hidden; only system full screen slides
+    /// out the title bar with it, since filling the current Space hides the title bar (`SessionWindow`).
+    static let fullScreenNotes = [
+        "隐藏菜单栏时，macOS 会同时隐藏程序坞。",
+        "按 ⌃⌘F 退出全屏。",
+        "使用系统全屏、没隐藏菜单栏时，把指针移到屏幕顶部会出现标题栏和红黄绿三个按钮。",
+        "在当前空间铺满屏幕时不显示标题栏和这三个按钮。",
+    ]
+
     var body: some View {
         Form {
             // The name moved here from 「账号与 Go 服务」(DKS-546).
@@ -91,8 +100,7 @@ struct GeneralSettingsPane: View {
                 Toggle("全屏时隐藏菜单栏", isOn: $preferences.fullScreenHidesMenuBar)
                 // Short sentences on lines of their own (DKS-548 I1).
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("隐藏菜单栏时，macOS 会同时隐藏程序坞。")
-                    Text("按 ⌃⌘F 退出全屏。没隐藏菜单栏时，把指针移到屏幕顶部也会出现标题栏和红黄绿三个按钮。")
+                    ForEach(Self.fullScreenNotes, id: \.self) { Text($0) }
                 }
                 .noteStyle()
             }

@@ -475,6 +475,13 @@ private let endScreenSettle: Duration = .milliseconds(800)
         let hidesDock = try #require(general.text("全屏时隐藏程序坞"))
         // Accessibility frames count y upwards.
         #expect(name.frame.minY > mode.frame.maxY && mode.frame.minY > hidesDock.frame.maxY)
+        // DKS-592: the title bar slides out only in system full screen; the note says which mode each sentence is
+        // about, in the picker's words.
+        for note in GeneralSettingsPane.fullScreenNotes { #expect(general.contains(note)) }
+        let titleBarNotes = GeneralSettingsPane.fullScreenNotes.filter { $0.contains("标题栏") }
+        #expect(titleBarNotes.count == 2)
+        #expect(titleBarNotes.contains { $0.contains("系统全屏") && $0.contains("会出现标题栏") })
+        #expect(titleBarNotes.contains { $0.contains("在当前空间铺满屏幕") && $0.contains("不显示标题栏") })
 
         let account = try await Snapshot.contents(waitsForFocus: false) {
             pane(.accountAndServer, fixture, preferences)

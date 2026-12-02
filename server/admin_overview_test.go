@@ -236,11 +236,18 @@ func TestHostStatusLabelsAreTheControllersHostCardLabels(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var app []string
-	for _, match := range regexp.MustCompile(`label: "([^"]+)"`).FindAllStringSubmatch(string(source), -1) {
+	// The cards' labels are `HostCardStatus.Label` and the controller's name followed by `inUseSuffix` (DKS-592);
+	// ControllerCoreTests checks that the cards show no others.
+	labels := regexp.MustCompile(`enum Label: String[^{]*\{([^}]*)\}`).FindStringSubmatch(string(source))
+	suffix := regexp.MustCompile(`inUseSuffix = "([^"]+)"`).FindStringSubmatch(string(source))
+	if labels == nil || suffix == nil {
+		t.Fatal("HostCardStatus.swift has no Label enum or inUseSuffix")
+	}
+	app := []string{"%s" + suffix[1]}
+	for _, match := range regexp.MustCompile(`\w+ = "([^"]+)"`).FindAllStringSubmatch(labels[1], -1) {
 		app = append(app, match[1])
 	}
-	console := []string{strings.Replace(hostInUseLabel, "%s", `\(inUseBy.name)`, 1)}
+	console := []string{hostInUseLabel}
 	for _, status := range hostStatusOrder {
 		console = append(console, hostStatusLabels[status])
 	}

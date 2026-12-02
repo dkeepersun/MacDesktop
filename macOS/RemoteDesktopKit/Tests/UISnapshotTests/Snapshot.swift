@@ -1,4 +1,5 @@
 import AppKit
+import ControllerCore
 import SwiftUI
 import Testing
 import TestSupport
@@ -298,12 +299,8 @@ import TestSupport
             return true
         }
         return name.hasPrefix("controller-main-")
-            && (hostCardStatusLabels.contains(text.value) || text.value.hasSuffix(" 正在使用"))
+            && (HostCardStatus.Label(rawValue: text.value) != nil || text.value.hasSuffix(HostCardStatus.inUseSuffix))
     }
-
-    /// The labels `HostCardStatus` puts on a host card, besides 「名字 正在使用」: a new one belongs here too, since
-    /// `Device.cardStatus` is internal to ControllerCore.
-    static let hostCardStatusLabels: Set<String> = ["正在更新", "无法显示画面", "已锁屏", "只能看", "有人在用"]
 
     /// Each text's colour, blended over the colour most of its frame has in the picture, against that colour: at least
     /// 4.5:1, or 3:1 for large text.

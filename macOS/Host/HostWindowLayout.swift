@@ -3,11 +3,10 @@ import SwiftUI
 
 @MainActor
 enum HostWindowLayout {
-    /// The setup window (DKS-548 I3): its steps scroll, so the window fits small screens. The app makes it as tall as
-    /// its steps up to `setupMaxFittedHeight`, when it opens and whenever the steps open or fold, which
-    /// `contentHeightChanged` reports; in between the user can drag it taller or shorter. `scroll` brings step 1 into
-    /// view.
-    static func permissionGuide<Content: View>(
+    /// The setup window's content (DKS-548 I3): its steps scroll, so the window fits small screens. The app sizes the
+    /// window to its steps with `setupFrame`, when it opens and whenever the steps open or fold, which
+    /// `contentHeightChanged` reports; the user can drag it taller or shorter. `scroll` brings step 1 into view.
+    static func setupView<Content: View>(
         _ content: Content, scroll: HostSetupScroll? = nil, contentHeightChanged: @escaping (CGFloat) -> Void = { _ in }
     ) -> some View {
         HostSetupScrollView(content: content, scroll: scroll, contentHeightChanged: contentHeightChanged)
@@ -22,11 +21,38 @@ enum HostWindowLayout {
     /// Step 1 of `HostSetup`, which `HostSetupScroll.showAccount()` scrolls to.
     static let setupAccountStepID = "account"
 
-    /// How tall the app makes the setup window's content for steps `contentHeight` tall, on a screen whose visible
-    /// area is `screenHeight` tall: the steps, between the minimum and the maximum, and never past the screen.
-    static func setupHeight(contentHeight: CGFloat, screenHeight: CGFloat) -> CGFloat {
-        let ceiling = min(setupMaxFittedHeight, screenHeight - 80)
-        return max(setupMinHeight, min(contentHeight, ceiling))
+    /// Where the setup window goes, from `frame`, when its steps become `contentHeight` tall (DKS-592). They were
+    /// `previousContentHeight` tall, or nil before the window was first fitted. `titleBarHeight` is the frame's height
+    /// above the content.
+    ///
+    /// - Until the user drags its height, the window is as tall as its steps, between `setupMinHeight` and
+    ///   `setupMaxFittedHeight`.
+    /// - Once `userSizedHeight`, it keeps the user's height: it never shrinks, and it grows, up to the same fitted
+    ///   height, only when steps that all showed grow past it. A window the user left scrolling stays as it is.
+    /// - It is never taller than `visibleFrame`, the screen without the menu bar and the Dock. It keeps its top edge,
+    ///   and moves up as far as its bottom would otherwise leave `visibleFrame`.
+    ///
+    /// When the height stays, `frame` comes back unchanged, also where it is partly off the visible area.
+    static func setupFrame(
+        _ frame: CGRect, titleBarHeight: CGFloat, contentHeight: CGFloat, previousContentHeight: CGFloat?,
+        visibleFrame: CGRect, userSizedHeight: Bool
+    ) -> CGRect {
+        let current = frame.height - titleBarHeight
+        var height = max(setupMinHeight, min(contentHeight, setupMaxFittedHeight))
+        if userSizedHeight {
+            guard let previousContentHeight, contentHeight > previousContentHeight,
+                  previousContentHeight <= current + 0.5, height > current else { return frame }
+        }
+        // The screen's limit wins over the steps', not over the window's minimum.
+        height = max(setupMinHeight, min(height, visibleFrame.height - titleBarHeight))
+        guard abs(height - current) >= 1 else { return frame }
+        let frameHeight = height + titleBarHeight
+        var y = frame.maxY - frameHeight
+        if y < visibleFrame.minY {
+            // Up until the bottom is in the visible area; a window taller than it keeps its top at the area's top.
+            y = min(visibleFrame.minY, visibleFrame.maxY - frameHeight)
+        }
+        return CGRect(x: frame.minX, y: y, width: frame.width, height: frameHeight)
     }
 
     /// As wide as a menu, whatever its rows say: long details wrap instead of widening the panel (DKS-547).
