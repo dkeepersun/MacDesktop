@@ -34,10 +34,17 @@ public final class DiagnosticExporter: Sendable {
     @MainActor private var isClosing = false
 
     public convenience init(role: Device.Role) {
-        let subsystem = Self.subsystem(for: role)
-        let directory = URL.cachesDirectory.appending(path: subsystem).appending(path: "DiagnosticDebugLog")
-        self.init(role: role, debugLog: RollingDebugLog(directory: directory), readUnifiedLog: Self.readUnifiedLog)
+        self.init(role: role, debugLog: RollingDebugLog(directory: Self.debugLogDirectory(for: role)),
+                  readUnifiedLog: Self.readUnifiedLog)
     }
+
+    /// Where the app keeps its debug input log and the checkpoint of its previous run, in its caches folder.
+    package static func debugLogDirectory(for role: Device.Role) -> URL {
+        URL.cachesDirectory.appending(path: subsystem(for: role)).appending(path: "DiagnosticDebugLog")
+    }
+
+    /// The checkpoint the next launch reads after an abnormal exit.
+    package static let checkpointFileName = "previous-run.json"
 
     package init(
         role: Device.Role, debugLog: RollingDebugLog, now: @escaping @Sendable () -> Date = { .now },
@@ -47,7 +54,7 @@ public final class DiagnosticExporter: Sendable {
         appName = role == .host ? "主机" : "控制端"
         subsystem = Self.subsystem(for: role)
         self.debugLog = debugLog
-        checkpointURL = debugLog.directory.appending(path: "previous-run.json")
+        checkpointURL = debugLog.directory.appending(path: Self.checkpointFileName)
         self.now = now
         self.checkpointInterval = checkpointInterval
         self.readUnifiedLog = readUnifiedLog

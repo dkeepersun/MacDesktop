@@ -110,19 +110,13 @@ public protocol ShareCodeStorage<Value>: Sendable {
 /// A share code in the login keychain, next to the device credential of the same role. It stays readable after the
 /// first unlock following a restart, like the device credential, so an unattended Mac can still show it.
 public struct KeychainShareCodeStore<Value: Codable & Sendable>: ShareCodeStorage {
-    private let service: String
+    private let item: KeychainItem
 
     public init(for role: Device.Role) {
-        service = "com.dkeepersun.macdesktop.\(role.rawValue)"
+        item = .shareCode(for: role)
     }
 
-    private var query: [String: Any] {
-        [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: "shareCode",
-        ]
-    }
+    private var query: [String: Any] { item.query }
 
     public func load() -> Value? {
         var attributes = query

@@ -14,6 +14,7 @@ import Testing
     enum Confirmation: String, CaseIterable, Sendable {
         case hostSignOut = "主机退出登录", replaceShareCode = "换一个分享码", installUpdate = "会话中安装更新"
         case disconnectSession = "断开会话", controllerSignOut = "控制端退出登录", removeSharedHost = "移除别人分享的主机"
+        case hostUninstall = "卸载主机", hostUninstallOffline = "连不上 Go 服务时卸载主机", controllerUninstall = "卸载控制端"
 
         var action: String {
             switch self {
@@ -22,6 +23,18 @@ import Testing
             case .installUpdate: "结束会话并安装"
             case .disconnectSession: "断开会话"
             case .removeSharedHost: "移除"
+            case .hostUninstall, .hostUninstallOffline, .controllerUninstall: "卸载"
+            }
+        }
+
+        /// The buttons under the text that are neither 「取消」 nor the action: the uninstall alert's, which open the
+        /// privacy settings (DKS-594).
+        var accessoryButtons: [String] {
+            switch self {
+            case .hostUninstall, .hostUninstallOffline:
+                AppUninstall.privacySettings(for: .host).map(AppUninstall.settingsButtonTitle)
+            case .controllerUninstall: AppUninstall.privacySettings(for: .controller).map(AppUninstall.settingsButtonTitle)
+            default: []
             }
         }
 
@@ -36,6 +49,9 @@ import Testing
                                               offersDisconnect: true, cancelTitle: cancelTitle)
             case .controllerSignOut: ControllerAccountText.makeSignOutAlert(cancelTitle: cancelTitle)
             case .removeSharedHost: RemoveSharedHostText.makeAlert(hostName: "老张的 Mac mini", cancelTitle: cancelTitle)
+            case .hostUninstall: AppUninstall.makeAlert(role: .host, cancelTitle: cancelTitle)
+            case .hostUninstallOffline: AppUninstall.makeAlert(role: .host, goServiceReachable: false, cancelTitle: cancelTitle)
+            case .controllerUninstall: AppUninstall.makeAlert(role: .controller, cancelTitle: cancelTitle)
             }
         }
     }
@@ -55,8 +71,9 @@ import Testing
 
         // The keys, pressed in the alert's panel off screen after it laid out again, as `runModal()` does.
         alert.layout()
-        // VoiceOver finds the two buttons and not the one that takes Esc.
-        #expect(Self.accessibleButtons(in: alert.window) == [cancelTitle, action].sorted(), "\(name)")
+        // VoiceOver finds the two buttons, and the accessory's, and not the one that takes Esc.
+        #expect(Self.accessibleButtons(in: alert.window) == ([cancelTitle, action] + confirmation.accessoryButtons).sorted(),
+                "\(name)")
         let clicks = ButtonClicks()
         for button in alert.buttons {
             button.target = clicks
@@ -91,6 +108,20 @@ import Testing
         #expect(HostUpdateRows.makeAlert().informativeText.hasPrefix("会结束当前会话。"))
         #expect(ControllerAccountText.makeSignOutAlert().informativeText.hasPrefix("会结束当前会话。"))
         #expect(RemoveSharedHostText.makeAlert(hostName: "老张的 Mac mini").messageText == "移除「老张的 Mac mini」？")
+    }
+
+    /// The uninstall alert's buttons under the text open the privacy settings to remove the app's grants in, and
+    /// leave the alert open (DKS-594).
+    @Test(arguments: [Device.Role.host, .controller])
+    func uninstallOpensThePrivacySettings(role: Device.Role) throws {
+        var opened: [PrivacySettings] = []
+        let alert = AppUninstall.makeAlert(role: role) { opened.append($0) }
+        let accessory = try #require(alert.accessoryView)
+        let buttons = accessory.subviews.compactMap { $0 as? NSButton }
+        #expect(buttons.map(\.title) == AppUninstall.privacySettings(for: role).map(AppUninstall.settingsButtonTitle))
+        #expect(buttons.allSatisfy { $0.keyEquivalent.isEmpty })
+        buttons.forEach { $0.performClick(nil) }
+        #expect(opened == AppUninstall.privacySettings(for: role))
     }
 
     /// Without a controller to disconnect, the session row's alert only explains, with 「好」.
