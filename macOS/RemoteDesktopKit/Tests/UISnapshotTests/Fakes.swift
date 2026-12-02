@@ -203,9 +203,10 @@ struct FakeAccountService: AccountService {
     ///   - failures: how each connection to the Go service ends; `nil`, and every connection after the list,
     ///     registers.
     ///   - history: when each host was last online and last connected, by installation ID.
+    ///   - resumeHostID: the host whose session the controller restores from the first host list, as after a restart.
     init(signedIn: Bool = true, answer: FakeAccountService.Answer = .signsIn, accessibilityGranted: Bool = true,
          failures: [(any Error)?] = [nil], history: [String: (online: Date?, connected: Date?)] = [:],
-         settings: ControllerSessionSettings = ControllerSessionSettings()) {
+         settings: ControllerSessionSettings = ControllerSessionSettings(), resumeHostID: String? = nil) {
         defaults = MemoryDefaults()
         if !history.isEmpty {
             let entries = history.mapValues { entry in
@@ -222,7 +223,7 @@ struct FakeAccountService: AccountService {
             name: "dk 的 MacBook Pro", installationID: "controller-1", makePeer: { _, _ in peer },
             access: FakeControllerAccess(accessibilityGranted: accessibilityGranted),
             makeConnection: { _ in connect() }, account: account, keyboard: FakeKeyboard(),
-            sleepUntil: { _ in try await Task.sleep(for: .seconds(3600)) },
+            sleepUntil: { _ in try await Task.sleep(for: .seconds(3600)) }, resumeHostID: resumeHostID,
             hostHistoryDefaults: defaults, sessionSettings: settings, displaySleep: FakeDisplaySleep()
         )
         connect = { [weak self] in self?.nextConnection() }

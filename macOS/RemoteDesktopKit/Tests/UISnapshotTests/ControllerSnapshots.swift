@@ -800,6 +800,22 @@ private let endScreenSettle: Duration = .milliseconds(800)
                                 window: { sessionWindow(lost, video: video, $0) })
         lost.finish()
 
+        // DKS-601: a restored session ended as the host went offline, before its window opened: the controller is
+        // back to `.idle`. Should the window be open, it still offers 「关闭窗口」, and 「重新连接」 once the host is back.
+        let restored = ControllerFixture(resumeHostID: host.installationID)
+        try await restored.connect(hosts: [host])
+        try await waitUntil { restored.controller.state == .connecting }
+        await restored.connection.deliver(SignalingMessage(.sessionRejected(reason: .hostDisconnected)))
+        await restored.connection.deliver(SignalingMessage(.deviceList([
+            Device(role: .host, name: host.name, installationID: host.installationID, online: false),
+        ])))
+        try await waitUntil { restored.controller.state == .idle && restored.controller.sessionEndScreen != nil }
+        // The title shows whole: SwiftUI sets its two full-width punctuation marks narrow, which the cut-short check,
+        // measuring with AppKit (about 311 pt for its 303), does not.
+        try await Snapshot.take("controller-session-17-restore-left-idle", knownCutShort: ["已断开（Mac mini 已离线"],
+                                settle: endScreenSettle, window: { sessionWindow(restored, video: video, $0) })
+        restored.finish()
+
         try await Snapshot.take("controller-session-13-lock-prevention") {
             CapturePreventionHelp(text: HostCaptureInterruption.screenLocked.prevention ?? "")
         }

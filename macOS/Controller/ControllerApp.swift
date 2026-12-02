@@ -202,13 +202,9 @@ struct ControllerApp: App {
 
     private func exportDiagnostics() {
         guard !appDelegate.isTerminating else { return }
-        let accessibility: PermissionStatus = controller.accessibilityGranted ? .enabled : .disabled
         appDelegate.diagnostics.exportToDesktop(
             sessionStatistics: controller.sessionDiagnosticsText,
-            permissions: [
-                "辅助功能：\(accessibility.label)",
-                "键盘捕获：\(controller.keyboardCaptureStatus.label)",
-            ] + appDelegate.preferences.diagnosticLines,
+            appStatus: controller.diagnosticAppStatus(preferences: appDelegate.preferences),
             serverAddress: ServerAddress.resolve(override: serverAddressOverride)
         )
     }

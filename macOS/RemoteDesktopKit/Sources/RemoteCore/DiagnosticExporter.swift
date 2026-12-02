@@ -60,13 +60,15 @@ public final class DiagnosticExporter: Sendable {
         self.readUnifiedLog = readUnifiedLog
     }
 
+    /// `appStatus` are the lines about the app itself that `app.txt` holds after the version and the machine: its
+    /// permissions, and settings or switches worth knowing, such as the controller's `ForceTURNRelay` (DKS-601).
     @MainActor public func exportToDesktop(
-        sessionStatistics: String?, permissions: [String], serverAddress: String
+        sessionStatistics: String?, appStatus: [String], serverAddress: String
     ) {
         let version = SignalingMessage.appVersion ?? "未知"
         let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "未知"
         startExport(to: nil, version: version, build: build, sessionStatistics: sessionStatistics,
-                    permissions: permissions, serverAddress: serverAddress) { result in
+                    appStatus: appStatus, serverAddress: serverAddress) { result in
             switch result {
             case .success(let archive):
                 NSWorkspace.shared.activateFileViewerSelecting([archive])
@@ -82,7 +84,7 @@ public final class DiagnosticExporter: Sendable {
 
     @MainActor package func startExport(
         to directory: URL?, version: String, build: String, sessionStatistics: String?,
-        permissions: [String], serverAddress: String,
+        appStatus: [String], serverAddress: String,
         completion: @escaping @MainActor (Result<URL, any Error>) -> Void
     ) {
         guard !isClosing, pendingExport == nil else { return }
@@ -91,7 +93,7 @@ public final class DiagnosticExporter: Sendable {
             do {
                 completion(.success(try await writeArchive(
                     to: directory, version: version, build: build, sessionStatistics: sessionStatistics,
-                    permissions: permissions, serverAddress: serverAddress
+                    appStatus: appStatus, serverAddress: serverAddress
                 )))
             } catch {
                 if !isClosing { completion(.failure(error)) }
@@ -135,7 +137,7 @@ public final class DiagnosticExporter: Sendable {
 
     private func writeArchive(
         to directory: URL?, version: String, build: String, sessionStatistics: String?,
-        permissions: [String], serverAddress: String
+        appStatus: [String], serverAddress: String
     ) async throws -> URL {
         let debug = try? await debugLog.snapshot()
         return try await withCheckedThrowingContinuation { continuation in
@@ -153,7 +155,7 @@ public final class DiagnosticExporter: Sendable {
                         "机型：\(Self.hardwareModel())",
                         "Go 服务地址：\(Self.serverOrigin(serverAddress) ?? "未知")",
                         "异常退出后，从上次运行恢复的诊断数据最多可能缺少退出前约 1 分钟的记录。",
-                    ] + permissions
+                    ] + appStatus
                     let files = [
                         "app.txt": Self.sanitizeLines(metadata.joined(separator: "\n") + "\n"),
                         "session.txt": Self.sanitizeLines(

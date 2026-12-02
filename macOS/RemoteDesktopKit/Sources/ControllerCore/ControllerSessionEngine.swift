@@ -113,16 +113,23 @@ enum MouseInputDropReason: String {
         }
     }
     /// What the session window shows once its session is over, with what to do next (DKS-543); nil during a
-    /// session and before the first one.
+    /// session and before the first request, when there is no session window.
+    ///
+    /// Every state outside a session has it, `.idle` too (DKS-601): a restored session that the host going offline
+    /// interrupts leaves the controller `.idle`, so the host list shows no error for a session nobody saw. Its window
+    /// is not open then, but should it be, it offers 「关闭窗口」 and 「重新连接」 like any ended session instead of a
+    /// line of text.
     public var sessionEndScreen: SessionEndScreen? {
-        guard case .disconnected = state else { return nil }
+        guard !state.active, let requestedHost else { return nil }
         if let hostPermissionError {
             // Connecting again fails the same way until someone grants the permission on the Mac mini.
             return SessionEndScreen(title: "无法开始会话", detail: hostPermissionError, reconnect: nil)
         }
-        let host = endedSessionHostID.flatMap(onlineHost(withID:))
+        // The controller is `.idle` after a request only once the host went offline during a restore.
+        let title = state == .idle ? SessionState.disconnected(.hostOffline).label : stateLabel
+        let host = onlineHost(withID: requestedHost.installationID)
         if signalingReady, let host, !hostCardStatus(for: host).contains(where: \.blocksConnecting) {
-            return SessionEndScreen(title: stateLabel, detail: nil, reconnect: .available)
+            return SessionEndScreen(title: title, detail: nil, reconnect: .available)
         }
         // Only an update blocks an online host (DKS-504); offline, the host may be installing one too.
         let detail = if !signalingReady {
@@ -132,13 +139,13 @@ enum MouseInputDropReason: String {
         } else {
             "Mac mini 重新上线后才能重新连接。"
         }
-        return SessionEndScreen(title: stateLabel, detail: detail, reconnect: .unavailable)
+        return SessionEndScreen(title: title, detail: detail, reconnect: .unavailable)
     }
 
     /// 「重新连接」 in the session window of an ended session: asks the same host for a new session, in the same
     /// window. False when it cannot now, as `sessionEndScreen` says.
     public func reconnectEndedSession() async throws -> Bool {
-        guard sessionEndScreen?.reconnect == .available, let id = endedSessionHostID,
+        guard sessionEndScreen?.reconnect == .available, let id = requestedHost?.installationID,
               let host = onlineHost(withID: id) else { return false }
         return try await requestSession(with: host)
     }
@@ -215,11 +222,7 @@ enum MouseInputDropReason: String {
     private let diagnosticDebugLog: RollingDebugLog?
     public private(set) var state = SessionState.idle {
         didSet {
-            if state.active {
-                sessionEndedByUser = false
-            } else if oldValue.active {
-                endedSessionHostID = selectedHostID
-            }
+            if state.active { sessionEndedByUser = false }
             updateDisplaySleep()
             if case let .disconnected(reason) = state, state != oldValue {
                 // Diagnostics exports and `scripts/soak.sh` read the reason codes from here (DKS-273).
@@ -231,8 +234,6 @@ enum MouseInputDropReason: String {
     /// The user ended the current or last session here, with「断开」, by closing its window or by signing out.
     /// The host and the Go service still hear `peerEnded`; only the windows say who ended it (DKS-541).
     private var sessionEndedByUser = false
-    /// The host of the session that ended last, which 「重新连接」 asks again (DKS-543).
-    private var endedSessionHostID: String?
 
     /// The session state as the main and session windows show it: a session the user ended reads「你断开了会话」
     /// (DKS-541). A host that ends one for an update says so itself with `hostUpdating` (DKS-595).
@@ -300,9 +301,10 @@ enum MouseInputDropReason: String {
     private enum SessionRestore: Equatable { case requested, ready, interrupted(hostID: String) }
     private var sessionRestore: SessionRestore?
     public var sessionHostID: String? { state.active ? selectedHostID : nil }
-    /// The host the session window is for, from the moment the session is requested until the next request, named as
-    /// the host list names it now (DKS-545): the window's title is the host's name before the session started, after it
-    /// ended, and while the Go service is away.
+    /// The host the session window is for, named as the host list names it now (DKS-545): the window's title is the
+    /// host's name before the session started, after it ended, and while the Go service is away. 「重新连接」 asks this
+    /// host again (DKS-543). Each request sets it and nothing clears it, not even signing out: the session window
+    /// closes with the sign-in, and the next request sets it again (DKS-601).
     public var sessionWindowHostName: String? {
         guard let requestedHost else { return nil }
         return listedHosts.first { $0.installationID == requestedHost.installationID }?.name ?? requestedHost.name
@@ -371,6 +373,13 @@ enum MouseInputDropReason: String {
     private var capturedKeys: [PhysicalKey: CapturedKey] = [:]
     private enum KeyboardTapState { case stopped, running, failed }
     private var keyboardTapState = KeyboardTapState.stopped
+
+    /// What the diagnostics export writes about the controller in `app.txt`: its permissions, keyboard capture and the
+    /// test switches of `preferences`, such as `ForceTURNRelay` (DKS-595, DKS-601).
+    public func diagnosticAppStatus(preferences: ControllerPreferences) -> [String] {
+        ["辅助功能：\(accessibilityStatus.label)", "键盘捕获：\(keyboardCaptureStatus.label)"] + preferences.diagnosticLines
+    }
+
     public var keyboardCaptureStatus: PermissionStatus {
         switch keyboardTapState {
         case .stopped: session == nil ? .sessionOnly : .disabled

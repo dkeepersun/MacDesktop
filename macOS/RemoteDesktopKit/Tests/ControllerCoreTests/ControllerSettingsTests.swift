@@ -920,12 +920,16 @@ func panningLeavesAPictureThatFitsTheWindowInPlace(mode: SessionPanMode) {
 }
 
 /// DKS-595: `ForceTURNRelay` is a test switch outside the settings window. Off unless set; set with `defaults write`,
-/// the next session's ICE uses only the TURN relay, and the diagnostics export records its value either way.
+/// the next session's ICE uses only the TURN relay, and the diagnostics export records its value either way. DKS-601:
+/// the export takes it with the controller's other lines about itself as `appStatus`, as 「导出诊断信息…」 does.
 @Test @MainActor func forceTURNRelayLimitsTheNextSessionToTheRelayAndIsInTheDiagnostics() async throws {
     let defaults = MemoryDefaults()
     let preferences = ControllerPreferences(defaults: defaults)
     // The controller makes its peers this way (ControllerApp).
     let factory = WebRTCSessionFactory(relayOnly: { preferences.forcesTURNRelay })
+    let controller = ControllerSessionEngine(name: "MacBook", installationID: "diagnostics-test", makePeer: { _, _ in
+        throw CancellationError()
+    }, keyboard: SettingsKeyboard(), displaySleep: RecordingDisplaySleep())
     let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
     defer { try? FileManager.default.removeItem(at: directory) }
@@ -937,7 +941,8 @@ func panningLeavesAPictureThatFitsTheWindowInPlace(mode: SessionPanMode) {
         }
         var result: Result<URL, any Error>?
         exporter.startExport(to: directory, version: "1.0", build: "1", sessionStatistics: nil,
-                             permissions: preferences.diagnosticLines, serverAddress: "localhost") { result = $0 }
+                             appStatus: controller.diagnosticAppStatus(preferences: preferences),
+                             serverAddress: "localhost") { result = $0 }
         await exporter.finishPendingWork()
         let archive = try #require(result).get()
         defer { try? FileManager.default.removeItem(at: archive) }
@@ -958,7 +963,11 @@ func panningLeavesAPictureThatFitsTheWindowInPlace(mode: SessionPanMode) {
     let everyPath = try factory.makePeer(iceServers: [], codec: .h264)
     defer { everyPath.close() }
     #expect(WebRTCSessionFactory.iceTransportPolicy(of: everyPath) == .all)
-    #expect(try await exportedAppDetails().contains("\nForceTURNRelay：关\n"))
+    let off = try await exportedAppDetails()
+    #expect(off.contains("\nForceTURNRelay：关\n"))
+    // The permission lines come first, then the test switches.
+    let accessibility = "\n辅助功能：\(controller.accessibilityStatus.label)\n"
+    #expect(off.contains(accessibility + "键盘捕获：会话中可用\nForceTURNRelay：关\n"))
 
     defaults.set(true, forKey: "ForceTURNRelay")
     #expect(preferences.forcesTURNRelay)
