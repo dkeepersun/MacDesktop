@@ -5,7 +5,9 @@ Every call is appended to calls.jsonl in TEST_ROOT. The fakes write inspectable 
 - a disk image names the directory that holds the volume's files (TEST_ROOT/<app>-volume);
 - gh release create writes what it would upload to TEST_ROOT/github-release.json.
 Sparkle's generate_keys keeps its "login keychain" in TEST_ROOT/keychain.json (see add_key), never in a real
-keychain, and the fake keys are not EdDSA keys.
+keychain, and the fake keys are not EdDSA keys. Like the real tools, generate_keys, generate_appcast and
+sign_update use the keychain account given with --account, or Sparkle's shared default "ed25519" without it.
+generate_keys -x records the umask it ran with in TEST_ROOT/export-umask.
 Environment switches:
   TEST_IDENTITIES      "application,installer" (default), "application", "installer" or "" (none)
   TEST_PROFILE_MISSING notarytool history fails
@@ -41,6 +43,7 @@ TEAM = "TESTTEAM01"
 APPLICATION = f"Developer ID Application: Test ({TEAM})"
 INSTALLER = f"Developer ID Installer: Test ({TEAM})"
 COMMIT = "ab123cd" + "0" * 33
+ACCOUNT = "com.dkeepersun.macdesktop"  # the project's keychain account for the EdDSA key
 PREVIOUS_TAG = "v2.3.3-202512010000"
 COMMIT_TITLES = ["DKS-1 第一条改动 (#1)", "DKS-2 第二条改动 (#2)"]
 
@@ -75,10 +78,18 @@ def public_key(private):
     return base64.b64encode(hashlib.sha256(private.encode()).digest()).decode()
 
 
-def add_key(root, private="release test key"):
-    """Put a private key into the fake login keychain under root and return its public key."""
-    (Path(root) / "keychain.json").write_text(json.dumps({"private": private}))
+def add_key(root, private="release test key", account=ACCOUNT):
+    """Put a private key under `account` into the fake login keychain under root and return its public key."""
+    path = Path(root) / "keychain.json"
+    items = json.loads(path.read_text()) if path.exists() else {}
+    path.write_text(json.dumps({**items, account: private}))
     return public_key(private)
+
+
+def keychain_items(root):
+    """The fake login keychain: {account: private key}."""
+    path = Path(root) / "keychain.json"
+    return json.loads(path.read_text()) if path.exists() else {}
 
 
 def make_app(directory, scheme, version="2.3.4", build="202601020304", revision="ab123cd", public_ed_key=""):
@@ -137,9 +148,21 @@ def tree(directory):
     return sorted(str(path.relative_to(directory)) for path in directory.rglob("*"))
 
 
+account = "ed25519"  # Sparkle's default keychain account
+if tool in ("generate_keys", "generate_appcast", "sign_update") and args[:1] == ["--account"]:
+    account, args = args[1], args[2:]
+
+
 def keychain():
     path = root / "keychain.json"
-    return json.loads(path.read_text()) if path.exists() else None
+    items = json.loads(path.read_text()) if path.exists() else {}
+    return {"private": items[account]} if account in items else None
+
+
+def store(private):
+    path = root / "keychain.json"
+    items = json.loads(path.read_text()) if path.exists() else {}
+    path.write_text(json.dumps({**items, account: private}))
 
 
 def public_key(private):
@@ -327,19 +350,23 @@ elif tool == "generate_keys":
     elif args == []:
         if not key:
             key = {"private": env("TEST_NEW_PRIVATE_KEY", "new test key")}
-            (root / "keychain.json").write_text(json.dumps(key))
+            store(key["private"])
         print(f"<key>SUPublicEDKey</key>\n<string>{public_key(key['private'])}</string>")
     elif args[0] == "-x":
         assert len(args) == 2, args
         if not key:
             sys.exit(1)
+        umask = os.umask(0)
+        os.umask(umask)
+        (root / "export-umask").write_text(oct(umask))
+        # Like a tool that creates the file with the default mode: the umask decides who can read it.
         Path(args[1]).write_text(key["private"])
     else:
         assert args[0] == "-f" and len(args) == 2, args
         if key:
             print("ERROR! There is already a key in your keychain", file=sys.stderr)
             sys.exit(1)
-        (root / "keychain.json").write_text(json.dumps({"private": Path(args[1]).read_text()}))
+        store(Path(args[1]).read_text())
 elif tool == "generate_appcast":
     import zipfile
     key = keychain()

@@ -45,17 +45,25 @@ class SetupUpdateSigningTest(unittest.TestCase):
         self.env = {**os.environ, "PATH": f"{self.root / 'bin'}:{os.environ['PATH']}", "TEST_ROOT": str(self.root)}
 
     def setup(self, *args, **env):
+        # The usual umask, which would let a file the script does not protect be readable by others.
         return subprocess.run(["bash", self.root / "scripts/setup-update-signing.sh", *args],
-                              env={**self.env, **env}, capture_output=True, text=True, timeout=60)
+                              env={**self.env, **env}, capture_output=True, text=True, timeout=60,
+                              preexec_fn=lambda: os.umask(0o022))
 
     def calls(self, tool):
+        """The arguments of each call to `tool` after `--account <the project's account>`, which every call
+        must start with: the key never goes to Sparkle's shared default account."""
         log = self.root / "calls.jsonl"
         calls = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
-        return [call[1:] for call in calls if call[0] == tool]
+        calls = [call[1:] for call in calls if call[0] == tool]
+        for call in calls:
+            self.assertEqual(call[:2], ["--account", tools.ACCOUNT], call)
+        return [call[2:] for call in calls]
 
     def keychain(self):
-        path = self.root / "keychain.json"
-        return json.loads(path.read_text()) if path.exists() else None
+        """The project's item in the fake login keychain, if any."""
+        items = tools.keychain_items(self.root)
+        return {"private": items[tools.ACCOUNT]} if tools.ACCOUNT in items else None
 
     def expected_xcconfig(self, key):
         return self.original.replace("SPARKLE_PUBLIC_ED_KEY =\n", f"SPARKLE_PUBLIC_ED_KEY = {key}\n")
@@ -74,10 +82,20 @@ class SetupUpdateSigningTest(unittest.TestCase):
         self.assertIn("git add macOS/Config/Updates.xcconfig", result.stdout)
         # The backup and restore commands, and the Sparkle commands they stand for.
         self.assertIn("setup-update-signing.sh --export <文件>", result.stdout)
-        self.assertIn("generate_keys -x <文件>", result.stdout)
+        self.assertIn(f"generate_keys --account {tools.ACCOUNT} -x <文件>", result.stdout)
         self.assertIn("setup-update-signing.sh --import <文件>", result.stdout)
-        self.assertIn("generate_keys -f <文件>", result.stdout)
+        self.assertIn(f"generate_keys --account {tools.ACCOUNT} -f <文件>", result.stdout)
+        self.assertIn("不要放在 iCloud Drive、桌面或文稿目录里", result.stdout)
         self.assertNotIn("new test key", result.stdout + result.stderr)
+
+    def test_another_project_s_key_in_sparkle_s_default_account_is_not_used(self):
+        tools.add_key(self.root, "another project's key", account="ed25519")
+        result = self.setup()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("已生成新的私钥", result.stdout)
+        self.assertEqual(tools.keychain_items(self.root),
+                         {"ed25519": "another project's key", tools.ACCOUNT: "new test key"})
+        self.assertEqual(self.xcconfig.read_text(), self.expected_xcconfig(tools.public_key("new test key")))
 
     def test_an_existing_key_is_kept_and_a_second_run_changes_nothing(self):
         key = tools.add_key(self.root, "existing key")
@@ -121,6 +139,8 @@ class SetupUpdateSigningTest(unittest.TestCase):
         self.assertEqual(backup.stat().st_mode & 0o777, 0o600)
         self.assertEqual(self.calls("generate_keys")[-1], ["-x", str(backup)])
         self.assertNotIn("exported key", result.stdout + result.stderr)
+        # generate_keys writes the file under umask 077, so it is never readable by others, even briefly.
+        self.assertEqual((self.root / "export-umask").read_text(), oct(0o077))
 
         again = self.setup("--export", backup)
         self.assertNotEqual(again.returncode, 0)

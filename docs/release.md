@@ -46,7 +46,8 @@ DMG、.pkg 和更新包里是同一个签好名的 App。更新包用 `ditto -c 
 scripts/setup-update-signing.sh
 ```
 
-1. 脚本下载固定版本的 Sparkle 命令行工具（见下文），在**登录钥匙串**里生成 EdDSA 私钥（钥匙串里叫「Private key for signing Sparkle updates」）。macOS 弹窗问是否允许 `generate_keys` 访问钥匙串时，点「允许」。钥匙串里已经有私钥时不重新生成。
+1. 脚本下载固定版本的 Sparkle 命令行工具（见下文），在**登录钥匙串**里生成 EdDSA 私钥（钥匙串里叫「Private key for signing Sparkle updates」，账户 `com.dkeepersun.macdesktop`）。macOS 弹窗问是否允许 `generate_keys` 访问钥匙串时，点「允许」。钥匙串里这个账户已经有私钥时不重新生成。
+   - 账户是本项目专属的，不用 Sparkle 默认的 `ed25519`：那个账户是这台 Mac 上所有 Sparkle 项目共用的，别的项目的私钥不会被误用到这里。`setup-update-signing.sh` 和 `release.sh` 调用 `generate_keys`、`generate_appcast`、`sign_update` 时都带 `--account com.dkeepersun.macdesktop`；自己手动用这些工具时也要带上。
 2. 脚本把公钥写进 `macOS/Config/Updates.xcconfig` 的 `SPARKLE_PUBLIC_ED_KEY = …` 这一行，其他行不动。把这一行的改动提交并推送，之后构建的 App 才认这个密钥签的更新：
 
    ```bash
@@ -62,16 +63,18 @@ scripts/setup-update-signing.sh
 在仓库根目录、`main` 的最新提交上（已推到 GitHub、工作区干净）运行：
 
 ```bash
-scripts/release.sh --publish                     # 发行说明用上一个 tag 以来的提交标题
-scripts/release.sh --publish --notes notes.md    # 发行说明用自己写的 Markdown
+scripts/release.sh --publish                                 # 发行说明用上一个 tag 以来的提交标题
+scripts/release.sh --publish --notes ~/macdesktop-notes.md   # 发行说明用自己写的 Markdown
 ```
+
+发行说明文件要放在仓库外面（例如 `~/` 下）：放在仓库里，它就是一个未跟踪的文件，会被「工作区干净」的检查拦下。
 
 脚本按顺序做这些事：
 
-1. **构建前检查**，缺哪项就报错并说明怎么补，不构建任何东西：Sparkle 工具能取到；登录钥匙串里有 EdDSA 私钥；它的公钥和 `Updates.xcconfig` 里的一致；`gh` 已登录；工作区没有未提交的改动或未跟踪的文件；HEAD 已经在 GitHub 上；tag `v<版本>-<构建号>` 还不存在。签名和公证的检查（上一节）照旧。
+1. **构建前检查**，缺哪项就报错并说明怎么补，不构建任何东西：Sparkle 工具能取到；登录钥匙串里有本项目账户的 EdDSA 私钥；它的公钥和 `Updates.xcconfig` 里的一致；`gh` 已登录；工作区没有未提交的改动或未跟踪的文件；HEAD 已经在 GitHub 上；tag `v<版本>-<构建号>` 还不存在。签名和公证的检查（上一节）照旧。
 2. **发行说明**：给了 `--notes` 就用这个文件；没给时先从 GitHub 取回 tag，用上一个 `v*` tag 到 HEAD 的提交标题生成，例如「v0.1.0-202611291903 以来的变更：」加一串 `- <提交标题>`。第一次发布没有上一个 tag 时，写「首个自动更新版本，提交 <短哈希>。」。同一份说明既是 Release 的正文，也签名嵌进两个 appcast（Sparkle 显示为 Markdown）。
 3. **构建和打包**：和不加 `--publish` 时一样，另外打两个更新包。
-4. **生成 appcast**：`generate_appcast --maximum-deltas 0 --embed-release-notes --download-url-prefix https://github.com/dkeepersun/MacDesktop/releases/download/v<版本>-<构建号>/`，不生成增量包。因为 App 设了 `SURequireSignedFeed`，`generate_appcast` 会给 appcast 本身签名，嵌进去的发行说明也在签名范围内。然后 `scripts/check_appcast.py` 检查 `sparkle:version` 是构建号、`sparkle:shortVersionString` 是版本、下载地址和长度对得上、更新包和 appcast 都有签名，再用 `sign_update --verify` 验一遍。任何一项不对就停下，不留产物。
+4. **生成 appcast**：`generate_appcast --account com.dkeepersun.macdesktop --maximum-deltas 0 --embed-release-notes --download-url-prefix https://github.com/dkeepersun/MacDesktop/releases/download/v<版本>-<构建号>/`，不生成增量包。因为 App 设了 `SURequireSignedFeed`，`generate_appcast` 会给 appcast 本身签名，嵌进去的发行说明也在签名范围内。然后 `scripts/check_appcast.py` 检查 `sparkle:version` 是构建号、`sparkle:shortVersionString` 是版本、下载地址和长度对得上、更新包和 appcast 都有签名，再用 `sign_update --verify` 验一遍。任何一项不对就停下，不留产物。
 5. **发布**：核对产物目录正好是那 12 个文件，用 `gh release create v<版本>-<构建号> --draft` 建草稿并上传，全部传完后 `gh release edit --draft=false --latest` 发布，tag 这时才建在当前提交上。最后打印 Release 的地址。
 
 不加 `--publish` 时：有私钥就照样生成并检查 appcast（发行说明只看本地已有的 tag），不碰 GitHub；**没有私钥时跳过 appcast，打印一行提示，照常出 DMG、.pkg 和 zip，不报错**。`--ci` 不读钥匙串、不下载 Sparkle 工具、不生成 appcast。
@@ -80,7 +83,7 @@ scripts/release.sh --publish --notes notes.md    # 发行说明用自己写的 M
 
 | 提示 | 怎么办 |
 | -- | -- |
-| 登录钥匙串里没有 Sparkle 的 EdDSA 私钥 | 第一次发布：运行 `scripts/setup-update-signing.sh`。换了发布用的 Mac：用备份 `scripts/setup-update-signing.sh --import <备份文件>` |
+| 登录钥匙串里没有本项目（账户 `com.dkeepersun.macdesktop`）的 Sparkle EdDSA 私钥 | 第一次发布：运行 `scripts/setup-update-signing.sh`。换了发布用的 Mac：用备份 `scripts/setup-update-signing.sh --import <备份文件>` |
 | `SPARKLE_PUBLIC_ED_KEY` 和钥匙串里的私钥不配对 | 运行 `scripts/setup-update-signing.sh`，它会说明是该写入公钥，还是钥匙串里是另一把私钥、该导入备份 |
 | gh 没有登录 GitHub | `gh auth login`，然后重新运行 |
 | 工作区有未提交的改动 | 提交或清理掉列出的文件，发布只能从干净的提交构建 |
@@ -98,18 +101,23 @@ scripts/release.sh --publish --notes notes.md    # 发行说明用自己写的 M
 私钥只在发布用那台 Mac 的登录钥匙串里。丢了它，已经装好的主机和控制端就认不出新版本，只能让每台**设备**手动重装一次（最晚在换 Developer ID 那次）。泄露了，拿到它的人可以给所有装好的 App 推送更新。所以：
 
 ```bash
-scripts/setup-update-signing.sh --export ~/Desktop/macdesktop-update-key.txt   # 等同 Sparkle 的 generate_keys -x
+# 直接写到加密的 U 盘（推荐）
+scripts/setup-update-signing.sh --export "/Volumes/<加密 U 盘>/macdesktop-update-key.txt"
+# 或者先写到主目录下（不在 iCloud 同步范围内），存进密码管理器后马上删掉
+scripts/setup-update-signing.sh --export ~/macdesktop-update-key.txt
 ```
 
-导出的文件权限是 600。把它存进密码管理器或加密的 U 盘，然后删掉这个文件，不要留在磁盘上，更不能进仓库。脚本不会覆盖已有的文件。
+这两条等同 Sparkle 的 `generate_keys --account com.dkeepersun.macdesktop -x <文件>`。导出的文件从创建起就只有自己能读（脚本先设 `umask 077`，最后权限 600），脚本不会覆盖已有的文件。
+
+**不要导出到 iCloud Drive、桌面或「文稿」目录里**：打开了「桌面与文稿」同步时，这些位置的文件会被传到 iCloud，删掉以后还会在「最近删除」里留 30 天。存好以后删掉导出的文件，不要留在磁盘上，更不能进仓库。
 
 换一台 Mac 发布时，在新 Mac 上恢复：
 
 ```bash
-scripts/setup-update-signing.sh --import <备份文件>   # 等同 Sparkle 的 generate_keys -f
+scripts/setup-update-signing.sh --import <备份文件>   # 等同 Sparkle 的 generate_keys --account com.dkeepersun.macdesktop -f
 ```
 
-新 Mac 的钥匙串里已经有另一把私钥时，脚本不导入，先在「钥匙串访问」里删掉「Private key for signing Sparkle updates」再运行。导入后脚本核对公钥和仓库里的一致。
+新 Mac 的钥匙串里这个账户已经有另一把私钥时，脚本不导入，先在「钥匙串访问」里删掉「Private key for signing Sparkle updates」（账户 `com.dkeepersun.macdesktop`）再运行。导入后脚本核对公钥和仓库里的一致。
 
 ### Sparkle 命令行工具
 

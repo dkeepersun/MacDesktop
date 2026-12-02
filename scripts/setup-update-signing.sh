@@ -7,12 +7,16 @@
 #   scripts/setup-update-signing.sh --export FILE   back the private key up into FILE (generate_keys -x)
 #   scripts/setup-update-signing.sh --import FILE   restore a backed-up private key (generate_keys -f)
 #
-# Sparkle's own tools do the keychain work; this script never prints the private key. See docs/release.md.
+# The key lives under this project's own keychain account, not Sparkle's default "ed25519" that every Sparkle
+# project on the Mac shares; scripts/release.sh uses the same account. Sparkle's own tools do the keychain work;
+# this script never prints the private key. See docs/release.md.
 set -euo pipefail
 
 repo_root="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 xcconfig="$repo_root/macOS/Config/Updates.xcconfig"
 setting=SPARKLE_PUBLIC_ED_KEY
+account=com.dkeepersun.macdesktop
+keychain_item="「Private key for signing Sparkle updates」（账户 ${account}）"
 
 fail() {
     printf 'setup-update-signing: %s\n' "$*" >&2
@@ -39,8 +43,12 @@ trap 'rm -rf "$work"' EXIT
 sparkle="$work/sparkle"
 python3 "$repo_root/scripts/sparkle_tools.py" "$sparkle" || fail '取不到 Sparkle 的命令行工具（见上面的原因）'
 
+generate_keys() {
+    "$sparkle/generate_keys" --account "$account" "$@"
+}
+
 keychain_key() {
-    "$sparkle/generate_keys" -p 2>/dev/null
+    generate_keys -p 2>/dev/null
 }
 
 configured_key() {
@@ -60,7 +68,7 @@ write_public_key() {
     [[ -z $configured ]] ||
         fail "Updates.xcconfig 里已经有另一个公钥 ${configured}，钥匙串里的私钥对应的是 ${key}。" \
              '已发布的 App 只认仓库里那个公钥。如果换了发布用的 Mac，从备份导入原来的私钥：' \
-             "先在「钥匙串访问」里删掉「Private key for signing Sparkle updates」，再运行 $0 --import <备份文件>。" \
+             "先在「钥匙串访问」里删掉${keychain_item}，再运行 $0 --import <备份文件>。" \
              "确定要换一个密钥时，先手动清空 $setting 这一行的值，再运行本脚本。"
     awk -v name="$setting" -v key="$key" \
         '$1 == name && $2 == "=" { print name " = " key; next } { print }' "$xcconfig" >"$work/Updates.xcconfig"
@@ -73,25 +81,28 @@ write_public_key() {
 print_backup_help() {
     cat <<EOF
 
-私钥只在这台 Mac 的登录钥匙串里（「Private key for signing Sparkle updates」）。丢了它，已经装好的主机和控制端
+私钥只在这台 Mac 的登录钥匙串里：${keychain_item}。丢了它，已经装好的主机和控制端
 就再也收不到自动更新，只能等换 Developer ID 那一次手动重装。请马上离线备份一份：
 
-  $0 --export <文件>      导出私钥（就是 Sparkle 的 generate_keys -x <文件>）
-                          把文件存进密码管理器或加密的 U 盘，然后删掉这个文件
+  $0 --export <文件>      导出私钥（就是 Sparkle 的 generate_keys --account $account -x <文件>）
+                          文件直接写到加密的 U 盘，或者先写到不同步的位置（例如 ~/ 下）再存进
+                          密码管理器，然后删掉它。不要放在 iCloud Drive、桌面或文稿目录里：
+                          打开了「桌面与文稿」同步时，它们会被传到 iCloud。
 
 在另一台 Mac 上恢复：
 
-  $0 --import <文件>      导入私钥（就是 Sparkle 的 generate_keys -f <文件>）
+  $0 --import <文件>      导入私钥（就是 Sparkle 的 generate_keys --account $account -f <文件>）
 EOF
 }
 
 case $mode in
     setup)
         if key=$(keychain_key) && [[ -n $key ]]; then
-            printf '登录钥匙串里已经有 Sparkle 的 EdDSA 私钥，不重新生成。\n'
+            printf '登录钥匙串里已经有本项目（账户 %s）的 Sparkle EdDSA 私钥，不重新生成。\n' "$account"
         else
-            printf '在登录钥匙串里生成 Sparkle 的 EdDSA 私钥。macOS 可能请你允许 generate_keys 访问钥匙串，点「允许」。\n'
-            "$sparkle/generate_keys" >/dev/null || fail 'generate_keys 没能生成私钥（见上面的原因）'
+            printf '在登录钥匙串里生成 Sparkle 的 EdDSA 私钥（账户 %s）。macOS 可能请你允许 generate_keys 访问钥匙串，点「允许」。\n' \
+                "$account"
+            generate_keys >/dev/null || fail 'generate_keys 没能生成私钥（见上面的原因）'
             key=$(keychain_key) || fail '生成之后仍然读不到私钥，请在「钥匙串访问」里检查'
             printf '已生成新的私钥。\n'
         fi
@@ -100,20 +111,21 @@ case $mode in
         ;;
     export)
         [[ ! -e $file ]] || fail "$file 已经存在，不覆盖。换一个文件名"
-        keychain_key >/dev/null || fail '登录钥匙串里没有 Sparkle 的 EdDSA 私钥，没有可导出的'
-        "$sparkle/generate_keys" -x "$file" >/dev/null || fail 'generate_keys 没能导出私钥（见上面的原因）'
+        keychain_key >/dev/null || fail "登录钥匙串里没有本项目（账户 ${account}）的 Sparkle EdDSA 私钥，没有可导出的"
+        # umask 077: the file is never readable by others, not even before the chmod below.
+        (umask 077 && generate_keys -x "$file" >/dev/null) || fail 'generate_keys 没能导出私钥（见上面的原因）'
         chmod 600 "$file"
-        printf '私钥已导出到 %s（权限 600）。存进密码管理器或加密的 U 盘后，删掉这个文件。\n' "$file"
+        printf '私钥已导出到 %s（权限 600）。存进加密的 U 盘或密码管理器后，删掉这个文件。\n' "$file"
         ;;
     import)
         [[ -f $file ]] || fail "找不到备份文件 $file"
         if key=$(keychain_key) && [[ -n $key ]]; then
             fail "登录钥匙串里已经有私钥（公钥 ${key}），不导入。要换成备份里的私钥，先在「钥匙串访问」里删掉" \
-                 '「Private key for signing Sparkle updates」，再重新运行。'
+                 "${keychain_item}，再重新运行。"
         fi
-        "$sparkle/generate_keys" -f "$file" >/dev/null || fail 'generate_keys 没能导入私钥（见上面的原因）'
+        generate_keys -f "$file" >/dev/null || fail 'generate_keys 没能导入私钥（见上面的原因）'
         key=$(keychain_key) || fail '导入之后仍然读不到私钥，请在「钥匙串访问」里检查'
-        printf '私钥已导入登录钥匙串。\n'
+        printf '私钥已导入登录钥匙串（账户 %s）。\n' "$account"
         write_public_key "$key"
         ;;
 esac

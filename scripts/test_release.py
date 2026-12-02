@@ -240,10 +240,20 @@ class ReleaseTest(unittest.TestCase):
         result = self.release()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(sorted(item.name for item in self.release_directory().iterdir()), RELEASE_FILES)
-        self.assertIn("登录钥匙串里没有 EdDSA 私钥，跳过 appcast", result.stdout)
+        self.assertIn(f"登录钥匙串里没有 EdDSA 私钥（账户 {tools.ACCOUNT}），跳过 appcast", result.stdout)
         self.assertIn("scripts/setup-update-signing.sh", result.stdout)
         self.assertEqual(self.calls("generate_appcast"), [])
         self.assertEqual(self.calls("gh"), [])
+
+    def test_another_project_s_key_in_sparkle_s_default_account_is_not_used(self):
+        # Sparkle's default account "ed25519" is shared by every Sparkle project on the Mac.
+        tools.add_key(self.root, "another project's key", account="ed25519")
+        (self.root / "macOS/Config/Updates.xcconfig").write_text(
+            f"SPARKLE_PUBLIC_ED_KEY = {tools.public_key('another project' + chr(39) + 's key')}\n")
+        result = self.release("--publish")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(f"登录钥匙串里没有本项目（账户 {tools.ACCOUNT}）的 Sparkle EdDSA 私钥", result.stderr)
+        self.assertEqual(self.builds(), [])
 
     def test_with_the_private_key_the_release_writes_signed_appcasts_for_this_release(self):
         self.add_key()
@@ -268,9 +278,12 @@ class ReleaseTest(unittest.TestCase):
                 self.assertIn(f"{tools.PREVIOUS_TAG} 以来的变更", item.findtext("description"))
                 self.assertIn(tools.COMMIT_TITLES[1], item.findtext("description"))
         for call in self.calls("generate_appcast"):
-            self.assertEqual(call[1:6], ["--maximum-deltas", "0", "--embed-release-notes",
-                                         "--download-url-prefix", DOWNLOADS])
-        verified = sorted(Path(call[2]).name for call in self.calls("sign_update"))
+            self.assertEqual(call[1:8], ["--account", tools.ACCOUNT, "--maximum-deltas", "0",
+                                         "--embed-release-notes", "--download-url-prefix", DOWNLOADS])
+        # Every Sparkle tool uses the project's keychain account, never Sparkle's shared default.
+        for call in [*self.calls("generate_keys"), *self.calls("sign_update")]:
+            self.assertEqual(call[1:3], ["--account", tools.ACCOUNT], call)
+        verified = sorted(Path(call[4]).name for call in self.calls("sign_update"))
         self.assertEqual(verified, sorted([*ZIPS, *APPCASTS]))
         self.assertEqual(self.calls("git", "fetch"), [])
         self.assertEqual(self.calls("gh"), [])

@@ -7,6 +7,9 @@ set -euo pipefail
 repo_root="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 notary_profile="${NOTARY_PROFILE:-mac-desktop-notary}"
 github_repo=dkeepersun/MacDesktop
+# The EdDSA key's keychain account: this project's own, not Sparkle's default "ed25519" that every Sparkle
+# project on the Mac shares. scripts/setup-update-signing.sh uses the same one.
+sparkle_account=com.dkeepersun.macdesktop
 
 fail() {
     printf 'release: %s\n' "$*" >&2
@@ -102,17 +105,20 @@ else
         fail '取不到 Sparkle 的命令行工具（见上面的原因），没有构建任何东西'
     configured_key=$(awk '$1 == "SPARKLE_PUBLIC_ED_KEY" && $2 == "=" { print $3 }' \
         "$repo_root/macOS/Config/Updates.xcconfig")
-    if keychain_key=$("$sparkle/generate_keys" -p 2>/dev/null) && [[ -n $keychain_key ]]; then
+    if keychain_key=$("$sparkle/generate_keys" --account "$sparkle_account" -p 2>/dev/null) &&
+        [[ -n $keychain_key ]]; then
         [[ $keychain_key == "$configured_key" ]] ||
             fail "macOS/Config/Updates.xcconfig 里的 SPARKLE_PUBLIC_ED_KEY（${configured_key:-空}）和钥匙串里的" \
                  "EdDSA 私钥不配对（它的公钥是 ${keychain_key}）。运行 scripts/setup-update-signing.sh 检查，" \
                  '它会说明是该写入公钥还是该导入备份的私钥。'
         appcasts=yes
     elif [[ $publish == yes ]]; then
-        fail '登录钥匙串里没有 Sparkle 的 EdDSA 私钥，发布不了自动更新。先运行 scripts/setup-update-signing.sh' \
-             '（换了发布用的 Mac 时，用 scripts/setup-update-signing.sh --import <备份文件> 导入私钥）'
+        fail "登录钥匙串里没有本项目（账户 ${sparkle_account}）的 Sparkle EdDSA 私钥，发布不了自动更新。" \
+             '先运行 scripts/setup-update-signing.sh（换了发布用的 Mac 时，用' \
+             'scripts/setup-update-signing.sh --import <备份文件> 导入私钥）'
     else
-        printf 'release: 登录钥匙串里没有 EdDSA 私钥，跳过 appcast，只出 DMG、.pkg 和 zip。要发自动更新，先运行 scripts/setup-update-signing.sh\n'
+        printf 'release: 登录钥匙串里没有 EdDSA 私钥（账户 %s），跳过 appcast，只出 DMG、.pkg 和 zip。要发自动更新，先运行 scripts/setup-update-signing.sh\n' \
+            "$sparkle_account"
     fi
 fi
 
@@ -205,12 +211,13 @@ if [[ $appcasts == yes ]]; then
         mkdir "$feed_source"
         cp "$artifacts/$archive.zip" "$feed_source/"
         cp "$notes" "$feed_source/$archive.md"
-        "$sparkle/generate_appcast" --maximum-deltas 0 --embed-release-notes \
+        "$sparkle/generate_appcast" --account "$sparkle_account" --maximum-deltas 0 --embed-release-notes \
             --download-url-prefix "$download_prefix" -o "$artifacts/$feed" "$feed_source"
         signature=$(python3 "$repo_root/scripts/check_appcast.py" "$artifacts/$feed" "$artifacts/$archive.zip" \
             "$version" "$build" "$download_prefix") || fail "$feed 不能发布（见上面的原因）"
-        "$sparkle/sign_update" --verify "$artifacts/$feed" || fail "$feed 的签名验证不通过"
-        "$sparkle/sign_update" --verify "$artifacts/$archive.zip" "$signature" ||
+        "$sparkle/sign_update" --account "$sparkle_account" --verify "$artifacts/$feed" ||
+            fail "$feed 的签名验证不通过"
+        "$sparkle/sign_update" --account "$sparkle_account" --verify "$artifacts/$archive.zip" "$signature" ||
             fail "$archive.zip 的签名验证不通过"
         feeds+=("$feed")
     done
