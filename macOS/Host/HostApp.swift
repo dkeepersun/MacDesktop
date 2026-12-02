@@ -94,7 +94,7 @@ private final class HostStartup: NSObject, NSApplicationDelegate, NSWindowDelega
         let permissions = engine.permissions
         diagnostics.exportToDesktop(
             sessionStatistics: engine.sessionDiagnosticsText,
-            permissions: [
+            appStatus: [
                 "屏幕录制：\(permissions.screenRecordingStatus.label)",
                 "辅助功能：\(permissions.accessibilityStatus.label)",
                 "通知：\(engine.notificationPermissionStatus.label)",

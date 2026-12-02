@@ -4029,7 +4029,7 @@ private let smallCursorPNG = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAIAAA
     let output = AsyncStream.makeStream(of: Result<URL, any Error>.self)
     exporter.startExport(
         to: destination, version: "1.0", build: "1", sessionStatistics: controller.sessionDiagnosticsText,
-        permissions: [], serverAddress: "loopback"
+        appStatus: [], serverAddress: "loopback"
     ) { result in
         output.continuation.yield(result)
         output.continuation.finish()
@@ -9606,6 +9606,112 @@ private enum HostUpdateEnd: CaseIterable {
     // The update still blocks 「重新连接」 while it lasts.
     #expect(fixture.controller.sessionEndScreen?.reconnect == .unavailable)
     #expect(fixture.controller.sessionEndScreen?.detail == "主机装好更新后会自动重新上线，之后可以重新连接。")
+}
+
+private enum OtherSessionEndTiming: CaseIterable { case inSession, reconnecting }
+
+/// DKS-601: a `sessionEnded` whose session id is not this session's, `hostUpdating` included, leaves this session
+/// alone, in a session as while it reconnects. The Go service relays only the ends of the session itself (DKS-595);
+/// the controller checks the id too. This session's own end still ends it.
+@Test(.timeLimit(.minutes(1)), arguments: OtherSessionEndTiming.allCases,
+      [DisconnectReason.hostUpdating, .hostDisconnected, .hostEndedSession, .peerEnded, .networkInterrupted,
+       .networkPathChanged])
+@MainActor private func anEndOfAnotherSessionLeavesThisOneAlone(
+    timing: OtherSessionEndTiming, reason: DisconnectReason
+) async throws {
+    let fixture = try await ControllerFixture(sleepUntil: { _ in try await Task.sleep(for: .seconds(3600)) })
+    defer { fixture.connection.finish() }
+    let controller = fixture.controller
+    try await fixture.startSession(openInput: true)
+    await fixture.peer.onPathChange?(.direct)
+    controller.setSessionPictureReady(true)
+    if timing == .reconnecting { await fixture.peer.onPathChange?(.failed) }
+    let before = controller.state
+    try #require(before == (timing == .inSession ? .direct : .reconnecting))
+    let reconnectStartedAt = controller.reconnectStartedAt
+    let sentBefore = fixture.connection.sent
+
+    for other in ["session-0", "session-2", "another-host-session"] {
+        try await fixture.connection.deliver(SignalingMessage(.sessionEnded(sessionID: other, reason: reason)))
+    }
+
+    #expect(controller.state == before)
+    #expect(controller.reconnectStartedAt == reconnectStartedAt)
+    #expect(controller.sessionHostID == fixture.host.installationID)
+    #expect(controller.sessionEndScreen == nil)
+    #expect(controller.stateLabel == before.label)
+    if timing == .inSession { #expect(!fixture.peer.closed) }
+    #expect(!fixture.connection.sent.dropFirst(sentBefore.count).contains { $0.kind == .sessionEnded })
+
+    guard timing == .inSession, !reason.isInterruption else { return }
+    try await fixture.connection.deliver(SignalingMessage(.sessionEnded(sessionID: "session-1", reason: reason)))
+    #expect(controller.state == .disconnected(reason))
+    #expect(fixture.peer.closed)
+}
+
+/// DKS-601: the controller is `.idle` after a request only when a restored session ends because the host went
+/// offline before its window opened, so the host list says nothing about a session nobody saw. These are all the
+/// ways there: the host refuses the restore as offline, ends it as offline, or the restore is interrupted and the
+/// next host list has the host offline.
+private enum RestoreLeftIdle: CaseIterable {
+    case refusedAsOffline, endedAsOffline, interruptedOverSignaling, peerFailed
+}
+
+/// DKS-601: should the session window be open in `.idle`, it offers 「关闭窗口」 and 「重新连接」 like any ended
+/// session, not a line of text: 「重新连接」 stays disabled while the host is offline and asks the same host again
+/// once it is back. Before the first request there is no session window and no end screen.
+@Test(.timeLimit(.minutes(1)), arguments: RestoreLeftIdle.allCases)
+@MainActor private func aRestoreLeftIdleStillOffersToCloseTheWindowAndReconnect(path: RestoreLeftIdle) async throws {
+    let fixture = try await ControllerFixture(resumeHostID: "mini-1")
+    defer { fixture.connection.finish() }
+    let controller = fixture.controller
+    let offline = Device(role: .host, name: "Mac mini", installationID: "mini-1", online: false)
+    try #require(controller.state == .connecting)
+    #expect(controller.sessionEndScreen == nil)
+    switch path {
+    case .refusedAsOffline:
+        try await fixture.connection.deliver(SignalingMessage(.sessionRejected(reason: .hostDisconnected)))
+    case .endedAsOffline:
+        try await fixture.connection.deliver(SignalingMessage(.sessionStarted(sessionID: "restored", iceServers: [])))
+        try #require(controller.hasRestoredSessionWindowRequest)
+        try await fixture.connection.deliver(SignalingMessage(
+            .sessionEnded(sessionID: "restored", reason: .hostDisconnected)
+        ))
+    case .interruptedOverSignaling:
+        try await fixture.connection.deliver(SignalingMessage(.sessionStarted(sessionID: "restored", iceServers: [])))
+        try await fixture.connection.deliver(SignalingMessage(
+            .sessionEnded(sessionID: "restored", reason: .networkInterrupted)
+        ))
+        try #require(controller.state == .disconnected(.networkInterrupted))
+        try await fixture.connection.deliver(SignalingMessage(.deviceList([offline])))
+    case .peerFailed:
+        try await fixture.connection.deliver(SignalingMessage(.sessionStarted(sessionID: "restored", iceServers: [])))
+        await fixture.peer.onPathChange?(.failed)
+        try #require(controller.state == .disconnected(.networkInterrupted))
+        try await fixture.connection.deliver(SignalingMessage(.deviceList([offline])))
+    }
+    if path != .interruptedOverSignaling && path != .peerFailed {
+        try await fixture.connection.deliver(SignalingMessage(.deviceList([offline])))
+    }
+    try #require(controller.state == .idle)
+    #expect(!controller.hasRestoredSessionWindowRequest)
+
+    let screen = try #require(controller.sessionEndScreen)
+    #expect(screen.title == "已断开（Mac mini 已离线，可能已休眠或断网）")
+    #expect(screen.detail == "Mac mini 重新上线后才能重新连接。")
+    #expect(screen.reconnect == .unavailable)
+    #expect(screen.defaultAction == .closeWindow)
+    let requests = fixture.connection.requestedHosts.count
+    #expect(try await !controller.reconnectEndedSession())
+    #expect(fixture.connection.requestedHosts.count == requests)
+
+    try await fixture.connection.deliver(SignalingMessage(.deviceList([fixture.host])))
+    #expect(controller.sessionEndScreen?.reconnect == .available)
+    #expect(controller.sessionEndScreen?.defaultAction == .reconnect)
+    #expect(try await controller.reconnectEndedSession())
+    #expect(fixture.connection.requestedHosts == Array(repeating: "mini-1", count: requests + 1))
+    #expect(controller.state == .connecting)
+    #expect(controller.sessionEndScreen == nil)
 }
 
 /// B2: losing the Go service keeps the last host list, greyed out with 「连接」 waiting, instead of 「暂无主机」.

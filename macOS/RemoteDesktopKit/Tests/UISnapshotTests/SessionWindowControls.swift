@@ -228,6 +228,48 @@ extension SessionControlBar {
         }
     }
 
+    /// DKS-601: a session window left `.idle` by a restore the host going offline interrupted says so and offers
+    /// 「关闭窗口」 and 「重新连接」, disabled until the host is back, instead of a line of text. It is the end screen
+    /// of every ended session, Return waiting `SessionEndOverlay.returnDelay` included; 「关闭窗口」 closes the window.
+    @Test func aWindowLeftIdleOffersToCloseItAndReconnect() async throws {
+        let fixture = ControllerFixture(resumeHostID: host.installationID)
+        defer { fixture.finish() }
+        try await fixture.connect(hosts: [host])
+        try await waitUntil { fixture.controller.state == .connecting }
+        await fixture.connection.deliver(SignalingMessage(.sessionRejected(reason: .hostDisconnected)))
+        await fixture.connection.deliver(SignalingMessage(.deviceList([
+            .host(host.name, id: host.installationID, online: false),
+        ])))
+        try await waitUntil { fixture.controller.state == .idle }
+        try await Snapshot.oneAtATime {
+            Accessibility.enable()
+            var closes = 0
+            let window = sessionWindow(fixture, video: WebRTCVideo()) { closes += 1 }
+            defer { window.contentView = nil }
+            let content = try #require(window.contentView)
+            try await settle(content)
+            @MainActor func button(_ title: String) -> Accessibility.Control? {
+                Accessibility.control(.button, title, in: content)
+            }
+            @MainActor func isEnabled(_ control: Accessibility.Control?) -> Bool? {
+                control?.element.isAccessibilityEnabled?()
+            }
+            let texts = Accessibility.staticTexts(in: content).map(\.value)
+            #expect(texts.contains("已断开（Mac mini 已离线，可能已休眠或断网）"))
+            #expect(texts.contains("Mac mini 重新上线后才能重新连接。"))
+            #expect(!texts.contains("无会话"))
+            #expect(isEnabled(button("关闭窗口")) == true)
+            #expect(isEnabled(button("重新连接")) == false)
+
+            await fixture.connection.deliver(SignalingMessage(.deviceList([host])))
+            try await waitUntil { fixture.controller.sessionEndScreen?.reconnect == .available }
+            try await settle(content)
+            #expect(isEnabled(button("重新连接")) == true)
+            #expect(button("关闭窗口")?.element.accessibilityPerformPress?() == true)
+            #expect(closes == 1)
+        }
+    }
+
     /// The statistics overlay starts with five figures; 「显示全部」 adds the rest, 「复制诊断信息」 stays.
     @Test func theStatisticsOverlayStartsWithTheSummary() async throws {
         let fixture = ControllerFixture()
@@ -328,13 +370,14 @@ extension SessionControlBar {
         }
     }
 
-    private func sessionWindow(_ fixture: ControllerFixture, video: WebRTCVideo) -> SnapshotSessionWindow {
+    private func sessionWindow(_ fixture: ControllerFixture, video: WebRTCVideo,
+                               closeWindow: @escaping () -> Void = {}) -> SnapshotSessionWindow {
         let window = SnapshotSessionWindow(contentRect: CGRect(x: 0, y: 0, width: 960, height: 540),
                                            controller: fixture.controller, defaults: fixture.defaults)
         window.isReleasedWhenClosed = false
         window.installContent(
             SessionWindowContent(controller: fixture.controller, video: video, presentation: window.presentation,
-                                 isApplicationActive: { true }, closeWindow: {}) {
+                                 isApplicationActive: { true }, closeWindow: closeWindow) {
                 RemoteDesktopPicture()
             } permissions: {
                 EmptyView()

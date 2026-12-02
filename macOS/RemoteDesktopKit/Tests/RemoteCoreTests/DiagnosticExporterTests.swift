@@ -34,7 +34,7 @@ import Testing
         var result: Result<URL, any Error>?
         exporter.startExport(
             to: directory, version: "1.2.3", build: "42", sessionStatistics: "输入回显 RTT：14 ms",
-            permissions: ["辅助功能：已开启"],
+            appStatus: ["辅助功能：已开启"],
             serverAddress: "https://user:\(password)@example.test:9443/\(credential)?key=\(querySecret)#fragment"
         ) { result = $0 }
         await exporter.finishPendingWork()
@@ -42,7 +42,7 @@ import Testing
         var exportedWhileClosing = false
         exporter.startExport(
             to: directory, version: "1.2.3", build: "42", sessionStatistics: nil,
-            permissions: [], serverAddress: "localhost"
+            appStatus: [], serverAddress: "localhost"
         ) { _ in exportedWhileClosing = true }
         await exporter.finishPendingWork()
         #expect(!exportedWhileClosing)
@@ -160,7 +160,7 @@ func exportRestoresSessionAndRecentLogsFromPeriodicCheckpointAfterRelaunch() asy
     let archive: URL = try await withCheckedThrowingContinuation { continuation in
         relaunched.startExport(
             to: directory, version: "1.0", build: "1", sessionStatistics: nil,
-            permissions: [], serverAddress: "localhost"
+            appStatus: [], serverAddress: "localhost"
         ) { continuation.resume(with: $0) }
     }
     let session = try await readArchiveFile("session.txt", in: archive)
@@ -189,7 +189,7 @@ func exportRestoresSessionAndRecentLogsFromPeriodicCheckpointAfterRelaunch() asy
     let archive: URL = try await withCheckedThrowingContinuation { continuation in
         exporter.startExport(
             to: directory, version: "0.1.0", build: "10", sessionStatistics: statistics,
-            permissions: [], serverAddress: "https://127.0.0.1:9000"
+            appStatus: [], serverAddress: "https://127.0.0.1:9000"
         ) { continuation.resume(with: $0) }
     }
     let metadata = try await readArchiveFile("app.txt", in: archive)
@@ -228,7 +228,7 @@ private func readArchiveFile(_ name: String, in archive: URL) async throws -> St
     var errorPresented = false
     exporter.startExport(
         to: cache.appending(path: "missing-desktop"), version: "1.0", build: "1",
-        sessionStatistics: nil, permissions: [], serverAddress: "localhost"
+        sessionStatistics: nil, appStatus: [], serverAddress: "localhost"
     ) { result in
         if case .failure = result { errorPresented = true }
     }
