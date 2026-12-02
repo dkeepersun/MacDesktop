@@ -1,4 +1,5 @@
-"""Exercise the release command without Xcode, a signing certificate or Apple's notary service."""
+"""Exercise the release command without Xcode, a signing certificate, Apple's notary service, Sparkle's tools,
+an EdDSA key or GitHub."""
 
 import json
 import os
@@ -10,16 +11,26 @@ import sys
 import tarfile
 import tempfile
 import unittest
+import xml.etree.ElementTree as ElementTree
+import zipfile
 
+import check_appcast
 import release_test_tools as tools
 
 REPO = Path(__file__).resolve().parents[1]
-RELEASE_FILES = [
+BUILD = "202601020304"
+TAG = f"v2.3.4-{BUILD}"
+DOWNLOADS = f"https://github.com/dkeepersun/MacDesktop/releases/download/{TAG}/"
+ZIPS = [f"MacDesktop-Controller-2.3.4-{BUILD}.zip", f"MacDesktop-Host-2.3.4-{BUILD}.zip"]
+APPCASTS = ["appcast-controller.xml", "appcast-host.xml"]
+RELEASE_FILES = sorted([
     "MacDesktop-Controller-2.3.4.dmg", "MacDesktop-Controller-2.3.4.pkg",
     "MacDesktop-Host-2.3.4.dmg", "MacDesktop-Host-2.3.4.pkg",
     "MacDesktop-Server-2.3.4-linux-amd64.tar.gz", "MacDesktop-Server-2.3.4-linux-arm64.tar.gz",
-    "MacDesktop-Server-2.3.4-macos-universal.tar.gz", "SHA256SUMS",
-]
+    "MacDesktop-Server-2.3.4-macos-universal.tar.gz", "SHA256SUMS", *ZIPS,
+])
+PUBLISHED_FILES = sorted([*RELEASE_FILES, *APPCASTS])
+SPARKLE = "{http://www.andymatuschak.org/xml-namespaces/sparkle}"
 
 
 class ReleaseTest(unittest.TestCase):
@@ -28,8 +39,9 @@ class ReleaseTest(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
         for path in ("scripts/release.sh", "scripts/package.sh", "scripts/build-server-package.sh",
-                     "scripts/dmg_layout.py", "scripts/install-macos-server.sh",
-                     "scripts/uninstall-macos-server.sh", "packaging", "deploy", "LICENSE"):
+                     "scripts/dmg_layout.py", "scripts/install-macos-server.sh", "scripts/check_appcast.py",
+                     "scripts/uninstall-macos-server.sh", "macOS/Config/Updates.xcconfig",
+                     "packaging", "deploy", "LICENSE"):
             source = REPO / path
             target = self.root / path
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -39,10 +51,26 @@ class ReleaseTest(unittest.TestCase):
                 shutil.copy2(source, target)
         (self.root / "server").mkdir()
         tools.install(self.root / "bin", sys.executable)
+        (self.root / "scripts/sparkle_tools.py").write_text(tools.SPARKLE_TOOLS)
         self.env = {key: value for key, value in os.environ.items() if key != "NOTARY_PROFILE"}
-        # No Developer ID certificate unless a test adds one.
+        # No Developer ID certificate and no EdDSA key unless a test adds one.
         self.env.update(PATH=f"{self.root / 'bin'}:{os.environ['PATH']}", CODEX_SANDBOX="",
                         TEST_ROOT=str(self.root), TEST_TOOLS=str(Path(__file__).parent), TEST_IDENTITIES="")
+
+    def add_key(self, configured=True):
+        """Put an EdDSA key into the fake login keychain and, unless told not to, its public key into the
+        copy of Updates.xcconfig, as scripts/setup-update-signing.sh does."""
+        key = tools.add_key(self.root)
+        if configured:
+            (self.root / "macOS/Config/Updates.xcconfig").write_text(f"SPARKLE_PUBLIC_ED_KEY = {key}\n")
+        return key
+
+    def release_directory(self):
+        return self.root / "dist/releases/2.3.4"
+
+    def published(self):
+        path = self.root / "github-release.json"
+        return json.loads(path.read_text()) if path.exists() else None
 
     def release(self, *args, **env):
         return subprocess.run(
@@ -66,7 +94,8 @@ class ReleaseTest(unittest.TestCase):
         self.assertEqual(sorted(item.name for item in release.iterdir()), RELEASE_FILES)
         checked = subprocess.run(["shasum", "-a", "256", "-c", "SHA256SUMS"], cwd=release, check=True,
                                  capture_output=True, text=True).stdout.splitlines()
-        self.assertEqual(sorted(line.removesuffix(": OK") for line in checked), RELEASE_FILES[:-1])
+        self.assertEqual(sorted(line.removesuffix(": OK") for line in checked),
+                         [name for name in RELEASE_FILES if name != "SHA256SUMS"])
         self.assertIn("GitHub Release tag: v2.3.4-202601020304", result.stdout)
 
         for app in ("Host", "Controller"):
@@ -128,7 +157,7 @@ class ReleaseTest(unittest.TestCase):
             self.assertEqual(product["signed-by"], tools.INSTALLER)
             self.assertIs(product["stapled"], True)
         submitted = sorted(Path(call[3]).name for call in self.calls("xcrun", "notarytool") if call[2] == "submit")
-        self.assertEqual(submitted, RELEASE_FILES[:4])
+        self.assertEqual(submitted, [name for name in RELEASE_FILES if name.endswith((".dmg", ".pkg"))])
         # The credentials are checked before anything is built.
         [history] = [index for index, call in enumerate(self.calls()) if call[1:3] == ["notarytool", "history"]]
         self.assertEqual(self.calls()[history], ["xcrun", "notarytool", "history", "--keychain-profile", "team-notary"])
@@ -155,6 +184,10 @@ class ReleaseTest(unittest.TestCase):
         self.assertEqual(sorted(item.name for item in (output / "2.3.4").iterdir()), RELEASE_FILES)
         self.assertFalse((self.root / "dist").exists())
         self.assertEqual(self.calls("security"), [])
+        # No EdDSA key, no Sparkle download and no GitHub in CI (scripts/verify.sh --release-ci).
+        self.assertEqual(self.calls("sparkle_tools.py"), [])
+        self.assertEqual(self.calls("gh"), [])
+        self.assertIn("--ci 不读钥匙串里的 EdDSA 私钥，不生成 appcast", result.stdout)
         self.assertEqual(self.calls("xcrun", "notarytool"), [])
         self.assertEqual(self.calls("productsign"), [])
         for call in self.builds():
@@ -188,6 +221,278 @@ class ReleaseTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(list((self.root / "dist/releases").iterdir()), [])
         self.assertFalse((self.root / "mounted-volume").exists())
+
+    # Sparkle update archives and appcasts (DKS-502).
+
+    def test_update_archives_hold_the_same_app_as_the_installers(self):
+        result = self.release()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        for app in ("Host", "Controller"):
+            archive = self.release_directory() / f"MacDesktop-{app}-2.3.4-{BUILD}.zip"
+            with zipfile.ZipFile(archive) as contents:
+                names = [name for name in contents.namelist() if not name.startswith("__MACOSX")]
+                # ditto --keepParent: the archive holds the app itself, which Sparkle swaps in.
+                self.assertTrue(all(name.startswith(f"MacDesktop {app}.app/") for name in names), names)
+                info = plistlib.loads(contents.read(f"MacDesktop {app}.app/Contents/Info.plist"))
+            self.assertEqual((info["CFBundleShortVersionString"], info["CFBundleVersion"]), ("2.3.4", BUILD))
+
+    def test_without_a_private_key_the_release_skips_the_appcasts_without_failing(self):
+        result = self.release()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(sorted(item.name for item in self.release_directory().iterdir()), RELEASE_FILES)
+        self.assertIn(f"登录钥匙串里没有 EdDSA 私钥（账户 {tools.ACCOUNT}），跳过 appcast", result.stdout)
+        self.assertIn("scripts/setup-update-signing.sh", result.stdout)
+        self.assertEqual(self.calls("generate_appcast"), [])
+        self.assertEqual(self.calls("gh"), [])
+
+    def test_another_project_s_key_in_sparkle_s_default_account_is_not_used(self):
+        # Sparkle's default account "ed25519" is shared by every Sparkle project on the Mac.
+        tools.add_key(self.root, "another project's key", account="ed25519")
+        (self.root / "macOS/Config/Updates.xcconfig").write_text(
+            f"SPARKLE_PUBLIC_ED_KEY = {tools.public_key('another project' + chr(39) + 's key')}\n")
+        result = self.release("--publish")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(f"登录钥匙串里没有本项目（账户 {tools.ACCOUNT}）的 Sparkle EdDSA 私钥", result.stderr)
+        self.assertEqual(self.builds(), [])
+
+    def test_with_the_private_key_the_release_writes_signed_appcasts_for_this_release(self):
+        self.add_key()
+        result = self.release()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        release = self.release_directory()
+        self.assertEqual(sorted(item.name for item in release.iterdir()), PUBLISHED_FILES)
+        checked = subprocess.run(["shasum", "-a", "256", "-c", "SHA256SUMS"], cwd=release, check=True,
+                                 capture_output=True, text=True).stdout.splitlines()
+        self.assertEqual(len(checked), len(PUBLISHED_FILES) - 1)
+        for app in ("host", "controller"):
+            with self.subTest(app=app):
+                text = (release / f"appcast-{app}.xml").read_text()
+                [item] = ElementTree.fromstring(text).findall("./channel/item")
+                self.assertEqual(item.findtext(f"{SPARKLE}version"), BUILD)
+                self.assertEqual(item.findtext(f"{SPARKLE}shortVersionString"), "2.3.4")
+                archive = f"MacDesktop-{app.capitalize()}-2.3.4-{BUILD}.zip"
+                self.assertEqual(item.find("enclosure").get("url"), DOWNLOADS + archive)
+                self.assertTrue(item.find("enclosure").get(f"{SPARKLE}edSignature"))
+                self.assertIn("<!-- sparkle-signatures:", text)
+                # Without --publish the notes come from the local tags.
+                self.assertIn(f"{tools.PREVIOUS_TAG} 以来的变更", item.findtext("description"))
+                self.assertIn(tools.COMMIT_TITLES[1], item.findtext("description"))
+        for call in self.calls("generate_appcast"):
+            self.assertEqual(call[1:8], ["--account", tools.ACCOUNT, "--maximum-deltas", "0",
+                                         "--embed-release-notes", "--download-url-prefix", DOWNLOADS])
+        # Every Sparkle tool uses the project's keychain account, never Sparkle's shared default.
+        for call in [*self.calls("generate_keys"), *self.calls("sign_update")]:
+            self.assertEqual(call[1:3], ["--account", tools.ACCOUNT], call)
+        verified = sorted(Path(call[4]).name for call in self.calls("sign_update"))
+        self.assertEqual(verified, sorted([*ZIPS, *APPCASTS]))
+        self.assertEqual(self.calls("git", "fetch"), [])
+        self.assertEqual(self.calls("gh"), [])
+
+    def test_a_key_that_does_not_match_the_configured_public_key_stops_before_building(self):
+        for configured in ("", "SPARKLE_PUBLIC_ED_KEY = " + tools.public_key("some other key") + "\n"):
+            with self.subTest(configured=configured):
+                self.add_key(configured=False)
+                (self.root / "macOS/Config/Updates.xcconfig").write_text(configured or "SPARKLE_PUBLIC_ED_KEY =\n")
+                result = self.release()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("SPARKLE_PUBLIC_ED_KEY", result.stderr)
+                self.assertIn("不配对", result.stderr)
+                self.assertIn("scripts/setup-update-signing.sh", result.stderr)
+                self.assertEqual(self.builds(), [])
+
+    def test_an_appcast_with_swapped_versions_is_not_released(self):
+        self.add_key()
+        result = self.release(TEST_APPCAST_SWAP="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("版本应为", result.stderr)
+        self.assertFalse(self.release_directory().exists())
+
+    def test_an_appcast_whose_archive_is_unsigned_is_not_released(self):
+        self.add_key()
+        result = self.release(TEST_APPCAST_UNSIGNED="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("更新包没有 EdDSA 签名", result.stderr)
+        self.assertFalse(self.release_directory().exists())
+
+    def test_a_signature_sparkle_rejects_is_not_released(self):
+        self.add_key()
+        result = self.release(TEST_SIGNATURE_BAD="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("签名验证不通过", result.stderr)
+        self.assertFalse(self.release_directory().exists())
+
+    def test_without_sparkle_tools_nothing_is_built(self):
+        result = self.release(TEST_SPARKLE_DOWNLOAD_FAIL="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("取不到 Sparkle 的命令行工具", result.stderr)
+        self.assertEqual(self.builds(), [])
+
+    # --publish (DKS-502).
+
+    def test_publish_uploads_every_artifact_to_a_draft_then_makes_it_the_latest_release(self):
+        self.add_key()
+        result = self.release("--publish")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        published = self.published()
+        self.assertEqual(sorted(published["uploads"]), PUBLISHED_FILES)
+        self.assertEqual(sorted(published["uploads"]),
+                         sorted(item.name for item in self.release_directory().iterdir()))
+        [create] = self.calls("gh", "release")[:1]
+        self.assertEqual(create[:4], ["gh", "release", "create", TAG])
+        options = create[4:create.index("--")]
+        self.assertEqual(options[:7], ["--repo", "dkeepersun/MacDesktop", "--draft", "--target", tools.COMMIT,
+                                       "--title", f"2.3.4（{BUILD}）"])
+        self.assertEqual(self.calls("gh", "release")[1:], [
+            ["gh", "release", "edit", TAG, "--repo", "dkeepersun/MacDesktop", "--draft=false", "--latest"],
+        ])
+        # Without --notes: the commit titles since the previous tag, fetched from GitHub first.
+        self.assertEqual(published["notes"], f"{tools.PREVIOUS_TAG} 以来的变更：\n\n"
+                         + "".join(f"- {title}\n" for title in tools.COMMIT_TITLES))
+        self.assertEqual(len(self.calls("git", "-C")), len(self.calls("git")))
+        [fetch] = [index for index, call in enumerate(self.calls()) if call[:1] + call[3:] == [
+            "git", "fetch", "--quiet", "--tags", "origin"]]
+        self.assertLess(fetch, self.calls().index(self.builds()[0]))
+        appcast = (self.release_directory() / "appcast-host.xml").read_text()
+        self.assertIn(tools.COMMIT_TITLES[0], appcast)
+        self.assertIn(f"https://github.com/dkeepersun/MacDesktop/releases/tag/{TAG}", result.stdout)
+
+    def test_publish_uses_the_notes_file_for_the_release_and_the_appcasts(self):
+        self.add_key()
+        notes = self.root / "notes.md"
+        notes.write_text("- 主机空闲时自动更新\n")
+        result = self.release("--publish", "--notes", notes)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.published()["notes"], "- 主机空闲时自动更新\n")
+        for app in ("host", "controller"):
+            text = (self.release_directory() / f"appcast-{app}.xml").read_text()
+            [item] = ElementTree.fromstring(text).findall("./channel/item")
+            self.assertEqual(item.findtext("description"), "- 主机空闲时自动更新\n")
+        self.assertEqual(self.calls("git", "-C")[0][3:], ["rev-parse", "--short", "HEAD"])
+        self.assertFalse(any(call[3] in ("fetch", "describe", "log") for call in self.calls("git")))
+
+    def test_first_release_without_a_previous_tag_says_so(self):
+        self.add_key()
+        result = self.release("--publish", TEST_PREVIOUS_TAG="")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.published()["notes"], "首个自动更新版本，提交 ab123cd。\n")
+
+    def test_publish_checks_everything_before_building(self):
+        cases = {
+            "no private key": ({}, False, "先运行 scripts/setup-update-signing.sh"),
+            "gh logged out": ({"TEST_GH_LOGGED_OUT": "1"}, True, "gh auth login"),
+            "dirty worktree": ({"TEST_GIT_STATUS": " M scripts/release.sh\n?? notes.txt\n"}, True,
+                               "工作区有未提交的改动或未跟踪的文件，发布只能从干净的提交构建。先提交或清理： \n"
+                               " M scripts/release.sh\n?? notes.txt"),
+            "commit not on GitHub": ({"TEST_COMMIT_NOT_PUSHED": "1"}, True, "git push"),
+            "tag exists": ({"TEST_TAG_EXISTS": "1"}, True, f"tag {TAG} 已存在"),
+        }
+        for name, (env, key, message) in cases.items():
+            with self.subTest(name):
+                (self.root / "calls.jsonl").unlink(missing_ok=True)
+                (self.root / "keychain.json").unlink(missing_ok=True)
+                shutil.rmtree(self.root / "dist", ignore_errors=True)
+                if key:
+                    self.add_key()
+                result = self.release("--publish", **env)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
+                self.assertEqual(self.builds(), [])
+                self.assertEqual(self.calls("gh", "release"), [])
+                self.assertFalse((self.root / "dist/releases/2.3.4").exists())
+
+    def test_a_failed_upload_leaves_a_draft_and_says_how_to_finish(self):
+        self.add_key()
+        result = self.release("--publish", TEST_UPLOAD_FAIL="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(f"gh release upload {TAG} --repo dkeepersun/MacDesktop --clobber", result.stderr)
+        self.assertIn(f"gh release edit {TAG} --repo dkeepersun/MacDesktop --draft=false --latest", result.stderr)
+        self.assertEqual([call[2] for call in self.calls("gh", "release")], ["create"])
+
+    def test_publish_refuses_a_release_directory_with_other_files(self):
+        # A file the upload list does not name would be checksummed but never uploaded.
+        self.add_key()
+        result = self.release("--publish", TEST_EXTRA_ARTIFACT="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("要上传的清单不一致", result.stderr)
+        self.assertEqual(self.calls("gh", "release"), [])
+
+    def test_usage(self):
+        notes = self.root / "notes.md"
+        notes.write_text("notes\n")
+        for args in (["--notes", notes], ["--ci", self.root / "out", "--publish"], ["--publish", "--notes"],
+                     ["--unknown"]):
+            with self.subTest(args=args):
+                result = self.release(*args)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("Usage:", result.stderr)
+        result = self.release("--publish", "--notes", self.root / "missing.md")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("发行说明文件不存在", result.stderr)
+        self.assertEqual(self.calls(), [])
+
+
+class CheckAppcastTest(unittest.TestCase):
+    """scripts/check_appcast.py against an appcast the real generate_appcast of Sparkle 2.10.1 wrote, signed with
+    a throwaway test key, for a 10471-byte MacDesktop-Host-2.3.4-202601020304.zip."""
+
+    FIXTURE = REPO / "scripts/fixtures/sparkle-2.10.1-appcast.xml"
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="appcast test ")
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.archive = self.root / f"MacDesktop-Host-2.3.4-{BUILD}.zip"
+        self.archive.write_bytes(b"\0" * 10471)
+        self.appcast = self.root / "appcast-host.xml"
+        self.appcast.write_text(self.FIXTURE.read_text())
+
+    def check(self, version="2.3.4", build=BUILD, prefix=DOWNLOADS):
+        return check_appcast.check(self.appcast, self.archive, version, build, prefix)
+
+    def edit(self, old, new):
+        text = self.appcast.read_text()
+        self.assertIn(old, text)
+        self.appcast.write_text(text.replace(old, new))
+
+    def test_accepts_what_generate_appcast_wrote_and_returns_the_archive_signature(self):
+        self.assertTrue(self.check().startswith("H0EfeyQVfNXECtmx"))
+
+    def test_rejects_swapped_versions(self):
+        with self.assertRaisesRegex(check_appcast.AppcastError, "版本应为"):
+            self.check(version=BUILD, build="2.3.4")
+
+    def test_rejects_another_release_s_download_address(self):
+        with self.assertRaisesRegex(check_appcast.AppcastError, "下载地址"):
+            self.check(prefix=DOWNLOADS.replace(BUILD, "202601020305"))
+
+    def test_rejects_an_archive_of_another_size(self):
+        self.archive.write_bytes(b"\0" * 10)
+        with self.assertRaisesRegex(check_appcast.AppcastError, "长度"):
+            self.check()
+
+    def test_rejects_an_unsigned_archive(self):
+        # What generate_appcast writes when the app's SUPublicEDKey does not belong to the private key.
+        text = self.appcast.read_text()
+        start = text.index(' sparkle:edSignature="')
+        self.appcast.write_text(text[:start] + text[text.index('"', start + 22) + 1:])
+        with self.assertRaisesRegex(check_appcast.AppcastError, "没有 EdDSA 签名"):
+            self.check()
+
+    def test_rejects_an_unsigned_feed(self):
+        text = self.appcast.read_text()
+        self.appcast.write_text(text[:text.index("<!-- sparkle-signatures:")])
+        with self.assertRaisesRegex(check_appcast.AppcastError, "appcast 本身没有签名"):
+            self.check()
+
+    def test_rejects_missing_release_notes_and_extra_items(self):
+        self.edit("<description", "<ignored")
+        self.edit("</description>", "</ignored>")
+        with self.assertRaisesRegex(check_appcast.AppcastError, "没有发行说明"):
+            self.check()
+        self.appcast.write_text(self.FIXTURE.read_text())
+        self.edit("<item>", "<item><title>old</title></item><item>")
+        with self.assertRaisesRegex(check_appcast.AppcastError, "实际有 2 项"):
+            self.check()
 
 
 class PrepareEmbeddedSparkleTest(unittest.TestCase):

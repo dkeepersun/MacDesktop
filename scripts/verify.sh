@@ -54,10 +54,11 @@ test_package() (
     cd "$repo_root" &&
         shellcheck scripts/package.sh scripts/release.sh scripts/build-server-package.sh \
             scripts/{install,uninstall}-macos-server.sh packaging/pkg/{preinstall,postinstall} \
-            scripts/prepare-embedded-sparkle.sh &&
+            scripts/prepare-embedded-sparkle.sh scripts/setup-update-signing.sh &&
         bash scripts/package.sh --dry-run >/dev/null &&
         python3 scripts/test_package.py &&
         python3 scripts/test_release.py &&
+        python3 scripts/test_update_signing.py &&
         python3 scripts/test_macos_server_install.py
 )
 

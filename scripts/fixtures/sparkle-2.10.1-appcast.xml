@@ -1,0 +1,21 @@
+<?xml version="1.0" standalone="yes"?><!-- sparkle-sign-warning:
+IMPORTANT: This file was signed by Sparkle. Any modifications to this file requires re-signing this file with generate_appcast or sign_update! The signed signature will be embedded at the end of this file.
+--><rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle" version="2.0">
+    <channel>
+        <title>MacDesktop Host</title>
+        <item>
+            <title>2.3.4</title>
+            <pubDate>Wed, 02 Dec 2026 14:17:39 +0800</pubDate>
+            <sparkle:version>202601020304</sparkle:version>
+            <sparkle:shortVersionString>2.3.4</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>15.0</sparkle:minimumSystemVersion>
+            <description sparkle:format="markdown"><![CDATA[- 修复 & 改进
+- 第二条 <b>
+]]></description>
+            <enclosure url="https://github.com/dkeepersun/MacDesktop/releases/download/v2.3.4-202601020304/MacDesktop-Host-2.3.4-202601020304.zip" length="10471" type="application/octet-stream" sparkle:edSignature="H0EfeyQVfNXECtmxakebBoMalkboyaXQNiXzpNKLsJauVmTxWWJcGLo7hrR6266VNLXC0bG2f/rbxqzbZaq0DQ=="></enclosure>
+        </item>
+    </channel>
+</rss><!-- sparkle-signatures:
+edSignature: d+8Xk1PvIgHis7pf/HTae8XHKiHya7h4KoqSrOE/lM1gjfovbbq4SQnCDRmJgaDPDHGt/enOXfQI1e9q47NmAA==
+length: 1206
+-->
