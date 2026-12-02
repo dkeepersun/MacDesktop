@@ -27,7 +27,7 @@ type deviceID struct {
 
 type registeredDevice struct {
 	name            string
-	accountID       string // empty only for a device loaded from a registry written before D-10
+	accountID       string
 	accountEmail    string // for the event log; empty until the device registers after a restart
 	protocolVersion int
 	appVersion      string

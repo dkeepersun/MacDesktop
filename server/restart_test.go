@@ -319,8 +319,8 @@ func TestSignalingPreservesOfflineRetentionAcrossRestart(t *testing.T) {
 }
 
 func TestSignalingRejectsCorruptRegistryAtStartup(t *testing.T) {
-	const valid = `{"role":"host","installationId":"host-1","name":"Mac mini","lastSeen":"2026-01-01T00:00:00Z"}`
-	const invalidTime = `{"role":"host","installationId":"host-2","name":"Another Mac","lastSeen":"2026-01-01T00:00:00+24:00"}`
+	const valid = `{"role":"host","installationId":"host-1","name":"Mac mini","lastSeen":"2026-01-01T00:00:00Z","accountId":"A"}`
+	const invalidTime = `{"role":"host","installationId":"host-2","name":"Another Mac","lastSeen":"2026-01-01T00:00:00+24:00","accountId":"A"}`
 	binary := buildGoService(t)
 	for _, test := range []struct {
 		name string
@@ -331,8 +331,14 @@ func TestSignalingRejectsCorruptRegistryAtStartup(t *testing.T) {
 		{name: "null file", data: "null", want: "expected a device array"},
 		{
 			name: "missing lastSeen",
-			data: `[{"role":"host","installationId":"host-1","name":"Mac mini"}]`,
+			data: `[{"role":"host","installationId":"host-1","name":"Mac mini","accountId":"A"}]`,
 			want: `invalid device at entry 1: field "lastSeen": timestamp is required`,
+		},
+		{
+			// A registry from before D-10 no longer loads (DKS-593).
+			name: "missing accountId",
+			data: `[{"role":"host","installationId":"host-1","name":"Mac mini","lastSeen":"2026-01-01T00:00:00Z"}]`,
+			want: `invalid device at entry 1: field "accountId": required`,
 		},
 		{
 			name: "invalid role",

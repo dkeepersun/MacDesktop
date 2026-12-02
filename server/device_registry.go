@@ -28,9 +28,8 @@ type savedDevice struct {
 	Name           string     `json:"name"`
 	LastSeen       time.Time  `json:"lastSeen"`
 	ResumeKey      string     `json:"resumeKey,omitempty"`
-	// The account whose credential the device last registered with. Empty only in a registry
-	// written before D-10; such a device is listed under 「未关联账号」 until the admin removes it.
-	AccountID string `json:"accountId,omitempty"`
+	// The account whose credential the device last registered with. Required (DKS-593).
+	AccountID string `json:"accountId"`
 }
 
 func (d *savedDevice) decodeFields(fields map[string]json.RawMessage) error {
@@ -62,6 +61,9 @@ func (d *savedDevice) decodeFields(fields map[string]json.RawMessage) error {
 	}
 	if err := validateDeviceRegistrationFields(d.Name, d.InstallationID); err != nil {
 		return err
+	}
+	if d.AccountID == "" {
+		return errors.New(`field "accountId": required`)
 	}
 	if lastSeen == "" {
 		return errors.New(`field "lastSeen": timestamp is required`)
