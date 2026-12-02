@@ -36,6 +36,43 @@ public struct StoredDeviceCredential: Codable, Equatable, Sendable {
     }
 }
 
+/// A generic password item in the login keychain that an app writes, named by its service and account. Uninstalling
+/// removes each of them (DKS-594, `AppUninstall`).
+public struct KeychainItem: Hashable, Sendable {
+    public let service: String
+    public let account: String
+
+    public init(service: String, account: String) {
+        self.service = service
+        self.account = account
+    }
+
+    /// The device credential of `role`.
+    public static func deviceCredential(for role: Device.Role) -> Self {
+        Self(service: role.bundleIdentifier, account: "deviceCredential")
+    }
+
+    /// The host's own share code, or the share codes a controller added hosts of other accounts with.
+    public static func shareCode(for role: Device.Role) -> Self {
+        Self(service: role.bundleIdentifier, account: "shareCode")
+    }
+
+    /// The query that finds this item and no other.
+    var query: [String: Any] {
+        [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+        ]
+    }
+}
+
+extension Device.Role {
+    /// The app's bundle identifier. It also names the app's keychain service, its preferences and its folders in
+    /// `~/Library`.
+    public var bundleIdentifier: String { "com.dkeepersun.macdesktop.\(rawValue)" }
+}
+
 /// Keeps the device credential. The keychain store is used by the apps; tests substitute an in-memory one.
 public protocol DeviceCredentialStorage: Sendable {
     func load() -> StoredDeviceCredential?
@@ -46,19 +83,13 @@ public protocol DeviceCredentialStorage: Sendable {
 /// The device credential in the login keychain, one item per role.
 /// It stays readable after the first unlock following a restart, so the unattended host can register on its own.
 public struct KeychainDeviceCredentialStore: DeviceCredentialStorage {
-    private let service: String
+    private let item: KeychainItem
 
     public init(for role: Device.Role) {
-        service = "com.dkeepersun.macdesktop.\(role.rawValue)"
+        item = .deviceCredential(for: role)
     }
 
-    private var query: [String: Any] {
-        [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: "deviceCredential",
-        ]
-    }
+    private var query: [String: Any] { item.query }
 
     public func load() -> StoredDeviceCredential? {
         var attributes = query

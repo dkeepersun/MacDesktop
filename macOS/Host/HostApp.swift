@@ -21,7 +21,8 @@ struct HostApp: App {
                         showSessionRecovery: startup.showSessionRecovery,
                         disconnect: startup.engine.disconnectFromMenu,
                         exportDiagnostics: startup.exportDiagnostics,
-                        showSettings: startup.showSettings
+                        showSettings: startup.showSettings,
+                        uninstall: startup.uninstall
                     )
                 )
             )
@@ -165,6 +166,8 @@ private final class HostStartup: NSObject, NSApplicationDelegate, NSWindowDelega
     private var windows: [NSWindow] { [guide, settings].compactMap { $0 } }
 
     func showSetup() {
+        // Signing out to uninstall opens no window (DKS-594).
+        guard !isTerminating else { return }
         if guide == nil {
             let content = HostWindowLayout.setupView(
                 HostSetup(onboarding: onboarding, engine: engine, account: account, signaling: signaling,
@@ -216,6 +219,27 @@ private final class HostStartup: NSObject, NSApplicationDelegate, NSWindowDelega
         guard HostSignOut.confirm() else { return }
         // Signed out, `onboarding` opens the setup window at the sign-in step.
         Task { await signaling.signOut(engine: engine) }
+    }
+
+    /// 「卸载 MacDesktop Host…」 (DKS-594): signs out as 「退出登录」 does, so the share code ends and the host goes
+    /// offline, also when the Go service cannot be reached, which the alert says. Then `AppUninstaller` removes what
+    /// the host keeps and moves it to the Trash, and the host exits without writing anything again.
+    func uninstall() {
+        guard !isTerminating else { return }
+        let alert = AppUninstall.makeAlert(role: .host, goServiceReachable: signaling.connectionState == .connected)
+        guard ConfirmationAlert.confirm(alert) else { return }
+        isTerminating = true
+        loginItemStatusTask?.cancel()
+        windows.forEach { $0.close() }
+        diagnostics.startClosing()
+        Task {
+            await signaling.signOut(engine: engine)
+            await signaling.shutdown(engine: engine)
+            await diagnostics.finishPendingWork()
+            AppUninstall.showProblems(in: AppUninstaller.system(role: .host).run())
+            // Not `terminate`: quitting would write the diagnostics and the windows' state again.
+            exit(0)
+        }
     }
 
     /// The sign-in step's Go service address. A credential from another Go service no longer counts.

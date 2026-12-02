@@ -9,12 +9,15 @@ import AppKit
 /// here. The tests pass AppKit's localized 「Cancel」 as `cancelTitle` too, since AppKit runs in English there.
 public enum ConfirmationAlert {
     /// The alert, laid out: `buttons` is 「取消」 then the action, which `confirm(_:)` reads as the second button.
+    /// `accessory` goes under the text, such as the uninstall alert's buttons that open System Settings (DKS-594):
+    /// its controls take neither Return nor Esc.
     @MainActor public static func make(
-        message: String, information: String, action: String, cancelTitle: String = "取消"
+        message: String, information: String, action: String, cancelTitle: String = "取消", accessory: NSView? = nil
     ) -> NSAlert {
         let alert = NSAlert()
         alert.messageText = message
         alert.informativeText = information
+        alert.accessoryView = accessory
         let cancel = alert.addButton(withTitle: cancelTitle)
         cancel.keyEquivalent = "\r"
         let act = alert.addButton(withTitle: action)

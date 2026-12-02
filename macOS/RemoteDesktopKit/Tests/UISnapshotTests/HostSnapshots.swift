@@ -479,8 +479,9 @@ private let customAddress = "https://go.example.com:9443"
                                       roundTripMilliseconds: 12)
         let inSession = try await Snapshot.contents { menu(idle, session: session) }
         // The account is a row of its own that opens the setup window (DKS-585), still without signing out here.
+        // 「卸载」 right above 「退出」 (DKS-594).
         let items = ["断开会话", "账号：\(snapshotEmail)", "打开主机窗口…", "设置…", "导出诊断信息…", "关于 MacDesktop Host",
-                     "退出 MacDesktop Host"]
+                     "卸载 MacDesktop Host…", "退出 MacDesktop Host"]
         #expect(inSession.buttons.filter(items.contains) == items)
         #expect(!inSession.buttons.contains { $0.hasPrefix("退出登录") })
         // Top to bottom; accessibility frames count y upwards.
@@ -519,7 +520,7 @@ private let customAddress = "https://go.example.com:9443"
                 account: host.account, updates: host.updates, goService: host.signaling.connectionState,
                 actions: HostMenuActions(retryGoService: {}, showSetup: showSetup, showAccount: showAccount,
                                          showSessionRecovery: { _, _, _ in }, disconnect: { _ in },
-                                         exportDiagnostics: {}, showSettings: {})
+                                         exportDiagnostics: {}, showSettings: {}, uninstall: {})
             )
         )
         .background(.regularMaterial)
@@ -739,6 +740,11 @@ private struct MenuBarIcons: View {
                 HostSessionRecovery.makeAlert(reason: row.detail, guidance: guidance, offersDisconnect: false)
             }
         }
+        // 「卸载 MacDesktop Host…」 (DKS-594), also when the Go service cannot be told.
+        try await Snapshot.takeAlert("host-prompt-7-uninstall", app: "Host") { AppUninstall.makeAlert(role: .host) }
+        try await Snapshot.takeAlert("host-prompt-8-uninstall-offline", app: "Host") {
+            AppUninstall.makeAlert(role: .host, goServiceReachable: false)
+        }
     }
 
     @Test func controllerAlerts() async throws {
@@ -747,6 +753,9 @@ private struct MenuBarIcons: View {
         }
         try await Snapshot.takeAlert("controller-prompt-2-remove-shared-host", app: "Controller") {
             RemoveSharedHostText.makeAlert(hostName: "老张的 Mac mini")
+        }
+        try await Snapshot.takeAlert("controller-prompt-3-uninstall", app: "Controller") {
+            AppUninstall.makeAlert(role: .controller)
         }
     }
 }

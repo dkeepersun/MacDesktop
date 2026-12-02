@@ -31,6 +31,7 @@ struct ControllerApp: App {
                     .disabled(!updates.canCheckForUpdates)
                     .help(updates.unavailableReason ?? "")
                 Button("导出诊断信息…", action: exportDiagnostics)
+                Button(AppUninstall.menuTitle(for: .controller), action: appDelegate.uninstall)
             }
             CommandGroup(after: .help) {
                 Button("导出诊断信息…", action: exportDiagnostics)
@@ -304,6 +305,23 @@ private final class ControllerAppDelegate: NSObject, NSApplicationDelegate {
     func restartForKeyboardCapture() {
         let arguments = controller.sessionHostID.map { [Self.resumeHostArgument, $0] } ?? []
         AppRelaunch.restart(arguments: arguments)
+    }
+
+    /// 「卸载 MacDesktop Controller…」 (DKS-594): ends the session and signs out, then `AppUninstaller` removes what
+    /// the controller keeps and moves it to the Trash, and the controller exits without writing anything again.
+    func uninstall() {
+        guard !isTerminating, ConfirmationAlert.confirm(AppUninstall.makeAlert(role: .controller)) else { return }
+        termination = .quitting
+        diagnostics.startClosing()
+        Task {
+            updates.prepareToTerminate()
+            await controller.signOut()
+            _ = await controller.shutdown(afterLastWindowClosed: false)
+            await diagnostics.finishPendingWork()
+            AppUninstall.showProblems(in: AppUninstaller.system(role: .controller).run())
+            // Not `terminate`: quitting would save the host to resume and the diagnostics again.
+            exit(0)
+        }
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {

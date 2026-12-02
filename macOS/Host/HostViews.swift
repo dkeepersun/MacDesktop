@@ -26,6 +26,8 @@ struct HostMenuActions {
     var disconnect: (_ installationID: String?) -> Void
     var exportDiagnostics: () -> Void
     var showSettings: () -> Void
+    /// 「卸载 MacDesktop Host…」 (DKS-594): asks, signs out, removes what the host keeps and moves it to the Trash.
+    var uninstall: () -> Void
 }
 
 /// The menu bar panel, in three groups like a menu (DKS-547): the session, the host, and the app.
@@ -53,6 +55,7 @@ struct HostMenuContent: View {
             HostUpdateRows(updates: updates)
             Button("导出诊断信息…", action: actions.exportDiagnostics)
             Button("关于 MacDesktop Host") { AppAboutPanel.show() }
+            Button(AppUninstall.menuTitle(for: .host), action: actions.uninstall)
             Button("退出 MacDesktop Host") { NSApp.terminate(nil) }
         }
         .buttonStyle(HostMenuRowStyle())
