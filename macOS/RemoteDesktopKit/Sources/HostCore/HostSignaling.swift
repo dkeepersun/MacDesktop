@@ -13,6 +13,18 @@ public enum HostGoServiceConnectionState: Equatable {
     case accountRequired
 }
 
+extension UninstallSignOut {
+    /// What the host can sign out of before it uninstalls, as its alert says (DKS-600): nothing without a device
+    /// credential or once the Go service took it; otherwise whether the Go service hears it.
+    public init(credential: StoredDeviceCredential?, connectionState: HostGoServiceConnectionState) {
+        switch connectionState {
+        case _ where credential == nil, .signedOut, .accountRequired: self = .notSignedIn
+        case .connected: self = .signedIn
+        case .connecting, .reconnecting, .unavailable, .upgradeRequired: self = .unreachable
+        }
+    }
+}
+
 /// The host's share code (DKS-488) as the setup window shows it.
 public struct HostShareCodeStatus: Equatable, Sendable {
     /// The Go service this host is registered with offers share codes: it said which code is current.

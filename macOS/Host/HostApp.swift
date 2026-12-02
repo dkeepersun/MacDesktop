@@ -222,21 +222,29 @@ private final class HostStartup: NSObject, NSApplicationDelegate, NSWindowDelega
     }
 
     /// 「卸载 MacDesktop Host…」 (DKS-594): signs out as 「退出登录」 does, so the share code ends and the host goes
-    /// offline, also when the Go service cannot be reached, which the alert says. Then `AppUninstaller` removes what
-    /// the host keeps and moves it to the Trash, and the host exits without writing anything again.
+    /// offline, also when the Go service cannot be reached, which the alert says, as it says when the host is not
+    /// signed in (DKS-600). `UninstallSequence` closes the windows and stops a downloaded update from installing
+    /// first; then `AppUninstaller` removes what the host keeps and moves it to the Trash, and the host exits without
+    /// writing anything again.
     func uninstall() {
         guard !isTerminating else { return }
-        let alert = AppUninstall.makeAlert(role: .host, goServiceReachable: signaling.connectionState == .connected)
-        guard ConfirmationAlert.confirm(alert) else { return }
+        let signOut = UninstallSignOut(credential: account.credential, connectionState: signaling.connectionState)
+        guard ConfirmationAlert.confirm(AppUninstall.makeAlert(role: .host, signOut: signOut)) else { return }
         isTerminating = true
         loginItemStatusTask?.cancel()
-        windows.forEach { $0.close() }
         diagnostics.startClosing()
+        let sequence = UninstallSequence(
+            closeWindows: { [windows] in windows.forEach { $0.close() } },
+            stopUpdates: { [updates] in updates.stopForUninstall() },
+            signOut: { [signaling, engine] in
+                await signaling.signOut(engine: engine)
+                await signaling.shutdown(engine: engine)
+            },
+            finishPendingWork: { [diagnostics] in await diagnostics.finishPendingWork() },
+            uninstaller: .system(role: .host)
+        )
         Task {
-            await signaling.signOut(engine: engine)
-            await signaling.shutdown(engine: engine)
-            await diagnostics.finishPendingWork()
-            AppUninstall.showProblems(in: AppUninstaller.system(role: .host).run())
+            await sequence.run()
             // Not `terminate`: quitting would write the diagnostics and the windows' state again.
             exit(0)
         }

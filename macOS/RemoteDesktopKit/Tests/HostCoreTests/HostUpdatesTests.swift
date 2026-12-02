@@ -312,6 +312,45 @@ private let publicKey = "pfIShU4dEXqPd5ObYNfDBiQWcXozk7estwzTnF9BamQ="
     try await fixture.fireAndWait { fixture.log.events == ["updating", "install"] }
 }
 
+/// 「卸载 MacDesktop Host…」 (DKS-600): a downloaded update waiting for five idle minutes never installs once the host
+/// uninstalls, nor one Sparkle hands over after that, and 「立即安装」 is off. Sparkle would quit the host for it.
+@Test(.timeLimit(.minutes(1))) @MainActor func uninstallingHostNeverInstallsAWaitingUpdate() async throws {
+    let fixture = UpdateFixture()
+    fixture.updates.start()
+    fixture.downloaded()
+    try await waitUntil { fixture.sleeps.waiting == [.seconds(300)] }
+
+    fixture.updates.stopForUninstall()
+    try await waitUntil { fixture.sleeps.waiting.isEmpty }
+    fixture.advance(.seconds(3600))
+    fixture.sleeps.fire()
+    fixture.downloaded("0.3.2")
+    await settle()
+
+    #expect(fixture.sleeps.waiting.isEmpty)
+    #expect(fixture.log.events == [])
+    #expect(!fixture.updates.canInstallNow)
+    #expect(fixture.updates.installNow() == .unavailable)
+    await settle()
+    #expect(fixture.log.events == [])
+}
+
+/// The five minutes ended just before: the host already reports `updating`, but does not hand the update to Sparkle.
+@Test(.timeLimit(.minutes(1))) @MainActor func uninstallingHostStopsAnInstallAboutToStart() async throws {
+    let fixture = UpdateFixture()
+    fixture.updates.start()
+    fixture.downloaded()
+    #expect(fixture.updates.installNow() == .started)
+    try await waitUntil { fixture.sleeps.waiting == [.seconds(1)] }
+
+    fixture.updates.stopForUninstall()
+    fixture.sleeps.fire()
+    try await waitUntil { fixture.sleeps.waiting.isEmpty }
+    await settle()
+
+    #expect(fixture.log.events == ["updating"])
+}
+
 @Test @MainActor func diagnosticsCarryTheUpdateState() {
     let fixture = UpdateFixture()
     let updates = fixture.updates

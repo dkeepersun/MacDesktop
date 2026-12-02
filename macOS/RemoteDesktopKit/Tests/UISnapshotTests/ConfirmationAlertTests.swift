@@ -14,7 +14,8 @@ import Testing
     enum Confirmation: String, CaseIterable, Sendable {
         case hostSignOut = "主机退出登录", replaceShareCode = "换一个分享码", installUpdate = "会话中安装更新"
         case disconnectSession = "断开会话", controllerSignOut = "控制端退出登录", removeSharedHost = "移除别人分享的主机"
-        case hostUninstall = "卸载主机", hostUninstallOffline = "连不上 Go 服务时卸载主机", controllerUninstall = "卸载控制端"
+        case hostUninstall = "卸载主机", hostUninstallOffline = "连不上 Go 服务时卸载主机"
+        case hostUninstallNotSignedIn = "没登录时卸载主机", controllerUninstall = "卸载控制端"
 
         var action: String {
             switch self {
@@ -23,7 +24,7 @@ import Testing
             case .installUpdate: "结束会话并安装"
             case .disconnectSession: "断开会话"
             case .removeSharedHost: "移除"
-            case .hostUninstall, .hostUninstallOffline, .controllerUninstall: "卸载"
+            case .hostUninstall, .hostUninstallOffline, .hostUninstallNotSignedIn, .controllerUninstall: "卸载"
             }
         }
 
@@ -31,7 +32,7 @@ import Testing
         /// privacy settings (DKS-594).
         var accessoryButtons: [String] {
             switch self {
-            case .hostUninstall, .hostUninstallOffline:
+            case .hostUninstall, .hostUninstallOffline, .hostUninstallNotSignedIn:
                 AppUninstall.privacySettings(for: .host).map(AppUninstall.settingsButtonTitle)
             case .controllerUninstall: AppUninstall.privacySettings(for: .controller).map(AppUninstall.settingsButtonTitle)
             default: []
@@ -50,7 +51,9 @@ import Testing
             case .controllerSignOut: ControllerAccountText.makeSignOutAlert(cancelTitle: cancelTitle)
             case .removeSharedHost: RemoveSharedHostText.makeAlert(hostName: "老张的 Mac mini", cancelTitle: cancelTitle)
             case .hostUninstall: AppUninstall.makeAlert(role: .host, cancelTitle: cancelTitle)
-            case .hostUninstallOffline: AppUninstall.makeAlert(role: .host, goServiceReachable: false, cancelTitle: cancelTitle)
+            case .hostUninstallOffline: AppUninstall.makeAlert(role: .host, signOut: .unreachable, cancelTitle: cancelTitle)
+            case .hostUninstallNotSignedIn:
+                AppUninstall.makeAlert(role: .host, signOut: .notSignedIn, cancelTitle: cancelTitle)
             case .controllerUninstall: AppUninstall.makeAlert(role: .controller, cancelTitle: cancelTitle)
             }
         }
@@ -122,6 +125,47 @@ import Testing
         #expect(buttons.allSatisfy { $0.keyEquivalent.isEmpty })
         buttons.forEach { $0.performClick(nil) }
         #expect(opened == AppUninstall.privacySettings(for: role))
+    }
+
+    /// What stayed behind is listed in the notice itself, as text to select and copy, and 「在访达中显示」 selects the
+    /// leftover files, and only those, in the Finder without closing the notice (DKS-600).
+    @Test func leftoversNoticeListsWhatStayedAndShowsItInTheFinder() throws {
+        let leftovers = AlertSnapshots.leftovers
+        var revealed: [[URL]] = []
+        let notice = AppUninstall.makeLeftoversNotice(leftovers) { revealed.append($0) }
+        #expect(notice.buttons.map(\.title) == ["好"])
+        #expect(!notice.informativeText.contains("docs/"))
+
+        let accessory = try #require(notice.accessoryView)
+        let views = Self.descendants(of: accessory)
+        let text = try #require(views.compactMap { $0 as? NSTextView }.first)
+        #expect(text.string == leftovers.map(\.line).joined(separator: "\n"))
+        #expect(text.isSelectable)
+        #expect(!text.isEditable)
+        let lines = text.string.split(separator: "\n").map(String.init)
+        #expect(lines.contains("/Users/dk/Library/Caches/com.dkeepersun.macdesktop.host"))
+        #expect(lines.contains("/Users/dk/Library/Saved Application State/com.dkeepersun.macdesktop.host.savedState"))
+        #expect(lines.contains("security delete-generic-password -s com.dkeepersun.macdesktop.host -a deviceCredential"))
+        #expect(lines.contains("defaults delete com.dkeepersun.macdesktop.host"))
+        #expect(lines.contains("/Applications/MacDesktop Host.app（请拖到废纸篓）"))
+
+        let reveal = try #require(views.compactMap { $0 as? NSButton }.first { $0.title == AppUninstall.revealButtonTitle })
+        #expect(reveal.keyEquivalent.isEmpty)
+        reveal.performClick(nil)
+        let files = leftovers.compactMap(\.file)
+        #expect(revealed == [files])
+        #expect(files.map { $0.path(percentEncoded: false) }.contains("/Applications/MacDesktop Host.app"))
+        // The preferences go with `defaults delete`: the Finder does not show the plist, which `cfprefsd` keeps.
+        #expect(!files.contains { $0.path(percentEncoded: false).contains("Preferences") })
+
+        // Nothing to show in the Finder: no button.
+        let keychainOnly = AppUninstall.makeLeftoversNotice([UninstallLeftover(line: "security delete-generic-password")])
+        let keychainViews = Self.descendants(of: try #require(keychainOnly.accessoryView))
+        #expect(!keychainViews.contains { ($0 as? NSButton)?.title == AppUninstall.revealButtonTitle })
+    }
+
+    private static func descendants(of view: NSView) -> [NSView] {
+        view.subviews + view.subviews.flatMap(descendants)
     }
 
     /// Without a controller to disconnect, the session row's alert only explains, with 「好」.
