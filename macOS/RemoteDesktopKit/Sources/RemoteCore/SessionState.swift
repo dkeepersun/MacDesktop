@@ -28,6 +28,7 @@ public enum SessionState: Equatable, Sendable {
             case .controllerDisconnected: "控制端断开了会话"
             case .hostDisconnected: "主机已下线，会话已结束"
             case .hostEndedSession: "Mac mini 上有人断开了会话"
+            case .hostUpdating: "Mac mini 正在安装更新，会话已结束"
             case .networkInterrupted, .networkPathChanged: "已断开（网络中断）"
             case .sharedDisplayChanged: "已断开（共享显示器已变化）"
             case .hostBusy: "已断开（主机已有会话）"

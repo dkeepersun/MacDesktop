@@ -340,6 +340,7 @@ func TestEveryEndReasonShowsTheAppsWording(t *testing.T) {
 	for reason, want := range map[disconnectReason]string{
 		reasonPeerEnded:              "会话已结束",
 		reasonHostEndedSession:       "Mac mini 上有人断开了会话",
+		reasonHostUpdating:           "Mac mini 正在安装更新，会话已结束",
 		reasonNetworkPathChanged:     "网络中断",
 		reasonControllerDisconnected: "控制端断开了会话",
 		reasonRelayNotConfigured:     "无法建立连接：直连不通，Go 服务没有配置 TURN 中继",
@@ -350,7 +351,7 @@ func TestEveryEndReasonShowsTheAppsWording(t *testing.T) {
 		}
 	}
 	// Every reason the Go service accepts has the App's wording.
-	for _, reason := range []disconnectReason{reasonPeerEnded, reasonHostDisconnected, reasonHostEndedSession,
+	for _, reason := range []disconnectReason{reasonPeerEnded, reasonHostDisconnected, reasonHostEndedSession, reasonHostUpdating,
 		reasonControllerDisconnected, reasonNetworkInterrupted, reasonNetworkPathChanged, reasonSharedDisplayChanged,
 		reasonHostBusy, reasonHostScreenRecordingMissing, reasonHostAccessibilityMissing, reasonHostPermissionsMissing,
 		reasonRelayNotConfigured, reasonRelayUnreachable} {

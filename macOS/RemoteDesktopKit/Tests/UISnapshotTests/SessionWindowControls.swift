@@ -285,26 +285,43 @@ extension SessionControlBar {
         try await waitUntil { !fixture.controller.keyboardCaptureActive }
     }
 
-    /// The corner notice shows in a window too, not only in full screen.
-    @Test func anUnstableNetworkShowsTheNoticeInAWindow() async throws {
+    /// The corner notice shows in a window too, not only in full screen (DKS-545). DKS-595 keeps it together with the
+    /// title's 「· 网络不稳定」 (DKS-498): while ICE is in its grace period both show at once, and both go when it
+    /// recovers.
+    @Test func anUnstableNetworkShowsTheCornerNoticeAndTheTitleSuffixTogether() async throws {
         let fixture = ControllerFixture()
         defer { fixture.finish() }
         try await fixture.connect(hosts: [host])
         try await fixture.startSession(with: host)
-        fixture.peer.onICEConnectivityChange?(.disconnected)
-        try await waitUntil { fixture.controller.isNetworkUnstable }
-        let presentation = SessionPresentation(defaults: fixture.defaults)
-        #expect(!presentation.isFullScreen)
-        let contents = try await Snapshot.contents(waitsForFocus: false) {
-            sessionContent(fixture, presentation: presentation).frame(width: 960, height: 540)
+        try await Snapshot.oneAtATime {
+            Accessibility.enable()
+            let window = sessionWindow(fixture, video: WebRTCVideo())
+            defer { window.contentView = nil }
+            #expect(!window.presentation.isFullScreen)
+            let content = try #require(window.contentView)
+            @MainActor func showsCornerNotice() -> Bool {
+                Accessibility.staticTexts(in: content).contains { $0.value == "网络不稳定" }
+            }
+            try await settle(content)
+            #expect(window.title == "书房的 Mac mini")
+            #expect(!showsCornerNotice())
+
+            fixture.peer.onICEConnectivityChange?(.disconnected)
+            try await waitUntil { fixture.controller.isNetworkUnstable && window.title == "书房的 Mac mini · 网络不稳定" }
+            try await settle(content)
+            #expect(showsCornerNotice())
+            #expect(window.title == "书房的 Mac mini · 网络不稳定")
+
+            fixture.peer.onICEConnectivityChange?(.restored)
+            try await waitUntil { !fixture.controller.isNetworkUnstable && window.title == "书房的 Mac mini" }
+            try await settle(content)
+            #expect(!showsCornerNotice())
         }
-        #expect(contents.contains("网络不稳定"))
-        fixture.peer.onICEConnectivityChange?(.restored)
     }
 
     private func sessionContent(_ fixture: ControllerFixture, presentation: SessionPresentation) -> some View {
         SessionWindowContent(controller: fixture.controller, video: WebRTCVideo(), presentation: presentation,
-                             isApplicationActive: { true }, reconnectEnded: {}, closeWindow: {}) {
+                             isApplicationActive: { true }, closeWindow: {}) {
             Color.black
         } permissions: {
             EmptyView()
@@ -317,7 +334,7 @@ extension SessionControlBar {
         window.isReleasedWhenClosed = false
         window.installContent(
             SessionWindowContent(controller: fixture.controller, video: video, presentation: window.presentation,
-                                 isApplicationActive: { true }, reconnectEnded: {}, closeWindow: {}) {
+                                 isApplicationActive: { true }, closeWindow: {}) {
                 RemoteDesktopPicture()
             } permissions: {
                 EmptyView()

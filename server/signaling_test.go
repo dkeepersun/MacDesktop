@@ -828,6 +828,7 @@ func TestSignalingRejectsDisallowedSessionEndReasons(t *testing.T) {
 		{roleController, "hostPermissionsMissing"},
 		{roleController, reasonHostDisconnected},
 		{roleController, reasonHostEndedSession},
+		{roleController, reasonHostUpdating},
 		{roleController, reasonControllerDisconnected},
 		{roleController, "unknownReason"},
 		{roleController, ""},

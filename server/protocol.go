@@ -48,6 +48,7 @@ const (
 	reasonPeerEnded                  disconnectReason = "peerEnded"
 	reasonHostDisconnected           disconnectReason = "hostDisconnected"
 	reasonHostEndedSession           disconnectReason = "hostEndedSession"
+	reasonHostUpdating               disconnectReason = "hostUpdating" // the host installs an update (DKS-595)
 	reasonControllerDisconnected     disconnectReason = "controllerDisconnected"
 	reasonNetworkInterrupted         disconnectReason = "networkInterrupted"
 	reasonNetworkPathChanged         disconnectReason = "networkPathChanged"
@@ -83,8 +84,8 @@ func (reason *disconnectReason) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	switch candidate := disconnectReason(value); candidate {
-	case reasonPeerEnded, reasonHostDisconnected, reasonHostEndedSession, reasonControllerDisconnected,
-		reasonNetworkInterrupted, reasonNetworkPathChanged, reasonSharedDisplayChanged, reasonHostBusy,
+	case reasonPeerEnded, reasonHostDisconnected, reasonHostEndedSession, reasonHostUpdating,
+		reasonControllerDisconnected, reasonNetworkInterrupted, reasonNetworkPathChanged, reasonSharedDisplayChanged, reasonHostBusy,
 		reasonHostPermissionsMissing, reasonHostScreenRecordingMissing, reasonHostAccessibilityMissing,
 		reasonRelayNotConfigured, reasonRelayUnreachable:
 		*reason = candidate

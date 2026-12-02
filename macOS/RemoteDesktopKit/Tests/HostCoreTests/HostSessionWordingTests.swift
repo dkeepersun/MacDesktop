@@ -9,6 +9,7 @@ import Testing
     (.peerEnded, "会话已结束"),
     (.hostDisconnected, "会话已结束"),
     (.hostEndedSession, "会话已结束"),
+    (.hostUpdating, "会话已结束"),
     (.networkInterrupted, "已断开（网络中断）"),
 ])
 func theHostSaysHowASessionEnded(reason: DisconnectReason, label: String) {

@@ -5,6 +5,7 @@ import Network
 import RemoteCore
 import Testing
 import TestSupport
+import WebRTC
 
 @MainActor private func isolatedDefaults() -> UserDefaults { MemoryDefaults() }
 
@@ -916,4 +917,53 @@ func panningLeavesAPictureThatFitsTheWindowInPlace(mode: SessionPanMode) {
     let origin = SessionPan.origin(for: mode, pointer: CGPoint(x: 399, y: 1), movement: CGVector(dx: 9, dy: -9),
                                    current: .zero, viewport: panViewport, content: CGSize(width: 300, height: 200))
     #expect(origin == .zero)
+}
+
+/// DKS-595: `ForceTURNRelay` is a test switch outside the settings window. Off unless set; set with `defaults write`,
+/// the next session's ICE uses only the TURN relay, and the diagnostics export records its value either way.
+@Test @MainActor func forceTURNRelayLimitsTheNextSessionToTheRelayAndIsInTheDiagnostics() async throws {
+    let defaults = MemoryDefaults()
+    let preferences = ControllerPreferences(defaults: defaults)
+    // The controller makes its peers this way (ControllerApp).
+    let factory = WebRTCSessionFactory(relayOnly: { preferences.forcesTURNRelay })
+    let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+    defer { try? FileManager.default.removeItem(at: directory) }
+
+    func exportedAppDetails() async throws -> String {
+        let exporter = DiagnosticExporter(role: .controller,
+                                          debugLog: RollingDebugLog(directory: directory.appending(path: "debug"))) {
+            _, _ in .system([])
+        }
+        var result: Result<URL, any Error>?
+        exporter.startExport(to: directory, version: "1.0", build: "1", sessionStatistics: nil,
+                             permissions: preferences.diagnosticLines, serverAddress: "localhost") { result = $0 }
+        await exporter.finishPendingWork()
+        let archive = try #require(result).get()
+        defer { try? FileManager.default.removeItem(at: archive) }
+        let unzip = Process()
+        let output = Pipe()
+        unzip.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
+        unzip.arguments = ["-p", archive.path, "app.txt"]
+        unzip.standardOutput = output
+        try unzip.run()
+        let data = output.fileHandleForReading.readDataToEndOfFile()
+        unzip.waitUntilExit()
+        try #require(unzip.terminationStatus == 0)
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    #expect(ControllerPreferences.Key.forceTURNRelay == "ForceTURNRelay")
+    #expect(!preferences.forcesTURNRelay)
+    let everyPath = try factory.makePeer(iceServers: [], codec: .h264)
+    defer { everyPath.close() }
+    #expect(WebRTCSessionFactory.iceTransportPolicy(of: everyPath) == .all)
+    #expect(try await exportedAppDetails().contains("\nForceTURNRelay：关\n"))
+
+    defaults.set(true, forKey: "ForceTURNRelay")
+    #expect(preferences.forcesTURNRelay)
+    let relayed = try factory.makePeer(iceServers: [], codec: .h264)
+    defer { relayed.close() }
+    #expect(WebRTCSessionFactory.iceTransportPolicy(of: relayed) == .relay)
+    #expect(try await exportedAppDetails().contains("\nForceTURNRelay：开（ICE 只走 TURN 中继）\n"))
 }

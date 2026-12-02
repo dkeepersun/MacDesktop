@@ -60,7 +60,7 @@ public enum HostSessionState: Equatable, Sendable {
     /// How the host says a session ended (DKS-541). `SessionState` names the Mac mini, where the host itself runs.
     static func endedLabel(_ reason: DisconnectReason) -> String {
         switch reason {
-        case .hostDisconnected, .hostEndedSession: "会话已结束"
+        case .hostDisconnected, .hostEndedSession, .hostUpdating: "会话已结束"
         default: SessionState.disconnected(reason).label
         }
     }
@@ -174,9 +174,8 @@ public enum HostSessionState: Equatable, Sendable {
     }
     /// When a session request last arrived, refused ones included, or a session last ended (DKS-504).
     @ObservationIgnored private(set) var lastSessionActivityAt: ContinuousClock.Instant?
-    /// The host is about to install an update (DKS-504): it reports `updating` and refuses every session request.
-    /// The Go service does not let a host end a session with `hostBusy`, so the refusal is `hostEndedSession`, as
-    /// for a controller the host disconnected a moment ago.
+    /// The host is about to install an update (DKS-504): it reports `updating` and refuses every session request
+    /// with `hostUpdating` (DKS-595), which the controller shows as the update.
     @ObservationIgnored var isUpdating = false {
         didSet { if isUpdating != oldValue { reportStatus() } }
     }
@@ -559,7 +558,7 @@ public enum HostSessionState: Equatable, Sendable {
         switch message.payload {
         case let .sessionStarted(id, _, _, _, _, _) where isUpdating:
             return Task { [send] in
-                try await send(SignalingMessage(.sessionEnded(sessionID: id, reason: .hostEndedSession)))
+                try await send(SignalingMessage(.sessionEnded(sessionID: id, reason: .hostUpdating)))
             }
         case let .sessionStarted(id, iceServers, name, installationID, reconnecting, _)
             where session == nil && admission == nil:
@@ -1266,9 +1265,10 @@ public enum HostSessionState: Equatable, Sendable {
         await cleanupTask?.value
     }
 
-    /// Ends the current session for an update the owner chose to install now (DKS-504).
+    /// Ends the current session for an update the owner chose to install now (DKS-504), with `hostUpdating` on the
+    /// input channel and to the Go service (DKS-595).
     func endForUpdate() -> Task<Void, Never>? {
-        endOnPurpose(.hostEndedSession)
+        endOnPurpose(.hostUpdating)
     }
 
     /// Ends the current session before the host signs out. Unlike shutdown, the engine keeps running.

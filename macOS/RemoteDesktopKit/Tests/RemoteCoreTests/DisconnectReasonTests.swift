@@ -37,9 +37,21 @@ import Testing
         #expect(reason.reportedToGoService == .networkInterrupted, "\(reason) stays in the App")
     }
     for reason in [DisconnectReason.peerEnded, .networkInterrupted, .networkPathChanged, .sharedDisplayChanged,
-                   .relayNotConfigured, .relayUnreachable] {
+                   .relayNotConfigured, .relayUnreachable, .hostUpdating] {
         #expect(reason.reportedToGoService == reason)
     }
+}
+
+/// DKS-595: the host's end for an update has its own wire value, in both directions, and is not a network failure
+/// the controller would reconnect after.
+@Test func hostUpdatingRoundTripsOnTheWire() throws {
+    let data = try Data(contentsOf: protocolFixtureRoot.appending(path: "signaling/session-ended-host-updating.json"))
+    let message = try JSONDecoder().decode(SignalingMessage.self, from: data)
+    #expect(message.payload == .sessionEnded(sessionID: "session-1", reason: .hostUpdating))
+    let encoded = try JSONEncoder().encode(SignalingMessage(.sessionEnded(sessionID: "session-1", reason: .hostUpdating)))
+    let json = try JSONSerialization.jsonObject(with: encoded) as? [String: String]
+    #expect(json == ["type": "sessionEnded", "sessionId": "session-1", "reason": "hostUpdating"])
+    #expect(!DisconnectReason.hostUpdating.isInterruption)
 }
 
 @Test func reasonFromANewerPeerIsShownAsOther() throws {
@@ -55,6 +67,7 @@ import Testing
     let labels: [DisconnectReason: String] = [
         .controllerDisconnected: "控制端断开了会话",
         .hostEndedSession: "Mac mini 上有人断开了会话",
+        .hostUpdating: "Mac mini 正在安装更新，会话已结束",
         .hostDisconnected: "主机已下线，会话已结束",
         .peerEnded: "会话已结束",
     ]

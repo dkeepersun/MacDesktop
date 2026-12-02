@@ -4,6 +4,8 @@ public enum DisconnectReason: String, Codable, Sendable {
     case peerEnded
     case hostDisconnected
     case hostEndedSession
+    /// The host ended the session, or refused it, to install an update (DKS-595).
+    case hostUpdating
     case controllerDisconnected
     case networkInterrupted
     case networkPathChanged

@@ -96,6 +96,9 @@ public struct ControllerSessionSettings: Equatable, Sendable {
         public static let scrollDirection = "sessionScrollDirection"
         public static let scrollSpeed = "sessionScrollSpeed"
         public static let matchesHostResolution = "sessionMatchesHostResolutionInFullScreen"
+        /// For testing the TURN relay (DKS-595): `defaults write com.dkeepersun.macdesktop.controller ForceTURNRelay
+        /// -bool YES` limits ICE to relayed candidates. Not in the settings window; see docs/testing.md.
+        public static let forceTURNRelay = "ForceTURNRelay"
     }
 
     public static let defaultLargeFileConfirmationBytes = FileTransferConfiguration.defaultConfirmationThresholdBytes
@@ -129,6 +132,15 @@ public struct ControllerSessionSettings: Equatable, Sendable {
         didSet { saveSession(from: oldValue) }
     }
     @ObservationIgnored public var onChange: (() -> Void)?
+
+    /// Whether the next session's ICE uses only the TURN relay (`ForceTURNRelay`, DKS-595). Read afresh each time, so
+    /// a `defaults write` takes effect with the next session.
+    public var forcesTURNRelay: Bool { defaults.bool(forKey: Key.forceTURNRelay) }
+
+    /// The test switches the diagnostics export records with the app's details (DKS-595).
+    public var diagnosticLines: [String] {
+        ["\(Key.forceTURNRelay)：" + (forcesTURNRelay ? "开（ICE 只走 TURN 中继）" : "关")]
+    }
 
     private let defaults: UserDefaults
 
