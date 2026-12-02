@@ -372,16 +372,14 @@ func (s *signaling) deleteShareCode(p *peer) {
 
 // reportShareCode tells a host that just registered which share code is current, and takes the host
 // away from the controllers of a code that no longer works with its credential: it signed in again
-// (revokeShareGrants). Only hosts that said they offer share codes are told. The caller holds s.mu.
+// (revokeShareGrants). Every host with a credential is told (DKS-593). The caller holds s.mu.
 func (s *signaling) reportShareCode(p *peer) {
 	if s.shareCodes == nil || p.credentialDigest == "" {
 		return
 	}
 	codeID := s.shareCodes.shareCodeID(p.id.installationID, p.credentialDigest)
 	s.revokeShareGrants(p.id.installationID, codeID, shareHostSignedInReason)
-	if p.supportsShareCodes {
-		p.send(shareCodeState{envelope: envelope{Type: typeShareCodeState}, CodeID: codeID})
-	}
+	p.send(shareCodeState{envelope: envelope{Type: typeShareCodeState}, CodeID: codeID})
 }
 
 // dropAccount removes every device of a deleted user like dropDevice, with revoke deleting the

@@ -4610,8 +4610,7 @@ private enum HostEndWhileSignalingIsDown: CaseIterable {
     signaling.connect(engine: engine, name: "mini", installationID: "h") { socket }
     try await waitFor { delays.count == 4 }
     #expect(delays == [.seconds(1), .seconds(2), .seconds(4), .seconds(1)])
-    let registration = SignalingMessage(.registerHost(name: "mini", installationID: "h"), sessionResume: .init(),
-                                        supportsShareCodes: true)
+    let registration = SignalingMessage(.registerHost(name: "mini", installationID: "h"), sessionResume: .init())
     #expect(socket.sent == [registration, registration, registration])
     #expect(engine.state == .disconnected(.networkInterrupted))
     #expect(engine.menuStatus(goService: signaling.connectionState).goService.detail == "连不上 · 网络连接已中断")
@@ -6456,7 +6455,6 @@ private func hostStates(in sent: [SignalingMessage]) -> [[HostStatus]] {
     signaling.connect(engine: engine, name: "Mac mini", installationID: "host-1") { socket }
     try await waitUntil { signaling.shareCode.available }
     #expect(signaling.shareCode.code == nil)
-    #expect(socket.sent.first?.supportsShareCodes == true)
 
     signaling.createShareCode()
     try await waitUntil { signaling.shareCode.code != nil }

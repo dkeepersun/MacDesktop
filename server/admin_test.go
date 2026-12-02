@@ -353,6 +353,7 @@ func TestAdminUpdateAfterServiceRestart(t *testing.T) {
 	configureTestRegistry(t)
 	oldService := startRegistryTestServer(t)
 	host, controller := connectTestDevices(t, oldService.URL)
+	expectShareCodeState(t, host)
 	startSession(t, host, controller)
 	oldPage := readAdminPage(t, oldService)
 	expectAdminRow(t, oldPage, "Mac mini", "主机", "在线")

@@ -148,13 +148,11 @@ type peer struct {
 	source          sourceEndpoint
 	// A host's credential digest, which its share code belongs to.
 	credentialDigest string
-	// A host that said it offers share codes (registration.SupportsShareCodes).
-	supportsShareCodes bool
-	signedOut          bool // its credential was revoked; the connection is closing
-	supportsResume     bool
-	resume             *sessionResume
-	outbox             chan any
-	cancel             context.CancelFunc
+	signedOut        bool // its credential was revoked; the connection is closing
+	supportsResume   bool
+	resume           *sessionResume
+	outbox           chan any
+	cancel           context.CancelFunc
 }
 
 type session struct {
@@ -576,7 +574,6 @@ func (s *signaling) register(p *peer, message *registration) error {
 	}
 	p.id = id
 	p.supportsResume = resume != nil
-	p.supportsShareCodes = message.SupportsShareCodes
 	if resume != nil && resume.SessionID != "" && resume.EndReason == nil {
 		p.resume = resume
 	}

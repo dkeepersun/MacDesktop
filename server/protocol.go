@@ -111,10 +111,8 @@ type registration struct {
 	Name           string `json:"name"`
 	InstallationID string `json:"installationId"`
 	// Issued by an account sign-in (POST /api/accounts/login). Every registration needs it (D-10).
-	DeviceCredential string `json:"deviceCredential,omitempty"`
-	// A host that offers share codes says so, and is then told about its code after registering.
-	SupportsShareCodes bool           `json:"supportsShareCodes,omitempty"`
-	SessionResume      *sessionResume `json:"sessionResume,omitempty"`
+	DeviceCredential string         `json:"deviceCredential,omitempty"`
+	SessionResume    *sessionResume `json:"sessionResume,omitempty"`
 	// A registration without a version counts as protocol 0 for the minimum version check (DKS-257).
 	ProtocolVersion int    `json:"protocolVersion,omitempty"`
 	AppVersion      string `json:"appVersion,omitempty"`

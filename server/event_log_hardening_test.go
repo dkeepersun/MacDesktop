@@ -81,7 +81,7 @@ func TestFieldsAClientControlsNeverCarryItsSecretsIntoTheLog(t *testing.T) {
 	rejected := c.connect(typeRegisterController, resume, "Old MacBook", credential, map[string]any{"osVersion": turn, "appVersion": temp})
 	expectCloseReason(t, rejected, invalidDeviceCredential, "device credential rejected")
 	host := c.connect(typeRegisterHost, "host-1", "Mac mini", hostCredential,
-		map[string]any{"supportsShareCodes": true, "osVersion": turn + " " + resume, "appVersion": temp, "resumeKey": resume})
+		map[string]any{"osVersion": turn + " " + resume, "appVersion": temp, "resumeKey": resume})
 	receiveType[shareCodeState](t, host, typeShareCodeState)
 	controller := c.connect(typeRegisterController, "controller-1", "MacBook", controllerCredential,
 		map[string]any{"osVersion": turn, "appVersion": temp, "resumeKey": resume})

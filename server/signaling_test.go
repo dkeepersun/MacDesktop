@@ -154,6 +154,15 @@ func connectSignedInDevices(t *testing.T, baseURL, hostCredential, controllerCre
 	return host, controller
 }
 
+// expectShareCodeState takes the shareCodeState a Go service with share codes sends a host right after it
+// registers (DKS-593: every host with a credential is told).
+func expectShareCodeState(t *testing.T, host *websocket.Conn) {
+	t.Helper()
+	if state := receive[shareCodeState](t, host); state.Type != typeShareCodeState {
+		t.Fatalf("the host first received %q; want %q", state.Type, typeShareCodeState)
+	}
+}
+
 func requestSession(t *testing.T, controller *websocket.Conn) {
 	t.Helper()
 	send(t, controller, sessionRequest{envelope: envelope{Type: typeSessionRequest}, HostInstallationID: "host-1"})

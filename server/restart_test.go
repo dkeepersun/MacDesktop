@@ -147,6 +147,7 @@ func TestSignalingPreservesLastSeenOnNormalRestart(t *testing.T) {
 		deviceInfo{Role: roleController, InstallationID: "controller-1", Name: "MacBook"})
 	baseURL, _, stop := startRegistryProcess(t)
 	host, controller := connectSignedInDevices(t, baseURL, credentials[0], credentials[1])
+	expectShareCodeState(t, host)
 	controllerDevice := device{Role: roleController, InstallationID: "controller-1", Name: "MacBook", Online: true}
 	hostDevice := device{Role: roleHost, InstallationID: "host-1", Name: "Mac mini", Online: true}
 	oldSession := startSession(t, host, controller)
@@ -188,6 +189,7 @@ func TestSignalingPreservesLastSeenOnNormalRestart(t *testing.T) {
 	hostDevice.Online = true
 	registerSignedIn(t, host, typeRegisterHost, hostDevice.InstallationID, hostDevice.Name, credentials[0])
 	expectDeviceList(t, controller, controllerDevice, hostDevice)
+	expectShareCodeState(t, host)
 	if newSession := startSession(t, host, controller); newSession == oldSession {
 		t.Fatal("a session from before restart was reused")
 	}
@@ -235,6 +237,7 @@ func TestSignalingRestoresRegistrationsButNotSessions(t *testing.T) {
 	configureTestRegistry(t)
 	initial := startRegistryTestServer(t)
 	host, controller := connectTestDevices(t, initial.URL)
+	expectShareCodeState(t, host)
 	hostDevice := device{Role: roleHost, InstallationID: "host-1", Name: "Mac mini", Online: true}
 	controllerDevice := device{Role: roleController, InstallationID: "controller-1", Name: "MacBook", Online: true}
 	oldSession := startSession(t, host, controller)
@@ -255,6 +258,7 @@ func TestSignalingRestoresRegistrationsButNotSessions(t *testing.T) {
 	hostDevice.Name = "Renamed Mac mini"
 	registerPeer(t, host, typeRegisterHost, hostDevice.InstallationID, hostDevice.Name)
 	expectDeviceList(t, observer, controllerDevice, observerDevice, hostDevice)
+	expectShareCodeState(t, host)
 	if newSession := startSession(t, host, observer); newSession == oldSession {
 		t.Fatal("a session from before restart was reused")
 	}
@@ -430,6 +434,7 @@ func TestSignalingSaveFailureKeepsExistingRegistrationAndSession(t *testing.T) {
 	dir := configureTestRegistry(t)
 	server := startRegistryTestServer(t)
 	host, controller := connectTestDevices(t, server.URL)
+	expectShareCodeState(t, host)
 	hostDevice := device{Role: roleHost, InstallationID: "host-1", Name: "Mac mini", Online: true}
 	controllerDevice := device{Role: roleController, InstallationID: "controller-1", Name: "MacBook", Online: true}
 	sessionID := startSession(t, host, controller)

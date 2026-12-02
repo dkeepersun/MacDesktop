@@ -355,8 +355,6 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
     public let sessionResume: SessionResume?
     /// The device credential an account sign-in issued, sent with a registration (D-10).
     public let deviceCredential: String?
-    /// A host says it offers share codes, so the Go service tells it which code is current after it registers.
-    public let supportsShareCodes: Bool
     public let protocolVersion: Int?
     public let appVersion: String?
     public let osVersion: String?
@@ -364,13 +362,12 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
 
     public init(
         _ payload: Payload, authorization: String? = nil, sessionResume: SessionResume? = nil,
-        deviceCredential: String? = nil, supportsShareCodes: Bool = false
+        deviceCredential: String? = nil
     ) {
         self.payload = payload
         self.authorization = authorization
         self.sessionResume = sessionResume
         self.deviceCredential = payload.isRegistration ? deviceCredential : nil
-        self.supportsShareCodes = payload.isRegistration && supportsShareCodes
         protocolVersion = payload.isRegistration ? Self.currentProtocolVersion : nil
         appVersion = payload.isRegistration ? Self.appVersion : nil
         osVersion = payload.isRegistration ? Self.osVersion : nil
@@ -379,7 +376,7 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case type, authorization, name, devices, iceServers, reason, sdp, candidate
         case controllerName, reconnecting, sessionResume, confirmInputChannel, open
-        case protocolVersion, appVersion, osVersion, deviceCredential, status, code, failed, temporary, supportsShareCodes
+        case protocolVersion, appVersion, osVersion, deviceCredential, status, code, failed, temporary
         case thumbnails
         case codeID = "codeId"
         case installationID = "installationId"
@@ -393,7 +390,6 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
         authorization = try fields.decodeIfPresent(String.self, forKey: .authorization)
         sessionResume = try fields.decodeIfPresent(SessionResume.self, forKey: .sessionResume)
         deviceCredential = try fields.decodeIfPresent(String.self, forKey: .deviceCredential)
-        supportsShareCodes = try fields.decodeIfPresent(Bool.self, forKey: .supportsShareCodes) ?? false
         protocolVersion = try fields.decodeIfPresent(Int.self, forKey: .protocolVersion)
         appVersion = try fields.decodeIfPresent(String.self, forKey: .appVersion)
         osVersion = try fields.decodeIfPresent(String.self, forKey: .osVersion)
@@ -511,7 +507,6 @@ public struct SignalingMessage: Codable, Equatable, Sendable {
             try fields.encode(name, forKey: .name)
             try fields.encode(installationID, forKey: .installationID)
             try fields.encodeIfPresent(deviceCredential, forKey: .deviceCredential)
-            if supportsShareCodes { try fields.encode(true, forKey: .supportsShareCodes) }
         case let .deviceList(devices):
             try fields.encode(devices, forKey: .devices)
         case let .sessionRequest(hostInstallationID, reconnecting):

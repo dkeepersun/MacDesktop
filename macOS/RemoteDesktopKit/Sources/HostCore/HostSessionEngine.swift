@@ -1155,8 +1155,7 @@ public enum HostSessionState: Equatable, Sendable {
                 }
                 try await connection.send(SignalingMessage(registration.payload, authorization: registration.authorization,
                                                             sessionResume: resume,
-                                                            deviceCredential: registration.deviceCredential,
-                                                            supportsShareCodes: registration.supportsShareCodes))
+                                                            deviceCredential: registration.deviceCredential))
                 self.startReportingStatus(on: connection)
                 self.thumbnails?.start(on: connection)
                 didRegister()

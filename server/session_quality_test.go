@@ -154,6 +154,7 @@ func TestQualityReportsOfASessionNoLongerAllowedEndIt(t *testing.T) {
 	c.signaling.shareCodes = c.store
 	c.signaling.mu.Unlock()
 	host, controller := connectTestDevices(t, c.server.URL)
+	expectShareCodeState(t, host)
 	id := startSession(t, host, controller)
 	// The controller signs in to another account behind the Go service's back: it no longer sees the
 	// host, so the session must not stand (DKS-520).

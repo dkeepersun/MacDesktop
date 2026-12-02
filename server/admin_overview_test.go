@@ -382,7 +382,7 @@ func TestShareCodeSessionsAreMarkedAndThePageHoldsNoSecret(t *testing.T) {
 	guestCredential := login("guest@example.com", "guest password", roleController, "guest-1", "Guest MacBook")
 	host := dialPeer(t, c.server)
 	send(t, host, map[string]any{"type": typeRegisterHost, "installationId": "host-1", "name": "Mac mini",
-		"deviceCredential": hostCredential, "supportsShareCodes": true})
+		"deviceCredential": hostCredential})
 	receiveType[shareCodeState](t, host, typeShareCodeState)
 	send(t, host, map[string]any{"type": typeCreateShareCode})
 	code := receiveType[shareCode](t, host, typeShareCode)

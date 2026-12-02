@@ -126,6 +126,7 @@ func TestSignalingReloadsTLSCertificateWithoutDisconnectingWebSockets(t *testing
 	expectDeviceList(t, controller, controllerDevice)
 	registerPeer(t, host, typeRegisterHost, hostDevice.InstallationID, hostDevice.Name)
 	expectDeviceList(t, controller, controllerDevice, hostDevice)
+	expectShareCodeState(t, host)
 	id := startSession(t, host, controller)
 
 	replaceTLSFile(t, certPath, secondCert)

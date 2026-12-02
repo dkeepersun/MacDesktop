@@ -138,7 +138,7 @@ public enum HostSignInNotice: Equatable, Sendable {
     public nonisolated static func registration(name: String, installationID: String,
                                                 deviceCredential: String? = nil) -> SignalingMessage {
         SignalingMessage(.registerHost(name: name, installationID: installationID),
-                         sessionResume: SessionResume(), deviceCredential: deviceCredential, supportsShareCodes: true)
+                         sessionResume: SessionResume(), deviceCredential: deviceCredential)
     }
 
     /// `nil` while signed in, or when there is nothing to explain about the account.
