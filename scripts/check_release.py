@@ -87,6 +87,21 @@ def check_pkg(work, pkg, name, cdhash):
     print(f"{pkg.name}: installs the DMG's app into /Applications, unsigned", flush=True)
 
 
+def check_update_archive(work, archive, name, version, build, cdhash):
+    """The Sparkle update archive holds the DMG's app itself, unpacked the way Sparkle does (ditto)."""
+    unpacked = work / f"{name}-zip"
+    subprocess.run(["ditto", "-x", "-k", archive, unpacked], check=True, timeout=120)
+    if sorted(path.name for path in unpacked.iterdir()) != [f"MacDesktop {name}.app"]:
+        raise ValueError(f"{archive.name}: must hold only MacDesktop {name}.app: {list(unpacked.iterdir())}")
+    app = unpacked / f"MacDesktop {name}.app"
+    info = plistlib.loads((app / "Contents/Info.plist").read_bytes())
+    if (info["CFBundleShortVersionString"], info["CFBundleVersion"]) != (version, build):
+        raise ValueError(f"{archive.name}: expected {version} ({build})")
+    if code_directory_hash(app) != cdhash:
+        raise ValueError(f"{archive.name}: the app differs from the one in the DMG")
+    print(f"{archive.name}: holds the DMG's app", flush=True)
+
+
 def check_server(work, release, version, build):
     for platform in PLATFORMS:
         name = f"MacDesktop-Server-{version}-{platform}"
@@ -118,7 +133,13 @@ if __name__ == "__main__":
     (release,) = work.iterdir()
     version = release.name
     revision = subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], text=True).strip()
+    # The update archives carry the build number; CI has no EdDSA key, so there are no appcasts.
+    host_archives = sorted(release.glob(f"MacDesktop-Host-{version}-*.zip"))
+    if len(host_archives) != 1:
+        raise ValueError(f"expected one MacDesktop-Host-{version}-<build>.zip, found {host_archives}")
+    archive_build = host_archives[0].stem.removeprefix(f"MacDesktop-Host-{version}-")
     expected = sorted([*(f"MacDesktop-{app}-{version}.{kind}" for app in ("Host", "Controller") for kind in ("dmg", "pkg")),
+                       *(f"MacDesktop-{app}-{version}-{archive_build}.zip" for app in ("Host", "Controller")),
                        *(f"MacDesktop-Server-{version}-{platform}.tar.gz" for platform in PLATFORMS), "SHA256SUMS"])
     if sorted(path.name for path in release.iterdir()) != expected:
         raise ValueError(f"release files differ from {expected}: {sorted(path.name for path in release.iterdir())}")
@@ -131,6 +152,10 @@ if __name__ == "__main__":
         for app in ("Host", "Controller"):
             build, cdhash = check_dmg(scratch, release / f"MacDesktop-{app}-{version}.dmg", app, version, revision)
             check_pkg(scratch, release / f"MacDesktop-{app}-{version}.pkg", app, cdhash)
+            if archive_build != build:
+                raise ValueError(f"update archives are named for build {archive_build}, the apps are {build}")
+            check_update_archive(scratch, release / f"MacDesktop-{app}-{version}-{archive_build}.zip", app,
+                                 version, build, cdhash)
             builds.add(build)
         if len(builds) != 1:
             raise ValueError(f"DMG build numbers differ: {sorted(builds)}")

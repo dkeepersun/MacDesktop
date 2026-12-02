@@ -1,40 +1,74 @@
 #!/usr/bin/env bash
-# Build the release artifacts: a DMG and a .pkg for each app, the Go service packages for
-# macOS, linux-amd64 and linux-arm64, and SHA256SUMS. See docs/release.md.
+# Build the release artifacts: a DMG, a .pkg and a Sparkle update archive (zip) for each app, the Go service
+# packages for macOS, linux-amd64 and linux-arm64, the two signed appcasts and SHA256SUMS. With --publish,
+# upload them to a GitHub Release of dkeepersun/MacDesktop. See docs/release.md and ADR 0007.
 set -euo pipefail
 
 repo_root="$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 notary_profile="${NOTARY_PROFILE:-mac-desktop-notary}"
+github_repo=dkeepersun/MacDesktop
 
 fail() {
     printf 'release: %s\n' "$*" >&2
     exit 1
 }
 
+usage() {
+    printf 'Usage: %s [--ci output-directory | --publish [--notes file]]\n' "$0" >&2
+    exit 2
+}
+
 out_root="$repo_root/dist/releases"
 ci=no
-case "$#:${1:-}" in
-    0:) ;;
-    2:--ci) ci=yes; out_root="$2" ;;
-    *)
-        printf 'Usage: %s [--ci output-directory]\n' "$0" >&2
-        exit 2
-        ;;
-esac
+publish=no
+notes_file=
+while (($#)); do
+    case $1 in
+        --ci) [[ $# -ge 2 ]] || usage; ci=yes; out_root=$2; shift 2 ;;
+        --publish) publish=yes; shift ;;
+        --notes) [[ $# -ge 2 ]] || usage; notes_file=$2; shift 2 ;;
+        *) usage ;;
+    esac
+done
+[[ $ci == no || $publish == no ]] || usage
+[[ -z $notes_file || $publish == yes ]] || usage
 [[ "${CODEX_SANDBOX:-}" != seatbelt ]] ||
     fail "Xcode signing is unavailable inside the Codex sandbox"
+if [[ -n $notes_file ]]; then
+    [[ -s $notes_file ]] || fail "发行说明文件不存在或是空的：$notes_file"
+fi
+
+build=$(date -u +%Y%m%d%H%M)
+revision=$(git -C "$repo_root" rev-parse --short HEAD)
+mkdir -p "$repo_root/.build" "$repo_root/.cache/xcode-home" "$out_root"
+work=$(mktemp -d "$repo_root/.build/release.XXXXXXXX")
+artifacts="$work/artifacts"
+mkdir "$artifacts"
+trap 'rm -rf "$work"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 unsigned_notice='the .pkg files are not signed and nothing is notarized'
 signing=()
 package_options=()
+expected_version=
+appcasts=no
 if [[ $ci == yes ]]; then
     # CI has no certificates: sign the apps ad hoc and never touch the keychain.
     signing=(CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM=)
     printf 'release: --ci signs the apps ad hoc; %s\n' "$unsigned_notice"
+    printf 'release: --ci 不读钥匙串里的 EdDSA 私钥，不生成 appcast\n'
 else
-    team=$(xcodebuild -project "$repo_root/macOS/RemoteDesktop.xcodeproj" -scheme Host -configuration Release \
-        -showBuildSettings 2>/dev/null | awk '$1 == "DEVELOPMENT_TEAM" && $2 == "=" && !found++ { print $3 }')
+    settings=$(xcodebuild -project "$repo_root/macOS/RemoteDesktop.xcodeproj" -scheme Host -configuration Release \
+        -showBuildSettings 2>/dev/null)
+    setting() {
+        awk -v name="$1" '$1 == name && $2 == "=" && !found++ { print $3 }' <<<"$settings"
+    }
+    team=$(setting DEVELOPMENT_TEAM)
+    expected_version=$(setting MARKETING_VERSION)
     [[ -n $team ]] || fail 'DEVELOPMENT_TEAM is not set in the Release configuration'
+    [[ -n $expected_version ]] || fail 'MARKETING_VERSION is not set in the Release configuration'
+    [[ ! -e $out_root/$expected_version ]] || fail "release already exists: $out_root/$expected_version"
     identities=$(security find-identity -v -p basic)
     identity() {
         awk -F'"' -v kind="$1: " -v team="($team)" \
@@ -60,17 +94,61 @@ else
     else
         printf 'release: no Developer ID Installer certificate for team %s: %s\n' "$team" "$unsigned_notice"
     fi
+
+    # The appcasts are signed with the EdDSA private key in the login keychain, which only
+    # scripts/setup-update-signing.sh creates or imports. Its public key is the one built into both apps.
+    sparkle="$work/sparkle"
+    python3 "$repo_root/scripts/sparkle_tools.py" "$sparkle" ||
+        fail '取不到 Sparkle 的命令行工具（见上面的原因），没有构建任何东西'
+    configured_key=$(awk '$1 == "SPARKLE_PUBLIC_ED_KEY" && $2 == "=" { print $3 }' \
+        "$repo_root/macOS/Config/Updates.xcconfig")
+    if keychain_key=$("$sparkle/generate_keys" -p 2>/dev/null) && [[ -n $keychain_key ]]; then
+        [[ $keychain_key == "$configured_key" ]] ||
+            fail "macOS/Config/Updates.xcconfig 里的 SPARKLE_PUBLIC_ED_KEY（${configured_key:-空}）和钥匙串里的" \
+                 "EdDSA 私钥不配对（它的公钥是 ${keychain_key}）。运行 scripts/setup-update-signing.sh 检查，" \
+                 '它会说明是该写入公钥还是该导入备份的私钥。'
+        appcasts=yes
+    elif [[ $publish == yes ]]; then
+        fail '登录钥匙串里没有 Sparkle 的 EdDSA 私钥，发布不了自动更新。先运行 scripts/setup-update-signing.sh' \
+             '（换了发布用的 Mac 时，用 scripts/setup-update-signing.sh --import <备份文件> 导入私钥）'
+    else
+        printf 'release: 登录钥匙串里没有 EdDSA 私钥，跳过 appcast，只出 DMG、.pkg 和 zip。要发自动更新，先运行 scripts/setup-update-signing.sh\n'
+    fi
 fi
 
-build=$(date -u +%Y%m%d%H%M)
-revision=$(git -C "$repo_root" rev-parse --short HEAD)
-mkdir -p "$repo_root/.build" "$repo_root/.cache/xcode-home" "$out_root"
-work=$(mktemp -d "$repo_root/.build/release.XXXXXXXX")
-artifacts="$work/artifacts"
-mkdir "$artifacts"
-trap 'rm -rf "$work"' EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
+tag=
+if [[ $publish == yes ]]; then
+    tag="v$expected_version-$build"
+    gh auth status >/dev/null 2>&1 || fail 'gh 没有登录 GitHub。先运行 gh auth login，然后重试'
+    changes=$(git -C "$repo_root" status --porcelain)
+    [[ -z $changes ]] ||
+        fail "工作区有未提交的改动或未跟踪的文件，发布只能从干净的提交构建。先提交或清理：" $'\n'"$changes"
+    commit=$(git -C "$repo_root" rev-parse HEAD)
+    gh api "repos/$github_repo/commits/$commit" --silent >/dev/null 2>&1 ||
+        fail "HEAD（${revision}）还不在 GitHub 上。先 git push，然后重试"
+    if tag_lookup=$(gh api "repos/$github_repo/git/ref/tags/$tag" --silent 2>&1); then
+        fail "tag $tag 已存在于 ${github_repo}。等一分钟换一个构建号再发布，或者先删掉这个 tag"
+    fi
+    [[ $tag_lookup == *"HTTP 404"* ]] || fail "查不到 tag $tag 是否已存在：$tag_lookup"
+fi
+
+# The release notes go into the GitHub Release and, signed, into both appcasts. Without --notes they are the
+# commit titles since the previous release tag (on --publish fetched first: the tags exist on GitHub).
+notes="$work/notes.md"
+if [[ -n $notes_file ]]; then
+    cp "$notes_file" "$notes"
+elif [[ $appcasts == yes ]]; then
+    if [[ $publish == yes ]]; then
+        git -C "$repo_root" fetch --quiet --tags origin || fail '取不到 GitHub 上的 tag，生成不了发行说明'
+    fi
+    if previous=$(git -C "$repo_root" describe --tags --abbrev=0 --match 'v[0-9]*' HEAD 2>/dev/null); then
+        titles=$(git -C "$repo_root" log --no-merges --format='- %s' "$previous..HEAD")
+        printf '%s 以来的变更：\n\n%s\n' "$previous" "${titles:-- 没有新的提交}" >"$notes"
+    else
+        printf '首个自动更新版本，提交 %s。\n' "$revision" >"$notes"
+    fi
+fi
+[[ $publish == no ]] || printf 'release: 构建前的检查都通过了，构建完发布到 %s 的 %s\n' "$github_repo" "$tag"
 
 version=
 for app in Host Controller; do
@@ -100,20 +178,80 @@ for app in Host Controller; do
         [[ ! -e $out_root/$version ]] || fail "release already exists: $out_root/$version"
     fi
     [[ $app_version == "$version" ]] || fail "$app version $app_version differs from Host version $version"
+    [[ -z $expected_version || $app_version == "$expected_version" ]] ||
+        fail "$app version $app_version differs from MARKETING_VERSION $expected_version"
 
-    # The DMG and the .pkg carry this same signed bundle.
+    # The DMG, the .pkg and the update archive carry this same signed bundle.
     "$repo_root/scripts/package.sh" ${package_options[@]+"${package_options[@]}"} "$bundle" "$artifacts"
+    ditto -c -k --sequesterRsrc --keepParent "$bundle" "$artifacts/MacDesktop-$app-$version-$build.zip"
 done
 
 printf '\n==> Go service packages\n'
 "$repo_root/scripts/build-server-package.sh" "$version" "$build" "$artifacts" \
     macos-universal linux-amd64 linux-arm64 >/dev/null
+
+feeds=()
+if [[ $appcasts == yes ]]; then
+    # Each release offers one update per app. Its archive is downloaded from this release's own assets,
+    # so an older release stays installable from its appcast while it was the latest.
+    download_prefix="https://github.com/$github_repo/releases/download/v$version-$build/"
+    for app in Host Controller; do
+        feed=$(tr '[:upper:]' '[:lower:]' <<<"appcast-$app.xml")
+        archive="MacDesktop-$app-$version-$build"
+        printf '\n==> %s\n' "$feed"
+        # generate_appcast embeds release notes named like the archive and signs the feed and the notes,
+        # because the apps set SURequireSignedFeed. No delta updates.
+        source="$work/$feed.source"
+        mkdir "$source"
+        cp "$artifacts/$archive.zip" "$source/"
+        cp "$notes" "$source/$archive.md"
+        "$sparkle/generate_appcast" --maximum-deltas 0 --embed-release-notes \
+            --download-url-prefix "$download_prefix" -o "$artifacts/$feed" "$source"
+        signature=$(python3 "$repo_root/scripts/check_appcast.py" "$artifacts/$feed" "$artifacts/$archive.zip" \
+            "$version" "$build" "$download_prefix") || fail "$feed 不能发布（见上面的原因）"
+        "$sparkle/sign_update" --verify "$artifacts/$feed" || fail "$feed 的签名验证不通过"
+        "$sparkle/sign_update" --verify "$artifacts/$archive.zip" "$signature" ||
+            fail "$archive.zip 的签名验证不通过"
+        feeds+=("$feed")
+    done
+fi
 (
     cd "$artifacts"
-    shasum -a 256 MacDesktop-* >SHA256SUMS
+    shasum -a 256 MacDesktop-* ${feeds[@]+"${feeds[@]}"} >SHA256SUMS
 )
 
 # Rename the completed directory so a failed build never publishes a partial release.
-python3 -c 'import os, sys; os.rename(sys.argv[1], sys.argv[2])' "$artifacts" "$out_root/$version"
-printf '\nRelease %s (%s): %s\n' "$version" "$build" "$out_root/$version"
+release="$out_root/$version"
+python3 -c 'import os, sys; os.rename(sys.argv[1], sys.argv[2])' "$artifacts" "$release"
+printf '\nRelease %s (%s): %s\n' "$version" "$build" "$release"
 printf 'GitHub Release tag: v%s-%s\n' "$version" "$build"
+[[ $publish == yes ]] || exit 0
+
+# Upload exactly these files: Sparkle finds the appcasts by name in the latest release.
+uploads=()
+for app in Host Controller; do
+    uploads+=("MacDesktop-$app-$version.dmg" "MacDesktop-$app-$version.pkg" "MacDesktop-$app-$version-$build.zip")
+done
+for platform in macos-universal linux-amd64 linux-arm64; do
+    uploads+=("MacDesktop-Server-$version-$platform.tar.gz")
+done
+uploads+=(appcast-host.xml appcast-controller.xml SHA256SUMS)
+present=$(cd "$release" && find . -mindepth 1 -maxdepth 1 -exec basename {} \; | LC_ALL=C sort)
+wanted=$(printf '%s\n' "${uploads[@]}" | LC_ALL=C sort)
+[[ $present == "$wanted" ]] ||
+    fail "$release 里的文件和要上传的清单不一致，没有发布。" $'\n'"目录里：$present"$'\n'"清单：$wanted"
+
+printf '\n==> GitHub Release %s\n' "$tag"
+# A draft is invisible to the apps until every file is uploaded; publishing creates the tag at this commit
+# and makes the release the latest one, whose appcasts the apps read.
+(
+    cd "$release"
+    gh release create "$tag" --repo "$github_repo" --draft --target "$commit" \
+        --title "${version}（${build}）" --notes-file "$notes" -- "${uploads[@]}"
+) || fail "上传没有完成，Release 还是草稿，App 看不到它。补传并发布：" $'\n' \
+    "  (cd '$release' && gh release upload $tag --repo $github_repo --clobber ${uploads[*]})" $'\n' \
+    "  gh release edit $tag --repo $github_repo --draft=false --latest" $'\n' \
+    "或者删掉草稿重新发布：gh release delete $tag --repo $github_repo --yes，再删掉 $release"
+gh release edit "$tag" --repo "$github_repo" --draft=false --latest >/dev/null ||
+    fail "文件都传上去了，但草稿没能发布。运行：gh release edit $tag --repo $github_repo --draft=false --latest"
+printf '已发布：https://github.com/%s/releases/tag/%s\n' "$github_repo" "$tag"

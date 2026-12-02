@@ -1,8 +1,11 @@
-"""Fake Xcode, signing, notarization, disk image and installer tools for test_package and test_release.
+"""Fake Xcode, signing, notarization, disk image, installer, Sparkle and GitHub tools for the release tests.
 
 Every call is appended to calls.jsonl in TEST_ROOT. The fakes write inspectable artifacts:
 - a component or product .pkg is a JSON description of what pkgbuild/productbuild received;
-- a disk image names the directory that holds the volume's files (TEST_ROOT/<app>-volume).
+- a disk image names the directory that holds the volume's files (TEST_ROOT/<app>-volume);
+- gh release create writes what it would upload to TEST_ROOT/github-release.json.
+Sparkle's generate_keys keeps its "login keychain" in TEST_ROOT/keychain.json (see add_key), never in a real
+keychain, and the fake keys are not EdDSA keys.
 Environment switches:
   TEST_IDENTITIES      "application,installer" (default), "application", "installer" or "" (none)
   TEST_PROFILE_MISSING notarytool history fails
@@ -13,15 +16,48 @@ Environment switches:
   TEST_FRAMEWORK_TEAM  team that signed the embedded WebRTC.framework
   TEST_CONTROLLER_VERSION  version of the Controller app that xcodebuild builds
   TEST_INTERRUPT_ATTACH    hdiutil attach sends SIGTERM to its parent
+  TEST_SPARKLE_DOWNLOAD_FAIL  the fake scripts/sparkle_tools.py (SPARKLE_TOOLS) cannot download Sparkle
+  TEST_NEW_PRIVATE_KEY     private key that generate_keys creates (default "new test key")
+  TEST_APPCAST_SWAP        generate_appcast swaps sparkle:version and sparkle:shortVersionString
+  TEST_APPCAST_UNSIGNED    generate_appcast leaves out the archive's signature
+  TEST_SIGNATURE_BAD       sign_update --verify rejects everything
+  TEST_GIT_STATUS          what git status --porcelain prints (default nothing: a clean worktree)
+  TEST_PREVIOUS_TAG        the release tag git describe finds (default v2.3.3-202512010000, "" for none)
+  TEST_GH_LOGGED_OUT       gh auth status fails
+  TEST_COMMIT_NOT_PUSHED   GitHub does not know HEAD
+  TEST_TAG_EXISTS          the release tag already exists on GitHub
+  TEST_UPLOAD_FAIL         gh release create fails while uploading
+  TEST_EXTRA_ARTIFACT      generate_appcast also leaves MacDesktop-Extra.txt next to the appcast
 """
 
+import base64
+import hashlib
+import json
 from pathlib import Path
 
 NAMES = ("xcodebuild", "security", "git", "date", "codesign", "go", "hdiutil", "stat", "xcrun",
-         "pkgbuild", "productbuild", "productsign", "spctl")
+         "pkgbuild", "productbuild", "productsign", "spctl", "gh")
 TEAM = "TESTTEAM01"
 APPLICATION = f"Developer ID Application: Test ({TEAM})"
 INSTALLER = f"Developer ID Installer: Test ({TEAM})"
+COMMIT = "ab123cd" + "0" * 33
+PREVIOUS_TAG = "v2.3.3-202512010000"
+COMMIT_TITLES = ["DKS-1 第一条改动 (#1)", "DKS-2 第二条改动 (#2)"]
+
+# Stands in for scripts/sparkle_tools.py: the "unpacked" Sparkle tools are links to the fake tool.
+SPARKLE_TOOLS = """import json, os, sys
+from pathlib import Path
+root = Path(os.environ["TEST_ROOT"])
+with open(root / "calls.jsonl", "a") as calls:
+    calls.write(json.dumps(["sparkle_tools.py", *sys.argv[1:]]) + "\\n")
+if os.environ.get("TEST_SPARKLE_DOWNLOAD_FAIL"):
+    print("Could not download Sparkle-2.10.1-for-Swift-Package-Manager.zip after 4 attempts", file=sys.stderr)
+    sys.exit(1)
+directory = Path(sys.argv[1])
+directory.mkdir(parents=True)
+for name in ("generate_keys", "generate_appcast", "sign_update"):
+    (directory / name).symlink_to(root / "bin/release-test-tool")
+"""
 
 
 def install(directory, python):
@@ -34,7 +70,18 @@ def install(directory, python):
         (directory / name).symlink_to(tool)
 
 
-def make_app(directory, scheme, version="2.3.4", build="202601020304", revision="ab123cd"):
+def public_key(private):
+    """The fake public key of a fake private key: 32 bytes in base64, shaped like Sparkle's."""
+    return base64.b64encode(hashlib.sha256(private.encode()).digest()).decode()
+
+
+def add_key(root, private="release test key"):
+    """Put a private key into the fake login keychain under root and return its public key."""
+    (Path(root) / "keychain.json").write_text(json.dumps({"private": private}))
+    return public_key(private)
+
+
+def make_app(directory, scheme, version="2.3.4", build="202601020304", revision="ab123cd", public_ed_key=""):
     """Write a minimal app bundle like the Release build of scheme."""
     import plistlib
     app = Path(directory) / f"MacDesktop {scheme}.app"
@@ -53,11 +100,15 @@ def make_app(directory, scheme, version="2.3.4", build="202601020304", revision=
         "CFBundleIdentifier": f"com.dkeepersun.macdesktop.{scheme.lower()}",
         "CFBundleExecutable": f"MacDesktop {scheme}",
         "LSMinimumSystemVersion": "15.0",
+        "SUPublicEDKey": public_ed_key,
+        "SURequireSignedFeed": True,
     }))
     return app
 
 
 SOURCE = r"""
+import base64
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -86,15 +137,45 @@ def tree(directory):
     return sorted(str(path.relative_to(directory)) for path in directory.rglob("*"))
 
 
+def keychain():
+    path = root / "keychain.json"
+    return json.loads(path.read_text()) if path.exists() else None
+
+
+def public_key(private):
+    return base64.b64encode(hashlib.sha256(private.encode()).digest()).decode()
+
+
+def signature(private, data):
+    return base64.b64encode(hashlib.sha512(private.encode() + data).digest()).decode()
+
+
 if tool == "git":
-    assert args[-3:] == ["rev-parse", "--short", "HEAD"], args
-    print("ab123cd")
+    assert args[0] == "-C" and Path(args[1]).resolve() == root.resolve(), args
+    command = args[2:]
+    previous = env("TEST_PREVIOUS_TAG", "v2.3.3-202512010000")
+    if command == ["rev-parse", "--short", "HEAD"]:
+        print("ab123cd")
+    elif command == ["rev-parse", "HEAD"]:
+        print("ab123cd" + "0" * 33)
+    elif command == ["status", "--porcelain"]:
+        print(env("TEST_GIT_STATUS", ""), end="")
+    elif command == ["fetch", "--quiet", "--tags", "origin"]:
+        pass
+    elif command == ["describe", "--tags", "--abbrev=0", "--match", "v[0-9]*", "HEAD"]:
+        if not previous:
+            print("fatal: No names found, cannot describe anything.", file=sys.stderr)
+            sys.exit(128)
+        print(previous)
+    else:
+        assert command == ["log", "--no-merges", "--format=- %s", f"{previous}..HEAD"], args
+        print("- DKS-1 第一条改动 (#1)\n- DKS-2 第二条改动 (#2)")
 elif tool == "date":
     assert args == ["-u", "+%Y%m%d%H%M"], args
     print("202601020304")
 elif tool == "xcodebuild":
     if "-showBuildSettings" in args:
-        print(f"    DEVELOPMENT_TEAM = {team}")
+        print(f"    DEVELOPMENT_TEAM = {team}\n    MARKETING_VERSION = 2.3.4")
         sys.exit()
     assert option("-configuration") == "Release", args
     scheme = option("-scheme")
@@ -103,8 +184,12 @@ elif tool == "xcodebuild":
     from release_test_tools import make_app
     products = Path(option("-derivedDataPath")) / "Build/Products/Release"
     version = env("TEST_CONTROLLER_VERSION", "2.3.4") if scheme == "Controller" else "2.3.4"
+    # Like the real build: SUPublicEDKey comes from macOS/Config/Updates.xcconfig.
+    xcconfig = root / "macOS/Config/Updates.xcconfig"
+    lines = xcconfig.read_text().splitlines() if xcconfig.exists() else []
+    key = next((line.split("=", 1)[1].strip() for line in lines if line.startswith("SPARKLE_PUBLIC_ED_KEY")), "")
     make_app(products, scheme, version, settings["CURRENT_PROJECT_VERSION"],
-             settings["MAC_DESKTOP_SOURCE_REVISION"])
+             settings["MAC_DESKTOP_SOURCE_REVISION"], key)
 elif tool == "security":
     assert args == ["find-identity", "-v", "-p", "basic"], args
     print('  1) 1111 "Apple Development: Test (PERSONAL01)"')
@@ -232,6 +317,101 @@ elif tool == "xcrun":
             target.write_text(json.dumps(product, ensure_ascii=False))
     else:
         assert args[:2] == ["stapler", "validate"], args
+elif tool == "generate_keys":
+    key = keychain()
+    if args == ["-p"]:
+        if not key:
+            print("ERROR! There is no existing EdDSA key in your keychain", file=sys.stderr)
+            sys.exit(1)
+        print(public_key(key["private"]))
+    elif args == []:
+        if not key:
+            key = {"private": env("TEST_NEW_PRIVATE_KEY", "new test key")}
+            (root / "keychain.json").write_text(json.dumps(key))
+        print(f"<key>SUPublicEDKey</key>\n<string>{public_key(key['private'])}</string>")
+    elif args[0] == "-x":
+        assert len(args) == 2, args
+        if not key:
+            sys.exit(1)
+        Path(args[1]).write_text(key["private"])
+    else:
+        assert args[0] == "-f" and len(args) == 2, args
+        if key:
+            print("ERROR! There is already a key in your keychain", file=sys.stderr)
+            sys.exit(1)
+        (root / "keychain.json").write_text(json.dumps({"private": Path(args[1]).read_text()}))
+elif tool == "generate_appcast":
+    import zipfile
+    key = keychain()
+    if not key:
+        print("Unable to find the private EdDSA key in your keychain", file=sys.stderr)
+        sys.exit(1)
+    assert option("--maximum-deltas") == "0" and "--embed-release-notes" in args, args
+    [archive] = Path(args[-1]).glob("*.zip")
+    notes = archive.with_suffix(".md")
+    notes = notes.read_text() if notes.exists() else ""
+    with zipfile.ZipFile(archive) as contents:
+        [plist] = [name for name in contents.namelist()
+                   if name.endswith(".app/Contents/Info.plist") and not name.startswith("__MACOSX")]
+        info = plistlib.loads(contents.read(plist))
+    build, version = info["CFBundleVersion"], info["CFBundleShortVersionString"]
+    if env("TEST_APPCAST_SWAP"):
+        build, version = version, build
+    # Like the real tool: an app whose SUPublicEDKey is not this key's gets no signature, and no error.
+    signed = info["SUPublicEDKey"] == public_key(key["private"]) and not env("TEST_APPCAST_UNSIGNED")
+    archive_signature = f' sparkle:edSignature="{signature(key["private"], archive.read_bytes())}"' if signed else ""
+    body = (
+        '<?xml version="1.0" standalone="yes"?><!-- sparkle-sign-warning:\nsigned by Sparkle\n-->'
+        '<rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle" version="2.0"><channel>'
+        f'<title>{info["CFBundleDisplayName"]}</title><item><title>{version}</title>'
+        f'<sparkle:version>{build}</sparkle:version>'
+        f'<sparkle:shortVersionString>{version}</sparkle:shortVersionString>'
+        f'<description sparkle:format="markdown"><![CDATA[{notes}]]></description>'
+        f'<enclosure url="{option("--download-url-prefix")}{archive.name}" length="{archive.stat().st_size}"'
+        f' type="application/octet-stream"{archive_signature}></enclosure></item></channel></rss>'
+    )
+    Path(option("-o")).write_text(
+        f"{body}<!-- sparkle-signatures:\nedSignature: {signature(key['private'], body.encode())}\n"
+        f"length: {len(body.encode())}\n-->\n"
+    )
+    if env("TEST_EXTRA_ARTIFACT"):
+        (Path(option("-o")).parent / "MacDesktop-Extra.txt").write_text("not in the upload list")
+elif tool == "sign_update":
+    assert args[0] == "--verify", args
+    key = keychain()
+    target = Path(args[1])
+    if target.suffix == ".xml":
+        body, _, trailer = target.read_text().partition("<!-- sparkle-signatures:")
+        valid = trailer.split()[1] == signature(key["private"], body.encode())
+    else:
+        valid = args[2] == signature(key["private"], target.read_bytes())
+    if env("TEST_SIGNATURE_BAD") or not valid:
+        print(f"Error: the signature of {target.name} is not valid", file=sys.stderr)
+        sys.exit(1)
+elif tool == "gh":
+    repository = "repos/dkeepersun/MacDesktop/"
+    if args[:2] == ["auth", "status"]:
+        sys.exit(1 if env("TEST_GH_LOGGED_OUT") else 0)
+    elif args[0] == "api":
+        assert args[1].startswith(repository) and args[2:] == ["--silent"], args
+        if args[1].startswith(repository + "commits/") and env("TEST_COMMIT_NOT_PUSHED"):
+            print("gh: No commit found for SHA (HTTP 422)", file=sys.stderr)
+            sys.exit(1)
+        if args[1].startswith(repository + "git/ref/tags/") and not env("TEST_TAG_EXISTS"):
+            print("gh: Not Found (HTTP 404)", file=sys.stderr)
+            sys.exit(1)
+    elif args[:2] == ["release", "create"]:
+        uploads = args[args.index("--") + 1:]
+        for name in uploads:
+            assert Path(name).is_file(), name
+        (root / "github-release.json").write_text(json.dumps({
+            "notes": Path(option("--notes-file")).read_text(), "uploads": uploads,
+        }, ensure_ascii=False))
+        if env("TEST_UPLOAD_FAIL"):
+            print("HTTP 502: upload failed", file=sys.stderr)
+            sys.exit(1)
+    else:
+        assert args[:2] == ["release", "edit"], args
 elif tool == "spctl":
     if env("TEST_SPCTL_REJECT"):
         print(f"{args[-1]}: rejected", file=sys.stderr)

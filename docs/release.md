@@ -12,21 +12,108 @@ scripts/release.sh
 dist/releases/<版本>/
   MacDesktop-Host-<版本>.dmg                       主机，拖拽安装
   MacDesktop-Host-<版本>.pkg                       主机，安装器向导，装到 /Applications
+  MacDesktop-Host-<版本>-<构建号>.zip              主机的更新包，Sparkle 自动更新时下载
   MacDesktop-Controller-<版本>.dmg                 控制端，拖拽安装
   MacDesktop-Controller-<版本>.pkg                 控制端，安装器向导
+  MacDesktop-Controller-<版本>-<构建号>.zip        控制端的更新包
   MacDesktop-Server-<版本>-macos-universal.tar.gz  Go 服务，arm64 + x86_64 通用二进制
   MacDesktop-Server-<版本>-linux-amd64.tar.gz      Go 服务，Linux x86_64（EC2 部署用的就是它）
   MacDesktop-Server-<版本>-linux-arm64.tar.gz      Go 服务，Linux aarch64
-  SHA256SUMS                                       上面 7 个文件的校验和
+  appcast-host.xml                                 主机的更新清单（有 EdDSA 私钥时才有）
+  appcast-controller.xml                           控制端的更新清单（同上）
+  SHA256SUMS                                       上面其他文件的校验和
 ```
 
 版本号取自 Xcode 工程的 `MARKETING_VERSION`，两个 App 必须一致。一次发布共用 UTC 构建时间（`YYYYMMDDHHmm`）作为构建号，两个 App、Go 服务的 `--version` 和服务端包里的 `VERSION` 都用它。「关于 MacDesktop Host」在主机菜单栏面板里，「关于 MacDesktop Controller」在控制端的 App 菜单里，两个面板都显示版本、构建号和 Git 提交短哈希。脚本拒绝覆盖已有的同版本目录，任何一步失败都不留下半成品。`dist/` 不进 Git。
+
+DMG、.pkg 和更新包里是同一个签好名的 App。更新包用 `ditto -c -k --sequesterRsrc --keepParent` 打包（Sparkle 文档推荐的写法），解开就是 `MacDesktop Host.app` 或 `MacDesktop Controller.app` 本身。
 
 在产物目录运行 `shasum -a 256 -c SHA256SUMS` 校验下载是否完整。
 
 ### 发到 GitHub Releases
 
-tag 用 `v<版本>-<构建号>`，例如 `v0.1.0-202611291903`。脚本最后一行会打印这个 tag。Release 的资源就是产物目录里的 8 个文件，文件名不改。
+`scripts/release.sh --publish` 构建完直接发布，见下一节「自动更新的发布」。tag 用 `v<版本>-<构建号>`，例如 `v0.1.0-202611291903`，标题用 `<版本>（<构建号>）`。Release 的资源就是产物目录里的 12 个文件，文件名不改。
+
+## 自动更新的发布
+
+主机和控制端用 Sparkle 2 自动更新（ADR 0007）。App 每 24 小时读一次最新 Release 里的更新清单（appcast），发现构建号更大的版本就下载对应的更新包：主机在没有**会话**、空闲 5 分钟后安装并重启，控制端在退出时安装。更新包和 appcast 都要用 EdDSA 私钥签名，App 只认 `macOS/Config/Updates.xcconfig` 里那个公钥签的更新。
+
+### 首次设置（dk 本人，只做一次）
+
+生成私钥是创建凭证，只能由 dk 在发布用的那台 Mac 上自己运行（DKS-505 第 1 步）：
+
+```bash
+scripts/setup-update-signing.sh
+```
+
+1. 脚本下载固定版本的 Sparkle 命令行工具（见下文），在**登录钥匙串**里生成 EdDSA 私钥（钥匙串里叫「Private key for signing Sparkle updates」）。macOS 弹窗问是否允许 `generate_keys` 访问钥匙串时，点「允许」。钥匙串里已经有私钥时不重新生成。
+2. 脚本把公钥写进 `macOS/Config/Updates.xcconfig` 的 `SPARKLE_PUBLIC_ED_KEY = …` 这一行，其他行不动。把这一行的改动提交并推送，之后构建的 App 才认这个密钥签的更新：
+
+   ```bash
+   git add macOS/Config/Updates.xcconfig && git commit -m "写入 Sparkle 更新签名公钥" && git push
+   ```
+
+3. **马上离线备份私钥**（见「私钥的备份和恢复」）。
+
+另外，发布用的 Mac 上要装好 GitHub CLI 并登录一次：`gh auth login`（账号要能在 `dkeepersun/MacDesktop` 建 Release）。
+
+### 每次发布
+
+在仓库根目录、`main` 的最新提交上（已推到 GitHub、工作区干净）运行：
+
+```bash
+scripts/release.sh --publish                     # 发行说明用上一个 tag 以来的提交标题
+scripts/release.sh --publish --notes notes.md    # 发行说明用自己写的 Markdown
+```
+
+脚本按顺序做这些事：
+
+1. **构建前检查**，缺哪项就报错并说明怎么补，不构建任何东西：Sparkle 工具能取到；登录钥匙串里有 EdDSA 私钥；它的公钥和 `Updates.xcconfig` 里的一致；`gh` 已登录；工作区没有未提交的改动或未跟踪的文件；HEAD 已经在 GitHub 上；tag `v<版本>-<构建号>` 还不存在。签名和公证的检查（上一节）照旧。
+2. **发行说明**：给了 `--notes` 就用这个文件；没给时先从 GitHub 取回 tag，用上一个 `v*` tag 到 HEAD 的提交标题生成，例如「v0.1.0-202611291903 以来的变更：」加一串 `- <提交标题>`。第一次发布没有上一个 tag 时，写「首个自动更新版本，提交 <短哈希>。」。同一份说明既是 Release 的正文，也签名嵌进两个 appcast（Sparkle 显示为 Markdown）。
+3. **构建和打包**：和不加 `--publish` 时一样，另外打两个更新包。
+4. **生成 appcast**：`generate_appcast --maximum-deltas 0 --embed-release-notes --download-url-prefix https://github.com/dkeepersun/MacDesktop/releases/download/v<版本>-<构建号>/`，不生成增量包。因为 App 设了 `SURequireSignedFeed`，`generate_appcast` 会给 appcast 本身签名，嵌进去的发行说明也在签名范围内。然后 `scripts/check_appcast.py` 检查 `sparkle:version` 是构建号、`sparkle:shortVersionString` 是版本、下载地址和长度对得上、更新包和 appcast 都有签名，再用 `sign_update --verify` 验一遍。任何一项不对就停下，不留产物。
+5. **发布**：核对产物目录正好是那 12 个文件，用 `gh release create v<版本>-<构建号> --draft` 建草稿并上传，全部传完后 `gh release edit --draft=false --latest` 发布，tag 这时才建在当前提交上。最后打印 Release 的地址。
+
+不加 `--publish` 时：有私钥就照样生成并检查 appcast（发行说明只看本地已有的 tag），不碰 GitHub；**没有私钥时跳过 appcast，打印一行提示，照常出 DMG、.pkg 和 zip，不报错**。`--ci` 不读钥匙串、不下载 Sparkle 工具、不生成 appcast。
+
+### 出错时怎么办
+
+| 提示 | 怎么办 |
+| -- | -- |
+| 登录钥匙串里没有 Sparkle 的 EdDSA 私钥 | 第一次发布：运行 `scripts/setup-update-signing.sh`。换了发布用的 Mac：用备份 `scripts/setup-update-signing.sh --import <备份文件>` |
+| `SPARKLE_PUBLIC_ED_KEY` 和钥匙串里的私钥不配对 | 运行 `scripts/setup-update-signing.sh`，它会说明是该写入公钥，还是钥匙串里是另一把私钥、该导入备份 |
+| gh 没有登录 GitHub | `gh auth login`，然后重新运行 |
+| 工作区有未提交的改动 | 提交或清理掉列出的文件，发布只能从干净的提交构建 |
+| HEAD 还不在 GitHub 上 | `git push` |
+| tag 已存在 | 构建号精确到分钟，等一分钟再运行；或者确认这个 tag 是误建的，删掉后重试 |
+| `release already exists: dist/releases/<版本>` | 同一个版本已经在本地打过包。确认不要了就删掉这个目录再运行 |
+| appcast 版本、下载地址或签名不对 | 不会发布。最常见的原因是 App 里的公钥和私钥不配对（`generate_appcast` 这时不报错，只是不签）：先运行 `scripts/setup-update-signing.sh` 检查 |
+| 上传没有完成，Release 还是草稿 | 草稿对 App 不可见。按提示运行 `gh release upload … --clobber` 补传，再 `gh release edit … --draft=false --latest`；或者 `gh release delete <tag> --repo dkeepersun/MacDesktop --yes` 删掉草稿，删掉 `dist/releases/<版本>` 后重新发布 |
+| 取不到 Sparkle 的命令行工具 | 网络问题，脚本已经重试过 3 次。稍后再运行；下载成功一次后缓存在 `.cache/downloads/`，以后不用联网 |
+
+发布后，在 Release 页面确认有 12 个文件，并用浏览器打开 `https://github.com/dkeepersun/MacDesktop/releases/latest/download/appcast-host.xml`，确认里面的 `sparkle:version` 是这次的构建号。真机上的更新验收见 DKS-505。
+
+### 私钥的备份和恢复
+
+私钥只在发布用那台 Mac 的登录钥匙串里。丢了它，已经装好的主机和控制端就认不出新版本，只能让每台**设备**手动重装一次（最晚在换 Developer ID 那次）。泄露了，拿到它的人可以给所有装好的 App 推送更新。所以：
+
+```bash
+scripts/setup-update-signing.sh --export ~/Desktop/macdesktop-update-key.txt   # 等同 Sparkle 的 generate_keys -x
+```
+
+导出的文件权限是 600。把它存进密码管理器或加密的 U 盘，然后删掉这个文件，不要留在磁盘上，更不能进仓库。脚本不会覆盖已有的文件。
+
+换一台 Mac 发布时，在新 Mac 上恢复：
+
+```bash
+scripts/setup-update-signing.sh --import <备份文件>   # 等同 Sparkle 的 generate_keys -f
+```
+
+新 Mac 的钥匙串里已经有另一把私钥时，脚本不导入，先在「钥匙串访问」里删掉「Private key for signing Sparkle updates」再运行。导入后脚本核对公钥和仓库里的一致。
+
+### Sparkle 命令行工具
+
+`generate_keys`、`generate_appcast`、`sign_update` 来自 App 链接的同一个 Sparkle 发布包：SwiftPM 下载的 `Sparkle-for-Swift-Package-Manager.zip`（当前 2.10.1），SHA-256 就是那个版本 `Package.swift` 里的 checksum。`scripts/sparkle_tools.py` 经 `scripts/cached_download.py` 下载（缓存在 `.cache/downloads/`，失败重试 3 次，SHA-256 不对就报错），每次运行解到临时目录，不依赖本机另装的 Sparkle。升级 Sparkle 时同时改 Xcode 工程和 `scripts/sparkle_tools.py` 的版本和 SHA-256，`scripts/test_update_signing.py` 检查两边一致。
 
 ## 签名和公证：两条路
 
@@ -74,7 +161,7 @@ xcrun notarytool store-credentials mac-desktop-notary --apple-id <你的 Apple I
 
 两个 App 都通过 SPM 链接 Sparkle 2（版本固定在 Xcode 工程里，当前 2.10.1；发布脚本用的 Sparkle 命令行工具必须是同一版本）。控制端（DKS-503）和主机（DKS-504）都已经启用自动更新。主机的 Info.plist 指向 `appcast-host.xml`，空闲 5 分钟后自己安装，见 `docs/ARCHITECTURE.md`「主机 App」。
 
-- **公钥**：`macOS/Config/Updates.xcconfig` 里只有一行 `SPARKLE_PUBLIC_ED_KEY =`，两个 App 的 Info.plist 用它填 `SUPublicEDKey`。值为空时 App 不启动 updater。生成密钥并写入公钥由 dk 运行 DKS-502 的设置脚本完成。
+- **公钥**：`macOS/Config/Updates.xcconfig` 里只有一行 `SPARKLE_PUBLIC_ED_KEY =`，两个 App 的 Info.plist 用它填 `SUPublicEDKey`。值为空时 App 不启动 updater。生成密钥并写入公钥由 dk 运行 `scripts/setup-update-signing.sh` 完成，见「自动更新的发布」。
 - **去掉 XPC 服务、重签 Sparkle**：两个 App 都不用 App Sandbox，用不到 Sparkle 的 Installer、Downloader 两个 XPC 服务。两个 target 的最后一个构建阶段「Prepare embedded Sparkle」运行 `scripts/prepare-embedded-sparkle.sh`：删掉 `Sparkle.framework` 里的 `XPCServices`，再用这次构建的签名身份（`EXPANDED_CODE_SIGN_IDENTITY`，Developer ID、Apple Development 或 CI 的 ad hoc 都一样）和 Hardened Runtime 重签 `Autoupdate`、`Updater.app` 和 framework 本身，之后 Xcode 才签整个 App。Xcode 自己只重签嵌入的 framework，不碰里面的这两个辅助程序，所以这一步不能省。`scripts/release.sh` 的 `OTHER_CODE_SIGN_FLAGS=--timestamp` 也会传给这一步。`release.sh` 和 `verify.sh` 给 `xcodebuild` 设了单独的 `CFFIXED_USER_HOME`，Xcode 又把它当作 `HOME` 传给构建阶段；在这个 `HOME` 下钥匙串搜索列表里只有系统钥匙串，`codesign` 找不到证书（DKS-539）。所以这一步用登录用户真正的主目录运行 `codesign`，和 Xcode 自己签名时看到的钥匙串一致。
 - **检查**：`scripts/check_app_bundle.py` 对每次构建检查 XPC 服务已经去掉；加 `--signed` 时再检查 `Autoupdate`、`Updater.app`、`Sparkle.framework` 和 App 是同一个签名者（团队和证书链，ad hoc 时都是 ad hoc），并且都开着 Hardened Runtime。`scripts/check_release.py`（`scripts/verify.sh --release-ci`）对 DMG 里的 App 做带 `--signed` 的检查。用真证书发布后，可以对产物再跑一次：`python3 scripts/check_app_bundle.py --signed "<挂载的 DMG>/MacDesktop Controller.app"`。
 
@@ -135,9 +222,9 @@ launchctl print "gui/$(id -u)/com.dkeepersun.macdesktop.server"
 
 ## 仓库内验证
 
-`scripts/verify.sh` 的「Packaging checks」用假的 `xcodebuild`、`security`、`codesign`、`hdiutil`、`pkgbuild`、`productbuild`、`productsign`、`notarytool`、`stapler`、`spctl` 跑发布脚本（`scripts/test_release.py`、`scripts/test_package.py`），覆盖文件名、DMG 和 .pkg 的内容、两条签名路径、公证失败和 Gatekeeper 拒绝；.pkg 的 preinstall 和 postinstall 用假的 `stat`、`pgrep`、`chown` 真跑一遍。三个服务端包用真的 Go 工具链构建，检查目录结构、Linux 二进制的架构，并运行 macOS 二进制的 `--version`。
+`scripts/verify.sh` 的「Packaging checks」用假的 `xcodebuild`、`security`、`codesign`、`hdiutil`、`pkgbuild`、`productbuild`、`productsign`、`notarytool`、`stapler`、`spctl` 跑发布脚本（`scripts/test_release.py`、`scripts/test_package.py`），覆盖文件名、DMG 和 .pkg 的内容、两条签名路径、公证失败和 Gatekeeper 拒绝；自动更新的部分用假的 Sparkle 工具（`generate_keys` 的「钥匙串」是测试临时目录里的一个文件）、假的 `gh` 和 `git` 覆盖：更新包和 appcast 的文件名和内容、tag 和标题、`--publish` 上传的文件清单、构建前的各项检查、没有私钥时照常出 DMG，以及 `scripts/check_appcast.py` 对一份真 `generate_appcast` 2.10.1 输出（用一次性测试密钥签的，`scripts/fixtures/sparkle-2.10.1-appcast.xml`）的检查。`scripts/test_update_signing.py` 用同样的假钥匙串和 `Updates.xcconfig` 副本跑设置脚本，并检查 Sparkle 工具的版本和 Xcode 工程一致、SHA-256 不对时报错；.pkg 的 preinstall 和 postinstall 用假的 `stat`、`pgrep`、`chown` 真跑一遍。三个服务端包用真的 Go 工具链构建，检查目录结构、Linux 二进制的架构，并运行 macOS 二进制的 `--version`。
 
-CI 运行 `scripts/verify.sh --release-ci`：真正构建两个 ad hoc 签名的 App 和全部产物，然后由 `scripts/check_release.py` 用真的工具检查：挂载 DMG 核对签名、版本和 WebRTC.framework 的加载路径；用 `pkgutil --expand-full` 展开 .pkg，核对装到 `/Applications`、不可重定位、没有签名、postinstall 用 `stat -f %Su /dev/console` 改所有者，以及包里的 App 和 DMG 里的是同一个（CDHash 相同）；解压三个服务端包，用 `file` 检查 Linux 二进制的架构，运行 macOS 二进制的 `--version`，并在临时用户目录下用模拟的 `launchctl` 执行包里的安装、升级和卸载脚本。真正的 LaunchAgent、Installer 安装和签名公证要在真机上验证。
+CI 运行 `scripts/verify.sh --release-ci`：真正构建两个 ad hoc 签名的 App 和全部产物，然后由 `scripts/check_release.py` 用真的工具检查：挂载 DMG 核对签名、版本和 WebRTC.framework 的加载路径；用 `pkgutil --expand-full` 展开 .pkg，核对装到 `/Applications`、不可重定位、没有签名、postinstall 用 `stat -f %Su /dev/console` 改所有者，以及包里的 App 和 DMG 里的是同一个（CDHash 相同）；用 `ditto -x -k` 解开两个更新包，核对里面只有这个 App、版本和构建号对、和 DMG 里的是同一个；解压三个服务端包，用 `file` 检查 Linux 二进制的架构，运行 macOS 二进制的 `--version`，并在临时用户目录下用模拟的 `launchctl` 执行包里的安装、升级和卸载脚本。CI 没有 EdDSA 私钥，不生成 appcast，也不登录 GitHub。真正的 LaunchAgent、Installer 安装、签名公证和 Sparkle 自动更新要在真机上验证。
 
 ## 购买开发者计划后：持续屏幕采集授权
 
