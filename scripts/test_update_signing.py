@@ -224,7 +224,7 @@ class SparkleToolsTest(unittest.TestCase):
     def test_a_checksum_mismatch_unpacks_nothing(self):
         with mock.patch("sys.stderr", new_callable=io.StringIO) as stderr:
             self.assertEqual(sparkle_tools.main([str(self.root / "tools")]), 1)
-        self.assertIn("Sparkle 2.10.1 的命令行工具取不到", stderr.getvalue())
+        self.assertIn(f"Sparkle {sparkle_tools.VERSION} 的命令行工具取不到", stderr.getvalue())
         self.assertIn(f"expected {sparkle_tools.SHA256}", stderr.getvalue())
         self.assertFalse((self.root / "tools").exists())
         self.assertFalse(cached_download.cached_path(sparkle_tools.CACHE_NAME, sparkle_tools.SHA256).exists())

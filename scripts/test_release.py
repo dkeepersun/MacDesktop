@@ -377,6 +377,7 @@ class ReleaseTest(unittest.TestCase):
             with self.subTest(name):
                 (self.root / "calls.jsonl").unlink(missing_ok=True)
                 (self.root / "keychain.json").unlink(missing_ok=True)
+                shutil.rmtree(self.root / "dist", ignore_errors=True)
                 if key:
                     self.add_key()
                 result = self.release("--publish", **env)

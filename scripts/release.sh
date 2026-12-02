@@ -192,8 +192,8 @@ printf '\n==> Go service packages\n'
 
 feeds=()
 if [[ $appcasts == yes ]]; then
-    # Each release offers one update per app. Its archive is downloaded from this release's own assets,
-    # so an older release stays installable from its appcast while it was the latest.
+    # Each appcast offers this release only. The apps read the appcast of the latest release, and its archive
+    # address names this release's tag, so it stays valid after newer releases.
     download_prefix="https://github.com/$github_repo/releases/download/v$version-$build/"
     for app in Host Controller; do
         feed=$(tr '[:upper:]' '[:lower:]' <<<"appcast-$app.xml")
@@ -201,12 +201,12 @@ if [[ $appcasts == yes ]]; then
         printf '\n==> %s\n' "$feed"
         # generate_appcast embeds release notes named like the archive and signs the feed and the notes,
         # because the apps set SURequireSignedFeed. No delta updates.
-        source="$work/$feed.source"
-        mkdir "$source"
-        cp "$artifacts/$archive.zip" "$source/"
-        cp "$notes" "$source/$archive.md"
+        feed_source="$work/$feed.source"
+        mkdir "$feed_source"
+        cp "$artifacts/$archive.zip" "$feed_source/"
+        cp "$notes" "$feed_source/$archive.md"
         "$sparkle/generate_appcast" --maximum-deltas 0 --embed-release-notes \
-            --download-url-prefix "$download_prefix" -o "$artifacts/$feed" "$source"
+            --download-url-prefix "$download_prefix" -o "$artifacts/$feed" "$feed_source"
         signature=$(python3 "$repo_root/scripts/check_appcast.py" "$artifacts/$feed" "$artifacts/$archive.zip" \
             "$version" "$build" "$download_prefix") || fail "$feed 不能发布（见上面的原因）"
         "$sparkle/sign_update" --verify "$artifacts/$feed" || fail "$feed 的签名验证不通过"
@@ -248,7 +248,7 @@ printf '\n==> GitHub Release %s\n' "$tag"
     cd "$release"
     gh release create "$tag" --repo "$github_repo" --draft --target "$commit" \
         --title "${version}（${build}）" --notes-file "$notes" -- "${uploads[@]}"
-) || fail "上传没有完成，Release 还是草稿，App 看不到它。补传并发布：" $'\n' \
+) || fail "上传没有完成。App 看不到草稿 Release；GitHub 上已经有这个草稿时，补传并发布：" $'\n' \
     "  (cd '$release' && gh release upload $tag --repo $github_repo --clobber ${uploads[*]})" $'\n' \
     "  gh release edit $tag --repo $github_repo --draft=false --latest" $'\n' \
     "或者删掉草稿重新发布：gh release delete $tag --repo $github_repo --yes，再删掉 $release"
