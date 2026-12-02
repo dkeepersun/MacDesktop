@@ -744,14 +744,17 @@ class DeploymentTest(unittest.TestCase):
     def test_unsupported_key_in_the_env_file_is_refused_by_name_before_any_change(self):
         self.assertEqual(self.install().returncode, 0)
         before = (self.config / "server.env").read_text()
-        (self.root / "systemctl.log").unlink()
-        self.set_deploy_env(f"MAC_DESKTOP_UNSUPPORTED_SETTING={'0' * 64}")
-        result = self.install()
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("unsupported line for MAC_DESKTOP_UNSUPPORTED_SETTING", result.stderr)
-        self.assertNotIn("0" * 64, result.stderr)
-        self.assertEqual((self.config / "server.env").read_text(), before)
-        self.assertEqual(self.systemctl_calls(), [])
+        # MAC_DESKTOP_ACCESS_KEY is the one a deploy.env from before DKS-266 still has (DKS-593).
+        for key in ("MAC_DESKTOP_ACCESS_KEY", "MAC_DESKTOP_UNSUPPORTED_SETTING"):
+            with self.subTest(key=key):
+                (self.root / "systemctl.log").unlink(missing_ok=True)
+                self.set_deploy_env(f"{key}={'0' * 64}")
+                result = self.install()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f"unsupported line for {key}", result.stderr)
+                self.assertNotIn("0" * 64, result.stderr)
+                self.assertEqual((self.config / "server.env").read_text(), before)
+                self.assertEqual(self.systemctl_calls(), [])
 
     def test_minimum_versions_are_written_to_the_service_environment(self):
         self.set_deploy_env("MAC_DESKTOP_MIN_PROTOCOL_VERSION=1", "MAC_DESKTOP_MIN_APP_VERSION=0.2")
