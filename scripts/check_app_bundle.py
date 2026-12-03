@@ -1,6 +1,8 @@
-"""Check the resources macOS reads from a built app bundle, and with --signed its Sparkle signatures."""
+"""Check the resources macOS reads from a built app bundle, and with --signed its Sparkle signatures and that no
+code in it allows debugging."""
 
 import argparse
+import os
 import plistlib
 import re
 import subprocess
@@ -40,6 +42,55 @@ def check_sparkle_signatures(app: Path) -> None:
             raise ValueError(f"{path.relative_to(app)} is signed by {signer}, the app by {app_signer}")
         if not runtime:
             raise ValueError(f"{path.relative_to(app)} must be signed with Hardened Runtime")
+
+
+DEBUG_ENTITLEMENTS = ("com.apple.security.get-task-allow", "get-task-allow")
+MACH_O_MAGIC = {bytes.fromhex(magic) for magic in ("feedface", "feedfacf", "cefaedfe", "cffaedfe", "cafebabe",
+                                                    "cafebabf")}
+
+
+def bundle_code(app: Path) -> list[Path]:
+    """The app and every Mach-O file in it (the executables of nested apps and frameworks, helper tools), not
+    following symbolic links. Resource bundles without code are not code."""
+    code = [app]
+    for directory, directories, files in os.walk(app):
+        directory = Path(directory)
+        directories.sort()
+        for name in sorted(files):
+            path = directory / name
+            if path.is_symlink():
+                continue
+            with path.open("rb") as file:
+                if file.read(4) in MACH_O_MAGIC:
+                    code.append(path)
+    return code
+
+
+def check_no_debug_entitlement(app: Path) -> None:
+    """No code in the bundle lets another process attach a debugger (DKS-646). Xcode injects get-task-allow
+    when it signs for development; notarization rejects it, and it would lend the Host's screen recording and
+    accessibility permissions to whoever attaches."""
+    app = app.resolve()
+    seen = set()
+    debuggable = []
+    for path in bundle_code(app):
+        display = subprocess.run(["codesign", "--display", "--entitlements", "-", "--xml", path],
+                                 capture_output=True, timeout=30)
+        executable = re.search(rb"^Executable=(.*)$", display.stderr, re.MULTILINE)
+        if display.returncode or executable is None:
+            raise ValueError(f"cannot read the entitlements of {path.relative_to(app.parent)}: "
+                             f"{display.stderr.decode(errors='replace').strip()}")
+        executable = Path(executable.group(1).decode()).resolve()
+        if executable in seen:
+            continue
+        seen.add(executable)
+        entitlements = plistlib.loads(display.stdout) if display.stdout.strip() else {}
+        for key in DEBUG_ENTITLEMENTS:
+            if entitlements.get(key):
+                debuggable.append(f"  {executable.relative_to(app.parent)}: {key} = {entitlements[key]!r}")
+    if debuggable:
+        raise ValueError("release code must not allow a debugger to attach (get-task-allow):\n"
+                         + "\n".join(debuggable))
 
 
 def check_app_bundle(app: Path, signed: bool = False) -> None:
@@ -97,14 +148,22 @@ def check_app_bundle(app: Path, signed: bool = False) -> None:
 
     if signed:
         check_sparkle_signatures(app)
+        check_no_debug_entitlement(app)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--signed", action="store_true", help="also check the signatures of Sparkle's helpers")
+    checks = parser.add_mutually_exclusive_group()
+    checks.add_argument("--signed", action="store_true",
+                        help="also check the signatures of Sparkle's helpers and that no code allows debugging")
+    checks.add_argument("--debug-entitlements", action="store_true",
+                        help="only check that no code in the app allows a debugger to attach (get-task-allow)")
     parser.add_argument("app", type=Path)
     arguments = parser.parse_args()
     try:
-        check_app_bundle(arguments.app, signed=arguments.signed)
+        if arguments.debug_entitlements:
+            check_no_debug_entitlement(arguments.app)
+        else:
+            check_app_bundle(arguments.app, signed=arguments.signed)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         sys.exit(f"{arguments.app}: {error}")

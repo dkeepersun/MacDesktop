@@ -142,6 +142,7 @@ scripts/setup-update-signing.sh --import <备份文件>   # 等同 Sparkle 的 g
 - 没有证书时，脚本打印一行 `release: no Developer ID Installer certificate for team …: the .pkg files are not signed and nothing is notarized`，照常产出全部文件。
 - 公证凭证存在钥匙串的 keychain profile 里，名字默认 `mac-desktop-notary`，可以用环境变量 `NOTARY_PROFILE=<名字>` 换。仓库里不保存任何凭证。
 - CI（`scripts/verify.sh --release-ci`）不碰钥匙串：App 用 ad hoc 签名，走「没有证书」这条路。
+- 三种签名下发布包里的代码都不带调试权限 `com.apple.security.get-task-allow`（DKS-646）。Xcode 用 Apple Development 或 ad hoc 签名时默认会加上它（`CODE_SIGN_INJECT_BASE_ENTITLEMENTS`），带着它公证会被拒，本机其他进程也能挂调试器到主机上、借用它的屏幕录制和辅助功能授权。所以工程的 Release 配置设了 `CODE_SIGN_INJECT_BASE_ENTITLEMENTS = NO`，Debug 不变，本地调试照常能挂调试器。`release.sh` 每构建完一个 App 就用 `scripts/check_app_bundle.py --debug-entitlements` 检查 App 和里面每一段代码（Sparkle 的 `Autoupdate`、`Updater.app`、framework 本身，WebRTC.framework），有一个带这个权限就报错，不打包。去掉这个权限不改变指定要求（designated requirement），已有的屏幕录制和辅助功能授权照样有效。
 
 ### 没签名的 .pkg 怎么打开
 
@@ -175,7 +176,7 @@ xcrun notarytool store-credentials mac-desktop-notary --apple-id <你的 Apple I
 
 - **公钥**：`macOS/Config/Updates.xcconfig` 里只有一行 `SPARKLE_PUBLIC_ED_KEY =`，两个 App 的 Info.plist 用它填 `SUPublicEDKey`。值为空时 App 不启动 updater。公钥里的 `//` 写成 `/$()/`（xcconfig 的 `//` 是注释）；`release.sh` 用 `xcodebuild -showBuildSettings` 读出的值和钥匙串里的私钥比对，也就是 App 里实际会有的公钥。生成密钥并写入公钥由 dk 运行 `scripts/setup-update-signing.sh` 完成，见「自动更新的发布」。
 - **去掉 XPC 服务、重签 Sparkle**：两个 App 都不用 App Sandbox，用不到 Sparkle 的 Installer、Downloader 两个 XPC 服务。两个 target 的最后一个构建阶段「Prepare embedded Sparkle」运行 `scripts/prepare-embedded-sparkle.sh`：删掉 `Sparkle.framework` 里的 `XPCServices`，再用这次构建的签名身份（`EXPANDED_CODE_SIGN_IDENTITY`，Developer ID、Apple Development 或 CI 的 ad hoc 都一样）和 Hardened Runtime 重签 `Autoupdate`、`Updater.app` 和 framework 本身，之后 Xcode 才签整个 App。Xcode 自己只重签嵌入的 framework，不碰里面的这两个辅助程序，所以这一步不能省。`scripts/release.sh` 的 `OTHER_CODE_SIGN_FLAGS=--timestamp` 也会传给这一步。`release.sh` 和 `verify.sh` 给 `xcodebuild` 设了单独的 `CFFIXED_USER_HOME`，Xcode 又把它当作 `HOME` 传给构建阶段；在这个 `HOME` 下钥匙串搜索列表里只有系统钥匙串，`codesign` 找不到证书（DKS-539）。所以这一步用登录用户真正的主目录运行 `codesign`，和 Xcode 自己签名时看到的钥匙串一致。
-- **检查**：`scripts/check_app_bundle.py` 对每次构建检查 XPC 服务已经去掉；加 `--signed` 时再检查 `Autoupdate`、`Updater.app`、`Sparkle.framework` 和 App 是同一个签名者（团队和证书链，ad hoc 时都是 ad hoc），并且都开着 Hardened Runtime。`scripts/check_release.py`（`scripts/verify.sh --release-ci`）对 DMG 里的 App 做带 `--signed` 的检查。用真证书发布后，可以对产物再跑一次：`python3 scripts/check_app_bundle.py --signed "<挂载的 DMG>/MacDesktop Controller.app"`。
+- **检查**：`scripts/check_app_bundle.py` 对每次构建检查 XPC 服务已经去掉；加 `--signed` 时再检查 `Autoupdate`、`Updater.app`、`Sparkle.framework` 和 App 是同一个签名者（团队和证书链，ad hoc 时都是 ad hoc），并且都开着 Hardened Runtime，App 里任何代码都不带 `get-task-allow`。`scripts/check_release.py`（`scripts/verify.sh --release-ci`）对 DMG 里的 App 做带 `--signed` 的检查。用真证书发布后，可以对产物再跑一次：`python3 scripts/check_app_bundle.py --signed "<挂载的 DMG>/MacDesktop Controller.app"`。
 
 ## 安装主机和控制端
 

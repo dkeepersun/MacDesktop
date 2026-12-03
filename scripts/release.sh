@@ -188,6 +188,12 @@ for app in Host Controller; do
     [[ -z $expected_version || $app_version == "$expected_version" ]] ||
         fail "$app version $app_version differs from MARKETING_VERSION $expected_version"
 
+    # Xcode adds get-task-allow to code it signs for development unless the Release configuration turns that off
+    # (CODE_SIGN_INJECT_BASE_ENTITLEMENTS = NO). Notarization rejects it, and on the Host it would lend screen
+    # recording and accessibility to any process that attaches a debugger (DKS-646).
+    python3 "$repo_root/scripts/check_app_bundle.py" --debug-entitlements "$bundle" ||
+        fail "$product 里有允许调试器附加的代码（get-task-allow，见上面），没有打包"
+
     # The DMG, the .pkg and the update archive carry this same signed bundle.
     "$repo_root/scripts/package.sh" ${package_options[@]+"${package_options[@]}"} "$bundle" "$artifacts"
     ditto -c -k --sequesterRsrc --keepParent "$bundle" "$artifacts/MacDesktop-$app-$version-$build.zip"
