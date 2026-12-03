@@ -103,8 +103,9 @@ else
     sparkle="$work/sparkle"
     python3 "$repo_root/scripts/sparkle_tools.py" "$sparkle" ||
         fail '取不到 Sparkle 的命令行工具（见上面的原因），没有构建任何东西'
-    configured_key=$(awk '$1 == "SPARKLE_PUBLIC_ED_KEY" && $2 == "=" { print $3 }' \
-        "$repo_root/macOS/Config/Updates.xcconfig")
+    # The public key as Xcode resolves it from macOS/Config/Updates.xcconfig, which is what goes into both apps'
+    # SUPublicEDKey: Xcode reads "//" as the start of a comment, so a key written with a bare "//" is cut short.
+    configured_key=$(setting SPARKLE_PUBLIC_ED_KEY)
     if keychain_key=$("$sparkle/generate_keys" --account "$sparkle_account" -p 2>/dev/null) &&
         [[ -n $keychain_key ]]; then
         [[ $keychain_key == "$configured_key" ]] ||

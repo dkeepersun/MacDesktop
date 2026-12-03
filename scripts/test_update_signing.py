@@ -26,6 +26,17 @@ import sparkle_tools
 
 REPO = Path(__file__).resolve().parents[1]
 XCCONFIG = "macOS/Config/Updates.xcconfig"
+# A fake private key whose fake public key contains "///".
+SLASHES_KEY = "key 3947"
+
+
+def xcode_value(xcconfig, name="SPARKLE_PUBLIC_ED_KEY"):
+    """The value Xcode gives `name` in the text of an xcconfig: "//" starts a comment, "$()" expands to nothing."""
+    for line in xcconfig.splitlines():
+        setting, equals, value = line.split("//", 1)[0].partition("=")
+        if equals and setting.strip() == name:
+            return value.replace("$()", "").strip()
+    return None
 
 
 class SetupUpdateSigningTest(unittest.TestCase):
@@ -121,6 +132,23 @@ class SetupUpdateSigningTest(unittest.TestCase):
         self.assertIn(f"已经有另一个公钥 {committed}", result.stderr)
         self.assertIn("--import <备份文件>", result.stderr)
         self.assertEqual(self.xcconfig.read_text(), f"SPARKLE_PUBLIC_ED_KEY = {committed}\n")
+
+    def test_a_public_key_with_slashes_is_written_so_xcode_reads_it_whole(self):
+        # About 1 in 100 base64 keys contains "//", which Xcode reads as the start of a comment: written bare,
+        # the apps would get a key cut short there and generate_appcast would silently leave the archives
+        # unsigned (DKS-505).
+        key = tools.public_key(SLASHES_KEY)
+        self.assertIn("///", key)
+        result = self.setup(TEST_NEW_PRIVATE_KEY=SLASHES_KEY)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        line = f"SPARKLE_PUBLIC_ED_KEY = {key.replace('///', '/$()/$()/')}\n"
+        self.assertEqual(self.xcconfig.read_text(), self.original.replace("SPARKLE_PUBLIC_ED_KEY =\n", line))
+        self.assertEqual(xcode_value(self.xcconfig.read_text()), key)
+        self.assertIn("/$()/", result.stdout)
+
+        again = self.setup()
+        self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
+        self.assertIn("已经是这个公钥，不用改", again.stdout)
 
     def test_without_the_line_nothing_is_written(self):
         self.xcconfig.write_text("OTHER_SETTING = 1\n")

@@ -18,3 +18,10 @@ erl_crash.dump
 
 # Release artifacts from scripts/release.sh
 dist/
+
+# Agent tooling installed on dk's Mac, not part of the project. Untracked, it would stop
+# scripts/release.sh --publish, which only publishes from a clean worktree (DKS-505).
+.agents/
+skills-lock.json
+.claude/ops/
+.claude/skills/
