@@ -163,6 +163,10 @@ fi
 
 mv -f "$work/new-binary" "$binary"
 mv -f "$new_plist" "$plist"
+# The owner setup code from before the admin opened accounts (ADR 0005); nothing reads it any more.
+if [[ -n $data ]]; then
+    rm -f -- "$data/owner-setup-code"
+fi
 # The admin console's address on this Mac, from the address the Go service reports it listens on.
 admin_console_address() {
     local listening scheme port host

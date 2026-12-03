@@ -336,8 +336,9 @@ func (s *signaling) connect(w http.ResponseWriter, r *http.Request) {
 			message, _ = decodeMessage(data)
 		}
 		if registration, ok := message.(*registration); ok && s.minimumVersion.rejects(registration) {
-			log.Printf("signaling registration from %s uses protocol %d; minimum is %d",
-				r.RemoteAddr, registration.ProtocolVersion, s.minimumVersion.protocol)
+			// Neither the address (DKS-647) nor the installation ID, which is not checked yet and may be long.
+			log.Printf("signaling registration of a %s uses protocol %d; minimum is %d",
+				registrationRole(registration.Type), registration.ProtocolVersion, s.minimumVersion.protocol)
 			conn.Close(upgradeRequired, s.minimumVersion.closeReason())
 			return
 		}
@@ -345,7 +346,9 @@ func (s *signaling) connect(w http.ResponseWriter, r *http.Request) {
 		if err := s.handle(p, message); err != nil {
 			var rejected *registrationRejected
 			if errors.As(err, &rejected) {
-				log.Printf("signaling registration from %s rejected: %s", r.RemoteAddr, rejected.reason)
+				// The event log records the device it claims to be and where it came from; the journal does not
+				// (DKS-647).
+				log.Printf("signaling registration rejected: %s", rejected.reason)
 				if registration, ok := message.(*registration); ok {
 					s.recordRejectedRegistration(p, registration, rejected)
 				}
