@@ -457,13 +457,18 @@ class ReleaseTest(unittest.TestCase):
 
 class CleanWorktreeTest(unittest.TestCase):
     def test_agent_tooling_on_the_release_mac_does_not_block_publishing(self):
-        # release.sh --publish refuses untracked files. These are installed on dk's Mac and never committed
+        # release.sh --publish refuses untracked files. These live only on dk's Mac and are never committed
         # (DKS-505).
-        for path in (".agents/skills/example/SKILL.md", "skills-lock.json", ".claude/ops/runbook.md",
-                     ".claude/skills/example"):
+        for path in (".claude/ops/runbook.md", ".claude/skills/example"):
             with self.subTest(path):
                 result = subprocess.run(["git", "-C", REPO, "check-ignore", "--no-index", "--quiet", path])
                 self.assertEqual(result.returncode, 0, f"{path} is not ignored")
+        # The project's agent skills are committed instead, so they are never untracked either.
+        for path in (".agents/skills", "skills-lock.json"):
+            with self.subTest(path):
+                tracked = subprocess.run(["git", "-C", REPO, "ls-files", "--error-unmatch", path],
+                                         capture_output=True)
+                self.assertEqual(tracked.returncode, 0, f"{path} is not tracked")
 
 
 class CheckAppcastTest(unittest.TestCase):
