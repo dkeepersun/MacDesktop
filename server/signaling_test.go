@@ -179,12 +179,12 @@ func startSession(t *testing.T, host, controller *websocket.Conn) string {
 	return started.SessionID
 }
 
-func TestRejectedRegistrationsAreLoggedWithoutTheCredential(t *testing.T) {
+// A rejected registration is logged with the reason, never with the credential or the address it came
+// from: the journal keeps no visitor's address (DKS-647). This checks the log call
+// itself, without the redaction main puts in front of the standard logger.
+func TestRejectedRegistrationsAreLoggedWithoutTheCredentialOrTheAddress(t *testing.T) {
 	const key = "NOT-A-CREDENTIAL-SECRET"
-	var logs bytes.Buffer
-	previousOutput := log.Writer()
-	log.SetOutput(&logs)
-	t.Cleanup(func() { log.SetOutput(previousOutput) })
+	logs := captureLog(t)
 
 	server := httptest.NewServer(newSignalingHandler())
 	t.Cleanup(server.Close)
@@ -194,10 +194,19 @@ func TestRejectedRegistrationsAreLoggedWithoutTheCredential(t *testing.T) {
 		expectClose(t, rejected, invalidDeviceCredential, 5*time.Second)
 	}
 
-	log.SetOutput(previousOutput)
-	entries := regexp.MustCompile(`(?m)^\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2} .*127\.0\.0\.1:\d+`).FindAllString(logs.String(), -1)
-	if len(entries) != 2 || strings.Contains(logs.String(), key) {
-		t.Fatalf("expected two timestamped rejection logs with source addresses and no keys; found %d matching entries", len(entries))
+	pattern := regexp.MustCompile(`(?m)^\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2} signaling registration rejected: device credential rejected$`)
+	// Each rejection is logged before the connection is closed.
+	if entries := pattern.FindAllString(logs(), -1); len(entries) != 2 || strings.Contains(logs(), key) {
+		t.Fatalf("expected two timestamped rejection logs and no keys; found %d in:\n%s", len(entries), logs())
+	}
+	assertNoLoopbackAddress(t, logs())
+}
+
+// assertNoLoopbackAddress fails if the log names the loopback address the tests connect from.
+func assertNoLoopbackAddress(t *testing.T, logs string) {
+	t.Helper()
+	if visitorAddressPattern.MatchString(logs) || strings.Contains(logs, "127.0.0.1") {
+		t.Errorf("the log names a visitor's address:\n%s", logs)
 	}
 }
 

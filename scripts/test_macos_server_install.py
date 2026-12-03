@@ -87,6 +87,18 @@ class ServerInstallTest(unittest.TestCase):
         self.assertEqual(accounts.read_text(), '{"admin": {"passwordHash": "x"}, "accounts": ["friend"]}')
         self.assertNotIn("initial password", result.stdout)
 
+    def test_upgrade_removes_the_unused_owner_setup_code(self):
+        # The Go service wrote the owner setup code before the admin opened accounts (ADR 0005); nothing
+        # reads it any more (DKS-647).
+        self.data.mkdir(parents=True)
+        setup_code = self.data / "owner-setup-code"
+        setup_code.write_text("ABCD-EFGH-JKLM\n")
+        (self.data / "accounts.json").write_text('{"admin": {"passwordHash": "x"}, "accounts": []}')
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(setup_code.exists())
+        self.assertEqual((self.data / "accounts.json").read_text(), '{"admin": {"passwordHash": "x"}, "accounts": []}')
+
     def test_upgrade_adds_the_data_directory_to_an_earlier_in_memory_install(self):
         self.write_earlier_install({})
         result = self.install()

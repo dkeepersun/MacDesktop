@@ -186,7 +186,7 @@ bash deploy/install.sh --dry-run
 
 安装脚本先检查端口。若发现其他进程占用，脚本报告端口、协议及 `ss` 的进程信息并退出，现有服务和文件保持原样，也不生成备份。重复运行允许 Mac Desktop 当前服务占用自己的端口。端口不会改到 xray 的 `443/TCP`、`8443/TCP` 和 OpenVPN 的 `1194/UDP`。
 
-升级已有安装时，脚本在改动 Mac Desktop 的任何文件之前把当前安装备份到 `/var/backups/mac-desktop/mac-desktop-<UTC 时间>-<序号>.tar.gz`，只保留最近 5 份。备份失败时安装停止，不做任何改动。备份包含 `/etc/mac-desktop`（含本机密钥和证书）、`/usr/local/lib/mac-desktop` 的程序、Mac Desktop 的 systemd 单元，以及数据目录 `/var/lib/mac-desktop`（含事件日志 `events/`）和 ACME 状态目录 `/var/lib/mac-desktop-acme`。备份目录和文件只有 root 能读，其中也包含已经更换过的旧密钥。
+升级已有安装时，脚本在改动 Mac Desktop 的任何文件之前把当前安装备份到 `/var/backups/mac-desktop/mac-desktop-<UTC 时间>-<序号>.tar.gz`，只保留最近 5 份。备份失败时安装停止，不做任何改动。安装和升级都会删掉数据目录里早已不用的 `owner-setup-code`（管理员开通账号之前的机主设置码，ADR 0005，DKS-647）。备份包含 `/etc/mac-desktop`（含本机密钥和证书）、`/usr/local/lib/mac-desktop` 的程序、Mac Desktop 的 systemd 单元，以及数据目录 `/var/lib/mac-desktop`（含事件日志 `events/`）和 ACME 状态目录 `/var/lib/mac-desktop-acme`。备份目录和文件只有 root 能读，其中也包含已经更换过的旧密钥。
 
 安装中途失败后再次执行同一条命令，脚本不会再做备份，以免用半新半旧的状态挤掉上一份正常的备份。服务没能启动时，错误信息会给出回滚命令。安装在远端执行，SSH 断线会让它停在半途；遇到这种情况，重新执行同一条命令，或者回滚。
 
@@ -371,6 +371,15 @@ sudo openssl x509 -in /etc/mac-desktop/tls/current/fullchain.pem -noout -serial 
 - 续期方式。记录 lego 使用的 DNS-01 服务商、`mac-desktop-certificate.timer` 和证书发布位置 `/etc/mac-desktop/tls/current`。
 - 日志位置。记录 systemd journal 中的 `mac-desktop.service`、`mac-desktop-turn.service` 和 `mac-desktop-certificate.service`，以及 coturn 的日志 `/var/log/mac-desktop-turn/turn.log`（coturn 只写这里，Go 服务读完后会清空，最多保留约一天，见「管理台的中继流量」）。
 
+Go 服务写进 journal 的日志不含访问者的 IP 和端口（DKS-647）：TLS 握手失败、处理请求时的 panic 和 HTTP/2 错误这些标准库的日志，以及打印出来的网络错误，地址都换成 `<address>`；拒绝登记时只记原因，协议版本过低时记角色和协议版本。只有启动时的 `signaling listening on https://[::]:9443` 是 Go 服务自己的监听地址，照常写出。管理台「事件」页照旧记录来源地址，那是事件日志，不进 journal。在 EC2 上这样检查，应该没有输出：
+
+```bash
+sudo journalctl -u "mac-desktop*" --since "<部署时间>" --no-pager |
+  grep -E "([0-9]{1,3}\.){3}[0-9]{1,3}:[0-9]+|\[[0-9A-Fa-f:.]+\]:[0-9]+" | grep -v "signaling listening on"
+```
+
+有输出时先看是哪个单元：`mac-desktop-certificate.service` 里 lego 检查 DNS 记录时可能写出本机 DNS 解析器的地址（`…:53`），那不是访问者的地址，也不归 Go 服务管。部署前已经写进 journal 的旧行不会被改写，按 journald 的保留策略过期。
+
 ## 回滚
 
 升级后出了问题，在 Mac 上执行：
@@ -416,4 +425,4 @@ sudo bash mac-desktop-bundle/MacDesktop-Server-<版本>-linux-amd64/uninstall.sh
 
 ## 仓库内验证
 
-在开发机安装 ShellCheck。从仓库根目录运行 `scripts/verify.sh`。部署检查会运行 ShellCheck、两个脚本的 dry-run 和部署入口回归。回归在临时目录模拟 Linux 服务和网络命令，覆盖首次运行生成配置、用部署包安装、最低协议版本的写入、沿用和校验、升级保留数据目录并生成备份、只保留最近 5 份备份、失败重试不覆盖备份、备份失败、回滚（含数据目录和证书软链接）、卸载保留配置和数据、coturn 的 usage 日志配置、tmpfiles 规则和日志上限定时器（安装、备份、回滚、卸载，以及 `trim-turn-log` 在 Go 服务停止和文件过大时清空日志、`systemctl` 判断失败时只按上限清空，DKS-514、DKS-583；回滚恢复备份里的规则和定时器，中途失败时把服务和定时器重新启用）、按机器架构选 lego、依赖校验失败和端口冲突，并实际构建一次部署包，检查其中的文件清单、`VERSION` 和 Linux 程序；`deploy-ec2.sh` 用模拟的 `ssh`、`scp` 检查只接受 linux-amd64 服务端包、校验和可以取自发布目录的 `SHA256SUMS`。回归在 macOS 上运行，coturn 的实际下载和编译、GNU tar 的分支要在 EC2 上首次部署时验证。检查无需 root、systemd 或 DNS 凭证。[ShellCheck](https://github.com/koalaman/shellcheck/releases)
+在开发机安装 ShellCheck。从仓库根目录运行 `scripts/verify.sh`。部署检查会运行 ShellCheck、两个脚本的 dry-run 和部署入口回归。回归在临时目录模拟 Linux 服务和网络命令，覆盖首次运行生成配置、用部署包安装、最低协议版本的写入、沿用和校验、升级保留数据目录并生成备份、安装和升级删掉不用的 `owner-setup-code`、只保留最近 5 份备份、失败重试不覆盖备份、备份失败、回滚（含数据目录和证书软链接）、卸载保留配置和数据、coturn 的 usage 日志配置、tmpfiles 规则和日志上限定时器（安装、备份、回滚、卸载，以及 `trim-turn-log` 在 Go 服务停止和文件过大时清空日志、`systemctl` 判断失败时只按上限清空，DKS-514、DKS-583；回滚恢复备份里的规则和定时器，中途失败时把服务和定时器重新启用）、按机器架构选 lego、依赖校验失败和端口冲突，并实际构建一次部署包，检查其中的文件清单、`VERSION` 和 Linux 程序；`deploy-ec2.sh` 用模拟的 `ssh`、`scp` 检查只接受 linux-amd64 服务端包、校验和可以取自发布目录的 `SHA256SUMS`。回归在 macOS 上运行，coturn 的实际下载和编译、GNU tar 的分支要在 EC2 上首次部署时验证。检查无需 root、systemd 或 DNS 凭证。[ShellCheck](https://github.com/koalaman/shellcheck/releases)

@@ -507,6 +507,23 @@ class DeploymentTest(unittest.TestCase):
             old_server = next(m for m in backup.getmembers() if m.name.endswith("mac-desktop/server"))
             self.assertEqual(backup.extractfile(old_server).read(), b"server")
 
+    def test_install_removes_the_unused_owner_setup_code(self):
+        # The Go service wrote the owner setup code before the admin opened accounts (ADR 0005); nothing
+        # reads it any more (DKS-647). It goes on the first install and on every upgrade.
+        self.state.mkdir(parents=True)
+        setup_code = self.state / "owner-setup-code"
+        setup_code.write_text("ABCD-EFGH-JKLM\n")
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(setup_code.exists())
+
+        (self.state / "devices.json").write_text('{"devices": ["mac-mini"]}')
+        setup_code.write_text("ABCD-EFGH-JKLM\n")
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(setup_code.exists())
+        self.assertEqual((self.state / "devices.json").read_text(), '{"devices": ["mac-mini"]}')
+
     def test_keeps_the_five_most_recent_backups(self):
         created = []
         for _ in range(8):

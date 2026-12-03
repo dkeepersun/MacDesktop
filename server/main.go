@@ -21,6 +21,8 @@ var (
 )
 
 func main() {
+	// Before anything logs: no line in the journal names a visitor's address (journal.go).
+	logToJournal(os.Stderr)
 	address := flag.String("listen", ":8080", "HTTP or HTTPS listen address")
 	showVersion := flag.Bool("version", false, "print the version and build number, then exit")
 	flag.Parse()
@@ -129,6 +131,9 @@ func newSignalingServer(turn turnConfig) (*signalingServer, error) {
 			Handler:           handler,
 			ReadHeaderTimeout: 5 * time.Second,
 			TLSConfig:         tlsConfig,
+			// The standard logger, which logToJournal sends to the journal without addresses: a failed TLS
+			// handshake, a panic in a handler and an HTTP/2 error name the visitor's address (DKS-647).
+			ErrorLog: log.Default(),
 		},
 		signaling: signaling,
 		accounts:  accounts,
@@ -152,9 +157,9 @@ func (server *signalingServer) startRelayTraffic(ctx context.Context) <-chan str
 
 func serveSignaling(server *signalingServer, listener net.Listener) error {
 	if server.TLSConfig != nil {
-		log.Printf("signaling listening on https://%s", listener.Addr())
+		logListeningAddress("signaling listening on https://%s", listener.Addr())
 		return server.ServeTLS(listener, "", "")
 	}
-	log.Printf("signaling listening on http://%s", listener.Addr())
+	logListeningAddress("signaling listening on http://%s", listener.Addr())
 	return server.Serve(listener)
 }

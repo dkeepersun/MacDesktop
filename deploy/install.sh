@@ -24,6 +24,7 @@ Before upgrading an existing installation, back up its configuration, binaries, 
 to /var/backups/mac-desktop, keeping the five most recent backups.
 Create the mac-desktop and mac-desktop-turn system users and the mac-desktop-tls group.
 Install the Go binary, render the coturn configuration, and install the certificate hook and systemd units.
+Remove /var/lib/mac-desktop/owner-setup-code, which nothing reads since the admin opens accounts.
 Install the tmpfiles rule for coturn's log directory /var/log/mac-desktop-turn, whose turn.log the Go service
 reads for the admin console's relay traffic and empties, and create that directory. Enable
 mac-desktop-turn-log.timer, which empties turn.log every minute while the Go service is not running or once it
@@ -465,6 +466,8 @@ install -m 0644 -o root -g root "$deploy_dir"/mac-desktop*.service "$deploy_dir"
 # coturn's log directory exists before the Go service starts, so its ReadWritePaths= takes hold (DKS-514).
 install -m 0644 -o root -g root "$deploy_dir/mac-desktop-turn.tmpfiles" "$tmpfiles_conf"
 systemd-tmpfiles --create "$tmpfiles_conf"
+# The owner setup code from before the admin opened accounts (ADR 0005); nothing reads it any more.
+rm -f -- "$state_dir/owner-setup-code"
 
 go_ready() {
     curl --noproxy '*' --insecure --silent --max-time 1 --output /dev/null "https://127.0.0.1:$port/"

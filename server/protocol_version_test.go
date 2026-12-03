@@ -35,6 +35,7 @@ func expectUpgradeRequired(t *testing.T, connection *websocket.Conn, wantReason 
 
 func TestRegistrationBelowMinimumProtocolVersionIsToldToUpgrade(t *testing.T) {
 	baseURL := startVersionTestServer(t, "2", "0.2")
+	logs := captureLog(t)
 	controller := dialWebSocketPeer(t, baseURL, nil)
 	current := device{Role: roleController, InstallationID: "controller-1", Name: "MacBook", Online: true}
 	send(t, controller, registration{
@@ -68,6 +69,12 @@ func TestRegistrationBelowMinimumProtocolVersionIsToldToUpgrade(t *testing.T) {
 		DeviceCredential: testCredential(roleHost, newer.InstallationID), ProtocolVersion: 3,
 	})
 	expectDeviceList(t, controller, current, newer)
+
+	// The log names the device and the versions, not the address it came from (DKS-647).
+	if !strings.Contains(logs(), "signaling registration of a host uses protocol 1; minimum is 2") {
+		t.Errorf("no log of the older host's registration:\n%s", logs())
+	}
+	assertNoLoopbackAddress(t, logs())
 }
 
 func TestUnversionedRegistrationIsAllowedByDefault(t *testing.T) {
