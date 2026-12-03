@@ -15,6 +15,8 @@ Environment switches:
   TEST_SPCTL_REJECT    spctl rejects everything
   TEST_AUTHORITY       signing authority that codesign --display reports
   TEST_NO_RUNTIME      the app lacks the Hardened Runtime
+  TEST_GET_TASK_ALLOW  comma-separated names of the code (such as "MacDesktop Host.app") that codesign reports
+                       with com.apple.security.get-task-allow
   TEST_FRAMEWORK_TEAM  team that signed the embedded WebRTC.framework
   TEST_CONTROLLER_VERSION  version of the Controller app that xcodebuild builds
   TEST_INTERRUPT_ATTACH    hdiutil attach sends SIGTERM to its parent
@@ -226,7 +228,13 @@ elif tool == "security":
         print(f'  3) 3333 "Developer ID Installer: Test ({team})"')
     print(f'  4) 4444 "Developer ID Installer: Someone Else (OTHERTEAM1)"')
 elif tool == "codesign":
-    if args[0] == "--display":
+    if args[0] == "--display" and "--entitlements" in args:
+        assert args[1:4] == ["--entitlements", "-", "--xml"], args
+        path = args[-1]
+        print(f"Executable={path}", file=sys.stderr)
+        if Path(path).name in env("TEST_GET_TASK_ALLOW", "").split(","):
+            sys.stdout.buffer.write(plistlib.dumps({"com.apple.security.get-task-allow": True}))
+    elif args[0] == "--display":
         path = args[-1]
         framework = path.endswith(".framework")
         flags = "0x0(none)" if env("TEST_NO_RUNTIME") and not framework else "0x10000(runtime)"

@@ -40,6 +40,7 @@ class ReleaseTest(unittest.TestCase):
         self.root = Path(temporary.name)
         for path in ("scripts/release.sh", "scripts/package.sh", "scripts/build-server-package.sh",
                      "scripts/dmg_layout.py", "scripts/install-macos-server.sh", "scripts/check_appcast.py",
+                     "scripts/check_app_bundle.py",
                      "scripts/uninstall-macos-server.sh", "macOS/Config/Updates.xcconfig",
                      "packaging", "deploy", "LICENSE"):
             source = REPO / path
@@ -195,6 +196,25 @@ class ReleaseTest(unittest.TestCase):
             self.assertFalse(any(arg.startswith(("PRODUCT_BUNDLE_IDENTIFIER=", "ENABLE_HARDENED_RUNTIME=",
                                                  "SWIFT_ACTIVE_COMPILATION_CONDITIONS=")) for arg in call), call)
         self.assertIn("the .pkg files are not signed and nothing is notarized", result.stdout)
+
+    def test_an_app_whose_code_allows_debugging_is_not_packaged(self):
+        # Both signing paths (DKS-646): the project's development signing and the ad hoc signing of --ci.
+        for args in ((), ("--ci", self.root / "ci-output")):
+            with self.subTest(args=args):
+                (self.root / "calls.jsonl").unlink(missing_ok=True)
+                result = self.release(*args, TEST_GET_TASK_ALLOW="MacDesktop Host.app")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("com.apple.security.get-task-allow", result.stderr)
+                self.assertIn("MacDesktop Host.app 里有允许调试器附加的代码", result.stderr)
+                self.assertEqual(self.calls("hdiutil"), [])
+                self.assertFalse((self.root / "dist/releases/2.3.4").exists())
+                self.assertFalse((self.root / "ci-output/2.3.4").exists())
+
+    def test_every_built_app_is_checked_for_debugging_entitlements(self):
+        result = self.release()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        checked = {Path(call[-1]).name for call in self.calls("codesign", "--display") if "--entitlements" in call}
+        self.assertEqual(checked, {"MacDesktop Host.app", "MacDesktop Controller.app"})
 
     def test_a_version_mismatch_publishes_no_artifacts(self):
         result = self.release(TEST_CONTROLLER_VERSION="2.3.5")
@@ -603,6 +623,104 @@ class PrepareEmbeddedSparkleTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.signed(), [])
         self.assertFalse((self.framework / "Versions/B/XPCServices").exists())
+
+
+class DebugEntitlementTest(unittest.TestCase):
+    """scripts/check_app_bundle.py refuses a bundle in which any code allows a debugger to attach (DKS-646).
+    The bundle is laid out like the real apps and signed ad hoc with the real codesign; no keychain is used."""
+
+    ENTITLEMENT = "com.apple.security.get-task-allow"
+    # Every piece of code in a release app: the app, Sparkle's helpers and framework, and WebRTC.
+    CODE = ("MacDesktop Host.app", "Contents/Frameworks/Sparkle.framework/Versions/B/Autoupdate",
+            "Contents/Frameworks/Sparkle.framework/Versions/B/Updater.app", "Contents/Frameworks/Sparkle.framework",
+            "Contents/Frameworks/WebRTC.framework")
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="entitlement test ")
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.app = self.root / "MacDesktop Host.app"
+
+    def executable(self, path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(Path("/usr/bin/true"), path)
+
+    def info(self, path, identifier, executable, kind):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(plistlib.dumps({"CFBundleIdentifier": identifier, "CFBundleExecutable": executable,
+                                         "CFBundlePackageType": kind}))
+
+    def framework(self, name, version):
+        framework = self.app / f"Contents/Frameworks/{name}.framework"
+        self.executable(framework / f"Versions/{version}/{name}")
+        self.info(framework / f"Versions/{version}/Resources/Info.plist", f"test.{name}", name, "FMWK")
+        (framework / "Versions/Current").symlink_to(version)
+        (framework / name).symlink_to(f"Versions/Current/{name}")
+        (framework / "Resources").symlink_to("Versions/Current/Resources")
+        return framework
+
+    def build(self, debuggable=(), value=True):
+        """Sign the bundle inside out like Xcode and scripts/prepare-embedded-sparkle.sh do. The code named
+        in `debuggable` (paths from CODE) gets get-task-allow set to `value`."""
+        entitlements = self.root / "debug.plist"
+        entitlements.write_bytes(plistlib.dumps({self.ENTITLEMENT: value}))
+        sparkle = self.framework("Sparkle", "B")
+        self.executable(sparkle / "Versions/B/Autoupdate")
+        updater = sparkle / "Versions/B/Updater.app"
+        self.executable(updater / "Contents/MacOS/Updater")
+        self.info(updater / "Contents/Info.plist", "test.Updater", "Updater", "APPL")
+        webrtc = self.framework("WebRTC", "A")
+        self.executable(self.app / "Contents/MacOS/MacDesktop Host")
+        self.info(self.app / "Contents/Info.plist", "test.host", "MacDesktop Host", "APPL")
+        for relative, path in ((self.CODE[1], sparkle / "Versions/B/Autoupdate"), (self.CODE[2], updater),
+                               (self.CODE[3], sparkle), (self.CODE[4], webrtc), (self.CODE[0], self.app)):
+            extra = ["--entitlements", entitlements] if relative in debuggable else []
+            subprocess.run(["codesign", "--force", "--sign", "-", "--options", "runtime", *extra, path],
+                           check=True, capture_output=True, timeout=30)
+
+    def check(self):
+        import check_app_bundle
+        return check_app_bundle.check_no_debug_entitlement(self.app)
+
+    def test_accepts_a_bundle_without_get_task_allow(self):
+        self.build()
+        self.check()
+
+    def test_accepts_get_task_allow_set_to_false(self):
+        self.build(debuggable=self.CODE, value=False)
+        self.check()
+
+    def test_refuses_get_task_allow_on_any_code_in_the_bundle(self):
+        # Not only the app itself: Sparkle's helpers and the embedded frameworks are checked too.
+        for relative in self.CODE:
+            with self.subTest(relative):
+                shutil.rmtree(self.app, ignore_errors=True)
+                self.build(debuggable=[relative])
+                with self.assertRaises(ValueError) as raised:
+                    self.check()
+                self.assertIn(self.ENTITLEMENT, str(raised.exception))
+                named = ("MacDesktop Host.app/Contents/MacOS/MacDesktop Host" if relative == self.CODE[0]
+                         else f"MacDesktop Host.app/{relative}")
+                self.assertIn(named, str(raised.exception))
+                # Only the code that carries it is named.
+                self.assertEqual(str(raised.exception).count(self.ENTITLEMENT), 1, raised.exception)
+
+    def test_refuses_unsigned_code(self):
+        # Code that codesign cannot read entitlements from is not waved through.
+        self.build()
+        subprocess.run(["codesign", "--remove-signature",
+                        self.app / "Contents/Frameworks/Sparkle.framework/Versions/B/Autoupdate"],
+                       check=True, capture_output=True, timeout=30)
+        with self.assertRaises(ValueError) as raised:
+            self.check()
+        self.assertIn("Autoupdate", str(raised.exception))
+
+    def test_the_command_line_check_fails(self):
+        self.build(debuggable=[self.CODE[0]])
+        result = subprocess.run([sys.executable, REPO / "scripts/check_app_bundle.py", "--debug-entitlements",
+                                 self.app], capture_output=True, text=True, timeout=60)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(self.ENTITLEMENT, result.stderr)
 
 
 class ServerPackageTest(unittest.TestCase):
