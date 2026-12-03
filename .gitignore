@@ -18,3 +18,8 @@ erl_crash.dump
 
 # Release artifacts from scripts/release.sh
 dist/
+
+# Local agent state on dk's Mac (ops notes, user-level skills). Untracked, it would stop
+# scripts/release.sh --publish, which only publishes from a clean worktree (DKS-505).
+.claude/ops/
+.claude/skills/

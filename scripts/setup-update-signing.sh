@@ -51,8 +51,10 @@ keychain_key() {
     generate_keys -p 2>/dev/null
 }
 
+# The value as Xcode reads it: "//" starts a comment, and "$()" (an empty setting) expands to nothing.
 configured_key() {
-    awk -v name="$setting" '$1 == name && $2 == "=" { print $3 }' "$xcconfig"
+    awk -v name="$setting" '{ sub(/\/\/.*/, "") } $1 == name && $2 == "=" { v = $3; gsub(/\$\(\)/, "", v); print v }' \
+        "$xcconfig"
 }
 
 # Write the keychain's public key into the one SPARKLE_PUBLIC_ED_KEY line, or explain why not.
@@ -70,10 +72,16 @@ write_public_key() {
              '已发布的 App 只认仓库里那个公钥。如果换了发布用的 Mac，从备份导入原来的私钥：' \
              "先在「钥匙串访问」里删掉${keychain_item}，再运行 $0 --import <备份文件>。" \
              "确定要换一个密钥时，先手动清空 $setting 这一行的值，再运行本脚本。"
+    # A base64 key can contain "//", which Xcode would read as a comment and cut the key short. Written as
+    # "/$()/", Xcode puts the "//" back (DKS-505).
     awk -v name="$setting" -v key="$key" \
-        '$1 == name && $2 == "=" { print name " = " key; next } { print }' "$xcconfig" >"$work/Updates.xcconfig"
+        'BEGIN { while (index(key, "//")) sub(/\/\//, "/$()/", key) }
+         $1 == name && $2 == "=" { print name " = " key; next } { print }' "$xcconfig" >"$work/Updates.xcconfig"
     cat "$work/Updates.xcconfig" >"$xcconfig"
+    [[ $(configured_key) == "$key" ]] || fail "写进 $xcconfig 的公钥读回来不对：$(configured_key)"
     printf '公钥已写进 macOS/Config/Updates.xcconfig：%s = %s\n' "$setting" "$key"
+    [[ $key != *//* ]] ||
+        printf "（公钥里有「//」，Xcode 会把它当成注释的开头，所以文件里写成「/\$()/」，构建时还原成「//」。）\n"
     printf '把这一行的改动提交并推送，之后构建的主机和控制端才认这个密钥签的更新：\n'
     printf '  git add macOS/Config/Updates.xcconfig && git commit -m "写入 Sparkle 更新签名公钥"\n'
 }

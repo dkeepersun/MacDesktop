@@ -197,8 +197,14 @@ elif tool == "date":
     assert args == ["-u", "+%Y%m%d%H%M"], args
     print("202601020304")
 elif tool == "xcodebuild":
+    # Like Xcode: SPARKLE_PUBLIC_ED_KEY comes from macOS/Config/Updates.xcconfig, where "//" starts a comment
+    # and "$()" (an empty setting) expands to nothing.
+    xcconfig = root / "macOS/Config/Updates.xcconfig"
+    lines = xcconfig.read_text().splitlines() if xcconfig.exists() else []
+    key = next((line.split("//", 1)[0].split("=", 1)[1].replace("$()", "").strip()
+                for line in lines if line.split("//", 1)[0].split("=", 1)[0].strip() == "SPARKLE_PUBLIC_ED_KEY"), "")
     if "-showBuildSettings" in args:
-        print(f"    DEVELOPMENT_TEAM = {team}\n    MARKETING_VERSION = 2.3.4")
+        print(f"    DEVELOPMENT_TEAM = {team}\n    MARKETING_VERSION = 2.3.4\n    SPARKLE_PUBLIC_ED_KEY = {key}")
         sys.exit()
     assert option("-configuration") == "Release", args
     scheme = option("-scheme")
@@ -207,10 +213,7 @@ elif tool == "xcodebuild":
     from release_test_tools import make_app
     products = Path(option("-derivedDataPath")) / "Build/Products/Release"
     version = env("TEST_CONTROLLER_VERSION", "2.3.4") if scheme == "Controller" else "2.3.4"
-    # Like the real build: SUPublicEDKey comes from macOS/Config/Updates.xcconfig.
-    xcconfig = root / "macOS/Config/Updates.xcconfig"
-    lines = xcconfig.read_text().splitlines() if xcconfig.exists() else []
-    key = next((line.split("=", 1)[1].strip() for line in lines if line.startswith("SPARKLE_PUBLIC_ED_KEY")), "")
+    # Like the real build: SUPublicEDKey is SPARKLE_PUBLIC_ED_KEY.
     make_app(products, scheme, version, settings["CURRENT_PROJECT_VERSION"],
              settings["MAC_DESKTOP_SOURCE_REVISION"], key)
 elif tool == "security":

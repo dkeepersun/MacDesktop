@@ -48,7 +48,7 @@ scripts/setup-update-signing.sh
 
 1. 脚本下载固定版本的 Sparkle 命令行工具（见下文），在**登录钥匙串**里生成 EdDSA 私钥（钥匙串里叫「Private key for signing Sparkle updates」，账户 `com.dkeepersun.macdesktop`）。macOS 弹窗问是否允许 `generate_keys` 访问钥匙串时，点「允许」。钥匙串里这个账户已经有私钥时不重新生成。
    - 账户是本项目专属的，不用 Sparkle 默认的 `ed25519`：那个账户是这台 Mac 上所有 Sparkle 项目共用的，别的项目的私钥不会被误用到这里。`setup-update-signing.sh` 和 `release.sh` 调用 `generate_keys`、`generate_appcast`、`sign_update` 时都带 `--account com.dkeepersun.macdesktop`；自己手动用这些工具时也要带上。
-2. 脚本把公钥写进 `macOS/Config/Updates.xcconfig` 的 `SPARKLE_PUBLIC_ED_KEY = …` 这一行，其他行不动。把这一行的改动提交并推送，之后构建的 App 才认这个密钥签的更新：
+2. 脚本把公钥写进 `macOS/Config/Updates.xcconfig` 的 `SPARKLE_PUBLIC_ED_KEY = …` 这一行，其他行不动。公钥里有 `//` 时（大约每 100 把有 1 把），文件里写成 `/$()/`：Xcode 把 xcconfig 里的 `//` 当成注释的开头，原样写会把公钥截断；`$()` 是空的构建设置，构建时 `/$()/` 还原成 `//`。不要手动把它改回 `//`。把这一行的改动提交并推送，之后构建的 App 才认这个密钥签的更新：
 
    ```bash
    git add macOS/Config/Updates.xcconfig && git commit -m "写入 Sparkle 更新签名公钥" && git push
@@ -69,6 +69,10 @@ scripts/release.sh --publish --notes ~/macdesktop-notes.md   # 发行说明用�
 
 发行说明文件要放在仓库外面（例如 `~/` 下）：放在仓库里，它就是一个未跟踪的文件，会被「工作区干净」的检查拦下。
 
+仓库里已经有 2026-11-29 的预发布 tag `v0.1.0-202611291903`，所以第一个自动更新版本不加 `--notes` 时，发行说明会列出它以来的全部提交标题（几十条）。想要简短的说明就用 `--notes`。
+
+第一次发布时，两个 App 构建完以后，macOS 可能会分别询问 `generate_appcast` 和 `sign_update` 能否使用钥匙串里的「Private key for signing Sparkle updates」（私钥是 `generate_keys` 建的，别的程序读它要你同意）：输入登录密码，点「始终允许」。脚本停在那里等你点，所以第一次发布时别走开；点「拒绝」时这次发布失败，不会上传任何东西。点过「始终允许」，同一版本的 Sparkle 工具一般不会再问。
+
 脚本按顺序做这些事：
 
 1. **构建前检查**，缺哪项就报错并说明怎么补，不构建任何东西：Sparkle 工具能取到；登录钥匙串里有本项目账户的 EdDSA 私钥；它的公钥和 `Updates.xcconfig` 里的一致；`gh` 已登录；工作区没有未提交的改动或未跟踪的文件；HEAD 已经在 GitHub 上；tag `v<版本>-<构建号>` 还不存在。签名和公证的检查（上一节）照旧。
@@ -86,7 +90,7 @@ scripts/release.sh --publish --notes ~/macdesktop-notes.md   # 发行说明用�
 | 登录钥匙串里没有本项目（账户 `com.dkeepersun.macdesktop`）的 Sparkle EdDSA 私钥 | 第一次发布：运行 `scripts/setup-update-signing.sh`。换了发布用的 Mac：用备份 `scripts/setup-update-signing.sh --import <备份文件>` |
 | `SPARKLE_PUBLIC_ED_KEY` 和钥匙串里的私钥不配对 | 运行 `scripts/setup-update-signing.sh`，它会说明是该写入公钥，还是钥匙串里是另一把私钥、该导入备份 |
 | gh 没有登录 GitHub | `gh auth login`，然后重新运行 |
-| 工作区有未提交的改动 | 提交或清理掉列出的文件，发布只能从干净的提交构建 |
+| 工作区有未提交的改动 | 提交或清理掉列出的文件，发布只能从干净的提交构建。列出的是本机工具自己的文件（不属于项目）时不要删，把它的路径加进 `.git/info/exclude`（只对本机生效），或者加进 `.gitignore` 并提交 |
 | HEAD 还不在 GitHub 上 | `git push` |
 | tag 已存在 | 构建号精确到分钟，等一分钟再运行；或者确认这个 tag 是误建的，删掉后重试 |
 | `release already exists: dist/releases/<版本>` | 同一个版本已经在本地打过包。确认不要了就删掉这个目录再运行 |
@@ -169,7 +173,7 @@ xcrun notarytool store-credentials mac-desktop-notary --apple-id <你的 Apple I
 
 两个 App 都通过 SPM 链接 Sparkle 2（版本固定在 Xcode 工程里，当前 2.10.1；发布脚本用的 Sparkle 命令行工具必须是同一版本）。控制端（DKS-503）和主机（DKS-504）都已经启用自动更新。主机的 Info.plist 指向 `appcast-host.xml`，空闲 5 分钟后自己安装，见 `docs/ARCHITECTURE.md`「主机 App」。
 
-- **公钥**：`macOS/Config/Updates.xcconfig` 里只有一行 `SPARKLE_PUBLIC_ED_KEY =`，两个 App 的 Info.plist 用它填 `SUPublicEDKey`。值为空时 App 不启动 updater。生成密钥并写入公钥由 dk 运行 `scripts/setup-update-signing.sh` 完成，见「自动更新的发布」。
+- **公钥**：`macOS/Config/Updates.xcconfig` 里只有一行 `SPARKLE_PUBLIC_ED_KEY =`，两个 App 的 Info.plist 用它填 `SUPublicEDKey`。值为空时 App 不启动 updater。公钥里的 `//` 写成 `/$()/`（xcconfig 的 `//` 是注释）；`release.sh` 用 `xcodebuild -showBuildSettings` 读出的值和钥匙串里的私钥比对，也就是 App 里实际会有的公钥。生成密钥并写入公钥由 dk 运行 `scripts/setup-update-signing.sh` 完成，见「自动更新的发布」。
 - **去掉 XPC 服务、重签 Sparkle**：两个 App 都不用 App Sandbox，用不到 Sparkle 的 Installer、Downloader 两个 XPC 服务。两个 target 的最后一个构建阶段「Prepare embedded Sparkle」运行 `scripts/prepare-embedded-sparkle.sh`：删掉 `Sparkle.framework` 里的 `XPCServices`，再用这次构建的签名身份（`EXPANDED_CODE_SIGN_IDENTITY`，Developer ID、Apple Development 或 CI 的 ad hoc 都一样）和 Hardened Runtime 重签 `Autoupdate`、`Updater.app` 和 framework 本身，之后 Xcode 才签整个 App。Xcode 自己只重签嵌入的 framework，不碰里面的这两个辅助程序，所以这一步不能省。`scripts/release.sh` 的 `OTHER_CODE_SIGN_FLAGS=--timestamp` 也会传给这一步。`release.sh` 和 `verify.sh` 给 `xcodebuild` 设了单独的 `CFFIXED_USER_HOME`，Xcode 又把它当作 `HOME` 传给构建阶段；在这个 `HOME` 下钥匙串搜索列表里只有系统钥匙串，`codesign` 找不到证书（DKS-539）。所以这一步用登录用户真正的主目录运行 `codesign`，和 Xcode 自己签名时看到的钥匙串一致。
 - **检查**：`scripts/check_app_bundle.py` 对每次构建检查 XPC 服务已经去掉；加 `--signed` 时再检查 `Autoupdate`、`Updater.app`、`Sparkle.framework` 和 App 是同一个签名者（团队和证书链，ad hoc 时都是 ad hoc），并且都开着 Hardened Runtime。`scripts/check_release.py`（`scripts/verify.sh --release-ci`）对 DMG 里的 App 做带 `--signed` 的检查。用真证书发布后，可以对产物再跑一次：`python3 scripts/check_app_bundle.py --signed "<挂载的 DMG>/MacDesktop Controller.app"`。
 

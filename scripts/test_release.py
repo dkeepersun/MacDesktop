@@ -300,6 +300,30 @@ class ReleaseTest(unittest.TestCase):
                 self.assertIn("scripts/setup-update-signing.sh", result.stderr)
                 self.assertEqual(self.builds(), [])
 
+    def test_the_key_check_reads_the_public_key_the_way_xcode_builds_it_into_the_apps(self):
+        # Xcode reads "//" in an xcconfig as the start of a comment; scripts/setup-update-signing.sh writes a
+        # key's "//" as "/$()/" (DKS-505). The fake key "key 3947" has a public key with "///" in it.
+        key = tools.add_key(self.root, "key 3947")
+        self.assertIn("///", key)
+        xcconfig = self.root / "macOS/Config/Updates.xcconfig"
+        xcconfig.write_text(f"SPARKLE_PUBLIC_ED_KEY = {key.replace('///', '/$()/$()/')}\n")
+        result = self.release()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(sorted(item.name for item in self.release_directory().iterdir()), PUBLISHED_FILES)
+        with zipfile.ZipFile(self.release_directory() / ZIPS[1]) as archive:
+            info = plistlib.loads(archive.read("MacDesktop Host.app/Contents/Info.plist"))
+        self.assertEqual(info["SUPublicEDKey"], key)
+
+        # Written bare, the apps would get the key cut short: the release stops before building.
+        shutil.rmtree(self.root / "dist")
+        (self.root / "calls.jsonl").unlink()
+        xcconfig.write_text(f"SPARKLE_PUBLIC_ED_KEY = {key}\n")
+        result = self.release()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(f"SPARKLE_PUBLIC_ED_KEY（{key.split('//')[0]}）", result.stderr)
+        self.assertIn("不配对", result.stderr)
+        self.assertEqual(self.builds(), [])
+
     def test_an_appcast_with_swapped_versions_is_not_released(self):
         self.add_key()
         result = self.release(TEST_APPCAST_SWAP="1")
@@ -429,6 +453,22 @@ class ReleaseTest(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("发行说明文件不存在", result.stderr)
         self.assertEqual(self.calls(), [])
+
+
+class CleanWorktreeTest(unittest.TestCase):
+    def test_agent_tooling_on_the_release_mac_does_not_block_publishing(self):
+        # release.sh --publish refuses untracked files. These live only on dk's Mac and are never committed
+        # (DKS-505).
+        for path in (".claude/ops/runbook.md", ".claude/skills/example"):
+            with self.subTest(path):
+                result = subprocess.run(["git", "-C", REPO, "check-ignore", "--no-index", "--quiet", path])
+                self.assertEqual(result.returncode, 0, f"{path} is not ignored")
+        # The project's agent skills are committed instead, so they are never untracked either.
+        for path in (".agents/skills", "skills-lock.json"):
+            with self.subTest(path):
+                tracked = subprocess.run(["git", "-C", REPO, "ls-files", "--error-unmatch", path],
+                                         capture_output=True)
+                self.assertEqual(tracked.returncode, 0, f"{path} is not tracked")
 
 
 class CheckAppcastTest(unittest.TestCase):
