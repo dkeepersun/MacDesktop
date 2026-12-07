@@ -106,13 +106,23 @@ else
     # The public key as Xcode resolves it from macOS/Config/Updates.xcconfig, which is what goes into both apps'
     # SUPublicEDKey: Xcode reads "//" as the start of a comment, so a key written with a bare "//" is cut short.
     configured_key=$(setting SPARKLE_PUBLIC_ED_KEY)
-    if keychain_key=$("$sparkle/generate_keys" --account "$sparkle_account" -p 2>/dev/null) &&
+    # generate_keys -p also fails when the keychain is locked or refuses access (DKS-680). Only its
+    # "No existing signing key found" means there is no key; anything else stops the release.
+    if keychain_key=$("$sparkle/generate_keys" --account "$sparkle_account" -p 2>"$work/generate_keys.err") &&
         [[ -n $keychain_key ]]; then
         [[ $keychain_key == "$configured_key" ]] ||
             fail "macOS/Config/Updates.xcconfig 里的 SPARKLE_PUBLIC_ED_KEY（${configured_key:-空}）和钥匙串里的" \
                  "EdDSA 私钥不配对（它的公钥是 ${keychain_key}）。运行 scripts/setup-update-signing.sh 检查，" \
                  '它会说明是该写入公钥还是该导入备份的私钥。'
         appcasts=yes
+    elif [[ $keychain_key$(<"$work/generate_keys.err") != *"No existing signing key found"* ]]; then
+        # Sparkle colours its errors on a terminal; the message goes on one line.
+        keychain_error=$(printf '%s\n' "$keychain_key" "$(<"$work/generate_keys.err")" |
+            sed $'s/\x1b\\[[0-9;]*m//g' | tr -s '\n' ' ')
+        fail "读不了登录钥匙串里本项目（账户 ${sparkle_account}）的 Sparkle EdDSA 私钥，没有构建任何东西。" \
+             "generate_keys 说：${keychain_error% }" \
+             '登录钥匙串被锁时先解锁它；macOS 弹窗问 generate_keys 能否访问钥匙串时，输入登录密码并点「始终允许」。' \
+             '还不行就在「钥匙串访问」里把登录钥匙串锁上再解锁，然后重试。'
     elif [[ $publish == yes ]]; then
         fail "登录钥匙串里没有本项目（账户 ${sparkle_account}）的 Sparkle EdDSA 私钥，发布不了自动更新。" \
              '先运行 scripts/setup-update-signing.sh（换了发布用的 Mac 时，用' \

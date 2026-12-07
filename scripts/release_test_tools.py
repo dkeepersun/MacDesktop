@@ -22,6 +22,8 @@ Environment switches:
   TEST_INTERRUPT_ATTACH    hdiutil attach sends SIGTERM to its parent
   TEST_SPARKLE_DOWNLOAD_FAIL  the fake scripts/sparkle_tools.py (SPARKLE_TOOLS) cannot download Sparkle
   TEST_NEW_PRIVATE_KEY     private key that generate_keys creates (default "new test key")
+  TEST_KEYCHAIN_DENIED     the login keychain refuses generate_keys access, as when it is locked or the user
+                           clicked "Deny" (Sparkle 2.10.1's message for errSecAuthFailed)
   TEST_APPCAST_SWAP        generate_appcast swaps sparkle:version and sparkle:shortVersionString
   TEST_APPCAST_UNSIGNED    generate_appcast leaves out the archive's signature
   TEST_SIGNATURE_BAD       sign_update --verify rejects everything
@@ -352,10 +354,15 @@ elif tool == "xcrun":
     else:
         assert args[:2] == ["stapler", "validate"], args
 elif tool == "generate_keys":
+    # Like Sparkle 2.10.1, which prints its errors to standard output.
+    if env("TEST_KEYCHAIN_DENIED", ""):
+        print("ERROR: Access denied. Can't check existing keys in the keychain.\n"
+              "Go to Keychain Access.app, lock the login keychain, then unlock it again.")
+        sys.exit(1)
     key = keychain()
     if args == ["-p"]:
         if not key:
-            print("ERROR! There is no existing EdDSA key in your keychain", file=sys.stderr)
+            print("ERROR: No existing signing key found!")
             sys.exit(1)
         print(public_key(key["private"]))
     elif args == []:

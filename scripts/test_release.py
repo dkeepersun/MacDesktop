@@ -265,6 +265,22 @@ class ReleaseTest(unittest.TestCase):
         self.assertEqual(self.calls("generate_appcast"), [])
         self.assertEqual(self.calls("gh"), [])
 
+    def test_a_keychain_that_refuses_access_stops_the_release_instead_of_reporting_no_key(self):
+        # DKS-680: a locked keychain or a "Deny" click is not a missing key. Without --publish the release
+        # would silently leave out the appcasts; with it, dk would be told to create or import a key he has.
+        self.add_key()
+        for publish in ([], ["--publish"]):
+            with self.subTest(publish=publish):
+                shutil.rmtree(self.root / "dist", ignore_errors=True)
+                result = self.release(*publish, TEST_KEYCHAIN_DENIED="1")
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn(f"读不了登录钥匙串里本项目（账户 {tools.ACCOUNT}）的 Sparkle EdDSA 私钥", result.stderr)
+                self.assertIn("Access denied. Can't check existing keys in the keychain.", result.stderr)
+                self.assertIn("始终允许", result.stderr)
+                self.assertNotIn("钥匙串里没有", result.stdout + result.stderr)
+                self.assertEqual(self.builds(), [])
+                self.assertEqual(self.calls("gh"), [])
+
     def test_another_project_s_key_in_sparkle_s_default_account_is_not_used(self):
         # Sparkle's default account "ed25519" is shared by every Sparkle project on the Mac.
         tools.add_key(self.root, "another project's key", account="ed25519")

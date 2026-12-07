@@ -47,8 +47,24 @@ generate_keys() {
     "$sparkle/generate_keys" --account "$account" "$@"
 }
 
-keychain_key() {
-    generate_keys -p 2>/dev/null
+# Set `key` to the public key of the project's private key in the login keychain. Return 1 when there is none.
+# generate_keys -p also fails when the keychain is locked or refuses access: that stops the script, because
+# creating or importing a key then would leave the committed public key without its private key (DKS-680).
+read_keychain_key() {
+    local error
+    key=
+    if key=$(generate_keys -p 2>"$work/generate_keys.err") && [[ -n $key ]]; then
+        return 0
+    fi
+    error=$(printf '%s\n' "$key" "$(<"$work/generate_keys.err")")
+    key=
+    [[ $error != *"No existing signing key found"* ]] || return 1
+    # Sparkle colours its errors on a terminal; the message goes on one line.
+    error=$(printf '%s\n' "$error" | sed $'s/\x1b\\[[0-9;]*m//g' | tr -s '\n' ' ')
+    fail "读不了登录钥匙串里本项目（账户 ${account}）的 Sparkle EdDSA 私钥，什么都没有改。" \
+         "generate_keys 说：${error% }" \
+         '登录钥匙串被锁时先解锁它；macOS 弹窗问 generate_keys 能否访问钥匙串时，输入登录密码并点「始终允许」。' \
+         '还不行就在「钥匙串访问」里把登录钥匙串锁上再解锁，然后重试。'
 }
 
 # The value as Xcode reads it: "//" starts a comment, and "$()" (an empty setting) expands to nothing.
@@ -105,13 +121,13 @@ EOF
 
 case $mode in
     setup)
-        if key=$(keychain_key) && [[ -n $key ]]; then
+        if read_keychain_key; then
             printf '登录钥匙串里已经有本项目（账户 %s）的 Sparkle EdDSA 私钥，不重新生成。\n' "$account"
         else
             printf '在登录钥匙串里生成 Sparkle 的 EdDSA 私钥（账户 %s）。macOS 可能请你允许 generate_keys 访问钥匙串，点「允许」。\n' \
                 "$account"
             generate_keys >/dev/null || fail 'generate_keys 没能生成私钥（见上面的原因）'
-            key=$(keychain_key) || fail '生成之后仍然读不到私钥，请在「钥匙串访问」里检查'
+            read_keychain_key || fail '生成之后仍然读不到私钥，请在「钥匙串访问」里检查'
             printf '已生成新的私钥。\n'
         fi
         write_public_key "$key"
@@ -119,7 +135,7 @@ case $mode in
         ;;
     export)
         [[ ! -e $file ]] || fail "$file 已经存在，不覆盖。换一个文件名"
-        keychain_key >/dev/null || fail "登录钥匙串里没有本项目（账户 ${account}）的 Sparkle EdDSA 私钥，没有可导出的"
+        read_keychain_key || fail "登录钥匙串里没有本项目（账户 ${account}）的 Sparkle EdDSA 私钥，没有可导出的"
         # umask 077: the file is never readable by others, not even before the chmod below.
         (umask 077 && generate_keys -x "$file" >/dev/null) || fail 'generate_keys 没能导出私钥（见上面的原因）'
         chmod 600 "$file"
@@ -127,12 +143,12 @@ case $mode in
         ;;
     import)
         [[ -f $file ]] || fail "找不到备份文件 $file"
-        if key=$(keychain_key) && [[ -n $key ]]; then
+        if read_keychain_key; then
             fail "登录钥匙串里已经有私钥（公钥 ${key}），不导入。要换成备份里的私钥，先在「钥匙串访问」里删掉" \
                  "${keychain_item}，再重新运行。"
         fi
         generate_keys -f "$file" >/dev/null || fail 'generate_keys 没能导入私钥（见上面的原因）'
-        key=$(keychain_key) || fail '导入之后仍然读不到私钥，请在「钥匙串访问」里检查'
+        read_keychain_key || fail '导入之后仍然读不到私钥，请在「钥匙串访问」里检查'
         printf '私钥已导入登录钥匙串（账户 %s）。\n' "$account"
         write_public_key "$key"
         ;;

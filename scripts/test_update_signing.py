@@ -208,6 +208,27 @@ class SetupUpdateSigningTest(unittest.TestCase):
         self.assertEqual(self.keychain(), {"private": "current key"})
         self.assertNotIn(["-f", str(backup)], self.calls("generate_keys"))
 
+    def test_a_keychain_that_refuses_access_creates_imports_and_exports_nothing(self):
+        # DKS-680: a locked keychain or a "Deny" click is not a missing key: creating or importing a second
+        # key then would leave the committed public key without its private key.
+        tools.add_key(self.root, "existing key")
+        backup = self.root / "backup.key"
+        backup.write_text("backed up key")
+        for args in ([], ["--export", str(self.root / "export.key")], ["--import", str(backup)]):
+            with self.subTest(args=args):
+                result = self.setup(*args, TEST_KEYCHAIN_DENIED="1")
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn(f"读不了登录钥匙串里本项目（账户 {tools.ACCOUNT}）的 Sparkle EdDSA 私钥",
+                              result.stderr)
+                self.assertIn("Access denied. Can't check existing keys in the keychain.", result.stderr)
+                self.assertIn("始终允许", result.stderr)
+                self.assertEqual(self.calls("generate_keys")[-1], ["-p"])
+                self.assertNotIn("钥匙串里没有", result.stdout + result.stderr)
+                self.assertNotIn([], self.calls("generate_keys"))
+                self.assertEqual(self.keychain(), {"private": "existing key"})
+                self.assertEqual(self.xcconfig.read_text(), self.original)
+                self.assertFalse((self.root / "export.key").exists())
+
     def test_without_sparkle_tools_nothing_happens(self):
         result = self.setup(TEST_SPARKLE_DOWNLOAD_FAIL="1")
         self.assertNotEqual(result.returncode, 0)
