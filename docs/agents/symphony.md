@@ -73,6 +73,6 @@ Acceptance criteria marked 「（人工验证）」 need two physical Macs and m
 - Put the same list in the PR body under a `## 人工验证清单` heading, with concrete steps the reviewer can follow.
 - Never launch the host or controller apps in a way that triggers a macOS permission prompt.
 
-Manual checks do not block merging. After approving a PR, the AI reviewer appends its 人工验证清单 to the acceptance ticket of the parent spec (DKS-109 for phase 1, DKS-158 for phase 2, DKS-220 for the clipboard and file transfer spec DKS-215, DKS-230 for the UI and reliability spec DKS-223, DKS-255 for the first distributable release spec DKS-254), and the human runs them all on two Macs at the end of the phase. Any problem found there becomes a new ticket.
+Manual checks do not block merging. After approving a PR, the AI reviewer appends its 人工验证清单 to the acceptance ticket of the parent spec (DKS-255 for the first distributable release spec DKS-254, DKS-505 for the auto-update spec DKS-501; the older acceptance tickets DKS-109, DKS-158, DKS-220 and DKS-230 were merged into DKS-255, which takes their checks too), and the human runs them all on two Macs at the end of the phase. Any problem found there becomes a new ticket.
 
 Everything else in the ticket's `## Validation` section is mandatory and must pass before `AI Review`. The one exception is a signed build, which always becomes a manual check (see "Sandbox-safe build commands").

@@ -350,7 +350,7 @@ openssl s_client -brief -verify_return_error -verify_hostname "$domain" \
 
 前三个 TURN 命令用外网 echo peer 覆盖 UDP、TCP 和 TLS。第四条用 `-y` 让两个客户端通过同一个 coturn 的中继地址互发。各命令应分配中继地址且发送、接收包数相同。TLS 检查应验证域名和证书链成功。测试结束后停止 `turnutils_peer`。
 
-H4 验收时，在主机和控制端的临时测试构建中，将 `macOS/RemoteDesktopKit/Sources/RemoteCore/WebRTCSession.swift` 的 `RTCConfiguration.iceTransportPolicy` 设为 `.relay`。让两台设备分别在不同网络连接同一个 coturn，确认会话显示「中继」且画面和键鼠可用。测试结束后恢复默认策略。[DKS-158](https://linear.app/dksun/issue/DKS-158)
+验收中继时不用改代码：在控制端所在的 Mac 上打开测试开关 `ForceTURNRelay`（`defaults write com.dkeepersun.macdesktop.controller ForceTURNRelay -bool YES`，DKS-595，用法见 `docs/testing.md`），让两台设备分别在不同网络连接同一个 coturn，确认会话显示「中继」且画面和键鼠可用。测试结束后用 `defaults delete com.dkeepersun.macdesktop.controller ForceTURNRelay` 关掉。验收清单在 [DKS-255](https://linear.app/dksun/issue/DKS-255)。
 
 定时器每天首尔时间 03:00 后随机延迟最多一小时运行。关机错过的任务在下次开机后补跑。lego 首签或续期成功后，钩子验证证书链、域名和密钥，成对切换 `/etc/mac-desktop/tls/current`。签发或证书校验失败时继续使用先前发布的证书。Go 服务在新握手时热加载，已有 WSS 连接继续运行。钩子通过 `127.0.0.1:5349` 的新 TLS 握手比较 coturn 提供的证书与发布文件的 SHA-256 指纹。指纹不符或握手失败时，钩子重启 coturn 后复查。coturn 重启会断开当时的中继会话。若复查仍失败，日志会记录错误，定时器下次运行时继续核对。
 
@@ -421,7 +421,7 @@ sudo bash mac-desktop-bundle/MacDesktop-Server-<版本>-linux-amd64/uninstall.sh
 
 在 `macOS/RemoteDesktop.xcodeproj/project.pbxproj` 的项目级 `Release` 配置中，`BUILT_IN_SERVER_ADDRESS` 已设为 `https://desktop.dkeepersun.com:9443`。如果 H2 选用了其他 Go HTTPS 端口，在这里同步更新。主机和控制端的 Release 构建共用这一个设置。Debug 沿用 `http://localhost:8080`。
 
-以 Release 配置重建并安装两端，清除测试机已有的 `serverAddress` 开发覆盖及启动参数。以 admin 登录管理台给使用者开通账号，在主机和控制端用这个账号登录，确认两个设备在管理台出现在这个账号下面并且在线，再按 [DKS-158](https://linear.app/dksun/issue/DKS-158) 验证跨网会话。
+以 Release 配置重建并安装两端，清除测试机已有的 `serverAddress` 开发覆盖及启动参数。以 admin 登录管理台给使用者开通账号，在主机和控制端用这个账号登录，确认两个设备在管理台出现在这个账号下面并且在线，再按 [DKS-255](https://linear.app/dksun/issue/DKS-255) 的最终验收清单验证跨网会话（原 DKS-158 已并入）。
 
 ## 仓库内验证
 
