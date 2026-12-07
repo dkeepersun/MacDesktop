@@ -110,7 +110,8 @@ archive_installation() {
     done
     # The running service may rewrite its data files while they are archived. GNU tar reports that
     # with exit status 1; each file is still archived whole because the service replaces files atomically.
-    if tar --version 2>/dev/null | grep -q 'GNU tar'; then
+    # Not `tar --version | grep -q`: under pipefail, grep exiting early can fail tar with SIGPIPE (SC2337).
+    if grep -q 'GNU tar' <<<"$(tar --version 2>/dev/null)"; then
         tar_options+=(--warning=no-file-changed)
         tar "${tar_options[@]}" -czPf "$archive.partial" "${paths[@]}" || status=$?
         (( status != 1 )) || status=0
