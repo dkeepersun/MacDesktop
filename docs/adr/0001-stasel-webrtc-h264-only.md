@@ -8,7 +8,7 @@
 
 「Constrained High，回退 Constrained Baseline」指的是 SDP 协商：offer 和 answer 依次通告 `profile-level-id` 为 `640c2a`（Constrained High）和 `42e02a`（Constrained Baseline），级别都是 4.2。stasel/WebRTC 默认只通告 Level 3.1，容纳不了 1080p，所以 `RemoteCore` 的适配器把级别改成了 4.2。
 
-编码器不强制使用 VideoToolbox 的 Constrained 配置值。stasel/WebRTC 自带的编码器把这两个 profile 映射成 `kVTProfileLevel_H264_High_4_2` 和 `kVTProfileLevel_H264_Baseline_4_2`，这是上游 libwebrtc 在 macOS 上的标准行为。上游编码器关闭了帧重排，不产生 B 帧，所以码流在实际效果上符合 Constrained 的约束，差别最多在 SPS 的约束标志位。控制端的 VideoToolbox 和浏览器里的 High/Baseline 解码器都能解这种码流。自己写一个强制 Constrained 的编码器工厂，就得绕开 stasel 的实现，不值得。两台 Mac 实测时会核对实际码流的 profile、约束标志和有没有 B 帧（记录在 DKS-109）。如果发现兼容问题，再在适配器里改。
+编码器不强制使用 VideoToolbox 的 Constrained 配置值。stasel/WebRTC 自带的编码器把这两个 profile 映射成 `kVTProfileLevel_H264_High_4_2` 和 `kVTProfileLevel_H264_Baseline_4_2`，这是上游 libwebrtc 在 macOS 上的标准行为。上游编码器关闭了帧重排，不产生 B 帧，所以码流在实际效果上符合 Constrained 的约束，差别最多在 SPS 的约束标志位。控制端的 VideoToolbox 和浏览器里的 High/Baseline 解码器都能解这种码流。自己写一个强制 Constrained 的编码器工厂，就得绕开 stasel 的实现，不值得。两台 Mac 实测时会核对实际码流的 profile、约束标志和有没有 B 帧（记录在 DKS-255，原 DKS-109 已并入）。如果发现兼容问题，再在适配器里改。
 
 ## Consequences
 
