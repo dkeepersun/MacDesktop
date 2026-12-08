@@ -45,7 +45,8 @@ go_build() {
 
 # Leave out macOS metadata (AppleDouble ._ files, xattrs) that GNU tar would warn about,
 # and record root ownership instead of the builder's account.
-if tar --version 2>/dev/null | grep -q bsdtar; then
+# Not `tar --version | grep -q`: under pipefail, grep exiting early can fail tar with SIGPIPE (SC2337).
+if grep -q bsdtar <<<"$(tar --version 2>/dev/null)"; then
     tar_options=(--no-xattrs --no-mac-metadata --uid 0 --gid 0 --uname root --gname root)
 else
     tar_options=(--no-xattrs --owner=0 --group=0 --numeric-owner)

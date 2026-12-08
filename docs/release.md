@@ -88,6 +88,7 @@ scripts/release.sh --publish --notes ~/macdesktop-notes.md   # 发行说明用�
 | 提示 | 怎么办 |
 | -- | -- |
 | 登录钥匙串里没有本项目（账户 `com.dkeepersun.macdesktop`）的 Sparkle EdDSA 私钥 | 第一次发布：运行 `scripts/setup-update-signing.sh`。换了发布用的 Mac：用备份 `scripts/setup-update-signing.sh --import <备份文件>` |
+| 读不了登录钥匙串里本项目（账户 `com.dkeepersun.macdesktop`）的 Sparkle EdDSA 私钥 | 不是没有私钥，是钥匙串被锁或拒绝了访问（后面附有 `generate_keys` 的原话）。先解锁登录钥匙串；弹窗问 `generate_keys` 能否访问时，输入登录密码并点「始终允许」；还不行就在「钥匙串访问」里把登录钥匙串锁上再解锁，然后重试。`release.sh` 和 `setup-update-signing.sh` 这时都停下，不构建、不生成也不导入私钥（DKS-680） |
 | `SPARKLE_PUBLIC_ED_KEY` 和钥匙串里的私钥不配对 | 运行 `scripts/setup-update-signing.sh`，它会说明是该写入公钥，还是钥匙串里是另一把私钥、该导入备份 |
 | gh 没有登录 GitHub | `gh auth login`，然后重新运行 |
 | 工作区有未提交的改动 | 提交或清理掉列出的文件，发布只能从干净的提交构建。列出的是本机工具自己的文件（不属于项目）时不要删，把它的路径加进 `.git/info/exclude`（只对本机生效），或者加进 `.gitignore` 并提交 |
