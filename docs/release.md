@@ -145,15 +145,32 @@ scripts/setup-update-signing.sh --import <备份文件>   # 等同 Sparkle 的 g
 - CI（`scripts/verify.sh --release-ci`）不碰钥匙串：App 用 ad hoc 签名，走「没有证书」这条路。
 - 三种签名下发布包里的代码都不带调试权限 `com.apple.security.get-task-allow`（DKS-646）。Xcode 用 Apple Development 或 ad hoc 签名时默认会加上它（`CODE_SIGN_INJECT_BASE_ENTITLEMENTS`），带着它公证会被拒，本机其他进程也能挂调试器到主机上、借用它的屏幕录制和辅助功能授权。所以工程的 Release 配置设了 `CODE_SIGN_INJECT_BASE_ENTITLEMENTS = NO`，Debug 不变，本地调试照常能挂调试器。`release.sh` 每构建完一个 App 就用 `scripts/check_app_bundle.py --debug-entitlements` 检查 App 和里面每一段代码（Sparkle 的 `Autoupdate`、`Updater.app`、framework 本身，WebRTC.framework），有一个带这个权限就报错，不打包。去掉这个权限不改变指定要求（designated requirement），已有的屏幕录制和辅助功能授权照样有效。
 
-### 没签名的 .pkg 怎么打开
+### 没公证的安装包怎么打开
 
-现在只有 Apple Development 证书，签不了 .pkg。经浏览器下载的 .pkg 第一次打开会被 Gatekeeper 拦下：
+Developer ID 暂缓（dk 2026-12-14 决定，DKS-523）：现在只在自己的几台 Mac 上用，不买付费开发者计划，发布包继续走上表「没有证书」那条路。免费的个人团队申请不到 Developer ID 证书，也用不了公证，自签名证书同样过不了 Gatekeeper，所以经浏览器下载的 DMG 和 .pkg 在**每台 Mac 第一次打开时**都要手动放行一次。放行以后就一直能用。Sparkle 装更新时会处理隔离属性（[调研](research/macos-auto-update.md)），自动更新的版本应该不会再被拦，DKS-505 真机验收时确认。
+
+**.pkg**：
 
 1. 双击 .pkg，看到「无法打开」的提示后点「完成」。
 2. 打开「系统设置 › 隐私与安全性」，在「安全性」一栏找到这个安装包，点「仍要打开」，再确认一次。
 3. 安装器打开后按向导装完。
 
-DMG 里的 App 同理：第一次打开被拦下时，到同一个地方点「仍要打开」。换成 Developer ID Installer 证书以后，脚本会自动签名并公证，就不用这几步了。
+**DMG**：先把 App 拖进「应用程序」，再用下面任一种方法放行：
+
+- 双击打开 App，被拦下时点「完成」，到同一个地方点「仍要打开」。macOS 15 起，在访达里按住 Control 点按打开已经绕不过去。
+- 在终端去掉**装好的 App** 的隔离属性。别对挂载着的 DMG 运行：DMG 卷是只读的，会报 `Read-only file system`。
+
+```bash
+xattr -dr com.apple.quarantine "/Applications/MacDesktop Host.app"
+```
+
+```bash
+xattr -dr com.apple.quarantine "/Applications/MacDesktop Controller.app"
+```
+
+用 `curl` 下载的文件不带隔离属性，不会被拦。
+
+以后要给别人用时再做 DKS-523：换成 Developer ID 证书以后，脚本会自动签名并公证，就不用这几步了。
 
 ### 首次换成 Developer ID 签名之后
 
@@ -161,7 +178,7 @@ Developer ID 和 Apple Development 是不同的签名身份。第一次装上 De
 
 ### Developer ID 一次性准备
 
-以下几步只能由 dk 在 Apple 的网站和 Xcode 里完成（DKS-523）。
+以下几步只能由 dk 在 Apple 的网站和 Xcode 里完成（DKS-523，2026-12-14 起暂缓）。
 
 1. **Apple Developer Program 付费会员**：团队 `Z55NXGS5PM` 需要是付费团队，每年 99 美元。免费的个人团队申请不到 Developer ID 证书。
 2. **两张证书**：打开 Xcode > Settings > Accounts，选中团队，点 Manage Certificates，点 + 分别创建 **Developer ID Application**（签 App 和 DMG）和 **Developer ID Installer**（签 .pkg）。需要 Account Holder 或 Admin 角色。证书存进登录钥匙串。
