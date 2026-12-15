@@ -30,7 +30,7 @@ jobs:
     env:
       # Match the toolchains used in local development on the Mac mini.
       GO_VERSION: '1.27.4'
-      XCODE_VERSION: '27.2'
+      XCODE_VERSION: '27.3'
       GOTOOLCHAIN: local
       # The runner's workspace persists between jobs. Go makes its module cache read-only
       # by default, which stops actions/checkout from cleaning the workspace.

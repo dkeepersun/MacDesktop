@@ -49,8 +49,9 @@ class SetupUpdateSigningTest(unittest.TestCase):
         (self.root / "scripts/sparkle_tools.py").write_text(tools.SPARKLE_TOOLS)
         self.xcconfig = self.root / XCCONFIG
         self.xcconfig.parent.mkdir(parents=True)
-        # The repository's file plus a line around it, which must survive.
-        self.original = "// Sparkle\n" + (REPO / XCCONFIG).read_text() + "OTHER_SETTING = 1\n"
+        # The repository's file as it was before the first key, plus a line around it, which must survive.
+        before_first_key = re.sub(r"(?m)^(SPARKLE_PUBLIC_ED_KEY =).*$", r"\1", (REPO / XCCONFIG).read_text())
+        self.original = "// Sparkle\n" + before_first_key + "OTHER_SETTING = 1\n"
         self.xcconfig.write_text(self.original)
         tools.install(self.root / "bin", sys.executable)
         self.env = {**os.environ, "PATH": f"{self.root / 'bin'}:{os.environ['PATH']}", "TEST_ROOT": str(self.root)}
@@ -79,8 +80,11 @@ class SetupUpdateSigningTest(unittest.TestCase):
     def expected_xcconfig(self, key):
         return self.original.replace("SPARKLE_PUBLIC_ED_KEY =\n", f"SPARKLE_PUBLIC_ED_KEY = {key}\n")
 
-    def test_repository_starts_without_a_public_key(self):
-        self.assertEqual((REPO / XCCONFIG).read_text(), "SPARKLE_PUBLIC_ED_KEY =\n")
+    def test_repository_has_only_the_public_key_line(self):
+        # The key dk generated (PR #188). Changing it means every installed app must be reinstalled by hand.
+        text = (REPO / XCCONFIG).read_text()
+        self.assertEqual(len(text.splitlines()), 1, text)
+        self.assertRegex(xcode_value(text), r"^[A-Za-z0-9+/]{43}=$")
 
     def test_creates_the_key_once_and_writes_its_public_key_into_the_one_line(self):
         result = self.setup()
