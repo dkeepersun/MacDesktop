@@ -273,7 +273,9 @@ func TestTruncatingAHostNameKeepsItsRegistrationReadableAfterRestart(t *testing.
 
 	restarted := startRegistryTestServer(t)
 	observer := dialPeer(t, restarted)
-	observerName := strings.Repeat("界", 84) + "🚀"
+	const scotlandFlag = "🏴\U000e0067\U000e0062\U000e0073\U000e0063\U000e0074\U000e007f"
+	// Exactly 256 bytes, including the joiners and the flag sequence.
+	observerName := strings.Repeat("界", 67) + "👩‍💻 مک‌بوک " + scotlandFlag + "!"
 	registerPeer(t, observer, typeRegisterController, "observer", observerName)
 	expectDeviceList(t, observer,
 		device{Role: roleController, InstallationID: "observer", Name: observerName, Online: true},

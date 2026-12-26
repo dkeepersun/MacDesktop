@@ -366,7 +366,7 @@ func TestShareCodeSessionShowsACleanBoundedControllerNameWithItsAccount(t *testi
 	s := newShareTest(t)
 	code := s.createCode(s.host)
 	credential := s.signIn("guest@example.com", roleController, "guest-1", "Guest MacBook")
-	name := "控制端\n\u202e\u2067" + strings.Repeat("界", 1024)
+	name := "控制端\n\u202e\u2067\u200d\u200c\U000e0073" + strings.Repeat("界", 1024)
 	guest := s.connect(roleController, "guest-1", name, credential)
 	registered := receiveType[deviceList](t, guest, typeDeviceList)
 
@@ -375,8 +375,8 @@ func TestShareCodeSessionShowsACleanBoundedControllerNameWithItsAccount(t *testi
 	}
 	requestSession(t, guest)
 	atHost := receiveType[sessionStarted](t, s.host, typeSessionStarted)
-	// After replacement, 81 copies of 界 fit, leaving one byte before the 256-byte limit.
-	wantName := "控制端???" + strings.Repeat("界", 81)
+	// After replacement, 80 copies of 界 fit, leaving one byte before the 256-byte limit.
+	wantName := "控制端??????" + strings.Repeat("界", 80)
 	wantLabel := wantName + "（guest@example.com，通过分享码）"
 	if got := atHost.ControllerName; got != wantLabel {
 		t.Fatalf("host received controllerName starting with %.24q (%d bytes); want %q", got, len(got), wantLabel)

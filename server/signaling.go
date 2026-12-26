@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/coder/websocket"
@@ -514,12 +515,29 @@ func validateDeviceRegistrationFields(name, installationID string) error {
 func cleanRegisteredDeviceName(name string) string {
 	var cleaned strings.Builder
 	cleaned.Grow(min(len(name), maxDeviceNameLength))
-	for _, r := range name {
-		r = printableRune(r)
-		if cleaned.Len()+utf8.RuneLen(r) > maxDeviceNameLength {
+	var previous rune
+	for name != "" {
+		r, width := nextDeviceNamePart(name)
+		displayed := name[:width]
+		if printableRune(r) != r || (r == utf8.RuneError && width == 1) {
+			displayed = "?"
+		}
+		bytesNeeded := len(displayed)
+		// Keep joiners inside visible text, where they shape words and emoji.
+		if (r == '\u200c' || r == '\u200d') && canJoinDeviceNameRune(previous) {
+			next, nextSize := nextDeviceNamePart(name[width:])
+			if nextSize != 0 && canJoinDeviceNameRune(next) {
+				displayed = name[:width]
+				// Leave room for the next character so truncation cannot leave a dangling joiner.
+				bytesNeeded = width + nextSize
+			}
+		}
+		if cleaned.Len()+bytesNeeded > maxDeviceNameLength {
 			break
 		}
-		cleaned.WriteRune(r)
+		cleaned.WriteString(displayed)
+		name = name[width:]
+		previous = r
 	}
 	result := cleaned.String()
 	if strings.TrimSpace(result) == "" {
@@ -527,6 +545,29 @@ func cleanRegisteredDeviceName(name string) string {
 		return "?"
 	}
 	return result
+}
+
+// Take a whole flag for the RGI tag sequences in Unicode Emoji, UTS #51 Annex C.
+func nextDeviceNamePart(name string) (rune, int) {
+	r, width := utf8.DecodeRuneInString(name)
+	if r == '🏴' {
+		const tagGB = "\U000e0067\U000e0062"
+		const cancelTag = "\U000e007f"
+		for _, tag := range [...]string{
+			tagGB + "\U000e0065\U000e006e\U000e0067" + cancelTag, // England
+			tagGB + "\U000e0073\U000e0063\U000e0074" + cancelTag, // Scotland
+			tagGB + "\U000e0077\U000e006c\U000e0073" + cancelTag, // Wales
+		} {
+			if strings.HasPrefix(name[width:], tag) {
+				return r, width + len(tag)
+			}
+		}
+	}
+	return r, width
+}
+
+func canJoinDeviceNameRune(r rune) bool {
+	return r != utf8.RuneError && unicode.IsGraphic(r) && !unicode.IsSpace(r)
 }
 
 func (s *signaling) register(p *peer, message *registration) error {
