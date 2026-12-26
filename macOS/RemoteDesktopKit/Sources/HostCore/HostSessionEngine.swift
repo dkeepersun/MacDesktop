@@ -1796,7 +1796,14 @@ public enum HostSessionState: Equatable, Sendable {
         _ kind: PostedMouseEvent.Kind, at point: CGPoint, eventID: UInt64, clickCount: Int = 0,
         flags: CGEventFlags? = nil, capture: (any DisplayCapture)?
     ) -> Bool {
-        guard let location = displayLocation(for: point, capture: capture) else { return false }
+        let location: CGPoint
+        if let displayPoint = displayLocation(for: point, capture: capture) {
+            location = displayPoint
+        } else if case .up = kind {
+            location = lastPoint
+        } else {
+            return false
+        }
         guard inject(PostedMouseEvent(kind: kind, point: location, clickCount: clickCount,
                                       flags: flags ?? modifierFlags())) else { return false }
         // A delayed mouse-up can post after a newer drag.

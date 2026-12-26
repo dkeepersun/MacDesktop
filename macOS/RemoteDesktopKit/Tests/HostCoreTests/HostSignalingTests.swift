@@ -2416,6 +2416,44 @@ private enum ReleaseTrigger: CaseIterable {
     await host.close()
 }
 
+@Test(.timeLimit(.minutes(1))) @MainActor func hostReleasesMouseAtLastDragPointWhenCaptureIsPaused() async throws {
+    let peer = OfferPeer()
+    let capture = Capture()
+    var replies: [InputMessage] = []
+    peer.acceptsEcho = { message in
+        replies.append(message)
+        return true
+    }
+    var posted: [PostedMouseEvent] = []
+    let host = HostSessionEngine(capture: capture, access: grantedHostPermissions(), inject: { event in
+        posted.append(event)
+        return true
+    }, makePeer: { _, _ in peer }, send: { _ in })
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
+    let deliver = try #require(peer.onInput)
+
+    deliver(.message(InputMessage(1, .down(.left, 1, .zero))))
+    deliver(.message(InputMessage(2, .move(CGPoint(x: 1, y: 1)))))
+    try await waitFor { replies.last == InputMessage(2, .echo) }
+
+    capture.displayBounds = nil
+    deliver(.message(InputMessage(3, .up(.left, 1, CGPoint(x: 0.5, y: 0.5)))))
+    deliver(.message(InputMessage(4, .up(.left, 1, .zero))))
+    try await waitFor { replies.last == InputMessage(4, .notExecuted) }
+
+    let dragPoint = CGPoint(x: 399, y: 499)
+    #expect(replies == [
+        InputMessage(1, .echo), InputMessage(2, .echo), InputMessage(3, .echo), InputMessage(4, .notExecuted),
+    ])
+    #expect(posted == [
+        PostedMouseEvent(kind: .down(.left), point: CGPoint(x: -400, y: 50), clickCount: 1),
+        PostedMouseEvent(kind: .drag(.left), point: dragPoint, clickCount: 1),
+        PostedMouseEvent(kind: .up(.left), point: dragPoint, clickCount: 1),
+    ])
+    await host.close()
+    #expect(posted.count == 3)
+}
+
 @Test(.timeLimit(.minutes(1)), arguments: MouseButton.allCases)
 @MainActor func hostRecoversARejectedMouseUpWithoutMoreInput(button: MouseButton) async throws {
     let peer = OfferPeer()
@@ -3268,7 +3306,7 @@ private func testVideoBuffer() throws -> CVPixelBuffer {
     private(set) var startedDisplayIDs: [CGDirectDisplayID] = []
     var startCount: Int { startedDisplayIDs.count }
     var beforeStop: (() async -> Void)?
-    let displayBounds: CGRect? = CGRect(x: -400, y: 50, width: 800, height: 450)
+    var displayBounds: CGRect? = CGRect(x: -400, y: 50, width: 800, height: 450)
 
     init(beforeStopping: @escaping @MainActor () async -> Void = {}) {
         beforeStop = beforeStopping
