@@ -4622,6 +4622,98 @@ private func largeCursorImage() throws -> Data {
     #expect(fixture.controller.transferPresentation.activeFiles.first?.id == start.transferID)
 }
 
+@Test(.timeLimit(.minutes(1))) @MainActor func fileDropOverTheManifestLimitSuggestsCompression() async throws {
+    let directory = try makeFileTransferTestDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    // The escaped path components alone put the manifest over 16 MiB; every file is empty.
+    let name = String(repeating: "\"", count: 185)
+    let root = directory.appendingPathComponent(name, isDirectory: true)
+    let nested = root.appendingPathComponent(name, isDirectory: true).appendingPathComponent(name, isDirectory: true)
+    try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
+    for index in 0..<12_000 {
+        try Data().write(to: nested.appendingPathComponent("\(name)\(index)"))
+    }
+
+    let files = FileTransferConfiguration(receivingFolder: LocalReceivingFolder(directory: directory, owner: .controller))
+    let noticeClock = SessionTransferClock()
+    var noticeDuration: Duration?
+    let fixture = try await ControllerFixture(clipboard: SessionTestClipboard(), fileTransfers: files, transferSleep: {
+        if $0 >= .seconds(1) {
+            noticeDuration = $0
+            try await noticeClock.sleep($0)
+        } else {
+            try await Task.sleep(for: $0)
+        }
+    })
+    defer { fixture.connection.finish() }
+    try await fixture.startSession()
+    let controller = fixture.controller
+    let channel = fixture.peer.clipboardChannel
+    channel.open()
+    try channel.acknowledgeClipboardPolicy()
+
+    try #require(controller.beginFileDrag())
+    try #require(controller.dropFiles([root]))
+    try #require(await waitFor(loopbackHangLimit) { noticeDuration != nil })
+    #expect(controller.transferPresentation.notice == "文件太多，请先压缩再发送")
+    #expect(noticeDuration == .seconds(10))
+    #expect(controller.transferPresentation.activeFiles.isEmpty)
+    #expect(!channel.controls().contains { $0.type == .fileStart })
+    noticeClock.tick()
+    try #require(await waitFor(loopbackHangLimit) { controller.transferPresentation.notice == nil })
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: [false, true])
+@MainActor func fileDropExplainsMissingReadPermission(deniedDirectory: Bool) async throws {
+    let directory = try makeFileTransferTestDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let source = directory.appendingPathComponent("folder", isDirectory: true)
+    try FileManager.default.createDirectory(at: source, withIntermediateDirectories: false)
+    let file = source.appendingPathComponent("sample.txt")
+    try Data("drop".utf8).write(to: file)
+    let denied = deniedDirectory ? source : file
+    let manager = FileManager.default
+    try manager.setAttributes([.posixPermissions: 0], ofItemAtPath: denied.path)
+    defer { try? manager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: denied.path) }
+    try #require(!manager.isReadableFile(atPath: denied.path))
+
+    let files = FileTransferConfiguration(receivingFolder: LocalReceivingFolder(directory: directory, owner: .controller))
+    let noticeClock = SessionTransferClock()
+    var noticeDuration: Duration?
+    let fixture = try await ControllerFixture(clipboard: SessionTestClipboard(), fileTransfers: files, transferSleep: {
+        if $0 >= .seconds(1) {
+            noticeDuration = $0
+            try await noticeClock.sleep($0)
+        } else {
+            try await Task.sleep(for: $0)
+        }
+    }, clipboardSyncEnabled: false)
+    defer { fixture.connection.finish() }
+    try await fixture.startSession()
+    let controller = fixture.controller
+    let channel = fixture.peer.clipboardChannel
+    channel.open()
+
+    try #require(controller.beginFileDrag())
+    try #require(controller.dropFiles([source]))
+    try #require(await waitFor(loopbackHangLimit) { noticeDuration != nil })
+    #expect(controller.transferPresentation.notice == "没有权限读取要发送的文件或文件夹")
+    #expect(noticeDuration == .seconds(10))
+    #expect(controller.transferPresentation.activeFiles.isEmpty)
+    let controls = channel.controls()
+    if deniedDirectory {
+        #expect(!controls.contains { $0.type == .fileStart })
+    } else {
+        let start = try #require(controls.first { $0.type == .fileStart })
+        #expect(controls.contains { $0.type == .fileError && $0.transferID == start.transferID })
+    }
+    try channel.acknowledgeClipboardPolicy()
+    #expect(controller.clipboardSyncStatus == .disabled)
+    #expect(controller.transferPresentation.notice == "没有权限读取要发送的文件或文件夹")
+    noticeClock.tick()
+    try #require(await waitFor(loopbackHangLimit) { controller.transferPresentation.notice == nil })
+}
+
 @Test(.timeLimit(.minutes(1))) @MainActor func fileDropFinishesWithClipboardSyncOff() async throws {
     let directory = try makeFileTransferTestDirectory()
     defer { try? FileManager.default.removeItem(at: directory) }

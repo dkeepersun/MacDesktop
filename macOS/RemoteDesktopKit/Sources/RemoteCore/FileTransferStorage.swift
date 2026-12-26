@@ -453,7 +453,7 @@ struct FileSelection: Sendable {
             let entry = FileManifest.Entry(root: root, path: path, byteCount: size, executable: executable)
             let encoded = try encoder.encode(entry)
             guard encoded.count <= FileManifest.maximumManifestBytes - manifest.count - 2 else {
-                throw FileTransferFault.sourceChanged
+                throw FileTransferSourceFailure.manifestTooLarge
             }
             if !entries.isEmpty { manifest.append(0x2C) }
             manifest.append(encoded)

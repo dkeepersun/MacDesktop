@@ -14,8 +14,14 @@ package enum FileTransferEvent {
     case completed(UUID)
     case cancelled(UUID)
     case failed(UUID, TransferControl.Failure)
+    case sourceFailed(UUID, FileTransferSourceFailure)
     case skippedLinks(Int)
     case receivedDrop([URL])
+}
+
+package enum FileTransferSourceFailure: Error {
+    case manifestTooLarge
+    case readPermissionDenied
 }
 
 @MainActor final class FileTransfer {
@@ -242,7 +248,11 @@ package enum FileTransferEvent {
             } catch {
                 guard let self, !Task.isCancelled else { return }
                 preparation = nil
-                onEvent(.failed(id, .fileTransferFailed))
+                if let failure = sourceFailure(for: error) {
+                    onEvent(.sourceFailed(id, failure))
+                } else {
+                    onEvent(.failed(id, .fileTransferFailed))
+                }
             }
         }
         preparation = (id, task, delivery)
@@ -506,6 +516,15 @@ package enum FileTransferEvent {
         return .fileTransferFailed
     }
 
+    private func sourceFailure(for error: any Error) -> FileTransferSourceFailure? {
+        switch error {
+        case let failure as FileTransferSourceFailure: return failure
+        case let error as POSIXError where error.code == .EACCES || error.code == .EPERM: return .readPermissionDenied
+        case let error as CocoaError where error.code == .fileReadNoPermission: return .readPermissionDenied
+        default: return nil
+        }
+    }
+
     private func queueReply(_ control: TransferControl) {
         pendingTerminals.append(control)
         flush()
@@ -609,7 +628,8 @@ package enum FileTransferEvent {
                 guard let self, let transfer, outgoing === transfer else { return }
                 let failure = reason(for: error)
                 pendingTerminals.append(TransferControl(.fileError, id: id, reason: failure))
-                finishOutgoing(transfer, event: .failed(id, failure))
+                let event = sourceFailure(for: error).map { FileTransferEvent.sourceFailed(id, $0) } ?? .failed(id, failure)
+                finishOutgoing(transfer, event: event)
                 flush()
             }
         }
