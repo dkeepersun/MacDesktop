@@ -6,7 +6,7 @@
 public struct SessionEndScreen: Equatable, Sendable {
     public enum Reconnect: Equatable, Sendable {
         case available
-        /// Shown but disabled; `detail` says when it works again.
+        /// Shown but disabled; `detail` says why it is unavailable.
         case unavailable
     }
 
