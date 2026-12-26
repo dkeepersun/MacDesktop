@@ -232,7 +232,7 @@ enum MouseInputDropReason: String {
     }
     private let sessionLogger = Logger(subsystem: "com.dkeepersun.macdesktop.controller", category: "session")
     /// The user ended the current or last session here, with「断开」, by closing its window or by signing out.
-    /// The host and the Go service still hear `peerEnded`; only the windows say who ended it (DKS-541).
+    /// The host and the Go service still hear `peerEnded`; the windows say who ended it (DKS-541).
     private var sessionEndedByUser = false
 
     /// The session state as the main and session windows show it: a session the user ended reads「你断开了会话」
@@ -364,6 +364,7 @@ enum MouseInputDropReason: String {
     private var keyboardCapturePreferred: Bool
     private let saveKeyboardCapturePreference: (Bool) -> Void
     private var captureSuspended = false
+    @ObservationIgnored private var localWindowShortcutDeadline: ContinuousClock.Instant?
     private enum CapturedKey: Equatable {
         case forwarded, suppressUntilKeyUp
         /// A held modifier released on the host while a key mapping row sends another chord.
@@ -394,6 +395,17 @@ enum MouseInputDropReason: String {
     public var keyboardCaptureAvailable: Bool { keyboardTapState == .running }
     public var keyboardCaptureActive: Bool { keyboardCaptureAvailable && keyboardCapturePreferred && !captureSuspended }
     public var automaticKeyboardCapture: Bool { keyboardCapturePreferred }
+
+    public func shouldIgnoreLocalWindowShortcut(_ event: NSEvent) -> Bool {
+        guard event.type == .keyDown,
+              event.modifierFlags.intersection([.command, .control, .option, .shift]) == .command,
+              let deadline = localWindowShortcutDeadline, now() < deadline,
+              let key = event.characters else { return false }
+        switch key.lowercased() {
+        case "w", "q", "m", "h": return true
+        default: return false
+        }
+    }
 
     public var sessionSettings: ControllerSessionSettings {
         didSet {
@@ -993,6 +1005,10 @@ enum MouseInputDropReason: String {
     }
 
     private func clearInput() {
+        // The input channel can close before signaling or ICE reports that the session ended.
+        if keyboardCaptureActive, !sessionEndedByUser, !isShuttingDown {
+            localWindowShortcutDeadline = now() + .seconds(1)
+        }
         inputChannelState = .closed
         sentVideoRequest = nil
         videoRequestRetry?.cancel()
@@ -2020,6 +2036,7 @@ enum MouseInputDropReason: String {
     }
 
     private func endUserSession() -> Task<Void, Never>? {
+        localWindowShortcutDeadline = nil
         if state.active { sessionEndedByUser = true }
         sendSessionEndToHost()
         resumeHostID = nil
