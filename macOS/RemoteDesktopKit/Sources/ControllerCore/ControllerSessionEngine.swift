@@ -528,20 +528,12 @@ enum MouseInputDropReason: String {
         guard pictureReady != ready else { return }
         pictureReady = ready
         if ready {
-            if let reconnection {
-                guard session != nil, activeReconnectDeadline != nil else { return }
-                reconnectInputResetPending = true
-                if inputChannelState != .open { priorSessionIDsUntilInput = reconnection.sessionIDs }
-                markSessionEstablished()
-                let recovery = reconnection.startedAt.duration(to: now()).components
-                let seconds = Double(recovery.seconds) + Double(recovery.attoseconds) / 1e18
-                logSessionReconnect("Session reconnect recovered after=\(String(format: "%.1f", seconds))s")
-                stopReconnecting()
-                state = reconnection.path ?? .connecting
-                flushOrderedInput()
+            if reconnection != nil {
+                completeReconnect()
             } else if session != nil {
                 markSessionEstablished()
             }
+            if reconnectInputResetPending { flushOrderedInput() }
             startKeyboardTap()
         } else if keyboardCaptureAvailable {
             stopKeyboardTap(releaseIfCapturing: true)
@@ -1494,6 +1486,18 @@ enum MouseInputDropReason: String {
         }
     }
 
+    private func completeReconnect() {
+        guard let reconnection, session != nil, activeReconnectDeadline != nil else { return }
+        reconnectInputResetPending = true
+        if inputChannelState != .open { priorSessionIDsUntilInput = reconnection.sessionIDs }
+        markSessionEstablished()
+        let recovery = reconnection.startedAt.duration(to: now()).components
+        let seconds = Double(recovery.seconds) + Double(recovery.attoseconds) / 1e18
+        logSessionReconnect("Session reconnect recovered after=\(String(format: "%.1f", seconds))s")
+        stopReconnecting()
+        state = reconnection.path ?? .connecting
+    }
+
     private func stopReconnecting() {
         reconnectTimer?.cancel()
         reconnectTimer = nil
@@ -1700,6 +1704,7 @@ enum MouseInputDropReason: String {
                         inputLogger.notice("Host capture interruption=\(status.interruption?.rawValue ?? "none", privacy: .public) displayChange=\(status.displayChange?.rawValue ?? "none", privacy: .public)")
                         hostCaptureInterruption = status.interruption
                         hostDisplayChange = status.displayChange
+                        if status.interruption != nil { completeReconnect() }
                     case .message(let message) where inputChannelState == .open:
                         switch message.action {
                         case .echo:
