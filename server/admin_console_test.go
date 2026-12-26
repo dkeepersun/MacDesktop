@@ -467,8 +467,16 @@ func TestConsoleResetsAnotherAccountsPassword(t *testing.T) {
 	owner := c.signInAdmin()
 	friend, _ := c.store.createAccount("friend@example.com", "friend password")
 
-	c.post(owner, "/admin/accounts/reset-password", url.Values{"accountId": {friend.ID}})
-	_, page := c.get(owner, "/")
+	response, _ := c.post(owner, "/admin/accounts/reset-password", url.Values{"accountId": {friend.ID}})
+	if response.StatusCode != http.StatusSeeOther {
+		t.Fatalf("password reset: %s", response.Status)
+	}
+	// Two tabs share the admin's cookies. The tab that did not reset the password reloads first.
+	if _, page := c.get(owner, "/"); temporaryPasswordShown.MatchString(page) {
+		t.Fatal("an ordinary overview reload displayed the temporary password")
+	}
+	redirect := response.Header.Get("Location")
+	_, page := c.get(owner, redirect)
 	match := temporaryPasswordShown.FindStringSubmatch(page)
 	if match == nil || !strings.Contains(page, "friend@example.com 的新密码") {
 		t.Fatal("the temporary password is not shown")
@@ -479,7 +487,47 @@ func TestConsoleResetsAnotherAccountsPassword(t *testing.T) {
 	if _, err := c.store.checkPassword("friend@example.com", match[1]); err != nil {
 		t.Fatalf("the temporary password does not work: %v", err)
 	}
+	if _, page := c.get(owner, redirect); temporaryPasswordShown.MatchString(page) {
+		t.Fatal("revisiting the redirect displayed the temporary password again")
+	}
+}
 
+func TestConsoleKeepsPendingPasswordResetsSeparate(t *testing.T) {
+	c := newConsoleTest(t)
+	admin := c.signInAdmin()
+	otherBrowser, signIn, _ := c.signIn(adminUsername, testAdminPassword)
+	if signIn.StatusCode != http.StatusSeeOther {
+		t.Fatalf("admin sign-in in the other browser: %s", signIn.Status)
+	}
+	first, _ := c.store.createAccount("first@example.com", "first password")
+	second, _ := c.store.createAccount("second@example.com", "second password")
+
+	firstReset, _ := c.post(admin, "/admin/accounts/reset-password", url.Values{"accountId": {first.ID}})
+	secondReset, _ := c.post(admin, "/admin/accounts/reset-password", url.Values{"accountId": {second.ID}})
+	firstRedirect := firstReset.Header.Get("Location")
+	secondRedirect := secondReset.Header.Get("Location")
+	if firstReset.StatusCode != http.StatusSeeOther || secondReset.StatusCode != http.StatusSeeOther {
+		t.Fatalf("password resets: %s and %s", firstReset.Status, secondReset.Status)
+	}
+	if _, page := c.get(otherBrowser, firstRedirect); temporaryPasswordShown.MatchString(page) {
+		t.Fatal("a different admin session displayed the temporary password")
+	}
+	head, err := admin.Head(c.server.URL + secondRedirect)
+	if err != nil {
+		t.Fatal(err)
+	}
+	head.Body.Close()
+	if head.StatusCode != http.StatusOK {
+		t.Fatalf("HEAD of the reset redirect: %s", head.Status)
+	}
+
+	// Follow the redirects in reverse order, after a HEAD request and a different session's GET.
+	if _, page := c.get(admin, secondRedirect); !strings.Contains(page, "second@example.com 的新密码") {
+		t.Fatal("the second redirect did not display its own temporary password")
+	}
+	if _, page := c.get(admin, firstRedirect); !strings.Contains(page, "first@example.com 的新密码") {
+		t.Fatal("the first redirect did not display its own temporary password")
+	}
 }
 
 func TestAdminChangesTheirPasswordAndOtherConsolesSignOut(t *testing.T) {
