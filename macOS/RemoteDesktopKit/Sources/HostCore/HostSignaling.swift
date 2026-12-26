@@ -164,13 +164,17 @@ public enum HostSignInNotice: Equatable, Sendable {
         makeConnection: @escaping @MainActor () -> (any SignalingConnection)?
     ) {
         guard shutdownTask == nil else { return }
+        let credential = account?.credential?.credential
+        if registeredCredential != credential {
+            lastConnect?.engine.endForCredentialChange()
+        }
         lastConnect = (engine, name, installationID, makeConnection)
-        registeredCredential = account?.credential?.credential
+        registeredCredential = credential
         let registration = Self.registration(name: name, installationID: installationID,
-                                             deviceCredential: registeredCredential)
+                                             deviceCredential: credential)
         // The Go service registers only signed-in devices (D-10, DKS-508): a host that is not signed in waits
         // for its sign-in, which connects it, instead of being refused (DKS-510).
-        let waitsForSignIn = account != nil && registeredCredential == nil
+        let waitsForSignIn = account != nil && credential == nil
         connectionState = waitsForSignIn ? .accountRequired : .connecting
         let previous = connectionTask
         previous?.cancel()

@@ -1201,7 +1201,7 @@ public enum HostSessionState: Equatable, Sendable {
             throw exit
         }
         if Task.isCancelled { sessionAwaitingEndReasonID = nil }
-        if !inputChannelReady || Task.isCancelled {
+        if !inputChannelReady {
             _ = finish(.networkInterrupted, notify: false, awaitRemoteEnd: !Task.isCancelled)
         }
         try outcome.get()
@@ -1233,12 +1233,12 @@ public enum HostSessionState: Equatable, Sendable {
     /// Ends a session the host ends itself. The controller hears it over the input channel even while the
     /// Go service is unreachable, and stops instead of reconnecting (DKS-483). Delivery is best effort: a lost
     /// notice leaves the controller to the WebRTC failure, as before.
-    private func endOnPurpose(_ reason: DisconnectReason) -> Task<Void, Never>? {
+    private func endOnPurpose(_ reason: DisconnectReason, notifyGoService: Bool = true) -> Task<Void, Never>? {
         if inputChannelReady, let peer = session?.peer as? any HostSessionPeer {
             let sent = peer.sendSessionEnd(reason: reason)
             logger.notice("Sent session end over the input channel reason=\(reason.rawValue, privacy: .public) accepted=\(sent, privacy: .public)")
         }
-        return finish(reason, notify: true)
+        return finish(reason, notify: notifyGoService)
     }
 
     public func menuStatus(goService: HostGoServiceConnectionState, now: ContinuousClock.Instant = .now) -> HostMenuStatus {
@@ -1274,6 +1274,14 @@ public enum HostSessionState: Equatable, Sendable {
     /// Ends the current session before the host signs out. Unlike shutdown, the engine keeps running.
     func endForSignOut() -> Task<Void, Never>? {
         endOnPurpose(.hostDisconnected)
+    }
+
+    /// A new device credential cannot resume or report a session from the previous sign-in.
+    func endForCredentialChange() {
+        pendingSessionEnd = nil
+        sessionAwaitingEndReasonID = nil
+        interruptedController = nil
+        _ = endOnPurpose(.hostDisconnected, notifyGoService: false)
     }
 
     func endForShutdown() -> Task<Void, Never>? {
