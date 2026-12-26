@@ -9005,6 +9005,64 @@ private let firstShareCodeSignIn = StoredDeviceCredential(
     #expect(controller.sessionEndScreen?.reconnect == .available)
 }
 
+@Test(.timeLimit(.minutes(1)), arguments: [false, true])
+@MainActor func removingASharedHostWaitsForTheSessionID(reconnecting: Bool) async throws {
+    let clock = ReconnectClock()
+    let fixture = try await ControllerFixture(now: { clock.now }, sleepUntil: clock.sleep)
+    defer { fixture.connection.finish() }
+    let controller = fixture.controller
+    try await fixture.connection.deliver(SignalingMessage(.deviceList([fixture.host, sharedHost])))
+    try #require(await controller.requestSession(with: sharedHost))
+    if reconnecting {
+        try await fixture.connection.deliver(goSessionStart("original"))
+        fixture.peer.onInput?(.opened)
+        await fixture.peer.onPathChange?(.failed)
+        clock.advance(to: 1)
+        try #require(await waitFor(loopbackHangLimit) { fixture.connection.requestedHosts.count == 2 })
+    }
+
+    let sentBefore = fixture.connection.sent.count
+    controller.removeSharedHost(sharedHost)
+    #expect(controller.sessionEndScreen?.title == "你断开了会话")
+    #expect(try await !waitFor(.milliseconds(100)) {
+        fixture.connection.sent.dropFirst(sentBefore).contains { $0.kind == .removeSharedHost }
+    })
+    try await fixture.connection.deliver(goSessionStart("late-session"))
+    try #require(await waitFor(loopbackHangLimit) {
+        fixture.connection.sent.dropFirst(sentBefore).contains { $0.kind == .removeSharedHost }
+    })
+    #expect(Array(fixture.connection.sent.dropFirst(sentBefore)) == [
+        SignalingMessage(.sessionEnded(sessionID: "late-session", reason: .peerEnded)),
+        SignalingMessage(.removeSharedHost(hostInstallationID: sharedHost.installationID)),
+    ])
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func lateRequestSendFailureDoesNotReplaceSharedHostRemoval() async throws {
+    let fixture = try await ControllerFixture()
+    let hold = AsyncStream.makeStream(of: Void.self)
+    defer {
+        hold.continuation.finish()
+        fixture.connection.finish()
+    }
+    let controller = fixture.controller
+    try await fixture.connection.deliver(SignalingMessage(.deviceList([sharedHost])))
+    fixture.connection.forward = { message in
+        guard message.kind == .sessionRequest else { return }
+        for await _ in hold.stream { break }
+        throw CancellationError()
+    }
+    let request = Task { try await controller.requestSession(with: sharedHost) }
+    try #require(await waitFor(loopbackHangLimit) { fixture.connection.requestedHosts == [sharedHost.installationID] })
+
+    controller.removeSharedHost(sharedHost)
+    try await fixture.connection.deliver(goSessionStart("late-session"))
+    hold.continuation.finish()
+    await #expect(throws: CancellationError.self) { try await request.value }
+    #expect(controller.state == .disconnected(.peerEnded))
+    #expect(controller.sessionEndScreen?.title == "你断开了会话")
+    #expect(fixture.connection.sent.contains(SignalingMessage(.removeSharedHost(hostInstallationID: sharedHost.installationID))))
+}
+
 @Test(.timeLimit(.minutes(1))) @MainActor func signingOutForgetsTheShareCodes() async throws {
     let codes = MemoryShareCodeStore(SharedHostCodes(
         for: firstShareCodeSignIn, entries: [.init(code: "7K3M-Q9TD-2XWB", hostInstallationID: "shared-1")]

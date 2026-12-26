@@ -125,7 +125,7 @@ enum MouseInputDropReason: String {
         let title = state == .idle ? SessionState.disconnected(.hostOffline).label : stateLabel
         let hostID = requestedHost.installationID
         let listedHost = hosts.first { $0.installationID == hostID }
-        if signalingReady, listedHost == nil || removingSharedHostIDs.contains(hostID) {
+        if signalingReady, listedHost == nil || isRemovingSharedHost(hostID) {
             let detail = listedHost == nil ? "这台主机已不再可用。" : "正在移除这台主机…"
             return SessionEndScreen(title: title, detail: detail, reconnect: .unavailable)
         }
@@ -263,7 +263,12 @@ enum MouseInputDropReason: String {
     /// Share codes sent and not answered yet.
     public private(set) var pendingShareCodes: Set<String> = []
     /// Shared hosts whose removal is in progress on the current signaling connection.
-    private(set) var removingSharedHostIDs: Set<String> = []
+    private var removingSharedHostIDs: Set<String> = []
+    func isRemovingSharedHost(_ hostID: String) -> Bool { removingSharedHostIDs.contains(hostID) }
+
+    private var selectedHostBeingRemoved: String? {
+        selectedHostID.flatMap { isRemovingSharedHost($0) ? $0 : nil }
+    }
     private var connectionTask: Task<Void, Never>?
     @ObservationIgnored private var closingConnection: Task<Void, Never>?
     @ObservationIgnored private var lastReplacementAt: ContinuousClock.Instant?
@@ -1498,15 +1503,20 @@ enum MouseInputDropReason: String {
                 reconnectSend = nil
             } catch {
                 guard !Task.isCancelled, socket === connection else { return }
-                discardConnection()
+                if !state.active, selectedHostBeingRemoved == hostID {
+                    reconnectSend = nil
+                    try? await finishCancelledSessionRequest(on: connection)
+                } else {
+                    discardConnection()
+                }
             }
         }
     }
 
-    private func stopReconnecting() {
+    private func stopReconnecting(keepingRequest: Bool = false) {
         reconnectTimer?.cancel()
         reconnectTimer = nil
-        cancelReconnectRequest()
+        if !keepingRequest { cancelReconnectRequest() }
         reconnection = nil
     }
 
@@ -1549,7 +1559,7 @@ enum MouseInputDropReason: String {
 
     private func requestSession(with host: Device, restoring: Bool) async throws -> Bool {
         guard signalingReady, let socket, host.role == .host, host.online,
-              !removingSharedHostIDs.contains(host.installationID),
+              !isRemovingSharedHost(host.installationID),
               onlineHost(withID: host.installationID) != nil else { return false }
         if let selectedHostID {
             guard state.active, selectedHostID == host.installationID else { return false }
@@ -1564,14 +1574,34 @@ enum MouseInputDropReason: String {
             try await socket.send(SignalingMessage(.sessionRequest(hostInstallationID: host.installationID)))
             return self.socket === socket
         } catch {
-            if self.socket === socket {
-                state = .disconnected(.serverUnreachable)
-                selectedHostID = nil
-                sessionRestore = nil
+            if self.socket === socket, selectedHostID == host.installationID {
                 logger.error("控制端会话请求失败：\(error.localizedDescription)")
+                if !state.active, selectedHostBeingRemoved == host.installationID {
+                    try? await finishCancelledSessionRequest(on: socket)
+                } else {
+                    state = .disconnected(.serverUnreachable)
+                    selectedHostID = nil
+                    sessionRestore = nil
+                }
             }
             throw error
         }
+    }
+
+    private func finishCancelledSessionRequest(
+        on connection: any SignalingConnection, ending sessionID: String? = nil
+    ) async throws {
+        let hostToRemove = selectedHostBeingRemoved
+        cancelReconnectRequest()
+        clearSession()
+        if let sessionID {
+            if hostToRemove != nil {
+                await notifyEnd(id: sessionID, reason: .peerEnded)?.value
+            } else {
+                try await connection.send(SignalingMessage(.sessionEnded(sessionID: sessionID, reason: .peerEnded)))
+            }
+        }
+        if let hostToRemove { await sendSharedHostRemoval(hostToRemove, on: connection) }
     }
 
     private func receive(_ message: SignalingMessage, from connection: any SignalingConnection) async throws {
@@ -1627,8 +1657,7 @@ enum MouseInputDropReason: String {
             shareCodeNotice = name.map { "「\($0)」已不再分享给你：\(reason)" } ?? reason
         case let .sessionStarted(id, iceServers, _, _, _, confirmInputChannel) where selectedHostID != nil && session == nil:
             guard state.active else {
-                clearSession()
-                try await connection.send(SignalingMessage(.sessionEnded(sessionID: id, reason: .peerEnded)))
+                try await finishCancelledSessionRequest(on: connection, ending: id)
                 return
             }
             if let attempt = reconnection {
@@ -1772,7 +1801,7 @@ enum MouseInputDropReason: String {
             } else if state.active {
                 finishSession(reason)
             } else {
-                clearSession()
+                try await finishCancelledSessionRequest(on: connection)
             }
         case let .offer(id, sdp) where session?.id == id:
             session?.receiveDescription(sdp, type: .offer, send: connection.send) { [weak self, weak current = session] in
@@ -1925,7 +1954,7 @@ enum MouseInputDropReason: String {
     /// 「移除」 on a shared host's card works only while connected, like 「连接」 (DKS-543): a card kept from a lost
     /// connection would stay until the Go service sends its list again, although its code was gone.
     public func canRemoveSharedHost(_ host: Device) -> Bool {
-        host.shared && signalingReady && !removingSharedHostIDs.contains(host.installationID)
+        host.shared && signalingReady && !isRemovingSharedHost(host.installationID)
     }
     static let removeSharedHostOfflineNotice = "连上 Go 服务后才能移除别人分享的主机。"
 
@@ -1942,15 +1971,21 @@ enum MouseInputDropReason: String {
               removingSharedHostIDs.insert(hostID).inserted else { return }
         let sessionEnd = sessionHostID == hostID ? endUserSession() : nil
         updateSharedHostCodes { $0.entries.removeAll { $0.hostInstallationID == hostID } }
+        // A cancelled request still needs its reply before we can report the end.
+        guard selectedHostID != hostID else { return }
         Task { [weak self] in
             // Report the end while the Go service still has the share grant.
             await sessionEnd?.value
-            guard self?.socket === socket else { return }
-            do {
-                try await socket.send(SignalingMessage(.removeSharedHost(hostInstallationID: hostID)))
-            } catch {
-                if self?.socket === socket { self?.removingSharedHostIDs.remove(hostID) }
-            }
+            await self?.sendSharedHostRemoval(hostID, on: socket)
+        }
+    }
+
+    private func sendSharedHostRemoval(_ hostID: String, on connection: any SignalingConnection) async {
+        guard socket === connection, isRemovingSharedHost(hostID) else { return }
+        do {
+            try await connection.send(SignalingMessage(.removeSharedHost(hostInstallationID: hostID)))
+        } catch {
+            if socket === connection { removingSharedHostIDs.remove(hostID) }
         }
     }
 
@@ -2051,6 +2086,11 @@ enum MouseInputDropReason: String {
         resumeHostID = nil
         lastConnectedHostID = nil
         if reconnectStartedAt != nil {
+            if reconnection?.awaitingSessionReply == true, selectedHostBeingRemoved != nil {
+                // Keep the socket and let the in-flight request supply the replacement session's ID.
+                stopReconnecting(keepingRequest: true)
+                return end(.peerEnded)
+            }
             if let id = session?.id ?? reconnection?.sessionIDToEnd {
                 rememberSessionEnd(id)
             }

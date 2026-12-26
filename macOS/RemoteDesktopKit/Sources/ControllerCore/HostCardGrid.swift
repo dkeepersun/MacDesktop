@@ -77,7 +77,7 @@ extension ControllerSessionEngine {
         if !listedHostsAreStale, !host.online { return .hidden }
         let otherSession = state.active && sessionHostID != host.installationID
         guard case .connected = serverStatus, !listedHostsAreStale, state != .reconnecting, !otherSession,
-              !removingSharedHostIDs.contains(host.installationID),
+              !isRemovingSharedHost(host.installationID),
               !hostCardStatus(for: host).contains(where: \.blocksConnecting)
         else { return .disabled }
         return .enabled
