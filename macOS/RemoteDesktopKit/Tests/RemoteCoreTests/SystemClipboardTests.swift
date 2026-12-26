@@ -69,6 +69,43 @@ import Testing
     #expect(destination.visibleContents == files)
 }
 
+@Test @MainActor func systemClipboardReadsOnlyPNGWhenTheSameItemOffersOversizedTIFF() async {
+    let source = PromisedImagePasteboard(types: [[.tiff, .png]], tiffBytes: ClipboardPayload.maximumBytes + 1)
+    let snapshot = await readImages(from: source)
+
+    #expect(source.requests == [.png])
+    guard case let .contents(items) = snapshot else {
+        Issue.record("Expected PNG contents, got \(snapshot)")
+        return
+    }
+    #expect(items == [[.init(.png, source.png)]])
+}
+
+@Test(arguments: [false, true])
+@MainActor func systemClipboardReadsTIFFWhenItsItemHasNoPNG(pngInAnotherItem: Bool) async {
+    let types: [[NSPasteboard.PasteboardType]] = pngInAnotherItem ? [[.png], [.tiff]] : [[.tiff]]
+    let source = PromisedImagePasteboard(types: types, tiffBytes: 4)
+    let snapshot = await readImages(from: source)
+
+    #expect(source.requests == (pngInAnotherItem ? [.png, .tiff] : [.tiff]))
+    guard case let .contents(items) = snapshot else {
+        Issue.record("Expected TIFF contents, got \(snapshot)")
+        return
+    }
+    let tiff = ClipboardRepresentation(.tiff, Data([0x49, 0x49, 0x49, 0x49]))
+    let expected: ClipboardContents = pngInAnotherItem ? [[.init(.png, source.png)], [tiff]] : [[tiff]]
+    #expect(items == expected)
+}
+
+@MainActor private func readImages(from source: PromisedImagePasteboard) async -> ClipboardSnapshot {
+    let clipboard = SystemClipboard(makePasteboard: { source })
+    return await withCheckedContinuation { completion in
+        clipboard.readContents(at: 1, maximumBytes: ClipboardPayload.maximumBytes, operation: ClipboardOperation()) {
+            completion.resume(returning: $0)
+        }
+    }
+}
+
 private enum WriteInterruption: CaseIterable {
     case localCopy, cancellation
 }
@@ -147,6 +184,38 @@ private enum WriteInterruption: CaseIterable {
     }
     #expect(board.visibleContents == original)
     #expect(board.changeCount == 1)
+}
+
+private final class PromisedImagePasteboard: NSObject, SystemPasteboardAccess, NSPasteboardItemDataProvider, Sendable {
+    private let types: [[NSPasteboard.PasteboardType]]
+    private let tiffBytes: Int
+    private let requestedTypes = Mutex<[NSPasteboard.PasteboardType]>([])
+    let png = Data([0x89, 0x50, 0x4E, 0x47])
+
+    init(types: [[NSPasteboard.PasteboardType]], tiffBytes: Int) {
+        self.types = types
+        self.tiffBytes = tiffBytes
+    }
+
+    var requests: [NSPasteboard.PasteboardType] { requestedTypes.withLock { $0 } }
+    var changeCount: Int { 1 }
+    var pasteboardItems: [NSPasteboardItem]? {
+        types.map { itemTypes in
+            let item = NSPasteboardItem()
+            #expect(item.setDataProvider(self, forTypes: itemTypes))
+            return item
+        }
+    }
+
+    func pasteboard(_ pasteboard: NSPasteboard?, item: NSPasteboardItem,
+                    provideDataForType type: NSPasteboard.PasteboardType) {
+        requestedTypes.withLock { $0.append(type) }
+        let data = type == .tiff ? Data(repeating: 0x49, count: tiffBytes) : png
+        #expect(item.setData(data, forType: type))
+    }
+
+    func clearContents() -> Int { changeCount }
+    func writeObjects(_ objects: [any NSPasteboardWriting]) -> Bool { false }
 }
 
 private final class RecordingPasteboard: SystemPasteboardAccess, Sendable {

@@ -131,8 +131,10 @@ private final class NativePasteboard: @unchecked Sendable {
             return .tooManyItems
         }
         return .items(declarations.map { item, types in
-            types.compactMap { type in
-                guard let format = ClipboardFormat.allCases.first(where: { $0.pasteboardType == type }) else {
+            let hasPNG = types.contains(.png)
+            return types.compactMap { type in
+                guard !(hasPNG && type == .tiff),
+                      let format = ClipboardFormat.allCases.first(where: { $0.pasteboardType == type }) else {
                     return nil
                 }
                 return (format, { item.data(forType: type) })
