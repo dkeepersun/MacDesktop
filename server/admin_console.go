@@ -18,7 +18,7 @@ import (
 
 // The admin console signs in the admin (ADR 0005, DKS-487), who creates and manages the users.
 // It serves "/", "/event-log" (DKS-513) and the update stream "/events". Every page is server-rendered; every
-// change is a POST form that redirects back to "/". While the admin still has the initial
+// change is a POST form that redirects back to the overview. While the admin still has the initial
 // password, the console only lets them change it or sign out.
 
 const (
@@ -68,7 +68,7 @@ type consoleSession struct {
 	generation uint64
 	csrf       string
 	expires    time.Time
-	flash      *consoleFlash
+	flashes    map[string]*consoleFlash // keyed by the ID in the reset redirect
 	notice     string
 }
 
@@ -141,24 +141,34 @@ func (c *adminConsole) register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /event-log.csv", c.serveEventCSV)
 	mux.HandleFunc("POST /admin/login", c.login)
 	// Allowed while the admin still has the initial password.
-	mux.HandleFunc("POST /admin/logout", c.changeAction(c.logout, true))
-	mux.HandleFunc("POST /admin/password", c.changeAction(c.changePassword, true))
+	mux.HandleFunc("POST /admin/logout", c.changeAction(redirectToOverview(c.logout), true))
+	mux.HandleFunc("POST /admin/password", c.changeAction(redirectToOverview(c.changePassword), true))
 	// Everything else needs the password changed first.
-	mux.HandleFunc("POST /admin/accounts", c.changeAction(c.createAccount, false))
+	mux.HandleFunc("POST /admin/accounts", c.changeAction(redirectToOverview(c.createAccount), false))
 	mux.HandleFunc("POST /admin/accounts/reset-password", c.changeAction(c.resetPassword, false))
-	mux.HandleFunc("POST /admin/accounts/delete", c.changeAction(c.deleteAccount, false))
-	mux.HandleFunc("POST /admin/devices/remove", c.changeAction(c.removeDevice, false))
+	mux.HandleFunc("POST /admin/accounts/delete", c.changeAction(redirectToOverview(c.deleteAccount), false))
+	mux.HandleFunc("POST /admin/devices/remove", c.changeAction(redirectToOverview(c.removeDevice), false))
 }
 
 func (c *adminConsole) servePage(w http.ResponseWriter, r *http.Request) {
+	resetID := r.URL.Query().Get("reset")
+	if resetID != "" {
+		// Strip the claim ID from Referer while keeping same-origin form validation available.
+		w.Header().Set("Referrer-Policy", "origin")
+	}
 	_, session := c.session(r)
 	if session == nil {
 		c.render(w, http.StatusOK, consolePage{Mode: "login"})
 		return
 	}
 	c.mu.Lock()
-	flash, notice := session.flash, session.notice
-	session.flash, session.notice = nil, ""
+	var flash *consoleFlash
+	if r.Method == http.MethodGet && resetID != "" {
+		flash = session.flashes[resetID]
+		delete(session.flashes, resetID)
+	}
+	notice := session.notice
+	session.notice = ""
 	csrf := session.csrf
 	c.mu.Unlock()
 	if c.accounts.adminMustChangePassword() {
@@ -401,9 +411,8 @@ func parseConsoleForm(w http.ResponseWriter, r *http.Request) bool {
 
 type consoleAction func(w http.ResponseWriter, r *http.Request, token string, session *consoleSession)
 
-// changeAction runs a signed-in admin's form post after checking its origin and CSRF token,
-// then redirects back to the console. Unless allowedBeforePasswordChange, it refuses while the
-// admin still has the initial password.
+// changeAction runs a signed-in admin's form post after checking its origin and CSRF token.
+// Unless allowedBeforePasswordChange, it refuses while the admin still has the initial password.
 func (c *adminConsole) changeAction(action consoleAction, allowedBeforePasswordChange bool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if !sameOrigin(r) {
@@ -430,15 +439,20 @@ func (c *adminConsole) changeAction(action consoleAction, allowedBeforePasswordC
 			return
 		}
 		action(w, r, token, session)
+	}
+}
+
+func redirectToOverview(action consoleAction) consoleAction {
+	return func(w http.ResponseWriter, r *http.Request, token string, session *consoleSession) {
+		action(w, r, token, session)
 		http.Redirect(w, r, "/", http.StatusSeeOther)
 	}
 }
 
-func (c *adminConsole) setNotice(session *consoleSession, notice string, flash *consoleFlash) {
+func (c *adminConsole) setNotice(session *consoleSession, notice string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	session.notice = notice
-	session.flash = flash
 }
 
 func (c *adminConsole) login(w http.ResponseWriter, r *http.Request) {
@@ -494,23 +508,32 @@ func (c *adminConsole) logout(w http.ResponseWriter, r *http.Request, token stri
 		Secure: r.TLS != nil, SameSite: http.SameSiteStrictMode})
 }
 
-func (c *adminConsole) resetPassword(_ http.ResponseWriter, r *http.Request, _ string, session *consoleSession) {
+func (c *adminConsole) resetPassword(w http.ResponseWriter, r *http.Request, _ string, session *consoleSession) {
 	accountID := r.PostForm.Get("accountId")
 	account, ok := c.accounts.account(accountID)
 	if !ok {
-		c.setNotice(session, "找不到这个使用者。", nil)
+		c.setNotice(session, "找不到这个使用者。")
+		http.Redirect(w, r, "/", http.StatusSeeOther)
 		return
 	}
 	password, err := c.accounts.resetToTemporaryPassword(accountID)
 	if err != nil {
 		log.Printf("reset password: %v", err)
 		c.recordAdminChange(r, eventPasswordReset, account.Email, resultFailed, reasonNotSaved)
-		c.setNotice(session, "没能重置密码，请重试。", nil)
+		c.setNotice(session, "没能重置密码，请重试。")
+		http.Redirect(w, r, "/", http.StatusSeeOther)
 		return
 	}
 	c.recordAdminChange(r, eventPasswordReset, account.Email, resultOK, "它的控制端都要重新登录")
 	c.signaling.signOutControllers(accountID)
-	c.setNotice(session, "", &consoleFlash{Value: password, Subject: account.Email})
+	resetID := rand.Text()
+	c.mu.Lock()
+	if session.flashes == nil {
+		session.flashes = make(map[string]*consoleFlash)
+	}
+	session.flashes[resetID] = &consoleFlash{Value: password, Subject: account.Email}
+	c.mu.Unlock()
+	http.Redirect(w, r, "/?reset="+resetID, http.StatusSeeOther)
 }
 
 func (c *adminConsole) createAccount(_ http.ResponseWriter, r *http.Request, _ string, session *consoleSession) {
@@ -519,18 +542,18 @@ func (c *adminConsole) createAccount(_ http.ResponseWriter, r *http.Request, _ s
 		email, _ := normalizeEmail(r.PostForm.Get("email"))
 		text := consoleErrorText(err)
 		c.recordAdminChange(r, eventAccountCreated, email, resultFailed, text)
-		c.setNotice(session, text, nil)
+		c.setNotice(session, text)
 		return
 	}
 	c.recordAdminChange(r, eventAccountCreated, account.Email, resultOK, "")
-	c.setNotice(session, "已创建使用者 "+account.Email+"。把邮箱和初始密码交给对方，在主机和控制端登录。", nil)
+	c.setNotice(session, "已创建使用者 "+account.Email+"。把邮箱和初始密码交给对方，在主机和控制端登录。")
 }
 
 func (c *adminConsole) deleteAccount(_ http.ResponseWriter, r *http.Request, _ string, session *consoleSession) {
 	accountID := r.PostForm.Get("accountId")
 	account, ok := c.accounts.account(accountID)
 	if !ok {
-		c.setNotice(session, "这个使用者已经不在了。", nil)
+		c.setNotice(session, "这个使用者已经不在了。")
 		return
 	}
 	// A failed write leaves the account, its devices and their sessions as they were.
@@ -538,11 +561,11 @@ func (c *adminConsole) deleteAccount(_ http.ResponseWriter, r *http.Request, _ s
 	if err != nil {
 		log.Printf("delete account: %v", err)
 		c.recordAdminChange(r, eventAccountDeleted, account.Email, resultFailed, reasonNotSaved)
-		c.setNotice(session, "没能删除使用者，请重试。", nil)
+		c.setNotice(session, "没能删除使用者，请重试。")
 		return
 	}
 	c.recordAdminChange(r, eventAccountDeleted, account.Email, resultOK, "")
-	c.setNotice(session, "已删除使用者 "+account.Email+"，它的主机和控制端都已断开。", nil)
+	c.setNotice(session, "已删除使用者 "+account.Email+"，它的主机和控制端都已断开。")
 }
 
 func (c *adminConsole) changePassword(_ http.ResponseWriter, r *http.Request, token string, session *consoleSession) {
@@ -551,13 +574,13 @@ func (c *adminConsole) changePassword(_ http.ResponseWriter, r *http.Request, to
 	attempt, wait := c.failures.begin(address, "account:"+adminUsername+"|"+address)
 	if wait > 0 {
 		c.recordAdminChange(r, eventAdminPasswordChanged, adminUsername, resultFailed, loginRateLimited)
-		c.setNotice(session, "尝试次数过多，请稍后再试。", nil)
+		c.setNotice(session, "尝试次数过多，请稍后再试。")
 		return
 	}
 	if r.PostForm.Get("password") != r.PostForm.Get("confirm") {
 		attempt.cancel()
 		c.recordAdminChange(r, eventAdminPasswordChanged, adminUsername, resultFailed, "两次输入的新密码不一样")
-		c.setNotice(session, "两次输入的新密码不一样。", nil)
+		c.setNotice(session, "两次输入的新密码不一样。")
 		return
 	}
 	generation, err := c.accounts.changeAdminPasswordFrom(r.PostForm.Get("current"), r.PostForm.Get("password"))
@@ -570,7 +593,7 @@ func (c *adminConsole) changePassword(_ http.ResponseWriter, r *http.Request, to
 			text = "当前密码不对"
 		}
 		c.recordAdminChange(r, eventAdminPasswordChanged, adminUsername, resultFailed, text)
-		c.setNotice(session, consoleErrorText(err), nil)
+		c.setNotice(session, consoleErrorText(err))
 		return
 	}
 	c.recordAdminChange(r, eventAdminPasswordChanged, adminUsername, resultOK, "其他浏览器里的管理台已退出")
@@ -580,14 +603,14 @@ func (c *adminConsole) changePassword(_ http.ResponseWriter, r *http.Request, to
 	session.generation = generation
 	c.mu.Unlock()
 	c.endOtherSessions(token)
-	c.setNotice(session, "admin 的密码已修改。其他浏览器里的管理台已退出。", nil)
+	c.setNotice(session, "admin 的密码已修改。其他浏览器里的管理台已退出。")
 }
 
 func (c *adminConsole) removeDevice(_ http.ResponseWriter, r *http.Request, _ string, session *consoleSession) {
 	role := deviceRole(r.PostForm.Get("role"))
 	installationID := r.PostForm.Get("installationId")
 	if (role != roleHost && role != roleController) || installationID == "" {
-		c.setNotice(session, "找不到这台设备。", nil)
+		c.setNotice(session, "找不到这台设备。")
 		return
 	}
 	// A failed write leaves the device, its sessions and its credential as they were.
@@ -602,14 +625,14 @@ func (c *adminConsole) removeDevice(_ http.ResponseWriter, r *http.Request, _ st
 		log.Printf("remove device: %v", err)
 		removed.Result, removed.Reason = resultFailed, reasonNotSaved
 		c.signaling.events.record(removed)
-		c.setNotice(session, "没能移除设备，请重试。", nil)
+		c.setNotice(session, "没能移除设备，请重试。")
 		return
 	}
 	if revoked || dropped {
 		c.signaling.events.record(removed)
-		c.setNotice(session, "设备已移除。", nil)
+		c.setNotice(session, "设备已移除。")
 	} else {
-		c.setNotice(session, "这台设备已经不在了。", nil)
+		c.setNotice(session, "这台设备已经不在了。")
 	}
 }
 

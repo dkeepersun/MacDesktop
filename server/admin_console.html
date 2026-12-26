@@ -465,17 +465,41 @@
       });
     }
 
-    // Reload when devices or sessions change, unless the admin is typing in a form.
+    const fields = Array.from(document.querySelectorAll("form input:not([type=hidden])"));
+    let submitting = false;
+    let refreshPending = false;
     const updates = new EventSource("/events");
+    const refreshIfSafe = () => {
+      if (!refreshPending || submitting || document.activeElement?.tagName === "INPUT") return;
+      if (fields.some(field => field.value !== field.defaultValue)) return;
+      if (document.querySelector(".secret")) return;
+      refreshPending = false;
+      updates.close();
+      location.reload();
+    };
+
+    // The form's confirmation handler runs before the submit event bubbles here.
+    document.addEventListener("submit", event => {
+      if (!event.defaultPrevented) submitting = true;
+    });
+    document.addEventListener("focusout", () => setTimeout(refreshIfSafe, 0));
+    // A browser may restore this document without fetching the one-time URL again.
+    window.addEventListener("pagehide", () => document.querySelector(".secret")?.remove());
+    window.addEventListener("pageshow", event => {
+      if (event.persisted) {
+        submitting = false;
+        refreshIfSafe();
+      }
+    });
+
     // A signed-out or expired session gets 401 and the stream closes: show the login form.
     updates.onerror = () => {
       if (updates.readyState === EventSource.CLOSED) location.reload();
     };
     updates.onmessage = event => {
-      const typing = document.activeElement && document.activeElement.tagName === "INPUT";
-      if (event.data !== document.body.dataset.revision && !typing && !document.querySelector(".secret")) {
-        updates.close();
-        location.reload();
+      if (event.data !== document.body.dataset.revision) {
+        refreshPending = true;
+        refreshIfSafe();
       }
     };
 

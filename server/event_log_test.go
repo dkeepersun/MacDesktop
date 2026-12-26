@@ -232,8 +232,8 @@ func TestEveryKindOfEventIsRecordedAndNoneHoldsASecret(t *testing.T) {
 	// host and deletes the guest.
 	send(t, host, map[string]any{"type": typeDeleteShareCode})
 	receiveType[shareCodeRevoked](t, guest, typeShareCodeRevoked)
-	c.post(owner, "/admin/accounts/reset-password", url.Values{"accountId": {ownerID}})
-	_, page := c.get(owner, "/")
+	reset, _ := c.post(owner, "/admin/accounts/reset-password", url.Values{"accountId": {ownerID}})
+	_, page := c.get(owner, reset.Header.Get("Location"))
 	flash := flashValuePattern.FindStringSubmatch(page)
 	if flash == nil {
 		t.Fatal("the reset password was not shown")
