@@ -14,7 +14,7 @@ package enum FileTransferEvent {
     case completed(UUID)
     case cancelled(UUID)
     case failed(UUID, TransferControl.Failure)
-    case skippedLinks(Int)
+    case skippedEntries(links: Int, specialFiles: Int)
     case receivedDrop([URL])
 }
 
@@ -222,7 +222,9 @@ package enum FileTransferEvent {
                     true
                 }
                 guard let self, !Task.isCancelled else { return }
-                if selection.skippedLinks > 0 { onEvent(.skippedLinks(selection.skippedLinks)) }
+                if selection.skippedLinks > 0 || selection.skippedSpecialFiles > 0 {
+                    onEvent(.skippedEntries(links: selection.skippedLinks, specialFiles: selection.skippedSpecialFiles))
+                }
                 guard !Task.isCancelled else { return }
                 guard approved, selection.firstName != nil else {
                     preparation = nil
