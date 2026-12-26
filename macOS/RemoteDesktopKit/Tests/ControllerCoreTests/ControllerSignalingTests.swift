@@ -4687,13 +4687,12 @@ private func largeCursorImage() throws -> Data {
         } else {
             try await Task.sleep(for: $0)
         }
-    })
+    }, clipboardSyncEnabled: false)
     defer { fixture.connection.finish() }
     try await fixture.startSession()
     let controller = fixture.controller
     let channel = fixture.peer.clipboardChannel
     channel.open()
-    try channel.acknowledgeClipboardPolicy()
 
     try #require(controller.beginFileDrag())
     try #require(controller.dropFiles([source]))
@@ -4708,6 +4707,9 @@ private func largeCursorImage() throws -> Data {
         let start = try #require(controls.first { $0.type == .fileStart })
         #expect(controls.contains { $0.type == .fileError && $0.transferID == start.transferID })
     }
+    try channel.acknowledgeClipboardPolicy()
+    #expect(controller.clipboardSyncStatus == .disabled)
+    #expect(controller.transferPresentation.notice == "没有权限读取要发送的文件或文件夹")
     noticeClock.tick()
     try #require(await waitFor(loopbackHangLimit) { controller.transferPresentation.notice == nil })
 }
