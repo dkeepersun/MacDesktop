@@ -49,6 +49,8 @@ import Observation
             case .invalidContent: show("文件传输内容无效")
             case .clipboardWriteFailed: show("无法写入剪贴板")
             case .sourceChanged: show("文件在传输过程中被修改，已取消")
+            case .receivingDiskFull: show("接收方磁盘空间不足", duration: .seconds(10))
+            case .receivingFolderUnavailable: show("接收文件夹不可用", duration: .seconds(10))
             default: show("文件传输失败")
             }
         case let .skippedLinks(count):
@@ -64,11 +66,11 @@ import Observation
         notice = nil
     }
 
-    private func show(_ message: String) {
+    private func show(_ message: String, duration: Duration = .seconds(3)) {
         dismissal?.cancel()
         notice = message
         dismissal = Task { [weak self, sleep] in
-            do { try await sleep(.seconds(3)) }
+            do { try await sleep(duration) }
             catch { return }
             guard !Task.isCancelled else { return }
             self?.clearNotice()

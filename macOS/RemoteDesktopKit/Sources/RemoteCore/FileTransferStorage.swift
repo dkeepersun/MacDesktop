@@ -4,9 +4,16 @@ import Synchronization
 
 public protocol FileReceivingFolder: Sendable {
     func makeStagingDirectory() throws -> URL
+    func write(_ contents: Data, to file: FileHandle) throws
     func publish(_ roots: [StagedFile], from staging: URL) throws -> [URL]
     func discard(_ staging: URL)
     func discardStaleTransfers()
+}
+
+public extension FileReceivingFolder {
+    func write(_ contents: Data, to file: FileHandle) throws {
+        try file.write(contentsOf: contents)
+    }
 }
 
 public struct StagedFile: Sendable {
@@ -203,10 +210,19 @@ public struct FileTransferConfiguration: Sendable {
 enum FileTransferFault: Error {
     case invalidContent
     case sourceChanged
+    case receivingFolderUnavailable
 }
 
 private func fileSystemError() -> POSIXError {
     POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+}
+
+func isOutOfSpace(_ error: any Error) -> Bool {
+    let error = error as NSError
+    if error.domain == NSPOSIXErrorDomain, error.code == Int(ENOSPC) { return true }
+    if error.domain == NSCocoaErrorDomain, error.code == CocoaError.fileWriteOutOfSpace.rawValue { return true }
+    guard let underlying = error.userInfo[NSUnderlyingErrorKey] as? NSError else { return false }
+    return isOutOfSpace(underlying)
 }
 
 struct FileManifest: Sendable {
@@ -705,14 +721,18 @@ actor FileTransferWriter {
             guard manifestData.count == manifestByteCount else { return }
             manifest = try FileManifest(manifestData, byteCount: byteCount)
             manifestData = Data()
-            staging = try folder.makeStagingDirectory()
+            do {
+                staging = try folder.makeStagingDirectory()
+            } catch where !(error is CancellationError) && !isOutOfSpace(error) {
+                throw FileTransferFault.receivingFolderUnavailable
+            }
             try prepareNextFile()
         }
         while !bytes.isEmpty {
             try Task.checkCancellation()
             guard let handle, remainingInFile > 0 else { throw FileTransferFault.invalidContent }
             let part = bytes.prefix(remainingInFile)
-            try handle.write(contentsOf: part)
+            try folder.write(part, to: handle)
             remainingInFile -= part.count
             fileBytes += part.count
             bytes = bytes.dropFirst(part.count)

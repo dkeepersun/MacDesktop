@@ -28,6 +28,7 @@ func TestTransferFixturesRoundTrip(t *testing.T) {
 		Destination       string `json:"destination,omitempty"`
 		Enabled           *bool  `json:"enabled,omitempty"`
 		Reason            string `json:"reason,omitempty"`
+		ReceivingFailure  string `json:"receivingFailure,omitempty"`
 	}
 	type fileEntry struct {
 		Root       int      `json:"root"`
@@ -51,6 +52,8 @@ func TestTransferFixturesRoundTrip(t *testing.T) {
 		{"file-cancel", "fileCancel"},
 		{"file-ack", "fileAck"},
 		{"error-file-transfer-failed", "fileError"},
+		{"error-receiving-disk-full", "fileError"},
+		{"error-receiving-folder-unavailable", "fileError"},
 		{"error-source-changed", "fileError"},
 		{"end", "end"},
 		{"cancel", "cancel"},
@@ -137,6 +140,14 @@ func TestTransferFixturesRoundTrip(t *testing.T) {
 			case "error-file-transfer-failed":
 				if message.Reason != "fileTransferFailed" {
 					t.Fatalf("invalid file error payload: %s", original)
+				}
+			case "error-receiving-disk-full":
+				if message.Reason != "fileTransferFailed" || message.ReceivingFailure != "receivingDiskFull" {
+					t.Fatalf("invalid receiving disk error payload: %s", original)
+				}
+			case "error-receiving-folder-unavailable":
+				if message.Reason != "fileTransferFailed" || message.ReceivingFailure != "receivingFolderUnavailable" {
+					t.Fatalf("invalid receiving folder error payload: %s", original)
 				}
 			case "error-source-changed":
 				if message.Reason != "sourceChanged" {
