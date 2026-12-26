@@ -4961,8 +4961,10 @@ private func writeSparseFile(at url: URL, byteCount: Int) throws {
     #expect(starts.map(\.byteCount) == [1, 2, 3])
 }
 
-@Test(.timeLimit(.minutes(1)), arguments: [true, false])
-@MainActor func hostRevealsPublishedDropRootsOnce(clipboardSyncEnabled: Bool) async throws {
+@Test(.timeLimit(.minutes(1)), arguments: [true, false], [true, false])
+@MainActor func hostRevealsPublishedDropRootsOnce(
+    clipboardSyncEnabled: Bool, exclusiveRenameSupported: Bool
+) async throws {
     let directory = try makeFileTransferTestDirectory()
     let source = directory.appendingPathComponent("source", isDirectory: true)
     let receiving = directory.appendingPathComponent("receiving", isDirectory: true)
@@ -4978,7 +4980,12 @@ private func writeSparseFile(at url: URL, byteCount: Int) throws {
     try Data([2]).write(to: folder.appendingPathComponent("nested.txt"))
     try Data([3]).write(to: existing)
 
-    let files = FileTransferConfiguration(receivingFolder: LocalReceivingFolder(directory: receiving, owner: .host))
+    let receivingFolder = if exclusiveRenameSupported {
+        LocalReceivingFolder(directory: receiving, owner: .host)
+    } else {
+        LocalReceivingFolder(directory: receiving, owner: .host) { _, _ in throw POSIXError(.ENOTSUP) }
+    }
+    let files = FileTransferConfiguration(receivingFolder: receivingFolder)
     let fixture = try await ControllerFixture(clipboard: SessionTestClipboard(), fileTransfers: files,
                                               clipboardSyncEnabled: clipboardSyncEnabled)
     defer { fixture.connection.finish() }
@@ -5011,9 +5018,10 @@ private func writeSparseFile(at url: URL, byteCount: Int) throws {
         end = sender.controls().first(where: { $0.type == .fileEnd }) ?? end
         sender.deliver(to: receiver)
         receiver.deliver(to: sender)
-        return reveals.count == 1 && fixture.controller.transferPresentation.activeFiles.isEmpty
+        return end != nil && fixture.controller.transferPresentation.activeFiles.isEmpty
     })
 
+    #expect(reveals.count == 1)
     let urls = try #require(reveals.first)
     try #require(urls.count == 3)
     #expect(urls.map(\.lastPathComponent) == ["note (2).txt", "empty.txt", "资料"])

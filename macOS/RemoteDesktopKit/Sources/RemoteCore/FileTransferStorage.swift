@@ -18,11 +18,23 @@ public struct StagedFile: Sendable {
 public final class LocalReceivingFolder: FileReceivingFolder {
     public let directory: URL
     private let owner: Device.Role
+    private let renameExclusively: @Sendable (URL, URL) throws -> Void
     private let activeStaging = Mutex<[String: StagingDirectoryLease]>([:])
 
-    public init(directory: URL, owner: Device.Role) {
+    public convenience init(directory: URL, owner: Device.Role) {
+        self.init(directory: directory, owner: owner) { source, destination in
+            guard renamex_np(source.path, destination.path, UInt32(RENAME_EXCL)) == 0 else {
+                throw fileSystemError()
+            }
+        }
+    }
+
+    package init(
+        directory: URL, owner: Device.Role, renameExclusively: @escaping @Sendable (URL, URL) throws -> Void
+    ) {
         self.directory = directory
         self.owner = owner
+        self.renameExclusively = renameExclusively
     }
 
     public static func standard(for owner: Device.Role) -> LocalReceivingFolder {
@@ -104,7 +116,19 @@ public final class LocalReceivingFolder: FileReceivingFolder {
             if item.isDirectory && (Self.isStagingName(name, for: .host) || Self.isStagingName(name, for: .controller)) {
                 throw POSIXError(.EEXIST)
             }
-            guard renamex_np(item.url.path, url.path, UInt32(RENAME_EXCL)) == 0 else { throw fileSystemError() }
+            do {
+                try renameExclusively(item.url, url)
+            } catch let error as POSIXError where error.code == .ENOTSUP {
+                // The receiving folder lock serializes the check and rename across app instances.
+                try withReceivingFolderLock {
+                    try Task.checkCancellation()
+                    var info = stat()
+                    guard lstat(url.path, &info) != 0 else { throw POSIXError(.EEXIST) }
+                    let lookupError = fileSystemError()
+                    guard lookupError.code == .ENOENT else { throw lookupError }
+                    guard rename(item.url.path, url.path) == 0 else { throw fileSystemError() }
+                }
+            }
             return url
         }
     }
