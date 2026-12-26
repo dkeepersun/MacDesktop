@@ -165,7 +165,8 @@ public enum HostSignInNotice: Equatable, Sendable {
     ) {
         guard shutdownTask == nil else { return }
         let credential = account?.credential?.credential
-        if registeredCredential != credential {
+        let credentialChanged = registeredCredential != credential
+        if credentialChanged {
             lastConnect?.engine.endForCredentialChange()
         }
         lastConnect = (engine, name, installationID, makeConnection)
@@ -177,6 +178,10 @@ public enum HostSignInNotice: Equatable, Sendable {
         let waitsForSignIn = account != nil && credential == nil
         connectionState = waitsForSignIn ? .accountRequired : .connecting
         let previous = connectionTask
+        if previous != nil, !credentialChanged {
+            // A graceful WebSocket close tells the Go service to end this host's sessions.
+            connection?.abort()
+        }
         previous?.cancel()
         connectionTask = Task {
             await previous?.value

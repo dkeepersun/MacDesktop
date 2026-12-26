@@ -4113,6 +4113,7 @@ private enum ProbeFailure: Error {
 
 @MainActor private final class HostSignalingConnection: SignalingConnection {
     let incoming = AsyncStream.makeStream(of: SignalingMessage.self)
+    private(set) var wasAborted = false
     private(set) var delivered: [SignalingMessage] = []
     private(set) var sent: [SignalingMessage] = []
     var beforeReturningFromSend: @MainActor (SignalingMessage) async throws -> Void = { _ in }
@@ -4130,7 +4131,10 @@ private enum ProbeFailure: Error {
         incoming.continuation.finish()
     }
 
-    func abort() { incoming.continuation.finish() }
+    func abort() {
+        wasAborted = true
+        incoming.continuation.finish()
+    }
 
     func run(
         registering register: @MainActor () async throws -> Void,
@@ -5652,6 +5656,7 @@ private let accountServerAddress = "https://desktop.example:9443"
 
     connect()
     try await waitUntil { signaling.connectionState == .connected }
+    #expect(reconnecting.wasAborted)
     #expect(recovered.sent.first?.deviceCredential == "CREDENTIAL-FOR-HOST-1")
     #expect(recovered.sent.first?.sessionResume?.sessionID == "s")
     #expect(recovered.sent.first?.sessionResume?.peerInstallationID == "controller-1")

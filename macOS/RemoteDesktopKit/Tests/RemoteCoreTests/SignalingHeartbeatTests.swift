@@ -40,7 +40,7 @@ private func listenForSignaling(autoReplyPing: Bool) async throws
 private let signalingExchangeLimit: Duration = .seconds(30)
 
 private enum SignalingSocketScenario: CaseIterable {
-    case stalled, replaced, deviceRemoved, credentialRejected, goingAway, cancelled
+    case stalled, replaced, deviceRemoved, credentialRejected, goingAway, cancelled, aborted
 }
 
 @Test(.timeLimit(.minutes(1)), arguments: SignalingSocketScenario.allCases)
@@ -73,6 +73,15 @@ private enum SignalingSocketScenario: CaseIterable {
     let (received, _) = await readFrame(from: server)
     let registration = try JSONDecoder().decode(SignalingMessage.self, from: #require(received))
     #expect(registration.kind == .registerHost)
+
+    func readPastPings() async -> NWProtocolWebSocket.Metadata? {
+        var frame: NWProtocolWebSocket.Metadata?
+        repeat {
+            (_, frame) = await readFrame(from: server)
+        } while frame?.opcode == .ping
+        return frame
+    }
+
     switch scenario {
     case .stalled:
         let (_, ping) = await readFrame(from: server)
@@ -106,14 +115,17 @@ private enum SignalingSocketScenario: CaseIterable {
         // main-actor jobs, and on a loaded Mac the next ping was written first. A ping before the close frame is
         // allowed, so the server skips it without answering; the heartbeat waits for that pong and sends no more.
         // The watchdog still ends a connection that never closes (DKS-591).
-        var close: NWProtocolWebSocket.Metadata?
-        repeat {
-            (_, close) = await readFrame(from: server)
-        } while close?.opcode == .ping
+        let close = await readPastPings()
         #expect(close?.opcode == .close)
         #expect(close?.closeCode == .protocolCode(.goingAway))
         await closing.value
         _ = await run.result
+    case .aborted:
+        socket.abort()
+        run.cancel()
+        let frame = await readPastPings()
+        #expect(frame == nil)
+        await #expect(throws: (any Error).self) { try await run.value }
     }
 }
 
