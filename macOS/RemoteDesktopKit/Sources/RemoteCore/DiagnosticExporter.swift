@@ -30,6 +30,7 @@ public final class DiagnosticExporter: Sendable {
     private let checkpointInterval: Duration
     private let queue = DispatchQueue(label: "diagnostic-export", qos: .utility)
     @MainActor private var pendingExport: Task<Void, Never>?
+    @MainActor private var isReportingExportFailure = false
     @MainActor private var periodicCheckpoint: Task<Void, Never>?
     @MainActor private var isClosing = false
 
@@ -87,7 +88,7 @@ public final class DiagnosticExporter: Sendable {
         appStatus: [String], serverAddress: String,
         completion: @escaping @MainActor (Result<URL, any Error>) -> Void
     ) {
-        guard !isClosing, pendingExport == nil else { return }
+        guard !isClosing, pendingExport == nil, !isReportingExportFailure else { return }
         pendingExport = Task {
             defer { pendingExport = nil }
             do {
@@ -96,7 +97,16 @@ public final class DiagnosticExporter: Sendable {
                     appStatus: appStatus, serverAddress: serverAddress
                 )))
             } catch {
-                if !isClosing { completion(.failure(error)) }
+                guard !isClosing else { return }
+                isReportingExportFailure = true
+                // The modal loop must be able to service the main queue, including remote input.
+                RunLoop.main.perform(inModes: [.default]) {
+                    MainActor.assumeIsolated {
+                        defer { self.isReportingExportFailure = false }
+                        guard !self.isClosing else { return }
+                        completion(.failure(error))
+                    }
+                }
             }
         }
     }

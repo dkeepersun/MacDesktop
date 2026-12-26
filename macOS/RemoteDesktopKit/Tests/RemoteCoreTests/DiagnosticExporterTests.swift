@@ -221,6 +221,31 @@ private func readArchiveFile(_ name: String, in archive: URL) async throws -> St
     }.value
 }
 
+@Test @MainActor func failedExportKeepsTheMainQueueAvailableWhileTheErrorIsPresented() async {
+    let cache = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: cache) }
+    let exporter = DiagnosticExporter(role: .host, debugLog: RollingDebugLog(directory: cache)) { _, _ in .system([]) }
+
+    await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+        exporter.startExport(
+            to: cache.appending(path: "missing-desktop"), version: "1.0", build: "1",
+            sessionStatistics: nil, appStatus: [], serverAddress: "localhost"
+        ) { result in
+            defer { continuation.resume() }
+            guard case .failure = result else {
+                Issue.record("Export should fail when the desktop directory is missing")
+                return
+            }
+
+            var inputDelivered = false
+            DispatchQueue.main.async { inputDelivered = true }
+            // Stand in for the alert's nested event loop without opening an AppKit window.
+            RunLoop.current.run(until: Date().addingTimeInterval(0.2))
+            #expect(inputDelivered)
+        }
+    }
+}
+
 @Test @MainActor func failedExportDoesNotPresentAnErrorWhileQuitting() async {
     let cache = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: cache) }
