@@ -349,6 +349,35 @@ func TestAdminUpdatesOnDeviceAndSessionChanges(t *testing.T) {
 	expectAdminRow(t, page, "MacBook", "控制端", "离线")
 }
 
+func TestAdminUpdatesWhenAnIdleHostReportsState(t *testing.T) {
+	server := newConsoleTest(t).server
+	host := dialPeer(t, server)
+	stream := openAdminUpdates(t, server)
+	revision := readAdminRevision(t, stream)
+
+	registerPeer(t, host, typeRegisterHost, "host-1", "Mac mini")
+	revision, page := expectAdminUpdate(t, server, stream, revision)
+	if row := consoleDeviceRow(t, page, "Mac mini"); !strings.Contains(row, `<td data-column="status">—</td>`) {
+		t.Fatalf("newly registered host already shows a reported status: %s", row)
+	}
+
+	for _, report := range []struct {
+		status []string
+		shown  string
+	}{
+		{[]string{"accessibilityMissing"}, `<span title="accessibilityMissing">只能看</span>`},
+		{[]string{"screenLocked"}, `<span title="screenLocked">已锁屏</span>`},
+		{nil, `—`},
+	} {
+		sendHostState(t, host, report.status...)
+		revision, page = expectAdminUpdate(t, server, stream, revision)
+		want := `<td data-column="status">` + report.shown + `</td>`
+		if row := consoleDeviceRow(t, page, "Mac mini"); !strings.Contains(row, want) {
+			t.Errorf("host report %q did not show %q in row %s", report.status, want, row)
+		}
+	}
+}
+
 func TestAdminUpdateAfterServiceRestart(t *testing.T) {
 	configureTestRegistry(t)
 	oldService := startRegistryTestServer(t)

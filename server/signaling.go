@@ -437,6 +437,7 @@ func (s *signaling) handle(p *peer, message any) error {
 			entry.status, entry.reportsState = status, true
 			s.hostStateChanged(p.id, entry)
 			s.broadcastDevices(entry.accountID)
+			s.notifyAdmin()
 		}
 	case *createShareCode:
 		if p.id.role != roleHost {
