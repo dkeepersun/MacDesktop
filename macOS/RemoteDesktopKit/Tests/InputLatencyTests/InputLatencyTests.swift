@@ -244,10 +244,11 @@ private struct EchoRoundTrips: CustomStringConvertible {
 
     func checkScreenRecording() async throws {}
     func start(
-        displayID: CGDirectDisplayID, configuration: SharedDisplayVideoConfiguration,
+        displayID: CGDirectDisplayID, configuration: SharedDisplayVideoConfiguration, frameRatePaused: Bool,
         sendingTo sink: any SharedDisplayVideoSink
     ) async throws { videoSink = sink }
     func stop() async { videoSink = nil }
+    func setFrameRatePaused(_ paused: Bool) {}
     // The loopback keeps sending frames, so there is no still picture to resend.
     func refreshStaticFrame() {}
     func deliverFrame(_ buffer: CVPixelBuffer) throws {

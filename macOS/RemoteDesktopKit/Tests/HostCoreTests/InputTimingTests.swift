@@ -92,9 +92,10 @@ private final class TimingVideoSink: SharedDisplayVideoSink {
     let displayBounds: CGRect? = CGRect(x: 0, y: 0, width: 800, height: 450)
     func checkScreenRecording() async throws {}
     func start(
-        displayID: CGDirectDisplayID, configuration: SharedDisplayVideoConfiguration,
+        displayID: CGDirectDisplayID, configuration: SharedDisplayVideoConfiguration, frameRatePaused: Bool,
         sendingTo sink: any SharedDisplayVideoSink
     ) async throws {}
+    func setFrameRatePaused(_ paused: Bool) {}
     func refreshStaticFrame() {}
     func stop() async {}
 }

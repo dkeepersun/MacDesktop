@@ -6213,7 +6213,7 @@ private final class SlowHostPasteboard: NSObject, SystemPasteboardAccess, NSPast
     }
 
     func start(
-        displayID: CGDirectDisplayID, configuration: SharedDisplayVideoConfiguration,
+        displayID: CGDirectDisplayID, configuration: SharedDisplayVideoConfiguration, frameRatePaused: Bool,
         sendingTo sink: any SharedDisplayVideoSink
     ) async throws {
         // Like ScreenCaptureKit, a start captures the display as it is now.
@@ -6226,6 +6226,7 @@ private final class SlowHostPasteboard: NSObject, SystemPasteboardAccess, NSPast
         mainDisplay = SharedDisplayConfiguration(id: 1, logicalSize: size, pixelSize: size)
         onDisplayConfigurationChange?()
     }
+    func setFrameRatePaused(_ paused: Bool) {}
     func refreshStaticFrame() {}
     func stop() async { videoSink = nil }
     func deliverFrame(_ buffer: CVPixelBuffer) throws {

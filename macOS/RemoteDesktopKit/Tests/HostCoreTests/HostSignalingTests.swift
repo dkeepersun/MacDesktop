@@ -3262,6 +3262,7 @@ private func testVideoBuffer() throws -> CVPixelBuffer {
     var deliversFrameOnStart = false
     var sink: (any SharedDisplayVideoSink)?
     var onStaticRefresh: (() -> Void)?
+    func setFrameRatePaused(_ paused: Bool) {}
     func refreshStaticFrame() { onStaticRefresh?() }
     private(set) var outputSize: CGSize?
     private(set) var videoConfiguration: SharedDisplayVideoConfiguration?
@@ -3277,7 +3278,7 @@ private func testVideoBuffer() throws -> CVPixelBuffer {
     func checkScreenRecording() async throws { try await check() }
 
     func start(
-        displayID: CGDirectDisplayID, configuration: SharedDisplayVideoConfiguration,
+        displayID: CGDirectDisplayID, configuration: SharedDisplayVideoConfiguration, frameRatePaused: Bool,
         sendingTo sink: any SharedDisplayVideoSink
     ) async throws {
         startedDisplayIDs.append(displayID)
@@ -5384,7 +5385,7 @@ private enum StalledShutdownStep: CaseIterable {
     var started = false
 
     func start(
-        displayID: CGDirectDisplayID, configuration: SharedDisplayVideoConfiguration,
+        displayID: CGDirectDisplayID, configuration: SharedDisplayVideoConfiguration, frameRatePaused: Bool,
         sendingTo sink: any SharedDisplayVideoSink
     ) async throws {
         await withCheckedContinuation {
@@ -5394,6 +5395,7 @@ private enum StalledShutdownStep: CaseIterable {
         started = true
     }
 
+    func setFrameRatePaused(_ paused: Bool) {}
     func refreshStaticFrame() {}
 
     func stop() async {

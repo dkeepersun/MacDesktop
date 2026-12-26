@@ -66,6 +66,9 @@ private let macBook = ControllerScreen(width: 1512, height: 950, scale: 2)
     /// The stream size of every capture start, as the ScreenCaptureKit adapter would configure it.
     private(set) var startedSizes: [CGSize] = []
     private(set) var startedDisplayIDs: [CGDirectDisplayID] = []
+    private(set) var startedWithFrameRatePaused: [Bool] = []
+    private(set) var frameRatePaused = false
+    private(set) var refreshesWhileCapturing: [Bool] = []
     private(set) var stops = 0
     private(set) var capturing = false
     /// Holds a capture start until the test lets it finish.
@@ -79,17 +82,19 @@ private let macBook = ControllerScreen(width: 1512, height: 950, scale: 2)
 
     func checkScreenRecording() async throws {}
     func start(
-        displayID: CGDirectDisplayID, configuration: SharedDisplayVideoConfiguration,
+        displayID: CGDirectDisplayID, configuration: SharedDisplayVideoConfiguration, frameRatePaused: Bool,
         sendingTo sink: any SharedDisplayVideoSink
     ) async throws {
         guard let display = mainDisplay, display.id == displayID,
               let size = configuration.captureSize(for: display.pixelSize) else {
             throw DisplayCaptureError.mainDisplayUnavailable
         }
+        self.frameRatePaused = frameRatePaused
         await beforeStarting?()
         if failsToStart { throw DisplayCaptureError.mainDisplayUnavailable }
         startedSizes.append(size)
         startedDisplayIDs.append(displayID)
+        startedWithFrameRatePaused.append(frameRatePaused)
         displayBounds = CGRect(origin: CGPoint(x: 0, y: 0), size: display.logicalSize)
         capturing = true
         frameCounts.delivered += 1
@@ -99,7 +104,8 @@ private let macBook = ControllerScreen(width: 1512, height: 950, scale: 2)
         whileStopping?()
         capturing = false
     }
-    func refreshStaticFrame() {}
+    func setFrameRatePaused(_ paused: Bool) { frameRatePaused = paused }
+    func refreshStaticFrame() { refreshesWhileCapturing.append(capturing) }
 
     /// macOS posts its screen-parameters notification after the switch has finished.
     func reportConfigurationChange() { onDisplayConfigurationChange?() }
@@ -527,6 +533,38 @@ private struct StreamGone: Error {}
 // MARK: - Display changed on the Mac mini (DKS-272)
 
 private let qhd = mode(13, 2560, 1440)
+
+@Test(.timeLimit(.minutes(1))) @MainActor func captureRestartsUsingTheSessionsCurrentVideoPause()
+    async throws {
+    let lock = MatchScreenLock()
+    let host = try await MatchHost(display: FakeDisplay(modes: [native, fourByThree]), screenLock: lock)
+    host.peer.onInput?(.sessionVideo(SessionVideoRequest(priority: .quality, paused: true)))
+    #expect(host.capture.frameRatePaused)
+
+    host.display.current = fourByThree
+    host.capture.reportConfigurationChange()
+    try await host.waitForCapture(starts: 2)
+    #expect(host.capture.startedWithFrameRatePaused == [false, true])
+
+    lock.isLocked = true
+    try await eventually { !host.capture.capturing }
+    lock.isLocked = false
+    try await host.waitForCapture(starts: 3)
+    #expect(host.capture.startedWithFrameRatePaused == [false, true, true])
+
+    lock.isLocked = true
+    try await eventually { !host.capture.capturing }
+    host.peer.onInput?(.sessionVideo(SessionVideoRequest(priority: .quality, paused: false)))
+    #expect(host.capture.refreshesWhileCapturing.isEmpty)
+
+    lock.isLocked = false
+    try await host.waitForCapture(starts: 4)
+    #expect(host.capture.startedWithFrameRatePaused == [false, true, true, false])
+    #expect(host.capture.refreshesWhileCapturing == [true])
+    #expect(host.engine.state == .direct)
+    #expect(!host.peer.closed)
+    await host.engine.close()
+}
 
 @Test(.timeLimit(.minutes(1)), arguments: [
     // 2560×1440 pixels scale into the 1920×1080 stream ceiling.

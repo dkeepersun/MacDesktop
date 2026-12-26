@@ -4,13 +4,24 @@ import CoreMedia
 import CoreVideo
 import Dispatch
 import Foundation
+import OSLog
 import RemoteCore
 import ScreenCaptureKit
 import Synchronization
 
 @MainActor public final class ScreenCaptureKitDisplay: NSObject, DisplayCapture {
-    private var capture: (stream: SCStream, output: DisplayStreamOutput, bounds: CGRect)?
-    public var displayBounds: CGRect? { capture?.bounds }
+    private struct Capture {
+        let stream: SCStream
+        let output: DisplayStreamOutput
+        let size: CGSize
+        let framesPerSecond: Int32
+    }
+
+    private var capture: Capture?
+    private var frameRatePaused = false
+    private var frameRateUpdate: Task<Void, Never>?
+    private static let logger = Logger(subsystem: "com.dkeepersun.macdesktop.host", category: "capture")
+    public private(set) var displayBounds: CGRect?
     private let counts = DisplayFrameCounter()
     public var frameCounts: CaptureFrameCounts { counts.snapshot }
 
@@ -56,18 +67,23 @@ import Synchronization
 
     public func start(
         displayID: CGDirectDisplayID, configuration video: SharedDisplayVideoConfiguration,
-        sendingTo sink: any SharedDisplayVideoSink
+        frameRatePaused initiallyPaused: Bool, sendingTo sink: any SharedDisplayVideoSink
     ) async throws {
+        frameRatePaused = initiallyPaused
+        var configuredPause = initiallyPaused
         let output = makeStreamOutput(sendingTo: sink)
-        let (stream, bounds) = try await startStream(displayID: displayID, output: output) { filter in
+        let (stream, bounds, size) = try await startStream(displayID: displayID, output: output) { filter in
             let width = filter.contentRect.width * CGFloat(filter.pointPixelScale)
             let height = filter.contentRect.height * CGFloat(filter.pointPixelScale)
             guard let size = video.captureSize(for: CGSize(width: width, height: height))
             else { throw DisplayCaptureError.mainDisplayUnavailable }
 
-            return Self.streamConfiguration(size: size, framesPerSecond: video.framesPerSecond)
+            configuredPause = frameRatePaused
+            return Self.streamConfiguration(size: size, framesPerSecond: configuredPause ? 1 : video.framesPerSecond)
         }
-        capture = (stream, output, bounds)
+        capture = Capture(stream: stream, output: output, size: size, framesPerSecond: video.framesPerSecond)
+        displayBounds = bounds
+        updateFrameRate(from: configuredPause)
     }
 
     /// The capture format. Colours are fixed to sRGB with the BT.709 matrix instead of following the host's
@@ -94,7 +110,7 @@ import Synchronization
 
     public func checkScreenRecording() async throws {
         let output = DisplayStreamOutput(sink: nil)
-        let (stream, _) = try await startStream(output: output) { _ in
+        let (stream, _, _) = try await startStream(output: output) { _ in
             let configuration = SCStreamConfiguration()
             configuration.width = 64
             configuration.height = 64
@@ -127,7 +143,7 @@ import Synchronization
     private func startStream(
         displayID: CGDirectDisplayID? = nil, output: DisplayStreamOutput,
         configure: (SCContentFilter) throws -> SCStreamConfiguration
-    ) async throws -> (SCStream, CGRect) {
+    ) async throws -> (SCStream, CGRect, CGSize) {
         guard CGPreflightScreenCaptureAccess() else { throw DisplayCaptureError.screenRecordingDenied }
         do {
             let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
@@ -138,10 +154,12 @@ import Synchronization
 
             let filter = SCContentFilter(display: display, excludingWindows: [])
             let bounds = CGDisplayBounds(display.displayID)
-            let stream = SCStream(filter: filter, configuration: try configure(filter), delegate: streamStops)
+            let configuration = try configure(filter)
+            let size = CGSize(width: configuration.width, height: configuration.height)
+            let stream = SCStream(filter: filter, configuration: configuration, delegate: streamStops)
             try stream.addStreamOutput(output, type: .screen, sampleHandlerQueue: output.queue)
             try await stream.startCapture()
-            return (stream, bounds)
+            return (stream, bounds, size)
         } catch let error as SCStreamError where error.code == .userDeclined {
             throw DisplayCaptureError.screenRecordingDenied
         }
@@ -149,8 +167,61 @@ import Synchronization
 
     public func stop() async {
         guard let capture else { return }
-        try? await capture.stream.stopCapture()
         self.capture = nil
+        frameRateUpdate?.cancel()
+        await frameRateUpdate?.value
+        try? await capture.stream.stopCapture()
+        displayBounds = nil
+    }
+
+    public func setFrameRatePaused(_ paused: Bool) {
+        let previousPause = frameRatePaused
+        frameRatePaused = paused
+        updateFrameRate(from: previousPause)
+    }
+
+    private func updateFrameRate(from previousPause: Bool) {
+        guard let capture, previousPause != frameRatePaused, frameRateUpdate == nil else { return }
+        // Apply updates serially. If the request changes during an update, apply the latest rate next.
+        frameRateUpdate = Task { [weak self] in
+            defer { self?.frameRateUpdate = nil }
+            await ScreenCaptureKitDisplay.reconcileFrameRate(
+                configuredPause: previousPause,
+                desiredPause: { [weak self] in
+                    guard let self, self.capture?.stream === capture.stream else { return nil }
+                    return self.frameRatePaused
+                },
+                updateConfiguration: { paused in
+                    let framesPerSecond = paused ? 1 : capture.framesPerSecond
+                    try await capture.stream.updateConfiguration(
+                        Self.streamConfiguration(size: capture.size, framesPerSecond: framesPerSecond)
+                    )
+                }
+            )
+        }
+    }
+
+    static func reconcileFrameRate(
+        configuredPause: Bool, desiredPause: () -> Bool?, updateConfiguration: (Bool) async throws -> Void
+    ) async {
+        let firstRetry = Duration.milliseconds(100)
+        var retryDelay = firstRetry
+        var appliedPause = configuredPause
+        while !Task.isCancelled, let paused = desiredPause(), appliedPause != paused {
+            do {
+                try await updateConfiguration(paused)
+                appliedPause = paused
+                retryDelay = firstRetry
+            } catch {
+                guard desiredPause() == paused else { continue }
+                if retryDelay == firstRetry {
+                    logger.error("Could not set capture paused=\(paused): \(String(describing: error), privacy: .public)")
+                }
+                do { try await Task.sleep(for: retryDelay) }
+                catch { return }
+                retryDelay = min(retryDelay * 2, .seconds(2))
+            }
+        }
     }
 
     public func refreshStaticFrame() {
