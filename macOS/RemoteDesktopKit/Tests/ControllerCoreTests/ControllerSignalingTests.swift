@@ -8308,6 +8308,7 @@ private enum RestoreWindowOpening: CaseIterable { case pending, automatic, manua
     #expect(controller.state == .direct)
     #expect(controller.hostCaptureInterruption == interruption)
     #expect(!controller.canSendShortcuts)
+    #expect(fixture.peer.inputSent.map(\.action) == [.releaseAll])
 
     clock.advance(to: 60)
     fixture.peer.onInput?(.hostCaptureStatus(HostCaptureStatus(interruption: nil)))
@@ -8316,7 +8317,7 @@ private enum RestoreWindowOpening: CaseIterable { case pending, automatic, manua
     controller.setSessionPictureReady(true)
     #expect(controller.state == .direct)
     #expect(controller.canSendShortcuts)
-    #expect(fixture.peer.inputSent.last?.action == .releaseAll)
+    #expect(fixture.peer.inputSent.map(\.action) == [.releaseAll])
 }
 
 @Test(.timeLimit(.minutes(1)))
@@ -8342,6 +8343,43 @@ private enum RestoreWindowOpening: CaseIterable { case pending, automatic, manua
     controller.setSessionPictureReady(true)
     #expect(controller.reconnectStartedAt == nil)
     #expect(controller.state == .direct)
+}
+
+@Test(.timeLimit(.minutes(1)))
+@MainActor func quittingAfterAnInterruptedReconnectReleasesInputWithoutAFrame() async throws {
+    let clock = ReconnectClock()
+    let connection = FakeSignalingConnection()
+    let original = AnswerPeer()
+    let replacement = AnswerPeer()
+    var peers = [original, replacement]
+    let host = Device(role: .host, name: "Mac mini", installationID: "mini-1", online: true)
+    let controller = ControllerSessionEngine(
+        name: "MacBook", installationID: "install-1", makePeer: { _, _ in peers.removeFirst() },
+        makeConnection: { _ in connection }, now: { clock.now }, sleepUntil: clock.sleep
+    )
+    defer { connection.finish() }
+    controller.connect(to: "server")
+    try await connection.waitForRegistration()
+    try await connection.deliver(SignalingMessage(.deviceList([host])))
+    try #require(await controller.requestSession(with: host))
+    try await connection.deliver(goSessionStart("original"))
+    original.onInput?(.opened)
+    await original.onPathChange?(.failed)
+    clock.advance(to: 1)
+    try #require(await waitFor(loopbackHangLimit) { connection.requestedHosts.count == 2 })
+    try await connection.deliver(goSessionStart("replacement"))
+    replacement.onInput?(.opened)
+    replacement.onInput?(.hostCaptureStatus(HostCaptureStatus(interruption: .screenLocked)))
+    replacement.forwardInput = { [weak replacement] message in
+        replacement?.onInput?(.message(echo(for: message)))
+    }
+    replacement.afterSessionEnd = { [weak replacement] in replacement?.onInput?(.closed) }
+
+    let shutdown = Task { await controller.shutdown(afterLastWindowClosed: false) }
+    defer { clock.advance(to: 60) }
+    try #require(await waitFor(loopbackHangLimit) { !replacement.sessionEndsSent.isEmpty })
+    _ = await shutdown.value
+    #expect(replacement.sessionEndsSent == [[.releaseAll, .releaseAll]])
 }
 
 @Test(.timeLimit(.minutes(1))) @MainActor func hostCaptureInterruptionClearsWhenTheSessionEnds() async throws {
