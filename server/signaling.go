@@ -511,6 +511,24 @@ func validateDeviceRegistrationFields(name, installationID string) error {
 	return nil
 }
 
+func cleanRegisteredDeviceName(name string) string {
+	var cleaned strings.Builder
+	cleaned.Grow(min(len(name), maxDeviceNameLength))
+	for _, r := range name {
+		r = printableRune(r)
+		if cleaned.Len()+utf8.RuneLen(r) > maxDeviceNameLength {
+			break
+		}
+		cleaned.WriteRune(r)
+	}
+	result := cleaned.String()
+	if strings.TrimSpace(result) == "" {
+		// Truncation can remove the only non-space characters. The registry requires a nonblank name.
+		return "?"
+	}
+	return result
+}
+
 func (s *signaling) register(p *peer, message *registration) error {
 	if err := validateDeviceRegistrationFields(message.Name, message.InstallationID); err != nil ||
 		!validRegistrationVersion(message) {
@@ -544,7 +562,7 @@ func (s *signaling) register(p *peer, message *registration) error {
 		s.endSharedSessions(id, previous, "")
 	}
 	entry := &registeredDevice{
-		name: message.Name, accountID: p.accountID, accountEmail: p.accountEmail,
+		name: cleanRegisteredDeviceName(message.Name), accountID: p.accountID, accountEmail: p.accountEmail,
 		protocolVersion: message.ProtocolVersion, appVersion: message.AppVersion,
 		osVersion: shownOSVersion(message), source: p.source,
 		lastSeen: time.Now().UTC(), peer: p,
