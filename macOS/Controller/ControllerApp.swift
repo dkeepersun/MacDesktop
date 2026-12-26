@@ -90,7 +90,7 @@ struct ControllerApp: App {
 
     private var mainWindow: some Scene {
         Window("控制端", id: "controller") {
-            ControllerMainWindow(controller: controller, account: account, connect: connect,
+            ControllerMainWindow(controller: controller, account: account, updates: updates, connect: connect,
                                  restartForKeyboardCapture: appDelegate.restartForKeyboardCapture)
                 .onAppear { keepOnlyShownWindow(asking: .main) }
                 .onChange(of: shownWindow) { keepOnlyShownWindow(asking: .main) }

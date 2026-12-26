@@ -382,8 +382,8 @@ private let endScreenSettle: Duration = .milliseconds(800)
     }
 
     private func main(_ fixture: ControllerFixture) -> some View {
-        ControllerMainWindow(controller: fixture.controller, account: fixture.account, connect: { _ in },
-                             restartForKeyboardCapture: {})
+        ControllerMainWindow(controller: fixture.controller, account: fixture.account, updates: .snapshot(),
+                             connect: { _ in }, restartForKeyboardCapture: {})
     }
 
     // MARK: Settings window

@@ -1198,13 +1198,22 @@ enum MouseInputDropReason: String {
         restartConnection(to: address)
     }
 
-    /// 「重试」 in the sign-in window: registers again right away instead of waiting for the next automatic attempt,
-    /// including after refusals the controller does not retry by itself (an outdated App or Go service).
+    /// Registers again from the sign-in window or after a repeated replacement stopped automatic registration.
     public func retryConnection() {
-        guard !isShuttingDown, case .failed = startupPhase, let address else { return }
-        startupFailure = nil
-        registeredCredential = account?.credential?.credential
-        restartConnection(to: address)
+        guard !isShuttingDown, let address else { return }
+        switch startupPhase {
+        case .failed:
+            startupFailure = nil
+            registeredCredential = account?.credential?.credential
+            restartConnection(to: address)
+        case .ready where serverStatus == .failed(.replaced):
+            // The replaced connection and its session are already closed. Keep the last host list until Go replies.
+            lastReplacementAt = nil
+            serverStatus = .reconnecting
+            startConnection(address: address)
+        default:
+            break
+        }
     }
 
     private func restartConnection(to address: String) {
