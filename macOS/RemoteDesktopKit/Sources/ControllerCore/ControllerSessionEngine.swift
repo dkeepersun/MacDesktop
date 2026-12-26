@@ -337,7 +337,10 @@ enum MouseInputDropReason: String {
     private enum InputChannelState { case connecting, open, closed }
     private var inputChannelState = InputChannelState.closed
     private var reconnectInputResetPending = false
-    private var inputSuspendedForReconnect: Bool { reconnection != nil || reconnectInputResetPending }
+    private var reconnectPicturePending = false
+    private var inputSuspendedForReconnect: Bool {
+        reconnection != nil || reconnectInputResetPending || reconnectPicturePending
+    }
     private var openPointerPeer: (any ControllerSessionPeer)? {
         guard inputChannelState != .closed, let peer = session?.peer as? any ControllerSessionPeer,
               peer.isPointerChannelOpen else { return nil }
@@ -528,17 +531,9 @@ enum MouseInputDropReason: String {
         guard pictureReady != ready else { return }
         pictureReady = ready
         if ready {
-            if let reconnection {
-                guard session != nil, activeReconnectDeadline != nil else { return }
-                reconnectInputResetPending = true
-                if inputChannelState != .open { priorSessionIDsUntilInput = reconnection.sessionIDs }
-                markSessionEstablished()
-                let recovery = reconnection.startedAt.duration(to: now()).components
-                let seconds = Double(recovery.seconds) + Double(recovery.attoseconds) / 1e18
-                logSessionReconnect("Session reconnect recovered after=\(String(format: "%.1f", seconds))s")
-                stopReconnecting()
-                state = reconnection.path ?? .connecting
-                flushOrderedInput()
+            reconnectPicturePending = false
+            if reconnection != nil {
+                completeReconnect()
             } else if session != nil {
                 markSessionEstablished()
             }
@@ -851,7 +846,7 @@ enum MouseInputDropReason: String {
     private func flushOrderedInput() {
         guard reconnection == nil, inputChannelState == .open else { return }
         if reconnectInputResetPending {
-            guard iceDisconnection == nil, pictureReady else { return }
+            guard iceDisconnection == nil else { return }
             if orderedInput.isEmpty { orderedInput = [.releaseAll] }
         }
         while let action = orderedInput.first {
@@ -1494,6 +1489,21 @@ enum MouseInputDropReason: String {
         }
     }
 
+    private func completeReconnect() {
+        guard let reconnection, session != nil, activeReconnectDeadline != nil else { return }
+        reconnectInputResetPending = true
+        reconnectPicturePending = !pictureReady
+        if inputChannelState != .open { priorSessionIDsUntilInput = reconnection.sessionIDs }
+        markSessionEstablished()
+        let recovery = reconnection.startedAt.duration(to: now()).components
+        let seconds = Double(recovery.seconds) + Double(recovery.attoseconds) / 1e18
+        logSessionReconnect("Session reconnect recovered after=\(String(format: "%.1f", seconds))s")
+        stopReconnecting()
+        state = reconnection.path ?? .connecting
+        // The host may still be holding keys from the interrupted session while capture is paused.
+        flushOrderedInput()
+    }
+
     private func stopReconnecting() {
         reconnectTimer?.cancel()
         reconnectTimer = nil
@@ -1700,6 +1710,7 @@ enum MouseInputDropReason: String {
                         inputLogger.notice("Host capture interruption=\(status.interruption?.rawValue ?? "none", privacy: .public) displayChange=\(status.displayChange?.rawValue ?? "none", privacy: .public)")
                         hostCaptureInterruption = status.interruption
                         hostDisplayChange = status.displayChange
+                        if status.interruption != nil { completeReconnect() }
                     case .message(let message) where inputChannelState == .open:
                         switch message.action {
                         case .echo:
@@ -2148,6 +2159,7 @@ enum MouseInputDropReason: String {
         reconnection?.path = nil
         priorSessionIDsUntilInput.removeAll()
         reconnectInputResetPending = false
+        reconnectPicturePending = false
         pictureReady = false
         statisticsTask?.cancel()
         statisticsTask = nil
