@@ -965,6 +965,72 @@ private enum SystemClipboardInterleaving: CaseIterable, Sendable {
     }
 }
 
+@Test(.timeLimit(.minutes(1)), arguments: [false, true])
+@MainActor func finderCopyAboveTheTotalThresholdDoesNotSendWhenDeclined(fromHost: Bool) async throws {
+    let files = try TransferDirectories()
+    defer { files.remove() }
+    let folder = files.source.appendingPathComponent("folder", isDirectory: true)
+    let nested = folder.appendingPathComponent("nested", isDirectory: true)
+    try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
+    let first = try files.sparseFile(named: "folder/first.bin", size: 6)
+    _ = try files.sparseFile(named: "folder/nested/second.bin", size: 6)
+    try FileManager.default.createSymbolicLink(at: folder.appendingPathComponent("link"), withDestinationURL: first)
+    let decision = AsyncStream.makeStream(of: Bool.self)
+    defer { decision.continuation.finish() }
+    var prompts: [LargeFileConfirmation] = []
+    let folderAdapter = LocalReceivingFolder(directory: files.destination, owner: .controller)
+    let configuration = FileTransferConfiguration(receivingFolder: folderAdapter, confirmationThresholdBytes: 10) {
+        prompts.append($0)
+        var wait = decision.stream.makeAsyncIterator()
+        return await wait.next() ?? false
+    }
+    let pair = ClipboardPair(fileConfiguration: configuration)
+    defer { pair.close() }
+    let direction = pair.direction(fromHost: fromHost)
+    direction.source.copyFiles([folder])
+    direction.sender.checkClipboard()
+
+    try #require(await pair.waitFor { !prompts.isEmpty || !direction.outbound.sent.isEmpty })
+    #expect(direction.outbound.sent.isEmpty)
+    let prompt = try #require(prompts.first)
+    #expect(prompt.fileName == nil)
+    #expect(prompt.byteCount == 12)
+    #expect(prompt.fileCount == 2)
+    decision.continuation.yield(false)
+    // The skipped-link event is emitted after the decision has returned to the sender.
+    try #require(await pair.waitFor { pair.skippedLinks == [1] })
+    #expect(prompts.count == 1)
+    #expect(direction.outbound.sent.isEmpty)
+    #expect(direction.destination.items.isEmpty)
+    #expect(files.receivedNames == [])
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: [9, 10])
+@MainActor func finderCopyAtOrBelowTheTotalThresholdSendsWithoutConfirmation(total: Int) async throws {
+    let files = try TransferDirectories()
+    defer { files.remove() }
+    let first = try files.sparseFile(named: "first.bin", size: 6)
+    let second = try files.sparseFile(named: "second.bin", size: total - 6)
+    var asked = false
+    let folderAdapter = LocalReceivingFolder(directory: files.destination, owner: .controller)
+    let configuration = FileTransferConfiguration(receivingFolder: folderAdapter, confirmationThresholdBytes: 10) { _ in
+        asked = true
+        return false
+    }
+    let pair = ClipboardPair(fileConfiguration: configuration)
+    defer { pair.close() }
+    pair.hostClipboard.copyFiles([first, second])
+    pair.host.checkClipboard()
+
+    try #require(await pair.driveFileTransfers {
+        asked || pair.controllerClipboard.items.count == 2 || !pair.fileFailures.isEmpty
+    })
+    #expect(!asked)
+    #expect(pair.fileFailures.isEmpty)
+    #expect(pair.controllerClipboard.items.count == 2)
+    #expect(files.receivedNames == ["first.bin", "second.bin"])
+}
+
 @Test(.timeLimit(.minutes(1))) @MainActor func finderCopyUsesTheConfiguredConfirmationThreshold() async throws {
     let files = try TransferDirectories()
     defer { files.remove() }

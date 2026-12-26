@@ -168,10 +168,12 @@ private func numberedName(_ original: String, isDirectory: Bool, number: Int) ->
 }
 
 public struct LargeFileConfirmation: Sendable {
-    public let fileName: String
+    /// The largest file above the threshold. `nil` when only the total exceeds it.
+    public let fileName: String?
+    /// The size of the named file or the total size of the files being sent.
     public let byteCount: Int
+    /// The number of files above the threshold or the total file count when only the total exceeds it.
     public let fileCount: Int
-    /// Files larger than this needed the confirmation.
     public let thresholdBytes: Int
 }
 
@@ -179,7 +181,7 @@ public struct FileTransferConfiguration: Sendable {
     public static let defaultConfirmationThresholdBytes = 2 * 1024 * 1024 * 1024
 
     public let receivingFolder: any FileReceivingFolder
-    /// Sending a file larger than this asks for confirmation first.
+    /// A file or a selection with more bytes than this requires confirmation before sending.
     public let confirmationThresholdBytes: Int
     let confirm: @MainActor @Sendable (LargeFileConfirmation) async -> Bool
 
@@ -434,6 +436,7 @@ struct FileSelection: Sendable {
         var roots: [Root] = []
         var total = 0
         var links = 0
+        var fileCount = 0
         var largeFileCount = 0
         var largest: FileManifest.Entry?
 
@@ -463,6 +466,7 @@ struct FileSelection: Sendable {
                     throw FileTransferFault.sourceChanged
                 }
                 total += size
+                fileCount += 1
                 if size > confirmationThreshold {
                     largeFileCount += 1
                     if size > (largest?.byteCount ?? 0) { largest = entry }
@@ -505,9 +509,14 @@ struct FileSelection: Sendable {
         self.roots = roots
         byteCount = total
         skippedLinks = links
-        confirmation = largest.map {
-            LargeFileConfirmation(fileName: $0.name, byteCount: $0.byteCount ?? 0, fileCount: largeFileCount,
-                                  thresholdBytes: confirmationThreshold)
+        if let largest, let size = largest.byteCount {
+            confirmation = LargeFileConfirmation(fileName: largest.name, byteCount: size, fileCount: largeFileCount,
+                                                 thresholdBytes: confirmationThreshold)
+        } else if total > confirmationThreshold {
+            confirmation = LargeFileConfirmation(fileName: nil, byteCount: total, fileCount: fileCount,
+                                                 thresholdBytes: confirmationThreshold)
+        } else {
+            confirmation = nil
         }
     }
 }
