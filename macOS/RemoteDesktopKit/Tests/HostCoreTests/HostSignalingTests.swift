@@ -4113,6 +4113,7 @@ private enum ProbeFailure: Error {
 
 @MainActor private final class HostSignalingConnection: SignalingConnection {
     let incoming = AsyncStream.makeStream(of: SignalingMessage.self)
+    private(set) var wasAborted = false
     private(set) var delivered: [SignalingMessage] = []
     private(set) var sent: [SignalingMessage] = []
     var beforeReturningFromSend: @MainActor (SignalingMessage) async throws -> Void = { _ in }
@@ -4130,7 +4131,10 @@ private enum ProbeFailure: Error {
         incoming.continuation.finish()
     }
 
-    func abort() { incoming.continuation.finish() }
+    func abort() {
+        wasAborted = true
+        incoming.continuation.finish()
+    }
 
     func run(
         registering register: @MainActor () async throws -> Void,
@@ -5601,6 +5605,123 @@ private let accountServerAddress = "https://desktop.example:9443"
 @MainActor private func makeEngine(_ signaling: HostSignaling) -> HostSessionEngine {
     HostSessionEngine(capture: Capture(), access: grantedHostPermissions(),
                       makePeer: { _, _ in OfferPeer() }, send: signaling.send)
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func retryingTheGoServiceKeepsTheDirectSession() async throws {
+    let account = makeAccount(MemoryCredentialStorage())
+    await account.signIn(email: "owner@example.com", password: "password")
+    let initial = HostSignalingConnection()
+    let reconnecting = HostSignalingConnection()
+    let recovered = HostSignalingConnection()
+    let blocked = AsyncStream.makeStream(of: Void.self)
+    reconnecting.beforeReturningFromSend = { _ in
+        for await _ in blocked.stream {}
+        try Task.checkCancellation()
+    }
+    defer {
+        blocked.continuation.finish()
+        initial.abort()
+        reconnecting.abort()
+        recovered.abort()
+    }
+
+    let signaling = HostSignaling(account: account, sleep: { _ in })
+    let capture = Capture()
+    let peer = OfferPeer()
+    var inputReceived = false
+    let host = HostSessionEngine(
+        capture: capture, access: grantedHostPermissions(), inject: { _ in
+            inputReceived = true
+            return true
+        }, makePeer: { _, _ in peer }, send: signaling.send
+    )
+    var sockets = [initial, reconnecting, recovered].makeIterator()
+    func connect() {
+        signaling.connect(engine: host, name: "Mac mini", installationID: "host-1") { sockets.next() }
+    }
+
+    connect()
+    try await waitUntil { signaling.connectionState == .connected }
+    initial.incoming.continuation.yield(goSessionStart("s"))
+    try await waitUntil { initial.sent.contains { $0.kind == .offer } }
+    let input = try #require(peer.onInput)
+    input(.opened)
+    await peer.onPathChange?(.direct)
+    try #require(host.state == .direct)
+
+    initial.abort()
+    try await waitUntil { !reconnecting.sent.isEmpty }
+    try #require(host.menuStatus(goService: signaling.connectionState).goService.action == .retryGoService)
+    try #require(host.state == .direct)
+
+    connect()
+    try await waitUntil { signaling.connectionState == .connected }
+    #expect(reconnecting.wasAborted)
+    #expect(recovered.sent.first?.deviceCredential == "CREDENTIAL-FOR-HOST-1")
+    #expect(recovered.sent.first?.sessionResume?.sessionID == "s")
+    #expect(recovered.sent.first?.sessionResume?.peerInstallationID == "controller-1")
+    #expect(recovered.sent.first?.sessionResume?.endReason == nil)
+    try #require(host.state == .direct)
+    try capture.expectFrameDelivered(to: peer.video)
+    input(.message(InputMessage(1, .move(.zero))))
+    try await waitUntil { inputReceived }
+
+    await signaling.shutdown(engine: host)
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: [false, true])
+@MainActor func reconnectingWithANewDeviceCredentialEndsThePreviousSession(goServiceIsDown: Bool) async throws {
+    let keychain = MemoryCredentialStorage()
+    _ = keychain.save(StoredDeviceCredential(credential: "OLD-DEVICE-CREDENTIAL", accountID: "OLD-ACCOUNT",
+                                            email: "old@example.com", serverAddress: accountServerAddress))
+    let account = makeAccount(keychain)
+    let initial = HostSignalingConnection()
+    let replacement = HostSignalingConnection()
+    let backoff = AsyncStream.makeStream(of: Void.self)
+    let signaling = HostSignaling(account: account, sleep: { _ in
+        for await _ in backoff.stream {}
+    })
+    defer {
+        backoff.continuation.finish()
+        initial.abort()
+        replacement.abort()
+    }
+
+    let capture = Capture()
+    let peer = OfferPeer()
+    let keyboard = RecordingKeyboardInjector()
+    let host = HostSessionEngine(
+        capture: capture, access: grantedHostPermissions(), injectKey: keyboard.post,
+        makePeer: { _, _ in peer }, send: signaling.send
+    )
+    var sockets = [initial, replacement].makeIterator()
+    signaling.connect(engine: host, name: "Mac mini", installationID: "host-1") { sockets.next() }
+    try await waitUntil { signaling.connectionState == .connected }
+    #expect(initial.sent.first?.deviceCredential == "OLD-DEVICE-CREDENTIAL")
+    initial.incoming.continuation.yield(goSessionStart("s"))
+    try await waitUntil { initial.sent.contains { $0.kind == .offer } }
+    let input = try #require(peer.onInput)
+    input(.opened)
+    await peer.onPathChange?(.direct)
+    input(.message(InputMessage(1, .keyDown("KeyA"))))
+    try await waitUntil { keyboard.posted.count == 1 }
+
+    if goServiceIsDown {
+        initial.abort()
+        try await waitUntil { signaling.connectionState == .reconnecting(reason: GoServiceNetworkFailure.interrupted.reason) }
+    }
+    try #require(host.state == .direct)
+    await account.signIn(email: "new@example.com", password: "password")
+
+    try await waitUntil { signaling.connectionState == .connected && !replacement.sent.isEmpty }
+    #expect(replacement.sent.first?.deviceCredential == "CREDENTIAL-FOR-HOST-1")
+    #expect(replacement.sent.first?.sessionResume == SessionResume())
+    #expect(peer.sessionEndsSent == [.hostDisconnected])
+    try #require(host.state == .disconnected(.hostDisconnected))
+    try await waitUntil { peer.closed && capture.sink == nil && keyboard.posted.count == 2 }
+    #expect(keyboard.posted.map(\.isDown) == [true, false])
+
+    await signaling.shutdown(engine: host)
 }
 
 @Test(.timeLimit(.minutes(1))) @MainActor func signedInHostRegistersWithItsCredentialAfterARestart() async throws {
