@@ -51,6 +51,13 @@ import Observation
             case .sourceChanged: show("文件在传输过程中被修改，已取消")
             default: show("文件传输失败")
             }
+        case let .sourceFailed(id, failure):
+            activeFiles.removeAll { $0.id == id }
+            let message = switch failure {
+            case .manifestTooLarge: "文件太多，请先压缩再发送"
+            case .readPermissionDenied: "没有权限读取要发送的文件或文件夹"
+            }
+            show(message, duration: .seconds(10))
         case let .skippedLinks(count):
             show("已跳过 \(count) 个符号链接")
         case .receivedDrop:
@@ -64,11 +71,11 @@ import Observation
         notice = nil
     }
 
-    private func show(_ message: String) {
+    private func show(_ message: String, duration: Duration = .seconds(3)) {
         dismissal?.cancel()
         notice = message
         dismissal = Task { [weak self, sleep] in
-            do { try await sleep(.seconds(3)) }
+            do { try await sleep(duration) }
             catch { return }
             guard !Task.isCancelled else { return }
             self?.clearNotice()
