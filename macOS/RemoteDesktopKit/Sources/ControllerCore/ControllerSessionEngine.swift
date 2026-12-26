@@ -121,13 +121,19 @@ enum MouseInputDropReason: String {
     /// line of text.
     public var sessionEndScreen: SessionEndScreen? {
         guard !state.active, let requestedHost else { return nil }
+        // The controller is `.idle` after a request only once the host went offline during a restore.
+        let title = state == .idle ? SessionState.disconnected(.hostOffline).label : stateLabel
+        let hostID = requestedHost.installationID
+        let listedHost = hosts.first { $0.installationID == hostID }
+        if signalingReady, listedHost == nil || removingSharedHostIDs.contains(hostID) {
+            let detail = listedHost == nil ? "这台主机已不再可用。" : "正在移除这台主机…"
+            return SessionEndScreen(title: title, detail: detail, reconnect: .unavailable)
+        }
         if let hostPermissionError {
             // Connecting again fails the same way until someone grants the permission on the Mac mini.
             return SessionEndScreen(title: "无法开始会话", detail: hostPermissionError, reconnect: nil)
         }
-        // The controller is `.idle` after a request only once the host went offline during a restore.
-        let title = state == .idle ? SessionState.disconnected(.hostOffline).label : stateLabel
-        let host = onlineHost(withID: requestedHost.installationID)
+        let host = listedHost?.online == true ? listedHost : nil
         if signalingReady, let host, !hostCardStatus(for: host).contains(where: \.blocksConnecting) {
             return SessionEndScreen(title: title, detail: nil, reconnect: .available)
         }
@@ -231,7 +237,7 @@ enum MouseInputDropReason: String {
         }
     }
     private let sessionLogger = Logger(subsystem: "com.dkeepersun.macdesktop.controller", category: "session")
-    /// The user ended the current or last session here, with「断开」, by closing its window or by signing out.
+    /// The user ended the current or last session here, including by removing its shared host.
     /// The host and the Go service still hear `peerEnded`; only the windows say who ended it (DKS-541).
     private var sessionEndedByUser = false
 
@@ -256,6 +262,8 @@ enum MouseInputDropReason: String {
     public private(set) var shareCodeNotice: String?
     /// Share codes sent and not answered yet.
     public private(set) var pendingShareCodes: Set<String> = []
+    /// Shared hosts whose removal is in progress on the current signaling connection.
+    private(set) var removingSharedHostIDs: Set<String> = []
     private var connectionTask: Task<Void, Never>?
     @ObservationIgnored private var closingConnection: Task<Void, Never>?
     @ObservationIgnored private var lastReplacementAt: ContinuousClock.Instant?
@@ -1255,6 +1263,7 @@ enum MouseInputDropReason: String {
         if signalingReady { recordOnlineHosts(in: hosts) }
         socket = nil
         signalingReady = false
+        removingSharedHostIDs.removeAll()
         if !keepingHosts {
             hosts = []
             hostThumbnails = [:]
@@ -1540,6 +1549,7 @@ enum MouseInputDropReason: String {
 
     private func requestSession(with host: Device, restoring: Bool) async throws -> Bool {
         guard signalingReady, let socket, host.role == .host, host.online,
+              !removingSharedHostIDs.contains(host.installationID),
               onlineHost(withID: host.installationID) != nil else { return false }
         if let selectedHostID {
             guard state.active, selectedHostID == host.installationID else { return false }
@@ -1850,6 +1860,7 @@ enum MouseInputDropReason: String {
         // An online host is known to remain online until this connection reports a change.
         let previous = firstList ? [] : hosts
         hosts = devices.filter { $0.role == .host }
+        removingSharedHostIDs.formIntersection(hosts.lazy.map(\.installationID))
         lastHostList = hosts
         recordOnlineHosts(in: previous + hosts)
         // A new connection sends the thumbnails afresh. A host that went offline, or that this controller no
@@ -1913,19 +1924,34 @@ enum MouseInputDropReason: String {
 
     /// 「移除」 on a shared host's card works only while connected, like 「连接」 (DKS-543): a card kept from a lost
     /// connection would stay until the Go service sends its list again, although its code was gone.
-    public func canRemoveSharedHost(_ host: Device) -> Bool { host.shared && signalingReady }
+    public func canRemoveSharedHost(_ host: Device) -> Bool {
+        host.shared && signalingReady && !removingSharedHostIDs.contains(host.installationID)
+    }
     static let removeSharedHostOfflineNotice = "连上 Go 服务后才能移除别人分享的主机。"
 
     /// Gives up a host another account shared, and forgets its code. The connection may go while the user confirms:
     /// then nothing is removed, and the share code row says why, like adding a code while offline.
     public func removeSharedHost(_ host: Device) {
         guard host.shared else { return }
-        guard canRemoveSharedHost(host), let socket else {
+        guard signalingReady, let socket else {
             shareCodeNotice = Self.removeSharedHostOfflineNotice
             return
         }
-        updateSharedHostCodes { $0.entries.removeAll { $0.hostInstallationID == host.installationID } }
-        Task { try? await socket.send(SignalingMessage(.removeSharedHost(hostInstallationID: host.installationID))) }
+        let hostID = host.installationID
+        guard hosts.contains(where: { $0.installationID == hostID && $0.shared }),
+              removingSharedHostIDs.insert(hostID).inserted else { return }
+        let sessionEnd = sessionHostID == hostID ? endUserSession() : nil
+        updateSharedHostCodes { $0.entries.removeAll { $0.hostInstallationID == hostID } }
+        Task { [weak self] in
+            // Report the end while the Go service still has the share grant.
+            await sessionEnd?.value
+            guard self?.socket === socket else { return }
+            do {
+                try await socket.send(SignalingMessage(.removeSharedHost(hostInstallationID: hostID)))
+            } catch {
+                if self?.socket === socket { self?.removingSharedHostIDs.remove(hostID) }
+            }
+        }
     }
 
     public func dismissShareCodeNotice() {

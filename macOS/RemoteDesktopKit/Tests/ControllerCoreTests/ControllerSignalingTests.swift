@@ -8919,9 +8919,17 @@ private let firstShareCodeSignIn = StoredDeviceCredential(
     defer { connection.finish() }
     let (controller, _) = try await connectedForShareCodes(codes, connections: [connection])
     try await connection.deliver(SignalingMessage(.deviceList([accountHost, sharedHost])))
+    try #require(await controller.requestSession(with: sharedHost))
+    try await connection.deliver(SignalingMessage(.sessionStarted(sessionID: "shared-session", iceServers: [])))
+    try await connection.deliver(SignalingMessage(.sessionEnded(sessionID: "shared-session", reason: .hostDisconnected)))
     try await connection.deliver(SignalingMessage(.shareCodeRevoked(hostInstallationID: "shared-1", reason: "主机已更换分享码")))
+    try await connection.deliver(SignalingMessage(.deviceList([accountHost])))
     #expect(controller.shareCodeNotice == "「Office Mac」已不再分享给你：主机已更换分享码")
     #expect(codes.load()?.entries == [])
+    let screen = try #require(controller.sessionEndScreen)
+    #expect(screen.detail == "这台主机已不再可用。")
+    #expect(screen.reconnect == .unavailable)
+    #expect(try await !controller.reconnectEndedSession())
 }
 
 @Test(.timeLimit(.minutes(1))) @MainActor func removingASharedHostTellsTheGoServiceAndForgetsTheCode() async throws {
@@ -8931,7 +8939,12 @@ private let firstShareCodeSignIn = StoredDeviceCredential(
     let connection = FakeSignalingConnection()
     defer { connection.finish() }
     let (controller, account) = try await connectedForShareCodes(codes, connections: [connection])
-    try await connection.deliver(SignalingMessage(.deviceList([accountHost, sharedHost])))
+    let currentHost = Device(
+        role: .host, name: "Studio Mac", installationID: "shared-2", online: true, shared: true
+    )
+    try await connection.deliver(SignalingMessage(.deviceList([accountHost, sharedHost, currentHost])))
+    try #require(await controller.requestSession(with: currentHost))
+    try await connection.deliver(SignalingMessage(.sessionStarted(sessionID: "current-session", iceServers: [])))
     let credential = try #require(account.credential)
     controller.removeSharedHost(accountHost)
     #expect(codes.load()?.entries.count == 1, "only a shared host can be removed")
@@ -8942,6 +8955,54 @@ private let firstShareCodeSignIn = StoredDeviceCredential(
     try #require(await waitFor(loopbackHangLimit) {
         connection.sent.contains(SignalingMessage(.removeSharedHost(hostInstallationID: "shared-1")))
     })
+    try await connection.deliver(SignalingMessage(.deviceList([accountHost, currentHost])))
+    #expect(controller.sessionHostID == currentHost.installationID)
+    #expect(!connection.sent.contains { $0.kind == .sessionEnded })
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: [false, true])
+@MainActor func removingTheCurrentSharedHostEndsTheSessionFirst(endSendFails: Bool) async throws {
+    let fixture = try await ControllerFixture()
+    defer { fixture.connection.finish() }
+    let controller = fixture.controller
+    try await fixture.connection.deliver(SignalingMessage(.deviceList([fixture.host, sharedHost])))
+    try #require(await controller.requestSession(with: sharedHost))
+    try await fixture.connection.deliver(SignalingMessage(.sessionStarted(sessionID: "shared-session", iceServers: [])))
+    fixture.peer.onInput?(.opened)
+    await fixture.peer.onPathChange?(.direct)
+    try #require(controller.state == .direct)
+
+    fixture.connection.forward = { message in
+        if endSendFails, message.kind == .sessionEnded { throw CancellationError() }
+    }
+    let sentBefore = fixture.connection.sent.count
+    controller.removeSharedHost(sharedHost)
+    #expect(controller.sessionEndScreen?.title == "你断开了会话")
+    #expect(fixture.peer.sessionEndsSent.count == 1)
+    #expect(fixture.peer.closed)
+    #expect(controller.sessionEndScreen?.reconnect == .unavailable)
+    #expect(try await !controller.reconnectEndedSession())
+    #expect(controller.connectButton(for: sharedHost) == .disabled)
+    #expect(try await !controller.requestSession(with: sharedHost))
+    controller.removeSharedHost(sharedHost)
+    try #require(await waitFor(loopbackHangLimit) {
+        fixture.connection.sent.dropFirst(sentBefore).contains { $0.kind == .removeSharedHost }
+    })
+    let removalSignals = fixture.connection.sent.dropFirst(sentBefore).filter {
+        $0.kind == .sessionEnded || $0.kind == .removeSharedHost
+    }
+    #expect(removalSignals == [
+        SignalingMessage(.sessionEnded(sessionID: "shared-session", reason: .peerEnded)),
+        SignalingMessage(.removeSharedHost(hostInstallationID: sharedHost.installationID)),
+    ])
+
+    try await fixture.connection.deliver(SignalingMessage(.deviceList([fixture.host])))
+    try await fixture.connection.deliver(SignalingMessage(.sessionEnded(sessionID: "shared-session", reason: .hostDisconnected)))
+    #expect(controller.sessionEndScreen?.title == "你断开了会话")
+    #expect(controller.sessionEndScreen?.detail == "这台主机已不再可用。")
+
+    try await fixture.connection.deliver(SignalingMessage(.deviceList([fixture.host, sharedHost])))
+    #expect(controller.sessionEndScreen?.reconnect == .available)
 }
 
 @Test(.timeLimit(.minutes(1))) @MainActor func signingOutForgetsTheShareCodes() async throws {
