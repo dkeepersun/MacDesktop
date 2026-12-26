@@ -4,9 +4,16 @@ import Synchronization
 
 public protocol FileReceivingFolder: Sendable {
     func makeStagingDirectory() throws -> URL
+    func write(_ contents: Data, to file: FileHandle) throws
     func publish(_ roots: [StagedFile], from staging: URL) throws -> [URL]
     func discard(_ staging: URL)
     func discardStaleTransfers()
+}
+
+public extension FileReceivingFolder {
+    func write(_ contents: Data, to file: FileHandle) throws {
+        try file.write(contentsOf: contents)
+    }
 }
 
 public struct StagedFile: Sendable {
@@ -203,10 +210,25 @@ public struct FileTransferConfiguration: Sendable {
 enum FileTransferFault: Error {
     case invalidContent
     case sourceChanged
+    case receivingFolderUnavailable
 }
 
 private func fileSystemError() -> POSIXError {
     POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+}
+
+func isOutOfSpace(_ error: any Error) -> Bool {
+    fileSystemErrorMatches(error) { cause in
+        (cause.domain == NSPOSIXErrorDomain && cause.code == Int(ENOSPC)) ||
+            (cause.domain == NSCocoaErrorDomain && cause.code == CocoaError.fileWriteOutOfSpace.rawValue)
+    }
+}
+
+private func fileSystemErrorMatches(_ error: any Error, _ matches: (NSError) -> Bool) -> Bool {
+    let cause = error as NSError
+    if matches(cause) { return true }
+    guard let underlying = cause.userInfo[NSUnderlyingErrorKey] as? NSError else { return false }
+    return fileSystemErrorMatches(underlying, matches)
 }
 
 struct FileManifest: Sendable {
@@ -668,9 +690,13 @@ actor FileTransferWriter {
 
     func append(_ payloads: [Data]) throws -> Progress {
         guard !discarded else { throw CancellationError() }
-        for payload in payloads {
-            try Task.checkCancellation()
-            try append(payload)
+        do {
+            for payload in payloads {
+                try Task.checkCancellation()
+                try append(payload)
+            }
+        } catch {
+            throw receivingStorageError(error)
         }
         return Progress(fileName: fileName, fileBytes: fileBytes)
     }
@@ -681,9 +707,13 @@ actor FileTransferWriter {
               fileBytes == byteCount, entryIndex == manifest.entries.count, handle == nil else {
             throw FileTransferFault.invalidContent
         }
-        let urls = try folder.publish(roots, from: staging)
-        self.staging = nil
-        return urls
+        do {
+            let urls = try folder.publish(roots, from: staging)
+            self.staging = nil
+            return urls
+        } catch {
+            throw receivingStorageError(error)
+        }
     }
 
     func discard() {
@@ -696,6 +726,20 @@ actor FileTransferWriter {
         }
     }
 
+    private func receivingStorageError(_ error: any Error) -> any Error {
+        guard let staging, !(error is CancellationError), !(error is FileTransferFault),
+              !isOutOfSpace(error) else { return error }
+        let deviceUnavailable = fileSystemErrorMatches(error) { cause in
+            cause.domain == NSPOSIXErrorDomain && [Int(ENODEV), Int(ENXIO)].contains(cause.code)
+        }
+        var isDirectory: ObjCBool = false
+        if deviceUnavailable || !FileManager.default.fileExists(atPath: staging.path, isDirectory: &isDirectory) ||
+            !isDirectory.boolValue {
+            return FileTransferFault.receivingFolderUnavailable
+        }
+        return error
+    }
+
     private func append(_ payload: Data) throws {
         var bytes = payload
         if manifest == nil {
@@ -705,14 +749,18 @@ actor FileTransferWriter {
             guard manifestData.count == manifestByteCount else { return }
             manifest = try FileManifest(manifestData, byteCount: byteCount)
             manifestData = Data()
-            staging = try folder.makeStagingDirectory()
+            do {
+                staging = try folder.makeStagingDirectory()
+            } catch where !(error is CancellationError) && !isOutOfSpace(error) {
+                throw FileTransferFault.receivingFolderUnavailable
+            }
             try prepareNextFile()
         }
         while !bytes.isEmpty {
             try Task.checkCancellation()
             guard let handle, remainingInFile > 0 else { throw FileTransferFault.invalidContent }
             let part = bytes.prefix(remainingInFile)
-            try handle.write(contentsOf: part)
+            try folder.write(part, to: handle)
             remainingInFile -= part.count
             fileBytes += part.count
             bytes = bytes.dropFirst(part.count)

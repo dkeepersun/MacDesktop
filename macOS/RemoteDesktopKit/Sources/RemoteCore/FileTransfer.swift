@@ -392,7 +392,7 @@ package enum FileTransferEvent {
                 flush()
             } catch {
                 guard let self, let transfer, incoming === transfer else { return }
-                reject(transfer, reason: reason(for: error))
+                reject(transfer, reason: receivingFailure(for: error))
             }
         }
     }
@@ -419,7 +419,7 @@ package enum FileTransferEvent {
                 }
             } catch {
                 guard let self, let transfer, incoming === transfer else { return }
-                reject(transfer, reason: reason(for: error))
+                reject(transfer, reason: receivingFailure(for: error))
             }
         }
     }
@@ -504,6 +504,12 @@ package enum FileTransferEvent {
         if case FileTransferFault.invalidContent = error { return .invalidContent }
         if case FileTransferFault.sourceChanged = error { return .sourceChanged }
         return .fileTransferFailed
+    }
+
+    private func receivingFailure(for error: any Error) -> TransferControl.Failure {
+        if case FileTransferFault.receivingFolderUnavailable = error { return .receivingFolderUnavailable }
+        if isOutOfSpace(error) { return .receivingDiskFull }
+        return reason(for: error)
     }
 
     private func queueReply(_ control: TransferControl) {

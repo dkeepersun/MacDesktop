@@ -606,7 +606,7 @@ public enum TransferChannelEvent: Sendable {
         case .fileCancel:
             files?.receiveTermination(id: id, failure: nil)
         case .fileError:
-            files?.receiveTermination(id: id, failure: message.reason ?? .fileTransferFailed)
+            files?.receiveTermination(id: id, failure: message.fileFailure)
         case .clipboardSync:
             guard role == .host, let value = message.enabled else { return }
             let needsBaseline = !firstPolicy || !value
@@ -660,7 +660,7 @@ public enum TransferChannelEvent: Sendable {
             case .invalidContent, .clipboardWriteFailed, .fileTransferFailed:
                 if outgoing?.id == id { outgoing = nil }
                 if let reason = message.reason { onEvent?(.failure(reason)) }
-            case .sourceChanged, nil: break
+            case .sourceChanged, .receivingDiskFull, .receivingFolderUnavailable, nil: break
             }
         }
     }

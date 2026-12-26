@@ -1992,7 +1992,7 @@ private struct FailingReceivingFolder: FileReceivingFolder {
     pair.controllerChannel.receive([(try JSONEncoder().encode(start), false), (chunk.encode(), true)])
 
     try #require(await pair.waitFor { !pair.controllerChannel.controls.isEmpty })
-    // Attempting to start staging in the occupied path would report fileTransferFailed.
+    // Attempting to start staging in the occupied path would report receivingFolderUnavailable.
     #expect(pair.controllerChannel.controls.map(\.reason) == [.invalidContent])
     #expect(pair.controllerClipboard.items.isEmpty)
 }
@@ -2040,6 +2040,8 @@ private struct TransferDirectories {
     ("file-cancel", "fileCancel"),
     ("file-ack", "fileAck"),
     ("error-file-transfer-failed", "fileError"),
+    ("error-receiving-disk-full", "fileError"),
+    ("error-receiving-folder-unavailable", "fileError"),
     ("error-source-changed", "fileError"),
     ("end", "end"),
     ("cancel", "cancel"),
@@ -2064,6 +2066,16 @@ func clipboardTransferControlFixtureRoundTrip(_ fixture: String, _ kind: String)
     let canonical = try JSONSerialization.data(withJSONObject: JSONSerialization.jsonObject(with: original),
                                                 options: [.sortedKeys])
     #expect(try encoder.encode(decoded) == canonical)
+    let receivingFailures: [String: TransferControl.Failure] = [
+        "error-receiving-disk-full": .receivingDiskFull,
+        "error-receiving-folder-unavailable": .receivingFolderUnavailable,
+    ]
+    if let expected = receivingFailures[fixture] {
+        #expect(decoded.reason == .fileTransferFailed)
+        #expect(decoded.fileFailure == expected)
+        let reply = TransferControl(.fileError, id: decoded.transferID, reason: expected)
+        #expect(try encoder.encode(reply) == canonical)
+    }
 }
 
 @Test @MainActor func clipboardTransferReceivesSharedMultiItemFixture() throws {

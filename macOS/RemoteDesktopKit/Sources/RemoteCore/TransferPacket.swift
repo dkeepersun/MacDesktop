@@ -16,6 +16,9 @@ package struct TransferControl: Codable {
     package enum Failure: String, Codable {
         case invalidContent, clipboardWriteFailed, clipboardTooLarge, clipboardTooManyItems, fileTransferFailed
         case sourceChanged
+        case receivingDiskFull, receivingFolderUnavailable
+
+        var isReceivingFailure: Bool { self == .receivingDiskFull || self == .receivingFolderUnavailable }
     }
 
     package enum FileDestination: String, Codable {
@@ -31,7 +34,16 @@ package struct TransferControl: Codable {
     package var destination: FileDestination?
     package var enabled: Bool?
     package var reason: Failure?
+    private var receivingFailure: String?
     package var nextSequence: Int?
+
+    package var fileFailure: Failure {
+        if reason == .fileTransferFailed,
+           let detail = receivingFailure.flatMap(Failure.init(rawValue:)), detail.isReceivingFailure {
+            return detail
+        }
+        return reason ?? .fileTransferFailed
+    }
 
     package init(
         _ type: Kind, id: UUID, contentType: String? = nil, byteCount: Int? = nil, manifestByteCount: Int? = nil,
@@ -46,7 +58,13 @@ package struct TransferControl: Codable {
         self.revision = revision
         self.destination = destination
         self.enabled = enabled
-        self.reason = reason
+        if type == .fileError, let reason, reason.isReceivingFailure {
+            // Older senders still recognize the terminal error.
+            self.reason = .fileTransferFailed
+            receivingFailure = reason.rawValue
+        } else {
+            self.reason = reason
+        }
         self.nextSequence = nextSequence
     }
 }

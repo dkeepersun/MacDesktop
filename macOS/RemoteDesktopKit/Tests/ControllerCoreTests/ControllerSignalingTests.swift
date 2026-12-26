@@ -5256,6 +5256,176 @@ private func writeSparseFile(at url: URL, byteCount: Int) throws {
     await host.close()
 }
 
+@Test(.timeLimit(.minutes(1))) @MainActor func fileCopyReportsAnUnavailableReceivingFolderOnBothMacs() async throws {
+    let directory = try makeFileTransferTestDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let occupied = directory.appending(path: "receiving-folder")
+    try Data([9]).write(to: occupied)
+    let folder = LocalReceivingFolder(directory: occupied, owner: .controller)
+
+    try await expectReceivingFailure(
+        in: directory, folder: folder, receiver: .controller, notice: "接收文件夹不可用"
+    )
+    #expect(try Data(contentsOf: occupied) == Data([9]))
+}
+
+private enum ReceivingDiskFullError: CaseIterable {
+    case posix, cocoa, underlyingPOSIX
+
+    var error: any Error {
+        switch self {
+        case .posix: POSIXError(.ENOSPC)
+        case .cocoa: CocoaError(.fileWriteOutOfSpace)
+        case .underlyingPOSIX: CocoaError(.fileWriteUnknown, userInfo: [NSUnderlyingErrorKey: POSIXError(.ENOSPC)])
+        }
+    }
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: ReceivingDiskFullError.allCases)
+@MainActor private func fileCopyReportsAFullReceivingDiskOnBothMacs(error: ReceivingDiskFullError) async throws {
+    let directory = try makeFileTransferTestDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let destination = directory.appending(path: "receiving-folder")
+    let folder = DiskFullReceivingFolder(
+        folder: LocalReceivingFolder(directory: destination, owner: .host), error: error.error
+    )
+
+    try await expectReceivingFailure(
+        in: directory, folder: folder, receiver: .host, notice: "接收方磁盘空间不足"
+    )
+    try #require(await waitFor(loopbackHangLimit) {
+        (try? FileManager.default.contentsOfDirectory(atPath: destination.path)) == []
+    })
+}
+
+private struct DiskFullReceivingFolder: FileReceivingFolder {
+    let folder: LocalReceivingFolder
+    let error: any Error
+
+    func makeStagingDirectory() throws -> URL { try folder.makeStagingDirectory() }
+    func write(_ contents: Data, to file: FileHandle) throws { throw error }
+    func publish(_ roots: [StagedFile], from staging: URL) throws -> [URL] { try folder.publish(roots, from: staging) }
+    func discard(_ staging: URL) { folder.discard(staging) }
+    func discardStaleTransfers() { folder.discardStaleTransfers() }
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: [false, true])
+@MainActor func fileCopyReportsADisconnectedReceivingVolumeOnBothMacs(duringWrite: Bool) async throws {
+    let directory = try makeFileTransferTestDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let destination = directory.appending(path: "receiving-volume")
+    let unmounted = directory.appending(path: "unmounted-volume")
+    let folder = DisconnectingReceivingFolder(
+        folder: LocalReceivingFolder(directory: destination, owner: .controller),
+        unmounted: unmounted, duringWrite: duringWrite
+    )
+
+    try await expectReceivingFailure(
+        in: directory, folder: folder, receiver: .controller, notice: "接收文件夹不可用"
+    )
+    #expect(!FileManager.default.fileExists(atPath: destination.path))
+    #expect(FileManager.default.fileExists(atPath: unmounted.path))
+}
+
+private struct DisconnectingReceivingFolder: FileReceivingFolder {
+    let folder: LocalReceivingFolder
+    let unmounted: URL
+    let duringWrite: Bool
+
+    func makeStagingDirectory() throws -> URL { try folder.makeStagingDirectory() }
+    func discard(_ staging: URL) { folder.discard(staging) }
+    func discardStaleTransfers() { folder.discardStaleTransfers() }
+
+    func write(_ contents: Data, to file: FileHandle) throws {
+        if duringWrite {
+            try FileManager.default.moveItem(at: folder.directory, to: unmounted)
+            throw POSIXError(.EIO)
+        }
+        try folder.write(contents, to: file)
+    }
+
+    func publish(_ roots: [StagedFile], from staging: URL) throws -> [URL] {
+        try FileManager.default.moveItem(at: folder.directory, to: unmounted)
+        return try folder.publish(roots, from: staging)
+    }
+}
+
+@MainActor private func expectReceivingFailure(
+    in directory: URL, folder: any FileReceivingFolder, receiver: Device.Role, notice: String
+) async throws {
+    let sample = directory.appending(path: "sample.txt")
+    try Data("待传输的文件".utf8).write(to: sample)
+    let files = FileTransferConfiguration(receivingFolder: folder)
+    let hostClipboard = SessionTestClipboard()
+    let controllerClipboard = SessionTestClipboard()
+    let hostPoll = SessionTransferClock()
+    let controllerPoll = SessionTransferClock()
+    let hostDismissal = SessionTransferClock()
+    let controllerDismissal = SessionTransferClock()
+    var hostDuration: Duration?
+    var controllerDuration: Duration?
+    let fixture = try await ControllerFixture(
+        clipboard: controllerClipboard, fileTransfers: files, transferSleep: { duration in
+            if duration >= .seconds(3) {
+                controllerDuration = duration
+                try await controllerDismissal.sleep(duration)
+            } else {
+                try await controllerPoll.sleep(duration)
+            }
+        }
+    )
+    defer { fixture.connection.finish() }
+    try await fixture.startSession()
+    let hostPeer = BufferedHostPeer { _ in }
+    let host = HostSessionEngine(
+        capture: InputTestCapture(), access: GrantedHostPermissionAccess(), inject: { _ in true },
+        clipboard: hostClipboard, fileTransfers: files, transferSleep: { duration in
+            if duration >= .seconds(3) {
+                hostDuration = duration
+                try await hostDismissal.sleep(duration)
+            } else {
+                try await hostPoll.sleep(duration)
+            }
+        }, makePeer: { _, _ in hostPeer }, send: { _ in }
+    )
+    try await host.receive(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
+    let controller = fixture.controller
+    let hostChannel = hostPeer.clipboardChannel
+    let controllerChannel = fixture.peer.clipboardChannel
+    defer { hostChannel.close(); controllerChannel.close() }
+    hostChannel.open()
+    controllerChannel.open()
+    controllerChannel.deliver(to: hostChannel)
+    hostChannel.deliver(to: controllerChannel)
+    try #require(controller.clipboardSyncStatus == .enabled)
+
+    let (source, target) = receiver == .host
+        ? (controllerClipboard, hostClipboard)
+        : (hostClipboard, controllerClipboard)
+    source.copy([.fileURL: Data(sample.absoluteString.utf8)])
+    try #require(await waitFor(loopbackHangLimit) {
+        hostPoll.tick()
+        controllerPoll.tick()
+        hostChannel.deliver(to: controllerChannel)
+        controllerChannel.deliver(to: hostChannel)
+        return (hostDuration != nil && controllerDuration != nil) || !target.items.isEmpty
+    })
+    #expect(target.items.isEmpty)
+    #expect(host.transferPresentation.notice == notice)
+    #expect(controller.clipboardNotice == notice)
+    #expect(hostDuration == .seconds(10))
+    #expect(controllerDuration == .seconds(10))
+    #expect(host.transferPresentation.activeFiles.isEmpty)
+    #expect(controller.transferPresentation.activeFiles.isEmpty)
+
+    hostDismissal.tick()
+    controllerDismissal.tick()
+    try #require(await waitFor(loopbackHangLimit) {
+        host.transferPresentation.notice == nil && controller.clipboardNotice == nil
+    })
+    await host.close()
+}
+
 @Test(.timeLimit(.minutes(1)), arguments: [Device.Role.host, .controller])
 @MainActor func finderCopyPreservesOnlyOwnerExecution(from role: Device.Role) async throws {
     let directory = try makeFileTransferTestDirectory()
