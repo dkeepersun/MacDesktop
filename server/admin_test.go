@@ -100,7 +100,7 @@ func expectAdminRow(t *testing.T, page string, cells ...string) {
 		pattern.WriteString(`<td\b[^>]*>\s*` + regexp.QuoteMeta(cell) + `\s*</td>\s*`)
 	}
 	// The account console adds columns after these (last seen, actions).
-	pattern.WriteString(`(?:<td\b[^>]*>(?:[^<]|<(?:/?(?:form|input|button|span)\b)[^>]*>)*</td>\s*)*</tr>`)
+	pattern.WriteString(`(?:<td\b[^>]*>(?:[^<]|<(?:/?(?:form|input|button|span|time)\b)[^>]*>)*</td>\s*)*</tr>`)
 	if !regexp.MustCompile(pattern.String()).MatchString(page) {
 		t.Errorf("admin page is missing row %q", cells)
 	}
@@ -179,7 +179,7 @@ type adminSessionRow struct {
 }
 
 var adminSessionRowPattern = regexp.MustCompile(`<tr>\s*<td>MacBook</td>\s*<td>Mac mini</td>\s*` +
-	`<td>\s*<time datetime="([^"]+)" data-started>[^<]+</time>\s*</td>\s*` +
+	`<td>\s*<time datetime="([^"]+)" data-at>[^<]+</time>\s*</td>\s*` +
 	`<td>\s*<time\b[^>]*>(\d+) 秒</time>\s*</td>\s*` +
 	`<td colspan="6" data-column="quality">[^<]*</td>\s*<td data-column="relay">—</td>\s*</tr>`)
 

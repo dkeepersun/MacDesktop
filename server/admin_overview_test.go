@@ -277,8 +277,8 @@ func TestEndedSessionsStayInRecentSessionsWithTheirReason(t *testing.T) {
 	_, page = c.get(owner, "/")
 	recent := consoleSection(t, page, "recent-sessions")
 	row := regexp.MustCompile(`<tr>\s*<td>MacBook</td>\s*<td>Mac mini</td>\s*` +
-		`<td>\s*<time datetime="([^"]+)" data-started>[^<]+</time>\s*</td>\s*` +
-		`<td>\s*<time datetime="([^"]+)" data-ended>[^<]+</time>\s*</td>\s*` +
+		`<td>\s*<time datetime="([^"]+)" data-at>[^<]+</time>\s*</td>\s*` +
+		`<td>\s*<time datetime="([^"]+)" data-at>[^<]+</time>\s*</td>\s*` +
 		`<td>不到 1 分钟</td>\s*<td data-column="last-quality">—</td>\s*<td data-column="average-rtt">—</td>\s*` +
 		`<td data-column="relay">—</td>\s*<td>([^<]+)</td>\s*</tr>`).FindStringSubmatch(recent)
 	if row == nil {
@@ -294,8 +294,9 @@ func TestEndedSessionsStayInRecentSessionsWithTheirReason(t *testing.T) {
 		t.Errorf("end reason = %q; want %q", row[3], want)
 	}
 	// Both devices show it as their last disconnect.
+	disconnect := regexp.MustCompile(`<td data-column="disconnect" title="[^"]+" data-at="[^"]+">无法建立连接：直连不通，也连不上 TURN 中继</td>`)
 	for _, name := range []string{"MacBook", "Mac mini"} {
-		if device := consoleDeviceRow(t, page, name); !regexp.MustCompile(`<td data-column="disconnect" title="[^"]+">无法建立连接：直连不通，也连不上 TURN 中继</td>`).MatchString(device) {
+		if device := consoleDeviceRow(t, page, name); !disconnect.MatchString(device) {
 			t.Errorf("%s row does not show its last disconnect: %s", name, device)
 		}
 	}

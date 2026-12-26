@@ -389,8 +389,8 @@ func TestDeletingAUserChangesNothingWhenTheAccountsCannotBeSaved(t *testing.T) {
 
 	restore := blockRegistryReplacement(t, accountsPath)
 	c.post(admin, "/admin/accounts/delete", url.Values{"accountId": {friend.ID}})
-	if _, page := c.get(admin, "/"); !strings.Contains(page, "没能删除使用者") || !strings.Contains(page, "friend@example.com") {
-		t.Fatal("the console did not report the failed deletion")
+	if _, page := c.get(admin, "/"); !strings.Contains(page, `<p class="alert-banner" role="alert">没能删除使用者，请重试。</p>`) || !strings.Contains(page, "friend@example.com") {
+		t.Error("the console did not report the failed deletion as an alert")
 	}
 	if _, ok := c.store.authenticate(credential); !ok {
 		t.Fatal("the failed deletion revoked the credential")
@@ -401,6 +401,9 @@ func TestDeletingAUserChangesNothingWhenTheAccountsCannotBeSaved(t *testing.T) {
 	}
 	restore()
 	c.post(admin, "/admin/accounts/delete", url.Values{"accountId": {friend.ID}})
+	if _, page := c.get(admin, "/"); !strings.Contains(page, `<p class="notice" role="status">已删除使用者 friend@example.com`) {
+		t.Error("the successful retry did not show a success notice")
+	}
 	expectClose(t, host, deviceRemoved, time.Second)
 }
 
@@ -488,8 +491,9 @@ func TestAdminChangesTheirPasswordAndOtherConsolesSignOut(t *testing.T) {
 	other, _, _ := c.signIn(adminUsername, testAdminPassword)
 
 	c.post(admin, "/admin/password", url.Values{"current": {"wrong password"}, "password": {"new password"}, "confirm": {"new password"}})
-	if _, page := c.get(admin, "/"); !strings.Contains(page, "用户名或密码不对") {
-		t.Fatal("a wrong current password was accepted")
+	if _, page := c.get(admin, "/"); !strings.Contains(page, `<p class="alert-banner" role="alert">当前密码不对。</p>`) ||
+		strings.Contains(page, "用户名或密码不对") {
+		t.Error("the password form did not report that the current password was wrong")
 	}
 	c.post(admin, "/admin/password", url.Values{"current": {testAdminPassword}, "password": {"new password"}, "confirm": {"new password"}})
 	if _, page := c.get(admin, "/"); !strings.Contains(page, "admin 的密码已修改") {
@@ -830,6 +834,49 @@ func consoleRemovalRejectsAWaitingSessionResume(t *testing.T, removed deviceRole
 	registerResumable(t, replacement, typeRegisterController, controllerDevice.InstallationID, controllerDevice.Name, "retained", hostDevice.InstallationID)
 	expect(t, replacement, ended)
 	expectDeviceList(t, replacement, controllerDevice)
+}
+
+func TestConsoleDeviceAndAccountTimesAreReadyForBrowserLocalTime(t *testing.T) {
+	c := newConsoleTest(t)
+	admin := c.signInAdmin()
+	host, controller := connectTestDevices(t, c.server.URL)
+	before := time.Now().Truncate(time.Millisecond)
+	if err := host.CloseNow(); err != nil {
+		t.Fatal(err)
+	}
+	expectDeviceList(t, controller,
+		device{Role: roleController, InstallationID: "controller-1", Name: "MacBook", Online: true},
+		device{Role: roleHost, InstallationID: "host-1", Name: "Mac mini"},
+	)
+	after := time.Now()
+
+	_, page := c.get(admin, "/")
+	hostRow := consoleDeviceRow(t, page, "Mac mini")
+	for _, field := range []struct {
+		name    string
+		pattern string
+	}{
+		{"last seen", `<time datetime="([^"]+Z)" data-at>[^<]+ UTC</time>`},
+		{"last disconnect", `<td data-column="disconnect" title="[^"]+ UTC" data-at="([^"]+Z)">网络中断</td>`},
+	} {
+		match := regexp.MustCompile(field.pattern).FindStringSubmatch(hostRow)
+		if match == nil {
+			t.Errorf("%s has no browser-localizable UTC timestamp: %s", field.name, hostRow)
+			continue
+		}
+		at, err := time.Parse(time.RFC3339Nano, match[1])
+		if err != nil || at.Before(before) || at.After(after) {
+			t.Errorf("%s = %q; want the disconnect time in [%v, %v]", field.name, match[1], before, after)
+		}
+	}
+	if row := consoleDeviceRow(t, page, "MacBook"); !strings.Contains(row, "<td>现在</td>") ||
+		!strings.Contains(row, `<td data-column="disconnect">—</td>`) {
+		t.Errorf("online controller with no previous disconnect: %s", row)
+	}
+	accounts := consoleSection(t, page, "accounts")
+	if !strings.Contains(accounts, `<time datetime="2026-11-29T00:00:00.000Z" data-at>2026-11-29 00:00:00 UTC</time>`) {
+		t.Error("account creation time has no browser-localizable UTC timestamp")
+	}
 }
 
 func TestConsoleGroupsDevicesByAccount(t *testing.T) {
