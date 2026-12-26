@@ -17,6 +17,7 @@ import (
 
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
+	"golang.org/x/text/unicode/norm"
 )
 
 const maxOfflineDevices = 64
@@ -513,31 +514,40 @@ func validateDeviceRegistrationFields(name, installationID string) error {
 }
 
 func cleanRegisteredDeviceName(name string) string {
+	const viramaCombiningClass = 9
+	const mongolianVowelSeparator = '\u180e'
 	var cleaned strings.Builder
 	cleaned.Grow(min(len(name), maxDeviceNameLength))
-	var previous rune
+	var beforePrevious, previous rune
 	for name != "" {
-		r, width := nextDeviceNamePart(name)
-		displayed := name[:width]
-		if printableRune(r) != r || (r == utf8.RuneError && width == 1) {
+		r, partBytes := nextDeviceNamePart(name)
+		displayed := name[:partBytes]
+		if printableRune(r) != r || (r == utf8.RuneError && partBytes == 1) {
 			displayed = "?"
 		}
 		bytesNeeded := len(displayed)
-		// Keep joiners inside visible text, where they shape words and emoji.
-		if (r == '\u200c' || r == '\u200d') && canJoinDeviceNameRune(previous) {
-			next, nextSize := nextDeviceNamePart(name[width:])
-			if nextSize != 0 && canJoinDeviceNameRune(next) {
-				displayed = name[:width]
-				// Leave room for the next character so truncation cannot leave a dangling joiner.
-				bytesNeeded = width + nextSize
+		joiner := r == '\u200c' || r == '\u200d'
+		if r == '\u200d' && unicode.IsLetter(beforePrevious) &&
+			norm.NFC.PropertiesString(string(previous)).CCC() == viramaCombiningClass {
+			// Indic half-forms and legacy chillu letters can use a joiner at the end of a word.
+			displayed = name[:partBytes]
+			bytesNeeded = partBytes
+		} else if joiner || r == mongolianVowelSeparator {
+			next, nextSize := nextDeviceNamePart(name[partBytes:])
+			joinsText := joiner && canJoinDeviceNameRune(previous) && canJoinDeviceNameRune(next)
+			shapesMongolian := r == mongolianVowelSeparator && unicode.IsLetter(next) && unicode.Is(unicode.Mongolian, next)
+			if joinsText || shapesMongolian {
+				displayed = name[:partBytes]
+				// Leave room for the next character that the control shapes.
+				bytesNeeded = partBytes + nextSize
 			}
 		}
 		if cleaned.Len()+bytesNeeded > maxDeviceNameLength {
 			break
 		}
 		cleaned.WriteString(displayed)
-		name = name[width:]
-		previous = r
+		name = name[partBytes:]
+		beforePrevious, previous = previous, r
 	}
 	result := cleaned.String()
 	if strings.TrimSpace(result) == "" {
