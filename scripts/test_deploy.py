@@ -576,6 +576,45 @@ class DeploymentTest(unittest.TestCase):
                       "mac-desktop-certificate.timer mac-desktop-turn-log.timer", calls)
         self.assertEqual(calls[-1], "is-active --quiet mac-desktop-turn.service")
 
+    def test_rollback_fails_with_diagnostics_when_go_does_not_answer_https(self):
+        self.assertEqual(self.install().returncode, 0)
+        self.assertEqual(self.install().returncode, 0)
+
+        result = self.install_bundle("--rollback", TEST_GO_READY="0", TEST_TURN_ACTIVE="1")
+
+        self.assertNotEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("install: restored ", result.stderr)
+        self.assertIn("mac-desktop.service did not become ready", result.stderr)
+        self.assertIn("systemctl status mac-desktop.service", result.stderr)
+        self.assertIn("journalctl -u mac-desktop.service", result.stderr)
+
+    def test_rollback_waits_for_https_on_the_restored_port(self):
+        deploy_env = self.inputs / "deploy.env"
+        deploy_env.write_text(self.deploy_env_template.replace("MAC_DESKTOP_PORT=9443", "MAC_DESKTOP_PORT=10443"))
+        self.assertEqual(self.install().returncode, 0)
+        deploy_env.write_text(self.deploy_env_template)
+        self.assertEqual(self.install().returncode, 0)
+        # Model a service that starts answering after the first poll.
+        (self.root / "bash-env").write_text("sleep() { SECONDS=$((SECONDS + 1)); export TEST_GO_READY=1; }\n")
+        url = "https://127.0.0.1:10443/"
+
+        result = self.install_bundle("--rollback", TEST_GO_READY="0", TEST_GO_READY_URL=url, TEST_TURN_ACTIVE="1")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("install: restored ", result.stderr)
+        self.assertGreaterEqual((self.root / "go-probes.log").read_text().splitlines().count(url), 2)
+
+    def test_rollback_rejects_https_on_a_port_owned_by_another_process(self):
+        self.assertEqual(self.install().returncode, 0)
+        self.assertEqual(self.install().returncode, 0)
+        other_https = 'LISTEN 0 4096 *:9443 *:* users:(("other-https",pid=51,fd=3))'
+
+        result = self.install_bundle("--rollback", TEST_GO_TCP=other_https, TEST_TURN_ACTIVE="1")
+
+        self.assertNotEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("install: restored ", result.stderr)
+        self.assertIn("mac-desktop.service did not become ready", result.stderr)
+
     def test_retrying_a_failed_upgrade_keeps_the_last_good_backup(self):
         self.assertEqual(self.install().returncode, 0)
         (self.inputs / "server").write_text("broken server")
@@ -1295,6 +1334,9 @@ elif command == "ss":
     tcp = any("t" in arg for arg in args if arg.startswith("-"))
     if not any(arg.startswith("sport") for arg in args):
         print(env("TEST_TCP" if tcp else "TEST_UDP", ""))
+    elif tcp and args[-1] != "sport = :3478":
+        port = args[-1].rsplit(":", 1)[-1]
+        print(env("TEST_GO_TCP", f'LISTEN 0 4096 *:{port} *:* users:(("server",pid=42,fd=3))'))
     else:
         print(env("TEST_TURN_TCP" if tcp else "TEST_TURN_UDP", ""))
 elif command == "systemctl":
@@ -1350,6 +1392,11 @@ elif command == "curl":
             print(args[-1], file=log)
         Path(args[args.index("-o") + 1]).write_bytes(b"unexpected download")
         sys.exit(0)
+    if env("TEST_GO_READY_URL"):
+        with open(root / "go-probes.log", "a") as log:
+            print(args[-1], file=log)
+        if args[-1] != env("TEST_GO_READY_URL"):
+            sys.exit(1)
     sys.exit(env("TEST_GO_READY") != "1")
 elif command == "sha256sum":
     assert args == ["-c", "--status", "-"], args

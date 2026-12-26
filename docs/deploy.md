@@ -389,7 +389,9 @@ sudo journalctl -u "mac-desktop*" --since "<部署时间>" --no-pager |
 scripts/deploy-ec2.sh --rollback ec2-user@desktop.dkeepersun.com
 ```
 
-它在 EC2 上执行安装时留在程序目录里的 `sudo bash /usr/local/lib/mac-desktop/install.sh --rollback`，不依赖部署包。脚本先检查备份能否读取，读不了就什么都不改；然后把当前状态另存为 `/var/backups/mac-desktop/pre-rollback.tar.gz`，停掉日志定时器、证书定时器、正在执行的续期和两个服务，恢复最近一份备份，删掉备份之后续期产生、已不再使用的证书目录，重读单元，再启动服务和定时器，并确认两个服务在运行。要恢复更早的一份，在 EC2 上执行 `sudo ls /var/backups/mac-desktop` 选定文件，再执行 `sudo bash /usr/local/lib/mac-desktop/install.sh --rollback /var/backups/mac-desktop/<文件名>`。
+它在 EC2 上执行安装时留在程序目录里的 `sudo bash /usr/local/lib/mac-desktop/install.sh --rollback`，不依赖部署包。脚本先检查备份能否读取，读不了就什么都不改。然后把当前状态另存为 `/var/backups/mac-desktop/pre-rollback.tar.gz`，停掉日志定时器、证书定时器、正在执行的续期和两个服务，恢复最近一份备份，删掉备份之后续期产生、已不再使用的证书目录，重读单元，再启动服务和定时器。脚本最多等待 30 秒，直到 Go 服务在备份配置的端口上应答 HTTPS，再确认 TURN 中继正在运行。Go 服务不应答时，脚本打印服务状态和最近的日志，并以错误退出。
+
+要恢复更早的一份，在 EC2 上执行 `sudo ls /var/backups/mac-desktop` 选定文件，再执行 `sudo bash /usr/local/lib/mac-desktop/install.sh --rollback /var/backups/mac-desktop/<文件名>`。
 
 回滚会把数据目录 `/var/lib/mac-desktop` 和 ACME 状态一起退回备份时的样子：备份之后新登记的设备和账号数据会被旧文件覆盖，之后新增的文件不会删除。事件日志也一样：备份时已有的日期文件退回备份时的内容（那一天备份之后的事件会丢掉），备份之后新建的日期文件保留，30 天后照常自动删除。需要找回被覆盖的数据时，从 `pre-rollback.tar.gz` 里取。回滚之后检查服务状态和日志（见上一节）。
 
