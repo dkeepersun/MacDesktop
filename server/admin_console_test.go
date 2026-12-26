@@ -9,8 +9,10 @@ import (
 	"net/http/cookiejar"
 	"net/http/httptest"
 	"net/url"
+	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -876,6 +878,41 @@ func TestConsoleDeviceAndAccountTimesAreReadyForBrowserLocalTime(t *testing.T) {
 	accounts := consoleSection(t, page, "accounts")
 	if !strings.Contains(accounts, `<time datetime="2026-11-29T00:00:00.000Z" data-at>2026-11-29 00:00:00 UTC</time>`) {
 		t.Error("account creation time has no browser-localizable UTC timestamp")
+	}
+}
+
+func TestConsoleScriptShowsTimestampsInTheBrowserTimeZone(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("this test runs the page script in macOS JavaScriptCore")
+	}
+	c := newConsoleTest(t)
+	admin := c.signInAdmin()
+	host, controller := connectTestDevices(t, c.server.URL)
+	startSession(t, host, controller)
+	_, active := c.get(admin, "/")
+	if err := host.CloseNow(); err != nil {
+		t.Fatal(err)
+	}
+	receive[sessionEnded](t, controller)
+	expectDeviceList(t, controller,
+		device{Role: roleController, InstallationID: "controller-1", Name: "MacBook", Online: true},
+		device{Role: roleHost, InstallationID: "host-1", Name: "Mac mini"},
+	)
+	_, offline := c.get(admin, "/")
+	for _, check := range []struct {
+		zone, accountTime string
+	}{
+		{"Asia/Manila", "2026/11/29 08:00:00"},
+		{"America/Los_Angeles", "2026/11/28 16:00:00"},
+	} {
+		t.Run(check.zone, func(t *testing.T) {
+			cmd := exec.CommandContext(t.Context(), "/usr/bin/osascript", "-l", "JavaScript",
+				"testdata/admin_console_local_time.js", active, offline, check.zone, check.accountTime)
+			cmd.Env = append(cmd.Environ(), "TZ="+check.zone)
+			if output, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("page script: %v\n%s", err, output)
+			}
+		})
 	}
 }
 
