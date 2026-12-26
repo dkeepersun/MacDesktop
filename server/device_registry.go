@@ -200,8 +200,13 @@ func (s *signaling) saveDeviceRegistryOnShutdown() error {
 
 // The caller holds s.mu, so concurrent registrations cannot overwrite newer data.
 func (s *signaling) writeDeviceRegistry(publish bool) error {
+	return s.writeDeviceRegistryBeforePublish(publish, func() error { return nil })
+}
+
+// beforePublish can reject the prepared snapshot before it replaces the existing file.
+func (s *signaling) writeDeviceRegistryBeforePublish(publish bool, beforePublish func() error) error {
 	if s.registryPath == "" {
-		return nil
+		return beforePublish()
 	}
 	if !publish {
 		info, err := os.Lstat(s.registryPath)
@@ -249,6 +254,9 @@ func (s *signaling) writeDeviceRegistry(publish bool) error {
 	}
 	if !publish {
 		return nil
+	}
+	if err := beforePublish(); err != nil {
+		return err
 	}
 	if err := os.Rename(file.Name(), s.registryPath); err != nil {
 		return err

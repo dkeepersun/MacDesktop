@@ -8,7 +8,9 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -19,6 +21,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -281,6 +284,166 @@ func TestConnectionTestDoesNotPublishADeviceRegistry(t *testing.T) {
 	}
 	if len(entries) != 0 {
 		t.Errorf("connection test left files in the device registry directory: %v", entries)
+	}
+}
+
+func TestSignalingRegistrationDeadline(t *testing.T) {
+	t.Parallel()
+	service := newTestSignaling(turnConfig{})
+	service.heartbeatInterval = 100 * time.Millisecond
+	server := httptest.NewServer(service.handler())
+	t.Cleanup(server.Close)
+
+	controller := dialPeer(t, server)
+	controllerDevice := device{Role: roleController, InstallationID: "controller-1", Name: "MacBook", Online: true}
+	registerPeer(t, controller, typeRegisterController, controllerDevice.InstallationID, controllerDevice.Name)
+	expectDeviceList(t, controller, controllerDevice)
+	controller.CloseRead(t.Context())
+
+	probe := dialPeer(t, server)
+	registerPeer(t, probe, typeRegisterControllerTest, controllerDevice.InstallationID, controllerDevice.Name)
+	expect(t, probe, deviceList{envelope: envelope{Type: typeDeviceList}, Devices: []device{}})
+
+	unregistered := dialPeer(t, server)
+	started := time.Now()
+	unregisteredClosed := unregistered.CloseRead(t.Context())
+	probeClosed := probe.CloseRead(t.Context())
+	pingCtx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if err := unregistered.Ping(pingCtx); err != nil {
+		t.Fatalf("ping before the registration deadline: %v", err)
+	}
+
+	deadline := time.After(time.Until(started.Add(17 * time.Second)))
+	select {
+	case <-unregisteredClosed.Done():
+		if elapsed := time.Since(started); elapsed < 14*time.Second {
+			t.Fatalf("unregistered connection closed early after %s", elapsed)
+		}
+	case <-deadline:
+		t.Fatal("unregistered connection stayed open past the registration deadline")
+	}
+	select {
+	case <-probeClosed.Done():
+	case <-deadline:
+		t.Fatal("connection test stayed open past the registration deadline")
+	}
+
+	registeredPingCtx, stop := context.WithTimeout(t.Context(), 5*time.Second)
+	defer stop()
+	if err := controller.Ping(registeredPingCtx); err != nil {
+		t.Fatalf("registered connection lost after the registration deadline: %v", err)
+	}
+}
+
+type delayedRegistrationAccounts struct {
+	started chan struct{}
+	release chan struct{}
+}
+
+func (a delayedRegistrationAccounts) authenticate(credential string) (authenticatedDevice, bool) {
+	if credential == "delayed" {
+		close(a.started)
+		<-a.release
+		credential = testCredential(roleController, "controller-1")
+	}
+	return (testDeviceAccounts{}).authenticate(credential)
+}
+
+func TestExpiredRegistrationDoesNotReplaceAnOnlineDevice(t *testing.T) {
+	t.Parallel()
+	accounts := delayedRegistrationAccounts{started: make(chan struct{}), release: make(chan struct{})}
+	release := sync.OnceFunc(func() { close(accounts.release) })
+	defer release()
+	service := newTestSignaling(turnConfig{})
+	service.accounts = accounts
+	service.registryPath = filepath.Join(t.TempDir(), deviceRegistryFilename)
+	service.heartbeatInterval = time.Minute
+	handler := service.handler()
+	var requests sync.WaitGroup
+	disconnected := make(chan struct{}, 3)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		defer requests.Done()
+		handler.ServeHTTP(w, r)
+		disconnected <- struct{}{}
+	}))
+	t.Cleanup(func() {
+		server.Close()
+		requests.Wait()
+	})
+
+	current := dialPeer(t, server)
+	registerPeer(t, current, typeRegisterController, "controller-1", "MacBook")
+	currentDevice := device{Role: roleController, InstallationID: "controller-1", Name: "MacBook", Online: true}
+	expectDeviceList(t, current, currentDevice)
+
+	late := dialPeer(t, server)
+	registerSignedIn(t, late, typeRegisterController, "controller-1", "Late registration", "delayed")
+	select {
+	case <-accounts.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("registration never reached account authorization")
+	}
+	select {
+	case <-late.CloseRead(t.Context()).Done():
+	case <-time.After(17 * time.Second):
+		t.Fatal("pending registration kept its connection past the registration deadline")
+	}
+	release()
+	select {
+	case <-disconnected:
+	case <-time.After(5 * time.Second):
+		t.Fatal("expired registration handler did not finish")
+	}
+
+	observer := dialPeer(t, server)
+	observerDevice := device{Role: roleController, InstallationID: "controller-2", Name: "Observer", Online: true}
+	registerPeer(t, observer, typeRegisterController, observerDevice.InstallationID, observerDevice.Name)
+	expectDeviceList(t, observer, currentDevice, observerDevice)
+}
+
+func TestRegistrationDeadlineBoundsTheRejectionHandshake(t *testing.T) {
+	t.Parallel()
+	for _, name := range []string{"missing credential", "failed registry publish over TLS"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			service := newTestSignaling(turnConfig{})
+			service.heartbeatInterval = time.Minute
+			server := httptest.NewUnstartedServer(service.handler())
+			credential := ""
+			if name == "failed registry publish over TLS" {
+				service.registryPath = filepath.Join(t.TempDir(), deviceRegistryFilename)
+				if err := os.Mkdir(service.registryPath, 0700); err != nil {
+					t.Fatal(err)
+				}
+				credential = testCredential(roleController, "controller-1")
+				server.StartTLS()
+			} else {
+				server.Start()
+			}
+			t.Cleanup(server.Close)
+			raw, err := net.Dial("tcp", server.Listener.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { raw.Close() })
+			client := server.Client()
+			client.Transport.(*http.Transport).DialContext = func(context.Context, string, string) (net.Conn, error) {
+				return raw, nil
+			}
+			connection := dialWebSocketPeer(t, server.URL, client)
+			if err := raw.SetReadDeadline(time.Now().Add(17 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
+
+			// Submit a registration shortly before the deadline and leave the rejection unanswered.
+			time.Sleep(13 * time.Second)
+			registerSignedIn(t, connection, typeRegisterController, "controller-1", "MacBook", credential)
+			if count, err := io.Copy(io.Discard, raw); err != nil || count == 0 {
+				t.Fatalf("want a rejection frame followed by TCP EOF before the client deadline, got %d bytes (%v)", count, err)
+			}
+		})
 	}
 }
 

@@ -1,10 +1,13 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"crypto/rand"
+	"crypto/tls"
 	"errors"
 	"log"
+	"net"
 	"net/http"
 	"slices"
 	"sort"
@@ -19,6 +22,7 @@ import (
 )
 
 const maxOfflineDevices = 64
+const registrationTimeout = 15 * time.Second
 
 type deviceID struct {
 	role           deviceRole
@@ -82,6 +86,7 @@ const reconnectKeepsStartFor = 90 * time.Second
 var errInvalidSignalingMessage = errors.New("invalid signaling message")
 var errSignalingStopped = errors.New("signaling stopped")
 var errStaleRegistration = errors.New("newer connection already registered")
+var errRegistrationExpired = errors.New("registration deadline expired")
 
 const (
 	replacedInstallation websocket.StatusCode = 4001
@@ -147,12 +152,14 @@ type peer struct {
 	address         string // clientAddress, which wrong share codes count against
 	source          sourceEndpoint
 	// A host's credential digest, which its share code belongs to.
-	credentialDigest string
-	signedOut        bool // its credential was revoked; the connection is closing
-	supportsResume   bool
-	resume           *sessionResume
-	outbox           chan any
-	cancel           context.CancelFunc
+	credentialDigest     string
+	signedOut            bool // its credential was revoked; the connection is closing
+	supportsResume       bool
+	resume               *sessionResume
+	outbox               chan any
+	cancel               context.CancelFunc
+	registrationDeadline time.Time
+	registrationTimer    *time.Timer
 }
 
 type session struct {
@@ -255,10 +262,22 @@ func (s *signaling) authorizeRegistration(p *peer, message *registration) error 
 	return nil
 }
 
+type signalingUpgrade struct {
+	http.ResponseWriter
+	conn net.Conn
+}
+
+func (u *signalingUpgrade) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	conn, buffers, err := http.NewResponseController(u.ResponseWriter).Hijack()
+	u.conn = conn
+	return conn, buffers, err
+}
+
 func (s *signaling) connect(w http.ResponseWriter, r *http.Request) {
 	// An earlier socket may deliver its registration after a replacement has arrived.
 	order := s.connectionOrder.Add(1)
-	conn, err := websocket.Accept(w, r, nil)
+	upgrade := &signalingUpgrade{ResponseWriter: w}
+	conn, err := websocket.Accept(upgrade, r, nil)
 	if err != nil {
 		return
 	}
@@ -267,13 +286,26 @@ func (s *signaling) connect(w http.ResponseWriter, r *http.Request) {
 
 	// The HTTP request has been hijacked. The reader and writer own this connection.
 	ctx, cancel := context.WithCancel(context.Background())
+	registrationDeadline := time.Now().Add(registrationTimeout)
+	transport := upgrade.conn
+	if tlsConn, ok := transport.(*tls.Conn); ok {
+		transport = tlsConn.NetConn()
+	}
+	registrationTimer := time.AfterFunc(time.Until(registrationDeadline), func() {
+		// Close the transport even if a WebSocket or TLS close handshake is waiting.
+		transport.Close()
+		cancel()
+	})
+	defer registrationTimer.Stop()
 	p := &peer{
-		conn:            conn,
-		connectionOrder: order,
-		address:         clientAddress(r),
-		source:          sourceAddress(r),
-		outbox:          make(chan any, 32),
-		cancel:          cancel,
+		conn:                 conn,
+		connectionOrder:      order,
+		address:              clientAddress(r),
+		source:               sourceAddress(r),
+		outbox:               make(chan any, 32),
+		cancel:               cancel,
+		registrationDeadline: registrationDeadline,
+		registrationTimer:    registrationTimer,
 	}
 	writerDone := make(chan struct{})
 	go func() {
@@ -343,7 +375,7 @@ func (s *signaling) connect(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		// The version check comes first so an outdated app is told to upgrade, not to sign in again.
-		if err := s.handle(p, message); err != nil {
+		if err := s.handle(ctx, p, message); err != nil {
 			var rejected *registrationRejected
 			if errors.As(err, &rejected) {
 				// The event log records the device it claims to be and where it came from; the journal does not
@@ -356,7 +388,7 @@ func (s *signaling) connect(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			switch err {
-			case errSignalingStopped:
+			case errSignalingStopped, errRegistrationExpired:
 			case errStaleRegistration:
 				conn.Close(replacedInstallation, err.Error())
 			case errInvalidSignalingMessage:
@@ -370,7 +402,14 @@ func (s *signaling) connect(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (s *signaling) handle(p *peer, message any) error {
+func (p *peer) checkRegistrationDeadline(ctx context.Context) error {
+	if ctx.Err() != nil || !time.Now().Before(p.registrationDeadline) {
+		return errRegistrationExpired
+	}
+	return nil
+}
+
+func (s *signaling) handle(ctx context.Context, p *peer, message any) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -378,6 +417,9 @@ func (s *signaling) handle(p *peer, message any) error {
 		return errSignalingStopped
 	}
 	if p.id.role == "" {
+		if err := p.checkRegistrationDeadline(ctx); err != nil {
+			return err
+		}
 		registration, ok := message.(*registration)
 		if !ok {
 			return errInvalidSignalingMessage
@@ -385,7 +427,7 @@ func (s *signaling) handle(p *peer, message any) error {
 		if err := s.authorizeRegistration(p, registration); err != nil {
 			return err
 		}
-		return s.register(p, registration)
+		return s.register(ctx, p, registration)
 	}
 
 	entry := s.devices[p.id]
@@ -511,7 +553,7 @@ func validateDeviceRegistrationFields(name, installationID string) error {
 	return nil
 }
 
-func (s *signaling) register(p *peer, message *registration) error {
+func (s *signaling) register(ctx context.Context, p *peer, message *registration) error {
 	if err := validateDeviceRegistrationFields(message.Name, message.InstallationID); err != nil ||
 		!validRegistrationVersion(message) {
 		return errInvalidSignalingMessage
@@ -537,12 +579,6 @@ func (s *signaling) register(p *peer, message *registration) error {
 	if previous != nil && previous.connectionOrder > p.connectionOrder {
 		return errStaleRegistration
 	}
-	if previous != nil && role == roleController {
-		// Share code grants belong to the connection (DKS-508), and the new one starts without any. End
-		// the sessions they allowed now, while they still stand so both ends are told, as disconnect
-		// does: carried over, they would outlive the grant and no revocation could find them (DKS-520).
-		s.endSharedSessions(id, previous, "")
-	}
 	entry := &registeredDevice{
 		name: message.Name, accountID: p.accountID, accountEmail: p.accountEmail,
 		protocolVersion: message.ProtocolVersion, appVersion: message.AppVersion,
@@ -553,12 +589,10 @@ func (s *signaling) register(p *peer, message *registration) error {
 	// An installation that signed in to another account keeps nothing from the old one.
 	sameAccount := previous == nil || previous.accountID == entry.accountID
 	if previous != nil {
-		entry.lastDisconnect = previous.lastDisconnect
 		if previous.sessions != nil {
 			entry.sessions = previous.sessions
 		}
 		if sameAccount {
-			entry.endReports = previous.endReports
 			entry.resumeKey = previous.resumeKey
 			entry.lastSession = previous.lastSession
 		}
@@ -567,14 +601,33 @@ func (s *signaling) register(p *peer, message *registration) error {
 		entry.resumeKey = rand.Text()
 	}
 	s.devices[id] = entry
-	if err := s.writeDeviceRegistry(true); err != nil {
-		if previous == nil {
-			delete(s.devices, id)
-		} else {
-			s.devices[id] = previous
-		}
+	err := s.writeDeviceRegistryBeforePublish(true, func() error { return p.checkRegistrationDeadline(ctx) })
+	if previous == nil {
+		delete(s.devices, id)
+	} else {
+		s.devices[id] = previous
+	}
+	if err != nil {
 		return err
 	}
+	if p.checkRegistrationDeadline(ctx) != nil || !p.registrationTimer.Stop() {
+		// The disk snapshot may have been replaced as the deadline expired.
+		if err := s.writeDeviceRegistry(true); err != nil {
+			log.Printf("restore device registry after registration expired: %v", err)
+		}
+		return errRegistrationExpired
+	}
+	if previous != nil && role == roleController {
+		// End sessions while the old connection's share grants still stand (DKS-520).
+		s.endSharedSessions(id, previous, "")
+	}
+	if previous != nil {
+		entry.lastDisconnect = previous.lastDisconnect
+		if sameAccount {
+			entry.endReports = previous.endReports
+		}
+	}
+	s.devices[id] = entry
 	p.id = id
 	p.supportsResume = resume != nil
 	if resume != nil && resume.SessionID != "" && resume.EndReason == nil {

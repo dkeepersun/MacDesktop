@@ -130,6 +130,9 @@ func newSignalingServer(turn turnConfig) (*signalingServer, error) {
 		Server: &http.Server{
 			Handler:           handler,
 			ReadHeaderTimeout: 5 * time.Second,
+			ReadTimeout:       15 * time.Second,
+			IdleTimeout:       2 * time.Minute,
+			WriteTimeout:      0, // SSE and CSV exports can take arbitrarily long.
 			TLSConfig:         tlsConfig,
 			// The standard logger, which logToJournal sends to the journal without addresses: a failed TLS
 			// handshake, a panic in a handler and an HTTP/2 error name the visitor's address (DKS-647).
