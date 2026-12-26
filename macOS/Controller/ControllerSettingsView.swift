@@ -391,7 +391,7 @@ struct FilesClipboardSettingsPane: View {
             } header: {
                 Text("文件传输")
             } footer: {
-                Text("发送超过这个大小的文件前先询问。修改从下一次会话开始生效。")
+                Text("单个文件或本次发送的文件合计超过这个大小时，先询问。\n修改从下一次会话开始生效。")
                     .noteStyle()
             }
         }

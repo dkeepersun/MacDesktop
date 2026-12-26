@@ -100,7 +100,7 @@ extension FileTransferProgress {
     }
 }
 
-/// What the panel asks before sending a large file. The UI snapshots render it off screen (DKS-516).
+/// The confirmation panel content. The UI snapshots render it off screen (DKS-516).
 struct LargeFileConfirmationView: View {
     let request: LargeFileConfirmation
     let cancel: () -> Void
@@ -109,11 +109,16 @@ struct LargeFileConfirmationView: View {
     var body: some View {
         let size = ByteCountFormatter.string(fromByteCount: Int64(request.byteCount), countStyle: .binary)
         let threshold = ByteCountFormatter.string(fromByteCount: Int64(request.thresholdBytes), countStyle: .binary)
-        let detail = request.fileCount == 1
-            ? "「\(request.fileName)」的大小为 \(size)。"
-            : "有 \(request.fileCount) 个文件超过 \(threshold)，最大的文件「\(request.fileName)」为 \(size)。"
+        let title = request.fileName == nil ? "要发送这批文件吗？" : "要发送超过 \(threshold) 的文件吗？"
+        let detail = if let fileName = request.fileName {
+            request.fileCount == 1
+                ? "「\(fileName)」的大小为 \(size)。"
+                : "有 \(request.fileCount) 个文件超过 \(threshold)，最大的文件「\(fileName)」为 \(size)。"
+        } else {
+            "共 \(request.fileCount) 个文件，总大小 \(size)。"
+        }
         VStack(alignment: .leading, spacing: 12) {
-            Text(verbatim: "要发送超过 \(threshold) 的文件吗？").font(.headline)
+            Text(verbatim: title).font(.headline)
             Text(verbatim: detail).lineLimit(3)
             HStack {
                 Spacer()
