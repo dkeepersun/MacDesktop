@@ -603,10 +603,8 @@ public enum TransferChannelEvent: Sendable {
             files?.receiveEnd(id: id)
         case .fileAck:
             files?.receiveAck(id: id)
-        case .fileCancel:
-            files?.receiveTermination(id: id, failure: nil)
-        case .fileError:
-            files?.receiveTermination(id: id, failure: message.reason ?? .fileTransferFailed)
+        case .fileCancel, .fileError:
+            files?.receiveTermination(message)
         case .clipboardSync:
             guard role == .host, let value = message.enabled else { return }
             let needsBaseline = !firstPolicy || !value

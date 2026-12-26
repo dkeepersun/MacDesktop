@@ -32,6 +32,7 @@ package struct TransferControl: Codable {
     package var enabled: Bool?
     package var reason: Failure?
     package var nextSequence: Int?
+    package var savedWithNewerClipboard: Bool?
 
     package init(
         _ type: Kind, id: UUID, contentType: String? = nil, byteCount: Int? = nil, manifestByteCount: Int? = nil,
