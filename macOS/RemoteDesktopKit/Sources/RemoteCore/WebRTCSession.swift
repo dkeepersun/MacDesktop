@@ -328,6 +328,13 @@ enum WebRTCError: Error {
         return inputChannel.sendData(RTCDataBuffer(data: data, isBinary: false))
     }
 
+    func sendInputAvailability(accessibilityGranted: Bool) -> Bool {
+        guard hasInputBufferCapacity, let inputChannel,
+              let data = try? JSONEncoder().encode(HostInputAvailability(accessibilityGranted: accessibilityGranted))
+        else { return false }
+        return inputChannel.sendData(RTCDataBuffer(data: data, isBinary: false))
+    }
+
     func sendSessionVideo(_ request: SessionVideoRequest) -> Bool {
         guard let inputChannel, inputChannel.readyState == .open,
               let data = try? JSONEncoder().encode(request) else { return false }
@@ -497,6 +504,8 @@ enum WebRTCError: Error {
             case .hostVideoDiagnostics(let sample): onInput?(.hostVideoDiagnostics(sample))
             case .sessionVideo(let request): onInput?(.sessionVideo(request))
             case .hostCaptureStatus(let status): onInput?(.hostCaptureStatus(status))
+            case .hostInputAvailability(let availability):
+                onInput?(.hostInputAvailability(accessibilityGranted: availability.accessibilityGranted))
             case .sessionEnd(let notice): onInput?(.sessionEnded(notice.reason))
             case nil: break
             }

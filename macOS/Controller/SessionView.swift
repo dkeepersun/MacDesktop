@@ -296,6 +296,20 @@ struct SessionView<Video: View, Permissions: View>: View {
             Text(controller.stateLabel)
                 .foregroundStyle(.white)
                 .allowsHitTesting(false)
+        } else if let guidance = controller.hostInputPermissionGuidance {
+            VStack(spacing: 6) {
+                Label("键鼠操作暂不可用", systemImage: "exclamationmark.triangle")
+                    .font(.headline)
+                Text(guidance)
+                    .font(.callout)
+            }
+            .multilineTextAlignment(.center)
+            .foregroundStyle(.white)
+            .padding(12)
+            .frame(maxWidth: 360)
+            .background(.black.opacity(0.82), in: RoundedRectangle(cornerRadius: 8))
+            .padding(.horizontal, 16)
+            .allowsHitTesting(false)
         }
     }
 
