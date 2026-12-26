@@ -221,6 +221,7 @@ private final class ControllerAppDelegate: NSObject, NSApplicationDelegate {
     let preferences: ControllerPreferences
     let updates: ControllerUpdates
     var sessionWindow: SessionWindow?
+    private var sessionShortcutMonitor: Any?
     private enum Termination { case running, closingLastWindow, quitting, ready }
     private var termination = Termination.running
     var isTerminating: Bool { termination != .running }
@@ -327,11 +328,24 @@ private final class ControllerAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // Filter before AppKit can dispatch the shortcut to the window or application menu.
+        sessionShortcutMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            let ignoresShortcut = MainActor.assumeIsolated {
+                guard let self, self.sessionWindow?.isKeyWindow == true,
+                      let key = event.charactersIgnoringModifiers, let flags = event.cgEvent?.flags else { return false }
+                return self.controller.shouldIgnoreLocalWindowShortcut(key, flags: flags)
+            }
+            return ignoresShortcut ? nil : event
+        }
         diagnostics.startCheckpointing { [weak self] in
             guard let self else { return nil }
             return controller.sessionDiagnosticsText
         }
         updates.start()
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        if let sessionShortcutMonitor { NSEvent.removeMonitor(sessionShortcutMonitor) }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
