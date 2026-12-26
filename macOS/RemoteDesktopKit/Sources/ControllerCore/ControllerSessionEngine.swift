@@ -396,9 +396,11 @@ enum MouseInputDropReason: String {
     public var keyboardCaptureActive: Bool { keyboardCaptureAvailable && keyboardCapturePreferred && !captureSuspended }
     public var automaticKeyboardCapture: Bool { keyboardCapturePreferred }
 
-    public func shouldIgnoreLocalWindowShortcut(_ key: String, flags: CGEventFlags) -> Bool {
-        guard KeyChord.Modifiers(flags: flags) == .command,
-              let deadline = localWindowShortcutDeadline, now() < deadline else { return false }
+    public func shouldIgnoreLocalWindowShortcut(_ event: NSEvent) -> Bool {
+        guard event.type == .keyDown,
+              event.modifierFlags.intersection([.command, .control, .option, .shift]) == .command,
+              let deadline = localWindowShortcutDeadline, now() < deadline,
+              let key = event.characters else { return false }
         switch key.lowercased() {
         case "w", "q", "m", "h": return true
         default: return false

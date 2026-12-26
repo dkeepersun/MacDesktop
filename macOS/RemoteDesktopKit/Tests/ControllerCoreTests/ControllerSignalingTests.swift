@@ -7168,6 +7168,19 @@ private final class InputTestVideoSink: SharedDisplayVideoSink {
     #expect(logs == ["Session reconnect reason=iceDisconnectedTimeout elapsed=\(Duration.seconds(20))"])
 }
 
+@MainActor private func localShortcutEvent(
+    _ characters: String, ignoringModifiers: String? = nil, flags: NSEvent.ModifierFlags = .command
+) throws -> NSEvent {
+    try #require(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 0,
+                                  windowNumber: 0, context: nil, characters: characters,
+                                  charactersIgnoringModifiers: ignoringModifiers ?? characters, isARepeat: false,
+                                  keyCode: 0))
+}
+
+@MainActor private func localWindowShortcuts() throws -> [NSEvent] {
+    try ["w", "q", "m", "h"].map { try localShortcutEvent($0) }
+}
+
 @Test(.timeLimit(.minutes(1)), arguments: [false, true])
 @MainActor func connectionFailureDuringCaptureTemporarilyIgnoresLocalWindowShortcuts(inputClosesFirst: Bool) async throws {
     let clock = ReconnectClock()
@@ -7176,27 +7189,42 @@ private final class InputTestVideoSink: SharedDisplayVideoSink {
     try await fixture.startFocusedSession()
     let controller = fixture.controller
     try #require(controller.keyboardCaptureActive)
-    let shortcuts = ["w", "q", "m", "h"]
-    #expect(shortcuts.allSatisfy { !controller.shouldIgnoreLocalWindowShortcut($0, flags: .maskCommand) })
+    let shortcuts = try localWindowShortcuts()
+    #expect(shortcuts.allSatisfy { !controller.shouldIgnoreLocalWindowShortcut($0) })
 
     if inputClosesFirst {
         fixture.peer.onInput?(.closed)
-        #expect(shortcuts.allSatisfy { controller.shouldIgnoreLocalWindowShortcut($0, flags: .maskCommand) })
+        #expect(shortcuts.allSatisfy { controller.shouldIgnoreLocalWindowShortcut($0) })
         clock.advance(to: .milliseconds(500), wakeWaiters: false)
         fixture.peer.onInput?(.closed)
     }
     await fixture.peer.onPathChange?(.failed)
     #expect(controller.state == .reconnecting)
     #expect(!controller.keyboardCaptureActive)
-    #expect(shortcuts.allSatisfy { controller.shouldIgnoreLocalWindowShortcut($0, flags: .maskCommand) })
-    #expect(!controller.shouldIgnoreLocalWindowShortcut("c", flags: .maskCommand))
-    #expect(!controller.shouldIgnoreLocalWindowShortcut("w", flags: [.maskCommand, .maskShift]))
-    #expect(!controller.shouldIgnoreLocalWindowShortcut("w", flags: []))
+    #expect(shortcuts.allSatisfy { controller.shouldIgnoreLocalWindowShortcut($0) })
+    #expect(try !controller.shouldIgnoreLocalWindowShortcut(localShortcutEvent("c")))
+    #expect(try !controller.shouldIgnoreLocalWindowShortcut(localShortcutEvent("w", flags: [.command, .shift])))
+    #expect(try !controller.shouldIgnoreLocalWindowShortcut(localShortcutEvent("w", flags: [])))
 
     clock.advance(to: .milliseconds(999), wakeWaiters: false)
-    #expect(controller.shouldIgnoreLocalWindowShortcut("W", flags: [.maskCommand, .maskAlphaShift]))
+    #expect(try controller.shouldIgnoreLocalWindowShortcut(localShortcutEvent("W", flags: [.command, .capsLock])))
     clock.advance(to: 1, wakeWaiters: false)
-    #expect(shortcuts.allSatisfy { !controller.shouldIgnoreLocalWindowShortcut($0, flags: .maskCommand) })
+    #expect(shortcuts.allSatisfy { !controller.shouldIgnoreLocalWindowShortcut($0) })
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func localWindowShortcutUsesTheCharacterProducedWithCommand() async throws {
+    let fixture = try await ControllerFixture()
+    defer { fixture.connection.finish() }
+    try await fixture.startFocusedSession()
+    try #require(fixture.controller.keyboardCaptureActive)
+
+    await fixture.peer.onPathChange?(.failed)
+
+    // Some layouts produce different characters with Command held.
+    let quit = try localShortcutEvent("q", ignoringModifiers: "/")
+    let paste = try localShortcutEvent("v", ignoringModifiers: "q")
+    #expect(fixture.controller.shouldIgnoreLocalWindowShortcut(quit))
+    #expect(!fixture.controller.shouldIgnoreLocalWindowShortcut(paste))
 }
 
 @Test(.timeLimit(.minutes(1)), arguments: [false, true])
@@ -7209,16 +7237,15 @@ private final class InputTestVideoSink: SharedDisplayVideoSink {
     try #require(controller.keyboardCaptureActive)
     if alreadyReconnecting {
         await fixture.peer.onPathChange?(.failed)
-        try #require(controller.shouldIgnoreLocalWindowShortcut("w", flags: .maskCommand))
+        try #require(controller.shouldIgnoreLocalWindowShortcut(localShortcutEvent("w")))
     }
 
     await controller.disconnect()
 
     #expect(controller.state == .disconnected(.peerEnded))
     #expect(!controller.keyboardCaptureActive)
-    #expect(["w", "q", "m", "h"].allSatisfy {
-        !controller.shouldIgnoreLocalWindowShortcut($0, flags: .maskCommand)
-    })
+    let shortcuts = try localWindowShortcuts()
+    #expect(shortcuts.allSatisfy { !controller.shouldIgnoreLocalWindowShortcut($0) })
 }
 
 @Test(.timeLimit(.minutes(1)), arguments: [false, true])
@@ -7234,9 +7261,8 @@ private final class InputTestVideoSink: SharedDisplayVideoSink {
 
     #expect(controller.state == .disconnected(.hostEndedSession))
     #expect(!controller.keyboardCaptureActive)
-    #expect(["w", "q", "m", "h"].allSatisfy {
-        controller.shouldIgnoreLocalWindowShortcut($0, flags: .maskCommand) == capturesKeyboard
-    })
+    let shortcuts = try localWindowShortcuts()
+    #expect(shortcuts.allSatisfy { controller.shouldIgnoreLocalWindowShortcut($0) == capturesKeyboard })
 }
 
 @Test(.timeLimit(.minutes(1)), arguments: [(PeerPath.failed, "peerFailed"), (.iceFailed, "iceFailed"),

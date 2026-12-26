@@ -331,9 +331,8 @@ private final class ControllerAppDelegate: NSObject, NSApplicationDelegate {
         // Filter before AppKit can dispatch the shortcut to the window or application menu.
         sessionShortcutMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             let ignoresShortcut = MainActor.assumeIsolated {
-                guard let self, self.sessionWindow?.isKeyWindow == true,
-                      let key = event.charactersIgnoringModifiers, let flags = event.cgEvent?.flags else { return false }
-                return self.controller.shouldIgnoreLocalWindowShortcut(key, flags: flags)
+                guard let self, self.sessionWindow?.isKeyWindow == true else { return false }
+                return self.controller.shouldIgnoreLocalWindowShortcut(event)
             }
             return ignoresShortcut ? nil : event
         }
