@@ -55,12 +55,14 @@ func anonymousLimitReason(limit int64) string {
 // printable keeps the printable characters and spaces of a value and writes ? for the others: control
 // and format characters, private use and unassigned code points.
 func printable(value string) string {
-	return strings.Map(func(r rune) rune {
-		if unicode.IsGraphic(r) {
-			return r
-		}
-		return '?'
-	}, value)
+	return strings.Map(printableRune, value)
+}
+
+func printableRune(r rune) rune {
+	if unicode.IsGraphic(r) {
+		return r
+	}
+	return '?'
 }
 
 func truncateTo(value string, runes int) string {

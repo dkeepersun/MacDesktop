@@ -210,6 +210,28 @@ func assertNoLoopbackAddress(t *testing.T, logs string) {
 	}
 }
 
+func TestDeviceRegistrationPreservesShapingCharacters(t *testing.T) {
+	for _, test := range []struct {
+		description string
+		name        string
+		want        string
+	}{
+		{"Indic word-final joiner", "അരുണ്\u200d", "അരുണ്\u200d"},
+		{"Mongolian vowel separator", "ᠬᠠᠨ\u180eᠠ\u180e", "ᠬᠠᠨ\u180eᠠ?"},
+	} {
+		t.Run(test.description, func(t *testing.T) {
+			server := httptest.NewServer(newSignalingHandler())
+			t.Cleanup(server.Close)
+			controller := dialPeer(t, server)
+
+			registerPeer(t, controller, typeRegisterController, "controller-1", test.name)
+			expectDeviceList(t, controller, device{
+				Role: roleController, InstallationID: "controller-1", Name: test.want, Online: true,
+			})
+		})
+	}
+}
+
 func TestConnectionTestChecksTheCredentialWithoutRegisteringADevice(t *testing.T) {
 	server := httptest.NewServer(newSignalingHandler())
 	t.Cleanup(server.Close)

@@ -362,6 +362,30 @@ func TestASignedInControllerAddsOnlyTheHostOfItsShareCode(t *testing.T) {
 	}
 }
 
+func TestShareCodeSessionShowsACleanBoundedControllerNameWithItsAccount(t *testing.T) {
+	s := newShareTest(t)
+	code := s.createCode(s.host)
+	credential := s.signIn("guest@example.com", roleController, "guest-1", "Guest MacBook")
+	name := "控制端\n\u202e\u2067\u200d\u200c\U000e0073" + strings.Repeat("界", 1024)
+	guest := s.connect(roleController, "guest-1", name, credential)
+	registered := receiveType[deviceList](t, guest, typeDeviceList)
+
+	if answer := s.useCode(guest, code.Code); answer.Type != typeShareCodeAccepted {
+		t.Fatalf("useShareCode returned %s", answer.Type)
+	}
+	requestSession(t, guest)
+	atHost := receiveType[sessionStarted](t, s.host, typeSessionStarted)
+	// After replacement, 80 copies of 界 fit, leaving one byte before the 256-byte limit.
+	wantName := "控制端??????" + strings.Repeat("界", 80)
+	wantLabel := wantName + "（guest@example.com，通过分享码）"
+	if got := atHost.ControllerName; got != wantLabel {
+		t.Fatalf("host received controllerName starting with %.24q (%d bytes); want %q", got, len(got), wantLabel)
+	}
+	if len(registered.Devices) != 1 || registered.Devices[0].Name != wantName {
+		t.Fatal("controller's device list did not show the cleaned and truncated name")
+	}
+}
+
 func TestAWrongShareCodeIsRejectedWithoutDisconnecting(t *testing.T) {
 	s := newShareTest(t)
 	code := s.createCode(s.host)

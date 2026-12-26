@@ -12,10 +12,12 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
+	"golang.org/x/text/unicode/norm"
 )
 
 const maxOfflineDevices = 64
@@ -511,6 +513,73 @@ func validateDeviceRegistrationFields(name, installationID string) error {
 	return nil
 }
 
+func cleanRegisteredDeviceName(name string) string {
+	const viramaCombiningClass = 9
+	const mongolianVowelSeparator = '\u180e'
+	var cleaned strings.Builder
+	cleaned.Grow(min(len(name), maxDeviceNameLength))
+	var beforePrevious, previous rune
+	for name != "" {
+		r, partBytes := nextDeviceNamePart(name)
+		displayed := name[:partBytes]
+		if printableRune(r) != r || (r == utf8.RuneError && partBytes == 1) {
+			displayed = "?"
+		}
+		bytesNeeded := len(displayed)
+		joiner := r == '\u200c' || r == '\u200d'
+		if r == '\u200d' && unicode.IsLetter(beforePrevious) &&
+			norm.NFC.PropertiesString(string(previous)).CCC() == viramaCombiningClass {
+			// Indic half-forms and legacy chillu letters can use a joiner at the end of a word.
+			displayed = name[:partBytes]
+			bytesNeeded = partBytes
+		} else if joiner || r == mongolianVowelSeparator {
+			next, nextSize := nextDeviceNamePart(name[partBytes:])
+			joinsText := joiner && canJoinDeviceNameRune(previous) && canJoinDeviceNameRune(next)
+			shapesMongolian := r == mongolianVowelSeparator && unicode.IsLetter(next) && unicode.Is(unicode.Mongolian, next)
+			if joinsText || shapesMongolian {
+				displayed = name[:partBytes]
+				// Leave room for the next character that the control shapes.
+				bytesNeeded = partBytes + nextSize
+			}
+		}
+		if cleaned.Len()+bytesNeeded > maxDeviceNameLength {
+			break
+		}
+		cleaned.WriteString(displayed)
+		name = name[partBytes:]
+		beforePrevious, previous = previous, r
+	}
+	result := cleaned.String()
+	if strings.TrimSpace(result) == "" {
+		// Truncation can remove the only non-space characters. The registry requires a nonblank name.
+		return "?"
+	}
+	return result
+}
+
+// Take a whole flag for the RGI tag sequences in Unicode Emoji, UTS #51 Annex C.
+func nextDeviceNamePart(name string) (rune, int) {
+	r, width := utf8.DecodeRuneInString(name)
+	if r == '🏴' {
+		const tagGB = "\U000e0067\U000e0062"
+		const cancelTag = "\U000e007f"
+		for _, tag := range [...]string{
+			tagGB + "\U000e0065\U000e006e\U000e0067" + cancelTag, // England
+			tagGB + "\U000e0073\U000e0063\U000e0074" + cancelTag, // Scotland
+			tagGB + "\U000e0077\U000e006c\U000e0073" + cancelTag, // Wales
+		} {
+			if strings.HasPrefix(name[width:], tag) {
+				return r, width + len(tag)
+			}
+		}
+	}
+	return r, width
+}
+
+func canJoinDeviceNameRune(r rune) bool {
+	return r != utf8.RuneError && unicode.IsGraphic(r) && !unicode.IsSpace(r)
+}
+
 func (s *signaling) register(p *peer, message *registration) error {
 	if err := validateDeviceRegistrationFields(message.Name, message.InstallationID); err != nil ||
 		!validRegistrationVersion(message) {
@@ -544,7 +613,7 @@ func (s *signaling) register(p *peer, message *registration) error {
 		s.endSharedSessions(id, previous, "")
 	}
 	entry := &registeredDevice{
-		name: message.Name, accountID: p.accountID, accountEmail: p.accountEmail,
+		name: cleanRegisteredDeviceName(message.Name), accountID: p.accountID, accountEmail: p.accountEmail,
 		protocolVersion: message.ProtocolVersion, appVersion: message.AppVersion,
 		osVersion: shownOSVersion(message), source: p.source,
 		lastSeen: time.Now().UTC(), peer: p,
