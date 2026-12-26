@@ -32,7 +32,8 @@ is larger than 128 MiB; when systemctl cannot tell whether the Go service is run
 Run DNS-01 certificate issuance/renewal and publish the certificate pair.
 Restart mac-desktop.service and mac-desktop-turn.service and wait for HTTPS, TURN, and TURN over TLS.
 Enable both services and the certificate timer.
---rollback restores the most recent backup (or the given one) and restarts the services and the log timer.
+--rollback restores the most recent backup (or the given one), restarts the services and the log timer,
+and waits for Go HTTPS.
 --uninstall (uninstall.sh) stops and disables the services and the timers, removes the units, the tmpfiles rule,
 coturn's log directory and /usr/local/lib/mac-desktop, and keeps the configuration, data, certificates,
 backups, and system users.
@@ -125,6 +126,43 @@ archive_installation() {
     mv -fT "$archive.partial" "$archive"
 }
 
+valid_go_port() {
+    local port=$1
+    [[ $port =~ ^[1-9][0-9]{3,4}$ ]] && (( port >= 1024 && port <= 65535 ))
+}
+
+has_tcp_listener() {
+    local port=$1 pid=$2 tcp
+    tcp=$(ss -H -ltnp "sport = :$port") && [[ $tcp == *"pid=$pid,"* ]]
+}
+
+go_ready() {
+    local port=$1 pid
+    pid=$(systemctl show --property=MainPID --value mac-desktop.service) &&
+        [[ $pid =~ ^[1-9][0-9]*$ ]] &&
+        has_tcp_listener "$port" "$pid" &&
+        curl --noproxy '*' --insecure --silent --max-time 1 --output /dev/null "https://127.0.0.1:$port/"
+}
+
+wait_for_ready() {
+    local deadline=$((SECONDS + 30))
+    while (( SECONDS < deadline )); do
+        if "$@"; then
+            return 0
+        fi
+        if (( SECONDS < deadline )); then
+            sleep 1
+        fi
+    done
+    return 1
+}
+
+show_service_diagnostics() {
+    local unit=$1
+    systemctl status --no-pager "$unit" >&2 || true
+    journalctl -u "$unit" -n 30 --no-pager >&2 || true
+}
+
 if [[ ${1:-} == --rollback ]]; then
     [[ $# -le 2 ]] || fail "$usage"
     [[ $(uname -s) == Linux && $(id -u) == 0 ]] || fail 'rollback requires root on Linux with systemd'
@@ -156,12 +194,23 @@ if [[ ${1:-} == --rollback ]]; then
         fi
     done
     systemctl daemon-reload
-    systemctl enable --now "${units[@]}"
+    if ! systemctl enable --now "${units[@]}"; then
+        show_service_diagnostics mac-desktop.service
+        fail "could not start the restored services and timers from $backup"
+    fi
     trap - EXIT
-    for unit in mac-desktop.service mac-desktop-turn.service; do
-        systemctl is-active --quiet "$unit" ||
-            fail "$unit is not running after restoring $backup; see journalctl -u $unit"
-    done
+    # The backup may use a different HTTPS port from the installation it replaced.
+    if ! port=$(sed -n 's/^[[:space:]]*MAC_DESKTOP_PORT[[:space:]]*=[[:space:]]*//p' "$config_dir/server.env" | tail -n 1) ||
+        ! valid_go_port "$port"; then
+        show_service_diagnostics mac-desktop.service
+        fail "no valid MAC_DESKTOP_PORT in $config_dir/server.env after restoring $backup"
+    fi
+    if ! wait_for_ready go_ready "$port"; then
+        show_service_diagnostics mac-desktop.service
+        fail "mac-desktop.service did not become ready on HTTPS port $port after restoring $backup"
+    fi
+    systemctl is-active --quiet mac-desktop-turn.service ||
+        fail "mac-desktop-turn.service is not running after restoring $backup; see journalctl -u mac-desktop-turn.service"
     printf 'install: restored %s (the replaced state is in %s)\n' "$backup" "$backup_dir/pre-rollback.tar.gz" >&2
     exit 0
 fi
@@ -310,7 +359,7 @@ read -r turn_port turn_tls_port relay_min relay_max < <(
 ) || fail 'TURN template must define the listening and relay ports'
 
 port=${cfg_MAC_DESKTOP_PORT:-}
-if ! [[ $port =~ ^[1-9][0-9]{3,4}$ ]] || (( port < 1024 || port > 65535 )); then
+if ! valid_go_port "$port"; then
     fail 'MAC_DESKTOP_PORT must be an unprivileged port (1024–65535)'
 fi
 case "$port" in
@@ -470,25 +519,20 @@ systemd-tmpfiles --create "$tmpfiles_conf"
 # The owner setup code from before the admin opened accounts (ADR 0005); nothing reads it any more.
 rm -f -- "$state_dir/owner-setup-code"
 
-go_ready() {
-    curl --noproxy '*' --insecure --silent --max-time 1 --output /dev/null "https://127.0.0.1:$port/"
-}
-
 turn_ready() {
-    local pid tcp udp
+    local pid udp
     pid=$(systemctl show --property=MainPID --value mac-desktop-turn.service) &&
         [[ $pid =~ ^[1-9][0-9]*$ ]] &&
-        tcp=$(ss -H -ltnp "sport = :$turn_port") &&
+        has_tcp_listener "$turn_port" "$pid" &&
         udp=$(ss -H -lunp "sport = :$turn_port") &&
-        [[ $tcp == *"pid=$pid,"* && $udp == *"pid=$pid,"* ]] &&
+        [[ $udp == *"pid=$pid,"* ]] &&
         timeout 1s openssl s_client -brief -connect "$private_ip:$turn_tls_port" -servername "$realm" \
             -verify_hostname "$realm" -verify_return_error -CAfile "$trust_roots" </dev/null >/dev/null 2>&1
 }
 
 startup_failed() {
     local unit=$1
-    systemctl status --no-pager "$unit" >&2 || true
-    journalctl -u "$unit" -n 30 --no-pager >&2 || true
+    show_service_diagnostics "$unit"
     # coturn logs to turn.log only (no-stdout-log).
     if [[ $unit == mac-desktop-turn.service && -f $turn_log_dir/turn.log ]]; then
         tail -n 30 -- "$turn_log_dir/turn.log" >&2 || true
@@ -497,22 +541,15 @@ startup_failed() {
 }
 
 restart_and_wait() {
-    local unit=$1 deadline
+    local unit=$1
     shift
     systemctl restart "$unit" || startup_failed "$unit"
-    deadline=$((SECONDS + 30))
-    while (( SECONDS < deadline )); do
-        if "$@"; then
-            return 0
-        fi
-        sleep 1
-    done
-    startup_failed "$unit"
+    wait_for_ready "$@" || startup_failed "$unit"
 }
 
 systemctl daemon-reload
 systemctl start mac-desktop-certificate.service
-restart_and_wait mac-desktop.service go_ready
+restart_and_wait mac-desktop.service go_ready "$port"
 restart_and_wait mac-desktop-turn.service turn_ready
 systemctl enable mac-desktop.service mac-desktop-turn.service
 systemctl enable --now mac-desktop-certificate.timer "$log_timer"
