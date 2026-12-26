@@ -218,11 +218,17 @@ private func fileSystemError() -> POSIXError {
 }
 
 func isOutOfSpace(_ error: any Error) -> Bool {
-    let error = error as NSError
-    if error.domain == NSPOSIXErrorDomain, error.code == Int(ENOSPC) { return true }
-    if error.domain == NSCocoaErrorDomain, error.code == CocoaError.fileWriteOutOfSpace.rawValue { return true }
-    guard let underlying = error.userInfo[NSUnderlyingErrorKey] as? NSError else { return false }
-    return isOutOfSpace(underlying)
+    fileSystemErrorMatches(error) { cause in
+        (cause.domain == NSPOSIXErrorDomain && cause.code == Int(ENOSPC)) ||
+            (cause.domain == NSCocoaErrorDomain && cause.code == CocoaError.fileWriteOutOfSpace.rawValue)
+    }
+}
+
+private func fileSystemErrorMatches(_ error: any Error, _ matches: (NSError) -> Bool) -> Bool {
+    let cause = error as NSError
+    if matches(cause) { return true }
+    guard let underlying = cause.userInfo[NSUnderlyingErrorKey] as? NSError else { return false }
+    return fileSystemErrorMatches(underlying, matches)
 }
 
 struct FileManifest: Sendable {
@@ -684,9 +690,13 @@ actor FileTransferWriter {
 
     func append(_ payloads: [Data]) throws -> Progress {
         guard !discarded else { throw CancellationError() }
-        for payload in payloads {
-            try Task.checkCancellation()
-            try append(payload)
+        do {
+            for payload in payloads {
+                try Task.checkCancellation()
+                try append(payload)
+            }
+        } catch {
+            throw receivingStorageError(error)
         }
         return Progress(fileName: fileName, fileBytes: fileBytes)
     }
@@ -697,9 +707,13 @@ actor FileTransferWriter {
               fileBytes == byteCount, entryIndex == manifest.entries.count, handle == nil else {
             throw FileTransferFault.invalidContent
         }
-        let urls = try folder.publish(roots, from: staging)
-        self.staging = nil
-        return urls
+        do {
+            let urls = try folder.publish(roots, from: staging)
+            self.staging = nil
+            return urls
+        } catch {
+            throw receivingStorageError(error)
+        }
     }
 
     func discard() {
@@ -710,6 +724,20 @@ actor FileTransferWriter {
             folder.discard(staging)
             self.staging = nil
         }
+    }
+
+    private func receivingStorageError(_ error: any Error) -> any Error {
+        guard let staging, !(error is CancellationError), !(error is FileTransferFault),
+              !isOutOfSpace(error) else { return error }
+        let deviceUnavailable = fileSystemErrorMatches(error) { cause in
+            cause.domain == NSPOSIXErrorDomain && [Int(ENODEV), Int(ENXIO)].contains(cause.code)
+        }
+        var isDirectory: ObjCBool = false
+        if deviceUnavailable || !FileManager.default.fileExists(atPath: staging.path, isDirectory: &isDirectory) ||
+            !isDirectory.boolValue {
+            return FileTransferFault.receivingFolderUnavailable
+        }
+        return error
     }
 
     private func append(_ payload: Data) throws {

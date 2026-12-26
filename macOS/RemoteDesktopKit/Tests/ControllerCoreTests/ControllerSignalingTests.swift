@@ -5269,17 +5269,25 @@ private func writeSparseFile(at url: URL, byteCount: Int) throws {
     #expect(try Data(contentsOf: occupied) == Data([9]))
 }
 
-@Test(.timeLimit(.minutes(1)), arguments: [false, true])
-@MainActor func fileCopyReportsAFullReceivingDiskOnBothMacs(wrappedByFoundation: Bool) async throws {
+private enum ReceivingDiskFullError: CaseIterable {
+    case posix, cocoa, underlyingPOSIX
+
+    var error: any Error {
+        switch self {
+        case .posix: POSIXError(.ENOSPC)
+        case .cocoa: CocoaError(.fileWriteOutOfSpace)
+        case .underlyingPOSIX: CocoaError(.fileWriteUnknown, userInfo: [NSUnderlyingErrorKey: POSIXError(.ENOSPC)])
+        }
+    }
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: ReceivingDiskFullError.allCases)
+@MainActor private func fileCopyReportsAFullReceivingDiskOnBothMacs(error: ReceivingDiskFullError) async throws {
     let directory = try makeFileTransferTestDirectory()
     defer { try? FileManager.default.removeItem(at: directory) }
     let destination = directory.appending(path: "receiving-folder")
-    let posix = POSIXError(.ENOSPC)
-    let error: any Error = wrappedByFoundation
-        ? CocoaError(.fileWriteOutOfSpace, userInfo: [NSUnderlyingErrorKey: posix])
-        : posix
     let folder = DiskFullReceivingFolder(
-        folder: LocalReceivingFolder(directory: destination, owner: .host), error: error
+        folder: LocalReceivingFolder(directory: destination, owner: .host), error: error.error
     )
 
     try await expectReceivingFailure(
@@ -5299,6 +5307,47 @@ private struct DiskFullReceivingFolder: FileReceivingFolder {
     func publish(_ roots: [StagedFile], from staging: URL) throws -> [URL] { try folder.publish(roots, from: staging) }
     func discard(_ staging: URL) { folder.discard(staging) }
     func discardStaleTransfers() { folder.discardStaleTransfers() }
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: [false, true])
+@MainActor func fileCopyReportsADisconnectedReceivingVolumeOnBothMacs(duringWrite: Bool) async throws {
+    let directory = try makeFileTransferTestDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let destination = directory.appending(path: "receiving-volume")
+    let unmounted = directory.appending(path: "unmounted-volume")
+    let folder = DisconnectingReceivingFolder(
+        folder: LocalReceivingFolder(directory: destination, owner: .controller),
+        unmounted: unmounted, duringWrite: duringWrite
+    )
+
+    try await expectReceivingFailure(
+        in: directory, folder: folder, receiver: .controller, notice: "接收文件夹不可用"
+    )
+    #expect(!FileManager.default.fileExists(atPath: destination.path))
+    #expect(FileManager.default.fileExists(atPath: unmounted.path))
+}
+
+private struct DisconnectingReceivingFolder: FileReceivingFolder {
+    let folder: LocalReceivingFolder
+    let unmounted: URL
+    let duringWrite: Bool
+
+    func makeStagingDirectory() throws -> URL { try folder.makeStagingDirectory() }
+    func discard(_ staging: URL) { folder.discard(staging) }
+    func discardStaleTransfers() { folder.discardStaleTransfers() }
+
+    func write(_ contents: Data, to file: FileHandle) throws {
+        if duringWrite {
+            try FileManager.default.moveItem(at: folder.directory, to: unmounted)
+            throw POSIXError(.EIO)
+        }
+        try folder.write(contents, to: file)
+    }
+
+    func publish(_ roots: [StagedFile], from staging: URL) throws -> [URL] {
+        try FileManager.default.moveItem(at: folder.directory, to: unmounted)
+        return try folder.publish(roots, from: staging)
+    }
 }
 
 @MainActor private func expectReceivingFailure(
