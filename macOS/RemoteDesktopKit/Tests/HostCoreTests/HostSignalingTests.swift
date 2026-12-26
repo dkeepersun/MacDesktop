@@ -3071,6 +3071,12 @@ private enum ReleaseTrigger: CaseIterable {
         captureStatuses.append(status)
         return true
     }
+    private(set) var inputAvailability: [Bool] = []
+    func sendInputAvailability(accessibilityGranted: Bool) -> Bool {
+        guard hasInputBufferCapacity else { return false }
+        inputAvailability.append(accessibilityGranted)
+        return true
+    }
     var beforeFinalStatistics: (() -> Void)?
     func closeWithFinalStatistics() -> Task<PeerStatistics?, Never> {
         let final = report
@@ -5844,6 +5850,50 @@ private let accountServerAddress = "https://desktop.example:9443"
 
 @MainActor private final class ManualClock {
     var now = ContinuousClock.now
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func hostReportsAccessibilityLossAndRecoveryWhileVideoContinues() async throws {
+    let fixture = CaptureFixture()
+    try await fixture.startSession()
+
+    fixture.access.accessibilityGranted = false
+    try await waitFor { !fixture.host.permissions.accessibility }
+    #expect(fixture.peer.inputAvailability == [false])
+    #expect(fixture.host.state == .direct)
+    try fixture.capture.expectFrameDelivered(to: fixture.peer.video)
+
+    fixture.access.accessibilityGranted = true
+    try await waitFor { fixture.host.permissions.accessibility }
+    #expect(fixture.peer.inputAvailability == [false, true])
+    #expect(fixture.host.state == .direct)
+    #expect(fixture.capture.startCount == 1)
+    #expect(fixture.peer.captureStatuses.isEmpty)
+    try fixture.capture.expectFrameDelivered(to: fixture.peer.video)
+    await fixture.finish()
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func hostReportsPermissionLostBeforeInputOpensWhenTheChannelDrains() async throws {
+    let fixture = CaptureFixture()
+    try await fixture.startSession(openInput: false)
+    let (host, peer) = (fixture.host, fixture.peer)
+    fixture.access.accessibilityGranted = false
+    try await waitForPermissions(HostPermissions(screenRecording: .available, accessibility: false), on: host)
+    #expect(peer.inputAvailability.isEmpty)
+
+    peer.hasInputBufferCapacity = false
+    peer.onInput?(.opened)
+    #expect(peer.inputAvailability.isEmpty)
+    peer.hasInputBufferCapacity = true
+    try await waitFor { !peer.inputAvailability.isEmpty }
+    #expect(peer.inputAvailability == [false])
+
+    peer.hasInputBufferCapacity = false
+    fixture.access.accessibilityGranted = true
+    try await waitForPermissions(HostPermissions(screenRecording: .available, accessibility: true), on: host)
+    peer.onInput?(.closed)
+    peer.hasInputBufferCapacity = true
+    await fixture.finish()
+    #expect(peer.inputAvailability == [false])
 }
 
 @Test(.timeLimit(.minutes(1))) @MainActor func lockingTheMacMiniReportsTheReasonAndResumesCaptureAfterUnlocking() async throws {

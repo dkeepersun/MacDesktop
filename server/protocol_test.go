@@ -168,6 +168,36 @@ func TestCursorFixtures(t *testing.T) {
 	}
 }
 
+func TestHostInputAvailabilityFixturesRoundTrip(t *testing.T) {
+	type availability struct {
+		Type                 string `json:"type"`
+		AccessibilityGranted *bool  `json:"accessibilityGranted"`
+	}
+	for name, granted := range map[string]bool{
+		"hostInputAvailability-missing":   false,
+		"hostInputAvailability-recovered": true,
+	} {
+		t.Run(name, func(t *testing.T) {
+			input, err := os.ReadFile("../protocol/input/" + name + ".json")
+			if err != nil {
+				t.Fatal(err)
+			}
+			var message availability
+			if err := json.Unmarshal(input, &message); err != nil {
+				t.Fatal(err)
+			}
+			if message.Type != "hostInputAvailability" || message.AccessibilityGranted == nil || *message.AccessibilityGranted != granted {
+				t.Fatalf("unexpected host input availability: %s", input)
+			}
+			output, err := json.Marshal(message)
+			if err != nil {
+				t.Fatal(err)
+			}
+			assertSameJSON(t, input, output)
+		})
+	}
+}
+
 func TestHostVideoDiagnosticsFixture(t *testing.T) {
 	for _, name := range []string{"hostVideoDiagnostics", "hostVideoDiagnostics-no-encoded-frames", "hostVideoDiagnostics-input-timing",
 		"hostVideoDiagnostics-display-match"} {

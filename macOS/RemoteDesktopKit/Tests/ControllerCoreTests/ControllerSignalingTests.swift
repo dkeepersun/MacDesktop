@@ -4301,7 +4301,7 @@ private func makeTestFrame(width: Int, height: Int) throws -> CVPixelBuffer {
             fixture.peer.onInput?(.hostVideoDiagnostics(sample))
         case .hostCaptureStatus(let status):
             fixture.peer.onInput?(.hostCaptureStatus(status))
-        case .sessionVideo, .sessionEnd, nil: break
+        case .sessionVideo, .sessionEnd, .hostInputAvailability, nil: break
         }
     }
     fixture.peer.forwardInput = { [weak hostPeer] message in hostPeer?.onInput?(.message(message)) }
@@ -8321,6 +8321,38 @@ private enum RestoreWindowOpening: CaseIterable { case pending, automatic, manua
     try await fixture.startSession()
     fixture.peer.onInput?(.hostCaptureStatus(HostCaptureStatus(interruption: .screenLocked)))
     #expect(fixture.controller.hostCaptureInterruption == nil)
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: [false, true])
+@MainActor func hostInputPermissionGuidanceFollowsTheCurrentSession(closesInputFirst: Bool) async throws {
+    let fixture = try await ControllerFixture()
+    defer { fixture.connection.finish() }
+    try await fixture.startSession()
+    let controller = fixture.controller
+    let receive = try #require(fixture.peer.onInput)
+    let unavailable = InputChannelEvent.hostInputAvailability(accessibilityGranted: false)
+
+    // The first frame can reach the current peer before WebRTC's open callback reaches the main actor.
+    receive(unavailable)
+    receive(.opened)
+    let guidance = "主机缺少辅助功能授权。请在 Mac mini 的「系统设置 › 隐私与安全性 › 辅助功能」中打开「MacDesktop Host」。"
+    #expect(controller.hostInputPermissionGuidance == guidance)
+    #expect(controller.state.active)
+    #expect(!controller.isVideoPaused)
+
+    receive(.hostInputAvailability(accessibilityGranted: true))
+    #expect(controller.hostInputPermissionGuidance == nil)
+
+    receive(unavailable)
+    #expect(controller.hostInputPermissionGuidance == guidance)
+    if closesInputFirst {
+        receive(.closed)
+    } else {
+        try await fixture.connection.deliver(SignalingMessage(.sessionEnded(sessionID: "session-1", reason: .peerEnded)))
+    }
+    #expect(controller.hostInputPermissionGuidance == nil)
+    receive(unavailable)
+    #expect(controller.hostInputPermissionGuidance == nil)
 }
 
 // MARK: - Account sign-in (DKS-264)

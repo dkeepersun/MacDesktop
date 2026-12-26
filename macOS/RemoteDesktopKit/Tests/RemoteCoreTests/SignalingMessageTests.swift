@@ -106,6 +106,33 @@ func sharedInputFixtureRoundTrips(kind: String) throws {
     #expect(try canonicalJSON(JSONEncoder().encode(message)) == canonicalJSON(data))
 }
 
+@Test(arguments: [
+    ("hostInputAvailability-missing", false),
+    ("hostInputAvailability-recovered", true),
+])
+func hostInputAvailabilityFixturesRoundTrip(name: String, granted: Bool) throws {
+    let data = try Data(contentsOf: protocolFixtureRoot.appending(path: "input/\(name).json"))
+    var receiver = InputChannelReceiver()
+    guard case .hostInputAvailability(let availability)? = receiver.receive(data) else {
+        Issue.record("Expected host input availability on the input channel")
+        return
+    }
+    #expect(availability.accessibilityGranted == granted)
+    #expect(try canonicalJSON(JSONEncoder().encode(availability)) == canonicalJSON(data))
+}
+
+@Test(arguments: [
+    #"{"type":"hostInputAvailability"}"#,
+    #"{"type":"hostInputAvailability","accessibilityGranted":null}"#,
+    #"{"type":"hostInputAvailability","accessibilityGranted":"false"}"#,
+    #"{"accessibilityGranted":false}"#,
+    #"{"type":"other","accessibilityGranted":false}"#,
+])
+func inputChannelIgnoresMalformedHostInputAvailability(json: String) {
+    var receiver = InputChannelReceiver()
+    #expect(receiver.receive(Data(json.utf8)) == nil)
+}
+
 @Test(arguments: [("inputEcho", 4, InputMessage.Action.echo), ("inputNotExecuted", 5, .notExecuted)])
 func sharedInputResultIsRecognizedByTheInputChannel(kind: String, eventID: UInt64, action: InputMessage.Action) throws {
     let data = try Data(contentsOf: protocolFixtureRoot.appending(path: "input/\(kind).json"))

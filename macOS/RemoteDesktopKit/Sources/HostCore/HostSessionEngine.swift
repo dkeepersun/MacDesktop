@@ -301,6 +301,7 @@ public enum HostSessionState: Equatable, Sendable {
     private var pendingInputResults: [InputMessage] = []
     @ObservationIgnored private var pendingVideoDiagnostics: HostVideoDiagnostics?
     @ObservationIgnored private var pendingCaptureStatus: HostCaptureStatus?
+    @ObservationIgnored private var pendingInputAvailability: Bool?
     @ObservationIgnored private var inputTiming = HostInputTimingWindow()
     private var inputSendRetry: Task<Void, Never>?
     private var cleanupTask: Task<Void, Never>?
@@ -1341,6 +1342,7 @@ public enum HostSessionState: Equatable, Sendable {
         replacedSessionTiming = nil
         refreshSessionPath(at: now)
         if captureInterruption != nil || displaySwitch?.change != nil { sendCaptureStatus() }
+        if !permissions.accessibility { sendInputAvailability() }
         postSessionNotification(sentenceNamingTheController(then: "正在查看并控制这台 Mac"))
     }
 
@@ -1520,7 +1522,7 @@ public enum HostSessionState: Equatable, Sendable {
                 logger.notice("Controller ended the session over the input channel")
                 logInputChannelEnd(.peerEnded)
                 _ = finish(.peerEnded, notify: true)
-            case .hostVideoDiagnostics, .hostCaptureStatus:
+            case .hostVideoDiagnostics, .hostCaptureStatus, .hostInputAvailability:
                 break
             }
         }
@@ -1535,7 +1537,7 @@ public enum HostSessionState: Equatable, Sendable {
                 lastHoverID = message.eventID
             case .closed:
                 session.peer.onPointer = nil
-            case .opened, .hostVideoDiagnostics, .sessionVideo, .hostCaptureStatus, .sessionEnded:
+            case .opened, .hostVideoDiagnostics, .sessionVideo, .hostCaptureStatus, .hostInputAvailability, .sessionEnded:
                 break
             }
         }
@@ -1602,6 +1604,7 @@ public enum HostSessionState: Equatable, Sendable {
         pendingInputResults = []
         pendingVideoDiagnostics = nil
         pendingCaptureStatus = nil
+        pendingInputAvailability = nil
         deferredReleaseEchoes = []
         drainInput(on: session)
     }
@@ -1621,6 +1624,20 @@ public enum HostSessionState: Equatable, Sendable {
         retryInputSends(on: session)
     }
 
+    private func sendInputAvailability() {
+        guard inputOpen, inputChannelReady, let session else { return }
+        pendingInputAvailability = permissions.accessibility
+        flushPendingInputAvailability(on: session.peer)
+        if pendingInputAvailability != nil { retryInputSends(on: session) }
+    }
+
+    private func flushPendingInputAvailability(on peer: any SessionPeer) {
+        guard pendingInputResults.isEmpty, let accessibilityGranted = pendingInputAvailability,
+              let peer = peer as? any HostSessionPeer,
+              peer.sendInputAvailability(accessibilityGranted: accessibilityGranted) else { return }
+        pendingInputAvailability = nil
+    }
+
     private func retryInputSends(on session: SignalingSession) {
         guard inputSendRetry == nil else { return }
         inputSendRetry = Task { [weak self, weak session] in
@@ -1628,9 +1645,11 @@ public enum HostSessionState: Equatable, Sendable {
                 do { try await Task.sleep(for: .milliseconds(50)) } catch { return }
                 guard let self, let session, self.session === session, inputOpen else { return }
                 flushPendingInputResults(on: session.peer)
+                flushPendingInputAvailability(on: session.peer)
                 flushPendingVideoDiagnostics(on: session.peer)
                 flushPendingCaptureStatus(on: session.peer)
-                if pendingInputResults.isEmpty, pendingVideoDiagnostics == nil, pendingCaptureStatus == nil {
+                if pendingInputResults.isEmpty, pendingInputAvailability == nil,
+                   pendingVideoDiagnostics == nil, pendingCaptureStatus == nil {
                     inputSendRetry = nil
                     return
                 }
@@ -2010,10 +2029,12 @@ public enum HostSessionState: Equatable, Sendable {
     private func publishPermissions(screenRecording: HostPermissions.ScreenRecording) {
         let current = HostPermissions(screenRecording: screenRecording, accessibility: access.accessibilityGranted)
         guard current != permissions else { return }
-        if current.accessibility && !permissions.accessibility && !accessibilityResetInProgress {
+        let accessibilityChanged = current.accessibility != permissions.accessibility
+        if current.accessibility && accessibilityChanged && !accessibilityResetInProgress {
             accessibilityRecovery = .initial
         }
         permissions = current
+        if accessibilityChanged { sendInputAvailability() }
         refreshCaptureInterruption(restart: true)
         reportStatus()
         permissionLogger.notice("Host permissions changed screenRecording=\(String(describing: current.screenRecording), privacy: .public) accessibilityGranted=\(current.accessibility, privacy: .public)")

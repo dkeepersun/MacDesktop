@@ -153,6 +153,7 @@ enum MouseInputDropReason: String {
     public private(set) var hostCaptureInterruption: HostCaptureInterruption?
     /// A change of the shared display made on the Mac mini, while the host restarts capture for it (DKS-272).
     public private(set) var hostDisplayChange: HostDisplayChange?
+    public private(set) var hostInputPermissionGuidance: String?
     private let access: any ControllerPermissionAccess
     @ObservationIgnored private var permissionMonitor: Task<Void, Never>?
     public private(set) var accessibilityGranted: Bool
@@ -994,6 +995,7 @@ enum MouseInputDropReason: String {
 
     private func clearInput() {
         inputChannelState = .closed
+        hostInputPermissionGuidance = nil
         sentVideoRequest = nil
         videoRequestRetry?.cancel()
         videoRequestRetry = nil
@@ -1700,6 +1702,13 @@ enum MouseInputDropReason: String {
                         inputLogger.notice("Host capture interruption=\(status.interruption?.rawValue ?? "none", privacy: .public) displayChange=\(status.displayChange?.rawValue ?? "none", privacy: .public)")
                         hostCaptureInterruption = status.interruption
                         hostDisplayChange = status.displayChange
+                    case .hostInputAvailability(let accessibilityGranted) where inputChannelState != .closed:
+                        // Keep the current peer's first status if its open callback is still queued.
+                        hostInputPermissionGuidance = if accessibilityGranted {
+                            nil
+                        } else {
+                            "主机缺少辅助功能授权。请在 Mac mini 的「系统设置 › 隐私与安全性 › 辅助功能」中打开「MacDesktop Host」。"
+                        }
                     case .message(let message) where inputChannelState == .open:
                         switch message.action {
                         case .echo:
