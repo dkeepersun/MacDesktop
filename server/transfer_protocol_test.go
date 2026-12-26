@@ -18,16 +18,17 @@ func TestTransferFixturesRoundTrip(t *testing.T) {
 		ByteCount int    `json:"byteCount"`
 	}
 	type control struct {
-		Type              string `json:"type"`
-		TransferID        string `json:"transferID"`
-		ContentType       string `json:"contentType,omitempty"`
-		ManifestByteCount int    `json:"manifestByteCount,omitempty"`
-		ByteCount         *int   `json:"byteCount,omitempty"`
-		NextSequence      *int   `json:"nextSequence,omitempty"`
-		Revision          uint64 `json:"revision,omitempty"`
-		Destination       string `json:"destination,omitempty"`
-		Enabled           *bool  `json:"enabled,omitempty"`
-		Reason            string `json:"reason,omitempty"`
+		Type                    string `json:"type"`
+		TransferID              string `json:"transferID"`
+		ContentType             string `json:"contentType,omitempty"`
+		ManifestByteCount       int    `json:"manifestByteCount,omitempty"`
+		ByteCount               *int   `json:"byteCount,omitempty"`
+		NextSequence            *int   `json:"nextSequence,omitempty"`
+		Revision                uint64 `json:"revision,omitempty"`
+		Destination             string `json:"destination,omitempty"`
+		Enabled                 *bool  `json:"enabled,omitempty"`
+		Reason                  string `json:"reason,omitempty"`
+		SavedWithNewerClipboard *bool  `json:"savedWithNewerClipboard,omitempty"`
 	}
 	type fileEntry struct {
 		Root       int      `json:"root"`
@@ -49,6 +50,7 @@ func TestTransferFixturesRoundTrip(t *testing.T) {
 		{"file-progress", "fileProgress"},
 		{"file-end", "fileEnd"},
 		{"file-cancel", "fileCancel"},
+		{"file-cancel-saved-with-newer-clipboard", "fileCancel"},
 		{"file-ack", "fileAck"},
 		{"error-file-transfer-failed", "fileError"},
 		{"error-source-changed", "fileError"},
@@ -133,6 +135,10 @@ func TestTransferFixturesRoundTrip(t *testing.T) {
 			case "file-progress":
 				if message.NextSequence == nil || *message.NextSequence != 1 {
 					t.Fatalf("invalid file acknowledgement: %s", original)
+				}
+			case "file-cancel-saved-with-newer-clipboard":
+				if message.SavedWithNewerClipboard == nil || !*message.SavedWithNewerClipboard {
+					t.Fatalf("invalid saved file cancellation: %s", original)
 				}
 			case "error-file-transfer-failed":
 				if message.Reason != "fileTransferFailed" {

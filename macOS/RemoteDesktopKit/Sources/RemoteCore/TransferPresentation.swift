@@ -41,8 +41,15 @@ import Observation
             } else {
                 activeFiles.append(progress)
             }
-        case let .completed(id), let .cancelled(id):
+        case let .completed(id):
             activeFiles.removeAll { $0.id == id }
+        case let .cancelled(id, savedTo):
+            activeFiles.removeAll { $0.id == id }
+            switch savedTo {
+            case .local: show("文件已存到接收文件夹，剪贴板保留了较新的内容")
+            case .remote: show("对方已将文件存到接收文件夹，剪贴板保留了较新的内容")
+            case nil: break
+            }
         case let .failed(id, reason):
             activeFiles.removeAll { $0.id == id }
             switch reason {

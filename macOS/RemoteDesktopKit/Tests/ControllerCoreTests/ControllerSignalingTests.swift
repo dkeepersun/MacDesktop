@@ -5151,9 +5151,13 @@ private func writeSparseFile(at url: URL, byteCount: Int) throws {
     #expect(controller.beginFileDrag())
 }
 
-@Test(.timeLimit(.minutes(1)), arguments: [true, false], [false, true])
-@MainActor func fileCopyKeepsSessionInputIndependentAndDisconnectClearsItsPresentation(
-    fromHost: Bool, networkInterrupted: Bool
+private enum FileCopyOutcome: CaseIterable {
+    case peerEnded, networkInterrupted, newerCopy
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: [true, false], FileCopyOutcome.allCases)
+@MainActor private func fileCopyKeepsSessionInputIndependentAndDisconnectClearsItsPresentation(
+    fromHost: Bool, outcome: FileCopyOutcome
 ) async throws {
     let directory = URL(fileURLWithPath: #filePath)
         .appending(path: "../../../../../.cache/file-transfer-tests/\(UUID())")
@@ -5173,9 +5177,16 @@ private func writeSparseFile(at url: URL, byteCount: Int) throws {
     let hostClock = SessionTransferClock()
     let reconnectClock = ReconnectClock()
     let keyboard = FakeKeyboardTap()
+    func transferSleep(polling pollClock: SessionTransferClock) -> TransferSleep {
+        let noticeClock = SessionTransferClock()
+        return { duration in
+            let clock = duration == .seconds(3) ? noticeClock : pollClock
+            try await clock.sleep(duration)
+        }
+    }
     let fixture = try await ControllerFixture(
         keyboard: keyboard, now: { reconnectClock.now }, sleepUntil: reconnectClock.sleep,
-        clipboard: controllerClipboard, fileTransfers: files, transferSleep: controllerClock.sleep
+        clipboard: controllerClipboard, fileTransfers: files, transferSleep: transferSleep(polling: controllerClock)
     )
     defer { fixture.connection.finish() }
     try await fixture.startFocusedSession()
@@ -5187,7 +5198,7 @@ private func writeSparseFile(at url: URL, byteCount: Int) throws {
         capture: InputTestCapture(), access: GrantedHostPermissionAccess(),
         inject: { postedMouse.append($0); return true }, injectKey: { postedKeys.append($0); return true },
         clipboard: hostClipboard, fileTransfers: files,
-        transferSleep: hostClock.sleep, makePeer: { _, _ in hostPeer }, send: { _ in }
+        transferSleep: transferSleep(polling: hostClock), makePeer: { _, _ in hostPeer }, send: { _ in }
     )
     try await host.receive(SignalingMessage(.sessionStarted(sessionID: "session-1", iceServers: [])))
     fixture.peer.forwardInput = { [weak hostPeer] in hostPeer?.onInput?(.message($0)) }
@@ -5236,12 +5247,37 @@ private func writeSparseFile(at url: URL, byteCount: Int) throws {
     })
     #expect(target.items.isEmpty)
 
-    let invalid = TransferControl(.start, id: UUID(), contentType: "text/plain", byteCount: -1, revision: 2)
-    receiver.onTransfer?(.message(try JSONEncoder().encode(invalid), isBinary: false))
-    receiver.deliver(to: sender)
-    #expect(controller.clipboardNotice == "剪贴板内容无效，未同步")
-    #expect(host.transferPresentation.notice == "剪贴板内容无效，未同步")
+    if outcome == .newerCopy {
+        let id = try #require(host.transferPresentation.activeFiles.first?.id)
+        target.copy("较新的复制")
+        sender.bufferedAmount = 0
+        try #require(await waitFor(loopbackHangLimit) {
+            hostClock.tick()
+            controllerClock.tick()
+            sender.deliver(to: receiver)
+            if receiver.controls().contains(where: { $0.type == .fileCancel && $0.transferID == id }) { return true }
+            receiver.deliver(to: sender)
+            return false
+        })
+        receiver.deliver(to: sender)
+        let local = "文件已存到接收文件夹，剪贴板保留了较新的内容"
+        let remote = "对方已将文件存到接收文件夹，剪贴板保留了较新的内容"
+        #expect(controller.clipboardNotice == (fromHost ? local : remote))
+        #expect(host.transferPresentation.notice == (fromHost ? remote : local))
+        #expect(host.transferPresentation.activeFiles.isEmpty)
+        #expect(controller.transferPresentation.activeFiles.isEmpty)
+        #expect(target.text == "较新的复制")
+        let received = directory.appending(path: "receiving-folder/sample.bin")
+        #expect(try Data(contentsOf: received) == Data(contentsOf: sample))
+    } else {
+        let invalid = TransferControl(.start, id: UUID(), contentType: "text/plain", byteCount: -1, revision: 2)
+        receiver.onTransfer?(.message(try JSONEncoder().encode(invalid), isBinary: false))
+        receiver.deliver(to: sender)
+        #expect(controller.clipboardNotice == "剪贴板内容无效，未同步")
+        #expect(host.transferPresentation.notice == "剪贴板内容无效，未同步")
+    }
 
+    let networkInterrupted = outcome == .networkInterrupted
     let reason: DisconnectReason = networkInterrupted ? .networkInterrupted : .peerEnded
     let ended = SignalingMessage(.sessionEnded(sessionID: "session-1", reason: reason))
     try await host.receive(ended)

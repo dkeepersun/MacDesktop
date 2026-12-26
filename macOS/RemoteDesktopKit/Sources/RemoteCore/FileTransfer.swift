@@ -10,9 +10,11 @@ public struct FileTransferProgress: Equatable, Identifiable {
 }
 
 package enum FileTransferEvent {
+    package enum ReceivingFolder { case local, remote }
+
     case progress(FileTransferProgress)
     case completed(UUID)
-    case cancelled(UUID)
+    case cancelled(UUID, savedTo: ReceivingFolder? = nil)
     case failed(UUID, TransferControl.Failure)
     case skippedLinks(Int)
     case receivedDrop([URL])
@@ -314,7 +316,9 @@ package enum FileTransferEvent {
         }
     }
 
-    func receiveTermination(id: UUID, failure: TransferControl.Failure?) {
+    func receiveTermination(_ control: TransferControl) {
+        let id = control.transferID
+        let failure = control.type == .fileError ? control.reason ?? .fileTransferFailed : nil
         if let incoming, incoming.progress.id == id {
             if let failure {
                 finishIncoming(incoming, event: .failed(id, failure))
@@ -322,7 +326,9 @@ package enum FileTransferEvent {
                 cancelIncoming(incoming)
             }
         } else if let outgoing, outgoing.progress.id == id {
-            let event = failure.map { FileTransferEvent.failed(id, $0) } ?? .cancelled(id)
+            let saved = outgoing.sentEnd && outgoing.delivery.isClipboard && control.savedWithNewerClipboard == true
+            let event = failure.map { FileTransferEvent.failed(id, $0) }
+                ?? .cancelled(id, savedTo: saved ? .remote : nil)
             finishOutgoing(outgoing, event: event)
         }
     }
@@ -430,7 +436,7 @@ package enum FileTransferEvent {
         case .written:
             completeIncoming(id: id)
         case .changed:
-            cancelIncoming(incoming)
+            cancelIncoming(incoming, savedWithNewerClipboard: true)
         case .failed:
             reject(incoming, reason: .clipboardWriteFailed)
         }
@@ -450,10 +456,13 @@ package enum FileTransferEvent {
         return true
     }
 
-    private func cancelIncoming(_ transfer: Incoming) {
+    private func cancelIncoming(_ transfer: Incoming, savedWithNewerClipboard: Bool = false) {
         let id = transfer.progress.id
-        if finishIncoming(transfer, event: .cancelled(id)) {
-            queueReply(TransferControl(.fileCancel, id: id))
+        let savedTo: FileTransferEvent.ReceivingFolder? = savedWithNewerClipboard ? .local : nil
+        if finishIncoming(transfer, event: .cancelled(id, savedTo: savedTo)) {
+            var reply = TransferControl(.fileCancel, id: id)
+            if savedWithNewerClipboard { reply.savedWithNewerClipboard = true }
+            queueReply(reply)
         }
     }
 

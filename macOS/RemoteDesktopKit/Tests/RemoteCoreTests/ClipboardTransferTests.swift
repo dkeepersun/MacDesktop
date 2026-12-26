@@ -1516,7 +1516,11 @@ private enum FileClipboardDelivery: CaseIterable {
     let files = try TransferDirectories()
     defer { files.remove() }
     let source = try files.sparseFile(named: "sample.bin", size: 10)
-    let pair = ClipboardPair(fileConfiguration: files.configuration)
+    let hostPresentation = TransferPresentation { _ in try await Task.sleep(for: .seconds(3600)) }
+    let controllerPresentation = TransferPresentation { _ in try await Task.sleep(for: .seconds(3600)) }
+    let pair = ClipboardPair(fileConfiguration: files.configuration, onFileEvent: { role, event in
+        (role == .host ? hostPresentation : controllerPresentation).receive(.file(event))
+    })
     defer { pair.close() }
     pair.controllerClipboard.deferNextWrite = !delivery.admitsBeforeCancel
     pair.controllerClipboard.deferNextAdmittedWrite = delivery.admitsBeforeCancel
@@ -1543,6 +1547,8 @@ private enum FileClipboardDelivery: CaseIterable {
     case .written, .senderCancelAfterAdmission, .receiverCancelAfterAdmission:
         #expect(pair.completedFiles == [id, id])
         #expect(pair.controllerClipboard.items.count == 1)
+        #expect(hostPresentation.notice == nil)
+        #expect(controllerPresentation.notice == nil)
     case .writeFailure:
         #expect(pair.completedFiles.isEmpty)
         #expect(pair.fileFailures == [.clipboardWriteFailed, .clipboardWriteFailed])
@@ -1551,34 +1557,60 @@ private enum FileClipboardDelivery: CaseIterable {
         #expect(pair.completedFiles.isEmpty)
         #expect(pair.cancelledFiles == [id, id])
         #expect(pair.controllerClipboard.items.isEmpty)
+        #expect(hostPresentation.notice == nil)
+        #expect(controllerPresentation.notice == nil)
     case .newerCopyDuringWrite:
         #expect(pair.completedFiles.isEmpty)
         #expect(pair.cancelledFiles == [id, id])
         #expect(pair.controllerClipboard.text == "newer local copy")
+        #expect(hostPresentation.notice == "对方已将文件存到接收文件夹，剪贴板保留了较新的内容")
+        #expect(controllerPresentation.notice == "文件已存到接收文件夹，剪贴板保留了较新的内容")
     }
     #expect(files.receivedNames == ["sample.bin"])
 }
 
-@Test(.timeLimit(.minutes(1))) @MainActor func finderCopyPreservesANewerLocalCopyMadeWhileReceiving() async throws {
+@Test(.timeLimit(.minutes(1)), arguments: [true, false], [true, false])
+@MainActor func finderCopyReportsAFileSavedWhenTheClipboardHasANewerCopy(fromHost: Bool, copiesOnSender: Bool) async throws {
     let files = try TransferDirectories()
     defer { files.remove() }
     let source = try files.sparseFile(named: "sample.bin", size: 10)
-    let pair = ClipboardPair(fileConfiguration: files.configuration)
+    let senderPresentation = TransferPresentation { _ in try await Task.sleep(for: .seconds(3600)) }
+    let receiverPresentation = TransferPresentation { _ in try await Task.sleep(for: .seconds(3600)) }
+    let pair = ClipboardPair(fileConfiguration: files.configuration, onFileEvent: { role, event in
+        let presentation = (role == .host) == fromHost ? senderPresentation : receiverPresentation
+        presentation.receive(.file(event))
+    })
     defer { pair.close() }
-    pair.hostClipboard.copyFiles([source])
-    pair.host.checkClipboard()
+    let direction = pair.direction(fromHost: fromHost)
+    direction.source.copyFiles([source])
+    direction.sender.checkClipboard()
     try #require(await pair.waitFor {
-        pair.hostChannel.drain(to: pair.controllerChannel)
+        direction.outbound.drain(to: direction.inbound)
         return !pair.receivedFileBytes.isEmpty
     })
 
-    pair.controllerClipboard.copy("newer local copy")
-    pair.controller.checkClipboard()
+    // Withhold the file credit until the newer copy is made.
+    let newer = "newer copy"
+    if copiesOnSender {
+        direction.source.copy(newer)
+        try #require(await pair.waitFor {
+            direction.sender.checkClipboard()
+            direction.outbound.drain(to: direction.inbound)
+            return direction.destination.text == newer
+        })
+    } else {
+        direction.destination.copy(newer)
+    }
     let id = try #require(pair.sentFileProgress.first?.id)
     try #require(await pair.driveFileTransfers { pair.cancelledFiles == [id, id] })
     #expect(pair.completedFiles.isEmpty)
-    #expect(pair.controllerClipboard.text == "newer local copy")
+    #expect(direction.destination.text == newer)
     #expect(files.receivedNames == ["sample.bin"])
+    #expect(try Data(contentsOf: files.destination.appendingPathComponent("sample.bin")) == Data(count: 10))
+    #expect(senderPresentation.activeFiles.isEmpty)
+    #expect(receiverPresentation.activeFiles.isEmpty)
+    #expect(senderPresentation.notice == "对方已将文件存到接收文件夹，剪贴板保留了较新的内容")
+    #expect(receiverPresentation.notice == "文件已存到接收文件夹，剪贴板保留了较新的内容")
 }
 
 @Test(.timeLimit(.minutes(1)))
@@ -2038,6 +2070,7 @@ private struct TransferDirectories {
     ("file-progress", "fileProgress"),
     ("file-end", "fileEnd"),
     ("file-cancel", "fileCancel"),
+    ("file-cancel-saved-with-newer-clipboard", "fileCancel"),
     ("file-ack", "fileAck"),
     ("error-file-transfer-failed", "fileError"),
     ("error-source-changed", "fileError"),
@@ -2059,6 +2092,7 @@ func clipboardTransferControlFixtureRoundTrip(_ fixture: String, _ kind: String)
         #expect(decoded.revision == nil)
     }
     if fixture == "error-source-changed" { #expect(decoded.reason == .sourceChanged) }
+    if fixture == "file-cancel-saved-with-newer-clipboard" { #expect(decoded.savedWithNewerClipboard == true) }
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.sortedKeys]
     let canonical = try JSONSerialization.data(withJSONObject: JSONSerialization.jsonObject(with: original),
@@ -2204,7 +2238,7 @@ func transferBinaryFixtureRoundTrip(fixture: String) throws {
         events.files.compactMap { if case let .completed(id) = $0 { id } else { nil } }
     }
     var cancelledFiles: [UUID] {
-        events.files.compactMap { if case let .cancelled(id) = $0 { id } else { nil } }
+        events.files.compactMap { if case let .cancelled(id, _) = $0 { id } else { nil } }
     }
     var skippedLinks: [Int] {
         events.files.compactMap { if case let .skippedLinks(count) = $0 { count } else { nil } }
