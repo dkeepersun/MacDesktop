@@ -9082,6 +9082,53 @@ private let firstShareCodeSignIn = StoredDeviceCredential(
     #expect(controller.startupPhase == .ready)
 }
 
+@Test(.timeLimit(.minutes(1))) @MainActor func theMainWindowCanRegisterAgainAfterTwoReplacements() async throws {
+    let clock = ReconnectClock()
+    let account = makeControllerAccount(await signedInKeychain())
+    let sockets = StartupSockets()
+    defer { sockets.finishAll() }
+    let controller = makeAccountController(account, clock: clock) { sockets.make() }
+    let list = SignalingMessage(.deviceList([accountHost]))
+
+    controller.connect(to: accountServer)
+    try #require(await eventually { sockets.created.count == 1 })
+    let original = sockets.created[0]
+    try await original.waitForRegistration()
+    try await original.deliver(list)
+    #expect(controller.startupPhase == .ready)
+
+    original.finish(throwing: .replaced)
+    try #require(await eventually { sockets.created.count == 2 })
+    let automaticRetry = sockets.created[1]
+    try await automaticRetry.waitForRegistration()
+    try await automaticRetry.deliver(list)
+    clock.advance(to: 9)
+    automaticRetry.finish(throwing: .replaced)
+    try #require(await eventually { controller.serverStatus == .failed(.replaced) })
+    #expect(controller.startupPhase == .ready)
+    #expect(sockets.created.count == 2)
+
+    controller.retryConnection()
+    try #require(controller.serverStatus == .reconnecting)
+    #expect(controller.listedHosts == [accountHost])
+    #expect(controller.listedHostsAreStale)
+    controller.retryConnection()
+    try #require(await eventually { sockets.created.count == 3 })
+    let manualRetry = sockets.created[2]
+    try await manualRetry.waitForRegistration()
+    #expect(manualRetry.sent.first == original.sent.first)
+    try await manualRetry.deliver(list)
+    #expect(controller.serverStatus == .connected("desktop.example"))
+    #expect(controller.startupPhase == .ready)
+    #expect(controller.hosts == [accountHost])
+
+    // A later replacement gets the usual automatic attempt, even within the earlier ten-second window.
+    manualRetry.finish(throwing: .replaced)
+    try #require(await eventually { sockets.created.count == 4 })
+    try await sockets.created[3].waitForRegistration()
+    #expect(sockets.created[3].sent.first == original.sent.first)
+}
+
 @Test(.timeLimit(.minutes(1)), arguments: [
     (NWError.posix(.ECONNREFUSED) as any Error, ServerConnectionFailure.network(.connectionRefused)),
     (SignalingCloseError(reason: "could not save device registration", code: .protocolCode(.internalServerError))
@@ -9192,7 +9239,7 @@ private let firstShareCodeSignIn = StoredDeviceCredential(
     try #require(await eventually { controller.serverStatus == .failed(.network(.connectionRefused)) })
     #expect(controller.startupPhase == .ready)
     #expect(controller.startupPhase.window == .main)
-    // 「重试」 belongs to the sign-in window: in the main window it changes nothing.
+    // A network failure after registration is already retrying automatically.
     controller.retryConnection()
     #expect(controller.serverStatus == .failed(.network(.connectionRefused)))
 

@@ -9,6 +9,7 @@ import SwiftUI
 struct ControllerMainWindow: View {
     let controller: ControllerSessionEngine
     let account: AccountSignIn
+    let updates: ControllerUpdates
     /// Asks the host for a session and shows the session window once it started.
     let connect: (Device) -> Void
     let restartForKeyboardCapture: () -> Void
@@ -68,7 +69,8 @@ struct ControllerMainWindow: View {
 
     /// The Go service on the left, the account on the right: always there, never in the way of the hosts.
     private var statusBar: some View {
-        let (tone, message) = controller.serverStatus.mainWindowRow
+        let status = controller.serverStatus
+        let (tone, message) = status.mainWindowRow
         let color = switch tone {
         case .connected: Color.green
         case .connecting: Color.yellow
@@ -80,6 +82,17 @@ struct ControllerMainWindow: View {
                 .lineLimit(1)
                 .truncationMode(.middle)
                 .help(message)
+            if case .failed(.replaced) = status {
+                Button("重试", action: controller.retryConnection)
+                    .controlSize(.small)
+                    .fixedSize()
+            } else if case .failed(.upgradeRequired) = status {
+                Button("检查更新…", action: updates.checkForUpdates)
+                    .controlSize(.small)
+                    .fixedSize()
+                    .disabled(!updates.canCheckForUpdates)
+                    .help(updates.unavailableReason ?? "")
+            }
             Spacer(minLength: 12)
             if let signedIn = account.credential {
                 let accountLabel = "账号 \(signedIn.email)"
