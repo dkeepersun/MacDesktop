@@ -496,6 +496,28 @@ func (c *consoleTest) recordAt(at time.Time, e event) {
 	c.signaling.events.record(e)
 }
 
+func TestSuccessfulAdminSignInsAlwaysNameAdminInTheEventLog(t *testing.T) {
+	c := newConsoleTest(t)
+	admin := c.signInAdmin()
+	for _, username := range []string{"Admin", " admin ", " ADMIN "} {
+		if _, response, _ := c.signIn(username, testAdminPassword); response.StatusCode != http.StatusSeeOther {
+			t.Fatalf("sign-in as %q: %s", username, response.Status)
+		}
+	}
+
+	flushEvents(t, c.signaling.events)
+	status, page := c.get(admin, "/event-log?type=login.succeeded")
+	rows := eventRows(t, page)
+	if status != http.StatusOK || len(rows) != 4 {
+		t.Fatalf("login event page returned %d and showed %d successful sign-ins; want four", status, len(rows))
+	}
+	for _, row := range rows {
+		if row.kind != "登录成功" || row.account != "admin" {
+			t.Errorf("sign-in event = %q for %q; want 登录成功 for admin", row.kind, row.account)
+		}
+	}
+}
+
 func TestTheEventPageFiltersByTypeAccountDeviceTimeAndIP(t *testing.T) {
 	c := newConsoleTest(t)
 	owner := c.signInAdmin()

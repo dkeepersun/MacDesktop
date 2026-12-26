@@ -33,12 +33,6 @@ const (
 var adminConsoleSource string
 
 var adminConsoleTemplate = template.Must(template.New("console").Funcs(template.FuncMap{
-	"localTime": func(t time.Time) string {
-		if t.IsZero() {
-			return "—"
-		}
-		return t.Local().Format("2006-01-02 15:04")
-	},
 	"roleName": roleLabel,
 }).Parse(adminConsoleSource))
 
@@ -68,8 +62,13 @@ type consoleSession struct {
 	generation uint64
 	csrf       string
 	expires    time.Time
-	flash      *consoleFlash
-	notice     string
+	feedback   consoleFeedback
+}
+
+type consoleFeedback struct {
+	notice    string
+	errorText string
+	flash     *consoleFlash
 }
 
 // consoleFlash is a secret shown exactly once: a temporary password.
@@ -157,12 +156,12 @@ func (c *adminConsole) servePage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	c.mu.Lock()
-	flash, notice := session.flash, session.notice
-	session.flash, session.notice = nil, ""
+	feedback := session.feedback
+	session.feedback = consoleFeedback{}
 	csrf := session.csrf
 	c.mu.Unlock()
 	if c.accounts.adminMustChangePassword() {
-		c.render(w, http.StatusOK, consolePage{Mode: "changePassword", CSRF: csrf, Error: notice})
+		c.render(w, http.StatusOK, consolePage{Mode: "changePassword", CSRF: csrf, Error: feedback.errorText})
 		return
 	}
 
@@ -175,8 +174,9 @@ func (c *adminConsole) servePage(w http.ResponseWriter, r *http.Request) {
 	page := consolePage{
 		Mode:     "console",
 		CSRF:     csrf,
-		Flash:    flash,
-		Notice:   notice,
+		Error:    feedback.errorText,
+		Flash:    feedback.flash,
+		Notice:   feedback.notice,
 		Overview: c.overview(groups, snapshot, len(accounts)),
 		Groups:   groups,
 		Sessions: snapshot.Sessions,
@@ -434,11 +434,10 @@ func (c *adminConsole) changeAction(action consoleAction, allowedBeforePasswordC
 	}
 }
 
-func (c *adminConsole) setNotice(session *consoleSession, notice string, flash *consoleFlash) {
+func (c *adminConsole) setFeedback(session *consoleSession, feedback consoleFeedback) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	session.notice = notice
-	session.flash = flash
+	session.feedback = feedback
 }
 
 func (c *adminConsole) login(w http.ResponseWriter, r *http.Request) {
@@ -479,6 +478,7 @@ func (c *adminConsole) login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	signIn.Type, signIn.Result = eventLoginSucceeded, resultOK
+	signIn.Account = adminUsername
 	c.signaling.events.record(signIn)
 	if c.signInChecked != nil {
 		c.signInChecked()
@@ -498,19 +498,19 @@ func (c *adminConsole) resetPassword(_ http.ResponseWriter, r *http.Request, _ s
 	accountID := r.PostForm.Get("accountId")
 	account, ok := c.accounts.account(accountID)
 	if !ok {
-		c.setNotice(session, "找不到这个使用者。", nil)
+		c.setFeedback(session, consoleFeedback{errorText: "找不到这个使用者。"})
 		return
 	}
 	password, err := c.accounts.resetToTemporaryPassword(accountID)
 	if err != nil {
 		log.Printf("reset password: %v", err)
 		c.recordAdminChange(r, eventPasswordReset, account.Email, resultFailed, reasonNotSaved)
-		c.setNotice(session, "没能重置密码，请重试。", nil)
+		c.setFeedback(session, consoleFeedback{errorText: "没能重置密码，请重试。"})
 		return
 	}
 	c.recordAdminChange(r, eventPasswordReset, account.Email, resultOK, "它的控制端都要重新登录")
 	c.signaling.signOutControllers(accountID)
-	c.setNotice(session, "", &consoleFlash{Value: password, Subject: account.Email})
+	c.setFeedback(session, consoleFeedback{flash: &consoleFlash{Value: password, Subject: account.Email}})
 }
 
 func (c *adminConsole) createAccount(_ http.ResponseWriter, r *http.Request, _ string, session *consoleSession) {
@@ -519,18 +519,18 @@ func (c *adminConsole) createAccount(_ http.ResponseWriter, r *http.Request, _ s
 		email, _ := normalizeEmail(r.PostForm.Get("email"))
 		text := consoleErrorText(err)
 		c.recordAdminChange(r, eventAccountCreated, email, resultFailed, text)
-		c.setNotice(session, text, nil)
+		c.setFeedback(session, consoleFeedback{errorText: text})
 		return
 	}
 	c.recordAdminChange(r, eventAccountCreated, account.Email, resultOK, "")
-	c.setNotice(session, "已创建使用者 "+account.Email+"。把邮箱和初始密码交给对方，在主机和控制端登录。", nil)
+	c.setFeedback(session, consoleFeedback{notice: "已创建使用者 " + account.Email + "。把邮箱和初始密码交给对方，在主机和控制端登录。"})
 }
 
 func (c *adminConsole) deleteAccount(_ http.ResponseWriter, r *http.Request, _ string, session *consoleSession) {
 	accountID := r.PostForm.Get("accountId")
 	account, ok := c.accounts.account(accountID)
 	if !ok {
-		c.setNotice(session, "这个使用者已经不在了。", nil)
+		c.setFeedback(session, consoleFeedback{errorText: "这个使用者已经不在了。"})
 		return
 	}
 	// A failed write leaves the account, its devices and their sessions as they were.
@@ -538,11 +538,11 @@ func (c *adminConsole) deleteAccount(_ http.ResponseWriter, r *http.Request, _ s
 	if err != nil {
 		log.Printf("delete account: %v", err)
 		c.recordAdminChange(r, eventAccountDeleted, account.Email, resultFailed, reasonNotSaved)
-		c.setNotice(session, "没能删除使用者，请重试。", nil)
+		c.setFeedback(session, consoleFeedback{errorText: "没能删除使用者，请重试。"})
 		return
 	}
 	c.recordAdminChange(r, eventAccountDeleted, account.Email, resultOK, "")
-	c.setNotice(session, "已删除使用者 "+account.Email+"，它的主机和控制端都已断开。", nil)
+	c.setFeedback(session, consoleFeedback{notice: "已删除使用者 " + account.Email + "，它的主机和控制端都已断开。"})
 }
 
 func (c *adminConsole) changePassword(_ http.ResponseWriter, r *http.Request, token string, session *consoleSession) {
@@ -551,13 +551,13 @@ func (c *adminConsole) changePassword(_ http.ResponseWriter, r *http.Request, to
 	attempt, wait := c.failures.begin(address, "account:"+adminUsername+"|"+address)
 	if wait > 0 {
 		c.recordAdminChange(r, eventAdminPasswordChanged, adminUsername, resultFailed, loginRateLimited)
-		c.setNotice(session, "尝试次数过多，请稍后再试。", nil)
+		c.setFeedback(session, consoleFeedback{errorText: "尝试次数过多，请稍后再试。"})
 		return
 	}
 	if r.PostForm.Get("password") != r.PostForm.Get("confirm") {
 		attempt.cancel()
 		c.recordAdminChange(r, eventAdminPasswordChanged, adminUsername, resultFailed, "两次输入的新密码不一样")
-		c.setNotice(session, "两次输入的新密码不一样。", nil)
+		c.setFeedback(session, consoleFeedback{errorText: "两次输入的新密码不一样。"})
 		return
 	}
 	generation, err := c.accounts.changeAdminPasswordFrom(r.PostForm.Get("current"), r.PostForm.Get("password"))
@@ -565,12 +565,14 @@ func (c *adminConsole) changePassword(_ http.ResponseWriter, r *http.Request, to
 		attempt.cancel()
 	}
 	if err != nil {
-		text := consoleErrorText(err)
+		message := consoleErrorText(err)
+		reason := message
 		if errors.Is(err, errInvalidCredentials) {
-			text = "当前密码不对"
+			reason = "当前密码不对"
+			message = reason + "。"
 		}
-		c.recordAdminChange(r, eventAdminPasswordChanged, adminUsername, resultFailed, text)
-		c.setNotice(session, consoleErrorText(err), nil)
+		c.recordAdminChange(r, eventAdminPasswordChanged, adminUsername, resultFailed, reason)
+		c.setFeedback(session, consoleFeedback{errorText: message})
 		return
 	}
 	c.recordAdminChange(r, eventAdminPasswordChanged, adminUsername, resultOK, "其他浏览器里的管理台已退出")
@@ -580,14 +582,14 @@ func (c *adminConsole) changePassword(_ http.ResponseWriter, r *http.Request, to
 	session.generation = generation
 	c.mu.Unlock()
 	c.endOtherSessions(token)
-	c.setNotice(session, "admin 的密码已修改。其他浏览器里的管理台已退出。", nil)
+	c.setFeedback(session, consoleFeedback{notice: "admin 的密码已修改。其他浏览器里的管理台已退出。"})
 }
 
 func (c *adminConsole) removeDevice(_ http.ResponseWriter, r *http.Request, _ string, session *consoleSession) {
 	role := deviceRole(r.PostForm.Get("role"))
 	installationID := r.PostForm.Get("installationId")
 	if (role != roleHost && role != roleController) || installationID == "" {
-		c.setNotice(session, "找不到这台设备。", nil)
+		c.setFeedback(session, consoleFeedback{errorText: "找不到这台设备。"})
 		return
 	}
 	// A failed write leaves the device, its sessions and its credential as they were.
@@ -602,14 +604,14 @@ func (c *adminConsole) removeDevice(_ http.ResponseWriter, r *http.Request, _ st
 		log.Printf("remove device: %v", err)
 		removed.Result, removed.Reason = resultFailed, reasonNotSaved
 		c.signaling.events.record(removed)
-		c.setNotice(session, "没能移除设备，请重试。", nil)
+		c.setFeedback(session, consoleFeedback{errorText: "没能移除设备，请重试。"})
 		return
 	}
 	if revoked || dropped {
 		c.signaling.events.record(removed)
-		c.setNotice(session, "设备已移除。", nil)
+		c.setFeedback(session, consoleFeedback{notice: "设备已移除。"})
 	} else {
-		c.setNotice(session, "这台设备已经不在了。", nil)
+		c.setFeedback(session, consoleFeedback{errorText: "这台设备已经不在了。"})
 	}
 }
 
