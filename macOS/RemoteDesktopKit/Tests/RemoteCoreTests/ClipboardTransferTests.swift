@@ -1581,6 +1581,71 @@ private enum FileClipboardDelivery: CaseIterable {
     #expect(files.receivedNames == ["sample.bin"])
 }
 
+@Test(.timeLimit(.minutes(1))) @MainActor func fileDropTransfersDirectoryContentsAroundNamedPipes() async throws {
+    let files = try TransferDirectories()
+    defer { files.remove() }
+    let folder = files.source.appending(path: "folder", directoryHint: .isDirectory)
+    let nested = folder.appending(path: "nested", directoryHint: .isDirectory)
+    try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
+    try #require(mkfifo(nested.appending(path: "pipe").path, 0o600) == 0)
+    let note = Data("文件内容".utf8)
+    try note.write(to: folder.appending(path: "note.txt"))
+    try Data().write(to: nested.appending(path: "empty.txt"))
+
+    let pair = ClipboardPair(fileConfiguration: files.configuration)
+    defer { pair.close() }
+    try #require(pair.controller.sendFileDrop([folder]))
+    try #require(await pair.driveFileTransfers {
+        pair.completedFiles.count == 2 || !pair.fileFailures.isEmpty
+    })
+    try #require(pair.fileFailures.isEmpty)
+    let received = files.destination.appending(path: "folder", directoryHint: .isDirectory)
+    #expect(try FileManager.default.contentsOfDirectory(atPath: received.path).sorted() == ["nested", "note.txt"])
+    #expect(try FileManager.default.contentsOfDirectory(atPath: received.appending(path: "nested").path) == ["empty.txt"])
+    #expect(try Data(contentsOf: received.appending(path: "note.txt")) == note)
+    #expect(try Data(contentsOf: received.appending(path: "nested/empty.txt")).isEmpty)
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func fileDropReportsSkippedSpecialFilesAndLinks() async throws {
+    let files = try TransferDirectories()
+    defer { files.remove() }
+    let pipe = files.source.appending(path: "pipe")
+    try #require(mkfifo(pipe.path, 0o600) == 0)
+    let socket = files.source.appending(path: "socket")
+    // Bind a relative name because the full workspace path can exceed sun_path.
+    let createSocket = Process()
+    createSocket.executableURL = URL(filePath: "/usr/bin/python3")
+    createSocket.currentDirectoryURL = files.source
+    createSocket.arguments = ["-c", "import socket; s = socket.socket(socket.AF_UNIX); s.bind('socket')"]
+    try createSocket.run()
+    createSocket.waitUntilExit()
+    try #require(createSocket.terminationStatus == 0)
+    let note = files.source.appending(path: "note.txt")
+    try Data("文件内容".utf8).write(to: note)
+    let link = files.source.appending(path: "link")
+    try FileManager.default.createSymbolicLink(at: link, withDestinationURL: note)
+
+    let presentation = TransferPresentation { _ in try await Task.sleep(for: .seconds(3600)) }
+    let pair = ClipboardPair(fileConfiguration: files.configuration, onFileEvent: { role, event in
+        if role == .controller { presentation.receive(.file(event)) }
+    })
+    defer { pair.close() }
+    try #require(pair.controller.sendFileDrop([pipe, socket, link, note]))
+    try #require(await pair.driveFileTransfers {
+        pair.completedFiles.count == 2 || !pair.fileFailures.isEmpty
+    })
+    let mixedNotice = "已跳过 1 个符号链接、2 个特殊文件"
+    try #require(presentation.notice == mixedNotice)
+    #expect(files.receivedNames == ["note.txt"])
+    #expect(try Data(contentsOf: files.destination.appending(path: "note.txt")) == Data("文件内容".utf8))
+
+    try #require(pair.controller.sendFileDrop([pipe, socket]))
+    try #require(await pair.waitFor { presentation.notice != mixedNotice })
+    #expect(presentation.notice == "已跳过 2 个特殊文件")
+    #expect(pair.controllerChannel.sent.isEmpty)
+    #expect(pair.fileFailures.isEmpty)
+}
+
 @Test(.timeLimit(.minutes(1)))
 @MainActor func disablingClipboardSyncCancelsAnAdmittedFileWriteAndPreservesTheDrop() async throws {
     let files = try TransferDirectories()
@@ -2207,7 +2272,9 @@ func transferBinaryFixtureRoundTrip(fixture: String) throws {
         events.files.compactMap { if case let .cancelled(id) = $0 { id } else { nil } }
     }
     var skippedLinks: [Int] {
-        events.files.compactMap { if case let .skippedLinks(count) = $0 { count } else { nil } }
+        events.files.compactMap {
+            if case let .skippedEntries(links, _) = $0, links > 0 { links } else { nil }
+        }
     }
     var fileFailures: [TransferControl.Failure] {
         events.files.compactMap { if case let .failed(_, reason) = $0 { reason } else { nil } }

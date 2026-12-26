@@ -51,8 +51,11 @@ import Observation
             case .sourceChanged: show("文件在传输过程中被修改，已取消")
             default: show("文件传输失败")
             }
-        case let .skippedLinks(count):
-            show("已跳过 \(count) 个符号链接")
+        case let .skippedEntries(links, specialFiles):
+            var skipped: [String] = []
+            if links > 0 { skipped.append("\(links) 个符号链接") }
+            if specialFiles > 0 { skipped.append("\(specialFiles) 个特殊文件") }
+            show("已跳过 " + skipped.joined(separator: "、"))
         case .receivedDrop:
             break
         }

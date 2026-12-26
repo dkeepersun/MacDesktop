@@ -424,6 +424,7 @@ struct FileSelection: Sendable {
     fileprivate let roots: [Root]
     let byteCount: Int
     let skippedLinks: Int
+    let skippedSpecialFiles: Int
     let confirmation: LargeFileConfirmation?
     var firstName: String? { entries.first?.manifest.name }
 
@@ -434,6 +435,7 @@ struct FileSelection: Sendable {
         var roots: [Root] = []
         var total = 0
         var links = 0
+        var specialFiles = 0
         var largeFileCount = 0
         var largest: FileManifest.Entry?
 
@@ -446,7 +448,10 @@ struct FileSelection: Sendable {
                 links += 1
                 return
             }
-            guard type == S_IFREG || type == S_IFDIR else { throw FileTransferFault.sourceChanged }
+            guard type == S_IFREG || type == S_IFDIR else {
+                specialFiles += 1
+                return
+            }
             let identity = SourceIdentity(info)
             let size = type == S_IFREG ? Int(info.st_size) : nil
             let executable = size != nil && info.st_mode & S_IXUSR != 0 ? true : nil
@@ -505,6 +510,7 @@ struct FileSelection: Sendable {
         self.roots = roots
         byteCount = total
         skippedLinks = links
+        skippedSpecialFiles = specialFiles
         confirmation = largest.map {
             LargeFileConfirmation(fileName: $0.name, byteCount: $0.byteCount ?? 0, fileCount: largeFileCount,
                                   thresholdBytes: confirmationThreshold)
