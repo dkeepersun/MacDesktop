@@ -5151,8 +5151,10 @@ private func writeSparseFile(at url: URL, byteCount: Int) throws {
     #expect(controller.beginFileDrag())
 }
 
-@Test(.timeLimit(.minutes(1)), arguments: [false, true])
-@MainActor func fileTransferInterruptionNoticeSurvivesAutomaticReconnect(channelClosesFirst: Bool) async throws {
+@Test(.timeLimit(.minutes(1)), arguments: [false, true], [false, true])
+@MainActor func fileTransferInterruptionNoticeSurvivesAutomaticReconnect(
+    channelClosesFirst: Bool, attemptTimesOut: Bool
+) async throws {
     let directory = try makeFileTransferTestDirectory()
     defer { try? FileManager.default.removeItem(at: directory) }
     let source = directory.appendingPathComponent("outgoing.txt")
@@ -5162,8 +5164,9 @@ private func writeSparseFile(at url: URL, byteCount: Int) throws {
     let connection = FakeSignalingConnection()
     defer { connection.finish() }
     let original = AnswerPeer()
+    let abandoned = AnswerPeer()
     let replacement = AnswerPeer()
-    var peers = [original, replacement]
+    var peers = [original, abandoned, replacement]
     let host = Device(role: .host, name: "Mac mini", installationID: "mini-1", online: true)
     let controller = ControllerSessionEngine(
         name: "MacBook", installationID: "install-1", makePeer: { _, _ in peers.removeFirst() },
@@ -5186,6 +5189,9 @@ private func writeSparseFile(at url: URL, byteCount: Int) throws {
     try #require(controller.dropFiles([source]))
     try channel.receive(TransferControl(.fileStart, id: UUID(), byteCount: 1, manifestByteCount: 48, revision: 1))
     try #require(await waitFor(loopbackHangLimit) { controller.transferPresentation.activeFiles.count == 2 })
+    try #require(controller.beginFileDrag())
+    try #require(controller.dropFiles([source]))
+    #expect(controller.transferPresentation.activeFiles.count == 2)
 
     if channelClosesFirst {
         channel.close()
@@ -5196,11 +5202,29 @@ private func writeSparseFile(at url: URL, byteCount: Int) throws {
     await original.onPathChange?(.networkPathChanged)
     #expect(controller.state == .reconnecting)
     #expect(controller.transferPresentation.activeFiles.isEmpty)
-    let notice = "连接中断，2 个文件传输没有完成，请重新发送"
-    #expect(controller.fileTransferInterruptionNotice == notice)
+    #expect(controller.fileTransferInterruptionNotice == "连接中断，3 个文件传输没有完成，请重新发送")
 
     clock.advance(to: 1)
     try #require(await waitFor(loopbackHangLimit) { connection.requestedHosts.count == 2 })
+    try await connection.deliver(SignalingMessage(.sessionStarted(sessionID: "abandoned", iceServers: [])))
+    await abandoned.onPathChange?(.direct)
+    abandoned.onInput?(.opened)
+    let abandonedChannel = abandoned.clipboardChannel
+    abandonedChannel.open()
+    try abandonedChannel.acknowledgeClipboardPolicy()
+    try abandonedChannel.receive(TransferControl(.fileStart, id: UUID(), byteCount: 1, manifestByteCount: 48, revision: 1))
+    try #require(controller.transferPresentation.activeFiles.count == 1)
+    try #require(controller.state == .reconnecting)
+
+    if !attemptTimesOut {
+        await abandoned.onPathChange?(.networkPathChanged)
+    }
+    clock.advance(to: 3)
+    try #require(await waitFor(loopbackHangLimit) { connection.requestedHosts.count == 3 })
+    #expect(controller.transferPresentation.activeFiles.isEmpty)
+    let notice = "连接中断，4 个文件传输没有完成，请重新发送"
+    #expect(controller.fileTransferInterruptionNotice == notice)
+
     try await connection.deliver(SignalingMessage(.sessionStarted(sessionID: "replacement", iceServers: [])))
     await replacement.onPathChange?(.direct)
     replacement.onInput?(.opened)

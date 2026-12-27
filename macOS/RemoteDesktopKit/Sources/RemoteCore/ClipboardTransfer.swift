@@ -319,7 +319,7 @@ public enum TransferChannelEvent: Sendable {
     }
 
     package var unfinishedFileTransferCount: Int {
-        fileTransferCountAtChannelClose ?? files?.activeTransferCount ?? 0
+        fileTransferCountAtChannelClose ?? files?.unfinishedTransferCount ?? 0
     }
 
     package var canSendFileDrop: Bool {
@@ -477,7 +477,7 @@ public enum TransferChannelEvent: Sendable {
         case .opened: start()
         case .closed:
             // The transfer channel can close before the peer reports a failed path.
-            if poll != nil { fileTransferCountAtChannelClose = files?.activeTransferCount }
+            if poll != nil { fileTransferCountAtChannelClose = files?.unfinishedTransferCount }
             stop()
         case let .message(data, isBinary):
             guard poll != nil, channel.bufferedAmount != nil else { return }
