@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -486,6 +487,7 @@ func TestAdminChangesTheirPasswordAndOtherConsolesSignOut(t *testing.T) {
 	c := newConsoleTest(t)
 	admin := c.signInAdmin()
 	other, _, _ := c.signIn(adminUsername, testAdminPassword)
+	oldCSRF := c.csrf(other)
 
 	c.post(admin, "/admin/password", url.Values{"current": {"wrong password"}, "password": {"new password"}, "confirm": {"new password"}})
 	if _, page := c.get(admin, "/"); !strings.Contains(page, "用户名或密码不对") {
@@ -498,8 +500,14 @@ func TestAdminChangesTheirPasswordAndOtherConsolesSignOut(t *testing.T) {
 	if _, page := c.get(other, "/"); !strings.Contains(page, `action="/admin/login"`) {
 		t.Fatal("the other console is still signed in")
 	}
-	if _, response, _ := c.signIn(adminUsername, "new password"); response.StatusCode != http.StatusSeeOther {
+	response, _ := c.postForm(other, "/admin/login", c.server.URL, url.Values{
+		"username": {adminUsername}, "password": {"new password"},
+	})
+	if response.StatusCode != http.StatusSeeOther {
 		t.Fatalf("sign-in with the new password: %s", response.Status)
+	}
+	if c.csrf(other) == oldCSRF {
+		t.Fatal("sign-in after the password change kept the other browser's old session")
 	}
 }
 
@@ -883,16 +891,51 @@ func TestConsoleShowsTheAppVersionOfEachDevice(t *testing.T) {
 	}
 }
 
+func TestConsoleAcceptsTheFirstTabsFormAfterSigningInAgain(t *testing.T) {
+	c := newConsoleTest(t)
+	admin := c.signInAdmin()
+	firstTabCSRF := c.csrf(admin)
+
+	response, _ := c.postForm(admin, "/admin/login", c.server.URL, url.Values{
+		"username": {adminUsername}, "password": {testAdminPassword},
+	})
+	if response.StatusCode != http.StatusSeeOther {
+		t.Fatalf("second tab sign-in: %s", response.Status)
+	}
+	response, _ = c.postForm(admin, "/admin/login", c.server.URL, url.Values{
+		"username": {adminUsername}, "password": {"wrong password"},
+	})
+	if response.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("sign-in with a valid session but a wrong password: %s", response.Status)
+	}
+	response, _ = c.post(admin, "/admin/accounts", url.Values{"csrf": {firstTabCSRF},
+		"email": {"first-tab@example.com"}, "password": {"friend password"}})
+	if response.StatusCode != http.StatusSeeOther {
+		t.Fatalf("first tab's create-account form after second tab sign-in: %s", response.Status)
+	}
+	if _, page := c.get(admin, "/"); !strings.Contains(page, "已创建使用者 first-tab@example.com") {
+		t.Fatal("the first tab's form did not create the user")
+	}
+}
+
 func TestConsoleSessionsExpireAndSignOut(t *testing.T) {
 	c := newConsoleTest(t)
-	owner := c.signInAdmin()
-	c.post(owner, "/admin/logout", nil)
-	if _, page := c.get(owner, "/"); !strings.Contains(page, `action="/admin/login"`) {
+	admin := c.signInAdmin()
+	c.post(admin, "/admin/logout", nil)
+	if _, page := c.get(admin, "/"); !strings.Contains(page, `action="/admin/login"`) {
 		t.Fatal("still signed in after signing out")
 	}
-	owner, _, _ = c.signIn(adminUsername, testAdminPassword)
+	admin, _, _ = c.signIn(adminUsername, testAdminPassword)
+	oldCSRF := c.csrf(admin)
 	c.clock.advance(adminSessionLifetime)
-	if _, page := c.get(owner, "/"); !strings.Contains(page, `action="/admin/login"`) {
+	response, _ := c.postForm(admin, "/admin/login", c.server.URL, url.Values{
+		"username": {adminUsername}, "password": {testAdminPassword},
+	})
+	if response.StatusCode != http.StatusSeeOther || c.csrf(admin) == oldCSRF {
+		t.Fatalf("sign-in at expiration must start a new session: %s", response.Status)
+	}
+	c.clock.advance(adminSessionLifetime)
+	if _, page := c.get(admin, "/"); !strings.Contains(page, `action="/admin/login"`) {
 		t.Fatal("still signed in after the session lifetime")
 	}
 }
@@ -1079,6 +1122,82 @@ func TestASignInCheckedAgainstTheOldPasswordDoesNotSurviveTheChange(t *testing.T
 	}
 	if _, page := c.get(admin, "/"); !strings.Contains(page, "Mac mini") {
 		t.Fatal("the session that changed the password was signed out")
+	}
+}
+
+func TestConsoleKeepsThePasswordChangingSessionDuringAnotherTabsSignIn(t *testing.T) {
+	passwordSaved := make(chan struct{})
+	finishChange := make(chan struct{})
+	resumeChange := sync.OnceFunc(func() { close(finishChange) })
+	defer resumeChange()
+	var pauseChange atomic.Bool
+	c := newConfiguredConsoleTest(t, func(s *signaling, store *accountStore) {
+		// Keep file cleanup from sharing the clock hook with the password change.
+		s.events.dir = ""
+		now := s.events.now
+		s.events.now = func() time.Time {
+			// The password change logs its result before updating the browser's session.
+			if !store.adminMustChangePassword() && pauseChange.Swap(false) {
+				close(passwordSaved)
+				<-finishChange
+			}
+			return now()
+		}
+	})
+	admin, _, _ := c.signIn(adminUsername, initialAdminPassword)
+	csrf := c.csrf(admin)
+	// Send the same cookie in both requests without applying the second login's response.
+	consoleURL, _ := url.Parse(c.server.URL)
+	secondTab := c.browser()
+	secondTab.Jar.SetCookies(consoleURL, admin.Jar.Cookies(consoleURL))
+	changeForm := url.Values{"csrf": {csrf}, "current": {initialAdminPassword},
+		"password": {testAdminPassword}, "confirm": {testAdminPassword}}
+	change, err := http.NewRequest(http.MethodPost, c.server.URL+"/admin/password", strings.NewReader(changeForm.Encode()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	change.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	change.Header.Set("Origin", c.server.URL)
+	changeDone := make(chan error, 1)
+	overlap := func() {
+		pauseChange.Store(true)
+		go func() {
+			response, err := admin.Do(change)
+			if err == nil {
+				defer response.Body.Close()
+				if response.StatusCode != http.StatusSeeOther {
+					err = fmt.Errorf("password change: %s", response.Status)
+				}
+			}
+			changeDone <- err
+		}()
+		select {
+		case <-passwordSaved:
+		case <-time.After(2 * time.Second):
+			t.Error("the password change did not reach the event log")
+		}
+	}
+	c.signInChecked.Store(&overlap)
+	response, _ := c.postForm(secondTab, "/admin/login", c.server.URL, url.Values{
+		"username": {adminUsername}, "password": {initialAdminPassword},
+	})
+	resumeChange()
+	if response.StatusCode != http.StatusSeeOther {
+		t.Fatalf("second tab sign-in: %s", response.Status)
+	}
+	if len(response.Cookies()) != 0 {
+		t.Fatal("sign-in with the previous password replaced the active session cookie")
+	}
+	select {
+	case err := <-changeDone:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("password change did not finish")
+	}
+	if _, page := c.get(admin, "/"); !strings.Contains(page, "admin 的密码已修改") {
+		t.Fatal("the browser that changed the password lost its session")
 	}
 }
 

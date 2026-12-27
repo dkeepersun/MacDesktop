@@ -49,7 +49,7 @@ type adminConsole struct {
 	now       func() time.Time
 	// How often an open /events stream rechecks that its session is still signed in.
 	eventsCheck time.Duration
-	// Tests run this after a sign-in's password check, before its session is created.
+	// Tests run this after a sign-in's password check, before it reuses or starts a session.
 	signInChecked func()
 	// csvLimit is eventCSVLimit; tests make it smaller.
 	csvLimit int
@@ -275,10 +275,24 @@ func (c *adminConsole) session(r *http.Request) (string, *consoleSession) {
 	return cookie.Value, session
 }
 
-func (c *adminConsole) startSession(w http.ResponseWriter, r *http.Request, generation uint64) {
-	token := rand.Text() + rand.Text()
+func (c *adminConsole) ensureSession(w http.ResponseWriter, r *http.Request, generation uint64) {
+	cookie, _ := r.Cookie(adminCookieName)
 	c.mu.Lock()
+	// A password change may have finished after verification. A stale cookie response
+	// could replace the session kept by the browser that changed the password.
+	if generation != c.accounts.adminGeneration() {
+		c.mu.Unlock()
+		return
+	}
 	now := c.now()
+	if cookie != nil {
+		// Keep open forms usable when a second tab submits its login page.
+		if existing := c.sessions[cookie.Value]; existing != nil &&
+			existing.generation == generation && now.Before(existing.expires) {
+			c.mu.Unlock()
+			return
+		}
+	}
 	for key, existing := range c.sessions {
 		if !now.Before(existing.expires) {
 			delete(c.sessions, key)
@@ -293,6 +307,7 @@ func (c *adminConsole) startSession(w http.ResponseWriter, r *http.Request, gene
 		}
 		delete(c.sessions, oldest)
 	}
+	token := rand.Text() + rand.Text()
 	c.sessions[token] = &consoleSession{generation: generation, csrf: rand.Text(), expires: now.Add(adminSessionLifetime)}
 	c.mu.Unlock()
 	http.SetCookie(w, &http.Cookie{
@@ -483,8 +498,7 @@ func (c *adminConsole) login(w http.ResponseWriter, r *http.Request) {
 	if c.signInChecked != nil {
 		c.signInChecked()
 	}
-	// A session started for a generation that already ended is dropped on its first request.
-	c.startSession(w, r, generation)
+	c.ensureSession(w, r, generation)
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
