@@ -373,7 +373,7 @@ public enum HostSessionState: Equatable, Sendable {
         self.access = access
         self.displayModes = displayModes
         // A host that crashed while a session had switched the display mode puts it back first.
-        displayModes?.restoreAfterRelaunch()
+        displayModes?.restoreAll()
         self.makeCapture = makeCapture
         self.permissionProbe = permissionProbe
         self.cursorSource = cursorSource
@@ -691,8 +691,8 @@ public enum HostSessionState: Equatable, Sendable {
             transferPresentation.receive(event)
         }
         try peer.createDataChannel(label: SessionDataChannelLabel.transfer.rawValue)
-        // Retry a restore macOS refused at the end of the last session, before the display is shared again.
-        _ = displayModes?.restore()
+        // Retry pending restores before capturing the shared display.
+        displayModes?.restoreAll()
         guard let sharedDisplay = capture.mainDisplay else { throw DisplayCaptureError.mainDisplayUnavailable }
         self.capture = capture
         self.sharedDisplay = sharedDisplay
@@ -860,10 +860,10 @@ public enum HostSessionState: Equatable, Sendable {
 
     /// Shares `display` from now on and restarts capture at its size, or lets a paused capture resume with it.
     private func followSharedDisplay(_ display: SharedDisplayConfiguration, for current: SignalingSession) {
+        let change: HostDisplayChange = display.id == sharedDisplay?.id ? .resolution : .display
         // The display can report the session's own mode a little differently from the mode list; that is no change
         // made on the Mac mini.
-        let sessionMode = displayModes?.runsSessionMode(on: display.id) == true
-        let change: HostDisplayChange = display.id == sharedDisplay?.id ? .resolution : .display
+        let sessionMode = change == .resolution && displayModes?.runsSessionMode(on: display.id) == true
         logger.notice("Shared display now display=\(display.id, privacy: .public) \(Int(display.logicalSize.width), privacy: .public)×\(Int(display.logicalSize.height), privacy: .public) pt change=\(sessionMode ? "sessionMode" : change.rawValue, privacy: .public)")
         sharedDisplay = display
         // A mode the session chose was replaced. Restoring checks the mode again and leaves the owner's choice.
@@ -1086,7 +1086,7 @@ public enum HostSessionState: Equatable, Sendable {
             (displayMatch, changed) = displayModes.match(screen, on: display.id)
         } else {
             displayMatch = nil
-            changed = displayModes.restore().flatMap { $0.display == display.id ? $0.mode : nil }
+            changed = displayModes.restoreSessionModes(sharing: display.id)
         }
         guard let changed else { return }
         // The switch comes from this session, so the display change it causes is expected.
@@ -1251,9 +1251,7 @@ public enum HostSessionState: Equatable, Sendable {
             session: state.menuRow(controller: controllerName, elapsed: elapsed,
                                    roundTripMilliseconds: sessionRoundTripMilliseconds,
                                    captureInterruption: captureInterruption, installationID: controllerInstallationID),
-            // After someone picked another mode on the Mac mini, the session's mode is no longer in effect.
-            displayAdjustment: displayModes?.isAdjusted == true && displayMatch?.result != .changedOnHost
-                ? HostMenuStatus.displayAdjustedNotice : nil,
+            displayAdjustment: displayModes?.isAdjusted == true ? HostMenuStatus.displayAdjustedNotice : nil,
             showsPermissionDetails: permissionChecksStarted
                 && permissions.needUser(notification: notificationPermissionStatus)
         )
@@ -1423,7 +1421,7 @@ public enum HostSessionState: Equatable, Sendable {
         videoSampling = nil
         capture?.onDisplayConfigurationChange = nil
         capture?.onCaptureStopped = nil
-        _ = displayModes?.restore()
+        displayModes?.restoreAll()
         sharedDisplay = nil
         matchedScreen = nil
         displayMatch = nil
