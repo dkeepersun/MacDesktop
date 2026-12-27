@@ -438,6 +438,47 @@ func TestRelayLedgerKeepsTheRegrownLogWhenItIsEmptiedBetweenReadAndTruncate(t *t
 	}
 }
 
+func TestRelayLedgerRetriesWhenTheLogRegrowsDuringARead(t *testing.T) {
+	for _, stage := range []struct {
+		name      string
+		clockCall int
+	}{
+		{"before reading lines", 1},
+		{"after reading lines", 2},
+	} {
+		t.Run(stage.name, func(t *testing.T) {
+			now := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+			test := newRelayLedgerTest(t, now)
+			test.log("first log of the day\n")
+			test.traffic.poll(knownDevices)
+			test.log(fakeUsageLine(now, false, "1:host-1", 11, 0))
+			test.traffic.poll(knownDevices)
+			test.log(fakeUsageLine(now, false, "1:host-1", 13, 0))
+
+			// The reader asks for the time before parsing and after reading the lines.
+			path := filepath.Join(test.logDir, coturnLogName)
+			calls := 0
+			test.traffic.logs.now = func() time.Time {
+				calls++
+				if calls == stage.clockCall {
+					if err := os.Truncate(path, 0); err != nil {
+						t.Fatal(err)
+					}
+					test.log(fakeUsageLine(now, false, "1:host-1", 23, 0),
+						strings.Repeat("coturn log filler\n", 100), fakeUsageLine(now, false, "1:host-1", 7, 0))
+				}
+				return now
+			}
+			test.traffic.poll(knownDevices)
+			test.traffic.logs.now = test.clock.Now
+			test.traffic.poll(knownDevices)
+			if got := test.traffic.overview().Total; got != "41 B" {
+				t.Errorf("total after polling again = %q; want 41 B including both rewritten lines", got)
+			}
+		})
+	}
+}
+
 func TestRelayLedgerKeepsAQuietLogNoLongerThanADay(t *testing.T) {
 	// From the review of DKS-514: a client address logged on a quiet day goes with the next day.
 	now := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
@@ -1172,7 +1213,7 @@ func TestConsoleCountsCoturnLogFromStartAfterItIsEmptiedAndGrowsPastSavedPositio
 	}
 	oldSize := fileSize(t, path)
 
-	// While the Go service is down, the log is emptied in place and grows past the saved offset.
+	// Emptied in place, the log grows past the saved offset before the ledger is reopened.
 	// The first usage line fits before that offset. Neither usage follows a successful ALLOCATE.
 	if err := os.Truncate(path, 0); err != nil {
 		t.Fatal(err)

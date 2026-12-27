@@ -157,6 +157,17 @@ func (r *relayLogReader) read(position relayLogPosition) (relayLogBatch, error) 
 		offset = 0
 		batch.reread = true
 	}
+	// Keep a sample from before the read. When starting without a digest, sample the start of
+	// the file or the bytes before the old offset, whichever extends farther into the file.
+	before := position
+	if !matches || before.Digest == "" {
+		before.Inode = fileInode(stat)
+		before.Offset = max(offset, min(size, relayLogDigestBytes))
+		before.Digest, err = relayLogDigest(file, before.Offset)
+		if err != nil {
+			return batch, err
+		}
+	}
 	if unread := size - offset; unread > r.skipBeyond {
 		batch.skipped = unread
 		offset, batch.emptiable = size, true
@@ -168,10 +179,23 @@ func (r *relayLogReader) read(position relayLogPosition) (relayLogBatch, error) 
 		batch.emptiable = size > r.hardLimit || readToEnd && (size >= r.truncateAfter || newDay)
 	}
 	batch.position.Inode, batch.position.Offset = fileInode(stat), offset
-	if !matches || offset != position.Offset || position.Digest == "" {
+	batch.position.Digest = before.Digest
+	if offset != before.Offset {
 		batch.position.Digest, err = relayLogDigest(file, offset)
+		if err != nil {
+			return batch, err
+		}
 	}
-	return batch, err
+	// Check after taking the new digest so we never save a cursor into the rewritten log with
+	// charges and known sessions from before the rewrite.
+	matches, err = before.matches(file, stat)
+	if err != nil {
+		return batch, err
+	}
+	if !matches {
+		return batch, errors.New(coturnLogName + " changed during a read")
+	}
+	return batch, nil
 }
 
 // readLines reads whole lines from source, which starts at offset, until budget is spent, and returns
