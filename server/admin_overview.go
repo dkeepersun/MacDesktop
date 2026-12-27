@@ -58,6 +58,7 @@ type deviceDisconnect struct {
 
 // endedSession is a session under 最近会话.
 type endedSession struct {
+	id               string
 	host, controller deviceID
 	ControllerName   string
 	HostName         string
@@ -87,6 +88,7 @@ func (s *signaling) rememberEndedSession(current *session, reason disconnectReas
 	host.lastDisconnect = &deviceDisconnect{reason: reason, at: now}
 	controller.lastDisconnect = &deviceDisconnect{reason: reason, at: now}
 	ended := endedSession{
+		id:   current.id,
 		host: current.host, controller: current.controller,
 		ControllerName: s.controllerName(current.controller, current.host), HostName: host.name,
 		ViaShareCode: host.accountID != controller.accountID,
@@ -97,7 +99,51 @@ func (s *signaling) rememberEndedSession(current *session, reason disconnectReas
 		last := *quality
 		ended.Quality = &last
 	}
-	s.recordEndedSession(current, ended)
+	s.appendEndedSession(ended)
+}
+
+// A host may report the timeout after a provisional disconnect, or after a Go service restart
+// erased the route. Only the known session pair or a still-valid durable session ID can identify it.
+func (s *signaling) rememberHostGoServiceTimeout(hostID, controllerID deviceID, sessionID string) bool {
+	if s.registryPath != "" && !s.validResumeID(sessionID, hostID, controllerID) {
+		return false
+	}
+	for i := range s.recentSessions {
+		ended := &s.recentSessions[i]
+		if ended.id != sessionID || ended.host != hostID || ended.controller != controllerID {
+			continue
+		}
+		if ended.Reason == reasonHostGoServiceTimeout {
+			return true
+		}
+		if !ended.Reason.interrupted() && ended.Reason != reasonPeerEnded && ended.Reason != reasonControllerDisconnected {
+			return false
+		}
+		ended.Reason = reasonHostGoServiceTimeout
+		for _, id := range [...]deviceID{hostID, controllerID} {
+			if last := s.devices[id].lastDisconnect; last != nil && last.at.Equal(ended.EndedAt) {
+				last.reason = ended.Reason
+			}
+		}
+		s.notifyAdmin()
+		return true
+	}
+	if s.registryPath == "" {
+		return false
+	}
+	host, controller := s.devices[hostID], s.devices[controllerID]
+	s.appendEndedSession(endedSession{
+		id: sessionID, host: hostID, controller: controllerID,
+		ControllerName: s.controllerName(controllerID, hostID), HostName: host.name,
+		ViaShareCode: host.accountID != controller.accountID,
+		EndedAt:      time.Now(), Reason: reasonHostGoServiceTimeout,
+	})
+	s.notifyAdmin()
+	return true
+}
+
+func (s *signaling) appendEndedSession(ended endedSession) {
+	s.recordEndedSession(ended)
 	s.recentSessions = append(s.recentSessions, ended)
 	if excess := len(s.recentSessions) - maxRecentSessions; excess > 0 {
 		s.recentSessions = slices.Delete(s.recentSessions, 0, excess)

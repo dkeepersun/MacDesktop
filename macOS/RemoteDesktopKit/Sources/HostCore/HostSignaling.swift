@@ -276,16 +276,18 @@ public enum HostSignInNotice: Equatable, Sendable {
                     guard !Task.isCancelled, self.shutdownTask == nil else { return }
                     registrationWrittenAt = clock.now
                     self.connectionState = .connected
-                    guard let credential = registration.deviceCredential else { return }
-                    // Version-independent: 4bc9dac sends a host nothing after registering it (DKS-524).
+                    // A registration write can succeed before the Go service has accepted it (DKS-524).
                     acknowledgement = Task {
                         do { try await socket.ping() } catch { return }
-                        guard !Task.isCancelled, self.connection === socket, self.shutdownTask == nil,
+                        guard !Task.isCancelled, self.connection === socket, self.shutdownTask == nil else { return }
+                        engine.goServiceConnectionConfirmed()
+                        guard let credential = registration.deviceCredential,
                               self.acceptedCredential != credential else { return }
                         self.acceptedCredential = credential
                     }
                 }, shouldReceive: {
                     guard self.shutdownTask == nil else { return false }
+                    engine.goServiceConnectionConfirmed()
                     delay = 1
                     return true
                 }, receiveShareCode: { message in
@@ -331,6 +333,7 @@ public enum HostSignInNotice: Equatable, Sendable {
             }
             connection = nil
             guard !Task.isCancelled, shutdownTask == nil else { return }
+            engine.goServiceConnectionLost()
             connectionState = .reconnecting(reason: failureReason)
             // A registration write alone can precede an immediate server disconnect.
             if let registrationWrittenAt, registrationWrittenAt.duration(to: clock.now) >= .seconds(30) { delay = 1 }

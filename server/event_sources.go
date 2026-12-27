@@ -91,8 +91,8 @@ func (s *signaling) recordSessionStart(current *session, reconnecting bool) {
 
 // recordEndedSession records a session that ended, with its reason, how long it lasted as 最近会话
 // shows it, and its controller's last quality report.
-func (s *signaling) recordEndedSession(current *session, ended endedSession) {
-	e := s.sessionEvent(eventSessionEnded, current.controller, current.host)
+func (s *signaling) recordEndedSession(ended endedSession) {
+	e := s.sessionEvent(eventSessionEnded, ended.controller, ended.host)
 	e.Time = ended.EndedAt
 	e.Reason = endReasonText(ended.Reason)
 	if !ended.StartedAt.IsZero() {

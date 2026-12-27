@@ -157,6 +157,8 @@ Go 服务在 `/api/accounts/` 下提供两个 JSON 接口，请求和响应样�
 
 控制端在 ICE 进入 `disconnected` 时显示「网络不稳定」。10 秒内回到 `connected` 或 `completed` 会取消计时。ICE 或 PeerConnection 失败以及有效网络接口更换会立即进入会话重连。会话重连沿用 60 秒期限和原退避。
 
+主机检测到信令断开后，为仍在进行的会话设定 10 分钟期限（DKS-1914）。重试失败或仅写出登记消息都保留原期限。收到 Go 服务的登记后回应或 WebSocket pong，且期限未到，会话照常继续。到期时主机停止画面和键鼠，经输入通道发送 `hostGoServiceTimeout`，并给结束通知短暂的发送时间后关闭 peer。控制端收到此原因后显示「已断开（主机连续 10 分钟连不上 Go 服务）」，不自动重连，也不在下次启动时恢复会话。主机重新登记时补报同一原因。若此前只收到网络中断，控制端和管理台按会话 ID 更新为主机报告的原因。
+
 控制端有一个不在界面上出现的测试开关 `ForceTURNRelay`（DKS-595）：`defaults write com.dkeepersun.macdesktop.controller ForceTURNRelay -bool YES` 之后，控制端每建一个会话都把 ICE 限定为只用中继候选（`iceTransportPolicy = .relay`，`ControllerPreferences.forcesTURNRelay` 交给 `WebRTCSessionFactory`），中继不通时不退回直连。诊断导出的 `app.txt` 记录它的值（「ForceTURNRelay：开（ICE 只走 TURN 中继）」或「关」）。用法和怎么用它验证 DKS-514 的中继流量见 `docs/testing.md`。
 
 控制端更换信令套接字前，最多等待一秒让旧读取任务退出，信令适配器也给关闭握手一秒上限。Go 服务按 WebSocket 接入顺序处理同一设备的登记，只以 `4001` 关闭旧套接字。正在重连会话的控制端收到该关闭后结束当次尝试，保留会话窗口、主机列表和原 60 秒期限，按退避时间重新登记并请求同一台主机。

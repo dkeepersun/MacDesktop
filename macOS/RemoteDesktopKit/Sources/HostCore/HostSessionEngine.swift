@@ -280,6 +280,10 @@ public enum HostSessionState: Equatable, Sendable {
     )?
     private let sleepBeforeReleaseRetry: @MainActor (ReleaseRetryPhase, Duration) async -> Void
     private let now: @MainActor () -> ContinuousClock.Instant
+    @ObservationIgnored private var goServiceOutage: (deadline: ContinuousClock.Instant, timer: Task<Void, Never>)?
+    @ObservationIgnored var sleepUntilGoServiceOutageDeadline: @MainActor (ContinuousClock.Instant) async throws -> Void = {
+        try await ContinuousClock().sleep(until: $0)
+    }
     private var capture: (any DisplayCapture)?
     @ObservationIgnored private var captureSink: SessionVideoSink?
     /// The display the session shares, as capture reports it. Only a mode switch for the session changes it.
@@ -1207,6 +1211,27 @@ public enum HostSessionState: Equatable, Sendable {
         try outcome.get()
     }
 
+    func goServiceConnectionLost() {
+        guard session != nil, goServiceOutage == nil else { return }
+        let deadline = now() + .seconds(600)
+        let timer = Task { [weak self, sleepUntilGoServiceOutageDeadline] in
+            do { try await sleepUntilGoServiceOutageDeadline(deadline) } catch { return }
+            guard !Task.isCancelled else { return }
+            _ = self?.endOnPurpose(.hostGoServiceTimeout)
+        }
+        goServiceOutage = (deadline, timer)
+    }
+
+    func goServiceConnectionConfirmed() {
+        guard let outage = goServiceOutage else { return }
+        if now() >= outage.deadline {
+            _ = endOnPurpose(.hostGoServiceTimeout)
+        } else {
+            outage.timer.cancel()
+            goServiceOutage = nil
+        }
+    }
+
     public func disconnect() async {
         await disconnectManually(installationID: menuDisconnectControllerInstallationID)?.value
     }
@@ -1231,14 +1256,14 @@ public enum HostSessionState: Equatable, Sendable {
     }
 
     /// Ends a session the host ends itself. The controller hears it over the input channel even while the
-    /// Go service is unreachable, and stops instead of reconnecting (DKS-483). Delivery is best effort: a lost
-    /// notice leaves the controller to the WebRTC failure, as before.
+    /// Go service is unreachable, and stops instead of reconnecting (DKS-483).
     private func endOnPurpose(_ reason: DisconnectReason) -> Task<Void, Never>? {
+        var sent = false
         if inputChannelReady, let peer = session?.peer as? any HostSessionPeer {
-            let sent = peer.sendSessionEnd(reason: reason)
+            sent = peer.sendSessionEnd(reason: reason)
             logger.notice("Sent session end over the input channel reason=\(reason.rawValue, privacy: .public) accepted=\(sent, privacy: .public)")
         }
-        return finish(reason, notify: true)
+        return finish(reason, notify: true, flushSessionEnd: sent && reason == .hostGoServiceTimeout)
     }
 
     public func menuStatus(goService: HostGoServiceConnectionState, now: ContinuousClock.Instant = .now) -> HostMenuStatus {
@@ -1291,8 +1316,12 @@ public enum HostSessionState: Equatable, Sendable {
         return cleanupTask
     }
 
-    private func finish(_ reason: DisconnectReason, notify: Bool, awaitRemoteEnd: Bool = false) -> Task<Void, Never>? {
+    private func finish(
+        _ reason: DisconnectReason, notify: Bool, awaitRemoteEnd: Bool = false, flushSessionEnd: Bool = false
+    ) -> Task<Void, Never>? {
         guard let id = session?.id ?? admission?.id else { return nil }
+        goServiceOutage?.timer.cancel()
+        goServiceOutage = nil
         // The Go service may deliver the remote end after local media and input cleanup.
         if awaitRemoteEnd, sessionTiming != nil { sessionAwaitingEndReasonID = id }
         admission?.task.cancel()
@@ -1305,7 +1334,7 @@ public enum HostSessionState: Equatable, Sendable {
         }
         sessionDisconnected(reason)
         let previousCleanup = cleanupTask
-        let captureStop = stopSession()
+        let captureStop = stopSession(flushSessionEnd: flushSessionEnd)
         if notify {
             let reported = reason.reportedToGoService
             let task = Task { [send] in
@@ -1407,7 +1436,7 @@ public enum HostSessionState: Equatable, Sendable {
         }
     }
 
-    private func stopSession() -> Task<Void, Never>? {
+    private func stopSession(flushSessionEnd: Bool = false) -> Task<Void, Never>? {
         guard let current = session else { return nil }
         captureSink?.stopAcceptingFrames()
         captureSink = nil
@@ -1451,7 +1480,7 @@ public enum HostSessionState: Equatable, Sendable {
         if let capture, let sampling, let peer = current.peer as? any HostSessionPeer {
             let counts = capture.frameCounts
             let endedAt = ContinuousClock.now
-            let finalReport = current.close(readFinalHostStatistics: true)
+            let finalReport = current.close(readFinalHostStatistics: true, flushSessionEnd: flushSessionEnd)
             finalStatistics = Task { [weak self] in
                 let report = await finalReport?.value
                 let summary = sampling.summary(
@@ -1464,8 +1493,9 @@ public enum HostSessionState: Equatable, Sendable {
                 )
             }
         } else {
-            current.close()
-            finalStatistics = nil
+            finalStatistics = current.close(flushSessionEnd: flushSessionEnd).map { closing in
+                Task { _ = await closing.value }
+            }
         }
 
         guard let capture else { return finalStatistics }

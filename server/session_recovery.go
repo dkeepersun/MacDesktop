@@ -37,7 +37,7 @@ func validEndReason(role deviceRole, reason disconnectReason) bool {
 	case reasonPeerEnded, reasonNetworkInterrupted, reasonRelayNotConfigured, reasonRelayUnreachable:
 		return true
 	case reasonSharedDisplayChanged, reasonHostDisconnected, reasonHostEndedSession, reasonHostUpdating,
-		reasonNetworkPathChanged, reasonHostScreenRecordingMissing, reasonHostAccessibilityMissing,
+		reasonHostGoServiceTimeout, reasonNetworkPathChanged, reasonHostScreenRecordingMissing, reasonHostAccessibilityMissing,
 		reasonHostPermissionsMissing:
 		return role == roleHost
 	default:
@@ -240,21 +240,34 @@ func (s *signaling) endSession(current *session, sender deviceID, message sessio
 // endpoint may reconnect with no active claim after its input channel closes.
 func (s *signaling) recordSessionEnd(sender, other deviceID, message sessionEnded) {
 	entry := s.devices[sender]
-	if counterpart := s.devices[other]; counterpart != nil && !s.mayShareSession(sender, other) {
+	counterpart := s.devices[other]
+	if counterpart != nil && !s.mayShareSession(sender, other) {
 		// Sessions only run within one account, or with a host a share code grants; a report naming
 		// any other device is ignored.
+		return
+	}
+	if message.Reason == reasonHostGoServiceTimeout &&
+		(counterpart == nil || !s.rememberHostGoServiceTimeout(sender, other, message.SessionID)) {
 		return
 	}
 	if entry.endReports == nil {
 		entry.endReports = make(map[deviceID]sessionEnded)
 	}
 	entry.endReports[other] = message
-	if counterpart := s.devices[other]; counterpart != nil && counterpart.peer != nil {
+	if counterpart != nil && counterpart.peer != nil {
 		counterpart.peer.deliverSessionEnd(sender, message)
 	}
 }
 
 func (s *signaling) recordLateEnd(sender deviceID, message sessionEnded) {
+	if message.Reason == reasonHostGoServiceTimeout {
+		for _, ended := range s.recentSessions {
+			if ended.id == message.SessionID && ended.host == sender {
+				s.recordSessionEnd(sender, ended.controller, message)
+				return
+			}
+		}
+	}
 	// A fresh service records an uncorroborated claim in the name of the peer
 	// that registered without one, so that peer's explicit reason replaces it.
 	for otherID, previous := range s.devices[sender].endReports {

@@ -9560,6 +9560,49 @@ private func steadyRelayedReport(_ sessionID: String) -> SessionStats {
     #expect(try await !fixture.controller.reconnectEndedSession())
 }
 
+private enum HostGoServiceTimeoutDelivery: CaseIterable {
+    case input, inputClosing, signaling, signalingAfterReconnectExpires
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: HostGoServiceTimeoutDelivery.allCases)
+@MainActor private func hostGoServiceTimeoutEndsControllerSessionWithoutRetry(delivery: HostGoServiceTimeoutDelivery) async throws {
+    let clock = ReconnectClock()
+    let fixture = try await ControllerFixture(now: { clock.now }, sleepUntil: clock.sleep)
+    defer { fixture.connection.finish() }
+    try await fixture.startSession(openInput: true)
+    await fixture.peer.onPathChange?(.direct)
+    switch delivery {
+    case .input:
+        fixture.peer.onInput?(.sessionEnded(.hostGoServiceTimeout))
+    case .inputClosing:
+        fixture.peer.onInput?(.closed)
+        fixture.peer.onInput?(.sessionEnded(.hostGoServiceTimeout))
+    case .signaling:
+        try await fixture.connection.deliver(SignalingMessage(.sessionEnded(
+            sessionID: "session-1", reason: .hostGoServiceTimeout
+        )))
+    case .signalingAfterReconnectExpires:
+        // If SCTP lost the notice, signaling can still deliver the host's reason after recovery.
+        await fixture.peer.onPathChange?(.failed)
+        clock.advance(to: 60)
+        try #require(await waitFor(loopbackHangLimit) { fixture.controller.state == .disconnected(.reconnectTimedOut) })
+        try await fixture.connection.deliver(SignalingMessage(.sessionEnded(
+            sessionID: "another", reason: .hostGoServiceTimeout
+        )))
+        #expect(fixture.controller.state == .disconnected(.reconnectTimedOut))
+        try await fixture.connection.deliver(SignalingMessage(.sessionEnded(
+            sessionID: "session-1", reason: .hostGoServiceTimeout
+        )))
+    }
+    await fixture.peer.onPathChange?(.failed)
+    #expect(fixture.controller.state == .disconnected(.hostGoServiceTimeout))
+    #expect(fixture.controller.sessionEndScreen?.title == "已断开（主机连续 10 分钟连不上 Go 服务）")
+    #expect(fixture.controller.reconnectStartedAt == nil)
+    #expect(fixture.connection.sentEndReasons.allSatisfy { $0 == .networkInterrupted })
+    #expect(fixture.connection.requestedHosts.count == 1)
+    #expect(await fixture.controller.shutdown(afterLastWindowClosed: true) == nil)
+}
+
 private enum HostUpdateEnd: CaseIterable {
     /// The owner chose to install now during a session: the host says why over the input channel.
     case overTheInputChannel

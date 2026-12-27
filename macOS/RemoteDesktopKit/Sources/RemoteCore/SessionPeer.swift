@@ -12,7 +12,7 @@ public enum InputChannelEvent: Sendable {
     case sessionVideo(SessionVideoRequest)
     case hostCaptureStatus(HostCaptureStatus)
     /// The other end ended the session on purpose and is closing its peer. A host gives its reason: `peerEnded`,
-    /// `hostDisconnected` (DKS-483) or `hostUpdating` (DKS-595); a controller gives none.
+    /// `hostDisconnected`, `hostUpdating` or `hostGoServiceTimeout`. A controller gives no reason.
     case sessionEnded(DisconnectReason?)
     case closed
 }
@@ -275,7 +275,9 @@ public typealias SendSignalingMessage = @MainActor (SignalingMessage) async thro
     }
 
     @discardableResult
-    package func close(readFinalHostStatistics: Bool = false) -> Task<PeerStatistics?, Never>? {
+    package func close(
+        readFinalHostStatistics: Bool = false, flushSessionEnd: Bool = false
+    ) -> Task<PeerStatistics?, Never>? {
         guard !closed else { return nil }
         closed = true
         negotiation?.cancel()
@@ -286,6 +288,18 @@ public typealias SendSignalingMessage = @MainActor (SignalingMessage) async thro
         candidateSender?.cancel()
         candidateSender = nil
         closeClipboardTransfer()
+        if flushSessionEnd {
+            // Input, capture and transfers have stopped. Briefly keep the transport open for
+            // SCTP to deliver the queued notice, even if the controller never responds.
+            return Task {
+                try? await Task.sleep(for: .milliseconds(300))
+                return await closePeer(readFinalHostStatistics: readFinalHostStatistics)?.value
+            }
+        }
+        return closePeer(readFinalHostStatistics: readFinalHostStatistics)
+    }
+
+    private func closePeer(readFinalHostStatistics: Bool) -> Task<PeerStatistics?, Never>? {
         if readFinalHostStatistics, let host = peer as? any HostSessionPeer {
             return host.closeWithFinalStatistics()
         }
