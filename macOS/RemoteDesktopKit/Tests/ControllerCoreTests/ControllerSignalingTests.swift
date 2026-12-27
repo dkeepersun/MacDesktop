@@ -8711,7 +8711,7 @@ private let accountHost = Device(role: .host, name: "Mac mini", installationID: 
 
     for (status, label) in [
         (HostStatus.localUserActive, "有人在用"), (.screenLocked, "已锁屏"),
-        (.screenRecordingMissing, "无法显示画面"), (.accessibilityMissing, "只能看"),
+        (.screenRecordingMissing, "无法显示画面"), (.accessibilityMissing, "缺少授权"),
     ] {
         try await connection.deliver(SignalingMessage(.deviceList([host([status])])))
         #expect(labels() == [label])
@@ -8729,9 +8729,10 @@ private let accountHost = Device(role: .host, name: "Mac mini", installationID: 
     // Several at once: the one that matters most first, each with what to do about it.
     try await connection.deliver(SignalingMessage(.deviceList([host([.accessibilityMissing, .screenLocked])])))
     let card = controller.hostCardStatus(for: try #require(controller.hosts.first))
-    #expect(card.map(\.label) == ["已锁屏", "只能看"])
+    #expect(card.map(\.label) == ["已锁屏", "缺少授权"])
     #expect(card.first?.hint == HostCaptureInterruption.screenLocked.fullGuidance)
-    #expect(card.last?.hint.contains("辅助功能") == true)
+    #expect(card.last?.summary == "辅助功能授权前无法连接。")
+    #expect(card.last?.hint == "主机缺少辅助功能权限，授权前无法连接。请在 Mac mini 上打开主机窗口授权。")
 
     // Each label after a symbol of its own, so it does not rest on its colour alone (DKS-548 I2).
     try await connection.deliver(SignalingMessage(.deviceList([host(
