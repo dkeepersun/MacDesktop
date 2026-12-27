@@ -8534,7 +8534,7 @@ private let accountHost = Device(role: .host, name: "Mac mini", installationID: 
 /// Signs in, connects, receives the host and starts a session on the first connection.
 @MainActor private func signedInSession(
     _ keychain: ControllerCredentialStorage, clock: ReconnectClock, peer: AnswerPeer,
-    fileTransfers: FileTransferConfiguration? = nil
+    fileTransfers: FileTransferConfiguration? = nil, nextConnection: FakeSignalingConnection? = nil
 ) async throws -> (ControllerSessionEngine, AccountSignIn, FakeSignalingConnection, () -> Int) {
     let account = makeControllerAccount(keychain)
     await account.signIn(email: "owner@example.com", password: "correct horse battery")
@@ -8542,7 +8542,7 @@ private let accountHost = Device(role: .host, name: "Mac mini", installationID: 
     var connections = 0
     let controller = makeAccountController(account, clock: clock, peer: peer, fileTransfers: fileTransfers) {
         connections += 1
-        return connections == 1 ? first : FakeSignalingConnection()
+        return connections == 1 ? first : nextConnection ?? FakeSignalingConnection()
     }
     controller.connect(to: accountServer)
     try await first.waitForRegistration()
@@ -8553,18 +8553,29 @@ private let accountHost = Device(role: .host, name: "Mac mini", installationID: 
     return (controller, account, first, { connections })
 }
 
-@Test(.timeLimit(.minutes(1)), arguments: [false, true])
-@MainActor func rejectedCredentialEndsTheSessionAndAsksToSignInWithoutRetrying(transferringFiles: Bool) async throws {
+private enum CredentialRejection: CaseIterable {
+    case noTransfer, duringTransfer, afterHostEnds, afterUserClosesEndScreen
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: CredentialRejection.allCases)
+@MainActor private func rejectedCredentialEndsTheSessionAndAsksToSignInWithoutRetrying(
+    _ rejection: CredentialRejection
+) async throws {
     let keychain = ControllerCredentialStorage()
     let clock = ReconnectClock()
     let peer = AnswerPeer()
     let directory = try makeFileTransferTestDirectory()
     defer { try? FileManager.default.removeItem(at: directory) }
     let files = FileTransferConfiguration(receivingFolder: LocalReceivingFolder(directory: directory, owner: .controller))
+    let replacement = FakeSignalingConnection()
     let (controller, account, connection, connections) = try await signedInSession(
-        keychain, clock: clock, peer: peer, fileTransfers: files
+        keychain, clock: clock, peer: peer, fileTransfers: files, nextConnection: replacement
     )
-    defer { connection.finish() }
+    defer {
+        connection.finish()
+        replacement.finish()
+    }
+    let transferringFiles = rejection != .noTransfer
     if transferringFiles {
         peer.onInput?(.opened)
         let channel = peer.clipboardChannel
@@ -8575,19 +8586,31 @@ private let accountHost = Device(role: .host, name: "Mac mini", installationID: 
         try #require(controller.transferPresentation.activeFiles.count == 1)
     }
 
-    connection.finish(throwing: .credentialRejected)
+    let hostEndedFirst = rejection == .afterHostEnds || rejection == .afterUserClosesEndScreen
+    let notice = "有 2 个文件或文件夹没有传完，请重新发送。"
+    if hostEndedFirst {
+        try await connection.deliver(SignalingMessage(.sessionEnded(sessionID: "session-1", reason: .hostDisconnected)))
+        #expect(controller.sessionEndScreen?.detail?.contains(notice) == true)
+        if rejection == .afterUserClosesEndScreen { controller.sessionWindowClosed() }
+        connection.finish(throwing: .deviceRemoved)
+        try #require(await waitFor(loopbackHangLimit) { controller.serverStatus == .reconnecting })
+        clock.advance(to: 1)
+        try await replacement.waitForRegistration()
+        replacement.finish(throwing: .credentialRejected)
+    } else {
+        connection.finish(throwing: .credentialRejected)
+    }
     try #require(await waitFor(loopbackHangLimit) { controller.serverStatus == .failed(.credentialRejected) })
     #expect(keychain.credential == nil)
     guard case let .signedOut(reason?) = account.state else {
         Issue.record("the sign-in should explain why it signed out: \(account.state)")
         return
     }
-    #expect(controller.state == .disconnected(.controllerDisconnected))
+    #expect(controller.state == .disconnected(hostEndedFirst ? .hostDisconnected : .controllerDisconnected))
     #expect(peer.closed)
     #expect(controller.hosts.isEmpty)
     #expect(controller.startupPhase == .signIn)
-    let notice = "有 2 个文件或文件夹没有传完，请重新发送。"
-    #expect(reason.contains(notice) == transferringFiles)
+    #expect(reason.contains(notice) == (transferringFiles && rejection != .afterUserClosesEndScreen))
     controller.sessionWindowClosed()
     #expect(account.state == .signedOut(reason: reason))
     #expect(controller.sessionEndScreen?.detail?.contains(notice) != true)
@@ -8596,7 +8619,7 @@ private let accountHost = Device(role: .host, name: "Mac mini", installationID: 
     controller.connect(to: accountServer)
     clock.advance(to: 120)
     try await Task.sleep(for: .milliseconds(200))
-    #expect(connections() == 1)
+    #expect(connections() == (hostEndedFirst ? 2 : 1))
     #expect(controller.serverStatus == .failed(.credentialRejected))
 }
 

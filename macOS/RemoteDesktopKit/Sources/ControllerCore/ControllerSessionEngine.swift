@@ -1349,10 +1349,7 @@ enum MouseInputDropReason: String {
                 // Retrying with the same credential would be refused forever: sign in again instead.
                 // Forget only that credential; a sign-in may have replaced it meanwhile.
                 if let account, account.credential?.credential == credential {
-                    let sessionWasInterrupted = state.active || state == .disconnected(.controllerDisconnected)
-                    let notice = sessionWasInterrupted
-                        ? unfinishedFileTransferNotice(unfinishedFileTransfersIncludingPeer)
-                        : nil
+                    let notice = unfinishedFileTransferNotice(unfinishedFileTransfersIncludingPeer)
                     account.credentialRejected(fileTransferNotice: notice)
                 }
                 if registeredCredential == credential { registeredCredential = nil }
@@ -2053,6 +2050,7 @@ enum MouseInputDropReason: String {
         sessionWindowVisible = true
         sessionWindowStaysHidden = false
         fullScreenPicture = nil
+        unfinishedFileTransfers = UnfinishedFileTransfers()
         _ = endUserSession()
     }
 
