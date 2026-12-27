@@ -32,7 +32,8 @@ is larger than 128 MiB; when systemctl cannot tell whether the Go service is run
 Run DNS-01 certificate issuance/renewal and publish the certificate pair.
 Restart mac-desktop.service and mac-desktop-turn.service and wait for HTTPS, TURN, and TURN over TLS.
 Enable both services and the certificate timer.
---rollback restores the most recent backup (or the given one) and restarts the services and the log timer.
+--rollback saves a separate pre-rollback snapshot, restores the most recent pre-upgrade backup
+(or the given archive), and restarts the services and the log timer.
 --uninstall (uninstall.sh) stops and disables the services and the timers, removes the units, the tmpfiles rule,
 coturn's log directory and /usr/local/lib/mac-desktop, and keeps the configuration, data, certificates,
 backups, and system users.
@@ -129,6 +130,8 @@ if [[ ${1:-} == --rollback ]]; then
     [[ $# -le 2 ]] || fail "$usage"
     [[ $(uname -s) == Linux && $(id -u) == 0 ]] || fail 'rollback requires root on Linux with systemd'
     umask 077
+    exec 9>"$config_dir/.install.lock"
+    flock -x 9
     if [[ $# == 2 ]]; then
         backup=$2
     else
@@ -137,16 +140,41 @@ if [[ ${1:-} == --rollback ]]; then
     fi
     [[ -f $backup ]] || fail "no backup to restore in $backup_dir"
     tar -tzf "$backup" >/dev/null 2>&1 || fail "$backup is not a readable backup; nothing was changed"
-    exec 9>"$config_dir/.install.lock"
-    flock -x 9
     # Keep what is being replaced, in case the rollback itself has to be undone.
-    archive_installation "$backup_dir/pre-rollback.tar.gz"
+    stamp=$(date -u +%Y%m%dT%H%M%SZ)
+    sequence=0
+    snapshots=()
+    for archive in "$backup_dir"/pre-rollback-*.tar.gz; do
+        [[ -f $archive && ${archive##*/} =~ ^pre-rollback-([0-9]{8}T[0-9]{6}Z)-([0-9]{6})\.tar\.gz$ ]] || continue
+        snapshots+=("$archive")
+        if [[ ${BASH_REMATCH[1]} == "$stamp" ]]; then
+            sequence=$((10#${BASH_REMATCH[2]} + 1))
+        fi
+    done
+    while snapshot=$(printf '%s/pre-rollback-%s-%06d.tar.gz' "$backup_dir" "$stamp" "$sequence") &&
+          [[ -e $snapshot || -L $snapshot || -e $snapshot.partial || -L $snapshot.partial ]]; do
+        sequence=$((sequence + 1))
+    done
+    archive_installation "$snapshot"
+    snapshots+=("$snapshot")
+    excess=$(( ${#snapshots[@]} - keep_backups ))
+    for archive in "${snapshots[@]}"; do
+        (( excess > 0 )) || break
+        [[ $archive == "$snapshot" || $archive -ef $backup ]] && continue
+        rm -f -- "$archive"
+        excess=$((excess - 1))
+    done
     units=(mac-desktop.service mac-desktop-turn.service mac-desktop-certificate.timer "$log_timer")
     systemctl stop "$log_timer" "${log_timer%.timer}.service" mac-desktop-certificate.timer \
         mac-desktop-certificate.service mac-desktop.service mac-desktop-turn.service
     # If the restore stops halfway, bring the services back rather than leave them down.
     trap 'systemctl enable --now "${units[@]}" >/dev/null 2>&1 || true' EXIT
-    tar -xpPzf "$backup"
+    restore_args=(-xpPzf "$backup")
+    # Keep the installed recovery command usable after restoring a release with an older installer.
+    if [[ -f $install_dir/install.sh ]]; then
+        restore_args+=(--exclude "$install_dir/install.sh")
+    fi
+    tar "${restore_args[@]}"
     rm -f -- "$in_progress"
     # A certificate renewed after the backup leaves a version directory nothing points to.
     current=$(readlink -- "$config_dir/tls/current" 2>/dev/null || true)
@@ -162,7 +190,7 @@ if [[ ${1:-} == --rollback ]]; then
         systemctl is-active --quiet "$unit" ||
             fail "$unit is not running after restoring $backup; see journalctl -u $unit"
     done
-    printf 'install: restored %s (the replaced state is in %s)\n' "$backup" "$backup_dir/pre-rollback.tar.gz" >&2
+    printf 'install: restored %s (the replaced state is in %s)\n' "$backup" "$snapshot" >&2
     exit 0
 fi
 

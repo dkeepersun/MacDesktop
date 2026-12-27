@@ -566,7 +566,8 @@ class DeploymentTest(unittest.TestCase):
         self.assertEqual(os.readlink(tls / "current"), "version.old")
         self.assertFalse((tls / "version.new").exists())
         self.assertFalse((self.installed / ".upgrade-in-progress").exists())
-        with tarfile.open(self.backups / "pre-rollback.tar.gz") as replaced:
+        [snapshot] = self.backups.glob("pre-rollback-*.tar.gz")
+        with tarfile.open(snapshot) as replaced:
             server = next(m for m in replaced.getmembers() if m.name.endswith("lib/mac-desktop/server"))
             self.assertEqual(replaced.extractfile(server).read(), b"broken server 3")
         calls = self.systemctl_calls()
@@ -575,6 +576,99 @@ class DeploymentTest(unittest.TestCase):
         self.assertIn("enable --now mac-desktop.service mac-desktop-turn.service "
                       "mac-desktop-certificate.timer mac-desktop-turn-log.timer", calls)
         self.assertEqual(calls[-1], "is-active --quiet mac-desktop-turn.service")
+
+    def test_rollback_can_restore_the_state_it_replaced(self):
+        def rollback(*arguments):
+            return subprocess.run(
+                ["bash", str(self.installed / "install.sh"), "--rollback", *arguments],
+                env={**self.environment, "TEST_TURN_ACTIVE": "1"},
+                capture_output=True, text=True, timeout=30,
+            )
+
+        self.assertEqual(self.install().returncode, 0)
+        (self.installed / "install.sh").write_text("echo old installer >&2\nexit 75\n")
+        self.state.mkdir(parents=True)
+        for name in ("accounts.json", "devices.json"):
+            (self.state / name).write_text(f"{name} before upgrade")
+        (self.inputs / "server").write_text("server before rollback")
+        self.assertEqual(self.install().returncode, 0)
+        for name in ("accounts.json", "devices.json"):
+            (self.state / name).write_text(f"{name} before rollback")
+        with Path(self.environment["BASH_ENV"]).open("a") as env:
+            env.write("date() { printf '%s\\n' 20261227T012240Z; }\n")
+
+        result = rollback()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.installed / "server").read_text(), "server")
+        [snapshot] = self.backups.glob("pre-rollback*.tar.gz")
+        self.assertIn(f"the replaced state is in {snapshot}", result.stderr)
+        original_snapshot = snapshot.read_bytes()
+
+        result = rollback(str(snapshot))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.installed / "server").read_text(), "server before rollback")
+        for name in ("accounts.json", "devices.json"):
+            self.assertEqual((self.state / name).read_text(), f"{name} before rollback")
+        self.assertEqual(snapshot.read_bytes(), original_snapshot)
+        snapshots = sorted(self.backups.glob("pre-rollback-20261227T012240Z-*.tar.gz"))
+        self.assertEqual(len(snapshots), 2)
+        self.assertIn(f"the replaced state is in {snapshots[-1]}", result.stderr)
+        with tarfile.open(snapshots[-1]) as replaced:
+            self.assertEqual(replaced.extractfile(str(self.installed / "server")).read(), b"server")
+
+    def test_rollback_rotates_only_its_snapshots_and_keeps_the_restore_source(self):
+        self.assertEqual(self.install().returncode, 0)
+        (self.inputs / "server").write_text("upgraded server")
+        self.assertEqual(self.install().returncode, 0)
+        [upgrade_backup] = self.backup_archives()
+        backup_contents = upgrade_backup.read_bytes()
+        legacy = self.backups / "pre-rollback.tar.gz"
+        legacy.write_bytes(backup_contents)
+        stamp = "20261227T012240Z"
+        with Path(self.environment["BASH_ENV"]).open("a") as env:
+            env.write(f"date() {{ printf '%s\\n' {stamp}; }}\n")
+        snapshots = [self.backups / f"pre-rollback-{stamp}-{n:06d}.tar.gz" for n in range(8)]
+        for snapshot in snapshots[:5]:
+            snapshot.write_bytes(backup_contents)
+        source_alias = self.root / "backup to restore.tar.gz"
+        source_alias.symlink_to(snapshots[0])
+
+        result = self.install_bundle("--rollback", str(source_alias), TEST_TURN_ACTIVE="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.installed / "server").read_text(), "server")
+        self.assertEqual(snapshots[0].read_bytes(), backup_contents)
+        self.assertEqual(sorted(self.backups.glob("pre-rollback-*.tar.gz")),
+                         [snapshots[0], *snapshots[2:6]])
+
+        for _ in range(2):
+            result = self.install_bundle("--rollback", TEST_TURN_ACTIVE="1")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(f"restored {upgrade_backup} (", result.stderr)
+        self.assertEqual(sorted(self.backups.glob("pre-rollback-*.tar.gz")), snapshots[3:])
+        self.assertEqual(upgrade_backup.read_bytes(), backup_contents)
+        self.assertEqual(legacy.read_bytes(), backup_contents)
+
+        upgrade_backup.unlink()
+        result = self.install_bundle("--rollback", TEST_TURN_ACTIVE="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("no backup to restore", result.stderr)
+
+    def test_rollback_can_restore_a_readable_archive_left_by_an_interrupted_write(self):
+        self.installed.mkdir(parents=True)
+        server = self.installed / "server"
+        server.write_text("server in interrupted snapshot")
+        self.backups.mkdir(parents=True)
+        archive = self.backups / "pre-rollback-20261227T012240Z-000000.tar.gz.partial"
+        subprocess.run(["tar", "-czPf", str(archive), str(server)], check=True)
+        original = archive.read_bytes()
+        server.write_text("server before rollback")
+        with Path(self.environment["BASH_ENV"]).open("a") as env:
+            env.write("date() { printf '%s\\n' 20261227T012240Z; }\n")
+
+        result = self.install_bundle("--rollback", str(archive), TEST_TURN_ACTIVE="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(server.read_text(), "server in interrupted snapshot")
+        self.assertEqual(archive.read_bytes(), original)
 
     def test_retrying_a_failed_upgrade_keeps_the_last_good_backup(self):
         self.assertEqual(self.install().returncode, 0)

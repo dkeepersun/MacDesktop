@@ -198,7 +198,7 @@ Go 服务将设备登记（以及以后的账号数据）保存到 `MAC_DESKTOP_
 
 事件日志的写盘量有上限（DKS-530），不会把和 `accounts.json`、`devices.json` 同一块的盘写满：每个日期文件最多 50 MB，达到后写一条「事件文件已满」，当天之后的事件只计数，在「事件」页显示没保存的条数。登录失败不用登录就能造成，每天最多只能占其中 20 MB（DKS-540），用完后只计数，剩下的空间留给登录成功、设备上下线、会话和 admin 的操作，所以匿名流量挤不掉当天的审计记录。不计入登录限速的失败（被限速、设备凭证失效、没有设备凭证等，谁都能反复触发）每个来源 IP 和原因每分钟只写第一条，下一分钟补一条带次数的记录；同一分钟里来源超过 4096 个时，多出来的合成一条「其他地址」。客户端填的设备名只留可打印字符，登录失败里最多 64 个字符。磁盘写满或目录不可写时，Go 服务只在日志里记一条 `event log: …`，信令和管理台照常工作，只是这段时间的事件没有保存。
 
-`events/` 跟着数据目录走：升级前的备份、`--rollback` 和卸载保留的规则都和 `devices.json`、`accounts.json` 一样（见上面「安装过程」里的备份和下面的「回滚」）。**备份里的事件文件不受 30 天保留期限制**：最近 5 份升级备份和 `pre-rollback.tar.gz` 里，可能还有早于 30 天的邮箱和 IP，要按个人数据的保留要求处理这些备份（不再需要时从 `/var/backups/mac-desktop` 删掉）。回滚把旧的日期文件放回 `events/` 后，Go 服务启动时会把超出 30 天的那些删掉。
+`events/` 跟着数据目录走：升级前的备份、`--rollback` 和卸载保留的规则都和 `devices.json`、`accounts.json` 一样（见上面「安装过程」里的备份和下面的「回滚」）。**备份里的事件文件不受 30 天保留期限制**。升级备份和回滚前的快照里可能还有早于 30 天的邮箱和 IP，要按个人数据的保留要求处理这些备份（不再需要时从 `/var/backups/mac-desktop` 删掉）。回滚把旧的日期文件放回 `events/` 后，Go 服务启动时会把超出 30 天的那些删掉。
 
 ### 管理台的中继流量（DKS-514）
 
@@ -389,9 +389,19 @@ sudo journalctl -u "mac-desktop*" --since "<部署时间>" --no-pager |
 scripts/deploy-ec2.sh --rollback ec2-user@desktop.dkeepersun.com
 ```
 
-它在 EC2 上执行安装时留在程序目录里的 `sudo bash /usr/local/lib/mac-desktop/install.sh --rollback`，不依赖部署包。脚本先检查备份能否读取，读不了就什么都不改；然后把当前状态另存为 `/var/backups/mac-desktop/pre-rollback.tar.gz`，停掉日志定时器、证书定时器、正在执行的续期和两个服务，恢复最近一份备份，删掉备份之后续期产生、已不再使用的证书目录，重读单元，再启动服务和定时器，并确认两个服务在运行。要恢复更早的一份，在 EC2 上执行 `sudo ls /var/backups/mac-desktop` 选定文件，再执行 `sudo bash /usr/local/lib/mac-desktop/install.sh --rollback /var/backups/mac-desktop/<文件名>`。
+它在 EC2 上执行已安装的 `sudo bash /usr/local/lib/mac-desktop/install.sh --rollback`。未指定文件时，脚本只从 `mac-desktop-*.tar.gz` 中选择最近一份升级前的备份。脚本先检查备份能否读取，再把当前状态另存为 `/var/backups/mac-desktop/pre-rollback-<UTC 时间>-<六位序号>.tar.gz`。连续回滚各自保存一份，同一秒内的序号递增。回滚快照单独轮转，最多保留 5 份，清理时保留新快照和本次指定的恢复源。
 
-回滚会把数据目录 `/var/lib/mac-desktop` 和 ACME 状态一起退回备份时的样子：备份之后新登记的设备和账号数据会被旧文件覆盖，之后新增的文件不会删除。事件日志也一样：备份时已有的日期文件退回备份时的内容（那一天备份之后的事件会丢掉），备份之后新建的日期文件保留，30 天后照常自动删除。需要找回被覆盖的数据时，从 `pre-rollback.tar.gz` 里取。回滚之后检查服务状态和日志（见上一节）。
+保存快照后，脚本停掉日志定时器、证书定时器、正在执行的续期和两个服务，恢复选定的备份，清理备份后续期产生且已不使用的证书目录，再重读单元并启动、检查服务。已安装的 `install.sh` 保持原版本，以便恢复旧版后还能用同一命令撤销回滚。
+
+撤销回滚时，把成功信息里 `the replaced state is in` 后面的快照路径传给 `--rollback`。例如，在 EC2 上执行：
+
+```bash
+sudo bash /usr/local/lib/mac-desktop/install.sh --rollback /var/backups/mac-desktop/pre-rollback-20261227T012240Z-000000.tar.gz
+```
+
+要恢复其他备份，可在 EC2 上用 `sudo ls /var/backups/mac-desktop` 选择文件。以前生成的 `pre-rollback.tar.gz` 仍可显式指定。
+
+回滚会恢复备份里的程序、账号、设备登记、事件日志和 ACME 状态。备份中已有的文件会覆盖当前版本，之后新增的文件保留。例如，备份时已有的事件日志日期文件会退回备份时的内容，之后新建的日期文件继续按 30 天期限清理。需要单独找回被覆盖的数据时，可从对应回滚快照里取。回滚后检查服务状态和日志（见上一节）。
 
 ### admin 被锁在外面
 
