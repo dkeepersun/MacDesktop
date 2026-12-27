@@ -5151,6 +5151,94 @@ private func writeSparseFile(at url: URL, byteCount: Int) throws {
     #expect(controller.beginFileDrag())
 }
 
+@Test(.timeLimit(.minutes(1)), arguments: [false, true])
+@MainActor func fileTransferInterruptionNoticeSurvivesAutomaticReconnect(channelClosesFirst: Bool) async throws {
+    let directory = try makeFileTransferTestDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let source = directory.appendingPathComponent("outgoing.txt")
+    try Data([1]).write(to: source)
+    let files = FileTransferConfiguration(receivingFolder: LocalReceivingFolder(directory: directory, owner: .controller))
+    let clock = ReconnectClock()
+    let connection = FakeSignalingConnection()
+    defer { connection.finish() }
+    let original = AnswerPeer()
+    let replacement = AnswerPeer()
+    var peers = [original, replacement]
+    let host = Device(role: .host, name: "Mac mini", installationID: "mini-1", online: true)
+    let controller = ControllerSessionEngine(
+        name: "MacBook", installationID: "install-1", makePeer: { _, _ in peers.removeFirst() },
+        access: FakeControllerPermissionAccess(), makeConnection: { _ in connection }, keyboard: FakeKeyboardTap(),
+        now: { clock.now }, sleepUntil: clock.sleep, clipboard: SessionTestClipboard(), fileTransfers: files
+    )
+    controller.connect(to: "server")
+    try await connection.waitForRegistration()
+    try await connection.deliver(SignalingMessage(.deviceList([host])))
+    try #require(await controller.requestSession(with: host))
+    try await connection.deliver(SignalingMessage(.sessionStarted(sessionID: "original", iceServers: [])))
+    original.onInput?(.opened)
+    await original.onPathChange?(.direct)
+    controller.setSessionPictureReady(true)
+    let channel = original.clipboardChannel
+    channel.open()
+    try channel.acknowledgeClipboardPolicy()
+    channel.bufferedAmount = 512 * 1024
+    try #require(controller.beginFileDrag())
+    try #require(controller.dropFiles([source]))
+    try channel.receive(TransferControl(.fileStart, id: UUID(), byteCount: 1, manifestByteCount: 48, revision: 1))
+    try #require(await waitFor(loopbackHangLimit) { controller.transferPresentation.activeFiles.count == 2 })
+
+    if channelClosesFirst {
+        channel.close()
+        channel.close()
+        #expect(controller.transferPresentation.activeFiles.isEmpty)
+        #expect(controller.fileTransferInterruptionNotice == nil)
+    }
+    await original.onPathChange?(.networkPathChanged)
+    #expect(controller.state == .reconnecting)
+    #expect(controller.transferPresentation.activeFiles.isEmpty)
+    let notice = "连接中断，2 个文件传输没有完成，请重新发送"
+    #expect(controller.fileTransferInterruptionNotice == notice)
+
+    clock.advance(to: 1)
+    try #require(await waitFor(loopbackHangLimit) { connection.requestedHosts.count == 2 })
+    try await connection.deliver(SignalingMessage(.sessionStarted(sessionID: "replacement", iceServers: [])))
+    await replacement.onPathChange?(.direct)
+    replacement.onInput?(.opened)
+    controller.setSessionPictureReady(true)
+    replacement.clipboardChannel.open()
+    try replacement.clipboardChannel.acknowledgeClipboardPolicy()
+    #expect(controller.state == .direct)
+    #expect(controller.fileTransferInterruptionNotice == notice)
+
+    await replacement.onPathChange?(.networkPathChanged)
+    #expect(controller.state == .reconnecting)
+    #expect(controller.fileTransferInterruptionNotice == nil)
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: [false, true])
+@MainActor func userEndingSessionDoesNotWarnAboutActiveFileTransfers(closesWindow: Bool) async throws {
+    let directory = try makeFileTransferTestDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let files = FileTransferConfiguration(receivingFolder: LocalReceivingFolder(directory: directory, owner: .controller))
+    let fixture = try await ControllerFixture(clipboard: SessionTestClipboard(), fileTransfers: files)
+    defer { fixture.connection.finish() }
+    try await fixture.startSession(openInput: true)
+    let channel = fixture.peer.clipboardChannel
+    channel.open()
+    try channel.acknowledgeClipboardPolicy()
+    try channel.receive(TransferControl(.fileStart, id: UUID(), byteCount: 1, manifestByteCount: 48, revision: 1))
+    try #require(fixture.controller.transferPresentation.activeFiles.count == 1)
+
+    if closesWindow {
+        fixture.controller.sessionWindowClosed()
+    } else {
+        await fixture.controller.disconnect()
+    }
+    #expect(fixture.controller.state == .disconnected(.peerEnded))
+    #expect(fixture.controller.transferPresentation.activeFiles.isEmpty)
+    #expect(fixture.controller.fileTransferInterruptionNotice == nil)
+}
+
 @Test(.timeLimit(.minutes(1)), arguments: [true, false], [false, true])
 @MainActor func fileCopyKeepsSessionInputIndependentAndDisconnectClearsItsPresentation(
     fromHost: Bool, networkInterrupted: Bool

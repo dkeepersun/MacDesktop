@@ -257,6 +257,7 @@ public enum TransferChannelEvent: Sendable {
     private var highestRevision: UInt64 = 0
     private var clipboardVersion: CopyVersion?
     private var files: FileTransfer?
+    private var fileTransferCountAtChannelClose: Int?
     private var incomingFileCopy: (id: UUID, version: CopyVersion, localChangeAtStart: Int)?
 
     package init(
@@ -315,6 +316,10 @@ public enum TransferChannelEvent: Sendable {
 
     package func cancelFileTransfer(_ id: UUID) {
         files?.cancel(id: id)
+    }
+
+    package var unfinishedFileTransferCount: Int {
+        fileTransferCountAtChannelClose ?? files?.activeTransferCount ?? 0
     }
 
     package var canSendFileDrop: Bool {
@@ -470,7 +475,10 @@ public enum TransferChannelEvent: Sendable {
     private func handle(_ event: TransferChannelEvent) {
         switch event {
         case .opened: start()
-        case .closed: stop()
+        case .closed:
+            // The transfer channel can close before the peer reports a failed path.
+            if poll != nil { fileTransferCountAtChannelClose = files?.activeTransferCount }
+            stop()
         case let .message(data, isBinary):
             guard poll != nil, channel.bufferedAmount != nil else { return }
             if isBinary {
@@ -485,6 +493,7 @@ public enum TransferChannelEvent: Sendable {
 
     private func start() {
         guard poll == nil, channel.bufferedAmount != nil else { return }
+        fileTransferCountAtChannelClose = nil
         resetClipboardBaseline()
         poll = Task { [weak self, sleep] in
             while !Task.isCancelled, let delay = self?.pollDelay {

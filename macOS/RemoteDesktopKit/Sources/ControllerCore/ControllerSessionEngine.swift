@@ -320,6 +320,7 @@ enum MouseInputDropReason: String {
     public private(set) var clipboardSyncStatus: ClipboardSyncStatus = .unavailable
     public let transferPresentation: TransferPresentation
     public var clipboardNotice: String? { transferPresentation.notice }
+    public private(set) var fileTransferInterruptionNotice: String?
     private let saveClipboardSyncPreference: (Bool) -> Void
     @ObservationIgnored private var previousVideoStatistics: PeerStatistics.InboundVideo?
     @ObservationIgnored private var statisticsTask: Task<Void, Never>?
@@ -1408,6 +1409,8 @@ enum MouseInputDropReason: String {
         let elapsed = establishedAt.duration(to: triggeredAt)
         logSessionReconnect("Session reconnect reason=\(reason.rawValue) elapsed=\(elapsed)")
         if !alreadyReconnecting {
+            let count = session?.clipboardTransfer?.unfinishedFileTransferCount ?? 0
+            fileTransferInterruptionNotice = count > 0 ? "连接中断，\(count) 个文件传输没有完成，请重新发送" : nil
             reconnection = Reconnection(
                 startedAt: startedAt, sessionEstablishedAt: establishedAt, sessionIDs: priorSessionIDsUntilInput
             )
@@ -2134,6 +2137,7 @@ enum MouseInputDropReason: String {
     }
 
     private func clearSession() {
+        fileTransferInterruptionNotice = nil
         clearPeer()
         selectedHostID = nil
         sessionRestore = nil

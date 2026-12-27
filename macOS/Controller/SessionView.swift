@@ -320,8 +320,14 @@ struct SessionView<Video: View, Permissions: View>: View {
     }
 
     @ViewBuilder private var transferStatus: some View {
-        if !controller.transferPresentation.activeFiles.isEmpty || controller.clipboardNotice != nil {
+        let showsTransferStatus = !controller.transferPresentation.activeFiles.isEmpty || controller.clipboardNotice != nil
+        let interruption = controller.fileTransferInterruptionNotice
+        if showsTransferStatus || interruption != nil {
             VStack(alignment: .leading, spacing: 6) {
+                if let interruption {
+                    Text(verbatim: interruption)
+                        .font(.callout)
+                }
                 FileTransferRows(presentation: controller.transferPresentation, cancel: controller.cancelFileTransfer)
                 if let notice = controller.clipboardNotice {
                     Text(verbatim: notice)
@@ -332,7 +338,10 @@ struct SessionView<Video: View, Permissions: View>: View {
             .padding(8)
             .frame(maxWidth: 300, alignment: .leading)
             .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
-            .background(controlRegion)
+            .background {
+                if showsTransferStatus { controlRegion }
+            }
+            .allowsHitTesting(showsTransferStatus)
             .padding(8)
         }
     }
