@@ -374,10 +374,31 @@ enum MouseInputDropReason: String {
     private enum KeyboardTapState { case stopped, running, failed }
     private var keyboardTapState = KeyboardTapState.stopped
 
-    /// What the diagnostics export writes about the controller in `app.txt`: its permissions, keyboard capture and the
-    /// test switches of `preferences`, such as `ForceTURNRelay` (DKS-595, DKS-601).
+    /// Permissions, test switches and the settings in effect when the controller exports `app.txt`.
     public func diagnosticAppStatus(preferences: ControllerPreferences) -> [String] {
-        ["辅助功能：\(accessibilityStatus.label)", "键盘捕获：\(keyboardCaptureStatus.label)"] + preferences.diagnosticLines
+        // Connection states may carry arbitrary error text. Export only fixed labels.
+        let connection = switch serverStatus {
+        case .connected: "已连接"
+        case .reconnecting: "正在连接或重连"
+        case .failed(.accountRequired): "未登录"
+        case .failed(.signedOut): "已退出登录"
+        case let .failed(failure) where failure.retriesAutomatically: "连接失败，等待重连"
+        case .failed: "未连接"
+        }
+        let enabledRemaps = sessionSettings.keyRemaps.count(where: \.isEnabled)
+        let shortcutDestination = sessionSettings.sendsSystemShortcuts ? "发给主机" : "留在本机"
+        let scrollDirection = sessionSettings.scrollDirection == .followsSystem ? "跟随本机设置" : "反向"
+        let resolutionMatching = sessionSettings.matchesHostResolutionInFullScreen ? "开" : "关"
+        return ["辅助功能：\(accessibilityStatus.label)", "键盘捕获：\(keyboardCaptureStatus.label)"]
+            + preferences.diagnosticLines + [
+                "系统快捷键：\(shortcutDestination)",
+                "已启用的按键映射：\(enabledRemaps)",
+                "滚动方向：\(scrollDirection)",
+                "滚动速度：\(sessionSettings.scrollSpeed)×",
+                "全屏时让主机分辨率匹配本机屏幕：\(resolutionMatching)",
+                "画面优先：\(videoPriority.title)",
+                "Go 服务连接状态：\(connection)",
+            ]
     }
 
     public var keyboardCaptureStatus: PermissionStatus {

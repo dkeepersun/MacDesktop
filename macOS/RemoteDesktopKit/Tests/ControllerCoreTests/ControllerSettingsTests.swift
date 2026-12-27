@@ -244,11 +244,12 @@ import WebRTC
         videoPriority: SessionVideoPriority = .quality,
         saveVideoPriority: @escaping (SessionVideoPriority) -> Void = { _ in },
         saveKeyboardCapture: @escaping (Bool) -> Void = { _ in },
-        clock: ReconnectClock? = nil
+        clock: ReconnectClock? = nil, account: AccountSignIn? = nil
     ) async throws {
         controller = ControllerSessionEngine(
             name: "MacBook", installationID: "install-1", makePeer: { [peer] _, _ in peer },
-            access: SettingsAccess(), makeConnection: { [connection] _ in connection }, keyboard: keyboard,
+            access: SettingsAccess(), makeConnection: { [connection] _ in connection }, account: account,
+            keyboard: keyboard,
             saveKeyboardCapturePreference: saveKeyboardCapture,
             now: { clock?.now ?? .now },
             sleepUntil: { deadline in
@@ -912,6 +913,53 @@ private let panPicture = CGSize(width: 1000, height: 900)
     #expect(ControllerSettingsPane.allCases.map(\.title) == ["通用", "键盘与鼠标", "画面", "文件与剪贴板", "账号与 Go 服务"])
 }
 
+@Test(.timeLimit(.minutes(1))) @MainActor func exportedControllerDiagnosticsDescribeTheCurrentOperationalSettings() async throws {
+    let preferences = ControllerPreferences(defaults: isolatedDefaults())
+    let storage = ControllerCredentialStorage()
+    let email = "diagnostics-private@example.com"
+    try #require(storage.save(StoredDeviceCredential(
+        credential: "diagnostics-private-credential", accountID: "diagnostics-private-account",
+        email: email, serverAddress: "server"
+    )))
+    let account = AccountSignIn(
+        device: AccountDevice(role: .controller, installationID: "install-1", name: "MacBook"),
+        serverAddress: "server", storage: storage
+    )
+    let session = try await SettingsSession(account: account)
+    defer { session.finish() }
+    let controller = session.controller
+
+    let defaults = try await exportedControllerAppDetails(controller, preferences: preferences)
+    #expect(defaults.contains("\n系统快捷键：发给主机\n"))
+    #expect(defaults.contains("\n已启用的按键映射：0\n"))
+    #expect(defaults.contains("\n滚动方向：跟随本机设置\n"))
+    #expect(defaults.contains("\n滚动速度：1.0×\n"))
+    #expect(defaults.contains("\n全屏时让主机分辨率匹配本机屏幕：关\n"))
+    #expect(defaults.contains("\n画面优先：画质优先\n"))
+    #expect(defaults.contains("\nGo 服务连接状态：已连接\n"))
+    #expect(!defaults.contains("diagnostics-private"))
+
+    controller.sessionSettings = ControllerSessionSettings(
+        sendsSystemShortcuts: false,
+        keyRemaps: [
+            KeyRemap(local: KeyChord(.option, "ArrowLeft"), remote: KeyChord(.command, "ArrowRight")),
+            KeyRemap(isEnabled: false, local: KeyChord(.option, "ArrowUp"), remote: KeyChord(.command, "ArrowDown")),
+        ],
+        scrollDirection: .reversed, scrollSpeed: 2.5, matchesHostResolutionInFullScreen: true
+    )
+    controller.setVideoPriority(.smoothness)
+    await controller.signOut()
+    let changed = try await exportedControllerAppDetails(controller, preferences: preferences)
+    #expect(changed.contains("\n系统快捷键：留在本机\n"))
+    #expect(changed.contains("\n已启用的按键映射：1\n"))
+    #expect(changed.contains("\n滚动方向：反向\n"))
+    #expect(changed.contains("\n滚动速度：2.5×\n"))
+    #expect(changed.contains("\n全屏时让主机分辨率匹配本机屏幕：开\n"))
+    #expect(changed.contains("\n画面优先：流畅优先\n"))
+    #expect(changed.contains("\nGo 服务连接状态：已退出登录\n"))
+    #expect(!changed.contains("Arrow"))
+}
+
 @Test(arguments: [SessionPanMode.followsPointer, .atEdges])
 func panningLeavesAPictureThatFitsTheWindowInPlace(mode: SessionPanMode) {
     let origin = SessionPan.origin(for: mode, pointer: CGPoint(x: 399, y: 1), movement: CGVector(dx: 9, dy: -9),
@@ -930,40 +978,13 @@ func panningLeavesAPictureThatFitsTheWindowInPlace(mode: SessionPanMode) {
     let controller = ControllerSessionEngine(name: "MacBook", installationID: "diagnostics-test", makePeer: { _, _ in
         throw CancellationError()
     }, keyboard: SettingsKeyboard(), displaySleep: RecordingDisplaySleep())
-    let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
-    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
-    defer { try? FileManager.default.removeItem(at: directory) }
-
-    func exportedAppDetails() async throws -> String {
-        let exporter = DiagnosticExporter(role: .controller,
-                                          debugLog: RollingDebugLog(directory: directory.appending(path: "debug"))) {
-            _, _ in .system([])
-        }
-        var result: Result<URL, any Error>?
-        exporter.startExport(to: directory, version: "1.0", build: "1", sessionStatistics: nil,
-                             appStatus: controller.diagnosticAppStatus(preferences: preferences),
-                             serverAddress: "localhost") { result = $0 }
-        await exporter.finishPendingWork()
-        let archive = try #require(result).get()
-        defer { try? FileManager.default.removeItem(at: archive) }
-        let unzip = Process()
-        let output = Pipe()
-        unzip.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
-        unzip.arguments = ["-p", archive.path, "app.txt"]
-        unzip.standardOutput = output
-        try unzip.run()
-        let data = output.fileHandleForReading.readDataToEndOfFile()
-        unzip.waitUntilExit()
-        try #require(unzip.terminationStatus == 0)
-        return String(decoding: data, as: UTF8.self)
-    }
 
     #expect(ControllerPreferences.Key.forceTURNRelay == "ForceTURNRelay")
     #expect(!preferences.forcesTURNRelay)
     let everyPath = try factory.makePeer(iceServers: [], codec: .h264)
     defer { everyPath.close() }
     #expect(WebRTCSessionFactory.iceTransportPolicy(of: everyPath) == .all)
-    let off = try await exportedAppDetails()
+    let off = try await exportedControllerAppDetails(controller, preferences: preferences)
     #expect(off.contains("\nForceTURNRelay：关\n"))
     // The permission lines come first, then the test switches.
     let accessibility = "\n辅助功能：\(controller.accessibilityStatus.label)\n"
@@ -974,5 +995,36 @@ func panningLeavesAPictureThatFitsTheWindowInPlace(mode: SessionPanMode) {
     let relayed = try factory.makePeer(iceServers: [], codec: .h264)
     defer { relayed.close() }
     #expect(WebRTCSessionFactory.iceTransportPolicy(of: relayed) == .relay)
-    #expect(try await exportedAppDetails().contains("\nForceTURNRelay：开（ICE 只走 TURN 中继）\n"))
+    #expect(try await exportedControllerAppDetails(controller, preferences: preferences)
+        .contains("\nForceTURNRelay：开（ICE 只走 TURN 中继）\n"))
+}
+
+@MainActor private func exportedControllerAppDetails(
+    _ controller: ControllerSessionEngine, preferences: ControllerPreferences
+) async throws -> String {
+    let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+    defer { try? FileManager.default.removeItem(at: directory) }
+
+    let exporter = DiagnosticExporter(role: .controller,
+                                      debugLog: RollingDebugLog(directory: directory.appending(path: "debug"))) {
+        _, _ in .system([])
+    }
+    var result: Result<URL, any Error>?
+    exporter.startExport(to: directory, version: "1.0", build: "1", sessionStatistics: nil,
+                         appStatus: controller.diagnosticAppStatus(preferences: preferences),
+                         serverAddress: "localhost") { result = $0 }
+    await exporter.finishPendingWork()
+    let archive = try #require(result).get()
+    defer { try? FileManager.default.removeItem(at: archive) }
+    let unzip = Process()
+    let output = Pipe()
+    unzip.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
+    unzip.arguments = ["-p", archive.path, "app.txt"]
+    unzip.standardOutput = output
+    try unzip.run()
+    let data = output.fileHandleForReading.readDataToEndOfFile()
+    unzip.waitUntilExit()
+    try #require(unzip.terminationStatus == 0)
+    return String(decoding: data, as: UTF8.self)
 }

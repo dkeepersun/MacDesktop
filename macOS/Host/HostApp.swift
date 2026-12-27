@@ -91,14 +91,9 @@ private final class HostStartup: NSObject, NSApplicationDelegate, NSWindowDelega
 
     func exportDiagnostics() {
         guard !isTerminating else { return }
-        let permissions = engine.permissions
         diagnostics.exportToDesktop(
             sessionStatistics: engine.sessionDiagnosticsText,
-            appStatus: [
-                "屏幕录制：\(permissions.screenRecordingStatus.label)",
-                "辅助功能：\(permissions.accessibilityStatus.label)",
-                "通知：\(engine.notificationPermissionStatus.label)",
-            ] + updates.diagnosticLines,
+            appStatus: engine.diagnosticAppStatus(goService: signaling.connectionState) + updates.diagnosticLines,
             serverAddress: serverAddress
         )
     }

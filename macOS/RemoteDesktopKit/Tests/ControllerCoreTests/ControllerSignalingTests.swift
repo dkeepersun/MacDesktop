@@ -8326,7 +8326,7 @@ private enum RestoreWindowOpening: CaseIterable { case pending, automatic, manua
 // MARK: - Account sign-in (DKS-264)
 
 /// The keychain stand-in: one credential, shared by "launches" of the controller in a test.
-private final class ControllerCredentialStorage: DeviceCredentialStorage, @unchecked Sendable {
+final class ControllerCredentialStorage: DeviceCredentialStorage, @unchecked Sendable {
     private let lock = NSLock()
     private var stored: StoredDeviceCredential?
     /// Simulates a keychain that cannot be read at launch.

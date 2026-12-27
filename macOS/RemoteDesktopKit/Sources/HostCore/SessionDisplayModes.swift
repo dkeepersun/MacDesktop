@@ -76,13 +76,18 @@ public struct DisplayMode: Codable, Equatable, Sendable {
             .appending(path: "DisplayModeRestore.json")
     }
 
-    /// Whether the shared display runs a mode chosen for the current session.
+    /// Whether a mode change is still tracked for restoration.
     public var isAdjusted: Bool { adjustment != nil }
+
+    /// Whether the mode chosen for a session is still applied, even if restoring it failed.
+    var isSessionModeApplied: Bool {
+        guard let adjustment else { return false }
+        return control.currentMode(of: adjustment.display) == adjustment.applied
+    }
 
     /// Whether `display` still runs the mode this host chose, the same check a restore makes.
     func runsSessionMode(on display: CGDirectDisplayID) -> Bool {
-        guard let adjustment, adjustment.display == display else { return false }
-        return control.currentMode(of: display) == adjustment.applied
+        adjustment?.display == display && isSessionModeApplied
     }
 
     /// Picks the mode for `screen` and switches to it. Returns the mode now in effect when it changed.
