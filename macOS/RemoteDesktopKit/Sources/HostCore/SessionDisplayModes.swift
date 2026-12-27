@@ -79,9 +79,9 @@ public struct DisplayMode: Codable, Equatable, Sendable {
     /// Whether a mode change is still tracked for restoration.
     public var isAdjusted: Bool { adjustment != nil }
 
-    /// Whether the mode chosen for a session is still applied, even if restoring it failed.
+    /// An unplugged display's adjustment survives only on disk until it returns.
     var isSessionModeApplied: Bool {
-        guard let adjustment else { return false }
+        guard let adjustment = adjustment ?? savedRecord(discardInvalid: false) else { return false }
         return control.currentMode(of: adjustment.display) == adjustment.applied
     }
 
@@ -170,11 +170,13 @@ public struct DisplayMode: Codable, Equatable, Sendable {
         return .restored
     }
 
-    private func savedRecord() -> Adjustment? {
+    private func savedRecord(discardInvalid: Bool = true) -> Adjustment? {
         guard let data = try? Data(contentsOf: recordURL) else { return nil }
         guard let record = try? JSONDecoder().decode(Adjustment.self, from: data) else {
-            logger.error("Unreadable display mode record; removing it")
-            removeRecord()
+            if discardInvalid {
+                logger.error("Unreadable display mode record; removing it")
+                removeRecord()
+            }
             return nil
         }
         return record
