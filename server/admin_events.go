@@ -154,8 +154,8 @@ type consoleEventsPage struct {
 	CSVHref   template.URL
 	LiveQuery string
 	Filtered  bool
-	// Dropped counts the events a full write queue lost since the Go service started; OverLimit those
-	// a full day file did.
+	// Dropped counts events lost to write congestion since the Go service started.
+	// OverLimit counts events a full day file left out.
 	Dropped   uint64
 	OverLimit uint64
 	// AnonymousOverLimit counts the failed sign-ins their used-up share of a day left out.

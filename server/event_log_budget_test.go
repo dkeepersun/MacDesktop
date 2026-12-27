@@ -68,6 +68,243 @@ func TestOneAddressFloodingRateLimitedSignInsWritesAFewLines(t *testing.T) {
 	}
 }
 
+func TestFoldedSignInsLeaveRoomForOtherEventsAndAllReachTheLog(t *testing.T) {
+	clock := &testClock{now: time.Date(2026, 11, 29, 0, 0, 30, 0, time.UTC)}
+	events := startEventLog(t.TempDir(), eventQueueSize, clock.Now)
+	t.Cleanup(events.close)
+	const addresses = 1500
+	want := make(map[string]int, addresses)
+	for i := range addresses {
+		ip := inSlash48("2001:db8:aa", i, 0)
+		want[ip] = 2
+		for range 3 {
+			events.record(anonymousFailure(ip, loginRateLimited))
+		}
+		if i%256 == 255 {
+			flushEvents(t, events)
+		}
+	}
+	flushEvents(t, events)
+
+	clock.advance(time.Minute)
+	events.flushFolded()
+	const devices = eventQueueSize / 2
+	for i := range devices {
+		events.record(event{Type: eventDeviceOnline, Device: fmt.Sprintf("Mac mini %d", i)})
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		recorded, _ := events.query(eventFilter{}, 0)
+		summaries, online := make(map[string]int), make(map[string]bool)
+		for _, e := range recorded {
+			switch {
+			case e.Type == eventLoginFailed && e.Count > 0:
+				summaries[e.IP] += e.Count
+			case e.Type == eventDeviceOnline:
+				online[e.Device] = true
+			}
+		}
+		if len(summaries) == addresses && len(online) == devices {
+			for ip, count := range want {
+				if got := summaries[ip]; got != count {
+					t.Errorf("%s: %d folded failures; want %d", ip, got, count)
+				}
+			}
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("wrote summaries for %d/%d addresses and %d/%d devices online",
+				len(summaries), addresses, len(online), devices)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestFoldedSignInsAreExportedAcrossMidnightAndShutdown(t *testing.T) {
+	before := time.Date(2026, 11, 29, 23, 59, 30, 0, time.UTC)
+	clock := &testClock{now: before}
+	events := newIdleEventLog(t.TempDir(), 8, clock.Now)
+	const addresses = 6
+	for i := range addresses {
+		ip := inSlash48("2001:db8:aa", i, 0)
+		for range 3 {
+			events.record(anonymousFailure(ip, loginRateLimited))
+		}
+	}
+
+	// The next sign-in triggers rollover while the writer is still behind. Shutdown must
+	// write both the previous day's backlog and the new day's summary.
+	clock.advance(time.Minute)
+	ip := inSlash48("2001:db8:aa", 0, 0)
+	for range 4 {
+		events.record(anonymousFailure(ip, loginRateLimited))
+	}
+	events.record(event{Type: eventServiceStopped})
+	go events.write()
+	events.close()
+
+	previous, current := make(map[string]int), make(map[string]int)
+	stopped := 0
+	total, err := events.export(eventFilter{}, 100, func(e event) error {
+		switch {
+		case e.Type == eventServiceStopped:
+			stopped++
+		case e.Type == eventLoginFailed && e.Count > 0:
+			summaries := previous
+			if e.Time.After(before) {
+				summaries = current
+			}
+			if _, exists := summaries[e.IP]; exists {
+				t.Errorf("duplicate summary for %s at %s", e.IP, e.Time)
+			}
+			summaries[e.IP] = e.Count
+		}
+		return nil
+	})
+	if err != nil || total != 2*addresses+3 || stopped != 1 {
+		t.Fatalf("export after shutdown: %d events, %d service stops, error %v", total, stopped, err)
+	}
+	if len(previous) != addresses || len(current) != 1 || current[ip] != 3 {
+		t.Fatalf("summaries across midnight: before %v, after %v", previous, current)
+	}
+	for i := range addresses {
+		ip := inSlash48("2001:db8:aa", i, 0)
+		if previous[ip] != 2 {
+			t.Errorf("%s: previous day has %d folded failures; want 2", ip, previous[ip])
+		}
+	}
+}
+
+func TestFoldedSignInsResumeWhileTheQueueStillHasEvents(t *testing.T) {
+	clock := &testClock{now: time.Date(2026, 11, 29, 0, 0, 30, 0, time.UTC)}
+	events := newIdleEventLog("", 8, clock.Now)
+	for i := range 3 {
+		failure := anonymousFailure(inSlash48("2001:db8:aa", i, 0), loginRateLimited)
+		events.record(failure)
+		events.record(failure)
+	}
+	events.record(event{Type: eventDeviceOnline})
+	events.record(event{Type: eventDeviceOnline})
+	clock.advance(time.Minute)
+	events.record(anonymousFailure("203.0.113.9", loginRateLimited))
+	events.flushFolded()
+
+	recent, _, _ := events.since(eventPosition{})
+	summaries := 0
+	for _, e := range recent {
+		if e.Type == eventLoginFailed && e.Count == 1 {
+			summaries++
+		}
+	}
+	if summaries != 2 {
+		t.Fatalf("published %d summaries with two free slots; want 2", summaries)
+	}
+}
+
+func TestTheInMemoryLogRetainsRecentEventsWhenOlderSummariesAreWritten(t *testing.T) {
+	clock := &testClock{now: time.Date(2026, 11, 29, 0, 0, 30, 0, time.UTC)}
+	events := startEventLog("", eventQueueSize, clock.Now)
+	t.Cleanup(events.close)
+	for i := range recentEventsKept + 50 {
+		failure := anonymousFailure(inSlash48("2001:db8:aa", i, 0), loginRateLimited)
+		events.record(failure)
+		events.record(failure)
+		if i%256 == 255 {
+			flushEvents(t, events)
+		}
+	}
+	flushEvents(t, events)
+	clock.advance(time.Minute)
+	events.record(event{Type: eventDeviceOnline})
+	events.close()
+
+	filter := eventFilter{Type: string(eventDeviceOnline)}
+	if recorded, _ := events.query(filter, 10); len(recorded) != 1 {
+		t.Errorf("in-memory query returned %d device events; want 1", len(recorded))
+	}
+	if exported, err := events.export(filter, 10, func(event) error { return nil }); err != nil || exported != 1 {
+		t.Errorf("in-memory export returned %d device events and %v; want 1 event", exported, err)
+	}
+}
+
+func TestTheEventPageAndCSVKeepNewerEventsAheadOfLateSummaries(t *testing.T) {
+	c := newConsoleTest(t)
+	c.console.csvLimit = eventPageLimit
+	owner := c.signInAdmin()
+	events := c.signaling.events
+	for i := range 900 {
+		failure := anonymousFailure(inSlash48("2001:db8:aa", i, 0), loginRateLimited)
+		events.record(failure)
+		events.record(failure)
+	}
+	flushEvents(t, events)
+
+	c.clock.advance(time.Minute)
+	events.record(event{Type: eventDeviceOnline, Device: "Mac mini after rollover"})
+	events.record(anonymousFailure("203.0.113.9", loginRateLimited))
+	events.close()
+
+	status, page := c.get(owner, "/event-log")
+	rows := eventRows(t, page)
+	if status != http.StatusOK || len(rows) != eventPageLimit {
+		t.Fatalf("event page returned status %d and %d rows", status, len(rows))
+	}
+	if rows[1].device != "Mac mini after rollover" {
+		t.Errorf("the second-newest event should be the device going online; got %q", rows[1].device)
+	}
+
+	records := readCSV(t, c, owner, "/event-log.csv")
+	if len(records) != 1+eventPageLimit+1 {
+		t.Fatalf("CSV has %d rows including the header and limit note", len(records))
+	}
+	records = records[:len(records)-1] // The final row describes the export limit.
+	for i := 2; i < len(records); i++ {
+		if records[i][0] < records[i-1][0] {
+			t.Fatalf("CSV moved backward in time from %s to %s", records[i-1][0], records[i][0])
+		}
+	}
+	if device := records[len(records)-2][3]; device != "Mac mini after rollover" {
+		t.Errorf("CSV omitted the device going online; got %q", device)
+	}
+}
+
+func TestFoldedSignInBacklogIsBoundedWhileWritingIsStalled(t *testing.T) {
+	start := time.Date(2026, 11, 29, 0, 0, 30, 0, time.UTC)
+	clock := &testClock{now: start}
+	events := newIdleEventLog(t.TempDir(), eventQueueSize, clock.Now)
+	// Occupy the writer's queue before accumulating several complete minutes of summaries.
+	for range eventQueueSize {
+		events.record(event{Type: eventDeviceOnline})
+	}
+	for range 4 {
+		for i := range maxTrackedAlertIPs {
+			ip := inSlash48("2001:db8:aa", i, 0)
+			events.record(anonymousFailure(ip, loginRateLimited))
+			events.record(anonymousFailure(ip, loginRateLimited))
+		}
+		clock.advance(time.Minute)
+		events.flushFolded()
+	}
+	go events.write()
+	events.close()
+
+	summaries := make(map[time.Time]int)
+	_, err := events.export(eventFilter{Type: string(eventLoginFailed)}, 100_000, func(e event) error {
+		summaries[e.Time] += e.Count
+		return nil
+	})
+	if err != nil || len(summaries) != 3 {
+		t.Fatalf("exported %d minutes of summaries; want 3; error %v", len(summaries), err)
+	}
+	for i := range 3 {
+		at := start.Add(time.Duration(i) * time.Minute)
+		if got := summaries[at]; got != maxTrackedAlertIPs {
+			t.Errorf("%s: %d folded failures; want %d", at, got, maxTrackedAlertIPs)
+		}
+	}
+}
+
 func TestOneIPv4AddressCanWriteOnlyAFewLinesAMinuteAndShortOnes(t *testing.T) {
 	clock := &testClock{now: time.Date(2026, 11, 29, 0, 0, 1, 0, time.UTC)}
 	dataDir := t.TempDir()
