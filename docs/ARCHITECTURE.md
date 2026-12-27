@@ -153,11 +153,11 @@ Go 服务在 `/api/accounts/` 下提供两个 JSON 接口，请求和响应样�
 
 用户在控制端结束会话（关闭会话窗口、断开、退出 App 或关闭最后一个窗口、退出登录）时，控制端先在输入通道上发送 `sessionEnd`（样例 `protocol/input/sessionEnd.json`），再关闭 peer。这条消息不经过 Go 服务，信令中断时也能送达（DKS-470）。退出 App 时，控制端先等「全部松开」的回显再发送它，然后最多等 300 ms，直到主机关闭自己的 peer，让丢失的消息还能由 SCTP 重传。其他情况下发送后立即关闭 peer，送达是尽力而为。主机收到后立即释放键鼠、停止采集，按 `peerEnded` 记为正常结束，并向 Go 服务报告结束原因，信令中断时在重新登记时补报。peer 只属于一次会话，所以消息不带会话 ID，旧会话的 peer 晚到的消息不会影响新会话。控制端异常退出、没发出这条消息时，主机在输入通道关闭时释放键鼠，等 WebRTC 失败再停止采集。
 
-反方向也一样（DKS-483）：在主机菜单断开会话时，主机先在输入通道上发送带原因的 `sessionEnd`（`{"type":"sessionEnd","reason":"peerEnded"}`），退出登录或退出 App 时原因为 `hostDisconnected`（样例 `protocol/input/sessionEnd-host.json`），再关闭 peer，送达是尽力而为。控制端收到后立即结束会话，不进入自动重连：原因是 `hostDisconnected` 或 `hostUpdating`（DKS-595，主机为装更新结束会话，样例 `protocol/input/sessionEnd-host-updating.json`）时照记，其他原因一律在本地记为 `hostEndedSession`（显示「Mac mini 上有人断开了会话」，诊断日志里是 `Session ended reason=hostEndedSession`，DKS-541）；正在重连、替代会话的输入通道已打开时，结束这次重连。两端都向 Go 服务报告结束（控制端报 `peerEnded`），信令中断时在重新登记时补报，所以退出的主机来不及补报时，Go 服务也能释放会话路由。控制端发出的 `sessionEnd` 不带原因，主机照旧按 `peerEnded` 处理，也不回发。DKS-483 之前的控制端忽略这条消息，照旧等 WebRTC 失败后按网络中断重连；旧主机不发送，新控制端的行为不变。没有新增断开原因，也不涉及 Go 服务，没有发布顺序要求。
+反方向也一样（DKS-483）：在主机菜单断开会话时，主机先在输入通道上发送带原因的 `sessionEnd`（`{"type":"sessionEnd","reason":"peerEnded"}`），退出登录或退出 App 时原因为 `hostDisconnected`（样例 `protocol/input/sessionEnd-host.json`），再关闭 peer，送达是尽力而为。控制端收到后立即结束会话，不进入自动重连：原因是 `hostDisconnected` 或 `hostUpdating`（DKS-595，主机为装更新结束会话，样例 `protocol/input/sessionEnd-host-updating.json`）以及下文的 `hostGoServiceTimeout` 时照记，其余原因记为 `hostEndedSession`（显示「Mac mini 上有人断开了会话」，诊断日志里是 `Session ended reason=hostEndedSession`，DKS-541）；正在重连、替代会话的输入通道已打开时，结束这次重连。对于菜单断开、退出和更新，两端都向 Go 服务报告结束（控制端报 `peerEnded`），信令中断时在重新登记时补报，所以退出的主机来不及补报时，Go 服务也能释放会话路由。控制端发出的 `sessionEnd` 不带原因，主机照旧按 `peerEnded` 处理，也不回发。DKS-483 之前的控制端忽略这条消息，照旧等 WebRTC 失败后按网络中断重连；旧主机不发送，新控制端的行为不变。
 
 控制端在 ICE 进入 `disconnected` 时显示「网络不稳定」。10 秒内回到 `connected` 或 `completed` 会取消计时。ICE 或 PeerConnection 失败以及有效网络接口更换会立即进入会话重连。会话重连沿用 60 秒期限和原退避。
 
-主机检测到信令断开后，为仍在进行的会话设定 10 分钟期限（DKS-1914）。重试失败或仅写出登记消息都保留原期限。收到 Go 服务的登记后回应或 WebSocket pong，且期限未到，会话照常继续。到期时主机停止画面和键鼠，经输入通道发送 `hostGoServiceTimeout`，并给结束通知短暂的发送时间后关闭 peer。控制端收到此原因后显示「已断开（主机连续 10 分钟连不上 Go 服务）」，不自动重连，也不在下次启动时恢复会话。主机重新登记时补报同一原因。若此前只收到网络中断，控制端和管理台按会话 ID 更新为主机报告的原因。
+主机检测到信令断开后，为仍在进行的会话设定 10 分钟期限（DKS-1914）。重试失败或仅写出登记消息都保留原期限。收到 Go 服务的登记后回应或 WebSocket pong，且期限未到，会话照常继续。到期时主机停止画面和键鼠，经输入通道发送 `hostGoServiceTimeout`，并给结束通知短暂的发送时间后关闭 peer。控制端收到此原因后显示「已断开（主机连续 10 分钟连不上 Go 服务）」，不自动重连，也不在下次启动时恢复会话。主机把待补报的原因保存到本机，用同一设备凭证重新登记时补报，重启后也一样。若重新登记期间到期，主机再登记一次，让报告带上会话双方。Go 服务保存报告后向主机回送同一会话的 `sessionEnded`，主机收到后删除待补报记录。控制端不向设备列表里已离线的主机发自动重连请求。若自动请求在超时原因送达前到达主机，主机拒绝该控制端的自动重连，手动请求可正常发起。若此前只收到临时断开原因，控制端和管理台按会话 ID 更新为主机报告的原因，事件日志追加一条会话结束原因更正。Go 服务在数据目录的 `host-timeouts.json` 保留最近 50 条已确认的超时报告，以便重启后仍可补发和去重。通过分享码连接的控制端须先恢复分享权限，才能收到补报。
 
 控制端有一个不在界面上出现的测试开关 `ForceTURNRelay`（DKS-595）：`defaults write com.dkeepersun.macdesktop.controller ForceTURNRelay -bool YES` 之后，控制端每建一个会话都把 ICE 限定为只用中继候选（`iceTransportPolicy = .relay`，`ControllerPreferences.forcesTURNRelay` 交给 `WebRTCSessionFactory`），中继不通时不退回直连。诊断导出的 `app.txt` 记录它的值（「ForceTURNRelay：开（ICE 只走 TURN 中继）」或「关」）。用法和怎么用它验证 DKS-514 的中继流量见 `docs/testing.md`。
 
@@ -237,7 +237,7 @@ Tailscale + 系统屏幕共享可以保留为个人远程访问的备用方式�
 - 来源 IP：设备连接 Go 服务的地址，悬停显示端口。Go 服务直接对外，只有连接来自本机（反向代理）时才采用 `X-Forwarded-For` 的最后一项，这时没有端口；登录限速仍按连接地址计数。
 - 系统版本：登记消息的可选字段 `osVersion`（`ProcessInfo.operatingSystemVersionString`，例如 `Version 26.1 (Build 25B78)`）。不带时显示 —；超过 64 字节或含控制、格式字符时丢掉并记一条日志，不断开。这是兼容的扩展，不加协议版本。
 
-会话结束后进入「最近会话」，最多 50 条，只在内存里，重启后清空。结束原因用 App 的文案（`SessionState.label`）去掉「已断开（…）」外框，Go 的 `disconnect_reason_labels.go` 由测试从 `SessionState.swift` 生成，App 改了文案后运行 `go test -run TestDisconnectReasonLabelsAreTheApps -update-reason-labels`。通过分享码的会话（主机和控制端属于不同账号）在当前会话和最近会话里都加标记，控制端名称按 `controllerName` 写成「名字（邮箱，通过分享码）」。管理员移除设备或删除使用者后，它的最近会话也一起去掉。页面上没有设备凭证、分享码或它们的摘要、TURN 密钥和密码哈希。这些信息只在内存里，Go 服务重启后在设备重新登记前显示 —。
+会话结束后进入「最近会话」，最多显示 50 条。Go 服务重启后只恢复已确认的主机超时记录。结束原因用 App 的文案（`SessionState.label`）去掉「已断开（…）」外框，Go 的 `disconnect_reason_labels.go` 由测试从 `SessionState.swift` 生成，App 改了文案后运行 `go test -run TestDisconnectReasonLabelsAreTheApps -update-reason-labels`。通过分享码的会话（主机和控制端属于不同账号）在当前会话和最近会话里都加标记，控制端名称按 `controllerName` 写成「名字（邮箱，通过分享码）」。管理员移除设备或删除使用者后，它的最近会话也一起去掉。页面上没有设备凭证、分享码或它们的摘要、TURN 密钥和密码哈希。设备未重新登记时，实时状态显示 —。
 
 ### 会话质量（DKS-512）
 
@@ -268,7 +268,7 @@ Go 服务把下面这些事件记进事件日志（`server/event_log.go`），�
 | --- | --- |
 | `device.online` / `device.offline` | 设备登记成功；连接断开，原因是正常断开、网络中断或心跳超时、同一安装重新登记替换了旧连接、凭证被作废（改密码或重置密码）、被管理员移除、使用者被删除。连接测试不算上线。 |
 | `login.succeeded` / `login.failed` | 账号接口登录和管理台 admin 登录。失败的原因分开记：「邮箱或密码错误」「尝试次数过多，已限速」，以及登记时的「设备凭证失效」「没有设备凭证，需要登录」；另有邮箱格式不对、设备已登录在另一个账号下等。 |
-| `session.requested` / `session.started` / `session.ended` | 控制端请求会话（被拒时带「主机不在线或看不到这台主机」「主机已有会话」）；Go 服务发出 `sessionStarted`（自动重连时带「自动重连」）；会话结束，带 App 文案的结束原因、按「最近会话」算的时长，以及控制端最后一份质量统计的摘要和平均延迟（DKS-512）。 |
+| `session.requested` / `session.started` / `session.ended` / `session.endReasonCorrected` | 控制端请求会话（被拒时带「主机不在线或看不到这台主机」「主机已有会话」）；Go 服务发出 `sessionStarted`（自动重连时带「自动重连」）；会话结束，带 App 文案的结束原因、按「最近会话」算的时长，以及控制端最后一份质量统计的摘要和平均延迟（DKS-512）。 |
 | `shareCode.created` / `replaced` / `revoked` / `used` / `rejected` | 主机生成和更换分享码；分享码失效（主机退出登录、被移除、使用者被删除、主机重新登录）；别的账号的控制端用分享码成功或被拒（码不对、输错太多、这台主机分享已满）。 |
 | `admin.accountCreated` / `accountDeleted` / `passwordReset` / `adminPasswordChanged` / `deviceRemoved` | admin 在管理台创建和删除使用者、重置使用者密码、修改自己的密码、移除设备，成功和失败都记。 |
 | `service.started` / `service.stopped` | Go 服务开始提供服务（带版本）和停止。 |

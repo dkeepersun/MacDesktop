@@ -14,7 +14,7 @@ import (
 // connections (DKS-511). None of it is a secret: the console never shows device credentials, share
 // codes or their digests, TURN secrets or password hashes.
 
-// maxRecentSessions bounds 最近会话. They are kept in memory only and a restart clears them.
+// maxRecentSessions bounds 最近会话. Only host timeouts are restored after a restart.
 const maxRecentSessions = 50
 
 // certificateAlertWithin turns the certificate's overview card red.
@@ -104,9 +104,9 @@ func (s *signaling) rememberEndedSession(current *session, reason disconnectReas
 
 // A host may report the timeout after a provisional disconnect, or after a Go service restart
 // erased the route. Only the known session pair or a still-valid durable session ID can identify it.
-func (s *signaling) rememberHostGoServiceTimeout(hostID, controllerID deviceID, sessionID string) bool {
+func (s *signaling) rememberHostGoServiceTimeout(hostID, controllerID deviceID, sessionID string) (bool, error) {
 	if s.registryPath != "" && !s.validResumeID(sessionID, hostID, controllerID) {
-		return false
+		return false, nil
 	}
 	for i := range s.recentSessions {
 		ended := &s.recentSessions[i]
@@ -114,10 +114,14 @@ func (s *signaling) rememberHostGoServiceTimeout(hostID, controllerID deviceID, 
 			continue
 		}
 		if ended.Reason == reasonHostGoServiceTimeout {
-			return true
+			return true, nil
 		}
-		if !ended.Reason.interrupted() && ended.Reason != reasonPeerEnded && ended.Reason != reasonControllerDisconnected {
-			return false
+		if !ended.Reason.interrupted() && ended.Reason != reasonPeerEnded &&
+			ended.Reason != reasonHostDisconnected && ended.Reason != reasonControllerDisconnected {
+			return false, nil
+		}
+		if _, err := s.rememberHostTimeoutReceipt(hostID, controllerID, sessionID, ended.EndedAt); err != nil {
+			return false, err
 		}
 		ended.Reason = reasonHostGoServiceTimeout
 		for _, id := range [...]deviceID{hostID, controllerID} {
@@ -125,21 +129,37 @@ func (s *signaling) rememberHostGoServiceTimeout(hostID, controllerID deviceID, 
 				last.reason = ended.Reason
 			}
 		}
+		s.recordSessionEndCorrection(*ended)
 		s.notifyAdmin()
-		return true
+		return true, nil
 	}
 	if s.registryPath == "" {
-		return false
+		return false, nil
 	}
 	host, controller := s.devices[hostID], s.devices[controllerID]
-	s.appendEndedSession(endedSession{
+	now := time.Now()
+	alreadyAccepted, err := s.rememberHostTimeoutReceipt(hostID, controllerID, sessionID, now)
+	if err != nil || alreadyAccepted {
+		return alreadyAccepted, err
+	}
+	for _, device := range []*registeredDevice{host, controller} {
+		if device.lastDisconnect == nil {
+			device.lastDisconnect = &deviceDisconnect{reason: reasonHostGoServiceTimeout, at: now}
+		}
+	}
+	s.appendEndedSession(s.hostTimeoutHistory(hostID, controllerID, sessionID, now))
+	s.notifyAdmin()
+	return true, nil
+}
+
+func (s *signaling) hostTimeoutHistory(hostID, controllerID deviceID, sessionID string, endedAt time.Time) endedSession {
+	host, controller := s.devices[hostID], s.devices[controllerID]
+	return endedSession{
 		id: sessionID, host: hostID, controller: controllerID,
 		ControllerName: s.controllerName(controllerID, hostID), HostName: host.name,
 		ViaShareCode: host.accountID != controller.accountID,
-		EndedAt:      time.Now(), Reason: reasonHostGoServiceTimeout,
-	})
-	s.notifyAdmin()
-	return true
+		EndedAt:      endedAt, Reason: reasonHostGoServiceTimeout,
+	}
 }
 
 func (s *signaling) appendEndedSession(ended endedSession) {

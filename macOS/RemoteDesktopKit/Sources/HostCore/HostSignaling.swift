@@ -183,6 +183,13 @@ public enum HostSignInNotice: Equatable, Sendable {
 
     public func send(_ message: SignalingMessage) async throws {
         guard let connection else { throw CancellationError() }
+        if case .sessionEnded(let id, .hostGoServiceTimeout) = message.payload,
+           lastConnect?.engine.hasPendingGoServiceTimeout(sessionID: id) == true {
+            // A registration carries both session participants. Go can verify a timeout
+            // even if its routing table no longer has the session.
+            connection.abort()
+            return
+        }
         try await connection.send(message)
     }
 

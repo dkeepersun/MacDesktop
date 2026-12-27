@@ -163,9 +163,9 @@ func TestEveryKindOfEventIsRecordedAndNoneHoldsASecret(t *testing.T) {
 	expectUpgradeRequired(t, unsigned, signInRequiredReason)
 
 	// The devices come online; the host creates its share code and replaces it.
-	host := c.connect(typeRegisterHost, "host-1", "Mac mini", hostCredential, nil)
+	host := c.connect(typeRegisterHost, "host-1", "Mac mini", hostCredential, map[string]any{"sessionResume": &sessionResume{}})
 	receiveType[shareCodeState](t, host, typeShareCodeState)
-	controller := c.connect(typeRegisterController, "controller-1", "MacBook", controllerCredential, nil)
+	controller := c.connect(typeRegisterController, "controller-1", "MacBook", controllerCredential, map[string]any{"sessionResume": &sessionResume{}})
 	receive[deviceList](t, controller)
 	var codes []string
 	for range 2 {
@@ -206,6 +206,11 @@ func TestEveryKindOfEventIsRecordedAndNoneHoldsASecret(t *testing.T) {
 	settle(t, controller)
 	send(t, controller, sessionEnded{envelope: envelope{Type: typeSessionEnded}, SessionID: started.SessionID, Reason: reasonPeerEnded})
 	receiveType[sessionEnded](t, host, typeSessionEnded)
+	send(t, host, sessionEnded{envelope: envelope{Type: typeSessionEnded}, SessionID: started.SessionID, Reason: reasonHostGoServiceTimeout})
+	report := receiveType[sessionEnded](t, controller, typeSessionEnded)
+	if report.Reason != reasonHostGoServiceTimeout {
+		t.Fatalf("corrected end report = %v; want %v", report.Reason, reasonHostGoServiceTimeout)
+	}
 
 	// The resume keys the registry gave the devices.
 	registry, err := os.ReadFile(filepath.Join(registryDir, deviceRegistryFilename))

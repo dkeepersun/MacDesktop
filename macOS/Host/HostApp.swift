@@ -64,6 +64,8 @@ private final class HostStartup: NSObject, NSApplicationDelegate, NSWindowDelega
         fileTransfers: FileTransferConfiguration(receivingFolder: LocalReceivingFolder.standard(for: .host),
                                                  confirmLargeFiles: FileTransferConfirmation.ask),
         revealDroppedFiles: { NSWorkspace.shared.activateFileViewerSelecting($0) },
+        timeoutReportFile: URL.applicationSupportDirectory
+            .appending(path: "com.dkeepersun.macdesktop.host/GoServiceTimeout.json"),
         makePeer: WebRTCSessionFactory.monitoringHostEncoder().makePeer, send: signaling.send
     )
     lazy var updates = HostUpdates(

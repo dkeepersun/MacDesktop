@@ -4564,8 +4564,12 @@ private enum HostEndWhileSignalingIsDown: CaseIterable {
     #expect(peer.sessionEndsSent.count <= 1)
 }
 
-@Test(.timeLimit(.minutes(1)), arguments: [false, true])
-@MainActor func hostBoundsAnOutageUntilGoServiceConfirmsRegistration(recovers: Bool) async throws {
+private enum GoServiceOutageOutcome: CaseIterable {
+    case recovers, timesOut, timesOutWhileReregistering, relaunchesBeforeReporting
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: GoServiceOutageOutcome.allCases)
+@MainActor private func hostBoundsAnOutageUntilGoServiceConfirmsRegistration(outcome: GoServiceOutageOutcome) async throws {
     let first = HostSignalingConnection()
     let retry = HostSignalingConnection()
     let restored = HostSignalingConnection()
@@ -4584,11 +4588,14 @@ private enum HostEndWhileSignalingIsDown: CaseIterable {
     let capture = Capture()
     let clock = ManualClock()
     let firstLoss = clock.now
+    let reportDirectory = URL.temporaryDirectory.appending(path: UUID().uuidString)
+    let reportFile = reportDirectory.appending(path: "Timeout.json")
+    defer { try? FileManager.default.removeItem(at: reportDirectory) }
     var pressed: [Bool] = []
     let host = HostSessionEngine(
         makeCapture: { capture }, permissionProbe: capture, access: grantedHostPermissions(),
         injectKey: { pressed.append($0.isDown); return true },
-        now: { clock.now }, makePeer: { _, _ in peer }, send: signaling.send
+        now: { clock.now }, timeoutReportFile: reportFile, makePeer: { _, _ in peer }, send: signaling.send
     )
     var timers: [(deadline: ContinuousClock.Instant, wake: AsyncStream<Void>.Continuation)] = []
     host.sleepUntilGoServiceOutageDeadline = { deadline in
@@ -4625,7 +4632,7 @@ private enum HostEndWhileSignalingIsDown: CaseIterable {
     #expect(host.state == .direct)
     #expect(!peer.closed)
 
-    if recovers {
+    if outcome == .recovers {
         reply.continuation.yield(())
         retry.incoming.continuation.yield(SignalingMessage(.shareCodeState(codeID: nil, failed: true)))
         try await waitUntil { signaling.shareCode.failed }
@@ -4638,21 +4645,68 @@ private enum HostEndWhileSignalingIsDown: CaseIterable {
         #expect(timers.last?.deadline == firstLoss + .seconds(1_200))
         #expect(host.state == .direct)
     } else {
-        retry.abort()
-        try await waitUntil {
-            if case .reconnecting = signaling.connectionState { return true }
-            return false
+        if outcome != .timesOutWhileReregistering {
+            retry.abort()
+            try await waitUntil {
+                if case .reconnecting = signaling.connectionState { return true }
+                return false
+            }
         }
         #expect(timers.map(\.deadline) == [firstLoss + .seconds(600)])
         clock.now += .seconds(1)
         timers[0].wake.yield(())
-        try await waitUntil { peer.closed && pressed == [true, false] && capture.sink == nil }
+        try await waitUntil { !peer.sessionEndsSent.isEmpty && pressed == [true, false] && capture.sink == nil }
+        #expect(!peer.closed)
+        if outcome != .relaunchesBeforeReporting { peer.onInput?(.closed) }
+        try await waitFor(timeout: .seconds(10)) { peer.closed }
+        try #require(peer.closed)
         #expect(host.menuStatus(goService: signaling.connectionState).session.detail
                 == "已断开（主机连续 10 分钟连不上 Go 服务）")
         #expect(peer.sessionEndsSent.map(\.rawValue) == ["hostGoServiceTimeout"])
+        if outcome == .relaunchesBeforeReporting {
+            await signaling.shutdown(engine: host)
+            let relaunchedSignaling = HostSignaling()
+            let relaunchedCapture = Capture()
+            let relaunchedHost = HostSessionEngine(
+                makeCapture: { relaunchedCapture }, permissionProbe: relaunchedCapture,
+                access: grantedHostPermissions(), timeoutReportFile: reportFile,
+                makePeer: { _, _ in OfferPeer() }, send: relaunchedSignaling.send
+            )
+            let registrationPong = AsyncStream.makeStream(of: Void.self)
+            restored.beforePong = { registrationPong.continuation.yield(()) }
+            relaunchedSignaling.connect(engine: relaunchedHost, name: "Mac mini", installationID: "host") { restored }
+            var pongs = registrationPong.stream.makeAsyncIterator()
+            _ = await pongs.next()
+            #expect(restored.sent.first?.sessionResume?.endReason == .hostGoServiceTimeout)
+            restored.incoming.continuation.yield(SignalingMessage(.shareCodeState(codeID: nil, failed: true)))
+            try await waitUntil { relaunchedSignaling.shareCode.failed }
+            #expect(FileManager.default.fileExists(atPath: reportFile.path))
+            restored.incoming.continuation.yield(SignalingMessage(.sessionEnded(
+                sessionID: "original", reason: .hostGoServiceTimeout
+            )))
+            try await waitUntil { !FileManager.default.fileExists(atPath: reportFile.path) }
+            await relaunchedSignaling.shutdown(engine: relaunchedHost)
+            return
+        }
+        if outcome == .timesOutWhileReregistering {
+            try await waitUntil {
+                if case .reconnecting = signaling.connectionState { return true }
+                return false
+            }
+            #expect(!retry.sent.contains { $0.kind == .sessionEnded })
+        }
         retries.continuation.yield(())
         try await waitUntil { !restored.sent.isEmpty }
         #expect(restored.sent.first?.sessionResume?.endReason?.rawValue == "hostGoServiceTimeout")
+        // If the online update won the race with the timeout report, a retry still cannot open a session.
+        try await host.receive(SignalingMessage(.sessionStarted(
+            sessionID: "automatic-retry", iceServers: [], controllerName: "工作电脑",
+            controllerInstallationID: "controller-1", reconnecting: true
+        )))
+        #expect(restored.sent.contains(SignalingMessage(.sessionEnded(
+            sessionID: "automatic-retry", reason: .hostGoServiceTimeout
+        ))))
+        #expect(host.state == .disconnected(.hostGoServiceTimeout))
     }
     await signaling.shutdown(engine: host)
 }

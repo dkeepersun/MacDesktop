@@ -57,6 +57,28 @@ func TestSignalingFixturesRoundTrip(t *testing.T) {
 	}
 }
 
+func TestHostTimeoutInputFixtureRoundTrips(t *testing.T) {
+	data, err := os.ReadFile("../protocol/input/sessionEnd-host-go-service-timeout.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var notice struct {
+		Type   string           `json:"type"`
+		Reason disconnectReason `json:"reason"`
+	}
+	if err := json.Unmarshal(data, &notice); err != nil {
+		t.Fatal(err)
+	}
+	if notice.Type != "sessionEnd" || notice.Reason != reasonHostGoServiceTimeout {
+		t.Fatalf("unexpected host timeout notice: %+v", notice)
+	}
+	encoded, err := json.Marshal(notice)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertSameJSON(t, data, encoded)
+}
+
 func TestInputFixturesRoundTrip(t *testing.T) {
 	type macOSKey struct {
 		Kind  string `json:"kind"`

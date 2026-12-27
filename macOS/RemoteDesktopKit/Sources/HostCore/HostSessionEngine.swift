@@ -1,5 +1,7 @@
 import CoreGraphics
 import CoreVideo
+import CryptoKit
+import Foundation
 import Observation
 import OSLog
 import RemoteCore
@@ -189,6 +191,14 @@ public enum HostSessionState: Equatable, Sendable {
     private var recentlyDisconnectedControllers: [String: ContinuousClock.Instant] = [:]
     private var sessionTiming: SessionTiming?
     private var pendingSessionEnd: SessionResume?
+    private struct SavedTimeoutReport: Codable {
+        let resume: SessionResume
+        let credentialFingerprint: Data?
+    }
+    private let timeoutReportFile: URL?
+    @ObservationIgnored private var pendingTimeoutReport: SavedTimeoutReport?
+    @ObservationIgnored private var registrationFingerprint: Data?
+    @ObservationIgnored private var timedOutControllerID: String?
     private var sessionAwaitingEndReasonID: String?
     private var selectedSessionPath: ICEConnectionPath?
     /// The network round trip of the session's selected candidate pair, as the host's own WebRTC statistics measure it
@@ -367,6 +377,7 @@ public enum HostSessionState: Equatable, Sendable {
             try? await Task.sleep(for: delay)
         },
         now: @escaping @MainActor () -> ContinuousClock.Instant = { .now },
+        timeoutReportFile: URL? = nil,
         makePeer: @escaping MakeHostPeer, send: @escaping SendSignalingMessage
     ) {
         self.power = power
@@ -388,6 +399,12 @@ public enum HostSessionState: Equatable, Sendable {
         self.transferSleep = transferSleep
         self.sleepBeforeReleaseRetry = sleepBeforeReleaseRetry
         self.now = now
+        self.timeoutReportFile = timeoutReportFile
+        if let timeoutReportFile, let data = try? Data(contentsOf: timeoutReportFile),
+           let saved = try? JSONDecoder().decode(SavedTimeoutReport.self, from: data),
+           saved.resume.endReason == .hostGoServiceTimeout {
+            pendingTimeoutReport = saved
+        }
         self.makePeer = makePeer
         self.send = send
         let logger = Logger(subsystem: "com.dkeepersun.macdesktop.host", category: "input")
@@ -566,12 +583,18 @@ public enum HostSessionState: Equatable, Sendable {
             }
         case let .sessionStarted(id, iceServers, name, installationID, reconnecting, _)
             where session == nil && admission == nil:
+            if reconnecting, let installationID, installationID == timedOutControllerID {
+                return Task { [send] in
+                    try await send(SignalingMessage(.sessionEnded(sessionID: id, reason: .hostGoServiceTimeout)))
+                }
+            }
             if let installationID, let expiresAt = recentlyDisconnectedControllers[installationID], now() < expiresAt {
                 return Task { [send] in
                     try await send(SignalingMessage(.sessionEnded(sessionID: id, reason: .hostEndedSession)))
                 }
             }
             pendingSessionEnd = nil
+            timedOutControllerID = nil
             sessionAwaitingEndReasonID = nil
             selectedSessionPath = nil
             inputChannelReady = false
@@ -1153,6 +1176,9 @@ public enum HostSessionState: Equatable, Sendable {
                 if self.inputChannelReady, let session = self.session, let peerID = self.controllerInstallationID {
                     let elapsed = self.sessionTiming?.startedAt.duration(to: self.now()).components.seconds ?? 0
                     resume = SessionResume(sessionID: session.id, peerInstallationID: peerID, elapsedSeconds: elapsed)
+                } else if let timeout = self.pendingTimeoutReport, timeout.credentialFingerprint == self.registrationFingerprint {
+                    resume = timeout.resume
+                    self.timedOutControllerID = timeout.resume.peerInstallationID
                 } else {
                     resume = self.pendingSessionEnd ?? registration.sessionResume
                 }
@@ -1164,6 +1190,10 @@ public enum HostSessionState: Equatable, Sendable {
                 didRegister()
             }, receiving: { message in
                 guard !Task.isCancelled, shouldReceive() else { return }
+                if case .sessionEnded(let id, .hostGoServiceTimeout) = message.payload {
+                    if self.hasPendingGoServiceTimeout(sessionID: id) { self.storeTimeoutReport(nil) }
+                    return
+                }
                 switch message.kind {
                 case .shareCode, .shareCodeState:
                     receiveShareCode(message)
@@ -1182,6 +1212,7 @@ public enum HostSessionState: Equatable, Sendable {
                 }
             })
         }
+        registrationFingerprint = registration.deviceCredential.map { Data(SHA256.hash(data: Data($0.utf8))) }
         reader = task
         let result = await withTaskCancellationHandler {
             await task.result
@@ -1232,6 +1263,27 @@ public enum HostSessionState: Equatable, Sendable {
         }
     }
 
+    func hasPendingGoServiceTimeout(sessionID: String) -> Bool {
+        guard let pendingTimeoutReport else { return false }
+        return pendingTimeoutReport.resume.sessionID == sessionID
+            && pendingTimeoutReport.credentialFingerprint == registrationFingerprint
+    }
+
+    private func storeTimeoutReport(_ report: SavedTimeoutReport?) {
+        pendingTimeoutReport = report
+        guard let file = timeoutReportFile else { return }
+        do {
+            if let report {
+                try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try JSONEncoder().encode(report).write(to: file, options: .atomic)
+            } else if FileManager.default.fileExists(atPath: file.path) {
+                try FileManager.default.removeItem(at: file)
+            }
+        } catch {
+            logger.error("Could not save the pending Go service timeout report: \(String(describing: error), privacy: .public)")
+        }
+    }
+
     public func disconnect() async {
         await disconnectManually(installationID: menuDisconnectControllerInstallationID)?.value
     }
@@ -1263,7 +1315,7 @@ public enum HostSessionState: Equatable, Sendable {
             sent = peer.sendSessionEnd(reason: reason)
             logger.notice("Sent session end over the input channel reason=\(reason.rawValue, privacy: .public) accepted=\(sent, privacy: .public)")
         }
-        return finish(reason, notify: true, flushSessionEnd: sent && reason == .hostGoServiceTimeout)
+        return finish(reason, notify: true, allowTimeForSessionEnd: sent && reason == .hostGoServiceTimeout)
     }
 
     public func menuStatus(goService: HostGoServiceConnectionState, now: ContinuousClock.Instant = .now) -> HostMenuStatus {
@@ -1317,7 +1369,7 @@ public enum HostSessionState: Equatable, Sendable {
     }
 
     private func finish(
-        _ reason: DisconnectReason, notify: Bool, awaitRemoteEnd: Bool = false, flushSessionEnd: Bool = false
+        _ reason: DisconnectReason, notify: Bool, awaitRemoteEnd: Bool = false, allowTimeForSessionEnd: Bool = false
     ) -> Task<Void, Never>? {
         guard let id = session?.id ?? admission?.id else { return nil }
         goServiceOutage?.timer.cancel()
@@ -1328,13 +1380,21 @@ public enum HostSessionState: Equatable, Sendable {
         admission = nil
         permissionWait?.updates.finish()
         permissionWait = nil
+        var timeoutReport: SavedTimeoutReport?
         if notify, let controllerInstallationID {
-            pendingSessionEnd = SessionResume(sessionID: id, peerInstallationID: controllerInstallationID,
-                                              endReason: reason.reportedToGoService)
+            let report = SessionResume(sessionID: id, peerInstallationID: controllerInstallationID,
+                                       endReason: reason.reportedToGoService)
+            if reason == .hostGoServiceTimeout {
+                timeoutReport = SavedTimeoutReport(resume: report, credentialFingerprint: registrationFingerprint)
+                timedOutControllerID = controllerInstallationID
+            } else {
+                pendingSessionEnd = report
+            }
         }
         sessionDisconnected(reason)
         let previousCleanup = cleanupTask
-        let captureStop = stopSession(flushSessionEnd: flushSessionEnd)
+        let captureStop = stopSession(allowTimeForSessionEnd: allowTimeForSessionEnd)
+        if let timeoutReport { storeTimeoutReport(timeoutReport) }
         if notify {
             let reported = reason.reportedToGoService
             let task = Task { [send] in
@@ -1436,7 +1496,7 @@ public enum HostSessionState: Equatable, Sendable {
         }
     }
 
-    private func stopSession(flushSessionEnd: Bool = false) -> Task<Void, Never>? {
+    private func stopSession(allowTimeForSessionEnd: Bool = false) -> Task<Void, Never>? {
         guard let current = session else { return nil }
         captureSink?.stopAcceptingFrames()
         captureSink = nil
@@ -1480,7 +1540,7 @@ public enum HostSessionState: Equatable, Sendable {
         if let capture, let sampling, let peer = current.peer as? any HostSessionPeer {
             let counts = capture.frameCounts
             let endedAt = ContinuousClock.now
-            let finalReport = current.close(readFinalHostStatistics: true, flushSessionEnd: flushSessionEnd)
+            let finalReport = current.close(readFinalHostStatistics: true, allowTimeForSessionEnd: allowTimeForSessionEnd)
             finalStatistics = Task { [weak self] in
                 let report = await finalReport?.value
                 let summary = sampling.summary(
@@ -1493,7 +1553,7 @@ public enum HostSessionState: Equatable, Sendable {
                 )
             }
         } else {
-            finalStatistics = current.close(flushSessionEnd: flushSessionEnd).map { closing in
+            finalStatistics = current.close(allowTimeForSessionEnd: allowTimeForSessionEnd).map { closing in
                 Task { _ = await closing.value }
             }
         }

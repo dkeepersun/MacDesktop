@@ -309,6 +309,9 @@ func (s *signaling) useShareCode(p *peer, entry *registeredDevice, code string) 
 	p.send(shareCodeAccepted{
 		envelope: envelope{Type: typeShareCodeAccepted}, Code: code, HostInstallationID: admitted.HostInstallationID,
 	})
+	if timeouts := s.replayHostTimeouts(p, admitted.HostInstallationID, nil); len(timeouts) != 0 {
+		p.send(timeouts)
+	}
 	s.sendDeviceList(p.id, entry)
 	s.sendThumbnails(entry, admitted.HostInstallationID)
 }

@@ -106,6 +106,16 @@ func (s *signaling) recordEndedSession(ended endedSession) {
 	s.events.record(e)
 }
 
+func (s *signaling) recordSessionEndCorrection(ended endedSession) {
+	e := s.sessionEvent(eventSessionEndCorrected, ended.controller, ended.host)
+	e.Peer = ended.HostName
+	if ended.ViaShareCode {
+		e.PeerAccount = s.devices[ended.host].accountEmail
+	}
+	e.Reason = endReasonText(ended.Reason)
+	s.events.record(e)
+}
+
 // shareEvent is an event about a host's share code, recorded as the host's.
 func (s *signaling) shareEvent(kind eventType, p *peer, result eventResult, reason string) event {
 	e := event{Type: kind, Role: roleHost, IP: p.source.IP, Result: result, Reason: reason, Account: p.accountEmail}

@@ -101,7 +101,7 @@ func (s *signaling) loadDeviceRegistry(dir string) error {
 	info, err = os.Lstat(path)
 	if errors.Is(err, os.ErrNotExist) {
 		s.registryPath = path
-		return nil
+		return s.loadHostTimeoutReceipts()
 	}
 	if err != nil {
 		return fmt.Errorf("open device registry: %w", err)
@@ -144,7 +144,7 @@ func (s *signaling) loadDeviceRegistry(dir string) error {
 		s.offlineDevices = append(s.offlineDevices, id)
 	}
 	s.registryPath = path
-	return nil
+	return s.loadHostTimeoutReceipts()
 }
 
 // JSON syntax has already been validated. Reject surrogate escapes that encoding/json would replace.

@@ -1358,8 +1358,6 @@ enum MouseInputDropReason: String {
                 resumeHostID = nil
                 lastConnectedHostID = nil
             }
-            if reconnectStartedAt != nil { lastConnectedHostID = nil }
-            stopReconnecting()
             if state.active {
                 let reason: DisconnectReason = switch failure {
                 case _ where signedOut: .controllerDisconnected
@@ -1368,9 +1366,16 @@ enum MouseInputDropReason: String {
                 case let .network(kind) where kind.isThisMacsNetwork: .serverUnreachable
                 default: .networkInterrupted
                 }
-                state = .disconnected(reason)
+                sessionRestore = nil
+                if reconnection != nil {
+                    finishReconnect(reason)
+                } else {
+                    finishSession(reason)
+                }
+            } else {
+                stopReconnecting()
+                clearSession()
             }
-            clearSession()
             if shouldRetry {
                 startConnection(address: address, retryAt: retryAt)
             }
@@ -1471,7 +1476,8 @@ enum MouseInputDropReason: String {
 
     private func sendReconnectRequest(to hostID: String, on connection: any SignalingConnection) {
         guard let reconnection, let deadline = activeReconnectDeadline,
-              reconnectSend == nil, !reconnection.awaitingSessionReply, session == nil else { return }
+              reconnectSend == nil, !reconnection.awaitingSessionReply, session == nil,
+              onlineHost(withID: hostID) != nil else { return }
         reconnectSend = Task { [weak self] in
             guard let self, !Task.isCancelled, socket === connection else { return }
             do {
@@ -1480,7 +1486,7 @@ enum MouseInputDropReason: String {
                     guard !Task.isCancelled, socket === connection else { return }
                     self.reconnection?.sessionIDToEnd = nil
                 }
-                guard activeReconnectDeadline == deadline else {
+                guard activeReconnectDeadline == deadline, onlineHost(withID: hostID) != nil else {
                     reconnectSend = nil
                     return
                 }

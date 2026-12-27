@@ -276,7 +276,7 @@ public typealias SendSignalingMessage = @MainActor (SignalingMessage) async thro
 
     @discardableResult
     package func close(
-        readFinalHostStatistics: Bool = false, flushSessionEnd: Bool = false
+        readFinalHostStatistics: Bool = false, allowTimeForSessionEnd: Bool = false
     ) -> Task<PeerStatistics?, Never>? {
         guard !closed else { return nil }
         closed = true
@@ -288,11 +288,21 @@ public typealias SendSignalingMessage = @MainActor (SignalingMessage) async thro
         candidateSender?.cancel()
         candidateSender = nil
         closeClipboardTransfer()
-        if flushSessionEnd {
-            // Input, capture and transfers have stopped. Briefly keep the transport open for
-            // SCTP to deliver the queued notice, even if the controller never responds.
+        if allowTimeForSessionEnd {
+            // Only the transport stays open while SCTP has time to retransmit the end notice.
+            let delivery = AsyncStream.makeStream(of: Void.self)
+            peer.onInput = { event in
+                if case .closed = event { delivery.continuation.finish() }
+            }
             return Task {
-                try? await Task.sleep(for: .milliseconds(300))
+                let deadline = Task {
+                    try? await Task.sleep(for: .seconds(4))
+                    delivery.continuation.finish()
+                }
+                var waiting = delivery.stream.makeAsyncIterator()
+                _ = await waiting.next()
+                deadline.cancel()
+                peer.onInput = nil
                 return await closePeer(readFinalHostStatistics: readFinalHostStatistics)?.value
             }
         }
