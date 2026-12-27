@@ -4464,16 +4464,24 @@ private func largeCursorImage() throws -> Data {
     #expect(hostClipboard.text == "切回窗口")
     hostChannel.deliver(to: controllerChannel)
 
-    controllerClipboard.copy("会话期间的本机变化")
+    let controllerPassword: [ClipboardFormat: Data] = [
+        .plainText: Data("控制端测试密码".utf8),
+        .concealed: Data(),
+    ]
+    controllerClipboard.copy(controllerPassword)
     try await controllerChannel.waitForTransferEnd(ticking: controllerClock)
     controllerChannel.deliver(to: hostChannel)
-    #expect(hostClipboard.text == "会话期间的本机变化")
+    #expect(hostClipboard.firstItemContents == controllerPassword)
     hostChannel.deliver(to: controllerChannel)
 
-    hostClipboard.copy("主机轮询")
+    let hostPassword: [ClipboardFormat: Data] = [
+        .plainText: Data("主机测试密码".utf8),
+        .concealed: Data(),
+    ]
+    hostClipboard.copy(hostPassword)
     try await hostChannel.waitForTransferEnd(ticking: hostClock)
     hostChannel.deliver(to: controllerChannel)
-    #expect(controllerClipboard.text == "主机轮询")
+    #expect(controllerClipboard.firstItemContents == hostPassword)
     controllerChannel.deliver(to: hostChannel)
 
     controllerChannel.bufferedAmount = 512 * 1024
