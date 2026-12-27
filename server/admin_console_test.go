@@ -486,6 +486,7 @@ func TestAdminChangesTheirPasswordAndOtherConsolesSignOut(t *testing.T) {
 	c := newConsoleTest(t)
 	admin := c.signInAdmin()
 	other, _, _ := c.signIn(adminUsername, testAdminPassword)
+	oldCSRF := c.csrf(other)
 
 	c.post(admin, "/admin/password", url.Values{"current": {"wrong password"}, "password": {"new password"}, "confirm": {"new password"}})
 	if _, page := c.get(admin, "/"); !strings.Contains(page, "用户名或密码不对") {
@@ -498,8 +499,14 @@ func TestAdminChangesTheirPasswordAndOtherConsolesSignOut(t *testing.T) {
 	if _, page := c.get(other, "/"); !strings.Contains(page, `action="/admin/login"`) {
 		t.Fatal("the other console is still signed in")
 	}
-	if _, response, _ := c.signIn(adminUsername, "new password"); response.StatusCode != http.StatusSeeOther {
+	response, _ := c.postForm(other, "/admin/login", c.server.URL, url.Values{
+		"username": {adminUsername}, "password": {"new password"},
+	})
+	if response.StatusCode != http.StatusSeeOther {
 		t.Fatalf("sign-in with the new password: %s", response.Status)
+	}
+	if c.csrf(other) == oldCSRF {
+		t.Fatal("sign-in after the password change kept the other browser's old session")
 	}
 }
 
@@ -883,6 +890,33 @@ func TestConsoleShowsTheAppVersionOfEachDevice(t *testing.T) {
 	}
 }
 
+func TestConsoleAcceptsTheFirstTabsFormAfterSigningInAgain(t *testing.T) {
+	c := newConsoleTest(t)
+	admin := c.signInAdmin()
+	firstTabCSRF := c.csrf(admin)
+
+	response, _ := c.postForm(admin, "/admin/login", c.server.URL, url.Values{
+		"username": {adminUsername}, "password": {testAdminPassword},
+	})
+	if response.StatusCode != http.StatusSeeOther {
+		t.Fatalf("second tab sign-in: %s", response.Status)
+	}
+	response, _ = c.postForm(admin, "/admin/login", c.server.URL, url.Values{
+		"username": {adminUsername}, "password": {"wrong password"},
+	})
+	if response.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("sign-in with a valid session but a wrong password: %s", response.Status)
+	}
+	response, _ = c.post(admin, "/admin/accounts", url.Values{"csrf": {firstTabCSRF},
+		"email": {"first-tab@example.com"}, "password": {"friend password"}})
+	if response.StatusCode != http.StatusSeeOther {
+		t.Fatalf("first tab's create-account form after second tab sign-in: %s", response.Status)
+	}
+	if _, page := c.get(admin, "/"); !strings.Contains(page, "已创建使用者 first-tab@example.com") {
+		t.Fatal("the first tab's form did not create the user")
+	}
+}
+
 func TestConsoleSessionsExpireAndSignOut(t *testing.T) {
 	c := newConsoleTest(t)
 	owner := c.signInAdmin()
@@ -891,6 +925,14 @@ func TestConsoleSessionsExpireAndSignOut(t *testing.T) {
 		t.Fatal("still signed in after signing out")
 	}
 	owner, _, _ = c.signIn(adminUsername, testAdminPassword)
+	oldCSRF := c.csrf(owner)
+	c.clock.advance(adminSessionLifetime)
+	response, _ := c.postForm(owner, "/admin/login", c.server.URL, url.Values{
+		"username": {adminUsername}, "password": {testAdminPassword},
+	})
+	if response.StatusCode != http.StatusSeeOther || c.csrf(owner) == oldCSRF {
+		t.Fatalf("sign-in at expiration must start a new session: %s", response.Status)
+	}
 	c.clock.advance(adminSessionLifetime)
 	if _, page := c.get(owner, "/"); !strings.Contains(page, `action="/admin/login"`) {
 		t.Fatal("still signed in after the session lifetime")

@@ -483,8 +483,11 @@ func (c *adminConsole) login(w http.ResponseWriter, r *http.Request) {
 	if c.signInChecked != nil {
 		c.signInChecked()
 	}
-	// A session started for a generation that already ended is dropped on its first request.
-	c.startSession(w, r, generation)
+	// Keep open forms usable when a second tab submits its login page.
+	if _, session := c.session(r); session == nil || c.accounts.adminGeneration() != generation {
+		// A session started for a generation that already ended is dropped on its first request.
+		c.startSession(w, r, generation)
+	}
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
