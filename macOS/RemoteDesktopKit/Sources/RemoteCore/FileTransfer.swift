@@ -158,6 +158,13 @@ package enum FileTransferEvent {
             incoming?.creditPending == true || !pendingTerminals.isEmpty
     }
 
+    var unfinishedCount: Int {
+        let active = (outgoing?.cancelRequested == false ? 1 : 0) + (incoming == nil ? 0 : 1)
+        let preparing = (preparation == nil ? 0 : 1) + (pendingSelection == nil ? 0 : 1)
+        let queued = queuedDrops.count + (queuedClipboardSelection == nil ? 0 : 1)
+        return active + preparing + queued
+    }
+
     func discardUnstartedClipboardSelection() {
         queuedClipboardSelection = nil
         cancelUnstartedClipboardWork()

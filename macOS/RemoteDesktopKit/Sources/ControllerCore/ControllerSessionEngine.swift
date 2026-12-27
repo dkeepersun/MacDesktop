@@ -123,13 +123,13 @@ enum MouseInputDropReason: String {
         guard !state.active, let requestedHost else { return nil }
         if let hostPermissionError {
             // Connecting again fails the same way until someone grants the permission on the Mac mini.
-            return SessionEndScreen(title: "无法开始会话", detail: hostPermissionError, reconnect: nil)
+            return SessionEndScreen(title: "无法开始会话", detail: sessionEndDetail(hostPermissionError), reconnect: nil)
         }
         // The controller is `.idle` after a request only once the host went offline during a restore.
         let title = state == .idle ? SessionState.disconnected(.hostOffline).label : stateLabel
         let host = onlineHost(withID: requestedHost.installationID)
         if signalingReady, let host, !hostCardStatus(for: host).contains(where: \.blocksConnecting) {
-            return SessionEndScreen(title: title, detail: nil, reconnect: .available)
+            return SessionEndScreen(title: title, detail: sessionEndDetail(nil), reconnect: .available)
         }
         // Only an update blocks an online host (DKS-504); offline, the host may be installing one too.
         let detail = if !signalingReady {
@@ -139,7 +139,14 @@ enum MouseInputDropReason: String {
         } else {
             "Mac mini 重新上线后才能重新连接。"
         }
-        return SessionEndScreen(title: title, detail: detail, reconnect: .unavailable)
+        return SessionEndScreen(title: title, detail: sessionEndDetail(detail), reconnect: .unavailable)
+    }
+
+    private func sessionEndDetail(_ guidance: String?) -> String? {
+        guard unfinishedFileTransferCount > 0 else { return guidance }
+        let notice = "有 \(unfinishedFileTransferCount) 个文件传输没有完成，请重新发送。"
+        guard let guidance else { return notice }
+        return "\(notice)\n\(guidance)"
     }
 
     /// 「重新连接」 in the session window of an ended session: asks the same host for a new session, in the same
@@ -320,6 +327,7 @@ enum MouseInputDropReason: String {
     public private(set) var clipboardSyncStatus: ClipboardSyncStatus = .unavailable
     public let transferPresentation: TransferPresentation
     public var clipboardNotice: String? { transferPresentation.notice }
+    private var unfinishedFileTransferCount = 0
     private let saveClipboardSyncPreference: (Bool) -> Void
     @ObservationIgnored private var previousVideoStatistics: PeerStatistics.InboundVideo?
     @ObservationIgnored private var statisticsTask: Task<Void, Never>?
@@ -531,7 +539,11 @@ enum MouseInputDropReason: String {
             if let reconnection {
                 guard session != nil, activeReconnectDeadline != nil else { return }
                 reconnectInputResetPending = true
-                if inputChannelState != .open { priorSessionIDsUntilInput = reconnection.sessionIDs }
+                if inputChannelState == .open {
+                    unfinishedFileTransferCount = 0
+                } else {
+                    priorSessionIDsUntilInput = reconnection.sessionIDs
+                }
                 markSessionEstablished()
                 let recovery = reconnection.startedAt.duration(to: now()).components
                 let seconds = Double(recovery.seconds) + Double(recovery.attoseconds) / 1e18
@@ -1546,6 +1558,7 @@ enum MouseInputDropReason: String {
             if !restoring { sessionRestore = nil }
             return true
         }
+        unfinishedFileTransferCount = 0
         state = .connecting
         selectedHostID = host.installationID
         requestedHost = host
@@ -1652,6 +1665,7 @@ enum MouseInputDropReason: String {
                     switch event {
                     case .opened where inputChannelState == .connecting:
                         inputChannelState = .open
+                        if !priorSessionIDsUntilInput.isEmpty { unfinishedFileTransferCount = 0 }
                         priorSessionIDsUntilInput.removeAll()
                         // The replacement's input can open before its first frame. From now on a late end of an
                         // earlier session no longer ends this one (DKS-483).
@@ -2140,6 +2154,11 @@ enum MouseInputDropReason: String {
     }
 
     private func clearPeer() {
+        if sessionEndedByUser || isShuttingDown {
+            unfinishedFileTransferCount = 0
+        } else if let transfer = session?.clipboardTransfer {
+            unfinishedFileTransferCount += transfer.unfinishedFileTransferCount
+        }
         cancelFileDrag()
         iceDisconnection?.cancel()
         iceDisconnection = nil

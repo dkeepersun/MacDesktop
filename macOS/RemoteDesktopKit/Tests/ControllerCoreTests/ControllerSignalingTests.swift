@@ -5107,6 +5107,70 @@ private func writeSparseFile(at url: URL, byteCount: Int) throws {
     try #require(await waitFor(loopbackHangLimit) { channel.controls().contains { $0.destination == .finder } })
 }
 
+@Test(.timeLimit(.minutes(1)), arguments: [DisconnectReason.peerEnded, .hostDisconnected, .hostUpdating], [false, true])
+@MainActor func hostEndingSessionReportsUnfinishedFileTransfers(
+    reason: DisconnectReason, transferChannelClosesFirst: Bool
+) async throws {
+    let directory = try makeFileTransferTestDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let source = directory.appendingPathComponent("sample.txt")
+    try Data([1]).write(to: source)
+    let files = FileTransferConfiguration(receivingFolder: LocalReceivingFolder(directory: directory, owner: .controller))
+    let fixture = try await ControllerFixture(clipboard: SessionTestClipboard(), fileTransfers: files)
+    defer { fixture.connection.finish() }
+    try await fixture.startSession(openInput: true)
+    let controller = fixture.controller
+    let channel = fixture.peer.clipboardChannel
+    channel.open()
+    try channel.acknowledgeClipboardPolicy()
+    try #require(controller.beginFileDrag())
+    try #require(controller.dropFiles([source]))
+    try channel.receive(TransferControl(.fileStart, id: UUID(), byteCount: 1, manifestByteCount: 64, revision: 1))
+    try #require(await waitFor(loopbackHangLimit) { controller.transferPresentation.activeFiles.count == 2 })
+    try #require(controller.beginFileDrag())
+    try #require(controller.dropFiles([source]))
+
+    let endReason: DisconnectReason = reason == .peerEnded ? .hostEndedSession : reason
+    let endMessage = SignalingMessage(.sessionEnded(sessionID: "session-1", reason: endReason))
+    if transferChannelClosesFirst {
+        channel.close()
+        channel.close()
+        try await fixture.connection.deliver(endMessage)
+    } else {
+        fixture.peer.onInput?(.sessionEnded(reason))
+    }
+    let screen = try #require(controller.sessionEndScreen)
+    #expect(screen.title == SessionState.disconnected(endReason).label)
+    #expect(screen.detail == "有 3 个文件传输没有完成，请重新发送。")
+    #expect(controller.transferPresentation.activeFiles.isEmpty)
+
+    try await fixture.connection.deliver(endMessage)
+    #expect(controller.sessionEndScreen == screen)
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: [false, true])
+@MainActor func controllerDisconnectingDoesNotReportUnfinishedFileTransfers(transferChannelClosesFirst: Bool) async throws {
+    let directory = try makeFileTransferTestDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let files = FileTransferConfiguration(receivingFolder: LocalReceivingFolder(directory: directory, owner: .controller))
+    let fixture = try await ControllerFixture(clipboard: SessionTestClipboard(), fileTransfers: files)
+    defer { fixture.connection.finish() }
+    try await fixture.startSession(openInput: true)
+    let controller = fixture.controller
+    let channel = fixture.peer.clipboardChannel
+    channel.open()
+    try channel.acknowledgeClipboardPolicy()
+    try channel.receive(TransferControl(.fileStart, id: UUID(), byteCount: 1, manifestByteCount: 64, revision: 1))
+    try #require(controller.transferPresentation.activeFiles.count == 1)
+    if transferChannelClosesFirst { channel.close() }
+
+    await controller.disconnect()
+    let screen = try #require(controller.sessionEndScreen)
+    #expect(screen.title == "你断开了会话")
+    #expect(screen.detail == nil)
+    #expect(controller.transferPresentation.activeFiles.isEmpty)
+}
+
 @Test(.timeLimit(.minutes(1))) @MainActor func networkInterruptionCancelsTheFileDragBeforeTheReplacementSession() async throws {
     let directory = try makeFileTransferTestDirectory()
     defer { try? FileManager.default.removeItem(at: directory) }
