@@ -257,7 +257,7 @@ public enum TransferChannelEvent: Sendable {
     private var highestRevision: UInt64 = 0
     private var clipboardVersion: CopyVersion?
     private var files: FileTransfer?
-    private var stoppedFileTransferCount = 0
+    private var stoppedFileTransfers = UnfinishedFileTransfers()
     private var incomingFileCopy: (id: UUID, version: CopyVersion, localChangeAtStart: Int)?
 
     package init(
@@ -318,8 +318,10 @@ public enum TransferChannelEvent: Sendable {
         files?.cancel(id: id)
     }
 
-    package var unfinishedFileTransferCount: Int {
-        stoppedFileTransferCount + (files?.unfinishedCount ?? 0)
+    package var unfinishedFileTransfers: UnfinishedFileTransfers {
+        var transfers = stoppedFileTransfers
+        if let files { transfers.add(files.unfinishedTransfers) }
+        return transfers
     }
 
     package var canSendFileDrop: Bool {
@@ -519,7 +521,7 @@ public enum TransferChannelEvent: Sendable {
         clipboardObservation?.cancel()
         clipboardObservation = nil
         // The file channel can close before the session engine receives the end notice.
-        stoppedFileTransferCount = unfinishedFileTransferCount
+        stoppedFileTransfers = unfinishedFileTransfers
         files?.stop()
         resetClipboardContent()
         pendingErrors.removeAll()

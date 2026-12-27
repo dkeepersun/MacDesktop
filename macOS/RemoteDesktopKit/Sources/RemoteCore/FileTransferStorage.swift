@@ -426,6 +426,7 @@ struct FileSelection: Sendable {
     let skippedLinks: Int
     let confirmation: LargeFileConfirmation?
     var firstName: String? { entries.first?.manifest.name }
+    var itemCount: Int { roots.count }
 
     init(urls: [URL], confirmationThreshold: Int = FileTransferConfiguration.defaultConfirmationThresholdBytes) throws {
         var entries: [SourceEntry] = []
@@ -639,6 +640,7 @@ actor FileTransferWriter {
     struct Progress: Sendable {
         let fileName: String?
         let fileBytes: Int
+        let itemCount: Int?
     }
 
     private let folder: any FileReceivingFolder
@@ -672,7 +674,7 @@ actor FileTransferWriter {
             try Task.checkCancellation()
             try append(payload)
         }
-        return Progress(fileName: fileName, fileBytes: fileBytes)
+        return Progress(fileName: fileName, fileBytes: fileBytes, itemCount: manifest?.entries.last.map { $0.root + 1 })
     }
 
     func publish() throws -> [URL] {

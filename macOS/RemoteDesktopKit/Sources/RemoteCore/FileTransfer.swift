@@ -18,6 +18,21 @@ package enum FileTransferEvent {
     case receivedDrop([URL])
 }
 
+package struct UnfinishedFileTransfers: Equatable {
+    package private(set) var itemCount: Int
+    package private(set) var uncountedBatchCount: Int
+
+    package init(itemCount: Int = 0, uncountedBatchCount: Int = 0) {
+        self.itemCount = itemCount
+        self.uncountedBatchCount = uncountedBatchCount
+    }
+
+    package mutating func add(_ other: Self) {
+        itemCount += other.itemCount
+        uncountedBatchCount += other.uncountedBatchCount
+    }
+}
+
 @MainActor final class FileTransfer {
     // The sender waits for the disk acknowledgement after every window.
     private static let window = 32
@@ -73,6 +88,7 @@ package enum FileTransferEvent {
         let progress: Progress
         let delivery: Delivery
         let manifestBytes: Int
+        let itemCount: Int
         let reader: FileTransferReader
         var started = false
         var readyToEnd = false
@@ -89,6 +105,7 @@ package enum FileTransferEvent {
                                 total: selection.byteCount, startedAt: now)
             self.delivery = delivery
             manifestBytes = selection.manifest.count
+            itemCount = selection.itemCount
             reader = FileTransferReader(selection: selection)
         }
     }
@@ -98,6 +115,7 @@ package enum FileTransferEvent {
         let delivery: Delivery
         let wireBytes: Int
         let writer: FileTransferWriter
+        var itemCount: Int?
         var sequence = 0
         var receivedBytes = 0
         var payloads: [Data] = []
@@ -105,10 +123,11 @@ package enum FileTransferEvent {
         var finishing = false
         var operation: Task<Void, Never>?
 
-        init(id: UUID, byteCount: Int, manifestBytes: Int, delivery: Delivery, folder: any FileReceivingFolder,
-             now: ContinuousClock.Instant) {
+        init(id: UUID, byteCount: Int, manifestBytes: Int, itemCount: Int?, delivery: Delivery,
+             folder: any FileReceivingFolder, now: ContinuousClock.Instant) {
             progress = Progress(id: id, receiving: true, name: "", total: byteCount, startedAt: now)
             self.delivery = delivery
+            self.itemCount = itemCount
             wireBytes = byteCount + manifestBytes
             writer = FileTransferWriter(folder: folder, manifestByteCount: manifestBytes, byteCount: byteCount)
         }
@@ -122,7 +141,7 @@ package enum FileTransferEvent {
     private let onRejectedStart: (UUID, TransferControl.Failure) -> Void
     private let onEvent: (FileTransferEvent) -> Void
     private let now: () -> ContinuousClock.Instant
-    private var preparation: (id: UUID, task: Task<Void, Never>, delivery: Delivery)?
+    private var preparation: (id: UUID, task: Task<Void, Never>, delivery: Delivery, itemCount: Int)?
     private var outgoing: Outgoing?
     private var pendingSelection: (id: UUID, selection: FileSelection, delivery: Delivery)?
     private var queuedDrops: [[URL]] = []
@@ -158,11 +177,13 @@ package enum FileTransferEvent {
             incoming?.creditPending == true || !pendingTerminals.isEmpty
     }
 
-    var unfinishedCount: Int {
-        let active = (outgoing?.cancelRequested == false ? 1 : 0) + (incoming == nil ? 0 : 1)
-        let preparing = (preparation == nil ? 0 : 1) + (pendingSelection == nil ? 0 : 1)
-        let queued = queuedDrops.count + (queuedClipboardSelection == nil ? 0 : 1)
-        return active + preparing + queued
+    var unfinishedTransfers: UnfinishedFileTransfers {
+        let sending = if let outgoing, !outgoing.cancelRequested { outgoing.itemCount } else { 0 }
+        let active = sending + (incoming?.itemCount ?? 0)
+        let preparing = (preparation?.itemCount ?? 0) + (pendingSelection?.selection.itemCount ?? 0)
+        let queued = queuedDrops.reduce(0) { $0 + $1.count } + (queuedClipboardSelection?.urls.count ?? 0)
+        let uncountedBatchCount = incoming != nil && incoming?.itemCount == nil ? 1 : 0
+        return UnfinishedFileTransfers(itemCount: active + preparing + queued, uncountedBatchCount: uncountedBatchCount)
     }
 
     func discardUnstartedClipboardSelection() {
@@ -223,6 +244,7 @@ package enum FileTransferEvent {
                     scan.cancel()
                 }
                 guard !Task.isCancelled else { return }
+                self?.preparation?.itemCount = selection.itemCount
                 let approved = if let request = selection.confirmation {
                     await confirm(request)
                 } else {
@@ -252,7 +274,7 @@ package enum FileTransferEvent {
                 onEvent(.failed(id, .fileTransferFailed))
             }
         }
-        preparation = (id, task, delivery)
+        preparation = (id, task, delivery, urls.count)
     }
 
     private func beginSending(_ selection: FileSelection, delivery: Delivery, id: UUID) {
@@ -357,8 +379,9 @@ package enum FileTransferEvent {
             onRejectedStart(id, .invalidContent)
             return
         }
-        let transfer = Incoming(id: id, byteCount: total, manifestBytes: manifestBytes, delivery: delivery,
-                                folder: configuration.receivingFolder, now: now())
+        let itemCount = control.itemCount.flatMap { (1...manifestBytes).contains($0) ? $0 : nil }
+        let transfer = Incoming(id: id, byteCount: total, manifestBytes: manifestBytes, itemCount: itemCount,
+                                delivery: delivery, folder: configuration.receivingFolder, now: now())
         knownFileIDs.insert(id)
         incoming = transfer
         if case let .clipboard(revision) = delivery { onStart(id, revision) }
@@ -395,6 +418,7 @@ package enum FileTransferEvent {
                 guard let self, let transfer, incoming === transfer else { return }
                 transfer.operation = nil
                 transfer.creditPending = true
+                transfer.itemCount = progress.itemCount ?? transfer.itemCount
                 report(transfer.progress, name: progress.fileName, bytes: progress.fileBytes)
                 flush()
             } catch {
@@ -558,7 +582,7 @@ package enum FileTransferEvent {
 
         if !transfer.started {
             var start = TransferControl(.fileStart, id: transfer.progress.id, byteCount: transfer.progress.total,
-                                        manifestByteCount: transfer.manifestBytes)
+                                        manifestByteCount: transfer.manifestBytes, itemCount: transfer.itemCount)
             switch transfer.delivery {
             case let .clipboard(revision): start.revision = revision
             case .finder: start.destination = .finder

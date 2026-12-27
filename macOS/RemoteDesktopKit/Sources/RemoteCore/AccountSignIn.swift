@@ -61,9 +61,10 @@ extension AccountClient: AccountService {}
 
     /// The Go service refused the stored credential (the device was removed, or a password reset revoked it):
     /// forget it so the device asks to sign in instead of reconnecting with it forever.
-    public func credentialRejected() {
+    public func credentialRejected(fileTransferNotice: String? = nil) {
         storage.clear()
-        state = .signedOut(reason: "这台设备的登录已失效，可能已在管理台被移除，或账号密码已重置。请重新登录。")
+        let reason = "这台设备的登录已失效，可能已在管理台被移除，或账号密码已重置。请重新登录。"
+        state = .signedOut(reason: fileTransferNotice.map { "\(reason)\n\($0)" } ?? reason)
     }
 
     /// The server address changed: a credential from the old server no longer counts.

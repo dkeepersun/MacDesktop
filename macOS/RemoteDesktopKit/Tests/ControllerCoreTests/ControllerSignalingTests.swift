@@ -5114,7 +5114,9 @@ private func writeSparseFile(at url: URL, byteCount: Int) throws {
     let directory = try makeFileTransferTestDirectory()
     defer { try? FileManager.default.removeItem(at: directory) }
     let source = directory.appendingPathComponent("sample.txt")
+    let second = directory.appendingPathComponent("another.txt")
     try Data([1]).write(to: source)
+    try Data([2]).write(to: second)
     let files = FileTransferConfiguration(receivingFolder: LocalReceivingFolder(directory: directory, owner: .controller))
     let fixture = try await ControllerFixture(clipboard: SessionTestClipboard(), fileTransfers: files)
     defer { fixture.connection.finish() }
@@ -5124,11 +5126,29 @@ private func writeSparseFile(at url: URL, byteCount: Int) throws {
     channel.open()
     try channel.acknowledgeClipboardPolicy()
     try #require(controller.beginFileDrag())
-    try #require(controller.dropFiles([source]))
-    try channel.receive(TransferControl(.fileStart, id: UUID(), byteCount: 1, manifestByteCount: 64, revision: 1))
+    try #require(controller.dropFiles([source, second]))
+    let incomingCount = reason == .hostDisconnected ? nil : 3
+    let manifest = Data("""
+        [{"root":0,"path":["one.txt"],"byteCount":1},
+         {"root":1,"path":["two.txt"],"byteCount":1},
+         {"root":2,"path":["three.txt"],"byteCount":1}]
+        """.utf8)
+    let incomingID = UUID()
+    try channel.receive(TransferControl(.fileStart, id: incomingID, byteCount: 3, manifestByteCount: manifest.count,
+                                        itemCount: incomingCount, revision: 1))
     try #require(await waitFor(loopbackHangLimit) { controller.transferPresentation.activeFiles.count == 2 })
+    let sentStart = try #require(channel.controls().first { $0.type == .fileStart })
+    #expect(sentStart.itemCount == 2)
     try #require(controller.beginFileDrag())
-    try #require(controller.dropFiles([source]))
+    try #require(controller.dropFiles([source, second]))
+    let receivesLegacyManifest = incomingCount == nil && !transferChannelClosesFirst
+    if receivesLegacyManifest {
+        let chunk = TransferChunk(kind: .file, id: incomingID, sequence: 0, payload: manifest + Data([1, 2, 3]))
+        channel.onTransfer?(.message(chunk.encode(), isBinary: true))
+        try #require(await waitFor(loopbackHangLimit) {
+            channel.controls().contains { $0.type == .fileProgress && $0.transferID == incomingID }
+        })
+    }
 
     let endReason: DisconnectReason = reason == .peerEnded ? .hostEndedSession : reason
     let endMessage = SignalingMessage(.sessionEnded(sessionID: "session-1", reason: endReason))
@@ -5141,7 +5161,12 @@ private func writeSparseFile(at url: URL, byteCount: Int) throws {
     }
     let screen = try #require(controller.sessionEndScreen)
     #expect(screen.title == SessionState.disconnected(endReason).label)
-    #expect(screen.detail == "有 3 个文件传输没有完成，请重新发送。")
+    let expected = if incomingCount == nil && !receivesLegacyManifest {
+        "有 4 个文件或文件夹和 1 批文件没有传完，请重新发送。"
+    } else {
+        "有 7 个文件或文件夹没有传完，请重新发送。"
+    }
+    #expect(screen.detail == expected)
     #expect(controller.transferPresentation.activeFiles.isEmpty)
 
     try await fixture.connection.deliver(endMessage)
@@ -5171,7 +5196,14 @@ private func writeSparseFile(at url: URL, byteCount: Int) throws {
     #expect(controller.transferPresentation.activeFiles.isEmpty)
 }
 
-@Test(.timeLimit(.minutes(1))) @MainActor func networkInterruptionCancelsTheFileDragBeforeTheReplacementSession() async throws {
+private enum FileTransferReconnectOutcome: CaseIterable {
+    case inputBeforePicture, pictureBeforeInput, hostEndsBeforePicture, controllerQuitsBeforePicture
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: FileTransferReconnectOutcome.allCases)
+@MainActor private func fileTransferPresentationFollowsTheReplacementSession(
+    _ outcome: FileTransferReconnectOutcome
+) async throws {
     let directory = try makeFileTransferTestDirectory()
     defer { try? FileManager.default.removeItem(at: directory) }
     let source = directory.appendingPathComponent("sample.txt")
@@ -5196,6 +5228,11 @@ private func writeSparseFile(at url: URL, byteCount: Int) throws {
     try await connection.deliver(SignalingMessage(.sessionStarted(sessionID: "original", iceServers: [])))
     original.onInput?(.opened)
     original.clipboardChannel.open()
+    try original.clipboardChannel.acknowledgeClipboardPolicy()
+    try original.clipboardChannel.receive(
+        TransferControl(.fileStart, id: UUID(), byteCount: 1, manifestByteCount: 64, itemCount: 1, revision: 1)
+    )
+    try #require(controller.transferPresentation.activeFiles.count == 1)
     try #require(controller.beginFileDrag())
 
     await original.onPathChange?(.failed)
@@ -5206,13 +5243,30 @@ private func writeSparseFile(at url: URL, byteCount: Int) throws {
     try #require(await waitFor(loopbackHangLimit) { connection.requestedHosts.count == 2 })
     try await connection.deliver(SignalingMessage(.sessionStarted(sessionID: "replacement", iceServers: [])))
     await replacement.onPathChange?(.direct)
+    if outcome == .pictureBeforeInput { controller.setSessionPictureReady(true) }
     replacement.onInput?(.opened)
-    controller.setSessionPictureReady(true)
-    replacement.clipboardChannel.open()
 
-    #expect(controller.state == .direct)
-    #expect(!controller.dropFiles([source]))
-    #expect(controller.beginFileDrag())
+    switch outcome {
+    case .inputBeforePicture, .pictureBeforeInput:
+        controller.setSessionPictureReady(true)
+        replacement.clipboardChannel.open()
+        #expect(controller.state == .direct)
+        #expect(!controller.dropFiles([source]))
+        #expect(controller.beginFileDrag())
+        replacement.onInput?(.sessionEnded(.peerEnded))
+        #expect(controller.sessionEndScreen?.detail == nil)
+    case .hostEndsBeforePicture:
+        replacement.onInput?(.sessionEnded(.peerEnded))
+        #expect(controller.sessionEndScreen?.detail == "有 1 个文件或文件夹没有传完，请重新发送。")
+    case .controllerQuitsBeforePicture:
+        let shutdown = Task { await controller.shutdown(afterLastWindowClosed: false) }
+        defer { shutdown.cancel() }
+        try #require(await waitFor(loopbackHangLimit) { !replacement.sessionEndsSent.isEmpty })
+        let screen = try #require(controller.sessionEndScreen)
+        #expect(screen.detail == nil)
+        replacement.onInput?(.closed)
+        _ = await shutdown.value
+    }
 }
 
 @Test(.timeLimit(.minutes(1)), arguments: [true, false], [false, true])
@@ -8443,11 +8497,13 @@ private let accountHost = Device(role: .host, name: "Mac mini", installationID: 
 
 @MainActor private func makeAccountController(
     _ account: AccountSignIn, clock: ReconnectClock = ReconnectClock(), peer: AnswerPeer = AnswerPeer(),
+    fileTransfers: FileTransferConfiguration? = nil,
     connections: @escaping () -> FakeSignalingConnection?
 ) -> ControllerSessionEngine {
     ControllerSessionEngine(
         name: "MacBook", installationID: "install-1", makePeer: { _, _ in peer },
-        makeConnection: { _ in connections() }, account: account, now: { clock.now }, sleepUntil: clock.sleep
+        makeConnection: { _ in connections() }, account: account, now: { clock.now }, sleepUntil: clock.sleep,
+        clipboard: fileTransfers.map { _ in SessionTestClipboard() }, fileTransfers: fileTransfers
     )
 }
 
@@ -8477,13 +8533,14 @@ private let accountHost = Device(role: .host, name: "Mac mini", installationID: 
 
 /// Signs in, connects, receives the host and starts a session on the first connection.
 @MainActor private func signedInSession(
-    _ keychain: ControllerCredentialStorage, clock: ReconnectClock, peer: AnswerPeer
+    _ keychain: ControllerCredentialStorage, clock: ReconnectClock, peer: AnswerPeer,
+    fileTransfers: FileTransferConfiguration? = nil
 ) async throws -> (ControllerSessionEngine, AccountSignIn, FakeSignalingConnection, () -> Int) {
     let account = makeControllerAccount(keychain)
     await account.signIn(email: "owner@example.com", password: "correct horse battery")
     let first = FakeSignalingConnection()
     var connections = 0
-    let controller = makeAccountController(account, clock: clock, peer: peer) {
+    let controller = makeAccountController(account, clock: clock, peer: peer, fileTransfers: fileTransfers) {
         connections += 1
         return connections == 1 ? first : FakeSignalingConnection()
     }
@@ -8496,17 +8553,32 @@ private let accountHost = Device(role: .host, name: "Mac mini", installationID: 
     return (controller, account, first, { connections })
 }
 
-@Test(.timeLimit(.minutes(1))) @MainActor func rejectedCredentialEndsTheSessionAndAsksToSignInWithoutRetrying() async throws {
+@Test(.timeLimit(.minutes(1)), arguments: [false, true])
+@MainActor func rejectedCredentialEndsTheSessionAndAsksToSignInWithoutRetrying(transferringFiles: Bool) async throws {
     let keychain = ControllerCredentialStorage()
     let clock = ReconnectClock()
     let peer = AnswerPeer()
-    let (controller, account, connection, connections) = try await signedInSession(keychain, clock: clock, peer: peer)
+    let directory = try makeFileTransferTestDirectory()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let files = FileTransferConfiguration(receivingFolder: LocalReceivingFolder(directory: directory, owner: .controller))
+    let (controller, account, connection, connections) = try await signedInSession(
+        keychain, clock: clock, peer: peer, fileTransfers: files
+    )
     defer { connection.finish() }
+    if transferringFiles {
+        peer.onInput?(.opened)
+        let channel = peer.clipboardChannel
+        channel.open()
+        try channel.acknowledgeClipboardPolicy()
+        try channel.receive(TransferControl(.fileStart, id: UUID(), byteCount: 2, manifestByteCount: 128,
+                                            itemCount: 2, revision: 1))
+        try #require(controller.transferPresentation.activeFiles.count == 1)
+    }
 
     connection.finish(throwing: .credentialRejected)
     try #require(await waitFor(loopbackHangLimit) { controller.serverStatus == .failed(.credentialRejected) })
     #expect(keychain.credential == nil)
-    guard case .signedOut(reason: .some) = account.state else {
+    guard case let .signedOut(reason?) = account.state else {
         Issue.record("the sign-in should explain why it signed out: \(account.state)")
         return
     }
@@ -8514,6 +8586,11 @@ private let accountHost = Device(role: .host, name: "Mac mini", installationID: 
     #expect(peer.closed)
     #expect(controller.hosts.isEmpty)
     #expect(controller.startupPhase == .signIn)
+    let notice = "有 2 个文件或文件夹没有传完，请重新发送。"
+    #expect(reason.contains(notice) == transferringFiles)
+    controller.sessionWindowClosed()
+    #expect(account.state == .signedOut(reason: reason))
+    #expect(controller.sessionEndScreen?.detail?.contains(notice) != true)
 
     // Reopening the main window must not retry and replace the explanation.
     controller.connect(to: accountServer)
