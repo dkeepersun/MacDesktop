@@ -285,7 +285,7 @@ public enum HostSessionState: Equatable, Sendable {
     /// The display the session shares, as capture reports it. Only a mode switch for the session changes it.
     @ObservationIgnored private var sharedDisplay: SharedDisplayConfiguration?
     private let displayModes: SessionDisplayModes?
-    /// The controller's full screen the shared display was last matched to.
+    /// The controller's latest full-screen matching request.
     @ObservationIgnored private var matchedScreen: ControllerScreen?
     /// What the host did with the controller's request to match its full screen, for the statistics.
     public private(set) var displayMatch: HostDisplayMatch?
@@ -692,7 +692,7 @@ public enum HostSessionState: Equatable, Sendable {
         }
         try peer.createDataChannel(label: SessionDataChannelLabel.transfer.rawValue)
         // Retry a restore macOS refused at the end of the last session, before the display is shared again.
-        _ = displayModes?.restore()
+        displayModes?.restore()
         guard let sharedDisplay = capture.mainDisplay else { throw DisplayCaptureError.mainDisplayUnavailable }
         self.capture = capture
         self.sharedDisplay = sharedDisplay
@@ -860,20 +860,35 @@ public enum HostSessionState: Equatable, Sendable {
 
     /// Shares `display` from now on and restarts capture at its size, or lets a paused capture resume with it.
     private func followSharedDisplay(_ display: SharedDisplayConfiguration, for current: SignalingSession) {
+        let previousDisplayID = sharedDisplay?.id
+        let change: HostDisplayChange = display.id == previousDisplayID ? .resolution : .display
         // The display can report the session's own mode a little differently from the mode list; that is no change
         // made on the Mac mini.
-        let sessionMode = displayModes?.runsSessionMode(on: display.id) == true
-        let change: HostDisplayChange = display.id == sharedDisplay?.id ? .resolution : .display
+        let sessionMode = change == .resolution && displayModes?.runsSessionMode(on: display.id) == true
         logger.notice("Shared display now display=\(display.id, privacy: .public) \(Int(display.logicalSize.width), privacy: .public)×\(Int(display.logicalSize.height), privacy: .public) pt change=\(sessionMode ? "sessionMode" : change.rawValue, privacy: .public)")
-        sharedDisplay = display
-        // A mode the session chose was replaced. Restoring checks the mode again and leaves the owner's choice.
-        if !sessionMode, displayMatch?.result == .switched { displayMatch = HostDisplayMatch(.changedOnHost) }
+        let configuration: SharedDisplayConfiguration
+        let modeChangedByMatch: DisplayMode?
+        if change == .display, let matchedScreen, let displayModes {
+            if let previousDisplayID { _ = displayModes.restore(on: previousDisplayID) }
+            (displayMatch, modeChangedByMatch) = displayModes.match(
+                matchedScreen, on: display.id, replacingSharedDisplay: true
+            )
+            configuration = modeChangedByMatch?.sharedDisplay(display.id) ?? display
+        } else {
+            modeChangedByMatch = nil
+            configuration = display
+            if change == .resolution, !sessionMode, displayMatch?.result == .switched {
+                displayMatch = HostDisplayMatch(.changedOnHost)
+            }
+        }
+        sharedDisplay = configuration
         beginDisplaySwitch(sessionMode ? nil : change)
         guard captureStopped == nil, let capture, let sink = captureSink else {
             refreshCaptureInterruption(restart: true)
             return
         }
-        restartCapture(capture, sharing: display, for: current, sendingTo: sink, wakingDisplay: false)
+        restartCapture(capture, sharing: configuration, for: current, sendingTo: sink,
+                       wakingDisplay: false, afterModeSwitch: modeChangedByMatch != nil)
     }
 
     private static func captureInterruption(for error: any Error) -> HostCaptureInterruption {
@@ -1086,7 +1101,7 @@ public enum HostSessionState: Equatable, Sendable {
             (displayMatch, changed) = displayModes.match(screen, on: display.id)
         } else {
             displayMatch = nil
-            changed = displayModes.restore().flatMap { $0.display == display.id ? $0.mode : nil }
+            changed = displayModes.restore(on: display.id)
         }
         guard let changed else { return }
         // The switch comes from this session, so the display change it causes is expected.
@@ -1243,6 +1258,7 @@ public enum HostSessionState: Equatable, Sendable {
 
     public func menuStatus(goService: HostGoServiceConnectionState, now: ContinuousClock.Instant = .now) -> HostMenuStatus {
         let elapsed = sessionTiming?.elapsed(at: now) ?? .zero
+        let overriddenDisplay = displayMatch?.result == .changedOnHost ? sharedDisplay?.id : nil
         return HostMenuStatus(
             goService: goService.menuRow,
             permissions: permissionChecksStarted
@@ -1251,8 +1267,7 @@ public enum HostSessionState: Equatable, Sendable {
             session: state.menuRow(controller: controllerName, elapsed: elapsed,
                                    roundTripMilliseconds: sessionRoundTripMilliseconds,
                                    captureInterruption: captureInterruption, installationID: controllerInstallationID),
-            // After someone picked another mode on the Mac mini, the session's mode is no longer in effect.
-            displayAdjustment: displayModes?.isAdjusted == true && displayMatch?.result != .changedOnHost
+            displayAdjustment: displayModes?.hasAdjustedDisplay(excluding: overriddenDisplay) == true
                 ? HostMenuStatus.displayAdjustedNotice : nil,
             showsPermissionDetails: permissionChecksStarted
                 && permissions.needUser(notification: notificationPermissionStatus)
@@ -1423,7 +1438,7 @@ public enum HostSessionState: Equatable, Sendable {
         videoSampling = nil
         capture?.onDisplayConfigurationChange = nil
         capture?.onCaptureStopped = nil
-        _ = displayModes?.restore()
+        displayModes?.restore()
         sharedDisplay = nil
         matchedScreen = nil
         displayMatch = nil
