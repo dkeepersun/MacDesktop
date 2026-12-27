@@ -3,6 +3,8 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"io"
 	"os"
@@ -49,14 +51,46 @@ const (
 	maxRelayTailBytes = 1 << 20
 	// maxRelayLineLength bounds a line; coturn's own lines are at most 1 KiB.
 	maxRelayLineLength = 4 << 10
+	// relayLogDigestBytes is the most we check immediately before the saved offset.
+	relayLogDigestBytes = 4 << 10
 )
 
-// relayLogPosition is how far the log file is read: the file, by its inode, and the offset in it, and
-// when the Go service last emptied it.
+// relayLogPosition identifies the file and the bytes immediately before the saved offset, so a file
+// emptied in place can be recognized even if coturn has already written past that offset again.
 type relayLogPosition struct {
 	Inode     uint64    `json:"inode"`
 	Offset    int64     `json:"offset"`
+	Digest    string    `json:"digest,omitempty"`
 	EmptiedAt time.Time `json:"emptiedAt"`
+}
+
+func (p relayLogPosition) matches(file io.ReaderAt, stat os.FileInfo) (bool, error) {
+	if p.Inode != fileInode(stat) || p.Offset < 0 || p.Offset > stat.Size() {
+		return false, nil
+	}
+	if p.Digest == "" {
+		// A position at the start or a ledger saved before digests were recorded.
+		return true, nil
+	}
+	digest, err := relayLogDigest(file, p.Offset)
+	if errors.Is(err, io.EOF) {
+		// The file shrank after stat.
+		return false, nil
+	}
+	return digest == p.Digest, err
+}
+
+func relayLogDigest(file io.ReaderAt, offset int64) (string, error) {
+	if offset == 0 {
+		return "", nil
+	}
+	var window [relayLogDigestBytes]byte
+	length := min(offset, int64(len(window)))
+	if _, err := file.ReadAt(window[:length], offset-length); err != nil {
+		return "", err
+	}
+	digest := sha256.Sum256(window[:length])
+	return hex.EncodeToString(digest[:]), nil
 }
 
 type relayLogReader struct {
@@ -112,25 +146,60 @@ func (r *relayLogReader) read(position relayLogPosition) (relayLogBatch, error) 
 	if !stat.Mode().IsRegular() {
 		return batch, errors.New(coturnLogName + " is not a regular file")
 	}
-	size, inode := stat.Size(), fileInode(stat)
+	return r.readFile(file, stat, position)
+}
+
+func (r *relayLogReader) readFile(file io.ReaderAt, stat os.FileInfo, position relayLogPosition) (relayLogBatch, error) {
+	batch := relayLogBatch{position: position}
+	matches, err := position.matches(file, stat)
+	if err != nil {
+		return batch, err
+	}
+	size := stat.Size()
 	offset := position.Offset
-	if inode != position.Inode || offset > size || offset < 0 {
+	if !matches {
 		// Another file, or this one emptied since: read it from the start.
 		offset = 0
 		batch.reread = true
 	}
-	batch.position.Inode, batch.position.Offset = inode, offset
+	// Keep a sample from before the read. When starting without a digest, sample the start of
+	// the file or the bytes before the old offset, whichever extends farther into the file.
+	before := position
+	if !matches || before.Digest == "" {
+		before.Inode = fileInode(stat)
+		before.Offset = max(offset, min(size, relayLogDigestBytes))
+		before.Digest, err = relayLogDigest(file, before.Offset)
+		if err != nil {
+			return batch, err
+		}
+	}
 	if unread := size - offset; unread > r.skipBeyond {
 		batch.skipped = unread
-		batch.position.Offset, batch.emptiable = size, true
-		return batch, nil
+		offset, batch.emptiable = size, true
+	} else {
+		offset, batch.malformed = r.readLines(io.NewSectionReader(file, offset, unread), offset, r.maxReadBytes, &batch.lines)
+		now := r.now().UTC()
+		readToEnd := offset == size && size > 0
+		newDay := now.Format(time.DateOnly) != position.EmptiedAt.UTC().Format(time.DateOnly)
+		batch.emptiable = size > r.hardLimit || readToEnd && (size >= r.truncateAfter || newDay)
 	}
-	offset, batch.malformed = r.readLines(io.NewSectionReader(file, offset, size-offset), offset, r.maxReadBytes, &batch.lines)
-	batch.position.Offset = offset
-	now := r.now().UTC()
-	readToEnd := offset == size && size > 0
-	newDay := now.Format(time.DateOnly) != batch.position.EmptiedAt.UTC().Format(time.DateOnly)
-	batch.emptiable = size > r.hardLimit || readToEnd && (size >= r.truncateAfter || newDay)
+	batch.position.Inode, batch.position.Offset = fileInode(stat), offset
+	batch.position.Digest = before.Digest
+	if offset != before.Offset {
+		batch.position.Digest, err = relayLogDigest(file, offset)
+		if err != nil {
+			return batch, err
+		}
+	}
+	// Check after taking the new digest so we never save a cursor into the rewritten log with
+	// charges and known sessions from before the rewrite.
+	matches, err = before.matches(file, stat)
+	if err != nil {
+		return batch, err
+	}
+	if !matches {
+		return batch, errors.New(coturnLogName + " changed during a read")
+	}
 	return batch, nil
 }
 
@@ -183,7 +252,8 @@ type relayLogTail struct {
 
 // truncate empties the file read up to position, first reading what coturn wrote after it, up to
 // maxTailBytes; the rest of it, and a line coturn writes between that read and the emptying, which
-// takes microseconds, are lost and counted as skipped. A file that is another one now is left alone.
+// takes microseconds, are lost and counted as skipped. A log that changed before the saved offset is
+// left for the next poll.
 func (r *relayLogReader) truncate(position relayLogPosition) (relayLogTail, bool, error) {
 	var tail relayLogTail
 	file, err := os.OpenFile(filepath.Join(r.dir, coturnLogName), os.O_RDWR|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
@@ -195,8 +265,12 @@ func (r *relayLogReader) truncate(position relayLogPosition) (relayLogTail, bool
 	if err != nil {
 		return tail, false, err
 	}
-	if !stat.Mode().IsRegular() || fileInode(stat) != position.Inode {
+	if !stat.Mode().IsRegular() {
 		return tail, false, nil
+	}
+	matches, err := position.matches(file, stat)
+	if err != nil || !matches {
+		return tail, false, err
 	}
 	if written := stat.Size() - position.Offset; written > r.maxTailBytes {
 		tail.skipped = written

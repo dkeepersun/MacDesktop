@@ -414,6 +414,98 @@ func TestRelayLedgerEmptiesTheLogDuringAFlood(t *testing.T) {
 	}
 }
 
+func TestRelayLedgerKeepsTheRegrownLogWhenItIsEmptiedBetweenReadAndTruncate(t *testing.T) {
+	now := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	test := newRelayLedgerTest(t, now)
+	test.traffic.logs.truncateAfter = 1
+	test.log(fakeUsageLine(now, false, "1:host-1", 11, 0))
+	path := filepath.Join(test.logDir, coturnLogName)
+
+	rewritten := false
+	test.traffic.poll(func(usages []relayUsage) []relayCharge {
+		if !rewritten {
+			rewritten = true
+			if err := os.Truncate(path, 0); err != nil {
+				t.Fatal(err)
+			}
+			test.log(fakeUsageLine(now, false, "1:host-1", 23, 0), fakeUsageLine(now, false, "1:host-1", 7, 0))
+		}
+		return knownDevices(usages)
+	})
+	test.traffic.poll(knownDevices)
+	if got := test.traffic.overview().Total; got != "41 B" {
+		t.Errorf("total after polling again = %q; want 41 B including both rewritten lines", got)
+	}
+}
+
+type coturnTestReadAt func([]byte, int64) (int, error)
+
+func (read coturnTestReadAt) ReadAt(p []byte, off int64) (int, error) {
+	return read(p, off)
+}
+
+func TestRelayLedgerRetriesWhenTheLogRegrowsDuringARead(t *testing.T) {
+	for _, stage := range []struct {
+		name   string
+		before bool
+	}{
+		{"before reading lines", true},
+		{"after reading lines", false},
+	} {
+		t.Run(stage.name, func(t *testing.T) {
+			now := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+			test := newRelayLedgerTest(t, now)
+			test.log("first log of the day\n")
+			test.traffic.poll(knownDevices)
+			test.log(fakeUsageLine(now, false, "1:host-1", 11, 0))
+			test.traffic.poll(knownDevices)
+			test.log(fakeUsageLine(now, false, "1:host-1", 13, 0))
+
+			var saved struct{ Log relayLogPosition }
+			readJSON(t, filepath.Join(test.dataDir, relayTrafficStateName), &saved)
+			path := filepath.Join(test.logDir, coturnLogName)
+			file, err := os.Open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer file.Close()
+			stat, err := file.Stat()
+			if err != nil {
+				t.Fatal(err)
+			}
+			rewritten := false
+			rewrite := func() {
+				rewritten = true
+				if err := os.Truncate(path, 0); err != nil {
+					t.Fatal(err)
+				}
+				test.log(fakeUsageLine(now, false, "1:host-1", 23, 0),
+					strings.Repeat("coturn log filler\n", 100), fakeUsageLine(now, false, "1:host-1", 7, 0))
+			}
+			reader := coturnTestReadAt(func(p []byte, off int64) (int, error) {
+				if off != saved.Log.Offset || rewritten {
+					return file.ReadAt(p, off)
+				}
+				if stage.before {
+					rewrite()
+				}
+				n, err := file.ReadAt(p, off)
+				if !stage.before {
+					rewrite()
+				}
+				return n, err
+			})
+			if _, err := test.traffic.logs.readFile(reader, stat, saved.Log); !rewritten || err == nil {
+				t.Fatalf("read spanning a log rewrite: rewritten = %v, error = %v; want the read rejected", rewritten, err)
+			}
+			test.traffic.poll(knownDevices)
+			if got := test.traffic.overview().Total; got != "41 B" {
+				t.Errorf("total after polling again = %q; want 41 B including both rewritten lines", got)
+			}
+		})
+	}
+}
+
 func TestRelayLedgerKeepsAQuietLogNoLongerThanADay(t *testing.T) {
 	// From the review of DKS-514: a client address logged on a quiet day goes with the next day.
 	now := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
@@ -637,6 +729,9 @@ func readJSON(t *testing.T, path string, value any) {
 func TestRelayLedgerSurvivesARestartWithoutCountingTwice(t *testing.T) {
 	now := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
 	test := newRelayLedgerTest(t, now)
+	// Empty the log for the day first, so the counted line remains at a nonzero saved position.
+	test.log("first log of the day\n")
+	test.traffic.poll(knownDevices)
 	test.log(fakeUsageLine(now, false, "1:host-1", 100, 0))
 	test.traffic.poll(knownDevices)
 
@@ -668,6 +763,29 @@ func TestRelayLedgerSurvivesARestartWithoutCountingTwice(t *testing.T) {
 	}
 	if fresh := openRelayTraffic(test.dataDir, test.logDir, test.clock.Now); fresh.overview().Total != "0 B" {
 		t.Errorf("a damaged ledger loaded as %+v", fresh.overview())
+	}
+}
+
+func TestRelayLedgerResumesFromAStateSavedBeforeLogDigests(t *testing.T) {
+	now := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	test := newRelayLedgerTest(t, now)
+	test.log(fakeUsageLine(now, false, "1:host-1", 100, 0))
+	info, err := os.Stat(filepath.Join(test.logDir, coturnLogName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy := fmt.Sprintf(`{"log":{"inode":%d,"offset":%d,"emptiedAt":%q},"days":{"2026-12-01":{"unattributedBytes":100}}}`,
+		fileInode(info), info.Size(), now.Format(time.RFC3339))
+	statePath := filepath.Join(test.dataDir, relayTrafficStateName)
+	if err := os.WriteFile(statePath, []byte(legacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	restarted := openRelayTraffic(test.dataDir, test.logDir, test.clock.Now)
+	test.log(fakeUsageLine(now, false, "1:host-1", 5, 0))
+	restarted.poll(knownDevices)
+	if got := restarted.overview().Total; got != "105 B" {
+		t.Errorf("total after resuming a legacy position = %q; want 105 B", got)
 	}
 }
 
@@ -1099,5 +1217,50 @@ func TestRememberedAllocationsAreBounded(t *testing.T) {
 	}
 	if _, kept := allocations[fmt.Sprint(maxRelayAllocations+9)]; !kept {
 		t.Error("the newest allocation was not remembered")
+	}
+}
+
+func TestConsoleCountsCoturnLogFromStartAfterItIsEmptiedAndGrowsPastSavedPosition(t *testing.T) {
+	c, logDir := newRelayConsoleTest(t)
+	owner := c.signInAdmin()
+	host, controller := connectTestDevices(t, c.server.URL)
+	_, username, _ := startRelayedSession(t, host, controller)
+	now := c.clock.Now()
+	path := filepath.Join(logDir, coturnLogName)
+
+	// The first poll empties the log for the day. Leave the next batch on disk with a saved position.
+	appendCoturnLog(t, logDir, coturnLogName, "first log of the day\n")
+	c.signaling.relayTraffic.poll(c.signaling.attributeRelayUsage)
+	appendCoturnLog(t, logDir, coturnLogName, fakeAllocateLine(now, username, testSession, "success"),
+		fakeUsageLine(now, false, username, 11, 0))
+	c.signaling.relayTraffic.poll(c.signaling.attributeRelayUsage)
+	_, page := c.get(owner, "/")
+	if cells := relayCells(t, page, "sessions"); len(cells) != 1 || cells[0] != "11 B" {
+		t.Fatalf("relay traffic before truncation = %v; want 11 B attributed", cells)
+	}
+	oldSize := fileSize(t, path)
+
+	// Emptied in place, the log grows past the saved offset before the ledger is reopened.
+	// The first usage line fits before that offset. Neither usage follows a successful ALLOCATE.
+	if err := os.Truncate(path, 0); err != nil {
+		t.Fatal(err)
+	}
+	appendCoturnLog(t, logDir, coturnLogName, fakeUsageLine(now, false, username, 23, 0),
+		strings.Repeat("coturn log filler\n", 100), fakeUsageLine(now, false, username, 7, 0))
+	if fileSize(t, path) <= oldSize {
+		t.Fatal("the rewritten log must be larger than the previous one")
+	}
+	c.signaling.mu.Lock()
+	c.signaling.relayTraffic = openRelayTraffic(c.dataDir, logDir, c.clock.Now)
+	c.signaling.mu.Unlock()
+	c.signaling.relayTraffic.poll(c.signaling.attributeRelayUsage)
+
+	_, page = c.get(owner, "/")
+	card := overviewCards(t, page)["relay"]
+	if card.value != "41 B" || !strings.Contains(card.detail, "未归属 30 B") {
+		t.Errorf("month card after truncation = %+v; want 41 B total, 30 B unattributed", card)
+	}
+	if cells := relayCells(t, page, "sessions"); len(cells) != 1 || cells[0] != "11 B" {
+		t.Errorf("relay traffic after truncation = %v; want only the original 11 B attributed", cells)
 	}
 }
