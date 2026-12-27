@@ -64,7 +64,7 @@ type relayLogPosition struct {
 	EmptiedAt time.Time `json:"emptiedAt"`
 }
 
-func (p relayLogPosition) matches(file *os.File, stat os.FileInfo) (bool, error) {
+func (p relayLogPosition) matches(file io.ReaderAt, stat os.FileInfo) (bool, error) {
 	if p.Inode != fileInode(stat) || p.Offset < 0 || p.Offset > stat.Size() {
 		return false, nil
 	}
@@ -80,7 +80,7 @@ func (p relayLogPosition) matches(file *os.File, stat os.FileInfo) (bool, error)
 	return digest == p.Digest, err
 }
 
-func relayLogDigest(file *os.File, offset int64) (string, error) {
+func relayLogDigest(file io.ReaderAt, offset int64) (string, error) {
 	if offset == 0 {
 		return "", nil
 	}
@@ -146,6 +146,11 @@ func (r *relayLogReader) read(position relayLogPosition) (relayLogBatch, error) 
 	if !stat.Mode().IsRegular() {
 		return batch, errors.New(coturnLogName + " is not a regular file")
 	}
+	return r.readFile(file, stat, position)
+}
+
+func (r *relayLogReader) readFile(file io.ReaderAt, stat os.FileInfo, position relayLogPosition) (relayLogBatch, error) {
+	batch := relayLogBatch{position: position}
 	matches, err := position.matches(file, stat)
 	if err != nil {
 		return batch, err

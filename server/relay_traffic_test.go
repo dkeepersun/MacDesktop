@@ -438,13 +438,19 @@ func TestRelayLedgerKeepsTheRegrownLogWhenItIsEmptiedBetweenReadAndTruncate(t *t
 	}
 }
 
+type coturnTestReadAt func([]byte, int64) (int, error)
+
+func (read coturnTestReadAt) ReadAt(p []byte, off int64) (int, error) {
+	return read(p, off)
+}
+
 func TestRelayLedgerRetriesWhenTheLogRegrowsDuringARead(t *testing.T) {
 	for _, stage := range []struct {
-		name      string
-		clockCall int
+		name   string
+		before bool
 	}{
-		{"before reading lines", 1},
-		{"after reading lines", 2},
+		{"before reading lines", true},
+		{"after reading lines", false},
 	} {
 		t.Run(stage.name, func(t *testing.T) {
 			now := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
@@ -455,22 +461,43 @@ func TestRelayLedgerRetriesWhenTheLogRegrowsDuringARead(t *testing.T) {
 			test.traffic.poll(knownDevices)
 			test.log(fakeUsageLine(now, false, "1:host-1", 13, 0))
 
-			// The reader asks for the time before parsing and after reading the lines.
+			var saved struct{ Log relayLogPosition }
+			readJSON(t, filepath.Join(test.dataDir, relayTrafficStateName), &saved)
 			path := filepath.Join(test.logDir, coturnLogName)
-			calls := 0
-			test.traffic.logs.now = func() time.Time {
-				calls++
-				if calls == stage.clockCall {
-					if err := os.Truncate(path, 0); err != nil {
-						t.Fatal(err)
-					}
-					test.log(fakeUsageLine(now, false, "1:host-1", 23, 0),
-						strings.Repeat("coturn log filler\n", 100), fakeUsageLine(now, false, "1:host-1", 7, 0))
-				}
-				return now
+			file, err := os.Open(path)
+			if err != nil {
+				t.Fatal(err)
 			}
-			test.traffic.poll(knownDevices)
-			test.traffic.logs.now = test.clock.Now
+			defer file.Close()
+			stat, err := file.Stat()
+			if err != nil {
+				t.Fatal(err)
+			}
+			rewritten := false
+			rewrite := func() {
+				rewritten = true
+				if err := os.Truncate(path, 0); err != nil {
+					t.Fatal(err)
+				}
+				test.log(fakeUsageLine(now, false, "1:host-1", 23, 0),
+					strings.Repeat("coturn log filler\n", 100), fakeUsageLine(now, false, "1:host-1", 7, 0))
+			}
+			reader := coturnTestReadAt(func(p []byte, off int64) (int, error) {
+				if off != saved.Log.Offset || rewritten {
+					return file.ReadAt(p, off)
+				}
+				if stage.before {
+					rewrite()
+				}
+				n, err := file.ReadAt(p, off)
+				if !stage.before {
+					rewrite()
+				}
+				return n, err
+			})
+			if _, err := test.traffic.logs.readFile(reader, stat, saved.Log); !rewritten || err == nil {
+				t.Fatalf("read spanning a log rewrite: rewritten = %v, error = %v; want the read rejected", rewritten, err)
+			}
 			test.traffic.poll(knownDevices)
 			if got := test.traffic.overview().Total; got != "41 B" {
 				t.Errorf("total after polling again = %q; want 41 B including both rewritten lines", got)
