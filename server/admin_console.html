@@ -252,7 +252,7 @@
                 <input type="hidden" name="csrf" value="{{$csrf}}">
                 <input type="hidden" name="role" value="{{.Role}}">
                 <input type="hidden" name="installationId" value="{{.InstallationID}}">
-                <button class="danger" type="submit">移除</button>
+                <button class="danger" type="submit" aria-label="移除设备 {{.Name}}">移除</button>
               </form>
             </td>
           </tr>
@@ -339,12 +339,12 @@
               <form class="inline" method="post" action="/admin/accounts/reset-password" data-confirm="重置 {{.Email}} 的密码？它的控制端都要重新登录。">
                 <input type="hidden" name="csrf" value="{{$csrf}}">
                 <input type="hidden" name="accountId" value="{{.ID}}">
-                <button type="submit">重置密码</button>
+                <button type="submit" aria-label="重置密码 {{.Email}}">重置密码</button>
               </form>
               <form class="inline" method="post" action="/admin/accounts/delete" data-confirm="删除使用者 {{.Email}}？它的主机和控制端会立即断开，不能再登录。">
                 <input type="hidden" name="csrf" value="{{$csrf}}">
                 <input type="hidden" name="accountId" value="{{.ID}}">
-                <button class="danger" type="submit">删除</button>
+                <button class="danger" type="submit" aria-label="删除使用者 {{.Email}}">删除</button>
               </form>
             </td>
           </tr>
@@ -465,19 +465,29 @@
       });
     }
 
-    // Reload when devices or sessions change, unless the admin is typing in a form.
     const updates = new EventSource("/events");
     // A signed-out or expired session gets 401 and the stream closes: show the login form.
     updates.onerror = () => {
       if (updates.readyState === EventSource.CLOSED) location.reload();
     };
-    updates.onmessage = event => {
-      const typing = document.activeElement && document.activeElement.tagName === "INPUT";
-      if (event.data !== document.body.dataset.revision && !typing && !document.querySelector(".secret")) {
-        updates.close();
-        location.reload();
-      }
+
+    let refreshPending = false;
+    const refreshWhenIdle = () => {
+      if (!refreshPending || document.activeElement?.matches("input, button, a[href]") ||
+          document.querySelector(".secret")) return;
+      refreshPending = false;
+      updates.close();
+      location.reload();
     };
+    updates.onmessage = event => {
+      if (event.data === document.body.dataset.revision) return;
+      refreshPending = true;
+      refreshWhenIdle();
+    };
+    document.addEventListener("focusout", () => {
+      // Wait for the next element to receive focus before deciding whether to reload.
+      if (refreshPending) setTimeout(refreshWhenIdle, 0);
+    });
 
     // Session starts and ends are rendered in UTC; show them in the viewer's time zone.
     for (const start of document.querySelectorAll("time[data-started], time[data-ended]")) {

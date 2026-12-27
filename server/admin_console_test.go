@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"net/http"
 	"net/http/cookiejar"
@@ -11,6 +12,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -171,6 +173,41 @@ func (c *consoleTest) signIn(username, password string) (*http.Client, *http.Res
 	client := c.browser()
 	response, body := c.postForm(client, "/admin/login", c.server.URL, url.Values{"username": {username}, "password": {password}})
 	return client, response, body
+}
+
+func TestConsoleNamesDeviceAndAccountButtons(t *testing.T) {
+	c := newConsoleTest(t)
+	admin := c.signInAdmin()
+	c.post(admin, "/admin/accounts", url.Values{"email": {"friend@example.com"}, "password": {"long enough"}})
+
+	controller := dialPeer(t, c.server)
+	registerPeer(t, controller, typeRegisterController, "controller-1", "MacBook")
+	receive[deviceList](t, controller)
+	host := dialPeer(t, c.server)
+	registerPeer(t, host, typeRegisterHost, "host-1", `Mac mini & "Lab"`)
+	receive[deviceList](t, controller)
+
+	status, page := c.get(admin, "/")
+	if status != http.StatusOK {
+		t.Fatalf("GET / returned %d", status)
+	}
+	actions := regexp.MustCompile(`<button\b[^>]*\baria-label="([^"]+)"[^>]*>(移除|重置密码|删除)</button>`)
+	var names []string
+	for _, match := range actions.FindAllStringSubmatch(page, -1) {
+		names = append(names, match[2]+" → "+html.UnescapeString(match[1]))
+	}
+	slices.Sort(names)
+	want := []string{
+		"删除 → 删除使用者 friend@example.com",
+		"删除 → 删除使用者 owner@example.com",
+		"移除 → 移除设备 Mac mini & \"Lab\"",
+		"移除 → 移除设备 MacBook",
+		"重置密码 → 重置密码 friend@example.com",
+		"重置密码 → 重置密码 owner@example.com",
+	}
+	if !slices.Equal(names, want) {
+		t.Errorf("button text and accessible names = %q; want %q", names, want)
+	}
 }
 
 func TestConsoleAsksForTheAdminAndHidesEverythingElse(t *testing.T) {
