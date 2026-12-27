@@ -424,10 +424,11 @@ private final class SentMessages: @unchecked Sendable {
     var onCaptureStopped: (@MainActor (any Error) -> Void)?
 
     func checkScreenRecording() async throws { throw DisplayCaptureError.screenRecordingDenied }
-    func start(displayID: CGDirectDisplayID, configuration: SharedDisplayVideoConfiguration,
+    func start(displayID: CGDirectDisplayID, configuration: SharedDisplayVideoConfiguration, frameRatePaused: Bool,
                sendingTo sink: any SharedDisplayVideoSink) async throws {
         throw CancellationError()
     }
+    func setFrameRatePaused(_ paused: Bool) {}
     func refreshStaticFrame() {}
     func stop() async {}
 }

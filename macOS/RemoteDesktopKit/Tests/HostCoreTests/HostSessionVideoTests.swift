@@ -52,6 +52,11 @@ private final class DiscardingSink: SharedDisplayVideoSink {
 }
 
 @MainActor private final class PictureRequestCapture: DisplayCapture {
+    enum VideoChange: Equatable {
+        case frameRatePaused(Bool)
+        case refresh
+    }
+
     let displayBounds: CGRect? = CGRect(x: 0, y: 0, width: 800, height: 450)
     let mainDisplay: SharedDisplayConfiguration? = SharedDisplayConfiguration(
         id: 1, logicalSize: CGSize(width: 800, height: 450), pixelSize: CGSize(width: 800, height: 450)
@@ -60,14 +65,16 @@ private final class DiscardingSink: SharedDisplayVideoSink {
     var onDisplayConfigurationChange: (@MainActor () -> Void)?
     var onCaptureStopped: (@MainActor (any Error) -> Void)?
     private(set) var starts = 0
+    private(set) var videoChanges: [VideoChange] = []
 
     func checkScreenRecording() async throws {}
     func start(
-        displayID: CGDirectDisplayID, configuration: SharedDisplayVideoConfiguration,
+        displayID: CGDirectDisplayID, configuration: SharedDisplayVideoConfiguration, frameRatePaused: Bool,
         sendingTo sink: any SharedDisplayVideoSink
     ) async throws { starts += 1 }
     func stop() async {}
-    func refreshStaticFrame() {}
+    func setFrameRatePaused(_ paused: Bool) { videoChanges.append(.frameRatePaused(paused)) }
+    func refreshStaticFrame() { videoChanges.append(.refresh) }
 }
 
 @MainActor private struct PictureRequestAccess: HostPermissionAccess {
@@ -92,6 +99,8 @@ private final class DiscardingSink: SharedDisplayVideoSink {
     let requests = [
         SessionVideoRequest(priority: .smoothness, paused: false),
         SessionVideoRequest(priority: .smoothness, paused: true),
+        SessionVideoRequest(priority: .quality, paused: true),
+        SessionVideoRequest(priority: .quality, paused: false),
         SessionVideoRequest(priority: .quality, paused: false),
     ]
     for request in requests { peer.onInput?(.sessionVideo(request)) }
@@ -99,6 +108,7 @@ private final class DiscardingSink: SharedDisplayVideoSink {
     #expect(peer.applied == requests)
     #expect(peer.tracks == 1)
     #expect(peer.offers == 1)
+    #expect(capture.videoChanges == [.frameRatePaused(true), .frameRatePaused(false), .refresh])
     #expect(capture.starts == 1)
     #expect(!peer.closed)
     #expect(host.state.active)

@@ -75,9 +75,11 @@ public enum HostSessionState: Equatable, Sendable {
     var onCaptureStopped: (@MainActor (any Error) -> Void)? { get set }
     func checkScreenRecording() async throws
     func start(
-        displayID: CGDirectDisplayID, configuration: SharedDisplayVideoConfiguration,
+        displayID: CGDirectDisplayID, configuration: SharedDisplayVideoConfiguration, frameRatePaused: Bool,
         sendingTo sink: any SharedDisplayVideoSink
     ) async throws
+    /// Limits the capture stream to 1 fps while the controller has paused video.
+    func setFrameRatePaused(_ paused: Bool)
     func refreshStaticFrame()
     func stop() async
 }
@@ -322,6 +324,8 @@ public enum HostSessionState: Equatable, Sendable {
     @ObservationIgnored private var captureStartup: Task<Void, Error>?
     /// Set once the session's own capture startup finished; from then on capture pauses instead of ending the session.
     @ObservationIgnored private var captureEstablished = false
+    @ObservationIgnored private var captureFrameRatePaused = false
+    @ObservationIgnored private var videoResumeNeedsRefresh = false
     /// Set while capture is not running; the reason shows once nothing currently blocks capture.
     @ObservationIgnored private var captureStopped: HostCaptureInterruption?
     @ObservationIgnored private var captureNoFrames = false
@@ -735,6 +739,7 @@ public enum HostSessionState: Equatable, Sendable {
         captureEstablished = true
         checkFirstFrame(after: deliveredBeforeStart, restartedOnce: false)
         refreshCaptureInterruption(restart: true)
+        refreshResumedVideoIfNeeded()
         try await current.announce(sdp, type: .offer, send: send)
     }
 
@@ -815,7 +820,10 @@ public enum HostSessionState: Equatable, Sendable {
                     await capture.stop()
                     try Task.checkCancellation()
                 }
-                try await capture.start(displayID: sharedDisplay.id, configuration: videoConfiguration, sendingTo: sink)
+                try await capture.start(
+                    displayID: sharedDisplay.id, configuration: videoConfiguration,
+                    frameRatePaused: self.captureFrameRatePaused, sendingTo: sink
+                )
             }
             captureStartup = startup
             let result = await startup.result
@@ -952,7 +960,11 @@ public enum HostSessionState: Equatable, Sendable {
             let result: Result<Void, any Error>
             do {
                 try Task.checkCancellation()
-                try await capture.start(displayID: sharedDisplay.id, configuration: videoConfiguration, sendingTo: sink)
+                guard let frameRatePaused = self?.captureFrameRatePaused else { return }
+                try await capture.start(
+                    displayID: sharedDisplay.id, configuration: videoConfiguration,
+                    frameRatePaused: frameRatePaused, sendingTo: sink
+                )
                 result = .success(())
             } catch {
                 result = .failure(error)
@@ -975,6 +987,7 @@ public enum HostSessionState: Equatable, Sendable {
                 if isSwitchingDisplay { settleDisplaySwitch(for: current) }
                 checkFirstFrame(after: deliveredBeforeStart, restartedOnce: wakingDisplay)
                 refreshCaptureInterruption(restart: false)
+                refreshResumedVideoIfNeeded()
             case .failure(let error) where capture.mainDisplay != sharedDisplay:
                 // The display changed again before AppKit reported it: follow it, or pause while it is gone.
                 logger.notice("Capture restart failed while the display changed: \(String(describing: error), privacy: .public)")
@@ -1437,6 +1450,8 @@ public enum HostSessionState: Equatable, Sendable {
         firstFrameCheck?.cancel()
         firstFrameCheck = nil
         captureEstablished = false
+        captureFrameRatePaused = false
+        videoResumeNeedsRefresh = false
         captureStopped = nil
         captureNoFrames = false
         captureRetry = nil
@@ -1513,7 +1528,13 @@ public enum HostSessionState: Equatable, Sendable {
             case .sessionVideo(let request):
                 logger.notice("Session video priority=\(request.priority.rawValue, privacy: .public) paused=\(request.paused, privacy: .public) matchScreen=\(request.matchScreen != nil, privacy: .public)")
                 (session.peer as? any HostSessionPeer)?.applySessionVideo(request)
+                if request.paused != captureFrameRatePaused {
+                    captureFrameRatePaused = request.paused
+                    capture?.setFrameRatePaused(request.paused)
+                    videoResumeNeedsRefresh = !request.paused
+                }
                 matchDisplay(request.matchScreen, for: session)
+                refreshResumedVideoIfNeeded()
             case .sessionEnded:
                 // Arrives over the peer even while the Go service is unreachable. Report the end to the
                 // Go service too, now or once signaling recovers, so it releases the session route.
@@ -1539,6 +1560,13 @@ public enum HostSessionState: Equatable, Sendable {
                 break
             }
         }
+    }
+
+    private func refreshResumedVideoIfNeeded() {
+        guard videoResumeNeedsRefresh, captureEstablished, captureStopped == nil, captureOperation == nil,
+              let capture else { return }
+        videoResumeNeedsRefresh = false
+        capture.refreshStaticFrame()
     }
 
     private func enqueueInput(_ message: InputMessage, on session: SignalingSession) {

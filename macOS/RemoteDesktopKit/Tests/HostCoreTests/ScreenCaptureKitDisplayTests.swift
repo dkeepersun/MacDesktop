@@ -1071,3 +1071,19 @@ private final class RecordingVideoSink: SharedDisplayVideoSink {
     #expect(configuration.colorMatrix == CGDisplayStream.yCbCrMatrix_ITU_R_709_2)
     #expect(!configuration.showsCursor)
 }
+
+@Test(.timeLimit(.minutes(1)), arguments: [true, false])
+@MainActor func captureRetriesARejectedFrameRateChange(paused: Bool) async {
+    struct ConfigurationRejected: Error {}
+
+    var appliedPause = !paused
+    var requests: [Bool] = []
+    await ScreenCaptureKitDisplay.reconcileFrameRate(configuredPause: appliedPause, desiredPause: { paused }) { request in
+        requests.append(request)
+        if requests.count == 1 { throw ConfigurationRejected() }
+        appliedPause = request
+    }
+
+    #expect(requests == [paused, paused])
+    #expect(appliedPause == paused)
+}
