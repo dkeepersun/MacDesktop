@@ -324,8 +324,6 @@ private struct SourceFileVersion {
 }
 
 private final class SourceDirectory {
-    enum AccessError: Error { case symbolicLink }
-
     private let descriptor: Int32
 
     private init(_ descriptor: Int32) throws {
@@ -337,13 +335,76 @@ private final class SourceDirectory {
 
     var identity: SourceIdentity { get throws { try SourceIdentity(sourceMetadata(descriptor)) } }
 
-    // Resolve absolute parents one component at a time. O_NOFOLLOW only protects the last component.
+    static func resolvePath(components: ArraySlice<String>) throws -> [String] {
+        let path = "/" + components.joined(separator: "/")
+        guard let resolved = Darwin.realpath(path, nil) else {
+            let error = fileSystemError()
+            guard error.code == .ENAMETOOLONG else { throw error }
+            return try resolveLongPath(components: components)
+        }
+        defer { free(resolved) }
+        guard let resolvedPath = String(validatingCString: resolved) else { throw FileTransferFault.sourceChanged }
+        return pathComponents(resolvedPath)
+    }
+
+    private static func pathComponents(_ path: String) -> [String] {
+        path.utf8.split(separator: UInt8(ascii: "/")).map { String(decoding: $0, as: UTF8.self) }
+    }
+
+    private static func resolveLongPath(components: ArraySlice<String>) throws -> [String] {
+        // Relative operations on a directory descriptor can resolve links past realpath's length limit.
+        let root = try open(components: [])
+        var directory = root
+        var resolved: [String] = []
+        var remaining = Array(components.reversed())
+        var remainingLinks = MAXSYMLINKS
+        while let component = remaining.popLast() {
+            try Task.checkCancellation()
+            if component == "." { continue }
+            if component == ".." {
+                if !resolved.isEmpty {
+                    resolved.removeLast()
+                    directory = try open(components: resolved)
+                }
+                continue
+            }
+            let info = try directory.metadata(for: component)
+            if info.st_mode & S_IFMT == S_IFLNK {
+                guard remainingLinks > 0 else { throw POSIXError(.ELOOP) }
+                remainingLinks -= 1
+                let target = try directory.linkTarget(component)
+                if target.utf8.first == UInt8(ascii: "/") {
+                    resolved.removeAll()
+                    directory = root
+                }
+                remaining.append(contentsOf: pathComponents(target).reversed())
+            } else {
+                directory = try directory.openDirectory(component, matching: SourceIdentity(info))
+                resolved.append(component)
+            }
+        }
+        return resolved
+    }
+
+    private func linkTarget(_ name: String) throws -> String {
+        let capacity = Int(PATH_MAX) + 1
+        var target = [CChar](repeating: 0, count: capacity)
+        let length = readlinkat(descriptor, name, &target, capacity)
+        guard length >= 0 else { throw fileSystemError() }
+        guard length < capacity else { throw POSIXError(.ENAMETOOLONG) }
+        guard let path = target.withUnsafeBytes({ String(validating: $0.prefix(length), as: UTF8.self) }) else {
+            throw FileTransferFault.sourceChanged
+        }
+        return path
+    }
+
+    // Open absolute parents one component at a time. O_NOFOLLOW only protects the last component.
     static func open(components: [String]) throws -> SourceDirectory {
         var directory = try SourceDirectory(Darwin.open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC))
         for component in components {
             try Task.checkCancellation()
             let info = try directory.metadata(for: component)
-            if info.st_mode & S_IFMT == S_IFLNK { throw AccessError.symbolicLink }
+            if info.st_mode & S_IFMT == S_IFLNK { throw POSIXError(.ELOOP) }
             directory = try directory.openDirectory(component, matching: SourceIdentity(info))
         }
         return directory
@@ -476,20 +537,16 @@ struct FileSelection: Sendable {
         }
 
         for url in urls {
+            try Task.checkCancellation()
             let path = url.path
             let components = path.split(separator: "/").map(String.init)
             guard url.isFileURL, path.hasPrefix("/"), let name = components.last,
                   components.allSatisfy(FileManifest.validComponent) else {
                 throw FileTransferFault.sourceChanged
             }
-            let parentComponents = Array(components.dropLast())
-            let parent: SourceDirectory
-            do {
-                parent = try SourceDirectory.open(components: parentComponents)
-            } catch SourceDirectory.AccessError.symbolicLink {
-                links += 1
-                continue
-            }
+            // Resolve the parent once. The reader reopens this path without following links.
+            let parentComponents = try SourceDirectory.resolvePath(components: components.dropLast())
+            let parent = try SourceDirectory.open(components: parentComponents)
             let previous = entries.count
             try scan(in: parent, root: roots.count, path: [name], ancestors: [])
             if entries.count > previous {
