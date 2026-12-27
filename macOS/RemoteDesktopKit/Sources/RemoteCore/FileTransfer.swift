@@ -153,6 +153,13 @@ package enum FileTransferEvent {
         preparation?.task.cancel()
     }
 
+    var unfinishedTransferCount: Int {
+        let activeCount = (outgoing == nil ? 0 : 1) + (incoming == nil ? 0 : 1)
+        let preparingCount = (preparation == nil ? 0 : 1) + (pendingSelection == nil ? 0 : 1)
+        let queuedCount = queuedDrops.count + (queuedClipboardSelection == nil ? 0 : 1)
+        return activeCount + preparingCount + queuedCount
+    }
+
     var needsPolling: Bool {
         outgoing != nil || !queuedDrops.isEmpty || queuedClipboardSelection != nil ||
             incoming?.creditPending == true || !pendingTerminals.isEmpty

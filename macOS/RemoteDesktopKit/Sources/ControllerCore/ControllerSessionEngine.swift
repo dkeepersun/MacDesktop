@@ -320,6 +320,11 @@ enum MouseInputDropReason: String {
     public private(set) var clipboardSyncStatus: ClipboardSyncStatus = .unavailable
     public let transferPresentation: TransferPresentation
     public var clipboardNotice: String? { transferPresentation.notice }
+    private var interruptedFileTransferCount = 0
+    public var fileTransferInterruptionNotice: String? {
+        guard interruptedFileTransferCount > 0 else { return nil }
+        return "连接中断，\(interruptedFileTransferCount) 个文件传输没有完成，请重新发送"
+    }
     private let saveClipboardSyncPreference: (Bool) -> Void
     @ObservationIgnored private var previousVideoStatistics: PeerStatistics.InboundVideo?
     @ObservationIgnored private var statisticsTask: Task<Void, Never>?
@@ -1408,6 +1413,7 @@ enum MouseInputDropReason: String {
         let elapsed = establishedAt.duration(to: triggeredAt)
         logSessionReconnect("Session reconnect reason=\(reason.rawValue) elapsed=\(elapsed)")
         if !alreadyReconnecting {
+            interruptedFileTransferCount = 0
             reconnection = Reconnection(
                 startedAt: startedAt, sessionEstablishedAt: establishedAt, sessionIDs: priorSessionIDsUntilInput
             )
@@ -1416,7 +1422,7 @@ enum MouseInputDropReason: String {
             reconnection?.sessionIDs.insert(id)
             if endSessionOnService { reconnection?.sessionIDToEnd = id }
         }
-        clearPeer()
+        clearPeerForReconnect()
         guard !alreadyReconnecting else { return true }
         state = .reconnecting
         let limit = startedAt + Self.reconnectLimit
@@ -1453,7 +1459,7 @@ enum MouseInputDropReason: String {
     private func attemptReconnect(to hostID: String) {
         if let id = session?.id {
             reconnection?.sessionIDToEnd = id
-            clearPeer()
+            clearPeerForReconnect()
         }
 
         if reconnectSend != nil || reconnection?.awaitingSessionReply == true || (connectionTask != nil && !signalingReady) {
@@ -2134,9 +2140,17 @@ enum MouseInputDropReason: String {
     }
 
     private func clearSession() {
+        interruptedFileTransferCount = 0
         clearPeer()
         selectedHostID = nil
         sessionRestore = nil
+    }
+
+    private func clearPeerForReconnect() {
+        if let transfer = session?.clipboardTransfer {
+            interruptedFileTransferCount += transfer.unfinishedFileTransferCount
+        }
+        clearPeer()
     }
 
     private func clearPeer() {
