@@ -50,7 +50,8 @@ struct ClipboardPayload: Sendable {
                 return .files(urls)
             }
             guard !exceedsItemLimits(items) else { return .tooManyItems }
-            guard !items.isEmpty, items.allSatisfy({ !$0.isEmpty }) else { return .unavailable }
+            guard items.joined().contains(where: { $0.format != .concealed }),
+                  items.allSatisfy({ !$0.isEmpty }) else { return .unavailable }
             guard let size = contentSize(items) else { return .tooLarge }
             guard let payload = ClipboardPayload(items: items, byteCount: size) else { return .unavailable }
             return .ready(payload)

@@ -89,7 +89,7 @@ func TestTransferFixturesRoundTrip(t *testing.T) {
 					t.Fatal(err)
 				}
 				want := [][]representation{
-					{{"text/html", len("<b>你好</b>")}, {"text/plain", len("你好")}},
+					{{"text/html", len("<b>你好</b>")}, {"text/plain", len("你好")}, {"org.nspasteboard.ConcealedType", 0}},
 					{{"image/png", 5}},
 				}
 				if message.ContentType != "" || message.ByteCount == nil || *message.ByteCount != 24 ||

@@ -6,7 +6,8 @@
 - `start` 携带传输 UUID、原始字节数 `byteCount` 和复制修订 `revision`。每个方向同时最多进行一次剪贴板内容传输，单次复制的所有格式合计最多 20 MiB（20,971,520 字节）。
 - 单个项目且只有纯文本时，`start` 用 `contentType: "text/plain"`，内容块直接承载 UTF-8。
 - 其他复制的 `start` 用 `manifestByteCount` 代替 `contentType`。二进制有效载荷先放最多 512 KiB 的 UTF-8 JSON 清单，再按项目顺序和各项目内的格式顺序拼接原始数据。清单和原始数据均可跨块。清单开销从 20 MiB 的原始数据上限中排除。
-- 清单用数组表示 1 至 256 个项目，每个项目包含 1 至 32 种格式。每项给出 `format` 和非负的 `byteCount`。同一项目里的格式不重复，所有项目各格式的大小之和等于总 `byteCount`。零字节格式及项目按原顺序保留。格式支持 `text/plain`、`text/rtf`、`text/html`、`image/png` 和 `image/tiff`。样例 `clipboard-manifest.json` 的末尾换行仅用于文件展示。
+- 清单用数组表示 1 至 256 个项目，每个项目包含 1 至 32 种格式。每项给出 `format` 和非负的 `byteCount`。同一项目里的格式不重复，所有项目各格式的大小之和等于总 `byteCount`。零字节格式及项目按原顺序保留。格式支持 `text/plain`、`text/rtf`、`text/html`、`image/png`、`image/tiff` 和 `org.nspasteboard.ConcealedType`。样例 `clipboard-manifest.json` 的末尾换行仅用于文件展示。
+- `org.nspasteboard.ConcealedType` 是保密标记。发送端根据原项目是否声明此类型写入零字节表示，接收端与同一项目的文字一起写入剪贴板。旧版接收端遇到该格式时按 `invalidContent` 拒绝这次复制。
 - 每次开启同步后的复制修订从 1 起步。收到有效 `start` 时即记录其修订，本端复制使用比已见最大修订大 1 的值。收发交错时只应用更新的修订，相同修订采用控制端的内容。允许修订跳号，以便在报文被拒绝后继续同步。
 - 内容块第一个字节是类型，`0x01` 为剪贴板，`0x02` 为文件。其后 16 字节为 UUID 原始字节，接下来 4 字节为从 0 开始的无符号大端序号，剩余 1 至 65,515 字节为内容。未知类型的块被忽略。`chunk.hex` 保存剪贴板「你好」的第一个块。`file-chunk.hex` 用同一 UUID 保存文件清单和样例文件内容。
 - `end` 表示数据发送完成。接收端验证字节数、序号以及清单和纯文本的 UTF-8，完成后一起写入全部格式，并用 `ack` 确认。已写入的确认在通道恢复时重试。单项纯文本为空时只发送 `start` 和 `end`。带清单的复制即使原始数据为空，也会发送清单块。

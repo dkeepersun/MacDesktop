@@ -64,6 +64,7 @@ public enum ClipboardFormat: String, CaseIterable, Codable, Sendable {
     case html = "text/html"
     case png = "image/png"
     case tiff = "image/tiff"
+    case concealed = "org.nspasteboard.ConcealedType"
     case fileURL = "public.file-url"
 }
 

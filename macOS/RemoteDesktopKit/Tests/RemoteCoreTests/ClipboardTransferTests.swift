@@ -70,6 +70,7 @@ import Testing
     [.rtf: Data(#"{\rtf1\b 粗体}"#.utf8), .html: Data("<b>粗体</b>".utf8)],
     [.png: Data([0x89, 0x50, 0x4E, 0x47, 0x00]), .tiff: Data([0x49, 0x49, 0x2A, 0x00, 0xFF])],
     [.plainText: Data("普通文字".utf8), .html: Data("<em>普通文字</em>".utf8), .png: Data([0, 255, 128])],
+    [.plainText: Data("测试密码 🔑".utf8), .concealed: Data()],
 ] as [[ClipboardFormat: Data]]) @MainActor func clipboardTransferCopiesEveryFormatInBothDirectionsWithoutEcho(
     contents: [ClipboardFormat: Data]
 ) throws {
@@ -87,6 +88,19 @@ import Testing
     #expect(pair.hostClipboard.firstItemContents == contents)
     pair.host.checkClipboard()
     #expect(pair.hostChannel.sent.isEmpty)
+}
+
+@Test @MainActor func aConcealedMarkerWithoutClipboardContentDoesNotOverwritePeerText() throws {
+    let pair = ClipboardPair()
+    defer { pair.close() }
+
+    pair.controllerChannel.receive(try pair.collectCopy("原有文字", from: .host))
+    pair.deliver()
+
+    pair.hostClipboard.copy([.concealed: Data()])
+    pair.host.checkClipboard()
+    pair.deliver()
+    #expect(pair.controllerClipboard.text == "原有文字")
 }
 
 @Test @MainActor func clipboardTransferPreservesItemAndFormatOrderAndCountsAllItems() {
@@ -2081,7 +2095,10 @@ func clipboardTransferControlFixtureRoundTrip(_ fixture: String, _ kind: String)
     let chunk = TransferChunk(id: control.transferID, sequence: 0, payload: payload)
     let end = try JSONEncoder().encode(TransferControl(.end, id: control.transferID))
     pair.controllerChannel.receive([(start, false), (chunk.encode(), true), (end, false)])
-    #expect(pair.controllerClipboard.items == [[.init(.html, html), .init(.plainText, text)], [.init(.png, png)]])
+    #expect(pair.controllerClipboard.items == [
+        [.init(.html, html), .init(.plainText, text), .init(.concealed, Data())],
+        [.init(.png, png)],
+    ])
 }
 
 @Test(.timeLimit(.minutes(1))) @MainActor func finderCopyReceivesSharedFileManifestFixtureOnce() async throws {

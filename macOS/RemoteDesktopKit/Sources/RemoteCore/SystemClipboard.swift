@@ -135,6 +135,8 @@ private final class NativePasteboard: @unchecked Sendable {
                 guard let format = ClipboardFormat.allCases.first(where: { $0.pasteboardType == type }) else {
                     return nil
                 }
+                // The declared type marks the item as confidential, even without data.
+                if format == .concealed { return (format, { Data() }) }
                 return (format, { item.data(forType: type) })
             }
         })
@@ -261,6 +263,7 @@ private extension ClipboardFormat {
         case .html: .html
         case .png: .png
         case .tiff: .tiff
+        case .concealed: NSPasteboard.PasteboardType(rawValue)
         case .fileURL: .fileURL
         }
     }

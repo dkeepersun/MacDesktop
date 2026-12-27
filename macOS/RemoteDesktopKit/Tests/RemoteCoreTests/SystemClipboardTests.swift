@@ -4,6 +4,39 @@ import Synchronization
 import Testing
 @testable import RemoteCore
 
+@Test(arguments: [false, true])
+@MainActor func systemClipboardPreservesConcealedTextWhenReadingAndWriting(declaredOnly: Bool) async throws {
+    let concealed = NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType")
+    let password = "测试密码 🔑"
+    let text = ClipboardRepresentation(.plainText, Data(password.utf8))
+    let marker = ClipboardRepresentation(.concealed, Data())
+    let source = RecordingPasteboard(contents: [declaredOnly ? [text] : [text, marker]], declaresConcealedType: declaredOnly)
+    #expect(source.pasteboardItems?.first?.types.contains(concealed) == true)
+    let sourceClipboard = SystemClipboard(makePasteboard: { source })
+    let snapshot = await withCheckedContinuation { completion in
+        sourceClipboard.readContents(at: source.changeCount, maximumBytes: 4096, operation: ClipboardOperation()) {
+            completion.resume(returning: $0)
+        }
+    }
+    guard case let .contents(contents) = snapshot else {
+        Issue.record("Expected a snapshot of the copied password")
+        return
+    }
+    let representations = try #require(contents.first)
+    #expect(representations == [text, marker])
+
+    let destination = RecordingPasteboard(contents: [])
+    let destinationClipboard = SystemClipboard(makePasteboard: { destination })
+    let result = await write(contents, to: destinationClipboard, operation: ClipboardOperation())
+    guard case .written = result else {
+        Issue.record("Expected the password to be written")
+        return
+    }
+    let written = try #require(destination.pasteboardItems?.first)
+    #expect(written.types.contains(concealed))
+    #expect(written.string(forType: .string) == password)
+}
+
 @Test(arguments: [true, false])
 @MainActor func systemClipboardPreparesAllFormatsBeforeUpdatingSharedContents(rejectHTML: Bool) async {
     let original: ClipboardContents = [[ClipboardRepresentation(.plainText, Data("原有内容".utf8))]]
@@ -149,7 +182,7 @@ private enum WriteInterruption: CaseIterable {
     #expect(board.changeCount == 1)
 }
 
-private final class RecordingPasteboard: SystemPasteboardAccess, Sendable {
+private final class RecordingPasteboard: NSObject, SystemPasteboardAccess, NSPasteboardItemDataProvider, Sendable {
     private struct State {
         var count = 1
         var contents: ClipboardContents
@@ -158,9 +191,11 @@ private final class RecordingPasteboard: SystemPasteboardAccess, Sendable {
     }
 
     private let state: Mutex<State>
+    private let declaresConcealedType: Bool
 
-    init(contents: ClipboardContents) {
+    init(contents: ClipboardContents, declaresConcealedType: Bool = false) {
         state = Mutex(State(contents: contents))
+        self.declaresConcealedType = declaresConcealedType
     }
 
     var changeCount: Int { state.withLock { $0.count } }
@@ -171,6 +206,9 @@ private final class RecordingPasteboard: SystemPasteboardAccess, Sendable {
                 if let type = Self.formats.first(where: { $0.value == representation.format })?.key {
                     item.setData(representation.data, forType: type)
                 }
+            }
+            if declaresConcealedType {
+                item.setDataProvider(self, forTypes: [NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType")])
             }
             return item
         }
@@ -201,7 +239,10 @@ private final class RecordingPasteboard: SystemPasteboardAccess, Sendable {
 
     private static let formats: [NSPasteboard.PasteboardType: ClipboardFormat] = [
         .string: .plainText, .html: .html, .png: .png, .fileURL: .fileURL,
+        NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType"): .concealed,
     ]
+
+    func pasteboard(_ pasteboard: NSPasteboard?, item: NSPasteboardItem, provideDataForType type: NSPasteboard.PasteboardType) {}
 
     func writeObjects(_ objects: [any NSPasteboardWriting]) -> Bool {
         guard let items = objects as? [NSPasteboardItem] else { return false }
