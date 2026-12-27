@@ -459,6 +459,10 @@
   {{end}}
   {{if eq .Mode "console"}}
   <script>
+    // An explicit tab index lets WebKit focus a clicked button or link before it activates.
+    for (const control of document.querySelectorAll("button:not([tabindex]), a[href]:not([tabindex])")) {
+      control.tabIndex = 0;
+    }
     for (const form of document.querySelectorAll("form[data-confirm]")) {
       form.addEventListener("submit", event => {
         if (!confirm(form.dataset.confirm)) event.preventDefault();
@@ -473,8 +477,9 @@
 
     let refreshPending = false;
     const refreshWhenIdle = () => {
-      if (!refreshPending || document.activeElement?.matches("input, button, a[href]") ||
-          document.querySelector(".secret")) return;
+      const focus = document.activeElement;
+      const hasPageFocus = focus && focus !== document.body && focus !== document.documentElement;
+      if (!refreshPending || hasPageFocus || document.querySelector(".secret")) return;
       refreshPending = false;
       updates.close();
       location.reload();

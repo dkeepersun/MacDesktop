@@ -191,19 +191,23 @@ func TestConsoleNamesDeviceAndAccountButtons(t *testing.T) {
 	if status != http.StatusOK {
 		t.Fatalf("GET / returned %d", status)
 	}
+	rows := regexp.MustCompile(`(?s)<tr>\s*<td>([^<]+)</td>(.*?)</tr>`)
 	actions := regexp.MustCompile(`<button\b[^>]*\baria-label="([^"]+)"[^>]*>(移除|重置密码|删除)</button>`)
 	var names []string
-	for _, match := range actions.FindAllStringSubmatch(page, -1) {
-		names = append(names, match[2]+" → "+html.UnescapeString(match[1]))
+	for _, row := range rows.FindAllStringSubmatch(page, -1) {
+		subject := html.UnescapeString(row[1])
+		for _, button := range actions.FindAllStringSubmatch(row[2], -1) {
+			names = append(names, subject+" → "+button[2]+" → "+html.UnescapeString(button[1]))
+		}
 	}
 	slices.Sort(names)
 	want := []string{
-		"删除 → 删除使用者 friend@example.com",
-		"删除 → 删除使用者 owner@example.com",
-		"移除 → 移除设备 Mac mini & \"Lab\"",
-		"移除 → 移除设备 MacBook",
-		"重置密码 → 重置密码 friend@example.com",
-		"重置密码 → 重置密码 owner@example.com",
+		"Mac mini & \"Lab\" → 移除 → 移除设备 Mac mini & \"Lab\"",
+		"MacBook → 移除 → 移除设备 MacBook",
+		"friend@example.com → 删除 → 删除使用者 friend@example.com",
+		"friend@example.com → 重置密码 → 重置密码 friend@example.com",
+		"owner@example.com → 删除 → 删除使用者 owner@example.com",
+		"owner@example.com → 重置密码 → 重置密码 owner@example.com",
 	}
 	if !slices.Equal(names, want) {
 		t.Errorf("button text and accessible names = %q; want %q", names, want)
