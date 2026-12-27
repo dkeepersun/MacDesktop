@@ -1,6 +1,11 @@
 import Foundation
 import RemoteCore
 
+public enum ServerConnectionTestResult: Equatable, Sendable {
+    case connected
+    case signInRequired
+}
+
 public enum ServerConnectionStatus: Equatable, Sendable {
     case reconnecting
     case connected(String)
