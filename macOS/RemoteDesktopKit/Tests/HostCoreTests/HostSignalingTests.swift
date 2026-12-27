@@ -463,6 +463,27 @@ private func loggedSession(_ message: String, since date: Date) async throws -> 
     #expect(try await loggedSession("Session end reason corrected from=networkInterrupted reason=peerEnded", since: since))
 }
 
+@Test @MainActor func hostReportsNetworkInterruptionWhenICEFailsAfterTheInputChannelCloses() async throws {
+    let peer = OfferPeer()
+    let connection = HostSignalingConnection()
+    let host = HostSessionEngine(
+        capture: Capture(), access: grantedHostPermissions(), makePeer: { _, _ in peer }, send: connection.send
+    )
+    try await host.receive(goSessionStart("s"))
+    peer.onInput?(.opened)
+    await peer.onPathChange?(.direct)
+    peer.onInput?(.closed)
+    try #require(host.state == .inputChannelClosed(installationID: "controller-1"))
+
+    await peer.onPathChange?(.iceFailed)
+    try #require(host.state == .disconnected(.networkInterrupted))
+    #expect(host.menuStatus(goService: .connected).session.detail == "已断开（网络中断）")
+    #expect(connection.sent.contains(SignalingMessage(.sessionEnded(sessionID: "s", reason: .networkInterrupted))))
+
+    try await host.receive(SignalingMessage(.sessionEnded(sessionID: "s", reason: .peerEnded)))
+    #expect(host.state == .disconnected(.peerEnded))
+}
+
 @Test @MainActor func hostLeavesAFailedReconnectAttemptToTheController() async throws {
     let peer = OfferPeer()
     let connection = HostSignalingConnection()
