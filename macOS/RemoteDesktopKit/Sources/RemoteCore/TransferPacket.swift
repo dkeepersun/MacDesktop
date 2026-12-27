@@ -26,6 +26,8 @@ package struct TransferControl: Codable {
     package var transferID: UUID
     package var contentType: String?
     package var manifestByteCount: Int?
+    /// The top-level files and folders in a file transfer, when the sender advertises a count.
+    package var itemCount: Int?
     package var byteCount: Int?
     package var revision: UInt64?
     package var destination: FileDestination?
@@ -35,7 +37,7 @@ package struct TransferControl: Codable {
 
     package init(
         _ type: Kind, id: UUID, contentType: String? = nil, byteCount: Int? = nil, manifestByteCount: Int? = nil,
-        revision: UInt64? = nil, destination: FileDestination? = nil,
+        itemCount: Int? = nil, revision: UInt64? = nil, destination: FileDestination? = nil,
         enabled: Bool? = nil, reason: Failure? = nil, nextSequence: Int? = nil
     ) {
         self.type = type
@@ -43,6 +45,7 @@ package struct TransferControl: Codable {
         self.contentType = contentType
         self.byteCount = byteCount
         self.manifestByteCount = manifestByteCount
+        self.itemCount = itemCount
         self.revision = revision
         self.destination = destination
         self.enabled = enabled

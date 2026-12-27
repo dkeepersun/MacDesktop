@@ -3,5 +3,6 @@
   "type": "fileStart",
   "destination": "finder",
   "byteCount": 6,
-  "manifestByteCount": 166
+  "manifestByteCount": 166,
+  "itemCount": 2
 }

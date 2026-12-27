@@ -22,6 +22,7 @@ func TestTransferFixturesRoundTrip(t *testing.T) {
 		TransferID        string `json:"transferID"`
 		ContentType       string `json:"contentType,omitempty"`
 		ManifestByteCount int    `json:"manifestByteCount,omitempty"`
+		ItemCount         *int   `json:"itemCount,omitempty"`
 		ByteCount         *int   `json:"byteCount,omitempty"`
 		NextSequence      *int   `json:"nextSequence,omitempty"`
 		Revision          uint64 `json:"revision,omitempty"`
@@ -127,7 +128,7 @@ func TestTransferFixturesRoundTrip(t *testing.T) {
 			case "file-drop-start":
 				if message.Destination != "finder" || message.Revision != 0 ||
 					message.ContentType != "" || message.ByteCount == nil || *message.ByteCount != 6 ||
-					message.ManifestByteCount != len(fileManifest) {
+					message.ManifestByteCount != len(fileManifest) || message.ItemCount == nil || *message.ItemCount != 2 {
 					t.Fatalf("invalid file drop start: %s", original)
 				}
 			case "file-progress":
