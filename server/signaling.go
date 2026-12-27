@@ -162,11 +162,12 @@ type session struct {
 	startedAt  time.Time
 	// shownStart is the start the admin console shows. An automatic reconnect keeps the interrupted
 	// session's (DKS-276); startedAt still dates the TURN credentials.
-	shownStart time.Time
-	resumable  bool
-	answered   bool
-	inputReady bool
-	inputCheck *deviceID
+	shownStart   time.Time
+	resumable    bool
+	reconnecting bool
+	answered     bool
+	inputReady   bool
+	inputCheck   *deviceID
 	// What the controller reports about the session's path and quality (DKS-512); nil until then.
 	quality *sessionQuality
 	// relayBytes is what coturn relayed for the session's TURN credentials so far (DKS-514).
@@ -181,19 +182,20 @@ func (s *session) other(id deviceID) deviceID {
 }
 
 type signaling struct {
-	turn              turnConfig
-	heartbeatInterval time.Duration
-	pongTimeout       time.Duration
-	accounts          deviceAccounts
-	shareCodes        shareCodeStore // nil: share codes are refused
-	minimumVersion    versionRequirement
-	connectionOrder   atomic.Uint64
-	mu                sync.Mutex
-	devices           map[deviceID]*registeredDevice
-	registryPath      string
-	offlineDevices    []deviceID // oldest disconnect first
-	stopping          bool
-	recentSessions    []endedSession // oldest first, at most maxRecentSessions
+	turn                turnConfig
+	heartbeatInterval   time.Duration
+	pongTimeout         time.Duration
+	accounts            deviceAccounts
+	shareCodes          shareCodeStore // nil: share codes are refused
+	minimumVersion      versionRequirement
+	connectionOrder     atomic.Uint64
+	mu                  sync.Mutex
+	devices             map[deviceID]*registeredDevice
+	registryPath        string
+	offlineDevices      []deviceID // oldest disconnect first
+	stopping            bool
+	recentSessions      []endedSession // oldest first, at most maxRecentSessions
+	hostTimeoutReceipts []hostTimeoutReceipt
 	// statsClock times session quality reports (DKS-512): their rate limit and how long they show.
 	statsClock func() time.Time
 	// events is the event log (DKS-513); nil records nothing.
@@ -362,6 +364,7 @@ func (s *signaling) connect(w http.ResponseWriter, r *http.Request) {
 			case errInvalidSignalingMessage:
 				conn.Close(websocket.StatusPolicyViolation, err.Error())
 			default:
+				networkInterrupted = errors.Is(err, errSaveHostTimeoutReceipt)
 				log.Printf("save device registration: %v", err)
 				conn.Close(websocket.StatusInternalError, "could not save device registration")
 			}
@@ -486,14 +489,28 @@ func (s *signaling) handle(p *peer, message any) error {
 		}
 		message.Authorization = nil
 		if current := entry.sessions[message.SessionID]; current != nil {
+			if message.Reason == reasonHostGoServiceTimeout {
+				if current.reconnecting && !current.answered {
+					// A rejected replacement never carried the session that reached the timeout.
+					s.removeSession(current)
+					if controller := s.devices[current.controller].peer; controller != nil {
+						controller.deliverSessionEnd(p.id, *message)
+					}
+					s.notifyAdmin()
+					return nil
+				}
+				if _, err := s.rememberHostTimeoutReceipt(current.host, current.controller, current.id, time.Now()); err != nil {
+					return err
+				}
+			}
 			s.endSession(current, p.id, *message)
 			s.notifyAdmin()
 		} else if p.resume != nil && p.resume.SessionID == message.SessionID {
 			other := p.resume.other(p.id)
 			p.resume = nil
-			s.recordSessionEnd(p.id, other, *message)
+			return s.recordSessionEnd(p.id, other, *message)
 		} else if !message.Reason.interrupted() {
-			s.recordLateEnd(p.id, *message)
+			return s.recordLateEnd(p.id, *message)
 		}
 	default:
 		return errInvalidSignalingMessage
@@ -552,6 +569,16 @@ func (s *signaling) register(p *peer, message *registration) error {
 	}
 	// An installation that signed in to another account keeps nothing from the old one.
 	sameAccount := previous == nil || previous.accountID == entry.accountID
+	if previous != nil && sameAccount && resume != nil && resume.EndReason != nil &&
+		*resume.EndReason == reasonHostGoServiceTimeout {
+		current := previous.sessions[resume.SessionID]
+		if current != nil && current.controller == resume.other(id) && s.sessionAllowed(current) {
+			// A write failure must leave the old route and peer intact so the host can retry.
+			if _, err := s.rememberHostTimeoutReceipt(current.host, current.controller, current.id, time.Now()); err != nil {
+				return err
+			}
+		}
+	}
 	if previous != nil {
 		entry.lastDisconnect = previous.lastDisconnect
 		if previous.sessions != nil {
@@ -616,15 +643,22 @@ func (s *signaling) register(p *peer, message *registration) error {
 		}
 	}
 	if resume != nil && resume.EndReason != nil {
-		s.recordSessionEnd(id, resume.other(id), sessionEnded{
+		if err := s.recordSessionEnd(id, resume.other(id), sessionEnded{
 			envelope: envelope{Type: typeSessionEnded}, SessionID: resume.SessionID, Reason: *resume.EndReason,
-		})
+		}); err != nil {
+			return err
+		}
 	}
 	for senderID, device := range s.devices {
 		if message, ok := device.endReports[id]; ok && s.mayShareSession(senderID, id) {
+			if message.Reason == reasonHostGoServiceTimeout && s.registryPath != "" &&
+				!s.validResumeID(message.SessionID, senderID, id) {
+				continue
+			}
 			endNotices = append(endNotices, p.prepareSessionEnd(senderID, message))
 		}
 	}
+	endNotices = s.replayHostTimeouts(p, "", endNotices)
 	if len(endNotices) != 0 {
 		// Queue registration replay together, even when the writer is busy.
 		p.send(endNotices)
@@ -683,7 +717,7 @@ func (s *signaling) startSession(controller *peer, hostInstallationID string, re
 
 	current := &session{
 		id: rand.Text(), host: host.id, controller: controller.id, startedAt: time.Now(),
-		resumable: host.supportsResume && controller.supportsResume,
+		resumable: host.supportsResume && controller.supportsResume, reconnecting: reconnecting,
 	}
 	current.shownStart = current.startedAt
 	if last := device.lastSession; reconnecting && last != nil && last.controller == controller.id &&

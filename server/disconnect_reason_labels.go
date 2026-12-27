@@ -9,6 +9,7 @@ var appDisconnectReasonLabels = map[disconnectReason]string{
 	"hostBusy":                   "已断开（主机已有会话）",
 	"hostDisconnected":           "主机已下线，会话已结束",
 	"hostEndedSession":           "Mac mini 上有人断开了会话",
+	"hostGoServiceTimeout":       "已断开（主机连续 10 分钟连不上 Go 服务）",
 	"hostOffline":                "已断开（Mac mini 已离线，可能已休眠或断网）",
 	"hostPermissionsMissing":     "已断开（主机屏幕录制和辅助功能不可用）",
 	"hostScreenRecordingMissing": "已断开（主机屏幕录制不可用）",

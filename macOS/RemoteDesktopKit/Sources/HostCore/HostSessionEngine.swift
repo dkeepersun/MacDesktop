@@ -1,5 +1,7 @@
 import CoreGraphics
 import CoreVideo
+import CryptoKit
+import Foundation
 import Observation
 import OSLog
 import RemoteCore
@@ -189,6 +191,14 @@ public enum HostSessionState: Equatable, Sendable {
     private var recentlyDisconnectedControllers: [String: ContinuousClock.Instant] = [:]
     private var sessionTiming: SessionTiming?
     private var pendingSessionEnd: SessionResume?
+    private struct SavedTimeoutReport: Codable {
+        let resume: SessionResume
+        let credentialFingerprint: Data?
+    }
+    private let timeoutReportFile: URL?
+    @ObservationIgnored private var pendingTimeoutReport: SavedTimeoutReport?
+    @ObservationIgnored private var registrationFingerprint: Data?
+    @ObservationIgnored private var timedOutControllerID: String?
     private var sessionAwaitingEndReasonID: String?
     private var selectedSessionPath: ICEConnectionPath?
     /// The network round trip of the session's selected candidate pair, as the host's own WebRTC statistics measure it
@@ -280,6 +290,10 @@ public enum HostSessionState: Equatable, Sendable {
     )?
     private let sleepBeforeReleaseRetry: @MainActor (ReleaseRetryPhase, Duration) async -> Void
     private let now: @MainActor () -> ContinuousClock.Instant
+    @ObservationIgnored private var goServiceOutage: (deadline: ContinuousClock.Instant, timer: Task<Void, Never>)?
+    @ObservationIgnored var sleepUntilGoServiceOutageDeadline: @MainActor (ContinuousClock.Instant) async throws -> Void = {
+        try await ContinuousClock().sleep(until: $0)
+    }
     private var capture: (any DisplayCapture)?
     @ObservationIgnored private var captureSink: SessionVideoSink?
     /// The display the session shares, as capture reports it. Only a mode switch for the session changes it.
@@ -363,6 +377,7 @@ public enum HostSessionState: Equatable, Sendable {
             try? await Task.sleep(for: delay)
         },
         now: @escaping @MainActor () -> ContinuousClock.Instant = { .now },
+        timeoutReportFile: URL? = nil,
         makePeer: @escaping MakeHostPeer, send: @escaping SendSignalingMessage
     ) {
         self.power = power
@@ -384,6 +399,12 @@ public enum HostSessionState: Equatable, Sendable {
         self.transferSleep = transferSleep
         self.sleepBeforeReleaseRetry = sleepBeforeReleaseRetry
         self.now = now
+        self.timeoutReportFile = timeoutReportFile
+        if let timeoutReportFile, let data = try? Data(contentsOf: timeoutReportFile),
+           let saved = try? JSONDecoder().decode(SavedTimeoutReport.self, from: data),
+           saved.resume.endReason == .hostGoServiceTimeout {
+            pendingTimeoutReport = saved
+        }
         self.makePeer = makePeer
         self.send = send
         let logger = Logger(subsystem: "com.dkeepersun.macdesktop.host", category: "input")
@@ -562,12 +583,18 @@ public enum HostSessionState: Equatable, Sendable {
             }
         case let .sessionStarted(id, iceServers, name, installationID, reconnecting, _)
             where session == nil && admission == nil:
+            if reconnecting, let installationID, installationID == timedOutControllerID {
+                return Task { [send] in
+                    try await send(SignalingMessage(.sessionEnded(sessionID: id, reason: .hostGoServiceTimeout)))
+                }
+            }
             if let installationID, let expiresAt = recentlyDisconnectedControllers[installationID], now() < expiresAt {
                 return Task { [send] in
                     try await send(SignalingMessage(.sessionEnded(sessionID: id, reason: .hostEndedSession)))
                 }
             }
             pendingSessionEnd = nil
+            timedOutControllerID = nil
             sessionAwaitingEndReasonID = nil
             selectedSessionPath = nil
             inputChannelReady = false
@@ -1149,6 +1176,9 @@ public enum HostSessionState: Equatable, Sendable {
                 if self.inputChannelReady, let session = self.session, let peerID = self.controllerInstallationID {
                     let elapsed = self.sessionTiming?.startedAt.duration(to: self.now()).components.seconds ?? 0
                     resume = SessionResume(sessionID: session.id, peerInstallationID: peerID, elapsedSeconds: elapsed)
+                } else if let timeout = self.pendingTimeoutReport, timeout.credentialFingerprint == self.registrationFingerprint {
+                    resume = timeout.resume
+                    self.timedOutControllerID = timeout.resume.peerInstallationID
                 } else {
                     resume = self.pendingSessionEnd ?? registration.sessionResume
                 }
@@ -1160,6 +1190,10 @@ public enum HostSessionState: Equatable, Sendable {
                 didRegister()
             }, receiving: { message in
                 guard !Task.isCancelled, shouldReceive() else { return }
+                if case .sessionEnded(let id, .hostGoServiceTimeout) = message.payload {
+                    if self.hasPendingGoServiceTimeout(sessionID: id) { self.storeTimeoutReport(nil) }
+                    return
+                }
                 switch message.kind {
                 case .shareCode, .shareCodeState:
                     receiveShareCode(message)
@@ -1178,6 +1212,7 @@ public enum HostSessionState: Equatable, Sendable {
                 }
             })
         }
+        registrationFingerprint = registration.deviceCredential.map { Data(SHA256.hash(data: Data($0.utf8))) }
         reader = task
         let result = await withTaskCancellationHandler {
             await task.result
@@ -1207,6 +1242,48 @@ public enum HostSessionState: Equatable, Sendable {
         try outcome.get()
     }
 
+    func goServiceConnectionLost() {
+        guard session != nil, goServiceOutage == nil else { return }
+        let deadline = now() + .seconds(600)
+        let timer = Task { [weak self, sleepUntilGoServiceOutageDeadline] in
+            do { try await sleepUntilGoServiceOutageDeadline(deadline) } catch { return }
+            guard !Task.isCancelled else { return }
+            _ = self?.endOnPurpose(.hostGoServiceTimeout)
+        }
+        goServiceOutage = (deadline, timer)
+    }
+
+    func goServiceConnectionConfirmed() {
+        guard let outage = goServiceOutage else { return }
+        if now() >= outage.deadline {
+            _ = endOnPurpose(.hostGoServiceTimeout)
+        } else {
+            outage.timer.cancel()
+            goServiceOutage = nil
+        }
+    }
+
+    func hasPendingGoServiceTimeout(sessionID: String) -> Bool {
+        guard let pendingTimeoutReport else { return false }
+        return pendingTimeoutReport.resume.sessionID == sessionID
+            && pendingTimeoutReport.credentialFingerprint == registrationFingerprint
+    }
+
+    private func storeTimeoutReport(_ report: SavedTimeoutReport?) {
+        pendingTimeoutReport = report
+        guard let file = timeoutReportFile else { return }
+        do {
+            if let report {
+                try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try JSONEncoder().encode(report).write(to: file, options: .atomic)
+            } else if FileManager.default.fileExists(atPath: file.path) {
+                try FileManager.default.removeItem(at: file)
+            }
+        } catch {
+            logger.error("Could not save the pending Go service timeout report: \(String(describing: error), privacy: .public)")
+        }
+    }
+
     public func disconnect() async {
         await disconnectManually(installationID: menuDisconnectControllerInstallationID)?.value
     }
@@ -1231,14 +1308,14 @@ public enum HostSessionState: Equatable, Sendable {
     }
 
     /// Ends a session the host ends itself. The controller hears it over the input channel even while the
-    /// Go service is unreachable, and stops instead of reconnecting (DKS-483). Delivery is best effort: a lost
-    /// notice leaves the controller to the WebRTC failure, as before.
+    /// Go service is unreachable, and stops instead of reconnecting (DKS-483).
     private func endOnPurpose(_ reason: DisconnectReason) -> Task<Void, Never>? {
+        var sent = false
         if inputChannelReady, let peer = session?.peer as? any HostSessionPeer {
-            let sent = peer.sendSessionEnd(reason: reason)
+            sent = peer.sendSessionEnd(reason: reason)
             logger.notice("Sent session end over the input channel reason=\(reason.rawValue, privacy: .public) accepted=\(sent, privacy: .public)")
         }
-        return finish(reason, notify: true)
+        return finish(reason, notify: true, allowTimeForSessionEnd: sent && reason == .hostGoServiceTimeout)
     }
 
     public func menuStatus(goService: HostGoServiceConnectionState, now: ContinuousClock.Instant = .now) -> HostMenuStatus {
@@ -1291,21 +1368,33 @@ public enum HostSessionState: Equatable, Sendable {
         return cleanupTask
     }
 
-    private func finish(_ reason: DisconnectReason, notify: Bool, awaitRemoteEnd: Bool = false) -> Task<Void, Never>? {
+    private func finish(
+        _ reason: DisconnectReason, notify: Bool, awaitRemoteEnd: Bool = false, allowTimeForSessionEnd: Bool = false
+    ) -> Task<Void, Never>? {
         guard let id = session?.id ?? admission?.id else { return nil }
+        goServiceOutage?.timer.cancel()
+        goServiceOutage = nil
         // The Go service may deliver the remote end after local media and input cleanup.
         if awaitRemoteEnd, sessionTiming != nil { sessionAwaitingEndReasonID = id }
         admission?.task.cancel()
         admission = nil
         permissionWait?.updates.finish()
         permissionWait = nil
+        var timeoutReport: SavedTimeoutReport?
         if notify, let controllerInstallationID {
-            pendingSessionEnd = SessionResume(sessionID: id, peerInstallationID: controllerInstallationID,
-                                              endReason: reason.reportedToGoService)
+            let report = SessionResume(sessionID: id, peerInstallationID: controllerInstallationID,
+                                       endReason: reason.reportedToGoService)
+            if reason == .hostGoServiceTimeout {
+                timeoutReport = SavedTimeoutReport(resume: report, credentialFingerprint: registrationFingerprint)
+                timedOutControllerID = controllerInstallationID
+            } else {
+                pendingSessionEnd = report
+            }
         }
         sessionDisconnected(reason)
         let previousCleanup = cleanupTask
-        let captureStop = stopSession()
+        let captureStop = stopSession(allowTimeForSessionEnd: allowTimeForSessionEnd)
+        if let timeoutReport { storeTimeoutReport(timeoutReport) }
         if notify {
             let reported = reason.reportedToGoService
             let task = Task { [send] in
@@ -1407,7 +1496,7 @@ public enum HostSessionState: Equatable, Sendable {
         }
     }
 
-    private func stopSession() -> Task<Void, Never>? {
+    private func stopSession(allowTimeForSessionEnd: Bool = false) -> Task<Void, Never>? {
         guard let current = session else { return nil }
         captureSink?.stopAcceptingFrames()
         captureSink = nil
@@ -1451,7 +1540,7 @@ public enum HostSessionState: Equatable, Sendable {
         if let capture, let sampling, let peer = current.peer as? any HostSessionPeer {
             let counts = capture.frameCounts
             let endedAt = ContinuousClock.now
-            let finalReport = current.close(readFinalHostStatistics: true)
+            let finalReport = current.close(readFinalHostStatistics: true, allowTimeForSessionEnd: allowTimeForSessionEnd)
             finalStatistics = Task { [weak self] in
                 let report = await finalReport?.value
                 let summary = sampling.summary(
@@ -1464,8 +1553,9 @@ public enum HostSessionState: Equatable, Sendable {
                 )
             }
         } else {
-            current.close()
-            finalStatistics = nil
+            finalStatistics = current.close(allowTimeForSessionEnd: allowTimeForSessionEnd).map { closing in
+                Task { _ = await closing.value }
+            }
         }
 
         guard let capture else { return finalStatistics }

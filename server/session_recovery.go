@@ -37,7 +37,7 @@ func validEndReason(role deviceRole, reason disconnectReason) bool {
 	case reasonPeerEnded, reasonNetworkInterrupted, reasonRelayNotConfigured, reasonRelayUnreachable:
 		return true
 	case reasonSharedDisplayChanged, reasonHostDisconnected, reasonHostEndedSession, reasonHostUpdating,
-		reasonNetworkPathChanged, reasonHostScreenRecordingMissing, reasonHostAccessibilityMissing,
+		reasonHostGoServiceTimeout, reasonNetworkPathChanged, reasonHostScreenRecordingMissing, reasonHostAccessibilityMissing,
 		reasonHostPermissionsMissing:
 		return role == roleHost
 	default:
@@ -238,29 +238,53 @@ func (s *signaling) endSession(current *session, sender deviceID, message sessio
 
 // Keep the latest end for the pair until they start a new session. Either
 // endpoint may reconnect with no active claim after its input channel closes.
-func (s *signaling) recordSessionEnd(sender, other deviceID, message sessionEnded) {
+func (s *signaling) recordSessionEnd(sender, other deviceID, message sessionEnded) error {
 	entry := s.devices[sender]
-	if counterpart := s.devices[other]; counterpart != nil && !s.mayShareSession(sender, other) {
+	counterpart := s.devices[other]
+	mayNotify := counterpart != nil && s.mayShareSession(sender, other)
+	if message.Reason == reasonHostGoServiceTimeout {
+		// A verified historical end can be shown to the admin after a share grant expires.
+		// Only a controller that can still see the host may receive the report.
+		if counterpart == nil {
+			return nil
+		}
+		accepted, err := s.rememberHostGoServiceTimeout(sender, other, message.SessionID)
+		if err != nil || !accepted {
+			return err
+		}
+		// Go has recorded the end. The host can discard its pending report
+		// even if the controller hasn't re-registered yet.
+		if entry.peer != nil {
+			entry.peer.send(message)
+		}
+	} else if counterpart != nil && !mayNotify {
 		// Sessions only run within one account, or with a host a share code grants; a report naming
 		// any other device is ignored.
-		return
+		return nil
 	}
 	if entry.endReports == nil {
 		entry.endReports = make(map[deviceID]sessionEnded)
 	}
 	entry.endReports[other] = message
-	if counterpart := s.devices[other]; counterpart != nil && counterpart.peer != nil {
+	if mayNotify && counterpart.peer != nil {
 		counterpart.peer.deliverSessionEnd(sender, message)
 	}
+	return nil
 }
 
-func (s *signaling) recordLateEnd(sender deviceID, message sessionEnded) {
+func (s *signaling) recordLateEnd(sender deviceID, message sessionEnded) error {
+	if message.Reason == reasonHostGoServiceTimeout {
+		for _, ended := range s.recentSessions {
+			if ended.id == message.SessionID && ended.host == sender {
+				return s.recordSessionEnd(sender, ended.controller, message)
+			}
+		}
+	}
 	// A fresh service records an uncorroborated claim in the name of the peer
 	// that registered without one, so that peer's explicit reason replaces it.
 	for otherID, previous := range s.devices[sender].endReports {
 		if previous.SessionID == message.SessionID && previous.Reason.interrupted() {
-			s.recordSessionEnd(sender, otherID, message)
-			return
+			return s.recordSessionEnd(sender, otherID, message)
 		}
 	}
 	for otherID, other := range s.devices {
@@ -270,9 +294,9 @@ func (s *signaling) recordLateEnd(sender deviceID, message sessionEnded) {
 		}
 		// The interrupted route was removed, but the peer pair still identifies this end.
 		delete(other.endReports, sender)
-		s.recordSessionEnd(sender, otherID, message)
-		return
+		return s.recordSessionEnd(sender, otherID, message)
 	}
+	return nil
 }
 
 func (p *peer) deliverSessionEnd(sender deviceID, message sessionEnded) {

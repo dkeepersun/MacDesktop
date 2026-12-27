@@ -38,18 +38,21 @@ import Testing
     #expect(cursor.receive(data) == nil)
 }
 
-/// DKS-595: a host that ends the session to install an update says so over the input channel too.
-@Test func hostUpdatingSessionEndFixtureCarriesTheReason() throws {
-    let data = try Data(contentsOf: protocolFixtureRoot.appending(path: "input/sessionEnd-host-updating.json"))
+@Test(arguments: [
+    ("sessionEnd-host-updating", DisconnectReason.hostUpdating),
+    ("sessionEnd-host-go-service-timeout", DisconnectReason.hostGoServiceTimeout),
+])
+func hostSessionEndFixturesCarryTheirReason(name: String, reason: DisconnectReason) throws {
+    let data = try Data(contentsOf: protocolFixtureRoot.appending(path: "input/\(name).json"))
     var receiver = InputChannelReceiver()
     guard case .sessionEnd(let notice)? = receiver.receive(data) else {
         Issue.record("Expected a session end on the input channel")
         return
     }
-    #expect(notice.reason == .hostUpdating)
-    let encoded = try JSONEncoder().encode(SessionEndNotice(reason: .hostUpdating))
+    #expect(notice.reason == reason)
+    let encoded = try JSONEncoder().encode(SessionEndNotice(reason: reason))
     #expect(try JSONSerialization.jsonObject(with: encoded) as? [String: String]
-        == ["type": "sessionEnd", "reason": "hostUpdating"])
+        == ["type": "sessionEnd", "reason": reason.rawValue])
     #expect(encoded.count <= SessionEndNotice.maxFrameBytes)
 }
 

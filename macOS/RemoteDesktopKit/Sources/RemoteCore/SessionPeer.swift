@@ -12,7 +12,7 @@ public enum InputChannelEvent: Sendable {
     case sessionVideo(SessionVideoRequest)
     case hostCaptureStatus(HostCaptureStatus)
     /// The other end ended the session on purpose and is closing its peer. A host gives its reason: `peerEnded`,
-    /// `hostDisconnected` (DKS-483) or `hostUpdating` (DKS-595); a controller gives none.
+    /// `hostDisconnected`, `hostUpdating` or `hostGoServiceTimeout`. A controller gives no reason.
     case sessionEnded(DisconnectReason?)
     case closed
 }
@@ -275,7 +275,9 @@ public typealias SendSignalingMessage = @MainActor (SignalingMessage) async thro
     }
 
     @discardableResult
-    package func close(readFinalHostStatistics: Bool = false) -> Task<PeerStatistics?, Never>? {
+    package func close(
+        readFinalHostStatistics: Bool = false, allowTimeForSessionEnd: Bool = false
+    ) -> Task<PeerStatistics?, Never>? {
         guard !closed else { return nil }
         closed = true
         negotiation?.cancel()
@@ -286,6 +288,28 @@ public typealias SendSignalingMessage = @MainActor (SignalingMessage) async thro
         candidateSender?.cancel()
         candidateSender = nil
         closeClipboardTransfer()
+        if allowTimeForSessionEnd {
+            // Only the transport stays open while SCTP has time to retransmit the end notice.
+            let delivery = AsyncStream.makeStream(of: Void.self)
+            peer.onInput = { event in
+                if case .closed = event { delivery.continuation.finish() }
+            }
+            return Task {
+                let deadline = Task {
+                    try? await Task.sleep(for: .seconds(4))
+                    delivery.continuation.finish()
+                }
+                var waiting = delivery.stream.makeAsyncIterator()
+                _ = await waiting.next()
+                deadline.cancel()
+                peer.onInput = nil
+                return await closePeer(readFinalHostStatistics: readFinalHostStatistics)?.value
+            }
+        }
+        return closePeer(readFinalHostStatistics: readFinalHostStatistics)
+    }
+
+    private func closePeer(readFinalHostStatistics: Bool) -> Task<PeerStatistics?, Never>? {
         if readFinalHostStatistics, let host = peer as? any HostSessionPeer {
             return host.closeWithFinalStatistics()
         }

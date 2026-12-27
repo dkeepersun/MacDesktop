@@ -56,6 +56,7 @@ const (
 	eventSessionRequested     eventType = "session.requested"
 	eventSessionStarted       eventType = "session.started"
 	eventSessionEnded         eventType = "session.ended"
+	eventSessionEndCorrected  eventType = "session.endReasonCorrected"
 	eventShareCodeCreated     eventType = "shareCode.created"
 	eventShareCodeReplaced    eventType = "shareCode.replaced"
 	eventShareCodeRevoked     eventType = "shareCode.revoked"
@@ -84,6 +85,7 @@ var eventTypes = []struct {
 	{eventSessionRequested, "请求会话"},
 	{eventSessionStarted, "会话开始"},
 	{eventSessionEnded, "会话结束"},
+	{eventSessionEndCorrected, "会话结束原因更正"},
 	{eventShareCodeCreated, "生成分享码"},
 	{eventShareCodeReplaced, "更换分享码"},
 	{eventShareCodeRevoked, "分享码失效"},

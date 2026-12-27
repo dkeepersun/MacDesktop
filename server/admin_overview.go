@@ -14,7 +14,7 @@ import (
 // connections (DKS-511). None of it is a secret: the console never shows device credentials, share
 // codes or their digests, TURN secrets or password hashes.
 
-// maxRecentSessions bounds 最近会话. They are kept in memory only and a restart clears them.
+// maxRecentSessions bounds 最近会话. Only host timeouts are restored after a restart.
 const maxRecentSessions = 50
 
 // certificateAlertWithin turns the certificate's overview card red.
@@ -58,6 +58,7 @@ type deviceDisconnect struct {
 
 // endedSession is a session under 最近会话.
 type endedSession struct {
+	id               string
 	host, controller deviceID
 	ControllerName   string
 	HostName         string
@@ -87,6 +88,7 @@ func (s *signaling) rememberEndedSession(current *session, reason disconnectReas
 	host.lastDisconnect = &deviceDisconnect{reason: reason, at: now}
 	controller.lastDisconnect = &deviceDisconnect{reason: reason, at: now}
 	ended := endedSession{
+		id:   current.id,
 		host: current.host, controller: current.controller,
 		ControllerName: s.controllerName(current.controller, current.host), HostName: host.name,
 		ViaShareCode: host.accountID != controller.accountID,
@@ -97,7 +99,71 @@ func (s *signaling) rememberEndedSession(current *session, reason disconnectReas
 		last := *quality
 		ended.Quality = &last
 	}
-	s.recordEndedSession(current, ended)
+	s.appendEndedSession(ended)
+}
+
+// A host may report the timeout after a provisional disconnect, or after a Go service restart
+// erased the route. Only the known session pair or a still-valid durable session ID can identify it.
+func (s *signaling) rememberHostGoServiceTimeout(hostID, controllerID deviceID, sessionID string) (bool, error) {
+	if s.registryPath != "" && !s.validResumeID(sessionID, hostID, controllerID) {
+		return false, nil
+	}
+	for i := range s.recentSessions {
+		ended := &s.recentSessions[i]
+		if ended.id != sessionID || ended.host != hostID || ended.controller != controllerID {
+			continue
+		}
+		if ended.Reason == reasonHostGoServiceTimeout {
+			return true, nil
+		}
+		if !ended.Reason.interrupted() && ended.Reason != reasonPeerEnded &&
+			ended.Reason != reasonHostDisconnected && ended.Reason != reasonControllerDisconnected {
+			return false, nil
+		}
+		if _, err := s.rememberHostTimeoutReceipt(hostID, controllerID, sessionID, ended.EndedAt); err != nil {
+			return false, err
+		}
+		ended.Reason = reasonHostGoServiceTimeout
+		for _, id := range [...]deviceID{hostID, controllerID} {
+			if last := s.devices[id].lastDisconnect; last != nil && last.at.Equal(ended.EndedAt) {
+				last.reason = ended.Reason
+			}
+		}
+		s.recordSessionEndCorrection(*ended)
+		s.notifyAdmin()
+		return true, nil
+	}
+	if s.registryPath == "" {
+		return false, nil
+	}
+	host, controller := s.devices[hostID], s.devices[controllerID]
+	now := time.Now()
+	alreadyAccepted, err := s.rememberHostTimeoutReceipt(hostID, controllerID, sessionID, now)
+	if err != nil || alreadyAccepted {
+		return alreadyAccepted, err
+	}
+	for _, device := range []*registeredDevice{host, controller} {
+		if device.lastDisconnect == nil {
+			device.lastDisconnect = &deviceDisconnect{reason: reasonHostGoServiceTimeout, at: now}
+		}
+	}
+	s.appendEndedSession(s.hostTimeoutHistory(hostID, controllerID, sessionID, now))
+	s.notifyAdmin()
+	return true, nil
+}
+
+func (s *signaling) hostTimeoutHistory(hostID, controllerID deviceID, sessionID string, endedAt time.Time) endedSession {
+	host, controller := s.devices[hostID], s.devices[controllerID]
+	return endedSession{
+		id: sessionID, host: hostID, controller: controllerID,
+		ControllerName: s.controllerName(controllerID, hostID), HostName: host.name,
+		ViaShareCode: host.accountID != controller.accountID,
+		EndedAt:      endedAt, Reason: reasonHostGoServiceTimeout,
+	}
+}
+
+func (s *signaling) appendEndedSession(ended endedSession) {
+	s.recordEndedSession(ended)
 	s.recentSessions = append(s.recentSessions, ended)
 	if excess := len(s.recentSessions) - maxRecentSessions; excess > 0 {
 		s.recentSessions = slices.Delete(s.recentSessions, 0, excess)

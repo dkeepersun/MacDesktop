@@ -282,6 +282,7 @@ enum MouseInputDropReason: String {
     }
     private var reconnection: Reconnection?
     @ObservationIgnored private var priorSessionIDsUntilInput: Set<String> = []
+    @ObservationIgnored private var interruptedSessionIDsAwaitingHostEnd: Set<String> = []
     public var reconnectStartedAt: ContinuousClock.Instant? { reconnection?.startedAt }
     private var activeReconnectDeadline: ContinuousClock.Instant? {
         guard let deadline = reconnection?.attemptDeadline, now() < deadline else { return nil }
@@ -1357,8 +1358,6 @@ enum MouseInputDropReason: String {
                 resumeHostID = nil
                 lastConnectedHostID = nil
             }
-            if reconnectStartedAt != nil { lastConnectedHostID = nil }
-            stopReconnecting()
             if state.active {
                 let reason: DisconnectReason = switch failure {
                 case _ where signedOut: .controllerDisconnected
@@ -1367,9 +1366,16 @@ enum MouseInputDropReason: String {
                 case let .network(kind) where kind.isThisMacsNetwork: .serverUnreachable
                 default: .networkInterrupted
                 }
-                state = .disconnected(reason)
+                sessionRestore = nil
+                if reconnection != nil {
+                    finishReconnect(reason)
+                } else {
+                    finishSession(reason)
+                }
+            } else {
+                stopReconnecting()
+                clearSession()
             }
-            clearSession()
             if shouldRetry {
                 startConnection(address: address, retryAt: retryAt)
             }
@@ -1470,7 +1476,8 @@ enum MouseInputDropReason: String {
 
     private func sendReconnectRequest(to hostID: String, on connection: any SignalingConnection) {
         guard let reconnection, let deadline = activeReconnectDeadline,
-              reconnectSend == nil, !reconnection.awaitingSessionReply, session == nil else { return }
+              reconnectSend == nil, !reconnection.awaitingSessionReply, session == nil,
+              onlineHost(withID: hostID) != nil else { return }
         reconnectSend = Task { [weak self] in
             guard let self, !Task.isCancelled, socket === connection else { return }
             do {
@@ -1479,7 +1486,7 @@ enum MouseInputDropReason: String {
                     guard !Task.isCancelled, socket === connection else { return }
                     self.reconnection?.sessionIDToEnd = nil
                 }
-                guard activeReconnectDeadline == deadline else {
+                guard activeReconnectDeadline == deadline, onlineHost(withID: hostID) != nil else {
                     reconnectSend = nil
                     return
                 }
@@ -1518,6 +1525,7 @@ enum MouseInputDropReason: String {
             discardConnection()
             if let address { startConnection(address: address) }
         }
+        if reason == .hostGoServiceTimeout { return nil }
         let endReason: DisconnectReason = reason.isInterruption ? .networkInterrupted : .peerEnded
         return id.flatMap { notifyEnd(id: $0, reason: endReason) }
     }
@@ -1525,6 +1533,9 @@ enum MouseInputDropReason: String {
     private func finishReconnect(_ reason: DisconnectReason) {
         lastConnectedHostID = nil
         sessionRestore = nil
+        if reason.isInterruption, let reconnection {
+            interruptedSessionIDsAwaitingHostEnd = reconnection.sessionIDs
+        }
         stopReconnecting()
         finishSession(reason)
     }
@@ -1546,6 +1557,7 @@ enum MouseInputDropReason: String {
             if !restoring { sessionRestore = nil }
             return true
         }
+        interruptedSessionIDsAwaitingHostEnd.removeAll()
         state = .connecting
         selectedHostID = host.installationID
         requestedHost = host
@@ -1675,24 +1687,25 @@ enum MouseInputDropReason: String {
                         hostDisplayChange = nil
                         inputEchoRTTAtChannelClose = inputEchoRTT ?? inputEchoRTTAtChannelClose
                         clearInput()
-                    case .sessionEnded(let notice) where inputChannelState == .open && !isShuttingDown:
-                        // The host ended the session on purpose. This arrives over the peer even while the Go
-                        // service is unreachable, so nothing reconnects (DKS-483). Report the end too, now or
-                        // once signaling recovers: a host that quits may never get to report it.
-                        // Someone on the Mac mini ended it, unless the host itself went away (DKS-541) or installs an
-                        // update (DKS-595).
+                    case .sessionEnded(let notice)
+                        where !isShuttingDown && (inputChannelState == .open || notice == .hostGoServiceTimeout):
+                        // The peer can deliver a definitive end while signaling is down (DKS-483).
+                        // The timeout notice can arrive just after the input channel starts closing.
                         let reason: DisconnectReason = switch notice {
                         case .hostDisconnected?: .hostDisconnected
                         case .hostUpdating?: .hostUpdating
+                        case .hostGoServiceTimeout?: .hostGoServiceTimeout
                         default: .hostEndedSession
                         }
                         inputLogger.notice("Host ended the session over the input channel reason=\(reason.rawValue, privacy: .public)")
-                        rememberSessionEnd(id)
+                        // The host reports its timeout on registration. For other notices, the controller
+                        // also reports the end because a host that quits may never get to do so.
+                        if reason != .hostGoServiceTimeout { rememberSessionEnd(id) }
                         if reconnectStartedAt != nil {
                             _ = endReconnect(reason)
                         } else {
                             finishSession(reason)
-                            _ = notifyEnd(id: id, reason: .peerEnded)
+                            if reason != .hostGoServiceTimeout { _ = notifyEnd(id: id, reason: .peerEnded) }
                         }
                     case .hostVideoDiagnostics(let sample) where inputChannelState == .open:
                         hostVideoSample = (sample, now())
@@ -1774,6 +1787,11 @@ enum MouseInputDropReason: String {
         case let .inputChannelProbe(id):
             let open = session?.id == id && inputChannelState == .open
             try await connection.send(SignalingMessage(.inputChannelReady(sessionID: id, open: open)))
+        case let .sessionEnded(id, .hostGoServiceTimeout) where interruptedSessionIDsAwaitingHostEnd.contains(id):
+            // If the peer notice was lost, the host can still explain this ended session over signaling.
+            if case .disconnected(let reason) = state, reason.isInterruption {
+                finishSession(.hostGoServiceTimeout)
+            }
         case let .sessionEnded(id, reason) where priorSessionIDsUntilInput.contains(id) && session?.id != id:
             // A restored picture can precede input. Still honor a definitive end of the old session.
             if !reason.isInterruption {
@@ -1875,6 +1893,15 @@ enum MouseInputDropReason: String {
     }
 
     private func finishSession(_ reason: DisconnectReason) {
+        if reason.isInterruption {
+            if let id = session?.id { interruptedSessionIDsAwaitingHostEnd.insert(id) }
+        } else {
+            interruptedSessionIDsAwaitingHostEnd.removeAll()
+        }
+        if reason == .hostGoServiceTimeout {
+            lastConnectedHostID = nil
+            resumeHostID = nil
+        }
         let restoringHostID = sessionRestore == nil ? nil : selectedHostID
         let hostWentOffline = restoringHostID.map {
             reason == .hostDisconnected || (reason.isInterruption && onlineHost(withID: $0) == nil)

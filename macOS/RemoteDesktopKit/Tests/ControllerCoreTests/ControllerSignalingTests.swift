@@ -6442,6 +6442,10 @@ private final class InputTestVideoSink: SharedDisplayVideoSink {
     private var waiting: [(ContinuousClock.Instant, AsyncStream<Void>.Continuation)] = []
     var now: ContinuousClock.Instant { origin + elapsed }
 
+    func isWaiting(at seconds: Int) -> Bool {
+        waiting.contains { $0.0 == origin + .seconds(seconds) }
+    }
+
     func sleep(until deadline: ContinuousClock.Instant) async throws {
         try Task.checkCancellation()
         if now >= deadline { return }
@@ -9558,6 +9562,97 @@ private func steadyRelayedReport(_ sessionID: String) -> SessionStats {
     #expect(fixture.controller.sessionEndScreen?.reconnect == .unavailable)
     #expect(fixture.controller.sessionEndScreen?.detail == "连上 Go 服务后才能重新连接。")
     #expect(try await !fixture.controller.reconnectEndedSession())
+}
+
+private enum HostGoServiceTimeoutDelivery: CaseIterable {
+    case input, inputClosing, signaling, signalingAfterReconnectExpires, signalingWhileHostIsOffline
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: HostGoServiceTimeoutDelivery.allCases)
+@MainActor private func hostGoServiceTimeoutEndsControllerSessionWithoutRetry(delivery: HostGoServiceTimeoutDelivery) async throws {
+    let clock = ReconnectClock()
+    let fixture = try await ControllerFixture(now: { clock.now }, sleepUntil: clock.sleep)
+    defer { fixture.connection.finish() }
+    try await fixture.startSession(openInput: true)
+    await fixture.peer.onPathChange?(.direct)
+    switch delivery {
+    case .input:
+        fixture.peer.onInput?(.sessionEnded(.hostGoServiceTimeout))
+    case .inputClosing:
+        fixture.peer.onInput?(.closed)
+        fixture.peer.onInput?(.sessionEnded(.hostGoServiceTimeout))
+    case .signaling:
+        try await fixture.connection.deliver(SignalingMessage(.sessionEnded(
+            sessionID: "session-1", reason: .hostGoServiceTimeout
+        )))
+    case .signalingAfterReconnectExpires:
+        // If SCTP lost the notice, signaling can still deliver the host's reason after recovery.
+        await fixture.peer.onPathChange?(.failed)
+        clock.advance(to: 60)
+        try #require(await waitFor(loopbackHangLimit) { fixture.controller.state == .disconnected(.reconnectTimedOut) })
+        try await fixture.connection.deliver(SignalingMessage(.sessionEnded(
+            sessionID: "another", reason: .hostGoServiceTimeout
+        )))
+        #expect(fixture.controller.state == .disconnected(.reconnectTimedOut))
+        try await fixture.connection.deliver(SignalingMessage(.sessionEnded(
+            sessionID: "session-1", reason: .hostGoServiceTimeout
+        )))
+    case .signalingWhileHostIsOffline:
+        let offline = Device(role: .host, name: fixture.host.name, installationID: fixture.host.installationID, online: false)
+        try await fixture.connection.deliver(SignalingMessage(.deviceList([offline])))
+        await fixture.peer.onPathChange?(.failed)
+        clock.advance(to: 1)
+        try #require(await waitFor(loopbackHangLimit) { clock.isWaiting(at: 3) })
+        #expect(fixture.connection.requestedHosts.count == 1)
+        try await fixture.connection.deliver(SignalingMessage(.sessionEnded(
+            sessionID: "session-1", reason: .hostGoServiceTimeout
+        )))
+    }
+    await fixture.peer.onPathChange?(.failed)
+    #expect(fixture.controller.state == .disconnected(.hostGoServiceTimeout))
+    #expect(fixture.controller.sessionEndScreen?.title == "已断开（主机连续 10 分钟连不上 Go 服务）")
+    #expect(fixture.controller.reconnectStartedAt == nil)
+    #expect(fixture.connection.sentEndReasons.allSatisfy { $0 == .networkInterrupted })
+    #expect(fixture.connection.requestedHosts.count == 1)
+    #expect(await fixture.controller.shutdown(afterLastWindowClosed: true) == nil)
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor
+func hostTimeoutReplayNamesTheEndedSessionWithAutomaticReconnectDisabled() async throws {
+    let clock = ReconnectClock()
+    let first = FakeSignalingConnection()
+    let restored = FakeSignalingConnection()
+    let peer = AnswerPeer()
+    let host = Device(role: .host, name: "Mac mini", installationID: "mini-1", online: true)
+    var sockets = [first, restored]
+    let controller = ControllerSessionEngine(
+        name: "MacBook", installationID: "install-1", makePeer: { _, _ in peer },
+        access: FakeControllerPermissionAccess(), makeConnection: { _ in sockets.isEmpty ? nil : sockets.removeFirst() },
+        keyboard: FakeKeyboardTap(), now: { clock.now }, sleepUntil: clock.sleep,
+        sessionSettings: ControllerSessionSettings(reconnectsAutomatically: false)
+    )
+    defer {
+        first.finish()
+        restored.finish()
+    }
+    controller.connect(to: "server")
+    try await first.waitForRegistration()
+    try await first.deliver(SignalingMessage(.deviceList([host])))
+    try #require(await controller.requestSession(with: host))
+    try await first.deliver(goSessionStart("session-1"))
+    peer.onInput?(.opened)
+    await peer.onPathChange?(.direct)
+
+    peer.onInput?(.closed)
+    first.finish()
+    try #require(await waitFor(loopbackHangLimit) { !controller.state.active })
+    clock.advance(to: 1)
+    try await restored.waitForRegistration()
+    try await restored.deliver(SignalingMessage(.sessionEnded(sessionID: "session-1", reason: .hostGoServiceTimeout)))
+    try await restored.deliver(SignalingMessage(.deviceList([host])))
+    #expect(controller.state == .disconnected(.hostGoServiceTimeout))
+    #expect(restored.requestedHosts.isEmpty)
+    #expect(await controller.shutdown(afterLastWindowClosed: true) == nil)
 }
 
 private enum HostUpdateEnd: CaseIterable {

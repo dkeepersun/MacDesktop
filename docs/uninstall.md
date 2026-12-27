@@ -37,7 +37,7 @@
 | `~/Library/HTTPStorages/com.dkeepersun.macdesktop.host` | 系统替 App 存的网络数据（HSTS 等） | `rm -rf ~/Library/HTTPStorages/com.dkeepersun.macdesktop.host` |
 | `~/Library/HTTPStorages/com.dkeepersun.macdesktop.host.binarycookies` | 系统替 App 存的 Cookie | `rm -f ~/Library/HTTPStorages/com.dkeepersun.macdesktop.host.binarycookies` |
 | `~/Library/Saved Application State/com.dkeepersun.macdesktop.host.savedState` | 系统保存的窗口状态 | `rm -rf ~/Library/Saved\ Application\ State/com.dkeepersun.macdesktop.host.savedState` |
-| `~/Library/Application Support/com.dkeepersun.macdesktop.host` | 会话改过分辨率、还没恢复时记下的原分辨率（`DisplayModeRestore.json`） | `rm -rf ~/Library/Application\ Support/com.dkeepersun.macdesktop.host` |
+| `~/Library/Application Support/com.dkeepersun.macdesktop.host` | 等待恢复的显示器分辨率（`DisplayModeRestore.json`）、等待补报的 Go 服务超时原因（`GoServiceTimeout.json`） | `rm -rf ~/Library/Application\ Support/com.dkeepersun.macdesktop.host` |
 <!-- /uninstall-items:host -->
 
 ### 控制端（MacDesktop Controller）

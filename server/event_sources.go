@@ -91,8 +91,8 @@ func (s *signaling) recordSessionStart(current *session, reconnecting bool) {
 
 // recordEndedSession records a session that ended, with its reason, how long it lasted as 最近会话
 // shows it, and its controller's last quality report.
-func (s *signaling) recordEndedSession(current *session, ended endedSession) {
-	e := s.sessionEvent(eventSessionEnded, current.controller, current.host)
+func (s *signaling) recordEndedSession(ended endedSession) {
+	e := s.sessionEvent(eventSessionEnded, ended.controller, ended.host)
 	e.Time = ended.EndedAt
 	e.Reason = endReasonText(ended.Reason)
 	if !ended.StartedAt.IsZero() {
@@ -103,6 +103,16 @@ func (s *signaling) recordEndedSession(current *session, ended endedSession) {
 		shown := ended.Quality.shown(s.statsClock())
 		e.Quality = shown.Summary() + " · 平均延迟 " + shown.AverageRTT
 	}
+	s.events.record(e)
+}
+
+func (s *signaling) recordSessionEndCorrection(ended endedSession) {
+	e := s.sessionEvent(eventSessionEndCorrected, ended.controller, ended.host)
+	e.Peer = ended.HostName
+	if ended.ViaShareCode {
+		e.PeerAccount = s.devices[ended.host].accountEmail
+	}
+	e.Reason = endReasonText(ended.Reason)
 	s.events.record(e)
 }
 
