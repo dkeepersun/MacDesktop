@@ -1138,11 +1138,15 @@ private enum SystemClipboardInterleaving: CaseIterable, Sendable {
     })
 }
 
-@Test(.timeLimit(.minutes(1)), arguments: [false, true])
-@MainActor func finderCopyVerifiesFilesUnderALongSourcePrefix(selectFile: Bool) async throws {
+@Test(.timeLimit(.minutes(1)), arguments: [false, true], [false, true])
+@MainActor func finderCopyVerifiesFilesUnderALongSourcePrefix(selectFile: Bool, throughLinks: Bool) async throws {
     let files = try TransferDirectories()
     defer { files.remove() }
     var parent = files.source
+    if throughLinks {
+        parent = files.root.appendingPathComponent("source-link", isDirectory: true)
+        try FileManager.default.createSymbolicLink(at: parent, withDestinationURL: files.source)
+    }
     let prefixLength = Int(PATH_MAX) - 150
     while parent.path.utf8.count < prefixLength {
         let length = min(200, prefixLength - parent.path.utf8.count)
@@ -1160,8 +1164,10 @@ private enum SystemClipboardInterleaving: CaseIterable, Sendable {
     let nestedDirectory = openat(directory, nestedName, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
     try #require(nestedDirectory >= 0)
     let name = "document.txt"
+    let nestedLink = "current"
     defer {
         unlinkat(nestedDirectory, name, 0)
+        unlinkat(nestedDirectory, nestedLink, 0)
         close(nestedDirectory)
     }
     #expect(nested.path.utf8.count >= Int(PATH_MAX))
@@ -1170,9 +1176,16 @@ private enum SystemClipboardInterleaving: CaseIterable, Sendable {
     try contents.write(to: original)
     try #require(renameat(AT_FDCWD, original.path, nestedDirectory, name) == 0)
 
+    let selection: URL
+    if selectFile && throughLinks {
+        try #require(symlinkat("../\(nestedName)", nestedDirectory, nestedLink) == 0)
+        selection = nested.appendingPathComponent(nestedLink).appendingPathComponent(name)
+    } else {
+        selection = selectFile ? nested.appendingPathComponent(name) : source
+    }
     let pair = ClipboardPair(fileConfiguration: files.configuration)
     defer { pair.close() }
-    pair.hostClipboard.copyFiles([selectFile ? nested.appendingPathComponent(name) : source])
+    pair.hostClipboard.copyFiles([selection])
     try #require(await pair.driveFileTransfers { pair.completedFiles.count == 2 || !pair.fileFailures.isEmpty })
     try #require(pair.fileFailures.isEmpty)
     let received = files.destination.appendingPathComponent(selectFile ? name : "folder", isDirectory: !selectFile)
