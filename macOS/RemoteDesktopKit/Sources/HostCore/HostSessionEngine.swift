@@ -666,9 +666,9 @@ public enum HostSessionState: Equatable, Sendable {
                 self.logger.notice("Session interrupted reason=\(path.rawValue, privacy: .public)")
                 let reason: DisconnectReason = switch path {
                 case .networkPathChanged: .networkPathChanged
-                // Before the input channel opens, ICE failing means no direct or relayed path worked (DKS-273).
+                // Session timing starts on the first input-channel open and survives a channel close.
                 // A reconnect attempt leaves the verdict to the controller's 60-second budget.
-                case .iceFailed where !self.inputChannelReady && !reconnecting: .iceFailed(iceServers: iceServers)
+                case .iceFailed where self.sessionTiming == nil && !reconnecting: .iceFailed(iceServers: iceServers)
                 default: .networkInterrupted
                 }
                 await self.finish(reason, notify: true, awaitRemoteEnd: reason == .networkInterrupted)?.value
