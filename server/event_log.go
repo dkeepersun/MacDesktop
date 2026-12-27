@@ -34,6 +34,8 @@ const (
 	// eventRetentionDays day files are kept: today's and the 29 before it.
 	eventRetentionDays = 30
 	eventQueueSize     = 1024
+	// Allow more than two full minutes of summaries while bounding memory during sustained stalls.
+	maxPendingFolded = 3 * maxTrackedAlertIPs
 	// recentEventsKept bounds the events kept in memory for the page's live updates.
 	recentEventsKept = 1000
 	// maxEventFieldRunes bounds every text field: a device chooses its own name.
@@ -226,7 +228,8 @@ type eventLog struct {
 	boot  string // tells this run's event IDs from earlier runs'
 	queue chan event
 	done  chan struct{}
-	// dropped counts the events a full queue turned away; overLimit those a full day file did.
+	// dropped counts events that exceeded the write queue or summary backlog capacity;
+	// overLimit counts those a full day file turned away.
 	dropped   atomic.Uint64
 	overLimit atomic.Uint64
 	// maxFileBytes is maxEventFileBytes; tests make it smaller.
@@ -243,14 +246,17 @@ type eventLog struct {
 	written        uint64
 	writtenChanged chan struct{}
 	recent         []event // the last recentEventsKept, oldest first
+	memory         *latestEvents[event]
 	changed        chan struct{}
 	loginFailures  map[string]*failureBuckets
 	// alertEvicted is when a full table last forgot an address with failures (alertsIncomplete).
 	alertEvicted time.Time
 	folded       map[foldKey]*foldedFailure
-	// foldMinute is the latest minute folded; the entries of earlier minutes go when it changes.
-	foldMinute int64
-	dropping   bool
+	// foldMinute is the latest minute folded; the entries of earlier minutes move to pendingFolded.
+	foldMinute    int64
+	pendingFolded []event
+	foldedThrough uint64 // sequence of the last summary admitted to the queue
+	dropping      bool
 	eventBudget
 }
 
@@ -274,6 +280,8 @@ func newIdleEventLog(dataDir string, queueSize int, now func() time.Time) *event
 	}
 	if dataDir != "" {
 		l.dir = filepath.Join(dataDir, eventLogDirname)
+	} else {
+		l.memory = newLatestEvents(recentEventsKept, func(e event) time.Time { return e.Time })
 	}
 	return l
 }
@@ -307,9 +315,8 @@ func (l *eventLog) record(e event) {
 
 // fold reports whether a folded failure is left unwritten for now: it is not the first of its address
 // and reason this minute. Once the table holds maxTrackedAlertIPs addresses, the addresses it does not
-// hold are folded together as otherAddresses, one entry per reason (DKS-540). A new minute writes
-// and forgets the earlier minutes' entries once, so each failure costs the same however full the table
-// is. The caller holds l.mu.
+// hold are folded together as otherAddresses, one entry per reason (DKS-540). A new minute moves
+// the earlier minutes' summaries out of the table once. The caller holds l.mu.
 func (l *eventLog) fold(e event) bool {
 	minute := e.Time.Unix() / 60
 	if minute > l.foldMinute {
@@ -327,32 +334,37 @@ func (l *eventLog) fold(e event) bool {
 			folded.last = e
 			return true
 		}
-		l.writeFolded(key, folded)
+		l.stageFolded(key, folded)
 	}
 	l.folded[key] = &foldedFailure{minute: minute}
 	return false
 }
 
-// writeFolded writes the failures a minute folded, if any, and forgets them. What otherAddresses folded
-// names no address or device. The caller holds l.mu.
-func (l *eventLog) writeFolded(key foldKey, folded *foldedFailure) {
+// stageFolded removes an entry from the fold table and saves its summary for later enqueueing.
+// What otherAddresses folded names no address or device. The caller holds l.mu.
+func (l *eventLog) stageFolded(key foldKey, folded *foldedFailure) {
 	delete(l.folded, key)
-	if folded.count > 0 {
-		summary := folded.last
-		summary.Count = folded.count
-		if key.address == otherAddresses {
-			summary.IP, summary.Device, summary.Role, summary.Account = otherAddresses, "", "", ""
-		}
-		l.enqueue(summary)
+	if folded.count == 0 {
+		return
 	}
+	if len(l.pendingFolded) == maxPendingFolded {
+		l.dropped.Add(1)
+		return
+	}
+	summary := folded.last
+	summary.Count = folded.count
+	if key.address == otherAddresses {
+		summary.IP, summary.Device, summary.Role, summary.Account = otherAddresses, "", "", ""
+	}
+	l.pendingFolded = append(l.pendingFolded, summary)
 }
 
-// flushFoldedBefore writes what the minutes before minute folded. The caller holds l.mu.
+// flushFoldedBefore stages what the minutes before minute folded. The caller holds l.mu.
 func (l *eventLog) flushFoldedBefore(minute int64) {
 	l.foldMinute = max(l.foldMinute, minute)
 	for key, folded := range l.folded {
 		if folded.minute < minute {
-			l.writeFolded(key, folded)
+			l.stageFolded(key, folded)
 		}
 	}
 }
@@ -363,6 +375,30 @@ func (l *eventLog) flushFolded() {
 	defer l.mu.Unlock()
 	if !l.closed {
 		l.flushFoldedBefore(l.now().Unix() / 60)
+		l.enqueueFolded()
+	}
+}
+
+// enqueueFolded starts a batch once the previous one was written. At most half the queue can hold
+// summaries. During shutdown the queue closes after the final batch is admitted. The caller holds l.mu.
+func (l *eventLog) enqueueFolded() {
+	if l.written >= l.foldedThrough && len(l.pendingFolded) > 0 {
+		batch := min(cap(l.queue)/2, cap(l.queue)-len(l.queue), len(l.pendingFolded))
+		if batch == 0 {
+			return
+		}
+		for _, summary := range l.pendingFolded[:batch] {
+			l.enqueue(summary)
+		}
+		l.foldedThrough = l.seq
+		clear(l.pendingFolded[:batch])
+		l.pendingFolded = l.pendingFolded[batch:]
+	}
+	if len(l.pendingFolded) == 0 {
+		l.pendingFolded = nil
+		if l.closed {
+			close(l.queue)
+		}
 	}
 }
 
@@ -401,10 +437,10 @@ func (l *eventLog) close() {
 		return
 	}
 	for key, folded := range l.folded {
-		l.writeFolded(key, folded)
+		l.stageFolded(key, folded)
 	}
 	l.closed = true
-	close(l.queue)
+	l.enqueueFolded()
 	l.mu.Unlock()
 	select {
 	case <-l.done:
@@ -412,12 +448,18 @@ func (l *eventLog) close() {
 	}
 }
 
-func (l *eventLog) markWritten(seq uint64) {
+func (l *eventLog) markWritten(e event) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.written = seq
+	l.written = e.seq
+	if l.memory != nil {
+		l.memory.add(e)
+	}
 	close(l.writtenChanged)
 	l.writtenChanged = make(chan struct{})
+	if len(l.pendingFolded) > 0 {
+		l.enqueueFolded()
+	}
 }
 
 // waitWritten waits until the events up to seq were written out, or tried to be, for at most wait.

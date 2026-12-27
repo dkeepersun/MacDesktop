@@ -70,8 +70,11 @@ func (d *dayFile) close() {
 // write is the writer goroutine: it appends each queued event to its day's file.
 func (l *eventLog) write() {
 	defer close(l.done)
-	var day dayFile
+	// Late summaries can alternate with current events at midnight. Keep both files open so
+	// each switch does not require measuring the file again.
+	var day, previous dayFile
 	defer day.close()
+	defer previous.close()
 	failing := false
 	if l.dir != "" {
 		l.removeExpired()
@@ -93,13 +96,17 @@ func (l *eventLog) write() {
 				return
 			}
 			if l.dir == "" {
-				l.markWritten(e.seq)
+				l.markWritten(e)
 				continue
 			}
 			if name := eventFileName(e.Time); name != day.name {
-				day.close()
-				day = dayFile{name: name}
-				l.removeExpired()
+				if name == previous.name {
+					day, previous = previous, day
+				} else {
+					previous.close()
+					day, previous = dayFile{name: name}, day
+					l.removeExpired()
+				}
 			}
 			err := l.append(&day, e)
 			if err != nil {
@@ -111,7 +118,7 @@ func (l *eventLog) write() {
 				logEventProblem("writing to %s works again", l.dir)
 			}
 			failing = err != nil
-			l.markWritten(e.seq)
+			l.markWritten(e)
 		}
 	}
 }
@@ -365,15 +372,27 @@ func (l *eventLog) openDay(name string) *os.File {
 	return file
 }
 
-// scanEvents calls each for the events of one day file that the filter matches, in the order they were
-// written, until it returns false. It skips lines that do not decode and the events this run recorded
-// after at, and reports whether each asked to go on.
-func scanEvents(file io.Reader, filter eventFilter, at eventPosition, each func(event) bool) bool {
+// scanEvents visits matching events with their byte ranges for a later read from the same file.
+func scanEvents(file io.Reader, filter eventFilter, at eventPosition, each func(event, int64, int)) {
 	scanner := bufio.NewScanner(file)
 	scanner.Buffer(make([]byte, 0, 4096), maxEventLineBytes)
+	scanner.Split(func(data []byte, atEOF bool) (int, []byte, error) {
+		// Keep the line ending so offsets also work for files with CRLF or a final line without LF.
+		if newline := bytes.IndexByte(data, '\n'); newline >= 0 {
+			return newline + 1, data[:newline+1], nil
+		}
+		if atEOF && len(data) > 0 {
+			return len(data), data, nil
+		}
+		return 0, nil, nil
+	})
+	var offset int64
 	for scanner.Scan() {
+		line := scanner.Bytes()
+		lineOffset := offset
+		offset += int64(len(line))
 		var e event
-		if json.Unmarshal(scanner.Bytes(), &e) != nil || e.Type == "" {
+		if json.Unmarshal(line, &e) != nil || e.Type == "" {
 			continue
 		}
 		if position := parseEventPosition(e.ID); position.boot == at.boot {
@@ -382,18 +401,17 @@ func scanEvents(file io.Reader, filter eventFilter, at eventPosition, each func(
 			}
 			e.seq = position.seq
 		}
-		if filter.matches(e) && !each(e) {
-			return false
+		if filter.matches(e) {
+			each(e, lineOffset, len(line))
 		}
 	}
-	return true
 }
 
-// recentUpTo is the events kept in memory up to at, for a log without files.
-func (l *eventLog) recentUpTo(at eventPosition) []event {
+// memoryUpTo is the latest events up to at for a log without files.
+func (l *eventLog) memoryUpTo(at eventPosition) []event {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return slices.DeleteFunc(slices.Clone(l.recent), func(e event) bool { return e.seq > at.seq })
+	return slices.DeleteFunc(slices.Clone(l.memory.ordered()), func(e event) bool { return e.seq > at.seq })
 }
 
 // settled is the position of the events recorded so far, once they are written, or tried to be.
@@ -412,23 +430,22 @@ func (l *eventLog) query(filter eventFilter, limit int) ([]event, eventPosition)
 	}
 	at := l.settled()
 	var matched []event
-	// keep adds the latest events read reads that still fit, and reports whether the limit is reached.
-	keep := func(read func(each func(event) bool)) bool {
+	// keep adds the latest events that still fit, and reports whether the limit is reached.
+	keep := func(read func(each func(event))) bool {
 		room := 0
 		if limit > 0 {
 			room = limit - len(matched)
 		}
-		latest := newEventRing(room)
-		read(func(e event) bool { latest.add(e); return true })
-		kept := latest.events()
+		latest := newLatestEvents(room, func(e event) time.Time { return e.Time })
+		read(latest.add)
+		kept := latest.ordered()
 		slices.Reverse(kept)
-		slices.SortStableFunc(kept, func(a, b event) int { return b.Time.Compare(a.Time) })
 		matched = append(matched, kept...)
 		return limit > 0 && len(matched) >= limit
 	}
 	if l.dir == "" {
-		keep(func(each func(event) bool) {
-			for _, e := range l.recentUpTo(at) {
+		keep(func(each func(event)) {
+			for _, e := range l.memoryUpTo(at) {
 				if filter.matches(e) {
 					each(e)
 				}
@@ -441,7 +458,9 @@ func (l *eventLog) query(filter eventFilter, limit int) ([]event, eventPosition)
 		if file == nil {
 			continue
 		}
-		done := keep(func(each func(event) bool) { scanEvents(file, filter, at, each) })
+		done := keep(func(each func(event)) {
+			scanEvents(file, filter, at, func(e event, _ int64, _ int) { each(e) })
+		})
 		file.Close()
 		if done {
 			break
@@ -450,87 +469,101 @@ func (l *eventLog) query(filter eventFilter, limit int) ([]event, eventPosition)
 	return matched, at
 }
 
-// eventRing keeps the last size events added, or all of them when size is 0.
-type eventRing struct {
-	size   int
-	kept   []event
-	oldest int
+// latestEvents keeps the newest events by time, or all of them when limit is zero.
+// Pruning in batches bounds memory even when an old event was appended after a newer one.
+type latestEvents[T any] struct {
+	limit   int
+	kept    []T
+	eventAt func(T) time.Time
 }
 
-func newEventRing(size int) *eventRing {
-	return &eventRing{size: size, kept: make([]event, 0, min(max(size, 1), 1024))}
+func newLatestEvents[T any](limit int, eventAt func(T) time.Time) *latestEvents[T] {
+	return &latestEvents[T]{limit: limit, eventAt: eventAt}
 }
 
-func (r *eventRing) add(e event) {
-	if r.size == 0 || len(r.kept) < r.size {
-		r.kept = append(r.kept, e)
-		return
+func (r *latestEvents[T]) add(e T) {
+	r.kept = append(r.kept, e)
+	if r.limit > 0 && len(r.kept)-r.limit == r.limit {
+		r.ordered()
 	}
-	r.kept[r.oldest] = e
-	r.oldest = (r.oldest + 1) % r.size
 }
 
-// events returns the kept events in the order they were added.
-func (r *eventRing) events() []event {
-	return append(slices.Clone(r.kept[r.oldest:]), r.kept[:r.oldest]...)
+func (r *latestEvents[T]) ordered() []T {
+	slices.SortStableFunc(r.kept, func(a, b T) int { return r.eventAt(a).Compare(r.eventAt(b)) })
+	if excess := len(r.kept) - r.limit; r.limit > 0 && excess > 0 {
+		kept := copy(r.kept, r.kept[excess:])
+		clear(r.kept[kept:])
+		r.kept = r.kept[:kept]
+	}
+	return r.kept
 }
 
-// export calls each for the latest limit events the filter matches, oldest first, reading the day files
-// twice, one line at a time: first to count them, then to hand them over. Both reads go through the
-// files it opened first, so a day that expires in between is still read the second time (DKS-540). It
-// returns how many match.
+type eventFileLine struct {
+	file   *os.File
+	offset int64
+	size   int
+	at     time.Time
+}
+
+// export calls each for the latest matching events, oldest first, and returns how many match.
+// It keeps only byte ranges and times for the selected lines, then reads those lines through the
+// already opened files so a day expiring during export does not change the result (DKS-540).
 func (l *eventLog) export(filter eventFilter, limit int, each func(event) error) (int, error) {
 	if l == nil {
 		return 0, nil
 	}
+	limit = max(0, limit)
 	at := l.settled()
-	var read func(func(event) bool)
 	if l.dir == "" {
-		recent := l.recentUpTo(at)
-		read = func(each func(event) bool) {
-			for _, e := range recent {
-				if filter.matches(e) && !each(e) {
-					return
-				}
+		matched := slices.DeleteFunc(l.memoryUpTo(at), func(e event) bool { return !filter.matches(e) })
+		slices.SortStableFunc(matched, func(a, b event) int { return a.Time.Compare(b.Time) })
+		for _, e := range matched[max(0, len(matched)-limit):] {
+			if err := each(e); err != nil {
+				return len(matched), err
 			}
 		}
-	} else {
-		var files []*os.File
-		for _, name := range l.dayFiles(filter) {
-			if file := l.openDay(name); file != nil {
-				files = append(files, file)
-			}
-		}
-		defer func() {
-			for _, file := range files {
-				file.Close()
-			}
-		}()
-		read = func(each func(event) bool) {
-			for _, file := range files {
-				if _, err := file.Seek(0, io.SeekStart); err != nil || !scanEvents(file, filter, at, each) {
-					return
-				}
-			}
-		}
+		return len(matched), nil
 	}
+	var files []*os.File
+	defer func() {
+		for _, file := range files {
+			file.Close()
+		}
+	}()
+	latest := newLatestEvents(limit, func(line eventFileLine) time.Time { return line.at })
 	total := 0
-	read(func(event) bool { total++; return true })
+	for _, name := range l.dayFiles(filter) {
+		file := l.openDay(name)
+		if file == nil {
+			continue
+		}
+		files = append(files, file)
+		scanEvents(file, filter, at, func(e event, offset int64, size int) {
+			total++
+			if limit > 0 {
+				latest.add(eventFileLine{file: file, offset: offset, size: size, at: e.Time})
+			}
+		})
+	}
 	if l.betweenExportReads != nil {
 		l.betweenExportReads()
 	}
-	skip := max(0, total-limit)
-	var failed error
-	seen := 0
-	read(func(e event) bool {
-		if seen++; seen <= skip {
-			return true
+	var line []byte
+	for _, position := range latest.ordered() {
+		line = slices.Grow(line[:0], position.size)[:position.size]
+		if _, err := position.file.ReadAt(line, position.offset); err != nil {
+			return total, err
 		}
-		if seen > total {
-			return false // today's file grew between the two reads
+		var e event
+		if err := json.Unmarshal(line, &e); err != nil {
+			return total, err
 		}
-		failed = each(e)
-		return failed == nil
-	})
-	return total, failed
+		if position := parseEventPosition(e.ID); position.boot == at.boot {
+			e.seq = position.seq
+		}
+		if err := each(e); err != nil {
+			return total, err
+		}
+	}
+	return total, nil
 }

@@ -156,7 +156,7 @@
           <a class="button" href="{{.CSVHref}}" download data-csv>导出 CSV</a>
         </div>
       </form>
-      {{if .Dropped}}<p class="alert-banner" role="status">写入队列满过：Go 服务这次启动以来有 {{.Dropped}} 条事件没有记下。</p>{{end}}
+      {{if .Dropped}}<p class="alert-banner" role="status">写入积压超出容量：Go 服务这次启动以来有 {{.Dropped}} 条事件没有记下。</p>{{end}}
       {{if .AnonymousOverLimit}}<p class="alert-banner" role="status" data-anonymous-over-limit>有一天的登录失败用完了 {{.AnonymousLimit}} 的份额：Go 服务这次启动以来有 {{.AnonymousOverLimit}} 次登录失败只计数、没有保存，其余事件照常保存。</p>{{end}}
       {{if .OverLimit}}<p class="alert-banner" role="status">有一天的事件文件达到了 {{.FileLimitMB}} MB 上限：Go 服务这次启动以来有 {{.OverLimit}} 条事件没有保存。</p>{{end}}
       <div class="table-scroll"><table>
@@ -164,7 +164,7 @@
         <tbody data-events>
           {{range .Rows}}
           <tr data-event="{{.ID}}">
-            <td><time datetime="{{.Time.UTC.Format "2006-01-02T15:04:05.000Z07:00"}}" data-at>{{.Time.UTC.Format "2006-01-02 15:04:05"}} UTC</time></td>
+            <td><time datetime="{{.Time.UTC.Format "2006-01-02T15:04:05.000Z07:00"}}" data-at="{{.Time.UTC.Format "2006-01-02T15:04:05.000000000Z"}}">{{.Time.UTC.Format "2006-01-02 15:04:05"}} UTC</time></td>
             <td data-column="type" title="{{.Type}}">{{.TypeLabel}}</td>
             <td data-column="account">{{or .Account "—"}}</td>
             <td data-column="device">{{if .Device}}{{.Device}}{{with .Role}}<span class="muted"> · {{.}}</span>{{end}}{{else}}—{{end}}</td>
@@ -177,7 +177,7 @@
         </tbody>
       </table></div>
       <p class="empty" data-no-events{{if .Rows}} hidden{{end}}>{{if .Filtered}}没有符合筛选条件的事件。{{else}}还没有事件。{{end}}</p>
-      <p class="muted">按时间倒序显示最近 {{.Limit}} 条，新事件会自动加在最上面。导出的 CSV 按时间顺序，最多导出最新的 {{.CSVLimit}} 条符合条件的事件。同一来源 IP 在同一分钟里重复的限速、凭证失效等失败只记第一条，下一分钟补一条带次数的记录。事件保存在 Go 服务数据目录的 events/ 里，保留 30 天（今天和之前 29 天），每天的文件最多 {{.FileLimitMB}} MB，其中登录失败最多占 {{.AnonymousLimit}}。</p>
+      <p class="muted">按时间倒序显示最近 {{.Limit}} 条，新到的记录会按时间插入。导出的 CSV 按时间顺序，最多导出最新的 {{.CSVLimit}} 条符合条件的事件。同一来源 IP 在同一分钟里重复的限速、凭证失效等失败只记第一条，之后分批补写带次数的记录。事件保存在 Go 服务数据目录的 events/ 里，保留 30 天（今天和之前 29 天），每天的文件最多 {{.FileLimitMB}} MB，其中登录失败最多占 {{.AnonymousLimit}}。</p>
     </section>
     {{end}}
   {{else}}
@@ -409,8 +409,8 @@
       }
     });
 
-    // New events arrive on the update stream and go on top. Cells are filled with textContent, so
-    // nothing in an event is read as HTML.
+    // Insert streamed events by event time, including summaries that arrive later. Fill cells
+    // with textContent so event data is never read as HTML.
     const rows = document.querySelector("tbody[data-events]");
     const limit = Number(document.body.dataset.limit);
     const updates = new EventSource(document.body.dataset.live);
@@ -420,8 +420,11 @@
     };
     updates.addEventListener("log", message => {
       const shown = JSON.parse(message.data);
+      const at = shown.time.replace(/(?:\.([0-9]+))?Z$/, (_, fraction = "") => "." + fraction.padEnd(9, "0") + "Z");
+      let before = null;
       for (const existing of rows.children) {
         if (existing.dataset.event === shown.id) return;
+        if (!before && existing.querySelector("time").dataset.at <= at) before = existing;
       }
       const row = document.createElement("tr");
       row.dataset.event = shown.id;
@@ -435,6 +438,7 @@
       };
       const time = document.createElement("time");
       time.dateTime = shown.time;
+      time.dataset.at = at;
       showTime(time);
       cell("", "").replaceChildren(time);
       cell("type", shown.typeLabel).title = shown.type;
@@ -451,7 +455,7 @@
       if (shown.failed) result.className = "failed";
       cell("reason", shown.reason);
       cell("detail", shown.detail);
-      rows.prepend(row);
+      rows.insertBefore(row, before);
       while (rows.children.length > limit) rows.lastElementChild.remove();
       document.querySelector("[data-no-events]").hidden = true;
     });
