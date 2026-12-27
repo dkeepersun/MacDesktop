@@ -85,6 +85,15 @@ public struct DisplayMode: Codable, Equatable, Sendable {
         return control.currentMode(of: display) == adjustment.applied
     }
 
+    /// Discards the restore record once the Mac mini chooses a different mode.
+    func discardOverriddenAdjustment(on display: CGDirectDisplayID) -> Bool {
+        guard let adjustment, adjustment.display == display,
+              let current = control.currentMode(of: display), current != adjustment.applied else { return false }
+        self.adjustment = nil
+        removeRecord()
+        return true
+    }
+
     /// Picks the mode for `screen` and switches to it. Returns the mode now in effect when it changed.
     func match(_ screen: ControllerScreen, on display: CGDirectDisplayID) -> (HostDisplayMatch, DisplayMode?) {
         guard let current = control.currentMode(of: display) else { return (HostDisplayMatch(.switchFailed), nil) }

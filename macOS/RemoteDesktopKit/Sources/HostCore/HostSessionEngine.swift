@@ -285,8 +285,10 @@ public enum HostSessionState: Equatable, Sendable {
     /// The display the session shares, as capture reports it. Only a mode switch for the session changes it.
     @ObservationIgnored private var sharedDisplay: SharedDisplayConfiguration?
     private let displayModes: SessionDisplayModes?
-    /// The controller's full screen the shared display was last matched to.
-    @ObservationIgnored private var matchedScreen: ControllerScreen?
+    /// The controller's latest full-screen matching request, including while the Mac mini's choice takes precedence.
+    @ObservationIgnored private var requestedScreen: ControllerScreen?
+    /// The Mac mini replaced the session's temporary mode on the current shared display.
+    @ObservationIgnored private var keepsHostDisplayMode = false
     /// What the host did with the controller's request to match its full screen, for the statistics.
     public private(set) var displayMatch: HostDisplayMatch?
     private var session: SignalingSession?
@@ -863,17 +865,27 @@ public enum HostSessionState: Equatable, Sendable {
         // The display can report the session's own mode a little differently from the mode list; that is no change
         // made on the Mac mini.
         let sessionMode = displayModes?.runsSessionMode(on: display.id) == true
-        let change: HostDisplayChange = display.id == sharedDisplay?.id ? .resolution : .display
+        let previousDisplayID = sharedDisplay?.id
+        let change: HostDisplayChange = display.id == previousDisplayID ? .resolution : .display
         logger.notice("Shared display now display=\(display.id, privacy: .public) \(Int(display.logicalSize.width), privacy: .public)×\(Int(display.logicalSize.height), privacy: .public) pt change=\(sessionMode ? "sessionMode" : change.rawValue, privacy: .public)")
-        sharedDisplay = display
-        // A mode the session chose was replaced. Restoring checks the mode again and leaves the owner's choice.
-        if !sessionMode, displayMatch?.result == .switched { displayMatch = HostDisplayMatch(.changedOnHost) }
+        if let previousDisplayID { recordHostModeChange(on: previousDisplayID) }
+        let matchedMode: DisplayMode?
+        if change == .display, keepsHostDisplayMode, let requestedScreen, let displayModes {
+            keepsHostDisplayMode = false
+            (displayMatch, matchedMode) = displayModes.match(requestedScreen, on: display.id)
+        } else {
+            matchedMode = nil
+            if !sessionMode, displayMatch?.result == .switched { displayMatch = HostDisplayMatch(.changedOnHost) }
+        }
+        let configuration = matchedMode?.sharedDisplay(display.id) ?? display
+        sharedDisplay = configuration
         beginDisplaySwitch(sessionMode ? nil : change)
         guard captureStopped == nil, let capture, let sink = captureSink else {
             refreshCaptureInterruption(restart: true)
             return
         }
-        restartCapture(capture, sharing: display, for: current, sendingTo: sink, wakingDisplay: false)
+        restartCapture(capture, sharing: configuration, for: current, sendingTo: sink,
+                       wakingDisplay: false, afterModeSwitch: matchedMode != nil)
     }
 
     private static func captureInterruption(for error: any Error) -> HostCaptureInterruption {
@@ -1075,16 +1087,27 @@ public enum HostSessionState: Equatable, Sendable {
         pendingCaptureStatus = nil
     }
 
+    private func recordHostModeChange(on display: CGDirectDisplayID) {
+        if displayModes?.discardOverriddenAdjustment(on: display) == true {
+            keepsHostDisplayMode = true
+            displayMatch = HostDisplayMatch(.changedOnHost)
+        }
+    }
+
     /// Switches the shared display to a mode shaped like `requested`, or back to its own mode for `nil`.
     private func matchDisplay(_ requested: ControllerScreen?, for current: SignalingSession) {
         guard let displayModes, let display = sharedDisplay else { return }
         let screen = requested?.isValid == true ? requested : nil
-        guard screen != matchedScreen else { return }
-        matchedScreen = screen
+        guard screen != requestedScreen else { return }
+        requestedScreen = screen
         let changed: DisplayMode?
         if let screen {
+            // A DataChannel request can arrive before AppKit reports the Mac mini's mode change.
+            recordHostModeChange(on: display.id)
+            guard !keepsHostDisplayMode else { return }
             (displayMatch, changed) = displayModes.match(screen, on: display.id)
         } else {
+            keepsHostDisplayMode = false
             displayMatch = nil
             changed = displayModes.restore().flatMap { $0.display == display.id ? $0.mode : nil }
         }
@@ -1425,7 +1448,8 @@ public enum HostSessionState: Equatable, Sendable {
         capture?.onCaptureStopped = nil
         _ = displayModes?.restore()
         sharedDisplay = nil
-        matchedScreen = nil
+        requestedScreen = nil
+        keepsHostDisplayMode = false
         displayMatch = nil
         let startup = captureStartup
         startup?.cancel()

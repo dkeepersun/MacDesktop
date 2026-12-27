@@ -24,30 +24,37 @@ private let macBook = ControllerScreen(width: 1512, height: 950, scale: 2)
 
 /// The shared display as CoreGraphics and ScreenCaptureKit see it. Switching a mode changes what capture reports.
 @MainActor private final class FakeDisplay: DisplayModeControl {
-    let id: CGDirectDisplayID = 1
+    let id: CGDirectDisplayID
     var modes: [DisplayMode]
     var current: DisplayMode? {
-        didSet { capture?.mainDisplay = current.map(Self.configuration) }
+        didSet { capture?.mainDisplay = current.map(configuration) }
     }
     var acceptsSwitches = true
+    var otherDisplay: FakeDisplay?
     private(set) var switches: [DisplayMode] = []
     weak var capture: MatchCapture?
 
     init(modes: [DisplayMode] = [native, wide1680, retina1440, small1280, tinyRetina840, threeByTwo, fourByThree],
-         current: DisplayMode = native) {
+         current: DisplayMode = native, id: CGDirectDisplayID = 1) {
+        self.id = id
         self.modes = modes
         self.current = current
     }
 
-    static func configuration(_ mode: DisplayMode) -> SharedDisplayConfiguration {
-        SharedDisplayConfiguration(id: 1, logicalSize: CGSize(width: mode.width, height: mode.height),
+    func configuration(_ mode: DisplayMode) -> SharedDisplayConfiguration {
+        SharedDisplayConfiguration(id: id, logicalSize: CGSize(width: mode.width, height: mode.height),
                                    pixelSize: CGSize(width: mode.pixelWidth, height: mode.pixelHeight))
     }
 
-    func currentMode(of display: CGDirectDisplayID) -> DisplayMode? { display == id ? current : nil }
-    func modes(of display: CGDirectDisplayID) -> [DisplayMode] { display == id ? modes : [] }
+    func currentMode(of display: CGDirectDisplayID) -> DisplayMode? {
+        display == id ? current : otherDisplay?.currentMode(of: display)
+    }
+    func modes(of display: CGDirectDisplayID) -> [DisplayMode] {
+        display == id ? modes : otherDisplay?.modes(of: display) ?? []
+    }
     func setMode(_ mode: DisplayMode, of display: CGDirectDisplayID) -> Bool {
-        guard acceptsSwitches, display == id, modes.contains(mode) else { return false }
+        guard display == id else { return otherDisplay?.setMode(mode, of: display) ?? false }
+        guard acceptsSwitches, modes.contains(mode) else { return false }
         switches.append(mode)
         current = mode
         return true
@@ -73,7 +80,7 @@ private let macBook = ControllerScreen(width: 1512, height: 950, scale: 2)
     var failsToStart = false
 
     init(display: FakeDisplay) {
-        mainDisplay = display.current.map(FakeDisplay.configuration)
+        mainDisplay = display.current.map(display.configuration)
         display.capture = self
     }
 
@@ -178,8 +185,8 @@ private func temporaryRecordURL() -> URL {
     URL.temporaryDirectory.appending(path: "DisplayModeTests-\(UUID().uuidString)").appending(path: "restore.json")
 }
 
-@MainActor private func eventually(_ condition: () -> Bool) async throws {
-    let deadline = ContinuousClock.now + .seconds(5)
+@MainActor private func eventually(timeout: Duration = .seconds(5), _ condition: () -> Bool) async throws {
+    let deadline = ContinuousClock.now + timeout
     while !condition() {
         try #require(ContinuousClock.now < deadline, "Timed out waiting for the condition")
         try await Task.sleep(for: .milliseconds(5))
@@ -459,6 +466,111 @@ private struct StreamGone: Error {}
     #expect(host.display.switches == [retina1440])
     #expect(host.capture.startedSizes.count == 3)
     #expect(!FileManager.default.fileExists(atPath: host.recordURL.path(percentEncoded: false)))
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func controllerScreenChangesKeepTheMacMinisModeAndStatistics() async throws {
+    let host = try await MatchHost()
+    host.peer.request(macBook)
+    try await host.waitForCapture(starts: 2)
+
+    host.display.current = small1280
+    host.capture.reportConfigurationChange()
+    try await host.waitForCapture(starts: 3)
+    try #require(host.engine.displayMatch == HostDisplayMatch(.changedOnHost))
+
+    let otherScreen = ControllerScreen(width: 1600, height: 1200, scale: 1)
+    let samplesBeforeResize = host.peer.diagnostics.count
+    host.peer.request(otherScreen)
+    host.peer.request(otherScreen)
+    #expect(host.display.current == small1280)
+    #expect(host.engine.displayMatch == HostDisplayMatch(.changedOnHost))
+    #expect(host.engine.menuStatus(goService: .connected).displayAdjustment == nil)
+
+    try await eventually(timeout: .seconds(8)) { host.peer.diagnostics.count > samplesBeforeResize }
+    #expect(host.peer.diagnostics.last?.displayMatch == HostDisplayMatch(.changedOnHost))
+    #expect(host.capture.startedSizes.count == 3)
+
+    try await host.engine.receive(SignalingMessage(.sessionEnded(sessionID: "session", reason: .peerEnded)))
+    await host.engine.close()
+    #expect(host.display.current == small1280)
+    #expect(host.display.switches == [retina1440])
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func controllerResizeBeforeTheDisplayNotificationKeepsTheMacMinisMode()
+    async throws {
+    let host = try await MatchHost()
+    host.peer.request(macBook)
+    try await host.waitForCapture(starts: 2)
+
+    host.display.current = small1280
+    host.peer.request(ControllerScreen(width: 1600, height: 1200, scale: 1))
+    #expect(host.display.current == small1280)
+    #expect(host.engine.displayMatch == HostDisplayMatch(.changedOnHost))
+    host.capture.reportConfigurationChange()
+    try await host.waitForCapture(starts: 3)
+    #expect(host.capture.startedSizes.last == CGSize(width: 1280, height: 800))
+
+    // The Mac mini chooses the mode that the session happened to use earlier, just before disconnecting.
+    host.display.current = retina1440
+    host.capture.reportConfigurationChange()
+    host.peer.onInput?(.closed)
+    await host.engine.close()
+    #expect(host.display.current == retina1440)
+    #expect(host.display.switches == [retina1440])
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: [true, false])
+@MainActor func changingTheSharedDisplayMatchesTheLatestControllerScreenAgain(firstIsOnline: Bool) async throws {
+    let first = FakeDisplay()
+    let second = FakeDisplay(modes: [native, fourByThree], id: 2)
+    first.otherDisplay = second
+    let host = try await MatchHost(display: first)
+    host.peer.request(macBook)
+    try await host.waitForCapture(starts: 2)
+
+    first.current = small1280
+    host.capture.reportConfigurationChange()
+    try await host.waitForCapture(starts: 3)
+    host.peer.request(ControllerScreen(width: 1600, height: 1200, scale: 1))
+    #expect(first.current == small1280)
+
+    first.capture = nil
+    if !firstIsOnline { first.current = nil }
+    second.capture = host.capture
+    host.capture.mainDisplay = second.configuration(native)
+    host.capture.reportConfigurationChange()
+    try await host.waitForCapture(starts: 4)
+
+    #expect(first.current == (firstIsOnline ? small1280 : nil))
+    #expect(second.current == fourByThree)
+    #expect(host.capture.startedDisplayIDs == [1, 1, 1, 2])
+    #expect(host.capture.startedSizes.last == CGSize(width: 1440, height: 1080))
+    #expect(host.engine.displayMatch == HostDisplayMatch(.switched, width: 1600, height: 1200, hiDPI: false))
+    #expect(host.peer.captureStatuses.contains(HostCaptureStatus(interruption: nil, displayChange: .display)))
+    await host.engine.close()
+    #expect(first.current == (firstIsOnline ? small1280 : nil))
+    #expect(second.current == native)
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func reenteringFullScreenMatchesAgainAndRestoresTheMacMinisChoice() async throws {
+    let host = try await MatchHost()
+    host.peer.request(macBook)
+    try await host.waitForCapture(starts: 2)
+
+    host.display.current = small1280
+    host.capture.reportConfigurationChange()
+    try await host.waitForCapture(starts: 3)
+    let otherScreen = ControllerScreen(width: 1600, height: 1200, scale: 1)
+    host.peer.request(otherScreen)
+    host.peer.request(nil)
+    #expect(host.display.current == small1280)
+    #expect(host.engine.displayMatch == nil)
+
+    host.peer.request(otherScreen)
+    try await host.waitForCapture(starts: 4)
+    #expect(host.display.current == fourByThree)
+    await host.engine.close()
+    #expect(host.display.current == small1280)
 }
 
 @Test(.timeLimit(.minutes(1))) @MainActor func displayReportingTheSessionsModeSlightlyDifferentlyIsNotAChangeOnTheMacMini()
