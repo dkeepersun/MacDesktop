@@ -1129,7 +1129,7 @@ enum MouseInputDropReason: String {
         }
     }
 
-    public func testConnection(to address: String, name: String) async throws {
+    public func testConnection(to address: String, name: String) async throws -> ServerConnectionTestResult {
         try Task.checkCancellation()
         guard let connection = makeConnection(address) else { throw ServerConnectionFailure.invalidAddress }
 
@@ -1137,7 +1137,8 @@ enum MouseInputDropReason: String {
         let credential = account?.credential.flatMap { $0.belongs(to: address) ? $0.credential : nil }
         let registration = SignalingMessage(.registerControllerTest(name: name, installationID: installationID),
                                             deviceCredential: credential)
-        let outcomes = AsyncStream<Result<Void, ServerConnectionFailure>>.makeStream(bufferingPolicy: .bufferingOldest(1))
+        let outcomes = AsyncStream<Result<ServerConnectionTestResult, ServerConnectionFailure>>
+            .makeStream(bufferingPolicy: .bufferingOldest(1))
         let deadline = now() + Self.registrationLimit
         let timeout = Task { [sleepUntil] in
             try await sleepUntil(deadline)
@@ -1148,9 +1149,11 @@ enum MouseInputDropReason: String {
                 try await connection.run(registering: {
                     try await connection.send(registration)
                 }, receiving: { message in
-                    if message.kind == .deviceList { outcomes.continuation.yield(.success(())) }
+                    if message.kind == .deviceList { outcomes.continuation.yield(.success(.connected)) }
                 })
                 outcomes.continuation.yield(.failure(.network(.interrupted)))
+            } catch SignalingExit.accountRequired {
+                outcomes.continuation.yield(.success(.signInRequired))
             } catch {
                 let failure = ServerConnectionFailure(error)
                 logger.error("Connection test failed: \(String(describing: error), privacy: .public)")
@@ -1166,7 +1169,7 @@ enum MouseInputDropReason: String {
         var results = outcomes.stream.makeAsyncIterator()
         guard let result = await results.next() else { throw CancellationError() }
         try Task.checkCancellation()
-        try result.get()
+        return try result.get()
     }
 
     public func connect(to address: String, retryRejectedRegistration: Bool = false) {

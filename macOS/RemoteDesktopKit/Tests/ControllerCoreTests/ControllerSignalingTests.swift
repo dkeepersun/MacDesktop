@@ -362,7 +362,7 @@ private enum PreviousAddressState: CaseIterable {
     try await probe.deliver(SignalingMessage(.sessionRejected(reason: .hostBusy)))
     #expect(!probe.aborted)
     try await probe.deliver(SignalingMessage(.deviceList([])))
-    try await result.value
+    #expect(try await result.value == .connected)
     #expect(probe.aborted)
     #expect(!live.ended)
     #expect(controller.hosts == [host])
@@ -370,7 +370,7 @@ private enum PreviousAddressState: CaseIterable {
 }
 
 @Test(.timeLimit(.minutes(1)), arguments: [
-    ServerConnectionFailure.invalidAddress, .accountRequired, .network(.timeout),
+    ServerConnectionFailure.invalidAddress, .network(.timeout),
 ])
 @MainActor func connectionTestReportsFailureAndClosesTheSocket(expected: ServerConnectionFailure) async throws {
     let clock = ReconnectClock()
@@ -385,8 +385,7 @@ private enum PreviousAddressState: CaseIterable {
     defer { result.cancel() }
     if expected != .invalidAddress {
         try await probe.waitForRegistration()
-        if expected == .accountRequired { probe.finish(throwing: .accountRequired) }
-        else { clock.advance(to: 8) }
+        clock.advance(to: 8)
     }
     await #expect(throws: expected) { try await result.value }
     #expect(probe.aborted == (expected != .invalidAddress))
@@ -8599,7 +8598,7 @@ private let accountHost = Device(role: .host, name: "Mac mini", installationID: 
     let testing = Task { try await controller.testConnection(to: address, name: "MacBook") }
     try await probe.waitForRegistration()
     try await probe.deliver(SignalingMessage(.deviceList([])))
-    try await testing.value
+    #expect(try await testing.value == .connected)
 
     let registration = try #require(probe.sent.first)
     #expect(registration.payload == .registerControllerTest(name: "MacBook", installationID: "install-1"))
@@ -8607,15 +8606,15 @@ private let accountHost = Device(role: .host, name: "Mac mini", installationID: 
 }
 
 @Test(.timeLimit(.minutes(1)), arguments: [
-    (true, SignalingExit.credentialRejected, ServerConnectionFailure.credentialRejected),
-    (false, .accountRequired, .accountRequired),
+    (SignalingExit.credentialRejected, ServerConnectionFailure.credentialRejected),
+    (.upgradeRequired(minimumAppVersion: "0.2"), .upgradeRequired(minimumAppVersion: "0.2")),
 ])
-@MainActor func connectionTestExplainsAccountRefusals(
-    signedIn: Bool, exit: SignalingExit, expected: ServerConnectionFailure
+@MainActor func connectionTestExplainsRegistrationRefusals(
+    exit: SignalingExit, expected: ServerConnectionFailure
 ) async throws {
     let keychain = ControllerCredentialStorage()
     let account = makeControllerAccount(keychain)
-    if signedIn { await account.signIn(email: "owner@example.com", password: "correct horse battery") }
+    await account.signIn(email: "owner@example.com", password: "correct horse battery")
     let controller = makeAccountController(account) {
         let refused = FakeSignalingConnection()
         refused.finish(throwing: exit)
@@ -8624,7 +8623,25 @@ private let accountHost = Device(role: .host, name: "Mac mini", installationID: 
     await #expect(throws: expected) {
         try await controller.testConnection(to: accountServer, name: "MacBook")
     }
-    #expect(keychain.credential?.credential == (signedIn ? "CREDENTIAL-1" : nil), "a connection test forgets nothing")
+    #expect(keychain.credential?.credential == "CREDENTIAL-1", "a connection test forgets nothing")
+}
+
+@Test(.timeLimit(.minutes(1)), arguments: [false, true])
+@MainActor func connectionTestSucceedsWhenTheGoServiceRequiresSignIn(signedInElsewhere: Bool) async throws {
+    let keychain = ControllerCredentialStorage()
+    let account = makeControllerAccount(keychain)
+    if signedInElsewhere { await account.signIn(email: "owner@example.com", password: "correct horse battery") }
+    let probe = FakeSignalingConnection()
+    probe.finish(throwing: .accountRequired)
+    let controller = makeAccountController(account) { probe }
+    let address = signedInElsewhere ? "https://other.example:9443" : accountServer
+
+    let result = try await controller.testConnection(to: address, name: "MacBook")
+
+    #expect(result == .signInRequired)
+    #expect(probe.aborted)
+    #expect(probe.sent.map(\.deviceCredential) == [nil])
+    #expect(account.credential?.credential == (signedInElsewhere ? "CREDENTIAL-1" : nil))
 }
 
 @Test(.timeLimit(.minutes(1))) @MainActor func removingTheControllerInTheAdminConsoleReturnsItToSignIn() async throws {

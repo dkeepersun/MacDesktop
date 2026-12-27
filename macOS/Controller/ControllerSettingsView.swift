@@ -537,14 +537,14 @@ struct AccountServerSettings: View {
     }
 }
 
-/// The Go service address with 「测试连接」: one registration without the credential that only checks the address.
+/// The Go service address with 「测试连接」: one registration probe for the entered address.
 /// Shared by the account settings and the sign-in window's 「修改 Go 服务地址…」(DKS-509).
 struct ServerAddressField: View {
     let controller: ControllerSessionEngine
     @Binding var address: String
     /// The controller name the test registers with; the test needs one.
     let name: String
-    @State private var testResult: Result<Void, any Error>? = nil
+    @State private var testResult: Result<ServerConnectionTestResult, any Error>? = nil
     @State private var testTask: Task<Void, Never>? = nil
 
     var body: some View {
@@ -563,8 +563,10 @@ struct ServerAddressField: View {
             ProgressView("正在测试…").controlSize(.small)
         } else if let testResult {
             switch testResult {
-            case .success:
+            case .success(.connected):
                 Text("连接成功").foregroundStyle(.green)
+            case .success(.signInRequired):
+                Text("连接成功，需要登录账号").foregroundStyle(.green)
             case let .failure(error):
                 Text("测试失败：\(error.localizedDescription)").foregroundStyle(Color.errorText)
             }
@@ -576,10 +578,9 @@ struct ServerAddressField: View {
         let name = name
         testResult = nil
         testTask = Task {
-            let result: Result<Void, any Error>
+            let result: Result<ServerConnectionTestResult, any Error>
             do {
-                try await controller.testConnection(to: address, name: name)
-                result = .success(())
+                result = .success(try await controller.testConnection(to: address, name: name))
             } catch {
                 result = .failure(error)
             }
