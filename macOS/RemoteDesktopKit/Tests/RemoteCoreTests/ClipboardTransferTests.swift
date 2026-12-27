@@ -918,6 +918,57 @@ private enum SystemClipboardInterleaving: CaseIterable, Sendable {
     #expect(direction.inbound.sent.isEmpty)
 }
 
+@Test(.timeLimit(.minutes(1)), arguments: [true, false])
+@MainActor func finderCopySendsAFileUnderASymbolicLink(fromHost: Bool) async throws {
+    let files = try TransferDirectories()
+    defer { files.remove() }
+    let manager = FileManager.default
+    let nested = files.source.appendingPathComponent("nested", isDirectory: true)
+    try manager.createDirectory(at: nested, withIntermediateDirectories: false)
+    let contents = Data("目录链接里的文件".utf8)
+    try contents.write(to: nested.appendingPathComponent("document.txt"))
+    let alias = files.root.appendingPathComponent("source-link", isDirectory: true)
+    try manager.createSymbolicLink(at: alias, withDestinationURL: files.source)
+
+    let pair = ClipboardPair(fileConfiguration: files.configuration)
+    defer { pair.close() }
+    let direction = pair.direction(fromHost: fromHost)
+    direction.source.copyFiles([alias.appendingPathComponent("nested/document.txt")])
+    try #require(await pair.driveFileTransfers {
+        pair.completedFiles.count == 2 || !pair.skippedLinks.isEmpty || !pair.fileFailures.isEmpty
+    })
+
+    try #require(pair.skippedLinks.isEmpty)
+    try #require(pair.fileFailures.isEmpty)
+    let received = files.destination.appendingPathComponent("document.txt")
+    #expect(direction.destination.items == [[.init(.fileURL, Data(received.absoluteString.utf8))]])
+    #expect(try Data(contentsOf: received) == contents)
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func finderCopySkipsASelectedSymbolicLinkUnderALinkedDirectory() async throws {
+    let files = try TransferDirectories()
+    defer { files.remove() }
+    let manager = FileManager.default
+    let document = files.source.appendingPathComponent("document.txt")
+    try Data("普通文件".utf8).write(to: document)
+    let linkName = "document-link"
+    try manager.createSymbolicLink(at: files.source.appendingPathComponent(linkName), withDestinationURL: document)
+    let alias = files.root.appendingPathComponent("source-link", isDirectory: true)
+    try manager.createSymbolicLink(at: alias, withDestinationURL: files.source)
+
+    let pair = ClipboardPair(fileConfiguration: files.configuration)
+    defer { pair.close() }
+    pair.controllerClipboard.copyFiles([alias.appendingPathComponent(linkName)])
+    try #require(await pair.driveFileTransfers {
+        !pair.skippedLinks.isEmpty || !pair.fileFailures.isEmpty || !pair.completedFiles.isEmpty
+    })
+
+    #expect(pair.skippedLinks == [1])
+    #expect(pair.fileFailures.isEmpty)
+    #expect(pair.hostClipboard.items.isEmpty)
+    #expect(files.receivedNames == [])
+}
+
 @Test(.timeLimit(.minutes(1)), arguments: [false, true])
 @MainActor func finderCopyAboveTwoGiBWaitsForApproval(approve: Bool) async throws {
     let files = try TransferDirectories()
@@ -1087,7 +1138,8 @@ private enum SystemClipboardInterleaving: CaseIterable, Sendable {
     })
 }
 
-@Test(.timeLimit(.minutes(1))) @MainActor func finderCopyVerifiesFilesUnderALongSourcePrefix() async throws {
+@Test(.timeLimit(.minutes(1)), arguments: [false, true])
+@MainActor func finderCopyVerifiesFilesUnderALongSourcePrefix(selectFile: Bool) async throws {
     let files = try TransferDirectories()
     defer { files.remove() }
     var parent = files.source
@@ -1100,24 +1152,32 @@ private enum SystemClipboardInterleaving: CaseIterable, Sendable {
     try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
     let directory = open(source.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
     try #require(directory >= 0)
-    let name = String(repeating: "b", count: 200)
+    defer { close(directory) }
+    let nestedName = String(repeating: "b", count: 200)
+    let nested = source.appendingPathComponent(nestedName, isDirectory: true)
+    try #require(mkdirat(directory, nestedName, 0o700) == 0)
+    defer { unlinkat(directory, nestedName, AT_REMOVEDIR) }
+    let nestedDirectory = openat(directory, nestedName, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+    try #require(nestedDirectory >= 0)
+    let name = "document.txt"
     defer {
-        unlinkat(directory, name, 0)
-        close(directory)
+        unlinkat(nestedDirectory, name, 0)
+        close(nestedDirectory)
     }
-    #expect(source.appendingPathComponent(name).path.utf8.count >= Int(PATH_MAX))
+    #expect(nested.path.utf8.count >= Int(PATH_MAX))
     let contents = Data("可读的文件".utf8)
     let original = files.source.appendingPathComponent("to-move")
     try contents.write(to: original)
-    try #require(renameat(AT_FDCWD, original.path, directory, name) == 0)
+    try #require(renameat(AT_FDCWD, original.path, nestedDirectory, name) == 0)
 
     let pair = ClipboardPair(fileConfiguration: files.configuration)
     defer { pair.close() }
-    pair.hostClipboard.copyFiles([source])
+    pair.hostClipboard.copyFiles([selectFile ? nested.appendingPathComponent(name) : source])
     try #require(await pair.driveFileTransfers { pair.completedFiles.count == 2 || !pair.fileFailures.isEmpty })
     try #require(pair.fileFailures.isEmpty)
-    let received = files.destination.appendingPathComponent("folder", isDirectory: true)
-    #expect(try Data(contentsOf: received.appendingPathComponent(name)) == contents)
+    let received = files.destination.appendingPathComponent(selectFile ? name : "folder", isDirectory: !selectFile)
+    let receivedFile = selectFile ? received : received.appendingPathComponent(nestedName).appendingPathComponent(name)
+    #expect(try Data(contentsOf: receivedFile) == contents)
     #expect(pair.controllerClipboard.items == [[.init(.fileURL, Data(received.absoluteString.utf8))]])
 }
 
