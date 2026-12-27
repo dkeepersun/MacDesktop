@@ -64,7 +64,7 @@ public struct DisplayMode: Codable, Equatable, Sendable {
     @ObservationIgnored private let control: any DisplayModeControl
     @ObservationIgnored private let recordURL: URL
     @ObservationIgnored private let logger = Logger(subsystem: "com.dkeepersun.macdesktop.host", category: "display")
-    private var adjustment: Adjustment?
+    private var adjustments: [CGDirectDisplayID: Adjustment] = [:]
 
     public init(control: any DisplayModeControl, recordURL: URL = SessionDisplayModes.standardRecordURL) {
         self.control = control
@@ -76,57 +76,59 @@ public struct DisplayMode: Codable, Equatable, Sendable {
             .appending(path: "DisplayModeRestore.json")
     }
 
-    /// Whether the shared display runs a mode chosen for the current session.
-    public var isAdjusted: Bool { adjustment != nil }
+    /// Whether a display still runs a mode chosen for a session.
+    public var isAdjusted: Bool { hasAdjustedDisplay(excluding: nil) }
+
+    func hasAdjustedDisplay(excluding overriddenDisplay: CGDirectDisplayID?) -> Bool {
+        adjustments.keys.contains { $0 != overriddenDisplay && runsSessionMode(on: $0) }
+    }
 
     /// Whether `display` still runs the mode this host chose, the same check a restore makes.
     func runsSessionMode(on display: CGDirectDisplayID) -> Bool {
-        guard let adjustment, adjustment.display == display else { return false }
+        guard let adjustment = adjustments[display] else { return false }
         return control.currentMode(of: display) == adjustment.applied
     }
 
     /// Picks the mode for `screen` and switches to it. Returns the mode now in effect when it changed.
-    func match(_ screen: ControllerScreen, on display: CGDirectDisplayID) -> (HostDisplayMatch, DisplayMode?) {
+    func match(
+        _ screen: ControllerScreen, on display: CGDirectDisplayID, replacingSharedDisplay: Bool = false
+    ) -> (HostDisplayMatch, DisplayMode?) {
         guard let current = control.currentMode(of: display) else { return (HostDisplayMatch(.switchFailed), nil) }
-        if adjustment == nil, let saved = savedRecord(), saved.display == display, saved.applied == current {
-            // A restore that could not finish earlier still knows the user's own mode.
-            adjustment = saved
+        if replacingSharedDisplay, let adjustment = adjustments[display], current != adjustment.applied {
+            discardAdjustment(on: display)
         }
-        // Never replace the record of another display that still waits for its mode back.
-        if let adjustment, adjustment.display != display { return (HostDisplayMatch(.switchFailed), nil) }
-        let original = adjustment?.original ?? current
+        let original = adjustments[display]?.original ?? current
         guard !Self.fits(original, screen) else {
-            return (HostDisplayMatch(.alreadyMatching), restore()?.mode)
+            let restored = restore(on: display)
+            let result: HostDisplayMatch.Result = restored != nil || Self.fits(current, screen)
+                ? .alreadyMatching : .switchFailed
+            return (HostDisplayMatch(result), restored)
         }
         guard let chosen = Self.choose(for: screen, from: control.modes(of: display)) else {
-            return (HostDisplayMatch(.noSuitableMode), restore()?.mode)
+            return (HostDisplayMatch(.noSuitableMode), restore(on: display))
         }
         let switched = HostDisplayMatch(.switched, width: chosen.width, height: chosen.height, hiDPI: chosen.isHiDPI)
         if chosen == current { return (switched, nil) }
 
-        let previous = adjustment
-        let next = Adjustment(display: display, original: original, applied: chosen)
+        var next = adjustments
+        next[display] = Adjustment(display: display, original: original, applied: chosen)
         // Record the original before touching the display, so a crash in between can still restore it.
         guard save(next) else { return (HostDisplayMatch(.switchFailed), nil) }
         guard control.setMode(chosen, of: display) else {
             logger.error("Display mode switch to \(chosen.width, privacy: .public)×\(chosen.height, privacy: .public) failed")
-            if let previous { _ = save(previous) } else { removeRecord() }
+            _ = save(adjustments)
             return (HostDisplayMatch(.switchFailed), nil)
         }
-        adjustment = next
+        adjustments = next
         logger.notice("Display mode switched for the session to \(chosen.width, privacy: .public)×\(chosen.height, privacy: .public) hiDPI=\(chosen.isHiDPI, privacy: .public) controllerScale=\(screen.scale, privacy: .public)")
         return (switched, chosen)
     }
 
-    /// Puts the original mode back, including one a previous run or an earlier restore left behind.
-    /// Returns the display and its mode when the display changed.
-    func restore() -> (display: CGDirectDisplayID, mode: DisplayMode)? {
-        guard let pending = adjustment ?? savedRecord() else { return nil }
-        let outcome = restore(pending)
-        // A refused restore stays pending: the next session start or end tries again, and the menu keeps saying so.
-        adjustment = outcome == .failed ? pending : nil
-        guard outcome == .restored else { return nil }
-        return (pending.display, pending.original)
+    /// Restores connected displays. Unavailable or refused restores stay pending.
+    func restore() {
+        for display in adjustments.keys {
+            _ = restore(on: display)
+        }
     }
 
     /// Restores a mode a previous run of the host switched and never put back.
@@ -134,45 +136,51 @@ public struct DisplayMode: Codable, Equatable, Sendable {
         if FileManager.default.fileExists(atPath: recordURL.path(percentEncoded: false)) {
             logger.notice("Found a display mode left by a previous run")
         }
-        _ = restore()
+        adjustments = savedAdjustments()
+        restore()
     }
 
-    private enum RestoreOutcome: Equatable {
-        case restored
-        /// The display is gone. The record stays for when it comes back.
-        case displayGone
-        /// Someone else picked another mode, which stays.
-        case changedElsewhere
-        case failed
-    }
-
-    private func restore(_ adjustment: Adjustment) -> RestoreOutcome {
-        guard let current = control.currentMode(of: adjustment.display) else {
+    /// Puts one display's original mode back if it still runs the session's mode.
+    func restore(on display: CGDirectDisplayID) -> DisplayMode? {
+        guard let adjustment = adjustments[display] else { return nil }
+        guard let current = control.currentMode(of: display) else {
             logger.notice("Shared display is gone; restoring its mode when it comes back")
-            return .displayGone
-        }
-        guard current == adjustment.applied else {
-            logger.notice("Display mode changed outside the session; leaving it")
-            removeRecord()
-            return .changedElsewhere
-        }
-        guard control.setMode(adjustment.original, of: adjustment.display) else {
-            logger.error("Display mode restore failed; retrying at the next session, and macOS restores it when the host quits")
-            return .failed
-        }
-        removeRecord()
-        logger.notice("Display mode restored to \(adjustment.original.width, privacy: .public)×\(adjustment.original.height, privacy: .public)")
-        return .restored
-    }
-
-    private func savedRecord() -> Adjustment? {
-        guard let data = try? Data(contentsOf: recordURL) else { return nil }
-        guard let record = try? JSONDecoder().decode(Adjustment.self, from: data) else {
-            logger.error("Unreadable display mode record; removing it")
-            removeRecord()
             return nil
         }
-        return record
+
+        let restored: DisplayMode?
+        if current == adjustment.applied {
+            guard control.setMode(adjustment.original, of: display) else {
+                logger.error("Display mode restore failed; retrying at the next session, and macOS restores it when the host quits")
+                return nil
+            }
+            logger.notice("Display mode restored to \(adjustment.original.width, privacy: .public)×\(adjustment.original.height, privacy: .public)")
+            restored = adjustment.original
+        } else {
+            logger.notice("Display mode changed outside the session; leaving it")
+            restored = nil
+        }
+        discardAdjustment(on: display)
+        return restored
+    }
+
+    private func discardAdjustment(on display: CGDirectDisplayID) {
+        adjustments.removeValue(forKey: display)
+        _ = save(adjustments)
+    }
+
+    private func savedAdjustments() -> [CGDirectDisplayID: Adjustment] {
+        guard let data = try? Data(contentsOf: recordURL) else { return [:] }
+        let decoder = JSONDecoder()
+        if let record = try? decoder.decode(Adjustment.self, from: data) {
+            return [record.display: record]
+        }
+        if let records = try? decoder.decode([Adjustment].self, from: data) {
+            return Dictionary(records.map { ($0.display, $0) }, uniquingKeysWith: { _, latest in latest })
+        }
+        logger.error("Unreadable display mode record; removing it")
+        removeRecord()
+        return [:]
     }
 
     private static func aspectDifference(_ mode: DisplayMode, _ screen: ControllerScreen) -> Double {
@@ -196,11 +204,23 @@ public struct DisplayMode: Codable, Equatable, Sendable {
         }
     }
 
-    private func save(_ adjustment: Adjustment) -> Bool {
+    private func save(_ records: [CGDirectDisplayID: Adjustment]) -> Bool {
+        guard !records.isEmpty else {
+            removeRecord()
+            return true
+        }
         do {
             try FileManager.default.createDirectory(at: recordURL.deletingLastPathComponent(),
                                                     withIntermediateDirectories: true)
-            try JSONEncoder().encode(adjustment).write(to: recordURL, options: .atomic)
+            let encoder = JSONEncoder()
+            // Keep the original file format while there is only one display to restore.
+            let data: Data
+            if records.count == 1, let record = records.values.first {
+                data = try encoder.encode(record)
+            } else {
+                data = try encoder.encode(records.values.sorted { $0.display < $1.display })
+            }
+            try data.write(to: recordURL, options: .atomic)
             return true
         } catch {
             logger.error("Cannot record the display mode to restore: \(String(describing: error), privacy: .public)")
