@@ -23,9 +23,24 @@ defaults delete com.dkeepersun.macdesktop.controller ForceTURNRelay
 - **怎么确认已经打开**：
   - 「导出诊断信息…」导出的压缩包里，`app.txt` 有一行 `ForceTURNRelay：开（ICE 只走 TURN 中继）`；关着时是 `ForceTURNRelay：关`。
   - 会话窗口统计浮层的「连接路径」是「中继」；管理台「当前会话」的路径一列是「中继（本地 relay，远端 …）」。
-  - 系统日志里有 `ICE uses relayed candidates only (ForceTURNRelay)`：`log show --last 10m --predicate 'subsystem == "com.dkeepersun.macdesktop" AND category == "ICE"'`。
+  - 控制端的系统日志和诊断包里的 `unified.log` 都有 `ICE uses relayed candidates only (ForceTURNRelay)`。
 - **中继不通时**：不会退回直连。Go 服务没配 TURN 时，会话显示「已断开（无法建立连接：直连不通，Go 服务没有配置 TURN 中继）」；配了但连不上时显示「已断开（无法建立连接：直连不通，也连不上 TURN 中继）」。
 - 测完记得关掉，否则这台控制端以后的会话都走中继，既慢又占 EC2 的出站流量。
+
+### 查询 ICE 和画面渲染日志
+
+主机和控制端各自导出的 `unified.log` 包含该 App 的 `ICE state=` 日志。控制端的渲染错误也会写入它的诊断包。可以直接查询本机的系统日志。
+
+```sh
+# 主机 ICE 状态
+log show --last 10m --predicate 'subsystem == "com.dkeepersun.macdesktop.host" AND category == "ICE"'
+
+# 控制端 ICE 状态和 ForceTURNRelay
+log show --last 10m --predicate 'subsystem == "com.dkeepersun.macdesktop.controller" AND category == "ICE"'
+
+# 控制端画面渲染错误
+log show --last 10m --predicate 'subsystem == "com.dkeepersun.macdesktop.controller" AND category == "video"'
+```
 
 ### 用它验证管理台的中继流量（DKS-514）
 

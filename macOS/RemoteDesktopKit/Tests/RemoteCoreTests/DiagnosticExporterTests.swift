@@ -20,12 +20,17 @@ import Testing
         return .system([
             .init(date: now, subsystem: subsystem, category: "Signaling", level: "info", message: "connected"),
             .init(date: now, subsystem: subsystem, category: "input", level: "debug", message: "inputEcho eventID=42"),
+            .init(date: now, subsystem: subsystem, category: "ICE", level: "notice", message: "ICE state=checking"),
+            .init(date: now, subsystem: subsystem, category: "ICE", level: "notice",
+                  message: "ICE uses relayed candidates only (ForceTURNRelay)"),
+            .init(date: now, subsystem: subsystem, category: "video", level: "error",
+                  message: "Metal is unavailable; the shared display cannot be drawn"),
             .init(date: now, subsystem: subsystem, category: "Signaling", level: "info",
                   message: "{\"deviceCredential\":\"\(credential)\",\n\"password\":\"\(password)\"}"),
             .init(date: now, subsystem: subsystem, category: "Signaling", level: "info",
                   message: "登录失败，密码：\(password)"),
-            .init(date: now, subsystem: "com.dkeepersun.macdesktop.host", category: "input", level: "info",
-                  message: "other app"),
+            .init(date: now, subsystem: "com.dkeepersun.macdesktop.host", category: "ICE", level: "notice",
+                  message: "ICE state=connected"),
             .init(date: now.addingTimeInterval(-1_801), subsystem: subsystem, category: "input", level: "info",
                   message: "expired log"),
         ])
@@ -81,7 +86,10 @@ import Testing
     let unified = try read("unified.log")
     #expect(unified.contains("info Signaling connected"))
     #expect(unified.contains("debug input inputEcho eventID=42"))
-    #expect(!unified.contains("other app"))
+    #expect(unified.contains("notice ICE ICE state=checking"))
+    #expect(unified.contains("notice ICE ICE uses relayed candidates only (ForceTURNRelay)"))
+    #expect(unified.contains("error video Metal is unavailable; the shared display cannot be drawn"))
+    #expect(!unified.contains("ICE state=connected"))
     #expect(!unified.contains("expired log"))
     #expect(try read("debug-input.log").contains("mouseDown eventID=42"))
     for secret in [querySecret, credential, password] {

@@ -74,7 +74,7 @@ struct YCbCrConversion: Equatable {
 
 /// Shows the shared display's decoded frames in an sRGB Metal layer, converting with `YCbCrConversion`.
 @MainActor package final class SharedDisplayRenderer: MTKView, RTCVideoRenderer {
-    private static let logger = Logger(subsystem: "com.dkeepersun.macdesktop", category: "video")
+    private static let logger = Logger(subsystem: Device.Role.controller.bundleIdentifier, category: "video")
     package var drawingView: MTKView? { self }
 
     /// The latest decoded frame, handed from WebRTC's decoding thread to drawing on the main thread.

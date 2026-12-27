@@ -23,6 +23,7 @@ import Synchronization
     private let factory: RTCPeerConnectionFactory?
     private let video: WebRTCVideo?
     private let monitorEncoder: Bool
+    private let iceLogger: Logger
     /// Asked as each peer is made: true limits ICE to relayed candidates (`iceTransportPolicy = .relay`), for testing
     /// the TURN relay (the controller's `ForceTURNRelay`, DKS-595).
     private let relayOnly: @MainActor () -> Bool
@@ -37,10 +38,12 @@ import Synchronization
     }
 
     package init(factory: RTCPeerConnectionFactory?, video: WebRTCVideo? = nil, monitorEncoder: Bool = false,
+                 role: Device.Role = .controller,
                  relayOnly: @escaping @MainActor () -> Bool = { false }) {
         self.factory = factory
         self.video = video
         self.monitorEncoder = monitorEncoder
+        iceLogger = Logger(subsystem: role.bundleIdentifier, category: "ICE")
         self.relayOnly = relayOnly
     }
 
@@ -52,7 +55,7 @@ import Synchronization
     public static func monitoringHostEncoder() -> WebRTCSessionFactory {
         initializeWebRTC()
         _ = VideoEncoderLog.callbackLogger
-        return WebRTCSessionFactory(factory: nil, monitorEncoder: true)
+        return WebRTCSessionFactory(factory: nil, monitorEncoder: true, role: .host)
     }
 
     public func makePeer(iceServers: [ICEServer], codec: VideoCodec) throws -> any HostSessionPeer & ControllerSessionPeer {
@@ -66,7 +69,7 @@ import Synchronization
         switch codec {
         case .h264:
             return try WebRTCPeer(factory: factory, iceServers: iceServers, relayOnly: relayOnly(), video: video,
-                                  encoderLog: encoderLog, decodedQuality: decodedQuality,
+                                  iceLogger: iceLogger, encoderLog: encoderLog, decodedQuality: decodedQuality,
                                   refinementReceipts: self.factory == nil ? refinementReceipts : nil)
         }
     }
@@ -174,7 +177,7 @@ enum WebRTCError: Error {
     private static let movementBufferLimit: UInt64 = 1024
 
     private let pathMonitor = ICEPathMonitor()
-    private let iceLogger = Logger(subsystem: "com.dkeepersun.macdesktop", category: "ICE")
+    private let iceLogger: Logger
     private var lastICEState: RTCIceConnectionState?
     private var networkMonitor: NWPathMonitor?
     private var networkInterface: NWInterface?
@@ -213,7 +216,7 @@ enum WebRTCError: Error {
     private var closed = false
 
     init(factory: RTCPeerConnectionFactory, iceServers: [ICEServer], relayOnly: Bool, video: WebRTCVideo?,
-         encoderLog: VideoEncoderLog?, decodedQuality: H264VideoQuality,
+         iceLogger: Logger, encoderLog: VideoEncoderLog?, decodedQuality: H264VideoQuality,
          refinementReceipts: VideoRefinementReceipts?) throws {
         let configuration = RTCConfiguration()
         configuration.sdpSemantics = .unifiedPlan
@@ -230,6 +233,7 @@ enum WebRTCError: Error {
         self.connection = connection
         self.factory = factory
         self.video = video
+        self.iceLogger = iceLogger
         self.encoderLog = encoderLog
         self.decodedQuality = decodedQuality
         self.refinementReceipts = refinementReceipts
