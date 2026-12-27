@@ -359,6 +359,40 @@ import WebRTC
     ])
 }
 
+@Test(.timeLimit(.minutes(1)), arguments: [false, true])
+@MainActor func anotherKeyFinishesTheRemapBeforeItReachesTheHost(pressesCommandDuringRemap: Bool) async throws {
+    let remap = KeyRemap(local: KeyChord(.option, "ArrowLeft"), remote: KeyChord(.command, "ArrowLeft"))
+    let session = try await SettingsSession(settings: ControllerSessionSettings(keyRemaps: [remap]))
+    defer { session.finish() }
+    try await session.start()
+    let keyboard = session.keyboard
+
+    #expect(keyboard.press("AltLeft"))
+    #expect(keyboard.press("ArrowLeft"))
+    if pressesCommandDuringRemap {
+        #expect(keyboard.press("MetaLeft"))
+    }
+    #expect(keyboard.press("KeyA"))
+    #expect(keyboard.press("ArrowLeft", repeatKey: true))
+    #expect(keyboard.press("ArrowLeft", down: false))
+    #expect(keyboard.press("KeyA", down: false))
+    #expect(keyboard.press("AltLeft", down: false))
+    if pressesCommandDuringRemap {
+        #expect(keyboard.press("MetaLeft", down: false))
+    }
+
+    let commandDown: [InputMessage.Action] = pressesCommandDuringRemap ? [.keyDown("MetaLeft")] : []
+    let commandUp: [InputMessage.Action] = pressesCommandDuringRemap ? [.keyUp("MetaLeft")] : []
+    let expected: [InputMessage.Action] = [
+        .keyDown("AltLeft"),
+        .keyUp("AltLeft"), .keyDown("MetaLeft"), .keyDown("ArrowLeft"),
+        .keyUp("ArrowLeft"), .keyUp("MetaLeft"), .keyDown("AltLeft"),
+    ] + commandDown + [
+        .keyDown("KeyA"), .keyUp("KeyA"), .keyUp("AltLeft"),
+    ] + commandUp
+    #expect(session.peer.keys == expected)
+}
+
 @Test(.timeLimit(.minutes(1)), arguments: [true, false])
 @MainActor func systemShortcutsReachTheHostOnlyWhenTheSettingAllowsIt(sendsSystemShortcuts: Bool) async throws {
     let session = try await SettingsSession(settings: ControllerSessionSettings(sendsSystemShortcuts: sendsSystemShortcuts))

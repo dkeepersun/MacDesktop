@@ -366,9 +366,9 @@ enum MouseInputDropReason: String {
     private var captureSuspended = false
     private enum CapturedKey: Equatable {
         case forwarded, suppressUntilKeyUp
-        /// A held modifier released on the host while a key mapping row sends another chord.
+        /// A physically held modifier to forward when the mapping ends.
         case liftedForRemap
-        case remapped(pressed: [PhysicalKey], lifted: [PhysicalKey])
+        case remapped(pressed: [PhysicalKey])
     }
     private var capturedKeys: [PhysicalKey: CapturedKey] = [:]
     private enum KeyboardTapState { case stopped, running, failed }
@@ -692,10 +692,8 @@ enum MouseInputDropReason: String {
             switch captured {
             case .forwarded:
                 enqueueOrderedInput(.keyUp(key))
-            case let .remapped(pressed, lifted):
-                let restored = lifted.filter { capturedKeys[$0] == .liftedForRemap }
-                for modifier in restored { capturedKeys[modifier] = .forwarded }
-                enqueueOrderedInput(pressed.reversed().map { .keyUp($0) } + restored.map { .keyDown($0) })
+            case let .remapped(pressed):
+                releaseRemappedKeys(pressed)
             case .suppressUntilKeyUp, .liftedForRemap:
                 break
             }
@@ -708,12 +706,29 @@ enum MouseInputDropReason: String {
             }
             return true
         }
+
+        let captured = capturedKeys[key]
+        let isModifier = KeyboardModifier.matching(key) != nil || key.code == "CapsLock"
+        if captured == nil, !event.isRepeat,
+           let remap = capturedKeys.first(where: {
+               if case .remapped = $0.value { return true }
+               return false
+           }), case let .remapped(pressed) = remap.value {
+            if !isModifier {
+                capturedKeys[remap.key] = .suppressUntilKeyUp
+                releaseRemappedKeys(pressed)
+            } else if pressed.contains(key) {
+                capturedKeys[key] = .liftedForRemap
+                return true
+            }
+        }
+
         if key.code == "Escape", isFileDragTargeted { return false }
-        if let captured = capturedKeys[key] {
+        if let captured {
             guard event.isRepeat else { return true }
             if captured == .forwarded {
                 enqueueOrderedInput(.keyDown(key, repeatKey: true))
-            } else if case let .remapped(pressed, _) = captured, let mapped = pressed.last {
+            } else if case let .remapped(pressed) = captured, let mapped = pressed.last {
                 enqueueOrderedInput(.keyDown(mapped, repeatKey: true))
             }
             return true
@@ -726,7 +741,7 @@ enum MouseInputDropReason: String {
         guard keyboardCaptureActive else { return false }
         guard !event.isRepeat else { return true }
         let modifiers = KeyChord.Modifiers(flags: capturedModifierFlags())
-        if let remap = sessionSettings.keyRemaps.first(where: {
+        if !isModifier, let remap = sessionSettings.keyRemaps.first(where: {
             $0.isEnabled && $0.local.key == key.code && $0.local.modifiers == modifiers
         }) {
             let lifted = capturedKeys.keys.filter {
@@ -734,7 +749,7 @@ enum MouseInputDropReason: String {
             }.sorted { $0.code < $1.code }
             let pressed = remap.remote.modifierKeys + [PhysicalKey(remap.remote.key)]
             for modifier in lifted { capturedKeys[modifier] = .liftedForRemap }
-            capturedKeys[key] = .remapped(pressed: pressed, lifted: lifted)
+            capturedKeys[key] = .remapped(pressed: pressed)
             enqueueOrderedInput(lifted.map { .keyUp($0) } + pressed.map { .keyDown($0) })
             return true
         }
@@ -743,6 +758,12 @@ enum MouseInputDropReason: String {
         capturedKeys[key] = .forwarded
         enqueueOrderedInput(.keyDown(key))
         return true
+    }
+
+    private func releaseRemappedKeys(_ pressed: [PhysicalKey]) {
+        let restored = capturedKeys.keys.filter { capturedKeys[$0] == .liftedForRemap }.sorted { $0.code < $1.code }
+        for modifier in restored { capturedKeys[modifier] = .forwarded }
+        enqueueOrderedInput(pressed.reversed().map { .keyUp($0) } + restored.map { .keyDown($0) })
     }
 
     public static func pictureRect(in viewport: CGSize, aspectRatio: CGFloat) -> CGRect {
