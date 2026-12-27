@@ -40,7 +40,7 @@ public final class DiagnosticExporter: Sendable {
 
     /// Where the app keeps its debug input log and the checkpoint of its previous run, in its caches folder.
     package static func debugLogDirectory(for role: Device.Role) -> URL {
-        URL.cachesDirectory.appending(path: subsystem(for: role)).appending(path: "DiagnosticDebugLog")
+        URL.cachesDirectory.appending(path: role.bundleIdentifier).appending(path: "DiagnosticDebugLog")
     }
 
     /// The checkpoint the next launch reads after an abnormal exit.
@@ -52,7 +52,7 @@ public final class DiagnosticExporter: Sendable {
         readUnifiedLog: @escaping @Sendable (String, Date) throws -> DiagnosticLogRead
     ) {
         appName = role == .host ? "主机" : "控制端"
-        subsystem = Self.subsystem(for: role)
+        subsystem = role.bundleIdentifier
         self.debugLog = debugLog
         checkpointURL = debugLog.directory.appending(path: Self.checkpointFileName)
         self.now = now
@@ -177,10 +177,6 @@ public final class DiagnosticExporter: Sendable {
                 })
             }
         }
-    }
-
-    private static func subsystem(for role: Device.Role) -> String {
-        "com.dkeepersun.macdesktop.\(role.rawValue)"
     }
 
     private func loadCheckpoint() -> SavedDiagnostics {
