@@ -76,13 +76,18 @@ public struct DisplayMode: Codable, Equatable, Sendable {
             .appending(path: "DisplayModeRestore.json")
     }
 
-    /// Whether the shared display runs a mode chosen for the current session.
+    /// Whether a mode change is still tracked for restoration.
     public var isAdjusted: Bool { adjustment != nil }
+
+    /// An unplugged display's adjustment survives only on disk until it returns.
+    var isSessionModeApplied: Bool {
+        guard let adjustment = adjustment ?? savedRecord(discardInvalid: false) else { return false }
+        return control.currentMode(of: adjustment.display) == adjustment.applied
+    }
 
     /// Whether `display` still runs the mode this host chose, the same check a restore makes.
     func runsSessionMode(on display: CGDirectDisplayID) -> Bool {
-        guard let adjustment, adjustment.display == display else { return false }
-        return control.currentMode(of: display) == adjustment.applied
+        adjustment?.display == display && isSessionModeApplied
     }
 
     /// Picks the mode for `screen` and switches to it. Returns the mode now in effect when it changed.
@@ -165,11 +170,13 @@ public struct DisplayMode: Codable, Equatable, Sendable {
         return .restored
     }
 
-    private func savedRecord() -> Adjustment? {
+    private func savedRecord(discardInvalid: Bool = true) -> Adjustment? {
         guard let data = try? Data(contentsOf: recordURL) else { return nil }
         guard let record = try? JSONDecoder().decode(Adjustment.self, from: data) else {
-            logger.error("Unreadable display mode record; removing it")
-            removeRecord()
+            if discardInvalid {
+                logger.error("Unreadable display mode record; removing it")
+                removeRecord()
+            }
             return nil
         }
         return record

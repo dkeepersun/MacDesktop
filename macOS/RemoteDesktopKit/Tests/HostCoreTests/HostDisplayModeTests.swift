@@ -406,6 +406,64 @@ private func temporaryRecordURL() -> URL {
     #expect(host.display.current == native)
 }
 
+@Test(.timeLimit(.minutes(1))) @MainActor func exportedHostDiagnosticsDescribeTheCurrentConnectionAndDisplay() async throws {
+    let recordURL = temporaryRecordURL()
+    let directory = recordURL.deletingLastPathComponent()
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let lock = MatchScreenLock()
+    let host = try await MatchHost(recordURL: recordURL, screenLock: lock)
+
+    let initial = try await exportedHostAppDetails(host, goService: .connected)
+    #expect(initial.contains("\nGo 服务连接状态：已连接\n"))
+    #expect(initial.contains("\n主机锁屏：否\n"))
+    #expect(initial.contains("\n为会话调整分辨率：否\n"))
+
+    lock.isLocked = true
+    host.peer.request(macBook)
+    host.capture.reportConfigurationChange()
+    let privateReason = "diagnostics-private@example.com"
+    let adjusted = try await exportedHostAppDetails(host, goService: .reconnecting(reason: privateReason))
+    #expect(adjusted.contains("\nGo 服务连接状态：正在重连\n"))
+    #expect(adjusted.contains("\n主机锁屏：是\n"))
+    #expect(adjusted.contains("\n为会话调整分辨率：是\n"))
+    #expect(!adjusted.contains(privateReason))
+
+    lock.isLocked = false
+    await host.engine.close()
+    let ended = try await exportedHostAppDetails(host, goService: .unavailable(reason: privateReason))
+    #expect(host.display.current == native)
+    #expect(ended.contains("\nGo 服务连接状态：未连接\n"))
+    #expect(ended.contains("\n主机锁屏：否\n"))
+    #expect(ended.contains("\n为会话调整分辨率：否\n"))
+    #expect(!ended.contains(privateReason))
+}
+
+@MainActor private func exportedHostAppDetails(
+    _ host: MatchHost, goService: HostGoServiceConnectionState
+) async throws -> String {
+    let directory = host.recordURL.deletingLastPathComponent()
+    let exporter = DiagnosticExporter(
+        role: .host, debugLog: RollingDebugLog(directory: directory.appending(path: "debug"))
+    ) { _, _ in .system([]) }
+    let archive: URL = try await withCheckedThrowingContinuation { continuation in
+        exporter.startExport(to: directory, version: "1.0", build: "1", sessionStatistics: nil,
+                             appStatus: host.engine.diagnosticAppStatus(goService: goService),
+                             serverAddress: "localhost") { continuation.resume(with: $0) }
+    }
+    defer { try? FileManager.default.removeItem(at: archive) }
+    let unzip = Process()
+    let output = Pipe()
+    unzip.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
+    unzip.arguments = ["-p", archive.path, "app.txt"]
+    unzip.standardOutput = output
+    try unzip.run()
+    let data = output.fileHandleForReading.readDataToEndOfFile()
+    unzip.waitUntilExit()
+    try #require(unzip.terminationStatus == 0)
+    return String(decoding: data, as: UTF8.self)
+}
+
 private struct StreamGone: Error {}
 
 @Test(.timeLimit(.minutes(1))) @MainActor func oldStreamFailingDuringTheSessionsOwnRestartShowsNoReasonAndKeepsTheSession()
@@ -919,9 +977,13 @@ enum DisplayModeSessionEnd: String, CaseIterable, Sendable {
     // The controller leaves while the display is still unplugged, so there is nothing to restore yet.
     try await host.engine.receive(SignalingMessage(.sessionEnded(sessionID: "session", reason: .peerEnded)))
     #expect(FileManager.default.fileExists(atPath: host.recordURL.path(percentEncoded: false)))
+    let unplugged = try await exportedHostAppDetails(host, goService: .connected)
+    #expect(unplugged.contains("\n为会话调整分辨率：否\n"))
 
     // Plugged back in, still in the session's mode: the next session restores it before sharing.
     host.display.current = retina1440
+    let replugged = try await exportedHostAppDetails(host, goService: .connected)
+    #expect(replugged.contains("\n为会话调整分辨率：是\n"))
     try await host.engine.receive(SignalingMessage(.sessionStarted(sessionID: "next", iceServers: [])))
     #expect(host.display.current == native)
     #expect(!FileManager.default.fileExists(atPath: host.recordURL.path(percentEncoded: false)))

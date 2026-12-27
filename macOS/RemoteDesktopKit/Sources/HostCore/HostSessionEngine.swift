@@ -243,6 +243,30 @@ public enum HostSessionState: Equatable, Sendable {
     private let diagnosticDebugLog: RollingDebugLog?
     private var sessionDiagnosticsLines: [String]?
     public var sessionDiagnosticsText: String? { sessionDiagnosticsLines?.joined(separator: "\n") }
+
+    /// Permissions and current operating state for the host's `app.txt`.
+    public func diagnosticAppStatus(goService: HostGoServiceConnectionState) -> [String] {
+        // The connection states can carry free-form reasons. Keep those out of this snapshot.
+        let connection = switch goService {
+        case .connecting: "正在连接"
+        case .connected: "已连接"
+        case .reconnecting: "正在重连"
+        case .unavailable: "未连接"
+        case .upgradeRequired: "需要更新主机"
+        case .signedOut, .accountRequired: "未登录"
+        }
+        let locked = screenLock.map { $0.isLocked ? "是" : "否" } ?? "未知"
+        let resolutionAdjusted = displayModes?.isSessionModeApplied == true ? "是" : "否"
+        return [
+            "屏幕录制：\(permissions.screenRecordingStatus.label)",
+            "辅助功能：\(permissions.accessibilityStatus.label)",
+            "通知：\(notificationPermissionStatus.label)",
+            "Go 服务连接状态：\(connection)",
+            "主机锁屏：\(locked)",
+            "为会话调整分辨率：\(resolutionAdjusted)",
+        ]
+    }
+
     private let permissionLogger = Logger(subsystem: "com.dkeepersun.macdesktop.host", category: "permissions")
     /// Diagnostics exports and `scripts/soak.sh` read the reason codes from here (DKS-273).
     private let sessionLogger = Logger(subsystem: "com.dkeepersun.macdesktop.host", category: "session")
