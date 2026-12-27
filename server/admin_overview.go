@@ -131,7 +131,7 @@ var hostStatusLabels = map[string]string{
 	hostStatusUpdating:       "正在更新",
 	"screenRecordingMissing": "无法显示画面",
 	"screenLocked":           "已锁屏",
-	"accessibilityMissing":   "只能看",
+	"accessibilityMissing":   "缺少授权",
 	"localUserActive":        "有人在用",
 }
 

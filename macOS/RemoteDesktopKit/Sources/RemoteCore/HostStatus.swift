@@ -8,7 +8,7 @@ public enum HostStatus: String, Codable, CaseIterable, Sendable {
     case screenLocked
     /// Screen recording is missing or only takes effect after a restart: a session would show no picture.
     case screenRecordingMissing
-    /// Accessibility is missing: a session could watch but not control the Mac mini.
+    /// Accessibility is missing: the host refuses new sessions.
     case accessibilityMissing
     /// The host is in a session. The Go service names the controller in the host's `inUseBy`.
     case inSession

@@ -1,7 +1,7 @@
 import RemoteCore
 
 /// A short label next to a host card's online state, and what to do about it (DKS-276). Most are hints before
-/// connecting and do not stop the connection; a host without screen recording still refuses the session.
+/// connecting. A host missing a required permission refuses new sessions.
 public struct HostCardStatus: Equatable, Sendable {
     public let label: String
     /// The SF Symbol before the label, so it does not rest on its colour alone (DKS-548 I2).
@@ -15,7 +15,7 @@ public struct HostCardStatus: Equatable, Sendable {
 
     /// The labels a card can show besides `inUseLabel(by:)`'s, where the screenshot tests find them too (DKS-592).
     public enum Label: String, CaseIterable, Sendable {
-        case updating = "正在更新", noPicture = "无法显示画面", screenLocked = "已锁屏", viewOnly = "只能看"
+        case updating = "正在更新", noPicture = "无法显示画面", screenLocked = "已锁屏", accessibilityMissing = "缺少授权"
         case localUserActive = "有人在用"
     }
 
@@ -59,8 +59,9 @@ extension Device {
                                hint: HostCaptureInterruption.screenLocked.fullGuidance))
         }
         if status.contains(.accessibilityMissing) {
-            shown.append(.init(label: Label.viewOnly.rawValue, symbol: "eye.fill", summary: "连接后只能看，不能操作。",
-                               hint: "主机缺少辅助功能权限，连接后只能看，不能操作。请在 Mac mini 上授权辅助功能。"))
+            shown.append(.init(label: Label.accessibilityMissing.rawValue, symbol: "exclamationmark.shield",
+                               summary: "辅助功能授权前无法连接。",
+                               hint: "主机缺少辅助功能权限，授权前无法连接。请在 Mac mini 上打开主机窗口授权。"))
         }
         if status.contains(.localUserActive) {
             shown.append(.init(label: Label.localUserActive.rawValue, symbol: "hand.raised.fill", summary: "连接前最好先说一声。",
