@@ -46,6 +46,8 @@ enum MouseInputDropReason: String {
     private let hostHistoryDefaults: UserDefaults?
     private let wallClock: () -> Date
     private var hostHistory: [String: ControllerHostActivity]
+    private var hostPresenceNeedsConfirmation = false
+    @ObservationIgnored private var wakePresenceCheck: Task<Void, Never>?
 
     public private(set) var hosts: [Device] = []
     /// The last host list of this sign-in on this Go service. It outlives the connection, so the main window keeps
@@ -1104,6 +1106,7 @@ enum MouseInputDropReason: String {
 
     deinit {
         permissionMonitor?.cancel()
+        wakePresenceCheck?.cancel()
         iceDisconnection?.cancel()
         reconnectTimer?.cancel()
         reconnectSend?.cancel()
@@ -1253,6 +1256,9 @@ enum MouseInputDropReason: String {
     private func clearSignaling(keepingHosts: Bool = false) {
         if case .connected = serverStatus { serverStatus = .reconnecting }
         if signalingReady { recordOnlineHosts(in: hosts) }
+        wakePresenceCheck?.cancel()
+        wakePresenceCheck = nil
+        hostPresenceNeedsConfirmation = false
         socket = nil
         signalingReady = false
         if !keepingHosts {
@@ -1846,6 +1852,30 @@ enum MouseInputDropReason: String {
         hostHistoryDefaults?.set(try? JSONEncoder().encode(hostHistory), forKey: Self.hostHistoryKey)
     }
 
+    /// Save the last known online time before the Mac can stop receiving presence updates.
+    public func systemWillSleep() {
+        guard socket != nil, !isShuttingDown else { return }
+        if signalingReady { recordOnlineHosts(in: hosts) }
+        wakePresenceCheck?.cancel()
+        wakePresenceCheck = nil
+        // The first list from a connection still registering can also arrive after sleep.
+        hostPresenceNeedsConfirmation = true
+    }
+
+    /// A pong to this wake's ping confirms the surviving signaling connection.
+    public func systemDidWake() {
+        guard hostPresenceNeedsConfirmation, wakePresenceCheck == nil, !isShuttingDown, let socket else { return }
+        wakePresenceCheck = Task { [weak self] in
+            guard !Task.isCancelled else { return }
+            let answered = (try? await socket.ping()) != nil
+            guard !Task.isCancelled, let self, self.socket === socket else { return }
+            wakePresenceCheck = nil
+            guard answered else { return }
+            hostPresenceNeedsConfirmation = false
+            if signalingReady { recordOnlineHosts(in: hosts) }
+        }
+    }
+
     private func updateHosts(from devices: [Device], firstList: Bool) {
         // An online host is known to remain online until this connection reports a change.
         let previous = firstList ? [] : hosts
@@ -1859,6 +1889,7 @@ enum MouseInputDropReason: String {
     }
 
     private func recordOnlineHosts(in hosts: [Device]) {
+        guard !hostPresenceNeedsConfirmation else { return }
         let observed = Set(hosts.lazy.filter(\.online).map(\.installationID))
         guard !observed.isEmpty else { return }
         let observedAt = wallClock()
@@ -2040,6 +2071,7 @@ enum MouseInputDropReason: String {
         let hostToRestore = afterLastWindowClosed && !wasReconnecting ? lastConnectedHostID : nil
         stopReconnecting()
         permissionMonitor?.cancel()
+        wakePresenceCheck?.cancel()
         if signalingReady { recordOnlineHosts(in: hosts) }
         let connection = socket
         let finalMessage: SignalingMessage?

@@ -1272,6 +1272,152 @@ private struct TestSessionVideoSurface: NSViewRepresentable {
     #expect(activity.statusLabel(online: host.online, at: date) == "离线 · 上次在线 3 天前")
 }
 
+@Test(.timeLimit(.minutes(1)), arguments: [false, true])
+@MainActor func offlineHostKeepsItsLastOnlineTimeFromBeforeSleep(wakesBeforeDisconnect: Bool) async throws {
+    let beforeSleep = FakeSignalingConnection()
+    let afterWake = FakeSignalingConnection()
+    let clock = ReconnectClock()
+    let listedAt = Date(timeIntervalSince1970: 1_000)
+    let sleepAt = listedAt.addingTimeInterval(45 * 60)
+    var date = listedAt
+    var connections = [beforeSleep, afterWake].makeIterator()
+    let controller = ControllerSessionEngine(
+        name: "MacBook", installationID: "install-1", makePeer: { _, _ in AnswerPeer() },
+        makeConnection: { _ in connections.next() }, now: { clock.now }, sleepUntil: clock.sleep,
+        wallClock: { date }
+    )
+    let online = Device(role: .host, name: "Mac mini", installationID: "mini-1", online: true)
+    let offline = Device(role: .host, name: "Mac mini", installationID: "mini-1", online: false)
+    let pong = AsyncStream.makeStream(of: Void.self)
+    var pingStarted = false
+    beforeSleep.waitForPong = {
+        pingStarted = true
+        var replies = pong.stream.makeAsyncIterator()
+        _ = await replies.next()
+    }
+    defer {
+        pong.continuation.finish()
+        beforeSleep.finish()
+        afterWake.finish()
+    }
+
+    controller.connect(to: "server")
+    try await beforeSleep.waitForRegistration()
+    try await beforeSleep.deliver(SignalingMessage(.deviceList([online])))
+    date = sleepAt
+    controller.systemWillSleep()
+    #expect(controller.hostActivity(for: online).lastSeenOnline == sleepAt)
+
+    date = sleepAt.addingTimeInterval(3 * 60 * 60)
+    if wakesBeforeDisconnect {
+        controller.systemDidWake()
+        try #require(await waitFor(loopbackHangLimit) { pingStarted })
+    }
+    beforeSleep.finish()
+    try #require(await waitFor(loopbackHangLimit) { controller.listedHostsAreStale })
+    if !wakesBeforeDisconnect { controller.systemDidWake() }
+    clock.advance(to: 1)
+    try await afterWake.waitForRegistration()
+    try await afterWake.deliver(SignalingMessage(.deviceList([offline])))
+
+    let host = try #require(controller.listedHosts.first)
+    let activity = controller.hostActivity(for: host)
+    #expect(!host.online)
+    #expect(activity.lastSeenOnline == sleepAt)
+    #expect(activity.statusLabel(online: host.online, at: date) == "离线 · 上次在线 3 小时前")
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func preSleepRegistrationCannotReplaceTheLastKnownOnlineTime() async throws {
+    let connected = FakeSignalingConnection()
+    let registeringAtSleep = FakeSignalingConnection()
+    let afterWake = FakeSignalingConnection()
+    let clock = ReconnectClock()
+    let sleepAt = Date(timeIntervalSince1970: 1_000)
+    var date = sleepAt.addingTimeInterval(-60)
+    var connections = [connected, registeringAtSleep, afterWake].makeIterator()
+    let controller = ControllerSessionEngine(
+        name: "MacBook", installationID: "install-1", makePeer: { _, _ in AnswerPeer() },
+        makeConnection: { _ in connections.next() }, now: { clock.now }, sleepUntil: clock.sleep,
+        wallClock: { date }
+    )
+    let online = Device(role: .host, name: "Mac mini", installationID: "mini-1", online: true)
+    let offline = Device(role: .host, name: "Mac mini", installationID: "mini-1", online: false)
+    defer {
+        connected.finish()
+        registeringAtSleep.finish()
+        afterWake.finish()
+    }
+
+    controller.connect(to: "server")
+    try await connected.waitForRegistration()
+    try await connected.deliver(SignalingMessage(.deviceList([online])))
+    date = sleepAt
+    connected.finish()
+    try #require(await waitFor(loopbackHangLimit) { controller.listedHostsAreStale })
+    clock.advance(to: 1)
+    try await registeringAtSleep.waitForRegistration()
+    controller.systemWillSleep()
+
+    date = sleepAt.addingTimeInterval(3 * 60 * 60)
+    try await registeringAtSleep.deliver(SignalingMessage(.deviceList([online])))
+    registeringAtSleep.finish()
+    try #require(await waitFor(loopbackHangLimit) { controller.listedHostsAreStale })
+    controller.systemDidWake()
+    clock.advance(to: 2)
+    try await afterWake.waitForRegistration()
+    try await afterWake.deliver(SignalingMessage(.deviceList([offline])))
+
+    let host = try #require(controller.listedHosts.first)
+    #expect(!host.online)
+    #expect(controller.hostActivity(for: host).lastSeenOnline == sleepAt)
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func onlineHostResumesUpdatingAfterSignalingIsConfirmedOnWake() async throws {
+    let connection = FakeSignalingConnection()
+    let sleepAt = Date(timeIntervalSince1970: 1_000)
+    var date = sleepAt
+    let controller = ControllerSessionEngine(
+        name: "MacBook", installationID: "install-1", makePeer: { _, _ in AnswerPeer() },
+        makeConnection: { _ in connection }, wallClock: { date }
+    )
+    let online = Device(role: .host, name: "Mac mini", installationID: "mini-1", online: true)
+    let offline = Device(role: .host, name: "Mac mini", installationID: "mini-1", online: false)
+    let otherOnline = Device(role: .host, name: "Mac mini 2", installationID: "mini-2", online: true)
+    let otherOffline = Device(role: .host, name: "Mac mini 2", installationID: "mini-2", online: false)
+    let pong = AsyncStream.makeStream(of: Void.self)
+    connection.waitForPong = {
+        var replies = pong.stream.makeAsyncIterator()
+        _ = await replies.next()
+    }
+    defer {
+        pong.continuation.finish()
+        connection.finish()
+    }
+
+    controller.connect(to: "server")
+    try await connection.waitForRegistration()
+    try await connection.deliver(SignalingMessage(.deviceList([online, otherOnline])))
+    controller.systemWillSleep()
+
+    let wakeAt = sleepAt.addingTimeInterval(3 * 60 * 60)
+    date = wakeAt
+    controller.systemDidWake()
+    try await connection.deliver(SignalingMessage(.deviceList([online, otherOffline])))
+    #expect(controller.hostActivity(for: online).lastSeenOnline == sleepAt)
+    #expect(controller.hostActivity(for: otherOffline).lastSeenOnline == sleepAt)
+
+    pong.continuation.yield()
+    try #require(await waitFor(loopbackHangLimit) { controller.hostActivity(for: online).lastSeenOnline == wakeAt })
+    let offlineAt = wakeAt.addingTimeInterval(5 * 60)
+    date = offlineAt
+    try await connection.deliver(SignalingMessage(.deviceList([offline, otherOffline])))
+
+    let host = try #require(controller.listedHosts.first)
+    #expect(!host.online)
+    #expect(controller.hostActivity(for: host).lastSeenOnline == offlineAt)
+    #expect(controller.hostActivity(for: otherOffline).lastSeenOnline == sleepAt)
+}
+
 @MainActor private final class FakeSignalingConnection: SignalingConnection {
     private struct Delivery {
         let message: SignalingMessage
@@ -1288,6 +1434,7 @@ private struct TestSessionVideoSurface: NSViewRepresentable {
     var forward: SendSignalingMessage?
     var onClose: (() -> Void)?
     var waitForCloseReply: (() async -> Void)?
+    var waitForPong: (() async -> Void)?
 
     private let upgradesWebSocket: Bool
     private let onRun: @MainActor () -> Void
@@ -1314,6 +1461,10 @@ private struct TestSessionVideoSurface: NSViewRepresentable {
     func abort() {
         aborted = true
         finish()
+    }
+
+    func ping() async throws {
+        await waitForPong?()
     }
 
     func run(
