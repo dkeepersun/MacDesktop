@@ -701,6 +701,16 @@ private let panPicture = CGSize(width: 1000, height: 900)
     override var isKeyWindow: Bool { true }
 }
 
+@MainActor private final class NativeSpaceSettingsWindow: SessionWindow {
+    var isInNativeSpace = false
+
+    // Simulate the style AppKit reports after a Space transition, without opening a window.
+    override var styleMask: NSWindow.StyleMask {
+        get { isInNativeSpace ? super.styleMask.union(.fullScreen) : super.styleMask }
+        set { super.styleMask = newValue }
+    }
+}
+
 @MainActor private func settingsWindow(
     _ preferences: ControllerPreferences, defaults: UserDefaults, key: Bool = false
 ) -> SessionWindow {
@@ -729,6 +739,42 @@ private let panPicture = CGSize(width: 1000, height: 900)
     #expect(options.contains(.autoHideDock) == !(hidesDock || hidesMenuBar))
     #expect(options.contains(.hideMenuBar) == hidesMenuBar)
     #expect(options.contains(.autoHideMenuBar) == !hidesMenuBar)
+}
+
+@Test @MainActor func returningToNativeFullScreenAppliesTheLatestDockAndMenuBarSettings() {
+    _ = NSApplication.shared
+    let preferences = ControllerPreferences(defaults: isolatedDefaults())
+    let controller = ControllerSessionEngine(name: "MacBook", installationID: "window-test", makePeer: { _, _ in
+        throw CancellationError()
+    }, keyboard: SettingsKeyboard(), displaySleep: RecordingDisplaySleep())
+    let window = NativeSpaceSettingsWindow(contentRect: CGRect(x: 0, y: 0, width: 480, height: 270),
+                                            controller: controller, preferences: preferences)
+    let originalOptions = NSApp.presentationOptions
+    defer {
+        window.isInNativeSpace = false
+        window.close()
+        NSApp.presentationOptions = originalOptions
+    }
+
+    window.windowWillEnterFullScreen(Notification(name: NSWindow.willEnterFullScreenNotification, object: window))
+    window.isInNativeSpace = true
+    window.windowDidEnterFullScreen(Notification(name: NSWindow.didEnterFullScreenNotification, object: window))
+    NSApp.presentationOptions = [.autoHideDock, .autoHideMenuBar]
+    let becameKey = Notification(name: NSWindow.didBecomeKeyNotification, object: window)
+    let resignedKey = Notification(name: NSWindow.didResignKeyNotification, object: window)
+
+    window.windowDidResignKey(resignedKey)
+    preferences.fullScreenHidesDock = true
+    window.windowDidBecomeKey(becameKey)
+    #expect(NSApp.presentationOptions.contains([.hideDock, .autoHideMenuBar]))
+    #expect(!NSApp.presentationOptions.contains(.autoHideDock))
+
+    window.windowDidResignKey(resignedKey)
+    preferences.fullScreenHidesMenuBar = true
+    window.windowDidBecomeKey(becameKey)
+    #expect(NSApp.presentationOptions.contains([.hideDock, .hideMenuBar]))
+    #expect(!NSApp.presentationOptions.contains(.autoHideMenuBar))
+    #expect(window.presentation.fullScreenTopInset == (window.screen?.safeAreaInsets.top ?? 0))
 }
 
 // Fills the screen and hides the Dock for real, so it runs only when asked for.
