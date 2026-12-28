@@ -235,3 +235,140 @@ private func readArchiveFile(_ name: String, in archive: URL) async throws -> St
     await exporter.finishPendingWork()
     #expect(!errorPresented)
 }
+
+@Test(.timeLimit(.minutes(1))) @MainActor
+func periodicCheckpointReadsIncrementallyAndRetainsEarlierEntries() async throws {
+    let cache = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: cache) }
+    let start = Date(timeIntervalSince1970: 1_750_000_000)
+    let time = Mutex(start)
+    let requests = Mutex<[Date]>([])
+    let exporter = DiagnosticExporter(
+        role: .host, debugLog: RollingDebugLog(directory: cache),
+        now: { time.withLock { $0 } }, checkpointInterval: .milliseconds(10)
+    ) { subsystem, since in
+        let attempt = requests.withLock {
+            $0.append(since)
+            return $0.count
+        }
+        if attempt == 3 { throw CocoaError(.fileReadUnknown) }
+        let current = time.withLock { $0 }
+        return .system([
+            (-1_750.0, "expired connection", "info"),
+            (-120.0, "earlier connection", "info"),
+            (-1.0, "overlapping connection", "info"),
+            (20.0, "new connection", "info"),
+            (90.0, "connection during failed read", "info"),
+            (175.0, "inputEcho eventID=42", "debug"),
+        ].compactMap { offset, message, level in
+            let date = start.addingTimeInterval(offset)
+            guard (since...current).contains(date) else { return nil }
+            return DiagnosticLogEntry(date: date, subsystem: subsystem, category: "Signaling",
+                                      level: level, message: message)
+        })
+    }
+    let stopped = AsyncStream<Void>.makeStream()
+    var checkpointCount = 0
+    exporter.startCheckpointing {
+        checkpointCount += 1
+        switch checkpointCount {
+        case 1...4:
+            time.withLock { $0 = start.addingTimeInterval(TimeInterval(checkpointCount - 1) * 60) }
+            return .some(nil)
+        default:
+            stopped.continuation.finish()
+            return nil
+        }
+    }
+    for await _ in stopped.stream {}
+
+    let since = requests.withLock { $0 }
+    try #require(since.count == 4)
+    #expect(since[0] == start.addingTimeInterval(-1_800))
+    #expect(since[1] > since[0])
+    #expect(since[1] > start.addingTimeInterval(-120))
+    #expect(since[1] <= start.addingTimeInterval(-1))
+    #expect(since[3] == since[2])
+
+    let checkpoint = cache.appending(path: DiagnosticExporter.checkpointFileName)
+    let saved = try String(contentsOf: checkpoint, encoding: .utf8)
+    #expect(saved.contains("earlier connection"))
+    #expect(saved.components(separatedBy: "overlapping connection").count == 2)
+    #expect(saved.contains("new connection"))
+    #expect(saved.contains("connection during failed read"))
+    #expect(!saved.contains("expired connection"))
+    #expect(!saved.contains("inputEcho"))
+
+    let archive: URL = try await withCheckedThrowingContinuation { continuation in
+        exporter.startExport(
+            to: cache, version: "1.0", build: "1", sessionStatistics: nil,
+            appStatus: [], serverAddress: "localhost"
+        ) { continuation.resume(with: $0) }
+    }
+    #expect(requests.withLock { $0.last } == start.addingTimeInterval(180 - 1_800))
+    let unified = try await readArchiveFile("unified.log", in: archive)
+    #expect(unified.contains("earlier connection"))
+    #expect(unified.contains("inputEcho eventID=42"))
+}
+
+@Test @MainActor func checkpointSkipsRewritingWhenOnlyDebugLogsAreNew() async throws {
+    let cache = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: cache) }
+    let start = Date(timeIntervalSince1970: 1_750_000_000)
+    let time = Mutex(start)
+    let exporter = DiagnosticExporter(
+        role: .host, debugLog: RollingDebugLog(directory: cache), now: { time.withLock { $0 } }
+    ) { subsystem, _ in
+        .system([
+            .init(date: start, subsystem: subsystem, category: "Signaling", level: "info", message: "app started"),
+            .init(date: start.addingTimeInterval(30), subsystem: subsystem, category: "input", level: "debug",
+                  message: "inputEcho eventID=42"),
+        ])
+    }
+    await exporter.finishPendingWork()
+    let manager = FileManager.default
+    let checkpoint = cache.appending(path: DiagnosticExporter.checkpointFileName)
+    try manager.setAttributes([.modificationDate: start], ofItemAtPath: checkpoint.path)
+
+    time.withLock { $0 = start.addingTimeInterval(60) }
+    await exporter.finishPendingWork()
+
+    let attributes = try manager.attributesOfItem(atPath: checkpoint.path)
+    #expect(attributes[.modificationDate] as? Date == start)
+    let saved = try String(contentsOf: checkpoint, encoding: .utf8)
+    #expect(saved.contains("app started"))
+    #expect(!saved.contains("inputEcho"))
+}
+
+@Test @MainActor func checkpointKeepsReadProgressWhenWritingFails() async throws {
+    let cache = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: cache) }
+    let checkpoint = cache.appending(path: DiagnosticExporter.checkpointFileName)
+    let manager = FileManager.default
+    // A directory at the checkpoint path makes the first atomic file replacement fail.
+    try manager.createDirectory(at: checkpoint, withIntermediateDirectories: true)
+    let start = Date(timeIntervalSince1970: 1_750_000_000)
+    let time = Mutex(start)
+    let requests = Mutex<[Date]>([])
+    let exporter = DiagnosticExporter(
+        role: .host, debugLog: RollingDebugLog(directory: cache), now: { time.withLock { $0 } }
+    ) { subsystem, since in
+        requests.withLock { $0.append(since) }
+        let earlier = start.addingTimeInterval(-120)
+        guard earlier >= since else { return .system([]) }
+        return .system([
+            .init(date: earlier, subsystem: subsystem, category: "Signaling", level: "info", message: "app started"),
+        ])
+    }
+    await exporter.finishPendingWork()
+    try manager.removeItem(at: checkpoint)
+
+    time.withLock { $0 = start.addingTimeInterval(60) }
+    await exporter.finishPendingWork()
+
+    let since = requests.withLock { $0 }
+    try #require(since.count == 2)
+    #expect(since[1] > start.addingTimeInterval(-120))
+    let saved = try String(contentsOf: checkpoint, encoding: .utf8)
+    #expect(saved.contains("app started"))
+}

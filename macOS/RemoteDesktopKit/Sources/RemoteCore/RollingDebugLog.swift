@@ -18,29 +18,50 @@ public final class RollingDebugLog: Sendable {
         let bytes: Int
     }
 
+    private struct PendingBatch {
+        var records: [Record] = []
+        var flushScheduled = false
+    }
+
     package let directory: URL
     private let now: @Sendable () -> Date
     private let queue = DispatchQueue(label: "diagnostic-debug-log", qos: .utility)
-    private let pending = Mutex<[Record]>([])
+    private let pending = Mutex(PendingBatch())
     private let segments = Mutex<[Segment]?>(nil)
-    private let timer: any DispatchSourceTimer
+    private let cleanupTimer: any DispatchSourceTimer
 
     package init(directory: URL, now: @escaping @Sendable () -> Date = { .now }) {
         self.directory = directory
         self.now = now
-        timer = DispatchSource.makeTimerSource(queue: queue)
-        timer.setEventHandler { [weak self] in _ = try? self?.flush() }
-        timer.schedule(deadline: .now(), repeating: .seconds(1), leeway: .milliseconds(100))
-        timer.resume()
+        cleanupTimer = DispatchSource.makeTimerSource(queue: queue)
+        cleanupTimer.setEventHandler { [weak self] in
+            guard let self, FileManager.default.fileExists(atPath: self.directory.path) else { return }
+            _ = try? self.flush()
+        }
+        let cleanupInterval: DispatchTimeInterval = .seconds(60)
+        cleanupTimer.schedule(deadline: .now() + cleanupInterval, repeating: cleanupInterval, leeway: .seconds(5))
+        cleanupTimer.resume()
     }
 
-    deinit { timer.cancel() }
+    deinit { cleanupTimer.cancel() }
 
     package func record(_ message: String) {
         let record = Record(second: Self.second(now()), message: message)
-        pending.withLock {
-            if $0.count == Self.pendingLimit { $0.removeFirst(Self.pendingLimit / 4) }
-            $0.append(record)
+        let scheduleFlush = pending.withLock { batch in
+            if batch.records.count == Self.pendingLimit { batch.records.removeFirst(Self.pendingLimit / 4) }
+            batch.records.append(record)
+            guard !batch.flushScheduled else { return false }
+            batch.flushScheduled = true
+            return true
+        }
+        guard scheduleFlush else { return }
+        queue.asyncAfter(deadline: .now() + .seconds(1)) { [weak self] in
+            guard let self else { return }
+            let hasRecords = self.pending.withLock { batch in
+                batch.flushScheduled = false
+                return !batch.records.isEmpty
+            }
+            if hasRecords { _ = try? self.flush() }
         }
     }
 
@@ -102,10 +123,10 @@ public final class RollingDebugLog: Sendable {
                     try removeOldest()
                 }
 
-                let batch = pending.withLock { pending in
-                    let batch = pending
-                    pending = []
-                    return batch
+                let batch = pending.withLock { batch in
+                    let records = batch.records
+                    batch.records = []
+                    return records
                 }
                 let groups = Dictionary(grouping: batch.filter { $0.second >= cutoff }, by: \.second)
                 for (second, records) in groups.sorted(by: { $0.key < $1.key }) {
