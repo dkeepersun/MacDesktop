@@ -167,6 +167,8 @@ type session struct {
 	answered   bool
 	inputReady bool
 	inputCheck *deviceID
+	// This timer starts when a session kept for recovery loses its second endpoint.
+	offlineExpiry *offlineSessionExpiry
 	// What the controller reports about the session's path and quality (DKS-512); nil until then.
 	quality *sessionQuality
 	// relayBytes is what coturn relayed for the session's TURN credentials so far (DKS-514).
@@ -204,6 +206,8 @@ type signaling struct {
 	relayTraffic *relayTraffic
 	revision     string
 	changed      chan struct{}
+
+	offlineSessionTimeout time.Duration
 }
 
 func newSignaling(turn turnConfig) *signaling {
@@ -216,6 +220,8 @@ func newSignaling(turn turnConfig) *signaling {
 		thumbnailClock:    time.Now,
 		revision:          rand.Text(),
 		changed:           make(chan struct{}),
+		// The host ends its session after 10 minutes away from signaling (DKS-1914).
+		offlineSessionTimeout: 11 * time.Minute,
 	}
 }
 
@@ -537,6 +543,15 @@ func (s *signaling) register(p *peer, message *registration) error {
 	if previous != nil && previous.connectionOrder > p.connectionOrder {
 		return errStaleRegistration
 	}
+	now := time.Now()
+	if previous != nil {
+		// Registration may take the lock before an already due timer does.
+		for _, current := range previous.sessions {
+			if expiry := current.offlineExpiry; expiry != nil && !now.Before(expiry.deadline) {
+				s.expireOfflineSession(current)
+			}
+		}
+	}
 	if previous != nil && role == roleController {
 		// Share code grants belong to the connection (DKS-508), and the new one starts without any. End
 		// the sessions they allowed now, while they still stand so both ends are told, as disconnect
@@ -547,7 +562,7 @@ func (s *signaling) register(p *peer, message *registration) error {
 		name: message.Name, accountID: p.accountID, accountEmail: p.accountEmail,
 		protocolVersion: message.ProtocolVersion, appVersion: message.AppVersion,
 		osVersion: shownOSVersion(message), source: p.source,
-		lastSeen: time.Now().UTC(), peer: p,
+		lastSeen: now.UTC(), peer: p,
 		connectionOrder: p.connectionOrder, sessions: make(map[string]*session),
 	}
 	// An installation that signed in to another account keeps nothing from the old one.
@@ -587,11 +602,12 @@ func (s *signaling) register(p *peer, message *registration) error {
 		}
 		if sameAccount && resume != nil && resume.SessionID == current.id && resume.other(id) == current.other(id) {
 			if resume.EndReason != nil {
-				s.rememberEndedSession(current, *resume.EndReason)
+				s.rememberEndedSession(current, *resume.EndReason, time.Now())
 				s.removeSession(current)
 				continue
 			}
 			if current.resumable && (current.inputReady || current.answered) {
+				current.cancelOfflineExpiry()
 				s.confirmInputReady(current)
 				p.resume = nil
 				continue
@@ -727,7 +743,8 @@ func (s *signaling) disconnect(p *peer, interrupted bool) {
 	entry.sharedHosts = nil
 	entry.thumbnail = nil // the controllers' device lists show the host offline, which drops it there too
 	entry.peer = nil
-	entry.lastSeen = time.Now().UTC()
+	disconnectedAt := time.Now()
+	entry.lastSeen = disconnectedAt.UTC()
 	s.offlineDevices = append(s.offlineDevices, p.id)
 	reason := reasonHostDisconnected
 	if p.id.role == roleController {
@@ -744,7 +761,7 @@ func (s *signaling) disconnect(p *peer, interrupted bool) {
 	s.recordDevice(eventDeviceOffline, p.id, entry, p.source.IP, resultOK, offline)
 	entry.lastDisconnect = &deviceDisconnect{reason: reason, at: entry.lastSeen}
 	for _, current := range entry.sessions {
-		if interrupted && current.resumable && s.checkInputAfterDisconnect(current, p.id) {
+		if interrupted && current.resumable && s.keepSessionAfterDisconnect(current, p.id, disconnectedAt) {
 			continue
 		}
 		s.endSession(current, p.id, sessionEnded{

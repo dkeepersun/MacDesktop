@@ -78,19 +78,18 @@ type endedSession struct {
 // rememberEndedSession records a session that is ending, before its routing is removed, under
 // 最近会话 and as both devices' last disconnect. A session already gone from the routing was
 // recorded when it ended. The caller holds s.mu.
-func (s *signaling) rememberEndedSession(current *session, reason disconnectReason) {
+func (s *signaling) rememberEndedSession(current *session, reason disconnectReason, endedAt time.Time) {
 	host, controller := s.devices[current.host], s.devices[current.controller]
 	if host == nil || controller == nil || host.sessions[current.id] != current {
 		return
 	}
-	now := time.Now()
-	host.lastDisconnect = &deviceDisconnect{reason: reason, at: now}
-	controller.lastDisconnect = &deviceDisconnect{reason: reason, at: now}
+	host.lastDisconnect = &deviceDisconnect{reason: reason, at: endedAt}
+	controller.lastDisconnect = &deviceDisconnect{reason: reason, at: endedAt}
 	ended := endedSession{
 		host: current.host, controller: current.controller,
 		ControllerName: s.controllerName(current.controller, current.host), HostName: host.name,
 		ViaShareCode: host.accountID != controller.accountID,
-		StartedAt:    current.shownStart, EndedAt: now, Reason: reason,
+		StartedAt:    current.shownStart, EndedAt: endedAt, Reason: reason,
 		RelayBytes: current.relayBytes, credentialsIssued: current.startedAt,
 	}
 	if quality := current.quality; quality != nil {

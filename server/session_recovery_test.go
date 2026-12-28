@@ -28,6 +28,15 @@ func registerResumable(t *testing.T, socket *websocket.Conn, kind messageType, i
 
 func startResumableSession(t *testing.T, server *httptest.Server, hostDevice, controllerDevice device) (*websocket.Conn, *websocket.Conn, string) {
 	t.Helper()
+	host, controller, id := startAnsweredResumableSession(t, server, hostDevice, controllerDevice)
+	send(t, controller, inputChannelReady{envelope: envelope{Type: typeInputChannelReady}, SessionID: id})
+	requestSession(t, controller)
+	expect(t, controller, sessionRejected{envelope: envelope{Type: typeSessionRejected}, Reason: reasonHostBusy})
+	return host, controller, id
+}
+
+func startAnsweredResumableSession(t *testing.T, server *httptest.Server, hostDevice, controllerDevice device) (*websocket.Conn, *websocket.Conn, string) {
+	t.Helper()
 	host, controller := dialPeer(t, server), dialPeer(t, server)
 	registerResumable(t, controller, typeRegisterController, controllerDevice.InstallationID, controllerDevice.Name, "", "")
 	expectDeviceList(t, controller, controllerDevice)
@@ -37,10 +46,170 @@ func startResumableSession(t *testing.T, server *httptest.Server, hostDevice, co
 	answer := sessionDescription{envelope: envelope{Type: typeAnswer}, SessionID: id, SDP: "answer"}
 	send(t, controller, answer)
 	expect(t, host, answer)
-	send(t, controller, inputChannelReady{envelope: envelope{Type: typeInputChannelReady}, SessionID: id})
-	requestSession(t, controller)
-	expect(t, controller, sessionRejected{envelope: envelope{Type: typeSessionRejected}, Reason: reasonHostBusy})
 	return host, controller, id
+}
+
+func TestBothOfflineSessionMovesToRecentAndRecordsItsEnd(t *testing.T) {
+	const timeout = 500 * time.Millisecond
+	c := newConfiguredConsoleTest(t, func(s *signaling, _ *accountStore) {
+		s.offlineSessionTimeout = timeout
+	})
+	owner := c.signInAdmin()
+	host, controller, _ := startResumableSession(t, c.server,
+		device{Role: roleHost, InstallationID: "host-1", Name: "Mac mini", Online: true},
+		device{Role: roleController, InstallationID: "controller-1", Name: "MacBook", Online: true})
+	updates := openAdminUpdates(t, c.server)
+	revision := readAdminRevision(t, updates)
+	events := streamEvents(t, c, owner, "log&type=session.ended", nil)
+
+	host.CloseNow()
+	revision, page := expectAdminUpdate(t, c.server, updates, revision)
+	if row := consoleDeviceRow(t, page, "Mac mini"); !strings.Contains(row, ">离线</td>") {
+		t.Fatalf("host did not go offline: %s", row)
+	}
+	// The host can be offline for the entire grace period while the controller is still online.
+	time.Sleep(timeout)
+	if rows := adminSessionRows(t, readAdminPage(t, c.server)); len(rows) != 1 {
+		t.Fatalf("session ended while only the host was offline: %v", rows)
+	}
+
+	beforeOffline := time.Now()
+	controller.CloseNow()
+	revision, page = expectAdminUpdate(t, c.server, updates, revision)
+	afterOffline := time.Now()
+	if strings.Count(page, `class="status offline"`) != 2 || len(adminSessionRows(t, page)) != 1 {
+		t.Fatal("both endpoints should be offline with one current session during the grace period")
+	}
+	_, page = expectAdminUpdate(t, c.server, updates, revision)
+	if !strings.Contains(consoleSection(t, page, "sessions"), "当前没有会话。") {
+		t.Fatal("the expired session is still current")
+	}
+	recent := consoleSection(t, page, "recent-sessions")
+	ended := nextStreamed(t, events)
+	if ended.Time.Before(beforeOffline.Add(timeout)) || ended.Time.After(afterOffline.Add(timeout)) {
+		t.Errorf("event time %s is outside the deadline window from the second disconnect", ended.Time)
+	}
+	if ended.Reason != "网络中断" || !strings.Contains(ended.Detail, "时长 不到 1 分钟") {
+		t.Errorf("unexpected session end event: %+v", ended)
+	}
+	if !strings.Contains(recent, "<td>MacBook</td>") || !strings.Contains(recent, "<td>Mac mini</td>") ||
+		!strings.Contains(recent, `datetime="`+ended.Time.Format("2006-01-02T15:04:05.000Z07:00")+`" data-ended`) ||
+		!strings.Contains(recent, "<td>网络中断</td>") || !strings.Contains(recent, "<td>不到 1 分钟</td>") {
+		t.Errorf("recent session does not match its end event: %s", recent)
+	}
+}
+
+func TestEitherEndpointCanResumeBeforeBothOfflineTimeout(t *testing.T) {
+	const timeout = 500 * time.Millisecond
+	hostDevice := device{Role: roleHost, InstallationID: "host-1", Name: "Mac mini", Online: true}
+	controllerDevice := device{Role: roleController, InstallationID: "controller-1", Name: "MacBook", Online: true}
+	for _, returning := range []device{hostDevice, controllerDevice} {
+		t.Run(string(returning.Role), func(t *testing.T) {
+			s := newTestSignaling(turnConfig{})
+			s.offlineSessionTimeout = timeout
+			server := serveConsole(t, s)
+			host, controller, id := startResumableSession(t, server, hostDevice, controllerDevice)
+			rows := adminSessionRows(t, readAdminPage(t, server))
+			if len(rows) != 1 {
+				t.Fatalf("want one established session, got %v", rows)
+			}
+			started := rows[0].startedAt
+			updates := openAdminUpdates(t, server)
+			revision := readAdminRevision(t, updates)
+			host.CloseNow()
+			revision, _ = expectAdminUpdate(t, server, updates, revision)
+			controller.CloseNow()
+			revision, _ = expectAdminUpdate(t, server, updates, revision)
+
+			kind, other := typeRegisterHost, controllerDevice
+			if returning.Role == roleController {
+				kind, other = typeRegisterController, hostDevice
+			}
+			peer := dialPeer(t, server)
+			registerResumable(t, peer, kind, returning.InstallationID, returning.Name, id, other.InstallationID)
+			_, page := expectAdminUpdate(t, server, updates, revision)
+			if row := consoleDeviceRow(t, page, returning.Name); !strings.Contains(row, ">在线</td>") {
+				t.Fatalf("returning endpoint did not register: %s", row)
+			}
+			time.Sleep(timeout)
+			page = readAdminPage(t, server)
+			rows = adminSessionRows(t, page)
+			if len(rows) != 1 || !rows[0].startedAt.Equal(started) {
+				t.Fatalf("the resumed session should still be current with start %s, got %v", started, rows)
+			}
+			if !strings.Contains(consoleSection(t, page, "recent-sessions"), "还没有结束的会话。") {
+				t.Error("the resumed session was recorded as ended")
+			}
+		})
+	}
+}
+
+func TestExpiredOfflineSessionRejectsLateClaimsFromBothEndpoints(t *testing.T) {
+	s := newTestSignaling(turnConfig{})
+	s.offlineSessionTimeout = 20 * time.Millisecond
+	server := serveConsole(t, s)
+	hostDevice := device{Role: roleHost, InstallationID: "host-1", Name: "Mac mini", Online: true}
+	controllerDevice := device{Role: roleController, InstallationID: "controller-1", Name: "MacBook", Online: true}
+	host, controller, id := startAnsweredResumableSession(t, server, hostDevice, controllerDevice)
+	host.CloseNow()
+	controller.CloseNow()
+	waitForAdminPage(t, server, `data-ended>`)
+
+	ended := sessionEnded{envelope: envelope{Type: typeSessionEnded}, SessionID: id, Reason: reasonNetworkInterrupted}
+	controller = dialPeer(t, server)
+	registerResumable(t, controller, typeRegisterController, controllerDevice.InstallationID, controllerDevice.Name,
+		id, hostDevice.InstallationID)
+	expect(t, controller, ended)
+	offlineHost := hostDevice
+	offlineHost.Online = false
+	expectDeviceList(t, controller, controllerDevice, offlineHost)
+
+	host = dialPeer(t, server)
+	registerResumable(t, host, typeRegisterHost, hostDevice.InstallationID, hostDevice.Name, id, controllerDevice.InstallationID)
+	expect(t, host, ended)
+	expectDeviceList(t, controller, controllerDevice, hostDevice)
+	page := readAdminPage(t, server)
+	if rows := adminSessionRows(t, page); len(rows) != 0 {
+		t.Errorf("matching late claims restored the expired session: %v", rows)
+	}
+	if recent := consoleSection(t, page, "recent-sessions"); strings.Count(recent, `data-ended>`) != 1 {
+		t.Errorf("late claims changed the ended-session history: %s", recent)
+	}
+	if newID := startSession(t, host, controller); newID == id {
+		t.Error("a new session reused the expired ID")
+	}
+}
+
+func TestBothOfflineBeforeInputConfirmationKeepsSessionForResume(t *testing.T) {
+	server := serveConsole(t, newTestSignaling(turnConfig{}))
+	hostDevice := device{Role: roleHost, InstallationID: "host-1", Name: "Mac mini", Online: true}
+	controllerDevice := device{Role: roleController, InstallationID: "controller-1", Name: "MacBook", Online: true}
+	host, controller, id := startAnsweredResumableSession(t, server, hostDevice, controllerDevice)
+	rows := adminSessionRows(t, readAdminPage(t, server))
+	if len(rows) != 1 {
+		t.Fatalf("want one current session, got %v", rows)
+	}
+	started := rows[0].startedAt
+	updates := openAdminUpdates(t, server)
+	revision := readAdminRevision(t, updates)
+
+	controller.CloseNow()
+	expect(t, host, inputChannelProbe{envelope: envelope{Type: typeInputChannelProbe}, SessionID: id})
+	revision, _ = expectAdminUpdate(t, server, updates, revision)
+	host.CloseNow()
+	revision, page := expectAdminUpdate(t, server, updates, revision)
+	if rows := adminSessionRows(t, page); len(rows) != 1 {
+		t.Fatalf("the answered session should remain current while both endpoints are offline, got %v", rows)
+	}
+
+	// The host could use the input channel before either readiness message reached Go.
+	host = dialPeer(t, server)
+	registerResumable(t, host, typeRegisterHost, hostDevice.InstallationID, hostDevice.Name, id, controllerDevice.InstallationID)
+	_, page = expectAdminUpdate(t, server, updates, revision)
+	rows = adminSessionRows(t, page)
+	if len(rows) != 1 || !rows[0].startedAt.Equal(started) {
+		t.Fatalf("the returning host should keep the original session starting %s, got %v", started, rows)
+	}
 }
 
 func TestSignalingRecoveryKeepsEstablishedSession(t *testing.T) {
