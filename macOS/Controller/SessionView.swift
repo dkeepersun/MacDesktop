@@ -79,12 +79,17 @@ struct SessionWindowContent<Video: View, Permissions: View>: View {
     /// 「关闭窗口」 once the session is over (DKS-543). Nothing else closes the window when a session ends: it stays
     /// with 「重新连接」 and 「关闭窗口」 however the session ended, also after a reconnect that ran out (DKS-595).
     let closeWindow: () -> Void
+    var postAnnouncement: (String) -> Void = { AccessibilityNotification.Announcement($0).post() }
     @ViewBuilder let videoContent: () -> Video
     @ViewBuilder let permissions: () -> Permissions
 
     var body: some View {
+        let networkWarning = controller.state.active && controller.isNetworkUnstable ? "网络不稳定" : nil
+        let permissionWarning = controller.state == .disconnected(.hostAccessibilityMissing)
+            ? controller.hostPermissionError : nil
         SessionFileDropView(controller: controller) {
             SessionView(controller: controller, video: video, presentation: presentation,
+                        networkWarning: networkWarning,
                         isApplicationActive: isApplicationActive, closeWindow: closeWindow,
                         videoContent: videoContent, permissions: permissions)
         }
@@ -99,6 +104,9 @@ struct SessionWindowContent<Video: View, Permissions: View>: View {
                 .allowsHitTesting(false)
             }
         }
+        .onChange(of: networkWarning ?? permissionWarning, initial: true) { _, warning in
+            if let warning { postAnnouncement(warning) }
+        }
     }
 }
 
@@ -109,6 +117,7 @@ struct SessionView<Video: View, Permissions: View>: View {
     let controller: ControllerSessionEngine
     let video: WebRTCVideo
     @Bindable var presentation: SessionPresentation
+    let networkWarning: String?
     var isApplicationActive: () -> Bool = { NSApp.isActive }
     let closeWindow: () -> Void
     @ViewBuilder let videoContent: () -> Video
@@ -306,8 +315,8 @@ struct SessionView<Video: View, Permissions: View>: View {
     /// A corner notice until ICE recovers, in a window as in full screen (DKS-545); the window title also says
     /// 「· 网络不稳定」.
     @ViewBuilder private var networkNotice: some View {
-        if controller.state.active && controller.isNetworkUnstable {
-            Label("网络不稳定", systemImage: "wifi.exclamationmark")
+        if let networkWarning {
+            Label(networkWarning, systemImage: "wifi.exclamationmark")
                 .font(.callout.weight(.medium))
                 .foregroundStyle(.white)
                 .padding(.horizontal, 10)

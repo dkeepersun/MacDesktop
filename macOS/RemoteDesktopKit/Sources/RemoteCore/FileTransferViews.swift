@@ -15,12 +15,15 @@ public struct FileTransferRows: View {
             HStack(alignment: .center, spacing: 8) {
                 VStack(alignment: .leading, spacing: 3) {
                     let direction = progress.receiving ? "正在接收" : "正在发送"
-                    Text(progress.fileName.isEmpty ? direction : "\(direction) \(progress.fileName)")
+                    let title = progress.fileName.isEmpty ? direction : "\(direction) \(progress.fileName)"
+                    Text(title)
                         .lineLimit(1)
                         .truncationMode(.middle)
                         .help(progress.fileName)
                     if progress.totalBytes > 0 {
                         ProgressView(value: Double(progress.transferredBytes), total: Double(progress.totalBytes))
+                            .accessibilityLabel(Text(verbatim: title))
+                            .accessibilityHidden(progress.fileName.isEmpty)
                     }
                     Text(progress.statusDetail)
                         .font(.caption)

@@ -290,6 +290,10 @@ private struct KeyRemapTable: View {
 }
 
 private struct KeyChordEditor: View {
+    private static let modifierNames: [KeyChord.Modifiers: String] = [
+        .control: "Control", .option: "Option", .shift: "Shift", .command: "Command",
+    ]
+
     let title: String
     @Binding var chord: KeyChord
 
@@ -306,6 +310,7 @@ private struct KeyChordEditor: View {
                 .toggleStyle(.button)
                 .buttonStyle(.bordered)
                 .controlSize(.small)
+                .accessibilityLabel(Text(verbatim: Self.modifierNames[entry.modifier] ?? entry.symbol))
             }
             Picker(title, selection: $chord.key) {
                 ForEach(KeyChord.selectableKeys, id: \.self) { key in
