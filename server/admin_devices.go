@@ -29,7 +29,7 @@ type registeredDeviceSnapshot struct {
 	LastDisconnect *consoleDisconnect
 }
 
-// consoleDisconnect is a device's last disconnect as the console shows it.
+// consoleDisconnect is the immutable text and time of a session end or a device going offline.
 type consoleDisconnect struct {
 	Text string
 	At   time.Time
@@ -53,7 +53,7 @@ func (s *signaling) registeredDevices() []registeredDeviceSnapshot {
 		snapshot := registeredDeviceSnapshot{
 			Role: id.role, InstallationID: id.installationID, Name: entry.name, AppVersion: entry.appVersion,
 			ProtocolVersion: entry.protocolVersion, Online: entry.peer != nil, LastSeen: entry.lastSeen,
-			OSVersion: entry.osVersion, Source: entry.source,
+			OSVersion: entry.osVersion, Source: entry.source, LastDisconnect: entry.lastDisconnect,
 		}
 		if snapshot.Online && entry.reportsState {
 			var inUseBy string
@@ -61,9 +61,6 @@ func (s *signaling) registeredDevices() []registeredDeviceSnapshot {
 				inUseBy = controller.Name
 			}
 			snapshot.HostStatus = hostStatusShown(entry.status, inUseBy)
-		}
-		if last := entry.lastDisconnect; last != nil {
-			snapshot.LastDisconnect = &consoleDisconnect{Text: endReasonText(last.reason), At: last.at}
 		}
 		devices = append(devices, snapshot)
 	}

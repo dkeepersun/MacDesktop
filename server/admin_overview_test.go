@@ -258,6 +258,61 @@ func TestHostStatusLabelsAreTheControllersHostCardLabels(t *testing.T) {
 	}
 }
 
+func TestIdleDevicesShowNormalDisconnectInConsole(t *testing.T) {
+	for _, name := range []string{"Mac mini", "MacBook"} {
+		t.Run(name, func(t *testing.T) {
+			c := newConsoleTest(t)
+			owner := c.signInAdmin()
+			host, controller := connectTestDevices(t, c.server.URL)
+			connection := controller
+			if name == "Mac mini" {
+				connection = host
+			}
+			if err := connection.Close(websocket.StatusGoingAway, ""); err != nil {
+				t.Fatal(err)
+			}
+
+			deadline := time.Now().Add(5 * time.Second)
+			for {
+				_, page := c.get(owner, "/")
+				row := consoleDeviceRow(t, page, name)
+				if strings.Contains(row, `class="status offline"`) {
+					cell := regexp.MustCompile(`<td data-column="disconnect"[^>]*>[^<]*</td>`).FindString(row)
+					if !strings.Contains(cell, ">正常断开</td>") {
+						t.Errorf("device row does not show a normal disconnect: %s", cell)
+					}
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("device row did not go offline: %s", row)
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+		})
+	}
+}
+
+func TestDisconnectDuringSessionShowsSessionEndInConsole(t *testing.T) {
+	c := newConsoleTest(t)
+	owner := c.signInAdmin()
+	host, controller := connectTestDevices(t, c.server.URL)
+	id := startSession(t, host, controller)
+	if err := controller.Close(websocket.StatusGoingAway, ""); err != nil {
+		t.Fatal(err)
+	}
+	expect(t, host, sessionEnded{
+		envelope: envelope{Type: typeSessionEnded}, SessionID: id, Reason: reasonControllerDisconnected,
+	})
+
+	_, page := c.get(owner, "/")
+	for _, name := range []string{"Mac mini", "MacBook"} {
+		row := consoleDeviceRow(t, page, name)
+		if !regexp.MustCompile(`<td data-column="disconnect" title="[^"]+">控制端断开了会话</td>`).MatchString(row) {
+			t.Errorf("%s row does not show the session end: %s", name, row)
+		}
+	}
+}
+
 func TestEndedSessionsStayInRecentSessionsWithTheirReason(t *testing.T) {
 	c := newConsoleTest(t)
 	owner := c.signInAdmin()
@@ -307,7 +362,7 @@ func TestEndedSessionsStayInRecentSessionsWithTheirReason(t *testing.T) {
 	host.CloseNow()
 	receive[deviceList](t, controller)
 	_, page = c.get(owner, "/")
-	if device := consoleDeviceRow(t, page, "Mac mini"); !strings.Contains(device, ">网络中断</td>") {
+	if device := consoleDeviceRow(t, page, "Mac mini"); !strings.Contains(device, ">网络中断或心跳超时</td>") {
 		t.Errorf("host row does not show the network interruption: %s", device)
 	}
 }
