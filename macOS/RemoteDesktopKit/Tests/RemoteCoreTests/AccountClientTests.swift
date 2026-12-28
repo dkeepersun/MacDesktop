@@ -14,7 +14,7 @@ private func jsonObject(_ data: Data) throws -> NSDictionary {
 }
 
 /// Answers every request with one canned response and records what was sent.
-private final class FakeAccountTransport: AccountTransport, @unchecked Sendable {
+final class FakeAccountTransport: AccountTransport, @unchecked Sendable {
     private let lock = NSLock()
     private var recorded: [URLRequest] = []
     private let status: Int
@@ -101,8 +101,8 @@ private func mapsEveryServerErrorCode(code: String, status: Int, expected: Accou
 }
 
 @Test private func unreadableResponsesAndNetworkFailuresAreReported() async throws {
-    let html = FakeAccountTransport(status: 502, body: Data("<html>Bad Gateway</html>".utf8))
-    await #expect(throws: AccountError.unexpectedResponse(status: 502)) {
+    let html = FakeAccountTransport(status: 404, body: Data("<html>Not Found</html>".utf8))
+    await #expect(throws: AccountError.unexpectedResponse(status: 404)) {
         try await AccountClient(serverAddress: "desktop.example", transport: html)
             .login(email: "owner@example.com", password: "owner password", device: controllerDevice)
     }

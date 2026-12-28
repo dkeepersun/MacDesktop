@@ -92,6 +92,27 @@ private let server = "https://desktop.example:9443"
     #expect(storage.current == nil)
 }
 
+@Test(arguments: [
+    (Device.Role.host, 500, #"{"error":"internalError"}"#),
+    (.controller, 502, "<html>Bad Gateway</html>"),
+    (.controller, 599, #"{"error":"invalidCredentials"}"#),
+])
+@MainActor private func serverErrorsTellTheUserToRetryOrContactTheAdmin(
+    role: Device.Role, status: Int, body: String
+) async {
+    let device = AccountDevice(role: role, installationID: "test-device", name: "Test Mac")
+    let transport = FakeAccountTransport(status: status, body: Data(body.utf8))
+    let storage = MemoryCredentialStorage()
+    let signIn = AccountSignIn(device: device, serverAddress: server, storage: storage) { address in
+        AccountClient(serverAddress: address, transport: transport)
+    }
+
+    await signIn.signIn(email: "owner@example.com", password: "owner password")
+
+    #expect(signIn.state == .signedOut(reason: "Go 服务内部错误，请稍后再试或联系管理员。"))
+    #expect(storage.current == nil)
+}
+
 @Test @MainActor private func aKeychainFailureIsReportedInsteadOfPretendingToBeSignedIn() async {
     let storage = MemoryCredentialStorage()
     storage.failSaves = true

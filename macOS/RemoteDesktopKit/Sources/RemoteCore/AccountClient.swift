@@ -51,6 +51,7 @@ public enum AccountError: Error, Equatable, Sendable {
     case invalidCredentials
     case tooManyAttempts(retryAfterSeconds: Int?)
     case invalidServerAddress
+    case serviceError
     case unexpectedResponse(status: Int)
     case network(String)
 
@@ -64,6 +65,7 @@ public enum AccountError: Error, Equatable, Sendable {
         case let .tooManyAttempts(seconds):
             if let seconds { "尝试次数过多，请 \(max(1, (seconds + 59) / 60)) 分钟后再试。" } else { "尝试次数过多，请稍后再试。" }
         case .invalidServerAddress: "Go 服务地址不对。"
+        case .serviceError: "Go 服务内部错误，请稍后再试或联系管理员。"
         case let .network(description): "连不上 Go 服务：\(description)"
         }
     }
@@ -160,6 +162,8 @@ public struct AccountClient: Sendable {
     }
 
     private static func error(status: Int, data: Data, response: HTTPURLResponse) -> AccountError {
+        if (500..<600).contains(status) { return .serviceError }
+
         let code = (try? JSONDecoder().decode(ErrorResponse.self, from: data))?.error
         switch code {
         case "invalidRequest": return .invalidRequest
