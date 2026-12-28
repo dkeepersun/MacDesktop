@@ -125,6 +125,12 @@ class SessionWindow: NSWindow, NSWindowDelegate {
                                               hidesMenuBar: preferences.fullScreenHidesMenuBar)
     }
 
+    private func nativeFullScreenPresentationOptions(replacing options: NSApplication.PresentationOptions)
+        -> NSApplication.PresentationOptions {
+        options.subtracting([.hideDock, .hideMenuBar, .autoHideDock, .autoHideMenuBar, .autoHideToolbar])
+            .union(.fullScreen).union(fullScreenPresentationOptions)
+    }
+
     private func fullScreenTopInset(on screen: NSScreen?) -> CGFloat {
         let notch = screen?.safeAreaInsets.top ?? 0
         // An auto-hidden menu bar slides over the top of the picture.
@@ -232,8 +238,7 @@ class SessionWindow: NSWindow, NSWindowDelegate {
 
     func window(_ window: NSWindow, willUseFullScreenPresentationOptions proposed: NSApplication.PresentationOptions)
         -> NSApplication.PresentationOptions {
-        proposed.subtracting([.hideDock, .hideMenuBar, .autoHideDock, .autoHideMenuBar, .autoHideToolbar])
-            .union(.fullScreen).union(fullScreenPresentationOptions)
+        nativeFullScreenPresentationOptions(replacing: proposed)
     }
 
     func windowWillEnterFullScreen(_ notification: Notification) {
@@ -271,8 +276,23 @@ class SessionWindow: NSWindow, NSWindowDelegate {
     }
 
     func windowDidBecomeKey(_ notification: Notification) {
-        if fillsCurrentSpace { NSApp.presentationOptions = fullScreenPresentationOptions }
+        refreshFullScreenPresentation()
         onKeyChanged(true)
+    }
+
+    private func refreshFullScreenPresentation() {
+        guard !transitioningFullScreen, fillsCurrentSpace || styleMask.contains(.fullScreen) else { return }
+        // AppKit asks for native presentation options on entry. Settings can change while another window is key.
+        let currentOptions = NSApp.presentationOptions
+        let options = fillsCurrentSpace ? fullScreenPresentationOptions
+            : nativeFullScreenPresentationOptions(replacing: currentOptions)
+        if options != currentOptions { NSApp.presentationOptions = options }
+
+        let inset = fullScreenTopInset(on: screen)
+        if inset != presentation.fullScreenTopInset {
+            presentation.fullScreenTopInset = inset
+            reportFullScreenPicture()
+        }
     }
 
     func windowDidResignKey(_ notification: Notification) {
