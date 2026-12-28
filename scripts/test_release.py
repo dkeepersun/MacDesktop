@@ -88,9 +88,22 @@ class ReleaseTest(unittest.TestCase):
     def builds(self):
         return [call for call in self.calls("xcodebuild") if "-showBuildSettings" not in call]
 
+    def test_build_settings_failure_reports_xcode_error_and_stops_before_building(self):
+        error = ("xcodebuild: error: Could not resolve package dependencies:\n"
+                 "    The repository could not be reached.\n")
+        result = self.release(TEST_BUILD_SETTINGS_STDERR=error, TEST_BUILD_SETTINGS_EXIT="74")
+        self.assertEqual(result.returncode, 74)
+        self.assertEqual(result.stdout, "")
+        self.assertTrue(result.stderr.startswith(error), result.stderr)
+        self.assertIn("读不了 Xcode 构建设置，没有构建任何东西", result.stderr)
+        self.assertEqual(self.builds(), [])
+
     def test_release_writes_the_apps_installers_server_packages_and_checksums(self):
-        result = self.release()
+        warning = "xcodebuild: warning: Using the first of multiple matching destinations."
+        result = self.release(TEST_BUILD_SETTINGS_STDERR=f"{warning}\n")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn(warning, result.stdout)
+        self.assertNotIn(warning, result.stderr)
         release = self.root / "dist/releases/2.3.4"
         self.assertEqual(sorted(item.name for item in release.iterdir()), RELEASE_FILES)
         checked = subprocess.run(["shasum", "-a", "256", "-c", "SHA256SUMS"], cwd=release, check=True,

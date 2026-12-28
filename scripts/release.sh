@@ -63,7 +63,12 @@ if [[ $ci == yes ]]; then
     printf 'release: --ci 不读钥匙串里的 EdDSA 私钥，不生成 appcast\n'
 else
     settings=$(xcodebuild -project "$repo_root/macOS/RemoteDesktop.xcodeproj" -scheme Host -configuration Release \
-        -showBuildSettings 2>/dev/null)
+        -showBuildSettings 2>"$work/build-settings.err") || {
+        settings_status=$?
+        cat "$work/build-settings.err" >&2
+        printf 'release: 读不了 Xcode 构建设置，没有构建任何东西\n' >&2
+        exit "$settings_status"
+    }
     setting() {
         awk -v name="$1" '$1 == name && $2 == "=" && !found++ { print $3 }' <<<"$settings"
     }
