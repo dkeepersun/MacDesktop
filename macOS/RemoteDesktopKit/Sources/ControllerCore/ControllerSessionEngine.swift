@@ -60,7 +60,9 @@ enum MouseInputDropReason: String {
     /// sent says there are none.
     public var hostListEmptyState: HostListEmptyState? {
         guard listedHosts.isEmpty else { return nil }
-        return signalingReady ? .noHosts : .waitingForGoService
+        if signalingReady { return .noHosts }
+        let (tone, message) = serverStatus.mainWindowRow
+        return tone == .failed ? .goServiceUnavailable(message) : .waitingForGoService
     }
     public func hostActivity(for host: Device) -> ControllerHostActivity {
         hostHistory[host.installationID, default: ControllerHostActivity()]

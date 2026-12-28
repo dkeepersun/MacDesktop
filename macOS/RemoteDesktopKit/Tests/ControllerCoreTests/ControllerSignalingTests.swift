@@ -9783,6 +9783,69 @@ private enum RestoreLeftIdle: CaseIterable {
     #expect(controller.hostListEmptyState == .noHosts)
 }
 
+@Test(.timeLimit(.minutes(1)), arguments: [
+    (SignalingExit.replaced, "连不上 Go 服务：控制端已在另一处连接"),
+    (.upgradeRequired(minimumAppVersion: "2.0"), "需要更新控制端：请升级到 2.0 或更高版本"),
+])
+@MainActor func anEmptyMainWindowShowsTheFailureWhenSignalingStopsRetrying(
+    failure: SignalingExit, message: String
+) async throws {
+    let account = makeControllerAccount(await signedInKeychain())
+    let sockets = StartupSockets()
+    defer { sockets.finishAll() }
+    let controller = makeAccountController(account) { sockets.make() }
+    controller.connect(to: accountServer)
+    try #require(await eventually { sockets.created.count == 1 })
+    var connection = sockets.created[0]
+    try await connection.waitForRegistration()
+    try await connection.deliver(SignalingMessage(.deviceList([])))
+    #expect(controller.startupPhase == .ready)
+    #expect(controller.hostListEmptyState == .noHosts)
+
+    if failure == .replaced {
+        // The first replacement still retries; a second one within ten seconds stops it.
+        connection.finish(throwing: .replaced)
+        try #require(await eventually { sockets.created.count == 2 })
+        #expect(controller.hostListEmptyState == .waitingForGoService)
+        connection = sockets.created[1]
+        try await connection.waitForRegistration()
+    }
+
+    connection.finish(throwing: failure)
+    try #require(await eventually { controller.serverStatus.mainWindowRow.tone == .failed })
+    #expect(controller.startupPhase == .ready)
+    #expect(controller.serverStatus.mainWindowRow.text == message)
+    #expect(controller.hostListEmptyState == .goServiceUnavailable(message))
+}
+
+@Test(.timeLimit(.minutes(1))) @MainActor func anEmptyMainWindowKeepsWaitingThroughARetryableFailure() async throws {
+    let account = makeControllerAccount(await signedInKeychain())
+    let sockets = StartupSockets()
+    defer { sockets.finishAll() }
+    let clock = ReconnectClock()
+    let controller = makeAccountController(account, clock: clock) { sockets.make() }
+    controller.connect(to: accountServer)
+    try #require(await eventually { sockets.created.count == 1 })
+    try await sockets.created[0].waitForRegistration()
+    try await sockets.created[0].deliver(SignalingMessage(.deviceList([])))
+
+    sockets.created[0].finish()
+    try #require(await eventually { controller.serverStatus == .reconnecting })
+    #expect(controller.hostListEmptyState == .waitingForGoService)
+
+    clock.advance(to: 1)
+    try #require(await eventually { sockets.created.count == 2 })
+    sockets.created[1].finish(throwing: NWError.posix(.ETIMEDOUT))
+    try #require(await eventually { controller.serverStatus == .failed(.network(.timeout)) })
+    #expect(controller.hostListEmptyState == .waitingForGoService)
+
+    clock.advance(to: 9)
+    try #require(await eventually { sockets.created.count == 3 })
+    try await sockets.created[2].waitForRegistration()
+    try await sockets.created[2].deliver(SignalingMessage(.deviceList([])))
+    #expect(controller.hostListEmptyState == .noHosts)
+}
+
 /// B2: the kept list belongs to the sign-in and the Go service: signing out or another address forgets it.
 @Test(.timeLimit(.minutes(1)), arguments: [false, true])
 @MainActor func signingOutOrAnotherGoServiceForgetsTheKeptHostList(changesAddress: Bool) async throws {
@@ -9804,13 +9867,18 @@ private enum RestoreLeftIdle: CaseIterable {
     }
     #expect(controller.listedHosts.isEmpty)
     #expect(!controller.listedHostsAreStale)
-    #expect(controller.hostListEmptyState == .waitingForGoService)
+    #expect(controller.startupPhase.window == .signIn)
 }
 
-/// B2: a registration the Go service refuses for good after the connection was lost (a rejected credential, a
-/// removed device, no account) forgets the kept list too: this installation may no longer see those hosts.
-@Test(.timeLimit(.minutes(1)), arguments: [SignalingExit.credentialRejected, .deviceRemoved, .accountRequired])
-@MainActor func aRefusedRegistrationForgetsTheKeptHostList(refusal: SignalingExit) async throws {
+/// B2: these registration refusals forget the kept list because this installation may no longer see those hosts.
+@Test(.timeLimit(.minutes(1)), arguments: [
+    (SignalingExit.credentialRejected, HostListEmptyState.goServiceUnavailable("连不上 Go 服务：登录已失效，请重新登录")),
+    (.deviceRemoved, .waitingForGoService),
+    (.accountRequired, .goServiceUnavailable("连不上 Go 服务：需要登录账号")),
+])
+@MainActor func aRefusedRegistrationForgetsTheKeptHostList(
+    refusal: SignalingExit, emptyState: HostListEmptyState
+) async throws {
     let account = makeControllerAccount(await signedInKeychain())
     let sockets = StartupSockets()
     defer { sockets.finishAll() }
@@ -9829,7 +9897,7 @@ private enum RestoreLeftIdle: CaseIterable {
     try #require(await eventually { if case .failed = controller.serverStatus { true } else { false } })
     #expect(controller.listedHosts.isEmpty)
     #expect(!controller.listedHostsAreStale)
-    #expect(controller.hostListEmptyState == .waitingForGoService)
+    #expect(controller.hostListEmptyState == emptyState)
 }
 
 /// B2: signing in with another account shows none of the previous account's kept hosts, not even before the new
