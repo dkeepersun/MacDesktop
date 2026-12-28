@@ -189,6 +189,9 @@ struct ControllerMainWindow: View {
                     Text("连上之后，这里列出同一账号下的主机。")
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+            case let .goServiceUnavailable(message):
+                ContentUnavailableView(message, systemImage: "exclamationmark.triangle")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             case nil:
                 ScrollView {
                     TimelineView(.periodic(from: .now, by: 60)) { timeline in

@@ -28,6 +28,8 @@ public struct SessionEndScreen: Equatable, Sendable {
 public enum HostListEmptyState: Equatable, Sendable {
     /// The Go service sent the account's host list, and it is empty: the window explains how to add a host.
     case noHosts
-    /// No host list yet from this sign-in: the controller is still connecting to the Go service.
+    /// Waiting for the Go service to connect and send a host list.
     case waitingForGoService
+    /// The controller stopped retrying. Show the same failure message as the status bar.
+    case goServiceUnavailable(String)
 }
