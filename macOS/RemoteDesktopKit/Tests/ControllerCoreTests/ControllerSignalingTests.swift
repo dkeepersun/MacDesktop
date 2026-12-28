@@ -5,6 +5,7 @@ import CoreVideo
 import Foundation
 import HostCore
 import Network
+import Observation
 import OSLog
 import RemoteCore
 import Security
@@ -1521,6 +1522,48 @@ private func echo(for input: InputMessage) -> InputMessage {
     #expect(fixture.controller.canSendShortcut(.inputSource))
 }
 
+@Test(.timeLimit(.minutes(1))) @MainActor func shortcutAvailabilityIgnoresOrdinaryTyping() async throws {
+    let keyboard = FakeKeyboardTap()
+    let fixture = try await ControllerFixture(keyboard: keyboard)
+    defer { fixture.connection.finish() }
+    try await fixture.startFocusedSession()
+    let controller = fixture.controller
+
+    let ordinaryKeyChangedAvailability = Mutex(false)
+    let availableWhileTyping = withObservationTracking {
+        controller.canSendShortcut(.inputSource)
+    } onChange: {
+        ordinaryKeyChangedAvailability.withLock { $0 = true }
+    }
+    #expect(availableWhileTyping)
+    #expect(keyboard.key("KeyA"))
+    #expect(keyboard.key("KeyA", down: false))
+    #expect(!ordinaryKeyChangedAvailability.withLock { $0 })
+
+    let shortcutKeyPressed = Mutex(false)
+    let availableBeforePress = withObservationTracking {
+        controller.canSendShortcut(.inputSource)
+    } onChange: {
+        shortcutKeyPressed.withLock { $0 = true }
+    }
+    #expect(availableBeforePress)
+    #expect(keyboard.key("Space"))
+    #expect(shortcutKeyPressed.withLock { $0 })
+
+    let shortcutKeyReleased = Mutex(false)
+    let availableWhileHeld = withObservationTracking {
+        controller.canSendShortcut(.inputSource)
+    } onChange: {
+        shortcutKeyReleased.withLock { $0 = true }
+    }
+    #expect(!availableWhileHeld)
+    #expect(keyboard.key("Space", repeatKey: true))
+    #expect(!shortcutKeyReleased.withLock { $0 })
+    #expect(keyboard.key("Space", down: false))
+    #expect(shortcutKeyReleased.withLock { $0 })
+    #expect(controller.canSendShortcut(.inputSource))
+}
+
 @Test(.timeLimit(.minutes(1))) @MainActor func hoverUsesPointerOnlyWhileItIsOpen() async throws {
     let fixture = try await ControllerFixture()
     defer { fixture.connection.finish() }
@@ -2552,6 +2595,7 @@ private func echo(for input: InputMessage) -> InputMessage {
     #expect(keyboard.key("MetaLeft"))
     fixture.peer.rejectOnce = .keyDown("KeyQ")
     #expect(keyboard.key("KeyQ"))
+    #expect(!fixture.controller.canSendShortcut(.lockScreen))
     fixture.peer.rejectOnce = .releaseAll
     if losesFocus {
         fixture.controller.setSessionWindowFocused(false)
@@ -2560,6 +2604,7 @@ private func echo(for input: InputMessage) -> InputMessage {
     }
 
     #expect(await fixture.peer.waitForInput(.releaseAll) == InputMessage(2, .releaseAll))
+    #expect(fixture.controller.canSendShortcut(.lockScreen))
     #expect(fixture.peer.inputSent == [InputMessage(1, .keyDown("MetaLeft")), InputMessage(2, .releaseAll)])
 }
 
