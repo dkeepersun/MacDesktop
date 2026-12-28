@@ -221,6 +221,7 @@ private final class ControllerAppDelegate: NSObject, NSApplicationDelegate {
     let preferences: ControllerPreferences
     let updates: ControllerUpdates
     var sessionWindow: SessionWindow?
+    private var powerObservers: [any NSObjectProtocol] = []
     private enum Termination { case running, closingLastWindow, quitting, ready }
     private var termination = Termination.running
     var isTerminating: Bool { termination != .running }
@@ -285,6 +286,18 @@ private final class ControllerAppDelegate: NSObject, NSApplicationDelegate {
         video.onPictureReadyChanged = { [weak controller] ready in controller?.setSessionPictureReady(ready) }
         NotificationCenter.default.addObserver(self, selector: #selector(windowWillClose),
                                                name: NSWindow.willCloseNotification, object: nil)
+        let workspace = NSWorkspace.shared
+        let notifications = workspace.notificationCenter
+        powerObservers = [
+            notifications.addObserver(forName: NSWorkspace.willSleepNotification, object: workspace, queue: .main) {
+                [weak controller] _ in
+                MainActor.assumeIsolated { controller?.systemWillSleep() }
+            },
+            notifications.addObserver(forName: NSWorkspace.didWakeNotification, object: workspace, queue: .main) {
+                [weak controller] _ in
+                MainActor.assumeIsolated { controller?.systemDidWake() }
+            },
+        ]
     }
 
     private static func fileTransfers(for preferences: ControllerPreferences) -> FileTransferConfiguration {
@@ -332,6 +345,10 @@ private final class ControllerAppDelegate: NSObject, NSApplicationDelegate {
             return controller.sessionDiagnosticsText
         }
         updates.start()
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        powerObservers.forEach(NSWorkspace.shared.notificationCenter.removeObserver)
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
