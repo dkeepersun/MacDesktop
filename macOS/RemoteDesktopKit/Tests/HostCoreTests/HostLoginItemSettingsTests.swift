@@ -149,7 +149,7 @@ private let movedFrom = FileManager.default.homeDirectoryForCurrentUser
     #expect(access.actions == [.register, .unregister, .unregister, .register])
 }
 
-@Test @MainActor func hostReportsALoginItemLostWhileReregistering() throws {
+@Test @MainActor func hostRetriesALoginItemLostWhileReregisteringOnNextLaunch() throws {
     let defaults = MemoryDefaults()
     let access = RecordingLoginItemAccess()
     HostLoginItemSettings(access: access, defaults: defaults, bundlePath: movedFrom).launchSignedIn()
@@ -162,6 +162,56 @@ private let movedFrom = FileManager.default.homeDirectoryForCurrentUser
     #expect(access.actions == [.register, .unregister, .register])
     #expect(!moved.isEnabled)
     #expect(moved.updateFailed)
+
+    let diskImage = HostLoginItemSettings(access: access, defaults: defaults,
+                                         bundlePath: "/Volumes/MacDesktop Host/MacDesktop Host.app")
+    diskImage.launchSignedIn()
+    #expect(access.actions == [.register, .unregister, .register])
+
+    let stillFailing = HostLoginItemSettings(access: access, defaults: defaults, bundlePath: installed)
+    stillFailing.launchSignedIn()
+    #expect(access.actions == [.register, .unregister, .register, .register])
+    #expect(stillFailing.updateFailure?.message == "未能注册开机自动启动。")
+
+    access.statusAfterRegister = .enabled
+    access.registrationFails = false
+    let recovered = HostLoginItemSettings(access: access, defaults: defaults, bundlePath: installed)
+    recovered.launchSignedIn()
+    #expect(access.actions == [.register, .unregister, .register, .register, .register])
+    #expect(recovered.isEnabled)
+    #expect(recovered.updateFailure == nil)
+
+    access.status = .notRegistered
+    let disabledInSystemSettings = HostLoginItemSettings(access: access, defaults: defaults, bundlePath: installed)
+    disabledInSystemSettings.launchSignedIn()
+    #expect(!disabledInSystemSettings.isEnabled)
+    #expect(access.actions == [.register, .unregister, .register, .register, .register])
+}
+
+@Test(arguments: [false, true])
+@MainActor func hostKeepsTheLoginItemAfterAnInterruptedReregistration(approvedBeforeLaunch: Bool) {
+    let defaults = MemoryDefaults()
+    let access = RecordingLoginItemAccess()
+    HostLoginItemSettings(access: access, defaults: defaults, bundlePath: movedFrom).launchSignedIn()
+    access.statusAfterRegister = .notRegistered
+    access.registrationFails = true
+    HostLoginItemSettings(access: access, defaults: defaults, bundlePath: installed).launchSignedIn()
+
+    // macOS accepted the registration before the host could record the result.
+    access.status = approvedBeforeLaunch ? .enabled : .requiresApproval
+    access.statusAfterRegister = .enabled
+    access.registrationFails = false
+    let reopenedPath = approvedBeforeLaunch ? installed : movedFrom
+    let reopened = HostLoginItemSettings(access: access, defaults: defaults, bundlePath: reopenedPath)
+    reopened.launchSignedIn()
+    #expect((reopened.approvalPrompt != nil) == !approvedBeforeLaunch)
+    #expect(access.actions == [.register, .unregister, .register])
+
+    access.status = .enabled
+    let approved = HostLoginItemSettings(access: access, defaults: defaults, bundlePath: installed)
+    approved.launchSignedIn()
+    #expect(approved.isEnabled)
+    #expect(access.actions == [.register, .unregister, .register])
 }
 
 @Test @MainActor func hostLoginItemToggleTracksSystemStatusAndOffersApproval() throws {
