@@ -499,10 +499,11 @@ final class FileDropSurface<Content: View>: NSView {
 }
 
 /// The session's figures: the five the admin console also shows, and the rest after 「显示全部」 (DKS-545).
-private struct SessionStatisticsOverlay: View {
+struct SessionStatisticsOverlay: View {
     let controller: ControllerSessionEngine
     @Bindable var presentation: SessionPresentation
-    @State private var copied = false
+    var copyText: @MainActor (String) async -> Bool = { await SystemClipboard.general.copyText($0) }
+    @State private var copiedUntil: ContinuousClock.Instant?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -517,9 +518,12 @@ private struct SessionStatisticsOverlay: View {
                     Button(presentation.showsAllStatistics ? "收起" : "显示全部") {
                         presentation.showsAllStatistics.toggle()
                     }
-                    Button(copied ? "已复制诊断信息" : "复制诊断信息") {
+                    Button(copiedUntil == nil ? "复制诊断信息" : "已复制诊断信息") {
                         guard let text = controller.sessionDiagnosticsText else { return }
-                        Task { copied = await SystemClipboard.general.copyText(text) }
+                        Task {
+                            guard await copyText(text) else { return }
+                            copiedUntil = .now + .seconds(2)
+                        }
                     }
                 }
                 .controlSize(.small)
@@ -536,6 +540,12 @@ private struct SessionStatisticsOverlay: View {
             RoundedRectangle(cornerRadius: 8)
                 .fill(.regularMaterial)
                 .allowsHitTesting(false)
+        }
+        .task(id: copiedUntil) { [copiedUntil] in
+            guard let copiedUntil else { return }
+            do { try await Task.sleep(until: copiedUntil, clock: .continuous) } catch { return }
+            guard !Task.isCancelled, self.copiedUntil == copiedUntil else { return }
+            self.copiedUntil = nil
         }
     }
 

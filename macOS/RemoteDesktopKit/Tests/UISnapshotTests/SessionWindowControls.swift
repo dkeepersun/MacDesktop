@@ -307,6 +307,60 @@ extension SessionControlBar {
         #expect(all.buttons.contains("复制诊断信息"))
     }
 
+    @Test(arguments: [false, true])
+    func theDiagnosticsCopyConfirmationExpiresAfterTwoSeconds(copyAgain: Bool) async throws {
+        let fixture = ControllerFixture()
+        defer { fixture.finish() }
+        try await fixture.connect(hosts: [host])
+        try await fixture.startSession(with: host)
+        fixture.peer.statistics = Self.statistics(seconds: 1)
+        _ = await fixture.controller.sampleStatistics()
+        fixture.peer.statistics = Self.statistics(seconds: 2)
+        _ = await fixture.controller.sampleStatistics()
+        try await Snapshot.oneAtATime {
+            Accessibility.enable()
+            var copiedText: String?
+            var copiedAt: ContinuousClock.Instant?
+            let presentation = SessionPresentation(defaults: fixture.defaults)
+            let overlay = SessionStatisticsOverlay(controller: fixture.controller, presentation: presentation) { text in
+                copiedText = text
+                copiedAt = .now
+                return true
+            }
+            let content = NSHostingView(rootView: overlay.frame(width: 320, height: 180))
+            let window = SnapshotWindow(contentRect: CGRect(origin: .zero, size: content.fittingSize),
+                                        styleMask: [.borderless], backing: .buffered, defer: true)
+            window.contentView = content
+            defer { window.contentView = nil }
+            try await settle(content)
+
+            @MainActor func button(_ title: String) -> Accessibility.Control? {
+                content.layoutSubtreeIfNeeded()
+                return Accessibility.control(.button, title, in: content)
+            }
+
+            let copy = try #require(button("复制诊断信息"))
+            #expect(copy.element.accessibilityPerformPress?() == true)
+            try await waitUntil { button("已复制诊断信息") != nil }
+            #expect(copiedText?.contains("WebRTC RTT：4 ms") == true)
+
+            if copyAgain {
+                let firstCopyTime = try #require(copiedAt)
+                try await Task.sleep(until: firstCopyTime + .seconds(1), clock: .continuous)
+                fixture.peer.statistics = Self.statistics(seconds: 3, roundTripTime: 0.020)
+                _ = await fixture.controller.sampleStatistics()
+                let copy = try #require(button("已复制诊断信息"))
+                #expect(copy.element.accessibilityPerformPress?() == true)
+                try await waitUntil { copiedAt != firstCopyTime }
+                #expect(copiedText?.contains("WebRTC RTT：20 ms") == true)
+            }
+            let successTime = try #require(copiedAt)
+
+            try await waitUntil(timeout: .seconds(3)) { button("复制诊断信息") != nil }
+            #expect(successTime.duration(to: .now) >= .seconds(2))
+        }
+    }
+
     /// In the keyboard popover a switch says whether keys go to the host; the shortcut is written under it.
     @Test func theKeyboardPopoverHasASwitchForForwarding() async throws {
         let fixture = ControllerFixture()
@@ -416,12 +470,12 @@ extension SessionControlBar {
                                             trackingNumber: 0, userData: nil))
     }
 
-    private static func statistics(seconds: Double) -> PeerStatistics {
+    private static func statistics(seconds: Double, roundTripTime: Double = 0.004) -> PeerStatistics {
         PeerStatistics(
             inboundVideo: .init(id: "video", timestampSeconds: seconds, framesPerSecond: 58,
                                 framesDecoded: 58 * seconds, bytesReceived: 1_500_000 * seconds,
                                 packetsReceived: 1_300 * seconds, packetsLost: 0),
-            selectedCandidatePair: .init(localType: .host, remoteType: .host, roundTripTimeSeconds: 0.004)
+            selectedCandidatePair: .init(localType: .host, remoteType: .host, roundTripTimeSeconds: roundTripTime)
         )
     }
 }
