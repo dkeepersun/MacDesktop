@@ -9783,6 +9783,41 @@ private enum RestoreLeftIdle: CaseIterable {
     #expect(controller.hostListEmptyState == .noHosts)
 }
 
+@Test(.timeLimit(.minutes(1))) @MainActor func staleHostListUsesPlainPreviewsUntilTheNextList() async throws {
+    let sockets = StartupSockets()
+    defer { sockets.finishAll() }
+    let clock = ReconnectClock()
+    let controller = ControllerSessionEngine(
+        name: "MacBook", installationID: "install-1", makePeer: { _, _ in AnswerPeer() },
+        access: FakeControllerPermissionAccess(), makeConnection: { _ in sockets.make() }, keyboard: FakeKeyboardTap(),
+        now: { clock.now }, sleepUntil: clock.sleep
+    )
+    let locked = Device(role: .host, name: "Mac mini", installationID: "mini-1", online: true, status: [.screenLocked])
+    let offline = Device(role: .host, name: "iMac", installationID: "imac-1", online: false)
+    func listedPreviews() -> [HostCardPreview] {
+        controller.listedHosts.map { controller.hostPreview(for: $0) }
+    }
+
+    controller.connect(to: "server")
+    try #require(await eventually { sockets.created.count == 1 })
+    try await sockets.created[0].waitForRegistration()
+    try await sockets.created[0].deliver(SignalingMessage(.deviceList([locked, offline])))
+    #expect(listedPreviews() == [.screenLocked, .offline(initial: "I")])
+
+    sockets.created[0].finish()
+    try #require(await eventually { controller.listedHostsAreStale })
+    #expect(listedPreviews() == [.placeholder(initial: "M"), .placeholder(initial: "I")])
+
+    clock.advance(to: 1)
+    try #require(await eventually { sockets.created.count == 2 })
+    try await sockets.created[1].waitForRegistration()
+    #expect(listedPreviews() == [.placeholder(initial: "M"), .placeholder(initial: "I")])
+
+    let unlocked = Device(role: .host, name: "Mac mini", installationID: "mini-1", online: true)
+    try await sockets.created[1].deliver(SignalingMessage(.deviceList([unlocked, offline])))
+    #expect(listedPreviews() == [.placeholder(initial: "M"), .offline(initial: "I")])
+}
+
 /// B2: the kept list belongs to the sign-in and the Go service: signing out or another address forgets it.
 @Test(.timeLimit(.minutes(1)), arguments: [false, true])
 @MainActor func signingOutOrAnotherGoServiceForgetsTheKeptHostList(changesAddress: Bool) async throws {
