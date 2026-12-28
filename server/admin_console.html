@@ -465,18 +465,54 @@
       });
     }
 
-    // Reload when devices or sessions change, unless the admin is typing in a form.
+    const noticeDuration = {{if or .Notice .Error .Flash}}30000{{else}}0{{end}};
+    const noticeUntil = performance.now() + noticeDuration;
+    let refreshPending = false;
     const updates = new EventSource("/events");
+    const stopRefreshing = () => {
+      refreshPending = false;
+      updates.close();
+    };
+    const refresh = () => {
+      if (!refreshPending || performance.now() < noticeUntil) return;
+      const streamClosed = updates.readyState === EventSource.CLOSED;
+      const typing = document.activeElement?.tagName === "INPUT";
+      const pressingControl = noticeDuration && document.querySelector("button:active, a[href]:active");
+      if (!streamClosed && (typing || pressingControl || document.querySelector(".secret"))) return;
+      stopRefreshing();
+      location.reload();
+    };
+    const requestRefresh = () => {
+      refreshPending = true;
+      refresh();
+    };
+    if (noticeDuration) {
+      setTimeout(refresh, noticeDuration);
+      const refreshAfterInteraction = () => {
+        // Wait for the next focus or for the button's form to submit.
+        if (refreshPending && performance.now() >= noticeUntil) setTimeout(refresh, 0);
+      };
+      document.addEventListener("focusout", refreshAfterInteraction);
+      document.addEventListener("pointercancel", refreshAfterInteraction);
+      document.addEventListener("click", event => {
+        const opensHere = event.button === 0 && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey;
+        if (opensHere && !event.defaultPrevented && event.target.closest("a[href]")) {
+          stopRefreshing();
+        } else {
+          refreshAfterInteraction();
+        }
+      });
+      document.addEventListener("submit", event => {
+        if (!event.defaultPrevented) stopRefreshing();
+      });
+    }
+
     // A signed-out or expired session gets 401 and the stream closes: show the login form.
     updates.onerror = () => {
-      if (updates.readyState === EventSource.CLOSED) location.reload();
+      if (updates.readyState === EventSource.CLOSED) requestRefresh();
     };
     updates.onmessage = event => {
-      const typing = document.activeElement && document.activeElement.tagName === "INPUT";
-      if (event.data !== document.body.dataset.revision && !typing && !document.querySelector(".secret")) {
-        updates.close();
-        location.reload();
-      }
+      if (event.data !== document.body.dataset.revision) requestRefresh();
     };
 
     // Session starts and ends are rendered in UTC; show them in the viewer's time zone.
