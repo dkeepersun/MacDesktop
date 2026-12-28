@@ -326,9 +326,22 @@ struct ControllerMainWindow: View {
             .lineLimit(1)
             Spacer(minLength: 0)
             if host.shared {
-                MoreActionsButton(hostName: host.name, canRemove: controller.canRemoveSharedHost(host)) {
-                    removeSharedHost(host)
+                let label = "\(host.name) 的更多操作"
+                Menu {
+                    removeButton(host)
+                } label: {
+                    Label {
+                        Text(verbatim: label)
+                    } icon: {
+                        symbol("ellipsis.circle", describedAs: label)
+                    }
                 }
+                .labelStyle(.iconOnly)
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .help("更多操作")
+                .accessibilityLabel(label)
             }
             switch controller.connectButton(for: host) {
             case .enabled:
@@ -360,33 +373,6 @@ struct ControllerMainWindow: View {
     }
 }
 
-/// 「…」 on a shared host's card (DKS-544): opens a menu with 「移除…」, like the card's context menu. A button that
-/// opens an `NSMenu` rather than a SwiftUI `Menu`, whose pop-up button VoiceOver would name after the symbol only.
-private struct MoreActionsButton: View {
-    let hostName: String
-    let canRemove: Bool
-    let remove: () -> Void
-
-    var body: some View {
-        Button(action: showMenu) {
-            Image(systemName: "ellipsis.circle")
-        }
-        .buttonStyle(.borderless)
-        .help("更多操作")
-        .accessibilityLabel("\(hostName) 的更多操作")
-    }
-
-    private func showMenu() {
-        let menu = NSMenu()
-        menu.autoenablesItems = false
-        let item = ClosureMenuItem(title: RemoveSharedHostText.title, perform: remove)
-        item.isEnabled = canRemove
-        item.toolTip = RemoveSharedHostText.help
-        menu.addItem(item)
-        menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
-    }
-}
-
 /// 「移除…」 of a shared host, the same in 「…」 and in the card's context menu.
 enum RemoveSharedHostText {
     static let title = "移除…"
@@ -398,22 +384,6 @@ enum RemoveSharedHostText {
                                information: "会结束和它的会话，并删掉存着的分享码。之后要再输入分享码才能使用。",
                                action: "移除", cancelTitle: cancelTitle)
     }
-}
-
-/// A menu item that runs a closure.
-private final class ClosureMenuItem: NSMenuItem {
-    private let perform: () -> Void
-
-    init(title: String, perform: @escaping () -> Void) {
-        self.perform = perform
-        super.init(title: title, action: #selector(run), keyEquivalent: "")
-        target = self
-    }
-
-    @available(*, unavailable)
-    required init(coder: NSCoder) { fatalError("init(coder:) is not supported") }
-
-    @objc private func run() { perform() }
 }
 
 /// The cards in equal columns, centred; each card as tall as the tallest of its row, tops aligned (DKS-544). The
