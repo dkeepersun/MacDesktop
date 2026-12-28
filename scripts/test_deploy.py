@@ -555,6 +555,7 @@ class DeploymentTest(unittest.TestCase):
         (self.state / "devices.json").write_text("devices at server 3")
         (self.state / "events/2026-11-30.jsonl").write_text("events at server 2\nevents at server 3\n")
         (self.state / "events/2026-12-01.jsonl").write_text("events after the backup\n")
+        (self.root / "systemctl.log").unlink()
 
         result = self.install_bundle("--rollback", TEST_TURN_ACTIVE="1")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -570,11 +571,42 @@ class DeploymentTest(unittest.TestCase):
             server = next(m for m in replaced.getmembers() if m.name.endswith("lib/mac-desktop/server"))
             self.assertEqual(replaced.extractfile(server).read(), b"broken server 3")
         calls = self.systemctl_calls()
-        self.assertIn("stop mac-desktop-turn-log.timer mac-desktop-turn-log.service mac-desktop-certificate.timer "
-                      "mac-desktop-certificate.service mac-desktop.service mac-desktop-turn.service", calls)
+        self.assertEqual([call for call in calls if call.startswith("stop ")], [
+            "stop mac-desktop-turn-log.timer mac-desktop-turn-log.service mac-desktop-certificate.timer "
+            "mac-desktop-certificate.service mac-desktop.service mac-desktop-turn.service",
+        ])
         self.assertIn("enable --now mac-desktop.service mac-desktop-turn.service "
                       "mac-desktop-certificate.timer mac-desktop-turn-log.timer", calls)
         self.assertEqual(calls[-1], "is-active --quiet mac-desktop-turn.service")
+
+    def test_rollback_from_the_bundle_restores_an_uninstalled_service(self):
+        self.assertEqual(self.install().returncode, 0)
+        self.state.mkdir(parents=True)
+        devices = self.state / "devices.json"
+        devices.write_text("devices before upgrade")
+        saved_units = {unit.name: unit.read_bytes() for unit in self.units.glob("mac-desktop*")}
+        (self.inputs / "server").write_text("new server")
+        self.assertEqual(self.install().returncode, 0)
+        devices.write_text("devices after upgrade")
+
+        result = self.install_bundle("--uninstall")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(self.installed.exists())
+        self.assertEqual(list(self.units.glob("mac-desktop*")), [])
+        (self.root / "systemctl.log").unlink()
+
+        result = self.install_bundle("--rollback", TEST_TURN_ACTIVE="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.installed / "server").read_text(), "server")
+        self.assertEqual(devices.read_text(), "devices before upgrade")
+        self.assertEqual({unit.name: unit.read_bytes() for unit in self.units.glob("mac-desktop*")}, saved_units)
+        self.assertEqual(self.systemctl_calls(), [
+            "daemon-reload",
+            "enable --now mac-desktop.service mac-desktop-turn.service "
+            "mac-desktop-certificate.timer mac-desktop-turn-log.timer",
+            "is-active --quiet mac-desktop.service",
+            "is-active --quiet mac-desktop-turn.service",
+        ])
 
     def test_retrying_a_failed_upgrade_keeps_the_last_good_backup(self):
         self.assertEqual(self.install().returncode, 0)
@@ -1061,8 +1093,10 @@ class DeploymentTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(rule.exists() and timer.exists())
         calls = self.systemctl_calls()
-        self.assertIn("stop mac-desktop-turn-log.timer mac-desktop-turn-log.service mac-desktop-certificate.timer "
-                      "mac-desktop-certificate.service mac-desktop.service mac-desktop-turn.service", calls)
+        self.assertEqual([call for call in calls if call.startswith("stop ")], [
+            "stop mac-desktop-turn-log.service mac-desktop-certificate.timer "
+            "mac-desktop-certificate.service mac-desktop.service mac-desktop-turn.service",
+        ])
         self.assertIn("enable --now mac-desktop.service mac-desktop-turn.service mac-desktop-certificate.timer "
                       "mac-desktop-turn-log.timer", calls)
 
@@ -1311,6 +1345,11 @@ elif command == "systemctl":
         sys.exit(0 if env("TEST_TURN_ACTIVE") == "1" else 3)
     elif action == "daemon-reload" and env("TEST_DAEMON_RELOAD_FAIL") == "1":
         sys.exit(1)
+    elif action == "stop":
+        for unit in options:
+            if not (root / "etc/systemd/system" / unit).exists():
+                print(f"Failed to stop {unit}: Unit {unit} not loaded.", file=sys.stderr)
+                sys.exit(5)
     elif action in ("enable", "disable"):
         # What WantedBy= does: a link in the target's .wants directory to the unit file.
         units = root / "etc/systemd/system"

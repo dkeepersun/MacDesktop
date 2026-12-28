@@ -142,8 +142,16 @@ if [[ ${1:-} == --rollback ]]; then
     # Keep what is being replaced, in case the rollback itself has to be undone.
     archive_installation "$backup_dir/pre-rollback.tar.gz"
     units=(mac-desktop.service mac-desktop-turn.service mac-desktop-certificate.timer "$log_timer")
-    systemctl stop "$log_timer" "${log_timer%.timer}.service" mac-desktop-certificate.timer \
-        mac-desktop-certificate.service mac-desktop.service mac-desktop-turn.service
+    stop_units=()
+    for unit in "$log_timer" "${log_timer%.timer}.service" mac-desktop-certificate.timer \
+                mac-desktop-certificate.service mac-desktop.service mac-desktop-turn.service; do
+        if [[ -e /etc/systemd/system/$unit ]]; then
+            stop_units+=("$unit")
+        fi
+    done
+    if (( ${#stop_units[@]} > 0 )); then
+        systemctl stop "${stop_units[@]}"
+    fi
     # If the restore stops halfway, bring the services back rather than leave them down.
     trap 'systemctl enable --now "${units[@]}" >/dev/null 2>&1 || true' EXIT
     tar -xpPzf "$backup"
