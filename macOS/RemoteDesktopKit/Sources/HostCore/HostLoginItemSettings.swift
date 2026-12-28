@@ -43,6 +43,7 @@ enum HostLoginItemStatus {
     /// Where the app was when it last registered the login item. The system's record keeps that path, so a host
     /// that moved, such as from ~/Applications to /Applications, registers again from its new place.
     private static let registeredPathKey = "hostLoginItemBundlePath"
+    private static let reregistrationPendingKey = "hostLoginItemReregistrationPending"
     private let logger = Logger(subsystem: "com.dkeepersun.macdesktop.host", category: "login-item")
     private let access: any HostLoginItemAccess
     private let defaults: UserDefaults
@@ -50,6 +51,8 @@ enum HostLoginItemStatus {
     private var status: HostLoginItemStatus
 
     public var isEnabled: Bool { status == .enabled }
+    private var isRegistered: Bool { isEnabled || status == .requiresApproval }
+
     public var approvalPrompt: ApprovalPrompt? {
         guard status == .requiresApproval else { return nil }
         return ApprovalPrompt(openSettings: access.openSettings)
@@ -92,21 +95,31 @@ enum HostLoginItemStatus {
         setEnabled(true)
     }
 
-    /// Registers the login item again when it is on and the app has moved into an Applications folder since it
-    /// was registered. It does not turn the login item on.
+    /// Starts or resumes login item re-registration for a host that moved to an Applications folder.
     public func updateOnLaunch() {
         refresh()
-        guard defaults.bool(forKey: Self.initializedKey), isEnabled, isInApplicationsFolder,
-              let registeredPath = defaults.string(forKey: Self.registeredPathKey),
-              registeredPath != bundlePath else { return }
-        logger.info("Registering the host login item again from \(self.bundlePath, privacy: .public)")
-        do {
-            try access.unregister()
-        } catch {
-            logger.error("Cannot unregister the moved host login item: \(error.localizedDescription)")
-            refresh()
-            return
+        guard defaults.bool(forKey: Self.initializedKey), isInApplicationsFolder else { return }
+        if isEnabled {
+            guard let registeredPath = defaults.string(forKey: Self.registeredPathKey),
+                  registeredPath != bundlePath else { return }
+            // Save the intent before removing the old item so the next launch can resume an interrupted move.
+            defaults.set(true, forKey: Self.reregistrationPendingKey)
+            do {
+                try access.unregister()
+            } catch {
+                logger.error("Cannot unregister the moved host login item: \(error.localizedDescription)")
+                defaults.removeObject(forKey: Self.reregistrationPendingKey)
+                refresh()
+                return
+            }
+        } else {
+            guard defaults.bool(forKey: Self.reregistrationPendingKey) else { return }
+            if status == .requiresApproval {
+                defaults.removeObject(forKey: Self.reregistrationPendingKey)
+                return
+            }
         }
+        logger.info("Registering the host login item again from \(self.bundlePath, privacy: .public)")
         var registered = true
         do {
             try access.register()
@@ -115,8 +128,8 @@ enum HostLoginItemStatus {
             registered = false
         }
         refresh()
-        recordPath(registered: registered)
-        updateFailed = !isEnabled && status != .requiresApproval
+        recordRegistration(succeeded: registered)
+        updateFailed = !isRegistered
     }
 
     public func setEnabled(_ enabled: Bool) {
@@ -134,7 +147,11 @@ enum HostLoginItemStatus {
             failed = true
         }
         refresh()
-        if enabled { recordPath(registered: !failed) }
+        if enabled {
+            recordRegistration(succeeded: !failed)
+        } else if !isEnabled {
+            defaults.removeObject(forKey: Self.reregistrationPendingKey)
+        }
         updateFailed = failed && isEnabled != enabled && status != .requiresApproval
     }
 
@@ -146,10 +163,9 @@ enum HostLoginItemStatus {
         return folder == "/Applications" || folder == home
     }
 
-    /// A registration that did not throw counts even while it waits for approval, so the next launch does not
-    /// register it again.
-    private func recordPath(registered: Bool) {
-        if registered || isEnabled { defaults.set(bundlePath, forKey: Self.registeredPathKey) }
+    private func recordRegistration(succeeded: Bool) {
+        if isRegistered { defaults.removeObject(forKey: Self.reregistrationPendingKey) }
+        if succeeded || isRegistered { defaults.set(bundlePath, forKey: Self.registeredPathKey) }
     }
 
     public func refresh() {

@@ -149,7 +149,7 @@ private let movedFrom = FileManager.default.homeDirectoryForCurrentUser
     #expect(access.actions == [.register, .unregister, .unregister, .register])
 }
 
-@Test @MainActor func hostReportsALoginItemLostWhileReregistering() throws {
+@Test @MainActor func hostRetriesALoginItemLostWhileReregisteringOnNextLaunch() throws {
     let defaults = MemoryDefaults()
     let access = RecordingLoginItemAccess()
     HostLoginItemSettings(access: access, defaults: defaults, bundlePath: movedFrom).launchSignedIn()
@@ -162,6 +162,30 @@ private let movedFrom = FileManager.default.homeDirectoryForCurrentUser
     #expect(access.actions == [.register, .unregister, .register])
     #expect(!moved.isEnabled)
     #expect(moved.updateFailed)
+
+    let diskImage = HostLoginItemSettings(access: access, defaults: defaults,
+                                         bundlePath: "/Volumes/MacDesktop Host/MacDesktop Host.app")
+    diskImage.launchSignedIn()
+    #expect(access.actions == [.register, .unregister, .register])
+
+    let stillFailing = HostLoginItemSettings(access: access, defaults: defaults, bundlePath: installed)
+    stillFailing.launchSignedIn()
+    #expect(access.actions == [.register, .unregister, .register, .register])
+    #expect(stillFailing.updateFailure?.message == "未能注册开机自动启动。")
+
+    access.statusAfterRegister = .enabled
+    access.registrationFails = false
+    let recovered = HostLoginItemSettings(access: access, defaults: defaults, bundlePath: installed)
+    recovered.launchSignedIn()
+    #expect(access.actions == [.register, .unregister, .register, .register, .register])
+    #expect(recovered.isEnabled)
+    #expect(recovered.updateFailure == nil)
+
+    access.status = .notRegistered
+    let disabledInSystemSettings = HostLoginItemSettings(access: access, defaults: defaults, bundlePath: installed)
+    disabledInSystemSettings.launchSignedIn()
+    #expect(!disabledInSystemSettings.isEnabled)
+    #expect(access.actions == [.register, .unregister, .register, .register, .register])
 }
 
 @Test @MainActor func hostLoginItemToggleTracksSystemStatusAndOffersApproval() throws {
