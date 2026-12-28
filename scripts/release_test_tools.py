@@ -18,6 +18,8 @@ Environment switches:
   TEST_GET_TASK_ALLOW  comma-separated names of the code (such as "MacDesktop Host.app") that codesign reports
                        with com.apple.security.get-task-allow
   TEST_FRAMEWORK_TEAM  team that signed the embedded WebRTC.framework
+  TEST_BUILD_SETTINGS_STDERR  text that xcodebuild -showBuildSettings writes to stderr
+  TEST_BUILD_SETTINGS_EXIT    exit status of xcodebuild -showBuildSettings (default 0)
   TEST_CONTROLLER_VERSION  version of the Controller app that xcodebuild builds
   TEST_INTERRUPT_ATTACH    hdiutil attach sends SIGTERM to its parent
   TEST_SPARKLE_DOWNLOAD_FAIL  the fake scripts/sparkle_tools.py (SPARKLE_TOOLS) cannot download Sparkle
@@ -208,6 +210,10 @@ elif tool == "xcodebuild":
     key = next((line.split("//", 1)[0].split("=", 1)[1].replace("$()", "").strip()
                 for line in lines if line.split("//", 1)[0].split("=", 1)[0].strip() == "SPARKLE_PUBLIC_ED_KEY"), "")
     if "-showBuildSettings" in args:
+        print(env("TEST_BUILD_SETTINGS_STDERR", ""), end="", file=sys.stderr)
+        status = int(env("TEST_BUILD_SETTINGS_EXIT", "0"))
+        if status:
+            sys.exit(status)
         print(f"    DEVELOPMENT_TEAM = {team}\n    MARKETING_VERSION = 2.3.4\n    SPARKLE_PUBLIC_ED_KEY = {key}")
         sys.exit()
     assert option("-configuration") == "Release", args
