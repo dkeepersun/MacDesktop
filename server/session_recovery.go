@@ -209,19 +209,26 @@ func (s *signaling) relay(current *session, sender deviceID, message any) {
 	}
 }
 
-func (s *signaling) endSession(current *session, sender deviceID, message sessionEnded) {
-	s.rememberEndedSession(current, message.Reason)
+// The reasons the apps reconnect after; the host menu keeps counting for the same ones (DKS-276).
+func (reason disconnectReason) keepsReconnectStart() bool {
+	return reason.interrupted() || reason == reasonNetworkPathChanged || reason == reasonControllerDisconnected
+}
+
+func (s *signaling) finishSession(current *session, reason disconnectReason) {
+	s.rememberEndedSession(current, reason)
 	s.removeSession(current)
-	// The reasons the apps reconnect after; the host menu keeps counting for the same ones (DKS-276).
 	if host := s.devices[current.host]; host != nil {
 		host.lastSession = nil
-		if message.Reason.interrupted() || message.Reason == reasonNetworkPathChanged ||
-			message.Reason == reasonControllerDisconnected {
+		if reason.keepsReconnectStart() {
 			host.lastSession = &interruptedSessionStart{
-				controller: current.controller, shownStart: current.shownStart, endedAt: time.Now(),
+				sessionID: current.id, controller: current.controller, shownStart: current.shownStart, endedAt: time.Now(),
 			}
 		}
 	}
+}
+
+func (s *signaling) endSession(current *session, sender deviceID, message sessionEnded) {
+	s.finishSession(current, message.Reason)
 	other := current.other(sender)
 	if current.resumable {
 		previous := s.devices[sender].endReports[other]
@@ -244,6 +251,18 @@ func (s *signaling) recordSessionEnd(sender, other deviceID, message sessionEnde
 		// Sessions only run within one account, or with a host a share code grants; a report naming
 		// any other device is ignored.
 		return
+	}
+	if !message.Reason.keepsReconnectStart() {
+		hostID, controllerID := sender, other
+		if sender.role == roleController {
+			hostID, controllerID = other, sender
+		}
+		// A definitive end can follow the other endpoint's provisional interruption.
+		if host := s.devices[hostID]; host != nil {
+			if last := host.lastSession; last != nil && last.sessionID == message.SessionID && last.controller == controllerID {
+				host.lastSession = nil
+			}
+		}
 	}
 	if entry.endReports == nil {
 		entry.endReports = make(map[deviceID]sessionEnded)

@@ -237,6 +237,89 @@ func TestAdminSessionKeepsItsStartAcrossAnAutomaticReconnect(t *testing.T) {
 	}
 }
 
+func TestAdminSessionStartAfterHostReportsEndOnRegistration(t *testing.T) {
+	for _, test := range []struct {
+		name                 string
+		reason               disconnectReason
+		controllerEndedFirst bool
+		wantOriginalStart    bool
+	}{
+		{name: "network path changed", reason: reasonNetworkPathChanged, wantOriginalStart: true},
+		{name: "normal end", reason: reasonPeerEnded},
+		{name: "normal end after interruption report", reason: reasonPeerEnded, controllerEndedFirst: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			testAdminSessionStartAfterHostReportsEnd(t, test.reason, test.controllerEndedFirst, test.wantOriginalStart)
+		})
+	}
+}
+
+func testAdminSessionStartAfterHostReportsEnd(t *testing.T, reason disconnectReason, controllerEndedFirst, wantOriginalStart bool) {
+	t.Helper()
+	server := serveConsole(t, newTestSignaling(turnConfig{}))
+	hostDevice := device{Role: roleHost, InstallationID: "host-1", Name: "Mac mini", Online: true}
+	controllerDevice := device{Role: roleController, InstallationID: "controller-1", Name: "MacBook", Online: true}
+	host, controller, original := startResumableSession(t, server, hostDevice, controllerDevice)
+	time.Sleep(time.Second)
+	rows := adminSessionRows(t, readAdminPage(t, server))
+	if len(rows) != 1 || rows[0].elapsedSeconds < 1 {
+		t.Fatalf("admin sessions before interruption = %+v; want one session running for at least a second", rows)
+	}
+	before := rows[0]
+
+	if err := host.CloseNow(); err != nil {
+		t.Fatal(err)
+	}
+	offline := hostDevice
+	offline.Online = false
+	expectDeviceList(t, controller, controllerDevice, offline)
+
+	if controllerEndedFirst {
+		send(t, controller, interruptedSession(original))
+		// Wait until the Go service handles the interruption before the host returns.
+		requestSession(t, controller)
+		expect(t, controller, sessionRejected{
+			envelope: envelope{Type: typeSessionRejected}, Reason: reasonHostDisconnected,
+		})
+	}
+
+	host = dialPeer(t, server)
+	send(t, host, map[string]any{
+		"type": typeRegisterHost, "name": hostDevice.Name, "installationId": hostDevice.InstallationID,
+		"deviceCredential": testCredential(roleHost, hostDevice.InstallationID),
+		"sessionResume": map[string]any{
+			"sessionId": original, "peerInstallationId": controllerDevice.InstallationID, "endReason": reason,
+		},
+	})
+	expect(t, controller, sessionEnded{
+		envelope: envelope{Type: typeSessionEnded}, SessionID: original, Reason: reason,
+	})
+	expectDeviceList(t, controller, controllerDevice, hostDevice)
+	if controllerEndedFirst {
+		expect(t, host, interruptedSession(original))
+	}
+	send(t, controller, sessionRequest{
+		envelope: envelope{Type: typeSessionRequest}, HostInstallationID: hostDevice.InstallationID, Reconnecting: true,
+	})
+	replacement := receive[sessionStarted](t, controller)
+	if replacement.Type != typeSessionStarted || replacement.SessionID == "" || replacement.SessionID == original {
+		t.Fatalf("automatic reconnect received %+v; want a replacement session", replacement)
+	}
+	expect(t, host, replacement)
+	rows = adminSessionRows(t, readAdminPage(t, server))
+	if len(rows) != 1 {
+		t.Fatalf("admin sessions after reconnect = %+v; want exactly one session", rows)
+	}
+	if wantOriginalStart {
+		if !rows[0].startedAt.Equal(before.startedAt) || rows[0].elapsedSeconds < before.elapsedSeconds {
+			t.Fatalf("session after reconnect started at %v and ran for %d seconds; want start %v and elapsed time >= %d seconds",
+				rows[0].startedAt, rows[0].elapsedSeconds, before.startedAt, before.elapsedSeconds)
+		}
+	} else if !rows[0].startedAt.After(before.startedAt) {
+		t.Fatalf("session after a normal end started at %v; want a start after %v", rows[0].startedAt, before.startedAt)
+	}
+}
+
 func TestConsoleShowsWhenEachSessionStarted(t *testing.T) {
 	c := newConsoleTest(t)
 	owner := c.signInAdmin()

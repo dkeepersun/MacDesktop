@@ -71,6 +71,7 @@ func (d *registeredDevice) sharesHost(hostInstallationID string) bool {
 const maxShareControllersPerHost = 4
 
 type interruptedSessionStart struct {
+	sessionID  string
 	controller deviceID
 	shownStart time.Time
 	endedAt    time.Time
@@ -587,8 +588,7 @@ func (s *signaling) register(p *peer, message *registration) error {
 		}
 		if sameAccount && resume != nil && resume.SessionID == current.id && resume.other(id) == current.other(id) {
 			if resume.EndReason != nil {
-				s.rememberEndedSession(current, *resume.EndReason)
-				s.removeSession(current)
+				s.finishSession(current, *resume.EndReason)
 				continue
 			}
 			if current.resumable && (current.inputReady || current.answered) {
