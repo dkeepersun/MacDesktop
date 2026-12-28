@@ -50,12 +50,6 @@ func sourceAddress(r *http.Request) sourceEndpoint {
 	return sourceEndpoint{IP: remote.Addr().Unmap().String(), Port: fmt.Sprint(remote.Port())}
 }
 
-// deviceDisconnect is a device's last disconnect: its session ending or its own connection dropping.
-type deviceDisconnect struct {
-	reason disconnectReason
-	at     time.Time
-}
-
 // endedSession is a session under 最近会话.
 type endedSession struct {
 	host, controller deviceID
@@ -84,8 +78,8 @@ func (s *signaling) rememberEndedSession(current *session, reason disconnectReas
 		return
 	}
 	now := time.Now()
-	host.lastDisconnect = &deviceDisconnect{reason: reason, at: now}
-	controller.lastDisconnect = &deviceDisconnect{reason: reason, at: now}
+	last := &consoleDisconnect{Text: endReasonText(reason), At: now}
+	host.lastDisconnect, controller.lastDisconnect = last, last
 	ended := endedSession{
 		host: current.host, controller: current.controller,
 		ControllerName: s.controllerName(current.controller, current.host), HostName: host.name,

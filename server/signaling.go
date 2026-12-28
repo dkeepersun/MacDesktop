@@ -48,7 +48,7 @@ type registeredDevice struct {
 	// so a restarted Go service shows — until the device registers again.
 	osVersion      string
 	source         sourceEndpoint // where it last connected from
-	lastDisconnect *deviceDisconnect
+	lastDisconnect *consoleDisconnect
 	// The hosts of other accounts a signed-in controller may see and control with their share codes
 	// (DKS-508), by host installation ID, with the ID of the code that granted each. They last while
 	// the controller is connected: it sends its codes again after it registers.
@@ -720,15 +720,6 @@ func (s *signaling) disconnect(p *peer, interrupted bool) {
 		return
 	}
 	entry := s.devices[p.id]
-	// Share code grants last only while the controller is connected. Its sessions with shared hosts end
-	// now rather than wait for recovery: offline, it could be pushed out of the device table, and the
-	// host replacing its code could then no longer find and end them (DKS-488 round 1).
-	s.endSharedSessions(p.id, entry, "")
-	entry.sharedHosts = nil
-	entry.thumbnail = nil // the controllers' device lists show the host offline, which drops it there too
-	entry.peer = nil
-	entry.lastSeen = time.Now().UTC()
-	s.offlineDevices = append(s.offlineDevices, p.id)
 	reason := reasonHostDisconnected
 	if p.id.role == roleController {
 		reason = reasonControllerDisconnected
@@ -741,8 +732,21 @@ func (s *signaling) disconnect(p *peer, interrupted bool) {
 	if p.signedOut {
 		offline = offlineSignedOut
 	}
+	disconnectedAt := time.Now().UTC()
+	disconnectText := offline
+	if len(entry.sessions) != 0 {
+		disconnectText = endReasonText(reason)
+	}
+	entry.lastDisconnect = &consoleDisconnect{Text: disconnectText, At: disconnectedAt}
+	// Share code grants last only while the controller is connected. End those sessions before
+	// clearing the grants so they are recorded and their hosts are notified.
+	s.endSharedSessions(p.id, entry, "")
+	entry.sharedHosts = nil
+	entry.thumbnail = nil // the controllers' device lists show the host offline, which drops it there too
+	entry.peer = nil
+	entry.lastSeen = disconnectedAt
+	s.offlineDevices = append(s.offlineDevices, p.id)
 	s.recordDevice(eventDeviceOffline, p.id, entry, p.source.IP, resultOK, offline)
-	entry.lastDisconnect = &deviceDisconnect{reason: reason, at: entry.lastSeen}
 	for _, current := range entry.sessions {
 		if interrupted && current.resumable && s.checkInputAfterDisconnect(current, p.id) {
 			continue
