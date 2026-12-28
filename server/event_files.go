@@ -243,6 +243,8 @@ func (l *eventLog) open(day *dayFile) error {
 	day.file = file
 	day.size, _ = file.Seek(0, io.SeekEnd)
 	day.full = day.size > l.maxFileBytes-eventFullReserve
+	day.anonymousSize = 0
+	day.anonymousFull = false
 	if err := l.measure(day); err != nil {
 		day.close()
 		return err

@@ -6,11 +6,14 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"runtime/metrics"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -207,6 +210,84 @@ func TestTheAnonymousShareIsCountedAgainAfterARestart(t *testing.T) {
 	}
 	if anonymous > 32<<10 || full != 1 || online != 3 {
 		t.Fatalf("after restarts: %d bytes of sign-in failures, %d full lines, %d devices online", anonymous, full, online)
+	}
+}
+
+func TestTheAnonymousShareMatchesTheDayFileAfterWriteFailures(t *testing.T) {
+	const limitTest = "MAC_DESKTOP_TEST_EVENT_FILE_LIMIT"
+	if os.Getenv(limitTest) != "1" {
+		// The file-size limit and its signal handler are process-wide.
+		child := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^"+t.Name()+"$")
+		child.Env = append(os.Environ(), limitTest+"=1")
+		if output, err := child.CombinedOutput(); err != nil {
+			t.Fatalf("file-size limit test: %v\n%s", err, output)
+		}
+		return
+	}
+	signal.Ignore(syscall.SIGXFSZ)
+	var originalLimit syscall.Rlimit
+	if err := syscall.Getrlimit(syscall.RLIMIT_FSIZE, &originalLimit); err != nil {
+		t.Fatal(err)
+	}
+	setLimit := func(t *testing.T, size uint64) {
+		t.Helper()
+		limit := originalLimit
+		limit.Cur = size
+		if err := syscall.Setrlimit(syscall.RLIMIT_FSIZE, &limit); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	const shareLines = 3
+	for _, test := range []struct {
+		name       string
+		bytesShort int64
+		wantSaved  int
+	}{
+		{name: "exact fit", wantSaved: shareLines},
+		{name: "one byte over", bytesShort: 1, wantSaved: shareLines - 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			dataDir := t.TempDir()
+			now := func() time.Time { return time.Date(2026, 11, 29, 1, 0, 0, 0, time.UTC) }
+			failure := event{Type: eventLoginFailed, Result: resultFailed, Reason: loginWrongPassword}
+			seed := startEventLog(dataDir, eventQueueSize, now)
+			seed.record(failure)
+			seed.close()
+			lines, lineSize := eventFileStats(t, dataDir)
+			if lines != 1 {
+				t.Fatalf("wrote %d initial records; want one", lines)
+			}
+
+			events := newIdleEventLog(dataDir, eventQueueSize, now)
+			events.maxAnonymousBytes = shareLines*lineSize - test.bytesShort
+			go events.write()
+			t.Cleanup(events.close)
+			recordAtFileLimit := func(size int64) {
+				t.Helper()
+				setLimit(t, uint64(size))
+				defer setLimit(t, originalLimit.Cur)
+				events.record(failure)
+				flushEvents(t, events)
+			}
+
+			for saved := 1; saved < test.wantSaved; saved++ {
+				recordAtFileLimit(int64(saved) * lineSize)
+				events.record(failure)
+				flushEvents(t, events)
+				if lines, size := eventFileStats(t, dataDir); lines != saved+1 || size != int64(saved+1)*lineSize {
+					t.Fatalf("after recovery %d, got %d lines and %d bytes; want %d failed sign-ins on disk", saved, lines, size, saved+1)
+				}
+			}
+			// If the share-full event itself fails to write, the next attempt must still record it.
+			recordAtFileLimit(int64(test.wantSaved) * lineSize)
+			events.record(failure)
+			flushEvents(t, events)
+			records := decodeEvents(t, eventLines(t, dataDir))
+			if len(records) != test.wantSaved+1 || records[test.wantSaved].Type != eventLogFull || records[test.wantSaved].Reason != anonymousLimitReason(events.maxAnonymousBytes) {
+				t.Fatalf("after exceeding the share, got %+v; want %d failed sign-ins and one share-full event", records, test.wantSaved)
+			}
+		})
 	}
 }
 
