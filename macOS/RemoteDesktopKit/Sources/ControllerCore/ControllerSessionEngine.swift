@@ -74,7 +74,7 @@ enum MouseInputDropReason: String {
     private var hostThumbnails: [String: HostThumbnail] = [:]
     /// What the top of the host's card shows.
     public func hostPreview(for host: Device) -> HostCardPreview {
-        HostCardPreview(host: host, thumbnail: hostThumbnails[host.installationID])
+        HostCardPreview(host: host, thumbnail: hostThumbnails[host.installationID], isStale: listedHostsAreStale)
     }
 
     public private(set) var serverStatus = ServerConnectionStatus.reconnecting {
