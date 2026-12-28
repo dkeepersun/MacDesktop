@@ -41,3 +41,34 @@ import Testing
     #expect(expired.isEmpty)
     #expect(try FileManager.default.contentsOfDirectory(atPath: directory.path).isEmpty)
 }
+
+@Test(.timeLimit(.minutes(1))) func debugLogWritesBatchesAndStopsWakingWhenIdle() async throws {
+    let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let clockReads = Mutex(0)
+    let log = RollingDebugLog(directory: directory) {
+        clockReads.withLock { $0 += 1 }
+        return Date(timeIntervalSince1970: 1_750_000_000)
+    }
+
+    // This spans the former one-second timer even before any input has been recorded.
+    try await Task.sleep(for: .milliseconds(1_250))
+    #expect(clockReads.withLock { $0 } == 0)
+    log.record("mouseDown eventID=1")
+    log.record("mouseUp eventID=2")
+
+    var saved = ""
+    repeat {
+        try await Task.sleep(for: .milliseconds(50))
+        if let files = try? FileManager.default.contentsOfDirectory(
+            at: directory, includingPropertiesForKeys: nil, options: .skipsHiddenFiles
+        ) {
+            saved = try files.map { try String(contentsOf: $0, encoding: .utf8) }.joined()
+        }
+    } while !saved.contains("mouseUp eventID=2")
+    #expect(saved.contains("mouseDown eventID=1"))
+    let readsAfterWrite = clockReads.withLock { $0 }
+    try await Task.sleep(for: .milliseconds(1_250))
+    #expect(clockReads.withLock { $0 } == readsAfterWrite)
+    await log.persist()
+}

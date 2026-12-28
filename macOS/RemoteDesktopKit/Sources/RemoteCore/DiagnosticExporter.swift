@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import OSLog
+import Synchronization
 
 package struct DiagnosticLogEntry: Codable, Hashable, Sendable {
     let date: Date
@@ -13,12 +14,24 @@ package struct DiagnosticLogEntry: Codable, Hashable, Sendable {
 package enum DiagnosticLogRead: Sendable {
     case system([DiagnosticLogEntry])
     case currentProcess([DiagnosticLogEntry])
+
+    fileprivate var entries: [DiagnosticLogEntry] {
+        switch self {
+        case .system(let entries), .currentProcess(let entries): entries
+        }
+    }
 }
 
 public final class DiagnosticExporter: Sendable {
-    private struct SavedDiagnostics: Codable {
+    private struct SavedDiagnostics: Codable, Equatable, Sendable {
         var sessionStatistics: String?
         var logEntries: [DiagnosticLogEntry] = []
+    }
+
+    private struct Checkpoint: Sendable {
+        let diagnostics: SavedDiagnostics
+        let readThrough: Date?
+        let persisted: SavedDiagnostics?
     }
 
     private let appName: String
@@ -29,6 +42,7 @@ public final class DiagnosticExporter: Sendable {
     private let checkpointURL: URL
     private let checkpointInterval: Duration
     private let queue = DispatchQueue(label: "diagnostic-export", qos: .utility)
+    private let lastCheckpoint = Mutex<Checkpoint?>(nil)
     @MainActor private var pendingExport: Task<Void, Never>?
     @MainActor private var periodicCheckpoint: Task<Void, Never>?
     @MainActor private var isClosing = false
@@ -45,6 +59,7 @@ public final class DiagnosticExporter: Sendable {
 
     /// The checkpoint the next launch reads after an abnormal exit.
     package static let checkpointFileName = "previous-run.json"
+    private static let checkpointOverlap: TimeInterval = 5
 
     package init(
         role: Device.Role, debugLog: RollingDebugLog, now: @escaping @Sendable () -> Date = { .now },
@@ -144,7 +159,8 @@ public final class DiagnosticExporter: Sendable {
             queue.async {
                 continuation.resume(with: Result {
                     let date = self.now()
-                    let saved = self.loadCheckpoint()
+                    let saved = self.lastCheckpoint.withLock { $0?.diagnostics }
+                        ?? self.loadCheckpoint() ?? SavedDiagnostics()
                     let logs = self.recentLogs(through: date, saved: saved.logEntries)
                     let metadata = [
                         "App：\(self.appName)",
@@ -183,28 +199,54 @@ public final class DiagnosticExporter: Sendable {
         "com.dkeepersun.macdesktop.\(role.rawValue)"
     }
 
-    private func loadCheckpoint() -> SavedDiagnostics {
-        (try? JSONDecoder().decode(SavedDiagnostics.self, from: Data(contentsOf: checkpointURL))) ?? SavedDiagnostics()
+    private func loadCheckpoint() -> SavedDiagnostics? {
+        try? JSONDecoder().decode(SavedDiagnostics.self, from: Data(contentsOf: checkpointURL))
     }
 
     private func saveCheckpoint(sessionStatistics: String?) {
-        var saved = loadCheckpoint()
+        let previous = lastCheckpoint.withLock { $0 }
+        var persisted = previous == nil ? loadCheckpoint() : previous?.persisted
+        var saved = previous?.diagnostics ?? persisted ?? SavedDiagnostics()
         if let sessionStatistics {
             saved.sessionStatistics = Self.sanitizeLines(sessionStatistics)
         }
-        let logs = recentLogs(through: now(), saved: saved.logEntries)
-        // Input debug messages are kept in the rolling log even if the app cannot exit cleanly.
-        saved.logEntries = logs.entries.filter { $0.level != "debug" }
+
+        let date = now()
+        let cutoff = date.addingTimeInterval(-RollingDebugLog.retention)
+        let window = cutoff...date
+        let since = if let readThrough = previous?.readThrough, readThrough < date {
+            max(cutoff, readThrough.addingTimeInterval(-Self.checkpointOverlap))
+        } else {
+            cutoff
+        }
+        let read = try? readUnifiedLog(subsystem, since)
+        let retained = if let previous {
+            previous.diagnostics.logEntries.filter { window.contains($0.date) }
+        } else {
+            Self.mergeEntries(sanitizedEntries(saved.logEntries, within: window, includingDebug: false), into: [])
+        }
+        // The rolling log already preserves debug input after an abnormal exit.
+        let newEntries = sanitizedEntries(read?.entries ?? [], within: since...date, includingDebug: false)
+        saved.logEntries = Self.mergeEntries(newEntries, into: retained)
+
         do {
-            try FileManager.default.createDirectory(
-                at: checkpointURL.deletingLastPathComponent(), withIntermediateDirectories: true,
-                attributes: [.posixPermissions: 0o700]
-            )
-            try JSONEncoder().encode(saved).write(to: checkpointURL, options: .atomic)
+            let manager = FileManager.default
+            if saved != persisted || !manager.fileExists(atPath: checkpointURL.path) {
+                try manager.createDirectory(
+                    at: checkpointURL.deletingLastPathComponent(), withIntermediateDirectories: true,
+                    attributes: [.posixPermissions: 0o700]
+                )
+                try JSONEncoder().encode(saved).write(to: checkpointURL, options: .atomic)
+                persisted = saved
+            }
         } catch {
             let logger = Logger(subsystem: subsystem, category: "Diagnostics")
             let failure = error as NSError
             logger.error("Failed to save diagnostic checkpoint (\(failure.domain, privacy: .public):\(failure.code))")
+        }
+        lastCheckpoint.withLock {
+            $0 = Checkpoint(diagnostics: saved, readThrough: read == nil ? previous?.readThrough : date,
+                            persisted: persisted)
         }
     }
 
@@ -212,29 +254,41 @@ public final class DiagnosticExporter: Sendable {
         through date: Date, saved: [DiagnosticLogEntry]
     ) -> (note: String, entries: [DiagnosticLogEntry]) {
         let since = date.addingTimeInterval(-RollingDebugLog.retention)
-        let note: String
-        let entries: [DiagnosticLogEntry]
-        switch try? readUnifiedLog(subsystem, since) {
-        case .system(let systemEntries):
-            note = ""
-            entries = saved + systemEntries
-        case .currentProcess(let processEntries):
-            note = "macOS 统一日志仅能读取当前进程。以下包含先前保存的记录。\n"
-            entries = saved + processEntries
+        let read = try? readUnifiedLog(subsystem, since)
+        let note = switch read {
+        case .system:
+            ""
+        case .currentProcess:
+            "macOS 统一日志仅能读取当前进程。以下包含先前保存的记录。\n"
         case nil:
-            note = "无法读取 macOS 统一日志。以下为先前保存的记录。\n"
-            entries = saved
+            "无法读取 macOS 统一日志。以下为先前保存的记录。\n"
         }
-        var seen: Set<DiagnosticLogEntry> = []
-        return (note, entries.compactMap { entry in
-            guard entry.subsystem == subsystem, (since...date).contains(entry.date) else { return nil }
-            let sanitized = DiagnosticLogEntry(
+        let sanitized = sanitizedEntries(saved + (read?.entries ?? []), within: since...date, includingDebug: true)
+        return (note, Self.mergeEntries(sanitized, into: []))
+    }
+
+    private func sanitizedEntries(
+        _ entries: [DiagnosticLogEntry], within window: ClosedRange<Date>, includingDebug: Bool
+    ) -> [DiagnosticLogEntry] {
+        entries.compactMap { entry in
+            guard (includingDebug || entry.level != "debug"),
+                  entry.subsystem == subsystem, window.contains(entry.date) else { return nil }
+            return DiagnosticLogEntry(
                 date: entry.date, subsystem: subsystem,
                 category: Self.sanitize(entry.category), level: entry.level,
                 message: Self.sanitize(entry.message)
             )
-            return seen.insert(sanitized).inserted ? sanitized : nil
-        }.sorted { $0.date < $1.date })
+        }
+    }
+
+    private static func mergeEntries(
+        _ entries: [DiagnosticLogEntry], into saved: [DiagnosticLogEntry]
+    ) -> [DiagnosticLogEntry] {
+        guard !entries.isEmpty else { return saved }
+        var seen = Set(saved)
+        let additions = entries.filter { seen.insert($0).inserted }
+        guard !additions.isEmpty else { return saved }
+        return (saved + additions).sorted { $0.date < $1.date }
     }
 
     private static func readUnifiedLog(subsystem: String, since: Date) throws -> DiagnosticLogRead {
