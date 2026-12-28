@@ -60,11 +60,16 @@ scripts/setup-update-signing.sh
 
 ### 每次发布
 
-在仓库根目录、`main` 的最新提交上（已推到 GitHub、工作区干净）运行：
+在仓库根目录、`main` 的最新提交上（已推到 GitHub、工作区干净）选择一种方式运行。下面这条命令用上一个 tag 以来的提交标题生成发行说明。
 
 ```bash
-scripts/release.sh --publish                                 # 发行说明用上一个 tag 以来的提交标题
-scripts/release.sh --publish --notes ~/macdesktop-notes.md   # 发行说明用自己写的 Markdown
+scripts/release.sh --publish
+```
+
+如果要用自己写的 Markdown 作为发行说明，运行下面的命令。
+
+```bash
+scripts/release.sh --publish --notes ~/macdesktop-notes.md
 ```
 
 发行说明文件要放在仓库外面（例如 `~/` 下）：放在仓库里，它就是一个未跟踪的文件，会被「工作区干净」的检查拦下。
@@ -87,7 +92,7 @@ scripts/release.sh --publish --notes ~/macdesktop-notes.md   # 发行说明用�
 
 | 提示 | 怎么办 |
 | -- | -- |
-| 登录钥匙串里没有本项目（账户 `com.dkeepersun.macdesktop`）的 Sparkle EdDSA 私钥 | 第一次发布：运行 `scripts/setup-update-signing.sh`。换了发布用的 Mac：用备份 `scripts/setup-update-signing.sh --import <备份文件>` |
+| 登录钥匙串里没有本项目（账户 `com.dkeepersun.macdesktop`）的 Sparkle EdDSA 私钥 | 第一次发布时运行 `scripts/setup-update-signing.sh`。换了发布用的 Mac 时参照「私钥的备份和恢复」导入备份 |
 | 读不了登录钥匙串里本项目（账户 `com.dkeepersun.macdesktop`）的 Sparkle EdDSA 私钥 | 不是没有私钥，是钥匙串被锁或拒绝了访问（后面附有 `generate_keys` 的原话）。先解锁登录钥匙串；弹窗问 `generate_keys` 能否访问时，输入登录密码并点「始终允许」；还不行就在「钥匙串访问」里把登录钥匙串锁上再解锁，然后重试。`release.sh` 和 `setup-update-signing.sh` 这时都停下，不构建、不生成也不导入私钥（DKS-680） |
 | `SPARKLE_PUBLIC_ED_KEY` 和钥匙串里的私钥不配对 | 运行 `scripts/setup-update-signing.sh`，它会说明是该写入公钥，还是钥匙串里是另一把私钥、该导入备份 |
 | gh 没有登录 GitHub | `gh auth login`，然后重新运行 |
@@ -96,31 +101,38 @@ scripts/release.sh --publish --notes ~/macdesktop-notes.md   # 发行说明用�
 | tag 已存在 | 构建号精确到分钟，等一分钟再运行；或者确认这个 tag 是误建的，删掉后重试 |
 | `release already exists: dist/releases/<版本>` | 同一个版本已经在本地打过包。确认不要了就删掉这个目录再运行 |
 | appcast 版本、下载地址或签名不对 | 不会发布。最常见的原因是 App 里的公钥和私钥不配对（`generate_appcast` 这时不报错，只是不签）：先运行 `scripts/setup-update-signing.sh` 检查 |
-| 上传没有完成，Release 还是草稿 | 草稿对 App 不可见。按提示运行 `gh release upload … --clobber` 补传，再 `gh release edit … --draft=false --latest`；或者 `gh release delete <tag> --repo dkeepersun/MacDesktop --yes` 删掉草稿，删掉 `dist/releases/<版本>` 后重新发布 |
+| 上传没有完成，Release 还是草稿 | 草稿对 App 不可见。复制脚本输出的 `gh release upload` 命令补传，再运行输出的 `gh release edit` 命令发布。也可以用脚本输出的 `gh release delete` 命令删除草稿，删掉对应的本地产物目录后重新发布 |
 | 取不到 Sparkle 的命令行工具 | 网络问题，脚本已经重试过 3 次。稍后再运行；下载成功一次后缓存在 `.cache/downloads/`，以后不用联网 |
 
 发布后，在 Release 页面确认有 12 个文件，并用浏览器打开 `https://github.com/dkeepersun/MacDesktop/releases/latest/download/appcast-host.xml`，确认里面的 `sparkle:version` 是这次的构建号。真机上的更新验收见 DKS-505。
 
 ### 私钥的备份和恢复
 
-私钥只在发布用那台 Mac 的登录钥匙串里。丢了它，已经装好的主机和控制端就认不出新版本，只能让每台**设备**手动重装一次（最晚在换 Developer ID 那次）。泄露了，拿到它的人可以给所有装好的 App 推送更新。所以：
+私钥只在发布用那台 Mac 的登录钥匙串里。丢了它，已经装好的主机和控制端就认不出新版本，只能让每台**设备**手动重装一次（最晚在换 Developer ID 那次）。泄露了，拿到它的人可以给所有装好的 App 推送更新。
+
+建议直接导出到加密的 U 盘。把下面的 `<加密 U 盘>` 换成实际的卷名。
 
 ```bash
-# 直接写到加密的 U 盘（推荐）
 scripts/setup-update-signing.sh --export "/Volumes/<加密 U 盘>/macdesktop-update-key.txt"
-# 或者先写到主目录下（不在 iCloud 同步范围内），存进密码管理器后马上删掉
+```
+
+也可以先导出到主目录（在 iCloud 同步范围之外），再存进密码管理器。
+
+```bash
 scripts/setup-update-signing.sh --export ~/macdesktop-update-key.txt
 ```
 
-这两条等同 Sparkle 的 `generate_keys --account com.dkeepersun.macdesktop -x <文件>`。导出的文件从创建起就只有自己能读（脚本先设 `umask 077`，最后权限 600），脚本不会覆盖已有的文件。
+两种方式都用 Sparkle 的 `generate_keys` 为账户 `com.dkeepersun.macdesktop` 导出备份（`-x`）。导出的文件从创建起就只有自己能读（脚本先设 `umask 077`，最后权限 600），脚本不会覆盖已有的文件。
 
-**不要导出到 iCloud Drive、桌面或「文稿」目录里**：打开了「桌面与文稿」同步时，这些位置的文件会被传到 iCloud，删掉以后还会在「最近删除」里留 30 天。存好以后删掉导出的文件，不要留在磁盘上，更不能进仓库。
+**不要导出到 iCloud Drive、桌面或「文稿」目录里**。打开了「桌面与文稿」同步时，这些位置的文件会被传到 iCloud，删掉以后还会在「最近删除」里留 30 天。备份在密码管理器存好后，立即删除 Mac 上的临时副本。私钥备份不能进仓库。
 
-换一台 Mac 发布时，在新 Mac 上恢复：
+换一台 Mac 发布时，在新 Mac 上恢复。把下面的路径换成备份文件的实际路径。
 
 ```bash
-scripts/setup-update-signing.sh --import <备份文件>   # 等同 Sparkle 的 generate_keys --account com.dkeepersun.macdesktop -f
+scripts/setup-update-signing.sh --import "/Volumes/<加密 U 盘>/macdesktop-update-key.txt"
 ```
+
+这条命令用 Sparkle 的 `generate_keys` 将备份导入账户 `com.dkeepersun.macdesktop`（`-f`）。
 
 新 Mac 的钥匙串里这个账户已经有另一把私钥时，脚本不导入，先在「钥匙串访问」里删掉「Private key for signing Sparkle updates」（账户 `com.dkeepersun.macdesktop`）再运行。导入后脚本核对公钥和仓库里的一致。
 
@@ -141,7 +153,7 @@ scripts/setup-update-signing.sh --import <备份文件>   # 等同 Sparkle 的 g
 
 - 有证书时，脚本在构建之前就检查 Developer ID Application 证书和公证凭证，缺一样就报错并说明怎么补，不构建任何东西。公证被拒时打印 Apple 返回的日志，不产出任何文件。
 - 没有证书时，脚本打印一行 `release: no Developer ID Installer certificate for team …: the .pkg files are not signed and nothing is notarized`，照常产出全部文件。
-- 公证凭证存在钥匙串的 keychain profile 里，名字默认 `mac-desktop-notary`，可以用环境变量 `NOTARY_PROFILE=<名字>` 换。仓库里不保存任何凭证。
+- 公证凭证存在钥匙串的 keychain profile 里，名字默认 `mac-desktop-notary`。把环境变量 `NOTARY_PROFILE` 设为其他 profile 的名字即可切换。仓库里不保存任何凭证。
 - CI（`scripts/verify.sh --release-ci`）不碰钥匙串：App 用 ad hoc 签名，走「没有证书」这条路。
 - 三种签名下发布包里的代码都不带调试权限 `com.apple.security.get-task-allow`（DKS-646）。Xcode 用 Apple Development 或 ad hoc 签名时默认会加上它（`CODE_SIGN_INJECT_BASE_ENTITLEMENTS`），带着它公证会被拒，本机其他进程也能挂调试器到主机上、借用它的屏幕录制和辅助功能授权。所以工程的 Release 配置设了 `CODE_SIGN_INJECT_BASE_ENTITLEMENTS = NO`，Debug 不变，本地调试照常能挂调试器。`release.sh` 每构建完一个 App 就用 `scripts/check_app_bundle.py --debug-entitlements` 检查 App 和里面每一段代码（Sparkle 的 `Autoupdate`、`Updater.app`、framework 本身，WebRTC.framework），有一个带这个权限就报错，不打包。去掉这个权限不改变指定要求（designated requirement），已有的屏幕录制和辅助功能授权照样有效。
 
@@ -182,10 +194,10 @@ Developer ID 和 Apple Development 是不同的签名身份。第一次装上 De
 
 1. **Apple Developer Program 付费会员**：团队 `Z55NXGS5PM` 需要是付费团队，每年 99 美元。免费的个人团队申请不到 Developer ID 证书。
 2. **两张证书**：打开 Xcode > Settings > Accounts，选中团队，点 Manage Certificates，点 + 分别创建 **Developer ID Application**（签 App 和 DMG）和 **Developer ID Installer**（签 .pkg）。需要 Account Holder 或 Admin 角色。证书存进登录钥匙串。
-3. **公证凭证**：先在 [account.apple.com](https://account.apple.com) 的「登录与安全」中创建一个 App 专用密码，然后在终端运行下面的命令，按提示粘贴这个密码。凭证存进钥匙串，以后不用再输。
+3. **公证凭证**：先在 [account.apple.com](https://account.apple.com) 的「登录与安全」中创建一个 App 专用密码。把下面的 `you@example.com` 换成你的 Apple ID，在终端运行命令，再按提示粘贴这个密码。凭证存进钥匙串，以后不用再输。
 
 ```bash
-xcrun notarytool store-credentials mac-desktop-notary --apple-id <你的 Apple ID> --team-id Z55NXGS5PM
+xcrun notarytool store-credentials mac-desktop-notary --apple-id you@example.com --team-id Z55NXGS5PM
 ```
 
 ## 自动更新用的 Sparkle
@@ -233,7 +245,7 @@ MacDesktop-Server-<版本>-<平台>/
 launchctl print "gui/$(id -u)/com.dkeepersun.macdesktop.server"
 ```
 
-安装脚本也可以接受二进制的路径，例如 `./install.sh /path/to/mac-desktop-server`；在仓库里可以直接运行 `scripts/install-macos-server.sh <二进制>`。全新安装默认监听 TCP 8080。把开发用 App 的地址指向 Mac mini 的局域网地址，例如 `http://192.168.1.23:8080`。主机可用启动参数 `-serverAddress` 覆盖地址，控制端可在设置中保存地址。
+安装脚本也可以接受二进制的路径。例如在解压出的目录里运行 `./install.sh "/path/to/mac-desktop-server"`，或在仓库根目录运行 `scripts/install-macos-server.sh "/path/to/mac-desktop-server"`。把示例路径换成二进制的实际路径。全新安装默认监听 TCP 8080。把开发用 App 的地址指向 Mac mini 的局域网地址，例如 `http://192.168.1.23:8080`。主机可用启动参数 `-serverAddress` 覆盖地址，控制端可在设置中保存地址。
 
 管理员、账号、设备凭证和设备登记保存在 `~/Library/Application Support/mac-desktop-server/data/`（LaunchAgent 的环境变量 `MAC_DESKTOP_DATA_DIR`，权限 `0700`）。Go 服务或 Mac mini 重启后，使用者仍用原来的邮箱和密码登录，主机和控制端用钥匙串里的设备凭证自动登记，不用重新登录。
 
