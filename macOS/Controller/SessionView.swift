@@ -142,7 +142,6 @@ struct SessionView<Video: View, Permissions: View>: View {
                     }
                 }
                 .overlay { sessionMessage }
-                .overlay(alignment: .top) { displayChangeNotice }
                 .overlay(alignment: .topLeading) { networkNotice }
                 .overlay(alignment: .bottomLeading) { transferStatus }
                 .overlay(alignment: .topTrailing) {
@@ -154,6 +153,7 @@ struct SessionView<Video: View, Permissions: View>: View {
                             .padding(.top, presentation.fullScreenTopInset ?? 0)
                     }
                 }
+                .overlay(alignment: .top) { sessionNotices }
                 .overlay(alignment: .top) { controlBar }
                 .popover(isPresented: $presentation.showsKeyboardPermissions) {
                     permissions().padding(12)
@@ -224,17 +224,28 @@ struct SessionView<Video: View, Permissions: View>: View {
         .background(.black)
     }
 
-    @ViewBuilder private var displayChangeNotice: some View {
-        if controller.state.active, let notice = displayNotice {
-            Label(notice.title, systemImage: "display")
-                .font(.callout.weight(.medium))
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .background(.regularMaterial, in: Capsule())
-                // Moves down while the control bar shows, which would cover it.
-                .padding(.top, 12 + (showsControlBar && !controlBarFrame.isNull
-                                         ? controlBarFrame.maxY : presentation.fullScreenTopInset ?? 0))
-                .allowsHitTesting(false)
+    @ViewBuilder private var sessionNotices: some View {
+        if controller.state.active, controller.showsHostGoServiceWarning || displayNotice != nil {
+            VStack(spacing: 6) {
+                if controller.showsHostGoServiceWarning {
+                    Label("主机连不上 Go 服务，会话即将断开。请及时保存工作。", systemImage: "exclamationmark.triangle.fill")
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
+                }
+                if let notice = displayNotice {
+                    Label(notice.title, systemImage: "display")
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(.regularMaterial, in: Capsule())
+                }
+            }
+            .font(.callout.weight(.medium))
+            .padding(.horizontal, 8)
+            .padding(.top, 12 + (showsControlBar && !controlBarFrame.isNull
+                                 ? controlBarFrame.maxY : presentation.fullScreenTopInset ?? 0))
+            .allowsHitTesting(false)
         }
     }
 

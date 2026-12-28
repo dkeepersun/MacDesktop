@@ -4301,6 +4301,8 @@ private func makeTestFrame(width: Int, height: Int) throws -> CVPixelBuffer {
             fixture.peer.onInput?(.hostVideoDiagnostics(sample))
         case .hostCaptureStatus(let status):
             fixture.peer.onInput?(.hostCaptureStatus(status))
+        case .hostGoServiceWarning(let warning):
+            fixture.peer.onInput?(.hostGoServiceWarning(warning.active))
         case .sessionVideo, .sessionEnd, nil: break
         }
     }
@@ -9562,6 +9564,41 @@ private func steadyRelayedReport(_ sessionID: String) -> SessionStats {
     #expect(fixture.controller.sessionEndScreen?.reconnect == .unavailable)
     #expect(fixture.controller.sessionEndScreen?.detail == "连上 Go 服务后才能重新连接。")
     #expect(try await !fixture.controller.reconnectEndedSession())
+}
+
+@Test(.timeLimit(.minutes(1)))
+@MainActor func hostGoServiceWarningTracksTheOpenSessionWithoutInterruptingInput() async throws {
+    let fixture = try await ControllerFixture()
+    defer { fixture.connection.finish() }
+    try await fixture.startSession()
+    let receive = try #require(fixture.peer.onInput)
+    receive(.hostGoServiceWarning(true))
+    #expect(!fixture.controller.showsHostGoServiceWarning)
+    receive(.opened)
+    await fixture.peer.onPathChange?(.direct)
+
+    receive(.hostGoServiceWarning(true))
+    receive(.hostGoServiceWarning(true))
+    #expect(fixture.controller.showsHostGoServiceWarning)
+    let picture = CGRect(x: 0, y: 0, width: 200, height: 100)
+    let center = CGPoint(x: 100, y: 50)
+    let normalized = CGPoint(x: 0.5, y: 0.5)
+    fixture.controller.mouse(.down(.left, 1), at: center, in: picture)
+    fixture.controller.mouse(.up(.left, 1), at: center, in: picture)
+    #expect(fixture.peer.inputSent.map(\.action) == [.down(.left, 1, normalized), .up(.left, 1, normalized)])
+
+    receive(.hostGoServiceWarning(false))
+    #expect(!fixture.controller.showsHostGoServiceWarning)
+    #expect(fixture.controller.state == .direct)
+
+    receive(.hostGoServiceWarning(true))
+    receive(.closed)
+    receive(.hostGoServiceWarning(true))
+    #expect(!fixture.controller.showsHostGoServiceWarning)
+    receive(.sessionEnded(.hostGoServiceTimeout))
+    receive(.hostGoServiceWarning(true))
+    #expect(!fixture.controller.showsHostGoServiceWarning)
+    #expect(fixture.controller.state == .disconnected(.hostGoServiceTimeout))
 }
 
 private enum HostGoServiceTimeoutDelivery: CaseIterable {

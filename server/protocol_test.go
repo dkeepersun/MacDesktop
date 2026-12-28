@@ -79,6 +79,32 @@ func TestHostTimeoutInputFixtureRoundTrips(t *testing.T) {
 	assertSameJSON(t, data, encoded)
 }
 
+func TestHostGoServiceWarningInputFixturesRoundTrip(t *testing.T) {
+	for name, active := range map[string]bool{"active": true, "cleared": false} {
+		t.Run(name, func(t *testing.T) {
+			data, err := os.ReadFile("../protocol/input/hostGoServiceWarning-" + name + ".json")
+			if err != nil {
+				t.Fatal(err)
+			}
+			var warning struct {
+				Type   string `json:"type"`
+				Active *bool  `json:"active"`
+			}
+			if err := json.Unmarshal(data, &warning); err != nil {
+				t.Fatal(err)
+			}
+			if warning.Type != "hostGoServiceWarning" || warning.Active == nil || *warning.Active != active {
+				t.Fatalf("unexpected host Go service warning: %s", data)
+			}
+			encoded, err := json.Marshal(warning)
+			if err != nil {
+				t.Fatal(err)
+			}
+			assertSameJSON(t, data, encoded)
+		})
+	}
+}
+
 func TestInputFixturesRoundTrip(t *testing.T) {
 	type macOSKey struct {
 		Kind  string `json:"kind"`

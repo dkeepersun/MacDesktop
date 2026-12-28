@@ -153,6 +153,7 @@ enum MouseInputDropReason: String {
     public private(set) var hostCaptureInterruption: HostCaptureInterruption?
     /// A change of the shared display made on the Mac mini, while the host restarts capture for it (DKS-272).
     public private(set) var hostDisplayChange: HostDisplayChange?
+    public private(set) var showsHostGoServiceWarning = false
     private let access: any ControllerPermissionAccess
     @ObservationIgnored private var permissionMonitor: Task<Void, Never>?
     public private(set) var accessibilityGranted: Bool
@@ -995,6 +996,7 @@ enum MouseInputDropReason: String {
 
     private func clearInput() {
         inputChannelState = .closed
+        showsHostGoServiceWarning = false
         sentVideoRequest = nil
         videoRequestRetry?.cancel()
         videoRequestRetry = nil
@@ -1713,6 +1715,8 @@ enum MouseInputDropReason: String {
                         inputLogger.notice("Host capture interruption=\(status.interruption?.rawValue ?? "none", privacy: .public) displayChange=\(status.displayChange?.rawValue ?? "none", privacy: .public)")
                         hostCaptureInterruption = status.interruption
                         hostDisplayChange = status.displayChange
+                    case .hostGoServiceWarning(let active) where inputChannelState == .open && !isShuttingDown:
+                        showsHostGoServiceWarning = active
                     case .message(let message) where inputChannelState == .open:
                         switch message.action {
                         case .echo:

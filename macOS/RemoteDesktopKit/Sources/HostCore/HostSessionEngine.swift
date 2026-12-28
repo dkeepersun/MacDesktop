@@ -290,7 +290,10 @@ public enum HostSessionState: Equatable, Sendable {
     )?
     private let sleepBeforeReleaseRetry: @MainActor (ReleaseRetryPhase, Duration) async -> Void
     private let now: @MainActor () -> ContinuousClock.Instant
-    @ObservationIgnored private var goServiceOutage: (deadline: ContinuousClock.Instant, timer: Task<Void, Never>)?
+    @ObservationIgnored private var goServiceOutage: (
+        warningAt: ContinuousClock.Instant, deadline: ContinuousClock.Instant, timer: Task<Void, Never>
+    )?
+    @ObservationIgnored private var sentGoServiceWarning = false
     @ObservationIgnored var sleepUntilGoServiceOutageDeadline: @MainActor (ContinuousClock.Instant) async throws -> Void = {
         try await ContinuousClock().sleep(until: $0)
     }
@@ -1245,12 +1248,18 @@ public enum HostSessionState: Equatable, Sendable {
     func goServiceConnectionLost() {
         guard session != nil, goServiceOutage == nil else { return }
         let deadline = now() + .seconds(600)
+        let warningAt = deadline - .seconds(300)
         let timer = Task { [weak self, sleepUntilGoServiceOutageDeadline] in
-            do { try await sleepUntilGoServiceOutageDeadline(deadline) } catch { return }
+            do {
+                try await sleepUntilGoServiceOutageDeadline(warningAt)
+                guard !Task.isCancelled else { return }
+                self?.refreshGoServiceWarning()
+                try await sleepUntilGoServiceOutageDeadline(deadline)
+            } catch { return }
             guard !Task.isCancelled else { return }
             _ = self?.endOnPurpose(.hostGoServiceTimeout)
         }
-        goServiceOutage = (deadline, timer)
+        goServiceOutage = (warningAt, deadline, timer)
     }
 
     func goServiceConnectionConfirmed() {
@@ -1260,7 +1269,28 @@ public enum HostSessionState: Equatable, Sendable {
         } else {
             outage.timer.cancel()
             goServiceOutage = nil
+            refreshGoServiceWarning()
         }
+    }
+
+    private func refreshGoServiceWarning() {
+        guard let session, !flushGoServiceWarning(on: session.peer) else { return }
+        retryInputSends(on: session)
+    }
+
+    private func flushGoServiceWarning(on peer: any SessionPeer) -> Bool {
+        guard inputOpen, inputChannelReady, let peer = peer as? any HostSessionPeer else { return true }
+        var active = false
+        if let outage = goServiceOutage {
+            let time = now()
+            guard time < outage.deadline else { return true }
+            active = time >= outage.warningAt
+        }
+        // Retry only the current state. A warning held back by the channel can expire before it is sent.
+        guard active != sentGoServiceWarning else { return true }
+        guard peer.sendGoServiceWarning(active) else { return false }
+        sentGoServiceWarning = active
+        return true
     }
 
     func hasPendingGoServiceTimeout(sessionID: String) -> Bool {
@@ -1372,8 +1402,6 @@ public enum HostSessionState: Equatable, Sendable {
         _ reason: DisconnectReason, notify: Bool, awaitRemoteEnd: Bool = false, allowTimeForSessionEnd: Bool = false
     ) -> Task<Void, Never>? {
         guard let id = session?.id ?? admission?.id else { return nil }
-        goServiceOutage?.timer.cancel()
-        goServiceOutage = nil
         // The Go service may deliver the remote end after local media and input cleanup.
         if awaitRemoteEnd, sessionTiming != nil { sessionAwaitingEndReasonID = id }
         admission?.task.cancel()
@@ -1430,6 +1458,7 @@ public enum HostSessionState: Equatable, Sendable {
         replacedSessionTiming = nil
         refreshSessionPath(at: now)
         if captureInterruption != nil || displaySwitch?.change != nil { sendCaptureStatus() }
+        refreshGoServiceWarning()
         postSessionNotification(sentenceNamingTheController(then: "正在查看并控制这台 Mac"))
     }
 
@@ -1498,6 +1527,8 @@ public enum HostSessionState: Equatable, Sendable {
 
     private func stopSession(allowTimeForSessionEnd: Bool = false) -> Task<Void, Never>? {
         guard let current = session else { return nil }
+        goServiceOutage?.timer.cancel()
+        goServiceOutage = nil
         captureSink?.stopAcceptingFrames()
         captureSink = nil
         cursorSource?.stop()
@@ -1610,7 +1641,7 @@ public enum HostSessionState: Equatable, Sendable {
                 logger.notice("Controller ended the session over the input channel")
                 logInputChannelEnd(.peerEnded)
                 _ = finish(.peerEnded, notify: true)
-            case .hostVideoDiagnostics, .hostCaptureStatus:
+            case .hostVideoDiagnostics, .hostCaptureStatus, .hostGoServiceWarning:
                 break
             }
         }
@@ -1625,7 +1656,7 @@ public enum HostSessionState: Equatable, Sendable {
                 lastHoverID = message.eventID
             case .closed:
                 session.peer.onPointer = nil
-            case .opened, .hostVideoDiagnostics, .sessionVideo, .hostCaptureStatus, .sessionEnded:
+            case .opened, .hostVideoDiagnostics, .sessionVideo, .hostCaptureStatus, .hostGoServiceWarning, .sessionEnded:
                 break
             }
         }
@@ -1692,6 +1723,7 @@ public enum HostSessionState: Equatable, Sendable {
         pendingInputResults = []
         pendingVideoDiagnostics = nil
         pendingCaptureStatus = nil
+        sentGoServiceWarning = false
         deferredReleaseEchoes = []
         drainInput(on: session)
     }
@@ -1720,7 +1752,8 @@ public enum HostSessionState: Equatable, Sendable {
                 flushPendingInputResults(on: session.peer)
                 flushPendingVideoDiagnostics(on: session.peer)
                 flushPendingCaptureStatus(on: session.peer)
-                if pendingInputResults.isEmpty, pendingVideoDiagnostics == nil, pendingCaptureStatus == nil {
+                let warningFlushed = flushGoServiceWarning(on: session.peer)
+                if pendingInputResults.isEmpty, pendingVideoDiagnostics == nil, pendingCaptureStatus == nil, warningFlushed {
                     inputSendRetry = nil
                     return
                 }

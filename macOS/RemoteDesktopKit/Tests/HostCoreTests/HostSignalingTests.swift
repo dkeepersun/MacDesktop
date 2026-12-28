@@ -3066,6 +3066,12 @@ private enum ReleaseTrigger: CaseIterable {
         return true
     }
     private(set) var captureStatuses: [HostCaptureStatus] = []
+    private(set) var goServiceWarnings: [Bool] = []
+    func sendGoServiceWarning(_ visible: Bool) -> Bool {
+        guard hasInputBufferCapacity else { return false }
+        goServiceWarnings.append(visible)
+        return true
+    }
     func sendCaptureStatus(_ status: HostCaptureStatus) -> Bool {
         guard hasInputBufferCapacity else { return false }
         captureStatuses.append(status)
@@ -4565,7 +4571,7 @@ private enum HostEndWhileSignalingIsDown: CaseIterable {
 }
 
 private enum GoServiceOutageOutcome: CaseIterable {
-    case recovers, timesOut, timesOutWhileReregistering, relaunchesBeforeReporting
+    case shortOutage, recovers, timesOut, timesOutWhileReregistering, relaunchesBeforeReporting
 }
 
 @Test(.timeLimit(.minutes(1)), arguments: GoServiceOutageOutcome.allCases)
@@ -4625,24 +4631,47 @@ private enum GoServiceOutageOutcome: CaseIterable {
 
     first.abort()
     try await waitUntil { timers.count == 1 }
-    #expect(timers.map(\.deadline) == [firstLoss + .seconds(600)])
-    clock.now += .seconds(599)
-    retries.continuation.yield(())
-    try await waitUntil { !retry.sent.isEmpty }
-    #expect(host.state == .direct)
-    #expect(!peer.closed)
-
-    if outcome == .recovers {
+    try #require(timers.map(\.deadline) == [firstLoss + .seconds(300)])
+    clock.now += .seconds(299)
+    #expect(peer.goServiceWarnings.isEmpty)
+    if outcome == .shortOutage {
+        retries.continuation.yield(())
         reply.continuation.yield(())
         retry.incoming.continuation.yield(SignalingMessage(.shareCodeState(codeID: nil, failed: true)))
         try await waitUntil { signaling.shareCode.failed }
         clock.now += .seconds(1)
         timers[0].wake.yield(())
         #expect(host.state == .direct)
+        #expect(peer.goServiceWarnings.isEmpty)
+        await signaling.shutdown(engine: host)
+        return
+    }
+    clock.now += .seconds(1)
+    timers[0].wake.yield(())
+    try await waitUntil { timers.count == 2 }
+    #expect(peer.goServiceWarnings == [true])
+    #expect(timers[1].deadline == firstLoss + .seconds(600))
+    clock.now += .seconds(299)
+    retries.continuation.yield(())
+    try await waitUntil { !retry.sent.isEmpty }
+    #expect(host.state == .direct)
+    #expect(!peer.closed)
+
+    if outcome == .recovers {
+        peer.hasInputBufferCapacity = false
+        reply.continuation.yield(())
+        retry.incoming.continuation.yield(SignalingMessage(.shareCodeState(codeID: nil, failed: true)))
+        try await waitUntil { signaling.shareCode.failed }
+        #expect(peer.goServiceWarnings == [true])
+        peer.hasInputBufferCapacity = true
+        try await waitUntil { peer.goServiceWarnings == [true, false] }
+        clock.now += .seconds(1)
+        timers[1].wake.yield(())
+        #expect(host.state == .direct)
         #expect(pressed == [true])
         retry.abort()
-        try await waitUntil { timers.count == 2 }
-        #expect(timers.last?.deadline == firstLoss + .seconds(1_200))
+        try await waitUntil { timers.count == 3 }
+        #expect(timers.last?.deadline == firstLoss + .seconds(900))
         #expect(host.state == .direct)
     } else {
         if outcome != .timesOutWhileReregistering {
@@ -4652,9 +4681,9 @@ private enum GoServiceOutageOutcome: CaseIterable {
                 return false
             }
         }
-        #expect(timers.map(\.deadline) == [firstLoss + .seconds(600)])
+        #expect(timers.map(\.deadline) == [firstLoss + .seconds(300), firstLoss + .seconds(600)])
         clock.now += .seconds(1)
-        timers[0].wake.yield(())
+        timers[1].wake.yield(())
         try await waitUntil { !peer.sessionEndsSent.isEmpty && pressed == [true, false] && capture.sink == nil }
         #expect(!peer.closed)
         if outcome != .relaunchesBeforeReporting { peer.onInput?(.closed) }
