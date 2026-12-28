@@ -204,7 +204,7 @@ func (s *signaling) sessionAllowed(current *session) bool {
 // recorded end that endSession keeps for recovery would be dropped, since the two may no longer share
 // a session. The caller holds s.mu.
 func (s *signaling) endDisallowedSession(current *session) {
-	s.rememberEndedSession(current, reasonControllerDisconnected)
+	s.rememberEndedSession(current, reasonControllerDisconnected, time.Now())
 	s.removeSession(current)
 	if host := s.devices[current.host]; host != nil {
 		host.lastSession = nil

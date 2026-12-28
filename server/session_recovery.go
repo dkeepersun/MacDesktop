@@ -128,6 +128,7 @@ func (s *signaling) addSession(current *session) {
 }
 
 func (s *signaling) removeSession(current *session) {
+	current.cancelOfflineExpiry()
 	host := s.devices[current.host]
 	if host != nil {
 		delete(host.sessions, current.id)
@@ -140,6 +141,40 @@ func (s *signaling) removeSession(current *session) {
 		// the host's next report (DKS-276).
 		s.broadcastDevices(host.accountID)
 	}
+}
+
+type offlineSessionExpiry struct {
+	deadline time.Time
+	timer    *time.Timer
+}
+
+func (current *session) cancelOfflineExpiry() {
+	if expiry := current.offlineExpiry; expiry != nil {
+		expiry.timer.Stop()
+		current.offlineExpiry = nil
+	}
+}
+
+func (s *signaling) scheduleOfflineSessionExpiry(current *session, disconnectedAt time.Time) {
+	expiry := &offlineSessionExpiry{deadline: disconnectedAt.Add(s.offlineSessionTimeout)}
+	current.offlineExpiry = expiry
+	expiry.timer = time.AfterFunc(time.Until(expiry.deadline), func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if !s.stopping && current.offlineExpiry == expiry {
+			s.expireOfflineSession(current)
+		}
+	})
+}
+
+func (s *signaling) expireOfflineSession(current *session) {
+	s.rememberEndedSession(current, reasonNetworkInterrupted, current.offlineExpiry.deadline)
+	s.removeSession(current)
+	// Either endpoint could return first with an active claim for this session.
+	ended := interruptedSession(current.id)
+	s.recordSessionEnd(current.host, current.controller, ended)
+	s.recordSessionEnd(current.controller, current.host, ended)
+	s.notifyAdmin()
 }
 
 func (s *signaling) confirmInputReady(current *session) {
@@ -164,24 +199,20 @@ func (s *signaling) receiveInputReadiness(current *session, sender deviceID, ope
 	}
 }
 
-func (s *signaling) checkInputAfterDisconnect(current *session, disconnected deviceID) bool {
-	if current.inputReady {
-		return true
-	}
-	if !current.answered {
+func (s *signaling) keepSessionAfterDisconnect(current *session, disconnected deviceID, disconnectedAt time.Time) bool {
+	if !current.inputReady && !current.answered {
 		return false
 	}
 	other := current.other(disconnected)
 	counterpart := s.devices[other].peer
 	if counterpart == nil {
-		// Returning peers can reestablish routing with matching open-channel claims.
-		s.removeSession(current)
-		return true
+		s.scheduleOfflineSessionExpiry(current, disconnectedAt)
+	} else if !current.inputReady {
+		// The channel can open before confirmation reaches Go. Let the surviving
+		// socket report its state or disconnect through the normal heartbeat.
+		current.inputCheck = &other
+		counterpart.send(inputChannelProbe{envelope: envelope{Type: typeInputChannelProbe}, SessionID: current.id})
 	}
-	// The channel can open before confirmation reaches Go. Let the surviving
-	// socket report its state or disconnect through the normal heartbeat.
-	current.inputCheck = &other
-	counterpart.send(inputChannelProbe{envelope: envelope{Type: typeInputChannelProbe}, SessionID: current.id})
 	return true
 }
 
@@ -210,7 +241,8 @@ func (s *signaling) relay(current *session, sender deviceID, message any) {
 }
 
 func (s *signaling) endSession(current *session, sender deviceID, message sessionEnded) {
-	s.rememberEndedSession(current, message.Reason)
+	now := time.Now()
+	s.rememberEndedSession(current, message.Reason, now)
 	s.removeSession(current)
 	// The reasons the apps reconnect after; the host menu keeps counting for the same ones (DKS-276).
 	if host := s.devices[current.host]; host != nil {
@@ -218,7 +250,7 @@ func (s *signaling) endSession(current *session, sender deviceID, message sessio
 		if message.Reason.interrupted() || message.Reason == reasonNetworkPathChanged ||
 			message.Reason == reasonControllerDisconnected {
 			host.lastSession = &interruptedSessionStart{
-				controller: current.controller, shownStart: current.shownStart, endedAt: time.Now(),
+				controller: current.controller, shownStart: current.shownStart, endedAt: now,
 			}
 		}
 	}
