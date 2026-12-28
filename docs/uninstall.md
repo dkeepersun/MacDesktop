@@ -74,13 +74,15 @@
 
 ## 检查有没有残留
 
-```bash
-defaults read com.dkeepersun.macdesktop.host                                     # 应该报 Domain … does not exist
-security find-generic-password -s com.dkeepersun.macdesktop.host -a deviceCredential  # 应该报 could not be found
-security find-generic-password -s com.dkeepersun.macdesktop.host -a shareCode         # 同上
-ls -d ~/Library/{Caches,HTTPStorages,Application\ Support}/com.dkeepersun.macdesktop.host* \
-      ~/Library/Saved\ Application\ State/com.dkeepersun.macdesktop.host*         # 应该都不存在
-sudo sfltool dumpbtm | grep -i macdesktop                                         # 登录项里应该没有 MacDesktop Host
+在 macOS 默认的 zsh 里运行下面的命令。没有残留时，`defaults` 会报 `Domain … does not exist`，两条 `security` 会报 `could not be found`。文件检查会逐行列出找到的路径，登录项检查会列出包含 MacDesktop 的行。
+
+```zsh
+defaults read com.dkeepersun.macdesktop.host
+security find-generic-password -s com.dkeepersun.macdesktop.host -a deviceCredential
+security find-generic-password -s com.dkeepersun.macdesktop.host -a shareCode
+print -rC1 -- ~/Library/{Caches,HTTPStorages,Application\ Support}/com.dkeepersun.macdesktop.host*(N) \
+              ~/Library/Saved\ Application\ State/com.dkeepersun.macdesktop.host*(N)
+sudo sfltool dumpbtm | grep -i macdesktop
 ```
 
-控制端把命令里的 `host` 换成 `controller`，最后一行不用查。
+没有文件残留时，文件检查没有输出。确认登录项里没有 MacDesktop Host。检查控制端时，把命令里的 `host` 换成 `controller`，跳过最后一行。
