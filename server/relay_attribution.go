@@ -13,8 +13,7 @@ import (
 // or before a restart) count for the device only.
 
 // relayCredentialSlack allows for a session restored after a restart, whose start the Go service only
-// estimates from what the devices report (session_recovery.go). Sessions of one device start further
-// apart than this.
+// estimates from what the devices report (session_recovery.go).
 const relayCredentialSlack = 30 * time.Second
 
 // relayMatch is where a usage line belongs.
@@ -62,8 +61,8 @@ func (s *signaling) attributeRelayUsage(usages []relayUsage) []relayCharge {
 	return charges
 }
 
-// findRelayMatch finds the device a TURN username names, and its session whose credentials expire at
-// expires: a current one, else one under 最近会话. The caller holds s.mu.
+// findRelayMatch finds the device a TURN username names and the session whose credential expiry is
+// closest within relayCredentialSlack. Current sessions win ties with 最近会话. The caller holds s.mu.
 func (s *signaling) findRelayMatch(expires int64, installationID string) relayMatch {
 	match := relayMatch{ended: -1}
 	best := int64(relayCredentialSlack / time.Second)
@@ -96,9 +95,6 @@ func (s *signaling) findRelayMatch(expires int64, installationID string) relayMa
 			}
 		}
 	}
-	if match.active != nil {
-		return match
-	}
 	for i, ended := range s.recentSessions {
 		var id deviceID
 		switch installationID {
@@ -110,7 +106,7 @@ func (s *signaling) findRelayMatch(expires int64, installationID string) relayMa
 			continue
 		}
 		if closer(ended.credentialsIssued) {
-			match.device, match.ended = id, i
+			match.device, match.active, match.ended = id, nil, i
 			if entry := s.devices[id]; entry != nil {
 				match.name = entry.name
 			} else if id.role == roleHost {

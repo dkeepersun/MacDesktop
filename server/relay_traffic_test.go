@@ -865,6 +865,95 @@ func TestRelayToRelayPeerTrafficIsNotCountedTwice(t *testing.T) {
 	}
 }
 
+func TestConsoleAttributesLateRelayUsageToThePreviousSessionAfterReconnect(t *testing.T) {
+	c, logDir := newRelayConsoleTest(t)
+	owner := c.signInAdmin()
+	host, controller := connectTestDevices(t, c.server.URL)
+	id, hostUsername, controllerUsername := startRelayedSession(t, host, controller)
+	send(t, controller, map[string]any{"type": typeSessionStats, "sessionId": id, "path": "relay",
+		"localCandidateType": "relay", "remoteCandidateType": "relay", "rttMs": 20})
+
+	traffic := c.signaling.relayTraffic
+	now := c.clock.Now()
+	appendCoturnLog(t, logDir, coturnLogName,
+		fakeAllocateLine(now, hostUsername, testSession, "success"),
+		fakeAllocateLine(now, controllerUsername, otherSession, "success"),
+		fakeUsageLine(now, false, hostUsername, 100, 0),
+	)
+	traffic.poll(c.signaling.attributeRelayUsage)
+
+	send(t, controller, sessionEnded{envelope: envelope{Type: typeSessionEnded}, SessionID: id, Reason: reasonNetworkInterrupted})
+	receiveType[sessionEnded](t, host, typeSessionEnded)
+	// TURN usernames have second precision and use the signaling wall clock.
+	previousExpiry, _, _ := parseTURNUsername(hostUsername)
+	time.Sleep(time.Until(time.Unix(previousExpiry, 0).Add(-turnCredentialLifetime + 2*time.Second)))
+	send(t, controller, sessionRequest{
+		envelope: envelope{Type: typeSessionRequest}, HostInstallationID: "host-1", Reconnecting: true,
+	})
+	receiveType[sessionStarted](t, controller, typeSessionStarted)
+	reconnected := receiveType[sessionStarted](t, host, typeSessionStarted)
+	newHostUsername := *reconnected.ICEServers[0].Username
+	newExpiry, _, _ := parseTURNUsername(newHostUsername)
+	if gap := newExpiry - previousExpiry; gap <= 0 || gap > 30 {
+		t.Fatalf("TURN credentials issued %d seconds apart; want distinct usernames within the 30-second match window", gap)
+	}
+
+	now = now.Add(2 * time.Second)
+	appendCoturnLog(t, logDir, coturnLogName,
+		fakeAllocateLine(now, newHostUsername, fourthSession, "success"),
+		fakeSessionUsageLine(now, false, newHostUsername, fourthSession, 50, 0),
+		fakeSessionUsageLine(now, false, controllerUsername, otherSession, 0, 200),
+		fakeSessionUsageLine(now, true, controllerUsername, otherSession, 0, 200),
+		fakeClosedLine(now, controllerUsername, otherSession),
+	)
+	traffic.poll(c.signaling.attributeRelayUsage)
+	_, page := c.get(owner, "/")
+	if cells := relayCells(t, page, "recent-sessions"); len(cells) != 1 || cells[0] != "300 B" {
+		t.Errorf("relay traffic of the previous session = %v; want 300 B", cells)
+	}
+	if cells := relayCells(t, page, "sessions"); len(cells) != 1 || cells[0] != "50 B" {
+		t.Errorf("relay traffic of the new session = %v; want 50 B", cells)
+	}
+	if got := overviewCards(t, page)["relay"].value; got != "350 B" {
+		t.Errorf("month total = %q; want 350 B", got)
+	}
+}
+
+func TestConsoleAllowsThirtySecondsOfRelayCredentialSlackForARecoveredSession(t *testing.T) {
+	c, logDir := newRelayConsoleTest(t)
+	owner := c.signInAdmin()
+	controller := c.connect(typeRegisterController, "controller-1", "MacBook", testCredential(roleController, "controller-1"),
+		map[string]any{"sessionResume": map[string]any{
+			"sessionId": "restored", "peerInstallationId": "host-1", "elapsedSeconds": 60,
+		}})
+	expectDeviceList(t, controller, device{Role: roleController, InstallationID: "controller-1", Name: "MacBook", Online: true})
+	c.connect(typeRegisterHost, "host-1", "Mac mini", testCredential(roleHost, "host-1"),
+		map[string]any{"sessionResume": map[string]any{
+			"sessionId": "restored", "peerInstallationId": "controller-1", "elapsedSeconds": 60,
+		}})
+	receiveType[deviceList](t, controller, typeDeviceList)
+
+	_, page := c.get(owner, "/")
+	rows := adminSessionRows(t, page)
+	if len(rows) != 1 {
+		t.Fatalf("current sessions = %v; want one recovered session", rows)
+	}
+	atLimit := turnUsername(rows[0].startedAt.Add(-30*time.Second), "host-1")
+	outsideLimit := turnUsername(rows[0].startedAt.Add(-31*time.Second), "host-1")
+	now := c.clock.Now()
+	appendCoturnLog(t, logDir, coturnLogName,
+		fakeAllocateLine(now, atLimit, testSession, "success"),
+		fakeUsageLine(now, false, atLimit, 100, 0),
+		fakeAllocateLine(now, outsideLimit, otherSession, "success"),
+		fakeSessionUsageLine(now, false, outsideLimit, otherSession, 200, 0),
+	)
+	c.signaling.relayTraffic.poll(c.signaling.attributeRelayUsage)
+	_, page = c.get(owner, "/")
+	if cells := relayCells(t, page, "sessions"); len(cells) != 1 || cells[0] != "100 B" {
+		t.Errorf("relay traffic of the recovered session = %v; want only the 100 B within the match window", cells)
+	}
+}
+
 func TestConsoleWithoutCoturnLogsSaysSo(t *testing.T) {
 	c := newConsoleTest(t)
 	owner := c.signInAdmin()
