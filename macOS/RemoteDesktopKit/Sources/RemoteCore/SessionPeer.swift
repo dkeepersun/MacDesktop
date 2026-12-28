@@ -11,6 +11,7 @@ public enum InputChannelEvent: Sendable {
     case hostVideoDiagnostics(HostVideoDiagnostics)
     case sessionVideo(SessionVideoRequest)
     case hostCaptureStatus(HostCaptureStatus)
+    case hostGoServiceWarning(Bool)
     /// The other end ended the session on purpose and is closing its peer. A host gives its reason: `peerEnded`,
     /// `hostDisconnected`, `hostUpdating` or `hostGoServiceTimeout`. A controller gives no reason.
     case sessionEnded(DisconnectReason?)
@@ -35,6 +36,17 @@ package struct SessionEndNotice: Codable, Sendable {
     }
 }
 
+package struct HostGoServiceWarning: Codable, Sendable {
+    private enum Kind: String, Codable { case hostGoServiceWarning }
+    package static let maxFrameBytes = 64
+    private var type = Kind.hostGoServiceWarning
+    package let active: Bool
+
+    package init(active: Bool) {
+        self.active = active
+    }
+}
+
 package enum InputChannelMessage {
     case input(InputMessage)
     case cursor(CursorShape)
@@ -42,6 +54,7 @@ package enum InputChannelMessage {
     case sessionVideo(SessionVideoRequest)
     case hostCaptureStatus(HostCaptureStatus)
     case sessionEnd(SessionEndNotice)
+    case hostGoServiceWarning(HostGoServiceWarning)
 }
 
 package struct InputChannelReceiver {
@@ -68,6 +81,10 @@ package struct InputChannelReceiver {
         }
         if data.count <= SessionEndNotice.maxFrameBytes, let notice = try? decoder.decode(SessionEndNotice.self, from: data) {
             return .sessionEnd(notice)
+        }
+        if data.count <= HostGoServiceWarning.maxFrameBytes,
+           let warning = try? decoder.decode(HostGoServiceWarning.self, from: data) {
+            return .hostGoServiceWarning(warning)
         }
         return cursorReceiver.receive(data).map(InputChannelMessage.cursor)
     }
@@ -155,6 +172,7 @@ public extension SharedDisplayVideoSink {
     func sendCursor(_ shape: CursorShape) async -> Bool
     func sendVideoDiagnostics(_ sample: HostVideoDiagnostics) -> Bool
     func sendCaptureStatus(_ status: HostCaptureStatus) -> Bool
+    func sendGoServiceWarning(_ visible: Bool) -> Bool
     /// Applies the controller's picture settings to the shared display sender without renegotiating.
     func applySessionVideo(_ request: SessionVideoRequest)
     func closeWithFinalStatistics() -> Task<PeerStatistics?, Never>
@@ -165,6 +183,7 @@ public extension SharedDisplayVideoSink {
 public extension HostSessionPeer {
     var encoderAcceleration: VideoEncoderAcceleration { .unknown }
     func applySessionVideo(_ request: SessionVideoRequest) {}
+    func sendGoServiceWarning(_ visible: Bool) -> Bool { false }
     func sendSessionEnd(reason: DisconnectReason) -> Bool { false }
 }
 

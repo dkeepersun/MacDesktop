@@ -159,6 +159,8 @@ Go 服务在 `/api/accounts/` 下提供两个 JSON 接口，请求和响应样�
 
 主机检测到信令断开后，为仍在进行的会话设定 10 分钟期限（DKS-1914）。重试失败或仅写出登记消息都保留原期限。收到 Go 服务的登记后回应或 WebSocket pong，且期限未到，会话照常继续。到期时主机停止画面和键鼠，经输入通道发送 `hostGoServiceTimeout`，并给结束通知短暂的发送时间后关闭 peer。控制端收到此原因后显示「已断开（主机连续 10 分钟连不上 Go 服务）」，不自动重连，也不在下次启动时恢复会话。主机把待补报的原因保存到本机，用同一设备凭证重新登记时补报，重启后也一样。若重新登记期间到期，主机再登记一次，让报告带上会话双方。Go 服务保存报告后向主机回送同一会话的 `sessionEnded`，主机收到后删除待补报记录。控制端不向设备列表里已离线的主机发自动重连请求。若自动请求在超时原因送达前到达主机，主机拒绝该控制端的自动重连，手动请求可正常发起。若此前只收到临时断开原因，控制端和管理台按会话 ID 更新为主机报告的原因，事件日志追加一条会话结束原因更正。Go 服务在数据目录的 `host-timeouts.json` 保留最近 50 条已确认的超时报告，以便重启后仍可补发和去重。通过分享码连接的控制端须先恢复分享权限，才能收到补报。
 
+同一次信令失联持续满 5 分钟时，主机经会话的可靠输入通道发 `hostGoServiceWarning {active: true}`（DKS-1917，样例 `protocol/input/hostGoServiceWarning-active.json`）。控制端在会话窗口提醒保存工作，画面与键鼠操作继续。10 分钟期限内确认重新连上 Go 服务时，主机发 `active: false`，提示自动消失。五分钟内恢复时不显示提示。会话结束或输入通道关闭时也清除提示。
+
 控制端有一个不在界面上出现的测试开关 `ForceTURNRelay`（DKS-595）：`defaults write com.dkeepersun.macdesktop.controller ForceTURNRelay -bool YES` 之后，控制端每建一个会话都把 ICE 限定为只用中继候选（`iceTransportPolicy = .relay`，`ControllerPreferences.forcesTURNRelay` 交给 `WebRTCSessionFactory`），中继不通时不退回直连。诊断导出的 `app.txt` 记录它的值（「ForceTURNRelay：开（ICE 只走 TURN 中继）」或「关」）。用法和怎么用它验证 DKS-514 的中继流量见 `docs/testing.md`。
 
 控制端更换信令套接字前，最多等待一秒让旧读取任务退出，信令适配器也给关闭握手一秒上限。Go 服务按 WebSocket 接入顺序处理同一设备的登记，只以 `4001` 关闭旧套接字。正在重连会话的控制端收到该关闭后结束当次尝试，保留会话窗口、主机列表和原 60 秒期限，按退避时间重新登记并请求同一台主机。
