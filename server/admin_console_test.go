@@ -479,7 +479,14 @@ func TestConsoleResetsAnotherAccountsPassword(t *testing.T) {
 	if _, err := c.store.checkPassword("friend@example.com", match[1]); err != nil {
 		t.Fatalf("the temporary password does not work: %v", err)
 	}
-
+	if !strings.Contains(page, `role="alert" data-session-expired hidden`) ||
+		!strings.Contains(page, `<a href="/">重新登录</a>`) {
+		t.Error("the password page must offer a sign-in link that stays hidden until the session expires")
+	}
+	if _, nextPage := c.get(owner, "/"); temporaryPasswordShown.MatchString(nextPage) ||
+		strings.Contains(nextPage, `<a href="/">重新登录</a>`) {
+		t.Error("the password and its expiration notice must be offered only on the first page")
+	}
 }
 
 func TestAdminChangesTheirPasswordAndOtherConsolesSignOut(t *testing.T) {
