@@ -522,6 +522,14 @@ final class SnapshotWindow: NSWindow {
         }
     }
 
+    static func progressLabels(in view: NSView) -> [String] {
+        elements(in: view).compactMap { object in
+            let role: NSAccessibility.Role? = object.accessibilityRole?() ?? nil
+            guard role == .progressIndicator else { return nil }
+            return (object.accessibilityLabel?() ?? nil) ?? ""
+        }
+    }
+
     /// A button or a checkbox: what VoiceOver calls it, and where it is (screen coordinates, y up).
     struct Control {
         let role: NSAccessibility.Role

@@ -549,7 +549,13 @@ private let endScreenSettle: Duration = .milliseconds(800)
         #expect(preferences.session.keyRemaps.map(\.local) == Self.keyRemaps.map(\.local))
 
         preferences.session.keyRemaps = Self.keyRemaps
-        try await table([.checkBox("⌘")])
+        let modifiers = try await Snapshot.contents(waitsForFocus: false) {
+            pane(.keyboardAndMouse, fixture, preferences)
+        }
+        for name in ["Control", "Option", "Shift", "Command"] {
+            #expect(modifiers.controls.filter { $0.is(.checkBox, named: name) }.count == Self.keyRemaps.count * 2)
+        }
+        try await table([.checkBox("Command")])
         #expect(preferences.session.keyRemaps.first?.local == KeyChord([.option, .command], "ArrowLeft"))
         #expect(Array(preferences.session.keyRemaps.dropFirst()) == Array(Self.keyRemaps.dropFirst()))
 

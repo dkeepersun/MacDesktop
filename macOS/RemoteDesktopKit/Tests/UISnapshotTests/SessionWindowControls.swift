@@ -244,7 +244,7 @@ extension SessionControlBar {
         try await Snapshot.oneAtATime {
             Accessibility.enable()
             var closes = 0
-            let window = sessionWindow(fixture, video: WebRTCVideo()) { closes += 1 }
+            let window = sessionWindow(fixture, video: WebRTCVideo(), closeWindow: { closes += 1 })
             defer { window.contentView = nil }
             let content = try #require(window.contentView)
             try await settle(content)
@@ -337,7 +337,8 @@ extension SessionControlBar {
         try await fixture.startSession(with: host)
         try await Snapshot.oneAtATime {
             Accessibility.enable()
-            let window = sessionWindow(fixture, video: WebRTCVideo())
+            var speech: [String] = []
+            let window = sessionWindow(fixture, video: WebRTCVideo(), postAnnouncement: { speech.append($0) })
             defer { window.contentView = nil }
             #expect(!window.presentation.isFullScreen)
             let content = try #require(window.contentView)
@@ -347,17 +348,97 @@ extension SessionControlBar {
             try await settle(content)
             #expect(window.title == "书房的 Mac mini")
             #expect(!showsCornerNotice())
+            #expect(speech.isEmpty)
 
             fixture.peer.onICEConnectivityChange?(.disconnected)
             try await waitUntil { fixture.controller.isNetworkUnstable && window.title == "书房的 Mac mini · 网络不稳定" }
             try await settle(content)
             #expect(showsCornerNotice())
             #expect(window.title == "书房的 Mac mini · 网络不稳定")
+            #expect(speech == ["网络不稳定"])
+
+            fixture.peer.onICEConnectivityChange?(.disconnected)
+            window.presentation.fullScreenTopInset = 24
+            try await settle(content)
+            #expect(speech == ["网络不稳定"])
 
             fixture.peer.onICEConnectivityChange?(.restored)
             try await waitUntil { !fixture.controller.isNetworkUnstable && window.title == "书房的 Mac mini" }
             try await settle(content)
             #expect(!showsCornerNotice())
+            #expect(speech == ["网络不稳定"])
+
+            fixture.peer.onICEConnectivityChange?(.disconnected)
+            try await waitUntil { fixture.controller.isNetworkUnstable }
+            try await settle(content)
+            #expect(speech == ["网络不稳定", "网络不稳定"])
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func hostAccessibilityDenialIsAnnouncedOnce(rejectedBeforeOpening: Bool) async throws {
+        let fixture = ControllerFixture()
+        defer { fixture.finish() }
+        try await fixture.connect(hosts: [host])
+        try #require(await fixture.controller.requestSession(with: host))
+        let rejection = SignalingMessage(.sessionRejected(reason: .hostAccessibilityMissing))
+        if rejectedBeforeOpening {
+            await fixture.connection.deliver(rejection)
+            try await waitUntil { fixture.controller.state == .disconnected(.hostAccessibilityMissing) }
+        }
+
+        try await Snapshot.oneAtATime {
+            var speech: [String] = []
+            let window = sessionWindow(fixture, video: WebRTCVideo(), postAnnouncement: { speech.append($0) })
+            defer { window.contentView = nil }
+            let content = try #require(window.contentView)
+            try await settle(content)
+            if !rejectedBeforeOpening {
+                #expect(speech.isEmpty)
+                await fixture.connection.deliver(rejection)
+                try await waitUntil { fixture.controller.state == .disconnected(.hostAccessibilityMissing) }
+                try await settle(content)
+            }
+            let message = "主机缺少辅助功能权限。请在 Mac mini 上打开主机窗口授权。"
+            #expect(speech == [message])
+
+            await fixture.connection.deliver(rejection)
+            try await settle(content)
+            #expect(speech == [message])
+        }
+    }
+
+    @Test func fileTransferProgressIdentifiesEachFile() async throws {
+        let fixture = ControllerFixture()
+        defer { fixture.finish() }
+        try await fixture.connect(hosts: [host])
+        try await fixture.startSession(with: host)
+        let transfers = fixture.controller.transferPresentation
+        let incomingID = UUID()
+        transfers.receive(.file(.progress(FileTransferProgress(
+            id: UUID(), receiving: false, fileName: "很长的季度报告文件-[修订版].key",
+            transferredBytes: 20, totalBytes: 100, remainingSeconds: nil))))
+        transfers.receive(.file(.progress(FileTransferProgress(
+            id: incomingID, receiving: true, fileName: "",
+            transferredBytes: 0, totalBytes: 100, remainingSeconds: nil))))
+        transfers.receive(.file(.progress(FileTransferProgress(
+            id: UUID(), receiving: false, fileName: "正在准备的文件夹",
+            transferredBytes: 0, totalBytes: 0, remainingSeconds: nil))))
+        try await Snapshot.oneAtATime {
+            Accessibility.enable()
+            let window = sessionWindow(fixture, video: WebRTCVideo())
+            defer { window.contentView = nil }
+            let content = try #require(window.contentView)
+            try await settle(content)
+            #expect(Accessibility.progressLabels(in: content) == ["正在发送 很长的季度报告文件-[修订版].key"])
+
+            transfers.receive(.file(.progress(FileTransferProgress(
+                id: incomingID, receiving: true, fileName: "截屏.png",
+                transferredBytes: 50, totalBytes: 100, remainingSeconds: nil))))
+            try await settle(content)
+            #expect(Accessibility.progressLabels(in: content) == [
+                "正在发送 很长的季度报告文件-[修订版].key", "正在接收 截屏.png",
+            ])
         }
     }
 
@@ -371,13 +452,15 @@ extension SessionControlBar {
     }
 
     private func sessionWindow(_ fixture: ControllerFixture, video: WebRTCVideo,
+                               postAnnouncement: @escaping (String) -> Void = { _ in },
                                closeWindow: @escaping () -> Void = {}) -> SnapshotSessionWindow {
         let window = SnapshotSessionWindow(contentRect: CGRect(x: 0, y: 0, width: 960, height: 540),
                                            controller: fixture.controller, defaults: fixture.defaults)
         window.isReleasedWhenClosed = false
         window.installContent(
             SessionWindowContent(controller: fixture.controller, video: video, presentation: window.presentation,
-                                 isApplicationActive: { true }, closeWindow: closeWindow) {
+                                 isApplicationActive: { true }, closeWindow: closeWindow,
+                                 postAnnouncement: postAnnouncement) {
                 RemoteDesktopPicture()
             } permissions: {
                 EmptyView()
