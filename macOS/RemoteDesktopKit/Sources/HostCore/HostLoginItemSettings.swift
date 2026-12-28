@@ -5,6 +5,8 @@ import ServiceManagement
 
 enum HostLoginItemStatus {
     case notRegistered, enabled, requiresApproval, notFound
+
+    var isRegistered: Bool { self == .enabled || self == .requiresApproval }
 }
 
 @MainActor protocol HostLoginItemAccess {
@@ -43,7 +45,7 @@ enum HostLoginItemStatus {
     /// Where the app was when it last registered the login item. The system's record keeps that path, so a host
     /// that moved, such as from ~/Applications to /Applications, registers again from its new place.
     private static let registeredPathKey = "hostLoginItemBundlePath"
-    private static let reregistrationPendingKey = "hostLoginItemReregistrationPending"
+    private static let pendingRegistrationPathKey = "hostLoginItemPendingRegistrationPath"
     private let logger = Logger(subsystem: "com.dkeepersun.macdesktop.host", category: "login-item")
     private let access: any HostLoginItemAccess
     private let defaults: UserDefaults
@@ -51,8 +53,6 @@ enum HostLoginItemStatus {
     private var status: HostLoginItemStatus
 
     public var isEnabled: Bool { status == .enabled }
-    private var isRegistered: Bool { isEnabled || status == .requiresApproval }
-
     public var approvalPrompt: ApprovalPrompt? {
         guard status == .requiresApproval else { return nil }
         return ApprovalPrompt(openSettings: access.openSettings)
@@ -99,26 +99,40 @@ enum HostLoginItemStatus {
     public func updateOnLaunch() {
         refresh()
         guard defaults.bool(forKey: Self.initializedKey), isInApplicationsFolder else { return }
-        if isEnabled {
-            guard let registeredPath = defaults.string(forKey: Self.registeredPathKey),
-                  registeredPath != bundlePath else { return }
-            // Save the intent before removing the old item so the next launch can resume an interrupted move.
-            defaults.set(true, forKey: Self.reregistrationPendingKey)
+        let registeredPath = defaults.string(forKey: Self.registeredPathKey)
+        var pendingPath = defaults.string(forKey: Self.pendingRegistrationPathKey)
+        if pendingPath != nil, pendingPath == registeredPath {
+            defaults.removeObject(forKey: Self.pendingRegistrationPathKey)
+            pendingPath = nil
+        }
+        if let pendingPath, registeredPath == nil, status.isRegistered {
+            recordRegistration(at: pendingPath, succeeded: true)
+            return
+        }
+        let wasEnabled = isEnabled
+        if wasEnabled {
+            guard let registeredPath else { return }
+            if registeredPath == bundlePath {
+                if pendingPath != nil { defaults.removeObject(forKey: Self.pendingRegistrationPathKey) }
+                return
+            }
+        } else {
+            guard pendingPath != nil, status != .requiresApproval else { return }
+        }
+        // Save the destination before removing the old item so a later launch can resume the move.
+        defaults.set(bundlePath, forKey: Self.pendingRegistrationPathKey)
+        if wasEnabled {
             do {
                 try access.unregister()
             } catch {
                 logger.error("Cannot unregister the moved host login item: \(error.localizedDescription)")
-                defaults.removeObject(forKey: Self.reregistrationPendingKey)
+                defaults.removeObject(forKey: Self.pendingRegistrationPathKey)
                 refresh()
                 return
             }
-        } else {
-            guard defaults.bool(forKey: Self.reregistrationPendingKey) else { return }
-            if status == .requiresApproval {
-                defaults.removeObject(forKey: Self.reregistrationPendingKey)
-                return
-            }
         }
+        // With only a pending path left, a registered status on relaunch belongs to the replacement item.
+        defaults.removeObject(forKey: Self.registeredPathKey)
         logger.info("Registering the host login item again from \(self.bundlePath, privacy: .public)")
         var registered = true
         do {
@@ -128,8 +142,8 @@ enum HostLoginItemStatus {
             registered = false
         }
         refresh()
-        recordRegistration(succeeded: registered)
-        updateFailed = !isRegistered
+        recordRegistration(at: bundlePath, succeeded: registered)
+        updateFailed = !status.isRegistered
     }
 
     public func setEnabled(_ enabled: Bool) {
@@ -148,9 +162,9 @@ enum HostLoginItemStatus {
         }
         refresh()
         if enabled {
-            recordRegistration(succeeded: !failed)
+            recordRegistration(at: bundlePath, succeeded: !failed)
         } else if !isEnabled {
-            defaults.removeObject(forKey: Self.reregistrationPendingKey)
+            defaults.removeObject(forKey: Self.pendingRegistrationPathKey)
         }
         updateFailed = failed && isEnabled != enabled && status != .requiresApproval
     }
@@ -163,15 +177,17 @@ enum HostLoginItemStatus {
         return folder == "/Applications" || folder == home
     }
 
-    private func recordRegistration(succeeded: Bool) {
-        if isRegistered { defaults.removeObject(forKey: Self.reregistrationPendingKey) }
-        if succeeded || isRegistered { defaults.set(bundlePath, forKey: Self.registeredPathKey) }
+    private func recordRegistration(at path: String, succeeded: Bool) {
+        // During a move, wait for macOS to report a registered item before completing the new path.
+        guard status.isRegistered ||
+                (succeeded && defaults.string(forKey: Self.pendingRegistrationPathKey) == nil) else { return }
+        defaults.set(path, forKey: Self.registeredPathKey)
+        if status.isRegistered { defaults.removeObject(forKey: Self.pendingRegistrationPathKey) }
     }
 
     public func refresh() {
         let current = access.status
-        if current == .enabled || current == .requiresApproval,
-           !defaults.bool(forKey: Self.initializedKey) {
+        if current.isRegistered, !defaults.bool(forKey: Self.initializedKey) {
             defaults.set(true, forKey: Self.initializedKey)
         }
         guard status != current else { return }
