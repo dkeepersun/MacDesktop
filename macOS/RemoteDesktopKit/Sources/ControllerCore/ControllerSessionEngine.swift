@@ -370,7 +370,9 @@ enum MouseInputDropReason: String {
         case liftedForRemap
         case remapped(pressed: [PhysicalKey], lifted: [PhysicalKey])
     }
-    private var capturedKeys: [PhysicalKey: CapturedKey] = [:]
+    private static let shortcutMainKeys = Set(SessionShortcut.allCases.map { $0.chord.key })
+    @ObservationIgnored private var capturedKeys: [PhysicalKey: CapturedKey] = [:]
+    private var forwardedShortcutKeys: Set<PhysicalKey> = []
     private enum KeyboardTapState { case stopped, running, failed }
     private var keyboardTapState = KeyboardTapState.stopped
 
@@ -563,7 +565,7 @@ enum MouseInputDropReason: String {
     }
 
     public func canSendShortcut(_ shortcut: SessionShortcut) -> Bool {
-        canSendShortcuts && capturedKeys[shortcut.chord.key] != .forwarded
+        canSendShortcuts && !forwardedShortcutKeys.contains(shortcut.chord.key)
     }
 
     public func sendShortcut(_ shortcut: SessionShortcut) {
@@ -674,6 +676,7 @@ enum MouseInputDropReason: String {
             logKeyboardTap("stopped")
         }
         capturedKeys.removeAll()
+        clearForwardedShortcutKeys()
         keyboard.stop()
         if shouldRelease { releaseInput() }
     }
@@ -688,13 +691,13 @@ enum MouseInputDropReason: String {
         guard keyboardCaptureAvailable else { return false }
         guard let key = event.key else { return keyboardCaptureActive }
         if !event.isDown {
-            guard let captured = capturedKeys.removeValue(forKey: key) else { return false }
+            guard let captured = updateCapturedKey(key, to: nil) else { return false }
             switch captured {
             case .forwarded:
                 enqueueOrderedInput(.keyUp(key))
             case let .remapped(pressed, lifted):
                 let restored = lifted.filter { capturedKeys[$0] == .liftedForRemap }
-                for modifier in restored { capturedKeys[modifier] = .forwarded }
+                for modifier in restored { updateCapturedKey(modifier, to: .forwarded) }
                 enqueueOrderedInput(pressed.reversed().map { .keyUp($0) } + restored.map { .keyDown($0) })
             case .suppressUntilKeyUp, .liftedForRemap:
                 break
@@ -703,7 +706,7 @@ enum MouseInputDropReason: String {
         }
         if key.code == "Escape", event.hasCaptureShortcutModifiers {
             if !event.isRepeat, capturedKeys[key] == nil {
-                capturedKeys[key] = .suppressUntilKeyUp
+                updateCapturedKey(key, to: .suppressUntilKeyUp)
                 setKeyboardCapture(!keyboardCaptureActive)
             }
             return true
@@ -719,7 +722,7 @@ enum MouseInputDropReason: String {
             return true
         }
         if let shortcut = event.sessionShortcut, !event.isRepeat, handleSessionShortcut(shortcut) {
-            capturedKeys[key] = .suppressUntilKeyUp
+            updateCapturedKey(key, to: .suppressUntilKeyUp)
             return true
         }
 
@@ -733,16 +736,38 @@ enum MouseInputDropReason: String {
                 capturedKeys[$0] == .forwarded && KeyboardModifier.matching($0) != nil
             }.sorted { $0.code < $1.code }
             let pressed = remap.remote.modifierKeys + [PhysicalKey(remap.remote.key)]
-            for modifier in lifted { capturedKeys[modifier] = .liftedForRemap }
-            capturedKeys[key] = .remapped(pressed: pressed, lifted: lifted)
+            for modifier in lifted { updateCapturedKey(modifier, to: .liftedForRemap) }
+            updateCapturedKey(key, to: .remapped(pressed: pressed, lifted: lifted))
             enqueueOrderedInput(lifted.map { .keyUp($0) } + pressed.map { .keyDown($0) })
             return true
         }
         // macOS handles a system shortcut the settings keep local, such as ⌘Tab.
         if !sessionSettings.sendsSystemShortcuts, SessionShortcut.isSystemShortcut(modifiers, key) { return false }
-        capturedKeys[key] = .forwarded
+        updateCapturedKey(key, to: .forwarded)
         enqueueOrderedInput(.keyDown(key))
         return true
+    }
+
+    @discardableResult
+    private func updateCapturedKey(_ key: PhysicalKey, to state: CapturedKey?) -> CapturedKey? {
+        let previous = if let state {
+            capturedKeys.updateValue(state, forKey: key)
+        } else {
+            capturedKeys.removeValue(forKey: key)
+        }
+        let isForwarded = state == .forwarded
+        guard isForwarded != (previous == .forwarded), Self.shortcutMainKeys.contains(key) else { return previous }
+        if isForwarded {
+            forwardedShortcutKeys.insert(key)
+        } else {
+            forwardedShortcutKeys.remove(key)
+        }
+        return previous
+    }
+
+    private func clearForwardedShortcutKeys() {
+        guard !forwardedShortcutKeys.isEmpty else { return }
+        forwardedShortcutKeys.removeAll()
     }
 
     public static func pictureRect(in viewport: CGSize, aspectRatio: CGFloat) -> CGRect {
@@ -833,6 +858,7 @@ enum MouseInputDropReason: String {
         clearInputQueue(enqueueRelease: true)
         // Match local key-ups with their captured key-downs after capture is toggled off.
         capturedKeys = capturedKeys.mapValues { _ in .suppressUntilKeyUp }
+        clearForwardedShortcutKeys()
     }
 
     private func enqueueOrderedInput(_ action: InputMessage.Action) {
