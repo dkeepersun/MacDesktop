@@ -310,7 +310,7 @@ private let endScreenSettle: Duration = .milliseconds(800)
         #expect(!window.buttons.contains("退出登录"))
         // D4: a shared host keeps only 「连接」 on the card; 「移除…」 is in its 「…」.
         #expect(window.buttons.contains("连接 老张的 Mac mini"))
-        #expect(window.buttons.contains("老张的 Mac mini 的更多操作"))
+        #expect(window.menus.contains("老张的 Mac mini 的更多操作"))
         #expect(!window.buttons.contains("移除别人分享的 老张的 Mac mini"))
         // D5: the controller using the host is named first.
         #expect(window.contains("小王的 MacBook Air 正在使用"))
