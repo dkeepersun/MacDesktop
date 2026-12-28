@@ -187,6 +187,7 @@
       <p>{{.Subject}} 的新密码（只显示这一次，请转告对方用它登录）：</p>
       <p><code>{{.Value}}</code></p>
     </div>
+    <p class="alert-banner" role="alert" data-session-expired hidden>登录已失效。请先复制新密码，再<a href="/">重新登录</a>。</p>
     {{end}}
 
     {{with .Overview}}
@@ -467,9 +468,16 @@
 
     // Reload when devices or sessions change, unless the admin is typing in a form.
     const updates = new EventSource("/events");
-    // A signed-out or expired session gets 401 and the stream closes: show the login form.
+    const signInNotice = document.querySelector("[data-session-expired]");
+    // A signed-out or expired session gets 401 and the stream closes. Keep a one-time password
+    // available until the admin chooses to leave the page.
     updates.onerror = () => {
-      if (updates.readyState === EventSource.CLOSED) location.reload();
+      if (updates.readyState !== EventSource.CLOSED) return;
+      if (signInNotice) {
+        signInNotice.hidden = false;
+      } else {
+        location.reload();
+      }
     };
     updates.onmessage = event => {
       const typing = document.activeElement && document.activeElement.tagName === "INPUT";
